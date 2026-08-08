@@ -596,6 +596,79 @@ test('every core.input api method survives being called off the api object', asy
     assert.ok(Array.isArray(getBindings()));
 });
 
+test('adapter handles and device observers resolve the live input registry after reload', async (t) => {
+    const previousWindow = globalThis.window;
+    const previousDocument = globalThis.document;
+    globalThis.window = new FakeWindow();
+    globalThis.document = { activeElement: target('BODY'), addEventListener() {}, removeEventListener() {} };
+    const stored = new Map();
+    const listeners = new Map();
+    const grid = {
+        modules: {
+            get(id) {
+                if (id === 'core.input') return inputModule;
+                if (id === 'core.storage') {
+                    return { api: {
+                        get: (key, fallback) => stored.has(key) ? stored.get(key) : fallback,
+                        set: (key, value) => { stored.set(key, value); return true; }
+                    } };
+                }
+                return null;
+            },
+            on(event, callback) {
+                if (!listeners.has(event)) listeners.set(event, new Set());
+                listeners.get(event).add(callback);
+            },
+            off(event, callback) { listeners.get(event)?.delete(callback); },
+            emit() {}
+        }
+    };
+    t.after(async () => {
+        await inputModule.onUnload?.(grid, {});
+        if (previousWindow === undefined) delete globalThis.window;
+        else globalThis.window = previousWindow;
+        if (previousDocument === undefined) delete globalThis.document;
+        else globalThis.document = previousDocument;
+    });
+
+    await inputModule.onLoad(grid, {});
+    const events = [];
+    const observer = (event) => events.push(event.type);
+    const stopObserving = inputModule.api.onDeviceEvent(observer, { owner: 'ext.switches-a' });
+    const stopSecondObserver = inputModule.api.onDeviceEvent(observer, { owner: 'ext.switches-b' });
+    const handle = inputModule.api.registerDevice({
+        id: 'switch-board',
+        type: 'hid',
+        buttons: ['Help'],
+        defaultMapping: { buttons: ['toggleHelp'] }
+    }, { owner: 'ext.switches' });
+    let presses = 0;
+    inputModule.api.on('toggleHelp', () => { presses++; });
+    assert.equal(handle.update({ buttons: [{ pressed: true, value: 1 }] }), true);
+    assert.equal(presses, 1);
+    assert.equal(events.filter((event) => event === 'input').length, 2,
+        'the shared callback has two independent registrations');
+
+    const carried = inputModule.onUnload(grid, { reloading: true });
+    await inputModule.onLoad(grid, { previousState: carried });
+    assert.equal(inputModule.api.getDevices().length, 1);
+
+    assert.equal(handle.update({ buttons: [{ pressed: false, value: 0 }] }), true);
+    assert.equal(handle.update({ buttons: [{ pressed: true, value: 1 }] }), true);
+    assert.equal(presses, 2, 'the old handle updates the replacement registry');
+    assert.equal(stopObserving(), true, 'the old disposer removes the carried observer');
+    const eventCount = events.length;
+    handle.update({ buttons: [{ pressed: false, value: 0 }] });
+    assert.equal(events.length, eventCount + 1,
+        'disposing one registration keeps the other shared-callback observer live');
+    assert.equal(stopSecondObserver(), true);
+    const stoppedEventCount = events.length;
+    handle.update({ buttons: [{ pressed: true, value: 1 }] });
+    assert.equal(events.length, stoppedEventCount);
+    assert.equal(handle.dispose(), true);
+    assert.equal(inputModule.api.getDevices().length, 0);
+});
+
 test('saved keybind layouts read both the legacy map and the cleared-action format', () => {
     assert.equal(readSavedLayout(null), null);
     assert.equal(readSavedLayout('nope'), null);
