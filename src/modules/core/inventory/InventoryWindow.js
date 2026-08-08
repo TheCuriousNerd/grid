@@ -672,18 +672,31 @@ export class InventoryWindow {
     _startTileMarquee(event, root) {
         const state = root._invState;
         if (!state) return;
+        const list = root._invList;
+        const gridView = list?.classList?.contains('ginv-grid');
+        // A tile's rendered content does not change during a marquee. Capture
+        // these nodes once so pointer moves only read their geometry rather
+        // than repeating selector queries across the whole Inventory.
+        const gridHitElements = gridView
+            ? new Map([...list.querySelectorAll('.ginv-tile')].map((tile) => [
+                tile,
+                tile.querySelectorAll('.ginv-preview, .ginv-name, .ginv-sub')
+            ]))
+            : null;
         this._beginMarquee(event, {
             // Grid view puts several tiles on one line, so the box has to be
             // a real rectangle rather than the band a row list can use.
-            axis: 'xy',
-            container: root._invList,
+            axis: gridView ? 'xy' : 'y',
+            container: list,
             itemSelector: '.ginv-tile',
             idOf: (tile) => tile.dataset?.cid ?? null,
             // Match desktop file browsers: crossing empty card background is
             // not enough. The marquee must touch a preview/icon or rendered
-            // label before the enclosing tile receives selected styling.
-            hitElementsOf: (tile) => tile.querySelectorAll(
-                '.ginv-preview, .ginv-name, .ginv-sub'),
+            // label before the enclosing tile receives selected styling. Row
+            // view retains its conventional full-width vertical band.
+            hitElementsOf: gridView
+                ? (tile) => gridHitElements.get(tile) || []
+                : (tile) => [tile],
             baseIds: [...state.selection],
             onSelect: (ids) => this._applyTileSelection(root, ids, { keepAnchor: true }),
             onEmptyClick: () => this._applyTileSelection(root, [])
