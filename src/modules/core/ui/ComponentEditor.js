@@ -4907,6 +4907,13 @@ export class ComponentEditor {
                 || mime.startsWith('image/') || MEDIA_SCREEN_IMAGE_EXTENSIONS.has(extension)
                 || mime.startsWith('video/') || MEDIA_SCREEN_VIDEO_EXTENSIONS.has(extension);
         }
+        if (normalized === 'floor-media') {
+            // The floor draws browser-decodable surface media only: no PDF
+            // pages, and no HDR/EXR panoramas that only the skybox can decode.
+            if (SKYBOX_IMAGE_EXTENSIONS.has(extension)) return false;
+            return mime.startsWith('image/') || MEDIA_SCREEN_IMAGE_EXTENSIONS.has(extension)
+                || mime.startsWith('video/') || MEDIA_SCREEN_VIDEO_EXTENSIONS.has(extension);
+        }
         if (normalized === 'skybox-media') {
             return mime.startsWith('image/') || MEDIA_SCREEN_IMAGE_EXTENSIONS.has(extension)
                 || SKYBOX_IMAGE_EXTENSIONS.has(extension)
