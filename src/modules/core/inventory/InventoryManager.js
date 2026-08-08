@@ -378,12 +378,20 @@ export class InventoryManager {
 
     async placeRecords(records, position = null, opts = {}) {
         const spawned = [];
+        // One drop is one user action, so the groups share a single history
+        // entry — each group carries its own path, since that is where undo has
+        // to put its records back.
+        const groups = [];
         for (const group of this._groupByPath(records)) {
             const offset = spawned.length
                 ? batchPlacementPosition(position, spawned.length)
                 : position;
-            spawned.push(...await this.placeInWorld(group.cids, group.path, offset, opts));
+            const placed = await this._placeGroupInWorld(
+                group.cids, group.path, offset, opts);
+            spawned.push(...placed.entities);
+            if (placed.entities.length) groups.push({ ...placed, path: group.path });
         }
+        this._registerGroupedPlacementUndo(this._placementLabel(spawned.length), groups);
         return spawned;
     }
 
@@ -630,22 +638,124 @@ export class InventoryManager {
         return { captured: ops.length, undo, redo };
     }
 
+    // Placement is the mirror of capture: entities appear in the world and,
+    // unless the items were kept, their records leave the inventory. Undo has
+    // to put both sides back, so one history entry owns both.
+    //
+    // Entities are respawned from id-stable snapshots rather than re-run
+    // through _spawnManifest: a snapshot keeps the id, so a later history entry
+    // naming one of these objects still resolves after an undo/redo round trip,
+    // and redo never re-does the manifest's file preparation.
+    _registerPlacementUndo(label, entities, removed = [], path = []) {
+        return this._registerGroupedPlacementUndo(label, [{ entities, removed, path }]);
+    }
+
+    // `groups` is one entry per inventory folder the placement drew from: the
+    // records have to go back where they came from, and a single drop can span
+    // several folders.
+    _registerGroupedPlacementUndo(label, groups) {
+        const ui = this.grid.modules.get('core.ui');
+        if (typeof ui?.api?.registerUndo !== 'function') return false;
+
+        const plan = groups.map(({ entities, removed, path }) => ({
+            path: JSON.parse(JSON.stringify(path || [])),
+            snapshots: (entities || [])
+                .filter(Boolean)
+                .map((entity) => this._serializeEntity(entity)),
+            records: (removed || []).map(({ meta, index }) => ({
+                meta: JSON.parse(JSON.stringify(meta)),
+                index
+            }))
+        })).filter((group) => group.snapshots.length);
+        if (!plan.length) return false;
+
+        const live = () => this.grid.modules.get('core.entities');
+        const spaces = () => this.grid.modules.get('core.spaces');
+
+        return ui.api.registerUndo({
+            label,
+            undo: async () => {
+                for (const group of plan) {
+                    for (const snapshot of group.snapshots) {
+                        if (live()?.api?.get?.(snapshot.id)) live().api.remove(snapshot.id);
+                    }
+                    if (!group.records.length) continue;
+                    // restoreItems falls back to the root when the original
+                    // folder has since been deleted. Remember where the records
+                    // actually landed, or redo would try to remove them from a
+                    // folder that no longer exists — silently leaving each item
+                    // both in the inventory and in the world.
+                    group.restoredPath = this.resolveFolder(group.path) ? group.path : [];
+                    await this.restoreItems(group.records, group.restoredPath);
+                }
+            },
+            redo: async () => {
+                for (const group of plan) {
+                    const { snapshots, records } = group;
+                    const path = group.restoredPath || group.path;
+                    // Spawn first: a rejected respawn must not leave the records
+                    // gone as well. An entity:spawn hook can rewrite or veto the
+                    // id, and the plan keeps referring to the original — so
+                    // demand it back, and roll the group forward only as a whole.
+                    const respawned = [];
+                    for (const snapshot of snapshots) {
+                        if (live()?.api?.get?.(snapshot.id)) continue;
+                        const entity = await live()?.api?.spawn?.(
+                            snapshot.type,
+                            JSON.parse(JSON.stringify(snapshot.data)),
+                            { requiredId: snapshot.id }
+                        );
+                        if (!entity) {
+                            for (const id of respawned) live()?.api?.remove?.(id);
+                            throw new Error(
+                                'The object could not be placed again under its original id.');
+                        }
+                        if (snapshot.children && typeof entity.setChildren === 'function') {
+                            entity.setChildren(JSON.parse(JSON.stringify(snapshot.children)));
+                        }
+                        spaces()?.api?.commitEntityTransform?.(entity.id);
+                        respawned.push(entity.id);
+                    }
+                    if (records.length) {
+                        await this.removeItems(records.map(({ meta }) => meta.cid), path);
+                    }
+                }
+            }
+        });
+    }
+
+    _placementLabel(count) {
+        return `place ${count === 1 ? 'an item' : `${count} items`} in world`;
+    }
+
     // Spawn inventory items back into the world around `position`.
     // keep=true leaves the items in the inventory (copy out).
-    async placeInWorld(cids, path = [], position = null, { keep = false } = {}) {
+    async placeInWorld(cids, path = [], position = null, opts = {}) {
+        const { entities, removed } = await this._placeGroupInWorld(
+            cids, path, position, opts);
+        this._registerPlacementUndo(
+            this._placementLabel(entities.length), entities, removed, path);
+        return entities;
+    }
+
+    // The placement itself, without a history entry — placeRecords spans
+    // several folder groups and registers one entry for the whole drop rather
+    // than one per group.
+    async _placeGroupInWorld(cids, path = [], position = null, { keep = false } = {}) {
+        const nothing = { entities: [], removed: [] };
         const entities = this.grid.modules.get('core.entities');
         const ui = this.grid.modules.get('core.ui');
-        if (!entities?.api?.spawn) return [];
+        if (!entities?.api?.spawn) return nothing;
 
         if (!this._canLocally('entity:spawn')) {
             ui?.api?.showNotification?.('You cannot spawn objects here', 2500);
-            return [];
+            return nothing;
         }
 
         const folder = this.resolveFolder(path);
-        if (!folder) return [];
+        if (!folder) return nothing;
         const metas = folder.children.filter((c) => cids.includes(c.cid));
-        if (!metas.length) return [];
+        if (!metas.length) return nothing;
 
         const base = position || this._positionInFront();
 
@@ -660,19 +770,22 @@ export class InventoryManager {
         // still deny it, and the denial resync cannot restore removed
         // inventory records. Keep the items stored; a denial then only
         // costs the ghost entity, never the stashed file.
+        let removed = [];
         if (spawned.length && !keep && !this._isVisiting()) {
-            await this.removeItems(spawned.map((s) => s.cid), path);
+            removed = await this.removeItems(spawned.map((s) => s.cid), path);
         }
         if (spawned.length < metas.length) {
             ui?.api?.showNotification?.('Some items could not be placed', 2500);
         }
-        return spawned.map((s) => s.entity);
+        return { entities: spawned.map((s) => s.entity), removed };
     }
 
     // Create a world copy of a durable Local Files catalog row. This path has
     // no inventory mutation by design: the catalog describes bytes that may
     // back any number of world entities.
-    async placeLocalFileInWorld(meta, position = null) {
+    // history=false lets placeLocalFilesInWorld register one entry for a
+    // multi-row drag instead of one per row.
+    async placeLocalFileInWorld(meta, position = null, { history = true } = {}) {
         const ui = this.grid.modules.get('core.ui');
         if (!meta || meta.available === false ||
             !/^[a-f0-9]{64}$/.test(String(meta.hash || '').toLowerCase())) return null;
@@ -692,11 +805,21 @@ export class InventoryManager {
             }
         }
 
-        return await this._spawnManifest({
+        // The catalog is not mutated, so undo only has to take the copy back
+        // out of the world.
+        const entity = await this._spawnManifest({
             ...meta,
             isDirectory: false,
             mimeType: resolveMimeType(meta.mimeType, meta.name)
         }, position || this._positionInFront());
+        if (entity && history) {
+            this._registerPlacementUndo(this._localFileLabel(1), [entity]);
+        }
+        return entity;
+    }
+
+    _localFileLabel(count) {
+        return `place ${count === 1 ? 'a local file' : `${count} local files`} in world`;
     }
 
     // Several catalog rows at once. The copies are fanned out on the same 4-wide
@@ -707,9 +830,10 @@ export class InventoryManager {
         const spawned = [];
         for (const meta of metas) {
             const entity = await this.placeLocalFileInWorld(
-                meta, batchPlacementPosition(base, spawned.length));
+                meta, batchPlacementPosition(base, spawned.length), { history: false });
             if (entity) spawned.push(entity);
         }
+        this._registerPlacementUndo(this._localFileLabel(spawned.length), spawned);
         return spawned;
     }
 
