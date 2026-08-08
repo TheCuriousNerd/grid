@@ -843,7 +843,7 @@ time:
   Plaza content re-seeds under the same rule; forging a *manifest* to claim
   ownership of someone's hash remains strictly owner-signed.
 
-`FileEntity` supports images, video, audio, documents, code/text, archives, and GLB/GLTF/OBJ/STL/PLY/FBX models. Model parsing is asynchronous, so keep the placeholder and failure fallback valid. Media elements are lazy, and spatial audio uses the listener exposed by `core.audio`.
+`FileEntity` supports images, video, audio, documents, code/text, archives, and GLB/GLTF/VRM/OBJ/STL/PLY/FBX models. Model parsing is asynchronous, so keep the placeholder and failure fallback valid. Media elements are lazy, and spatial audio uses the listener exposed by `core.audio`.
 
 Text, JSON, and PDF files open in managed `file-viewer` windows through `WorldInteractions`. Images have an in-space visibility toggle; audio/video normally play on their entity with `MediaControls`.
 

@@ -671,6 +671,41 @@ test('the drag box reports rows in a band and tiles in a rectangle', (t) => {
     rowMarquee.finish({});
 });
 
+test('custom marquee hit elements ignore enclosing item whitespace', (t) => {
+    const dom = installDom(t);
+    const container = dom.document.createElement('div');
+    container._rect = { left: 0, top: 0, right: 100, bottom: 100, width: 100, height: 100 };
+    dom.document.body.appendChild(container);
+
+    const item = dom.document.createElement('div');
+    item.className = 'item';
+    item.dataset.id = 'a';
+    item._rect = { left: 10, top: 10, right: 70, bottom: 70, width: 60, height: 60 };
+    const content = dom.document.createElement('span');
+    content.className = 'content';
+    content._rect = { left: 20, top: 20, right: 60, bottom: 40, width: 40, height: 20 };
+    item.appendChild(content);
+    container.appendChild(item);
+
+    const selections = [];
+    const marquee = new ListMarquee({
+        axis: 'xy',
+        itemSelector: '.item',
+        hitElementsOf: (element) => element.querySelectorAll('.content'),
+        onSelect: (ids) => selections.push(ids)
+    });
+
+    marquee.start({ clientX: 12, clientY: 12 }, container);
+    marquee.update({ clientX: 18, clientY: 18 });
+    assert.deepEqual(selections.at(-1), [],
+        'touching only the enclosing item background does not select it');
+
+    marquee.update({ clientX: 20, clientY: 20 });
+    assert.deepEqual(selections.at(-1), ['a'],
+        'contact with the configured content selects the enclosing item');
+    marquee.finish({});
+});
+
 test('a drag box adds to the selection it started from and a bare click clears it', (t) => {
     const dom = installDom(t);
     const container = dom.document.createElement('div');
@@ -941,14 +976,57 @@ test('a drag box over inventory tiles selects them and feeds the drag payload', 
     const list = harness.root._invList;
     list._rect = { left: 10, top: 100, right: 210, bottom: 300, width: 200, height: 200 };
     gridRects(tiles(harness.root));
+    let hitElementQueries = 0;
+    for (const tile of tiles(harness.root)) {
+        const querySelectorAll = tile.querySelectorAll.bind(tile);
+        tile.querySelectorAll = (selector) => {
+            if (selector === '.ginv-preview, .ginv-name, .ginv-sub') {
+                hitElementQueries += 1;
+            }
+            return querySelectorAll(selector);
+        };
+        const rect = tile.getBoundingClientRect();
+        tile.querySelector('.ginv-preview')._rect = {
+            left: rect.left + 4, top: rect.top + 4,
+            right: rect.right - 4, bottom: rect.top + 22,
+            width: rect.width - 8, height: 18
+        };
+        tile.querySelector('.ginv-name')._rect = {
+            left: rect.left + 10, top: rect.top + 24,
+            right: rect.right - 10, bottom: rect.top + 30,
+            width: rect.width - 20, height: 6
+        };
+        tile.querySelector('.ginv-sub')._rect = {
+            left: rect.left + 10, top: rect.top + 32,
+            right: rect.right - 10, bottom: rect.top + 38,
+            width: rect.width - 20, height: 6
+        };
+    }
 
-    list.dispatch('pointerdown', { button: 0, clientX: 15, clientY: 105, target: list });
+    const slots = list.querySelectorAll('.ginv-tile-slot');
+    assert.equal(slots.length, 4);
+    assert.equal(tiles(harness.root)[0].parentNode, slots[0],
+        'the grid track is separate from the compact draggable tile');
+    assert.match(harness.document.getElementById('grid-inventory-styles').textContent,
+        /\.ginv-list\.ginv-grid > \.ginv-tile-slot \{[^}]*align-items:flex-start/s,
+        'the slot keeps its nested tile sized to the preview and labels');
+
+    // A press in the transparent part of a grid track targets the slot, not
+    // its nested draggable tile, and must therefore begin marquee selection.
+    list.dispatch('pointerdown', { button: 0, clientX: 10, clientY: 100, target: slots[0] });
     assert.equal(harness.document.activeElement, list, 'the list takes focus for Ctrl+A');
+    harness.browserWindow.emit('pointermove', {
+        clientX: 13, clientY: 104, preventDefault() {}
+    });
+    assert.deepEqual(selectedCids(harness.root), [],
+        'crossing only tile padding does not highlight the item');
     harness.browserWindow.emit('pointermove', {
         clientX: 20, clientY: 175, preventDefault() {}
     });
     assert.deepEqual(selectedCids(harness.root), ['c0', 'c2'],
         'a narrow box down one column skips the neighbouring column');
+    assert.equal(hitElementQueries, 4,
+        'grid hit elements are queried once per tile, not on every pointer move');
     harness.browserWindow.emit('pointerup', { preventDefault() {} });
 
     const transferred = new Map();
@@ -968,6 +1046,30 @@ test('a drag box over inventory tiles selects them and feeds the drag payload', 
     list.dispatch('pointerdown', { button: 0, clientX: 15, clientY: 105, target: list });
     harness.browserWindow.emit('pointerup', { preventDefault() {} });
     assert.deepEqual(selectedCids(harness.root), []);
+});
+
+test('inventory list view marquee keeps full-row vertical-band hit testing', (t) => {
+    const harness = createHarness(t, {
+        items: ['a', 'b', 'c'].map((name, i) => makeItem(`c${i}`, name))
+    });
+    harness.manager.prefs.view = 'list';
+    harness.window._renderInto(harness.root);
+
+    const list = harness.root._invList;
+    list._rect = { left: 10, top: 100, right: 310, bottom: 300, width: 300, height: 200 };
+    for (const [index, tile] of tiles(harness.root).entries()) {
+        const top = 110 + index * 44;
+        tile._rect = { left: 10, top, right: 310, bottom: top + 36, width: 300, height: 36 };
+    }
+
+    // Begin in the inter-row background at the far right. In list view the
+    // horizontal extent is irrelevant: crossing a row vertically selects it.
+    list.dispatch('pointerdown', { button: 0, clientX: 295, clientY: 105, target: list });
+    harness.browserWindow.emit('pointermove', {
+        clientX: 295, clientY: 170, preventDefault() {}
+    });
+    assert.deepEqual(selectedCids(harness.root), ['c0', 'c1']);
+    harness.browserWindow.emit('pointerup', { preventDefault() {} });
 });
 
 test('the inventory background menu offers Select All and Deselect All', (t) => {

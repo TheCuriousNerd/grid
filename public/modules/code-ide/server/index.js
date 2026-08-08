@@ -175,6 +175,7 @@ const WORKSPACE_MIME_TYPES = new Map([
     ['.zip', 'application/zip'],
     ['.glb', 'model/gltf-binary'],
     ['.gltf', 'model/gltf+json'],
+    ['.vrm', 'model/gltf-binary'],
     ['.mp3', 'audio/mpeg'],
     ['.wav', 'audio/wav'],
     ['.mp4', 'video/mp4'],
