@@ -127,6 +127,11 @@ function normalizeWorldSurfaceCompositingMode(mode) {
         : WORLD_SURFACE_COMPOSITING_OVERLAY;
 }
 
+function isGaussianSplatSource(object) {
+    return !!object?.userData?.gridGaussianSplat
+        && object.userData?.gridGaussianSplatRenderer !== true;
+}
+
 // Rounded-rectangle silhouette for a placed window's punch-through mesh,
 // authored in CSS pixel units in the window's local plane (the CSS3DObject
 // maps one geometry unit to one element pixel before world scaling).
@@ -862,14 +867,16 @@ export class WindowManager {
     }
 
     // Placed windows composite behind the WebGL canvas and rely on the
-    // renderer clearing punched pixels to alpha 0. The post-process composer
-    // and WebXR redraw the canvas through paths that may not preserve that
-    // alpha, so while either is active the window layer stacks above the
-    // canvas again and simply loses scene occlusion (pre-punch behavior).
+    // renderer preserving punched pixels at alpha 0. Grid's post-process
+    // pipeline explicitly carries that alpha through every pass, so camera
+    // effects keep normal world occlusion. Unknown/legacy composers and WebXR
+    // remain on the conservative overlay path.
     _syncPlacedWindowLayerMode(scene) {
         const compositing = scene?.postProcessManager?.isCompositing?.() === true;
+        const preservesAlpha = scene?.postProcessManager
+            ?.preservesPlacedDomAlpha?.() === true;
         const presenting = scene?.renderer?.xr?.isPresenting === true;
-        const mode = compositing || presenting ? 'overlay' : 'behind';
+        const mode = presenting || (compositing && !preservesAlpha) ? 'overlay' : 'behind';
         if (mode === this.windowLayerMode) return;
         this.windowLayerMode = mode;
         if (this.cssUnderlayRenderer?.domElement?.style) {
@@ -976,17 +983,19 @@ export class WindowManager {
             const object = this.placedWindowTraversalStack.pop();
             if (!object || object.visible === false) continue;
             if (object.children?.length) this.placedWindowTraversalStack.push(...object.children);
+            const gaussianSplat = isGaussianSplatSource(object);
             // Thin helpers/selection outlines use generous ray thresholds and
             // would steal pointer input for a one-pixel line. Limit input
-            // occluders to rendered surfaces, sprites, and point renderers,
-            // and never let a window's own punch mesh count as cover for the
-            // window.
+            // occluders to rendered surfaces, sprites, point renderers, and
+            // raycastable Gaussian sources. Never let a window's own punch or
+            // Spark's shared full-screen draw mesh count as world cover.
             if (object.isLine || object.isLine2 || object.isLineSegments2
                 || object.type === 'SelectionBoxHelper'
                 || object.userData?.selectionEntityId
                 || object.userData?.gridPlacedWindowPunch
-                || ((!object.isMesh && !object.isSprite && !object.isPoints)
-                || !object.material
+                || object.userData?.gridGaussianSplatRenderer
+                || ((!object.isMesh && !object.isSprite && !object.isPoints && !gaussianSplat)
+                || (!object.material && !gaussianSplat)
                 || (object.isPoints
                     ? !object.geometry?.getAttribute?.('position')
                     : typeof object.raycast !== 'function'))) continue;
@@ -1230,6 +1239,17 @@ export class WindowManager {
         while (current) {
             if (current.visible === false) return false;
             current = current.parent;
+        }
+        if (isGaussianSplatSource(hit?.object)) {
+            // Spark's raycast already applies the source's per-splat opacity
+            // threshold. Honor the model-wide opacity multiplier as well so
+            // a hidden radiance field cannot keep stealing DOM input.
+            const opacity = THREE.MathUtils.clamp(
+                Number.isFinite(Number(hit.object.opacity)) ? Number(hit.object.opacity) : 1,
+                0,
+                1
+            );
+            return opacity > PLACED_WINDOW_OCCLUSION_ALPHA_EPSILON;
         }
         const material = this._placedWindowMaterialForHit(hit);
         if (!material || material.visible === false || material.colorWrite === false) return false;
