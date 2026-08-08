@@ -181,6 +181,12 @@ test('scene application resizes every render target, recompiles shadows, and def
     assert.equal(deferred.pending, true);
     assert.deepEqual(calls, []);
     assert.equal(scene.renderer.shadowMap.enabled, true, 'XR keeps the applied shadow mode stable');
+    const pendingStatus = CoreScene.api.getPerformanceStatus.call(scene);
+    assert.equal(pendingStatus.desiredEffectiveShadowQuality, 'off');
+    assert.equal(pendingStatus.effectiveShadowQuality, 'medium');
+    assert.equal(pendingStatus.effectiveShadowQualityLabel, 'Medium');
+    assert.equal(pendingStatus.appliedShadowQuality, 'medium');
+    assert.equal(pendingStatus.shadowsEnabled, true);
 
     scene.renderer.xr.isPresenting = false;
     const applied = scene._applyRenderQuality('webxr-ended');
@@ -188,6 +194,11 @@ test('scene application resizes every render target, recompiles shadows, and def
     assert.equal(applied.pixelRatio, 1);
     assert.equal(scene.renderer.shadowMap.enabled, false);
     assert.equal(material.needsUpdate, true);
+    const appliedStatus = CoreScene.api.getPerformanceStatus.call(scene);
+    assert.equal(appliedStatus.desiredEffectiveShadowQuality, 'off');
+    assert.equal(appliedStatus.effectiveShadowQuality, 'off');
+    assert.equal(appliedStatus.appliedShadowQuality, 'off');
+    assert.equal(appliedStatus.shadowsEnabled, false);
     assert.deepEqual(calls, [
         ['pixel-ratio', 1],
         ['renderer-size', 1440, 900],
