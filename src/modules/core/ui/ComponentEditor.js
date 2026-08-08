@@ -92,6 +92,11 @@ const MEDIA_SCREEN_IMAGE_EXTENSIONS = new Set([
 ]);
 const MEDIA_SCREEN_VIDEO_EXTENSIONS = new Set(['m4v', 'mov', 'mp4', 'ogv', 'webm']);
 const SKYBOX_IMAGE_EXTENSIONS = new Set(['hdr', 'exr']);
+// HDR/EXR declare ordinary image/* MIME types, so a kind that cannot decode
+// them has to name them rather than rely on the prefix test.
+const SKYBOX_IMAGE_MIMES = new Set([
+    'image/vnd.radiance', 'image/x-exr', 'image/x-hdr'
+]);
 
 // Editor-only runtime actions are a local-user authority boundary. Keep the
 // control registry and ticket mint private to this module: external modules
@@ -4960,6 +4965,17 @@ export class ComponentEditor {
         if (normalized === 'media-screen') {
             return mime === 'application/pdf' || extension === 'pdf'
                 || mime.startsWith('image/') || MEDIA_SCREEN_IMAGE_EXTENSIONS.has(extension)
+                || mime.startsWith('video/') || MEDIA_SCREEN_VIDEO_EXTENSIONS.has(extension);
+        }
+        if (normalized === 'floor-media') {
+            // The floor draws browser-decodable surface media only: no PDF
+            // pages, and no HDR/EXR panoramas that only the skybox can decode.
+            // This must match classifySpaceGridAsset, or the picker offers a
+            // file the runtime then refuses.
+            if (SKYBOX_IMAGE_EXTENSIONS.has(extension) || SKYBOX_IMAGE_MIMES.has(mime)) {
+                return false;
+            }
+            return mime.startsWith('image/') || MEDIA_SCREEN_IMAGE_EXTENSIONS.has(extension)
                 || mime.startsWith('video/') || MEDIA_SCREEN_VIDEO_EXTENSIONS.has(extension);
         }
         if (normalized === 'skybox-media') {
