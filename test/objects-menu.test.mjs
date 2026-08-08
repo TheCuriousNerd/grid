@@ -41,6 +41,7 @@ import CoreScene, {
 } from '../src/modules/core/scene/index.js';
 import { PresenceManager } from '../src/modules/core/presence/PresenceManager.js';
 import { SpaceManager } from '../src/modules/core/spaces/SpaceManager.js';
+import { Entity } from '../src/modules/core/entities/Entity.js';
 import { FileEntity } from '../src/modules/core/files/entities/FileEntity.js';
 import { DirectoryEntity } from '../src/modules/core/files/entities/DirectoryEntity.js';
 import {
@@ -7142,8 +7143,11 @@ test('default hierarchy view preserves the prior objects-and-extensions listing'
     });
 });
 
+// Built on Entity.prototype rather than as a bare object: appearance is applied
+// through Entity.applyStoredAppearance, so a fixture without it would report a
+// material that never follows the edit.
 function makePropertyEditObject(id, data = {}) {
-    return {
+    return Object.assign(Object.create(Entity.prototype), {
         id,
         type: 'core:cube',
         data: { name: id, owner: 'local-user', color: 0x00ff00, ...data },
@@ -7154,7 +7158,7 @@ function makePropertyEditObject(id, data = {}) {
             new THREE.BoxGeometry(1, 1, 1),
             new THREE.MeshBasicMaterial({ color: 0x00ff00 })
         )
-    };
+    });
 }
 
 function propertyRow(pane, label) {
@@ -7232,6 +7236,68 @@ test('appearance edits collapse into one undo entry and restore the effective co
     await interactions.history.redo();
     assert.equal(object.data.opacity, 0.4);
     assert.equal(object.mesh.material.opacity, 0.4);
+});
+
+test('a pane disposed mid-drag persists the preview it was holding', (t) => {
+    const object = makePropertyEditObject('disposed-cube');
+    const harness = createHarness(t, { entities: [object], activeIds: [object.id] });
+    harness.modulesById.get('core.entities').api.get = (id) =>
+        id === object.id ? object : null;
+    const commits = [];
+    harness.modulesById.get('core.spaces').api.commitEntityTransform = (id) => {
+        commits.push(id);
+        return true;
+    };
+
+    const interactions = new WorldInteractions(harness.grid, harness.windowManager);
+    const pane = interactions._buildPropertiesPane(object);
+    const [, , alpha] = propertyRow(pane, 'Color').children;
+
+    alpha.value = '30';
+    alpha.dispatch('input');
+    // Alpha round-trips through the 8-bit byte the serialized colour stores.
+    const previewed = Math.round(0.3 * 255) / 255;
+    assert.equal(object.data.opacity, previewed, 'the preview is live on the object');
+    assert.equal(commits.length, 0, 'but not yet persisted');
+
+    // A window refreshed, switched, closed, or unloaded mid-drag fires neither
+    // change nor blur. Settling the preview has to persist it, or the value is
+    // edited and undoable but never reaches the layer.
+    pane._disposePropertyEdits();
+    assert.equal(commits.length, 1, 'disposal commits the open preview');
+    assert.equal(object.data.opacity, previewed);
+    assert.equal(interactions.history.undoStack.length, 1,
+        'and still records it as one entry');
+});
+
+test('appearance restores alpha carried in a string colour and releases transparency', async (t) => {
+    // An eight-digit colour carries its own alpha, with no separate
+    // data.opacity. Undoing back past the first edit has to return the object
+    // to that translucency rather than forcing it opaque.
+    const object = makePropertyEditObject('translucent-cube', { color: '#3366ff80' });
+    delete object.data.opacity;
+    const harness = createHarness(t, { entities: [object], activeIds: [object.id] });
+    harness.modulesById.get('core.entities').api.get = (id) =>
+        id === object.id ? object : null;
+    harness.modulesById.get('core.spaces').api.commitEntityTransform = () => true;
+
+    const interactions = new WorldInteractions(harness.grid, harness.windowManager);
+    const pane = interactions._buildPropertiesPane(object);
+    const [, , alpha] = propertyRow(pane, 'Color').children;
+
+    alpha.value = '100';
+    alpha.dispatch('input');
+    alpha.dispatch('change');
+    assert.equal(object.mesh.material.opacity, 1);
+    assert.equal(object.mesh.material.transparent, false,
+        'returning to fully opaque releases transparency rather than stranding it');
+
+    await interactions.history.undo();
+    assert.equal(object.mesh.material.opacity, 0x80 / 255,
+        'undo returns the object to the alpha its colour string carried');
+    assert.equal(object.mesh.material.transparent, true);
+    assert.equal(object.data.opacity, 0x80 / 255,
+        'recorded as the effective value, since a space patch cannot express an absent key');
 });
 
 test('motion and media toggles are undoable, and undo drops a key the object never had', async (t) => {
@@ -7519,7 +7585,7 @@ test('object Properties previews color alpha and commits once per completed gest
         transparent: false,
         opacity: 0.75
     });
-    const entity = {
+    const entity = Object.assign(Object.create(Entity.prototype), {
         id: 'alpha-cube',
         type: 'core:cube',
         data: { color: 0x336699, opacity: 0.25 },
@@ -7527,7 +7593,7 @@ test('object Properties previews color alpha and commits once per completed gest
         rotation: new THREE.Euler(),
         scale: new THREE.Vector3(1, 1, 1),
         mesh: new THREE.Mesh(new THREE.BoxGeometry(1, 1, 1), material)
-    };
+    });
     let commits = 0;
     harness.modulesById.set('core.spaces', {
         api: { commitEntityTransform() { commits++; } }
