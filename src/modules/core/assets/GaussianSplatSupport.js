@@ -6,6 +6,13 @@ export const GAUSSIAN_SPLAT_FORMATS = Object.freeze([
 
 export const CURRENT_SPZ_VERSION = 4;
 export const MAX_GAUSSIAN_SPLAT_SH_DEGREE = 4;
+// Spark draws every Gaussian asset through one transparent renderer at the
+// scene root. Its object-space center therefore cannot participate in Three's
+// ordinary transparent-object distance sort. Draw the internally sorted
+// splats before authorable transparent surfaces (whose renderOrder bottoms
+// out at -10,000), then let the shared depth buffer order media, particles,
+// DOM punches, and other scene fragments per pixel.
+export const GAUSSIAN_SPLAT_RENDER_ORDER = -10_001;
 
 const GAUSSIAN_SPLAT_FORMAT_SET = new Set(GAUSSIAN_SPLAT_FORMATS);
 const EXPLICIT_SPLAT_FORMAT_SET = new Set(['spz', 'splat', 'ksplat', 'sog', 'rad']);
@@ -617,13 +624,28 @@ export function disposeGaussianSplatModels(root) {
 export async function createGaussianSplatRenderer(renderer, options = {}) {
     if (!renderer) throw new TypeError('A Three.js renderer is required');
     const { SparkRenderer } = await loadSpark();
-    return new SparkRenderer({
-        renderer,
+    const { renderOrder = GAUSSIAN_SPLAT_RENDER_ORDER, ...sparkOptions } = options;
+    const splatRenderer = new SparkRenderer({
         // Preserve large-coordinate and HDR splats through the shared
         // accumulator instead of quantizing them to Spark's compact format.
         accumExtSplats: true,
         enable2DGS: true,
         enableLod: true,
-        ...options
+        ...sparkOptions,
+        // Spark defaults to depth testing without writing. That leaves every
+        // later transparent draw (particles, alpha media, labels) unable to
+        // tell whether it is in front of or behind the radiance field. The
+        // shared pass is rendered first and writes its surviving fragments so
+        // those later draws use the same per-pixel Z contract as opaque scene
+        // geometry and placed-window punches. Keep this contract after caller
+        // options so an incidental Spark tuning change cannot disable it.
+        renderer,
+        transparent: true,
+        depthTest: true,
+        depthWrite: true
     });
+    splatRenderer.renderOrder = Number.isFinite(Number(renderOrder))
+        ? Number(renderOrder)
+        : GAUSSIAN_SPLAT_RENDER_ORDER;
+    return splatRenderer;
 }
