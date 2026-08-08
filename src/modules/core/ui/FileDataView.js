@@ -269,14 +269,14 @@ function createPreviewSettingsPane(grid, notify) {
 
     const models = document.createElement('section');
     models.className = 'file-data-section';
-    models.innerHTML = '<h3>In-world 3D models</h3>';
+    models.innerHTML = '<h3>In-world 3D models and Gaussian splats</h3>';
     const modelLimit = numberInput({ max: MAX_PREVIEW_MIB });
     const modelVertices = numberInput({ max: MAX_PREVIEW_VERTICES, step: '100000' });
     models.append(
         field('Preview limit (MiB)', modelLimit,
-            `Models with source files above this size stay as lightweight placeholders; 0 disables automatic model previews. Raising the limit can use several times more renderer and GPU memory. Maximum ${MAX_PREVIEW_MIB.toLocaleString()} MiB (5 GiB).`),
-        field('Geometry budget (vertices)', modelVertices,
-            `Parsed models above this vertex count are dropped even when the file itself fits the size limit; 0 disables automatic model previews. Default ${PREVIEW_DEFAULTS.modelPreviewMaxVertices.toLocaleString()}, maximum ${MAX_PREVIEW_VERTICES.toLocaleString()}. Model components use the same budget.`));
+            `3D assets with source files above this size stay as lightweight placeholders; 0 disables automatic previews. Raising the limit can use several times more renderer and GPU memory. Maximum ${MAX_PREVIEW_MIB.toLocaleString()} MiB (5 GiB).`),
+        field('Geometry budget (vertices / splats)', modelVertices,
+            `Parsed assets above this vertex or splat count are dropped even when the file itself fits the size limit; 0 disables automatic previews. Default ${PREVIEW_DEFAULTS.modelPreviewMaxVertices.toLocaleString()}, maximum ${MAX_PREVIEW_VERTICES.toLocaleString()}. Model components use the same budget.`));
 
     const images = document.createElement('section');
     images.className = 'file-data-section';

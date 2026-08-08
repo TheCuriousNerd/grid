@@ -4,7 +4,7 @@
 
 Grid is a local-first spatial computing environment. The renderer is a Three.js world in which users place and manipulate entities, files, media, models, and managed DOM windows. It runs in a browser or Electron and synchronizes local spaces over WebSocket and a LAN server mesh.
 
-The repository is native ES modules (`"type": "module"`). The main runtime stack is Node.js 22.13+, npm 9+, Three.js 0.160, Electron 43 (Chromium 150, bundled Node 24), Vite 5, Express 5, `ws`, and `pdfjs-dist` 6. The Node floor comes from `pdfjs-dist` 6's own `engines` (`>=22.13.0 || >=24`), not from Grid's own code.
+The repository is native ES modules (`"type": "module"`). The main runtime stack is Node.js 22.13+, npm 9+, Three.js 0.180, Spark 2.1, Electron 43 (Chromium 150, bundled Node 24), Vite 5, Express 5, `ws`, and `pdfjs-dist` 6. The Node floor comes from `pdfjs-dist` 6's own `engines` (`>=22.13.0 || >=24`), not from Grid's own code.
 
 Electron 43 is deliberate rather than incidental: Electron supports only its three
 newest majors, and 43 is the newest. It is also the last major that publishes

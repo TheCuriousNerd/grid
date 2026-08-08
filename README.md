@@ -43,7 +43,7 @@ current source; planned work is kept separate under [What is next?](#what-is-nex
 | Area | Technology |
 |---|---|
 | Runtime | Node.js 22.13+, native ES modules |
-| 3D | Three.js 0.160 |
+| 3D | Three.js 0.180, Spark 2.1 Gaussian splats |
 | Desktop | Electron 43 (Chromium 150, Node 24) |
 | Build | Vite 5 |
 | Backend | Express 5 + `ws` |
