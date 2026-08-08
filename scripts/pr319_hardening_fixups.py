@@ -92,4 +92,55 @@ s = s.replace(old, new, 1)
 s = re.sub(r"(?<!\\)\\'(?!\\)", r"\\\\'", s)
 s = s.replace("join('\\n');", "join('\\\\n');")
 
+# Keep existing route tests aligned with the hardened reset UX and ensure a
+# failing renderer test cannot hang teardown while wss.close waits on clients.
+s += r'''
+
+replace_once("test/public-mesh-routes.test.mjs",
+"""async function closeServer(instance) {
+    if (!instance?.server) return;
+    await new Promise((resolve) => instance.wss.close(resolve));
+    await new Promise((resolve) => instance.server.close(resolve));
+}
+""",
+"""async function closeServer(instance) {
+    if (!instance?.server) return;
+    for (const socket of instance.wss.clients) {
+        try { socket.terminate(); } catch { /* already closed */ }
+    }
+    await new Promise((resolve) => instance.wss.close(resolve));
+    await new Promise((resolve) => instance.server.close(resolve));
+}
+""")
+
+replace_once("test/public-mesh-routes.test.mjs",
+"""    const reset = await post(serverA.port, '/api/server-identity/reset', {
+        confirm: 'reset-server-identity'
+    });
+""",
+"""    const shortFingerprint = before.fingerprint.slice(0, 20)
+        .toUpperCase().match(/.{4}/g).join('-');
+    const reset = await post(serverA.port, '/api/server-identity/reset', {
+        confirm: `RESET ${shortFingerprint}`
+    });
+""")
+
+replace_once("test/public-mesh-routes.test.mjs",
+"""    const proofData = {
+        type: 'identify',
+        challenge: challengeFrame.payload.challenge,
+        at: Date.now(),
+        payload
+    };
+""",
+"""    const proofData = {
+        type: 'identify',
+        challenge: challengeFrame.payload.challenge,
+        at: Date.now(),
+        serverPublicKey: challengeFrame.payload.serverPublicKey,
+        payload
+    };
+""")
+'''
+
 p.write_text(s)
