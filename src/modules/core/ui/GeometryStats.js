@@ -181,7 +181,8 @@ export function collectGeometryStats(root, { nodeBudget = GEOMETRY_STATS_NODE_BU
         }
         if (object !== root && (object.visible === false || isChromeObject(object))) continue;
 
-        if (isGaussianSplatModel(object)) {
+        const gaussianSplat = isGaussianSplatModel(object);
+        if (gaussianSplat) {
             stats.objects++;
             stats.splats += gaussianSplatCount(object);
             const localBounds = object.getBoundingBox?.(false)?.clone?.();
@@ -192,7 +193,13 @@ export function collectGeometryStats(root, { nodeBudget = GEOMETRY_STATS_NODE_BU
         }
 
         const geometry = object.geometry;
-        const drawable = geometry && (object.isMesh || object.isLine || object.isPoints);
+        // Spark's SplatMesh presents itself as an ordinary Three.js mesh with
+        // renderer-owned geometry. Its quads are an implementation detail,
+        // not authored mesh triangles/vertices/materials, so count it only in
+        // the Gaussian block above while still visiting any child nodes.
+        const drawable = !gaussianSplat
+            && geometry
+            && (object.isMesh || object.isLine || object.isPoints);
         const objectMaterials = drawable ? materialsOf(object) : [];
         if (drawable && !isPickProxy(objectMaterials)) {
             const copies = object.isInstancedMesh

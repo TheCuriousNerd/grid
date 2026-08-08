@@ -1191,7 +1191,11 @@ test('shared model animation advances by monotonic wall time rather than a stall
     runtime.destroy();
 });
 
-function makeModelRuntimeHarness({ properties = {}, importedGeometry = null } = {}) {
+function makeModelRuntimeHarness({
+    properties = {},
+    importedGeometry = null,
+    importedModel = null
+} = {}) {
     const defaults = createModelComponentDefinition().defaultProperties;
     const asset = {
         hash: 'a'.repeat(64), name: 'scaled.glb', mimeType: 'model/gltf-binary', size: 128
@@ -1204,6 +1208,7 @@ function makeModelRuntimeHarness({ properties = {}, importedGeometry = null } = 
         properties: { ...defaults, asset, ...properties }
     };
     const leases = [];
+    let ensureSplatRendererCalls = 0;
     const modules = new Map([
         ['core.files', {
             api: {
@@ -1214,14 +1219,18 @@ function makeModelRuntimeHarness({ properties = {}, importedGeometry = null } = 
         ['core.assets', {
             api: {
                 acquireModelAsset: async () => {
-                    const model = new THREE.Mesh(
+                    const model = importedModel || new THREE.Mesh(
                         (importedGeometry || new THREE.BoxGeometry(2, 2, 2)).clone(),
-                        new THREE.MeshStandardMaterial()
-                    );
+                        new THREE.MeshStandardMaterial());
                     const lease = { model, released: 0, release() { this.released++; } };
                     leases.push(lease);
                     return lease;
                 }
+            }
+        }],
+        ['core.scene', {
+            api: {
+                async ensureGaussianSplatRenderer() { ensureSplatRendererCalls++; }
             }
         }]
     ]);
@@ -1242,6 +1251,7 @@ function makeModelRuntimeHarness({ properties = {}, importedGeometry = null } = 
         context,
         object,
         leases,
+        get ensureSplatRendererCalls() { return ensureSplatRendererCalls; },
         get component() { return component; },
         setProperties(nextProperties) {
             const previous = component;
@@ -1250,6 +1260,27 @@ function makeModelRuntimeHarness({ properties = {}, importedGeometry = null } = 
         }
     };
 }
+
+test('the Model component requests the shared renderer only for splat attachments', async () => {
+    const meshHarness = makeModelRuntimeHarness();
+    const meshRuntime = new ModelComponentRuntime(meshHarness.context);
+    await meshRuntime.start();
+    assert.equal(meshHarness.ensureSplatRendererCalls, 0);
+    await meshRuntime.destroy();
+
+    const splat = new THREE.Object3D();
+    splat.userData.gridGaussianSplat = { format: 'spz', splatCount: 1 };
+    splat.getBoundingBox = () => new THREE.Box3(
+        new THREE.Vector3(-1, -1, -1),
+        new THREE.Vector3(1, 1, 1)
+    );
+    const splatHarness = makeModelRuntimeHarness({ importedModel: splat });
+    const splatRuntime = new ModelComponentRuntime(splatHarness.context);
+    await splatRuntime.start();
+    assert.equal(splatHarness.ensureSplatRendererCalls, 1);
+    assert.equal(splat.parent?.name, 'grid-model-source:model-1');
+    await splatRuntime.destroy();
+});
 
 test('model scaleMode native honors the multiplier while fit stays the default', async () => {
     const definition = createModelComponentDefinition();

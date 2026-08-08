@@ -2049,6 +2049,20 @@ export class FileEntity extends Entity {
             }
             this._modelVertexCount = complexity.total;
 
+            if (complexity.splats > 0) {
+                try {
+                    await this.grid?.modules?.get('core.scene')?.api
+                        ?.ensureGaussianSplatRenderer?.();
+                } catch (error) {
+                    this._disposeModelObject(model);
+                    throw error;
+                }
+                if (this._destroyed || generation !== (this._modelPreviewGeneration || 0)) {
+                    this._disposeModelObject(model);
+                    return;
+                }
+            }
+
             // Normalize to icon scale: fit inside ~0.6 units, centered on the
             // group origin (users can scale up via Properties).
             const box = getModelAssetBounds(model);
@@ -2058,8 +2072,9 @@ export class FileEntity extends Entity {
             getModelAssetBounds(model, box);
             model.position.sub(box.getCenter(new THREE.Vector3()));
 
-            // The model arrives after spawn-time entityId tagging ran, so
-            // tag its meshes here or the scene raycaster won't see them.
+            // The model arrives after spawn-time entityId tagging ran, so tag
+            // every imported node here. Raycastable descendants and hierarchy
+            // owners can then resolve the entity consistently.
             model.traverse((object) => {
                 if (!object.userData.entityId) {
                     object.userData.entityId = this.id;
@@ -2300,16 +2315,26 @@ export class FileEntity extends Entity {
     }
 
     applyStoredAppearance(options = null) {
-        if (options) return super.applyStoredAppearance(options);
         const stateOpacity = {
             remote: 0.6,
             transferring: 0.7,
             unavailable: 0.3
         }[this.data?.state] ?? 1;
-        return super.applyStoredAppearance({
+        const appearance = options || {
             opacityMultiplier: stateOpacity,
             forceOpacity: true
-        });
+        };
+        const changed = super.applyStoredAppearance(appearance);
+        const authored = Number(this.data?.opacity);
+        const multiplier = Number(appearance.opacityMultiplier);
+        const splatsChanged = applyModelAssetOpacity(
+            this.modelGroup,
+            (Number.isFinite(authored) ? THREE.MathUtils.clamp(authored, 0, 1) : 1)
+                * (Number.isFinite(multiplier)
+                    ? THREE.MathUtils.clamp(multiplier, 0, 1)
+                    : 1)
+        );
+        return changed || splatsChanged > 0;
     }
 
     _setMeshOpacity(opacity) {
@@ -2317,12 +2342,6 @@ export class FileEntity extends Entity {
             opacityMultiplier: opacity,
             forceOpacity: true
         });
-        const authored = Number(this.data?.opacity);
-        applyModelAssetOpacity(
-            this.modelGroup,
-            (Number.isFinite(authored) ? THREE.MathUtils.clamp(authored, 0, 1) : 1)
-                * THREE.MathUtils.clamp(Number(opacity) || 0, 0, 1)
-        );
     }
 
     _setMeshGrayscale(grayscale) {
