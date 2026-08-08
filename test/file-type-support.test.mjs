@@ -20,12 +20,14 @@ import { InventoryManager } from '../src/modules/core/inventory/InventoryManager
 import {
     applyModelOrientationToEntity,
     configureGifLoop,
+    GAUSSIAN_SPLAT_EXTENSIONS,
     getDefaultModelUpAxis,
     getMimeType,
     getModelOrientationCorrection,
     getPortableModelUpAxis,
     imageNeedsFrameUpdates,
     is3DModelType,
+    isGaussianSplatType,
     isGifType,
     isLoopableAnimationType,
     normalizeAnimationSpeed,
@@ -197,6 +199,31 @@ test('VRM files use the GLB MIME path and Y-up model policy', () => {
         'the separate VRM Animation format is not a renderable model');
     assert.equal(is3DModelType('model/gltf-binary', 'motion.vrma'), false,
         'the filename keeps VRMA out even when a producer uses the GLB MIME type');
+});
+
+test('Gaussian-splat formats resolve as Y-up 3D assets without claiming ordinary PLY', () => {
+    const formats = {
+        spz: 'model/vnd.spz',
+        splat: 'model/vnd.gaussian-splat',
+        ksplat: 'model/vnd.ksplat',
+        sog: 'model/vnd.sog',
+        rad: 'model/vnd.rad'
+    };
+    assert.deepEqual([...GAUSSIAN_SPLAT_EXTENSIONS], Object.keys(formats));
+    for (const [extension, mimeType] of Object.entries(formats)) {
+        const filename = `field.${extension}`;
+        assert.equal(getMimeType(filename), mimeType);
+        assert.equal(resolveMimeType('application/octet-stream', filename), mimeType);
+        assert.equal(is3DModelType('application/octet-stream', filename), true);
+        assert.equal(isGaussianSplatType('application/octet-stream', filename), true);
+        assert.equal(resolveModelUpAxis('application/octet-stream', filename, 'auto'), 'y-up');
+    }
+
+    assert.equal(is3DModelType('model/ply', 'mesh.ply'), true);
+    assert.equal(isGaussianSplatType('model/ply', 'mesh.ply'), false,
+        'PLY needs bounded content sniffing before it is classified as Gaussian');
+    assert.equal(resolveModelUpAxis('model/ply', 'mesh.ply', 'auto'), 'z-up',
+        'ordinary PLY retains the existing model-axis policy');
 });
 
 test('variable-duration GIF frames resolve deterministically from shared time', () => {

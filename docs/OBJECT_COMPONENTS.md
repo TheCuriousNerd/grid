@@ -571,7 +571,11 @@ changes can keep parsed models and media alive.
 The `model` component attaches to an object and resolves a content-addressed
 model through `core.files` and the shared `core.assets` model loader. GLB/GLTF
 is preferred for general models; VRM uses the same single-file glTF pipeline
-for avatar assets. OBJ, STL, PLY, and FBX are also supported by GRID.
+for avatar assets. OBJ, STL, ordinary and Gaussian PLY, FBX, SPZ, SPLAT,
+KSPLAT, SOG, and RAD are also supported by GRID. Gaussian assets use one shared
+scene renderer so splats from separate files sort together. Current SPZ version
+4, legacy SPZ versions 1-3, authored coordinate systems, antialiasing metadata,
+and spherical harmonics through degree 4 are retained.
 
 A modelling application's own project file — `.blend`, `.ma`/`.mb`, `.max`,
 `.c4d`, `.skp` — is **not** one of those and never will be: these are
@@ -596,7 +600,7 @@ offsets and rotations. Presentation controls multiply authored material opacity
 and can enable wireframe or double-sided rendering. These operations update the
 leased model in place and do not reparse the asset. Source-axis correction and
 local transforms stay inside the component and never rewrite the object's world
-transform. The same configured byte and vertex safety limits used by ordinary
+transform. The same configured byte and vertex-or-splat safety limits used by ordinary
 model files also apply to component models. Replacement, disable, removal, and
 object deletion restore the base visual and material state, release the cache
 lease, and dispose component-owned resources.

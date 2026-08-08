@@ -1,4 +1,8 @@
-import { is3DModelType, resolveMimeType } from '../files/FileTypeSupport.js';
+import {
+    is3DModelType,
+    isGaussianSplatType,
+    resolveMimeType
+} from '../files/FileTypeSupport.js';
 
 // Shared presentation helpers for the file-metadata panes: stored inventory
 // items, Prefab roots, and Local Files catalog rows all describe the same
@@ -86,6 +90,9 @@ export function describeFileKind(mimeType, name = '') {
     const resolved = resolveMimeType(mimeType, name);
     const extension = name.includes('.') ? name.split('.').pop().toUpperCase() : '';
     const extensionLabel = extension && extension.length <= 5 ? `${extension} ` : '';
+    if (isGaussianSplatType(resolved, name)) {
+        return `Gaussian splat${extension ? ` (${extension})` : ''}`;
+    }
     if (is3DModelType(resolved, name)) {
         return `3D model${extension ? ` (${extension})` : ''}`;
     }

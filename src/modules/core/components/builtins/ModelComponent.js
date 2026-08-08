@@ -1,6 +1,8 @@
 import * as THREE from 'three';
 import {
-    countModelVertices,
+    applyModelAssetOpacity,
+    getModelAssetBounds,
+    getModelAssetComplexity,
     hasModelAssetRuntime,
     resolveModelPreviewLimit,
     resolveModelVertexLimit,
@@ -74,10 +76,12 @@ export class ModelComponentRuntime {
         }
         const assets = this.context.grid.modules.get('core.assets');
         if (!assets?.api?.acquireModelAsset) throw new Error('Model asset loading is unavailable');
+        const vertexLimit = resolveModelVertexLimit(
+            files?.api?.getPreviewLimits?.()?.modelMaxVertices);
         const lease = await assets.api.acquireModelAsset(
             asset.hash,
             blob,
-            { name: asset.name, mimeType: asset.mimeType }
+            { name: asset.name, mimeType: asset.mimeType, maxSplats: vertexLimit }
         );
         if (this.destroyed) {
             lease?.release?.();
@@ -89,14 +93,17 @@ export class ModelComponentRuntime {
         const model = lease?.model;
         if (!model) throw new Error('The selected asset did not contain a model');
         this.needsUpdate = hasModelAssetRuntime(model);
-        const vertexCount = countModelVertices(model);
-        const vertexLimit = resolveModelVertexLimit(
-            files?.api?.getPreviewLimits?.()?.modelMaxVertices);
-        if (vertexCount > vertexLimit) {
+        const complexity = getModelAssetComplexity(model);
+        if (complexity.total > vertexLimit) {
             throw new Error(
-                `${asset.name || 'This model'} has ${vertexCount.toLocaleString()} vertices; ` +
+                `${asset.name || 'This model'} has ${complexity.total.toLocaleString()} ${complexity.unit}; ` +
                 `the in-space limit is ${vertexLimit.toLocaleString()}`
             );
+        }
+        if (complexity.splats > 0) {
+            await this.context.grid.modules.get('core.scene')?.api
+                ?.ensureGaussianSplatRenderer?.();
+            if (this.destroyed) return;
         }
 
         this.modelMaterialStates = captureMaterialStates(model);
@@ -122,7 +129,7 @@ export class ModelComponentRuntime {
         root.add(modelGroup);
 
         modelGroup.updateMatrixWorld?.(true);
-        const bounds = new THREE.Box3().setFromObject(modelGroup);
+        const bounds = getModelAssetBounds(modelGroup);
         const size = bounds.getSize(new THREE.Vector3());
         const maxDimension = Math.max(size.x, size.y, size.z);
         if (component.properties.scaleMode === 'native') {
@@ -138,11 +145,11 @@ export class ModelComponentRuntime {
             }
         }
         modelGroup.updateMatrixWorld?.(true);
-        bounds.setFromObject(modelGroup);
+        getModelAssetBounds(modelGroup, bounds);
         if (component.properties.center !== false && !bounds.isEmpty()) {
             modelGroup.position.sub(bounds.getCenter(new THREE.Vector3()));
             modelGroup.updateMatrixWorld?.(true);
-            bounds.setFromObject(modelGroup);
+            getModelAssetBounds(modelGroup, bounds);
         }
 
         tagModelMeshes(model, { entityId: this.object.id, componentId: component.id });
@@ -193,6 +200,7 @@ export class ModelComponentRuntime {
 
     _applyMaterialSettings(component = this.context.getComponent()) {
         applyMaterialSettings(this.modelMaterialStates, component?.properties);
+        applyModelAssetOpacity(this.modelGroup, component?.properties?.opacity ?? 1);
     }
 
     _applyShadowSettings(component = this.context.getComponent()) {
@@ -276,7 +284,7 @@ export function createModelComponentDefinition() {
         type: 'model',
         version: 3,
         displayName: 'Model',
-        description: 'Displays a content-addressed 3D model on this object.',
+        description: 'Displays a content-addressed 3D model or Gaussian splat on this object.',
         category: 'Appearance',
         targets: ['object'],
         runtimeScope: 'visible',
@@ -307,7 +315,7 @@ export function createModelComponentDefinition() {
                 type: 'asset',
                 assetKind: 'model',
                 label: 'Model asset',
-                description: 'VRM and GLB/GLTF are preferred; OBJ, STL, PLY, and FBX are also supported.'
+                description: 'Supports GLB/GLTF, VRM, Gaussian PLY, SPZ, SPLAT, KSPLAT, SOG, RAD, OBJ, STL, PLY, and FBX.'
             },
             showModel: {
                 type: 'boolean',

@@ -4,21 +4,31 @@ import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import * as THREE from 'three';
+import createSpzModule from '@adobe/spz';
 
 import { AssetManager } from '../src/modules/core/assets/AssetManager.js';
 import {
     BASIS_TRANSCODER_PATH,
     DRACO_DECODER_PATH,
+    applyModelAssetOpacity,
     cloneModelAsset,
     configureModelLoaders,
     createModelGLTFLoader,
     disposeModelAsset,
     disposeModelAssetInstance,
+    getModelAssetBounds,
+    getModelAssetComplexity,
     hasModelAssetRuntime,
+    isGaussianSplatModel,
     markGltfMaterialConvention,
     parseModelAsset,
     updateModelAssetRuntime
 } from '../src/modules/core/assets/ModelAssetLoader.js';
+import {
+    CURRENT_SPZ_VERSION,
+    inspectGaussianSplatAsset,
+    inspectSpzHeader
+} from '../src/modules/core/assets/GaussianSplatSupport.js';
 import { ComponentRegistry } from '../src/modules/core/components/ComponentRegistry.js';
 import { createSharedPlaybackState } from '../src/modules/core/components/SharedPlaybackReplication.js';
 import {
@@ -130,6 +140,77 @@ function makeMinimalGLBBlob() {
     body.set(jsonBytes);
     body.fill(0x20, jsonBytes.length); // glTF spec pads JSON chunks with spaces
     return new Blob([buffer], { type: 'model/gltf-binary' });
+}
+
+let spzModulePromise = null;
+
+async function makeMinimalSpzBlob({
+    shDegree = 4,
+    version = CURRENT_SPZ_VERSION
+} = {}) {
+    spzModulePromise ||= createSpzModule();
+    const spz = await spzModulePromise;
+    const shStride = (((shDegree + 1) ** 2) - 1) * 3;
+    const sh = new Float32Array(shStride);
+    if (shDegree >= 4) sh[45] = 0.75;
+    const bytes = spz.saveSpzToBuffer({
+        numPoints: 1,
+        shDegree,
+        antialiased: true,
+        extensions: [],
+        positions: new Float32Array([1, 2, 3]),
+        scales: new Float32Array([Math.log(0.5), 0, Math.log(2)]),
+        rotations: new Float32Array([0, 0, 0, 1]),
+        alphas: new Float32Array([0]),
+        colors: new Float32Array([0.2, -0.1, 0.3]),
+        sh
+    }, {
+        version,
+        from: spz.CoordinateSystem.RUB,
+        sh1Bits: 5,
+        shRestBits: 4
+    });
+    return new Blob([bytes], { type: 'model/vnd.spz' });
+}
+
+function gaussianPlyBlob() {
+    return new Blob([`ply
+format ascii 1.0
+element vertex 1
+property float x
+property float y
+property float z
+property float scale_0
+property float scale_1
+property float scale_2
+property float rot_0
+property float rot_1
+property float rot_2
+property float rot_3
+property float f_dc_0
+property float f_dc_1
+property float f_dc_2
+property float opacity
+end_header
+0 0 0 0 0 0 1 0 0 0 0 0 0 0
+`], { type: 'model/ply' });
+}
+
+function ordinaryPlyBlob() {
+    return new Blob([`ply
+format ascii 1.0
+element vertex 3
+property float x
+property float y
+property float z
+element face 1
+property list uchar int vertex_indices
+end_header
+0 0 0
+1 0 0
+0 1 0
+3 0 1 2
+`], { type: 'model/ply' });
 }
 
 const REQUIRED_VRM_HUMAN_BONES = [
@@ -325,6 +406,183 @@ test('parseModelAsset still parses a plain uncompressed GLB with decoders attach
         disposeModelAsset(parsed);
         if (previousProgressEvent === undefined) delete globalThis.ProgressEvent;
         else globalThis.ProgressEvent = previousProgressEvent;
+    }
+});
+
+test('PLY sniffing selects Gaussian data without stealing ordinary mesh PLY', async () => {
+    const gaussian = await inspectGaussianSplatAsset(gaussianPlyBlob(), {
+        name: 'field.ply',
+        mimeType: 'model/ply'
+    });
+    assert.deepEqual(gaussian, {
+        isGaussianSplat: true,
+        format: 'ply',
+        splatCount: 1,
+        shDegree: 0,
+        compressed: false
+    });
+
+    const ordinary = await inspectGaussianSplatAsset(ordinaryPlyBlob(), {
+        name: 'triangle.ply',
+        mimeType: 'model/ply'
+    });
+    assert.equal(ordinary.isGaussianSplat, false);
+    assert.equal(ordinary.splatCount, 3);
+
+    let parsed = null;
+    try {
+        parsed = await parseModelAsset(ordinaryPlyBlob(), {
+            name: 'triangle.ply',
+            mimeType: 'model/ply'
+        });
+        assert.equal(isGaussianSplatModel(parsed), false);
+        assert.equal(getModelAssetComplexity(parsed).vertices, 3);
+    } finally {
+        disposeModelAsset(parsed);
+    }
+});
+
+test('current SPZ v4 keeps degree-4 SH, bounds, opacity, and splat budgets', async () => {
+    const blob = await makeMinimalSpzBlob();
+    const bytes = new Uint8Array(await blob.arrayBuffer());
+    const header = inspectSpzHeader(bytes);
+    assert.equal(header.validSignature, true);
+    assert.equal(header.legacy, false);
+    assert.equal(header.version, CURRENT_SPZ_VERSION);
+    assert.equal(header.splatCount, 1);
+    assert.equal(header.shDegree, 4);
+
+    const inspection = await inspectGaussianSplatAsset(blob, {
+        name: 'radiance.spz',
+        mimeType: 'model/vnd.spz'
+    });
+    assert.equal(inspection.isGaussianSplat, true);
+    assert.equal(inspection.spzVersion, CURRENT_SPZ_VERSION);
+    assert.equal(inspection.splatCount, 1);
+    assert.equal(inspection.shDegree, 4);
+
+    await assert.rejects(
+        () => parseModelAsset(blob, {
+            name: 'radiance.spz',
+            mimeType: 'model/vnd.spz',
+            maxSplats: 0
+        }),
+        /has 1 splats.*limit is 0/
+    );
+
+    let parsed = null;
+    try {
+        parsed = await parseModelAsset(blob, {
+            name: 'radiance.spz',
+            mimeType: 'model/vnd.spz',
+            maxSplats: 1
+        });
+        assert.equal(isGaussianSplatModel(parsed), true);
+        assert.equal(parsed.userData.gridGaussianSplat.format, 'spz');
+        assert.equal(parsed.userData.gridGaussianSplat.spzVersion, CURRENT_SPZ_VERSION);
+        assert.equal(parsed.userData.gridGaussianSplat.antialiased, true);
+        assert.equal(parsed.userData.gridGaussianSplat.coordinateSystem, 'RUB');
+        assert.equal(parsed.splats.getNumSplats(), 1);
+        assert.equal(parsed.splats.getNumSh(), 4);
+        assert.equal(parsed.maxSh, 4);
+        assert.notEqual(parsed.splats.extra.gridSh4A[0], 0,
+            'degree-4 coefficients are retained in the shader-backed source');
+        assert.deepEqual(getModelAssetComplexity(parsed), {
+            vertices: 0,
+            splats: 1,
+            total: 1,
+            unit: 'splats'
+        });
+
+        const bounds = getModelAssetBounds(parsed);
+        assert.equal(bounds.isEmpty(), false);
+        assert.ok(Math.abs(bounds.getCenter(new THREE.Vector3()).x - 1) < 0.01);
+        assert.ok(Math.abs(bounds.getCenter(new THREE.Vector3()).y - 2) < 0.01);
+        assert.ok(Math.abs(bounds.getCenter(new THREE.Vector3()).z - 3) < 0.01);
+
+        assert.equal(applyModelAssetOpacity(parsed, 0.25), 1);
+        assert.equal(parsed.opacity, 0.25);
+        assert.throws(() => cloneModelAsset(parsed), /independent renderer-backed instances/);
+    } finally {
+        disposeModelAsset(parsed);
+    }
+});
+
+test('legacy gzip SPZ v1-v3 decode with their full degree-3 SH payloads', async () => {
+    for (const version of [1, 2, 3]) {
+        const blob = await makeMinimalSpzBlob({ version, shDegree: 3 });
+        const header = inspectSpzHeader(new Uint8Array(await blob.arrayBuffer()));
+        assert.equal(header.validSignature, true, `v${version} gzip signature`);
+        assert.equal(header.legacy, true, `v${version} legacy container`);
+
+        const inspection = await inspectGaussianSplatAsset(blob, {
+            name: `legacy-v${version}.spz`,
+            mimeType: 'model/vnd.spz'
+        });
+        assert.equal(inspection.legacySpz, true);
+        assert.equal(inspection.splatCount, null,
+            'legacy counts stay compressed until the bounded decoder runs');
+
+        let parsed = null;
+        try {
+            parsed = await parseModelAsset(blob, {
+                name: `legacy-v${version}.spz`,
+                mimeType: 'model/vnd.spz',
+                maxSplats: 1
+            });
+            assert.equal(isGaussianSplatModel(parsed), true);
+            assert.equal(parsed.splats.getNumSplats(), 1);
+            assert.equal(parsed.splats.getNumSh(), 3);
+            assert.equal(parsed.maxSh, 3);
+            assert.equal(parsed.userData.gridGaussianSplat.antialiased, true);
+            const bounds = getModelAssetBounds(parsed);
+            assert.equal(bounds.isEmpty(), false);
+            if (version >= 2) {
+                const center = bounds.getCenter(new THREE.Vector3());
+                assert.ok(center.distanceTo(new THREE.Vector3(1, 2, 3)) < 0.02,
+                    `v${version} coordinates survive decode`);
+            }
+        } finally {
+            disposeModelAsset(parsed);
+        }
+    }
+});
+
+test('AssetManager gives SPZ leases independent renderer-backed sources', async () => {
+    const manager = new AssetManager({ modules: { get: () => null } });
+    const blob = await makeMinimalSpzBlob({ shDegree: 1 });
+    let first = null;
+    let second = null;
+    try {
+        first = await manager.acquireModelAsset('same-spz', blob, {
+            name: 'field.spz',
+            mimeType: 'model/vnd.spz'
+        });
+        second = await manager.acquireModelAsset('same-spz', blob, {
+            name: 'field.spz',
+            mimeType: 'model/vnd.spz'
+        });
+        assert.notEqual(first.model, second.model);
+        assert.notEqual(first.model.splats, second.model.splats);
+        assert.equal(manager.modelAssets.size, 0,
+            'live splat sources never enter the clone-template cache');
+        await assert.rejects(
+            () => manager.acquireModelAssetNode('same-spz', blob, {}, { nodePath: '0' }),
+            /continuous radiance field/
+        );
+        await assert.rejects(
+            () => manager.describeModelAsset('same-spz', blob, {}),
+            /do not contain an unpackable mesh hierarchy/
+        );
+
+        first.release();
+        assert.equal(first.model, null);
+        assert.equal(second.model.splats.getNumSplats(), 1,
+            'releasing one standalone lease leaves the other source live');
+    } finally {
+        first?.release();
+        second?.release();
+        manager.destroy();
     }
 });
 
@@ -933,7 +1191,11 @@ test('shared model animation advances by monotonic wall time rather than a stall
     runtime.destroy();
 });
 
-function makeModelRuntimeHarness({ properties = {}, importedGeometry = null } = {}) {
+function makeModelRuntimeHarness({
+    properties = {},
+    importedGeometry = null,
+    importedModel = null
+} = {}) {
     const defaults = createModelComponentDefinition().defaultProperties;
     const asset = {
         hash: 'a'.repeat(64), name: 'scaled.glb', mimeType: 'model/gltf-binary', size: 128
@@ -946,6 +1208,7 @@ function makeModelRuntimeHarness({ properties = {}, importedGeometry = null } = 
         properties: { ...defaults, asset, ...properties }
     };
     const leases = [];
+    let ensureSplatRendererCalls = 0;
     const modules = new Map([
         ['core.files', {
             api: {
@@ -956,14 +1219,18 @@ function makeModelRuntimeHarness({ properties = {}, importedGeometry = null } = 
         ['core.assets', {
             api: {
                 acquireModelAsset: async () => {
-                    const model = new THREE.Mesh(
+                    const model = importedModel || new THREE.Mesh(
                         (importedGeometry || new THREE.BoxGeometry(2, 2, 2)).clone(),
-                        new THREE.MeshStandardMaterial()
-                    );
+                        new THREE.MeshStandardMaterial());
                     const lease = { model, released: 0, release() { this.released++; } };
                     leases.push(lease);
                     return lease;
                 }
+            }
+        }],
+        ['core.scene', {
+            api: {
+                async ensureGaussianSplatRenderer() { ensureSplatRendererCalls++; }
             }
         }]
     ]);
@@ -984,6 +1251,7 @@ function makeModelRuntimeHarness({ properties = {}, importedGeometry = null } = 
         context,
         object,
         leases,
+        get ensureSplatRendererCalls() { return ensureSplatRendererCalls; },
         get component() { return component; },
         setProperties(nextProperties) {
             const previous = component;
@@ -992,6 +1260,27 @@ function makeModelRuntimeHarness({ properties = {}, importedGeometry = null } = 
         }
     };
 }
+
+test('the Model component requests the shared renderer only for splat attachments', async () => {
+    const meshHarness = makeModelRuntimeHarness();
+    const meshRuntime = new ModelComponentRuntime(meshHarness.context);
+    await meshRuntime.start();
+    assert.equal(meshHarness.ensureSplatRendererCalls, 0);
+    await meshRuntime.destroy();
+
+    const splat = new THREE.Object3D();
+    splat.userData.gridGaussianSplat = { format: 'spz', splatCount: 1 };
+    splat.getBoundingBox = () => new THREE.Box3(
+        new THREE.Vector3(-1, -1, -1),
+        new THREE.Vector3(1, 1, 1)
+    );
+    const splatHarness = makeModelRuntimeHarness({ importedModel: splat });
+    const splatRuntime = new ModelComponentRuntime(splatHarness.context);
+    await splatRuntime.start();
+    assert.equal(splatHarness.ensureSplatRendererCalls, 1);
+    assert.equal(splat.parent?.name, 'grid-model-source:model-1');
+    await splatRuntime.destroy();
+});
 
 test('model scaleMode native honors the multiplier while fit stays the default', async () => {
     const definition = createModelComponentDefinition();

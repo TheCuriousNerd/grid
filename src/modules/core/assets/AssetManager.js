@@ -5,6 +5,7 @@ import {
     createModelGLTFLoader,
     disposeModelAsset,
     disposeModelAssetInstance,
+    isGaussianSplatModelAsset,
     isVRMModelAsset,
     parseModelAsset,
     prepareModelGLTF
@@ -153,7 +154,8 @@ export class AssetManager {
         // cannot remap that controller onto the cloned bones, so full VRMs use
         // independent parses while ordinary/static model formats keep the
         // shared-template cache below.
-        if (await isVRMModelAsset(blob, meta)) {
+        if (await isGaussianSplatModelAsset(blob, meta)
+            || await isVRMModelAsset(blob, meta)) {
             return this._leaseStandaloneModelAsset(assetKey, blob, meta);
         }
         return this._leaseModelAsset(assetKey, blob, meta, (source) => cloneModelAsset(source));
@@ -195,6 +197,11 @@ export class AssetManager {
         if (typeof nodePath !== 'string') {
             throw new TypeError('A model node path is required');
         }
+        if (await isGaussianSplatModelAsset(blob, meta)) {
+            throw new Error(
+                'Gaussian splats are one continuous radiance field and cannot be separated into mesh nodes'
+            );
+        }
         return this._leaseModelAsset(assetKey, blob, meta, (source) =>
             cloneModelAssetNode(source, nodePath, { includeDescendants }));
     }
@@ -208,6 +215,11 @@ export class AssetManager {
         if (this.destroyed) throw new Error('AssetManager has been destroyed');
         const key = String(assetKey || '').trim();
         if (!key) throw new TypeError('A stable model asset key is required');
+        if (await isGaussianSplatModelAsset(blob, meta)) {
+            throw new Error(
+                'Gaussian splats are one continuous radiance field and do not contain an unpackable mesh hierarchy'
+            );
+        }
 
         const entry = this._ensureModelEntry(key, blob, meta);
         entry.refs++;

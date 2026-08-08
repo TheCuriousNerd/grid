@@ -112,12 +112,12 @@ export const DEFAULT_FILE_DATA_POLICY = Object.freeze({
     autoDownloadMaxBytes: 25 * MIB,
     remoteCacheCapBytes: 5 * GIB,
     cleanupAfterDays: 30,
-    // Source-byte ceiling for automatic in-world 3D model parsing. Model
-    // parsers can expand files several-fold in renderer and GPU memory, so
+    // Source-byte ceiling for automatic in-world model and Gaussian-splat
+    // parsing. Parsers can expand files several-fold in renderer and GPU memory, so
     // the default stays well under the 5 GiB a user may configure.
     modelPreviewMaxBytes: 50 * MIB,
     // Geometry budget for the same automatic previews. A small source file can
-    // still decompress into tens of millions of vertices, so bytes alone do
+    // still decompress into tens of millions of vertices or splats, so bytes alone do
     // not bound what a preview costs to draw.
     modelPreviewMaxVertices: 2_000_000,
     // Source-byte ceiling for in-world image/texture previews, plus the pixel

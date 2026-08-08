@@ -373,6 +373,14 @@ export class PostProcessInputManager {
             normal: this.normalMaterial,
             motion: this.motionMaterial
         };
+        const auxiliaryExcluded = [];
+        this.scene.traverse?.((object) => {
+            if (object.visible !== false
+                && object.userData?.gridPostProcessAuxiliaryExcluded === true) {
+                auxiliaryExcluded.push(object);
+                object.visible = false;
+            }
+        });
         try {
             for (const name of this.requirements) {
                 try {
@@ -388,6 +396,7 @@ export class PostProcessInputManager {
         } finally {
             this.scene.overrideMaterial = previousOverride;
             this.scene.background = previousBackground;
+            for (const object of auxiliaryExcluded) object.visible = true;
             this.renderer.setRenderTarget?.(previousTarget);
             this.previousViewProjection.copy(currentViewProjection);
         }
