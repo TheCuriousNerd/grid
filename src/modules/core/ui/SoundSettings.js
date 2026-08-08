@@ -483,7 +483,9 @@ function appendInputDevices(grid, { makeGroup, makeSection, say }) {
         'input-device:mapping-changed'
     ];
     for (const event of events) grid.modules.on?.(event, render);
-    const onModuleChanged = () => render();
+    const onModuleChanged = ({ id } = {}) => {
+        if (id === 'core.input') render();
+    };
     grid.modules.on?.('module:loaded', onModuleChanged);
     grid.modules.on?.('module:reloaded', onModuleChanged);
     grid.modules.on?.('module:unloaded', onModuleChanged);

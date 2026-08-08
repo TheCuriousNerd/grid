@@ -667,7 +667,10 @@ export class InputController {
     // the four directional booleans: getKeys() is the documented way to read
     // movement, and a module that reads it should not see a motionless player
     // while any stick is held.
-    setMoveAxis(x = 0, y = 0, source = 'touch', { deadzone = 0.15 } = {}) {
+    setMoveAxis(x = 0, y = 0, source = 'touch', {
+        deadzone = 0.15,
+        mirrorActions = true
+    } = {}) {
         const safeX = Number.isFinite(x) ? x : 0;
         const safeY = Number.isFinite(y) ? y : 0;
         // Past full deflection the direction is still meaningful but the
@@ -699,6 +702,11 @@ export class InputController {
         if (axis.x === 0 && axis.y === 0) this.moveAxes.delete(sourceId);
         else this.moveAxes.set(sourceId, axis);
         this._composeMoveAxis();
+
+        // Device buttons already own their action claims and edge events. They
+        // can add a digital vector to movement without creating a second set
+        // of derived directional claims for the same physical controls.
+        if (!mirrorActions) return;
 
         // Derived from the remapped vector so the booleans agree with it; a
         // component threshold keeps a mostly-forward push from flickering

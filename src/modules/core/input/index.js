@@ -375,12 +375,13 @@ export default {
         onDeviceEvent(callback, options = {}) {
             const registered = this.devices?.subscribe(callback, options);
             if (!registered) return null;
+            const registrationToken = registered.token;
             const registrationGrid = this.grid;
             let disposed = false;
             return () => {
                 if (disposed) return false;
                 const removed = registrationGrid.modules.get('core.input')
-                    ?.devices?.unsubscribe(callback) === true;
+                    ?.devices?.unsubscribeToken(registrationToken) === true;
                 if (removed) disposed = true;
                 return removed;
             };
