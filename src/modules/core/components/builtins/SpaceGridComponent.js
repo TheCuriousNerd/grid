@@ -327,8 +327,14 @@ export class SpaceGridComponentRuntime {
         try { previous = JSON.parse(previousSnapshot || 'null'); } catch { /* rebuild below */ }
         const before = previous?.properties || {};
         const next = nextComponent?.properties || {};
+        // The source key deliberately omits the descriptor fields that decide
+        // whether an asset can be *reached* (fileId, share capability). A
+        // configured asset with no live texture is therefore always retried:
+        // otherwise repairing an unreachable descriptor in place would take the
+        // presentation-only branch and leave the floor stuck on its old error.
         const assetChanged = !nextComponent || !previous
-            || floorAssetSourceKey(before.texture) !== floorAssetSourceKey(next.texture);
+            || floorAssetSourceKey(before.texture) !== floorAssetSourceKey(next.texture)
+            || (!!next.texture && !this.texture);
         const shaderChanged = !previous
             || spaceGridShaderSourceKey(before) !== spaceGridShaderSourceKey(next);
 
@@ -994,6 +1000,12 @@ export class SpaceGridComponentRuntime {
             let texture = null;
             try {
                 texture = await this._loadTexture(url);
+            } catch (error) {
+                // The entry only reaches shaderTextures once decoding succeeds,
+                // so the shared teardown cannot see this lease. Release it here
+                // or every failed decode strands one for the runtime's life.
+                this.context.releaseAsset(resolved.referenceId);
+                throw error;
             } finally {
                 URL.revokeObjectURL(url);
             }

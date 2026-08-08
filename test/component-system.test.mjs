@@ -4989,6 +4989,107 @@ test('Space Grid leaves a blocked floor shader uncompiled and honors its hidden 
     }
 });
 
+test('Space Grid retries floor media whose descriptor was repaired in place', async () => {
+    const harness = createGridFloorSceneHarness();
+    const definition = createSpaceGridComponentDefinition();
+    // Same hash, name and mime: only the access descriptor is repaired, which
+    // is exactly what the reduced source key cannot see.
+    const unreachable = {
+        hash: 'f'.repeat(64), name: 'floor.png', mimeType: 'image/png', fileId: ''
+    };
+    const repaired = { ...unreachable, fileId: 'file-1', shareCapability: 'token' };
+    const component = {
+        id: 'space-grid-retry',
+        type: definition.type,
+        version: definition.version,
+        enabled: true,
+        properties: { ...definition.defaultProperties, texture: unreachable }
+    };
+    const statuses = [];
+    const resolvedFor = [];
+    const originalCreate = URL.createObjectURL;
+    const originalRevoke = URL.revokeObjectURL;
+    URL.createObjectURL = () => 'blob:retry-floor';
+    URL.revokeObjectURL = () => {};
+    try {
+        const context = gridFloorContext(component, harness, { statuses });
+        context.resolveAsset = async (asset) => {
+            resolvedFor.push(asset.fileId);
+            if (!asset.fileId) throw new Error('The file is not available on this device');
+            return { blob: new Blob(['floor']), referenceId: 'ref-repaired' };
+        };
+        const runtime = new SpaceGridComponentRuntime(context);
+        runtime._loadTexture = async () => new THREE.Texture();
+        assert.equal(await runtime.start(), false);
+        assert.equal(statuses.at(-1).state, 'error');
+        assert.equal(runtime.texture, null);
+
+        const previous = JSON.stringify(component);
+        component.properties = { ...component.properties, texture: repaired };
+        assert.equal(await runtime.update(component, previous), true);
+        assert.deepEqual(resolvedFor, ['', 'file-1'],
+            'a configured asset with no live texture is always resolved again');
+        assert.notEqual(runtime.texture, null);
+        assert.deepEqual(statuses.at(-1), { state: 'ready', message: '' });
+        runtime.destroy();
+    } finally {
+        URL.createObjectURL = originalCreate;
+        URL.revokeObjectURL = originalRevoke;
+        harness.dispose();
+    }
+});
+
+test('Space Grid releases a shader texture lease when its bytes fail to decode', async () => {
+    const manager = new ShaderAssetManager({
+        compiler: async (asset) => compileShaderAssetPlan(asset)
+    });
+    const harness = createGridFloorSceneHarness({ shaderManager: manager });
+    const definition = createSpaceGridComponentDefinition();
+    const component = {
+        id: 'space-grid-shader-texture',
+        type: definition.type,
+        version: definition.version,
+        enabled: true,
+        properties: {
+            ...definition.defaultProperties,
+            shader: floorShaderAsset({
+                fragmentBody: 'outgoingLight *= texture2D(uNoise, gridUv).rgb;',
+                uniforms: [{
+                    name: 'uNoise',
+                    type: 'texture',
+                    default: { hash: '9'.repeat(64), name: 'noise.png', mimeType: 'image/png' }
+                }]
+            })
+        }
+    };
+    const statuses = [];
+    const releases = [];
+    const inherited = harness.materials.texture.onBeforeCompile;
+    const originalCreate = URL.createObjectURL;
+    const originalRevoke = URL.revokeObjectURL;
+    URL.createObjectURL = () => 'blob:shader-texture';
+    URL.revokeObjectURL = () => {};
+    try {
+        const runtime = new SpaceGridComponentRuntime(
+            gridFloorContext(component, harness, { statuses, releases })
+        );
+        runtime._loadTexture = async () => { throw new Error('decode failed'); };
+        assert.equal(await runtime.start(), false);
+        assert.equal(statuses.at(-1).state, 'error');
+        assert.deepEqual(releases, ['ref-9'],
+            'a lease taken for bytes that never decoded is released immediately');
+        assert.equal(harness.materials.texture.onBeforeCompile, inherited,
+            'a shader whose uniform bytes failed never installs its hook');
+        runtime.destroy();
+        assert.deepEqual(releases, ['ref-9'], 'teardown does not double-release it');
+    } finally {
+        URL.createObjectURL = originalCreate;
+        URL.revokeObjectURL = originalRevoke;
+        manager.destroy();
+        harness.dispose();
+    }
+});
+
 test('Space Grid plays a video floor through the shared transport and tiles it', async () => {
     const harness = createGridFloorSceneHarness();
     const definition = createSpaceGridComponentDefinition();
