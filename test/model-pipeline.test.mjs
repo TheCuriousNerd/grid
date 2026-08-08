@@ -445,12 +445,18 @@ test('PLY sniffing selects Gaussian data without stealing ordinary mesh PLY', as
 });
 
 test('the shared Gaussian pass establishes depth before authorable transparent draws', async () => {
-    const renderer = await createGaussianSplatRenderer({});
+    const renderer = await createGaussianSplatRenderer({}, {
+        transparent: false,
+        depthTest: false,
+        depthWrite: false
+    });
     try {
-        assert.equal(renderer.material.transparent, true);
-        assert.equal(renderer.material.depthTest, true);
+        assert.equal(renderer.material.transparent, true,
+            'caller options cannot move the shared pass into the opaque list');
+        assert.equal(renderer.material.depthTest, true,
+            'caller options cannot bypass existing opaque and punch depth');
         assert.equal(renderer.material.depthWrite, true,
-            'later particles and transparent media need splat depth for per-pixel occlusion');
+            'caller options cannot remove the splat depth used by later transparent draws');
         assert.equal(renderer.renderOrder, GAUSSIAN_SPLAT_RENDER_ORDER);
         assert.ok(renderer.renderOrder < -10_000,
             'the shared pass renders before the complete authorable render-order range');
