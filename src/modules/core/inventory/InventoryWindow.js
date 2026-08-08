@@ -519,7 +519,14 @@ export class InventoryWindow {
                 scrollbar-width:thin; scrollbar-color:#555 transparent; outline:0;
                 user-select:none; align-content:start; }
             .ginv-local-list.ginv-grid { display:grid;
-                grid-template-columns:repeat(auto-fill, minmax(110px, 1fr)); gap:5px; }
+                grid-template-columns:repeat(auto-fill, minmax(110px, 1fr)); gap:8px 5px; }
+            /* As in the Inventory grid, the track is larger than the draggable
+               card. Its transparent remainder is usable marquee-start space. */
+            .ginv-local-list.ginv-grid > .ginv-local-file-slot { display:flex;
+                align-items:flex-start; justify-content:center; min-width:0; }
+            .ginv-local-list.ginv-grid > .ginv-local-file-slot > .ginv-local-file {
+                box-sizing:border-box; flex:0 1 auto; width:110px; max-width:100%; }
+            .ginv-local-list.ginv-rows > .ginv-local-file-slot { display:contents; }
             .ginv-local-list:focus-visible { outline:1px solid rgba(99,102,241,0.5);
                 outline-offset:-3px; }
             .ginv-local-file.ginv-selected { background:rgba(99,102,241,0.28);
@@ -954,11 +961,25 @@ export class InventoryWindow {
     _startLocalMarquee(event, root) {
         const state = root._localState;
         if (!state) return;
+        const list = root._localList;
+        const gridView = list?.classList?.contains('ginv-grid');
+        const gridHitElements = gridView
+            ? new Map([...list.querySelectorAll('.ginv-local-file')].map((row) => [
+                row,
+                row.querySelectorAll(
+                    '.ginv-preview, .ginv-local-name, .ginv-local-meta, .ginv-local-size')
+            ]))
+            : null;
         this._beginMarquee(event, {
-            axis: state.view === 'grid' ? 'xy' : 'y',
-            container: root._localList,
+            axis: gridView ? 'xy' : 'y',
+            container: list,
             itemSelector: '.ginv-local-file',
             idOf: (row) => row.dataset?.hash ?? null,
+            // Icon view selects only when the box reaches rendered card
+            // content; list view keeps its familiar full-width row band.
+            hitElementsOf: gridView
+                ? (row) => gridHitElements.get(row) || []
+                : (row) => [row],
             baseIds: [...state.selection],
             onSelect: (ids) => this._applyLocalSelection(root, ids, { keepAnchor: true }),
             onEmptyClick: () => this._applyLocalSelection(root, [])
@@ -1238,7 +1259,12 @@ export class InventoryWindow {
                 ? `No local files match “${state.query.trim()}”`
                 : 'No files are stored locally yet');
         } else {
-            for (const file of rows) list.appendChild(this._makeLocalFileRow(file, root));
+            for (const file of rows) {
+                const slot = document.createElement('div');
+                slot.className = 'ginv-local-file-slot';
+                slot.appendChild(this._makeLocalFileRow(file, root));
+                list.appendChild(slot);
+            }
         }
 
         // A filter or a refresh can hide rows that were selected; keeping them

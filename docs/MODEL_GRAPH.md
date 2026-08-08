@@ -35,8 +35,9 @@ glTF.
 
 ## Getting a model out of Blender
 
-Grid opens interchange formats — `glb`, `gltf`, `vrm`, `obj`, `stl`, `ply`, `fbx` — not
-authoring project files. A `.blend` is serialized Blender internal state whose layout
+Grid opens mesh interchange formats — `glb`, `gltf`, `vrm`, `obj`, `stl`, ordinary
+`ply`, `fbx` — and Gaussian-splat formats — Gaussian `ply`, `spz`, `splat`, `ksplat`,
+`sog`, and `rad` — not authoring project files. A `.blend` is serialized Blender internal state whose layout
 tracks Blender's own data structures and changes between releases; opening one would mean
 reimplementing a large part of Blender.
 
@@ -50,6 +51,11 @@ arrives without its sidecars.
 
 VRM avatars use the GLB-based, single-file `.vrm` interchange format and follow the
 same content-addressed import path.
+
+Gaussian splats are deliberately kept as one radiance-field asset rather than exposed
+as mesh nodes: the individual Gaussian records are renderer data, not an authored scene
+hierarchy. They can still be placed, transformed, resized, opacity-adjusted, picked,
+viewed, budgeted, persisted, transferred, and used by the Model component.
 
 Two things worth knowing about that export:
 

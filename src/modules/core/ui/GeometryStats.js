@@ -1,4 +1,8 @@
 import * as THREE from 'three';
+import {
+    gaussianSplatCount,
+    isGaussianSplatModel
+} from '../assets/GaussianSplatSupport.js';
 
 // A walk of a world object's Three.js graph that answers "how much geometry is
 // this?" for the Properties window. Deliberately not a renderer statistic: it
@@ -128,7 +132,7 @@ function expandBounds(target, scratch, object, geometry) {
  *
  * @param {THREE.Object3D|null} root
  * @returns {{
- *   objects: number, meshes: number, triangles: number, vertices: number,
+ *   objects: number, meshes: number, triangles: number, vertices: number, splats: number,
  *   instancedCopies: number, geometries: number, materials: number,
  *   textures: number, textureBytes: number, bones: number,
  *   morphTargets: number, skinnedMeshes: number,
@@ -141,6 +145,7 @@ export function collectGeometryStats(root, { nodeBudget = GEOMETRY_STATS_NODE_BU
         meshes: 0,
         triangles: 0,
         vertices: 0,
+        splats: 0,
         instancedCopies: 0,
         geometries: 0,
         materials: 0,
@@ -176,8 +181,25 @@ export function collectGeometryStats(root, { nodeBudget = GEOMETRY_STATS_NODE_BU
         }
         if (object !== root && (object.visible === false || isChromeObject(object))) continue;
 
+        const gaussianSplat = isGaussianSplatModel(object);
+        if (gaussianSplat) {
+            stats.objects++;
+            stats.splats += gaussianSplatCount(object);
+            const localBounds = object.getBoundingBox?.(false)?.clone?.();
+            if (localBounds && !localBounds.isEmpty()) {
+                localBounds.applyMatrix4(object.matrixWorld);
+                bounds.union(localBounds);
+            }
+        }
+
         const geometry = object.geometry;
-        const drawable = geometry && (object.isMesh || object.isLine || object.isPoints);
+        // Spark's SplatMesh presents itself as an ordinary Three.js mesh with
+        // renderer-owned geometry. Its quads are an implementation detail,
+        // not authored mesh triangles/vertices/materials, so count it only in
+        // the Gaussian block above while still visiting any child nodes.
+        const drawable = !gaussianSplat
+            && geometry
+            && (object.isMesh || object.isLine || object.isPoints);
         const objectMaterials = drawable ? materialsOf(object) : [];
         if (drawable && !isPickProxy(objectMaterials)) {
             const copies = object.isInstancedMesh
@@ -221,7 +243,7 @@ export function collectGeometryStats(root, { nodeBudget = GEOMETRY_STATS_NODE_BU
 }
 
 export function hasGeometryStats(stats) {
-    return Boolean(stats && stats.objects > 0);
+    return Boolean(stats && (stats.objects > 0 || stats.splats > 0));
 }
 
 export function formatGeometryCount(value) {

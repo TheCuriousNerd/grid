@@ -7,7 +7,29 @@ const GENERIC_MIME_TYPES = new Set([
 
 export const MODEL_UP_AXES = Object.freeze(['auto', 'y-up', 'z-up']);
 const MODEL_UP_AXIS_SET = new Set(MODEL_UP_AXES);
-const MODEL_EXTENSIONS = new Set(['glb', 'gltf', 'vrm', 'obj', 'fbx', 'stl', 'ply']);
+export const GAUSSIAN_SPLAT_EXTENSIONS = Object.freeze([
+    'spz', 'splat', 'ksplat', 'sog', 'rad'
+]);
+const GAUSSIAN_SPLAT_EXTENSION_SET = new Set(GAUSSIAN_SPLAT_EXTENSIONS);
+const GAUSSIAN_SPLAT_MIME_TYPES = new Set([
+    'model/vnd.spz',
+    'model/spz',
+    'application/vnd.spz',
+    'application/x-spz',
+    'model/vnd.gaussian-splat',
+    'model/splat',
+    'application/x-splat',
+    'model/vnd.ksplat',
+    'application/x-ksplat',
+    'model/vnd.sog',
+    'application/x-sog',
+    'model/vnd.rad',
+    'application/x-rad'
+]);
+const MODEL_EXTENSIONS = new Set([
+    'glb', 'gltf', 'vrm', 'obj', 'fbx', 'stl', 'ply',
+    ...GAUSSIAN_SPLAT_EXTENSIONS
+]);
 const MODEL_MIME_TYPES = new Set([
     'model/gltf-binary',
     'model/gltf+json',
@@ -17,7 +39,8 @@ const MODEL_MIME_TYPES = new Set([
     'model/obj',
     'model/fbx',
     'model/stl',
-    'model/ply'
+    'model/ply',
+    ...GAUSSIAN_SPLAT_MIME_TYPES
 ]);
 // glTF is Y-up by specification and Three's FBX loader expects the file's
 // authored transforms. These axisless mesh formats are commonly Z-up in the
@@ -28,7 +51,8 @@ const AUTO_Z_UP_MODEL_MIME_TYPES = new Set(['model/obj', 'model/stl', 'model/ply
 const AUTO_Y_UP_MODEL_MIME_TYPES = new Set([
     'model/gltf-binary',
     'model/gltf+json',
-    'model/fbx'
+    'model/fbx',
+    ...GAUSSIAN_SPLAT_MIME_TYPES
 ]);
 
 const GIF_LOOP_APPLICATION_IDS = new Set(['NETSCAPE2.0', 'ANIMEXTS1.0']);
@@ -104,6 +128,11 @@ const MIME_TYPES_BY_EXTENSION = Object.freeze({
     fbx: 'model/fbx',
     stl: 'model/stl',
     ply: 'model/ply',
+    spz: 'model/vnd.spz',
+    splat: 'model/vnd.gaussian-splat',
+    ksplat: 'model/vnd.ksplat',
+    sog: 'model/vnd.sog',
+    rad: 'model/vnd.rad',
 
     // Archives
     zip: 'application/zip',
@@ -164,6 +193,16 @@ export function is3DModelType(mimeType, filename) {
     if (extension === 'vrma') return false;
     const resolved = resolveMimeType(mimeType, filename);
     return MODEL_EXTENSIONS.has(extension) || MODEL_MIME_TYPES.has(resolved);
+}
+
+/**
+ * Metadata-only Gaussian-splat classification. Gaussian PLY uses the same
+ * extension as ordinary mesh/point PLY, so the model loader additionally
+ * sniffs that bounded header before selecting a renderer.
+ */
+export function isGaussianSplatType(mimeType, filename) {
+    return GAUSSIAN_SPLAT_EXTENSION_SET.has(extensionOf(filename))
+        || GAUSSIAN_SPLAT_MIME_TYPES.has(resolveMimeType(mimeType, filename));
 }
 
 /**

@@ -662,6 +662,98 @@ test('transfer-complete autoplay retry resolves the live entity registry after r
     }
 });
 
+test('core.files buffers cold-layer custody events while its manager initializes', async () => {
+    const originalDocument = globalThis.document;
+    globalThis.document = {
+        addEventListener() {},
+        removeEventListener() {}
+    };
+    const ownerKey = 'reload-custody-owner';
+    const uploaderKey = 'reload-custody-uploader';
+    const fileId = 'reload-custody-file';
+    const hash = '9'.repeat(64);
+    const manifest = {
+        id: fileId,
+        type: 'core:file',
+        data: { name: 'during-reload.bin', size: 9, hash, owner: uploaderKey }
+    };
+    const storage = makeStorage();
+    let releaseCatalog;
+    storage.api.getBlobStats = () => new Promise((resolve) => {
+        releaseCatalog = () => resolve({ partials: [] });
+    });
+    const listeners = new Map();
+    const modules = new Map();
+    const grid = {
+        moduleId: 'core.files',
+        hooks: null,
+        modules: {
+            get: (id) => modules.get(id) || null,
+            on(event, handler) {
+                if (!listeners.has(event)) listeners.set(event, new Set());
+                listeners.get(event).add(handler);
+            },
+            emit() {}
+        }
+    };
+    modules.set('core.storage', { api: storage.api });
+    modules.set('core.network', {
+        api: new NetworkHub().add('reload-custody-owner-peer', ownerKey)
+    });
+    modules.set('core.users', { api: { getCurrentUser: () => ({ publicKey: ownerKey }) } });
+    modules.set('core.entities', {
+        api: {
+            registerType() {},
+            get: () => null,
+            getAll: () => []
+        }
+    });
+    modules.set('core.spaces', {
+        manager: {
+            layerInfo: new Map([[3, { id: 3, owner: ownerKey }]]),
+            layerEntities: new Map([[0, new Set()]]),
+            persistedState: {
+                layers: {
+                    3: {
+                        layerInfo: { id: 3, owner: ownerKey },
+                        entities: [manifest]
+                    }
+                }
+            }
+        },
+        api: {
+            getContext: () => ({ type: 'personal', owner: ownerKey, targetLayer: 0 }),
+            getActiveLayer: () => 0,
+            getVisibleLayerIds: () => [0],
+            getEntityLayerId: () => null
+        }
+    });
+
+    const module = Object.create(CoreFiles);
+    module.api = { ...CoreFiles.api };
+    try {
+        const loading = module.onLoad(grid, {});
+        while (!releaseCatalog) await new Promise((resolve) => setImmediate(resolve));
+        for (const handler of listeners.get('space:visitor-spawn-accepted') || []) {
+            handler({ entity: manifest, layerId: 3 });
+        }
+        assert.equal(module.manager.files.has(fileId), false,
+            'the event waits until transfer handlers are installed');
+
+        releaseCatalog();
+        await loading;
+        await new Promise((resolve) => setImmediate(resolve));
+        assert.equal(module.manager.files.get(fileId)?.requiredCustody, true);
+        assert.deepEqual(module.manager.files.get(fileId)?.sourceSpace, {
+            type: 'personal', ownerPublicKey: ownerKey, layerId: 3
+        });
+    } finally {
+        module.onUnload(grid, {});
+        if (originalDocument === undefined) delete globalThis.document;
+        else globalThis.document = originalDocument;
+    }
+});
+
 function rangesFor(values) {
     const sorted = [...values].sort((a, b) => a - b);
     const ranges = [];
@@ -3088,6 +3180,64 @@ test('geometry budget gates model previews independently of source size', async 
     assert.equal(entity.placeholderGroup.visible, true);
 });
 
+test('a file preview initializes the shared renderer only after parsing splat content', async () => {
+    let ensureCalls = 0;
+    const files = {
+        api: {
+            async getAuthoritativeFileSize() { return 128; },
+            getPreviewLimits() {
+                return {
+                    modelMaxBytes: 1024,
+                    modelMaxVertices: 100,
+                    imageMaxBytes: 1024,
+                    imageMaxDimension: 64,
+                    animatedImageMaxDimension: 64
+                };
+            },
+            async ensureBlob() { return new Blob(['splat'], { type: 'model/vnd.spz' }); }
+        }
+    };
+    const scene = {
+        api: {
+            async ensureGaussianSplatRenderer() { ensureCalls++; }
+        }
+    };
+    const splat = new THREE.Object3D();
+    splat.userData.gridGaussianSplat = { format: 'spz', splatCount: 1 };
+    splat.getBoundingBox = () => new THREE.Box3(
+        new THREE.Vector3(-1, -1, -1),
+        new THREE.Vector3(1, 1, 1)
+    );
+    const entity = Object.assign(Object.create(FileEntity.prototype), {
+        id: 'lazy-splat',
+        type: 'core:file',
+        data: {
+            name: 'lazy.spz',
+            mimeType: 'model/vnd.spz',
+            size: 128,
+            state: 'local',
+            showModel: true
+        },
+        grid: {
+            modules: {
+                get: (id) => id === 'core.files' ? files : id === 'core.scene' ? scene : null
+            }
+        },
+        mesh: new THREE.Group(),
+        modelGroup: new THREE.Group(),
+        placeholderGroup: new THREE.Group(),
+        async _parseModelBlob() { return splat; }
+    });
+    entity.mesh.add(entity.placeholderGroup, entity.modelGroup);
+
+    assert.equal(ensureCalls, 0);
+    await entity._load3DModelPreview();
+    assert.equal(ensureCalls, 1);
+    assert.equal(entity._modelLoaded, true);
+    assert.equal(splat.parent, entity.modelGroup);
+    entity._dispose3DModelPreview();
+});
+
 test('model preview limit skips, retries, and unloads an existing preview', async () => {
     const sourceSize = 30 * MIB;
     let configuredLimit = 16 * MIB;
@@ -3305,6 +3455,30 @@ test('serialized object alpha restores generically and composes with file availa
 
     legacy.onDestroy();
     generic.onDestroy();
+    file.onDestroy();
+});
+
+test('live file opacity edits update loaded Gaussian splats immediately', () => {
+    const file = new FileEntity('splat-appearance', 'core:file', {
+        state: 'local',
+        opacity: 0.25
+    }, { modules: { get: () => null } });
+    file.mesh = new THREE.Group();
+    file.modelGroup = new THREE.Group();
+    const splat = new THREE.Object3D();
+    splat.userData.gridGaussianSplat = { format: 'spz', splatCount: 1 };
+    file.modelGroup.add(splat);
+    file.mesh.add(file.modelGroup);
+
+    assert.equal(file.applyStoredAppearance({ forceOpacity: true }), true);
+    assert.equal(splat.opacity, 0.25);
+
+    file.data.opacity = 0.8;
+    file.applyStoredAppearance({ forceOpacity: true });
+    assert.equal(splat.opacity, 0.8, 'a live edit does not wait for a state change or reload');
+
+    file._setMeshOpacity(0.5);
+    assert.equal(splat.opacity, 0.4, 'availability fades compose with authored opacity');
     file.onDestroy();
 });
 
@@ -6955,6 +7129,126 @@ test('a visitor drop reaches the layer owner who is standing in another layer', 
     assert.equal((await completed).state, 'available');
     assert.deepEqual(hostStorage.blobs.get(hash), bytes);
     assert.equal(hostEntity.data.state, 'local');
+});
+
+test('a visitor drop reaches the owner while its destination layer is unloaded', async (t) => {
+    const bytes = new Uint8Array(Buffer.from('accepted into an unloaded owner layer'));
+    const hash = createHash('sha256').update(bytes).digest('hex');
+    const hostKey = 'cold-layer-host-key';
+    const uploaderKey = 'cold-layer-uploader-key';
+    const fileId = 'cold-layer-visitor-file';
+    const sourceSpace = {
+        type: 'personal', ownerPublicKey: hostKey, layerId: 3
+    };
+    const manifest = {
+        id: fileId,
+        name: 'cold-layer.bin',
+        size: bytes.byteLength,
+        hash,
+        owner: uploaderKey,
+        shareCapability: {
+            version: 1,
+            data: {
+                type: 'grid-file-share-v1',
+                hash,
+                owner: uploaderKey,
+                space: sourceSpace
+            },
+            signature: 'signed-cold-layer-drop',
+            signer: uploaderKey
+        }
+    };
+    const hub = new NetworkHub();
+    const uploader = new FileManager(makeGrid({
+        network: hub.add('cold-layer-uploader-peer', uploaderKey),
+        storage: makeStorage(),
+        entity: {
+            id: 'cold-layer-source',
+            type: 'core:file',
+            data: { ...manifest, id: 'cold-layer-source', state: 'local' }
+        },
+        userKey: uploaderKey,
+        context: { type: 'visiting', owner: hostKey, targetLayer: 3 },
+        cryptoApi: { async verify() { return true; } }
+    }));
+    const hostStorage = makeStorage();
+    // The owner has only layer 0 loaded. Layer 3 exists solely as persisted
+    // metadata, so there is deliberately no host FileEntity to trigger or
+    // contextualize the download.
+    const host = new FileManager(makeGrid({
+        network: hub.add('cold-layer-host-peer', hostKey),
+        storage: hostStorage,
+        entities: [],
+        userKey: hostKey,
+        activeEntityIds: [],
+        persistedLayers: {
+            3: {
+                layerInfo: { id: 3, owner: hostKey },
+                entities: [{ id: fileId, type: 'core:file', data: { ...manifest } }]
+            }
+        }
+    }));
+    t.after(() => {
+        uploader.destroy();
+        host.destroy();
+    });
+    uploader.blobsByHash.set(hash, new Blob([bytes]));
+    uploader._setupTransferHandlers();
+    host._setupTransferHandlers();
+    host.policy.autoDownload = 'never';
+
+    assert.equal(await host.maybeAutoDownloadManifest({
+        ...manifest,
+        id: 'forged-custody-event',
+        hash: 'f'.repeat(64)
+    }, sourceSpace, { requiredCustody: true }), false,
+    'an advisory event cannot bypass policy without an authoritative layer manifest');
+    assert.equal(host.files.has('forged-custody-event'), false);
+
+    const untrusted = await host.requestTransfer('untrusted-public-request', uploaderKey, {
+        automatic: true,
+        requiredCustody: true,
+        manifest: {
+            id: 'untrusted-public-request',
+            name: 'untrusted.bin',
+            size: 1,
+            hash: 'e'.repeat(64),
+            owner: uploaderKey
+        }
+    });
+    assert.deepEqual(untrusted, { ok: false, reason: 'auto-download-disabled' },
+        'the public transfer boundary revalidates custody instead of trusting its option');
+
+    const shared = {
+        requestId: 'shared-cold-transfer',
+        fileId: 'preexisting-remote-file',
+        fileIds: ['preexisting-remote-file'],
+        hash,
+        state: 'downloading',
+        storageOrigin: 'remote',
+        spaceKey: 'visiting:other-owner:2'
+    };
+    host.transfersByHash.set(hash, shared);
+    host._downloadReservations.set(hash, bytes.byteLength);
+    assert.equal(await host.maybeAutoDownloadManifest(
+        manifest, sourceSpace, { requiredCustody: true }), true);
+    assert.equal(shared.requiredCustody, true);
+    assert.equal(shared.storageOrigin, 'owned');
+    assert.equal(shared.spaceKey, 'personal:cold-layer-host-key:3');
+    assert.equal(shared.fileIds.includes(fileId), true);
+    assert.equal(host._downloadReservations.has(hash), false);
+    host.transfersByHash.delete(hash);
+
+    const completed = waitFor(host, 'transfer-complete');
+    assert.equal(await host.maybeAutoDownloadManifest(
+        manifest, sourceSpace, { requiredCustody: true }), true);
+    assert.equal(host._downloadLayerRank([fileId]), 1,
+        'an unloaded destination remains background work');
+    assert.equal((await completed).state, 'available');
+    assert.deepEqual(hostStorage.blobs.get(hash), bytes);
+    assert.equal(host.files.get(fileId)?.requiredCustody, true);
+    assert.deepEqual(host.files.get(fileId)?.sourceSpace, sourceSpace);
+    assert.equal(host.transfersByHash.get(hash)?.storageOrigin, 'owned');
 });
 
 test('a background download yields a slot mid-transfer and still finishes', async (t) => {

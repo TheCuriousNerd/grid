@@ -5323,6 +5323,22 @@ export class SpaceManager {
             this._attributionTargetId(delta.action, delta)
         );
 
+        // A layer does not need to be loaded for its owner to accept a visitor
+        // edit. File bytes are different from the JSON delta, though: when the
+        // cold path above persists a file manifest no FileEntity is created, so
+        // core.files has no ordinary spawn hook from which to assume custody.
+        // Publish the accepted owner-side spawn while the uploader is still
+        // connected. Consumers must keep this event metadata-only; loading the
+        // inactive layer just to inspect it would defeat the cold path.
+        if (action === 'spawn' && spawnEntity?.type === 'core:file') {
+            this.grid.modules.emit('space:visitor-spawn-accepted', {
+                entity: spawnEntity,
+                layerId,
+                loaded: this.layerEntities.has(layerId),
+                requesterPublicKey
+            });
+        }
+
         // Rebroadcast so all visitors of this layer (including the requester,
         // who deduplicates) converge on the authoritative state.
         await this._broadcastEntityDeltaNow(delta.action, {

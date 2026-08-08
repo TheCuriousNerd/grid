@@ -4,7 +4,7 @@
 
 Grid is a local-first spatial computing environment. The renderer is a Three.js world in which users place and manipulate entities, files, media, models, and managed DOM windows. It runs in a browser or Electron and synchronizes local spaces over WebSocket and a LAN server mesh.
 
-The repository is native ES modules (`"type": "module"`). The main runtime stack is Node.js 22.13+, npm 9+, Three.js 0.160, Electron 43 (Chromium 150, bundled Node 24), Vite 5, Express 5, `ws`, and `pdfjs-dist` 6. The Node floor comes from `pdfjs-dist` 6's own `engines` (`>=22.13.0 || >=24`), not from Grid's own code.
+The repository is native ES modules (`"type": "module"`). The main runtime stack is Node.js 22.13+, npm 9+, Three.js 0.180, Spark 2.1, Electron 43 (Chromium 150, bundled Node 24), Vite 5, Express 5, `ws`, and `pdfjs-dist` 6. The Node floor comes from `pdfjs-dist` 6's own `engines` (`>=22.13.0 || >=24`), not from Grid's own code.
 
 Electron 43 is deliberate rather than incidental: Electron supports only its three
 newest majors, and 43 is the newest. It is also the last major that publishes
@@ -845,16 +845,23 @@ time:
 - The default data policy auto-downloads remote files (`autoDownload: 'always'`),
   bounded by `remoteCacheCapBytes` and `cleanupAfterDays`. Remote placeholders
   stay visible either way; Cyberdeck → Data still offers Never/Small.
-- **Every loaded layer syncs, not only the one being rendered.** A visitor who
-  drops a file into a layer you keep loaded while you stand elsewhere reaches
-  you: the delta applies live, the placeholder spawns hidden, and auto-download
-  runs. What makes that work is that a request names the *file's* layer rather
-  than the camera's — `_transferSpaceBindingForFile` resolves the entity's
-  runtime layer through `core.spaces` `getEntityLayerId`/`getLayerContext` — so
-  the provider is asked to authorize the space it actually signed its
-  capability for, and the bytes are filed under that layer's space key
-  (`owned` for a layer you own, which is also what keeps cache cleanup off
-  them). Standing in a layer still takes priority: the rendered layer drains
+- **Every owned layer assumes custody, not only one that is loaded or being
+  rendered.** A visitor who drops a file into an unloaded layer still reaches
+  the owner: the accepted cold delta persists its manifest and emits a
+  metadata-only custody event while the uploader is connected; `core.files`
+  independently verifies that exact id/hash against the owner-authoritative
+  live or persisted layer before queueing it. Required owner custody is durable
+  layer data, so Never/Small auto-download preferences and the remote-cache cap
+  do not turn an authorized edit into a metadata-only missing file. The layer
+  is not loaded merely to fetch its bytes. For a loaded layer, the ordinary
+  `FileEntity` path still runs. In either case the request names the *file's*
+  layer rather than the camera's — `_transferSpaceBindingForFile` resolves the
+  live entity layer through `core.spaces` `getEntityLayerId`/`getLayerContext`,
+  or its recorded cold-layer binding when no entity exists — so the provider is
+  asked to authorize the space it actually signed its capability for, and the
+  bytes are filed under that layer's space key (`owned` for a layer you own,
+  which is also what keeps cache cleanup off them). Standing in a layer still
+  takes priority: the rendered layer drains
   first, and background traffic holds at most `MAX_BACKGROUND_AUTO_DOWNLOADS`
   of the shared `MAX_CONCURRENT_AUTO_DOWNLOADS` slots. Admission control is not
   enough on its own, because a download is classified by the layer its file is

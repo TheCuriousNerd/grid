@@ -31,9 +31,12 @@ import {
 } from '../input/InputController.js';
 import {
     disposeModelAsset,
+    getModelAssetBounds,
+    getModelAssetComplexity,
     parseModelAsset,
     updateModelAssetRuntime
 } from '../assets/ModelAssetLoader.js';
+import { createGaussianSplatRenderer } from '../assets/GaussianSplatSupport.js';
 import { hydrateMarkdownView, isMarkdownFile, renderMarkdown } from './MarkdownRenderer.js';
 import { openOutboundLink } from './OutboundLinks.js';
 import { appendIconLabel, renderIconValue } from './icons/GridIcon.js';
@@ -60,6 +63,7 @@ import {
     getModelOrientationCorrection,
     getPortableModelUpAxis,
     is3DModelType,
+    isGaussianSplatType,
     isGifType,
     isLoopableAnimationType,
     normalizeAnimationSpeed,
@@ -3660,17 +3664,21 @@ export class WorldInteractions {
                 const stats = collectGeometryStats(target.mesh);
                 sum.triangles += stats.triangles;
                 sum.vertices += stats.vertices;
+                sum.splats += stats.splats;
                 sum.meshes += stats.meshes;
                 sum.objects += stats.objects;
                 sum.truncated ||= stats.truncated;
                 return sum;
-            }, { triangles: 0, vertices: 0, meshes: 0, objects: 0, truncated: false });
+            }, { triangles: 0, vertices: 0, splats: 0, meshes: 0, objects: 0, truncated: false });
             if (totals.objects > 0) {
                 const geometry = document.createElement('div');
                 geometry.textContent =
                     `${totals.truncated ? '≈ ' : ''}${formatGeometryCount(totals.triangles)} triangles · ` +
                     `${formatGeometryCount(totals.vertices)} vertices · ` +
-                    `${formatGeometryCount(totals.meshes)} mesh${totals.meshes === 1 ? '' : 'es'}`;
+                    `${formatGeometryCount(totals.meshes)} mesh${totals.meshes === 1 ? '' : 'es'}` +
+                    (totals.splats > 0
+                        ? ` · ${formatGeometryCount(totals.splats)} splats`
+                        : '');
                 if (totals.truncated) {
                     geometry.title = 'Approximate partial count: at least one object exceeded the geometry scan limit';
                 }
@@ -5305,15 +5313,15 @@ export class WorldInteractions {
             addRow('Dbl-click', select);
         }
 
-        // Show model: imported 3D model files can swap between the actual
-        // model and the placeholder icon (FileEntity sets data.showModel).
+        // Imported models and Gaussian splats can swap between the actual
+        // asset and the placeholder icon (FileEntity sets data.showModel).
         if (entity.data.showModel !== undefined) {
             const modelBox = document.createElement('input');
             modelBox.type = 'checkbox';
             modelBox.checked = entity.data.showModel !== false;
             modelBox.disabled = !canModify;
             modelBox.style.cursor = 'pointer';
-            modelBox.title = 'Show the imported 3D model instead of the placeholder icon';
+            modelBox.title = 'Show the imported 3D asset instead of the placeholder icon';
             modelBox.addEventListener('change', () => {
                 undoableProperty('show model', ['showModel'], () => {
                     entity.data.showModel = modelBox.checked;
@@ -5689,6 +5697,9 @@ export class WorldInteractions {
                     : formatGeometryCount(stats.meshes)],
                 ['Materials', formatGeometryCount(stats.materials)]
             ];
+            if (stats.splats > 0) {
+                rows.splice(2, 0, ['Splats', `${partial}${formatGeometryCount(stats.splats)}`]);
+            }
             if (stats.textures > 0) {
                 rows.push(['Textures', textureBytes
                     ? `${formatGeometryCount(stats.textures)} (~${textureBytes})`
@@ -5853,7 +5864,7 @@ export class WorldInteractions {
         if (mime.startsWith('audio/')) return 'grid:music';
         if (mime === 'application/pdf') return 'grid:filePdf';
         if (mime.includes('zip') || mime.includes('tar') || mime.includes('rar')) return 'grid:fileZip';
-        if (this._describeKind(entity).startsWith('3D model')) return 'grid:model';
+        if (is3DModelType(mime, entity.data.name || '')) return 'grid:model';
         if (mime.startsWith('text/') || mime === 'application/json') return 'grid:document';
         return 'grid:file';
     }
@@ -5870,7 +5881,10 @@ export class WorldInteractions {
         const ext = name.includes('.') ? name.split('.').pop().toUpperCase() : '';
         const extLabel = ext && ext.length <= 5 ? `${ext} ` : '';
 
-        if (mime.includes('gltf') || ['GLB', 'GLTF', 'OBJ', 'STL', 'PLY', 'FBX'].includes(ext)) {
+        if (isGaussianSplatType(mime, name)) {
+            return `Gaussian splat${ext ? ` (${ext})` : ''}`;
+        }
+        if (is3DModelType(mime, name)) {
             return `3D model${ext ? ` (${ext})` : ''}`;
         }
         if (mime.startsWith('image/')) return `${extLabel}image`;
@@ -6304,7 +6318,7 @@ export class WorldInteractions {
         // stable when an already-open viewer switches between Y-up and Z-up.
         // modelGroup clones were centered during FileEntity preview loading.
         if (!modelGroupClone) {
-            const rawBounds = new THREE.Box3().setFromObject(model);
+            const rawBounds = getModelAssetBounds(model);
             if (!rawBounds.isEmpty()) {
                 model.position.sub(rawBounds.getCenter(new THREE.Vector3()));
             }
@@ -6360,6 +6374,17 @@ export class WorldInteractions {
         renderer.outputColorSpace = THREE.SRGBColorSpace;
 
         const scene = new THREE.Scene();
+        let gaussianRenderer = null;
+        if (getModelAssetComplexity(model).splats > 0) {
+            try {
+                gaussianRenderer = await createGaussianSplatRenderer(renderer);
+                scene.add(gaussianRenderer);
+            } catch (error) {
+                renderer.dispose();
+                if (ownsModel) this._disposeModelViewerObject(model);
+                throw error;
+            }
+        }
         const camera = new THREE.PerspectiveCamera(45, 1, 0.01, 100);
         camera.position.set(0, 0, 3.2);
         scene.add(new THREE.HemisphereLight(0xffffff, 0x24263a, 0.7));
@@ -6403,7 +6428,7 @@ export class WorldInteractions {
         const pivot = new THREE.Group();
         pivot.add(orientation);
         scene.add(pivot);
-        const bounds = new THREE.Box3().setFromObject(orientation);
+        const bounds = getModelAssetBounds(orientation);
         let cameraDistance = 3.2;
         if (!bounds.isEmpty()) {
             const size = bounds.getSize(new THREE.Vector3());
@@ -6480,6 +6505,8 @@ export class WorldInteractions {
             cleaned = true;
             cancelAnimationFrame(frame);
             observer.disconnect();
+            gaussianRenderer?.removeFromParent?.();
+            gaussianRenderer?.dispose?.();
             renderer.dispose();
             if (ownsModel) this._disposeModelViewerObject(model);
         };

@@ -2,10 +2,13 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import * as THREE from 'three';
 
-import CoreScene from '../src/modules/core/scene/index.js';
+import CoreScene, {
+    ensureGaussianSplatRenderer
+} from '../src/modules/core/scene/index.js';
 import {
     buildCameraEffectFragmentShader,
     normalizeCameraEffectConfig,
+    PostProcessInputManager,
     PostProcessManager,
     ResolutionScaledShaderPass
 } from '../src/modules/core/scene/PostProcessManager.js';
@@ -425,6 +428,103 @@ test('scene-aware presets request bounded auxiliary inputs and pass scaling owns
     assert.equal(pass.target.width, 400);
     assert.equal(pass.target.height, 225);
     pass.dispose();
+});
+
+test('auxiliary passes exclude the shared splat renderer and restore it after failures', () => {
+    const scene = new THREE.Scene();
+    const excluded = new THREE.Object3D();
+    excluded.userData.gridPostProcessAuxiliaryExcluded = true;
+    scene.add(excluded);
+    const camera = new THREE.PerspectiveCamera();
+    const renderer = {
+        target: null,
+        seenVisible: [],
+        getRenderTarget() { return this.target; },
+        setRenderTarget(target) { this.target = target; },
+        clear() {},
+        render() {
+            this.seenVisible.push(excluded.visible);
+            throw new Error('synthetic auxiliary render failure');
+        }
+    };
+    const inputs = new PostProcessInputManager(renderer, scene, camera);
+    try {
+        inputs.setRequirements(['depth']);
+        assert.equal(inputs.render(), false);
+        assert.deepEqual(renderer.seenVisible, [false],
+            'the renderer-backed splat draw is not fed an override mesh material');
+        assert.equal(excluded.visible, true,
+            'the main composited color pass sees splats after the auxiliary failure');
+        assert.equal(scene.overrideMaterial, null);
+        assert.equal(renderer.target, null);
+    } finally {
+        inputs.destroy();
+    }
+});
+
+test('the shared Gaussian renderer initializes lazily and coalesces concurrent callers', async () => {
+    const scene = new THREE.Scene();
+    const renderer = { name: 'live-renderer' };
+    const sceneModule = {
+        scene,
+        renderer,
+        gaussianSplatRenderer: null,
+        _gaussianSplatRendererPromise: null,
+        _gaussianSplatRendererGeneration: 1
+    };
+    let factoryCalls = 0;
+    let releaseFactory;
+    const factory = async (receivedRenderer) => {
+        factoryCalls++;
+        assert.equal(receivedRenderer, renderer);
+        await new Promise((resolve) => { releaseFactory = resolve; });
+        return new THREE.Object3D();
+    };
+
+    assert.equal(factoryCalls, 0, 'ordinary scene setup does not initialize Spark');
+    const first = ensureGaussianSplatRenderer(sceneModule, factory);
+    const second = ensureGaussianSplatRenderer(sceneModule, factory);
+    await Promise.resolve();
+    assert.equal(factoryCalls, 1);
+    releaseFactory();
+    const [shared, concurrent] = await Promise.all([first, second]);
+
+    assert.equal(shared, concurrent);
+    assert.equal(sceneModule.gaussianSplatRenderer, shared);
+    assert.equal(shared.parent, scene);
+    assert.equal(shared.name, 'grid-gaussian-splat-renderer');
+    assert.equal(shared.userData.gridPostProcessAuxiliaryExcluded, true);
+    assert.equal(await ensureGaussianSplatRenderer(sceneModule, factory), shared);
+    assert.equal(factoryCalls, 1);
+});
+
+test('a Gaussian renderer finishing after scene replacement is disposed instead of attached', async () => {
+    const oldScene = new THREE.Scene();
+    const sceneModule = {
+        scene: oldScene,
+        renderer: {},
+        gaussianSplatRenderer: null,
+        _gaussianSplatRendererPromise: null,
+        _gaussianSplatRendererGeneration: 1
+    };
+    let disposed = 0;
+    let releaseFactory;
+    const pending = ensureGaussianSplatRenderer(sceneModule, async () => {
+        await new Promise((resolve) => { releaseFactory = resolve; });
+        const shared = new THREE.Object3D();
+        shared.dispose = () => { disposed++; };
+        return shared;
+    });
+    await Promise.resolve();
+    sceneModule._gaussianSplatRendererGeneration++;
+    sceneModule.scene = new THREE.Scene();
+    sceneModule.renderer = {};
+    releaseFactory();
+
+    assert.equal(await pending, null);
+    assert.equal(disposed, 1);
+    assert.equal(oldScene.children.length, 0);
+    assert.equal(sceneModule.gaussianSplatRenderer, null);
 });
 
 test('explicit color-pass fusion reduces draw calls without requiring custom-shader consent', () => {
