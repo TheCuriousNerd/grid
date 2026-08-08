@@ -358,6 +358,34 @@ test('network tabs support standard arrow, Home, and End keyboard navigation', (
     assert.equal(prevented, 4);
 });
 
+test('diagnostics tabs translate the mouse wheel into horizontal scrolling', (t) => {
+    const { document, panel } = createHarness(t);
+    const root = document.createElement('div');
+    root._diag = { tab: 'overview' };
+    const strip = panel.diagnostics._buildTabStrip(root, {
+        connection: { peerCount: 0 },
+        log: []
+    });
+    strip.clientWidth = 200;
+    strip.scrollWidth = 600;
+    strip.scrollLeft = 0;
+
+    let prevented = 0;
+    let stopped = 0;
+    strip.listeners.get('wheel')[0]({
+        deltaX: 0,
+        deltaY: 80,
+        deltaMode: 0,
+        preventDefault() { prevented += 1; },
+        stopPropagation() { stopped += 1; }
+    });
+
+    assert.equal(strip.getAttribute('data-grid-tab-strip'), 'true');
+    assert.equal(strip.scrollLeft, 80);
+    assert.equal(prevented, 1);
+    assert.equal(stopped, 1);
+});
+
 test('Connections tab reports direct connection errors without leaving controls disabled', async (t) => {
     const { panel } = createHarness(t, {
         async connectDirectPeer() {
