@@ -4940,6 +4940,53 @@ test('Space Grid runs an authored floor shader on the borrowed surface and resto
     }
 });
 
+test('Space Grid applies blend and depth without requiring authored GLSL or shader consent', async () => {
+    const manager = new ShaderAssetManager({
+        compiler: async (asset) => compileShaderAssetPlan(asset)
+    });
+    const harness = createGridFloorSceneHarness({ shaderManager: manager });
+    const definition = createSpaceGridComponentDefinition();
+    const component = {
+        id: 'space-grid-presentation-only',
+        type: definition.type,
+        version: definition.version,
+        enabled: true,
+        properties: {
+            ...definition.defaultProperties,
+            shader: floorShaderAsset({
+                vertexBody: '',
+                fragmentBody: '',
+                blend: 'additive',
+                depth: false
+            })
+        }
+    };
+    const material = harness.materials.texture;
+    const inherited = material.onBeforeCompile;
+    const runtime = new SpaceGridComponentRuntime(
+        gridFloorContext(component, harness, { allowCustomShaders: false })
+    );
+    try {
+        assert.equal(await runtime.start(), true);
+        assert.equal(runtime.shaderBlocked, false,
+            'safe material presentation does not require custom GLSL consent');
+        assert.notEqual(material.onBeforeCompile, inherited);
+        assert.equal(material.transparent, true);
+        assert.equal(material.blending, THREE.AdditiveBlending);
+        assert.equal(material.depthTest, false);
+        assert.equal(material.depthWrite, false);
+        assert.equal(harness.state.surfaceVisible, true);
+
+        const shader = floorSurfaceShader();
+        material.onBeforeCompile(shader, null);
+        assert.doesNotMatch(shader.fragmentShader, /outgoingLight \*=/);
+    } finally {
+        runtime.destroy();
+        manager.destroy();
+        harness.dispose();
+    }
+});
+
 test('Space Grid leaves a blocked floor shader uncompiled and honors its hidden fallback', async () => {
     const manager = new ShaderAssetManager({
         compiler: async (asset) => compileShaderAssetPlan(asset)
