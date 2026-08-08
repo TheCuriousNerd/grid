@@ -1074,10 +1074,7 @@ export class StorageManager {
             blockedUsers: [],
             // Last-known display identity per public key, so people who are
             // offline are still named rather than shown as a raw key.
-            knownPeers: [],
-            // Public Grid servers this profile has explicitly trusted, pinned
-            // by server identity key rather than address.
-            trustedServers: []
+            knownPeers: []
         };
     }
 

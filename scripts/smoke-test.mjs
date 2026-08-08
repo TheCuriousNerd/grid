@@ -6,6 +6,8 @@ import { WebSocket } from 'ws';
 import { startServer } from '../server/server.js';
 
 const ASSERT_TIMEOUT_MS = 8000;
+const SMOKE_PUBLIC_KEY_A = `04${'a'.repeat(128)}`;
+const SMOKE_PUBLIC_KEY_B = `04${'b'.repeat(128)}`;
 
 function assert(condition, message) {
     if (!condition) {
@@ -112,8 +114,8 @@ async function main() {
         serverRef = server;
 
         const url = `ws://localhost:${port}`;
-        alice = new TestClient('Smoke Alice', 'smoke-public-key-a', url);
-        bob = new TestClient('Smoke Bob', 'smoke-public-key-b', url);
+        alice = new TestClient('Smoke Alice', SMOKE_PUBLIC_KEY_A, url);
+        bob = new TestClient('Smoke Bob', SMOKE_PUBLIC_KEY_B, url);
 
         const aliceWelcome = await alice.connect();
         const bobWelcome = await bob.connect();
@@ -123,10 +125,10 @@ async function main() {
 
         await alice.waitFor((msg) =>
             msg.type === 'peer-joined' &&
-            msg.payload?.publicKey === 'smoke-public-key-b'
+            msg.payload?.publicKey === SMOKE_PUBLIC_KEY_B
         );
 
-        const bobSawAlice = bobWelcome.payload.peers.some((peer) => peer.publicKey === 'smoke-public-key-a');
+        const bobSawAlice = bobWelcome.payload.peers.some((peer) => peer.publicKey === SMOKE_PUBLIC_KEY_A);
         assert(bobSawAlice, 'Bob did not receive Alice in initial peer list');
 
         // Clock-domain smoke check. Every client attached to this server must
@@ -168,7 +170,7 @@ async function main() {
             targetId: bob.id,
             data: {
                 type: 'permission-update',
-                ownerPublicKey: 'smoke-public-key-a',
+                ownerPublicKey: SMOKE_PUBLIC_KEY_A,
                 layerId: 0,
                 level: 1
             }

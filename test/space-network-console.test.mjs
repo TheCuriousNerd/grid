@@ -440,8 +440,9 @@ test('network clock samples reset instead of blending when the server clock id c
     assert.equal(manager.getNetworkClockId(), null);
 });
 
-test('server identify challenges bind the advertised profile to a signed nonce', async () => {
+test('server identify challenges bind the advertised profile to a signed nonce and server route', async () => {
     const challenge = 'ab'.repeat(32);
+    const serverPublicKey = `04${'c'.repeat(128)}`;
     let signedData = null;
     let identifyMessage = null;
     const manager = new NetworkManager({
@@ -473,7 +474,7 @@ test('server identify challenges bind the advertised profile to a signed nonce',
 
     await manager._handleMessage({
         type: 'identify-challenge',
-        payload: { challenge }
+        payload: { challenge, serverPublicKey }
     });
 
     // The stamp lets a server on the far side of the mesh — which relays this
@@ -484,6 +485,7 @@ test('server identify challenges bind the advertised profile to a signed nonce',
         type: 'identify',
         challenge,
         at: undefined,
+        serverPublicKey,
         payload: {
             name: 'Alice',
             status: 'Online',

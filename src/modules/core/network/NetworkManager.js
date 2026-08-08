@@ -2,12 +2,10 @@ import { isStandaloneRuntime, resolveServerEndpoint } from '../../../core/server
 import { NetworkPanel } from '../ui/NetworkPanel.js';
 import {
     TRUST_STATES,
-    buildServerPin,
     evaluateServerTrust,
     findServerPin,
     isAutomaticTrustState,
-    isHardStopTrustState,
-    updateServerPin
+    isHardStopTrustState
 } from './PublicServerTrust.js';
 
 // An ownership claim has a bounded validity, so a server this profile owns
@@ -279,13 +277,10 @@ export class NetworkManager {
         // Load trusted public servers
         await this._loadTrustedServers();
 
-        // Keep the machine-level listener's block list in step with this
-        // profile's, so blocking someone also stops their server calling in.
-        // Registered through grid.modules.on so a hot reload owns it.
-        this.grid.modules?.on?.('friends:changed', () => {
-            void this.syncBlockedServerOwners();
-        });
-        void this.syncBlockedServerOwners();
+        // Public server trust is machine-wide because the link and inbound
+        // listener are machine-wide. Profile blocks still govern this
+        // profile's outbound decision; they do not overwrite global listener
+        // policy when another local profile loads.
 
         // Re-sign this profile's own server claim if it is near expiry.
         void this.refreshOwnedServerClaim();
@@ -463,7 +458,7 @@ export class NetworkManager {
         };
     }
 
-    async _identify(challenge = null) {
+    async _identify(challenge = null, serverPublicKey = null) {
         const currentUser = this.users?.api?.getCurrentUser?.() || { name: 'Unknown', status: 'Online' };
         const publicKey = this.crypto?.api?.getPublicKey?.() || null;
         const payload = {
@@ -482,6 +477,12 @@ export class NetworkManager {
                 // instead. The local server checks the challenge and ignores
                 // this stamp.
                 at: Date.now(),
+                // Bind a profile proof to the server that issued the challenge.
+                // A different authenticated public server cannot replay it to
+                // claim this user is routed through its own link.
+                serverPublicKey: /^04[0-9a-f]{128}$/i.test(String(serverPublicKey || ''))
+                    ? String(serverPublicKey).toLowerCase()
+                    : null,
                 payload
             });
         }
@@ -506,14 +507,14 @@ export class NetworkManager {
         // Keep re-proving against the same nonce. The challenge binds the proof
         // to this connection and does not go stale; what ages is the signed
         // timestamp the rest of the mesh checks.
-        if (proof) this._scheduleIdentifyRefresh(normalizedChallenge);
+        if (proof) this._scheduleIdentifyRefresh(normalizedChallenge, serverPublicKey);
     }
 
-    _scheduleIdentifyRefresh(challenge) {
+    _scheduleIdentifyRefresh(challenge, serverPublicKey = null) {
         clearTimeout(this._identifyRefreshTimer);
         this._identifyRefreshTimer = setTimeout(() => {
             this._identifyRefreshTimer = null;
-            this._identify(challenge).catch((error) => {
+            this._identify(challenge, serverPublicKey).catch((error) => {
                 console.warn('[Network] Could not refresh profile proof:', error);
             });
         }, IDENTIFY_REFRESH_MS);
@@ -788,7 +789,7 @@ export class NetworkManager {
                 // a frame on the wire. Cancelling it here instead would leave
                 // the socket permanently silent if signing rejects or hangs.
                 try {
-                    await this._identify(challenge);
+                    await this._identify(challenge, msg.payload?.serverPublicKey ?? null);
                 } catch (error) {
                     console.warn('[Network] Could not prove profile identity:', error);
                     await this._identify();
@@ -1398,7 +1399,10 @@ export class NetworkManager {
             return { ...pending, connected: false, closed: true };
         }
 
-        if (isAutomaticTrustState(decision.state)) {
+        if (result.invited === true || isAutomaticTrustState(decision.state)) {
+            // A fingerprint-bound one-time invite is already an explicit trust
+            // decision. Complete immediately; offering Cancel after the remote
+            // server consumed the token would be fake reversibility.
             const completed = await this.completePublicConnection(result.pending, true);
             return { ...pending, ...completed };
         }
@@ -1409,15 +1413,22 @@ export class NetworkManager {
     // Resolve a held connection. Accepting also records the pin that turns
     // this server into a "previously trusted" one next time.
     async completePublicConnection(pending, accept, { label = null } = {}) {
+        const currentUser = this.users?.api?.getCurrentUser?.() || null;
         const result = await this._postLocalApi('/api/network/public-connect/complete', {
-            pending, accept: accept === true
+            pending,
+            accept: accept === true,
+            authorizedByPublicKey: this.crypto?.api?.getPublicKey?.() ?? null,
+            authorizedByName: currentUser?.name ?? null
         }, { failure: 'Could not reach the local Grid server' });
 
         if (accept === true && result.connected && result.summary?.serverPublicKey) {
-            await this._rememberTrustedServer(result.summary, {
-                address: result.target ?? null,
-                label
-            });
+            if (Array.isArray(result.trustedServers)) {
+                this.trustedServers = result.trustedServers;
+                this._emit('trusted-servers-changed', {
+                    serverPublicKey: result.summary.serverPublicKey,
+                    removed: false
+                });
+            }
             this._logDiagnostic('public-connect', {
                 message: `Connected to ${result.target || 'a public Grid server'}`,
                 peerId: result.peerId || null
@@ -1459,72 +1470,27 @@ export class NetworkManager {
         return this.trustedServers.find((entry) => entry.serverPublicKey === serverPublicKey) || null;
     }
 
-    // Forgetting a server is the "revoke trust" action, and trust runs in both
-    // directions: the profile's pin decides whether WE reconnect without
-    // asking, and the machine's allow-list decides whether THEY may call in.
-    // Clearing only the pin would leave a forgotten server able to reconnect
-    // inbound indefinitely.
+    // Public server pins live on the machine, not in one profile's settings:
+    // one accepted server link is shared by every renderer attached here.
     async forgetTrustedServer(serverPublicKey) {
-        const before = this.trustedServers.length;
-        this.trustedServers = this.trustedServers.filter(
-            (entry) => entry.serverPublicKey !== serverPublicKey);
-        if (this.trustedServers.length === before) return false;
-        await this._saveTrustedServers();
-        try {
-            await this._postLocalApi('/api/server-identity/trust', {
-                disallowServers: [serverPublicKey]
-            }, { failure: 'Could not withdraw that server\'s access' });
-        } catch {
-            // A renderer that is not the host machine cannot change machine
-            // state; its own pin is still gone, which is what it controls.
-        }
+        const result = await this._postLocalApi('/api/server-identity/trust', {
+            disallowServers: [serverPublicKey]
+        }, { failure: 'Could not revoke that server\'s machine-wide trust' });
+        this.trustedServers = Array.isArray(result?.trust?.trustedServers)
+            ? result.trust.trustedServers
+            : this.trustedServers.filter((entry) => entry.serverPublicKey !== serverPublicKey);
         this._emit('trusted-servers-changed', { serverPublicKey, removed: true });
         return true;
     }
 
-    async _rememberTrustedServer(summary, { address = null, label = null } = {}) {
-        const existing = findServerPin(this.trustedServers, summary);
-        const pin = existing
-            ? {
-                // A rotation moves the pin onto the key the server presents
-                // now, so the old entry does not linger as a second record of
-                // the same server.
-                ...updateServerPin(existing, summary, { address }),
-                serverPublicKey: summary.serverPublicKey
-            }
-            : buildServerPin(summary, { address, label });
-        const previousKey = existing?.serverPublicKey ?? null;
-        this.trustedServers = [
-            pin,
-            ...this.trustedServers.filter((entry) => entry.serverPublicKey !== pin.serverPublicKey
-                && entry.serverPublicKey !== previousKey)
-        ].slice(0, 50);
-        await this._saveTrustedServers();
-        this._emit('trusted-servers-changed', { serverPublicKey: pin.serverPublicKey, removed: false });
-        return pin;
-    }
-
-    async _saveTrustedServers() {
-        const storage = this.grid.modules.get('core.storage');
-        if (!storage?.api?.setUserSetting) return;
-        try {
-            await storage.api.setUserSetting('trustedServers', this.trustedServers);
-        } catch (error) {
-            console.error('[Network] Failed to save trusted servers:', error);
-        }
-    }
-
     async _loadTrustedServers() {
-        const storage = this.grid.modules.get('core.storage');
-        if (!storage?.api?.getUserSettings) return;
         try {
-            const settings = await storage.api.getUserSettings();
-            if (Array.isArray(settings.trustedServers)) {
-                this.trustedServers = settings.trustedServers.filter(
-                    (entry) => typeof entry?.serverPublicKey === 'string');
-            }
+            const identity = await this.getServerIdentity();
+            this.trustedServers = Array.isArray(identity?.trustedServers)
+                ? identity.trustedServers
+                : [];
         } catch (error) {
-            console.error('[Network] Failed to load trusted servers:', error);
+            console.error('[Network] Failed to load machine-wide trusted servers:', error);
         }
     }
 
@@ -1541,6 +1507,12 @@ export class NetworkManager {
         });
     }
 
+    async recoverServerIdentity(confirm) {
+        return await this._postLocalApi('/api/server-identity/recover', { confirm }, {
+            failure: 'Could not recover this server identity'
+        });
+    }
+
     // Every ownership operation needs a signing identity; without one the
     // failure should name the cause rather than surface as a TypeError from
     // whichever call happened to reach for `sign` first.
@@ -1550,6 +1522,18 @@ export class NetworkManager {
             throw new Error('Unlock a profile before changing server ownership');
         }
         return api;
+    }
+
+
+    _requireFullOwnershipProfile() {
+        const session = this.grid.profileManager?.getSession?.()
+            ?? globalThis.window?.gridProfileSession
+            ?? null;
+        if (session?.isGuest === true) {
+            throw new Error(
+                'Turn this guest into a Full Profile before owning or changing a public Grid server');
+        }
+        return this._requireSigningProfile();
     }
 
     async _signOwnershipRequest(action, body = null) {
@@ -1569,7 +1553,7 @@ export class NetworkManager {
     }
 
     async claimServer({ validityMs = 90 * 24 * 60 * 60 * 1000 } = {}) {
-        const crypto = this._requireSigningProfile();
+        const crypto = this._requireFullOwnershipProfile();
         const identity = await this.getServerIdentity();
         const ownerPublicKey = crypto.getPublicKey();
         const existing = identity.claim?.claim;
@@ -1592,6 +1576,7 @@ export class NetworkManager {
     }
 
     async revokeServerClaim() {
+        this._requireFullOwnershipProfile();
         const identity = await this.getServerIdentity();
         const claim = identity.claim?.claim;
         if (!claim) throw new Error('This server has no ownership claim to revoke');
@@ -1613,6 +1598,7 @@ export class NetworkManager {
     }
 
     async transferServerOwnership(toOwnerPublicKey) {
+        this._requireFullOwnershipProfile();
         if (!/^04[0-9a-f]{128}$/i.test(String(toOwnerPublicKey || ''))) {
             throw new Error('Enter the new owner\'s full profile public key');
         }
@@ -1638,6 +1624,7 @@ export class NetworkManager {
     }
 
     async acceptServerOwnership({ validityMs = 90 * 24 * 60 * 60 * 1000 } = {}) {
+        this._requireFullOwnershipProfile();
         const identity = await this.getServerIdentity();
         const pending = identity.pendingTransfer?.transfer;
         if (!pending) throw new Error('This server has no pending ownership transfer');
@@ -1664,20 +1651,50 @@ export class NetworkManager {
         }, { failure: 'Could not accept the ownership transfer' });
     }
 
+
+    async cancelServerOwnershipTransfer() {
+        this._requireFullOwnershipProfile();
+        const identity = await this.getServerIdentity();
+        const transfer = identity.pendingTransfer?.transfer;
+        if (!transfer) throw new Error('This server has no pending ownership transfer');
+        const requestProof = await this._signOwnershipRequest('transfer-cancel', {
+            transferHash: await this._sha256Hex(JSON.stringify({
+                type: 'grid-server-ownership-transfer-v1',
+                serverPublicKey: transfer.serverPublicKey,
+                fromOwnerPublicKey: transfer.fromOwnerPublicKey,
+                toOwnerPublicKey: transfer.toOwnerPublicKey,
+                generation: transfer.generation,
+                at: transfer.at
+            }))
+        });
+        return await this._postLocalApi('/api/server-identity/transfer-cancel', {
+            requestProof
+        }, { failure: 'Could not cancel the ownership transfer' });
+    }
+
     async rotateServerIdentity() {
+        this._requireFullOwnershipProfile();
         const requestProof = await this._signOwnershipRequest('rotate');
         const result = await this._postLocalApi('/api/server-identity/rotate', { requestProof }, {
             failure: 'Could not rotate this server\'s identity'
         });
         // The old claim named the retired key, so the owner immediately signs
-        // a fresh one — otherwise the server would advertise as unclaimed.
-        await this.claimServer().catch(() => {});
+        // a fresh one. Do not hide this failure: the identity has changed and
+        // the operator must know if the server is now advertising unclaimed.
+        try {
+            await this.claimServer();
+        } catch (error) {
+            throw new Error(
+                `Server identity rotated, but the new ownership claim failed: ${error.message}. `
+                + 'Open This Grid server and claim it again before sharing it.'
+            );
+        }
         return result;
     }
 
-    async resetServerIdentity() {
+    async resetServerIdentity(confirm) {
         return await this._postLocalApi('/api/server-identity/reset', {
-            confirm: 'reset-server-identity'
+            confirm
         }, { failure: 'Could not reset this server\'s identity' });
     }
 
@@ -1742,24 +1759,6 @@ export class NetworkManager {
         } catch {
             // A non-host renderer cannot sign for this machine, and should
             // not nag about it.
-            return null;
-        }
-    }
-
-    async syncBlockedServerOwners() {
-        if (this._destroyed) return null;
-        const blocked = this.users?.api?.getBlockedUsers?.() || [];
-        const keys = blocked.filter((key) => /^04[0-9a-f]{128}$/i.test(String(key || '')));
-        // Always push, including an empty list. Skipping the empty case meant
-        // that unblocking someone after a restart never reached the server:
-        // the block list is durable there, but the "have we pushed yet" flag
-        // lives on this instance, so a fresh manager would decide it had
-        // nothing to say and leave a stale block in place forever.
-        try {
-            return await this._postLocalApi('/api/server-identity/trust', {
-                blockedOwners: keys.map((key) => key.toLowerCase())
-            }, { failure: 'Could not update the server block list' });
-        } catch {
             return null;
         }
     }

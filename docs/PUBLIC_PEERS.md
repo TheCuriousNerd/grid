@@ -52,7 +52,7 @@ more. The answer is one of six states, computed in
 | State | Meaning | Behavior |
 |---|---|---|
 | `verified-friend` | Valid claim, owner key is a current friend | Connects without a prompt |
-| `previously-trusted` | Server identity is pinned from an earlier accepted connection | Connects without a prompt |
+| `previously-trusted` | Server identity is pinned by this Grid installation from an earlier accepted connection | Connects without a prompt |
 | `unclaimed` | No claim, an expired claim, or a claim by a non-friend | Requires explicit fingerprint confirmation, or a pairing invite |
 | `ownership-changed` | A pinned server changed owner, dropped its owner, or presented an older generation | Hard stop; forget the saved server first |
 | `invalid-claim` | A claim whose signatures do not verify | Refused |
@@ -276,11 +276,12 @@ valid address and guessing would connect to the wrong machine.
 | Event | Behavior |
 |---|---|
 | **Claim** | Only one profile owns a server. A second profile claiming an owned server is refused with 409. |
+| **Guest profile** | A passwordless Guest cannot claim, transfer, revoke, or rotate a public server identity. Upgrade it to a Full Profile first so ownership rests on a secret-protected signing key. |
 | **Refresh** | The owner re-signs at the same generation. Claims have a bounded validity, so Grid renews this profile's own claim automatically when the profile unlocks and the claim is within the last third of its window (at least a fortnight out). Without that, a server would silently drop from friend-verified to unrecognized on a timer. "Renew claim" in Settings forces it early. |
 | **Transfer** | The current owner signs a transfer to a named profile; the recipient accepts with a fresh claim at generation + 1. A third party cannot accept. |
 | **Revoke** | The owner signs a revocation. The server stops publishing the claim and advertises as revoked. |
 | **Key rotation** | The old key signs the handover, forming a chain a pinned client can follow link by link (max 8 links). The pre-rotation claim named the old key, so it is withdrawn and the owner immediately signs a fresh one. |
-| **Destructive recovery** | Requires an explicit confirmation phrase, replaces the identity key, discards every claim and the rotation chain, and disconnects every authenticated peer. Peers must see a brand-new, untrusted server — nothing chains old to new. |
+| **Destructive recovery** | Requires typing `RESET <short fingerprint>`, replaces the identity key, discards every claim, invite, rotation, saved server, block, and callback permission, and disconnects every authenticated peer. Peers must see a brand-new, untrusted server — nothing chains old to new. |
 | **Owner profile deleted** | No other local profile is promoted. The server keeps advertising the claim until it expires; recovery is the way out. |
 | **Friend removed** | The claim stays cryptographically valid but loses friend-verified status. A pinned server stays connectable; an unpinned one now needs confirmation. |
 | **Owner blocked** | New connections are refused and live links are dropped on both the connecting and the listening side. |
@@ -295,12 +296,18 @@ grid://connect?host=203.0.113.20&port=4312&key=<fingerprint>&token=<one-time-tok
 
 The receiver stores only `sha256(token)`; the plaintext token exists in exactly
 one HTTP response and is never persisted. Invites are single-use, expire after
-15 minutes, and are capped at 32 outstanding. The `key` parameter is checked
-against the server's real fingerprint before admission, so an invite pasted for
-the wrong host fails rather than pairing you with whoever answered.
+15 minutes, and are capped at 32 outstanding. The dialer checks the `key`
+parameter against the authenticated server identity **before the token is sent**,
+so a wrong or hijacked host never learns the bearer secret. A valid invite is
+already an explicit trust decision: Grid completes and saves the connection
+without showing a second, misleading Cancel step after the token was redeemed.
 
-Address history and trust records are stored separately: forgetting an address
-does not revoke trust, and revoking trust does not silently keep the address.
+Trusted public servers and their address history are machine-wide because the
+server-to-server mesh link and inbound callback permission are machine-wide.
+Every local profile sees the same saved-server list. A profile's friends and
+blocks still affect its outbound trust decision, but loading another profile
+never overwrites the listener's machine policy. Revoking a saved server removes
+both its automatic outbound trust and its standing permission to call back.
 
 ## Exposing a server (operator guide)
 

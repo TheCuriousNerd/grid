@@ -85,6 +85,7 @@ const REDIAL_MIN_INTERVAL_MS = 15_000;
 // Post-admission flood brake, coarse on purpose: legitimate mesh traffic is
 // roster churn plus targeted transfers, not thousands of frames a second.
 const PUBLIC_SOCKET_MAX_MESSAGES_PER_SECOND = 300;
+const PUBLIC_SOCKET_MAX_BYTES_PER_SECOND = 4 * 1024 * 1024;
 
 const NONCE_BYTES = 32;
 const HEX_64 = /^[0-9a-f]{64}$/;
@@ -347,6 +348,8 @@ export class PublicMeshManager {
         this.listenerWss = null;
         this.listenerConfig = { enabled: false, port: null };
         this.listenerFingerprint = null; // sha256 of our own leaf cert (hex)
+        this.listenerMaterial = null; // in-memory key/cert for transactional restore
+        this.lastError = null;
         this.pendingAdmissions = new Map(); // token -> { ws, summary, endpoint, expiresAt, timer }
         this.authenticatedByKey = new Map(); // serverPublicKey -> ws
         this.ownerByServerKey = new Map(); // serverPublicKey -> ownerPublicKey|null
@@ -370,72 +373,165 @@ export class PublicMeshManager {
             enabled: !!this.listener,
             port: this.listener?.address?.()?.port ?? this.listenerConfig.port ?? null,
             tlsFingerprint: this.listenerFingerprint,
-            authenticatedPeers: this.authenticatedByKey.size
+            authenticatedPeers: this.authenticatedByKey.size,
+            error: this.lastError
         };
     }
 
-    // (Re)configure the public listener. `enabled: false` stops it. Errors
-    // throw and leave the listener stopped rather than half-open.
-    //
-    // There is deliberately no "TLS terminates elsewhere" mode: this listener
-    // always holds the certificate, because attesting it is the handshake's
-    // only channel binding (see the header comment).
+    _loadTlsMaterial({ certPath = null, keyPath = null } = {}) {
+        let key;
+        let cert;
+        try {
+            if (certPath || keyPath) {
+                if (!certPath || !keyPath) {
+                    throw new PublicMeshError(
+                        'Public mesh TLS needs both a certificate and a key', 400);
+                }
+                key = fs.readFileSync(keyPath, 'utf-8');
+                cert = fs.readFileSync(certPath, 'utf-8');
+            } else {
+                ({ key, cert } = generateSelfSignedTls(this.identity.dir));
+            }
+            // Parse the pair before disrupting a working listener. This catches
+            // unreadable PEM, mismatched key/certificate, and unsupported keys.
+            tls.createSecureContext({ key, cert, minVersion: 'TLSv1.2' });
+        } catch (error) {
+            if (error instanceof PublicMeshError) throw error;
+            throw new PublicMeshError(`Could not load public mesh TLS: ${error.message}`, 400);
+        }
+        const fingerprint = pemCertificateFingerprint(cert);
+        if (!fingerprint) throw new PublicMeshError('Could not read the public mesh certificate', 500);
+        return { key, cert, fingerprint };
+    }
+
+    async _bindListener(config, material) {
+        const state = { active: false };
+        const server = https.createServer({
+            key: material.key,
+            cert: material.cert,
+            minVersion: 'TLSv1.2'
+        }, this._handleListenerRequest.bind(this));
+        const wss = new WebSocketServer({ noServer: true, maxPayload: MAX_MESH_PAYLOAD_BYTES });
+        server.on('upgrade', (request, socket, head) => {
+            if (!state.active) {
+                socket.destroy();
+                return;
+            }
+            this._handleListenerUpgrade(request, socket, head, wss);
+        });
+        try {
+            await new Promise((resolve, reject) => {
+                const onError = (error) => {
+                    server.off('listening', onListening);
+                    reject(error);
+                };
+                const onListening = () => {
+                    server.off('error', onError);
+                    resolve();
+                };
+                server.once('error', onError);
+                server.once('listening', onListening);
+                server.listen(config.port);
+            });
+        } catch (error) {
+            try { wss.close(); } catch { /* never started */ }
+            try { server.close(); } catch { /* never started */ }
+            throw new PublicMeshError(
+                `Could not bind the public mesh listener: ${error.message}`, 500);
+        }
+        return {
+            server,
+            wss,
+            state,
+            material,
+            fingerprint: material.fingerprint,
+            config: {
+                enabled: true,
+                port: server.address().port,
+                certPath: config.certPath,
+                keyPath: config.keyPath
+            }
+        };
+    }
+
+    _publishListener(bound) {
+        this.listener = bound.server;
+        this.listenerWss = bound.wss;
+        this.listenerFingerprint = bound.fingerprint;
+        this.listenerMaterial = bound.material;
+        this.listenerConfig = bound.config;
+        this.lastError = null;
+        bound.state.active = true;
+        console.log(`[PublicMesh] TLS listener on port ${this.listenerConfig.port}`);
+    }
+
+    // Reconfiguration is transactional. Certificate/key validation happens
+    // before a working listener is touched, and a failed same-port rebind
+    // restores the previous listener rather than persisting an outage.
     async configure({ enabled = false, port = 4312, certPath = null, keyPath = null } = {}) {
         if (this._stopped) return this.status();
-        await this.stopListener();
-        // Re-check after the await: stop() can run while this is suspended,
-        // and binding a fresh listening socket afterwards would outlive the
-        // shutdown that was supposed to have closed everything.
-        if (!enabled || this._stopped) return this.status();
-
+        if (!enabled) {
+            await this.stopListener();
+            this.lastError = null;
+            return this.status();
+        }
         if (!isValidPort(port) && port !== 0) {
             throw new PublicMeshError('Invalid public mesh port', 400);
         }
 
-        let key;
-        let cert;
-        if (certPath || keyPath) {
-            if (!certPath || !keyPath) {
-                throw new PublicMeshError('Public mesh TLS needs both a certificate and a key', 400);
+        const nextConfig = { enabled: true, port, certPath, keyPath };
+        let nextMaterial;
+        try {
+            nextMaterial = this._loadTlsMaterial(nextConfig);
+        } catch (error) {
+            this.lastError = error.message;
+            throw error;
+        }
+        const previous = this.listener ? { ...this.listenerConfig } : null;
+        const previousMaterial = previous ? this.listenerMaterial : null;
+        const samePort = !!previous && port !== 0 && previous.port === port;
+
+        // A different port can bind before the current listener is closed.
+        // Its upgrades remain disabled until it becomes the published listener.
+        if (previous && !samePort) {
+            const candidate = await this._bindListener(nextConfig, nextMaterial);
+            if (this._stopped) {
+                candidate.state.active = true;
+                for (const client of candidate.wss.clients) client.terminate();
+                try { candidate.wss.close(); } catch { /* no clients */ }
+                await new Promise((resolve) => candidate.server.close(() => resolve()));
+                return this.status();
             }
-            key = fs.readFileSync(keyPath, 'utf-8');
-            cert = fs.readFileSync(certPath, 'utf-8');
-        } else {
-            ({ key, cert } = generateSelfSignedTls(this.identity.dir));
-        }
-        this.listenerFingerprint = pemCertificateFingerprint(cert);
-        if (!this.listenerFingerprint) {
-            throw new PublicMeshError('Could not read the public mesh certificate', 500);
-        }
-        const server = https.createServer({ key, cert, minVersion: 'TLSv1.2' },
-            this._handleListenerRequest.bind(this));
-
-        const wss = new WebSocketServer({ noServer: true, maxPayload: MAX_MESH_PAYLOAD_BYTES });
-        server.on('upgrade', (request, socket, head) => {
-            this._handleListenerUpgrade(request, socket, head, wss);
-        });
-
-        await new Promise((resolve, reject) => {
-            const onError = (error) => reject(error);
-            server.once('error', onError);
-            server.listen(port, () => {
-                server.off('error', onError);
-                resolve();
-            });
-        });
-
-        if (this._stopped) {
-            // Shutdown landed while the certificate was being read or
-            // generated. Close what was just bound rather than publishing it.
-            await new Promise((resolve) => { try { server.close(() => resolve()); } catch { resolve(); } });
+            await this.stopListener();
+            this._publishListener(candidate);
             return this.status();
         }
 
-        this.listener = server;
-        this.listenerWss = wss;
-        this.listenerConfig = { enabled: true, port: server.address().port, certPath, keyPath };
-        console.log(`[PublicMesh] TLS listener on port ${this.listenerConfig.port}`);
-        return this.status();
+        if (previous) await this.stopListener();
+        try {
+            const candidate = await this._bindListener(nextConfig, nextMaterial);
+            if (this._stopped) {
+                candidate.state.active = true;
+                try { candidate.wss.close(); } catch { /* no clients */ }
+                await new Promise((resolve) => candidate.server.close(() => resolve()));
+                return this.status();
+            }
+            this._publishListener(candidate);
+            return this.status();
+        } catch (error) {
+            this.lastError = error.message;
+            if (previous && !this._stopped && previousMaterial) {
+                try {
+                    const restored = await this._bindListener(previous, previousMaterial);
+                    this._publishListener(restored);
+                    this.lastError = error.message;
+                } catch (restoreError) {
+                    error.message += `; the previous listener also could not be restored: ${restoreError.message}`;
+                    this.lastError = error.message;
+                }
+            }
+            throw error;
+        }
     }
 
     async stopListener() {
@@ -444,6 +540,7 @@ export class PublicMeshManager {
         this.listener = null;
         this.listenerWss = null;
         this.listenerFingerprint = null;
+        this.listenerMaterial = null;
         this.listenerConfig = { enabled: false, port: null };
         if (!server) return;
 
@@ -708,15 +805,21 @@ export class PublicMeshManager {
         // because LAN membership is already an explicit trust decision.
         let windowStart = Date.now();
         let windowCount = 0;
-        ws.on('message', () => {
+        let windowBytes = 0;
+        ws.on('message', (data) => {
             const now = Date.now();
             if (now - windowStart >= 1000) {
                 windowStart = now;
                 windowCount = 0;
+                windowBytes = 0;
             }
             windowCount += 1;
-            if (windowCount > PUBLIC_SOCKET_MAX_MESSAGES_PER_SECOND) {
-                closeWith(ws, CLOSE_RATE_LIMITED, 'Message rate limit exceeded');
+            windowBytes += Buffer.isBuffer(data)
+                ? data.byteLength
+                : Buffer.byteLength(String(data ?? ''), 'utf-8');
+            if (windowCount > PUBLIC_SOCKET_MAX_MESSAGES_PER_SECOND
+                || windowBytes > PUBLIC_SOCKET_MAX_BYTES_PER_SECOND) {
+                closeWith(ws, CLOSE_RATE_LIMITED, 'Message or byte rate limit exceeded');
             }
         });
 
@@ -777,15 +880,10 @@ export class PublicMeshManager {
                 endpoint,
                 observedTlsFingerprint,
                 webpki,
-                inviteToken
+                inviteToken,
+                expectedFingerprint
             });
 
-            if (expectedFingerprint && result.summary.fingerprint !== expectedFingerprint) {
-                const error = new PublicMeshError(
-                    'The server\'s identity does not match the invite fingerprint', 409);
-                closeWith(ws, CLOSE_AUTH_FAILED, error.message);
-                throw error;
-            }
             if (expectedServerKey && result.summary.serverPublicKey !== expectedServerKey) {
                 const chained = await verifyRotationChain(
                     expectedServerKey,
@@ -923,7 +1021,9 @@ export class PublicMeshManager {
         return error?.message || `Could not connect to ${endpoint.display}`;
     }
 
-    async _runDialHandshake(ws, { endpoint, observedTlsFingerprint, webpki, inviteToken }) {
+    async _runDialHandshake(ws, {
+        endpoint, observedTlsFingerprint, webpki, inviteToken, expectedFingerprint = null
+    }) {
         // One deadline for the whole exchange, matching the listener side.
         const deadline = Date.now() + HANDSHAKE_TIMEOUT_MS;
         const clientNonce = nonceHex();
@@ -980,7 +1080,29 @@ export class PublicMeshManager {
             throw new PublicMeshError('The server failed its identity proof', 502);
         }
 
-        const summary = await evaluateRemoteIdentity(hello.identity ?? null, hello.serverPublicKey);
+        const rawIdentity = hello.identity ?? null;
+        const summary = await evaluateRemoteIdentity(rawIdentity, hello.serverPublicKey);
+
+        // An invite token is a one-use bearer secret. Check the identity named
+        // by the invite before the token appears on the wire. A saved pin may
+        // legitimately name a pre-rotation fingerprint, but only a verified
+        // old-key -> current-key chain can bridge that mismatch.
+        if (expectedFingerprint && summary.fingerprint !== expectedFingerprint) {
+            let followsRotation = false;
+            const rotations = Array.isArray(rawIdentity?.rotations) ? rawIdentity.rotations : [];
+            for (const entry of rotations) {
+                const oldKey = entry?.rotation?.oldServerPublicKey;
+                if (serverKeyFingerprint(oldKey) !== expectedFingerprint) continue;
+                if (await verifyRotationChain(oldKey, summary.serverPublicKey, rotations)) {
+                    followsRotation = true;
+                    break;
+                }
+            }
+            if (!followsRotation) {
+                throw new PublicMeshError(
+                    'The server\'s identity does not match the invite or saved fingerprint', 409);
+            }
+        }
 
         const signature = await this.identity.sign(transcript);
         const join = {
@@ -999,7 +1121,7 @@ export class PublicMeshManager {
 
         return {
             summary,
-            rawIdentity: hello.identity ?? null,
+            rawIdentity,
             // Whether an invite was redeemed is OUR fact, not the peer's. A
             // hostile server could otherwise claim `invited` for a token we
             // never sent and suppress the fingerprint confirmation the user
@@ -1047,7 +1169,10 @@ export class PublicMeshManager {
     }
 
     // Renderer trust policy resolution: admit or drop a held connection.
-    complete(token, accept) {
+    complete(token, accept, {
+        authorizedByPublicKey = null,
+        authorizedByName = null
+    } = {}) {
         const pending = this.pendingAdmissions.get(token);
         if (!pending) {
             throw new PublicMeshError('That connection is no longer waiting; connect again', 410);
@@ -1062,6 +1187,21 @@ export class PublicMeshManager {
             throw new PublicMeshError('The server dropped the connection while it waited; connect again', 410);
         }
         const { result, endpoint } = pending;
+        // Persist the machine-wide trust record before the socket joins the
+        // peer table. A disk failure therefore fails closed instead of telling
+        // the renderer the relationship was saved when it was not.
+        try {
+            this.identity.trustServer(result.summary, {
+                address: endpoint.input,
+                label: result.remote.machineId,
+                authorizedByPublicKey,
+                authorizedByName
+            });
+        } catch (error) {
+            closeWith(pending.ws, CLOSE_REFUSED, 'Could not save this server trust');
+            throw new PublicMeshError(
+                `Could not save this server trust: ${error.message}`, 500);
+        }
         this._admit(pending.ws, {
             serverPublicKey: result.summary.serverPublicKey,
             ownerPublicKey: result.summary.ownerPublicKey,
@@ -1071,10 +1211,8 @@ export class PublicMeshManager {
             address: endpoint.pinnedAddress,
             inbound: false
         });
-        // Trusting a server outbound is also what lets it call back: a mesh
-        // link is symmetric, and a peer whose link drops must be able to
-        // re-establish it from its own side.
-        this.identity.allowServer(result.summary.serverPublicKey, { label: result.remote.machineId });
+        // trustServer also grants the symmetric inbound permission needed
+        // for either side to re-establish a dropped link.
         this.sessionTrust.set(result.summary.serverPublicKey, endpoint.input);
         // _admit already recorded this route, with the ownership a redial
         // has to re-check. Recording it again here without that ownership
@@ -1084,7 +1222,8 @@ export class PublicMeshManager {
             connected: true,
             peerId: `${result.remote.machineId}:${result.remote.port}`,
             target: endpoint.display,
-            summary: result.summary
+            summary: result.summary,
+            trustedServers: this.identity.listTrustedServers()
         };
     }
 

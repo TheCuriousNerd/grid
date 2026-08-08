@@ -23,7 +23,7 @@
         "test:widgets": "node --test test/widget-manager.test.mjs test/fps-counter.test.mjs test/push-to-talk-widget.test.mjs test/mobile-keyboard-widget.test.mjs test/window-launcher-widgets.test.mjs",
         "test:windows": "node --test test/window-manager.test.mjs test/party-window.test.mjs",
         "test:network": "GRID_P2P_NO_UDP=true node --test test/network-panel.test.mjs test/network-mesh-routing.test.mjs test/network-diagnostics.test.mjs test/network-identify-handshake.test.mjs test/mesh-identity-relay.test.mjs test/p2p-mesh-recovery.test.mjs test/space-network-console.test.mjs",
-        "test:public-peers": "GRID_P2P_NO_UDP=true node --test test/peer-endpoints.test.mjs test/server-identity.test.mjs test/public-mesh.test.mjs test/public-server-trust.test.mjs test/public-mesh-routes.test.mjs test/server-claim-refresh.test.mjs test/network-api-binding.test.mjs",
+        "test:public-peers": "GRID_P2P_NO_UDP=true node --test test/peer-endpoints.test.mjs test/server-identity.test.mjs test/public-mesh.test.mjs test/public-server-trust.test.mjs test/public-mesh-routes.test.mjs test/server-claim-refresh.test.mjs test/network-api-binding.test.mjs test/public-peer-hardening.test.mjs",
         "test:help": "node --test test/help-menu.test.mjs",
         "test:icons": "node --test test/grid-icon.test.mjs",
         "test:objects": "node --test test/objects-menu.test.mjs",

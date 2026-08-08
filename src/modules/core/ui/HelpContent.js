@@ -1237,11 +1237,13 @@ const BUILT_IN_HELP_PAGES = [
             path: Grid connects over TLS only, and both servers sign a challenge proving which machine is on
             the other end before anything joins the mesh.</p>
             <p>What you see next depends on who owns that server. A server whose owner is in your friends list
-            connects straight away as <strong>Verified server owned by …</strong>. One you have connected to
-            before is <strong>Previously trusted</strong>. Anything else shows its fingerprint and waits for
-            you to confirm it — or accepts a one-time <code>grid://connect?…</code> invite its operator sends
-            you. If a server you saved changes owner, Grid stops and asks you to forget the saved server
-            first, rather than quietly connecting to someone new at a name you trusted.</p>
+            connects straight away as <strong>Verified server owned by …</strong>. One this Grid installation
+            trusted before is <strong>Previously trusted</strong>. Anything else shows its fingerprint and waits
+            for you to confirm it. A fingerprint-bound one-time <code>grid://connect?…</code> invite is already
+            explicit consent, so it connects and saves automatically after the remote identity matches. Saved
+            server trust and callback permission are machine-wide across local profiles. If a saved server changes
+            owner, Grid stops and asks you to revoke the saved trust first rather than quietly connecting to
+            someone new at a name you trusted.</p>
             <p>Reaching a verified server does not give it or its owner access to your private layers, files,
             or inventory. Layer permissions and file sharing still decide those exactly as they did before.</p>
             <p>To let others reach <em>your</em> Grid, open Cyberdeck → System → <strong>This Grid server</strong>,
