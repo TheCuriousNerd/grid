@@ -1189,15 +1189,18 @@ test('same-ID implementation replacement retargets an existing selection', (t) =
     });
     scene.add(oldHelper);
     interactions.selection.set(original.id, { entity: original, helper: oldHelper });
+    interactions.freeTransform = { entity: null };
 
     harness.state.entities = [replacement];
-    harness.grid.modules.emit('entity:implementation-replaced', {
-        id: replacement.id,
-        type: replacement.type,
-        entity: replacement,
-        previousEntity: original,
-        unavailable: true
-    });
+    assert.doesNotThrow(() => {
+        harness.grid.modules.emit('entity:implementation-replaced', {
+            id: replacement.id,
+            type: replacement.type,
+            entity: replacement,
+            previousEntity: original,
+            unavailable: true
+        });
+    }, 'a cleared free-transform target does not crash implementation replacement');
 
     const selected = interactions.selection.get(original.id);
     assert.equal(selected?.entity, replacement);

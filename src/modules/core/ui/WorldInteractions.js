@@ -482,7 +482,7 @@ export class WorldInteractions {
                     this.selection.delete(id);
                 }
             }
-            if (this.freeTransform?.entity.id === id) this._endFreeTransform();
+            if (this.freeTransform?.entity?.id === id) this._endFreeTransform();
             this._refreshPropertiesWindows(id);
             this._refreshMultiPropertiesWindows(id);
         });

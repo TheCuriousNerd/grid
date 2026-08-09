@@ -3,7 +3,10 @@ import test from 'node:test';
 import * as THREE from 'three';
 
 import entitiesModuleDefinition from '../src/modules/core/entities/index.js';
-import { Entity } from '../src/modules/core/entities/Entity.js';
+import {
+    Entity,
+    setEntityPersistenceTransform
+} from '../src/modules/core/entities/Entity.js';
 import {
     UNAVAILABLE_ENTITY_LIMITS,
     UnavailableEntity,
@@ -190,6 +193,16 @@ test('registration, disable, enable, and unregister reconcile one stable entity 
     assert.equal(harness.events.some(({ event }) => event === 'entity:spawned'), false,
         'same-ID implementation swaps are not world removal/spawn edits');
 
+    const presentationOwner = Symbol('presentation-runtime');
+    setEntityPersistenceTransform(entity, presentationOwner, {
+        position: { x: 7, y: 8, z: 9 },
+        rotation: { x: 0.1, y: 0.2, z: 0.3 },
+        scale: { x: 2, y: 3, z: 4 }
+    });
+    entity.position.set(70, 80, 90);
+    entity.rotation.set(1, 2, 3);
+    entity.scale.set(5, 6, 7);
+
     harness.states.set(owner, 'disabled');
     harness.runtime._queueOwnerTypeAvailability(owner, false, 'provider-disabled');
     await harness.runtime.api.whenTypeReconciliationSettled();
@@ -197,6 +210,10 @@ test('registration, disable, enable, and unregister reconcile one stable entity 
     assert.ok(entity instanceof UnavailableEntity);
     assert.equal(entity.unavailableReason, 'provider-disabled');
     assert.deepEqual(entity.data.providerState, source.providerState);
+    assert.deepEqual(entity.position.toArray(), [7, 8, 9],
+        'provider swaps preserve the authored pose instead of a transient runtime pose');
+    assert.deepEqual(entity.rotation.toArray().slice(0, 3), [0.1, 0.2, 0.3]);
+    assert.deepEqual(entity.scale.toArray(), [2, 3, 4]);
 
     harness.states.set(owner, 'active');
     harness.runtime._queueOwnerTypeAvailability(owner, true, 'provider-enabled');
