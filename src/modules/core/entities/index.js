@@ -1,5 +1,5 @@
 import * as THREE from 'three';
-import { Entity } from './Entity.js';
+import { Entity, getEntityPersistenceTransform } from './Entity.js';
 import { CubeEntity } from './default/CubeEntity.js';
 import { GroupEntity } from './default/GroupEntity.js';
 import { PrimitiveEntity } from './default/PrimitiveEntity.js';
@@ -374,21 +374,22 @@ export default {
 
     _captureEntityState(entity) {
         const data = this._cloneEntityData(entity.data || {});
+        const persistenceTransform = getEntityPersistenceTransform(entity) || entity;
         data.id = entity.id;
         data.position = {
-            x: entity.position?.x ?? 0,
-            y: entity.position?.y ?? 0,
-            z: entity.position?.z ?? 0
+            x: persistenceTransform.position?.x ?? 0,
+            y: persistenceTransform.position?.y ?? 0,
+            z: persistenceTransform.position?.z ?? 0
         };
         data.rotation = {
-            x: entity.rotation?.x ?? 0,
-            y: entity.rotation?.y ?? 0,
-            z: entity.rotation?.z ?? 0
+            x: persistenceTransform.rotation?.x ?? 0,
+            y: persistenceTransform.rotation?.y ?? 0,
+            z: persistenceTransform.rotation?.z ?? 0
         };
         data.scale = {
-            x: entity.scale?.x ?? 1,
-            y: entity.scale?.y ?? 1,
-            z: entity.scale?.z ?? 1
+            x: persistenceTransform.scale?.x ?? 1,
+            y: persistenceTransform.scale?.y ?? 1,
+            z: persistenceTransform.scale?.z ?? 1
         };
         return {
             id: entity.id,
