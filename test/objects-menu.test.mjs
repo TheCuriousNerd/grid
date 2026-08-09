@@ -1113,6 +1113,108 @@ test('disposing object Properties releases the active component editor', (t) => 
     assert.equal(harness.listeners.get('entity:changed')?.size || 0, beforeEntity);
 });
 
+test('unavailable objects expose a safe Info inspector without provider editors', (t) => {
+    const object = {
+        id: 'missing-provider-object',
+        type: 'ext.missing:artifact',
+        data: {
+            owner: 'remote-user',
+            components: [{ id: 'opaque', type: 'ext.missing:behavior' }],
+            providerState: { color: '<not interpreted>' }
+        },
+        position: new THREE.Vector3(1, 2, 3),
+        rotation: new THREE.Euler(),
+        scale: new THREE.Vector3(1, 1, 1),
+        mesh: new THREE.Group(),
+        isUnavailableType: true,
+        unavailableReason: 'unregistered',
+        presentation: { label: 'Preserved artifact' }
+    };
+    const harness = createHarness(t, {
+        entities: [object],
+        activeIds: [object.id]
+    });
+    harness.modulesById.get('core.entities').api.get = (id) =>
+        id === object.id ? object : null;
+    const interactions = new WorldInteractions(harness.grid, harness.windowManager);
+
+    const options = interactions._buildPropertiesOptions(
+        object.id,
+        'Components',
+        { entityId: object.id, tab: 'Components' }
+    );
+    harness.document.body.appendChild(options.content);
+    const tabLabels = options.content.querySelectorAll('button')
+        .map((button) => button.textContent)
+        .filter((label) => ['Properties', 'Access', 'Components', 'Info', 'Data'].includes(label));
+
+    assert.equal(options.title, 'Properties — Unavailable ext.missing:artifact');
+    assert.deepEqual(tabLabels, ['Info', 'Access']);
+    assert.equal(options.content.querySelector('strong')?.textContent,
+        'Object provider unavailable');
+    assert.ok(options.content.querySelectorAll('span').some((span) =>
+        span.textContent.includes('custom rendering, behavior, interactions, and components are paused')));
+    assert.equal(options.content.querySelector('.component-editor'), null);
+    assert.deepEqual(interactions._getMultiPropertyTargets([object.id]), [],
+        'bulk property editors do not expose opaque provider fields either');
+    options.content.remove();
+    options.onDispose();
+});
+
+test('same-ID implementation replacement retargets an existing selection', (t) => {
+    const original = makeEntity('selected-provider-object', 'ext.provider:artifact');
+    original.mesh = new THREE.Mesh(
+        new THREE.BoxGeometry(1, 1, 1),
+        new THREE.MeshBasicMaterial()
+    );
+    const replacement = makeEntity(original.id, original.type);
+    replacement.isUnavailableType = true;
+    replacement.mesh = new THREE.Group();
+    replacement.mesh.add(new THREE.Mesh(
+        new THREE.BoxGeometry(0.5, 0.5, 0.5),
+        new THREE.MeshBasicMaterial()
+    ));
+    const harness = createHarness(t, {
+        entities: [original],
+        activeIds: [original.id]
+    });
+    const scene = new THREE.Scene();
+    harness.modulesById.set('core.scene', { scene });
+    harness.modulesById.get('core.entities').api.get = (id) =>
+        harness.state.entities.find((entity) => entity.id === id) || null;
+    const interactions = new WorldInteractions(harness.grid, harness.windowManager);
+    interactions.init();
+    const oldHelper = new SelectionBoxHelper(original.mesh, 0x44aaff, {
+        entityId: original.id
+    });
+    scene.add(oldHelper);
+    interactions.selection.set(original.id, { entity: original, helper: oldHelper });
+    interactions.freeTransform = { entity: null };
+
+    harness.state.entities = [replacement];
+    assert.doesNotThrow(() => {
+        harness.grid.modules.emit('entity:implementation-replaced', {
+            id: replacement.id,
+            type: replacement.type,
+            entity: replacement,
+            previousEntity: original,
+            unavailable: true
+        });
+    }, 'a cleared free-transform target does not crash implementation replacement');
+
+    const selected = interactions.selection.get(original.id);
+    assert.equal(selected?.entity, replacement);
+    assert.notEqual(selected?.helper, oldHelper);
+    assert.equal(oldHelper.parent, null);
+    assert.equal(selected?.helper?.parent, scene);
+
+    interactions.destroy();
+    original.mesh.geometry.dispose();
+    original.mesh.material.dispose();
+    replacement.mesh.children[0].geometry.dispose();
+    replacement.mesh.children[0].material.dispose();
+});
+
 test('Properties refreshes preserve expanded component editor sections', (t) => {
     const object = makeEntity('refreshing-component-host', 'core:cube', {
         name: 'Refreshing Component Host',

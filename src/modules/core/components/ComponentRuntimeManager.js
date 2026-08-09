@@ -259,6 +259,10 @@ export class ComponentRuntimeManager {
      */
     attachObject(object, { loadedIds = this._loadedEntityIds() } = {}) {
         if (!object?.id || this._destroyed) return null;
+        if (object._deferComponentRuntime === true) {
+            this.detachObject(object.id);
+            return null;
+        }
         const spaces = this.grid.modules.get('core.spaces')?.api;
         if (loadedIds instanceof Set && !loadedIds.has(object.id)) {
             this.detachObject(object.id);

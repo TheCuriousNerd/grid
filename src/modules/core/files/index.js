@@ -305,7 +305,8 @@ export default {
         this._orientationChanged = ({ entity, reason } = {}) => {
             if (entity?.type !== 'core:file') return;
             applyModelOrientationToEntity(entity);
-            if (['pending-layer-membership', 'layer-membership'].includes(reason)) {
+            if (['pending-layer-membership', 'layer-membership', 'implementation-replaced']
+                .includes(reason) && !entity.isUnavailableType) {
                 this._registerMediaPlaybackEntity(entity, { force: true });
             }
         };
