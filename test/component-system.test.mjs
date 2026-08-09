@@ -1809,6 +1809,45 @@ test('an object activates components after its active-space membership is establ
     harness.runtime.destroy();
 });
 
+test('a deferred placeholder cannot start component records through direct reconciliation', async () => {
+    const registry = new ComponentRegistry();
+    let starts = 0;
+    registry.register({
+        type: 'deferred-probe',
+        version: 1,
+        displayName: 'Deferred Probe',
+        targets: ['object'],
+        defaultProperties: {},
+        propertySchema: {},
+        createRuntime() {
+            return { start() { starts++; } };
+        }
+    });
+    const activeIds = new Set(['deferred-object']);
+    const harness = createRuntimeHarness(registry, { activeIds });
+    const object = {
+        id: 'deferred-object',
+        _deferComponentRuntime: true,
+        data: {
+            components: [registry.create('deferred-probe', {}, {
+                id: 'deferred-1', targetKind: 'object'
+            })]
+        }
+    };
+    harness.entities.set(object.id, object);
+
+    assert.equal(harness.runtime.attachObject(object), null);
+    assert.equal(harness.runtime.reconcileObject(object), null);
+    await waitForAsyncWork();
+    assert.equal(starts, 0);
+
+    object._deferComponentRuntime = false;
+    harness.runtime.reconcileObject(object);
+    await waitForAsyncWork();
+    assert.equal(starts, 1);
+    harness.runtime.destroy();
+});
+
 test('background-scoped runtimes continue in a loaded inactive layer and stop on release', async () => {
     const registry = new ComponentRegistry();
     const entities = new Map();

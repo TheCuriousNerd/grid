@@ -1,9 +1,10 @@
 import * as THREE from 'three';
-import { Entity } from './Entity.js';
+import { Entity, getEntityPersistenceTransform } from './Entity.js';
 import { CubeEntity } from './default/CubeEntity.js';
 import { GroupEntity } from './default/GroupEntity.js';
 import { PrimitiveEntity } from './default/PrimitiveEntity.js';
 import { WindowEntity } from './default/WindowEntity.js';
+import { UnavailableEntity } from './default/UnavailableEntity.js';
 import {
     getEntityDisplayName,
     isEntityNavigable,
@@ -85,6 +86,8 @@ export default {
         const previous = ctx?.previousState;
         this.types = previous?.types || new Map(); // typeId -> { classRef, owner }
         this.entities = previous?.entities || new Map();
+        this._acceptingTypeReconciliation = true;
+        this._typeReconciliationQueue = Promise.resolve();
 
         // Bind API methods
         if (this.api) {
@@ -138,10 +141,21 @@ export default {
         grid.modules.on('module:unloaded', ({ id }) => {
             this.api.purgeTypesByOwner(id);
         });
+        grid.modules.on('module:disabled', ({ id }) => {
+            this._queueOwnerTypeAvailability(id, false, 'provider-disabled');
+        });
+        grid.modules.on('module:enabled', ({ id }) => {
+            this._queueOwnerTypeAvailability(id, true, 'provider-enabled');
+        });
 
-        // When the scene module hot-reloads it builds a fresh THREE.Scene;
-        // re-parent every live entity mesh so the world isn't lost.
         grid.modules.on('module:loaded', ({ id }) => {
+            // A type is registered during its provider's onLoad, but activating
+            // preserved objects must wait until that whole hook succeeds and
+            // ModuleManager marks the provider active.
+            this._queueOwnerTypeAvailability(id, true, 'provider-loaded');
+
+            // When the scene module hot-reloads it builds a fresh THREE.Scene;
+            // re-parent every live entity mesh so the world isn't lost.
             if (id !== 'core.scene') return;
             const sceneModule = this.grid.modules.get('core.scene');
             if (!sceneModule?.scene) return;
@@ -153,7 +167,9 @@ export default {
         this._registerConsoleCommands(grid, ctx);
     },
 
-    onUnload(grid, { reloading } = {}) {
+    async onUnload(grid, { reloading } = {}) {
+        this._acceptingTypeReconciliation = false;
+        await this._typeReconciliationQueue?.catch?.(() => {});
         if (reloading) {
             // Keep the world: the next instance adopts these registries.
             return { types: this.types, entities: this.entities };
@@ -304,6 +320,16 @@ export default {
     onUpdate(deltaTime) {
         for (const entity of this.entities.values()) {
             if (!entity.onUpdate || entity._updateFaulted) continue;
+            const registration = this.types?.get(entity.type);
+            if (!entity.isUnavailableType && this.types
+                && (!registration
+                    || !this._isRegistrationAvailable(registration)
+                    || (entity._entityTypeRegistrationToken
+                        && entity._entityTypeRegistrationToken !== (
+                            registration.implementationToken || registration.token
+                        )))) {
+                continue;
+            }
             // Contain each object at its own boundary. Entity subclasses come
             // from installed modules as well as core, and an unguarded loop
             // lets one bad object cost every object after it in this Map its
@@ -333,6 +359,297 @@ export default {
         }
     },
 
+    _isRegistrationAvailable(registration, { includeLoading = false } = {}) {
+        if (!registration) return false;
+        const owner = registration.owner;
+        if (!owner) return true;
+        if (typeof this.grid?.modules?.getState !== 'function') return true;
+        const state = this.grid.modules.getState(owner);
+        return state === 'active' || (includeLoading && state === 'loading');
+    },
+
+    _cloneEntityData(data) {
+        return JSON.parse(JSON.stringify(data || {}));
+    },
+
+    _captureEntityState(entity) {
+        const data = this._cloneEntityData(entity.data || {});
+        const persistenceTransform = getEntityPersistenceTransform(entity) || entity;
+        data.id = entity.id;
+        data.position = {
+            x: persistenceTransform.position?.x ?? 0,
+            y: persistenceTransform.position?.y ?? 0,
+            z: persistenceTransform.position?.z ?? 0
+        };
+        data.rotation = {
+            x: persistenceTransform.rotation?.x ?? 0,
+            y: persistenceTransform.rotation?.y ?? 0,
+            z: persistenceTransform.rotation?.z ?? 0
+        };
+        data.scale = {
+            x: persistenceTransform.scale?.x ?? 1,
+            y: persistenceTransform.scale?.y ?? 1,
+            z: persistenceTransform.scale?.z ?? 1
+        };
+        return {
+            id: entity.id,
+            type: entity.type,
+            data,
+            visible: entity.mesh?.visible !== false
+        };
+    },
+
+    async _constructEntity(type, data, {
+        registration = null,
+        unavailableReason = null,
+        deferComponentRuntime = false,
+        entityId = null
+    } = {}) {
+        const EntityClass = registration?.classRef || UnavailableEntity;
+        const id = entityId || data.id || crypto.randomUUID();
+        const entity = registration
+            ? new EntityClass(id, type, data, this.grid)
+            : new EntityClass(id, type, data, this.grid, {
+                reason: unavailableReason || 'unregistered'
+            });
+        if (deferComponentRuntime || !registration) {
+            entity._deferComponentRuntime = true;
+        }
+        if (registration?.token) {
+            entity._entityTypeRegistrationToken = registration.implementationToken
+                || registration.token;
+        }
+
+        try {
+            await entity.onCreate();
+            if (entity.id !== id) {
+                throw new Error(
+                    `Entity implementation changed its stable id from '${id}' to '${entity.id}'`
+                );
+            }
+            entity.applyStoredAppearance?.();
+            entity.applyVisibility?.(true);
+        } catch (error) {
+            try {
+                entity.onDestroy?.();
+            } catch (cleanupError) {
+                console.error(
+                    `[Entities] Failed to clean up incomplete '${type}' entity '${id}':`,
+                    cleanupError
+                );
+            }
+            throw error;
+        }
+
+        if (entity.mesh) {
+            entity.mesh.traverse((object) => {
+                if (object.isMesh && !object.userData.entityId) {
+                    object.userData.entityId = id;
+                }
+            });
+        }
+        return entity;
+    },
+
+    _addEntityToScene(entity) {
+        if (!entity?.mesh) return;
+        const sceneModule = this.grid.modules.get('core.scene');
+        if (sceneModule?.scene) sceneModule.scene.add(entity.mesh);
+        else console.warn('core.scene not found, entity mesh not added to scene');
+    },
+
+    _installConstructedEntity(entity) {
+        this._addEntityToScene(entity);
+        this.entities.set(entity.id, entity);
+        if (!entity._deferComponentRuntime) {
+            this.grid.modules.get('core.components')?.api?.attachObject?.(entity);
+        }
+        this.grid.modules.emit('entity:spawned', {
+            id: entity.id,
+            type: entity.type,
+            entity,
+            componentRuntimeDeferred: entity._deferComponentRuntime === true
+        });
+        return entity;
+    },
+
+    async _replaceEntityImplementation(entity, {
+        registration = null,
+        unavailableReason = null
+    } = {}) {
+        if (!entity || this.entities.get(entity.id) !== entity) return false;
+        let captured;
+        try {
+            captured = this._captureEntityState(entity);
+        } catch (error) {
+            console.error(
+                `[Entities] Could not preserve '${entity.id}' while changing its implementation:`,
+                error
+            );
+            return false;
+        }
+
+        let replacement;
+        try {
+            replacement = await this._constructEntity(captured.type, captured.data, {
+                registration,
+                unavailableReason
+            });
+        } catch (error) {
+            if (entity.isUnavailableType) entity.unavailableReason = 'provider-error';
+            console.error(
+                `[Entities] Could not activate '${captured.type}' for '${captured.id}':`,
+                error
+            );
+            if (registration && !entity.isUnavailableType) {
+                return await this._replaceEntityImplementation(entity, {
+                    unavailableReason: 'provider-error'
+                });
+            }
+            return false;
+        }
+
+        if (this.entities.get(entity.id) !== entity) {
+            try { replacement.onDestroy?.(); } catch (_) { /* stale replacement */ }
+            return false;
+        }
+        if (registration) {
+            const live = this.types.get(captured.type);
+            if (live?.token !== registration.token || !this._isRegistrationAvailable(live)) {
+                try { replacement.onDestroy?.(); } catch (_) { /* stale registration */ }
+                return false;
+            }
+        }
+
+        // Construction may await provider work, but the visible/map swap below
+        // has no await: the stable id never points at two live implementations.
+        this.grid.modules.get('core.components')?.api?.detachObject?.(entity.id);
+        try {
+            entity.onDestroy?.();
+        } catch (error) {
+            console.error(`Entity '${entity.id}' cleanup failed during implementation swap:`, error);
+            entity.mesh?.removeFromParent?.();
+        }
+        replacement.mesh && (replacement.mesh.visible = captured.visible);
+        this._addEntityToScene(replacement);
+        this.entities.set(replacement.id, replacement);
+
+        if (!replacement._deferComponentRuntime) {
+            this.grid.modules.get('core.components')?.api?.attachObject?.(replacement);
+        }
+        this.grid.modules.get('core.spaces')?.api?.refreshEntityVisibility?.(replacement.id);
+        this.grid.modules.emit('entity:implementation-replaced', {
+            id: replacement.id,
+            type: replacement.type,
+            entity: replacement,
+            previousEntity: entity,
+            unavailable: replacement.isUnavailableType === true,
+            reason: replacement.unavailableReason || null
+        });
+        this.grid.modules.emit('entity:changed', {
+            id: replacement.id,
+            entity: replacement,
+            previousEntity: entity,
+            reason: 'implementation-replaced'
+        });
+        return true;
+    },
+
+    _queueTypeAvailability(typeId, {
+        available,
+        registration = null,
+        registrationToken = registration?.token || null,
+        implementationToken = registration?.implementationToken
+            || registration?.token
+            || null,
+        reason = available ? 'registered' : 'unregistered'
+    } = {}) {
+        if (!this._acceptingTypeReconciliation) return Promise.resolve(false);
+        const run = async () => {
+            if (available) {
+                const liveRegistration = this.types.get(typeId);
+                if (!liveRegistration
+                    || liveRegistration.token !== registrationToken
+                    || !this._isRegistrationAvailable(liveRegistration)) return false;
+                let changed = false;
+                for (const entity of [...this.entities.values()]) {
+                    if (entity.type !== typeId) continue;
+                    if (!entity.isUnavailableType
+                        && entity._entityTypeRegistrationToken === (
+                            liveRegistration.implementationToken || liveRegistration.token
+                        )) {
+                        continue;
+                    }
+                    changed = await this._replaceEntityImplementation(entity, {
+                        registration: liveRegistration
+                    }) || changed;
+                }
+                return changed;
+            }
+
+            const replacementRegistration = this.types.get(typeId);
+            if (replacementRegistration
+                && this._isRegistrationAvailable(replacementRegistration, {
+                    includeLoading: true
+                })) {
+                // A fast disable/enable or unload/reload can install the next
+                // provider before this queued task runs. Its available task
+                // will swap directly, avoiding a one-frame placeholder flash.
+                return false;
+            }
+            let changed = false;
+            for (const entity of [...this.entities.values()]) {
+                if (entity.type !== typeId || entity.isUnavailableType) continue;
+                if (implementationToken
+                    && entity._entityTypeRegistrationToken
+                    && entity._entityTypeRegistrationToken !== implementationToken) continue;
+                changed = await this._replaceEntityImplementation(entity, {
+                    unavailableReason: reason
+                }) || changed;
+            }
+            return changed;
+        };
+        const pending = this._typeReconciliationQueue.then(run, run);
+        this._typeReconciliationQueue = pending.catch((error) => {
+            console.error(`[Entities] Type reconciliation failed for '${typeId}':`, error);
+        });
+        return pending;
+    },
+
+    _queueOwnerTypeAvailability(owner, available, reason) {
+        if (!owner) return;
+        for (const [typeId, registration] of this.types) {
+            if (registration.owner !== owner) continue;
+            this._queueTypeAvailability(typeId, {
+                available,
+                registration,
+                registrationToken: registration.token,
+                implementationToken: registration.implementationToken || registration.token,
+                reason
+            });
+        }
+    },
+
+    _unregisterTypeRegistration(typeId, { owner = undefined, token = undefined } = {}) {
+        const registration = this.types.get(typeId);
+        if (!registration) return false;
+        if (owner !== undefined && registration.owner !== owner) return false;
+        if (token !== undefined && registration.token !== token) return false;
+        this.types.delete(typeId);
+        this._queueTypeAvailability(typeId, {
+            available: false,
+            registrationToken: registration.token,
+            implementationToken: registration.implementationToken || registration.token,
+            reason: 'type-unregistered'
+        });
+        this.grid.modules.emit?.('entity:types-changed', {
+            action: 'unregistered',
+            types: [typeId],
+            owner: registration.owner ?? null
+        });
+        return true;
+    },
+
     // API
     api: {
         // Register an entity type. First registration wins: a different
@@ -358,32 +675,84 @@ export default {
                 flatlandPresentation,
                 existing?.flatlandPresentation || DEFAULT_FLATLAND_PRESENTATION_POLICY
             );
-            this.types.set(typeId, {
+            // Every registration gets a fresh token. A disposer retained by a
+            // prior module instance must never unregister its replacement.
+            const token = Symbol(typeId);
+            const implementationToken = existing?.owner === owner
+                && existing?.classRef === classRef
+                ? existing.implementationToken || existing.token || Symbol(typeId)
+                : Symbol(typeId);
+            const registration = {
                 classRef,
                 owner,
-                flatlandPresentation: presentationPolicy
+                flatlandPresentation: presentationPolicy,
+                token,
+                implementationToken
+            };
+            this.types.set(typeId, registration);
+            const ownerState = owner && typeof this.grid.modules.getState === 'function'
+                ? this.grid.modules.getState(owner)
+                : null;
+            if (ownerState !== 'loading') {
+                this._queueTypeAvailability(typeId, {
+                    available: true,
+                    registration,
+                    registrationToken: token,
+                    implementationToken,
+                    reason: 'type-registered'
+                });
+            }
+            this.grid.modules.emit?.('entity:types-changed', {
+                action: existing ? 'replaced' : 'registered',
+                types: [typeId],
+                owner
             });
             console.log(`Registered entity type: ${typeId}${owner ? ` (${owner})` : ''}`);
-            return () => this.api.unregisterType(typeId);
+            const modules = this.grid.modules;
+            return () => modules.get('core.entities')?._unregisterTypeRegistration?.(
+                typeId,
+                { owner, token }
+            ) || false;
         },
 
         unregisterType(typeId) {
-            this.types.delete(typeId);
+            return this._unregisterTypeRegistration(typeId);
         },
 
         // Drop every type a module contributed (invoked on module unload).
         purgeTypesByOwner(owner) {
-            if (!owner) return;
+            if (!owner) return [];
+            const removed = [];
             for (const [typeId, entry] of [...this.types]) {
-                if (entry.owner === owner) {
-                    this.types.delete(typeId);
+                if (entry.owner === owner
+                    && this._unregisterTypeRegistration(typeId, {
+                        owner,
+                        token: entry.token
+                    })) {
+                    removed.push(typeId);
                     console.log(`[Entities] Unregistered type '${typeId}' (owner '${owner}' unloaded)`);
                 }
             }
+            return removed;
         },
 
         getTypes() {
             return [...this.types.keys()];
+        },
+
+        isTypeAvailable(typeId) {
+            return this._isRegistrationAvailable(this.types.get(typeId));
+        },
+
+        isUnavailable(entityOrId) {
+            const entity = typeof entityOrId === 'string'
+                ? this.entities.get(entityOrId)
+                : entityOrId;
+            return entity?.isUnavailableType === true;
+        },
+
+        whenTypeReconciliationSettled() {
+            return this._typeReconciliationQueue;
         },
 
         getFlatlandPresentationPolicy(entityOrType) {
@@ -408,38 +777,78 @@ export default {
         },
 
         async spawn(type, data = {}, options = {}) {
-            if (!this.types.has(type)) {
-                console.error(`Unknown entity type: ${type}`);
+            const allowUnavailableType = options.allowUnavailableType === true;
+            const preserveSerializedData = options.preserveSerializedData === true;
+            const availabilityOptions = { includeLoading: !preserveSerializedData };
+            const originalData = preserveSerializedData
+                ? this._cloneEntityData(data)
+                : data;
+            let typeEntry = this.types.get(type);
+            let registration = this._isRegistrationAvailable(typeEntry, availabilityOptions)
+                ? typeEntry
+                : null;
+            if (!registration && !allowUnavailableType) {
+                console.error(`Unknown or unavailable entity type: ${type}`);
                 return null;
             }
 
-            // Interception point: hooks may adjust spawn data (position,
-            // properties) or veto the spawn entirely by returning null.
-            data = await this.grid.hooks.filter('entity:spawn', data, type);
-            if (data === null) {
-                console.log(`[Entities] Spawn of '${type}' vetoed by an entity:spawn hook`);
+            if (preserveSerializedData) {
+                data = this._cloneEntityData(originalData);
+                // Preserve the existing hook contract for known providers.
+                // Unknown/disabled records never reached this hook before and
+                // remain opaque while represented by a placeholder.
+                if (registration) {
+                    data = await this.grid.hooks.filter('entity:spawn', data, type);
+                    if (data === null) {
+                        console.log(`[Entities] Spawn of '${type}' vetoed by an entity:spawn hook`);
+                        return null;
+                    }
+                    typeEntry = this.types.get(type);
+                    registration = this._isRegistrationAvailable(typeEntry, availabilityOptions)
+                        ? typeEntry
+                        : null;
+                    if (!registration && !allowUnavailableType) {
+                        console.error(`Entity type '${type}' became unavailable during spawn`);
+                        return null;
+                    }
+                    if (!registration) {
+                        // The provider disappeared while its hook awaited.
+                        // A placeholder must retain the signed/saved record,
+                        // not a provider-authored intermediate rewrite.
+                        data = this._cloneEntityData(originalData);
+                    }
+                }
+            } else {
+                // Interception point for ordinary newly-authored objects.
+                data = await this.grid.hooks.filter('entity:spawn', data, type);
+                if (data === null) {
+                    console.log(`[Entities] Spawn of '${type}' vetoed by an entity:spawn hook`);
+                    return null;
+                }
+                typeEntry = this.types.get(type);
+                registration = this._isRegistrationAvailable(typeEntry, availabilityOptions)
+                    ? typeEntry
+                    : null;
+                if (!registration && !allowUnavailableType) {
+                    console.error(`Entity type '${type}' became unavailable during spawn`);
+                    return null;
+                }
+            }
+            if (!data || typeof data !== 'object' || Array.isArray(data)) {
+                console.error(`Entity data for '${type}' must be an object`);
                 return null;
             }
-            if (options.requiredId && data?.id !== options.requiredId) {
+            if (options.requiredId && data.id !== options.requiredId) {
                 console.warn(
                     `[Entities] Atomic spawn of '${type}' required id '${options.requiredId}', ` +
-                    `but a hook supplied '${data?.id || 'none'}'`
+                    `but received '${data.id || 'none'}'`
                 );
-                return null;
-            }
-
-            // Re-check: the type's owner may have unloaded while the
-            // (async) hook chain above was running.
-            const typeEntry = this.types.get(type);
-            if (!typeEntry) {
-                console.error(`Entity type '${type}' was unregistered during spawn`);
                 return null;
             }
             if (options.placement === true) {
                 data = this.grid.modules.get('core.scene')?.api
                     ?.preparePlacementData?.(data) || data;
             }
-            const EntityClass = typeEntry.classRef;
             const id = data.id || crypto.randomUUID();
 
             // Entity IDs are global across every loaded layer. Hooks may
@@ -450,8 +859,9 @@ export default {
                 return null;
             }
 
-            // Stamp ownership so permission checks ('own' capabilities) work.
-            if (!data.owner) {
+            // Stamp ownership only for newly-authored records. A restored
+            // placeholder must retain the sender's exact permission metadata.
+            if (!preserveSerializedData && !data.owner) {
                 const users = this.grid.modules.get('core.users');
                 data.owner = users?.api?.getCurrentUser?.()?.publicKey || null;
             }
@@ -460,55 +870,58 @@ export default {
             // face the person who spawned it. Saved/shared objects always
             // serialize a rotation, so restoring them remains deterministic
             // and does not depend on the receiving user's camera.
-            if (data.rotation === undefined) {
+            if (!preserveSerializedData && data.rotation === undefined) {
                 const camera = placementFacingCamera(this.grid.modules.get('core.scene'));
                 data.rotation = getSpawnFacingRotation(camera, data.position);
             }
 
-            // Create instance
-            // We pass 'this.grid' which is the ModuleManager (or wrapper)
-            const entity = new EntityClass(id, type, data, this.grid);
-            if (options.deferComponentRuntime === true) {
-                entity._deferComponentRuntime = true;
-            }
-
-            await entity.onCreate();
-            entity.applyStoredAppearance?.();
-            entity.applyVisibility?.(true);
-
-            // Tag meshes so the scene raycaster can resolve clicks back to the entity
-            if (entity.mesh) {
-                entity.mesh.traverse((object) => {
-                    if (object.isMesh && !object.userData.entityId) {
-                        object.userData.entityId = id;
-                    }
+            let entity;
+            try {
+                entity = await this._constructEntity(type, data, {
+                    registration,
+                    unavailableReason: typeEntry ? 'provider-disabled' : 'unregistered',
+                    deferComponentRuntime: options.deferComponentRuntime === true,
+                    entityId: id
                 });
+            } catch (error) {
+                if (!allowUnavailableType || !registration) throw error;
+                console.error(
+                    `[Entities] Provider for '${type}' failed while restoring '${id}'; ` +
+                    'using a data-preserving placeholder:',
+                    error
+                );
+                entity = await this._constructEntity(
+                    type,
+                    this._cloneEntityData(originalData),
+                    { unavailableReason: 'provider-error', entityId: id }
+                );
+                registration = null;
             }
 
-            // Add to scene if mesh exists
-            if (entity.mesh) {
-                const sceneModule = this.grid.modules.get('core.scene');
-                if (sceneModule && sceneModule.scene) {
-                    sceneModule.scene.add(entity.mesh);
-                } else {
-                    console.warn('core.scene not found, entity mesh not added to scene');
+            // A provider can disappear while its asynchronous onCreate runs.
+            // Never install that stale implementation into the live registry.
+            if (registration) {
+                const live = this.types.get(type);
+                if (live?.token !== registration.token
+                    || !this._isRegistrationAvailable(live, availabilityOptions)) {
+                    try { entity.onDestroy?.(); } catch (_) { /* stale provider instance */ }
+                    if (!allowUnavailableType) return null;
+                    entity = await this._constructEntity(
+                        type,
+                        this._cloneEntityData(originalData),
+                        { unavailableReason: 'provider-unloaded', entityId: id }
+                    );
                 }
             }
 
-            this.entities.set(id, entity);
-            // Component runtimes are owned by core.components and attach only
-            // after the object is fully created, raycast-tagged, and present in
-            // the scene. The event below remains a reload-safe fallback.
-            if (options.deferComponentRuntime !== true) {
-                this.grid.modules.get('core.components')?.api?.attachObject?.(entity);
+            // Construction can await. Repeat the collision check immediately
+            // before insertion so a concurrent spawn cannot be overwritten.
+            if (this.entities.has(id)) {
+                try { entity.onDestroy?.(); } catch (_) { /* detached entity */ }
+                console.error(`Entity id '${id}' is already in use`);
+                return null;
             }
-            this.grid.modules.emit('entity:spawned', {
-                id,
-                type,
-                entity,
-                componentRuntimeDeferred: options.deferComponentRuntime === true
-            });
-            return entity;
+            return this._installConstructedEntity(entity);
         },
 
         get(id) {

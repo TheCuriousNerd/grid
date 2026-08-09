@@ -177,6 +177,10 @@ export class SpaceManager {
         this._pendingLayerEntry = null;
         this._resyncPromise = null;
         this._resyncRequested = false;
+        this._lastRemapSkipped = 0;
+        this._lastSnapshotSkipped = 0;
+        this._lastSnapshotUnavailable = 0;
+        this._lastSnapshotUnavailableTypes = [];
         // Connected owners answer a targeted, signed catalog request with
         // only the personal layers the requester may actually visit.
         // Catalogs are ephemeral navigation data, never persistence authority.
@@ -2151,7 +2155,15 @@ export class SpaceManager {
             try {
                 for (const entityDef of definition.entities) {
                     // Spawn the entity
-                    const entity = await entitiesModule.api.spawn(entityDef.type, entityDef.data);
+                    const entityData = this._cloneJSON(entityDef.data || {});
+                    const entity = await entitiesModule.api.spawn(
+                        entityDef.type,
+                        entityData,
+                        {
+                            allowUnavailableType: true,
+                            ...(entityData.id ? { requiredId: entityData.id } : {})
+                        }
+                    );
 
                     if (entity) {
                         // Track it
@@ -2896,13 +2908,6 @@ export class SpaceManager {
                     this._setLayerVisibility(previousActiveLayer, false);
                     this.activeLayer = targetRuntimeLayer;
                 }
-                if (skippedEntities) {
-                    this.grid.modules.get('core.ui')?.api?.showNotification?.(
-                        `${skippedEntities} object${skippedEntities === 1 ? '' : 's'} in this layer `
-                        + 'could not be shown — you may be missing a module they need',
-                        4000
-                    );
-                }
                 const replaced = await this._replaceLayerTransaction(
                     normalized,
                     targetRuntimeLayer,
@@ -3063,6 +3068,35 @@ export class SpaceManager {
                         owner: publicKey,
                         layerId
                     });
+                }
+
+                // Report degraded content only after the layer transaction and
+                // lifecycle transition have both committed. A failed join must
+                // never leave behind a success-looking module warning.
+                const unavailableEntities = [...(this.layerEntities.get(targetRuntimeLayer) || [])]
+                    .reduce((count, id) => count + (
+                        this.grid.modules.get('core.entities')?.api?.get?.(id)
+                            ?.isUnavailableType === true ? 1 : 0
+                    ), 0);
+                if (unavailableEntities || skippedEntities) {
+                    const details = [];
+                    if (unavailableEntities) {
+                        details.push(
+                            `${unavailableEntities} unavailable object`
+                            + `${unavailableEntities === 1 ? '' : 's'} shown as `
+                            + `${unavailableEntities === 1 ? 'a safe placeholder' : 'safe placeholders'}`
+                        );
+                    }
+                    if (skippedEntities) {
+                        details.push(
+                            `${skippedEntities} invalid object`
+                            + `${skippedEntities === 1 ? '' : 's'} ignored`
+                        );
+                    }
+                    this.grid.modules.get('core.ui')?.api?.showNotification?.(
+                        `Layer loaded — ${details.join('; ')}`,
+                        5000
+                    );
                 }
 
                 return true;
@@ -3359,7 +3393,7 @@ export class SpaceManager {
             && typeof properties.name === 'string') {
             const name = properties.name.trim().slice(0, 1024);
             entity.data.name = name;
-            entity.nameTag?.setName?.(name);
+            if (!entity.isUnavailableType) entity.nameTag?.setName?.(name);
             if (entity.type === 'core:file') {
                 this.grid.modules.get('core.files')?.api?.renameFile?.(entity.id, name);
             }
@@ -3376,7 +3410,7 @@ export class SpaceManager {
             && Array.isArray(properties.components)) {
             entity.data.components = this._cloneComponentRecords(properties.components, []);
             const live = this.grid.modules.get('core.entities')?.api?.get?.(entity.id);
-            if (live === entity) {
+            if (live === entity && !entity._deferComponentRuntime) {
                 this.grid.modules.get('core.components')?.api?.reconcileObject?.(entity.id);
             }
             applied = true;
@@ -3939,6 +3973,10 @@ export class SpaceManager {
                     const entity = await entitiesModule.api.spawn(delta.entity.type, {
                         ...(delta.entity.data || {}),
                         id: delta.entity.id
+                    }, {
+                        allowUnavailableType: true,
+                        preserveSerializedData: true,
+                        requiredId: delta.entity.id
                     });
                     if (entity?.id === delta.entity.id) {
                         if (!this.layerEntities.has(layerId)) {
@@ -4889,23 +4927,18 @@ export class SpaceManager {
         return remapped;
     }
 
-    // Validate before removing anything, and drop what cannot be represented
-    // rather than the world it came in. An entity is skipped when it is
-    // malformed, is an avatar or otherwise transient, names a type this client
-    // has no module for, or would collide with a live local entity outside the
-    // target layer — entities.spawn replaces its Map entry for a duplicate ID,
-    // so importing one would clobber local state.
+    // Validate before removing anything. Unavailable custom types are retained
+    // and instantiated as inert placeholders; only malformed/transient records
+    // and ID collisions are skipped in lenient remote snapshots.
     //
     // Rejecting the whole snapshot for any one of those made a peer's world
     // unreachable because of a single object: one entity from a module they
     // have and you do not is enough, and it lands hardest on the layer someone
     // has actually built in.
     //
-    // So `lenient` is for visiting somebody else's layer, where a partial view
-    // beats no view and nothing of yours is at stake. Loading your OWN saves
-    // and layers stays strict on purpose: dropping an entity there and then
-    // persisting the result would delete it from your world for good, which is
-    // exactly what refusing to load a layer with unavailable modules prevents.
+    // `lenient` remains a remote-only allowance for records that cannot safely
+    // be retained at all. Personal saves stay strict for those structural
+    // failures, while missing providers no longer force a destructive choice.
     _normalizeWorldSnapshot(rawSnapshot, targetLayerId, { lenient = false } = {}) {
         if (!rawSnapshot || rawSnapshot.version !== WORLD_SNAPSHOT_VERSION
             || !Array.isArray(rawSnapshot.entities)) {
@@ -4916,15 +4949,19 @@ export class SpaceManager {
         if (!entitiesModule?.api?.getTypes || !entitiesModule.api.get) return null;
 
         const registeredTypes = new Set(entitiesModule.api.getTypes());
+        const isTypeAvailable = typeof entitiesModule.api.isTypeAvailable === 'function'
+            ? (type) => entitiesModule.api.isTypeAvailable(type)
+            : (type) => registeredTypes.has(type);
         const targetIds = this.layerEntities.get(targetLayerId) || new Set();
         const seen = new Set();
         const entities = [];
-        const skipped = { malformed: 0, transient: 0, unknownType: 0, duplicateId: 0, idInUse: 0 };
-        const unknownTypes = new Set();
+        const skipped = { malformed: 0, transient: 0, duplicateId: 0, idInUse: 0 };
+        const unavailableTypes = new Set();
+        let unavailable = 0;
 
         for (const raw of rawSnapshot.entities) {
             try {
-                if (!raw || typeof raw.type !== 'string'
+                if (!raw || typeof raw.type !== 'string' || !raw.type
                     || !raw.data || typeof raw.data !== 'object' || Array.isArray(raw.data)) {
                     if (!lenient) return null;
                     skipped.malformed++;
@@ -4935,13 +4972,6 @@ export class SpaceManager {
                     skipped.transient++;
                     continue;
                 }
-                if (!registeredTypes.has(raw.type)) {
-                    if (!lenient) return null;
-                    skipped.unknownType++;
-                    unknownTypes.add(raw.type);
-                    continue;
-                }
-
                 const id = raw.id || raw.data.id;
                 if (typeof id !== 'string' || !id || seen.has(id)) {
                     if (!lenient) return null;
@@ -4960,6 +4990,10 @@ export class SpaceManager {
                 data.id = id;
                 seen.add(id);
                 entities.push({ id, type: raw.type, data });
+                if (!isTypeAvailable(raw.type)) {
+                    unavailable++;
+                    unavailableTypes.add(raw.type);
+                }
             } catch (e) {
                 if (!lenient) return null;
                 skipped.malformed++;
@@ -4970,13 +5004,21 @@ export class SpaceManager {
         if (skippedTotal) {
             console.warn(
                 `[Spaces] Skipped ${skippedTotal} of ${rawSnapshot.entities.length} entities in a world snapshot`,
-                { ...skipped, ...(unknownTypes.size ? { types: [...unknownTypes] } : {}) }
+                skipped
+            );
+        }
+        if (unavailable) {
+            console.info(
+                `[Spaces] Retained ${unavailable} unavailable entities as placeholders`,
+                { types: [...unavailableTypes] }
             );
         }
 
         // Off the returned object: this snapshot gets persisted, and a
         // diagnostic counter has no business in a saved world.
         this._lastSnapshotSkipped = skippedTotal;
+        this._lastSnapshotUnavailable = unavailable;
+        this._lastSnapshotUnavailableTypes = [...unavailableTypes];
         const components = this._cloneComponentRecords(rawSnapshot.components, []);
         return { version: WORLD_SNAPSHOT_VERSION, components, entities };
     }
@@ -5062,6 +5104,10 @@ export class SpaceManager {
                 const entity = await entitiesModule.api.spawn(entityDef.type, {
                     ...entityDef.data,
                     id: entityDef.id
+                }, {
+                    allowUnavailableType: true,
+                    preserveSerializedData: true,
+                    requiredId: entityDef.id
                 });
                 if (!entity || entity.id !== entityDef.id) {
                     if (entity?.id) {
@@ -5285,7 +5331,15 @@ export class SpaceManager {
         this._syncSuspendDepth++;
         try {
             for (const entityDef of snapshot?.entities || []) {
-                const entity = await entitiesModule?.api?.spawn?.(entityDef.type, entityDef.data || {});
+                const data = {
+                    ...(entityDef.data || {}),
+                    ...(entityDef.id ? { id: entityDef.id } : {})
+                };
+                const entity = await entitiesModule?.api?.spawn?.(entityDef.type, data, {
+                    allowUnavailableType: true,
+                    preserveSerializedData: true,
+                    ...(entityDef.id ? { requiredId: entityDef.id } : {})
+                });
                 if (!entity) continue;
 
                 this.layerEntities.get(layerId).add(entity.id);
@@ -5371,6 +5425,10 @@ export class SpaceManager {
                 const entity = await entitiesModule.api.spawn(def.type, {
                     ...(def.data || {}),
                     id: def.id
+                }, {
+                    allowUnavailableType: true,
+                    preserveSerializedData: true,
+                    requiredId: def.id
                 });
                 if (!entity) continue;
 

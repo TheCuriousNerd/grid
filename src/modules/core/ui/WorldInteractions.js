@@ -453,7 +453,7 @@ export class WorldInteractions {
         this.grid.modules.on('world:mousedown', (data) => this._onWorldMouseDown(data));
         this.grid.modules.on('entity:removed', ({ id }) => {
             this._deselect(id);
-            if (this.freeTransform?.entity.id === id) this._endFreeTransform();
+            if (this.freeTransform?.entity?.id === id) this._endFreeTransform();
             this._refreshPropertiesWindows(id);
             this._refreshMultiPropertiesWindows(id);
         });
@@ -462,6 +462,29 @@ export class WorldInteractions {
                 this._refreshPropertiesWindows(entity.id);
                 this._refreshMultiPropertiesWindows(entity.id);
             }
+        });
+        this.grid.modules.on('entity:implementation-replaced', ({ id, entity }) => {
+            if (!id || !entity) return;
+            const selected = this.selection.get(id);
+            if (selected) {
+                selected.helper?.removeFromParent?.();
+                selected.helper?.dispose?.();
+                const scene = this.grid.modules.get('core.scene');
+                if (entity.mesh && scene?.scene) {
+                    const helper = new SelectionBoxHelper(
+                        entity.mesh,
+                        this._selectionHighlightNumber(),
+                        { entityId: entity.id }
+                    );
+                    scene.scene.add(helper);
+                    this.selection.set(id, { entity, helper });
+                } else {
+                    this.selection.delete(id);
+                }
+            }
+            if (this.freeTransform?.entity?.id === id) this._endFreeTransform();
+            this._refreshPropertiesWindows(id);
+            this._refreshMultiPropertiesWindows(id);
         });
         this.grid.modules.on('entity:changed', ({ id, entity, reason }) => {
             if (id) this._syncPropertiesWindowTitles(id, entity);
@@ -1468,7 +1491,15 @@ export class WorldInteractions {
             // mesh in the scene.
             if (entities?.api?.get?.(snap.id)) continue;
 
-            const entity = await entities?.api?.spawn?.(snap.type, JSON.parse(JSON.stringify(snap.data)));
+            const entity = await entities?.api?.spawn?.(
+                snap.type,
+                JSON.parse(JSON.stringify(snap.data)),
+                {
+                    allowUnavailableType: true,
+                    preserveSerializedData: true,
+                    requiredId: snap.id
+                }
+            );
             if (!entity) continue;
             if (snap.children && typeof entity.setChildren === 'function') {
                 entity.setChildren(JSON.parse(JSON.stringify(snap.children)));
@@ -1488,7 +1519,12 @@ export class WorldInteractions {
                 const entity = await entities?.api?.spawn?.(
                     snapshot.type,
                     JSON.parse(JSON.stringify(snapshot.data)),
-                    { requiredId: snapshot.id, deferComponentRuntime: true }
+                    {
+                        allowUnavailableType: true,
+                        preserveSerializedData: true,
+                        requiredId: snapshot.id,
+                        deferComponentRuntime: true
+                    }
                 );
                 if (!entity) throw new Error(`Could not restore '${snapshot.type}'`);
                 if (snapshot.children && typeof entity.setChildren === 'function') {
@@ -1505,6 +1541,7 @@ export class WorldInteractions {
         }
         const components = this.grid.modules.get('core.components')?.api;
         for (const entity of spawned) {
+            if (entity.isUnavailableType) continue;
             delete entity._deferComponentRuntime;
             components?.attachObject?.(entity);
         }
@@ -1802,7 +1839,9 @@ export class WorldInteractions {
         const records = [];
         for (const { source, data } of plannedRecords) {
             data.id = plannedIdBySource.get(source.id);
-            const copy = await entities?.api?.spawn?.(source.type, data);
+            const copy = await entities?.api?.spawn?.(source.type, data, {
+                allowUnavailableType: source.isUnavailableType === true
+            });
             if (copy) {
                 records.push({ sourceId: source.id, copy });
             }
@@ -3609,7 +3648,9 @@ export class WorldInteractions {
         const entities = this.grid.modules.get('core.entities');
         return this._normalizeMultiEntityIds(entityIds)
             .map((id) => entities?.api?.get?.(id))
-            .filter((entity) => entity && entity.type !== 'core:avatar');
+            .filter((entity) => entity
+                && entity.type !== 'core:avatar'
+                && !entity.isUnavailableType);
     }
 
     _buildMultiPropertiesOptions(entityIds, paramsRef = null) {
@@ -4056,6 +4097,9 @@ export class WorldInteractions {
     _propertiesWindowTitle(entity) {
         if (!entity) return 'Properties — Unavailable object';
         const rawType = String(entity.type || 'object');
+        if (entity.isUnavailableType) {
+            return `Properties — Unavailable ${rawType.slice(0, 96)}`;
+        }
         const typeName = rawType.split(':')[1] || rawType;
         const fallback = typeName.charAt(0).toUpperCase() + typeName.slice(1);
         const name = this._normalizeDisplayLabel(entity.data?.displayLabel)
@@ -4188,15 +4232,19 @@ export class WorldInteractions {
             tabBar.style.cssText = 'display:flex;gap:2px;margin-bottom:10px;border-bottom:1px solid #444;';
             const pane = document.createElement('div');
             content.append(tools, tabBar, pane);
-            const panes = {
-                Properties: () => this._buildPropertiesPane(entity)
-            };
+            const panes = entity.isUnavailableType
+                ? { Info: () => this._buildInfoPane(entity) }
+                : { Properties: () => this._buildPropertiesPane(entity) };
             if (!entity.data?.transient) {
                 panes.Access = () => this._buildObjectAccessPane(entity);
             }
-            panes.Components = () => this._buildComponentsPane(entity, componentViewState);
-            panes.Info = () => this._buildInfoPane(entity);
-            if (entity.type === 'core:file') panes.Data = () => createFileDataView(this.grid, entity.id);
+            if (!entity.isUnavailableType) {
+                panes.Components = () => this._buildComponentsPane(entity, componentViewState);
+                panes.Info = () => this._buildInfoPane(entity);
+                if (entity.type === 'core:file') {
+                    panes.Data = () => createFileDataView(this.grid, entity.id);
+                }
+            }
 
             disposeCurrentPane = () => {
                 const current = pane.firstElementChild;
@@ -4219,8 +4267,9 @@ export class WorldInteractions {
                 anchor.data.params.tab = params.tab;
                 this.grid.modules.get('core.spaces')?.api?.commitEntityTransform?.(anchor.id);
             };
+            const defaultPane = entity.isUnavailableType ? 'Info' : 'Properties';
             const select = (name, { persist = false } = {}) => {
-                const selected = panes[name] ? name : 'Properties';
+                const selected = panes[name] ? name : defaultPane;
                 for (const [tabName, btn] of tabs) {
                     const active = tabName === selected;
                     btn.style.color = active ? '#fff' : '#999';
@@ -4242,7 +4291,7 @@ export class WorldInteractions {
                 tabs.set(name, btn);
                 tabBar.appendChild(btn);
             }
-            select(panes[params.tab] ? params.tab : (panes[initialTab] ? initialTab : 'Properties'));
+            select(panes[params.tab] ? params.tab : (panes[initialTab] ? initialTab : defaultPane));
         };
         render();
 
@@ -5534,6 +5583,23 @@ export class WorldInteractions {
         const commit = () => this.grid.modules.get('core.spaces')?.api?.commitEntityTransform?.(entity.id);
         const updaters = [];
 
+        if (entity.isUnavailableType) {
+            const notice = document.createElement('div');
+            notice.setAttribute('role', 'status');
+            notice.style.cssText =
+                'margin-bottom:10px;padding:9px 10px;border:1px solid #b45309;border-radius:6px;' +
+                'background:rgba(180,83,9,.14);color:#fde68a;line-height:1.4;';
+            const title = document.createElement('strong');
+            title.textContent = 'Object provider unavailable';
+            title.style.cssText = 'display:block;margin-bottom:3px;color:#fef3c7;';
+            const detail = document.createElement('span');
+            detail.textContent =
+                'Grid is preserving this object as a safe placeholder. Its custom rendering, ' +
+                'behavior, interactions, and components are paused until its module is available.';
+            notice.append(title, detail);
+            pane.appendChild(notice);
+        }
+
         this._buildInfoPreview(entity, pane);
 
         // Values passed as functions are re-read every refresh tick.
@@ -5561,7 +5627,9 @@ export class WorldInteractions {
         };
 
         // Name: editable in place (like Get Info) for named objects.
-        if (entity.nameTag) {
+        if (entity.isUnavailableType) {
+            row('Label', entity.presentation?.label);
+        } else if (entity.nameTag) {
             this._buildRenameRow(entity, pane, canModify, commit);
         } else {
             row('Name', data.name);
@@ -5870,6 +5938,9 @@ export class WorldInteractions {
     }
 
     _describeKind(entity) {
+        if (entity.isUnavailableType) {
+            return `Unavailable ${String(entity.type || 'unknown').slice(0, 96)} object`;
+        }
         if (entity.type === 'core:directory') return 'Folder';
         if (entity.type !== 'core:file') {
             const typeName = entity.type.split(':')[1] || entity.type;

@@ -412,6 +412,20 @@ export class WindowManager {
             if (entity?.type === 'core:window') this._maybeAdopt(entity);
         });
 
+        this.grid.modules.on('entity:implementation-replaced', ({ id, entity }) => {
+            this.placedWindowOcclusionDirty = true;
+            if (entity?.type !== 'core:window') return;
+            if (!entity.isUnavailableType) {
+                this._maybeAdopt(entity);
+                return;
+            }
+            for (const win of this.windows) {
+                if (win.entityId !== id) continue;
+                if (win.ownsEntity) this._restoreTo2D(win);
+                else this._discard(win);
+            }
+        });
+
         this.grid.modules.on('component:changed', () => {
             this.placedWindowOcclusionDirty = true;
         });

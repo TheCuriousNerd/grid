@@ -110,18 +110,37 @@ Use this decision order for user-visible space content:
    show the base object, but it does not run the missing component's rendering,
    behavior, or actions. Never present that degraded object as fully
    interactive.
-5. **Register a custom entity type only as a last resort.** Today a client
-   without the type's provider cannot instantiate that entity, so it will not
-   see or interact with the object. Put enough bounded, serializable fallback
-   metadata in the entity data for a future generic placeholder renderer, but
-   do not depend on that renderer until it exists. Never embed executable code,
-   secrets, or unbounded payloads as fallback metadata. More importantly, do
-   not load an owned personal layer containing custom entities while their
-   provider is disabled, uninstalled, or broken: the current restore path omits
-   unknown types and can then persist the reduced layer, permanently removing
-   those records and their fallback metadata. Re-enable or reinstall the exact
-   provider before loading that layer. The planned placeholder renderer must
-   preserve opaque missing-type records before this warning can be relaxed.
+5. **Register a custom entity type only as a last resort.** A client without an
+   active provider retains the entity's original type, stable ID, serialized
+   data, transforms, owner, and object access policy in an inert core-rendered
+   placeholder. Grid does not run its custom renderer, behavior, interactions,
+   or component records. Registering or enabling the provider replaces the
+   placeholder with the real implementation under the same ID; disabling,
+   unloading, or unregistering it returns the entity to its placeholder without
+   changing layer membership. Provider construction failure also degrades a
+   restored or replicated record instead of aborting the whole layer. These
+   same-ID transitions emit `entity:implementation-replaced` and
+   `entity:changed` (`reason: 'implementation-replaced'`), not the ordinary
+   `entity:removed` or `entity:spawned` lifecycle used for world edits.
+
+   The only provider-authored presentation data the placeholder interprets is
+   this optional, versioned schema:
+
+   ```javascript
+   fallbackPresentation: {
+     version: 1,
+     shape: 'box',                 // box | sphere | cylinder | pyramid | capsule
+     color: '#336699',             // exactly six hexadecimal RGB digits
+     label: 'Information marker',  // whitespace-normalized, at most 96 characters
+     bounds: { x: 1, y: 2, z: 1 }  // each axis clamped to 0.05–16
+   }
+   ```
+
+   URLs, HTML, shaders, asset references, and provider-specific fields are never
+   interpreted by the fallback. Renderer resources are globally bounded (512
+   visible placeholder meshes, 64 labels, and 64 shared material colors); every
+   record is still retained when a visual budget is exhausted. Never embed
+   executable code, secrets, or unbounded payloads as fallback metadata.
 
 For example, a module can create authored content that remains a normal Grid
 object by attaching built-in component records at spawn time:

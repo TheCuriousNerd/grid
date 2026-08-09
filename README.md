@@ -288,10 +288,14 @@ For space content that should remain useful to people who do not have the
 module installed, compose registered `core:*` entity types with built-in
 components and create them through `core.ui`'s permission-aware active-world
 actions. A missing optional component can then degrade to the recognizable base
-object while its serialized record is preserved. A custom entity type currently
-cannot be instantiated at all on a client that lacks its provider, so reserve
-custom types for cases that cannot be represented through core objects,
-components, assets, Prefabs, and behaviors. See
+object while its serialized record is preserved. A custom entity type whose
+provider is missing, disabled, broken, or unloaded is retained under its original
+type and stable ID as an inert core-rendered placeholder. Its opaque data and
+permission metadata continue to round-trip, and Grid activates the real entity
+automatically when the provider returns. Custom rendering, behavior,
+interactions, and components remain paused in the meantime, so reserve custom
+types for cases that cannot be represented through core objects, components,
+assets, Prefabs, and behaviors. See
 [Compatibility-first module authoring](./docs/EXTENSION_API.md#compatibility-first-module-authoring)
 for the decision order, examples, and multiplayer checklist.
 
