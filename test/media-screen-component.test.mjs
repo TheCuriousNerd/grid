@@ -57,6 +57,20 @@ test('media screen classifies supported asset manifests', () => {
     assert.equal(classifyMediaScreenAsset({ mimeType: 'text/plain', name: 'notes.txt' }), null);
 });
 
+test('media screen schedules GIF frame updates before asynchronous asset loading', () => {
+    const runtime = new MediaScreenComponentRuntime({});
+    assert.deepEqual(runtime.schedule, [{
+        id: 'media-screen-animation',
+        phase: 'render-adjacent',
+        method: 'updateFrame',
+        continuous: true,
+        updateRateHz: 60,
+        cost: { cpuMs: 0.05, gpu: 0.05 }
+    }]);
+    assert.equal(runtime.needsUpdate, false,
+        'the stable task does not depend on the GIF decoder becoming ready first');
+});
+
 test('media screen caps still-image textures while preserving aspect ratio', () => {
     assert.equal(MEDIA_SCREEN_MAX_TEXTURE_DIMENSION, 2048);
     assert.deepEqual(fitMediaScreenTextureSize(8192, 4096), { width: 2048, height: 1024 });
