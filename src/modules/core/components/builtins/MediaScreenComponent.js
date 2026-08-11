@@ -206,6 +206,18 @@ export class MediaScreenComponentRuntime {
         this.contentMessage = '';
         this.hiddenMaterials = [];
         this.needsUpdate = false;
+        // Replication registers before the asset finishes loading, so a GIF
+        // cannot opt into legacy needsUpdate scheduling after its decoder is
+        // ready. Keep one stable frame task and let updateFrame return
+        // immediately for still images, video, PDF, and web surfaces.
+        this.schedule = [{
+            id: 'media-screen-animation',
+            phase: 'render-adjacent',
+            method: 'updateFrame',
+            continuous: true,
+            updateRateHz: 60,
+            cost: { cpuMs: 0.05, gpu: 0.05 }
+        }];
         this.generation = 0;
         this.destroyed = false;
         this.playback = new SharedMediaPlaybackController(context, {
