@@ -2005,6 +2005,7 @@ export class FileEntity extends Entity {
             metalness: 0.5
         });
         this.modelPreviewInner = new THREE.Mesh(innerGeometry, innerMaterial);
+        this.modelPreviewInner.userData.gridModelPreviewPart = 'inner';
         this.placeholderGroup.add(this.modelPreviewInner);
 
         group.add(this.placeholderGroup);
@@ -2105,7 +2106,9 @@ export class FileEntity extends Entity {
                 const rendered = Number(splatDetails.renderedSplatCount || 0);
                 const source = Number(splatDetails.splatCount || rendered);
                 this._setModelPreviewStatus(
-                    `mobile preview ${rendered.toLocaleString()} of ${source.toLocaleString()} splats`,
+                    splatDetails.lod
+                        ? `mobile LOD preview · ${source.toLocaleString()} source splats`
+                        : `mobile preview ${rendered.toLocaleString()} of ${source.toLocaleString()} splats`,
                     { error: false }
                 );
             } else {
@@ -2185,9 +2188,17 @@ export class FileEntity extends Entity {
         const vertexLimit = previewLimits(files).modelMaxVertices;
         const overVertexBudget = this._modelLoaded
             && Number(this._modelVertexCount || 0) > vertexLimit;
-        if (Number(authoritativeSize ?? this.data.size) > limit || overVertexBudget) {
+        const overSourceBudget = Number(authoritativeSize ?? this.data.size) > limit;
+        if (overSourceBudget || overVertexBudget) {
             this._modelPreviewGeneration = (this._modelPreviewGeneration || 0) + 1;
             this._dispose3DModelPreview();
+            this._setModelPreviewStatus(
+                isGaussianSplatType(this.data.mimeType, this.data.name)
+                    ? (overSourceBudget
+                        ? 'too large for an in-world preview'
+                        : 'over the configured splat limit')
+                    : ''
+            );
             this.applyModelVisibility();
             return false;
         }
