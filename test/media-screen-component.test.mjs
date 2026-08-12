@@ -57,6 +57,19 @@ test('media screen classifies supported asset manifests', () => {
     assert.equal(classifyMediaScreenAsset({ mimeType: 'text/plain', name: 'notes.txt' }), null);
 });
 
+test('media screen schedules GIF frame updates before asynchronous asset loading', () => {
+    const runtime = new MediaScreenComponentRuntime({});
+    const task = runtime.schedule.find(({ id }) => id === 'media-screen-animation');
+    assert.ok(task, 'the stable animation task exists before asset loading');
+    assert.equal(task.phase, 'render-adjacent');
+    assert.equal(task.method, 'updateFrame');
+    assert.equal(task.continuous, true);
+    assert.equal(task.updateRateHz, 60);
+    assert.equal(task.sleeping, true, 'non-animated screens do not consume frame work');
+    assert.equal(runtime.needsUpdate, false,
+        'the stable task does not depend on the GIF decoder becoming ready first');
+});
+
 test('media screen caps still-image textures while preserving aspect ratio', () => {
     assert.equal(MEDIA_SCREEN_MAX_TEXTURE_DIMENSION, 2048);
     assert.deepEqual(fitMediaScreenTextureSize(8192, 4096), { width: 2048, height: 1024 });
@@ -142,10 +155,13 @@ test('media screen keeps animated image decoders mounted and uploads later GIF f
         properties: { ...createMediaScreenComponentDefinition().defaultProperties }
     };
     const object = { id: 'animated-gif-host', mesh: new THREE.Group() };
+    const scheduling = [];
     const runtime = new MediaScreenComponentRuntime({
         object,
         getComponent: () => component,
         setStatus() {},
+        wake(reason) { scheduling.push(['wake', reason]); },
+        sleep(reason) { scheduling.push(['sleep', reason]); },
         grid: { modules: { get: () => null } },
         releaseAsset() {}
     });
@@ -156,6 +172,8 @@ test('media screen keeps animated image decoders mounted and uploads later GIF f
         await runtime._loadImage('blob:animated-gif', 1, { animated: true });
         assert.equal(runtime.animatedImage, true);
         assert.equal(runtime.needsUpdate, true);
+        assert.equal(runtime.animationSchedule.sleeping, false);
+        assert.deepEqual(scheduling, [['wake', 'animated-image-ready']]);
         assert.ok(runtime.texture instanceof THREE.CanvasTexture,
             'animated frames use stable canvas dimensions for WebGL uploads');
         assert.equal(runtime.texture.image, canvas);
@@ -173,6 +191,8 @@ test('media screen keeps animated image decoders mounted and uploads later GIF f
 
         await runtime.destroy();
         assert.equal(image.parentNode, null);
+        assert.equal(runtime.animationSchedule.sleeping, true);
+        assert.deepEqual(scheduling.at(-1), ['sleep', 'non-animated-media']);
     } finally {
         await runtime.destroy();
         THREE.TextureLoader.prototype.loadAsync = previousLoadAsync;
