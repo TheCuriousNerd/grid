@@ -78,6 +78,7 @@ const MODEL_PREVIEW_METHODS = [
     '_parseModelBlob',
     '_meshFromGeometry',
     '_disposeModelObject',
+    '_setModelPreviewStatus',
     '_dispose3DModelPreview',
     'applyModelPreviewLimit',
     'applyModelVisibility'
