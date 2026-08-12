@@ -607,6 +607,21 @@ test('opening a group fully shifts blockers and displaced hover still closes the
 test('dragging expanded circle members reorders the group and persists the sequence', (t) => {
     const harness = createHarness(t);
     const manager = initManager(harness);
+    const previousWindow = globalThis.window;
+    const windowListeners = new Map();
+    globalThis.window = {
+        addEventListener(type, listener) {
+            if (!windowListeners.has(type)) windowListeners.set(type, new Set());
+            windowListeners.get(type).add(listener);
+        },
+        removeEventListener(type, listener) {
+            windowListeners.get(type)?.delete(listener);
+        }
+    };
+    t.after(() => {
+        if (previousWindow === undefined) delete globalThis.window;
+        else globalThis.window = previousWindow;
+    });
     manager.layer.getBoundingClientRect = () => ({ left: 0, top: 0, width: 800, height: 600 });
     manager.registerKind('example:ordered-circle', ({ label }) => ({
         chrome: 'bare', content: label, width: 48, ariaLabel: label,
@@ -632,19 +647,18 @@ test('dragging expanded circle members reorders the group and persists the seque
     assert.deepEqual(manager._groupMembers(lead).map(({ id }) => id),
         [first.id, second.id, third.id]);
 
-    third.el.classList.add('grid-widget--dragging');
-    assert.equal(manager.setPosition(third.id, 242, 300, {
-        persist: false,
-        notify: false
-    }), true);
+    third.el.getBoundingClientRect = () => ({ left: 126, top: 300, width: 48, height: 48 });
+    manager._startDrag(third, { clientX: 126, clientY: 300 });
+    assert.equal(third.groupLeadId, lead.id,
+        'the drag start positions an expanded member without ungrouping it');
+    manager._dragState.move({ clientX: 242, clientY: 300 });
     assert.equal(third.groupLeadId, lead.id, 'dragging along the fan keeps membership');
     assert.deepEqual(manager._groupMembers(lead).map(({ id }) => id),
         [third.id, first.id, second.id]);
     assert.equal(third.el.classList.contains('grid-widget--group-reordering'), true);
     assert.equal(third.el.style['--widget-group-reorder-x'], '-58px');
 
-    third.el.classList.remove('grid-widget--dragging');
-    assert.equal(third.snapToCorner({ grouping: true }), true);
+    manager._dragState.up();
     assert.equal(third.el.classList.contains('grid-widget--group-reordering'), false);
     assert.deepEqual(
         manager._groupMembers(lead).map(({ id, order }) => [id, order]),

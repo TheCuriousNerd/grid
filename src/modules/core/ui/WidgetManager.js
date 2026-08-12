@@ -1976,6 +1976,7 @@ export class WidgetManager {
         const layerRect = this.layer.getBoundingClientRect();
         const offsetX = event.clientX - widgetRect.left;
         const offsetY = event.clientY - widgetRect.top;
+        widget.el.classList.add('grid-widget--dragging');
         this.setPosition(
             widget.id,
             widgetRect.left - layerRect.left,
@@ -1984,7 +1985,6 @@ export class WidgetManager {
         );
 
         widget.el.style.zIndex = String(++this.zCounter);
-        widget.el.classList.add('grid-widget--dragging');
         const move = (moveEvent) => {
             this.setPosition(
                 widget.id,
