@@ -3238,6 +3238,72 @@ test('a file preview initializes the shared renderer only after parsing splat co
     entity._dispose3DModelPreview();
 });
 
+test('a failed mobile splat preview leaves a visible, labelled error placeholder', async () => {
+    const files = {
+        api: {
+            async getAuthoritativeFileSize() { return 128; },
+            getPreviewLimits() {
+                return {
+                    modelMaxBytes: 1024,
+                    modelMaxVertices: 100,
+                    imageMaxBytes: 1024,
+                    imageMaxDimension: 64,
+                    animatedImageMaxDimension: 64
+                };
+            },
+            async ensureBlob() { return new Blob(['splat'], { type: 'model/vnd.spz' }); }
+        }
+    };
+    const labels = [];
+    const entity = Object.assign(Object.create(FileEntity.prototype), {
+        id: 'oversized-mobile-splat',
+        type: 'core:file',
+        data: {
+            name: 'room.spz',
+            mimeType: 'model/vnd.spz',
+            size: 128,
+            showModel: true
+        },
+        grid: { modules: { get: (id) => id === 'core.files' ? files : null } },
+        mesh: new THREE.Group(),
+        modelGroup: new THREE.Group(),
+        placeholderGroup: new THREE.Group(),
+        modelPreview: new THREE.Mesh(
+            new THREE.IcosahedronGeometry(0.2),
+            new THREE.MeshBasicMaterial({ color: 0x9966ff })
+        ),
+        modelPreviewInner: new THREE.Mesh(
+            new THREE.IcosahedronGeometry(0.18),
+            new THREE.MeshBasicMaterial({ color: 0x6633cc })
+        ),
+        nameTag: {
+            setName(label) { labels.push(label); },
+            refreshBounds() {}
+        },
+        async _parseModelBlob() {
+            const error = new Error('device splat budget');
+            error.code = 'GAUSSIAN_SPLAT_DEVICE_BUDGET';
+            throw error;
+        }
+    });
+    entity.placeholderGroup.add(entity.modelPreview, entity.modelPreviewInner);
+    entity.mesh.add(entity.placeholderGroup, entity.modelGroup);
+
+    const previousWarn = console.warn;
+    console.warn = () => {};
+    try {
+        await entity._load3DModelPreview();
+    } finally {
+        console.warn = previousWarn;
+    }
+
+    assert.equal(entity._modelPreviewStatus, 'too large for this device');
+    assert.equal(entity.modelPreview.userData.previewError, true);
+    assert.equal(entity.modelPreview.material.color.getHex(), 0xffa726);
+    assert.equal(entity.placeholderGroup.visible, true);
+    assert.equal(labels.at(-1), 'room.spz · too large for this device');
+});
+
 test('model preview limit skips, retries, and unloads an existing preview', async () => {
     const sourceSize = 30 * MIB;
     let configuredLimit = 16 * MIB;
