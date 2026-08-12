@@ -258,6 +258,12 @@ The two are exclusive: a member's own slot is honoured first and immediately
 takes it back out of the group. Members are positioned by their lead, so they
 reserve nothing.
 
+Open a circle group, then drag one of its expanded members along the pop-out
+lane to reorder it. The other members reflow as the dragged button crosses
+their slots, and the resulting order is saved with the profile. Dragging the
+button away from that lane keeps the existing behavior and removes it from the
+group. The button shown while the group is closed remains its anchored lead.
+
 ## Window launchers
 
 `WindowLauncherWidgets` (`src/modules/core/ui/WindowLauncherWidgets.js`) is a

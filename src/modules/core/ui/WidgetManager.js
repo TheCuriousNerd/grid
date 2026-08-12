@@ -84,6 +84,7 @@ export class WidgetManager {
         this._groupCloseTimer = null;
         this._openGroupLead = null;
         this._groupDisplacedWidgets = new Set();
+        this._groupReorderState = null;
         this._reloadingOwners = new Set();
         this._destroyed = false;
     }
@@ -205,6 +206,7 @@ export class WidgetManager {
     destroy() {
         this._destroyed = true;
         this._clearGroupDropTarget();
+        this._clearGroupReorder({ restore: false });
         this._clearGroupDisplacements();
         clearTimeout(this._groupCloseTimer);
         this._groupCloseTimer = null;
@@ -737,6 +739,13 @@ export class WidgetManager {
     } = {}) {
         const widget = this.get(id);
         if (!widget || !Number.isFinite(x) || !Number.isFinite(y)) return false;
+        if (detachGroup && widget.groupLeadId
+            && widget.el.classList.contains('grid-widget--dragging')) {
+            if (this._updateGroupReorder(widget, x, y)) return true;
+            if (this._groupReorderState?.widget === widget) {
+                this._clearGroupReorder({ restore: true });
+            }
+        }
         const movementRoot = this._groupMovementRoot(widget);
         if (detachGroup && movementRoot !== widget) {
             return this.setPosition(movementRoot.id, x, y, {
@@ -828,6 +837,10 @@ export class WidgetManager {
         notify = true,
         grouping = false
     } = {}) {
+        if (this._groupReorderState?.widget?.id === id) {
+            this._finishGroupReorder({ persist, notify });
+            return true;
+        }
         let widget = this.get(id);
         const movementRoot = this._groupMovementRoot(widget);
         if (movementRoot && movementRoot !== widget) widget = movementRoot;
@@ -1006,6 +1019,12 @@ export class WidgetManager {
         if (!target || target === source) return false;
         const moving = [source, ...this._groupMembers(source)];
         if (moving.includes(target)) return false;
+        const retainedMembers = this._groupMembers(target)
+            .filter((widget) => !moving.includes(widget));
+        let nextOrder = retainedMembers.reduce(
+            (highest, widget) => Math.max(highest, widget.order),
+            -1
+        ) + 1;
 
         this._ensureGroupPosition(target);
 
@@ -1017,6 +1036,7 @@ export class WidgetManager {
         }
         for (const widget of moving) {
             widget.groupLeadId = target.id;
+            widget.order = nextOrder++;
             widget.groupPopoutDirection = 'auto';
             widget.cornerSlot = null;
             delete widget.el.dataset.cornerSlot;
@@ -1276,9 +1296,9 @@ export class WidgetManager {
 
     _groupMembers(lead) {
         if (!lead) return [];
-        return [...this.widgets.values()].filter((widget) =>
-            widget !== lead && widget.groupLeadId === lead.id
-        );
+        return [...this.widgets.values()]
+            .filter((widget) => widget !== lead && widget.groupLeadId === lead.id)
+            .sort((a, b) => a.order - b.order);
     }
 
     _groupPopoutLayout(widget) {
@@ -1585,6 +1605,7 @@ export class WidgetManager {
     _scheduleGroupClose(widget) {
         clearTimeout(this._groupCloseTimer);
         const root = this._groupRoot(widget);
+        if (this._groupReorderState?.root === root) return;
         const closeRoot = this._groupDisplacedWidgets.has(widget) && this._openGroupLead
             ? this._openGroupLead
             : root;
@@ -1639,6 +1660,9 @@ export class WidgetManager {
     }
 
     _clearGroupPresentation(widget) {
+        if (this._groupReorderState?.widget === widget) {
+            this._clearGroupReorder({ restore: false });
+        }
         widget.el.inert = false;
         widget.el.classList.toggle('grid-widget--group-lead', false);
         widget.el.classList.toggle('grid-widget--group-member', false);
@@ -1652,9 +1676,121 @@ export class WidgetManager {
         delete widget.el.dataset.groupDirection;
         widget.el.style['--widget-group-x'] = '';
         widget.el.style['--widget-group-y'] = '';
+        widget.el.style['--widget-group-reorder-x'] = '';
+        widget.el.style['--widget-group-reorder-y'] = '';
         widget.el.style['--widget-group-shift-x'] = '';
         widget.el.style['--widget-group-shift-y'] = '';
         widget.el.style.zIndex = '';
+    }
+
+    /**
+     * Keep a dragged, expanded member inside its group while it follows the
+     * fan's lane. Moving across another member changes their persisted order;
+     * moving away from the lane falls through to the normal ungroup-and-move
+     * behavior.
+     */
+    _updateGroupReorder(widget, x, y) {
+        const root = this.get(widget?.groupLeadId);
+        const presentation = this._groupPresentation(root);
+        if (!root || presentation.lead === widget
+            || this._openGroupLead !== root
+            || !widget.el.classList.contains('grid-widget--group-open')) return false;
+
+        const direction = presentation.lead?.el.dataset.groupDirection
+            || this._groupDirection(root);
+        const vector = {
+            left: [-1, 0],
+            right: [1, 0],
+            up: [0, -1],
+            down: [0, 1]
+        }[direction];
+        const visibleMembers = presentation.members;
+        if (!vector || !visibleMembers.includes(widget)) return false;
+
+        const config = this._cornerConfig(root);
+        const deltaX = x - root.x;
+        const deltaY = y - root.y;
+        const progress = deltaX * vector[0] + deltaY * vector[1];
+        const crossProgress = Math.abs(deltaX * vector[1] - deltaY * vector[0]);
+        const withinLane = crossProgress <= config.size * 0.75
+            && progress >= config.step * 0.5
+            && progress <= config.step * (visibleMembers.length + 0.5);
+        if (!withinLane) return false;
+
+        if (!this._groupReorderState) {
+            clearTimeout(this._groupCloseTimer);
+            this._groupCloseTimer = null;
+            this._groupReorderState = {
+                root,
+                widget,
+                changed: false,
+                orders: new Map(this._groupMembers(root).map((member) => [member, member.order]))
+            };
+            widget.el.classList.add('grid-widget--group-reordering');
+        } else if (this._groupReorderState.root !== root
+            || this._groupReorderState.widget !== widget) {
+            return false;
+        }
+
+        widget.el.style.setProperty?.('--widget-group-reorder-x', `${deltaX}px`);
+        widget.el.style.setProperty?.('--widget-group-reorder-y', `${deltaY}px`);
+        widget.el.style['--widget-group-reorder-x'] = `${deltaX}px`;
+        widget.el.style['--widget-group-reorder-y'] = `${deltaY}px`;
+
+        const targetIndex = Math.min(
+            visibleMembers.length - 1,
+            Math.max(0, Math.round(progress / config.step) - 1)
+        );
+        const currentIndex = visibleMembers.indexOf(widget);
+        if (targetIndex !== currentIndex) {
+            const reorderedVisible = [...visibleMembers];
+            reorderedVisible.splice(currentIndex, 1);
+            reorderedVisible.splice(targetIndex, 0, widget);
+
+            const visibleSet = new Set(visibleMembers);
+            let visibleIndex = 0;
+            const reorderedMembers = this._groupMembers(root).map((member) =>
+                visibleSet.has(member) ? reorderedVisible[visibleIndex++] : member
+            );
+            // Normalize the whole group so reloads have one unambiguous
+            // sequence, while hidden members retain their relative slots.
+            reorderedMembers.forEach((member, index) => {
+                member.order = index;
+            });
+            this._groupReorderState.changed = true;
+            this._layoutGroup(root);
+        }
+        return true;
+    }
+
+    _clearGroupReorder({ restore = false } = {}) {
+        const state = this._groupReorderState;
+        if (!state) return null;
+        this._groupReorderState = null;
+        if (restore) {
+            for (const [member, order] of state.orders) member.order = order;
+        }
+        state.widget.el.classList.remove('grid-widget--group-reordering');
+        state.widget.el.style['--widget-group-reorder-x'] = '';
+        state.widget.el.style['--widget-group-reorder-y'] = '';
+        this._layoutGroup(state.root);
+        return state;
+    }
+
+    _finishGroupReorder({ persist = true, notify = true } = {}) {
+        const state = this._clearGroupReorder({ restore: false });
+        if (!state) return false;
+        const members = this._groupMembers(state.root);
+        if (persist) {
+            for (const member of members) this._persist(member);
+        }
+        if (notify && state.changed) {
+            this.grid.modules.emit?.('widget:group-order-changed', {
+                groupLeadId: state.root.id,
+                members: members.map((member) => member.id)
+            });
+        }
+        return true;
     }
 
     _placeUngroupedWidget(widget, lead, offset) {
@@ -2159,6 +2295,15 @@ export class WidgetManager {
                 opacity: 1;
                 pointer-events: auto;
                 transform: translate3d(var(--widget-group-x, 0), var(--widget-group-y, 0), 0) scale(1);
+            }
+            .grid-widget--group-member.grid-widget--group-open.grid-widget--group-reordering {
+                opacity: 0.92;
+                transform: translate3d(
+                    var(--widget-group-reorder-x, 0),
+                    var(--widget-group-reorder-y, 0),
+                    0
+                ) scale(1.04);
+                transition: none;
             }
             .grid-widget--group-displaced {
                 transform: translate3d(
