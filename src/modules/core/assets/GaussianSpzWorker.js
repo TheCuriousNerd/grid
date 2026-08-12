@@ -1,4 +1,8 @@
 import createSpzModule from '@adobe/spz';
+import {
+    gaussianSplatRenderLimit,
+    reduceGaussianSplatCloud
+} from './GaussianSplatPolicy.js';
 
 let modulePromise = null;
 
@@ -28,11 +32,18 @@ self.addEventListener('message', async (event) => {
         if (Number(spz.LATEST_SPZ_HEADER_VERSION) < 4) {
             throw new Error('The installed SPZ decoder does not support current SPZ files');
         }
-        const cloud = transferableCloud(spz.loadSpzFromBuffer(bytes, {
+        let cloud = transferableCloud(spz.loadSpzFromBuffer(bytes, {
             // Grid and Three.js use Right / Up / Back. The official decoder
             // also honors the v4 coordinate-system extension before returning.
             to: spz.CoordinateSystem.RUB
         }));
+        const renderLimit = gaussianSplatRenderLimit(
+            cloud.shDegree,
+            event.data?.devicePolicy
+        );
+        if (Number.isFinite(renderLimit) && cloud.numPoints > renderLimit) {
+            cloud = reduceGaussianSplatCloud(cloud, renderLimit);
+        }
         const transfer = [
             cloud.positions.buffer,
             cloud.scales.buffer,

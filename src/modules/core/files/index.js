@@ -78,6 +78,7 @@ const MODEL_PREVIEW_METHODS = [
     '_parseModelBlob',
     '_meshFromGeometry',
     '_disposeModelObject',
+    '_setModelPreviewStatus',
     '_dispose3DModelPreview',
     'applyModelPreviewLimit',
     'applyModelVisibility'
@@ -113,6 +114,17 @@ export function refreshModelPreviewBehavior(entity) {
     if (entity?.type !== 'core:file') return false;
     for (const method of MODEL_PREVIEW_METHODS) {
         entity[method] = FileEntity.prototype[method];
+    }
+    // Pre-feature FileEntity instances survive core.files reload and retain
+    // the old placeholder children, but the solid inner mesh was previously
+    // only a constructor-local variable. Recover it so status recoloring is
+    // complete without rebuilding or disrupting the live object.
+    if (!entity.modelPreviewInner && entity.placeholderGroup?.children) {
+        entity.modelPreviewInner = entity.placeholderGroup.children.find((child) =>
+            child?.userData?.gridModelPreviewPart === 'inner')
+            || entity.placeholderGroup.children.find((child) =>
+                child !== entity.modelPreview && child?.isMesh)
+            || null;
     }
     return true;
 }

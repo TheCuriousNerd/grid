@@ -21,6 +21,7 @@ import {
     configureGifLoop,
     imageNeedsFrameUpdates,
     is3DModelType,
+    isGaussianSplatType,
     isGifType,
     isLoopableAnimationType,
     normalizeAnimationSpeed,
@@ -36,6 +37,10 @@ export const WORLD_ANIMATED_IMAGE_PREVIEW_MAX_DIMENSION = 1024;
 // Keeping the ordering on this one surface avoids forcing particles above
 // unrelated depth-write-free signs, name tags, and overlays.
 export const WORLD_IMAGE_RENDER_ORDER = -1;
+const MODEL_PLACEHOLDER_COLOR = 0x9966ff;
+const MODEL_PLACEHOLDER_INNER_COLOR = 0x6633cc;
+const MODEL_PLACEHOLDER_ERROR_COLOR = 0xffa726;
+const MODEL_PLACEHOLDER_ERROR_INNER_COLOR = 0x7a3212;
 
 export function resolveAnimatedFrameAtTime(
     rawDurations,
@@ -1984,7 +1989,7 @@ export class FileEntity extends Entity {
         // Placeholder cube that rotates
         const geometry = new THREE.IcosahedronGeometry(0.2, 0);
         const material = new THREE.MeshStandardMaterial({
-            color: 0x9966ff,
+            color: MODEL_PLACEHOLDER_COLOR,
             roughness: 0.3,
             metalness: 0.7,
             wireframe: true
@@ -1995,12 +2000,13 @@ export class FileEntity extends Entity {
         // Solid inner
         const innerGeometry = new THREE.IcosahedronGeometry(0.18, 0);
         const innerMaterial = new THREE.MeshStandardMaterial({
-            color: 0x6633cc,
+            color: MODEL_PLACEHOLDER_INNER_COLOR,
             roughness: 0.5,
             metalness: 0.5
         });
-        const inner = new THREE.Mesh(innerGeometry, innerMaterial);
-        this.placeholderGroup.add(inner);
+        this.modelPreviewInner = new THREE.Mesh(innerGeometry, innerMaterial);
+        this.modelPreviewInner.userData.gridModelPreviewPart = 'inner';
+        this.placeholderGroup.add(this.modelPreviewInner);
 
         group.add(this.placeholderGroup);
 
@@ -2020,9 +2026,15 @@ export class FileEntity extends Entity {
         if (!files || this._destroyed || this._modelLoaded || this._modelLoading) return;
         const generation = this._modelPreviewGeneration || 0;
         this._modelLoading = true;
+        this._setModelPreviewStatus();
         try {
             const authoritativeSize = await files.api.getAuthoritativeFileSize?.(this.id, this.data);
-            if (Number(authoritativeSize ?? this.data.size) > modelPreviewLimit(files)) return;
+            if (Number(authoritativeSize ?? this.data.size) > modelPreviewLimit(files)) {
+                if (isGaussianSplatType(this.data.mimeType, this.data.name)) {
+                    this._setModelPreviewStatus('too large for an in-world preview');
+                }
+                return;
+            }
             // ensureBlob restores bytes from the persistent store after a
             // restart (see _loadImagePreview).
             const blob = files.api.ensureBlob
@@ -2041,6 +2053,9 @@ export class FileEntity extends Entity {
             const complexity = getModelAssetComplexity(model);
             if (complexity.total > vertexLimit) {
                 this._disposeModelObject(model);
+                if (complexity.splats > 0) {
+                    this._setModelPreviewStatus('over the configured splat limit');
+                }
                 console.warn(
                     `[FileEntity] Skipping complex model preview `
                     + `(${complexity.total.toLocaleString()} ${complexity.unit})`
@@ -2083,6 +2098,23 @@ export class FileEntity extends Entity {
             this.modelGroup.add(model);
             this._modelObject = model;
 
+            let splatDetails = null;
+            model.traverse?.((object) => {
+                splatDetails ||= object.userData?.gridGaussianSplat || null;
+            });
+            if (splatDetails?.mobileOptimized) {
+                const rendered = Number(splatDetails.renderedSplatCount || 0);
+                const source = Number(splatDetails.splatCount || rendered);
+                this._setModelPreviewStatus(
+                    splatDetails.lod
+                        ? `mobile LOD preview · ${source.toLocaleString()} source splats`
+                        : `mobile preview ${rendered.toLocaleString()} of ${source.toLocaleString()} splats`,
+                    { error: false }
+                );
+            } else {
+                this._setModelPreviewStatus();
+            }
+
             // Invisible box over the model's bounds so clicks register
             // anywhere on the object, not just where thin geometry happens
             // to be under the cursor. material.visible=false skips rendering
@@ -2103,6 +2135,11 @@ export class FileEntity extends Entity {
                 unavailable: 0.3
             }[this.data.state] ?? 1);
         } catch (e) {
+            if (isGaussianSplatType(this.data.mimeType, this.data.name)) {
+                this._setModelPreviewStatus(e?.code === 'GAUSSIAN_SPLAT_DEVICE_BUDGET'
+                    ? 'too large for this device'
+                    : 'splat preview unavailable');
+            }
             console.warn('[FileEntity] Failed to load 3D asset preview:', e);
         } finally {
             this._modelLoading = false;
@@ -2111,6 +2148,23 @@ export class FileEntity extends Entity {
 
     _disposeModelObject(object) {
         disposeModelAsset(object);
+    }
+
+    _setModelPreviewStatus(label = '', { error = true } = {}) {
+        const status = String(label || '');
+        this._modelPreviewStatus = status;
+        const failed = !!status && error;
+        this.modelPreview?.material?.color?.setHex(
+            failed ? MODEL_PLACEHOLDER_ERROR_COLOR : MODEL_PLACEHOLDER_COLOR);
+        this.modelPreviewInner?.material?.color?.setHex(
+            failed ? MODEL_PLACEHOLDER_ERROR_INNER_COLOR : MODEL_PLACEHOLDER_INNER_COLOR);
+        if (this.modelPreview?.userData) {
+            this.modelPreview.userData.previewStatus = status || null;
+            this.modelPreview.userData.previewError = failed;
+        }
+        const name = this.data.name || 'File';
+        this.nameTag?.setName(status ? `${name} · ${status}` : name);
+        this.nameTag?.refreshBounds?.(this.mesh);
     }
 
     _dispose3DModelPreview() {
@@ -2134,9 +2188,17 @@ export class FileEntity extends Entity {
         const vertexLimit = previewLimits(files).modelMaxVertices;
         const overVertexBudget = this._modelLoaded
             && Number(this._modelVertexCount || 0) > vertexLimit;
-        if (Number(authoritativeSize ?? this.data.size) > limit || overVertexBudget) {
+        const overSourceBudget = Number(authoritativeSize ?? this.data.size) > limit;
+        if (overSourceBudget || overVertexBudget) {
             this._modelPreviewGeneration = (this._modelPreviewGeneration || 0) + 1;
             this._dispose3DModelPreview();
+            this._setModelPreviewStatus(
+                isGaussianSplatType(this.data.mimeType, this.data.name)
+                    ? (overSourceBudget
+                        ? 'too large for an in-world preview'
+                        : 'over the configured splat limit')
+                    : ''
+            );
             this.applyModelVisibility();
             return false;
         }

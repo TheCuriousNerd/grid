@@ -29,8 +29,15 @@ import {
     GAUSSIAN_SPLAT_RENDER_ORDER,
     createGaussianSplatRenderer,
     inspectGaussianSplatAsset,
-    inspectSpzHeader
+    inspectSpzHeader,
+    resolveDecodedNativeSplatState
 } from '../src/modules/core/assets/GaussianSplatSupport.js';
+import {
+    gaussianSplatRenderLimit,
+    isAppleMobileDevice,
+    reduceGaussianSplatCloud,
+    resolveGaussianSplatDevicePolicy
+} from '../src/modules/core/assets/GaussianSplatPolicy.js';
 import { ComponentRegistry } from '../src/modules/core/components/ComponentRegistry.js';
 import { createSharedPlaybackState } from '../src/modules/core/components/SharedPlaybackReplication.js';
 import {
@@ -148,23 +155,35 @@ let spzModulePromise = null;
 
 async function makeMinimalSpzBlob({
     shDegree = 4,
-    version = CURRENT_SPZ_VERSION
+    version = CURRENT_SPZ_VERSION,
+    numPoints = 1
 } = {}) {
     spzModulePromise ||= createSpzModule();
     const spz = await spzModulePromise;
     const shStride = (((shDegree + 1) ** 2) - 1) * 3;
-    const sh = new Float32Array(shStride);
-    if (shDegree >= 4) sh[45] = 0.75;
+    const positions = new Float32Array(numPoints * 3);
+    const scales = new Float32Array(numPoints * 3);
+    const rotations = new Float32Array(numPoints * 4);
+    const alphas = new Float32Array(numPoints);
+    const colors = new Float32Array(numPoints * 3);
+    const sh = new Float32Array(numPoints * shStride);
+    for (let index = 0; index < numPoints; index++) {
+        positions.set([1 + index, 2, 3], index * 3);
+        scales.set([Math.log(0.5), 0, Math.log(2)], index * 3);
+        rotations[index * 4 + 3] = 1;
+        colors.set([0.2, -0.1, 0.3], index * 3);
+        if (shDegree >= 4) sh[index * shStride + 45] = 0.75;
+    }
     const bytes = spz.saveSpzToBuffer({
-        numPoints: 1,
+        numPoints,
         shDegree,
         antialiased: true,
         extensions: [],
-        positions: new Float32Array([1, 2, 3]),
-        scales: new Float32Array([Math.log(0.5), 0, Math.log(2)]),
-        rotations: new Float32Array([0, 0, 0, 1]),
-        alphas: new Float32Array([0]),
-        colors: new Float32Array([0.2, -0.1, 0.3]),
+        positions,
+        scales,
+        rotations,
+        alphas,
+        colors,
         sh
     }, {
         version,
@@ -444,6 +463,99 @@ test('PLY sniffing selects Gaussian data without stealing ordinary mesh PLY', as
     }
 });
 
+test('Apple mobile splat policy bounds retained work and reduces decoder output deterministically', () => {
+    assert.equal(isAppleMobileDevice({
+        userAgent: 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_6 like Mac OS X)',
+        platform: 'iPhone',
+        maxTouchPoints: 5
+    }), true);
+    assert.equal(isAppleMobileDevice({
+        userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15)',
+        platform: 'MacIntel',
+        maxTouchPoints: 5
+    }), true, 'desktop-mode iPadOS remains constrained');
+    assert.equal(isAppleMobileDevice({
+        userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15)',
+        platform: 'MacIntel',
+        maxTouchPoints: 0
+    }), false);
+
+    const policy = resolveGaussianSplatDevicePolicy({
+        constrained: true,
+        maxWorkingSetBytes: 1024
+    });
+    assert.equal(policy.accumExtSplats, false);
+    assert.equal(gaussianSplatRenderLimit(4, policy), 1);
+
+    const cloud = {
+        numPoints: 4,
+        shDegree: 1,
+        positions: new Float32Array([
+            0, 0, 0,
+            1, 0, 0,
+            2, 0, 0,
+            3, 0, 0
+        ]),
+        scales: new Float32Array(12),
+        rotations: new Float32Array(16),
+        alphas: new Float32Array([0, 1, 2, 3]),
+        colors: new Float32Array(12),
+        sh: new Float32Array(4 * 9)
+    };
+    const reduced = reduceGaussianSplatCloud(cloud, 2);
+    assert.equal(reduced.sourceNumPoints, 4);
+    assert.equal(reduced.numPoints, 2);
+    assert.deepEqual([...reduced.positions], [1, 0, 0, 3, 0, 0]);
+    assert.deepEqual([...reduced.alphas], [1, 3]);
+    assert.ok(reduced.scales[0] > 0, 'sampled kernels expand enough to close preview gaps');
+
+    const clampedZero = reduceGaussianSplatCloud(cloud, 0);
+    assert.equal(clampedZero.numPoints, 1,
+        'an explicit zero limit clamps to one instead of disabling reduction');
+});
+
+test('decoded mobile policy preserves existing LOD and uses actual SH for unknown counts', () => {
+    const devicePolicy = resolveGaussianSplatDevicePolicy({
+        constrained: true,
+        maxWorkingSetBytes: 8 * 192
+    });
+    const lowSh = resolveDecodedNativeSplatState({
+        splats: {
+            getNumSplats: () => 8,
+            getNumSh: () => 0
+        }
+    }, {
+        splatCount: null,
+        shDegree: null
+    }, devicePolicy);
+    assert.equal(lowSh.renderLimit, 8,
+        'the post-decode limit uses SH0 instead of the unknown-input SH4 fallback');
+    assert.equal(lowSh.sourceCount, 8,
+        'null inspection metadata does not override the decoded source count');
+    assert.equal(lowSh.exceedsDeviceBudget, false);
+
+    const intrinsicLod = resolveDecodedNativeSplatState({
+        splats: {
+            getNumSplats: () => 0,
+            getNumSh: () => 0,
+            lodSplats: {
+                getNumSplats: () => 11,
+                getNumSh: () => 0
+            }
+        }
+    }, {
+        splatCount: null,
+        shDegree: null
+    }, devicePolicy);
+    assert.equal(intrinsicLod.decodedCount, 11,
+        'LOD-only sources report their actual decoded source rather than a target cap');
+    assert.equal(intrinsicLod.sourceCount, 11);
+    assert.equal(intrinsicLod.hasDecodedLod, true);
+    assert.equal(intrinsicLod.exceedsDeviceBudget, false,
+        'a precomputed LOD source remains eligible even above the per-frame target');
+    assert.equal(intrinsicLod.mobileOptimized, true);
+});
+
 test('the shared Gaussian pass establishes depth before authorable transparent draws', async () => {
     const renderer = await createGaussianSplatRenderer({}, {
         transparent: false,
@@ -460,6 +572,26 @@ test('the shared Gaussian pass establishes depth before authorable transparent d
         assert.equal(renderer.renderOrder, GAUSSIAN_SPLAT_RENDER_ORDER);
         assert.ok(renderer.renderOrder < -10_000,
             'the shared pass renders before the complete authorable render-order range');
+    } finally {
+        renderer.dispose();
+    }
+});
+
+test('the shared Gaussian pass uses compact accumulation and a bounded LOD target on iOS', async () => {
+    const renderer = await createGaussianSplatRenderer({}, {
+        devicePolicy: {
+            constrained: true,
+            maxWorkingSetBytes: 1024 * 1024
+        }
+    });
+    try {
+        assert.equal(renderer.accumExtSplats, false);
+        assert.equal(renderer.lodSplatCount, 2048);
+        assert.deepEqual(renderer.userData.gridGaussianSplatDevicePolicy, {
+            constrained: true,
+            accumExtSplats: false,
+            lodSplatCount: 2048
+        });
     } finally {
         renderer.dispose();
     }
@@ -526,6 +658,29 @@ test('current SPZ v4 keeps degree-4 SH, bounds, opacity, and splat budgets', asy
         assert.equal(applyModelAssetOpacity(parsed, 0.25), 1);
         assert.equal(parsed.opacity, 0.25);
         assert.throws(() => cloneModelAsset(parsed), /independent renderer-backed instances/);
+    } finally {
+        disposeModelAsset(parsed);
+    }
+});
+
+test('current SPZ reduces before building its renderer-backed source on constrained devices', async () => {
+    const blob = await makeMinimalSpzBlob({ numPoints: 3 });
+    let parsed = null;
+    try {
+        parsed = await parseModelAsset(blob, {
+            name: 'mobile-radiance.spz',
+            mimeType: 'model/vnd.spz',
+            maxSplats: 3,
+            gaussianSplatDevicePolicy: {
+                constrained: true,
+                maxWorkingSetBytes: 704
+            }
+        });
+        assert.equal(parsed.splats.getNumSplats(), 1);
+        assert.equal(parsed.userData.gridGaussianSplat.splatCount, 3,
+            'source complexity still honors the authored/user budget');
+        assert.equal(parsed.userData.gridGaussianSplat.renderedSplatCount, 1);
+        assert.equal(parsed.userData.gridGaussianSplat.mobileOptimized, true);
     } finally {
         disposeModelAsset(parsed);
     }
