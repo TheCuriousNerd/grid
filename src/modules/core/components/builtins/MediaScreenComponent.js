@@ -208,16 +208,19 @@ export class MediaScreenComponentRuntime {
         this.needsUpdate = false;
         // Replication registers before the asset finishes loading, so a GIF
         // cannot opt into legacy needsUpdate scheduling after its decoder is
-        // ready. Keep one stable frame task and let updateFrame return
-        // immediately for still images, video, PDF, and web surfaces.
-        this.schedule = [{
+        // ready. Keep one stable task registered but asleep until animated
+        // image bytes are installed; this avoids polling every other source.
+        this.animationSchedule = {
             id: 'media-screen-animation',
             phase: 'render-adjacent',
             method: 'updateFrame',
             continuous: true,
             updateRateHz: 60,
+            sleeping: true,
+            sleepReason: 'non-animated-media',
             cost: { cpuMs: 0.05, gpu: 0.05 }
-        }];
+        };
+        this.schedule = [this.animationSchedule];
         this.generation = 0;
         this.destroyed = false;
         this.playback = new SharedMediaPlaybackController(context, {
@@ -526,7 +529,16 @@ export class MediaScreenComponentRuntime {
                 : this._mountAnimatedImageSource(image);
             this.animatedImageElapsed = 0;
             this.needsUpdate = true;
+            this._setAnimationScheduling(true);
         }
+    }
+
+    _setAnimationScheduling(active) {
+        const enabled = active === true;
+        this.animationSchedule.sleeping = !enabled;
+        this.animationSchedule.sleepReason = enabled ? null : 'non-animated-media';
+        if (enabled) this.context.wake?.('animated-image-ready');
+        else this.context.sleep?.('non-animated-media');
     }
 
     async _prepareAnimatedImageDecoder(blob, mimeType, canvasContext, generation) {
@@ -1209,6 +1221,7 @@ export class MediaScreenComponentRuntime {
         this.webSurface?.destroy?.();
         this.webSurface = null;
         this.needsUpdate = false;
+        this._setAnimationScheduling(false);
         this.webFrame = null;
         this.webConsent = null;
         this.webUrl = null;
