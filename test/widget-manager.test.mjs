@@ -604,6 +604,86 @@ test('opening a group fully shifts blockers and displaced hover still closes the
     assert.equal(nearBlocker.el.style['--widget-group-shift-x'], '');
 });
 
+test('dragging expanded circle members reorders the group and persists the sequence', (t) => {
+    const harness = createHarness(t);
+    const manager = initManager(harness);
+    const previousWindow = globalThis.window;
+    const windowListeners = new Map();
+    globalThis.window = {
+        addEventListener(type, listener) {
+            if (!windowListeners.has(type)) windowListeners.set(type, new Set());
+            windowListeners.get(type).add(listener);
+        },
+        removeEventListener(type, listener) {
+            windowListeners.get(type)?.delete(listener);
+        }
+    };
+    t.after(() => {
+        if (previousWindow === undefined) delete globalThis.window;
+        else globalThis.window = previousWindow;
+    });
+    manager.layer.getBoundingClientRect = () => ({ left: 0, top: 0, width: 800, height: 600 });
+    manager.registerKind('example:ordered-circle', ({ label }) => ({
+        chrome: 'bare', content: label, width: 48, ariaLabel: label,
+        cornerSnapping: { size: 48, gap: 10, edge: 20 }
+    }), { owner: 'ext.ordered-circles', singleton: false });
+
+    const make = (id) => manager.create({
+        id,
+        kind: 'example:ordered-circle',
+        params: { label: id }
+    });
+    const lead = make('order-lead');
+    const first = make('order-first');
+    const second = make('order-second');
+    const third = make('order-third');
+    lead.setPosition(300, 300);
+    manager.groupWidgets(first.id, lead.id);
+    manager.groupWidgets(second.id, lead.id);
+    manager.groupWidgets(third.id, lead.id);
+    lead.setGroupPopoutDirection('left');
+    lead.el.listeners.get('mouseenter')[0]();
+
+    assert.deepEqual(manager._groupMembers(lead).map(({ id }) => id),
+        [first.id, second.id, third.id]);
+
+    third.el.getBoundingClientRect = () => ({ left: 126, top: 300, width: 48, height: 48 });
+    manager._startDrag(third, { clientX: 126, clientY: 300 });
+    assert.equal(third.groupLeadId, lead.id,
+        'the drag start positions an expanded member without ungrouping it');
+    manager._dragState.move({ clientX: 242, clientY: 300 });
+    assert.equal(third.groupLeadId, lead.id, 'dragging along the fan keeps membership');
+    assert.deepEqual(manager._groupMembers(lead).map(({ id }) => id),
+        [third.id, first.id, second.id]);
+    assert.equal(third.el.classList.contains('grid-widget--group-reordering'), true);
+    assert.equal(third.el.style['--widget-group-reorder-x'], '-58px');
+
+    manager._dragState.up();
+    assert.equal(third.el.classList.contains('grid-widget--group-reordering'), false);
+    assert.deepEqual(
+        manager._groupMembers(lead).map(({ id, order }) => [id, order]),
+        [[third.id, 0], [first.id, 1], [second.id, 2]]
+    );
+    assert.deepEqual(
+        [third, first, second].map((widget) =>
+            harness.storage.get(WIDGET_LAYOUT_KEY)[widget.id].order),
+        [0, 1, 2]
+    );
+    assert.ok(harness.events.some(({ event, payload }) =>
+        event === 'widget:group-order-changed'
+        && payload.groupLeadId === lead.id
+        && payload.members.join(',') === [third.id, first.id, second.id].join(',')
+    ));
+
+    const state = manager.captureState();
+    manager.destroy();
+    const restored = initManager(harness, state);
+    restored.layer.getBoundingClientRect = () => ({ left: 0, top: 0, width: 800, height: 600 });
+    restored.restore();
+    assert.deepEqual(restored._groupMembers(restored.get(lead.id)).map(({ id }) => id),
+        [third.id, first.id, second.id]);
+});
+
 test('regrouping a dragged lead persists every member under the new lead', (t) => {
     const harness = createHarness(t);
     const manager = initManager(harness);
