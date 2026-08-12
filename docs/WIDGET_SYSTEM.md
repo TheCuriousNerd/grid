@@ -263,6 +263,8 @@ lane to reorder it. The other members reflow as the dragged button crosses
 their slots, and the resulting order is saved with the profile. Dragging the
 button away from that lane keeps the existing behavior and removes it from the
 group. The button shown while the group is closed remains its anchored lead.
+Committing a changed sequence emits `widget:group-order-changed` with the
+group's lead id and its newly ordered member ids.
 
 ## Window launchers
 
