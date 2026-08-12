@@ -82,6 +82,7 @@ function metadataFormat(blob, meta = {}) {
 }
 
 function finiteCount(value) {
+    if (value === null || value === undefined || value === '') return null;
     const number = Number(value);
     return Number.isSafeInteger(number) && number >= 0 ? number : null;
 }
@@ -235,7 +236,7 @@ function deviceBudgetError(name, count, limit) {
     const error = new Error(
         `${name || 'This Gaussian splat'} has ${count.toLocaleString()} splats, `
         + `which is too large for a safe preview on this device without LOD; `
-        + `use an LOD-capable RAD/SOG asset or reduce it below ${limit.toLocaleString()} splats`
+        + `use a precomputed-LOD asset or reduce it below ${limit.toLocaleString()} splats`
     );
     error.code = 'GAUSSIAN_SPLAT_DEVICE_BUDGET';
     error.splatCount = count;
@@ -578,6 +579,43 @@ function markGaussianSplatModel(model, details, meta = {}) {
     return model;
 }
 
+export function resolveDecodedNativeSplatState(
+    mesh,
+    info = {},
+    devicePolicy = {},
+    { requestedMobileLod = false } = {}
+) {
+    const sourceCountFromHeader = finiteCount(info.splatCount);
+    const lodSplats = mesh?.splats?.lodSplats;
+    const baseCount = finiteCount(mesh?.splats?.getNumSplats?.() ?? mesh?.numSplats) || 0;
+    // LOD-only formats intentionally leave their non-LOD source empty. The
+    // LOD source is the actual decoded/renderable data in that case.
+    const decodedCount = baseCount
+        || finiteCount(lodSplats?.getNumSplats?.())
+        || 0;
+    const sourceCount = sourceCountFromHeader ?? decodedCount;
+    const shDegree = finiteCount(info.shDegree)
+        ?? finiteCount(lodSplats?.getNumSh?.())
+        ?? finiteCount(mesh?.splats?.getNumSh?.())
+        ?? 0;
+    const renderLimit = gaussianSplatRenderLimit(shDegree, devicePolicy);
+    const hasDecodedLod = !!lodSplats;
+    return {
+        sourceCountFromHeader,
+        sourceCount,
+        decodedCount,
+        shDegree,
+        renderLimit,
+        hasDecodedLod,
+        exceedsDeviceBudget: devicePolicy.constrained
+            && sourceCountFromHeader === null
+            && !hasDecodedLod
+            && sourceCount > renderLimit,
+        mobileOptimized: devicePolicy.constrained
+            && (requestedMobileLod || hasDecodedLod)
+    };
+}
+
 async function createNativeSplatMesh(blob, info, meta) {
     const spark = await loadSpark();
     const devicePolicy = splatDevicePolicy(meta);
@@ -603,27 +641,25 @@ async function createNativeSplatMesh(blob, info, meta) {
     });
     try {
         await mesh.initialized;
-        const decodedCount = finiteCount(mesh.splats?.getNumSplats?.() ?? mesh.numSplats) || 0;
-        const sourceCount = sourceCountFromHeader ?? decodedCount;
+        const decoded = resolveDecodedNativeSplatState(
+            mesh,
+            info,
+            devicePolicy,
+            { requestedMobileLod: useMobileLod }
+        );
+        const { sourceCount, decodedCount, shDegree } = decoded;
         if (!sourceCount) throw new Error('The file contains no Gaussian splats');
         enforceSplatBudget(assetName(blob, meta), sourceCount, meta.maxSplats);
-        if (devicePolicy.constrained && sourceCountFromHeader === null
-            && sourceCount > renderLimit) {
-            throw deviceBudgetError(assetName(blob, meta), sourceCount, renderLimit);
+        if (decoded.exceedsDeviceBudget) {
+            throw deviceBudgetError(
+                assetName(blob, meta), sourceCount, decoded.renderLimit);
         }
-        const lodSplats = mesh.splats?.lodSplats;
-        const shDegree = finiteCount(info.shDegree)
-            ?? finiteCount(lodSplats?.getNumSh?.())
-            ?? finiteCount(mesh.splats?.getNumSh?.())
-            ?? 0;
         return markGaussianSplatModel(mesh, {
             format: info.format,
             splatCount: sourceCount,
-            renderedSplatCount: useMobileLod
-                ? Math.min(sourceCount, renderLimit)
-                : sourceCount,
-            mobileOptimized: useMobileLod,
-            lod: useMobileLod,
+            renderedSplatCount: decodedCount,
+            mobileOptimized: decoded.mobileOptimized,
+            lod: decoded.hasDecodedLod,
             shDegree,
             antialiased: false,
             coordinateSystem: info.format === 'ply' ? 'RDF' : null

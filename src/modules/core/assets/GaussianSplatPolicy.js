@@ -85,7 +85,10 @@ function sampleFloatArray(source, stride, count, targetCount, transform = null) 
  */
 export function reduceGaussianSplatCloud(cloud, requestedLimit) {
     const count = finiteNonNegativeInteger(cloud?.numPoints) || 0;
-    const limit = Math.max(1, Math.floor(Number(requestedLimit) || count || 1));
+    const numericLimit = Number(requestedLimit);
+    const limit = Number.isFinite(numericLimit)
+        ? Math.max(1, Math.floor(numericLimit))
+        : Math.max(1, count);
     const sourceCount = finiteNonNegativeInteger(cloud?.sourceNumPoints) || count;
     if (!count || count <= limit) {
         return {

@@ -12,7 +12,10 @@ import {
 import { DirectoryEntity } from '../src/modules/core/files/entities/DirectoryEntity.js';
 import { FileEntity } from '../src/modules/core/files/entities/FileEntity.js';
 import { Entity } from '../src/modules/core/entities/Entity.js';
-import CoreFiles, { refreshFileVisualBehavior } from '../src/modules/core/files/index.js';
+import CoreFiles, {
+    refreshFileVisualBehavior,
+    refreshModelPreviewBehavior
+} from '../src/modules/core/files/index.js';
 import { normalizeSpaceFile } from '../src/modules/core/ui/FileDataView.js';
 
 const CHUNK_BYTES = 4 * 1024 * 1024;
@@ -568,6 +571,32 @@ test('file visual hot reload adopts video autoplay behavior without starting it'
     assert.notEqual(entity.applyAutoplay, staleApply);
     assert.equal(entity.applyAutoplay, FileEntity.prototype.applyAutoplay);
     assert.equal(entity.autoplayState, undefined, 'refresh alone does not create a new autoplay attempt');
+});
+
+test('model preview hot reload recovers the retained inner placeholder mesh', () => {
+    const outer = new THREE.Mesh(
+        new THREE.IcosahedronGeometry(0.2),
+        new THREE.MeshBasicMaterial({ color: 0x9966ff })
+    );
+    const legacyInner = new THREE.Mesh(
+        new THREE.IcosahedronGeometry(0.18),
+        new THREE.MeshBasicMaterial({ color: 0x6633cc })
+    );
+    const placeholderGroup = new THREE.Group();
+    placeholderGroup.add(outer, legacyInner);
+    const entity = {
+        type: 'core:file',
+        data: { name: 'legacy.spz', mimeType: 'model/vnd.spz' },
+        mesh: new THREE.Group(),
+        modelPreview: outer,
+        placeholderGroup
+    };
+
+    assert.equal(refreshModelPreviewBehavior(entity), true);
+    assert.equal(entity.modelPreviewInner, legacyInner);
+    entity._setModelPreviewStatus('too large for this device');
+    assert.equal(outer.material.color.getHex(), 0xffa726);
+    assert.equal(legacyInner.material.color.getHex(), 0x7a3212);
 });
 
 test('transfer-complete autoplay retry resolves the live entity registry after reload', async () => {
@@ -3182,18 +3211,17 @@ test('geometry budget gates model previews independently of source size', async 
 
 test('a file preview initializes the shared renderer only after parsing splat content', async () => {
     let ensureCalls = 0;
+    let limits = {
+        modelMaxBytes: 1024,
+        modelMaxVertices: 100,
+        imageMaxBytes: 1024,
+        imageMaxDimension: 64,
+        animatedImageMaxDimension: 64
+    };
     const files = {
         api: {
             async getAuthoritativeFileSize() { return 128; },
-            getPreviewLimits() {
-                return {
-                    modelMaxBytes: 1024,
-                    modelMaxVertices: 100,
-                    imageMaxBytes: 1024,
-                    imageMaxDimension: 64,
-                    animatedImageMaxDimension: 64
-                };
-            },
+            getPreviewLimits() { return limits; },
             async ensureBlob() { return new Blob(['splat'], { type: 'model/vnd.spz' }); }
         }
     };
@@ -3203,7 +3231,13 @@ test('a file preview initializes the shared renderer only after parsing splat co
         }
     };
     const splat = new THREE.Object3D();
-    splat.userData.gridGaussianSplat = { format: 'spz', splatCount: 1 };
+    splat.userData.gridGaussianSplat = {
+        format: 'spz',
+        splatCount: 100,
+        renderedSplatCount: 50,
+        mobileOptimized: true,
+        lod: false
+    };
     splat.getBoundingBox = () => new THREE.Box3(
         new THREE.Vector3(-1, -1, -1),
         new THREE.Vector3(1, 1, 1)
@@ -3235,7 +3269,13 @@ test('a file preview initializes the shared renderer only after parsing splat co
     assert.equal(ensureCalls, 1);
     assert.equal(entity._modelLoaded, true);
     assert.equal(splat.parent, entity.modelGroup);
-    entity._dispose3DModelPreview();
+    assert.equal(entity._modelPreviewStatus, 'mobile preview 50 of 100 splats');
+
+    limits = { ...limits, modelMaxVertices: 99 };
+    assert.equal(await entity.applyModelPreviewLimit(), false);
+    assert.equal(entity._modelLoaded, false);
+    assert.equal(entity._modelPreviewStatus, 'over the configured splat limit',
+        'unloading the optimized preview replaces its stale success label');
 });
 
 test('a failed mobile splat preview leaves a visible, labelled error placeholder', async () => {

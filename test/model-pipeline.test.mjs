@@ -29,7 +29,8 @@ import {
     GAUSSIAN_SPLAT_RENDER_ORDER,
     createGaussianSplatRenderer,
     inspectGaussianSplatAsset,
-    inspectSpzHeader
+    inspectSpzHeader,
+    resolveDecodedNativeSplatState
 } from '../src/modules/core/assets/GaussianSplatSupport.js';
 import {
     gaussianSplatRenderLimit,
@@ -507,6 +508,52 @@ test('Apple mobile splat policy bounds retained work and reduces decoder output 
     assert.deepEqual([...reduced.positions], [1, 0, 0, 3, 0, 0]);
     assert.deepEqual([...reduced.alphas], [1, 3]);
     assert.ok(reduced.scales[0] > 0, 'sampled kernels expand enough to close preview gaps');
+
+    const clampedZero = reduceGaussianSplatCloud(cloud, 0);
+    assert.equal(clampedZero.numPoints, 1,
+        'an explicit zero limit clamps to one instead of disabling reduction');
+});
+
+test('decoded mobile policy preserves existing LOD and uses actual SH for unknown counts', () => {
+    const devicePolicy = resolveGaussianSplatDevicePolicy({
+        constrained: true,
+        maxWorkingSetBytes: 8 * 192
+    });
+    const lowSh = resolveDecodedNativeSplatState({
+        splats: {
+            getNumSplats: () => 8,
+            getNumSh: () => 0
+        }
+    }, {
+        splatCount: null,
+        shDegree: null
+    }, devicePolicy);
+    assert.equal(lowSh.renderLimit, 8,
+        'the post-decode limit uses SH0 instead of the unknown-input SH4 fallback');
+    assert.equal(lowSh.sourceCount, 8,
+        'null inspection metadata does not override the decoded source count');
+    assert.equal(lowSh.exceedsDeviceBudget, false);
+
+    const intrinsicLod = resolveDecodedNativeSplatState({
+        splats: {
+            getNumSplats: () => 0,
+            getNumSh: () => 0,
+            lodSplats: {
+                getNumSplats: () => 11,
+                getNumSh: () => 0
+            }
+        }
+    }, {
+        splatCount: null,
+        shDegree: null
+    }, devicePolicy);
+    assert.equal(intrinsicLod.decodedCount, 11,
+        'LOD-only sources report their actual decoded source rather than a target cap');
+    assert.equal(intrinsicLod.sourceCount, 11);
+    assert.equal(intrinsicLod.hasDecodedLod, true);
+    assert.equal(intrinsicLod.exceedsDeviceBudget, false,
+        'a precomputed LOD source remains eligible even above the per-frame target');
+    assert.equal(intrinsicLod.mobileOptimized, true);
 });
 
 test('the shared Gaussian pass establishes depth before authorable transparent draws', async () => {
