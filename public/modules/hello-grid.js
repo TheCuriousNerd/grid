@@ -446,7 +446,7 @@ export default {
                 drag.offsetY = drag.startY - bounds.top;
                 drag.widget.el.classList.add('grid-widget--dragging');
             }
-            const layer = drag.widget.el.closest?.('#grid-widget-layer');
+            const layer = drag.widget.el.closest?.('.grid-widget-layer');
             const layerBounds = layer?.getBoundingClientRect?.() || { left: 0, top: 0 };
             drag.x = event.clientX - layerBounds.left - drag.offsetX;
             drag.y = event.clientY - layerBounds.top - drag.offsetY;
