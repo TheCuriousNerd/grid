@@ -4,6 +4,25 @@ import test from 'node:test';
 
 const indexHtml = await readFile(new URL('../index.html', import.meta.url), 'utf8');
 
+function cssBlock(source, header) {
+    const headerStart = source.indexOf(header);
+    assert.notEqual(headerStart, -1, `missing CSS rule: ${header}`);
+
+    const openBrace = source.indexOf('{', headerStart + header.length);
+    assert.notEqual(openBrace, -1, `missing opening brace: ${header}`);
+
+    let depth = 1;
+    for (let index = openBrace + 1; index < source.length; index += 1) {
+        if (source[index] === '{') depth += 1;
+        if (source[index] !== '}') continue;
+
+        depth -= 1;
+        if (depth === 0) return source.slice(openBrace + 1, index);
+    }
+
+    assert.fail(`missing closing brace: ${header}`);
+}
+
 test('mobile viewport preserves user zoom', () => {
     const viewport = indexHtml.match(/<meta\s+name="viewport"\s+content="([^"]+)"/s)?.[1] || '';
 
@@ -13,17 +32,12 @@ test('mobile viewport preserves user zoom', () => {
 });
 
 test('iOS editable controls cannot trigger focus magnification', () => {
-    const start = indexHtml.indexOf('@supports (-webkit-touch-callout: none)');
-    const end = indexHtml.indexOf('</style>', start);
-
-    assert.notEqual(start, -1);
-    assert.notEqual(end, -1);
-
-    const rule = indexHtml.slice(start, end);
+    const coarsePointerRule = cssBlock(indexHtml, '@media (any-pointer: coarse)');
+    const rule = cssBlock(coarsePointerRule, '@supports (-webkit-touch-callout: none)');
     assert.match(rule, /font-size:\s*16px\s*!important/);
     assert.match(rule, /textarea/);
     assert.match(rule, /select/);
-    assert.match(rule, /\[contenteditable="true"\]/);
+    assert.match(rule, /\[contenteditable\]:not\(\[contenteditable="false" i\]\)/);
 
     for (const excludedType of [
         'button',
