@@ -7606,6 +7606,55 @@ test('transform fields preview while they are edited and commit once', (t) => {
         'a run of previews collapses into a single undo entry');
 });
 
+test('open Properties transform fields follow live drag and free-transform previews', (t) => {
+    const object = makePropertyEditObject('live-transform-cube');
+    const harness = createHarness(t, { entities: [object], activeIds: [object.id] });
+    harness.modulesById.get('core.entities').api.get = (id) =>
+        id === object.id ? object : null;
+
+    const interactions = new WorldInteractions(harness.grid, harness.windowManager);
+    const pane = interactions._buildPropertiesPane(object);
+    const fields = (label) => propertyRow(pane, label).children.slice(1);
+    const position = fields('Position');
+    const rotation = fields('Rotation °');
+    const scale = fields('Scale');
+
+    interactions.freeTransform = { entity: object };
+    object.position.set(1.25, -2.5, 3.75);
+    object.rotation.set(Math.PI / 2, -Math.PI / 2, Math.PI * 2);
+    object.scale.set(1.5, 0.75, 2.25);
+    interactions.onUpdate();
+
+    assert.deepEqual(position.map((input) => input.value), ['1.25', '-2.5', '3.75']);
+    assert.deepEqual(rotation.map((input) => input.value), ['90', '270', '0']);
+    assert.deepEqual(scale.map((input) => input.value), ['1.5', '0.75', '2.25']);
+
+    interactions.freeTransform = null;
+    interactions.dragState = { active: true, members: [{ entity: object }] };
+    interactions._updateDragPosition = () => {
+        object.position.set(4, 5, 6);
+        object.rotation.set(Math.PI, Math.PI / 4, -Math.PI / 4);
+    };
+    interactions.onUpdate();
+
+    assert.deepEqual(position.map((input) => input.value), ['4', '5', '6']);
+    assert.deepEqual(rotation.map((input) => input.value), ['180', '45', '315']);
+
+    // A live preview must not overwrite an incomplete value in the field the
+    // user is editing; sibling axes should keep following the world.
+    interactions._updateDragPosition = () => {};
+    position[0].focus();
+    position[0].value = '';
+    object.position.set(7, 8, 9);
+    interactions.onUpdate();
+    assert.equal(position[0].value, '');
+    assert.deepEqual(position.slice(1).map((input) => input.value), ['8', '9']);
+
+    pane._disposePropertyEdits();
+    assert.equal(interactions._propertyTransformSyncs.has(object.id), false,
+        'closing or switching the pane releases its live transform subscription');
+});
+
 test('appearance edits collapse into one undo entry and restore the effective colour', async (t) => {
     const object = makePropertyEditObject('appearance-cube');
     const harness = createHarness(t, { entities: [object], activeIds: [object.id] });
