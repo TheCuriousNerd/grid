@@ -227,14 +227,15 @@ back to the desktop" while it is placed in the world — so the tooltip names wh
 a click will do. Closing means the desktop copy only; a window placed into the
 world is retracted rather than deleted.
 
-The widget layer draws above desktop windows, so a launcher that stays put must
-not be opening a window underneath itself. Chat measures the visible widgets
-before it places a new window and opens above them, or beside them when there is
-no headroom, rather than putting its Send button and resize corner under a
-circle. Measure the rendered widgets rather than reading saved placements: a
-hidden, collapsed, or grouped-away widget measures zero and is in nobody's way.
-Only the placement of a new window is chosen this way — a window the user has
-moved keeps its own coordinates.
+The widget layer draws below desktop windows, so an overlapping 2D window reads
+as one uninterrupted surface instead of having circular launchers punched over
+its content. Chat still measures the visible widgets before it places a new
+window and opens above them, or beside them when there is no headroom, keeping
+both the launcher rail and the new window controls separately reachable.
+Measure the rendered widgets rather than reading saved placements: a hidden,
+collapsed, or grouped-away widget measures zero and is in nobody's way. Only
+the placement of a new window is chosen this way — a window the user has moved
+keeps its own coordinates.
 
 A `cornerSlot` default is right for a control that ships visible, because the
 slot it names is the slot it keeps. It is the wrong default for a control that
