@@ -74,11 +74,13 @@ export class WidgetManager {
         this.kinds = new Map(); // kind -> { builder, owner, meta }
         this.widgets = new Map(); // id -> handle
         this.regions = new Map();
+        this.circularRegions = new Map();
         this.layout = {};
         this.pendingWidgets = [];
         this.sequence = 0;
         this.zCounter = 0;
         this.layer = null;
+        this.circularLayer = null;
         this._dragState = null;
         this._groupDropTarget = null;
         this._groupCloseTimer = null;
@@ -216,8 +218,11 @@ export class WidgetManager {
         }
         this.pendingWidgets = [];
         this.regions.clear();
+        this.circularRegions.clear();
         this.layer?.remove();
+        this.circularLayer?.remove();
         this.layer = null;
+        this.circularLayer = null;
         globalThis.window?.removeEventListener?.('resize', this._onWindowResize);
         this._onWindowResize = null;
         document.getElementById('grid-widget-styles')?.remove();
@@ -1232,8 +1237,11 @@ export class WidgetManager {
 
     _mount(widget) {
         const floating = Number.isFinite(widget.x) && Number.isFinite(widget.y);
+        const circular = this._isCircularControl(widget);
+        const layer = circular ? this.circularLayer : this.layer;
+        const regions = circular ? this.circularRegions : this.regions;
         if (floating) {
-            if (widget.el.parentElement !== this.layer) this.layer.appendChild(widget.el);
+            if (widget.el.parentElement !== layer) layer.appendChild(widget.el);
             widget.el.style.position = 'absolute';
             widget.el.style.left = `${widget.x}px`;
             widget.el.style.top = `${widget.y}px`;
@@ -1242,7 +1250,7 @@ export class WidgetManager {
             return;
         }
 
-        const region = this.regions.get(widget.placement);
+        const region = regions.get(widget.placement);
         if (!region) return;
         widget.el.style.position = '';
         widget.el.style.left = '';
@@ -2168,20 +2176,31 @@ export class WidgetManager {
     }
 
     _createRegions() {
-        this.layer = document.createElement('div');
-        this.layer.id = 'grid-widget-layer';
-        this.layer.setAttribute('aria-label', 'Widgets');
+        const createLayer = (id, label, regions) => {
+            const layer = document.createElement('div');
+            layer.id = id;
+            layer.className = 'grid-widget-layer';
+            layer.setAttribute('aria-label', label);
+            for (const placement of WIDGET_PLACEMENTS) {
+                const region = document.createElement('div');
+                region.className = `grid-widget-region grid-widget-region--${placement}`;
+                region.dataset.placement = placement;
+                layer.appendChild(region);
+                regions.set(placement, region);
+            }
+            return layer;
+        };
 
-        for (const placement of WIDGET_PLACEMENTS) {
-            const region = document.createElement('div');
-            region.className = `grid-widget-region grid-widget-region--${placement}`;
-            region.dataset.placement = placement;
-            this.layer.appendChild(region);
-            this.regions.set(placement, region);
-        }
-        // Desktop windows live directly under body and begin immediately
-        // above this layer. Keeping every widget in this sibling stacking
-        // context lets a 2D window cover circular launchers as one surface.
+        this.layer = createLayer('grid-widget-layer', 'Widgets', this.regions);
+        this.circularLayer = createLayer(
+            'grid-circular-widget-layer',
+            'Circular controls',
+            this.circularRegions
+        );
+        // Panel widgets retain their established above-window layer. Circular
+        // launchers use a separate sibling context immediately below desktop
+        // windows so they cannot punch through an overlapping 2D surface.
+        document.body.appendChild(this.circularLayer);
         document.body.appendChild(this.layer);
     }
 
@@ -2190,7 +2209,7 @@ export class WidgetManager {
         const style = document.createElement('style');
         style.id = 'grid-widget-styles';
         style.textContent = `
-            #grid-widget-layer {
+            .grid-widget-layer {
                 --widget-gap: 12px;
                 --widget-edge: 20px;
                 position: fixed;
@@ -2202,8 +2221,9 @@ export class WidgetManager {
                 padding: var(--widget-edge);
                 box-sizing: border-box;
                 pointer-events: none;
-                z-index: 9000;
             }
+            #grid-circular-widget-layer { z-index: 9000; }
+            #grid-widget-layer { z-index: 9999; }
 
             .grid-widget-region {
                 display: flex;
@@ -2418,7 +2438,7 @@ export class WidgetManager {
             }
 
             @media (max-width: 800px) {
-                #grid-widget-layer { --widget-gap: 8px; --widget-edge: 10px; }
+                .grid-widget-layer { --widget-gap: 8px; --widget-edge: 10px; }
                 .grid-widget__header { flex-wrap: wrap; }
                 .grid-widget__actions { order: 3; width: 100%; }
                 .grid-widget__body { max-height: 42vh; }

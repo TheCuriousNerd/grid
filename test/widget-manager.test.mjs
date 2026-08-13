@@ -268,11 +268,6 @@ test('kind ownership rejects collisions and disposers are token-aware', (t) => {
 test('widget handles show, collapse, and move while persisting layout', (t) => {
     const harness = createHarness(t);
     const manager = initManager(harness);
-    assert.equal(manager.layer.parentNode, harness.document.body,
-        'screen-space widgets use a body-level layer below desktop windows');
-    assert.match(harness.document.getElementById('grid-widget-styles').textContent,
-        /position:\s*fixed;[\s\S]*z-index:\s*9000;/,
-        'the first desktop window starts at 9001 and paints over the widget layer');
 
     manager.registerKind(
         'example:controls',
@@ -320,6 +315,43 @@ test('widget handles show, collapse, and move while persisting layout', (t) => {
         }
     });
     assert.ok(harness.storageWrites.length >= 4);
+});
+
+test('circular controls sit below desktop windows while panel widgets remain above', (t) => {
+    const harness = createHarness(t);
+    const manager = initManager(harness);
+    const styles = harness.document.getElementById('grid-widget-styles').textContent;
+
+    assert.equal(manager.layer.parentNode, harness.document.body);
+    assert.equal(manager.circularLayer.parentNode, harness.document.body);
+    assert.match(styles, /#grid-circular-widget-layer\s*\{\s*z-index:\s*9000;\s*\}/,
+        'circular controls paint below the first desktop window at 9001');
+    assert.match(styles, /#grid-widget-layer\s*\{\s*z-index:\s*9999;\s*\}/,
+        'panel widgets keep their established above-window stacking context');
+
+    const panel = manager.create({
+        id: 'status-panel',
+        owner: 'test.ui',
+        title: 'Status',
+        content: 'Ready',
+        placement: 'top-left'
+    });
+    const circle = manager.create({
+        id: 'circle-launcher',
+        owner: 'test.ui',
+        chrome: 'bare',
+        content: 'Open',
+        width: 48,
+        placement: 'top-left',
+        cornerSnapping: true
+    });
+
+    assert.equal(panel.el.parentNode, manager.regions.get('top-left'));
+    assert.equal(circle.el.parentNode, manager.circularRegions.get('top-left'));
+    panel.setPosition(80, 90);
+    circle.setPosition(20, 30);
+    assert.equal(panel.el.parentNode, manager.layer);
+    assert.equal(circle.el.parentNode, manager.circularLayer);
 });
 
 test('widgets persist free positions and expose movement locking from right click', (t) => {

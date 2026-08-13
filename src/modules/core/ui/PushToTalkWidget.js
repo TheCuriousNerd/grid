@@ -381,7 +381,7 @@ export class PushToTalkWidget {
             drag.widget.el.classList.add('grid-widget--dragging');
         }
 
-        const layer = drag.widget.el.closest?.('#grid-widget-layer');
+        const layer = drag.widget.el.closest?.('.grid-widget-layer');
         const layerRect = layer?.getBoundingClientRect?.() || { left: 0, top: 0 };
         this.widgetManager.setPosition(
             PTT_WIDGET_ID,
