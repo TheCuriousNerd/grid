@@ -18,12 +18,12 @@ const WINDOW_MARGIN = 28;
 const WINDOW_EDGE = 20;
 
 // The launcher outlives the window it opens. Although desktop windows draw
-// above the widget layer, opening clear of the circular rail keeps both the
-// launchers and the new window controls separately reachable: above the rail
-// when there is headroom, otherwise beside it. Clearing only chat's own button
-// is not enough — it usually sits at the foot of a rail of them, so the blockers
-// are taken together and rechecked after each move. A window the user has placed
-// keeps its own coordinates; this is only where a new one opens.
+// above the circular widget layer, opening clear of the launcher rail keeps
+// both the launchers and the new window controls separately reachable: above
+// the rail when there is headroom, otherwise beside it. Clearing only chat's
+// own button is not enough — it usually sits at the foot of a rail of them, so
+// the blockers are taken together and rechecked after each move. A window the
+// user has placed keeps its own coordinates; this is only where a new one opens.
 export function placeClearOfWidgets(desired, rects = []) {
     const { width, height } = desired;
     const blockers = rects.filter((rect) => rect?.width > 0 && rect?.height > 0);
@@ -475,9 +475,9 @@ export class ChatPanel {
         // Measured rather than read off the layout model: a widget that is
         // hidden, collapsed, or folded into a group measures zero here and so
         // blocks nothing, whatever its saved placement says.
-        const layer = this.widgetManager?.layer;
-        return [...(layer?.querySelectorAll?.('.grid-widget') || [])]
-            .map((el) => el.getBoundingClientRect());
+        return (this.widgetManager?.list?.() || [])
+            .map((widget) => widget.el?.getBoundingClientRect?.())
+            .filter(Boolean);
     }
 
     _buildWindowOptions(params = {}, context = null) {

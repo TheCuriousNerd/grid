@@ -272,6 +272,23 @@ test('a new chat window opens clear of the launcher that opened it', () => {
         'no widgets, no adjustment');
 });
 
+test('chat measures visible blockers across the panel and circular widget layers', () => {
+    const rects = [
+        { left: 20, top: 20, right: 340, bottom: 220, width: 320, height: 200 },
+        { left: 1132, top: 851, right: 1180, bottom: 899, width: 48, height: 48 }
+    ];
+    const widgetManager = {
+        list: () => rects.map((rect) => ({
+            el: { getBoundingClientRect: () => rect }
+        }))
+    };
+    const panel = new ChatPanel({
+        modules: { get: (id) => id === 'core.ui' ? { widgetManager } : null }
+    });
+
+    assert.deepEqual(panel._widgetRects(), rects);
+});
+
 test('chat launcher retracts a placed chat window back to the desktop', async () => {
     const windows = new Set();
     const windowManager = {
