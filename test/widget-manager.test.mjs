@@ -269,9 +269,10 @@ test('widget handles show, collapse, and move while persisting layout', (t) => {
     const harness = createHarness(t);
     const manager = initManager(harness);
     assert.equal(manager.layer.parentNode, harness.document.body,
-        'screen-space widgets use a body-level layer above desktop windows');
+        'screen-space widgets use a body-level layer below desktop windows');
     assert.match(harness.document.getElementById('grid-widget-styles').textContent,
-        /position:\s*fixed;[\s\S]*z-index:\s*9999;/);
+        /position:\s*fixed;[\s\S]*z-index:\s*9000;/,
+        'the first desktop window starts at 9001 and paints over the widget layer');
 
     manager.registerKind(
         'example:controls',

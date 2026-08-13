@@ -17,13 +17,13 @@ const CHAT_BOTTOM_THRESHOLD = 24;
 const WINDOW_MARGIN = 28;
 const WINDOW_EDGE = 20;
 
-// The launcher outlives the window it opens, and the widget layer draws above
-// desktop windows, so chat's default corner would otherwise put its Send button
-// and resize corner under a circle. Open clear of the widgets in the way: above
-// them when there is headroom, otherwise beside them. Clearing only chat's own
-// button is not enough — it usually sits at the foot of a rail of them, so the
-// blockers are taken together and rechecked after each move. A window the user
-// has placed keeps its own coordinates; this is only where a new one opens.
+// The launcher outlives the window it opens. Although desktop windows draw
+// above the widget layer, opening clear of the circular rail keeps both the
+// launchers and the new window controls separately reachable: above the rail
+// when there is headroom, otherwise beside it. Clearing only chat's own button
+// is not enough — it usually sits at the foot of a rail of them, so the blockers
+// are taken together and rechecked after each move. A window the user has placed
+// keeps its own coordinates; this is only where a new one opens.
 export function placeClearOfWidgets(desired, rects = []) {
     const { width, height } = desired;
     const blockers = rects.filter((rect) => rect?.width > 0 && rect?.height > 0);

@@ -2179,9 +2179,9 @@ export class WidgetManager {
             this.layer.appendChild(region);
             this.regions.set(placement, region);
         }
-        // Desktop windows live directly under body with z-indices in the
-        // 9000 range. Keep launchers in their own sibling stacking context so
-        // an opened window cannot cover the control that remains for a group.
+        // Desktop windows live directly under body and begin immediately
+        // above this layer. Keeping every widget in this sibling stacking
+        // context lets a 2D window cover circular launchers as one surface.
         document.body.appendChild(this.layer);
     }
 
@@ -2202,7 +2202,7 @@ export class WidgetManager {
                 padding: var(--widget-edge);
                 box-sizing: border-box;
                 pointer-events: none;
-                z-index: 9999;
+                z-index: 9000;
             }
 
             .grid-widget-region {
