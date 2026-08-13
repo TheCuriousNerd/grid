@@ -392,6 +392,44 @@ vec3 gridEvaluateExtSH4(uvec4 packedA, uvec4 packedB, uvec4 packedC, vec3 viewDi
 }
 `;
 
+function applySafariSafeExtSplatRead(dyno, gsplat) {
+    const pending = [gsplat];
+    const visited = new Set();
+    while (pending.length) {
+        const value = pending.pop();
+        const node = value?.dyno || value;
+        if (!node || typeof node !== 'object' || visited.has(node)) continue;
+        visited.add(node);
+        if (node instanceof dyno.ReadExtSplat) {
+            node.globals = () => [dyno.defineGsplat, dyno.defineExtSplats];
+            node.statements = ({ inputs, outputs }) => [
+                `${outputs.gsplat}.flags = 0u;`,
+                `if ((${inputs.index} >= 0) && (${inputs.index} < ${inputs.extSplats}.numSplats)) {`,
+                `    ivec3 coord = splatTexCoord(${inputs.index});`,
+                `    uvec4 packed1 = texelFetch(${inputs.extSplats}.textureArray1, coord, 0);`,
+                `    uvec4 packed2 = texelFetch(${inputs.extSplats}.textureArray2, coord, 0);`,
+                '    vec3 center;',
+                '    vec3 scales;',
+                '    vec4 quaternion;',
+                '    vec4 rgba;',
+                '    unpackSplatExt(packed1, packed2, center, scales, quaternion, rgba);',
+                `    ${outputs.gsplat}.center = center;`,
+                `    ${outputs.gsplat}.scales = scales;`,
+                `    ${outputs.gsplat}.quaternion = quaternion;`,
+                `    ${outputs.gsplat}.rgba = rgba;`,
+                `    ${outputs.gsplat}.flags = all(equal(scales, vec3(0.0))) ? 0u : GSPLAT_FLAG_ACTIVE;`,
+                `    ${outputs.gsplat}.index = ${inputs.index};`,
+                '}'
+            ];
+            return true;
+        }
+        for (const input of Object.values(node.inputs || {})) {
+            if (input && typeof input === 'object') pending.push(input);
+        }
+    }
+    return false;
+}
+
 function createSpzExtSplatsClass(spark) {
     const { ExtSplats, dyno, utils } = spark;
     return class GridSpzExtSplats extends ExtSplats {
@@ -423,6 +461,11 @@ function createSpzExtSplatsClass(spark) {
 
         fetchSplat({ index, viewOrigin }) {
             let gsplat = super.fetchSplat({ index, viewOrigin });
+            // Safari 27 beta's ANGLE/Metal translator rejects multiple out
+            // parameters aimed directly at members of a struct. Decode into
+            // locals first, then assign the fields until WebKit 319298 reaches
+            // every supported Safari build.
+            applySafariSafeExtSplatRead(dyno, gsplat);
             if (!viewOrigin || this.maxSh < 4 || this.getNumSh() < 4) return gsplat;
             const center = dyno.splitGsplat(gsplat).outputs.center;
             const viewDir = dyno.normalize(dyno.sub(center, viewOrigin));
