@@ -17,6 +17,17 @@
          windows, chat, and the console all rely on it. */
       html, body { overscroll-behavior: none; }
       body { -webkit-tap-highlight-color: transparent; }
+      /* iOS magnifies focused editable controls whose computed text is smaller
+         than 16px. Grid intentionally uses compact controls, so protect the
+         app viewport without disabling the user's normal page/pinch zoom. */
+      @supports (-webkit-touch-callout: none) {
+        input:not([type="button"]):not([type="submit"]):not([type="reset"]):not([type="checkbox"]):not([type="radio"]):not([type="range"]):not([type="file"]):not([type="color"]):not([type="hidden"]):not([type="image"]),
+        textarea,
+        select,
+        [contenteditable="true"] {
+          font-size: 16px !important;
+        }
+      }
     </style>
   </head>
   <body>
