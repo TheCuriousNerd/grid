@@ -1346,6 +1346,7 @@ export class WorldInteractions {
 
         const visible = this._visibleTransform(entity);
         this._syncPreviewMesh(entity, visible);
+        this._syncPropertiesTransformFields([entity.id]);
     }
 
     _commitTransformSnapshots(snapshots) {

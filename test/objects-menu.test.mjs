@@ -7818,6 +7818,21 @@ function makeAttachedPair(t, childId) {
     return { parent, child, harness };
 }
 
+test('releasing an attached transform keeps Properties on the visible world pose', (t) => {
+    const { child, harness } = makeAttachedPair(t, 'released-transform-cube');
+    const interactions = new WorldInteractions(harness.grid, harness.windowManager);
+    const pane = interactions._buildPropertiesPane(child);
+    const posX = propertyRow(pane, 'Position').children[1];
+    assert.equal(posX.value, 1, 'the attached child starts at its resolved world position');
+
+    interactions._beginTransformEdit([child]);
+    interactions._releaseTransformEdit(child);
+
+    assert.equal(child.position.x, 0, 'the authored fallback remains attachment-local');
+    assert.equal(posX.value, '1',
+        'the inspector resyncs after suspension clears and shows the visible world position');
+});
+
 test('a transform field that loses focus without changing releases its edit', (t) => {
     const { child, harness } = makeAttachedPair(t, 'reverted-cube');
 
