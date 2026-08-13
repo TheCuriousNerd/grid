@@ -5,6 +5,7 @@ import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import * as THREE from 'three';
 import createSpzModule from '@adobe/spz';
+import * as spark from '@sparkjsdev/spark';
 
 import { AssetManager } from '../src/modules/core/assets/AssetManager.js';
 import {
@@ -642,6 +643,28 @@ test('current SPZ v4 keeps degree-4 SH, bounds, opacity, and splat budgets', asy
         assert.equal(parsed.maxSh, 4);
         assert.notEqual(parsed.splats.extra.gridSh4A[0], 0,
             'degree-4 coefficients are retained in the shader-backed source');
+
+        const shaderCompilation = new spark.dyno.Compilation();
+        const shaderProbe = spark.dyno.dynoBlock(
+            { index: 'int', viewOrigin: 'vec3' },
+            { gsplat: spark.dyno.Gsplat },
+            ({ index, viewOrigin }) => ({
+                gsplat: parsed.splats.fetchSplat({ index, viewOrigin })
+            })
+        );
+        const shaderSteps = shaderProbe.compile({
+            inputs: { index: 'probeIndex', viewOrigin: 'probeViewOrigin' },
+            outputs: { gsplat: 'probeGsplat' },
+            compile: shaderCompilation
+        });
+        const shaderSource = [...shaderCompilation.globals, ...shaderSteps].join('\n');
+        assert.match(shaderSource,
+            /unpackSplatExt\(packed1, packed2, center, scales, quaternion, rgba\)/,
+            'Safari-safe shader decoding uses local out parameters');
+        assert.doesNotMatch(shaderSource,
+            /unpackSplatExt\([^;]*(?:\.center|\.scales|\.quaternion|\.rgba)/s,
+            'shader decoding never passes struct members through out parameters');
+
         assert.deepEqual(getModelAssetComplexity(parsed), {
             vertices: 0,
             splats: 1,
