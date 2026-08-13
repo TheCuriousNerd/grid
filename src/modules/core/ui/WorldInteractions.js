@@ -415,6 +415,7 @@ export class WorldInteractions {
         this._deleteConfirmationPending = false;
         this.transformClipboard = null; // { position, rotation, scale } plain objects
         this.freeTransform = null; // { entity, controls, hud }
+        this._propertyTransformSyncs = new Map(); // entityId -> Set<sync callback>
         this.entityPick = null; // { resolve, excludeIds }
         this._renamePopup = null;
         this.history = new UndoHistory(grid);
@@ -599,6 +600,7 @@ export class WorldInteractions {
         );
         this._modeChip?.remove();
         this._modeChip = null;
+        this._propertyTransformSyncs.clear();
         ComponentEditor.removeStyles();
     }
 
@@ -635,6 +637,20 @@ export class WorldInteractions {
     onUpdate() {
         if (this.dragState?.active) this._updateDragPosition();
         if (this.moveState && this.moveState.lastX !== undefined) this._applyMovePosition();
+        if (this._propertyTransformSyncs.size) {
+            const transformPreviewIds = new Set();
+            if (this.dragState?.active) {
+                for (const member of this.dragState.members || []) {
+                    if (member.entity?.id) transformPreviewIds.add(String(member.entity.id));
+                }
+            }
+            if (this.moveState?.entity?.id) transformPreviewIds.add(String(this.moveState.entity.id));
+            if (this.rotateState?.entity?.id) transformPreviewIds.add(String(this.rotateState.entity.id));
+            if (this.freeTransform?.entity?.id) {
+                transformPreviewIds.add(String(this.freeTransform.entity.id));
+            }
+            this._syncPropertiesTransformFields(transformPreviewIds);
+        }
         for (const { helper } of this.selection.values()) helper.update();
     }
 
@@ -1227,6 +1243,7 @@ export class WorldInteractions {
         entity.position.set(transform.position.x, transform.position.y, transform.position.z);
         entity.rotation.set(transform.rotation.x, transform.rotation.y, transform.rotation.z);
         entity.scale.set(transform.scale.x, transform.scale.y, transform.scale.z);
+        this._syncPropertiesTransformFields([entity.id]);
     }
 
     _transformsMatch(first, second, epsilon = 1e-9) {
@@ -1329,6 +1346,7 @@ export class WorldInteractions {
 
         const visible = this._visibleTransform(entity);
         this._syncPreviewMesh(entity, visible);
+        this._syncPropertiesTransformFields([entity.id]);
     }
 
     _commitTransformSnapshots(snapshots) {
@@ -1416,6 +1434,7 @@ export class WorldInteractions {
                 if (!keepSuspended) this._releaseTransformEdit(entity);
             }
         }
+        this._syncPropertiesTransformFields(live.map(({ entity }) => entity.id));
         if (commit) this._commitTransformSnapshots(changed);
         return after;
     }
@@ -1437,6 +1456,7 @@ export class WorldInteractions {
             delete entity._parentAttachmentTransformEdit;
             delete entity._suspendParentAttachment;
             this._syncPreviewMesh(entity, snap);
+            this._syncPropertiesTransformFields([entity.id]);
         }
         if (commit) this._commitTransformSnapshots(snapshots);
     }
@@ -4107,6 +4127,36 @@ export class WorldInteractions {
         return `Properties — ${name || fallback}`;
     }
 
+    _registerPropertiesTransformSync(entityId, sync) {
+        if (!entityId || typeof sync !== 'function') return () => {};
+        if (!this._propertyTransformSyncs) this._propertyTransformSyncs = new Map();
+        const id = String(entityId);
+        let syncs = this._propertyTransformSyncs.get(id);
+        if (!syncs) {
+            syncs = new Set();
+            this._propertyTransformSyncs.set(id, syncs);
+        }
+        syncs.add(sync);
+        return () => {
+            syncs.delete(sync);
+            if (!syncs.size) this._propertyTransformSyncs.delete(id);
+        };
+    }
+
+    _syncPropertiesTransformFields(entityIds) {
+        if (!this._propertyTransformSyncs?.size || entityIds === null || entityIds === undefined) {
+            return;
+        }
+        const ids = typeof entityIds === 'string' || typeof entityIds === 'number'
+            ? [entityIds]
+            : entityIds;
+        for (const rawId of ids || []) {
+            const syncs = this._propertyTransformSyncs.get(String(rawId));
+            if (!syncs) continue;
+            for (const sync of [...syncs]) sync();
+        }
+    }
+
     _refreshPropertiesWindows(entityId, tab = null) {
         for (const win of [...(this.windowManager?.windows || [])]) {
             if (win.kind !== 'entity-properties') continue;
@@ -4706,7 +4756,10 @@ export class WorldInteractions {
         // suspend it holds — so settlement is also registered with the pane's
         // disposal path (tab switch, window refresh, close, core.ui reload).
         const pendingFieldEdits = new Set();
+        let disposeTransformSync = () => {};
         content._disposePropertyEdits = () => {
+            disposeTransformSync();
+            disposeTransformSync = () => {};
             for (const settle of [...pendingFieldEdits]) settle();
         };
 
@@ -4769,7 +4822,13 @@ export class WorldInteractions {
             return row;
         };
 
-        const numberInput = (value, step, title, onChange) => {
+        const transformFields = [];
+        const formatTransformField = (group, value) => {
+            if (group !== 'rotation') return String(+Number(value).toFixed(2));
+            const degrees = Math.round(THREE.MathUtils.radToDeg(value));
+            return String(((degrees % 360) + 360) % 360);
+        };
+        const numberInput = (value, step, title, onChange, transformField = null) => {
             const input = document.createElement('input');
             input.type = 'number';
             input.step = step;
@@ -4784,6 +4843,7 @@ export class WorldInteractions {
             // taken at the first preview and released when the field commits,
             // so a run of arrow-key steps stays one undo entry.
             let pendingBefore = null;
+            let previewing = false;
             const settle = () => {
                 if (!pendingBefore) return;
                 const before = pendingBefore;
@@ -4796,11 +4856,16 @@ export class WorldInteractions {
             const preview = () => {
                 const v = parseFloat(input.value);
                 if (Number.isNaN(v)) return;
-                if (!pendingBefore) {
-                    pendingBefore = this._beginTransformEdit([entity]);
-                    pendingFieldEdits.add(settle);
+                previewing = true;
+                try {
+                    if (!pendingBefore) {
+                        pendingBefore = this._beginTransformEdit([entity]);
+                        pendingFieldEdits.add(settle);
+                    }
+                    onChange(v);
+                } finally {
+                    previewing = false;
                 }
-                onChange(v);
             };
             input.addEventListener('input', preview);
             input.addEventListener('change', () => {
@@ -4810,6 +4875,16 @@ export class WorldInteractions {
             // Losing focus without a change event (the value was typed back to
             // what it was) must still release the edit the preview opened.
             input.addEventListener('blur', settle);
+            if (transformField) {
+                input.className = 'entity-properties-transform-input';
+                input.dataset.transformGroup = transformField.group;
+                input.dataset.transformAxis = transformField.axis;
+                transformFields.push({
+                    input,
+                    ...transformField,
+                    isEditing: () => previewing || !!pendingBefore
+                });
+            }
             return input;
         };
 
@@ -4845,7 +4920,7 @@ export class WorldInteractions {
         addRow('Position', ...['x', 'y', 'z'].map((axis) =>
             numberInput(+displayedTransform.position[axis].toFixed(2), 0.5, axis.toUpperCase(), (v) => {
                 entity.position[axis] = v;
-            })
+            }, { group: 'position', axis })
         ));
 
         // Rotation (degrees, shown normalized to 0-360)
@@ -4853,15 +4928,28 @@ export class WorldInteractions {
             const deg = Math.round(THREE.MathUtils.radToDeg(displayedTransform.rotation[axis]));
             return numberInput(((deg % 360) + 360) % 360, 15, axis.toUpperCase(), (v) => {
                 entity.rotation[axis] = THREE.MathUtils.degToRad(v);
-            });
+            }, { group: 'rotation', axis });
         }));
 
         // Scale (per-axis; gizmo scaling can make it non-uniform)
         addRow('Scale', ...['x', 'y', 'z'].map((axis) =>
             numberInput(+displayedTransform.scale[axis].toFixed(2), 0.1, axis.toUpperCase(), (v) => {
                 if (v > 0) entity.scale[axis] = v;
-            })
+            }, { group: 'scale', axis })
         ));
+
+        const syncTransformFields = () => {
+            const transform = this._visibleTransform(entity);
+            for (const { input, group, axis, isEditing } of transformFields) {
+                if (isEditing() || document.activeElement === input) continue;
+                const value = formatTransformField(group, transform[group][axis]);
+                if (input.value !== value) input.value = value;
+            }
+        };
+        disposeTransformSync = this._registerPropertiesTransformSync(
+            entity.id,
+            syncTransformFields
+        );
 
         // Color (entities with a color in data or on their material)
         let meshColor = null;
