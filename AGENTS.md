@@ -132,6 +132,7 @@ npm run preview         # Preview dist/; run the backend separately for full fea
 npm run build:mac       # macOS package in dist-electron/; needs notarization credentials
 npm run build:mac:local # Signed, unnotarized local test build (not distributable)
 npm run build:win       # Windows installer + portable builds (x64 + 32-bit) in dist-electron/
+npm run build:linux     # Linux AppImage for the host architecture in dist-electron/
 npm run build:all       # macOS, then Windows
 ```
 
