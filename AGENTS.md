@@ -82,6 +82,7 @@ Electron bump (all were verified on 43):
 
 ```bash
 npm install             # Install dependencies
+npm run generate:icons  # Regenerate semantic SVG/icon artifacts
 
 npm run dev             # Vite renderer only, http://localhost:5173
 npm run server          # Express/WebSocket/P2P server, starts at port 312
@@ -98,6 +99,7 @@ npm run test:widgets    # Widget manager and FPS widget
 npm run test:windows    # Managed windows
 npm run test:network    # Network panel, signed identity, mesh routing/recovery
 npm run test:help       # Help registry, module pages, and wiki navigation
+npm run test:icons      # Semantic icon manifest and generated artifacts
 npm run test:objects    # Objects menu/world editing paths
 npm run test:files      # File manager
 npm run test:storage    # Large files, Electron references, blob GC
@@ -106,9 +108,10 @@ npm run test:components # Component/logic/visual/VFX/model suites
 npm run test:replication # Component authority, transport, reconnect, prediction
 npm run test:cinematics # Camera director, animation clips/bindings, timelines
 npm run test:rendering # Audio mixer, rendering/VFX, shader assets, World UI
+npm run test:webxr      # XR sessions, hands/controllers, grabs, frame ownership
 npm run test:physics    # Spatial queries, fixed physics, controllers, component adapters
 npm run test:navigation # Navigation mesh, agents, perception, behavior trees
-npm run test:input      # Input controller
+npm run test:input      # Keyboard/touch/gamepad/adapters and mobile viewport
 npm run test:remote     # Remote-origin and loopback access guards
 npm run test:public-peers # Endpoint parsing/DNS, server identity, public mesh handshake
 npm run test:standalone # In-browser (IndexedDB) storage backends and server detection
@@ -127,10 +130,12 @@ npm run test:inventory  # Inventory, module chips, Cyberdeck surfaces
 npm run test:browser    # Browsed-content policy: guest URLs, sessions, panels, menus
 npm run test:desktops   # OS screen/window sharing and RustDesk launch boundary
 npm run test:code-ide   # Code IDE add-on
+npm run test:build-mac  # macOS packaging/signing path guards
 npm run build           # Browser bundle in dist/, including PDF runtime assets
 npm run preview         # Preview dist/; run the backend separately for full features
 npm run build:mac       # macOS package in dist-electron/; needs notarization credentials
 npm run build:mac:local # Signed, unnotarized local test build (not distributable)
+npm run build:mac:unsigned # Unsigned local packaging smoke build (not distributable)
 npm run build:win       # Windows installer + portable builds (x64 + 32-bit) in dist-electron/
 npm run build:linux     # Linux AppImage for the host architecture in dist-electron/
 npm run build:all       # macOS, then Windows
@@ -141,8 +146,9 @@ for the changed surface plus `npm run build` and/or `npm run smoke:test` as the
 verification matrix requires, then exercise affected UI in the browser or
 Electron. Some tests are not wired into a package script; inspect
 `test/*.test.mjs` and `public/modules/*/test/` for adjacent coverage. `npm run
-mvp` uses the packaged/static HTTP path, so keep `dist/` current with `npm run
-build` when testing that mode.
+mvp` is the Vite-backed `electron:dev` path with `DEV_LOCAL_DATA=true`; it does
+not consume `dist/`. Use a packaged/static command when the behavior under test
+depends on built output.
 
 ## Runtime Topology and Data
 
@@ -155,6 +161,18 @@ build` when testing that mode.
   local-file-reference authority; do not expose raw filesystem paths or widen
   the renderer's Node access.
 - Do not change the packaged app back to `file://`. Workers, blob workers, and the PDF WASM/font assets require an HTTP origin.
+- The static web build also has a serverless IndexedDB mode. `main.js` selects it
+  before profile startup: `?standalone=1` forces local, explicit server
+  coordinates force a server, a non-HTTP(S) page is local, and an ordinary web
+  page otherwise probes for Grid. `LocalGridStore` mirrors document, blob,
+  partial-transfer, GC, and statistics shapes; `LocalProfileTransport` omits
+  machine-wide app-settings. Network/update/server feedback surfaces stand down
+  explicitly. Server-backed and standalone profiles/data are separate; use
+  world export/import to move between them.
+- `npm run build:web` emits hosted `dist/` and self-contained `dist/grid.html`.
+  A saved `file://` copy keeps IndexedDB persistence but cannot fetch sibling
+  Draco/Basis decoders or PDF cmaps/fonts/WASM, and URL-installed modules need
+  CORS for a `null` origin. These limitations do not apply to hosted `dist/`.
 - The backend tries port 312 and increments if it is occupied. Electron passes the selected port in `?serverPort=`.
 - Query parameters support local multi-client testing: `profile`, `serverHost`,
   `serverPort`, and `serverProtocol=ws|wss`. `profile` selects the old
@@ -175,6 +193,11 @@ build` when testing that mode.
 - `DEV_LOCAL_DATA=true` places Electron data in this repository's `grid_data/`; production Electron uses its application data directory.
 - `GRID_DISABLE_P2P=true` disables the server mesh. `GRID_P2P_NO_UDP=true` keeps a mesh test from using LAN discovery.
 - `GRID_TRUSTED_ORIGINS` is a comma-separated allowlist of extra browser origins that may act as a renderer, empty by default. See "Remote access" below before adding one.
+- Render quality is viewer-local preference, never authored scene state. Auto
+  mode uses hysteresis; changes resize the renderer and post-processing together.
+  While WebXR owns the framebuffer, desired settings may differ from applied
+  settings and must remain reported as pending until XR exits. The Performance
+  monitor exposes both states plus renderer counters.
 
 ## Repository Map
 
@@ -188,16 +211,19 @@ src/
 │   ├── ModuleContext.js            Tracked cleanup and scoped module facade
 │   ├── HookRegistry.js             Priority hooks with owner cleanup
 │   ├── ModuleLoader.js             Fresh URL/source imports for external modules
+│   ├── LocalGridStore.js            Standalone IndexedDB storage backend
+│   ├── serverEndpoint.js            Server/standalone mode selection and API base
 │   ├── launchOptions.js            Guest/discoverability boot parameters read before the gate
 │   └── semver.js                   Manifest dependency range matching
 └── modules/core/
     ├── storage/                    localStorage + server files/blob store
     ├── crypto/                     ECDSA identity/signing
     ├── users/                      Profile, friends, blocking
-    ├── input/                      Rebindable keyboard/mouse actions
+    ├── input/                      Rebindable actions plus touch/gamepad/device adapters
     ├── scene/                      Three.js scene, cameras, renderers
+    ├── webxr/                      Immersive session, input, frame, and grab ownership
     ├── audio/                      Shared listener and global/spatial audio
-    ├── assets/                     Asset loading/cache
+    ├── assets/                     Asset loading/cache and Gaussian-splat runtime
     ├── ui/                         Managed windows and world interactions
     ├── network/                    WebSocket client, room chat, diagnostics
     ├── chat/                       Direct messages
@@ -215,7 +241,7 @@ src/
     ├── console/                    In-world console and module commands
     ├── legacy/                     Registry of deprecated formats and their migrations
     ├── update/                     Self-update surface for source checkouts
-    └── feedback/                   Temporary alpha issue-reporting widget and form
+    └── feedback/                   Hosted alpha-feedback launcher; local API compatibility
 
 electron/main.js                    Electron process and embedded HTTP server
 electron/release-updater.js         Packaged-build update state machine (electron-updater)
@@ -245,7 +271,7 @@ High-change UI files deserve special attention:
 ## Module System and Hot Reload
 
 Core load order is defined explicitly in `Engine.js`: foundation (`storage`,
-`crypto`, `console`, `users`, `input`), rendering (`scene`, `audio`, `assets`,
+`crypto`, `console`, `users`, `input`), rendering (`scene`, `webxr`, `audio`, `assets`,
 `ui`), collaboration (`network`, `chat`, `permissions`, `entities`, `spaces`,
 `presence`), creator/content systems (`files`, `components`, `physics`,
 `navigation`, `inventory`, `browser`, `desktops`), voice, the maintenance leaves (`legacy`,
@@ -310,16 +336,17 @@ Every new or changed module must survive its own reload and reloads of its depen
    server-side state declare `dataLifecycle: true` and implement
    `onClearData(grid)` for the explicit Cyberdeck factory-reset path.
 
-Lifecycle work requested during an `onUpdate` pass is deferred until that frame
-ends so the current load-order snapshot is not mutated underneath the loop.
-Those deferred operations run one at a time; lifecycle calls made outside the
-update loop run immediately under the manager's loading/unloading re-entrancy
-guards. The manager also rolls back failed reloads, validates manifest
-dependencies, and disables a module after five consecutive `onUpdate` failures.
+Unload/reload requested during an `onUpdate` pass, and automatic disable after
+five consecutive update failures, are deferred until that frame ends so the
+current load-order snapshot is not mutated underneath the loop. Those deferred
+operations run one at a time; this is not a blanket queue for every lifecycle
+call. Calls made outside those paths run immediately under the manager's
+loading/unloading re-entrancy guards. The manager also rolls back failed reloads
+and validates manifest dependencies.
 Lifecycle events are `module:loaded`, `module:before-unload`,
 `module:unloaded`, `module:reloaded`, `module:enabled`, `module:disabled`,
-`module:error`, `module:scan`, `modules:ready`, `modules:order-changed`,
-`modules:safe-mode`, and `module:data-cleared`.
+`module:error`, `module:scan`, `module:source-scan`, `modules:ready`,
+`modules:order-changed`, `modules:safe-mode`, and `module:data-cleared`.
 
 Every external source or URL load is risk-scanned (`src/core/ModuleScanner.js`)
 before the bytes are evaluated: a lexical, advisory pass that warns about
@@ -329,7 +356,10 @@ persistence keys, and obfuscation. Findings never veto a load (that is the
 `module:load` hook's job); they are recorded per id (`getScanResult`), emitted
 as `module:scan`, summarized on the console, shown in the Cyberdeck review
 popup and row badges, and printable via `mod scan <id>` without evaluating
-anything. Core modules ship in the bundle and are not scanned.
+anything. `module:source-scan` is separate: it reports the bytes selected for an
+external module's next URL load without replacing the last executed scan result;
+the pending source scan clears after reload. Core modules ship in the bundle and
+are not scanned.
 
 Disables persist (storage key `disabledModules`): a disabled external is skipped at boot without being evaluated, a disabled core module loads then pauses, and essential modules (`core.storage`, `core.crypto`, `core.console`, `core.users`, `core.input`, `core.scene`, `core.ui`) can only be paused for the session. External load order is user-controllable (Cyberdeck drag/keyboard reorder, `setInstalledOrder`) and auto-sorted against manifest `dependencies`/`loadAfter`, and safe mode — the Cyberdeck button, `mod safemode`, or the session-only `?safeMode=1` boot parameter — recovers a core-only state. See `docs/HOT_RELOAD.md`.
 
@@ -362,6 +392,29 @@ UI). Reload the changed module twice and reload `core.network`, `core.ui`,
 entities, and stale references. Then confirm disable/enable and a real unload
 clean up correctly.
 
+## WebXR Frame and Edit Ownership
+
+`core.webxr` enters an immersive session only from user activation and owns a
+tokenized `Engine.acquireFrameDriver()` lease while presenting. The normal
+window RAF loop and hidden-worker fallback stop; Three's animation loop drives
+the complete Grid update/post-update/render path exactly once per XR frame. On
+exit the module releases the lease and the ordinary clock resumes from a
+rebased timestamp. Do not add a second XR-only game loop or render path.
+
+Head/controller poses and cloneable hand-joint snapshots are viewer-local
+runtime data, not a multiplayer transport. Selection falls through the existing
+entity interaction path. A grab begins through `WorldInteractions`' ordinary
+transform gesture boundary, checks active-layer membership, movement locks,
+`mutationAccess`, and owner authority, then previews locally without writing a
+transform every frame. A successful `select`/`squeeze` release produces one
+final commit and one undo entry; cancellation restores the original pose.
+
+Permission loss, object removal, space replacement, session failure, dependency
+pause, and module reload must cancel the preview and synchronously stop XR
+callbacks before requesting session exit. Only one local transform gesture is
+active at once. Run `npm run test:webxr`, and still verify entry/exit, hands or
+controllers, grabbing, cancellation, and camera restoration on real hardware.
+
 ## Entities, Editing, and Persistence
 
 `Entity` is the base world object and owns position, Euler rotation, scale, `data`, a Three.js object, optional name tag, update behavior, and cleanup. Registered types currently include:
@@ -387,6 +440,15 @@ Important entity rules:
 - If a subclass adds meshes asynchronously after `spawn()` completes, tag the added meshes with `userData.entityId`; otherwise they will not be picked.
 - Dispose geometry, materials, textures, media nodes, controls, and event listeners in `onDestroy`.
 - Keep `entity.data` serializable. Space persistence and network sync use entity snapshots.
+- A saved provider-defined type whose module is unavailable is not discarded or
+  coerced into a built-in. `core.entities` retains it as a core-owned inert
+  `UnavailableEntity` with the original type, ID, owner, bounded opaque data,
+  and bounded `fallbackPresentation`. Persistence must use
+  `getEntityPersistenceTransform()` so a placeholder's diagnostic pose never
+  overwrites the authored transform. When the provider returns, or disappears
+  after a successful load, reconcile the real entity and placeholder at the
+  same ID. Failed restoration keeps the placeholder; degradation notifications
+  appear only after the space join commits successfully.
 - Module-authored user-visible changes must use the permission-aware active-world
   actions on `core.ui.api`: `spawnEntityFromData`,
   `spawnEntityGraphFromData`, `transformEntity`, `renameEntity`,
@@ -416,6 +478,12 @@ Important entity rules:
   present in `entity.data` and would otherwise outlive the undo. A control that
   previews continuously opens its snapshot at the first preview and settles on
   change or blur, so a whole drag stays one history entry.
+- Open Properties position/rotation/scale fields follow the visible world pose
+  during drag, rotate, and free-transform previews. Synchronize only the entity
+  IDs currently previewing, skip the field the user is actively editing, and
+  dispose the pane's subscription on close, refresh, tab switch, or `core.ui`
+  reload. The displayed value is not a second persistence path; final commit and
+  undo still belong to the transform gesture.
 
 ### Creator and component runtime
 
@@ -442,6 +510,19 @@ commands, events, interpolation, and presentation use the Tier 12 replication
 path and must not become per-frame property patches. Definitions default to
 `local-only` runtime behavior unless a trusted adapter declares capture,
 validation, application, authority, and budgets.
+
+Disabling a replicated component is an authored stop, not a pause that may
+restore transient transport state. Destroy its runtime/disposer and forget its
+replication identity/checkpoint; re-enabling must start from authored defaults
+(including autoplay) rather than a stale stopped or paused baseline.
+
+The Media Screen GIF scheduler is intentionally registered in the runtime
+constructor before asynchronous asset loading: one stable `render-adjacent`
+task starts asleep, wakes only when animated bytes are installed, and sleeps
+again on reset. Do not make task registration depend on decoder-time
+`needsUpdate`; the scheduler has already inspected the runtime by then and the
+GIF will remain on its first frame. Non-animated screens must keep the task
+asleep rather than poll every frame.
 
 Component `runtimeScope` follows layer lifecycle:
 
@@ -588,6 +669,28 @@ or removing a launcher does not erase its saved layout. Any hideable
 configurable widget must remain listed in Cyberdeck → Settings → Widgets so the
 user can re-enable it.
 
+Circular launchers and panel widgets deliberately live in two sibling layers.
+Corner-snapping circles use `grid-circular-widget-layer` below desktop windows;
+panel widgets remain in `grid-widget-layer` above them. Route free-positioned
+widgets back to the layer implied by their kind, and measure visible rendered
+widgets across both layers when avoiding overlap. Hidden, collapsed, or
+grouped-away widgets have no occupied rectangle; do not infer obstruction from
+their saved placement or assume `#grid-widget-layer` contains every widget.
+
+A grouped circular member names `groupLeadId` instead of reserving its own
+corner slot. Open groups may reorder members by dragging along the pop-out lane;
+persist the resulting sequence and emit `widget:group-order-changed`. Dragging
+away from the lane ungroups the member, while the anchored lead remains the
+closed group's face. Do not remove a launcher merely because its window opened:
+the same control must close, restore, or retract that window and keep its group
+stable.
+
+Component-editor property rows are inert `div[role="group"]` containers, not
+wrapping labels. Clicking a heading, description, or blank row space must not
+activate the first range, checkbox, or color control. Every leaf input/select/
+textarea still needs its own accessible name, normally through the visible
+label's `aria-labelledby`.
+
 `core.input.api.triggerAction(action)` runs an action's listeners without a key
 press, and `hasActionListeners(action)` reports whether anything would answer.
 An on-screen control that stands in for a keybind must go through these rather
@@ -630,8 +733,8 @@ Interface artwork comes from one semantic icon layer
 (`iconToken('placeInSpace')`, `setGridIcon(el, 'placeInSpace')`) or passes the
 `grid:<name>` token into any icon slot; shared renderers turn the token into
 accessible SVG and leave unknown strings as text. Add or remap a name in the
-manifest, list it in `GRID_ICON_GROUPS`, then regenerate with `node
-scripts/generate-grid-icons.mjs` — never import the underlying Tabler catalog,
+manifest, list it in `GRID_ICON_GROUPS`, then regenerate with `npm run
+generate:icons` — never import the underlying Tabler catalog,
 hand-write path data, or reintroduce emoji in a feature module. The in-app
 catalog is Help → Icon Reference (a live page built from the manifest); the
 contract is in `docs/ICONS.md`.
@@ -855,7 +958,34 @@ time:
   Plaza content re-seeds under the same rule; forging a *manifest* to claim
   ownership of someone's hash remains strictly owner-signed.
 
-`FileEntity` supports images, video, audio, documents, code/text, archives, and GLB/GLTF/VRM/OBJ/STL/PLY/FBX models. Model parsing is asynchronous, so keep the placeholder and failure fallback valid. Media elements are lazy, and spatial audio uses the listener exposed by `core.audio`.
+`FileEntity` supports images, video, audio, documents, code/text, archives,
+GLB/GLTF/VRM/OBJ/STL/PLY/FBX models, and PLY/SPZ/SPLAT/KSPLAT/SOG/RAD Gaussian
+splats. Model parsing is asynchronous, so keep the placeholder and failure
+fallback valid. Media elements are lazy, and spatial audio uses the listener
+exposed by `core.audio`.
+
+Gaussian splats are continuous renderer-backed sources, not cloneable mesh
+templates. Every live lease owns an independent source and releases it without
+invalidating other leases; node-path extraction/description must refuse rather
+than pretending the radiance field has a mesh hierarchy. All splats share the
+scene's Spark renderer, which draws before authorable transparent content and
+writes depth so later media, particles, labels, and DOM punches can order per
+pixel. Preserve the explicit splat budget and the worker decode boundary.
+
+Apple mobile devices, including desktop-UA iPads, use a conservative 128 MiB
+per-asset working-set policy: a compact accumulator, native LOD, and
+deterministic SPZ reduction before decoder output crosses to the main thread.
+Status distinguishes source and rendered splat counts. The SPZ shader adapter
+also decodes extended splats through local GLSL `out` variables before assigning
+struct members; Safari/ANGLE rejects the direct-member form. Keep both policies
+covered when changing Spark, SPZ, shader compilation, or asset budgets.
+
+File and Inventory thumbnails are passive, local-only views. Query reference
+status with `verifyReference: false`, lazy-load image/video previews only while
+visible, use `?preview=1` for lightweight reads, keep video muted with metadata
+preload, and disconnect observers/media on teardown. Preview reads must not
+advance blob `lastAccessAt`; an explicit refresh/recovery action owns expensive
+reference revalidation.
 
 Text, JSON, and PDF files open in managed `file-viewer` windows through `WorldInteractions`. Images have an in-space visibility toggle; audio/video normally play on their entity with `MediaControls`.
 
@@ -927,13 +1057,24 @@ Storage routes:
   /api/storage/recovery/jobs/:jobId`
 - complete blobs: unknown-hash `POST /api/storage/blob`, verified known-hash
   `POST /api/storage/blob/:hash`, `GET`/`HEAD /api/storage/blob/:hash`, and
-  `GET /api/storage/blob/:hash/status`
+  `GET /api/storage/blob/:hash/status`; explicit retained-reference repair uses
+  `POST /api/storage/blob/:hash/revalidate`, and Grid-local deletion uses
+  `DELETE /api/storage/blob/:hash`
 - blob accounting/deletion: `POST /api/storage/blobs/gc`, `GET
   /api/storage/blobs/stats`, and `POST /api/storage/blobs/cleanup`
 - resumable downloads: `GET /api/storage/partial/:hash`, `PUT
   /api/storage/partial/:hash/:seq`, `POST
   /api/storage/partial/:hash/finalize`, and `DELETE
   /api/storage/partial/:hash`
+
+Blob status has two modes. Passive callers append `?passive=1` and receive the
+last known retained-reference state without touching or hashing the external
+file; inventory rows, thumbnails, statistics, and background UI must use this
+path. An explicit user refresh/recovery calls revalidation and may hash the
+retained source. "Delete Local Copy…" first enumerates every affected active or
+saved space and inventory record for confirmation, then removes only Grid's
+blob/reference. It never deletes the external original and fails closed while
+another local profile still depends on the hash.
 
 Self-update routes (`server/update.js`, consumed by `core.update`): `GET
 /api/update/status`, `POST /api/update/check`, and `POST /api/update/apply`.
@@ -984,6 +1125,12 @@ release check and by Electron's release downloader, and is reported outward
 only as configured/not-configured — or set `GH_TOKEN` in the environment
 (packaged apps launched from Finder/Explorer have no shell environment, which
 is what the stored token exists to cover). Use a fine-grained read-only token.
+The packaged source of truth is `resources/app-update.yml`: electron-builder
+strips its `build` field from the packaged `package.json`. Before every check,
+rebuild `autoUpdater`'s GitHub feed from that config and pass the current token
+as the provider token; request headers alone do not select
+`PrivateGitHubProvider`. Reconfiguring each check also makes a stored, replaced,
+or cleared token take effect without restarting the app.
 For the current pre-public friends-testing phase, `server/github-token.js`
 additionally carries a committed fine-grained read-only default token at the
 LOWEST precedence, so fresh installs update without setup. When the repository
@@ -1034,11 +1181,17 @@ the direct `createFileReferenceToken` function; HTTP sees only that opaque
 token. Missing-file searches likewise start only through the direct
 `startMissingFileSearch(sourcePath, targets)` authority. HTTP may observe or
 cancel the resulting opaque job ID, but may never submit a local directory for
-the server to scan or receive private absolute paths/fingerprints.
+the server to scan or receive private absolute paths/fingerprints. The separate
+`startKnownLocationMissingFileSearch(targets)` bridge rechecks retained private
+locations without revealing them; the renderer still supplies only bounded
+hash/size targets. If those exact locations fail, the user may choose the
+ordinary directory-search path explicitly.
 
 `startServer(preferredPort, dataDir, staticDir, options)` resolves to `{ server,
-port, httpsServer, httpsPort, httpsCaFingerprint, wss, getP2P, addonHost,
-createFileReferenceToken, startMissingFileSearch, cancelMissingFileSearch }`.
+port, httpsServer, httpsPort, httpsCaFingerprint, wss, getP2P,
+getServerIdentity, getPublicMesh, addonHost, createFileReferenceToken,
+startMissingFileSearch, startKnownLocationMissingFileSearch,
+cancelMissingFileSearch, updateService }`.
 `options.localHttps` enables the companion listener. Tests should close upgraded
 WebSocket/P2P/add-on resources as well as the HTTP server when they create them.
 `server.close()` closes companion HTTPS first and its callback waits for add-on
@@ -1351,6 +1504,24 @@ Bindings are user-rebindable; register actions through `core.input` rather than 
 
 Input ignores shortcuts while typing in form controls. Keep new actions compatible with saved custom key layouts and surface key conflicts instead of silently overwriting them.
 
+### Input devices
+
+`core.input` polls browser gamepads once per Grid update and composes every
+device's independent claims with keyboard and touch through the same
+`InputController`. Standard-layout gamepads have defaults; raw layouts stay
+unmapped rather than guessing. Mapping profiles are profile-local, while each
+connected instance retains its own runtime identity so disconnecting one device
+does not release another device's held action.
+
+The public device API exposes only bounded cloneable descriptors and normalized
+axes/buttons, never raw `Gamepad`, HID, MIDI, Serial, or native handles. Other
+peripherals register through an owner-scoped normalized adapter with stable
+tokens/disposers; cap controls and saved mappings as `InputDeviceManager` does,
+release every action on disconnect/unload, and carry registrations safely across
+`core.input` reload. The adapter owns WebHID/WebMIDI/Web Serial/native consent
+and decoding. Core requests no permissions and the current contract is
+input-only, without LEDs, force feedback, or protocol-specific output.
+
 ### Touch
 
 Enabled automatically on a coarse pointer, and forced either way through
@@ -1358,6 +1529,12 @@ Enabled automatically on a coarse pointer, and forced either way through
 once at touchstart from where the finger landed and keep that role until it
 lifts; only touches whose target is the world renderer canvas are claimed, so
 windows and menus keep their own pointer handling.
+
+On coarse-pointer WebKit, editable text inputs, textareas, selects, and editable
+content must compute to at least 16px or iOS magnifies the viewport on focus.
+Apply that narrowly to editable controls; buttons, ranges, checkboxes, file/color
+pickers, and other non-text inputs remain excluded. Do not solve focus zoom with
+`maximum-scale` or `user-scalable=no`: normal page/pinch zoom stays available.
 
 Touch has two modes, swapped by double-tapping empty world space or the
 bottom-center MOVE/INTERACT button (the overlay's one interactive element).
@@ -1415,33 +1592,36 @@ Choose tests based on the changed surface, and report what was not exercised.
 |---|---|
 | Any renderer/module code | `npm run build`; reload the changed module twice |
 | Server/network transport | `npm run test:network` and `npm run smoke:test`; signed identify, exact-id/key-fallback routing, relayed-proof rejection, mesh heartbeat/redial, and targeted WebSocket behavior |
-| Storage/reference/recovery | `npm run test:storage` and `npm run smoke:test`; document/blob/partial APIs plus native-token/search authority and cancellation |
+| Storage/reference/recovery | `npm run test:storage` and `npm run smoke:test`; passive status versus explicit revalidation, known-location then chosen-folder recovery, consumer-named local deletion, cross-profile protection, thumbnail reads that do not touch `lastAccessAt`, document/blob/partial APIs, native authority, and cancellation |
 | Self-contained server add-on | `npm run test:addons`; exact-route/trusted-origin activation, bounded waiters, failure closure, socket separation, and awaited shutdown |
 | Standalone/static-host storage | `npm run test:standalone`; document/blob/partial parity against the server shapes, profile vault round-trip on the local transport, standalone preference/probe decisions, and the server-only surfaces standing down |
 | Public peer connections | `npm run test:public-peers`, plus `npm run test:network` and `npm run test:remote` for the LAN/origin regressions; verify endpoint parsing and DNS rebinding rejection, the claim lifecycle (claim, refresh, transfer, revoke, rotate, destructive recovery), a forged `x-grid-p2p` header and a replayed transcript both failing admission, the public listener 404ing every renderer/storage/admin route, invite single-use and expiry, and an ownership change hard-stopping instead of connecting |
 | Remote access/origin guards | `npm run test:remote`; confirm a LAN client is still refused the bundle, storage API, CA download, and WebSocket upgrade — including one forging an allowlisted `Host` — with Mobile access off; with it on, verify a trusted direct TLS handshake, HTTPS storage, `wss://`, stable CA across restart, and that a remote client still cannot write `/api/app-settings` |
-| Touch/input | `npm run test:input`; on a coarse-pointer viewport drive joystick, look, and edge altitude, and confirm release clears every held action; long-press an object and empty ground for both context menus; double-tap empty space into interact mode, drag an object and box-select, and swap modes mid-drag |
-| Module lifecycle/registry | `npm run test:modules`; reload self plus `core.network`, `core.ui`, `core.scene`, `core.entities`; unload and disable/enable |
+| Touch/input | `npm run test:input`; keyboard, touch, gamepad mapping/disconnect/reload, bounded owner adapters, and preserved browser zoom with 16px iOS editable controls; on a coarse viewport drive joystick/look/altitude, long-press both context menus, enter interact mode, drag/box-select, and swap modes mid-drag |
+| Module lifecycle/registry | `npm run test:modules`; reload self plus `core.network`, `core.ui`, `core.scene`, `core.entities`; unload and disable/enable; distinguish pending `module:source-scan` from the last executed scan |
 | Legacy migrations | `npm run test:legacy`; a migration must re-detect before writing, never touch a foreign identity's namespace, and refuse while `legacyFiles` is still pending |
 | Self-update service/routes | `npm run test:update` and `npm run test:remote`; confirm a foreign origin is refused, apply refuses a dirty tree and diverged history, install/build steps run only when their inputs changed, and an invalid channel is a 400 |
-| Packaged release updates | `npm run test:update`; support detection must name why a build cannot self-replace, downloads stay explicit, and errors (unsigned macOS, missing feed) surface with their hint instead of hanging |
-| Alpha feedback widget/service | `npm run test:feedback`, `npm run test:widgets`, and `npm run build`; confirm the bug launcher hides/restores from Settings, drag does not submit/open, non-bug types hide reproduction fields, and no real GitHub issue is created during routine QA |
-| Entity/world interaction | Spawn, persist/reload, select/raycast, transform, undo/redo, delete/restore |
+| Packaged release updates | `npm run test:update`; support detection must name why a build cannot self-replace, packaged feed metadata comes from `app-update.yml`, every private check rebuilds the provider with the current token, downloads stay explicit, and unsigned/missing-feed errors surface with a hint |
+| Alpha feedback widget/service | `npm run test:feedback`, `npm run test:widgets`, and `npm run build`; confirm the launcher opens the hosted access URL through `core.browser`, drag does not open it, hide/restore works, direct-call local compatibility routes stay guarded, and routine QA creates no real issue |
+| Entity/world interaction | `npm run test:objects`, `npm run test:spaces`, and focused entity tests; spawn, persist/reload, select/raycast, transform, live Properties-field preview without overwriting the active editor, one commit/undo, delete/restore, unavailable-provider placeholder round-trip and same-ID reconciliation |
 | Managed window | `npm run test:windows`; desktop drag/resize/scroll/maximize, public/private placement, wheel, resize, retract, persistence reload, owner unload, and UI reload; a public resize must reach a second profile while private kind/params remain owner-local |
 | Browsed web content | `npm run test:browser`; the panel reload matrix below; right-click, full screen, zoom, and Ctrl/Cmd+Shift shortcuts in both a desktop and a placed panel |
 | Shared browser | `npm run test:browser`, `npm run build`, and the two-client matrix below; verify the narrow anchor, temporary partition, live/pause/control/revoke/reconnect lifecycle, and full teardown |
 | Screen Share / RustDesk | `npm run test:desktops`, `npm run test:browser`, `npm run test:windows`, and `npm run build`; verify explicit default-Cancel selection, 2D preview, place/retract, view-only second client, source change/end, renderer/module/UI reload, redacted RustDesk launch, and no source metadata in the anchor |
-| Managed widget | `npm run test:widgets`; stable-id restore, six-region and four-corner docking, free drag, movement lock, hide/re-enable from Cyberdeck, owner unload, persistence, and UI reload |
+| Managed widget | `npm run test:widgets`; stable-id restore, six-region/four-corner docking, circular groups and persisted in-group reorder, circle-below-window/panel-above-window layering, free drag, movement lock, hide/re-enable, owner unload, persistence, and UI reload |
 | Help/manual page | `npm run test:help`; links/history/search, cross-module and outbound links, owner unload, UI reload, placed-window restore |
-| Files/models/media | Fresh local bytes, persisted blob restore, remote/transfer path, a drop into a layer kept loaded while you stand elsewhere, cleanup |
-| Components/creator runtime/VFX | `npm run test:components`; transaction rollback, Worker/grant/quota/cancellation boundaries, edit, persist/reload, duplicate, sync, and cleanup |
+| Semantic icons | `npm run generate:icons` then `npm run test:icons`; manifest groups, generated asset parity, accessible SVG, and unknown-token text fallback |
+| Files/models/media | `npm run test:files`, `npm run test:components`, and `npm run test:storage`; fresh/persisted/remote bytes, background-layer custody, passive/lazy previews, Gaussian-splat formats, budgets, independent leases, depth order, iOS LOD, Safari shader compilation, and cleanup |
+| Components/creator runtime/VFX | `npm run test:components`; transaction rollback, Worker/grant/quota/cancellation boundaries, replicated disable checkpoint invalidation, constructor-time sleeping GIF schedule/wake, inert accessible property rows, edit, persist/reload, duplicate, sync, and cleanup |
 | Runtime replication | `npm run test:replication`; two profiles, reconnect/late join, authority transfer, rejection and budget diagnostics |
 | Prefabs | `npm run test:prefabs`; detached/linked/nested/variant placement, explicit references, limits, atomic rollback/reconciliation, undo, legacy projection, and recursive asset retention |
 | Portable world saves/layers | `npm run test:spaces`; `.grid-save` version/size/preview rejection, independent import, owner-only atomic restore, and active/visible/background layer-runtime boundaries |
 | Cameras/animation/timelines | `npm run test:cinematics`; activate/consent, blend, scrub/restore, reverse/loop/seek, missing-target fallback |
 | Navigation/AI | `npm run test:navigation` and `npm run test:physics`; rebuild/cancel, path invalidation, agent budgets, authority fail-closed |
-| Audio/rendering/World UI | `npm run test:rendering`; accessibility fallbacks, renderer/audio budgets, focus/navigation, dependency reload and cleanup |
+| Audio/rendering/World UI | `npm run test:rendering`; viewer-local adaptive quality/hysteresis, renderer plus post-process resize, desired-versus-applied WebXR state, Performance monitor counters, accessibility fallbacks, budgets, focus/navigation, dependency reload and cleanup |
+| WebXR | `npm run test:webxr`; session/frame-driver ownership, hand/controller input, selection versus grab threshold, permission-aware local preview, one final commit/undo, cancellation, dependency teardown, and camera restoration; repeat core interactions on real hardware |
 | PDF or Electron loading | `npm run build`; packaged/static HTTP path; real image-bearing PDF and fallback |
+| macOS packaging paths | `npm run test:build-mac`; use `npm run build:mac:unsigned` for an unsigned local packaging smoke build, `build:mac:local` only with a signing identity, and release `build:mac` only with complete notarization credentials |
 | Multiplayer/permissions | At least two isolated profiles; owner and visitor behavior; reconnect/reload |
 | Profiles/identity/chat signing | `npm run test:profiles`; create/full/guest upgrade, wrong-password rejection, unlock, switch/lock, exact-name two-step deletion and local/shared cleanup boundary, password change, backup/import, legacy migration, and signed-message reload |
 | Profile launch flags/discoverability | `npm run test:profiles`; `--guest` with and without `--discoverable=off`, the picker switch across views, and a relaunch that keeps the state |
