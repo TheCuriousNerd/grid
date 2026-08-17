@@ -101,6 +101,7 @@ npm run build:mac:unsigned # Unpacked, unsigned macOS app for local development
 npm run build:mac    # Signed + notarized macOS package in dist-electron/
 npm run build:mac:local # Signed local-only macOS test package (not notarized)
 npm run build:win    # Windows installer + portable builds (x64 + 32-bit) in dist-electron/
+npm run build:linux  # Linux AppImage for the host architecture in dist-electron/
 ```
 
 For routine local macOS packaging, use `npm run build:mac:unsigned`. It creates
