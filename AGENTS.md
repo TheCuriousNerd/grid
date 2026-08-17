@@ -271,9 +271,10 @@ High-change UI files deserve special attention:
 ## Module System and Hot Reload
 
 Core load order is defined explicitly in `Engine.js`: foundation (`storage`,
-`crypto`, `console`, `users`, `input`), rendering (`scene`, `webxr`, `audio`, `assets`,
+`crypto`, `console`, `users`, `input`), rendering (`scene`, `audio`, `assets`,
 `ui`), collaboration (`network`, `chat`, `permissions`, `entities`, `spaces`,
-`presence`), creator/content systems (`files`, `components`, `physics`,
+`presence`), immersive input/presentation (`webxr`), creator/content systems
+(`files`, `components`, `physics`,
 `navigation`, `inventory`, `browser`, `desktops`), voice, the maintenance leaves (`legacy`,
 `update`, `feedback`), then installed external modules. `core.legacy` is the owner-aware
 registry of deprecated formats: entries detect legacy state and, when a safe
