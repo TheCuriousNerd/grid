@@ -2,6 +2,7 @@
     "name": "grid",
     "private": true,
     "version": "0.0.5",
+    "desktopName": "com.grid.app.desktop",
     "type": "module",
     "main": "electron/main.js",
     "description": "Grid Zero",
@@ -65,6 +66,7 @@
         "build:mac:local": "node scripts/build-mac.mjs --local",
         "build:mac:unsigned": "vite build && electron-builder --mac --dir -c.mac.identity=null -c.mac.forceCodeSigning=false -c.mac.notarize=false",
         "build:win": "vite build && electron-builder --win",
+        "build:linux": "vite build && electron-builder --linux",
         "build:all": "npm run build:mac && npm run build:win",
         "publish:mac": "node scripts/build-mac.mjs --publish",
         "publish:win": "vite build && electron-builder --win --publish always"
@@ -149,6 +151,14 @@
                 }
             ],
             "icon": "logo.png"
+        },
+        "linux": {
+            "target": [
+                "AppImage"
+            ],
+            "artifactName": "Grid-Zero-${version}-${arch}-linux.${ext}",
+            "icon": "logo.png",
+            "syncDesktopName": true
         },
         "dmg": {
             "artifactName": "Grid-Zero-${version}-${arch}.${ext}"
