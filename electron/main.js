@@ -708,8 +708,9 @@ app.on('window-all-closed', () => {
     }
 });
 
-// Only a real application quit starts the selected window. On macOS closing
-// the red window leaves the process running, so it intentionally does not count.
-app.on('before-quit', () => {
+// Commit the window only once Electron has completed window teardown and the
+// application can no longer cancel its quit. On macOS closing the red window
+// leaves the process running, so it intentionally does not count.
+app.on('quit', () => {
     timedProfileUnlock.markCleanQuit();
 });

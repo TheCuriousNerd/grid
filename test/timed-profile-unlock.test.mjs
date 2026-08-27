@@ -221,3 +221,13 @@ test('the sandboxed preload exposes only the bounded timed-unlock verbs', async 
         ['grid:timed-profile-unlock', 'disable']
     ]);
 });
+
+test('Electron commits the reopen window only in the terminal quit phase', () => {
+    const main = fs.readFileSync(path.join(process.cwd(), 'electron', 'main.js'), 'utf8');
+    const marker = 'timedProfileUnlock.markCleanQuit();';
+    const markerIndex = main.indexOf(marker);
+    assert.notEqual(markerIndex, -1);
+    assert.notEqual(main.lastIndexOf("app.on('quit'", markerIndex), -1);
+    assert.equal(main.lastIndexOf("app.on('before-quit'", markerIndex), -1);
+    assert.equal(main.lastIndexOf("app.on('will-quit'", markerIndex), -1);
+});

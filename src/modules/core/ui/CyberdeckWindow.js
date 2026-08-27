@@ -1848,8 +1848,16 @@ export class CyberdeckWindow {
         fields.append(durationLabel, current.row, submit);
         form.append(heading, warning, fields);
 
+        let secureStorageAvailable = false;
+        const updateControls = () => {
+            const disabling = Number(duration.value) === 0;
+            duration.disabled = false;
+            current.input.disabled = !secureStorageAvailable || disabling;
+            current.input.required = secureStorageAvailable && !disabling;
+            submit.disabled = !secureStorageAvailable && !disabling;
+        };
         duration.addEventListener('change', () => {
-            current.input.required = Number(duration.value) !== 0;
+            updateControls();
         });
         form.addEventListener('submit', async (event) => {
             event.preventDefault();
@@ -1874,26 +1882,24 @@ export class CyberdeckWindow {
                 status.textContent = error?.message || 'Could not update the reopen window.';
                 status.dataset.tone = 'error';
             } finally {
-                submit.disabled = duration.disabled;
+                updateControls();
             }
         });
         form.addEventListener('keydown', (event) => event.stopPropagation());
 
         Promise.resolve(this.grid.profileManager?.getTimedUnlockStatus?.()).then((state) => {
+            duration.value = String(state?.durationMs || 0);
+            secureStorageAvailable = state?.available === true;
             if (!state?.available) {
-                duration.disabled = true;
-                submit.disabled = true;
-                current.input.disabled = true;
-                warning.textContent = state?.reason || 'Timed unlock is unavailable on this system.';
+                warning.textContent = `${state?.reason || 'Timed unlock is unavailable on this system.'} `
+                    + 'You can still choose Every launch to remove the saved preference.';
+                updateControls();
                 return;
             }
-            duration.value = String(state.durationMs || 0);
-            duration.disabled = false;
-            current.input.disabled = false;
-            current.input.required = Number(duration.value) !== 0;
-            submit.disabled = false;
+            updateControls();
         }).catch((error) => {
             warning.textContent = error?.message || 'Timed unlock is unavailable on this system.';
+            updateControls();
         });
 
         return form;
