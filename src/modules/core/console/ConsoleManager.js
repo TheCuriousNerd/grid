@@ -136,6 +136,29 @@ export function collectMemoryDiagnostics(target = globalThis) {
     };
 }
 
+export function collectPerformanceDiagnostics(grid) {
+    return {
+        render: safeRead(() => grid?.modules?.get?.('core.scene')?.api
+            ?.getPerformanceStatus?.()),
+        physics: safeRead(() => grid?.modules?.get?.('core.physics')?.api?.getStats?.()),
+        components: safeRead(() => grid?.modules?.get?.('core.components')?.api
+            ?.getComponentProfilerSnapshot?.()),
+        navigation: safeRead(() => grid?.modules?.get?.('core.navigation')?.api
+            ?.getDiagnostics?.()),
+        audio: safeRead(() => grid?.modules?.get?.('core.audio')?.api
+            ?.getMixerDiagnostics?.())
+    };
+}
+
+function metric(value, digits = 0, fallback = '--') {
+    const number = Number(value);
+    return Number.isFinite(number) ? number.toFixed(digits) : fallback;
+}
+
+function countBy(items, predicate) {
+    return Array.isArray(items) ? items.filter(predicate).length : 0;
+}
+
 export class ConsoleManager {
     // Live module lookups (never cached): hot-swapped modules are always current.
     get ui() { return this.grid.modules.get('core.ui'); }
@@ -1505,6 +1528,278 @@ export class ConsoleManager {
             owner: 'core.console',
             aliases: ['mem'],
             usage: 'memory',
+            category: 'Diagnostics'
+        });
+
+        registerDefault('errors', (args = []) => {
+            const requested = String(args[0] || '10').toLowerCase();
+            const errorEntries = this.entries.filter((entry) => entry.level === 'error');
+            if (requested === 'summary') {
+                const counts = new Map();
+                for (const entry of this.entries) {
+                    counts.set(entry.level, (counts.get(entry.level) || 0) + 1);
+                }
+                this.log(`Retained console entries: ${this.entries.length}`, '#67d8ef', 'info');
+                this.log(
+                    `  ${['error', 'warn', 'info', 'debug', 'log', 'command']
+                        .map((level) => `${level} ${counts.get(level) || 0}`)
+                        .join(' · ')}`,
+                    '#cbd5e1'
+                );
+                return;
+            }
+
+            const limit = Number(requested);
+            if (!Number.isSafeInteger(limit) || limit < 1 || limit > 100 || args.length > 1) {
+                this.log('Usage: errors [1-100|summary]', '#ff7272', 'error');
+                return;
+            }
+            if (!errorEntries.length) {
+                this.log('No errors in the retained console log.', '#5ee6a8', 'info');
+                return;
+            }
+            const recent = errorEntries.slice(-limit);
+            this.log(
+                `Recent errors (${recent.length} of ${errorEntries.length} retained):`,
+                '#67d8ef',
+                'info'
+            );
+            for (const entry of recent) {
+                const time = new Date(entry.timestamp).toLocaleTimeString();
+                const message = entry.message.length > 300
+                    ? `${entry.message.slice(0, 297)}...`
+                    : entry.message;
+                // Reprinting history must not manufacture a fresh retained
+                // error every time this read-only command runs.
+                this.log(`  ${time} · ${message}`, '#ff7272');
+            }
+        }, 'Show recent errors or summarize the retained console log', {
+            owner: 'core.console',
+            aliases: ['error'],
+            usage: 'errors [1-100|summary]',
+            examples: ['errors', 'errors 20', 'errors summary'],
+            category: 'Diagnostics'
+        });
+
+        registerDefault('perf', (args = []) => {
+            const sub = String(args[0] || 'status').toLowerCase();
+            if (args.length > 1 || !['status', 'render', 'physics', 'components', 'nav', 'audio']
+                .includes(sub)) {
+                this.log(
+                    'Usage: perf [status|render|physics|components|nav|audio]',
+                    '#ff7272',
+                    'error'
+                );
+                return;
+            }
+            const diagnostics = collectPerformanceDiagnostics(this.grid);
+            const printRender = (detail = false) => {
+                const value = diagnostics.render;
+                if (!value) {
+                    this.log('Render: unavailable', '#ffbd66', 'warn');
+                    return;
+                }
+                this.log(
+                    `Render: ${metric(value.estimatedFps, 1)} fps · `
+                    + `${metric(value.averageFrameMs, 1)} ms · `
+                    + `${value.renderQualityLabel || value.renderQuality || 'unknown'} · `
+                    + `pixel ratio ${metric(value.appliedPixelRatio ?? value.pixelRatio, 2)}`
+                    + `${value.pending ? ' · pending' : ''}`,
+                    '#67d8ef',
+                    'info'
+                );
+                if (detail) {
+                    const render = value.render || {};
+                    this.log(
+                        `  ${render.calls ?? '--'} calls · ${render.triangles ?? '--'} triangles`
+                        + ` · ${render.geometries ?? '--'} geometries · ${render.textures ?? '--'} textures`
+                        + ` · shadows ${value.effectiveShadowQualityLabel || value.effectiveShadowQuality || 'unknown'}`,
+                        '#cbd5e1'
+                    );
+                }
+            };
+            const printPhysics = () => {
+                const value = diagnostics.physics;
+                if (!value) {
+                    this.log('Physics: unavailable', '#ffbd66', 'warn');
+                    return;
+                }
+                this.log(
+                    `Physics: ${value.world?.bodyCount ?? '--'} bodies · `
+                    + `${value.world?.jointCount ?? '--'} joints · `
+                    + `${value.queries?.proxyCount ?? '--'} query proxies · `
+                    + `${value.controllers?.count ?? '--'} controllers · `
+                    + `${value.world?.steps ?? '--'} steps last frame`,
+                    '#67d8ef',
+                    'info'
+                );
+            };
+            const printComponents = () => {
+                const value = diagnostics.components;
+                if (!value) {
+                    this.log('Components: unavailable', '#ffbd66', 'warn');
+                    return;
+                }
+                const instances = value.instances || [];
+                this.log(
+                    `Components: ${instances.length} instances · `
+                    + `${countBy(instances, (entry) => entry.status === 'error')} errors · `
+                    + `${countBy(instances, (entry) => entry.status === 'throttled')} throttled · `
+                    + `${countBy(instances, (entry) => entry.sleeping)} sleeping · `
+                    + `${value.eventQueues?.queued ?? 0} queued events`,
+                    '#67d8ef',
+                    'info'
+                );
+            };
+            const printNavigation = () => {
+                const value = diagnostics.navigation;
+                if (!value) {
+                    this.log('Navigation: unavailable', '#ffbd66', 'warn');
+                    return;
+                }
+                this.log(
+                    `Navigation: ${value.navigation?.meshCount ?? '--'} meshes · `
+                    + `${value.navigation?.obstacleCount ?? '--'} obstacles · `
+                    + `${value.agents?.agentCount ?? '--'} agents · `
+                    + `${value.perception?.sensorCount ?? '--'} sensors · `
+                    + `${value.recent?.length ?? 0} recent diagnostics`,
+                    '#67d8ef',
+                    'info'
+                );
+            };
+            const printAudio = () => {
+                const value = diagnostics.audio;
+                if (!value) {
+                    this.log('Audio: unavailable', '#ffbd66', 'warn');
+                    return;
+                }
+                this.log(
+                    `Audio: ${value.context || 'unknown'} · ${value.voiceCount ?? '--'} voices · `
+                    + `${value.sources?.length ?? '--'} sources · ${value.buses?.length ?? '--'} buses · `
+                    + `${value.steals ?? 0} steals`,
+                    '#67d8ef',
+                    'info'
+                );
+            };
+
+            if (sub === 'status') {
+                printRender();
+                printPhysics();
+                printComponents();
+                printNavigation();
+                printAudio();
+            } else if (sub === 'render') printRender(true);
+            else if (sub === 'physics') printPhysics();
+            else if (sub === 'components') printComponents();
+            else if (sub === 'nav') printNavigation();
+            else printAudio();
+        }, 'Inspect rendering and subsystem performance counters', {
+            owner: 'core.console',
+            aliases: ['performance'],
+            usage: 'perf [status|render|physics|components|nav|audio]',
+            examples: ['perf', 'perf render', 'perf components'],
+            category: 'Diagnostics'
+        });
+
+        registerDefault('doctor', async (args = []) => {
+            const verbose = args.length === 1 && args[0] === '--verbose';
+            if (args.length && !verbose) {
+                this.log('Usage: doctor [--verbose]', '#ff7272', 'error');
+                return;
+            }
+            const checks = [];
+            const add = (status, name, detail, hint = '') =>
+                checks.push({ status, name, detail, hint });
+            const modules = safeRead(() => this.grid?.modules?.list?.(), []);
+            const nonActive = (modules || []).filter((entry) => entry?.state !== 'active');
+            const failed = nonActive.filter((entry) => ['error', 'failed'].includes(entry?.state));
+            add(
+                failed.length ? 'fail' : nonActive.length ? 'warn' : 'pass',
+                'Modules',
+                `${modules?.length || 0} loaded · ${nonActive.length} non-active`,
+                nonActive.map((entry) => `${entry.id} (${entry.state || 'unknown'})`).join(', ')
+            );
+
+            const runtime = collectRuntimeDiagnostics(this.grid);
+            add(
+                runtime.mode === 'standalone' || runtime.network.connection === 'connected'
+                    ? 'pass' : 'warn',
+                'Network',
+                runtime.mode === 'standalone'
+                    ? 'standalone runtime'
+                    : `${runtime.network.connection} · ${runtime.network.peers ?? 'unknown'} peers`,
+                'Run `net diagnostics` for connection history and latency.'
+            );
+
+            const storage = safeRead(() => this.grid?.modules?.get?.('core.storage')?.api);
+            let storageStats = null;
+            try {
+                storageStats = await storage?.getBlobStats?.();
+            } catch {
+                storageStats = null;
+            }
+            add(
+                !storageStats ? 'fail' : storageStats.brokenReferenceCount > 0 ? 'warn' : 'pass',
+                'Storage',
+                storageStats
+                    ? `${storageStats.count ?? 0} available blobs · `
+                        + `${storageStats.brokenReferenceCount ?? 0} missing references`
+                    : 'statistics unavailable',
+                'Run `storage missing` to list known missing references.'
+            );
+
+            const performanceDiagnostics = collectPerformanceDiagnostics(this.grid);
+            add(
+                !performanceDiagnostics.render ? 'warn'
+                    : performanceDiagnostics.render.pending ? 'warn' : 'pass',
+                'Rendering',
+                performanceDiagnostics.render
+                    ? `${metric(performanceDiagnostics.render.estimatedFps, 1)} fps · `
+                        + `${metric(performanceDiagnostics.render.averageFrameMs, 1)} ms`
+                    : 'metrics unavailable',
+                'Run `perf render` for renderer counters and quality state.'
+            );
+            add(
+                !performanceDiagnostics.audio ? 'warn'
+                    : performanceDiagnostics.audio.context === 'fallback' ? 'warn' : 'pass',
+                'Audio',
+                performanceDiagnostics.audio
+                    ? `${performanceDiagnostics.audio.context || 'unknown'} · `
+                        + `${performanceDiagnostics.audio.voiceCount ?? 0} voices`
+                    : 'mixer diagnostics unavailable',
+                'Run `perf audio` or `voice status` for more detail.'
+            );
+
+            const recentErrors = this.entries.filter((entry) => entry.level === 'error');
+            add(
+                recentErrors.length ? 'warn' : 'pass',
+                'Console',
+                `${recentErrors.length} errors in ${this.entries.length} retained entries`,
+                'Run `errors` to inspect the newest failures.'
+            );
+
+            const totals = { pass: 0, warn: 0, fail: 0 };
+            for (const check of checks) totals[check.status]++;
+            this.log(
+                `Doctor: ${totals.pass} passed · ${totals.warn} warnings · ${totals.fail} failed`,
+                totals.fail ? '#ff7272' : totals.warn ? '#ffbd66' : '#5ee6a8',
+                totals.fail ? 'error' : totals.warn ? 'warn' : 'info'
+            );
+            const icons = { pass: 'PASS', warn: 'WARN', fail: 'FAIL' };
+            const colors = { pass: '#5ee6a8', warn: '#ffbd66', fail: '#ff7272' };
+            for (const check of checks) {
+                this.log(
+                    `  [${icons[check.status]}] ${check.name}: ${check.detail}`,
+                    colors[check.status],
+                    check.status === 'fail' ? 'error' : check.status === 'warn' ? 'warn' : 'info'
+                );
+                if (verbose && check.hint) this.log(`    ${check.hint}`, '#91a0b5', 'info');
+            }
+        }, 'Run a read-only health check across core Grid systems', {
+            owner: 'core.console',
+            aliases: ['health'],
+            usage: 'doctor [--verbose]',
+            examples: ['doctor', 'doctor --verbose'],
             category: 'Diagnostics'
         });
 

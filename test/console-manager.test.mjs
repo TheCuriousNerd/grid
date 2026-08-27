@@ -3,6 +3,7 @@ import test from 'node:test';
 
 import {
     collectMemoryDiagnostics,
+    collectPerformanceDiagnostics,
     collectRuntimeDiagnostics,
     ConsoleManager,
     formatBytes,
@@ -553,7 +554,7 @@ test('help lists commands by category and resolves detailed alias help', async (
     const listing = manager.entries.map((entry) => entry.message);
     assert.equal(
         listing[0],
-        "9 commands in 4 categories · 'help <name>' for details · Tab completes names"
+        "12 commands in 4 categories · 'help <name>' for details · Tab completes names"
     );
     assert.ok(listing.indexOf('General') < listing.indexOf('Diagnostics'));
     assert.ok(listing.indexOf('Diagnostics') < listing.indexOf('Modules'));
@@ -815,6 +816,99 @@ test('built-in diagnostic commands print useful summaries through live APIs', as
     manager.entries = [];
     await manager.executeCommand('mem');
     assert.match(manager.entries[0].message, /^(JavaScript heap:|JavaScript heap metrics are unavailable)/);
+});
+
+test('performance, error, and doctor commands use live read-only diagnostics', async () => {
+    const apis = {
+        'core.scene': {
+            getPerformanceStatus: () => ({
+                estimatedFps: 60,
+                averageFrameMs: 16.67,
+                renderQualityLabel: 'High',
+                appliedPixelRatio: 2,
+                pending: false,
+                render: { calls: 8, triangles: 1200, geometries: 4, textures: 6 }
+            })
+        },
+        'core.physics': {
+            getStats: () => ({
+                world: { bodyCount: 3, jointCount: 1, steps: 1 },
+                queries: { proxyCount: 4 },
+                controllers: { count: 1 }
+            })
+        },
+        'core.components': {
+            getComponentProfilerSnapshot: () => ({
+                instances: [
+                    { status: 'ready', sleeping: false },
+                    { status: 'error', sleeping: true }
+                ],
+                eventQueues: { queued: 2 }
+            })
+        },
+        'core.navigation': {
+            getDiagnostics: () => ({
+                navigation: { meshCount: 1, obstacleCount: 2 },
+                agents: { agentCount: 3 },
+                perception: { sensorCount: 4 },
+                recent: []
+            })
+        },
+        'core.audio': {
+            getMixerDiagnostics: () => ({
+                context: 'web-audio', voiceCount: 2, sources: [{}, {}], buses: [{}], steals: 0
+            })
+        },
+        'core.storage': {
+            getBlobStats: async () => ({
+                count: 5, brokenReferenceCount: 0
+            })
+        },
+        'core.network': {
+            getConnectionStatus: () => 'connected',
+            getPeers: () => [],
+            getMetrics: () => ({ health: 'good' })
+        }
+    };
+    const grid = {
+        modules: {
+            list: () => Object.keys(apis).map((id) => ({ id, state: 'active' })),
+            get: (id) => apis[id] ? { api: apis[id] } : null
+        }
+    };
+    const snapshot = collectPerformanceDiagnostics(grid);
+    assert.equal(snapshot.render.estimatedFps, 60);
+    assert.equal(snapshot.physics.world.bodyCount, 3);
+    assert.equal(snapshot.components.instances.length, 2);
+
+    const manager = new ConsoleManager(grid);
+    manager._restoreState();
+    manager._registerDefaultCommands();
+
+    await manager.executeCommand('perf');
+    assert.ok(manager.entries.some((entry) => entry.message.startsWith('Render: 60.0 fps')));
+    assert.ok(manager.entries.some((entry) => entry.message.includes('Components: 2 instances')));
+
+    manager.entries = [];
+    manager.log('original failure', '#ff7272', 'error');
+    await manager.executeCommand('errors 1');
+    assert.ok(manager.entries.some((entry) => entry.message.endsWith('original failure')));
+    assert.equal(manager.entries.filter((entry) => entry.level === 'error').length, 1);
+
+    manager.entries = [];
+    manager.log('> errors summary', null, 'command');
+    await manager.executeCommand('errors summary');
+    assert.equal(manager.entries[1].message, 'Retained console entries: 1');
+    assert.equal(
+        manager.entries[2].message,
+        '  error 0 · warn 0 · info 0 · debug 0 · log 0 · command 1'
+    );
+
+    manager.entries = [];
+    await manager.executeCommand('doctor --verbose');
+    assert.equal(manager.entries[0].message, 'Doctor: 6 passed · 0 warnings · 0 failed');
+    assert.ok(manager.entries.some((entry) => entry.message.includes('[PASS] Storage')));
+    assert.ok(manager.entries.some((entry) => entry.message.includes('Run `perf render`')));
 });
 
 test('mod order prints the installed load order with violation warnings', async () => {

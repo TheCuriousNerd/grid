@@ -956,6 +956,31 @@ export class VoiceManager {
         return this.audioLevel;
     }
 
+    getDiagnostics() {
+        return {
+            enabled: this.enabled,
+            muted: this.muted,
+            transmitting: this.isTransmitting(),
+            speaking: this.speaking,
+            audioLevel: this.audioLevel,
+            transmitMode: this.transmitMode,
+            transmissionBlocked: this.transmissionBlocks.size > 0,
+            transmissionBlockCount: this.transmissionBlocks.size,
+            contextState: this.audioContext?.state || 'unavailable',
+            inputDevice: this.inputDeviceId ? 'custom' : 'system default',
+            outputDevice: this.outputDeviceId ? 'custom' : 'system default',
+            outputSinkApplied: this.outputSinkApplied,
+            outputVolume: this.outputVolume,
+            peers: [...this.peerConnections.keys()].map((peerId) => ({
+                peerId,
+                state: this.getCallState(peerId),
+                remoteAudio: this.remoteStreams.has(peerId),
+                quality: this.peerQuality.get(peerId)?.quality || 'unknown',
+                metrics: { ...(this.peerQuality.get(peerId)?.metrics || {}) }
+            }))
+        };
+    }
+
     getConnectedPeers() {
         return Array.from(this.peerConnections.keys());
     }

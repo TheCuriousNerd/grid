@@ -34,6 +34,88 @@ export function bindUiApi(module) {
     }
 }
 
+export function registerWindowConsoleCommand(module, ctx = null) {
+    const grid = module?.grid;
+    const consoleApi = grid?.modules?.get?.('core.console')?.api;
+    if (!consoleApi?.registerCommand) return false;
+    const owner = grid.moduleId || 'core.ui';
+    const say = (message, color = '#cbd5e1', level = 'log') =>
+        grid.modules.get('core.console')?.api?.log?.(message, color, level);
+    const dispose = consoleApi.registerCommand('windows', (args = []) => {
+        const sub = String(args[0] || 'list').toLowerCase();
+        if (!['list', 'summary', 'info'].includes(sub)
+            || (sub !== 'info' && args.length > 1)
+            || (sub === 'info' && args.length < 2)) {
+            say('Usage: windows [list|summary|info <id|title>]', '#ff7272', 'error');
+            return;
+        }
+        const diagnostics = grid.modules.get('core.ui')?.api?.getWindowDiagnostics?.()
+            || module.api?.getWindowDiagnostics?.();
+        if (!diagnostics) {
+            say('Window diagnostics are unavailable.', '#ff7272', 'error');
+            return;
+        }
+        const windows = diagnostics.windows || [];
+        const counts = (state) => windows.filter((entry) => entry.state === state).length;
+        if (sub === 'summary') {
+            say(
+                `Windows: ${windows.length} total · ${counts('desktop')} desktop · `
+                + `${counts('placed')} placed · ${counts('minimized')} minimized · `
+                + `${counts('maximized')} maximized`,
+                '#67d8ef',
+                'info'
+            );
+            say(
+                `  ${diagnostics.registeredKinds ?? 0} registered kinds · `
+                + `${diagnostics.worldSurfaces ?? 0} world surfaces · `
+                + `layer ${diagnostics.layerMode || 'unknown'}`
+            );
+            return;
+        }
+        if (sub === 'info') {
+            const target = args.slice(1).join(' ').trim().toLocaleLowerCase();
+            const matches = windows.filter((entry) =>
+                String(entry.id).toLocaleLowerCase() === target
+                || String(entry.title).toLocaleLowerCase() === target);
+            if (!matches.length) {
+                say(`No open window matches '${args.slice(1).join(' ')}'.`, '#ff7272', 'error');
+                return;
+            }
+            if (matches.length > 1) {
+                say(`Multiple open windows match '${args.slice(1).join(' ')}'; use an id from 'windows list'.`, '#ffbd66', 'warn');
+                return;
+            }
+            const entry = matches[0];
+            say(`${entry.title} (${entry.id})`, '#67d8ef', 'info');
+            say(
+                `  kind ${entry.kind} · ${entry.state} · ${entry.visible ? 'visible' : 'hidden'}`
+                + ` · ${entry.privatePlacement ? 'private placement' : 'ordinary placement'}`
+            );
+            say(
+                `  ${entry.placeable ? 'placeable' : 'desktop only'} · `
+                + `${entry.resizable ? 'resizable' : 'fixed size'}`
+            );
+            return;
+        }
+
+        say(`Open windows (${windows.length}):`, '#67d8ef', 'info');
+        if (!windows.length) say('  none', '#91a0b5', 'info');
+        for (const entry of windows) {
+            say(
+                `  ${entry.id} · ${entry.title} · ${entry.kind} · ${entry.state}`
+                + `${entry.privatePlacement ? ' · private' : ''}`
+            );
+        }
+    }, 'List open windows and inspect their lifecycle state', {
+        owner,
+        usage: 'windows [list|summary|info <id|title>]',
+        examples: ['windows', 'windows summary', 'windows info desktop-1'],
+        category: 'Windows'
+    });
+    if (dispose) ctx?.use?.(dispose);
+    return !!dispose;
+}
+
 const CoreUI = {
     async onLoad(grid, ctx) {
         this.grid = grid;
@@ -146,6 +228,8 @@ const CoreUI = {
     _registerConsoleCommands(grid, ctx) {
         const consoleApi = grid.modules.get('core.console')?.api;
         if (!consoleApi?.registerCommand) return;
+
+        registerWindowConsoleCommand(this, ctx);
 
         const register = (name, callback, help, metadata) => {
             const dispose = consoleApi.registerCommand(name, callback, help, {
@@ -605,6 +689,10 @@ const CoreUI = {
 
         setWidgetGroupPopoutDirection(id, direction) {
             return this.widgetManager.setGroupPopoutDirection(id, direction);
+        },
+
+        getWindowDiagnostics() {
+            return this.windowManager?.getDiagnostics?.() || null;
         },
 
         ungroupWidget(id) {

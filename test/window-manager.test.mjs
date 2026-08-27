@@ -39,11 +39,99 @@ import {
     PRIVATE_WINDOW_ANCHOR_KIND,
     WindowManager
 } from '../src/modules/core/ui/WindowManager.js';
+import { registerWindowConsoleCommand } from '../src/modules/core/ui/index.js';
 import {
     MAXIMIZE_WINDOWS_EDGE_TO_EDGE_SETTING
 } from '../src/modules/core/ui/WindowPreferences.js';
 import { WorldInteractions } from '../src/modules/core/ui/WorldInteractions.js';
 import { WindowEntity, WINDOW_WORLD_SCALE } from '../src/modules/core/entities/default/WindowEntity.js';
+
+test('window diagnostics summarize lifecycle state and the console command inspects it read-only', () => {
+    const manager = new WindowManager({ modules: { get: () => null } });
+    manager.kinds.set('core.console:console', () => {});
+    manager.worldSurfaces.add({});
+    manager.windows.add({
+        title: 'Debug Console',
+        kind: 'core.console:console',
+        entityId: null,
+        minimized: false,
+        preMaximize: null,
+        privatePlacement: false,
+        placeable: true,
+        resizable: true,
+        el: { hidden: false }
+    });
+    manager.windows.add({
+        title: 'Private Browser',
+        kind: 'core.browser:browser',
+        entityId: 'window-entity',
+        minimized: false,
+        preMaximize: null,
+        privatePlacement: true,
+        placeable: true,
+        resizable: true,
+        el: { hidden: false }
+    });
+    const diagnostics = manager.getDiagnostics();
+    assert.deepEqual(diagnostics, {
+        registeredKinds: 1,
+        worldSurfaces: 1,
+        layerMode: 'behind',
+        windows: [
+            {
+                id: 'desktop-1',
+                title: 'Debug Console',
+                kind: 'core.console:console',
+                state: 'desktop',
+                entityId: null,
+                visible: true,
+                placeable: true,
+                resizable: true,
+                privatePlacement: false
+            },
+            {
+                id: 'window-entity',
+                title: 'Private Browser',
+                kind: 'core.browser:browser',
+                state: 'placed',
+                entityId: 'window-entity',
+                visible: true,
+                placeable: true,
+                resizable: true,
+                privatePlacement: true
+            }
+        ]
+    });
+
+    const logs = [];
+    let command = null;
+    const consoleApi = {
+        log: (message, color, level) => logs.push({ message, color, level }),
+        registerCommand: (name, callback, help, metadata) => {
+            command = { name, callback, help, metadata };
+            return () => true;
+        }
+    };
+    const uiApi = { getWindowDiagnostics: () => diagnostics };
+    const grid = {
+        moduleId: 'core.ui',
+        modules: {
+            get: (id) => ({
+                'core.console': { api: consoleApi },
+                'core.ui': { api: uiApi }
+            })[id] || null
+        }
+    };
+    assert.equal(registerWindowConsoleCommand({ grid, api: uiApi }), true);
+    command.callback(['summary']);
+    command.callback(['list']);
+    command.callback(['info', 'window-entity']);
+    assert.equal(command.name, 'windows');
+    assert.equal(command.metadata.owner, 'core.ui');
+    assert.ok(logs.some((entry) => entry.message.includes('2 total · 1 desktop · 1 placed')));
+    assert.ok(logs.some((entry) => entry.message.includes('desktop-1 · Debug Console')));
+    assert.ok(logs.some((entry) => entry.message.includes('kind core.browser:browser · placed')));
+});
 
 class FakeElement {
     constructor(tagName, document) {
