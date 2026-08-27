@@ -155,6 +155,126 @@ test('profile activation binds the desktop browser scope before the session retu
     assert.equal(globalThis.window.gridProfileSession.profileId, session.profileId);
 });
 
+test('timed desktop unlock stores a derived vault key and reopens the full profile', async (t) => {
+    const priorWindow = globalThis.window;
+    const transport = new MemoryTransport();
+    let durationMs = 0;
+    let remembered = null;
+    let arms = 0;
+    const bridge = {
+        async status() {
+            return { available: true, durationMs, expiresAt: null };
+        },
+        async configure(profileId, nextDuration, vaultKey) {
+            durationMs = nextDuration;
+            remembered = { profileId, vaultKey };
+            return { available: true, durationMs, expiresAt: null };
+        },
+        async arm(profileId, vaultKey) {
+            arms++;
+            remembered = { profileId, vaultKey };
+            return { armed: true };
+        },
+        async consume(profileId) {
+            if (remembered?.profileId !== profileId) return null;
+            const result = remembered;
+            remembered = null;
+            return result;
+        },
+        async revoke() { remembered = null; return { revoked: true }; },
+        async disable() { durationMs = 0; remembered = null; return { disabled: true }; }
+    };
+    globalThis.window = {
+        gridDesktop: {
+            timedProfileUnlock: bridge,
+            browserPanel: { bindProfile: async () => true }
+        }
+    };
+    t.after(() => {
+        if (priorWindow === undefined) delete globalThis.window;
+        else globalThis.window = priorWindow;
+    });
+
+    const manager = makeManager(transport);
+    await manager._loadIndex();
+    const created = await manager.createProfile({
+        name: 'Remembered',
+        password: 'remember this profile password'
+    });
+    const configured = await manager.setTimedUnlockDuration(
+        60 * 60 * 1000,
+        'remember this profile password'
+    );
+    assert.equal(configured.durationMs, 60 * 60 * 1000);
+    assert.equal(remembered.profileId, created.profileId);
+    assert.equal(Buffer.from(remembered.vaultKey, 'base64').byteLength, 32);
+
+    const restarted = makeManager(transport);
+    restarted.gate = {
+        open: () => assert.fail('the password gate opened during a valid timed unlock'),
+        setNotice: () => {}
+    };
+    const reopened = await restarted.start();
+    assert.equal(reopened.profileId, created.profileId);
+    assert.equal(reopened.profile.name, 'Remembered');
+    assert.equal(reopened.isGuest, false);
+    assert.equal(arms, 1, 'a consumed key is re-armed only after successful vault activation');
+});
+
+test('timed unlock configuration verifies the current password and explicit lock revokes it', async (t) => {
+    const priorWindow = globalThis.window;
+    const transport = new MemoryTransport();
+    const revoked = [];
+    let configured = 0;
+    let assigned = null;
+    globalThis.window = {
+        gridDesktop: {
+            timedProfileUnlock: {
+                status: async () => ({ available: true, durationMs: configured }),
+                configure: async (_profileId, durationMs) => {
+                    configured = durationMs;
+                    return { available: true, durationMs };
+                },
+                arm: async () => ({ armed: false }),
+                revoke: async (profileId) => { revoked.push(profileId); },
+                disable: async () => {}
+            }
+        },
+        grid: { shutdown: async () => {} }
+    };
+    t.after(() => {
+        if (priorWindow === undefined) delete globalThis.window;
+        else globalThis.window = priorWindow;
+    });
+    const manager = new ProfileManager({
+        transport,
+        storage: new MemoryStorage(),
+        kdf: TEST_KDF,
+        documentRef: null,
+        locationRef: {
+            search: '',
+            href: 'http://localhost:312/',
+            assign(value) { assigned = value; }
+        },
+        historyRef: null
+    });
+    await manager._loadIndex();
+    const session = await manager.createProfile({
+        name: 'Locked',
+        password: 'locked profile password'
+    });
+    await assert.rejects(
+        manager.setTimedUnlockDuration(15 * 60 * 1000, 'wrong profile password'),
+        /Current password is incorrect/
+    );
+    assert.equal(configured, 0);
+
+    await manager.setTimedUnlockDuration(15 * 60 * 1000, 'locked profile password');
+    await manager.exitSession('lock');
+    assert.deepEqual(revoked, [session.profileId]);
+    assert.ok(assigned);
+});
+
 test('guest profile opens without a password and upgrades in place', async () => {
     const transport = new MemoryTransport();
     const manager = makeManager(transport);

@@ -134,6 +134,31 @@ platform equivalent) when the whole data directory needs protection.
 - Guest profiles cannot be exported as encrypted identity backups until they
   are upgraded with a password.
 
+### Password-free reopen window
+
+The Electron desktop app can remember a full profile for a bounded window after
+Grid fully quits. Configure it under **Cyberdeck → Profile → Security &
+recovery → Password-free reopen window**. The choices range from five minutes
+to a maximum of 24 hours; **Every launch** disables it.
+
+The timer begins at a clean application quit, not when the setting is changed.
+Reopening within the window consumes the remembered credential before it
+unlocks the vault, then prepares a fresh window only after the profile opens
+successfully and Grid later quits cleanly again. An expired window, a backwards
+clock jump, a damaged credential, or a renderer crash fails closed and requires
+the password. **Lock Profile**, switching profiles, and deleting the profile
+revoke its pending credential immediately. On macOS, closing the last red
+window does not start the timer while the application remains running.
+
+Grid stores an operating-system-encrypted copy of the derived vault key, never
+the profile password. macOS uses Keychain, Windows uses DPAPI, and Linux uses an
+available secure keyring. Grid refuses the feature when Electron reports
+Linux's unprotected `basic_text` fallback. During a valid window, anyone who can
+use the signed-in operating-system account can reopen the profile without its
+password. This remains identity-vault protection only; it does not encrypt the
+other data listed above. Browser and standalone launches do not offer the
+feature.
+
 ## Switching, locking, and migration
 
 The Escape menu owns session actions and nothing else: **Switch Profile**,

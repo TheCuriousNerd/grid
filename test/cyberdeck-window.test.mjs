@@ -4118,10 +4118,17 @@ test('presence broadcasts and remote avatars keep one normalized disc palette', 
     assert.equal(remoteAvatar.discBody.material.color.getHex(), 0x252936);
 });
 
-test('Cyberdeck profile security section exposes password rotation and encrypted backup', (t) => {
+test('Cyberdeck profile security section exposes password, backup, and timed reopen controls', async (t) => {
     const harness = createHarness(t);
+    const timedChanges = [];
     harness.grid.profileManager = {
         changePassword: async () => true,
+        getTimedUnlockStatus: async () => ({
+            available: true,
+            durationMs: 60 * 60 * 1000,
+            expiresAt: null
+        }),
+        setTimedUnlockDuration: async (...args) => { timedChanges.push(args); },
         exportCurrentProfile: async () => ({
             profile: { name: 'Local User' },
             vault: { ciphertext: 'encrypted' }
@@ -4129,15 +4136,68 @@ test('Cyberdeck profile security section exposes password rotation and encrypted
     };
 
     const section = harness.cyberdeck._buildSecuritySection();
+    await Promise.resolve();
     const buttons = section.querySelectorAll('button').map((button) => button.textContent);
     assert.deepEqual(buttons, [
         'Change password',
         'Export encrypted backup',
-        'Update password'
+        'Update password',
+        'Save reopen window'
     ]);
     assert.match(section.querySelector('.cyb-security-copy').textContent, /private identity key/i);
     assert.match(section.querySelector('.cyb-security-copy').textContent, /not worlds, messages, or files/i);
     assert.equal(section.querySelector('.cyb-password-form').hidden, true);
+    const timed = section.querySelector('.cyb-timed-unlock');
+    assert.match(timed.textContent + timed.querySelector('.cyb-timed-unlock-warning').textContent,
+        /timer starts when Grid fully quits/i);
+    const select = timed.querySelector('select');
+    assert.equal(select.value, String(60 * 60 * 1000));
+    assert.equal(select.disabled, false);
+    assert.deepEqual(
+        select.querySelectorAll('option').map((option) => option.textContent),
+        ['Every launch', '5 minutes', '15 minutes', '30 minutes', '1 hour',
+            '4 hours', '8 hours', '24 hours (maximum)']
+    );
+
+    select.value = String(4 * 60 * 60 * 1000);
+    const current = timed.querySelector('input');
+    current.value = 'current profile password';
+    timed.dispatch('submit');
+    await Promise.resolve();
+    assert.deepEqual(timedChanges, [[4 * 60 * 60 * 1000, 'current profile password']]);
+});
+
+test('Cyberdeck can disable timed reopen while secure storage is unavailable', async (t) => {
+    const harness = createHarness(t);
+    const timedChanges = [];
+    harness.grid.profileManager = {
+        getTimedUnlockStatus: async () => ({
+            available: false,
+            reason: 'Operating-system secure storage is unavailable.',
+            durationMs: 60 * 60 * 1000,
+            expiresAt: null
+        }),
+        setTimedUnlockDuration: async (...args) => { timedChanges.push(args); }
+    };
+
+    const section = harness.cyberdeck._buildSecuritySection();
+    await Promise.resolve();
+    const timed = section.querySelector('.cyb-timed-unlock');
+    const select = timed.querySelector('select');
+    const current = timed.querySelector('input');
+    const submit = timed.querySelector('button');
+    assert.equal(select.value, String(60 * 60 * 1000));
+    assert.equal(select.disabled, false);
+    assert.equal(current.disabled, true);
+    assert.equal(submit.disabled, true);
+    assert.match(timed.querySelector('.cyb-timed-unlock-warning').textContent, /choose Every launch/i);
+
+    select.value = '0';
+    select.dispatch('change');
+    assert.equal(submit.disabled, false);
+    timed.dispatch('submit');
+    await Promise.resolve();
+    assert.deepEqual(timedChanges, [[0, '']]);
 });
 
 test('Cyberdeck guest security section offers an in-place profile upgrade', (t) => {

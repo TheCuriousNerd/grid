@@ -1164,7 +1164,8 @@ const BUILT_IN_HELP_PAGES = [
         blurb: 'Understand local identities, password scope, locking, and encrypted backups.',
         keywords: ['profile', 'identity', 'password', 'guest', 'full profile', 'security', 'vault',
             'backup', 'import', 'recovery', 'lock', 'switch', 'argon2', 'encryption', 'discoverable',
-            'launch', 'command line', 'flag', 'kiosk'],
+            'launch', 'command line', 'flag', 'kiosk', 'timed unlock', 'reopen window',
+            'keychain', 'dpapi'],
         html: `
             <p>Grid profiles are identities stored on this machine, not hosted accounts. A
             <strong>full profile</strong> must be unlocked before Grid starts its world and network. A
@@ -1175,7 +1176,8 @@ const BUILT_IN_HELP_PAGES = [
                 <li>Use the <kbd>ESC</kbd> menu to <strong>create</strong>, <strong>switch</strong>, or
                     <strong>lock</strong> profiles.</li>
                 <li>Use <strong>Cyberdeck → Profile → Security &amp; recovery</strong> to upgrade a guest,
-                    change a password, or export an encrypted identity backup.</li>
+                    change a password, configure a password-free reopen window, or export an encrypted
+                    identity backup.</li>
                 <li>Import a backup from the profile picker before Grid starts.</li>
             </ul>
             <h3>Discoverability starts at the picker</h3>
@@ -1193,6 +1195,13 @@ const BUILT_IN_HELP_PAGES = [
             It does <strong>not</strong> encrypt worlds, messages, inventory records, preferences, cached
             metadata, or stored file bytes. Use operating-system disk encryption when the whole data directory
             needs protection.</p>
+            <h3>Password-free reopen window</h3>
+            <p>The desktop app can use operating-system secure storage to remember the derived vault key for
+            five minutes through a maximum of 24 hours after Grid fully quits. The timer starts at a clean quit;
+            an expired window, crash, or backwards clock change requires the password. <strong>Lock
+            Profile</strong>, switching, and deletion revoke it immediately. During the window, anyone who can
+            use your signed-in computer account can reopen the profile. Browser and standalone launches do not
+            offer this option.</p>
             <h3>Backups and recovery</h3>
             <p>An encrypted backup restores the identity and public profile only; it does not contain worlds,
             messages, inventory, or file bytes. Grid cannot reset a forgotten local password, so keep the backup
