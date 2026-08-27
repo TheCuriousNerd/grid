@@ -218,6 +218,47 @@ function findPanelHost(hostId) {
 }
 
 contextBridge.exposeInMainWorld('gridDesktop', Object.freeze({
+    // Profile timed unlock. Main owns OS secure storage and validates the
+    // calling top-level Grid window; the renderer never receives a filesystem
+    // path or a general encryption primitive.
+    timedProfileUnlock: Object.freeze({
+        async status(profileId) {
+            return await ipcRenderer.invoke('grid:timed-profile-unlock', {
+                action: 'status', profileId
+            });
+        },
+
+        async configure(profileId, durationMs, vaultKey) {
+            return await ipcRenderer.invoke('grid:timed-profile-unlock', {
+                action: 'configure', profileId, durationMs, vaultKey
+            });
+        },
+
+        async arm(profileId, vaultKey) {
+            return await ipcRenderer.invoke('grid:timed-profile-unlock', {
+                action: 'arm', profileId, vaultKey
+            });
+        },
+
+        async consume(profileId) {
+            return await ipcRenderer.invoke('grid:timed-profile-unlock', {
+                action: 'consume', profileId
+            });
+        },
+
+        async revoke(profileId) {
+            return await ipcRenderer.invoke('grid:timed-profile-unlock', {
+                action: 'revoke', profileId
+            });
+        },
+
+        async disable(profileId) {
+            return await ipcRenderer.invoke('grid:timed-profile-unlock', {
+                action: 'disable', profileId
+            });
+        }
+    }),
+
     // Spawn a real desktop browser window (core.browser). The URL
     // is validated in the main process; only http(s) pages can be opened and
     // the content runs in an isolated session with no bridge of its own.
