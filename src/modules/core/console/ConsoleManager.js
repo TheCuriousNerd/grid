@@ -1,6 +1,7 @@
 import { ESSENTIAL_MODULES } from '../../../core/ModuleManager.js';
 import { fetchModuleText } from '../../../core/ModuleLoader.js';
 import { scanModuleSource, summarizeScanFindings } from '../../../core/ModuleScanner.js';
+import { GRID_PRODUCT_NAME, GRID_VERSION } from '../../../core/appInfo.js';
 import { setGridIcon } from '../ui/icons/GridIcon.js';
 import { enableTabStripWheelScroll } from '../ui/TabStripScroll.js';
 
@@ -25,6 +26,115 @@ const LEVELS = Object.freeze({
 const LEVEL_FILTERS = Object.freeze(['log', 'info', 'debug', 'warn', 'error']);
 const COMMAND_FILTER = 'command';
 const FILTER_LEVELS = Object.freeze([...LEVEL_FILTERS, COMMAND_FILTER]);
+
+export function formatDuration(milliseconds) {
+    const numeric = Number(milliseconds);
+    const totalSeconds = Number.isFinite(numeric)
+        ? Math.max(0, Math.floor(numeric / 1000))
+        : 0;
+    const units = [
+        ['d', 86400],
+        ['h', 3600],
+        ['m', 60],
+        ['s', 1]
+    ];
+    let remaining = totalSeconds;
+    const parts = [];
+    for (const [suffix, size] of units) {
+        const value = Math.floor(remaining / size);
+        remaining %= size;
+        if (value || (suffix === 's' && !parts.length)) parts.push(`${value}${suffix}`);
+    }
+    return parts.join(' ');
+}
+
+export function formatBytes(bytes) {
+    if (bytes == null) return 'unavailable';
+    const value = Number(bytes);
+    if (!Number.isFinite(value) || value < 0) return 'unavailable';
+    const units = ['B', 'KiB', 'MiB', 'GiB', 'TiB'];
+    let scaled = value;
+    let unit = 0;
+    while (scaled >= 1024 && unit < units.length - 1) {
+        scaled /= 1024;
+        unit++;
+    }
+    const digits = unit === 0 || scaled >= 100 ? 0 : scaled >= 10 ? 1 : 2;
+    return `${scaled.toFixed(digits)} ${units[unit]}`;
+}
+
+function safeRead(callback, fallback = null) {
+    try {
+        const value = callback();
+        return value == null ? fallback : value;
+    } catch {
+        return fallback;
+    }
+}
+
+export function collectRuntimeDiagnostics(grid, target = globalThis) {
+    const performanceRef = target?.performance;
+    const performanceNow = safeRead(() => performanceRef?.now?.());
+    const uptimeMs = Number.isFinite(performanceNow)
+        ? Math.max(0, performanceNow)
+        : 0;
+    const startedAt = Number.isFinite(performanceRef?.timeOrigin)
+        ? performanceRef.timeOrigin
+        : Date.now() - uptimeMs;
+    const modules = safeRead(() => grid?.modules?.list?.(), []);
+    const moduleStates = new Map();
+    for (const entry of Array.isArray(modules) ? modules : []) {
+        const state = String(entry?.state || 'unknown');
+        moduleStates.set(state, (moduleStates.get(state) || 0) + 1);
+    }
+
+    const spaces = safeRead(() => grid?.modules?.get?.('core.spaces')?.api);
+    const context = safeRead(() => spaces?.getContext?.(), { type: 'unavailable' });
+    const activeLayer = safeRead(() => spaces?.getActiveLayer?.());
+    const activeEntityIds = safeRead(() => spaces?.getActiveEntityIds?.());
+    const entities = safeRead(() => grid?.modules?.get?.('core.entities')?.api?.getAll?.());
+
+    const network = safeRead(() => grid?.modules?.get?.('core.network')?.api);
+    const connection = safeRead(() => network?.getConnectionStatus?.(), 'unavailable');
+    const peers = safeRead(() => network?.getPeers?.());
+    const metrics = safeRead(() => network?.getMetrics?.(), {});
+
+    return {
+        product: GRID_PRODUCT_NAME,
+        version: GRID_VERSION,
+        runtime: target?.gridDesktop || target?.window?.gridDesktop ? 'Electron' : 'Browser',
+        mode: target?.gridStandalone === true || target?.window?.gridStandalone === true
+            ? 'standalone'
+            : 'server-backed',
+        uptimeMs,
+        startedAt,
+        moduleStates,
+        space: {
+            type: String(context?.type || 'unavailable'),
+            activeLayer,
+            activeEntities: activeEntityIds instanceof Set ? activeEntityIds.size : null,
+            loadedEntities: Array.isArray(entities) ? entities.length : null
+        },
+        network: {
+            connection,
+            peers: Array.isArray(peers) ? peers.length : null,
+            health: metrics?.health || 'unknown'
+        }
+    };
+}
+
+export function collectMemoryDiagnostics(target = globalThis) {
+    const memory = target?.performance?.memory;
+    const deviceMemory = Number(target?.navigator?.deviceMemory);
+    return {
+        supported: !!memory && [memory.usedJSHeapSize, memory.totalJSHeapSize,
+            memory.jsHeapSizeLimit].some(Number.isFinite),
+        used: Number.isFinite(memory?.usedJSHeapSize) ? memory.usedJSHeapSize : null,
+        allocated: Number.isFinite(memory?.totalJSHeapSize) ? memory.totalJSHeapSize : null,
+        limit: Number.isFinite(memory?.jsHeapSizeLimit) ? memory.jsHeapSizeLimit : null,
+        deviceMemoryGiB: Number.isFinite(deviceMemory) && deviceMemory > 0 ? deviceMemory : null
+    };
+}
 
 export class ConsoleManager {
     // Live module lookups (never cached): hot-swapped modules are always current.
@@ -1311,6 +1421,91 @@ export class ConsoleManager {
             aliases: ['refresh'],
             usage: 'reload',
             category: 'General'
+        });
+
+        registerDefault('uptime', () => {
+            const diagnostics = collectRuntimeDiagnostics(this.grid);
+            this.log(`Session uptime: ${formatDuration(diagnostics.uptimeMs)}`, '#67d8ef', 'info');
+            this.log(`  started ${new Date(diagnostics.startedAt).toLocaleString()}`, '#91a0b5', 'info');
+        }, 'Show how long this Grid page has been running', {
+            owner: 'core.console',
+            usage: 'uptime',
+            category: 'Diagnostics'
+        });
+
+        registerDefault('status', () => {
+            const diagnostics = collectRuntimeDiagnostics(this.grid);
+            this.log(
+                `${diagnostics.product} ${diagnostics.version} · ${diagnostics.runtime}`
+                + ` · ${diagnostics.mode}`,
+                '#67d8ef',
+                'info'
+            );
+            this.log(`  uptime ${formatDuration(diagnostics.uptimeMs)}`, '#cbd5e1');
+
+            const moduleSummary = [...diagnostics.moduleStates]
+                .sort(([left], [right]) => left === 'active' ? -1 : right === 'active' ? 1
+                    : left.localeCompare(right))
+                .map(([state, count]) => `${count} ${state}`)
+                .join(' · ');
+            this.log(`  modules ${moduleSummary || 'unavailable'}`, '#cbd5e1');
+
+            const layer = diagnostics.space.activeLayer == null
+                ? ''
+                : ` · layer ${diagnostics.space.activeLayer}`;
+            const entityCounts = diagnostics.space.activeEntities == null
+                ? diagnostics.space.loadedEntities == null ? ''
+                    : ` · ${diagnostics.space.loadedEntities} loaded entities`
+                : ` · ${diagnostics.space.activeEntities} active / `
+                    + `${diagnostics.space.loadedEntities ?? '?'} loaded entities`;
+            this.log(`  space ${diagnostics.space.type}${layer}${entityCounts}`, '#cbd5e1');
+
+            const peerCount = diagnostics.network.peers == null
+                ? 'peers unavailable'
+                : `${diagnostics.network.peers} peer${diagnostics.network.peers === 1 ? '' : 's'}`;
+            this.log(
+                `  network ${diagnostics.network.connection} · ${peerCount}`
+                + ` · health ${diagnostics.network.health}`,
+                '#cbd5e1'
+            );
+            this.log(
+                '  details: net diagnostics · entity counts · space status · mod list',
+                '#91a0b5',
+                'info'
+            );
+        }, 'Summarize the current Grid runtime, world, and network', {
+            owner: 'core.console',
+            aliases: ['sysinfo'],
+            usage: 'status',
+            examples: ['status', 'sysinfo'],
+            category: 'Diagnostics'
+        });
+
+        registerDefault('memory', () => {
+            const diagnostics = collectMemoryDiagnostics();
+            if (diagnostics.supported) {
+                this.log(
+                    `JavaScript heap: ${formatBytes(diagnostics.used)} used`
+                    + ` · ${formatBytes(diagnostics.allocated)} allocated`
+                    + ` · ${formatBytes(diagnostics.limit)} limit`,
+                    '#67d8ef',
+                    'info'
+                );
+            } else {
+                this.log('JavaScript heap metrics are unavailable in this runtime.', '#ffbd66', 'warn');
+            }
+            if (diagnostics.deviceMemoryGiB != null) {
+                this.log(
+                    `  approximate device memory: ${diagnostics.deviceMemoryGiB} GiB`,
+                    '#91a0b5',
+                    'info'
+                );
+            }
+        }, 'Show JavaScript heap and device-memory information', {
+            owner: 'core.console',
+            aliases: ['mem'],
+            usage: 'memory',
+            category: 'Diagnostics'
         });
 
         registerDefault('mod', async (args) => {
