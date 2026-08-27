@@ -5,6 +5,7 @@ import {
     desktopCapturer,
     dialog,
     ipcMain,
+    safeStorage,
     session,
     webContents
 } from 'electron';
@@ -52,6 +53,7 @@ import {
 import { resolveGridUserDataPath } from './data-paths.js';
 import { launchQueryParams, parseLaunchFlags, spendLaunchFlags } from './launch-flags.js';
 import { setupRustDeskIntegration } from './rustdesk.js';
+import { TimedProfileUnlockStore } from './timed-profile-unlock.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const releaseFeedConfig = (() => {
@@ -88,6 +90,10 @@ if (!isDevLocalData) {
     app.setPath('userData', userDataPath);
 }
 const dataDir = path.join(userDataPath, 'grid_data');
+const timedProfileUnlock = new TimedProfileUnlockStore({
+    filePath: path.join(dataDir, '.timed-profile-unlock.json'),
+    safeStorage
+});
 
 console.log(`Data directory: ${dataDir} (dev local: ${isDevLocalData})`);
 
@@ -223,6 +229,35 @@ const authorizedGridWindow = (event) => {
         return null;
     }
 };
+
+// A narrow, host-only bridge for the optional timed profile unlock. The
+// renderer supplies only the already-derived vault key; main seals it with the
+// operating system and never stores the profile password. Every verb is bound
+// to a Grid window's own top-level frame by authorizedGridWindow().
+ipcMain.handle('grid:timed-profile-unlock', async (event, payload = {}) => {
+    if (!authorizedGridWindow(event)) throw new Error('Timed profile unlock is not authorized');
+    const profileId = payload.profileId;
+    switch (payload.action) {
+        case 'status':
+            return await timedProfileUnlock.status(profileId);
+        case 'configure':
+            return await timedProfileUnlock.configure(
+                profileId,
+                payload.durationMs,
+                payload.vaultKey
+            );
+        case 'arm':
+            return await timedProfileUnlock.arm(profileId, payload.vaultKey);
+        case 'consume':
+            return await timedProfileUnlock.consume(profileId);
+        case 'revoke':
+            return { revoked: timedProfileUnlock.revoke(profileId) };
+        case 'disable':
+            return { disabled: timedProfileUnlock.revoke(profileId, { disable: true }) };
+        default:
+            throw new Error('Unknown timed profile unlock action');
+    }
+});
 
 // Resolve an embedder's webContents back to the Grid window that owns it, or
 // null. Deliberately the window's own top-level contents only — a webview
@@ -629,7 +664,11 @@ const createWindow = () => {
         // window's cap until the window closed.
         releaseBrowserPanelGeneration(win, gridWindowGeneration(win));
     });
-    win.webContents.on('render-process-gone', () => {
+    win.webContents.on('render-process-gone', (_event, details = {}) => {
+        // A renderer crash is not a clean close and must never start a fresh
+        // no-password window on the next launch. Do not treat Chromium's
+        // ordinary clean exit during app shutdown as a crash.
+        if (details.reason !== 'clean-exit') timedProfileUnlock.revokeArmed();
         retireWindowMissingFileSearches(win);
         gridWindowBrowserProfiles.delete(win);
         releaseExternalBrowsersForWindow(win);
@@ -667,4 +706,10 @@ app.on('window-all-closed', () => {
     if (process.platform !== 'darwin') {
         app.quit();
     }
+});
+
+// Only a real application quit starts the selected window. On macOS closing
+// the red window leaves the process running, so it intentionally does not count.
+app.on('before-quit', () => {
+    timedProfileUnlock.markCleanQuit();
 });

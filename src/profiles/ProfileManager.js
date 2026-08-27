@@ -256,6 +256,18 @@ export class ProfileManager {
         const launch = parseLaunchOptions(this.location?.search || '');
         if (launch.discoverable !== null) this.setPendingDiscoverable(launch.discoverable);
 
+        // Timed unlock is desktop-only and never overrides an explicit picker
+        // action or request to enter the guest. Main consumes the OS-sealed
+        // key before returning it, so any failure below falls back to the
+        // ordinary password gate on the next launch too.
+        if (!launch.guest && !action) {
+            const timedSession = await this._tryTimedUnlock();
+            if (timedSession) {
+                this._clearActionFromUrl();
+                return timedSession;
+            }
+        }
+
         // An explicit "make a new profile" exit still wins over a stale guest
         // parameter, so Switch Profile → Make New Profile cannot loop back into
         // the guest the window was launched with.
@@ -289,6 +301,51 @@ export class ProfileManager {
 
     getLastUsedProfileId() {
         return this.index.lastUsedId || null;
+    }
+
+    async getTimedUnlockStatus() {
+        const profileId = this.session?.profileId;
+        const bridge = globalThis.window?.gridDesktop?.timedProfileUnlock;
+        if (!profileId || !bridge?.status) {
+            return {
+                available: false,
+                reason: 'Timed unlock is available only in the desktop app.',
+                durationMs: 0,
+                expiresAt: null
+            };
+        }
+        return await bridge.status(profileId);
+    }
+
+    async setTimedUnlockDuration(durationMs, currentPassword = '') {
+        if (!this.session || !this.#vaultPayload || this.session.isGuest) {
+            throw new Error('Unlock a full profile before changing timed unlock');
+        }
+        const bridge = globalThis.window?.gridDesktop?.timedProfileUnlock;
+        if (!bridge?.configure || !bridge?.disable) {
+            throw new Error('Timed unlock is available only in the desktop app');
+        }
+        if (durationMs === 0) {
+            await bridge.disable(this.session.profileId);
+            return await this.getTimedUnlockStatus();
+        }
+
+        await this.#vaultWriteQueue;
+        const vault = await this.transport.load(profileFile(this.session.profileId));
+        let verified;
+        try {
+            verified = await this._decryptVault(vault, currentPassword);
+        } catch {
+            throw new Error('Current password is incorrect');
+        }
+        if (verified.payload?.identity?.publicKeyHex !== this.session.profile.publicKey) {
+            throw new Error('Profile vault does not match this identity');
+        }
+        return await bridge.configure(
+            this.session.profileId,
+            durationMs,
+            bytesToBase64(verified.keyBytes)
+        );
     }
 
     // --- Machine-wide app settings ---
@@ -459,6 +516,64 @@ export class ProfileManager {
         };
     }
 
+    async _tryTimedUnlock() {
+        const profileId = this.getLastUsedProfileId();
+        const descriptor = this.index.profiles.find((profile) => profile.id === profileId);
+        const bridge = globalThis.window?.gridDesktop?.timedProfileUnlock;
+        if (!descriptor || descriptor.guest || !bridge?.consume) return null;
+
+        let remembered;
+        try {
+            remembered = await bridge.consume(profileId);
+        } catch (error) {
+            console.warn('[Profiles] Timed unlock is unavailable:', error?.message || error);
+            return null;
+        }
+        if (!remembered?.vaultKey) return null;
+
+        try {
+            const vault = await this.transport.load(profileFile(profileId));
+            const decrypted = await this._decryptVaultWithKeyBytes(
+                vault,
+                base64ToBytes(remembered.vaultKey)
+            );
+            if (decrypted.payload?.identity?.publicKeyHex !== descriptor.publicKey) {
+                throw new Error('Profile vault does not match this identity');
+            }
+            descriptor.lastUsed = Date.now();
+            this.index.lastUsedId = descriptor.id;
+            await this._saveIndex();
+            const session = await this._activate(
+                descriptor,
+                decrypted.payload,
+                decrypted.key,
+                decrypted.runtimeIdentity
+            );
+            await this._armTimedUnlock(decrypted.keyBytes);
+            return session;
+        } catch (error) {
+            try { await bridge.revoke?.(profileId); } catch { /* already consumed */ }
+            console.warn('[Profiles] Timed unlock failed; password required:', error?.message || error);
+            this.gate.setNotice('Timed unlock could not open this profile. Enter its password.');
+            return null;
+        }
+    }
+
+    async _armTimedUnlock(vaultKeyBytes) {
+        const bridge = globalThis.window?.gridDesktop?.timedProfileUnlock;
+        if (!this.session || this.session.isGuest || !vaultKeyBytes || !bridge?.arm) return false;
+        try {
+            const result = await bridge.arm(
+                this.session.profileId,
+                bytesToBase64(vaultKeyBytes)
+            );
+            return result?.armed === true;
+        } catch (error) {
+            console.warn('[Profiles] Could not prepare timed unlock:', error?.message || error);
+            return false;
+        }
+    }
+
     async createProfile({ name, password, color = null }) {
         const cleanName = String(name || '').trim().slice(0, 32);
         this._validatePassword(password);
@@ -566,7 +681,12 @@ export class ProfileManager {
         const verified = await this._decryptVault(encrypted.vault, password);
         this._removeLegacySecrets();
         this._legacy = null;
-        return await this._activate(descriptor, payload, encrypted.key, verified.runtimeIdentity);
+        return await this._activate(
+            descriptor,
+            payload,
+            encrypted.key,
+            verified.runtimeIdentity
+        );
     }
 
     async unlockProfile(id, password) {
@@ -590,12 +710,14 @@ export class ProfileManager {
         descriptor.lastUsed = Date.now();
         this.index.lastUsedId = descriptor.id;
         await this._saveIndex();
-        return await this._activate(
+        const session = await this._activate(
             descriptor,
             decrypted.payload,
             decrypted.key,
             decrypted.runtimeIdentity
         );
+        await this._armTimedUnlock(decrypted.keyBytes);
+        return session;
     }
 
     async unlockGuestProfile(id) {
@@ -672,6 +794,7 @@ export class ProfileManager {
         if (!this.session || !this.#vaultPayload) throw new Error('No profile is unlocked');
         if (this.session.isGuest) throw new Error('Turn the guest into a full profile before changing its password');
         this._validatePassword(newPassword);
+        let nextVaultKeyBytes = null;
         await this._queueVaultWrite(async () => {
             const currentVault = await this.transport.load(profileFile(this.session.profileId));
             try {
@@ -682,7 +805,9 @@ export class ProfileManager {
             const encrypted = await this._encryptPayload(this.#vaultPayload, newPassword);
             await this.transport.save(profileFile(this.session.profileId), encrypted.vault);
             this.#vaultKey = encrypted.key;
+            nextVaultKeyBytes = encrypted.keyBytes;
         });
+        await this._armTimedUnlock(nextVaultKeyBytes);
         return true;
     }
 
@@ -799,6 +924,7 @@ export class ProfileManager {
         }
 
         await this.#vaultWriteQueue;
+        await this._revokeTimedUnlock({ disable: true });
         // Verify the storage enumeration path before shutting down a healthy
         // session. Shutdown then flushes every module-owned document; the
         // second listing below is the authoritative deletion set.
@@ -878,6 +1004,7 @@ export class ProfileManager {
 
     async exitSession(action = 'switch') {
         await this.#vaultWriteQueue;
+        await this._revokeTimedUnlock();
         if (globalThis.window?.grid?.shutdown) {
             await globalThis.window.grid.shutdown();
         }
@@ -932,6 +1059,16 @@ export class ProfileManager {
             globalThis.window.gridProfileSession = null;
             globalThis.window.grid = null;
         }
+    }
+
+    async _revokeTimedUnlock({ disable = false } = {}) {
+        const profileId = this.session?.profileId;
+        const bridge = globalThis.window?.gridDesktop?.timedProfileUnlock;
+        if (!profileId || !bridge) return false;
+        const operation = disable ? bridge.disable : bridge.revoke;
+        if (typeof operation !== 'function') return false;
+        await operation.call(bridge, profileId);
+        return true;
     }
 
     _navigateToPicker(action = 'switch') {
@@ -1028,8 +1165,8 @@ export class ProfileManager {
         };
     }
 
-    async _deriveVaultKey(password, kdf) {
-        const raw = await argon2id({
+    async _deriveVaultKeyBytes(password, kdf) {
+        return await argon2id({
             password,
             salt: base64ToBytes(kdf.salt),
             iterations: kdf.iterations,
@@ -1038,18 +1175,29 @@ export class ProfileManager {
             hashLength: kdf.hashLength,
             outputType: 'binary'
         });
-        return await crypto.subtle.importKey('raw', raw, { name: 'AES-GCM' }, false, ['encrypt', 'decrypt']);
+    }
+
+    async _importVaultKey(raw) {
+        return await crypto.subtle.importKey(
+            'raw',
+            raw,
+            { name: 'AES-GCM' },
+            false,
+            ['encrypt', 'decrypt']
+        );
     }
 
     async _encryptPayload(payload, password, { protection = 'password' } = {}) {
         const salt = randomBytes(16);
         const iv = randomBytes(12);
         const kdf = { ...this.kdf, salt: bytesToBase64(salt) };
-        const key = await this._deriveVaultKey(password, kdf);
+        const keyBytes = await this._deriveVaultKeyBytes(password, kdf);
+        const key = await this._importVaultKey(keyBytes);
         const plaintext = new TextEncoder().encode(JSON.stringify(payload));
         const ciphertext = await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, key, plaintext);
         return {
             key,
+            keyBytes,
             vault: {
                 version: VAULT_VERSION,
                 protection,
@@ -1063,7 +1211,16 @@ export class ProfileManager {
 
     async _decryptVault(vault, password) {
         if (!validateVault(vault)) throw new Error('Invalid profile vault');
-        const key = await this._deriveVaultKey(password, vault.kdf);
+        const keyBytes = await this._deriveVaultKeyBytes(password, vault.kdf);
+        return await this._decryptVaultWithKeyBytes(vault, keyBytes);
+    }
+
+    async _decryptVaultWithKeyBytes(vault, keyBytes) {
+        if (!validateVault(vault)) throw new Error('Invalid profile vault');
+        if (!(keyBytes instanceof Uint8Array) || keyBytes.byteLength !== vault.kdf.hashLength) {
+            throw new Error('Invalid profile vault key');
+        }
+        const key = await this._importVaultKey(keyBytes);
         const plaintext = await crypto.subtle.decrypt(
             { name: 'AES-GCM', iv: base64ToBytes(vault.iv) },
             key,
@@ -1078,7 +1235,7 @@ export class ProfileManager {
             throw new Error('Profile does not match its identity');
         }
         const runtimeIdentity = await this._validateIdentityPair(payload.identity);
-        return { key, payload, runtimeIdentity };
+        return { key, keyBytes: new Uint8Array(keyBytes), payload, runtimeIdentity };
     }
 
     async _validateIdentityPair(identity) {

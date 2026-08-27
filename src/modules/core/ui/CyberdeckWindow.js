@@ -1774,6 +1774,7 @@ export class CyberdeckWindow {
         const changeForm = isGuest
             ? this._buildGuestUpgradeForm(status, changeButton)
             : this._buildPasswordChangeForm(status, changeButton);
+        const timedUnlock = isGuest ? null : this._buildTimedUnlockForm(status);
         changeButton.onclick = () => {
             const opening = changeForm.hidden;
             changeForm.hidden = !opening;
@@ -1787,8 +1788,115 @@ export class CyberdeckWindow {
 
         actions.append(changeButton);
         if (!isGuest) actions.append(exportButton);
-        section.append(heading, copy, actions, changeForm, status);
+        section.append(heading, copy, actions, changeForm);
+        if (timedUnlock) section.append(timedUnlock);
+        section.append(status);
         return section;
+    }
+
+    _buildTimedUnlockForm(status) {
+        const form = document.createElement('form');
+        form.className = 'cyb-timed-unlock';
+
+        const heading = document.createElement('div');
+        heading.className = 'cyb-security-heading';
+        heading.textContent = 'Password-free reopen window';
+
+        const warning = document.createElement('div');
+        warning.className = 'cyb-security-copy cyb-timed-unlock-warning';
+        warning.textContent = 'The timer starts when Grid fully quits. During the selected window, '
+            + 'anyone who can use your signed-in computer account can reopen this profile without '
+            + 'its password. Lock Profile cancels the window immediately.';
+
+        const fields = document.createElement('div');
+        fields.className = 'cyb-timed-unlock-fields';
+
+        const durationLabel = document.createElement('label');
+        durationLabel.className = 'cyb-password-field';
+        const durationText = document.createElement('span');
+        durationText.textContent = 'Require password after Grid has been closed for';
+        const duration = document.createElement('select');
+        duration.className = 'cyb-input';
+        duration.disabled = true;
+        const durations = [
+            [0, 'Every launch'],
+            [5 * 60 * 1000, '5 minutes'],
+            [15 * 60 * 1000, '15 minutes'],
+            [30 * 60 * 1000, '30 minutes'],
+            [60 * 60 * 1000, '1 hour'],
+            [4 * 60 * 60 * 1000, '4 hours'],
+            [8 * 60 * 60 * 1000, '8 hours'],
+            [24 * 60 * 60 * 1000, '24 hours (maximum)']
+        ];
+        for (const [value, label] of durations) {
+            const option = document.createElement('option');
+            option.value = String(value);
+            option.textContent = label;
+            duration.appendChild(option);
+        }
+        durationLabel.append(durationText, duration);
+
+        const current = this._passwordInput('Current password', 'current-password');
+        current.input.placeholder = 'Required when enabling or changing the window';
+
+        const submit = document.createElement('button');
+        submit.type = 'submit';
+        submit.className = 'cyb-btn cyb-btn-primary';
+        submit.textContent = 'Save reopen window';
+        submit.disabled = true;
+
+        fields.append(durationLabel, current.row, submit);
+        form.append(heading, warning, fields);
+
+        duration.addEventListener('change', () => {
+            current.input.required = Number(duration.value) !== 0;
+        });
+        form.addEventListener('submit', async (event) => {
+            event.preventDefault();
+            event.stopPropagation();
+            const durationMs = Number(duration.value);
+            submit.disabled = true;
+            status.textContent = durationMs === 0
+                ? 'Disabling password-free reopen…'
+                : 'Protecting the timed unlock with operating-system secure storage…';
+            status.dataset.tone = '';
+            try {
+                await this.grid.profileManager?.setTimedUnlockDuration?.(
+                    durationMs,
+                    current.input.value
+                );
+                current.input.value = '';
+                status.textContent = durationMs === 0
+                    ? 'A password will be required on every launch.'
+                    : `Password-free reopen set to ${duration.selectedOptions?.[0]?.textContent || 'the selected window'}.`;
+                status.dataset.tone = 'success';
+            } catch (error) {
+                status.textContent = error?.message || 'Could not update the reopen window.';
+                status.dataset.tone = 'error';
+            } finally {
+                submit.disabled = duration.disabled;
+            }
+        });
+        form.addEventListener('keydown', (event) => event.stopPropagation());
+
+        Promise.resolve(this.grid.profileManager?.getTimedUnlockStatus?.()).then((state) => {
+            if (!state?.available) {
+                duration.disabled = true;
+                submit.disabled = true;
+                current.input.disabled = true;
+                warning.textContent = state?.reason || 'Timed unlock is unavailable on this system.';
+                return;
+            }
+            duration.value = String(state.durationMs || 0);
+            duration.disabled = false;
+            current.input.disabled = false;
+            current.input.required = Number(duration.value) !== 0;
+            submit.disabled = false;
+        }).catch((error) => {
+            warning.textContent = error?.message || 'Timed unlock is unavailable on this system.';
+        });
+
+        return form;
     }
 
     _buildGuestUpgradeForm(status, toggleButton) {
@@ -5050,6 +5158,27 @@ export class CyberdeckWindow {
                 border-top: 1px solid rgba(255,255,255,0.09);
             }
             .cyb-password-form[hidden] { display: none; }
+            .cyb-timed-unlock {
+                display: flex;
+                flex-direction: column;
+                gap: 7px;
+                margin-top: 4px;
+                padding-top: 11px;
+                border-top: 1px solid rgba(255,255,255,0.09);
+            }
+            .cyb-timed-unlock-warning {
+                padding: 7px 9px;
+                border: 1px solid rgba(251,191,36,0.25);
+                border-radius: 6px;
+                background: rgba(251,191,36,0.07);
+                color: rgba(254,243,199,0.75);
+            }
+            .cyb-timed-unlock-fields {
+                display: grid;
+                grid-template-columns: minmax(180px, 1.3fr) minmax(160px, 1fr) auto;
+                align-items: end;
+                gap: 7px;
+            }
             .cyb-password-field {
                 display: flex;
                 flex-direction: column;
@@ -5068,6 +5197,7 @@ export class CyberdeckWindow {
             .cyb-security-status[data-tone="success"] { color: #86efac; }
             @media (max-width: 560px) {
                 .cyb-password-form { grid-template-columns: 1fr; }
+                .cyb-timed-unlock-fields { grid-template-columns: 1fr; }
             }
 
             .cyb-avatar-stage {
