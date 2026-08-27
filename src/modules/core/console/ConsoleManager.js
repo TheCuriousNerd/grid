@@ -1541,7 +1541,7 @@ export class ConsoleManager {
                 }
                 this.log(`Retained console entries: ${this.entries.length}`, '#67d8ef', 'info');
                 this.log(
-                    `  ${['error', 'warn', 'info', 'debug', 'log']
+                    `  ${['error', 'warn', 'info', 'debug', 'log', 'command']
                         .map((level) => `${level} ${counts.get(level) || 0}`)
                         .join(' · ')}`,
                     '#cbd5e1'

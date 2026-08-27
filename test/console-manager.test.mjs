@@ -896,6 +896,15 @@ test('performance, error, and doctor commands use live read-only diagnostics', a
     assert.equal(manager.entries.filter((entry) => entry.level === 'error').length, 1);
 
     manager.entries = [];
+    manager.log('> errors summary', null, 'command');
+    await manager.executeCommand('errors summary');
+    assert.equal(manager.entries[1].message, 'Retained console entries: 1');
+    assert.equal(
+        manager.entries[2].message,
+        '  error 0 · warn 0 · info 0 · debug 0 · log 0 · command 1'
+    );
+
+    manager.entries = [];
     await manager.executeCommand('doctor --verbose');
     assert.equal(manager.entries[0].message, 'Doctor: 6 passed · 0 warnings · 0 failed');
     assert.ok(manager.entries.some((entry) => entry.message.includes('[PASS] Storage')));
