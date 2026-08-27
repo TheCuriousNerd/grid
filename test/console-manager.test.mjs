@@ -1,7 +1,13 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
-import { ConsoleManager } from '../src/modules/core/console/ConsoleManager.js';
+import {
+    collectMemoryDiagnostics,
+    collectRuntimeDiagnostics,
+    ConsoleManager,
+    formatBytes,
+    formatDuration
+} from '../src/modules/core/console/ConsoleManager.js';
 
 const CONSOLE_LEVELS = ['log', 'info', 'debug', 'warn', 'error', 'command'];
 
@@ -20,6 +26,86 @@ function createManager(previousState = null) {
     manager._restoreState(previousState);
     return manager;
 }
+
+test('diagnostic formatters keep uptime and byte counts compact', () => {
+    assert.equal(formatDuration(0), '0s');
+    assert.equal(formatDuration(90061_000), '1d 1h 1m 1s');
+    assert.equal(formatDuration(-1000), '0s');
+    assert.equal(formatDuration(Infinity), '0s');
+    assert.equal(formatBytes(0), '0 B');
+    assert.equal(formatBytes(1536), '1.50 KiB');
+    assert.equal(formatBytes(5 * 1024 ** 3), '5.00 GiB');
+    assert.equal(formatBytes(null), 'unavailable');
+    assert.equal(formatBytes(undefined), 'unavailable');
+});
+
+test('runtime diagnostics summarize live module, space, entity, and network APIs', () => {
+    const apis = {
+        'core.spaces': {
+            getContext: () => ({ type: 'personal' }),
+            getActiveLayer: () => 2,
+            getActiveEntityIds: () => new Set(['one', 'two'])
+        },
+        'core.entities': { getAll: () => [{ id: 'one' }, { id: 'two' }, { id: 'three' }] },
+        'core.network': {
+            getConnectionStatus: () => 'connected',
+            getPeers: () => [{ id: 'peer' }],
+            getMetrics: () => ({ health: 'good' })
+        }
+    };
+    const grid = {
+        modules: {
+            list: () => [
+                { id: 'core.console', state: 'active' },
+                { id: 'core.network', state: 'active' },
+                { id: 'ext.paused', state: 'disabled' }
+            ],
+            get: (id) => apis[id] ? { api: apis[id] } : null
+        }
+    };
+    const diagnostics = collectRuntimeDiagnostics(grid, {
+        performance: { now: () => 65000, timeOrigin: 1000 },
+        gridDesktop: {},
+        gridStandalone: true
+    });
+
+    assert.equal(diagnostics.runtime, 'Electron');
+    assert.equal(diagnostics.mode, 'standalone');
+    assert.equal(diagnostics.uptimeMs, 65000);
+    assert.deepEqual([...diagnostics.moduleStates], [['active', 2], ['disabled', 1]]);
+    assert.deepEqual(diagnostics.space, {
+        type: 'personal', activeLayer: 2, activeEntities: 2, loadedEntities: 3
+    });
+    assert.deepEqual(diagnostics.network, {
+        connection: 'connected', peers: 1, health: 'good'
+    });
+});
+
+test('memory diagnostics report supported heap values and safe unavailable fallbacks', () => {
+    assert.deepEqual(collectMemoryDiagnostics({
+        performance: {
+            memory: {
+                usedJSHeapSize: 10,
+                totalJSHeapSize: 20,
+                jsHeapSizeLimit: 30
+            }
+        },
+        navigator: { deviceMemory: 8 }
+    }), {
+        supported: true,
+        used: 10,
+        allocated: 20,
+        limit: 30,
+        deviceMemoryGiB: 8
+    });
+    assert.deepEqual(collectMemoryDiagnostics({}), {
+        supported: false,
+        used: null,
+        allocated: null,
+        limit: null,
+        deviceMemoryGiB: null
+    });
+});
 
 test('log records typed entries and evicts the oldest entries at the bound', () => {
     const manager = createManager();
@@ -435,8 +521,10 @@ test('help lists commands by category and resolves detailed alias help', async (
     const listing = manager.entries.map((entry) => entry.message);
     assert.equal(
         listing[0],
-        "6 commands in 3 categories · 'help <name>' for details · Tab completes names"
+        "9 commands in 4 categories · 'help <name>' for details · Tab completes names"
     );
+    assert.ok(listing.indexOf('General') < listing.indexOf('Diagnostics'));
+    assert.ok(listing.indexOf('Diagnostics') < listing.indexOf('Modules'));
     assert.ok(listing.indexOf('General') < listing.indexOf('Modules'));
     assert.ok(listing.indexOf('Modules') < listing.indexOf('World'));
 
@@ -651,6 +739,50 @@ test('default aliases and mod subcommand aliases are case-insensitive and valida
     await manager.executeCommand('mod unknown');
     assert.equal(manager.entries.at(-2).message, "Unknown mod subcommand: 'unknown'.");
     assert.deepEqual(calls, [['list'], ['uninstall', 'ext.example']]);
+});
+
+test('built-in diagnostic commands print useful summaries through live APIs', async () => {
+    const apis = {
+        'core.spaces': {
+            getContext: () => ({ type: 'plaza' }),
+            getActiveLayer: () => 0,
+            getActiveEntityIds: () => new Set(['entity'])
+        },
+        'core.entities': { getAll: () => [{ id: 'entity' }] },
+        'core.network': {
+            getConnectionStatus: () => 'connected',
+            getPeers: () => [],
+            getMetrics: () => ({ health: 'good' })
+        }
+    };
+    const grid = {
+        modules: {
+            list: () => [{ id: 'core.console', state: 'active' }],
+            get: (id) => apis[id] ? { api: apis[id] } : null
+        }
+    };
+    const manager = new ConsoleManager(grid);
+    manager._restoreState();
+    manager._registerDefaultCommands();
+
+    await manager.executeCommand('sysinfo');
+    assert.match(manager.entries[0].message, /^Grid Zero \S+ · (Browser|Electron) · (server-backed|standalone)$/);
+    assert.equal(manager.entries[2].message, '  modules 1 active');
+    assert.equal(manager.entries[3].message, '  space plaza · layer 0 · 1 active / 1 loaded entities');
+    assert.equal(manager.entries[4].message, '  network connected · 0 peers · health good');
+    assert.equal(
+        manager.entries[5].message,
+        '  details: net diagnostics · entity counts · space status · mod list'
+    );
+
+    manager.entries = [];
+    await manager.executeCommand('uptime');
+    assert.match(manager.entries[0].message, /^Session uptime: /);
+    assert.match(manager.entries[1].message, /^  started /);
+
+    manager.entries = [];
+    await manager.executeCommand('mem');
+    assert.match(manager.entries[0].message, /^(JavaScript heap:|JavaScript heap metrics are unavailable)/);
 });
 
 test('mod order prints the installed load order with violation warnings', async () => {
