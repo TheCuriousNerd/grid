@@ -81,6 +81,38 @@ test('runtime diagnostics summarize live module, space, entity, and network APIs
     });
 });
 
+test('runtime diagnostics distinguish missing dependencies from healthy empty APIs', async () => {
+    const missingGrid = { modules: { list: () => [], get: () => null } };
+    const missing = collectRuntimeDiagnostics(
+        missingGrid,
+        { performance: { now: () => 0, timeOrigin: 0 } }
+    );
+    assert.equal(missing.space.loadedEntities, null);
+    assert.equal(missing.network.peers, null);
+
+    const manager = new ConsoleManager(missingGrid);
+    manager._restoreState();
+    manager._registerDefaultCommands();
+    await manager.executeCommand('status');
+    assert.ok(manager.entries.some((entry) => entry.message === '  space unavailable'));
+    assert.ok(manager.entries.some(
+        (entry) => entry.message === '  network unavailable · peers unavailable · health unknown'
+    ));
+
+    const emptyApis = {
+        'core.entities': { getAll: () => [] },
+        'core.network': { getPeers: () => [] }
+    };
+    const healthyEmpty = collectRuntimeDiagnostics({
+        modules: {
+            list: () => [],
+            get: (id) => emptyApis[id] ? { api: emptyApis[id] } : null
+        }
+    }, { performance: { now: () => 0, timeOrigin: 0 } });
+    assert.equal(healthyEmpty.space.loadedEntities, 0);
+    assert.equal(healthyEmpty.network.peers, 0);
+});
+
 test('memory diagnostics report supported heap values and safe unavailable fallbacks', () => {
     assert.deepEqual(collectMemoryDiagnostics({
         performance: {
