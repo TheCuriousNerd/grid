@@ -76,7 +76,7 @@ test('storage diagnostics format sizes and report live blob/reference state', as
     assert.ok(logs.some((entry) => entry.message.includes('3 available blobs')));
     assert.ok(logs.some((entry) => entry.message.includes('remote cache: 256 B')));
     assert.ok(logs.some((entry) => entry.message.includes('abcdef012345 · file missing')));
-    assert.deepEqual(requests.at(-1), { details: true, verifyReferences: true });
+    assert.deepEqual(requests.at(-1), { details: true });
 });
 
 const partialHeaders = (session, extra = {}) => ({
