@@ -5,13 +5,83 @@ import {
 } from '../../../core/soundPreferences.js';
 import { VoiceManager } from './VoiceManager.js';
 
+export function registerVoiceConsoleCommand(module, ctx = null) {
+    const grid = module?.grid;
+    const consoleApi = grid?.modules?.get?.('core.console')?.api;
+    if (!consoleApi?.registerCommand) return false;
+    const owner = grid.moduleId || 'core.voice';
+    const log = (message, color = '#cbd5e1', level = 'log') =>
+        grid.modules.get('core.console')?.api?.log?.(message, color, level);
+    const dispose = consoleApi.registerCommand('voice', (args = []) => {
+        const sub = String(args[0] || 'status').toLowerCase();
+        if (args.length > 1 || !['status', 'peers', 'devices'].includes(sub)) {
+            log('Usage: voice [status|peers|devices]', '#ff7272', 'error');
+            return;
+        }
+        const api = grid.modules.get('core.voice')?.api || module.api;
+        const diagnostics = api?.getDiagnostics?.();
+        if (!diagnostics) {
+            log('Voice diagnostics are unavailable.', '#ff7272', 'error');
+            return;
+        }
+        if (sub === 'status') {
+            log(
+                `Voice: microphone ${diagnostics.enabled ? 'on' : 'off'} · `
+                + `${diagnostics.muted ? 'muted' : 'unmuted'} · ${diagnostics.transmitMode}`
+                + ` · ${diagnostics.transmitting ? 'transmitting' : 'idle'}`,
+                '#67d8ef',
+                'info'
+            );
+            log(
+                `  ${diagnostics.peers?.length || 0} calls · context ${diagnostics.contextState}`
+                + ` · level ${Math.round((Number(diagnostics.audioLevel) || 0) * 100)}%`
+                + (diagnostics.transmissionBlocked
+                    ? ` · blocked by ${diagnostics.transmissionBlockCount} subsystem(s)` : ''),
+                '#cbd5e1'
+            );
+            return;
+        }
+        if (sub === 'devices') {
+            log(`Voice devices: input ${diagnostics.inputDevice} · output ${diagnostics.outputDevice}`,
+                '#67d8ef', 'info');
+            log(
+                `  audio context ${diagnostics.contextState} · output sink `
+                + `${diagnostics.outputSinkApplied ? 'applied' : 'default/fallback'} · `
+                + `volume ${Math.round((Number(diagnostics.outputVolume) || 0) * 100)}%`
+            );
+            return;
+        }
+
+        const peers = diagnostics.peers || [];
+        log(`Voice peers (${peers.length}):`, '#67d8ef', 'info');
+        if (!peers.length) log('  none', '#91a0b5', 'info');
+        const network = grid.modules.get('core.network')?.api;
+        for (const peer of peers) {
+            const name = network?.getPeerById?.(peer.peerId)?.name || peer.peerId;
+            const latency = peer.metrics?.latencyMs == null ? '--' : `${peer.metrics.latencyMs} ms`;
+            log(
+                `  ${name} · ${peer.state} · ${peer.quality} · latency ${latency}`
+                + ` · audio ${peer.remoteAudio ? 'receiving' : 'pending'}`
+            );
+        }
+    }, 'Inspect microphone, devices, and active voice calls', {
+        owner,
+        usage: 'voice [status|peers|devices]',
+        examples: ['voice', 'voice peers', 'voice devices'],
+        category: 'Voice'
+    });
+    if (dispose) ctx?.use?.(dispose);
+    return !!dispose;
+}
+
 export default {
-    async onLoad(grid) {
+    async onLoad(grid, ctx) {
         this.grid = grid;
         console.log('core.voice loading...');
 
         this.manager = new VoiceManager(grid);
         await this.manager.init();
+        registerVoiceConsoleCommand(this, ctx);
 
         this._bindPushToTalk();
         this._watchSoundPreferences();
@@ -41,6 +111,7 @@ export default {
         this.api.getAudioLevel = this.api.getAudioLevel.bind(this);
         this.api.getConnectedPeers = this.api.getConnectedPeers.bind(this);
         this.api.getCallState = this.api.getCallState.bind(this);
+        this.api.getDiagnostics = this.api.getDiagnostics.bind(this);
         this.api.on = this.api.on.bind(this);
         this.api.off = this.api.off.bind(this);
     },
@@ -217,6 +288,10 @@ export default {
 
         getCallState(peerId) {
             return this.manager.getCallState(peerId);
+        },
+
+        getDiagnostics() {
+            return this.manager.getDiagnostics();
         },
 
         // Event listeners

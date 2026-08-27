@@ -1,6 +1,109 @@
 import { isStandaloneRuntime, standaloneModeUrl } from '../../../core/serverEndpoint.js';
 import { StorageManager } from './StorageManager.js';
 
+export function formatStorageBytes(bytes) {
+    const numeric = Number(bytes);
+    if (!Number.isFinite(numeric) || numeric < 0) return '--';
+    const units = ['B', 'KiB', 'MiB', 'GiB', 'TiB'];
+    let value = numeric;
+    let unit = 0;
+    while (value >= 1024 && unit < units.length - 1) {
+        value /= 1024;
+        unit++;
+    }
+    const digits = unit === 0 || value >= 100 ? 0 : value >= 10 ? 1 : 2;
+    return `${value.toFixed(digits)} ${units[unit]}`;
+}
+
+export function registerStorageConsoleCommand(module, ctx = null) {
+    const grid = module?.grid;
+    const consoleApi = grid?.modules?.get?.('core.console')?.api;
+    if (!consoleApi?.registerCommand) return false;
+    const owner = grid.moduleId || 'core.storage';
+    const log = (message, color = '#cbd5e1', level = 'log') =>
+        grid.modules.get('core.console')?.api?.log?.(message, color, level);
+    const dispose = consoleApi.registerCommand('storage', async (args = []) => {
+        const sub = String(args[0] || 'status').toLowerCase();
+        if (args.length > 1 || !['status', 'blobs', 'missing'].includes(sub)) {
+            log('Usage: storage [status|blobs|missing]', '#ff7272', 'error');
+            return;
+        }
+        const api = grid.modules.get('core.storage')?.api || module.api;
+        if (!api?.getBlobStats) {
+            log('Storage diagnostics are unavailable.', '#ff7272', 'error');
+            return;
+        }
+        if (sub === 'missing') log('Verifying local-file references...', '#67d8ef', 'info');
+        let stats = null;
+        try {
+            stats = await api.getBlobStats({
+                details: sub === 'missing',
+                verifyReferences: sub === 'missing'
+            });
+        } catch {
+            stats = null;
+        }
+        if (!stats) {
+            log('Could not read storage statistics.', '#ff7272', 'error');
+            return;
+        }
+
+        if (sub === 'status') {
+            const managedBytes = Number(stats.totalBytes || 0) + Number(stats.partialBytes || 0);
+            log(
+                `Storage: ${isStandaloneRuntime() ? 'standalone browser' : 'Grid server'} · `
+                + `${stats.count ?? 0} available blobs · ${formatStorageBytes(managedBytes)} managed`,
+                '#67d8ef',
+                'info'
+            );
+            log(
+                `  ${stats.referenceCount ?? 0} local references · `
+                + `${stats.brokenReferenceCount ?? 0} missing · `
+                + `${stats.partialCount ?? 0} partial downloads`,
+                '#cbd5e1'
+            );
+            return;
+        }
+
+        if (sub === 'blobs') {
+            log(
+                `Blobs: ${stats.count ?? 0} available · ${formatStorageBytes(stats.totalBytes)} stored`
+                + ` · ${formatStorageBytes(stats.referencedBytes)} referenced`,
+                '#67d8ef',
+                'info'
+            );
+            for (const origin of ['owned', 'remote', 'unknown']) {
+                const value = stats.byOrigin?.[origin] || {};
+                log(`  ${origin}: ${value.count ?? 0} · ${formatStorageBytes(value.bytes)}`);
+            }
+            log(
+                `  remote cache: ${formatStorageBytes(stats.remoteCacheBytes)} · `
+                + `partials: ${stats.partialCount ?? 0} (${formatStorageBytes(stats.partialBytes)})`
+            );
+            return;
+        }
+
+        const broken = (stats.references || []).filter((entry) => entry?.broken);
+        if (!broken.length) {
+            log('No missing local-file references found.', '#5ee6a8', 'info');
+            return;
+        }
+        log(`Missing local-file references (${broken.length}):`, '#ffbd66', 'warn');
+        for (const entry of broken.slice(0, 20)) {
+            log(`  ${String(entry.hash || '').slice(0, 12)} · ${entry.reason || 'unavailable'}`,
+                '#ffbd66', 'warn');
+        }
+        if (broken.length > 20) log(`  ...and ${broken.length - 20} more`, '#91a0b5', 'info');
+    }, 'Inspect blob storage and verify missing local-file references', {
+        owner,
+        usage: 'storage [status|blobs|missing]',
+        examples: ['storage', 'storage blobs', 'storage missing'],
+        category: 'Storage'
+    });
+    if (dispose) ctx?.use?.(dispose);
+    return !!dispose;
+}
+
 export default {
     async onLoad(grid, ctx) {
         this.grid = grid;
@@ -71,6 +174,7 @@ export default {
     // core.ui loads after core.storage, so the Cyberdeck contribution waits
     // for onReady, when every module is present.
     onReady(grid) {
+        registerStorageConsoleCommand(this, this.ctx);
         const ui = (grid || this.grid).modules.get('core.ui');
         this.ctx?.use?.(ui?.api?.registerSettingsSection?.({
             id: 'core.storage:mode',

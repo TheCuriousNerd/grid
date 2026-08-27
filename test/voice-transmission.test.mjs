@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 
 import { VoiceManager } from '../src/modules/core/voice/VoiceManager.js';
+import { registerVoiceConsoleCommand } from '../src/modules/core/voice/index.js';
 import { readSoundPreferences } from '../src/core/soundPreferences.js';
 
 class FakeParam {
@@ -614,4 +615,67 @@ test('stored sound preferences drive the mode and the level together', async (t)
     assert.equal(voice.inputDeviceId, 'mic-a');
 
     voice.destroy();
+});
+
+test('voice diagnostics expose sanitized runtime state and the console command reads it live', () => {
+    const manager = Object.create(VoiceManager.prototype);
+    Object.assign(manager, {
+        enabled: true,
+        muted: false,
+        speaking: false,
+        audioLevel: 0.25,
+        transmitMode: 'voice-activity',
+        transmissionBlocks: new Set(),
+        audioContext: { state: 'running' },
+        inputDeviceId: 'microphone-id-is-not-exposed',
+        outputDeviceId: '',
+        outputSinkApplied: false,
+        outputVolume: 0.75,
+        peerConnections: new Map([['peer-1', { connectionState: 'connected' }]]),
+        remoteStreams: new Map([['peer-1', {}]]),
+        peerQuality: new Map([['peer-1', {
+            quality: 'good', metrics: { latencyMs: 42 }
+        }]])
+    });
+    manager.isTransmitting = () => false;
+    const diagnostics = manager.getDiagnostics();
+    assert.equal(diagnostics.inputDevice, 'custom');
+    assert.equal(JSON.stringify(diagnostics).includes('microphone-id-is-not-exposed'), false);
+    const logs = [];
+    const commands = new Map();
+    let disposed = false;
+    const consoleApi = {
+        log: (message, color, level) => logs.push({ message, color, level }),
+        registerCommand: (name, callback, help, metadata) => {
+            commands.set(name, { callback, help, metadata });
+            return () => { disposed = true; };
+        }
+    };
+    const voiceApi = { getDiagnostics: () => diagnostics };
+    const networkApi = { getPeerById: () => ({ name: 'Morgan' }) };
+    const grid = {
+        moduleId: 'core.voice',
+        modules: {
+            get: (id) => ({
+                'core.console': { api: consoleApi },
+                'core.voice': { api: voiceApi },
+                'core.network': { api: networkApi }
+            })[id] || null
+        }
+    };
+    const disposers = [];
+    assert.equal(registerVoiceConsoleCommand({ grid, api: voiceApi }, {
+        use: (dispose) => disposers.push(dispose)
+    }), true);
+    assert.equal(commands.get('voice').metadata.owner, 'core.voice');
+
+    commands.get('voice').callback(['status']);
+    commands.get('voice').callback(['devices']);
+    commands.get('voice').callback(['peers']);
+    assert.ok(logs.some((entry) => entry.message.includes('microphone on')));
+    assert.ok(logs.some((entry) => entry.message.includes('input custom')));
+    assert.ok(logs.some((entry) => entry.message.includes('Morgan · connected · good')));
+
+    disposers[0]();
+    assert.equal(disposed, true);
 });
