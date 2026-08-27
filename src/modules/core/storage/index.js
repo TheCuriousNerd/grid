@@ -33,12 +33,10 @@ export function registerStorageConsoleCommand(module, ctx = null) {
             log('Storage diagnostics are unavailable.', '#ff7272', 'error');
             return;
         }
-        if (sub === 'missing') log('Verifying local-file references...', '#67d8ef', 'info');
         let stats = null;
         try {
             stats = await api.getBlobStats({
-                details: sub === 'missing',
-                verifyReferences: sub === 'missing'
+                details: sub === 'missing'
             });
         } catch {
             stats = null;
@@ -85,16 +83,16 @@ export function registerStorageConsoleCommand(module, ctx = null) {
 
         const broken = (stats.references || []).filter((entry) => entry?.broken);
         if (!broken.length) {
-            log('No missing local-file references found.', '#5ee6a8', 'info');
+            log('No known missing local-file references found.', '#5ee6a8', 'info');
             return;
         }
-        log(`Missing local-file references (${broken.length}):`, '#ffbd66', 'warn');
+        log(`Known missing local-file references (${broken.length}):`, '#ffbd66', 'warn');
         for (const entry of broken.slice(0, 20)) {
             log(`  ${String(entry.hash || '').slice(0, 12)} · ${entry.reason || 'unavailable'}`,
                 '#ffbd66', 'warn');
         }
         if (broken.length > 20) log(`  ...and ${broken.length - 20} more`, '#91a0b5', 'info');
-    }, 'Inspect blob storage and verify missing local-file references', {
+    }, 'Inspect blob storage and list known missing local-file references', {
         owner,
         usage: 'storage [status|blobs|missing]',
         examples: ['storage', 'storage blobs', 'storage missing'],

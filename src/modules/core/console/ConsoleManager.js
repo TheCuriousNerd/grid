@@ -1745,7 +1745,7 @@ export class ConsoleManager {
                     ? `${storageStats.count ?? 0} available blobs · `
                         + `${storageStats.brokenReferenceCount ?? 0} missing references`
                     : 'statistics unavailable',
-                'Run `storage missing` to verify and list missing references.'
+                'Run `storage missing` to list known missing references.'
             );
 
             const performanceDiagnostics = collectPerformanceDiagnostics(this.grid);
