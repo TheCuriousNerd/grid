@@ -4167,6 +4167,39 @@ test('Cyberdeck profile security section exposes password, backup, and timed reo
     assert.deepEqual(timedChanges, [[4 * 60 * 60 * 1000, 'current profile password']]);
 });
 
+test('Cyberdeck can disable timed reopen while secure storage is unavailable', async (t) => {
+    const harness = createHarness(t);
+    const timedChanges = [];
+    harness.grid.profileManager = {
+        getTimedUnlockStatus: async () => ({
+            available: false,
+            reason: 'Operating-system secure storage is unavailable.',
+            durationMs: 60 * 60 * 1000,
+            expiresAt: null
+        }),
+        setTimedUnlockDuration: async (...args) => { timedChanges.push(args); }
+    };
+
+    const section = harness.cyberdeck._buildSecuritySection();
+    await Promise.resolve();
+    const timed = section.querySelector('.cyb-timed-unlock');
+    const select = timed.querySelector('select');
+    const current = timed.querySelector('input');
+    const submit = timed.querySelector('button');
+    assert.equal(select.value, String(60 * 60 * 1000));
+    assert.equal(select.disabled, false);
+    assert.equal(current.disabled, true);
+    assert.equal(submit.disabled, true);
+    assert.match(timed.querySelector('.cyb-timed-unlock-warning').textContent, /choose Every launch/i);
+
+    select.value = '0';
+    select.dispatch('change');
+    assert.equal(submit.disabled, false);
+    timed.dispatch('submit');
+    await Promise.resolve();
+    assert.deepEqual(timedChanges, [[0, '']]);
+});
+
 test('Cyberdeck guest security section offers an in-place profile upgrade', (t) => {
     const harness = createHarness(t);
     harness.grid.profileManager = {
