@@ -92,11 +92,11 @@ export function collectRuntimeDiagnostics(grid, target = globalThis) {
     const context = safeRead(() => spaces?.getContext?.(), { type: 'unavailable' });
     const activeLayer = safeRead(() => spaces?.getActiveLayer?.());
     const activeEntityIds = safeRead(() => spaces?.getActiveEntityIds?.());
-    const entities = safeRead(() => grid?.modules?.get?.('core.entities')?.api?.getAll?.(), []);
+    const entities = safeRead(() => grid?.modules?.get?.('core.entities')?.api?.getAll?.());
 
     const network = safeRead(() => grid?.modules?.get?.('core.network')?.api);
     const connection = safeRead(() => network?.getConnectionStatus?.(), 'unavailable');
-    const peers = safeRead(() => network?.getPeers?.(), []);
+    const peers = safeRead(() => network?.getPeers?.());
     const metrics = safeRead(() => network?.getMetrics?.(), {});
 
     return {
