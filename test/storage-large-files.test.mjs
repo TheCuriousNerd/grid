@@ -13,10 +13,71 @@ import { WebSocket } from 'ws';
 import { P2PManager } from '../server/p2p.js';
 import { startServer } from '../server/server.js';
 import { StorageManager } from '../src/modules/core/storage/StorageManager.js';
+import {
+    formatStorageBytes,
+    registerStorageConsoleCommand
+} from '../src/modules/core/storage/index.js';
 
 
 const sha256 = (value) => createHash('sha256').update(value).digest('hex');
 process.env.GRID_DISABLE_P2P = 'true';
+
+test('storage diagnostics format sizes and report live blob/reference state', async () => {
+    assert.equal(formatStorageBytes(1536), '1.50 KiB');
+    assert.equal(formatStorageBytes(undefined), '--');
+
+    const logs = [];
+    const commands = new Map();
+    const requests = [];
+    const stats = {
+        count: 3,
+        totalBytes: 2048,
+        referencedBytes: 1024,
+        referenceCount: 2,
+        brokenReferenceCount: 1,
+        partialCount: 1,
+        partialBytes: 512,
+        remoteCacheBytes: 256,
+        byOrigin: {
+            owned: { count: 1, bytes: 1024 },
+            remote: { count: 1, bytes: 768 },
+            unknown: { count: 1, bytes: 256 }
+        },
+        references: [{ hash: 'abcdef0123456789', broken: true, reason: 'file missing' }]
+    };
+    const storageApi = {
+        getBlobStats: async (options) => {
+            requests.push(options);
+            return stats;
+        }
+    };
+    const consoleApi = {
+        log: (message, color, level) => logs.push({ message, color, level }),
+        registerCommand: (name, callback, help, metadata) => {
+            commands.set(name, { callback, help, metadata });
+            return () => true;
+        }
+    };
+    const grid = {
+        moduleId: 'core.storage',
+        modules: {
+            get: (id) => ({
+                'core.console': { api: consoleApi },
+                'core.storage': { api: storageApi }
+            })[id] || null
+        }
+    };
+    assert.equal(registerStorageConsoleCommand({ grid, api: storageApi }), true);
+
+    await commands.get('storage').callback(['status']);
+    await commands.get('storage').callback(['blobs']);
+    await commands.get('storage').callback(['missing']);
+    assert.equal(commands.get('storage').metadata.owner, 'core.storage');
+    assert.ok(logs.some((entry) => entry.message.includes('3 available blobs')));
+    assert.ok(logs.some((entry) => entry.message.includes('remote cache: 256 B')));
+    assert.ok(logs.some((entry) => entry.message.includes('abcdef012345 · file missing')));
+    assert.deepEqual(requests.at(-1), { details: true, verifyReferences: true });
+});
 
 const partialHeaders = (session, extra = {}) => ({
     ...extra,

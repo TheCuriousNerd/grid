@@ -497,6 +497,35 @@ export class WindowManager {
         }
     }
 
+    getDiagnostics() {
+        const windows = [...this.windows].map((win, index) => {
+            const state = win.entityId
+                ? 'placed'
+                : win.minimized
+                    ? 'minimized'
+                    : win.preMaximize !== null
+                        ? 'maximized'
+                        : 'desktop';
+            return {
+                id: win.entityId || `desktop-${index + 1}`,
+                title: String(win.title || 'Window'),
+                kind: String(win.kind || 'unregistered'),
+                state,
+                entityId: win.entityId || null,
+                visible: win.el?.hidden !== true && !win.minimized,
+                placeable: win.placeable === true,
+                resizable: win.resizable === true,
+                privatePlacement: win.privatePlacement === true
+            };
+        });
+        return {
+            registeredKinds: this.kinds.size,
+            worldSurfaces: this.worldSurfaces.size,
+            layerMode: this.windowLayerMode,
+            windows
+        };
+    }
+
     destroy() {
         this._destroyed = true;
 
