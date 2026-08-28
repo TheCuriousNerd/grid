@@ -89,6 +89,41 @@ export default {
                 } else if (sub === 'restart') {
                     consoleLog('Restarting Grid...');
                     await manager.restart();
+                } else if (sub === 'core') {
+                    const action = (args[1] || 'status').toLowerCase();
+                    if (action === 'status' || action === 'list') {
+                        const coreStatus = await manager.getCoreImageStatus();
+                        consoleLog(manager.describeCoreImageStatus(coreStatus));
+                        if (action === 'list') {
+                            for (const image of coreStatus.installed || []) {
+                                const state = image.pending ? 'pending' : image.active ? 'active' : 'installed';
+                                consoleLog(`  ${image.imageId}  ${image.version}  ${image.channel}  ${state}`);
+                            }
+                        }
+                    } else if (action === 'activate' && args[2]) {
+                        const result = await manager.activateCoreImage(args[2]);
+                        consoleLog(result.reloadRequired
+                            ? 'Core image selected. Run `update restart` to try it.'
+                            : 'That core image is already active.');
+                    } else if (action === 'bundled') {
+                        const result = await manager.useBundledCore();
+                        consoleLog(result.reloadRequired
+                            ? 'Bundled recovery core selected. Run `update restart` to use it.'
+                            : 'Bundled recovery core is already selected.');
+                    } else if (action === 'install' && args[2]) {
+                        const result = await manager.installCoreImageUrl(args[2]);
+                        consoleLog(`Installed ${result.image.imageId}. Activate it explicitly after review.`);
+                    } else if (action === 'latest') {
+                        const result = await manager.installLatestCoreImage();
+                        consoleLog(`Installed ${result.image.imageId} from ${result.release.tag}. Activate it explicitly after review.`);
+                    } else if (action === 'dev' && ['on', 'off'].includes((args[2] || '').toLowerCase())) {
+                        const enabled = args[2].toLowerCase() === 'on';
+                        const result = await manager.setCoreImageDeveloperMode(enabled);
+                        consoleLog(`Core image Developer Mode is ${result.developerMode ? 'on' : 'off'}.` +
+                            (result.reloadRequired ? ' Restart Grid to finish returning to bundled core.' : ''));
+                    } else {
+                        consoleLog('Usage: update core [status|list|latest|activate <image-id>|bundled|install <github-url>|dev on|off]', '#ffbd66');
+                    }
                 } else if (sub === 'auto') {
                     const value = (args[1] || '').toLowerCase();
                     if (value === 'on' || value === 'off') {
@@ -105,7 +140,7 @@ export default {
                     consoleLog(`Update channel: ${manager.getChannel()} ` +
                         '(auto follows commits on a checkout, releases on a packaged build).');
                 } else {
-                    consoleLog('Usage: update [status|check|apply|restart|auto on|off|channel auto|commits|releases]', '#ffbd66');
+                    consoleLog('Usage: update [status|check|apply|restart|core ...|auto on|off|channel auto|commits|releases]', '#ffbd66');
                 }
             } catch (error) {
                 if (!ctx.signal.aborted) {
@@ -114,8 +149,8 @@ export default {
             }
         }, 'Check for and apply Grid updates from git commits or GitHub releases', {
             owner: grid.moduleId,
-            usage: 'update [status|check|apply|restart|auto on|off|channel auto|commits|releases]',
-            examples: ['update', 'update check', 'update apply', 'update channel releases'],
+            usage: 'update [status|check|apply|restart|core ...|auto on|off|channel auto|commits|releases]',
+            examples: ['update', 'update check', 'update apply', 'update core status', 'update channel releases'],
             category: 'System'
         }));
 
@@ -154,6 +189,13 @@ export default {
                 A packaged build that cannot replace itself — the portable
                 Windows build, or an unsigned macOS build — opens the release
                 page for a manual download instead.</p>
+                <p><strong>Core images</strong> update Grid's JavaScript module
+                set without replacing Electron. A complete image is verified
+                and selected before core startup; it becomes last-known-good
+                only after startup completes. A failed candidate returns to
+                the prior image or the bundled recovery core. Signed images
+                are accepted normally. Local branch images require the
+                explicit Developer Mode switch in Cyberdeck → System.</p>
             `
         }, { owner: grid.moduleId }));
         ctx.use(ui?.api?.registerSettingsSection?.({
@@ -274,6 +316,88 @@ export default {
             'use a fine-grained token limited to read-only repository access.';
         tokenBlock.append(tokenHeading, tokenStatus, tokenControls, tokenHint);
 
+        const coreCard = document.createElement('div');
+        coreCard.className = 'cyb-system-card cyb-core-image-card';
+        const coreHeading = document.createElement('div');
+        coreHeading.className = 'cyb-system-card-heading';
+        coreHeading.textContent = 'Core runtime';
+        const coreStatus = document.createElement('div');
+        coreStatus.className = 'cyb-system-status cyb-core-image-status';
+        coreStatus.textContent = 'Loading core runtime status...';
+
+        const developerRow = document.createElement('label');
+        developerRow.className = 'cyb-system-switch';
+        const developerToggle = document.createElement('input');
+        developerToggle.type = 'checkbox';
+        developerRow.append(
+            developerToggle,
+            document.createTextNode('Developer Mode (allow unsigned local/branch core images)')
+        );
+
+        const imageRow = document.createElement('label');
+        imageRow.className = 'cyb-system-field';
+        const imageLabel = document.createElement('span');
+        imageLabel.className = 'cyb-system-field-label';
+        imageLabel.textContent = 'Installed image';
+        const imageSelect = document.createElement('select');
+        imageSelect.className = 'cyb-settings-select cyb-system-select';
+        imageRow.append(imageLabel, imageSelect);
+
+        const coreControls = document.createElement('div');
+        coreControls.className = 'cyb-system-actions';
+        const coreButton = (label, primary = false) => {
+            const button = document.createElement('button');
+            button.type = 'button';
+            button.className = `cyb-btn${primary ? ' cyb-btn-primary' : ''}`;
+            button.textContent = label;
+            coreControls.appendChild(button);
+            return button;
+        };
+        const activateCoreButton = coreButton('Use selected core', true);
+        const bundledCoreButton = coreButton('Use bundled core');
+        const latestCoreButton = coreButton('Install latest GitHub core');
+        const reloadCoreButton = coreButton('Reload into selection');
+        reloadCoreButton.style.display = 'none';
+
+        const artifactControls = document.createElement('div');
+        artifactControls.className = 'cyb-system-token-controls';
+        const artifactInput = document.createElement('input');
+        artifactInput.type = 'file';
+        artifactInput.accept = '.gridcore,application/json';
+        artifactInput.className = 'cyb-input cyb-core-image-file';
+        const artifactInstall = document.createElement('button');
+        artifactInstall.type = 'button';
+        artifactInstall.className = 'cyb-btn';
+        artifactInstall.textContent = 'Install file';
+        artifactControls.append(artifactInput, artifactInstall);
+
+        const coreUrlControls = document.createElement('div');
+        coreUrlControls.className = 'cyb-system-token-controls';
+        const coreUrlInput = document.createElement('input');
+        coreUrlInput.type = 'url';
+        coreUrlInput.placeholder = 'GitHub .gridcore URL';
+        coreUrlInput.className = 'cyb-input cyb-core-image-url';
+        const coreUrlInstall = document.createElement('button');
+        coreUrlInstall.type = 'button';
+        coreUrlInstall.className = 'cyb-btn';
+        coreUrlInstall.textContent = 'Install URL';
+        coreUrlControls.append(coreUrlInput, coreUrlInstall);
+
+        const coreHint = document.createElement('div');
+        coreHint.className = 'cyb-settings-description';
+        coreHint.textContent = 'Core images replace the complete core module set, not Electron or its security boundary. ' +
+            'A new selection is tried on reload and promoted only after Grid finishes starting.';
+        coreCard.append(
+            coreHeading,
+            coreStatus,
+            developerRow,
+            imageRow,
+            coreControls,
+            artifactControls,
+            coreUrlControls,
+            coreHint
+        );
+
         const activityCard = document.createElement('div');
         activityCard.className = 'cyb-system-card cyb-system-activity';
         activityCard.hidden = true;
@@ -284,7 +408,7 @@ export default {
         log.className = 'cyb-system-log';
         activityCard.append(activityHeading, log);
 
-        container.append(statusCard, tokenBlock, activityCard);
+        container.append(statusCard, tokenBlock, coreCard, activityCard);
 
         let disposed = false;
         const resolvedChannel = (snapshot) => {
@@ -320,6 +444,47 @@ export default {
                 status.textContent = `Update status unavailable: ${error?.message || error}`;
                 checkButton.disabled = true;
                 applyButton.disabled = true;
+            }
+        };
+
+        let coreReloadNeeded = false;
+        const refreshCore = async (preferredImageId = null) => {
+            try {
+                const snapshot = await manager.getCoreImageStatus();
+                if (disposed) return;
+                coreStatus.textContent = manager.describeCoreImageStatus(snapshot);
+                developerToggle.checked = snapshot.developerMode === true;
+                developerToggle.disabled = snapshot.unsupported === true;
+                const prior = preferredImageId || imageSelect.value;
+                imageSelect.innerHTML = '';
+                for (const image of snapshot.installed || []) {
+                    const option = document.createElement('option');
+                    option.value = image.imageId;
+                    const trust = image.signed ? `signed: ${image.signer}` : 'unsigned';
+                    const state = image.pending ? 'pending' : image.active ? 'active' : 'installed';
+                    option.textContent = `${image.version} · ${image.channel} · ${trust} · ${state}`;
+                    imageSelect.appendChild(option);
+                }
+                if (prior && [...imageSelect.options].some((option) => option.value === prior)) {
+                    imageSelect.value = prior;
+                } else if (snapshot.pendingImageId || snapshot.activeImageId) {
+                    imageSelect.value = snapshot.pendingImageId || snapshot.activeImageId;
+                }
+                imageSelect.disabled = imageSelect.options.length === 0;
+                activateCoreButton.disabled = imageSelect.disabled;
+                bundledCoreButton.disabled = snapshot.unsupported === true ||
+                    (!snapshot.pendingImageId && !snapshot.activeImageId &&
+                        globalThis.gridCoreRuntime?.source !== 'overlay');
+                reloadCoreButton.style.display = coreReloadNeeded || snapshot.pendingImageId
+                    ? ''
+                    : 'none';
+                artifactInput.disabled = snapshot.unsupported === true;
+                artifactInstall.disabled = snapshot.unsupported === true;
+                coreUrlInput.disabled = snapshot.unsupported === true;
+                coreUrlInstall.disabled = snapshot.unsupported === true;
+                latestCoreButton.disabled = snapshot.unsupported === true;
+            } catch (error) {
+                if (!disposed) coreStatus.textContent = `Core runtime status unavailable: ${error?.message || error}`;
             }
         };
 
@@ -412,11 +577,115 @@ export default {
             submitToken(null, 'GitHub token cleared.');
         });
 
+        const notify = (message, duration = 7000) =>
+            this.grid.modules.get('core.ui')?.api?.showNotification?.(message, duration);
+        developerToggle.addEventListener('change', async () => {
+            const enabled = developerToggle.checked;
+            if (enabled && globalThis.confirm && !globalThis.confirm(
+                'Developer Mode allows unsigned core code to run with first-party module privileges. Enable it only for images you built or reviewed.'
+            )) {
+                developerToggle.checked = false;
+                return;
+            }
+            developerToggle.disabled = true;
+            try {
+                const result = await manager.setCoreImageDeveloperMode(enabled);
+                coreReloadNeeded ||= result.reloadRequired === true;
+                notify(`Core image Developer Mode ${result.developerMode ? 'enabled' : 'disabled'}.`);
+            } catch (error) {
+                coreStatus.textContent = `Could not change Developer Mode: ${error?.message || error}`;
+            }
+            developerToggle.disabled = false;
+            await refreshCore();
+        });
+        artifactInstall.addEventListener('click', async () => {
+            const file = artifactInput.files?.[0];
+            if (!file) {
+                coreStatus.textContent = 'Choose a .gridcore file first.';
+                return;
+            }
+            if (file.size > 70 * 1024 * 1024) {
+                coreStatus.textContent = 'That core image file exceeds the 70 MiB upload limit.';
+                return;
+            }
+            artifactInstall.disabled = true;
+            try {
+                const artifact = JSON.parse(await file.text());
+                const result = await manager.installCoreImageArtifact(artifact);
+                artifactInput.value = '';
+                notify(`Installed core image ${result.image.version}. It is not active until you select it.`);
+                await refreshCore(result.image.imageId);
+            } catch (error) {
+                coreStatus.textContent = `Could not install core image: ${error?.message || error}`;
+            }
+            artifactInstall.disabled = false;
+        });
+        coreUrlInstall.addEventListener('click', async () => {
+            const url = coreUrlInput.value.trim();
+            if (!url) {
+                coreStatus.textContent = 'Enter a GitHub .gridcore URL first.';
+                return;
+            }
+            coreUrlInstall.disabled = true;
+            try {
+                const result = await manager.installCoreImageUrl(url);
+                coreUrlInput.value = '';
+                notify(`Installed core image ${result.image.version}. It is not active until you select it.`);
+                await refreshCore(result.image.imageId);
+            } catch (error) {
+                coreStatus.textContent = `Could not install core image: ${error?.message || error}`;
+            }
+            coreUrlInstall.disabled = false;
+        });
+        latestCoreButton.addEventListener('click', async () => {
+            latestCoreButton.disabled = true;
+            try {
+                const result = await manager.installLatestCoreImage();
+                notify(`Installed ${result.image.version} from ${result.release.tag}. It is not active until you select it.`);
+                await refreshCore(result.image.imageId);
+            } catch (error) {
+                coreStatus.textContent = `Could not install the latest GitHub core: ${error?.message || error}`;
+            }
+            latestCoreButton.disabled = false;
+        });
+        activateCoreButton.addEventListener('click', async () => {
+            if (!imageSelect.value) return;
+            activateCoreButton.disabled = true;
+            try {
+                const result = await manager.activateCoreImage(imageSelect.value);
+                coreReloadNeeded ||= result.reloadRequired === true;
+                notify(result.reloadRequired
+                    ? 'Core image selected. Reload Grid to try it.'
+                    : 'That core image is already active.');
+            } catch (error) {
+                coreStatus.textContent = `Could not activate core image: ${error?.message || error}`;
+            }
+            await refreshCore(imageSelect.value);
+        });
+        bundledCoreButton.addEventListener('click', async () => {
+            bundledCoreButton.disabled = true;
+            try {
+                const result = await manager.useBundledCore();
+                coreReloadNeeded ||= result.reloadRequired === true;
+                notify(result.reloadRequired
+                    ? 'Bundled recovery core selected. Reload Grid to use it.'
+                    : 'Bundled recovery core is already selected.');
+            } catch (error) {
+                coreStatus.textContent = `Could not select bundled core: ${error?.message || error}`;
+            }
+            await refreshCore();
+        });
+        reloadCoreButton.addEventListener('click', () => { manager.restart(); });
+
         refresh();
         refreshTokenStatus();
+        refreshCore();
         // Poll only while a job is visible; a 3s cadence keeps the pane live
         // during an update without hammering the API when idle.
-        const timer = setInterval(refresh, 3000);
+        const timer = setInterval(() => {
+            refresh();
+            refreshCore();
+        }, 3000);
         return () => {
             disposed = true;
             clearInterval(timer);
@@ -432,6 +701,15 @@ export default {
         },
         async apply(options) {
             return await this.manager.apply(options);
+        },
+        async getCoreImageStatus() {
+            return await this.manager.getCoreImageStatus();
+        },
+        async activateCoreImage(imageId) {
+            return await this.manager.activateCoreImage(imageId);
+        },
+        async useBundledCore() {
+            return await this.manager.useBundledCore();
         },
         isAutoCheckEnabled() {
             return this.manager.isAutoCheckEnabled();

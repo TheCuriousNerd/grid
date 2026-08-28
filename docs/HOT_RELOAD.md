@@ -1,5 +1,11 @@
 # Module Hot Loading & Hooks
 
+For coherent boot-time replacement of the complete built-in JavaScript core,
+including signed GitHub artifacts and last-known-good rollback, see
+[Core Images](./CORE_IMAGES.md). Core images and Vite HMR have different
+boundaries: an image is selected before a clean boot, while HMR is the live
+source-checkout iteration path described here.
+
 How Grid loads, unloads, reloads, and extends modules at runtime. This
 documents what is actually implemented (see `src/core/ModuleManager.js`,
 `src/core/ModuleContext.js`, `src/core/HookRegistry.js`,

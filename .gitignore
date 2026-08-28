@@ -1,6 +1,7 @@
 /dist
 /node_modules
 /dist-electron
+/dist-core-image
 .DS_Store
 
 # Generated Python bytecode caches.

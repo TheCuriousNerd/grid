@@ -1,105 +1,16 @@
 import { ModuleManager, isSafeBoot } from './ModuleManager.js';
-import CoreScene from '../modules/core/scene/index.js';
-import CoreInput from '../modules/core/input/index.js';
-import CoreEntities from '../modules/core/entities/index.js';
-import CoreUI from '../modules/core/ui/index.js';
-import CoreSpaces from '../modules/core/spaces/index.js';
-import CoreStorage from '../modules/core/storage/index.js';
-import CoreCrypto from '../modules/core/crypto/index.js';
-import CoreUsers from '../modules/core/users/index.js';
-import CoreNetwork from '../modules/core/network/index.js';
-import CorePermissions from '../modules/core/permissions/index.js';
-import CorePresence from '../modules/core/presence/index.js';
-import CoreWebXR from '../modules/core/webxr/index.js';
-import CoreFiles from '../modules/core/files/index.js';
-import CoreComponents from '../modules/core/components/index.js';
-import CorePhysics from '../modules/core/physics/index.js';
-import CoreNavigation from '../modules/core/navigation/index.js';
-import CoreInventory from '../modules/core/inventory/index.js';
-import CoreBrowser from '../modules/core/browser/index.js';
-import CoreDesktops from '../modules/core/desktops/index.js';
-import CoreVoice from '../modules/core/voice/index.js';
-import CoreChat from '../modules/core/chat/index.js';
-import CoreAudio from '../modules/core/audio/index.js';
-import CoreAssets from '../modules/core/assets/index.js';
-import CoreConsole from '../modules/core/console/index.js';
-import CoreLegacy from '../modules/core/legacy/index.js';
-import CoreUpdate from '../modules/core/update/index.js';
-import CoreFeedback from '../modules/core/feedback/index.js';
+import { BUNDLED_CORE_MODULES } from './coreImageDefinitions.js';
 import { GRID_PRODUCT_NAME } from './appInfo.js';
 
-// Dev-only hot module replacement: editing a core module (or anything it
-// imports) hot-swaps it in the running world via reloadModule instead of
-// Vite falling back to a full page reload. This block is stripped from
-// production builds (import.meta.hot is undefined there).
-//
-// Engine.js must be the accept boundary because Vite only lets a module
-// accept updates for its own imports.
-//
-// Every core module tears down (or carries over) its registrations, so
-// editing any of them hot-swaps it in the running world. Order matters
-// when one HMR event invalidates several modules (shared imports):
-// registry owners reload before their registrants.
-if (import.meta.hot) {
-    const HOT_DEPS = [
-        ['core.storage', '../modules/core/storage/index.js'],
-        ['core.crypto', '../modules/core/crypto/index.js'],
-        ['core.console', '../modules/core/console/index.js'],
-        ['core.users', '../modules/core/users/index.js'],
-        ['core.input', '../modules/core/input/index.js'],
-        ['core.scene', '../modules/core/scene/index.js'],
-        ['core.audio', '../modules/core/audio/index.js'],
-        ['core.assets', '../modules/core/assets/index.js'],
-        ['core.ui', '../modules/core/ui/index.js'],
-        ['core.network', '../modules/core/network/index.js'],
-        ['core.chat', '../modules/core/chat/index.js'],
-        ['core.permissions', '../modules/core/permissions/index.js'],
-        ['core.entities', '../modules/core/entities/index.js'],
-        ['core.spaces', '../modules/core/spaces/index.js'],
-        ['core.presence', '../modules/core/presence/index.js'],
-        ['core.webxr', '../modules/core/webxr/index.js'],
-        ['core.files', '../modules/core/files/index.js'],
-        ['core.components', '../modules/core/components/index.js'],
-        ['core.physics', '../modules/core/physics/index.js'],
-        ['core.navigation', '../modules/core/navigation/index.js'],
-        ['core.inventory', '../modules/core/inventory/index.js'],
-        ['core.browser', '../modules/core/browser/index.js'],
-        ['core.desktops', '../modules/core/desktops/index.js'],
-        ['core.voice', '../modules/core/voice/index.js'],
-        ['core.legacy', '../modules/core/legacy/index.js'],
-        ['core.update', '../modules/core/update/index.js'],
-        ['core.feedback', '../modules/core/feedback/index.js'],
-    ];
-
-    // Serialize reloads: a shared file (e.g. Entity.js) can invalidate
-    // several modules in one HMR event, and registry owners must reload
-    // before their registrants.
-    let hmrQueue = Promise.resolve();
-
-    import.meta.hot.accept(HOT_DEPS.map(([, path]) => path), (namespaces) => {
-        hmrQueue = hmrQueue.then(async () => {
-            const manager = window.grid?.modules;
-            if (!manager) return;
-            for (let i = 0; i < namespaces.length; i++) {
-                const ns = namespaces[i];
-                if (!ns?.default) continue;
-                const [id] = HOT_DEPS[i];
-                if (!manager.has(id)) continue;
-                try {
-                    await manager.reloadModule(id, ns.default);
-                    console.log(`[HMR] Hot-reloaded ${id}`);
-                    manager.get('core.ui')?.api?.showNotification?.(`Hot-reloaded ${id}`, 2500);
-                } catch (e) {
-                    console.error(`[HMR] Hot reload of ${id} failed:`, e);
-                }
-            }
-        });
-    });
-}
-
 export class Engine {
-    constructor(profileManager = null) {
+    constructor(profileManager = null, { coreImage = null } = {}) {
         this.profileManager = profileManager;
+        this.coreImage = coreImage || {
+            source: 'bundled',
+            image: null,
+            modules: BUNDLED_CORE_MODULES
+        };
+        this.coreModules = this.coreImage.modules || BUNDLED_CORE_MODULES;
         this.modules = new ModuleManager(this);
         this._shuttingDown = false;
         this._frameDriver = null;
@@ -110,13 +21,18 @@ export class Engine {
 
     async init() {
         console.log('Initializing Grid Engine...');
+        const core = (id) => {
+            const definition = this.coreModules[id];
+            if (!definition) throw new Error(`Core image is missing '${id}'`);
+            return definition;
+        };
 
         // Phase 1: Foundation - Storage and Crypto (required for identity)
-        await this.modules.loadModule('core.storage', CoreStorage);
-        await this.modules.loadModule('core.crypto', CoreCrypto);
-        await this.modules.loadModule('core.console', CoreConsole); // Load early to capture logs
-        await this.modules.loadModule('core.users', CoreUsers); // Depends on crypto for identity
-        await this.modules.loadModule('core.input', CoreInput);
+        await this.modules.loadModule('core.storage', core('core.storage'));
+        await this.modules.loadModule('core.crypto', core('core.crypto'));
+        await this.modules.loadModule('core.console', core('core.console')); // Load early to capture logs
+        await this.modules.loadModule('core.users', core('core.users')); // Depends on crypto for identity
+        await this.modules.loadModule('core.input', core('core.input'));
 
         // Setup Console Input (now that input is loaded)
         const consoleModule = this.modules.get('core.console');
@@ -125,48 +41,48 @@ export class Engine {
         }
 
         // Phase 2: Scene and UI
-        await this.modules.loadModule('core.scene', CoreScene);
-        await this.modules.loadModule('core.audio', CoreAudio);
-        await this.modules.loadModule('core.assets', CoreAssets);
-        await this.modules.loadModule('core.ui', CoreUI);
+        await this.modules.loadModule('core.scene', core('core.scene'));
+        await this.modules.loadModule('core.audio', core('core.audio'));
+        await this.modules.loadModule('core.assets', core('core.assets'));
+        await this.modules.loadModule('core.ui', core('core.ui'));
 
         // Phase 3: Network and Collaboration
-        await this.modules.loadModule('core.network', CoreNetwork);
-        await this.modules.loadModule('core.chat', CoreChat);
-        await this.modules.loadModule('core.permissions', CorePermissions);
-        await this.modules.loadModule('core.entities', CoreEntities);
-        const spacesModule = await this.modules.loadModule('core.spaces', CoreSpaces);
-        await this.modules.loadModule('core.presence', CorePresence);
+        await this.modules.loadModule('core.network', core('core.network'));
+        await this.modules.loadModule('core.chat', core('core.chat'));
+        await this.modules.loadModule('core.permissions', core('core.permissions'));
+        await this.modules.loadModule('core.entities', core('core.entities'));
+        const spacesModule = await this.modules.loadModule('core.spaces', core('core.spaces'));
+        await this.modules.loadModule('core.presence', core('core.presence'));
         // WebXR consumes the live scene, UI world-action boundary, permissions,
         // entities, and active-space state. It remains a local presentation and
         // input module; persistent transforms still commit through core.ui.
-        await this.modules.loadModule('core.webxr', CoreWebXR);
+        await this.modules.loadModule('core.webxr', core('core.webxr'));
 
         // Phase 4: Files
-        await this.modules.loadModule('core.files', CoreFiles);
-        await this.modules.loadModule('core.components', CoreComponents);
-        await this.modules.loadModule('core.physics', CorePhysics);
-        await this.modules.loadModule('core.navigation', CoreNavigation);
-        await this.modules.loadModule('core.inventory', CoreInventory);
+        await this.modules.loadModule('core.files', core('core.files'));
+        await this.modules.loadModule('core.components', core('core.components'));
+        await this.modules.loadModule('core.physics', core('core.physics'));
+        await this.modules.loadModule('core.navigation', core('core.navigation'));
+        await this.modules.loadModule('core.inventory', core('core.inventory'));
         // After core.ui and core.console (it registers a window kind and the
         // `browse` command) and after core.users, whose identity the placed-panel
         // owner gate depends on.
-        await this.modules.loadModule('core.browser', CoreBrowser);
+        await this.modules.loadModule('core.browser', core('core.browser'));
         // Screen sharing reuses the hardened shared-surface transport while
         // keeping OS source selection and RustDesk launch authority in Electron.
-        await this.modules.loadModule('core.desktops', CoreDesktops);
+        await this.modules.loadModule('core.desktops', core('core.desktops'));
 
         // Phase 5: Voice
-        await this.modules.loadModule('core.voice', CoreVoice);
+        await this.modules.loadModule('core.voice', core('core.voice'));
 
         // Maintenance leaf modules, last: core.legacy registers the migration
         // catalog (other modules' registrations survive its reloads),
         // core.update talks to the backend's loopback-guarded update routes,
         // and the temporary alpha core.feedback surface stays isolated behind
         // its managed widget while handing the hosted form to core.browser.
-        await this.modules.loadModule('core.legacy', CoreLegacy);
-        await this.modules.loadModule('core.update', CoreUpdate);
-        await this.modules.loadModule('core.feedback', CoreFeedback);
+        await this.modules.loadModule('core.legacy', core('core.legacy'));
+        await this.modules.loadModule('core.update', core('core.update'));
+        await this.modules.loadModule('core.feedback', core('core.feedback'));
 
         // Phase 6: User-installed external modules (persisted via
         // `mod install <url>`). Loaded after core so they can depend on
