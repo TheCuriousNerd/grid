@@ -428,7 +428,12 @@ test('a packaged install defaults to the release channel and detects a newer rel
                 published_at: '2026-07-01T00:00:00Z',
                 html_url: 'https://github.com/TheCuriousNerd/grid/releases/tag/v0.2.0',
                 body: 'notes',
-                assets: [{ name: 'Grid-0.2.0.dmg', size: 123, browser_download_url: 'https://example.com/grid.dmg' }]
+                assets: [{
+                    name: 'Grid-0.2.0.dmg',
+                    size: 123,
+                    url: 'https://api.github.com/repos/TheCuriousNerd/grid/releases/assets/1',
+                    browser_download_url: 'https://example.com/grid.dmg'
+                }]
             });
         }
     });
@@ -445,6 +450,10 @@ test('a packaged install defaults to the release channel and detects a newer rel
     assert.equal(checked.newer, true);
     assert.equal(checked.latest.tag, 'v0.2.0');
     assert.equal(checked.latest.assets.length, 1);
+    assert.equal(
+        checked.latest.assets[0].apiUrl,
+        'https://api.github.com/repos/TheCuriousNerd/grid/releases/assets/1'
+    );
     assert.match(requested[0], /repos\/TheCuriousNerd\/grid\/releases\/latest/);
 
     const after = await update.getStatus();

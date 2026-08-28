@@ -89,6 +89,7 @@ npm run server          # Express/WebSocket/P2P server, starts at port 312
 npm run dev:full        # Server + Vite; normal browser development mode
 npm run serve:remote    # Build + serve renderer/API/WS on one proxy-ready origin
 npm run build:web       # dist/ for any static host + single-file dist/grid.html
+npm run build:core-image # Portable coherent core-module image in dist-core-image/
 npm run electron        # Vite + Electron + embedded server; renderer HMR enabled
 npm run mvp             # Electron with DEV_LOCAL_DATA=true (repo-local grid_data)
 
@@ -124,6 +125,7 @@ npm run test:templates  # Compatibility alias for existing automation
 npm run test:modules    # Source module loading, reload rollback, hash pins
 npm run test:legacy     # Legacy-format registry and built-in migrations
 npm run test:update     # Self-update service, routes, and guards
+npm run test:core-images # Verified core-image install, activation, boot, and rollback
 npm run test:feedback   # Alpha feedback module and GitHub/relay submission service
 npm run test:addons     # Self-contained server add-on discovery and routing
 npm run test:inventory  # Inventory, module chips, Cyberdeck surfaces
@@ -156,6 +158,13 @@ depends on built output.
 - `src/core/Engine.js` loads core modules in dependency order, loads installed external modules, restores the startup space, and starts the update loop.
 - Browser development normally uses Vite on 5173 and `server/server.js` on 312.
 - Electron starts the backend itself. Development loads Vite over HTTP; the packaged/static path serves `dist/` from the backend and loads `http://localhost:<port>/index.html`.
+- A server-backed boot may select one verified core image from
+  `grid_data/.core-images/` before `Engine` initializes any `core.*` module.
+  Electron main/preload, the server, profile gate, Engine/ModuleManager, image
+  verifier, crash rollback, and bundled core remain the recovery runtime. A
+  pending image is promoted only after complete startup; import/init failure or
+  an unconfirmed process exit restores the prior confirmed image or bundled
+  core. See `docs/CORE_IMAGES.md`.
 - Electron keeps `sandbox: true`, `contextIsolation: true`, and
   `nodeIntegration: false`. The preload bridge grants narrow, user-initiated
   local-file-reference authority; do not expose raw filesystem paths or widen
@@ -269,6 +278,13 @@ High-change UI files deserve special attention:
 - `files/MediaControls.js`: 3D play/pause/scrub UI.
 
 ## Module System and Hot Reload
+
+Boot-time core images and live HMR are separate. `npm run build:core-image`
+bundles every ordered `core.*` definition into one hashed ESM graph for a clean
+next boot; partial images are rejected. Vite HMR remains the live source-edit
+path. Unsigned images require the host-only Developer Mode switch, while normal
+packaged use requires an Ed25519 signer trusted by the recovery runtime. See
+`docs/CORE_IMAGES.md`.
 
 Core load order is defined explicitly in `Engine.js`: foundation (`storage`,
 `crypto`, `console`, `users`, `input`), rendering (`scene`, `audio`, `assets`,
@@ -1600,6 +1616,7 @@ Choose tests based on the changed surface, and report what was not exercised.
 | Remote access/origin guards | `npm run test:remote`; confirm a LAN client is still refused the bundle, storage API, CA download, and WebSocket upgrade — including one forging an allowlisted `Host` — with Mobile access off; with it on, verify a trusted direct TLS handshake, HTTPS storage, `wss://`, stable CA across restart, and that a remote client still cannot write `/api/app-settings` |
 | Touch/input | `npm run test:input`; keyboard, touch, gamepad mapping/disconnect/reload, bounded owner adapters, and preserved browser zoom with 16px iOS editable controls; on a coarse viewport drive joystick/look/altitude, long-press both context menus, enter interact mode, drag/box-select, and swap modes mid-drag |
 | Module lifecycle/registry | `npm run test:modules`; reload self plus `core.network`, `core.ui`, `core.scene`, `core.entities`; unload and disable/enable; distinguish pending `module:source-scan` from the last executed scan |
+| Core images | `npm run test:core-images`, `npm run build:core-image`, and `npm run build`; verify a real browser imports the served entry/chunks, a pending image confirms only after full startup, import/init/process-exit failures return to last-known-good or bundled core, unsigned images require host-only Developer Mode, and remote origins cannot install or activate |
 | Legacy migrations | `npm run test:legacy`; a migration must re-detect before writing, never touch a foreign identity's namespace, and refuse while `legacyFiles` is still pending |
 | Self-update service/routes | `npm run test:update` and `npm run test:remote`; confirm a foreign origin is refused, apply refuses a dirty tree and diverged history, install/build steps run only when their inputs changed, and an invalid channel is a 400 |
 | Packaged release updates | `npm run test:update`; support detection must name why a build cannot self-replace, packaged feed metadata comes from `app-update.yml`, every private check rebuilds the provider with the current token, downloads stay explicit, and unsigned/missing-feed errors surface with a hint |
