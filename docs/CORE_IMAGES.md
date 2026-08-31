@@ -1,0 +1,177 @@
+# Core Images
+
+Grid can update its JavaScript core without replacing the Electron application.
+The installed application remains the recovery runtime; a core image is a
+complete, verified module graph selected before `Engine` initializes any
+`core.*` module.
+
+This is a boot overlay, not an in-place patch of an already-running world:
+
+```text
+signed Grid application / server runtime
+  ├─ Electron main + preload and native integrations
+  ├─ profile gate and transport selection
+  ├─ Engine + ModuleManager
+  ├─ core-image verifier, selector, and rollback state
+  ├─ bundled core (always available)
+  └─ selected core image (optional, all 27 core modules as one ESM graph)
+```
+
+The boundary is deliberate. An image may replace first-party JavaScript module
+definitions such as `core.ui`, `core.network`, or `core.entities`. It cannot
+replace Electron main/preload, host filesystem authority, server access guards,
+the verifier, the boot selector, crash recovery, or the packaged-app updater.
+Changes to those layers still require a full application build.
+
+## Boot and rollback
+
+Installed images live under `grid_data/.core-images/`; this directory is
+machine-wide and is not exposed through the general storage API. Activation is
+an atomic state change:
+
+1. Grid verifies the manifest, compatibility range, signature policy, exact
+   file catalog, sizes, and SHA-256 hashes.
+2. The selected image is recorded as **pending**. The currently confirmed image
+   remains active and last-known-good.
+3. On reload, the renderer imports the pending image and validates that it
+   exports the complete ordered core module set.
+4. Only after module readiness and startup-space restore finish does the
+   renderer confirm the boot. The host then promotes the image to active and
+   last-known-good.
+5. An import/contract failure clears the pending choice and starts the bundled
+   recovery core immediately. An initialization failure clears it and reloads
+   a pristine page with the previous active image, or the bundled core when no
+   prior image exists. If the whole process exits during startup, the surviving
+   boot-attempt record causes the same rollback on the next launch.
+
+Every boot re-hashes the selected image before it is served. A missing or
+modified file therefore falls back before its JavaScript is evaluated.
+
+Core image v1 requires data schema `1`. Images must keep their durable data
+backward-compatible with the bundled core; irreversible schema migrations do
+not belong in this mechanism.
+
+## Building a local or branch image
+
+Install dependencies in the checkout, then run:
+
+```bash
+npm run build:core-image
+```
+
+The build emits an unpacked image plus a portable `.gridcore` artifact under
+`dist-core-image/` (ignored by Git). It bundles all core definitions, shared
+classes, workers, and dynamically imported chunks into one coherent ESM graph.
+
+Useful options:
+
+```bash
+npm run build:core-image -- --channel branch
+npm run build:core-image -- --version 0.0.7-alpha.1 --commit <git-commit>
+npm run build:core-image -- --requires-shell ">=0.0.6 <0.1.0"
+```
+
+For a running local Grid server, Cyberdeck → System → Updates → Core runtime can
+install the file. A source checkout can also build, upload, and select it in one
+command after Developer Mode has been enabled:
+
+```bash
+npm run build:core-image -- \
+  --channel branch \
+  --install http://localhost:312 \
+  --activate
+```
+
+`--activate` schedules the image for the next reload; it does not hot-swap a
+partially initialized core into the current world.
+
+For branch testing, build from an isolated worktree checked out at that branch
+or commit. The manifest records the commit supplied by `--commit` (the current
+`HEAD` by default), so the running status remains attributable even when the
+shell version is unchanged.
+
+## GitHub images
+
+Attach the `.gridcore` file to a GitHub Release. A local Grid owner can then:
+
+- click **Install latest GitHub core** to select the first `.gridcore` asset on
+  the latest release;
+- paste a specific GitHub asset/API URL into **Install URL**; or
+- run `update core latest` / `update core install <github-url>`.
+
+Private repository downloads reuse the machine's read-only GitHub token. The
+host downloader accepts HTTPS URLs only from GitHub and GitHub-controlled
+content hosts, bounds redirects and total bytes, and never sends the token to a
+redirected content host.
+
+Installation and activation are separate. A downloaded image never starts
+merely because it was fetched.
+
+## Signing and Developer Mode
+
+Normal packaged use requires an Ed25519 signature from a key trusted by the
+runtime. Trusted public keys are keyed by id in
+`server/core-image-trusted-keys.json` and ship inside the application. Keep the
+private key outside the repository and build with:
+
+```bash
+GRID_CORE_IMAGE_SIGNING_KEY_PATH=/secure/path/core-image-ed25519.pem \
+GRID_CORE_IMAGE_SIGNING_KEY_ID=release-2026 \
+npm run build:core-image
+```
+
+The signature covers the manifest, including every file hash and the derived
+image id. Adding or rotating a trusted public key is a recovery-runtime change
+and therefore ships in a full signed application release.
+
+Unsigned images are rejected unless the local machine owner explicitly enables
+**Developer Mode**. That switch is intended for images built from a local
+worktree or reviewed branch. It is host-machine guarded: a LAN/mobile renderer
+cannot enable it, install an image, or change the active selection. Turning it
+off deactivates any unsigned configured image and schedules a return to bundled
+core on reload.
+
+## Controls and diagnostics
+
+Cyberdeck → System → Updates shows the shell and running core separately, the
+configured pending/active image, trust state, installed images, file/URL install
+controls, and the bundled recovery choice.
+
+The console equivalents are:
+
+```text
+update core status
+update core list
+update core latest
+update core install <github-url>
+update core activate <image-id>
+update core bundled
+update core dev on
+update core dev off
+update restart
+```
+
+For developer edits that truly need to update while Grid remains open, the Vite
+development runtime still uses the existing module-aware HMR path. Core images
+v1 intentionally switch only at a clean boot. A future live image transaction
+would need whole-set staging and rollback across every loaded module; loading a
+few arbitrary newer files would break shared class identity and lifecycle
+ordering.
+
+## Verification
+
+Run the focused suite and both builds after changing this system:
+
+```bash
+npm run test:core-images
+npm run test:modules
+npm run test:update
+npm run build:core-image
+npm run build
+```
+
+The focused suite covers signature policy, compatibility, hashing, activation,
+confirmation, explicit failure rollback, process-crash rollback, host-route
+authorization, and renderer fallback. A browser smoke test should additionally
+confirm `window.gridCoreRuntime.source === "overlay"` and all core modules are
+loaded from a served image.

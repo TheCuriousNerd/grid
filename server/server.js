@@ -13,6 +13,7 @@ import crypto from 'crypto';
 import { Transform } from 'stream';
 import { pipeline } from 'stream/promises';
 import { createAddonHost, isExpectedGridBrowserRequest } from './addons.js';
+import { CoreImageError, createCoreImageService } from './core-images.js';
 import { createUpdateService, UPDATE_CHANNELS } from './update.js';
 import {
     createFeedbackRateLimiter,
@@ -742,6 +743,24 @@ async function startServerLocked(
         }
         return { ...appSettings.publicMesh };
     };
+
+    let shellVersion = '0.0.0';
+    try {
+        shellVersion = JSON.parse(
+            fs.readFileSync(path.join(__dirname, '..', 'package.json'), 'utf8')
+        ).version || shellVersion;
+    } catch (error) {
+        console.warn(`[CoreImages] Could not read the shell version: ${error.message}`);
+    }
+    const coreImageService = createCoreImageService({
+        dataDir: DATA_DIR,
+        shellVersion,
+        trustedKeys: options?.coreImages?.trustedKeys || null,
+        fetchImpl: options?.coreImages?.fetchImpl || globalThis.fetch,
+        now: options?.coreImages?.now,
+        sessionId: options?.coreImages?.sessionId,
+        logger: options?.coreImages?.logger || console
+    });
     if (mobileAccessEnabled()) {
         console.log('[Grid] Mobile access is enabled: LAN/tailnet clients may connect as renderers.');
     }
@@ -892,6 +911,10 @@ async function startServerLocked(
         if (isAuthorizedRendererHttpRequest(req)) return next();
         return res.status(403).json({ error: 'Local Grid feedback access only' });
     });
+    app.use('/api/core-images', (req, res, next) => {
+        if (isAuthorizedRendererHttpRequest(req)) return next();
+        return res.status(403).json({ error: 'Local Grid core-image access only' });
+    });
     // Feedback is a small text form. Parse it under a tight cap before the
     // general storage-oriented JSON parser below; body-parser marks the
     // request as parsed, so the later 50 MiB parser leaves it alone.
@@ -903,6 +926,20 @@ async function startServerLocked(
         }
         if (error instanceof SyntaxError) {
             return res.status(400).json({ error: 'Feedback must be valid JSON' });
+        }
+        return next(error);
+    });
+    // A .gridcore artifact is JSON containing base64 files. Its decoded image
+    // is capped at 48 MiB by the verifier; base64 expansion needs a slightly
+    // larger parser ceiling on this one host-authorized endpoint.
+    app.use('/api/core-images/install', bodyParser.json({ limit: '70mb' }));
+    app.use('/api/core-images/install', (error, _req, res, next) => {
+        if (!error) return next();
+        if (error?.type === 'entity.too.large') {
+            return res.status(413).json({ error: 'Core image artifact is too large' });
+        }
+        if (error instanceof SyntaxError) {
+            return res.status(400).json({ error: 'Core image artifact must be valid JSON' });
         }
         return next(error);
     });
@@ -929,6 +966,67 @@ async function startServerLocked(
         next();
     });
     app.use(bodyParser.json({ limit: '50mb' }));
+
+    const coreImageRouteError = (res, error, action) => {
+        const expected = error instanceof CoreImageError;
+        if (!expected) console.error(`[CoreImages] ${action} failed:`, error);
+        return res.status(expected ? error.status : 500).json({
+            error: expected ? error.message : `Core image ${action.toLowerCase()} failed`,
+            code: expected ? error.code : 'core-image-error'
+        });
+    };
+
+    // Boot is separate from passive status: asking to render the settings
+    // pane must never start the candidate's crash-detection clock.
+    app.post('/api/core-images/boot', (_req, res) => {
+        try {
+            res.set('Cache-Control', 'no-store');
+            return res.json(coreImageService.bootSelection());
+        } catch (error) {
+            return coreImageRouteError(res, error, 'Boot selection');
+        }
+    });
+    app.post('/api/core-images/boot-confirmed', (req, res) => {
+        try {
+            return res.json(coreImageService.confirmBoot(req.body));
+        } catch (error) {
+            return coreImageRouteError(res, error, 'Boot confirmation');
+        }
+    });
+    app.post('/api/core-images/boot-failed', (req, res) => {
+        try {
+            return res.json(coreImageService.reportBootFailure(req.body));
+        } catch (error) {
+            return coreImageRouteError(res, error, 'Boot rollback');
+        }
+    });
+    app.use('/api/core-images/active', (req, res) => {
+        if (req.method !== 'GET' && req.method !== 'HEAD') {
+            return res.status(405).set('Allow', 'GET, HEAD').end();
+        }
+        let requested = '';
+        try { requested = decodeURIComponent(req.path).replace(/^\/+/, ''); } catch {
+            return res.status(400).json({ error: 'Invalid core image path' });
+        }
+        const [imageId, ...pathParts] = requested.split('/');
+        const file = coreImageService.resolveImageFile(imageId, pathParts.join('/'));
+        if (!file) return res.status(404).json({ error: 'Core image file not found' });
+        const descriptor = file.manifest.files[file.relative];
+        res.set({
+            'Cache-Control': 'no-store',
+            'Content-Length': descriptor.size,
+            'X-Core-Image-Id': file.manifest.imageId
+        });
+        res.type(path.extname(file.relative) || 'application/octet-stream');
+        if (req.method === 'HEAD') return res.end();
+        const stream = fs.createReadStream(file.absolute);
+        stream.once('error', (error) => {
+            console.warn(`[CoreImages] Could not stream ${file.relative}: ${error.message}`);
+            if (!res.headersSent) res.status(500).end();
+            else res.destroy();
+        });
+        return stream.pipe(res);
+    });
 
     // Direct peer discovery is server-to-server only. It exposes only the
     // opaque machine id and listening port needed to establish a mesh socket;
@@ -1037,6 +1135,64 @@ async function startServerLocked(
             isBuiltInLoopbackHostHeader(req.get('host'));
         return !!(localBrowser || localTool);
     };
+
+    app.get('/api/core-images/status', (_req, res) => {
+        try {
+            res.set('Cache-Control', 'no-store');
+            return res.json(coreImageService.getStatus());
+        } catch (error) {
+            return coreImageRouteError(res, error, 'Status');
+        }
+    });
+    app.put('/api/core-images/developer-mode', (req, res) => {
+        if (!isHostMachineWriteRequest(req)) {
+            return res.status(403).json({
+                error: 'Core image Developer Mode can only be changed from this machine'
+            });
+        }
+        if (typeof req.body?.enabled !== 'boolean') {
+            return res.status(400).json({ error: 'enabled must be a boolean' });
+        }
+        try {
+            return res.json(coreImageService.setDeveloperMode(req.body.enabled));
+        } catch (error) {
+            return coreImageRouteError(res, error, 'Developer Mode change');
+        }
+    });
+    app.post('/api/core-images/install', async (req, res) => {
+        if (!isHostMachineWriteRequest(req)) {
+            return res.status(403).json({
+                error: 'Core images can only be installed from this machine'
+            });
+        }
+        try {
+            if (typeof req.body?.url === 'string') {
+                return res.json(await coreImageService.installFromUrl(req.body.url, {
+                    githubToken: appSettings.githubToken || process.env.GH_TOKEN ||
+                        process.env.GITHUB_TOKEN || DEFAULT_GITHUB_TOKEN
+                }));
+            }
+            const artifact = req.body?.artifact || req.body;
+            return res.json(coreImageService.installArtifact(artifact));
+        } catch (error) {
+            return coreImageRouteError(res, error, 'Install');
+        }
+    });
+    app.post('/api/core-images/activate', (req, res) => {
+        if (!isHostMachineWriteRequest(req)) {
+            return res.status(403).json({
+                error: 'Core images can only be activated from this machine'
+            });
+        }
+        try {
+            if (req.body?.source === 'bundled') {
+                return res.json(coreImageService.useBundled());
+            }
+            return res.json(coreImageService.activate(req.body?.imageId));
+        } catch (error) {
+            return coreImageRouteError(res, error, 'Activation');
+        }
+    });
 
     app.post('/api/network/connections', async (req, res) => {
         if (!isHostMachineWriteRequest(req)) {
@@ -5171,7 +5327,8 @@ async function startServerLocked(
                     startMissingFileSearch,
                     startKnownLocationMissingFileSearch,
                     cancelMissingFileSearch,
-                    updateService
+                    updateService,
+                    coreImageService
                 });
             });
         });
