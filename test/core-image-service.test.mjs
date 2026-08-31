@@ -23,15 +23,23 @@ function artifact({
     commit = 'abcdef1234567890',
     entry = 'export const coreImage = {};',
     requiresShell = '>=0.0.6 <0.1.0',
-    signer = null
+    signer = null,
+    extraFiles = {}
 } = {}) {
-    const bytes = Buffer.from(entry);
-    const files = {
-        'entry.js': {
+    const payloads = {
+        'entry.js': Buffer.from(entry),
+        ...Object.fromEntries(Object.entries(extraFiles).map(([relative, value]) => [
+            relative,
+            Buffer.from(value)
+        ]))
+    };
+    const files = Object.fromEntries(Object.entries(payloads).map(([relative, bytes]) => [
+        relative,
+        {
             sha256: `sha256-${crypto.createHash('sha256').update(bytes).digest('hex')}`,
             size: bytes.length
         }
-    };
+    ]));
     const manifest = {
         format: CORE_IMAGE_FORMAT,
         formatVersion: CORE_IMAGE_FORMAT_VERSION,
@@ -54,7 +62,10 @@ function artifact({
         format: CORE_IMAGE_FORMAT,
         formatVersion: CORE_IMAGE_FORMAT_VERSION,
         manifest,
-        files: { 'entry.js': bytes.toString('base64') }
+        files: Object.fromEntries(Object.entries(payloads).map(([relative, bytes]) => [
+            relative,
+            bytes.toString('base64')
+        ]))
     };
 }
 
@@ -181,6 +192,31 @@ test('file tampering is detected before a candidate is served for boot', async (
 
     assert.equal(service.bootSelection().source, 'bundled');
     assert.match(service.getStatus().failures[image.manifest.imageId].reason, /changed|hash/i);
+});
+
+test('serving a boot-verified image hashes only the requested file', async (t) => {
+    const dataDir = await tempData(t);
+    const service = createCoreImageService({ dataDir, shellVersion: '0.0.6', logger: quietLogger });
+    service.setDeveloperMode(true);
+    const image = artifact({
+        extraFiles: { 'chunks/lazy.js': 'export const lazy = true;' }
+    });
+    service.installArtifact(image);
+    service.activate(image.manifest.imageId);
+
+    assert.equal(service.resolveImageFile(image.manifest.imageId, 'entry.js'), null);
+    assert.equal(service.bootSelection().source, 'overlay');
+
+    await fs.writeFile(
+        path.join(service.root, 'images', image.manifest.imageId, 'chunks', 'lazy.js'),
+        'tampered lazy chunk'
+    );
+
+    assert.equal(
+        service.resolveImageFile(image.manifest.imageId, 'entry.js')?.relative,
+        'entry.js'
+    );
+    assert.equal(service.resolveImageFile(image.manifest.imageId, 'chunks/lazy.js'), null);
 });
 
 test('a corrupt pending image falls back to the confirmed active image without a pending token', async (t) => {
