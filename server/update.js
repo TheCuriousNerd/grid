@@ -351,6 +351,9 @@ export function createUpdateService({ repoRoot, logger = console, fetchImpl = nu
                 .map((asset) => ({
                     name: String(asset?.name || '').slice(0, 200),
                     size: Number.isFinite(asset?.size) ? asset.size : null,
+                    apiUrl: typeof asset?.url === 'string'
+                        ? asset.url.slice(0, 500)
+                        : null,
                     url: typeof asset?.browser_download_url === 'string'
                         ? asset.browser_download_url.slice(0, 500)
                         : null

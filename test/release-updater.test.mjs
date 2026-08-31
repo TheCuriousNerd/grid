@@ -281,3 +281,55 @@ test('release updater errors are not mislabeled as an incapable build', () => {
     assert.match(description, /404 GET/);
     assert.doesNotMatch(description, /cannot replace itself/);
 });
+
+test('latest core image installation selects the GitHub API asset without activating it', async () => {
+    const manager = Object.create(UpdateManager.prototype);
+    manager.check = async (channel) => {
+        assert.equal(channel, 'releases');
+        return {
+            supported: true,
+            latest: {
+                tag: 'v0.2.0',
+                assets: [
+                    { name: 'Grid-0.2.0.dmg', apiUrl: 'https://api.github.com/dmg' },
+                    {
+                        name: 'Grid-Core-0.2.0.gridcore',
+                        apiUrl: 'https://api.github.com/repos/TheCuriousNerd/grid/releases/assets/2',
+                        url: 'https://github.com/TheCuriousNerd/grid/releases/download/v0.2.0/Grid-Core-0.2.0.gridcore'
+                    }
+                ]
+            }
+        };
+    };
+    let installedUrl = null;
+    manager.installCoreImageUrl = async (url) => {
+        installedUrl = url;
+        return { installed: true, image: { imageId: 'sha256-test' } };
+    };
+    manager.activateCoreImage = async () => {
+        assert.fail('installing the latest image must not activate it');
+    };
+
+    const result = await manager.installLatestCoreImage();
+
+    assert.equal(
+        installedUrl,
+        'https://api.github.com/repos/TheCuriousNerd/grid/releases/assets/2'
+    );
+    assert.equal(result.installed, true);
+    assert.equal(result.release.tag, 'v0.2.0');
+    assert.equal(result.asset.name, 'Grid-Core-0.2.0.gridcore');
+});
+
+test('latest core image installation reports a release with no core image asset', async () => {
+    const manager = Object.create(UpdateManager.prototype);
+    manager.check = async () => ({
+        supported: true,
+        latest: { tag: 'v0.2.0', assets: [{ name: 'Grid-0.2.0.dmg' }] }
+    });
+
+    await assert.rejects(
+        manager.installLatestCoreImage(),
+        /v0\.2\.0 has no \.gridcore asset/i
+    );
+});

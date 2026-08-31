@@ -1,4 +1,5 @@
 import { Engine } from './core/Engine.js';
+import { loadCoreImage } from './core/CoreImageLoader.js';
 import { lockGuestIsolation } from './core/guestIsolation.js';
 import { activateLocalGridStore } from './core/LocalGridStore.js';
 import { detectGridServer, resolveStandalonePreference } from './core/serverEndpoint.js';
@@ -34,16 +35,50 @@ window.addEventListener('DOMContentLoaded', async () => {
         console.warn('[Grid] Standalone storage unavailable, trying a Grid server:', error);
     }
     const profileManager = new ProfileManager(transport ? { transport } : {});
+    let coreImage = null;
 
     try {
         await profileManager.start();
-        const engine = new Engine(profileManager);
+        coreImage = transport ? null : await loadCoreImage();
+        const engine = new Engine(profileManager, coreImage ? { coreImage } : {});
         // Exposed for the in-game console, debugging, and automated smoke tests.
         window.grid = engine;
+        window.gridCoreRuntime = {
+            source: engine.coreImage.source,
+            shellVersion: engine.coreImage.shellVersion || null,
+            image: engine.coreImage.image || null,
+            fallbackReason: engine.coreImage.fallbackReason || null
+        };
         await engine.ready;
+        try {
+            const confirmation = await engine.coreImage.confirmBoot?.();
+            if (confirmation?.confirmed && window.gridCoreRuntime?.image) {
+                window.gridCoreRuntime.image = {
+                    ...window.gridCoreRuntime.image,
+                    pending: false,
+                    active: true
+                };
+            }
+        } catch (confirmationError) {
+            // The running core is healthy. Leave it pending so a later boot can
+            // retry confirmation rather than tearing down a usable session.
+            console.warn('[CoreImages] Could not confirm the successful core boot:', confirmationError);
+        }
         console.log('Grid Engine Initialized');
     } catch (error) {
         console.error('[Profiles] Grid could not start:', error);
+        if (coreImage?.source === 'overlay') {
+            try {
+                const recovery = await coreImage.reportBootFailure?.(error);
+                if (recovery?.rolledBack) {
+                    console.warn('[CoreImages] Reloading with the last known-good core');
+                    globalThis.location?.reload?.();
+                    return;
+                }
+            } catch (recoveryError) {
+                console.error('[CoreImages] Could not complete automatic rollback:', recoveryError);
+            }
+        }
         profileManager.gate?.showFatalError?.(error);
     }
 });

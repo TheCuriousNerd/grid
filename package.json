@@ -50,6 +50,7 @@
         "test:templates": "node --test test/object-templates.test.mjs",
         "test:modules": "node --test test/module-manager.test.mjs test/module-scanner.test.mjs test/module-scanner-hardening.test.mjs test/hello-grid-module.test.mjs",
         "test:update": "GRID_DISABLE_P2P=true node --test test/update-service.test.mjs test/release-updater.test.mjs",
+        "test:core-images": "GRID_DISABLE_P2P=true node --test test/core-image-service.test.mjs test/core-image-loader.test.mjs test/core-image-routes.test.mjs",
         "test:feedback": "GRID_DISABLE_P2P=true node --test test/feedback-service.test.mjs test/feedback-module.test.mjs",
         "test:legacy": "node --test test/legacy-manager.test.mjs",
         "test:addons": "GRID_DISABLE_P2P=true node --test test/server-addon-loader.test.mjs",
@@ -59,6 +60,7 @@
         "test:desktops": "GRID_DISABLE_P2P=true node --test test/desktop-sharing-policy.test.mjs test/desktop-sharing-ipc.test.mjs test/desktop-sharing.test.mjs test/rustdesk-integration.test.mjs test/display-source-picker.test.mjs",
         "build": "vite build",
         "build:web": "node scripts/build-web.mjs",
+        "build:core-image": "node scripts/build-core-image.mjs",
         "preview": "vite preview",
         "electron": "concurrently -k \"vite\" \"wait-on tcp:5173 && electron electron/main.js\"",
         "electron:dev": "concurrently -k \"vite\" \"wait-on tcp:5173 && DEV_LOCAL_DATA=true electron electron/main.js\"",
@@ -106,6 +108,7 @@
             "dist/**/*",
             "electron/**/*",
             "server/**/*",
+            "shared/**/*",
             "package.json"
         ],
         "publish": [
