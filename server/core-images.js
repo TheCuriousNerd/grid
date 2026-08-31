@@ -257,6 +257,7 @@ export function createCoreImageService({
 
     const imageDir = (imageId) => path.join(imagesDir, imageId);
     const manifestPath = (imageId) => path.join(imageDir(imageId), 'manifest.json');
+    let servingManifest = null;
 
     const readManifest = (imageId) => {
         if (!IMAGE_ID_PATTERN.test(imageId || '')) {
@@ -603,6 +604,7 @@ export function createCoreImageService({
     };
 
     const bootSelection = () => {
+        servingManifest = null;
         if (state.pendingImageId && state.bootAttempt &&
             now() - state.bootAttempt.startedAt > BOOT_ATTEMPT_TIMEOUT_MS) {
             failPending('Core startup did not finish before the recovery timeout');
@@ -655,6 +657,11 @@ export function createCoreImageService({
                 entry: null
             };
         }
+
+        // bootSelection() has verified the complete image. Keep that trusted
+        // catalog for this boot so each entry/chunk request only needs to hash
+        // the file it is about to serve.
+        servingManifest = manifest;
 
         let bootToken = null;
         if (pending) {
@@ -808,8 +815,8 @@ export function createCoreImageService({
         if (!IMAGE_ID_PATTERN.test(imageId || '')) return null;
         const relative = normalizeCoreImageFilePath(value);
         if (!relative) return null;
-        let manifest;
-        try { manifest = verifyInstalled(imageId); } catch { return null; }
+        const manifest = servingManifest;
+        if (!manifest || manifest.imageId !== imageId) return null;
         if (!Object.hasOwn(manifest.files || {}, relative)) return null;
         const rootPath = imageDir(manifest.imageId);
         const absolute = path.join(rootPath, ...relative.split('/'));
