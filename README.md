@@ -43,7 +43,7 @@ current source; planned work is kept separate under [What is next?](#what-is-nex
   widget kinds, use owned hooks and lifecycle cleanup, and reload modules without
   restarting the world.
 - **Test a complete core runtime overlay** — build or install a verified
-  `.gridcore` image that replaces the full JavaScript core on the next clean boot,
+  `.gridcore` image that replaces the full JavaScript core on the next reload,
   with compatibility checks, signature policy, boot confirmation, and automatic
   rollback to a previously confirmed image or the bundled recovery core.
 
