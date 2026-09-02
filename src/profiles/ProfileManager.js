@@ -1011,10 +1011,11 @@ export class ProfileManager {
 
     async exitSession(action = 'switch') {
         await this.#vaultWriteQueue;
-        if (action === 'lock') await this._revokeTimedUnlock();
+        if (action === 'lock') await this._revokeTimedUnlock({ allSession: true });
         if (globalThis.window?.grid?.shutdown) {
             await globalThis.window.grid.shutdown();
         }
+        if (action !== 'lock') await this._authorizeTimedUnlockSwitch();
         this._clearSession();
         this._navigateToPicker(action);
     }
@@ -1068,11 +1069,21 @@ export class ProfileManager {
         }
     }
 
-    async _revokeTimedUnlock({ disable = false } = {}) {
+    async _authorizeTimedUnlockSwitch() {
+        const profileId = this.session?.profileId;
+        const bridge = globalThis.window?.gridDesktop?.timedProfileUnlock;
+        if (!profileId || typeof bridge?.authorizeSwitch !== 'function') return false;
+        const result = await bridge.authorizeSwitch(profileId);
+        return result?.authorized === true;
+    }
+
+    async _revokeTimedUnlock({ disable = false, allSession = false } = {}) {
         const profileId = this.session?.profileId;
         const bridge = globalThis.window?.gridDesktop?.timedProfileUnlock;
         if (!profileId || !bridge) return false;
-        const operation = disable ? bridge.disable : bridge.revoke;
+        const operation = disable
+            ? bridge.disable
+            : allSession ? bridge.revokeSession : bridge.revoke;
         if (typeof operation !== 'function') return false;
         await operation.call(bridge, profileId);
         return true;

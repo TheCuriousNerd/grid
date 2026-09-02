@@ -252,8 +252,12 @@ ipcMain.handle('grid:timed-profile-unlock', async (event, payload = {}) => {
             return await timedProfileUnlock.consume(profileId);
         case 'consume-session':
             return await timedProfileUnlock.consumeSession(profileId);
+        case 'authorize-switch':
+            return { authorized: timedProfileUnlock.authorizeSwitch(profileId) };
         case 'revoke':
             return { revoked: timedProfileUnlock.revoke(profileId) };
+        case 'revoke-session':
+            return { revoked: timedProfileUnlock.revokeSessionCredentials() };
         case 'disable':
             return { disabled: timedProfileUnlock.revoke(profileId, { disable: true }) };
         default:
