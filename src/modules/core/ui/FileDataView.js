@@ -1,6 +1,6 @@
 import { DEFAULT_FILE_DATA_POLICY } from '../files/FileManager.js';
 import { enableTabStripWheelScroll } from './TabStripScroll.js';
-import { createSystemSectionPane } from './SettingsView.js';
+import { createSystemSectionPane, ensureSettingsStyles } from './SettingsView.js';
 
 const KIB = 1024;
 const MIB = KIB * 1024;
@@ -1375,6 +1375,7 @@ export function createDataManagerView(grid, {
     notify = null
 } = {}) {
     ensureFileDataStyles();
+    ensureSettingsStyles();
     const root = document.createElement('div');
     root.className = 'file-data-manager';
     const registry = grid.modules.get('core.ui')?.settingsRegistry || null;

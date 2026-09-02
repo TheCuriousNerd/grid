@@ -175,8 +175,8 @@ export class SettingsRegistry {
     }
 
     listSummaries() {
-        return this.listSections().map(({ id, label, description, icon, order, system, owner }) => ({
-            id, label, description, icon, order, system, owner
+        return this.listSections().map(({ id, label, description, icon, order, system, data, owner }) => ({
+            id, label, description, icon, order, system, data, owner
         }));
     }
 
