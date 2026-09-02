@@ -146,9 +146,11 @@ Reopening within the window consumes the remembered credential before it
 unlocks the vault, then prepares a fresh window only after the profile opens
 successfully and Grid later quits cleanly again. An expired window, a backwards
 clock jump, a damaged credential, or a renderer crash fails closed and requires
-the password. **Lock Profile**, switching profiles, and deleting the profile
-revoke its pending credential immediately. On macOS, closing the last red
-window does not start the timer while the application remains running.
+the password. **Lock Profile** and deleting the profile revoke its pending
+credential immediately. Switching profiles keeps the OS-sealed key available
+to that desktop process, so selecting the profile again does not ask for its
+password unless it was explicitly locked. On macOS, closing the last red window
+does not start the timer while the application remains running.
 
 Grid stores an operating-system-encrypted copy of the derived vault key, never
 the profile password. macOS uses Keychain, Windows uses DPAPI, and Linux uses an

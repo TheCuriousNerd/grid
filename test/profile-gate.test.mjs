@@ -132,6 +132,7 @@ function makeManagerStub({
         getProfiles: () => profiles.map((profile) => ({ ...profile })),
         getLegacyProfile: () => legacyProfile,
         getLastUsedProfileId: () => lastUsedId,
+        trySessionTimedUnlock: async () => null,
         getPendingDiscoverable() { return this.pending; },
         setPendingDiscoverable(value) {
             this.pending = value === null ? null : value === true;
