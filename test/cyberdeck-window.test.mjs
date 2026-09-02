@@ -5739,6 +5739,12 @@ test('System sections render in the System pane and stay out of Module Settings'
         label: 'Demo Options',
         render: (container) => { container.textContent = 'demo control'; }
     }, { owner: 'ext.demo' });
+    registry.registerSection({
+        id: 'core.legacy:migrations',
+        label: 'Legacy Data',
+        data: true,
+        render: (container) => { container.textContent = 'legacy controls'; }
+    }, { owner: 'core.legacy' });
 
     const systemPane = createSystemPane(harness.grid);
     const systemBodies = systemPane.querySelectorAll('.cyb-settings-module-body');

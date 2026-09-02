@@ -708,10 +708,10 @@ async function candidateFromModuleDrop(snapshot) {
  *   into the space as core:module "chips" (ModuleEntity) that behave like
  *   regular objects; drag a chip back onto the tab to reclaim it.
  * - Data: local-only traffic and storage, model preview limits, cache cleanup,
- *   and automatic download/storage-cap settings.
- * - System: host maintenance — the update controls (commits/releases channels,
- *   the stored GitHub token) and legacy-data migrations, rendered from
- *   settings sections registered with system:true.
+ *   automatic download/storage-cap settings, and legacy-data migrations.
+ * - System: host maintenance — the update controls (commits/releases channels
+ *   and the stored GitHub token), rendered from settings sections registered
+ *   with system:true.
  *
  * Opened for another user (View Profile anywhere) it shows their profile
  * read-only, built from the roster and live presence.
@@ -1331,8 +1331,8 @@ export class CyberdeckWindow {
     // --- System tab ---
 
     // Host maintenance, built from settings sections registered with
-    // system:true (core.update's channels/token controls, core.legacy's
-    // migrations). The pane exposes its disposer under a deck-owned name so
+    // system:true (core.update's channels/token controls). The pane exposes
+    // its disposer under a deck-owned name so
     // every teardown path (re-render, window close, core.ui unload) can stop
     // its status poller.
     _renderSystemPane(pane, root) {
