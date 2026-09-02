@@ -880,12 +880,11 @@ export class FriendsWindow {
             }
         );
         const rect = event?.currentTarget?.getBoundingClientRect?.();
-        const x = Number.isFinite(event?.clientX) && event.clientX > 0
-            ? event.clientX
-            : rect?.right ?? 0;
-        const y = Number.isFinite(event?.clientY) && event.clientY > 0
-            ? event.clientY
-            : rect?.bottom ?? 0;
+        const hasPointerPosition = Number.isFinite(event?.clientX)
+            && Number.isFinite(event?.clientY)
+            && (event.clientX !== 0 || event.clientY !== 0);
+        const x = hasPointerPosition ? event.clientX : rect?.right ?? 0;
+        const y = hasPointerPosition ? event.clientY : rect?.bottom ?? 0;
         ui.api.showContextMenu(x, y, menuItems, { friend, presence });
     }
 
