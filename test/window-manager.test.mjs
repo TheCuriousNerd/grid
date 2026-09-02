@@ -3789,6 +3789,46 @@ test('Cyberdeck Data omits Space Files and restores its legacy tab to Overview',
     view._disposeFileDataView?.();
 });
 
+test('Cyberdeck Data renders registered data sections as subtabs', (t) => {
+    const { document, grid } = createHarness(t);
+    let disposed = 0;
+    const legacySection = {
+        id: 'core.legacy:migrations',
+        label: 'Legacy Data',
+        description: 'Move old data forward',
+        icon: 'grid:archive',
+        owner: 'core.legacy',
+        data: true
+    };
+    const settingsRegistry = {
+        listSections: () => [legacySection],
+        renderSection: (id, container) => {
+            assert.equal(id, legacySection.id);
+            container.textContent = 'legacy controls';
+            return () => { disposed++; };
+        }
+    };
+    grid.modules.get = (id) => id === 'core.ui' ? { settingsRegistry } : null;
+
+    const selected = [];
+    const view = createDataManagerView(grid, {
+        initialTab: legacySection.id,
+        onTabChange: (id) => selected.push(id)
+    });
+    document.body.appendChild(view);
+
+    const tabs = view.children[0].children;
+    assert.deepEqual(tabs.map((tab) => tab.textContent),
+        ['Overview', 'Previews', 'Storage Rules', 'Legacy Data']);
+    assert.equal(tabs[3].getAttribute('aria-selected'), 'true');
+    assert.equal(view.querySelector('.cyb-settings-module-body').textContent, 'legacy controls');
+    assert.deepEqual(selected, [legacySection.id]);
+
+    tabs[0].dispatch('click');
+    assert.equal(disposed, 1, 'leaving Legacy Data tears down its registered surface');
+    view._disposeFileDataView?.();
+});
+
 test('local file Data reports transfer state without offering an unservable transfer', async (t) => {
     const { document, grid } = createHarness(t);
     const hash = '9'.repeat(64);

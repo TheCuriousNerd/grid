@@ -45,10 +45,10 @@ function normalizeSection(section, owner) {
         description: cleanText(section.description, '', 300),
         icon: cleanIcon(section.icon),
         order: Number.isFinite(order) ? order : 1000,
-        // System sections render in the Cyberdeck's top-level System tab
-        // (host maintenance: updates, legacy migrations) instead of
-        // Settings → Module Settings.
+        // First-party utility sections can render in a dedicated Cyberdeck
+        // page instead of Settings → Module Settings.
         system: section.system === true,
+        data: section.data === true,
         render: section.render,
         owner
     });
@@ -59,8 +59,8 @@ function normalizeSection(section, owner) {
  *
  * The Cyberdeck's Settings → Module Settings sub-tab is the single surface for
  * preferences that belong to a module rather than to Grid itself; sections
- * registered with `system: true` render in the deck's top-level System tab
- * instead (host maintenance such as updates and legacy migrations). There are
+ * registered with `system: true` or `data: true` render in the matching
+ * top-level deck page instead. There are
  * no built-in sections: every entry is foreign, so all of them are carried
  * across a core.ui hot reload and removed when their owning module unloads.
  *
