@@ -78,6 +78,7 @@ export class TimedProfileUnlockStore {
         this.fs = fsModule;
         this.state = readState(filePath, fsModule);
         this.armedProfileId = null;
+        this.sessionProfileIds = new Set();
         // A sealed key with no clean-quit timestamps belongs to a process that
         // crashed or was killed after arming it. Remove that stale credential
         // at process start; only this process may carry an inactive key toward
@@ -133,6 +134,7 @@ export class TimedProfileUnlockStore {
         if (durationMs === 0) {
             delete this.state.profiles[profileId];
             if (this.armedProfileId === profileId) this.armedProfileId = null;
+            this.sessionProfileIds.delete(profileId);
             this._persist();
             return await this.status(profileId);
         }
@@ -170,7 +172,14 @@ export class TimedProfileUnlockStore {
             expiresAt: null
         };
         this.armedProfileId = profileId;
+        this.sessionProfileIds.add(profileId);
         this._persist();
+    }
+
+    async consumeSession(profileId) {
+        if (!validProfileId(profileId)) throw new Error('Invalid profile id');
+        if (!this.sessionProfileIds.has(profileId)) return null;
+        return await this._consumeCredential(profileId);
     }
 
     async consume(profileId) {
@@ -183,6 +192,12 @@ export class TimedProfileUnlockStore {
             this._clearCredential(profileId);
             return null;
         }
+        return await this._consumeCredential(profileId);
+    }
+
+    async _consumeCredential(profileId) {
+        const record = this.state.profiles[profileId];
+        if (!record?.sealedKey) return null;
         const availability = await this.availability();
         if (!availability.available) {
             this._clearCredential(profileId);
@@ -214,24 +229,34 @@ export class TimedProfileUnlockStore {
         if (disable) delete this.state.profiles[profileId];
         else this._clearCredential(profileId, false);
         if (this.armedProfileId === profileId) this.armedProfileId = null;
+        this.sessionProfileIds.delete(profileId);
         this._persist();
         return true;
     }
 
     revokeArmed() {
-        const profileId = this.armedProfileId;
-        if (!profileId) return false;
-        return this.revoke(profileId);
+        return this.revokeSessionCredentials();
+    }
+
+    revokeSessionCredentials() {
+        const profileIds = [...this.sessionProfileIds];
+        for (const profileId of profileIds) this._clearCredential(profileId, false);
+        if (profileIds.length) this._persist();
+        return profileIds.length > 0;
     }
 
     markCleanQuit() {
         const profileId = this.armedProfileId;
         const record = profileId ? this.state.profiles[profileId] : null;
         if (!record?.sealedKey) return false;
+        for (const otherProfileId of [...this.sessionProfileIds]) {
+            if (otherProfileId !== profileId) this._clearCredential(otherProfileId, false);
+        }
         const closedAt = this.now();
         record.closedAt = closedAt;
         record.expiresAt = closedAt + record.durationMs;
         this.armedProfileId = null;
+        this.sessionProfileIds.clear();
         this._persist();
         return true;
     }
@@ -243,6 +268,7 @@ export class TimedProfileUnlockStore {
         record.closedAt = null;
         record.expiresAt = null;
         if (this.armedProfileId === profileId) this.armedProfileId = null;
+        this.sessionProfileIds.delete(profileId);
         if (persist) this._persist();
     }
 

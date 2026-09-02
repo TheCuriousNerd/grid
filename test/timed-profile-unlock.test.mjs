@@ -75,6 +75,23 @@ test('timed unlock starts only after a clean quit and is consumed once', async (
         'consumption clears the on-disk credential before renderer activation');
 });
 
+test('profile switching can consume a configured key in the same process', async (t) => {
+    const h = makeStore(t);
+    await h.store.configure(PROFILE_ID, TIMED_UNLOCK_DURATIONS[1], VAULT_KEY);
+
+    assert.deepEqual(await h.store.consumeSession(PROFILE_ID), {
+        profileId: PROFILE_ID,
+        vaultKey: VAULT_KEY
+    });
+    assert.equal(await h.store.consumeSession(PROFILE_ID), null,
+        'the renderer must re-arm only after the switched profile activates');
+
+    await h.store.arm(PROFILE_ID, VAULT_KEY);
+    assert.equal(h.store.revokeSessionCredentials(), true);
+    assert.equal(await h.store.consumeSession(PROFILE_ID), null,
+        'a renderer failure revokes every same-process credential');
+});
+
 test('a process restart discards an armed key that never reached clean quit', async (t) => {
     const h = makeStore(t);
     const safeStorage = h.store.safeStorage;
@@ -205,11 +222,14 @@ test('the sandboxed preload exposes only the bounded timed-unlock verbs', async 
     vm.runInNewContext(preload, context, { filename: 'electron/preload.cjs' });
 
     const bridge = exposed.timedProfileUnlock;
-    assert.deepEqual(Object.keys(bridge), ['status', 'configure', 'arm', 'consume', 'revoke', 'disable']);
+    assert.deepEqual(Object.keys(bridge), [
+        'status', 'configure', 'arm', 'consume', 'consumeSession', 'revoke', 'disable'
+    ]);
     await bridge.status(PROFILE_ID);
     await bridge.configure(PROFILE_ID, TIMED_UNLOCK_DURATIONS[0], VAULT_KEY);
     await bridge.arm(PROFILE_ID, VAULT_KEY);
     await bridge.consume(PROFILE_ID);
+    await bridge.consumeSession(PROFILE_ID);
     await bridge.revoke(PROFILE_ID);
     await bridge.disable(PROFILE_ID);
     assert.deepEqual(calls.map(({ channel, payload }) => [channel, payload.action]), [
@@ -217,6 +237,7 @@ test('the sandboxed preload exposes only the bounded timed-unlock verbs', async 
         ['grid:timed-profile-unlock', 'configure'],
         ['grid:timed-profile-unlock', 'arm'],
         ['grid:timed-profile-unlock', 'consume'],
+        ['grid:timed-profile-unlock', 'consume-session'],
         ['grid:timed-profile-unlock', 'revoke'],
         ['grid:timed-profile-unlock', 'disable']
     ]);
