@@ -516,15 +516,22 @@ export class ProfileManager {
         };
     }
 
-    async _tryTimedUnlock() {
-        const profileId = this.getLastUsedProfileId();
+    async trySessionTimedUnlock(profileId) {
+        return await this._tryTimedUnlock(profileId, { sessionOnly: true });
+    }
+
+    async _tryTimedUnlock(
+        profileId = this.getLastUsedProfileId(),
+        { sessionOnly = false } = {}
+    ) {
         const descriptor = this.index.profiles.find((profile) => profile.id === profileId);
         const bridge = globalThis.window?.gridDesktop?.timedProfileUnlock;
-        if (!descriptor || descriptor.guest || !bridge?.consume) return null;
+        const consume = sessionOnly ? bridge?.consumeSession : bridge?.consume;
+        if (!descriptor || descriptor.guest || typeof consume !== 'function') return null;
 
         let remembered;
         try {
-            remembered = await bridge.consume(profileId);
+            remembered = await consume.call(bridge, profileId);
         } catch (error) {
             console.warn('[Profiles] Timed unlock is unavailable:', error?.message || error);
             return null;
@@ -1004,10 +1011,11 @@ export class ProfileManager {
 
     async exitSession(action = 'switch') {
         await this.#vaultWriteQueue;
-        await this._revokeTimedUnlock();
+        if (action === 'lock') await this._revokeTimedUnlock({ allSession: true });
         if (globalThis.window?.grid?.shutdown) {
             await globalThis.window.grid.shutdown();
         }
+        if (action !== 'lock') await this._authorizeTimedUnlockSwitch();
         this._clearSession();
         this._navigateToPicker(action);
     }
@@ -1061,11 +1069,21 @@ export class ProfileManager {
         }
     }
 
-    async _revokeTimedUnlock({ disable = false } = {}) {
+    async _authorizeTimedUnlockSwitch() {
+        const profileId = this.session?.profileId;
+        const bridge = globalThis.window?.gridDesktop?.timedProfileUnlock;
+        if (!profileId || typeof bridge?.authorizeSwitch !== 'function') return false;
+        const result = await bridge.authorizeSwitch(profileId);
+        return result?.authorized === true;
+    }
+
+    async _revokeTimedUnlock({ disable = false, allSession = false } = {}) {
         const profileId = this.session?.profileId;
         const bridge = globalThis.window?.gridDesktop?.timedProfileUnlock;
         if (!profileId || !bridge) return false;
-        const operation = disable ? bridge.disable : bridge.revoke;
+        const operation = disable
+            ? bridge.disable
+            : allSession ? bridge.revokeSession : bridge.revoke;
         if (typeof operation !== 'function') return false;
         await operation.call(bridge, profileId);
         return true;

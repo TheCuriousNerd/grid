@@ -11,6 +11,7 @@ import {
 } from '../electron/timed-profile-unlock.js';
 
 const PROFILE_ID = '11111111-2222-4333-8444-555555555555';
+const SECOND_PROFILE_ID = 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee';
 const VAULT_KEY = Buffer.alloc(32, 0x42).toString('base64');
 
 class FakeSafeStorage {
@@ -73,6 +74,40 @@ test('timed unlock starts only after a clean quit and is consumed once', async (
     });
     assert.equal(await h.store.consume(PROFILE_ID), null,
         'consumption clears the on-disk credential before renderer activation');
+});
+
+test('profile switching can consume a configured key in the same process', async (t) => {
+    const h = makeStore(t);
+    await h.store.configure(PROFILE_ID, TIMED_UNLOCK_DURATIONS[1], VAULT_KEY);
+
+    assert.equal(await h.store.consumeSession(PROFILE_ID), null,
+        'arming alone does not make a window close look like a profile switch');
+    assert.equal(h.store.authorizeSwitch(PROFILE_ID), true);
+    assert.deepEqual(await h.store.consumeSession(PROFILE_ID), {
+        profileId: PROFILE_ID,
+        vaultKey: VAULT_KEY
+    });
+    assert.equal(await h.store.consumeSession(PROFILE_ID), null,
+        'the renderer must re-arm only after the switched profile activates');
+
+    await h.store.arm(PROFILE_ID, VAULT_KEY);
+    h.store.authorizeSwitch(PROFILE_ID);
+    assert.equal(h.store.revokeSessionCredentials(), true);
+    assert.equal(await h.store.consumeSession(PROFILE_ID), null,
+        'a renderer failure revokes every same-process credential');
+});
+
+test('locking revokes every profile authorized for same-process switching', async (t) => {
+    const h = makeStore(t);
+    const duration = TIMED_UNLOCK_DURATIONS[1];
+    await h.store.configure(PROFILE_ID, duration, VAULT_KEY);
+    h.store.authorizeSwitch(PROFILE_ID);
+    await h.store.configure(SECOND_PROFILE_ID, duration, VAULT_KEY);
+    h.store.authorizeSwitch(SECOND_PROFILE_ID);
+
+    assert.equal(h.store.revokeSessionCredentials(), true);
+    assert.equal(await h.store.consumeSession(PROFILE_ID), null);
+    assert.equal(await h.store.consumeSession(SECOND_PROFILE_ID), null);
 });
 
 test('a process restart discards an armed key that never reached clean quit', async (t) => {
@@ -205,19 +240,28 @@ test('the sandboxed preload exposes only the bounded timed-unlock verbs', async 
     vm.runInNewContext(preload, context, { filename: 'electron/preload.cjs' });
 
     const bridge = exposed.timedProfileUnlock;
-    assert.deepEqual(Object.keys(bridge), ['status', 'configure', 'arm', 'consume', 'revoke', 'disable']);
+    assert.deepEqual(Object.keys(bridge), [
+        'status', 'configure', 'arm', 'consume', 'consumeSession', 'authorizeSwitch',
+        'revoke', 'revokeSession', 'disable'
+    ]);
     await bridge.status(PROFILE_ID);
     await bridge.configure(PROFILE_ID, TIMED_UNLOCK_DURATIONS[0], VAULT_KEY);
     await bridge.arm(PROFILE_ID, VAULT_KEY);
     await bridge.consume(PROFILE_ID);
+    await bridge.consumeSession(PROFILE_ID);
+    await bridge.authorizeSwitch(PROFILE_ID);
     await bridge.revoke(PROFILE_ID);
+    await bridge.revokeSession();
     await bridge.disable(PROFILE_ID);
     assert.deepEqual(calls.map(({ channel, payload }) => [channel, payload.action]), [
         ['grid:timed-profile-unlock', 'status'],
         ['grid:timed-profile-unlock', 'configure'],
         ['grid:timed-profile-unlock', 'arm'],
         ['grid:timed-profile-unlock', 'consume'],
+        ['grid:timed-profile-unlock', 'consume-session'],
+        ['grid:timed-profile-unlock', 'authorize-switch'],
         ['grid:timed-profile-unlock', 'revoke'],
+        ['grid:timed-profile-unlock', 'revoke-session'],
         ['grid:timed-profile-unlock', 'disable']
     ]);
 });

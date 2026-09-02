@@ -246,9 +246,27 @@ contextBridge.exposeInMainWorld('gridDesktop', Object.freeze({
             });
         },
 
+        async consumeSession(profileId) {
+            return await ipcRenderer.invoke('grid:timed-profile-unlock', {
+                action: 'consume-session', profileId
+            });
+        },
+
+        async authorizeSwitch(profileId) {
+            return await ipcRenderer.invoke('grid:timed-profile-unlock', {
+                action: 'authorize-switch', profileId
+            });
+        },
+
         async revoke(profileId) {
             return await ipcRenderer.invoke('grid:timed-profile-unlock', {
                 action: 'revoke', profileId
+            });
+        },
+
+        async revokeSession() {
+            return await ipcRenderer.invoke('grid:timed-profile-unlock', {
+                action: 'revoke-session'
             });
         },
 

@@ -160,6 +160,7 @@ test('timed desktop unlock stores a derived vault key and reopens the full profi
     const transport = new MemoryTransport();
     let durationMs = 0;
     let remembered = null;
+    let switchEligible = false;
     let arms = 0;
     const bridge = {
         async status() {
@@ -180,6 +181,15 @@ test('timed desktop unlock stores a derived vault key and reopens the full profi
             const result = remembered;
             remembered = null;
             return result;
+        },
+        async consumeSession(profileId) {
+            if (!switchEligible) return null;
+            switchEligible = false;
+            return await this.consume(profileId);
+        },
+        async authorizeSwitch(profileId) {
+            switchEligible = remembered?.profileId === profileId;
+            return { authorized: switchEligible };
         },
         async revoke() { remembered = null; return { revoked: true }; },
         async disable() { durationMs = 0; remembered = null; return { disabled: true }; }
@@ -219,6 +229,12 @@ test('timed desktop unlock stores a derived vault key and reopens the full profi
     assert.equal(reopened.profile.name, 'Remembered');
     assert.equal(reopened.isGuest, false);
     assert.equal(arms, 1, 'a consumed key is re-armed only after successful vault activation');
+
+    await bridge.authorizeSwitch(created.profileId);
+    restarted._clearSession();
+    const switchedBack = await restarted.trySessionTimedUnlock(created.profileId);
+    assert.equal(switchedBack.profileId, created.profileId);
+    assert.equal(arms, 2, 'switching back re-arms the key after successful activation');
 });
 
 test('timed unlock configuration verifies the current password and explicit lock revokes it', async (t) => {
@@ -237,6 +253,7 @@ test('timed unlock configuration verifies the current password and explicit lock
                 },
                 arm: async () => ({ armed: false }),
                 revoke: async (profileId) => { revoked.push(profileId); },
+                revokeSession: async () => { revoked.push('all'); },
                 disable: async () => {}
             }
         },
@@ -271,8 +288,55 @@ test('timed unlock configuration verifies the current password and explicit lock
 
     await manager.setTimedUnlockDuration(15 * 60 * 1000, 'locked profile password');
     await manager.exitSession('lock');
-    assert.deepEqual(revoked, [session.profileId]);
+    assert.deepEqual(revoked, ['all']);
     assert.ok(assigned);
+});
+
+test('switching profiles preserves timed unlock while explicit lock revokes it', async (t) => {
+    const priorWindow = globalThis.window;
+    const revoked = [];
+    const prepared = [];
+    let assigned = null;
+    globalThis.window = {
+        gridDesktop: { timedProfileUnlock: {
+            arm: async () => ({ armed: true }),
+            authorizeSwitch: async (profileId) => {
+                prepared.push(profileId);
+                return { authorized: true };
+            },
+            revoke: async (profileId) => { revoked.push(profileId); },
+            revokeSession: async () => { revoked.push('all'); }
+        } },
+        grid: { shutdown: async () => {} }
+    };
+    t.after(() => {
+        if (priorWindow === undefined) delete globalThis.window;
+        else globalThis.window = priorWindow;
+    });
+    const manager = new ProfileManager({
+        transport: new MemoryTransport(),
+        storage: new MemoryStorage(),
+        kdf: TEST_KDF,
+        documentRef: null,
+        locationRef: {
+            search: '', href: 'http://localhost:312/',
+            assign(value) { assigned = value; }
+        },
+        historyRef: null
+    });
+    await manager._loadIndex();
+    const session = await manager.createProfile({
+        name: 'Switchable', password: 'switchable profile password'
+    });
+
+    await manager.exitSession('switch');
+    assert.deepEqual(revoked, []);
+    assert.deepEqual(prepared, [session.profileId]);
+    assert.ok(assigned);
+
+    await manager.unlockProfile(session.profileId, 'switchable profile password');
+    await manager.exitSession('lock');
+    assert.deepEqual(revoked, ['all']);
 });
 
 test('guest profile opens without a password and upgrades in place', async () => {
