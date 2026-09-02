@@ -5934,7 +5934,12 @@ test('Settings sections survive a core.ui reload and leave with their module', (
 
     const registry = new SettingsRegistry(grid);
     registry.init();
-    const section = { id: 'ext.demo:options', label: 'Demo', render: () => {} };
+    const section = {
+        id: 'ext.demo:options',
+        label: 'Demo',
+        data: true,
+        render: () => {}
+    };
     registry.registerSection(section, { owner: 'ext.demo' });
     assert.deepEqual(emitted.at(-1), {
         event: 'settings:sections-changed',
@@ -5948,6 +5953,8 @@ test('Settings sections survive a core.ui reload and leave with their module', (
     const reloaded = new SettingsRegistry(grid);
     reloaded.init(carried);
     assert.deepEqual(reloaded.listSummaries().map((entry) => entry.id), ['ext.demo:options']);
+    assert.equal(reloaded.listSummaries()[0].data, true,
+        'public summaries preserve the Data-page classification');
 
     // The owning module unloading takes its section with it.
     for (const listener of unloadListeners) listener({ id: 'ext.demo' });

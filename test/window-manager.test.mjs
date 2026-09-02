@@ -3791,6 +3791,7 @@ test('Cyberdeck Data omits Space Files and restores its legacy tab to Overview',
 
 test('Cyberdeck Data renders registered data sections as subtabs', (t) => {
     const { document, grid } = createHarness(t);
+    assert.equal(document.getElementById('cyberdeck-settings-styles'), null);
     let disposed = 0;
     const legacySection = {
         id: 'core.legacy:migrations',
@@ -3817,6 +3818,8 @@ test('Cyberdeck Data renders registered data sections as subtabs', (t) => {
     });
     document.body.appendChild(view);
 
+    assert.ok(document.getElementById('cyberdeck-settings-styles'),
+        'opening Data first installs the shared settings-section styles');
     const tabs = view.children[0].children;
     assert.deepEqual(tabs.map((tab) => tab.textContent),
         ['Overview', 'Previews', 'Storage Rules', 'Legacy Data']);
