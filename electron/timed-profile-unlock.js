@@ -79,6 +79,7 @@ export class TimedProfileUnlockStore {
         this.state = readState(filePath, fsModule);
         this.armedProfileId = null;
         this.sessionProfileIds = new Set();
+        this.switchEligibleProfileIds = new Set();
         // A sealed key with no clean-quit timestamps belongs to a process that
         // crashed or was killed after arming it. Remove that stale credential
         // at process start; only this process may carry an inactive key toward
@@ -135,6 +136,7 @@ export class TimedProfileUnlockStore {
             delete this.state.profiles[profileId];
             if (this.armedProfileId === profileId) this.armedProfileId = null;
             this.sessionProfileIds.delete(profileId);
+            this.switchEligibleProfileIds.delete(profileId);
             this._persist();
             return await this.status(profileId);
         }
@@ -178,8 +180,17 @@ export class TimedProfileUnlockStore {
 
     async consumeSession(profileId) {
         if (!validProfileId(profileId)) throw new Error('Invalid profile id');
-        if (!this.sessionProfileIds.has(profileId)) return null;
+        if (!this.sessionProfileIds.has(profileId) ||
+            !this.switchEligibleProfileIds.has(profileId)) return null;
         return await this._consumeCredential(profileId);
+    }
+
+    authorizeSwitch(profileId) {
+        if (!validProfileId(profileId)) return false;
+        const record = this.state.profiles[profileId];
+        if (!this.sessionProfileIds.has(profileId) || !record?.sealedKey) return false;
+        this.switchEligibleProfileIds.add(profileId);
+        return true;
     }
 
     async consume(profileId) {
@@ -230,6 +241,7 @@ export class TimedProfileUnlockStore {
         else this._clearCredential(profileId, false);
         if (this.armedProfileId === profileId) this.armedProfileId = null;
         this.sessionProfileIds.delete(profileId);
+        this.switchEligibleProfileIds.delete(profileId);
         this._persist();
         return true;
     }
@@ -257,6 +269,7 @@ export class TimedProfileUnlockStore {
         record.expiresAt = closedAt + record.durationMs;
         this.armedProfileId = null;
         this.sessionProfileIds.clear();
+        this.switchEligibleProfileIds.clear();
         this._persist();
         return true;
     }
@@ -269,6 +282,7 @@ export class TimedProfileUnlockStore {
         record.expiresAt = null;
         if (this.armedProfileId === profileId) this.armedProfileId = null;
         this.sessionProfileIds.delete(profileId);
+        this.switchEligibleProfileIds.delete(profileId);
         if (persist) this._persist();
     }
 
