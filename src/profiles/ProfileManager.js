@@ -516,15 +516,22 @@ export class ProfileManager {
         };
     }
 
-    async _tryTimedUnlock() {
-        const profileId = this.getLastUsedProfileId();
+    async trySessionTimedUnlock(profileId) {
+        return await this._tryTimedUnlock(profileId, { sessionOnly: true });
+    }
+
+    async _tryTimedUnlock(
+        profileId = this.getLastUsedProfileId(),
+        { sessionOnly = false } = {}
+    ) {
         const descriptor = this.index.profiles.find((profile) => profile.id === profileId);
         const bridge = globalThis.window?.gridDesktop?.timedProfileUnlock;
-        if (!descriptor || descriptor.guest || !bridge?.consume) return null;
+        const consume = sessionOnly ? bridge?.consumeSession : bridge?.consume;
+        if (!descriptor || descriptor.guest || typeof consume !== 'function') return null;
 
         let remembered;
         try {
-            remembered = await bridge.consume(profileId);
+            remembered = await consume.call(bridge, profileId);
         } catch (error) {
             console.warn('[Profiles] Timed unlock is unavailable:', error?.message || error);
             return null;
@@ -1004,7 +1011,7 @@ export class ProfileManager {
 
     async exitSession(action = 'switch') {
         await this.#vaultWriteQueue;
-        await this._revokeTimedUnlock();
+        if (action === 'lock') await this._revokeTimedUnlock();
         if (globalThis.window?.grid?.shutdown) {
             await globalThis.window.grid.shutdown();
         }

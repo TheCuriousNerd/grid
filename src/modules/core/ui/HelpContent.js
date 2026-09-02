@@ -1199,7 +1199,9 @@ const BUILT_IN_HELP_PAGES = [
             <p>The desktop app can use operating-system secure storage to remember the derived vault key for
             five minutes through a maximum of 24 hours after Grid fully quits. The timer starts at a clean quit;
             an expired window, crash, or backwards clock change requires the password. <strong>Lock
-            Profile</strong>, switching, and deletion revoke it immediately. During the window, anyone who can
+            Profile</strong> and deletion revoke it immediately. Switching profiles keeps the current desktop
+            session eligible, so you can switch back without another password unless you explicitly lock it.
+            During the window, anyone who can
             use your signed-in computer account can reopen the profile. Browser and standalone launches do not
             offer this option.</p>
             <h3>Backups and recovery</h3>

@@ -457,7 +457,14 @@ export class ProfileGate {
                     this._renderUnlock(profile);
                     return true;
                 })
-                : () => this._renderUnlock(profile);
+                : () => {
+                    this._syncDiscoverTarget({ profileId: profile.id });
+                    return this._run(button, status, 'Opening…', async () => {
+                        const session = await this.manager.trySessionTimedUnlock(profile.id);
+                        if (session) this._finish(session);
+                        else this._renderUnlock(profile);
+                    });
+                };
             list.appendChild(button);
         }
         this.panel.appendChild(list);
