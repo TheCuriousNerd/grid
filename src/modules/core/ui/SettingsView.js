@@ -1131,7 +1131,8 @@ function createSectionsPane(grid, sections, { notify = null, emptyText, emptyHin
 /** Settings contributed by installed modules, one section per registration. */
 export function createModuleSettingsPane(grid, { notify = null } = {}) {
     const registry = grid.modules.get('core.ui')?.settingsRegistry || null;
-    const sections = (registry?.listSections?.() || []).filter((section) => !section.system);
+    const sections = (registry?.listSections?.() || [])
+        .filter((section) => !section.system && !section.data);
     return createSectionsPane(grid, sections, {
         notify,
         emptyText: 'No installed module has added settings.',
@@ -1269,7 +1270,7 @@ function createSystemAboutPane() {
  * surfaces rather than the mixed-owner list in Module Settings, so the active
  * section gets a compact task header and its controls get the full pane width.
  */
-function createSystemSectionPane(grid, section, { notify = null } = {}) {
+export function createSystemSectionPane(grid, section, { notify = null } = {}) {
     const pane = document.createElement('div');
     pane.className = 'cyb-settings-pane cyb-system-section';
     const registry = grid.modules.get('core.ui')?.settingsRegistry || null;
