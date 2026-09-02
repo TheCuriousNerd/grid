@@ -137,6 +137,7 @@ function harness(t, {
                 getPeers: () => state.peers,
                 getPeerByPublicKey: (key) =>
                     state.peers.find((peer) => peer.publicKey === key) || null,
+                buildPeerContextMenu: () => ({ menuItems: [] }),
                 on() {},
                 off() {}
             }
@@ -167,7 +168,11 @@ function harness(t, {
                 }
             }
         } } : {}),
-        'core.ui': { api: { showNotification: (text) => calls.push(['notify', text]) } }
+        'core.ui': { api: {
+            showNotification: (text) => calls.push(['notify', text]),
+            showContextMenu: (x, y, items, context) =>
+                calls.push(['showContextMenu', x, y, items, context])
+        } }
     };
     const grid = { modules: { get: (id) => modules[id] || null } };
 
@@ -285,6 +290,32 @@ test('friend actions explain themselves on hover', (t) => {
     ]) {
         assert.match(root.button(label)?.title || '', description, `${label} has a useful tooltip`);
     }
+});
+
+test('More opens its menu where the action was clicked', (t) => {
+    const { open, calls } = harness(t, {
+        friends: [{ publicKey: 'friend-key', name: 'Bob', status: 'online' }]
+    });
+    const { root } = open();
+
+    root.button('More').onclick({ clientX: 0, clientY: 234 });
+
+    const menuCall = calls.find(([name]) => name === 'showContextMenu');
+    assert.deepEqual(menuCall?.slice(0, 3), ['showContextMenu', 0, 234]);
+});
+
+test('keyboard activation opens the More menu at the action button edge', (t) => {
+    const { open, calls } = harness(t, {
+        friends: [{ publicKey: 'friend-key', name: 'Bob', status: 'online' }]
+    });
+    const { root } = open();
+    const more = root.button('More');
+    more.getBoundingClientRect = () => ({ right: 456, bottom: 345 });
+
+    more.onclick({ clientX: 0, clientY: 0, currentTarget: more });
+
+    const menuCall = calls.find(([name]) => name === 'showContextMenu');
+    assert.deepEqual(menuCall?.slice(0, 3), ['showContextMenu', 456, 345]);
 });
 
 test('the voice action reflects call state and can cancel or end a call', async (t) => {

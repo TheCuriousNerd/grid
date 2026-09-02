@@ -397,7 +397,7 @@ export class FriendsWindow {
             ));
             actions.appendChild(this._buildAction(
                 'More',
-                () => this._showContext(friend, presence, name),
+                (event) => this._showContext(event, friend, presence, name),
                 '',
                 `Show more actions for ${name}`
             ));
@@ -862,7 +862,7 @@ export class FriendsWindow {
         this.ui?.api?.showNotification?.('Screen share request sent', 2500);
     }
 
-    _showContext(friend, presence, name) {
+    _showContext(event, friend, presence, name) {
         const network = this.network;
         const ui = this.ui;
         if (!ui?.api?.showContextMenu) return;
@@ -879,7 +879,13 @@ export class FriendsWindow {
                 action: () => this._removeFriend(friend, name)
             }
         );
-        ui.api.showContextMenu(window.innerWidth - 180, 150, menuItems, { friend, presence });
+        const rect = event?.currentTarget?.getBoundingClientRect?.();
+        const hasPointerPosition = Number.isFinite(event?.clientX)
+            && Number.isFinite(event?.clientY)
+            && (event.clientX !== 0 || event.clientY !== 0);
+        const x = hasPointerPosition ? event.clientX : rect?.right ?? 0;
+        const y = hasPointerPosition ? event.clientY : rect?.bottom ?? 0;
+        ui.api.showContextMenu(x, y, menuItems, { friend, presence });
     }
 
     _injectStyles() {
