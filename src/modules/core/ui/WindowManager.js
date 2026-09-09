@@ -1642,6 +1642,7 @@ export class WindowManager {
         if (!hit?.element) return false;
         const target = active?.target && isMove
             ? active.target
+            : hit.resizeEdge ? hit.win?.resizeHandles?.[hit.resizeEdge]
             : this._elementAtPlacedWindowPoint(
                 hit.element,
                 hit.localX,
@@ -1712,6 +1713,23 @@ export class WindowManager {
         return true;
     }
 
+    _exteriorResizeEdge(win, x, y, { width, height }) {
+        if (!win?.exteriorResize || win.preMaximize !== null) return null;
+        const gap = win.guestResizeClearance ? ELECTRON_GUEST_RESIZE_CLEARANCE : 0;
+        const strip = WINDOW_EDGE_RESIZE_HANDLE_SIZE;
+        const corner = WINDOW_CORNER_RESIZE_HANDLE_REACH;
+        if (y >= height + gap && y <= height + gap + corner) {
+            if (x >= -gap - corner && x <= -gap) return 'bottom-left';
+            if (x >= width + gap && x <= width + gap + corner) return 'bottom-right';
+        }
+        if (y >= 0 && y <= height) {
+            if (x >= -gap - strip && x <= -gap) return 'left';
+            if (x >= width + gap && x <= width + gap + strip) return 'right';
+        }
+        if (x >= 0 && x <= width && y >= height + gap && y <= height + gap + strip) return 'bottom';
+        return null;
+    }
+
     _hitTestPlacedWindowAtScreen(
         clientX,
         clientY,
@@ -1763,13 +1781,14 @@ export class WindowManager {
                 .add(this.placedWindowLocalOrigin);
             const localX = this.placedWindowLocalPoint.x + size.width / 2;
             const localY = size.height / 2 - this.placedWindowLocalPoint.y;
-            if (localX < 0 || localX > size.width || localY < 0 || localY > size.height) return;
+            const resizeEdge = this._exteriorResizeEdge(result.win, localX, localY, size);
+            if (!resizeEdge && (localX < 0 || localX > size.width || localY < 0 || localY > size.height)) return;
             this.placedWindowWorldPoint.copy(this.placedWindowLocalPoint).applyMatrix4(matrix);
             const distance = this.placedWindowRaycaster.ray.origin
                 .distanceTo(this.placedWindowWorldPoint);
             const previous = overlay ? nearestOverlay : nearest;
             if (!previous || distance < previous.distance) {
-                const hit = { ...result, localX, localY, distance };
+                const hit = { ...result, localX, localY, distance, resizeEdge };
                 if (overlay) nearestOverlay = hit;
                 else nearest = hit;
             }
@@ -2249,41 +2268,59 @@ export class WindowManager {
             minimizeBtn,
             closeBtn
         );
-        el.appendChild(header);
+        const exteriorResize = resizable && !contentPadding;
+        const frame = exteriorResize ? document.createElement('div') : el;
+        if (exteriorResize) {
+            frame.className = 'grid-window-frame';
+            frame.style.cssText = 'position:relative;overflow:hidden;flex:none;box-sizing:border-box;' +
+                'background:rgb(20,20,30);border:1px solid #444;border-radius:6px;' +
+                'box-shadow:0 4px 16px rgba(0,0,0,0.5);';
+            frame.style.width = '100%';
+            frame.style.height = '100%';
+            el.style.background = 'transparent';
+            el.style.border = 'none';
+            el.style.borderRadius = '0';
+            el.style.boxShadow = 'none';
+            el.appendChild(frame);
+        }
+        frame.appendChild(header);
 
         // Body: caller content goes here. flex + min-height:0 lets it shrink
         // below its content size, at which point overflow:auto kicks in.
         const body = document.createElement('div');
         body.className = 'grid-window-body';
-        // Resize grips must never overlap a content scrollbar. Native guests also
-        // need nine clear pixels beyond the grips before their surface begins.
-        // Keep this functional spacing independent of ordinary dialog padding.
-        const resizeFrame = resizable
+        // Flush panels resize from outside their visible frame. This keeps
+        // scrollbars unobstructed and native guests clear of the press targets
+        // without reserving a visible gutter inside the window.
+        el.dataset.gridWindowExteriorResize = String(exteriorResize);
+        el.dataset.gridWindowGuestClearance = String(exteriorResize && guestResizeClearance);
+        const resizeFrame = resizable && contentPadding
             ? `margin:0 ${WINDOW_EDGE_RESIZE_HANDLE_SIZE}px ${WINDOW_EDGE_RESIZE_HANDLE_SIZE}px;`
             : '';
-        const bodyPadding = contentPadding
-            ? `${WINDOW_BODY_VERTICAL_PADDING}px 12px`
-            : resizable && guestResizeClearance
-                ? `0 ${ELECTRON_GUEST_RESIZE_CLEARANCE}px ${ELECTRON_GUEST_RESIZE_CLEARANCE}px`
-                : '0';
+        const bodyPadding = contentPadding ? `${WINDOW_BODY_VERTICAL_PADDING}px 12px` : '0';
         body.style.cssText =
             `padding:${bodyPadding};${resizeFrame}` +
             'overflow:auto;flex:1 1 auto;min-height:0;';
         if (content) body.appendChild(content);
-        el.appendChild(body);
+        frame.appendChild(body);
 
         const resizeHandles = {};
         if (resizable) {
-            // Keep Chromium's familiar bottom-right native corner while adding
-            // full edge targets. CSS `resize` cannot expose the other edges.
-            el.style.resize = 'both';
-            el.style.overflow = 'hidden';
+            // The clipped frame retains the native corner in both desktop and
+            // CSS3D forms; exterior mouse grips are siblings, never content.
+            el.style.resize = exteriorResize ? 'none' : 'both';
+            el.style.overflow = exteriorResize ? 'visible' : 'hidden';
+            frame.style.resize = 'both';
+            frame.style.minWidth = `${minWidth}px`;
+            frame.style.minHeight = `${minHeight}px`;
             el.style.minWidth = `${minWidth}px`;
             el.style.minHeight = `${minHeight}px`;
             // The corner grip is appended last so that it, not an edge strip,
             // owns any pixel the two ever end up sharing.
-            for (const edge of ['left', 'right', 'bottom', 'bottom-left']) {
-                const corner = edge === 'bottom-left';
+            const edges = ['left', 'right', 'bottom', 'bottom-left'];
+            if (exteriorResize) edges.push('bottom-right');
+            for (const edge of edges) {
+                const corner = edge.startsWith('bottom-');
                 const handle = document.createElement('div');
                 handle.className = 'grid-window-resize-handle';
                 handle.dataset.edge = edge;
@@ -2291,7 +2328,7 @@ export class WindowManager {
                 handle.setAttribute(
                     'aria-label',
                     corner
-                        ? 'Resize window from bottom-left corner'
+                        ? `Resize window from ${edge} corner`
                         : `Resize window from ${edge} edge`
                 );
                 // A corner drives both axes at once, so it has no single
@@ -2305,8 +2342,8 @@ export class WindowManager {
         }
 
         const win = {
-            el, body, header, titleEl, title, resizable, kind, params,
-            minWidth, minHeight, resizeHandles,
+            el, frame, body, header, titleEl, title, resizable, kind, params,
+            minWidth, minHeight, resizeHandles, exteriorResize, guestResizeClearance,
             desktopWidth: width,
             desktopHeight: height || 200,
             placeable: isPlaceable,
@@ -2555,8 +2592,12 @@ export class WindowManager {
         // the hot-reload matrix. The guard is required — the fake DOM in
         // test/window-manager.test.mjs has no ResizeObserver.
         if (typeof ResizeObserver === 'function') {
-            win.resizeObserver = new ResizeObserver(() => this._onWindowElementResize(win));
+            win.resizeObserver = new ResizeObserver(() => {
+                this._syncNativeFrameSize(win);
+                this._onWindowElementResize(win);
+            });
             win.resizeObserver.observe(el);
+            if (frame !== el) win.resizeObserver.observe(frame);
         }
         // A back-reference from the content node to its own window, so content can
         // close itself or start a drag without the code that BUILT it having to
@@ -2566,6 +2607,25 @@ export class WindowManager {
         // the one case unable to act on its own window.
         if (content && typeof content === 'object') content._gridWindowHandle = win;
         return win;
+    }
+
+    _syncNativeFrameSize(win) {
+        const frame = win?.frame;
+        if (!win?.exteriorResize || !frame || !this.windows.has(win)) return;
+        // Chromium writes pixel dimensions on the element it natively resizes.
+        // Reflect those onto the placement host, then return the frame to fill
+        // sizing so custom edge drags, restores, and network sizes still work.
+        if (frame.style.width === '100%' && frame.style.height === '100%') return;
+        if (win.preMaximize === null) {
+            const width = finiteDimension(frame.offsetWidth, Number.parseFloat(frame.style.width));
+            const height = finiteDimension(frame.offsetHeight, Number.parseFloat(frame.style.height));
+            const maxWidth = Number.parseFloat(win.el.style.maxWidth) || window.innerWidth;
+            const maxHeight = Number.parseFloat(win.el.style.maxHeight) || window.innerHeight;
+            win.el.style.width = `${Math.round(THREE.MathUtils.clamp(width, win.minWidth, Math.max(win.minWidth, maxWidth)))}px`;
+            win.el.style.height = `${Math.round(THREE.MathUtils.clamp(height, win.minHeight, Math.max(win.minHeight, maxHeight)))}px`;
+        }
+        frame.style.width = '100%';
+        frame.style.height = '100%';
     }
 
     _placedWindowResizePoint(win, clientX, clientY) {
@@ -2642,11 +2702,12 @@ export class WindowManager {
         // A corner grip drives both axes; the edges each drive one. Which side
         // stays pinned is what separates a left drag from a right one.
         const horizontal = edge !== 'bottom';
-        const vertical = edge === 'bottom' || edge === 'bottom-left';
+        const vertical = edge === 'bottom' || edge.startsWith('bottom-');
         const pinsRightEdge = edge === 'left' || edge === 'bottom-left';
         const cursor = edge === 'bottom-left'
             ? 'nesw-resize'
-            : edge === 'bottom' ? 'ns-resize' : 'ew-resize';
+            : edge === 'bottom-right' ? 'nwse-resize'
+                : edge === 'bottom' ? 'ns-resize' : 'ew-resize';
 
         // A browser guest can steal all motion after the initial edge press.
         // A temporary top-level shield owns the rest of this one gesture in
@@ -2838,8 +2899,9 @@ export class WindowManager {
         if (win.el?.style) {
             win.el.style.resize = maximized
                 ? 'none'
-                : win.resizable ? 'both' : 'none';
+                : win.resizable && !win.exteriorResize ? 'both' : 'none';
         }
+        if (win.frame?.style) win.frame.style.resize = !maximized && win.resizable ? 'both' : 'none';
         setGridIcon(button, maximized ? 'windowRestore' : 'windowMaximize', { size: 13 });
         button.title = maximized ? 'Restore' : 'Maximize';
         button.setAttribute('aria-label', button.title);
@@ -2931,7 +2993,7 @@ export class WindowManager {
         // Rewrite the owned sheet when used so a hot-reloaded manager never
         // inherits stale window rules from an earlier generation.
         style.textContent = `
-            .grid-window { display: flex; flex-direction: column; }
+            .grid-window, .grid-window-frame { display: flex; flex-direction: column; }
             .grid-window[hidden] { display: none; }
             .grid-window-resize-handle {
                 position: absolute;
@@ -2982,10 +3044,51 @@ export class WindowManager {
                     0 ${WINDOW_CORNER_RESIZE_HANDLE_REACH}px
                 );
             }
+            .grid-window[data-grid-window-exterior-resize="true"] {
+                --resize-gap: 0px;
+            }
+            .grid-window[data-grid-window-guest-clearance="true"] {
+                --resize-gap: ${ELECTRON_GUEST_RESIZE_CLEARANCE}px;
+            }
+            .grid-window[data-grid-window-exterior-resize="true"] > .grid-window-frame > .grid-window-body {
+                border-radius: 0 0 5px 5px;
+            }
+            .grid-window[data-grid-window-exterior-resize="true"] > .grid-window-resize-handle[data-edge="left"] {
+                left: calc(-${WINDOW_EDGE_RESIZE_HANDLE_SIZE}px - var(--resize-gap));
+                top: 0;
+                bottom: 0;
+            }
+            .grid-window[data-grid-window-exterior-resize="true"] > .grid-window-resize-handle[data-edge="right"] {
+                right: calc(-${WINDOW_EDGE_RESIZE_HANDLE_SIZE}px - var(--resize-gap));
+                top: 0;
+                bottom: 0;
+            }
+            .grid-window[data-grid-window-exterior-resize="true"] > .grid-window-resize-handle[data-edge="bottom"] {
+                bottom: calc(-${WINDOW_EDGE_RESIZE_HANDLE_SIZE}px - var(--resize-gap));
+                left: 0;
+                right: 0;
+            }
+            .grid-window[data-grid-window-exterior-resize="true"] > .grid-window-resize-handle[data-edge="bottom-left"],
+            .grid-window[data-grid-window-exterior-resize="true"] > .grid-window-resize-handle[data-edge="bottom-right"] {
+                bottom: calc(-${WINDOW_CORNER_RESIZE_HANDLE_REACH}px - var(--resize-gap));
+                width: ${WINDOW_CORNER_RESIZE_HANDLE_REACH}px;
+                height: ${WINDOW_CORNER_RESIZE_HANDLE_REACH}px;
+                clip-path: none;
+            }
+            .grid-window[data-grid-window-exterior-resize="true"] > .grid-window-resize-handle[data-edge="bottom-left"] {
+                left: calc(-${WINDOW_CORNER_RESIZE_HANDLE_REACH}px - var(--resize-gap));
+            }
+            .grid-window[data-grid-window-exterior-resize="true"] > .grid-window-resize-handle[data-edge="bottom-right"] {
+                right: calc(-${WINDOW_CORNER_RESIZE_HANDLE_REACH}px - var(--resize-gap));
+                cursor: nwse-resize;
+            }
             .grid-window[data-grid-window-maximized="true"] > .grid-window-resize-handle {
                 pointer-events: none;
             }
-            .grid-window[data-grid-window-edge-to-edge="true"] {
+            .grid-window[data-grid-window-edge-to-edge="true"],
+            .grid-window[data-grid-window-edge-to-edge="true"] > .grid-window-body,
+            .grid-window[data-grid-window-edge-to-edge="true"] > .grid-window-frame,
+            .grid-window[data-grid-window-edge-to-edge="true"] > .grid-window-frame > .grid-window-body {
                 border-radius: 0 !important;
             }
             .grid-window-resize-shield,
@@ -4053,7 +4156,8 @@ export class WindowManager {
         win.el.style.transform = '';
         win.el.style.left = win.prev2D?.left || '120px';
         win.el.style.top = win.prev2D?.top || '120px';
-        win.el.style.resize = win.resizable ? 'both' : 'none';
+        win.el.style.resize = win.resizable && !win.exteriorResize ? 'both' : 'none';
+        if (win.frame?.style) win.frame.style.resize = win.resizable ? 'both' : 'none';
         win.el.style.zIndex = `${++this.zCounter}`;
         delete win.el.dataset.gridWindowPlacement;
         win.header.style.cursor = 'move';
