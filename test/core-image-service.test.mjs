@@ -292,3 +292,57 @@ test('turning off Developer Mode deactivates unsigned configured images', async 
     assert.equal(disabled.reloadRequired, true);
     assert.equal(service.bootSelection().source, 'bundled');
 });
+
+test('deletion protects selected and served images and removes unused files', async (t) => {
+    const dataDir = await tempData(t);
+    const service = createCoreImageService({ dataDir, shellVersion: '0.0.6', logger: quietLogger });
+    service.setDeveloperMode(true);
+    const image = artifact();
+    const id = image.manifest.imageId;
+    service.installArtifact(image);
+    assert.throws(() => service.remove('../outside'), /Invalid/);
+    service.activate(id);
+    assert.throws(() => service.remove(id), /pending/);
+    const boot = service.bootSelection();
+    service.confirmBoot({ imageId: id, bootToken: boot.bootToken });
+    assert.throws(() => service.remove(id), /active/);
+    service.useBundled();
+    assert.throws(() => service.remove(id), /Restart/);
+    const restarted = createCoreImageService({ dataDir, shellVersion: '0.0.6', logger: quietLogger });
+    assert.equal(restarted.getStatus().installed[0].deletionReason, null);
+    assert.equal(restarted.remove(id).deleted, true);
+    assert.equal(restarted.getStatus().installed.length, 0);
+    assert.equal(restarted.getStatus().lastKnownGoodImageId, null);
+    assert.throws(() => restarted.remove(id), /not installed/);
+    const again = createCoreImageService({ dataDir, shellVersion: '0.0.6', logger: quietLogger });
+    assert.equal(again.getStatus().installed.length, 0);
+});
+
+test('unreadable installed image directories remain visible and removable', async (t) => {
+    const dataDir = await tempData(t);
+    const service = createCoreImageService({ dataDir, shellVersion: '0.0.6', logger: quietLogger });
+    const imageId = `sha256-${'f'.repeat(64)}`;
+    const directory = path.join(service.root, 'images', imageId);
+    await fs.mkdir(directory, { recursive: true });
+    await fs.writeFile(path.join(directory, 'manifest.json'), '{malformed');
+
+    const installed = service.getStatus().installed;
+    assert.deepEqual(installed, [{
+        imageId,
+        version: 'Unreadable image',
+        commit: null,
+        channel: 'invalid',
+        createdAt: null,
+        requiresShell: null,
+        coreApi: null,
+        dataSchema: null,
+        signed: false,
+        signer: null,
+        invalid: true,
+        pending: false,
+        deletionReason: null,
+        active: false
+    }]);
+    assert.deepEqual(service.remove(imageId), { deleted: true, imageId });
+    assert.equal(service.getStatus().installed.length, 0);
+});
