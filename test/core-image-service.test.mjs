@@ -292,3 +292,28 @@ test('turning off Developer Mode deactivates unsigned configured images', async 
     assert.equal(disabled.reloadRequired, true);
     assert.equal(service.bootSelection().source, 'bundled');
 });
+
+test('deletion protects selected and served images and removes unused files', async (t) => {
+    const dataDir = await tempData(t);
+    const service = createCoreImageService({ dataDir, shellVersion: '0.0.6', logger: quietLogger });
+    service.setDeveloperMode(true);
+    const image = artifact();
+    const id = image.manifest.imageId;
+    service.installArtifact(image);
+    assert.throws(() => service.remove('../outside'), /Invalid/);
+    service.activate(id);
+    assert.throws(() => service.remove(id), /pending/);
+    const boot = service.bootSelection();
+    service.confirmBoot({ imageId: id, bootToken: boot.bootToken });
+    assert.throws(() => service.remove(id), /active/);
+    service.useBundled();
+    assert.throws(() => service.remove(id), /Restart/);
+    const restarted = createCoreImageService({ dataDir, shellVersion: '0.0.6', logger: quietLogger });
+    assert.equal(restarted.getStatus().installed[0].deletionReason, null);
+    assert.equal(restarted.remove(id).deleted, true);
+    assert.equal(restarted.getStatus().installed.length, 0);
+    assert.equal(restarted.getStatus().lastKnownGoodImageId, null);
+    assert.throws(() => restarted.remove(id), /not installed/);
+    const again = createCoreImageService({ dataDir, shellVersion: '0.0.6', logger: quietLogger });
+    assert.equal(again.getStatus().installed.length, 0);
+});
