@@ -2412,13 +2412,15 @@ export class NetworkManager {
         const spaces = this.grid.modules.get('core.spaces');
         const ui = this.ui?.api;
 
-        // Peers advertise their layer list via presence; fall back to probing
-        // the first few ids for peers that haven't reported one.
-        const presence = this.grid.modules.get('core.presence');
-        const advertised = presence?.api?.getPresence?.(publicKey)?.layers;
-        const layers = Array.isArray(advertised) && advertised.length > 0
-            ? advertised
-            : Array.from({ length: 5 }, (_, i) => ({ id: i, name: `Layer ${i}` }));
+        // Only the owner's signed, requester-filtered catalog supplies targets.
+        // Presence from older peers may include private layers; never use it or
+        // guess layer IDs when a catalog is empty or has not arrived yet.
+        spaces?.api?.refreshNetworkLayers?.();
+        const layers = (spaces?.api?.listNetworkLayers?.() || [])
+            .filter(layer => layer.ownerPublicKey === publicKey);
+        if (!layers.length) {
+            return [{ label: 'No accessible layers', disabled: true }];
+        }
 
         return layers.map(layer => {
             const layerName = layer.name || `Layer ${layer.id}`;

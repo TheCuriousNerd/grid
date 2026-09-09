@@ -435,10 +435,9 @@ export class PresenceManager {
      */
     _broadcastAppearance(network = this.grid.modules.get('core.network'), now = Date.now()) {
         if (!network || network.api.getConnectionStatus() !== 'connected') return;
-        // Advertise our layer list so peers can build dynamic "Enter Layer"
-        // menus. Recomputed here rather than at init so it does not depend on
-        // spaces having loaded before presence.
-        this.localPresence.layers = this._getLayerListSnapshot();
+        // Layer discovery belongs to Spaces' signed, per-recipient catalog.
+        // Clear legacy state too: hot reload can restore an old presence object.
+        delete this.localPresence.layers;
         this._appearanceDirty = false;
         this._lastAppearanceAt = now;
         network.api.broadcast({
@@ -486,14 +485,6 @@ export class PresenceManager {
         this.localPresence.gaze.pitch = scene.api?.getViewMode?.() === 'flatland'
             ? 0
             : scene.camera.rotation.x;
-    }
-
-    // Lean {id, name} list of our personal layers, broadcast with presence.
-    _getLayerListSnapshot() {
-        const spaces = this.grid.modules.get('core.spaces');
-        const layers = spaces?.api?.listLayers?.();
-        if (!Array.isArray(layers)) return [];
-        return layers.map(l => ({ id: l.id, name: l.name }));
     }
 
     _getActivitySnapshot() {
