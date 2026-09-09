@@ -173,6 +173,7 @@ export class PartyHUD {
 
         return {
             title: 'Party',
+            contentPadding: false,
             content: root,
             width: 420,
             height: 560,
@@ -740,7 +741,6 @@ export class PartyHUD {
         style.textContent = `
             .grid-window-body:has(> .party-window__root) {
                 overflow: hidden !important;
-                padding: 0 !important;
             }
 
             .party-window__root {

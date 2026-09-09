@@ -90,6 +90,23 @@ test('desktop share panel makes native-owner control and explicit selection visi
     assert.equal(panel.element.children[0].children[2].hidden, false);
 });
 
+test('desktop share notice dismisses after three seconds and cancels on teardown', (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const panel = buildDesktopSharePanel(fakeDocument());
+    const note = panel.element.children[1].children[2];
+    panel.setStream({});
+    assert.equal(note.hidden, false);
+    t.mock.timers.tick(2999);
+    assert.equal(note.hidden, false);
+    t.mock.timers.tick(1);
+    assert.equal(note.hidden, true);
+    panel.setStream({});
+    assert.equal(note.hidden, false);
+    panel.destroy();
+    t.mock.timers.tick(3000);
+    assert.equal(note.hidden, false, 'destroy cancels the pending DOM mutation');
+});
+
 test('desktop share panel treats picker cancellation as idle and reports live only with a stream', async () => {
     const doc = fakeDocument();
     const panel = buildDesktopSharePanel(doc, {

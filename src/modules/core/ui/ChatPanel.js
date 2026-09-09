@@ -492,6 +492,7 @@ export class ChatPanel {
         const root = this._buildContent();
         return {
             title: 'Chat',
+            contentPadding: false,
             content: root,
             width: 560,
             height: 440,
@@ -1287,7 +1288,7 @@ export class ChatPanel {
             .chat-toggle:hover{border-color:rgba(255,255,255,.34);transform:translateY(-1px)}
             .chat-unread,.chat-tab-unread{display:inline-grid;place-items:center;min-width:18px;height:18px;padding:0 4px;background:#ef4444;color:#fff;border-radius:999px;font-size:10px;font-weight:700;box-sizing:border-box}
             .chat-unread{position:absolute;top:-4px;right:-4px}.chat-unread[hidden]{display:none}
-            .chat-window-root{display:flex;flex-direction:column;position:relative;height:calc(100% + 20px);min-height:220px;margin:-10px -12px;background:rgba(11,14,21,.92);overflow:hidden}
+            .chat-window-root{display:flex;flex-direction:column;position:relative;height:100%;min-height:0;margin:0;background:rgba(11,14,21,.92);overflow:hidden}
             .chat-window-top{display:flex;align-items:center;gap:7px;flex:0 0 auto;min-height:39px;padding:0 8px;border-bottom:1px solid rgba(255,255,255,.1)}
             .chat-status-dot{width:8px;height:8px;flex:0 0 auto;border-radius:50%;background:#64748b}.chat-status-dot.connected{background:#4ade80;box-shadow:0 0 7px rgba(74,222,128,.5)}
             .chat-tabs{display:flex;align-items:stretch;gap:3px;min-width:0;flex:1;overflow-x:auto;scrollbar-width:thin}.chat-tab{display:flex;align-items:center;flex:0 0 auto;border-radius:6px 6px 0 0;background:rgba(255,255,255,.035);cursor:grab}.chat-tab:active{cursor:grabbing}.chat-tab.active{background:rgba(99,102,241,.2)}.chat-tab.dragging{opacity:.45}.chat-tab.drop-before{box-shadow:inset 3px 0 0 #818cf8}.chat-tab.drop-after{box-shadow:inset -3px 0 0 #818cf8}
