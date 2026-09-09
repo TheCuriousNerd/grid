@@ -38,6 +38,7 @@ import {
 import { ModuleEntity } from '../src/modules/core/ui/ModuleEntity.js';
 import { computeCodeIntegrity } from '../src/core/ModuleManager.js';
 import { MainMenu } from '../src/modules/core/ui/MainMenu.js';
+import { createPermissionsPane } from '../src/modules/core/ui/PermissionsSettings.js';
 import {
     createGeneralPane,
     createKeybindSection,
@@ -5228,13 +5229,13 @@ test('Cyberdeck Settings sub-tabs report the selection so a placed deck can rest
     });
     const tabs = view.querySelectorAll('.cyb-subtab');
     assert.deepEqual(tabs.map((tab) => tab.textContent),
-        ['General', 'Keybinds', 'Hardware', 'Widgets', 'Module Settings']);
+        ['General', 'Keybinds', 'Hardware', 'Permissions', 'Widgets', 'Module Settings']);
     assert.deepEqual(seen, ['general'], 'the default selection is reported once');
     assert.equal(tabs[0].getAttribute('aria-selected'), 'true');
 
-    tabs[3].dispatch('click');
+    tabs[4].dispatch('click');
     assert.deepEqual(seen, ['general', 'widgets']);
-    assert.equal(view.querySelectorAll('.cyb-subtab')[3].getAttribute('aria-selected'), 'true');
+    assert.equal(view.querySelectorAll('.cyb-subtab')[4].getAttribute('aria-selected'), 'true');
 
     // An unknown stored sub-tab falls back rather than rendering nothing.
     const restored = createSettingsView(harness.grid, { initialTab: 'nope' });
@@ -5247,6 +5248,58 @@ test('Cyberdeck Settings sub-tabs report the selection so a placed deck can rest
     });
     assert.equal(oldSound.querySelectorAll('.cyb-subtab')[2].getAttribute('aria-selected'), 'true');
     assert.deepEqual(migrated, ['hardware']);
+});
+
+test('Permissions reflects denied access, opens the selected pane, and cleans up focus refresh', async (t) => {
+    settingsHarness(t);
+    const listeners = new Map();
+    const opened = [];
+    let camera = 'denied';
+    const host = {
+        gridDesktop: { systemPermissions: {
+            status: async () => ({ supported: true, permissions: { camera } }),
+            open: async (id) => opened.push(id)
+        } },
+        addEventListener: (event, handler) => listeners.set(event, handler),
+        removeEventListener: (event, handler) => {
+            if (listeners.get(event) === handler) listeners.delete(event);
+        }
+    };
+    const pane = createPermissionsPane({ host });
+    await pane._ready;
+    const sections = pane.querySelectorAll('section');
+    assert.equal(sections[0].children[2].textContent, 'Check in System Settings');
+    assert.equal(sections[2].children[2].textContent, 'Not allowed');
+    await sections[2].children[3].dispatch('click');
+    assert.deepEqual(opened, ['camera']);
+    camera = 'granted';
+    await listeners.get('focus')();
+    assert.equal(sections[2].children[2].textContent, 'Allowed');
+    pane._dispose();
+    assert.equal(listeners.size, 0);
+});
+
+test('Permissions does not update a disposed pane after an asynchronous check', async (t) => {
+    settingsHarness(t);
+    let resolve;
+    const pane = createPermissionsPane({ host: { gridDesktop: { systemPermissions: {
+        status: () => new Promise((done) => { resolve = done; })
+    } } } });
+    pane._dispose();
+    resolve({ supported: true, permissions: { camera: 'granted' } });
+    await pane._ready;
+    assert.equal(pane.querySelectorAll('section')[2].children[2].textContent, 'Checking…');
+});
+
+test('Permissions explains browser limitations without enabling native shortcuts', async (t) => {
+    settingsHarness(t);
+    const pane = createPermissionsPane({ host: {} });
+    await pane._ready;
+    for (const section of pane.querySelectorAll('section')) {
+        assert.equal(section.children[3].disabled, true);
+        assert.equal(section.children[2].textContent, 'Unavailable in this environment');
+    }
+    pane._dispose();
 });
 
 // --- Settings → Keybinds and Settings → Sound ---
