@@ -1558,7 +1558,8 @@ export class ObjectsMenu {
         // before any individual row has been focused.
         list.tabIndex = 0;
         list.title = 'Click to select, Shift or Ctrl/Cmd click to extend, Ctrl/Cmd+A for all. '
-            + 'Drag on empty list space to box-select rows. Drop selected objects here to unparent them.';
+            + 'Drag from an unselected row or empty space to box-select. '
+            + 'Drag selected rows to parent or reorder. Drop selected objects here to unparent them.';
         list.addEventListener('dragover', (event) => {
             if (event.target?.closest?.('.objects-menu-row')) return;
             const entityIds = this._readDraggedEntityIds(event.dataTransfer);
@@ -1582,9 +1583,17 @@ export class ObjectsMenu {
             this._queueHierarchyDrop(entityIds, null);
         });
         list.addEventListener('pointerdown', (event) => {
-            if (event.button !== 0 || event.target?.closest?.('.objects-menu-row')) return;
+            // A completed box drag may produce a click; only the next press
+            // should restore ordinary row-click selection.
+            root._objectsMenuState.suppressSelectionClick = false;
+            // Touch pans belong to the scrolling list, including empty space.
+            // Starting a marquee here would compete with native scrolling.
+            if (event.pointerType === 'touch') return;
+            if (event.button !== 0 || event.target?.closest?.('button, input, select, textarea')) return;
+            const row = event.target?.closest?.('.objects-menu-row');
+            if (row && this._selectionMap().has(String(row.dataset.entityId))) return;
             list.focus?.();
-            this._startMarquee(event, list);
+            this._startMarquee(event, list, { clearOnClick: !row });
         });
         list.addEventListener('contextmenu', (event) => {
             if (event.target?.closest?.('.objects-menu-row')) return;
@@ -2755,6 +2764,7 @@ export class ObjectsMenu {
         if (selectable) {
             row.addEventListener('click', (event) => {
                 if (event.target?.closest?.('button')) return;
+                if (root._objectsMenuState.suppressSelectionClick) return;
                 this._handleRowSelection(entity, row, root, event);
             });
         }
@@ -2784,9 +2794,14 @@ export class ObjectsMenu {
         if (parentable) {
             row.draggable = true;
             row.title = 'Click to select; double-click to open Properties. '
-                + 'Drop near a row edge to reorder; drop in its center to parent; '
+                + 'Drag from an unselected row to box-select. '
+                + 'Drag selected rows: drop near a row edge to reorder; drop in its center to parent; '
                 + 'drop on empty space to unparent.';
             row.addEventListener('dragstart', (event) => {
+                if (this._listMarquee?.active) {
+                    event.preventDefault();
+                    return;
+                }
                 const entityIds = this._dragIdsForEntity(entity, root);
                 if (!entityIds.length) {
                     event.preventDefault();
@@ -3342,15 +3357,21 @@ export class ObjectsMenu {
                 className: 'objects-menu-marquee',
                 itemSelector: '.objects-menu-row',
                 idOf: (row) => row.dataset?.entityId ?? null,
-                onSelect: (ids) => this._setSelectedEntityIds(ids)
+                onSelect: (ids) => {
+                    for (const root of document.querySelectorAll('.objects-menu-root')) {
+                        if (root._objectsMenuState) root._objectsMenuState.suppressSelectionClick = true;
+                    }
+                    this._setSelectedEntityIds(ids);
+                }
             });
         }
         return this._listMarquee;
     }
 
-    _startMarquee(event, list) {
+    _startMarquee(event, list, { clearOnClick = true } = {}) {
         this._marquee().start(event, list, {
-            baseIds: [...this._selectionMap().keys()].map(String)
+            baseIds: [...this._selectionMap().keys()].map(String),
+            clearOnClick
         });
     }
 

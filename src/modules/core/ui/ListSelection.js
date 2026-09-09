@@ -132,7 +132,8 @@ export class ListMarquee {
 
     // `baseIds` is the selection a Ctrl/Cmd drag adds to; it is captured once
     // at press time so sweeping back and forth cannot compound it.
-    start(event, container, { baseIds = [], additive = null } = {}) {
+    // Row-origin gestures leave a stationary click to the row handler.
+    start(event, container, { baseIds = [], additive = null, clearOnClick = true } = {}) {
         if (!container) return;
         this.finish(null, { cancel: true });
         const rect = container.getBoundingClientRect?.() || {
@@ -145,6 +146,7 @@ export class ListMarquee {
             currentX: event?.clientX ?? 0,
             currentY: event?.clientY ?? 0,
             moved: false,
+            clearOnClick,
             additive: additive === null
                 ? !!(event?.metaKey || event?.ctrlKey || event?.shiftKey)
                 : !!additive,
@@ -156,7 +158,9 @@ export class ListMarquee {
         this._upHandler = (upEvent) => this.finish(upEvent);
         globalThis.window?.addEventListener?.('pointermove', this._moveHandler, true);
         globalThis.window?.addEventListener?.('pointerup', this._upHandler, true);
-        event?.preventDefault?.();
+        // A row owns its stationary click. Do not suppress the browser's
+        // compatibility mouse/click events before this becomes a drag.
+        if (clearOnClick) event?.preventDefault?.();
     }
 
     update(event) {
@@ -237,11 +241,11 @@ export class ListMarquee {
         // A press on empty space that never became a drag is a click that
         // clears the selection — unless it was modified, which means the user
         // is adding to the selection rather than starting over.
-        if (!cancel && !state.moved && !state.additive) {
+        if (!cancel && !state.moved && !state.additive && state.clearOnClick) {
             if (this.onEmptyClick) this.onEmptyClick();
             else this.onSelect([], { additive: false, baseIds: state.baseIds });
         }
-        event?.preventDefault?.();
+        if (state.moved || state.clearOnClick) event?.preventDefault?.();
     }
 
     destroy() {
