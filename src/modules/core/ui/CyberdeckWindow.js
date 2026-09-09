@@ -1054,6 +1054,7 @@ export class CyberdeckWindow {
         return {
             title: info.isSelf && privateTabs ? 'Cyberdeck' : `Profile — ${info.name}`,
             content: root,
+            contentPadding: false,
             // Closing the window is a terminal path that never re-renders, so
             // it is the only place a pane's own teardown can still run: the
             // Data view's polling and a pending Settings keybind capture both
@@ -4990,7 +4991,7 @@ export class CyberdeckWindow {
                 overflow-x: auto;
                 scrollbar-width: thin;
                 border-bottom: 1px solid rgba(255,255,255,0.1);
-                padding-bottom: 6px;
+                padding: 10px 12px 6px;
             }
             .cyb-tabs::-webkit-scrollbar { height: 4px; }
             .cyb-tabs::-webkit-scrollbar-thumb { background: #555; border-radius: 2px; }
@@ -5020,7 +5021,7 @@ export class CyberdeckWindow {
                 overflow-y: auto;
                 scrollbar-width: thin;
                 scrollbar-color: #555 transparent;
-                padding-right: 4px;
+                padding: 0 12px 10px;
             }
             .cyb-pane::-webkit-scrollbar { width: 5px; }
             .cyb-pane::-webkit-scrollbar-thumb { background: #555; border-radius: 3px; }

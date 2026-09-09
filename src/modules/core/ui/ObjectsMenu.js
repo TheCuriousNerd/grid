@@ -4,6 +4,7 @@ import {
     resolveAttachmentWorldMatrix
 } from '../components/builtins/ParentAttachmentComponent.js';
 import { SelectionBoxHelper } from './SelectionBoxHelper.js';
+import { enableTabStripWheelScroll } from './TabStripScroll.js';
 import { captureScrollOffsets, focusWithoutScrolling } from './ScrollPreservation.js';
 import {
     DEFAULT_SELECTION_HIGHLIGHT_COLOR,
@@ -704,37 +705,37 @@ export class ObjectsMenu {
                 height: 100%;
                 min-height: 0;
                 color: #e7e7ee;
+                font-size: 12px;
             }
             .objects-menu-tabs {
                 display: flex;
                 align-items: center;
-                gap: 4px;
+                gap: 2px;
+                padding: 5px 10px 0;
+                border-bottom: 1px solid #3a3a4a;
                 flex: 0 0 auto;
-                padding: 3px;
-                border: 1px solid rgba(255,255,255,0.09);
-                border-radius: 8px;
-                background: rgba(0,0,0,0.2);
+                overflow-x: auto;
+                scrollbar-width: thin;
+                scrollbar-color: #555 transparent;
             }
+            .objects-menu-tabs::-webkit-scrollbar { height: 4px; }
+            .objects-menu-tabs::-webkit-scrollbar-thumb { background: #555; border-radius: 2px; }
             .objects-menu-tab {
-                flex: 1 1 0;
-                min-width: 0;
-                height: 30px;
-                border: 0;
-                border-radius: 6px;
+                appearance: none;
                 background: transparent;
-                color: #9292a0;
+                color: #888;
+                border: 0;
+                flex: 0 0 auto;
+                white-space: nowrap;
+                border-bottom: 2px solid transparent;
+                font: inherit;
+                padding: 5px 9px 6px;
                 cursor: pointer;
-                font: 600 12px system-ui, sans-serif;
-                transition: color 120ms ease, background 120ms ease, box-shadow 120ms ease;
             }
-            .objects-menu-tab:hover {
-                color: #d8d8e0;
-                background: rgba(255,255,255,0.045);
-            }
+            .objects-menu-tab:hover { color: #ddd; }
             .objects-menu-tab[aria-selected="true"] {
                 color: #fff;
-                background: rgba(68,170,255,0.17);
-                box-shadow: inset 0 0 0 1px rgba(68,170,255,0.4);
+                border-bottom-color: #6366f1;
             }
             .objects-menu-tab:focus-visible {
                 outline: 2px solid rgba(68,170,255,0.72);
@@ -750,8 +751,7 @@ export class ObjectsMenu {
             .objects-menu-panel[hidden] { display: none; }
             .objects-menu-library {
                 overflow-y: auto;
-                margin: 0 -4px;
-                padding: 2px 4px 6px;
+                padding: 2px 12px 10px;
                 scrollbar-width: thin;
                 scrollbar-color: #555 transparent;
             }
@@ -896,6 +896,7 @@ export class ObjectsMenu {
                 align-items: center;
                 gap: 7px;
                 flex: 0 0 auto;
+                padding: 0 12px;
             }
             .objects-menu-search-wrap {
                 display: flex;
@@ -984,7 +985,7 @@ export class ObjectsMenu {
                 align-items: center;
                 gap: 8px;
                 min-height: 16px;
-                padding: 0 2px;
+                padding: 0 12px;
                 color: #858594;
                 font: 10px system-ui, sans-serif;
                 letter-spacing: 0.02em;
@@ -1001,8 +1002,8 @@ export class ObjectsMenu {
                 min-height: 100px;
                 overflow-y: auto;
                 position: relative;
-                margin: 0 -4px;
-                padding: 1px 4px 4px;
+                /* Keep empty lanes beside rows for starting marquee selection. */
+                padding: 1px 16px 10px;
                 scrollbar-width: thin;
                 scrollbar-color: #555 transparent;
                 outline: 0;
@@ -1418,6 +1419,7 @@ export class ObjectsMenu {
         const rootId = `objects-menu-${++this._rootSerial}`;
         const tabs = document.createElement('div');
         tabs.className = 'objects-menu-tabs';
+        enableTabStripWheelScroll(tabs);
         tabs.setAttribute('role', 'tablist');
         tabs.setAttribute('aria-label', 'Objects window sections');
 
@@ -1625,6 +1627,7 @@ export class ObjectsMenu {
         return {
             title: 'Objects',
             content: root,
+            contentPadding: false,
             width: 390,
             height: 460,
             minWidth: 320,
