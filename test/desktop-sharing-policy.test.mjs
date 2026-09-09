@@ -429,7 +429,7 @@ test('desktop selections are bounded and exact-owner/generation/descriptor capab
     });
     assert.ok(first);
     assert.deepEqual(Object.keys(first).sort(),
-        ['descriptor', 'mode', 'selectionId', 'source']);
+        ['descriptor', 'mode', 'selectionId', 'shareComputerAudio', 'source']);
     assert.deepEqual(first.source, { type: 'window', label: 'RustDesk session' });
     assert.equal(JSON.stringify(first).includes('window:rustdesk:0'), false,
         'public summaries never carry Electron source ids');

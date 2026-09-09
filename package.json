@@ -133,6 +133,7 @@
             "entitlementsInherit": "build/entitlements.mac.plist",
             "extendInfo": {
                 "NSLocalNetworkUsageDescription": "Grid uses your local network to discover and connect to nearby Grid peers for shared spaces, chat, and file transfers.",
+                "NSAudioCaptureUsageDescription": "Grid shares computer audio only when you enable Share computer audio and confirm a screen or window.",
                 "NSMicrophoneUsageDescription": "Grid uses the microphone for voice chat and when you allow a website to record audio.",
                 "NSCameraUsageDescription": "Grid uses the camera when you test it in Hardware settings or allow a website to use video."
             }
