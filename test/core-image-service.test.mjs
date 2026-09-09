@@ -317,3 +317,32 @@ test('deletion protects selected and served images and removes unused files', as
     const again = createCoreImageService({ dataDir, shellVersion: '0.0.6', logger: quietLogger });
     assert.equal(again.getStatus().installed.length, 0);
 });
+
+test('unreadable installed image directories remain visible and removable', async (t) => {
+    const dataDir = await tempData(t);
+    const service = createCoreImageService({ dataDir, shellVersion: '0.0.6', logger: quietLogger });
+    const imageId = `sha256-${'f'.repeat(64)}`;
+    const directory = path.join(service.root, 'images', imageId);
+    await fs.mkdir(directory, { recursive: true });
+    await fs.writeFile(path.join(directory, 'manifest.json'), '{malformed');
+
+    const installed = service.getStatus().installed;
+    assert.deepEqual(installed, [{
+        imageId,
+        version: 'Unreadable image',
+        commit: null,
+        channel: 'invalid',
+        createdAt: null,
+        requiresShell: null,
+        coreApi: null,
+        dataSchema: null,
+        signed: false,
+        signer: null,
+        invalid: true,
+        pending: false,
+        deletionReason: null,
+        active: false
+    }]);
+    assert.deepEqual(service.remove(imageId), { deleted: true, imageId });
+    assert.equal(service.getStatus().installed.length, 0);
+});

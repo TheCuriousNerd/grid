@@ -119,6 +119,7 @@ function manifestSummary(manifest, { pending = false, active = false, deletionRe
         dataSchema: manifest.dataSchema,
         signed: !!manifest.signature,
         signer: manifest.signature?.keyId || null,
+        invalid: false,
         pending,
         deletionReason,
         active
@@ -807,10 +808,24 @@ export function createCoreImageService({
                         active: state.activeImageId === entry.name
                     });
                 } catch {
-                    return null;
+                    return {
+                        imageId: entry.name,
+                        version: 'Unreadable image',
+                        commit: null,
+                        channel: 'invalid',
+                        createdAt: null,
+                        requiresShell: null,
+                        coreApi: null,
+                        dataSchema: null,
+                        signed: false,
+                        signer: null,
+                        invalid: true,
+                        pending: state.pendingImageId === entry.name,
+                        deletionReason: deletionReason(entry.name),
+                        active: state.activeImageId === entry.name
+                    };
                 }
             })
-            .filter(Boolean)
             .sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt)));
     };
 
