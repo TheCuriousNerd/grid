@@ -109,6 +109,9 @@ async function main() {
     await viteBuild({
         root: repoRoot,
         configFile: false,
+        // Images are mounted below an image-specific API URL. Worker assets
+        // must stay relative to their importing chunk, never the shell root.
+        base: './',
         publicDir: false,
         logLevel: 'info',
         build: {
