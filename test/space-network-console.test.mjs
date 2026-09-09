@@ -590,7 +590,10 @@ test('layer menu preserves the spaces failure notice and only announces complete
                     return { api: { showNotification: (message) => notifications.push(message) } };
                 }
                 if (id === 'core.spaces') {
-                    return { api: { enterUserLayer: async () => enterResult } };
+                    return { api: {
+                        enterUserLayer: async () => enterResult,
+                        listNetworkLayers: () => [{ ownerPublicKey: 'owner-key', id: 0, name: 'Home' }]
+                    } };
                 }
                 if (id === 'core.presence') {
                     return {
@@ -630,4 +633,32 @@ test('network clock falls back when its last valid sample is stale', () => {
     assert.equal(manager.getNetworkTime(5_000), 5_000);
     assert.equal(manager.getNetworkClockId(), null);
     assert.equal(manager.getClockDiagnostics().synchronized, false);
+});
+
+
+test('layer menu ignores legacy presence and never invents inaccessible targets', () => {
+    let layers = [];
+    let refreshes = 0;
+    const manager = new NetworkManager({ modules: { get(id) {
+        if (id === 'core.spaces') return { api: {
+            listNetworkLayers: () => layers,
+            refreshNetworkLayers: () => { refreshes++; }
+        } };
+        if (id === 'core.presence') return { api: {
+            getPresence: () => ({ layers: [{ id: 5, name: 'Private Lab' }] })
+        } };
+        return null;
+    } } });
+    assert.deepEqual(manager._buildEnterLayerSubmenu('owner'), [
+        { label: 'No accessible layers', disabled: true }
+    ]);
+    layers = [
+        { ownerPublicKey: 'owner', id: 8, name: 'Shared Gallery' },
+        { ownerPublicKey: 'other', id: 5, name: 'Other Owner' }
+    ];
+    assert.deepEqual(manager._buildEnterLayerSubmenu('owner').map(item => item.label),
+        ['Shared Gallery']);
+    layers = [];
+    assert.equal(manager._buildEnterLayerSubmenu('owner')[0].disabled, true);
+    assert.equal(refreshes, 3);
 });

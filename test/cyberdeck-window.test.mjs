@@ -3334,7 +3334,6 @@ function makePresenceSender(sent, statusRef = { value: 'connected' }) {
         speaking: false, audioLevel: 0.5555
     };
     manager._updateLocalPositionFromCamera = () => {};
-    manager._getLayerListSnapshot = () => [];
     return manager;
 }
 
@@ -4039,7 +4038,6 @@ test('presence broadcasts and remote avatars keep one normalized disc palette', 
         audioLevel: 0
     };
     sender._updateLocalPositionFromCamera = () => {};
-    sender._getLayerListSnapshot = () => [];
     sender._broadcastPresence();
     assert.deepEqual(broadcast.payload.avatarDisc, authoredDisc);
 
@@ -6560,4 +6558,16 @@ test('UI subtabs separate preferences, circle buttons, and panels and restore th
     restored._disposeSettingsView();
     general._dispose();
     ui._dispose();
+});
+
+test('presence broadcasts omit layer catalogs, including state restored by hot reload', () => {
+    const sent = [];
+    const manager = makePresenceSender(sent);
+    manager.localPresence.layers = [{ id: 5, name: 'Private Lab' }];
+    manager._broadcastPresence();
+    manager._markAppearanceChanged();
+    manager._broadcastPresence();
+    assert.equal(sent.length, 2);
+    for (const payload of sent) assert.equal(Object.hasOwn(payload, 'layers'), false);
+    assert.equal(Object.hasOwn(manager.localPresence, 'layers'), false);
 });
