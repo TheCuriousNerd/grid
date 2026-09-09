@@ -33,6 +33,7 @@ export class PartyHUD {
 
     constructor(grid) {
         this.grid = grid;
+        this._confirmationLifetime = new AbortController();
         this.windowManager = null;
         this.uiApi = null;
         this.widgetManager = null;
@@ -89,6 +90,7 @@ export class PartyHUD {
     }
 
     destroy() {
+        this._confirmationLifetime.abort();
         const input = this.grid.modules.get('core.input');
         if (input?.api && this._toggleHandler) {
             input.api.off('toggleParty', this._toggleHandler);
@@ -661,11 +663,17 @@ export class PartyHUD {
         this._renderAll();
     }
 
-    _leaveParty(capabilities) {
+    async _leaveParty(capabilities) {
+        const partyId = this.party?.getParty?.()?.id;
         const prompt = capabilities.isLeader
             ? 'Leave and dissolve this party for every member?'
             : 'Leave this party?';
-        if (!this._confirm(prompt)) return;
+        if (!await this._confirm(prompt, capabilities.isLeader ? 'Dissolve party' : 'Leave party')) return;
+        if (this.party?.getParty?.()?.id !== partyId ||
+            this.party?.getCapabilities?.().isLeader !== capabilities.isLeader) {
+            this._notify('The party changed. Review the action again.', 3000);
+            return;
+        }
         if (this.party?.leaveParty?.('left')) {
             this._notify(capabilities.isLeader ? 'Party dissolved' : 'You left the party', 2200);
         }
@@ -729,9 +737,12 @@ export class PartyHUD {
         this.uiApi?.showNotification?.(text, duration);
     }
 
-    _confirm(message) {
-        if (typeof globalThis.confirm !== 'function') return true;
-        return globalThis.confirm(message) === true;
+    async _confirm(message, confirmLabel = 'Leave party') {
+        const signal = this._confirmationLifetime.signal;
+        const confirmed = await this.grid.modules.get('core.ui')?.api?.confirm?.({
+            title: `${confirmLabel}?`, message, signal, confirmLabel
+        });
+        return confirmed === true && !signal.aborted;
     }
 
     _injectStyles() {

@@ -743,7 +743,7 @@ test('AI Dev syntax checks the reviewed workspace path and installs the exact ha
     assert.equal(instance.review.testOk, true);
 
     const previousWindow = globalThis.window;
-    globalThis.window = { confirm: () => true };
+    instance._confirmAction = async () => true;
     try {
         await instance._applyReview(false);
         await instance._applyReview(true);
@@ -833,7 +833,7 @@ test('AI Dev reports module:load vetoes without claiming a reviewed module loade
         _notify(message) { notifications.push(message); }
     });
     const previousWindow = globalThis.window;
-    globalThis.window = { confirm: () => true };
+    instance._confirmAction = async () => true;
     try {
         assert.equal(await instance._applyReview(false), null);
         assert.equal(await instance._applyReview(true), null);
@@ -991,12 +991,12 @@ test('AI Dev deletes one confirmed workspace file and protects managed guidance'
 
     const previousWindow = globalThis.window;
     try {
-        globalThis.window = { confirm: () => false };
+        instance._confirmAction = async () => false;
         assert.equal(await instance._deleteWorkspaceFile('assets/notes.txt'), false);
         assert.deepEqual(requests, [], 'a declined confirmation deletes nothing');
         assert.equal(refreshes, 0);
 
-        globalThis.window = { confirm: () => true };
+        instance._confirmAction = async () => true;
         assert.equal(await instance._deleteWorkspaceFile('AGENTS.md'), false);
         assert.equal(await instance._deleteWorkspaceFile('../authorized-profiles.json'), false);
         assert.deepEqual(requests, [], 'managed and out-of-sandbox paths never reach the server');
@@ -1051,11 +1051,11 @@ test('AI Dev workspace reset clears cached bytes, review, and pending attachment
 
     const previousWindow = globalThis.window;
     try {
-        globalThis.window = { confirm: () => false };
+        instance._confirmAction = async () => false;
         assert.equal(await instance._resetWorkspace(), false);
         assert.deepEqual(requests, [], 'a declined confirmation resets nothing');
 
-        globalThis.window = { confirm: () => true };
+        instance._confirmAction = async () => true;
         assert.equal(await instance._resetWorkspace(), true);
     } finally {
         if (previousWindow === undefined) delete globalThis.window;
@@ -1100,7 +1100,7 @@ test('AI Dev drops the composer chip of a deleted pending import', async () => {
     });
 
     const previousWindow = globalThis.window;
-    globalThis.window = { confirm: () => true };
+    instance._confirmAction = async () => true;
     try {
         assert.equal(await instance._deleteWorkspaceFile('import-pending-1-notes.txt'), true);
     } finally {
@@ -1135,7 +1135,7 @@ test('AI Dev refuses to reset the workspace while a file transfer is in flight',
     });
 
     const previousWindow = globalThis.window;
-    globalThis.window = { confirm: () => true };
+    instance._confirmAction = async () => true;
     try {
         // An upload that completes after the reset would write a fresh import
         // into the rebuilt sandbox and re-arm its tray.
@@ -1178,7 +1178,7 @@ test('AI Dev surfaces a failed workspace reset without discarding local state', 
     });
 
     const previousWindow = globalThis.window;
-    globalThis.window = { confirm: () => true };
+    instance._confirmAction = async () => true;
     try {
         assert.equal(await instance._resetWorkspace(), false);
     } finally {

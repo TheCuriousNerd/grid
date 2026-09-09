@@ -239,6 +239,7 @@ export class FileManager {
         this._destroyed = false;
         this._reloading = false;
         this._lifecycleAbort = new AbortController();
+        this._confirmationLifetime = new AbortController();
         this._recoveryControllers = new Set();
     }
 
@@ -513,6 +514,7 @@ export class FileManager {
 
     destroy({ reloading = false } = {}) {
         this._destroyed = true;
+        this._confirmationLifetime.abort();
         this._reloading = reloading === true;
         for (const controller of this._recoveryControllers) controller.abort();
         this._recoveryControllers.clear();
@@ -5976,8 +5978,7 @@ export class FileManager {
         if (usageCount) {
             lines.push('', `Used in ${usageCount} place${usageCount === 1 ? '' : 's'}:`);
             const labels = impact.flatMap((file) => file.usages.map((usage) => usage.label));
-            for (const label of labels.slice(0, 12)) lines.push(`• ${label}`);
-            if (labels.length > 12) lines.push(`• …and ${labels.length - 12} more`);
+            for (const label of labels) lines.push(`• ${label}`);
         } else {
             lines.push('', 'No Inventory item, space object, Prefab, or world save currently refers to it.');
         }
@@ -5987,11 +5988,20 @@ export class FileManager {
     async confirmFileDeletion(files, { scope = 'local' } = {}) {
         const impact = await this.inspectFileDeletion(files);
         if (!impact.length) return { confirmed: false, impact };
-        if (typeof globalThis.confirm !== 'function') return { confirmed: false, impact };
-        return {
-            confirmed: globalThis.confirm(this._fileDeletionPrompt(impact, scope)) === true,
-            impact
-        };
+        const confirmed = await this.grid.modules.get('core.ui')?.api?.confirm?.({
+            title: scope === 'inventory' ? 'Remove from Inventory?' : scope === 'missing' ? 'Remove missing files?' : 'Delete local files?',
+            message: this._fileDeletionPrompt(impact, scope),
+            confirmLabel: scope === 'local' ? 'Delete files' : 'Remove files',
+            signal: this._confirmationLifetime.signal
+        });
+        if (!confirmed || this._destroyed) return { confirmed: false, impact };
+        const currentImpact = await this.inspectFileDeletion(files);
+        if (this._destroyed || JSON.stringify(currentImpact) !== JSON.stringify(impact)) {
+            this.grid.modules.get('core.ui')?.api?.showNotification?.(
+                'File usage changed while confirmation was open. Review the deletion again.', 5000);
+            return { confirmed: false, impact: currentImpact };
+        }
+        return { confirmed: true, impact };
     }
 
     async deleteLocalFiles(files, { scope = 'local', confirmed = false } = {}) {

@@ -61,6 +61,43 @@ export default {
 };
 ```
 
+Use `core.ui.api.confirm` for an in-app confirmation instead of the browser's
+blocking `window.confirm`:
+
+```javascript
+const accepted = await grid.modules.get('core.ui')?.api?.confirm?.({
+  title: 'Delete saved item?',
+  message: 'This permanently removes the selected saved item.',
+  confirmLabel: 'Delete item',
+  signal: ctx.signal
+});
+if (!accepted || ctx.signal.aborted) return;
+// Recheck the target and relevant state before performing the action.
+```
+
+Confirmations use standard WindowManager chrome: they open in front, can be
+dragged by their title bar, and cannot be placed into the shared world.
+The promise resolves to `true` only after explicit confirmation. Cancel, Escape,
+an aborted signal, a replacement dialog, or a UI module unload resolves it to
+`false`. The action row stays at the bottom-right when the window grows, and
+small windows remain scrollable. Messages render as plain-text paragraphs.
+For structured content, pass `blocks` instead of the displayed message: an array
+of `{ type: 'paragraph' | 'code', text, label? }` entries. Code blocks use a
+monospace inset panel; optional labels appear above their text. All content is
+rendered as text, never HTML. For example:
+
+```javascript
+blocks: [
+  { type: 'paragraph', text: 'Delete this saved object?' },
+  { type: 'code', label: 'Red cube', text: 'core:cube\nobject-id' },
+  { type: 'paragraph', text: 'You can undo this action.' }
+]
+```
+
+Resolve the UI API live, pass the owning
+module or view's abort signal, and account for state changes while awaiting the
+dialog. This UI does not grant privileged Electron permissions.
+
 Install and manage a module from the in-world console:
 
 ```text

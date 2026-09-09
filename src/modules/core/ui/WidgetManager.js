@@ -136,6 +136,10 @@ export class WidgetManager {
             }
         };
         globalThis.window?.addEventListener?.('resize', this._onWindowResize);
+        this._onCirclePointerMove = (event) => this._revealCircleAtPointer(event);
+        document.addEventListener?.('mousemove', this._onCirclePointerMove, true);
+        this._onCircleWindowBlur = () => this._lowerCircularLayer();
+        globalThis.window?.addEventListener?.('blur', this._onCircleWindowBlur);
     }
 
     /**
@@ -207,6 +211,9 @@ export class WidgetManager {
 
     destroy() {
         this._destroyed = true;
+        document.removeEventListener?.('mousemove', this._onCirclePointerMove, true);
+        globalThis.window?.removeEventListener?.('blur', this._onCircleWindowBlur);
+        this._lowerCircularLayer();
         this._clearGroupDropTarget();
         this._clearGroupReorder({ restore: false });
         this._clearGroupDisplacements();
@@ -547,9 +554,15 @@ export class WidgetManager {
             this._showMovementMenu(handle, event.clientX, event.clientY);
         });
         el.addEventListener('mouseenter', () => this._openGroupFor(handle));
-        el.addEventListener('mouseleave', () => this._scheduleGroupClose(handle));
+        el.addEventListener('mouseleave', () => {
+            this._scheduleGroupClose(handle);
+            this._scheduleCircularLower();
+        });
         el.addEventListener('focusin', () => this._openGroupFor(handle));
-        el.addEventListener('focusout', () => this._scheduleGroupClose(handle));
+        el.addEventListener('focusout', () => {
+            this._scheduleGroupClose(handle);
+            this._scheduleCircularLower();
+        });
 
         this._mount(handle);
         if (handle.cornerSlot && !this.setCornerSlot(id, handle.cornerSlot, {
@@ -1585,7 +1598,59 @@ export class WidgetManager {
         }
     }
 
+    // Pointer geometry also finds a circle covered by a desktop window, where
+    // ordinary mouseenter cannot fire. Never intercept a pressed-button drag.
+    _revealCircleAtPointer(event) {
+        if (this._destroyed || event.buttons || this._dragState || this._groupReorderState) return;
+        const target = event.target;
+        if (!this.circularLayer?.contains?.(target) && !target?.closest?.('.grid-window')) {
+            this._scheduleCircularLower();
+            if (this._openGroupLead && !this._groupCloseTimer) this._scheduleGroupClose(this._openGroupLead);
+            return;
+        }
+        const hit = [...this.widgets.values()].reverse().find((widget) => {
+            if (!this._isCircularControl(widget) || !widget.visible || widget.el.hidden || widget.el.inert) return false;
+            const rect = widget.el.getBoundingClientRect();
+            if (!rect.width || !rect.height) return false;
+            const dx = (event.clientX - rect.left - rect.width / 2) / (rect.width / 2);
+            const dy = (event.clientY - rect.top - rect.height / 2) / (rect.height / 2);
+            return dx * dx + dy * dy <= 1;
+        });
+        // Other overlays (menus, pickers, etc.) keep their own interaction
+        // priority. Only reach through managed desktop windows.
+        if (hit && (hit.el.contains?.(target) || target?.closest?.('.grid-window'))) {
+            this._openGroupFor(hit);
+        } else {
+            this._scheduleCircularLower();
+            if (this._openGroupLead && !this._groupCloseTimer) this._scheduleGroupClose(this._openGroupLead);
+        }
+    }
+
+    _raiseCircularLayer(widget) {
+        if (!this.circularLayer || !this._isCircularControl(widget)) return;
+        clearTimeout(this._circleLowerTimer);
+        this._circleLowerTimer = null;
+        const windows = this.grid.modules.get('core.ui')?.windowManager;
+        let top = Math.max(9000, Number(windows?.zCounter) || 0);
+        for (const win of windows?.windows || []) {
+            top = Math.max(top, Number(win.el?.style?.zIndex) || 0);
+        }
+        this.circularLayer.style.zIndex = String(top + 1);
+    }
+
+    _scheduleCircularLower() {
+        if (this._circleLowerTimer || !this.circularLayer?.style.zIndex) return;
+        this._circleLowerTimer = setTimeout(() => this._lowerCircularLayer(), GROUP_CLOSE_DELAY);
+    }
+
+    _lowerCircularLayer() {
+        clearTimeout(this._circleLowerTimer);
+        this._circleLowerTimer = null;
+        if (this.circularLayer) this.circularLayer.style.zIndex = '';
+    }
+
     _openGroupFor(widget) {
+        this._raiseCircularLayer(widget);
         const presentation = this._groupPresentation(widget);
         const { root, lead, members } = presentation;
         if (!root || !lead || !members.length) return;
@@ -2198,8 +2263,8 @@ export class WidgetManager {
             this.circularRegions
         );
         // Panel widgets retain their established above-window layer. Circular
-        // launchers use a separate sibling context immediately below desktop
-        // windows so they cannot punch through an overlapping 2D surface.
+        // launchers rest below desktop windows; pointer/focus interaction raises
+        // their layer temporarily so covered controls and expanded fans remain usable.
         document.body.appendChild(this.circularLayer);
         document.body.appendChild(this.layer);
     }

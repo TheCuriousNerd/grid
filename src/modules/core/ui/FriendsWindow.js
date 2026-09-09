@@ -48,6 +48,7 @@ export class FriendsWindow {
 
     constructor(grid) {
         this.grid = grid;
+        this._confirmationLifetime = new AbortController();
         this.windowManager = null;
         // Root element -> the params object WindowManager holds for its window,
         // so a re-render triggered from outside can still record tab changes.
@@ -104,6 +105,7 @@ export class FriendsWindow {
     }
 
     destroy() {
+        this._confirmationLifetime.abort();
         this._cancelQueuedRender();
         const input = this.grid.modules.get('core.input');
         if (input?.api && this._toggleHandler) {
@@ -724,9 +726,9 @@ export class FriendsWindow {
     }
 
     async _removeFriend(friend, name) {
-        if (!this._confirm(
+        if (!await this._confirm(
             `Are you sure you want to remove ${name} as a friend? ` +
-            'You will need to send a new friend request to reconnect.'
+            'You will need to send a new friend request to reconnect.', 'Remove friend'
         )) return;
 
         // The row is also the only visible hang-up control. Resolve and end
@@ -747,21 +749,20 @@ export class FriendsWindow {
         this._renderAll();
     }
 
-    _blockUser(publicKey, name) {
-        if (!this._confirm(
-            `Block ${name}? They are removed from your friends and cannot reach you.`
+    async _blockUser(publicKey, name) {
+        if (!await this._confirm(
+            `Block ${name}? They are removed from your friends and cannot reach you.`, 'Block user'
         )) return;
         this.users?.api?.blockUser?.(publicKey);
         this._renderAll();
     }
 
-    // Removing and blocking cannot be undone from the other side's view, so
-    // they ask first — same mechanism object deletion uses. Where there is no
-    // dialog at all (headless), the action proceeds rather than silently
-    // doing nothing.
-    _confirm(message) {
-        if (typeof globalThis.confirm !== 'function') return true;
-        return globalThis.confirm(message) === true;
+    async _confirm(message, confirmLabel = 'Confirm') {
+        const signal = this._confirmationLifetime.signal;
+        const confirmed = await this.grid.modules.get('core.ui')?.api?.confirm?.({
+            title: confirmLabel === 'Block user' ? 'Block user?' : 'Remove friend?', message, signal, confirmLabel
+        });
+        return confirmed === true && !signal.aborted;
     }
 
     _joinFriend(friend, presence) {
