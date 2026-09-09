@@ -159,6 +159,7 @@ test('host routes install, activate, serve, and confirm a developer core image',
 
     const status = await request(started.port, '/api/core-images/status', { origin });
     assert.equal(status.status, 200, status.body);
+    assert.equal(JSON.parse(status.body).capabilities.deleteInstalledImage, true);
     assert.equal(JSON.parse(status.body).activeImageId, artifact.manifest.imageId);
 });
 

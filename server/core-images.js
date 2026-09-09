@@ -843,6 +843,7 @@ export function createCoreImageService({
             coreApi: CORE_IMAGE_API_VERSION,
             dataSchema: CORE_IMAGE_DATA_SCHEMA,
             developerMode: state.developerMode,
+            capabilities: { deleteInstalledImage: true },
             configured,
             activeImageId: state.activeImageId,
             pendingImageId: state.pendingImageId,
