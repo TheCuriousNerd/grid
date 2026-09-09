@@ -17,8 +17,8 @@
 
 import { isLoopbackHostname } from './browser-urls.js';
 
-// Electron 43 exposes desktop-capture loopback audio only on Windows. Keep the
-// platform decision pure so the main-process picker and its tests cannot drift.
+// Browsed websites currently receive loopback only on Windows. Screen Share
+// has a separate cross-platform opt-in policy in desktop-audio.js.
 export function supportsBrowsedDisplayLoopback(platform = process.platform) {
     return platform === 'win32';
 }
