@@ -6538,6 +6538,12 @@ test('UI subtabs separate preferences, circle buttons, and panels and restore th
     ] });
     const seen = [];
     const view = createSettingsView(harness.grid, { initialTab: 'widgets', onTabChange: (id) => seen.push(id) });
+    assert.equal(seen.at(-1), 'ui:all');
+    assert.deepEqual(
+        view.querySelectorAll('.cyb-widget-visibility-toggle').map((box) => box.dataset.widgetId).sort(),
+        ['circle', 'panel']
+    );
+    view.querySelectorAll('button').find((button) => button.textContent === 'Circle Buttons').dispatch('click');
     assert.equal(seen.at(-1), 'ui:circles');
     assert.deepEqual(view.querySelectorAll('.cyb-widget-visibility-toggle').map((box) => box.dataset.widgetId), ['circle']);
     view.querySelectorAll('button').find((button) => button.textContent === 'Panels').dispatch('click');

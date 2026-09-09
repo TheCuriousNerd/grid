@@ -459,6 +459,7 @@ export default {
         const updateDeleteButton = () => {
             const selected = installedImages.find((image) => image.imageId === imageSelect.value);
             deleteCoreButton.disabled = !selected || !!selected.deletionReason;
+            activateCoreButton.disabled = !selected || selected.invalid === true;
             deleteCoreButton.title = selected?.deletionReason || 'Delete this installed core image from this machine';
             deleteHint.textContent = selected?.deletionReason || '';
             deleteHint.hidden = !selected?.deletionReason;
@@ -492,9 +493,14 @@ export default {
                 for (const image of snapshot.installed || []) {
                     const option = document.createElement('option');
                     option.value = image.imageId;
-                    const trust = image.signed ? `signed: ${image.signer}` : 'unsigned';
-                    const state = image.pending ? 'pending' : image.active ? 'active' : 'installed';
-                    option.textContent = `${image.version} · ${image.channel} · ${trust} · ${state}`;
+                    option.title = image.imageId;
+                    if (image.invalid) {
+                        option.textContent = `Unreadable image · ${image.imageId.slice(0, 15)}… · removable`;
+                    } else {
+                        const trust = image.signed ? `signed: ${image.signer}` : 'unsigned';
+                        const state = image.pending ? 'pending' : image.active ? 'active' : 'installed';
+                        option.textContent = `${image.version} · ${image.channel} · ${trust} · ${state}`;
+                    }
                     imageSelect.appendChild(option);
                 }
                 if (prior && [...imageSelect.options].some((option) => option.value === prior)) {
@@ -503,9 +509,8 @@ export default {
                     imageSelect.value = snapshot.pendingImageId || snapshot.activeImageId;
                 }
                 installedImages = snapshot.installed || [];
-                updateDeleteButton();
                 imageSelect.disabled = imageSelect.options.length === 0;
-                activateCoreButton.disabled = imageSelect.disabled;
+                updateDeleteButton();
                 bundledCoreButton.disabled = snapshot.unsupported === true ||
                     (!snapshot.pendingImageId && !snapshot.activeImageId &&
                         globalThis.gridCoreRuntime?.source !== 'overlay');

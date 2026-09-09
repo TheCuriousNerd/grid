@@ -111,8 +111,8 @@ export function createSettingsView(grid, {
     // and report the canonical id so the next persistence pass migrates it.
     const normalizeTab = (id) => id === 'sound'
         ? 'hardware'
-        : id === 'widgets' ? 'ui:circles'
-            : ['ui:general', 'ui:circles', 'ui:panels'].includes(id) ? id
+        : id === 'widgets' ? 'ui:all'
+            : ['ui:general', 'ui:all', 'ui:circles', 'ui:panels'].includes(id) ? id
                 : (SETTINGS_TABS.some(([tabId]) => tabId === id) ? id : 'general');
     let current = normalizeTab(initialTab);
     let pane = null;
@@ -949,7 +949,12 @@ export function createUIPane(grid, { notify = null, initialTab = 'general', onTa
     strip.setAttribute('aria-label', 'UI settings');
     const body = document.createElement('div');
     body.style.paddingTop = '12px';
-    const tabs = [['general', 'General'], ['circles', 'Circle Buttons'], ['panels', 'Panels']];
+    const tabs = [
+        ['general', 'General'],
+        ['all', 'All Widgets'],
+        ['circles', 'Circle Buttons'],
+        ['panels', 'Panels']
+    ];
     const buttons = new Map();
     let pane;
     const render = (id) => {
@@ -976,8 +981,8 @@ export function createUIPane(grid, { notify = null, initialTab = 'general', onTa
             if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return;
             event.preventDefault();
             const index = tabs.findIndex(([key]) => key === id);
-            const next = event.key === 'Home' ? 0 : event.key === 'End' ? 2
-                : (index + (event.key === 'ArrowRight' ? 1 : -1) + 3) % 3;
+            const next = event.key === 'Home' ? 0 : event.key === 'End' ? tabs.length - 1
+                : (index + (event.key === 'ArrowRight' ? 1 : -1) + tabs.length) % tabs.length;
             render(tabs[next][0]);
             buttons.get(tabs[next][0]).focus();
         });
@@ -997,7 +1002,8 @@ export function createWidgetsPane(grid, { category = null } = {}) {
 
     const ui = grid.modules.get('core.ui')?.api;
     const widgets = (ui?.listWidgets?.() || []).filter((widget) => widget.configurable
-        && (!category || (category === 'circles' ? widget.circular : !widget.circular)));
+        && (!category || category === 'all'
+            || (category === 'circles' ? widget.circular : !widget.circular)));
 
     const addRow = (section, widget, lead = null) => {
         const description = lead
