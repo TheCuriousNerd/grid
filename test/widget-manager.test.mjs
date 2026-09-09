@@ -1262,3 +1262,17 @@ test('opening a circle group raises the whole fan and moving to its members keep
     manager._lowerCircularLayer();
     assert.equal(manager.circularLayer.style.zIndex, '');
 });
+
+test('pointer movement outside circles and managed windows skips all widget hit-testing', (t) => {
+    const harness = createHarness(t);
+    const manager = initManager(harness);
+    const originalValues = manager.widgets.values;
+    manager.widgets.values = () => assert.fail('Unrelated pointer movement must not iterate widgets');
+    try {
+        manager.circularLayer.style.zIndex = '9501';
+        manager._revealCircleAtPointer({ buttons: 0, clientX: 200, clientY: 200, target: { closest: () => null } });
+        assert.ok(manager._circleLowerTimer, 'leaving still schedules restoration of the resting layer');
+    } finally {
+        manager.widgets.values = originalValues;
+    }
+});
