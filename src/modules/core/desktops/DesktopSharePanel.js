@@ -12,6 +12,7 @@ const buttonStyle = [
 export function buildDesktopSharePanel(doc = globalThis.document, {
     mode = 'all',
     rustDesk = false,
+    audioSupported = false,
     onChooseSource = null,
     onToggleSharing = null,
     onOpenRustDesk = null
@@ -75,7 +76,7 @@ export function buildDesktopSharePanel(doc = globalThis.document, {
     const emptyDetail = doc.createElement('span');
     emptyDetail.textContent = rustDesk
         ? 'Open RustDesk, then explicitly choose its window. Grid never reads RustDesk credentials.'
-        : 'The source stays local. Only its live pixels are sent to authorized colocated viewers.';
+        : 'The source stays local. Its live video and any explicitly enabled computer audio are sent to authorized colocated viewers.';
     empty.append(emptyTitle, emptyDetail);
 
     const ownerNote = doc.createElement('div');
@@ -85,7 +86,17 @@ export function buildDesktopSharePanel(doc = globalThis.document, {
         'color:#aab7c5;font:11px system-ui,sans-serif;text-align:center;pointer-events:none;';
 
     stage.append(video, empty, ownerNote);
-    container.append(bar, stage);
+    const audioLabel = doc.createElement('label');
+    audioLabel.style.cssText = 'padding:6px 10px;font:12px system-ui,sans-serif;';
+    const audio = doc.createElement('input');
+    audio.type = 'checkbox';
+    audio.disabled = !audioSupported;
+    const audioText = doc.createElement('span');
+    audioText.textContent = audioSupported
+        ? ' Share computer audio (including other apps). Applies when choosing a source.'
+        : ' Computer audio sharing is unavailable on this platform.';
+    audioLabel.append(audio, audioText);
+    container.append(bar, audioLabel, stage);
 
     let sharing = true;
     let hasStream = false;
@@ -121,7 +132,7 @@ export function buildDesktopSharePanel(doc = globalThis.document, {
         pause.disabled = true;
         choose.textContent = 'Choosing…';
         try {
-            const selected = await onChooseSource(mode);
+            const selected = await onChooseSource(mode, audioSupported && audio.checked === true);
             if (selected?.selected === false
                 && selected.cancelled !== true
                 && selected.reason !== 'cancelled') {
@@ -177,6 +188,15 @@ export function buildDesktopSharePanel(doc = globalThis.document, {
         element: container,
         video,
         chooseSource,
+        setAudioSupport(supported) {
+            if (destroyed) return;
+            audioSupported = supported === true;
+            audio.disabled = !audioSupported;
+            if (!audioSupported) audio.checked = false;
+            audioText.textContent = audioSupported
+                ? ' Share computer audio (including other apps). Applies when choosing a source.'
+                : ' Computer audio sharing is unavailable on this platform.';
+        },
         setSource(next = null) {
             if (destroyed) return;
             const name = typeof next?.name === 'string' && next.name
@@ -184,6 +204,7 @@ export function buildDesktopSharePanel(doc = globalThis.document, {
                 : 'No source selected';
             source.textContent = name;
             source.title = name;
+            audio.checked = next?.shareComputerAudio === true;
             choose.textContent = name === 'No source selected' ? 'Choose source' : 'Change source';
             if (name === 'No source selected') {
                 empty.style.display = 'flex';

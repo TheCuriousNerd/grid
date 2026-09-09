@@ -53,7 +53,9 @@ function registerHarness({
     chooseSource = async ({ sources: choices }) => choices[0] || null,
     excludeSource = null,
     pipeWirePortal = false,
-    getSources = null
+    getSources = null,
+    platform = 'linux',
+    systemVersion = '26.6.2'
 } = {}) {
     const ipcMain = fakeIpcMain();
     const owner = { isDestroyed: () => false };
@@ -97,6 +99,8 @@ function registerHarness({
         auth: (event) => event.owner === owner ? owner : null,
         generation: () => ownerGeneration,
         broker,
+        platform,
+        systemVersion,
         excludeSource,
         pipeWirePortal,
         createSelectionId: () => `selection_${String(++id).padStart(16, '0')}`
@@ -149,25 +153,48 @@ test('desktop IPC picker defaults to Cancel and distinguishes cancel from unavai
     unavailable.registration.dispose();
 });
 
-test('desktop IPC fails closed before enumeration on a detected PipeWire portal session', async () => {
-    const harness = registerHarness({ pipeWirePortal: true });
-    const choose = harness.ipcMain.handlers.get(DESKTOP_SHARING_IPC.choose);
-    const prepare = harness.ipcMain.handlers.get(DESKTOP_SHARING_IPC.prepare);
-    assert.deepEqual(await choose(harness.event, {
-        descriptor: DESCRIPTOR,
-        mode: 'all'
-    }), {
-        selected: false,
-        cancelled: false,
-        reason: 'unsupported',
-        message: 'Linux PipeWire sharing needs Grid’s dedicated portal flow'
+for (const kind of ['window', 'screen']) {
+    test(`PipeWire ${kind} source is confirmed once and never re-enumerated`, async () => {
+        const nativeSource = source(`${kind}:portal:0`, 'Portal selection');
+        const h = registerHarness({ pipeWirePortal: true, sources: [nativeSource] });
+        const selected = await h.ipcMain.handlers.get(DESKTOP_SHARING_IPC.choose)(h.event, {
+            descriptor: DESCRIPTOR, mode: 'screen', shareComputerAudio: true
+        });
+        assert.equal(selected.selected, true);
+        assert.equal(selected.portal, true);
+        assert.equal(h.picker.calls[0].shareComputerAudio, true);
+        assert.equal(h.desktopCapturer.calls.length, 1);
+        assert.deepEqual(h.desktopCapturer.calls[0].types, ['screen', 'window']);
+        const prepare = h.ipcMain.handlers.get(DESKTOP_SHARING_IPC.prepare);
+        assert.equal((await prepare(h.event, {
+            descriptor: DESCRIPTOR, selectionId: selected.selectionId
+        })).prepared, true);
+        assert.equal(h.desktopCapturer.calls.length, 1);
+        assert.deepEqual(await h.broker.prepareCalls[0].resolve(), { video: nativeSource, audio: 'loopback' });
+        assert.equal(await h.broker.prepareCalls[0].resolve(), null);
+        assert.deepEqual(await prepare(h.event, {
+            descriptor: DESCRIPTOR, selectionId: selected.selectionId
+        }), { prepared: false });
+        assert.equal(h.desktopCapturer.calls.length, 1);
+        h.registration.dispose();
     });
-    assert.equal(harness.desktopCapturer.calls.length, 0);
-    assert.deepEqual(await prepare(harness.event, {
-        descriptor: DESCRIPTOR,
-        selectionId: 'selection_1234567890'
-    }), { prepared: false, reason: 'unsupported' });
-    harness.registration.dispose();
+}
+
+test('portal cancellation and generation changes cannot mint capture grants', async () => {
+    for (const stale of [false, true]) {
+        let h;
+        h = registerHarness({ pipeWirePortal: true, chooseSource: async ({ sources }) => {
+            if (stale) { h.setGeneration(4); return sources[0]; }
+            return null;
+        }});
+        const result = await h.ipcMain.handlers.get(DESKTOP_SHARING_IPC.choose)(h.event, {
+            descriptor: DESCRIPTOR, shareComputerAudio: true
+        });
+        assert.equal(result.selected, false);
+        assert.equal(h.registration.selections.size, 0);
+        assert.equal(h.broker.prepareCalls.length, 0);
+        assert.equal(h.desktopCapturer.calls.length, 1);
+    }
 });
 
 test('desktop IPC keeps source ids in main and fences prepare/release to the exact capability', async () => {
@@ -204,7 +231,7 @@ test('desktop IPC keeps source ids in main and fences prepare/release to the exa
     assert.deepEqual(await prepare(harness.event, {
         descriptor: DESCRIPTOR,
         selectionId: selected.selectionId
-    }), { prepared: true });
+    }), { prepared: true, shareComputerAudio: false });
     assert.equal(harness.desktopCapturer.calls.length, 3,
         'selection and prepare both re-enumerate the source for liveness');
     assert.strictEqual(
@@ -258,7 +285,7 @@ test('window selections authorize one capture and then require a fresh choice', 
     assert.deepEqual(await prepare(harness.event, {
         descriptor: DESCRIPTOR,
         selectionId: selected.selectionId
-    }), { prepared: true });
+    }), { prepared: true, shareComputerAudio: false });
     assert.equal((await current(harness.event, {
         descriptor: DESCRIPTOR
     })).selectionId, selected.selectionId,
@@ -574,6 +601,7 @@ test('desktop preload release requires and forwards an exact selection id', asyn
                 }
             };
         },
+        process: { platform: 'win32' },
         window: { addEventListener() {} },
         document: { addEventListener() {} },
         setTimeout,
@@ -602,6 +630,7 @@ test('every desktop-sharing IPC verb rejects an unauthorized sender', async () =
     const harness = registerHarness();
     const unauthorized = fakeEvent({ isDestroyed: () => false });
     const calls = [
+        [DESKTOP_SHARING_IPC.capabilities, { descriptor: DESCRIPTOR }],
         [DESKTOP_SHARING_IPC.choose, { descriptor: DESCRIPTOR, mode: 'window' }],
         [DESKTOP_SHARING_IPC.cancelPicker, { descriptor: DESCRIPTOR }],
         [DESKTOP_SHARING_IPC.current, { descriptor: DESCRIPTOR }],
@@ -622,4 +651,37 @@ test('every desktop-sharing IPC verb rejects an unauthorized sender', async () =
         );
     }
     harness.registration.dispose();
+});
+
+for (const platform of ['win32', 'darwin', 'linux']) {
+    for (const requested of [false, true]) {
+        test(`desktop audio grant requires opt-in and supported platform: ${platform}/${requested}`, async () => {
+            const h = registerHarness({ platform });
+            const selected = await h.ipcMain.handlers.get(DESKTOP_SHARING_IPC.choose)(h.event, {
+                descriptor: DESCRIPTOR, mode: 'window', shareComputerAudio: requested
+            });
+            const expected = requested;
+            assert.equal(selected.shareComputerAudio, expected);
+            assert.equal(h.picker.calls[0].shareComputerAudio, expected);
+            const prepared = await h.ipcMain.handlers.get(DESKTOP_SHARING_IPC.prepare)(h.event, {
+                descriptor: DESCRIPTOR, selectionId: selected.selectionId,
+                shareComputerAudio: true // Cannot escalate a video-only selection.
+            });
+            assert.equal(prepared.shareComputerAudio, expected);
+            const grant = await h.broker.prepareCalls[0].resolve();
+            assert.equal(grant.audio, expected ? 'loopback' : undefined);
+            assert.equal(await h.broker.prepareCalls[0].resolve(), null);
+        });
+    }
+}
+
+test('older macOS cannot request audio but can still select video', async () => {
+    const h = registerHarness({ platform: 'darwin', systemVersion: '12.7.6' });
+    assert.deepEqual(await h.ipcMain.handlers.get(DESKTOP_SHARING_IPC.capabilities)(h.event, {
+        descriptor: DESCRIPTOR
+    }), { audioSupported: false });
+    const choose = h.ipcMain.handlers.get(DESKTOP_SHARING_IPC.choose);
+    assert.equal((await choose(h.event, { descriptor: DESCRIPTOR, shareComputerAudio: true })).reason, 'audio-unsupported');
+    assert.equal(h.desktopCapturer.calls.length, 0);
+    assert.equal((await choose(h.event, { descriptor: DESCRIPTOR })).selected, true);
 });
