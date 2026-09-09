@@ -1,13 +1,14 @@
 /**
  * SettingsView - the Cyberdeck's Settings tab.
  *
- * Five sub-tabs behind one serializable id, mirroring the Data tab's shell in
+ * Six sub-tabs behind one serializable id, mirroring the Data tab's shell in
  * FileDataView:
  *   general  — core preferences plus the machine-wide Mobile access switch
  *              (controls, visual effects, selection colors, placement,
  *              inventory, deletion, startup space)
  *   keybinds — the key layout, one row per action
  *   hardware — controllers/peripherals, sound devices, voice, and camera testing
+ *   permissions — operating-system permission status and settings shortcuts
  *   widgets  — visibility and placement for managed screen widgets
  *   modules  — settings contributed by installed modules through
  *              core.ui's registerSettingsSection (sections flagged
@@ -24,6 +25,7 @@
 
 import { formatKeyName } from './HelpContent.js';
 import { createHardwarePane } from './SoundSettings.js';
+import { createPermissionsPane } from './PermissionsSettings.js';
 import { appendIconLabel, isGridIconToken, renderIconValue, setGridIcon } from './icons/GridIcon.js';
 import { enableTabStripWheelScroll } from './TabStripScroll.js';
 import {
@@ -77,6 +79,7 @@ const SETTINGS_TABS = [
     ['general', 'General'],
     ['keybinds', 'Keybinds'],
     ['hardware', 'Hardware'],
+    ['permissions', 'Permissions'],
     ['widgets', 'Widgets'],
     ['modules', 'Module Settings']
 ];
@@ -135,6 +138,7 @@ export function createSettingsView(grid, {
         body.innerHTML = '';
         pane = current === 'keybinds' ? createKeybindsPane(grid, { notify, onCaptureChange })
             : current === 'hardware' ? createHardwarePane(grid, { notify })
+                : current === 'permissions' ? createPermissionsPane()
                 : current === 'widgets' ? createWidgetsPane(grid)
                     : current === 'modules' ? createModuleSettingsPane(grid, { notify })
                         : createGeneralPane(grid, { notify });
