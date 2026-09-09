@@ -814,7 +814,8 @@ const BUILT_IN_HELP_PAGES = [
             type icon, so you can find whatever is making noise without walking the space. Turn the meters off
             under <strong>View → Show media playback</strong>.</p>
             <p>Click a row to select it, use <kbd>Cmd</kbd>/<kbd>Ctrl</kbd>-click to toggle rows, use
-            <kbd>Shift</kbd>-click for a range, or drag over rows to marquee-select.
+            <kbd>Shift</kbd>-click for a range, or drag from an unselected row or empty list space to box-select.
+            Hold <kbd>Shift</kbd>, <kbd>Ctrl</kbd>, or <kbd>Cmd</kbd> while box-selecting to add to the selection.
             <kbd>Ctrl</kbd>/<kbd>Cmd</kbd>+<kbd>A</kbd> selects everything the current filter lists and
             <kbd>Ctrl</kbd>/<kbd>Cmd</kbd>+<kbd>Shift</kbd>+<kbd>A</kbd> deselects; both are also in the
             right-click menu on empty list space. Objects you may not modify stay out of a range or a
