@@ -2138,7 +2138,7 @@ export class WindowManager {
     create({
         title = 'Window', content = null, x = 120, y = 120, width = 260,
         height = null, resizable = true, minWidth = 180, minHeight = 80,
-        contentPadding = true,
+        contentPadding = true, guestResizeClearance = false,
         kind = null, params = null, placeable = true, privatePlacement = false,
         onDispose = null, onPlacementChange = null, onVisibilityChange = null,
         refresh = null, setTab = null
@@ -2255,13 +2255,19 @@ export class WindowManager {
         // below its content size, at which point overflow:auto kicks in.
         const body = document.createElement('div');
         body.className = 'grid-window-body';
-        // Padded dialogs reserve space for the resize frame. Panels with their
-        // own chrome fill the body; resize targets remain on the window edge.
-        const resizeFrame = resizable && contentPadding
+        // Resize grips must never overlap a content scrollbar. Native guests also
+        // need nine clear pixels beyond the grips before their surface begins.
+        // Keep this functional spacing independent of ordinary dialog padding.
+        const resizeFrame = resizable
             ? `margin:0 ${WINDOW_EDGE_RESIZE_HANDLE_SIZE}px ${WINDOW_EDGE_RESIZE_HANDLE_SIZE}px;`
             : '';
+        const bodyPadding = contentPadding
+            ? `${WINDOW_BODY_VERTICAL_PADDING}px 12px`
+            : resizable && guestResizeClearance
+                ? `0 ${ELECTRON_GUEST_RESIZE_CLEARANCE}px ${ELECTRON_GUEST_RESIZE_CLEARANCE}px`
+                : '0';
         body.style.cssText =
-            `padding:${contentPadding ? `${WINDOW_BODY_VERTICAL_PADDING}px 12px` : '0'};${resizeFrame}` +
+            `padding:${bodyPadding};${resizeFrame}` +
             'overflow:auto;flex:1 1 auto;min-height:0;';
         if (content) body.appendChild(content);
         el.appendChild(body);

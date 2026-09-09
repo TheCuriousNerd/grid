@@ -2719,3 +2719,21 @@ test('shared browser signaling rebinds to a replacement network module', () => {
     manager.destroy();
     assert.equal(second.listeners.size, 0);
 });
+
+
+test('only native browser guests request extra resize clearance', (t) => {
+    const previousDesktop = globalThis.gridDesktop;
+    const previousContents = browserModule.panelContents;
+    t.after(() => {
+        if (previousDesktop === undefined) delete globalThis.gridDesktop;
+        else globalThis.gridDesktop = previousDesktop;
+        browserModule.panelContents = previousContents;
+    });
+    browserModule.panelContents = new Set();
+    delete globalThis.gridDesktop;
+    assert.equal(browserModule._windowOptions({}).guestResizeClearance, false);
+    globalThis.gridDesktop = { browserPanel: { mount() {} } };
+    assert.equal(browserModule._windowOptions({}).guestResizeClearance, true);
+    assert.equal(browserModule._sharedWindowOptions({}, DESCRIPTOR, { owner: true }).guestResizeClearance, true);
+    assert.equal(browserModule._sharedWindowOptions({}, DESCRIPTOR, { owner: false }).guestResizeClearance, false);
+});

@@ -535,6 +535,19 @@ test('managed window creation clamps click-positioned panels to the viewport', (
     assert.equal(win.el.style.top, '220px');
 });
 
+test('flush panels keep scrollbar gutters and native guests keep resize clearance', (t) => {
+    const { manager } = createHarness(t);
+    const panel = manager.create({ contentPadding: false });
+    assert.match(panel.body.style.cssText, /padding:0;margin:0 7px 7px;/,
+        'resize handles occupy their own strip outside the scrollport');
+    const guest = manager.create({ contentPadding: false, guestResizeClearance: true });
+    assert.match(guest.body.style.cssText, /padding:0 9px 9px;margin:0 7px 7px;/,
+        'native guests have nine additional pixels beyond each resize strip');
+    const fixed = manager.create({ contentPadding: false, guestResizeClearance: true, resizable: false });
+    assert.match(fixed.body.style.cssText, /padding:0;overflow:/,
+        'fixed windows do not need resize clearance');
+});
+
 test('managed windows resize from their left, right, and bottom edges and bottom-left corner', (t) => {
     const { document, manager } = createHarness(t);
     const listeners = new Map();
