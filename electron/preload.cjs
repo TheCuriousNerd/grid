@@ -218,6 +218,10 @@ function findPanelHost(hostId) {
 }
 
 contextBridge.exposeInMainWorld('gridDesktop', Object.freeze({
+    systemPermissions: Object.freeze({
+        status: () => ipcRenderer.invoke('grid:system-permissions-status'),
+        open: (id) => ipcRenderer.invoke('grid:system-permissions-open', id)
+    }),
     // Profile timed unlock. Main owns OS secure storage and validates the
     // calling top-level Grid window; the renderer never receives a filesystem
     // path or a general encryption primitive.
