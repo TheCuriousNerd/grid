@@ -3948,6 +3948,33 @@ test('sort direction is directly toggleable from the Objects toolbar', (t) => {
         'Sort direction unavailable for manual order');
 });
 
+test('Objects tab strip scrolls overflowing tabs with the wheel and marks placed-window routing', (t) => {
+    const harness = createHarness(t);
+    const root = harness.menu._buildOptions().content;
+    const strip = root.querySelector('.objects-menu-tabs');
+    assert.equal(strip.getAttribute('data-grid-tab-strip'), 'true');
+    strip.clientWidth = 100;
+    strip.scrollWidth = 240;
+    strip.scrollLeft = 0;
+    let consumed = 0;
+    const wheel = {
+        deltaY: 60,
+        preventDefault() { consumed++; },
+        stopPropagation() {}
+    };
+    strip.dispatch('wheel', wheel);
+    assert.equal(strip.scrollLeft, 60);
+    assert.equal(consumed, 1);
+
+    strip.scrollLeft = 140;
+    strip.dispatch('wheel', wheel);
+    assert.equal(consumed, 1, 'wheel falls through at the end of the strip');
+    strip.scrollWidth = 100;
+    strip.scrollLeft = 0;
+    strip.dispatch('wheel', wheel);
+    assert.equal(consumed, 1, 'fitting tabs do not consume the wheel');
+});
+
 test('Objects window separates the hierarchy and spawn library into accessible tabs', (t) => {
     const harness = createHarness(t);
     const root = harness.menu._buildOptions().content;

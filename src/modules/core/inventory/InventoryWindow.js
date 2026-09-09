@@ -259,6 +259,7 @@ export class InventoryWindow {
         return {
             title: 'Inventory',
             content: this._buildContent(params?.tab),
+            contentPadding: false,
             width: 340,
             height: 400,
             minWidth: 260,
@@ -434,7 +435,7 @@ export class InventoryWindow {
         style.id = 'grid-inventory-styles';
         style.textContent = `
             .ginv-root { display:flex; flex-direction:column; min-height:180px;
-                height:calc(100% + 20px); margin:-10px -12px; font-size:12px; }
+                height:100%; font-size:12px; }
             .ginv-tabs { display:flex; align-items:center; gap:2px; padding:5px 10px 0;
                 border-bottom:1px solid #3a3a4a; flex:0 0 auto; overflow-x:auto;
                 scrollbar-width:thin; scrollbar-color:#555 transparent; }
@@ -1135,7 +1136,9 @@ export class InventoryWindow {
 
         const newFolderBtn = document.createElement('button');
         newFolderBtn.className = 'ginv-btn';
-        newFolderBtn.textContent = '+ Folder';
+        newFolderBtn.type = 'button';
+        setGridIcon(newFolderBtn, 'folderAdd', { size: 17 });
+        newFolderBtn.setAttribute('aria-label', 'New folder');
         newFolderBtn.title = 'New folder';
         newFolderBtn.addEventListener('click', () => this._createFolder(root));
 

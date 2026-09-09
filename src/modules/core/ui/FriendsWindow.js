@@ -192,6 +192,7 @@ export class FriendsWindow {
         return {
             title: 'Friends',
             content: root,
+            contentPadding: false,
             width: 400,
             height: 500,
             minWidth: 280,
@@ -903,7 +904,7 @@ export class FriendsWindow {
             .friends-tabs {
                 display: flex;
                 gap: 4px;
-                padding-bottom: 8px;
+                padding: 10px 12px 8px;
                 border-bottom: 1px solid rgba(255,255,255,0.08);
                 flex: 0 0 auto;
                 overflow-x: auto;
@@ -935,7 +936,7 @@ export class FriendsWindow {
                 flex: 1 1 auto;
                 min-height: 0;
                 overflow-y: auto;
-                padding-top: 8px;
+                padding: 8px 12px 10px;
             }
             .friends-section-label {
                 font-size: 11px;
