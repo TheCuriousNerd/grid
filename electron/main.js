@@ -31,6 +31,7 @@ import {
     releaseBrowserPanelsForWindow,
     setupBrowserPanels
 } from './browser-panels.js';
+import { configureDesktopAudio } from './desktop-audio.js';
 import { registerDesktopSharingIpc } from './desktop-sharing.js';
 import { createDisplayCaptureBroker } from './display-capture.js';
 import { normalizeBrowserProfileScope } from './browser-partitions.js';
@@ -57,6 +58,8 @@ import { launchQueryParams, parseLaunchFlags, spendLaunchFlags } from './launch-
 import { setupRustDeskIntegration } from './rustdesk.js';
 import { TimedProfileUnlockStore } from './timed-profile-unlock.js';
 import { registerSystemPermissionsIpc } from './system-permissions.js';
+
+configureDesktopAudio(app);
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const releaseFeedConfig = (() => {
@@ -620,9 +623,7 @@ app.whenReady().then(async () => {
         auth: authorizedGridWindow,
         generation: gridWindowGeneration,
         broker: displayCaptureBroker,
-        // PipeWire's getSources call is itself a one-source portal picker.
-        // The macOS/Windows catalog + Grid confirmation + live recheck flow
-        // would prompt twice and cannot safely re-identify that portal source.
+        // PipeWire sources are single-use portal grants, never re-enumerated.
         pipeWirePortal,
         excludeSource: isGridOwnedWindowSource
     });

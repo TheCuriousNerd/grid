@@ -300,11 +300,15 @@ contextBridge.exposeInMainWorld('gridDesktop', Object.freeze({
     // the MediaStream remains in this trusted renderer.
     desktopShare: Object.freeze({
         available: true,
+        async capabilities(descriptor) {
+            return await ipcRenderer.invoke('grid:desktop-sharing-capabilities', { descriptor });
+        },
 
-        async choose(descriptor, mode = 'all') {
+        async choose(descriptor, mode = 'all', shareComputerAudio = false) {
             return await ipcRenderer.invoke('grid:desktop-sharing-choose', {
                 descriptor,
-                mode
+                mode,
+                shareComputerAudio: shareComputerAudio === true
             });
         },
 

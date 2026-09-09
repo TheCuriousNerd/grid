@@ -207,6 +207,37 @@ export function buildSharedBrowserViewer(
     let moveFrame = null;
     const listeners = [];
 
+    const mute = doc.createElement('button');
+    mute.type = 'button';
+    mute.textContent = 'Mute';
+    mute.setAttribute('aria-label', 'Mute shared audio');
+    const volume = doc.createElement('input');
+    volume.type = 'range';
+    volume.min = '0';
+    volume.max = '1';
+    volume.step = '0.05';
+    volume.value = '1';
+    volume.style.cssText = 'width:75px;';
+    volume.setAttribute('aria-label', 'Shared audio volume');
+    mute.hidden = volume.hidden = true;
+    banner.append(mute, volume);
+    listeners.push(addListener(mute, 'click', (event) => {
+        event.stopPropagation?.();
+        video.muted = !video.muted;
+        mute.textContent = video.muted ? 'Unmute' : 'Mute';
+        mute.setAttribute('aria-label', video.muted ? 'Unmute shared audio' : 'Mute shared audio');
+        void video.play?.().catch?.(() => {});
+    }));
+    listeners.push(addListener(volume, 'input', (event) => {
+        event.stopPropagation?.();
+        video.volume = Math.max(0, Math.min(1, Number(volume.value) || 0));
+    }));
+    for (const element of [mute, volume]) {
+        for (const type of ['pointerdown', 'pointerup', 'keydown', 'keyup']) {
+            listeners.push(addListener(element, type, (event) => event.stopPropagation?.()));
+        }
+    }
+
     const point = (event) => {
         const rect = video.getBoundingClientRect?.();
         if (!rect || !(rect.width > 0) || !(rect.height > 0)) return null;
@@ -308,6 +339,7 @@ export function buildSharedBrowserViewer(
         setStream(stream) {
             if (destroyed) return;
             video.srcObject = stream || null;
+            mute.hidden = volume.hidden = !(stream?.getAudioTracks?.().length > 0);
             empty.style.display = stream ? 'none' : 'flex';
             status.textContent = stream ? 'Live' : (sharing ? 'Connecting…' : 'Sharing paused');
             if (stream) void video.play?.().catch?.(() => {
@@ -329,6 +361,7 @@ export function buildSharedBrowserViewer(
             video.style.cursor = allowControl ? 'pointer' : 'default';
             if (typeof next.status === 'string' && next.status) status.textContent = next.status;
             if (!sharing) {
+                mute.hidden = volume.hidden = true;
                 video.srcObject = null;
                 empty.style.display = 'flex';
                 empty.textContent = pausedText;
