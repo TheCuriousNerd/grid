@@ -106,7 +106,7 @@ function validBase64(value) {
     return contentLength === 0 || contentLength % 4 !== 1;
 }
 
-function manifestSummary(manifest, { pending = false, active = false } = {}) {
+function manifestSummary(manifest, { pending = false, active = false, deletionReason = null } = {}) {
     if (!manifest) return null;
     return {
         imageId: manifest.imageId,
@@ -119,7 +119,9 @@ function manifestSummary(manifest, { pending = false, active = false } = {}) {
         dataSchema: manifest.dataSchema,
         signed: !!manifest.signature,
         signer: manifest.signature?.keyId || null,
+        invalid: false,
         pending,
+        deletionReason,
         active
     };
 }
@@ -770,6 +772,30 @@ export function createCoreImageService({
         return { developerMode: state.developerMode, deactivated, reloadRequired: deactivated };
     };
 
+    const deletionReason = (imageId) => {
+        if (imageId === state.activeImageId) return 'Select bundled core and reload before deleting the active image.';
+        if (imageId === state.pendingImageId) return 'Select another core before deleting the pending image.';
+        if (imageId === servingManifest?.imageId) return 'Restart Grid before deleting an image served during this session.';
+        if (state.pendingImageId && imageId === state.lastKnownGoodImageId) return 'This image is needed for rollback until the pending core finishes starting.';
+        return null;
+    };
+
+    const remove = (imageId) => {
+        if (typeof imageId !== 'string' || !IMAGE_ID_PATTERN.test(imageId)) {
+            throw new CoreImageError('Invalid core image ID', { status: 400 });
+        }
+        const reason = deletionReason(imageId);
+        if (reason) throw new CoreImageError(reason, { code: 'image-in-use', status: 409 });
+        if (!fs.existsSync(imageDir(imageId))) {
+            throw new CoreImageError('Core image is not installed', { status: 404 });
+        }
+        fs.rmSync(imageDir(imageId), { recursive: true, force: true });
+        if (state.lastKnownGoodImageId === imageId) state.lastKnownGoodImageId = null;
+        delete state.failures[imageId];
+        writeState();
+        return { deleted: true, imageId };
+    };
+
     const listInstalled = () => {
         let entries = [];
         try { entries = fs.readdirSync(imagesDir, { withFileTypes: true }); } catch { return []; }
@@ -777,14 +803,29 @@ export function createCoreImageService({
             .map((entry) => {
                 try {
                     return manifestSummary(readManifest(entry.name), {
+                        deletionReason: deletionReason(entry.name),
                         pending: state.pendingImageId === entry.name,
                         active: state.activeImageId === entry.name
                     });
                 } catch {
-                    return null;
+                    return {
+                        imageId: entry.name,
+                        version: 'Unreadable image',
+                        commit: null,
+                        channel: 'invalid',
+                        createdAt: null,
+                        requiresShell: null,
+                        coreApi: null,
+                        dataSchema: null,
+                        signed: false,
+                        signer: null,
+                        invalid: true,
+                        pending: state.pendingImageId === entry.name,
+                        deletionReason: deletionReason(entry.name),
+                        active: state.activeImageId === entry.name
+                    };
                 }
             })
-            .filter(Boolean)
             .sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt)));
     };
 
@@ -840,6 +881,7 @@ export function createCoreImageService({
         installArtifact,
         installFromUrl,
         activate,
+        remove,
         useBundled,
         setDeveloperMode,
         resolveImageFile,

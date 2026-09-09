@@ -285,9 +285,9 @@ export default {
         // checks and downloads while the repository is private. Writes go to
         // the host-machine-guarded app-settings route; the value itself is
         // write-only from here — status reports only whether one is stored.
-        const tokenBlock = document.createElement('div');
+        const tokenBlock = document.createElement('details');
         tokenBlock.className = 'cyb-system-card cyb-update-token-card';
-        const tokenHeading = document.createElement('div');
+        const tokenHeading = document.createElement('summary');
         tokenHeading.className = 'cyb-system-card-heading';
         tokenHeading.textContent = 'Private release access';
         const tokenStatus = document.createElement('div');
@@ -354,16 +354,22 @@ export default {
             return button;
         };
         const activateCoreButton = coreButton('Use selected core', true);
+        const deleteCoreButton = coreButton('Delete selected image');
         const bundledCoreButton = coreButton('Use bundled core');
         const latestCoreButton = coreButton('Install latest GitHub core');
         const reloadCoreButton = coreButton('Reload into selection');
         reloadCoreButton.style.display = 'none';
+
+        const deleteHint = document.createElement('div');
+        deleteHint.className = 'cyb-settings-description';
+        deleteHint.hidden = true;
 
         const artifactControls = document.createElement('div');
         artifactControls.className = 'cyb-system-token-controls';
         const artifactInput = document.createElement('input');
         artifactInput.type = 'file';
         artifactInput.accept = '.gridcore,application/json';
+        artifactInput.setAttribute('aria-label', 'Choose core runtime image');
         artifactInput.className = 'cyb-input cyb-core-image-file';
         const artifactInstall = document.createElement('button');
         artifactInstall.type = 'button';
@@ -393,6 +399,7 @@ export default {
             developerRow,
             imageRow,
             coreControls,
+            deleteHint,
             artifactControls,
             coreUrlControls,
             coreHint
@@ -408,7 +415,7 @@ export default {
         log.className = 'cyb-system-log';
         activityCard.append(activityHeading, log);
 
-        container.append(statusCard, tokenBlock, coreCard, activityCard);
+        container.append(statusCard, coreCard, activityCard, tokenBlock);
 
         let disposed = false;
         const resolvedChannel = (snapshot) => {
@@ -448,6 +455,32 @@ export default {
         };
 
         let coreReloadNeeded = false;
+        let installedImages = [];
+        const updateDeleteButton = () => {
+            const selected = installedImages.find((image) => image.imageId === imageSelect.value);
+            deleteCoreButton.disabled = !selected || !!selected.deletionReason;
+            activateCoreButton.disabled = !selected || selected.invalid === true;
+            deleteCoreButton.title = selected?.deletionReason || 'Delete this installed core image from this machine';
+            deleteHint.textContent = selected?.deletionReason || '';
+            deleteHint.hidden = !selected?.deletionReason;
+        };
+        imageSelect.addEventListener('change', updateDeleteButton);
+        deleteCoreButton.addEventListener('click', async () => {
+            const imageId = imageSelect.value;
+            if (!imageId || deleteCoreButton.disabled) return;
+            if (!globalThis.confirm(`Delete installed core image ${imageSelect.selectedOptions[0]?.textContent}? This removes its files from this machine.`)) return;
+            deleteCoreButton.disabled = true;
+            try {
+                await manager.deleteCoreImage(imageId);
+                if (disposed) return;
+                notify('Core image deleted.');
+                await refreshCore();
+            } catch (error) {
+                if (!disposed) coreStatus.textContent = `Could not delete core image: ${error?.message || error}`;
+            } finally {
+                if (!disposed) updateDeleteButton();
+            }
+        });
         const refreshCore = async (preferredImageId = null) => {
             try {
                 const snapshot = await manager.getCoreImageStatus();
@@ -460,9 +493,14 @@ export default {
                 for (const image of snapshot.installed || []) {
                     const option = document.createElement('option');
                     option.value = image.imageId;
-                    const trust = image.signed ? `signed: ${image.signer}` : 'unsigned';
-                    const state = image.pending ? 'pending' : image.active ? 'active' : 'installed';
-                    option.textContent = `${image.version} · ${image.channel} · ${trust} · ${state}`;
+                    option.title = image.imageId;
+                    if (image.invalid) {
+                        option.textContent = `Unreadable image · ${image.imageId.slice(0, 15)}… · removable`;
+                    } else {
+                        const trust = image.signed ? `signed: ${image.signer}` : 'unsigned';
+                        const state = image.pending ? 'pending' : image.active ? 'active' : 'installed';
+                        option.textContent = `${image.version} · ${image.channel} · ${trust} · ${state}`;
+                    }
                     imageSelect.appendChild(option);
                 }
                 if (prior && [...imageSelect.options].some((option) => option.value === prior)) {
@@ -470,8 +508,9 @@ export default {
                 } else if (snapshot.pendingImageId || snapshot.activeImageId) {
                     imageSelect.value = snapshot.pendingImageId || snapshot.activeImageId;
                 }
+                installedImages = snapshot.installed || [];
                 imageSelect.disabled = imageSelect.options.length === 0;
-                activateCoreButton.disabled = imageSelect.disabled;
+                updateDeleteButton();
                 bundledCoreButton.disabled = snapshot.unsupported === true ||
                     (!snapshot.pendingImageId && !snapshot.activeImageId &&
                         globalThis.gridCoreRuntime?.source !== 'overlay');

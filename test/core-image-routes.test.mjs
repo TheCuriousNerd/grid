@@ -105,11 +105,25 @@ test('host routes install, activate, serve, and confirm a developer core image',
     });
     assert.equal(installed.status, 200, installed.body);
 
+    const removed = await request(started.port, `/api/core-images/${artifact.manifest.imageId}`, {
+        method: 'DELETE', origin
+    });
+    assert.equal(removed.status, 200, removed.body);
+    const reinstalled = await request(started.port, '/api/core-images/install', {
+        method: 'POST', body: { artifact }, origin
+    });
+    assert.equal(reinstalled.status, 200, reinstalled.body);
+
     const activated = await request(started.port, '/api/core-images/activate', {
         method: 'POST', body: { imageId: artifact.manifest.imageId }, origin
     });
     assert.equal(activated.status, 200, activated.body);
     assert.equal(JSON.parse(activated.body).reloadRequired, true);
+    const protectedImage = await request(started.port, `/api/core-images/${artifact.manifest.imageId}`, {
+        method: 'DELETE', origin
+    });
+    assert.equal(protectedImage.status, 409);
+
 
     const boot = await request(started.port, '/api/core-images/boot', {
         method: 'POST', origin
@@ -162,4 +176,8 @@ test('an untrusted browser origin cannot change core images', async (t) => {
         method: 'PUT', body: { enabled: true }, origin: 'https://evil.example'
     });
     assert.equal(denied.status, 403);
+    const deniedDelete = await request(started.port, `/api/core-images/${makeArtifact().manifest.imageId}`, {
+        method: 'DELETE', origin: 'https://evil.example'
+    });
+    assert.equal(deniedDelete.status, 403);
 });

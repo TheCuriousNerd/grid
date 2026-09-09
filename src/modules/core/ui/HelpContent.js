@@ -551,7 +551,7 @@ const BUILT_IN_HELP_PAGES = [
             <p>While touch controls are active, the round <strong>keyboard button</strong> opens the
                 phone or tablet's software keyboard for normal Grid shortcuts. Tap anywhere else on
                 the page to dismiss the keyboard and restore the button. Hide, show, or reposition it
-                under <strong>Cyberdeck → Settings → Widgets</strong>.</p>
+                under <strong>Cyberdeck → Settings → UI</strong>.</p>
             <h3>Camera view</h3>
             <p>Press <kbd>C</kbd> and open <strong>Avatar</strong> to switch between first- and third-person
             view, edit the third-person camera's XYZ position and rotation offsets, adjust the camera's
@@ -630,7 +630,7 @@ const BUILT_IN_HELP_PAGES = [
             <ul>
                 <li><strong>Drag the header</strong> to undock a widget and place it freely on screen.</li>
                 <li><strong>Right-click</strong> a draggable widget to lock or unlock its movement.</li>
-                <li>Open <strong><kbd>C</kbd> → Settings → Widgets</strong> to show or hide configurable
+                <li>Open <strong><kbd>C</kbd> → Settings → UI</strong> to show or hide configurable
                     widgets and dock them at the top or bottom, aligned left, center, or right.</li>
                 <li>The <strong>Performance</strong> monitor reports FPS, frame time, draw calls, triangles,
                     renderer assets, resolution scale, and the effective local shadow mode. Enable it while
@@ -708,7 +708,7 @@ const BUILT_IN_HELP_PAGES = [
                     Camera section for choosing and locally testing a camera.
                     The round microphone button above the chat bubble does the same voice job on
                     screen, and right-clicking it switches modes or hides it.
-                    <strong>Widgets</strong> shows, hides, and docks managed screen widgets.
+                    <strong>UI</strong> groups interface preferences, Circle Buttons, and Panels.
                     <strong>Module Settings</strong> collects the settings installed modules contribute.</li>
                 <li><strong>Modules</strong> — inspect live module state; enable, disable, reload, install, or
                     uninstall external modules. A module can hook its own entry points onto its row: the
@@ -775,7 +775,7 @@ const BUILT_IN_HELP_PAGES = [
             to <em>Owner</em>. Locked layers need the owner to grant you access.</p>
             <p class="help-note">You can choose whether Grid starts in the Plaza or in your home layer under
             <strong><kbd>C</kbd> → Settings → General → Startup Space</strong>. Under
-            <strong><kbd>C</kbd> → Settings → Widgets</strong>, you can also show, hide, or reposition managed
+            <strong><kbd>C</kbd> → Settings → UI</strong>, you can also show, hide, or reposition managed
             widgets such as the minimap and FPS counter.</p>
         `
     },

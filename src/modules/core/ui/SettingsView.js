@@ -9,7 +9,7 @@
  *   keybinds — the key layout, one row per action
  *   hardware — controllers/peripherals, sound devices, voice, and camera testing
  *   permissions — operating-system permission status and settings shortcuts
- *   widgets  — visibility and placement for managed screen widgets
+ *   ui       — interface preferences, circle buttons, and panels
  *   modules  — settings contributed by installed modules through
  *              core.ui's registerSettingsSection (sections flagged
  *              system:true render in the deck's System tab instead)
@@ -80,7 +80,7 @@ const SETTINGS_TABS = [
     ['keybinds', 'Keybinds'],
     ['hardware', 'Hardware'],
     ['permissions', 'Permissions'],
-    ['widgets', 'Widgets'],
+    ['ui', 'UI'],
     ['modules', 'Module Settings']
 ];
 
@@ -111,7 +111,9 @@ export function createSettingsView(grid, {
     // and report the canonical id so the next persistence pass migrates it.
     const normalizeTab = (id) => id === 'sound'
         ? 'hardware'
-        : (SETTINGS_TABS.some(([tabId]) => tabId === id) ? id : 'general');
+        : id === 'widgets' ? 'ui:all'
+            : ['ui:general', 'ui:all', 'ui:circles', 'ui:panels'].includes(id) ? id
+                : (SETTINGS_TABS.some(([tabId]) => tabId === id) ? id : 'general');
     let current = normalizeTab(initialTab);
     let pane = null;
 
@@ -126,7 +128,7 @@ export function createSettingsView(grid, {
     const render = (id) => {
         current = normalizeTab(id);
         for (const [tabId, tabButton] of buttons) {
-            const active = tabId === current;
+            const active = tabId === current || (tabId === 'ui' && current.startsWith('ui:'));
             tabButton.className = 'cyb-subtab' + (active ? ' active' : '');
             tabButton.setAttribute('aria-selected', String(active));
             tabButton.tabIndex = active ? 0 : -1;
@@ -139,12 +141,19 @@ export function createSettingsView(grid, {
         pane = current === 'keybinds' ? createKeybindsPane(grid, { notify, onCaptureChange })
             : current === 'hardware' ? createHardwarePane(grid, { notify })
                 : current === 'permissions' ? createPermissionsPane()
-                : current === 'widgets' ? createWidgetsPane(grid)
+                : (current === 'ui' || current.startsWith('ui:')) ? createUIPane(grid, {
+                    notify,
+                    initialTab: current.split(':')[1],
+                    onTabChange: (tab) => {
+                        current = `ui:${tab}`;
+                        onTabChange?.(current);
+                    }
+                })
                     : current === 'modules' ? createModuleSettingsPane(grid, { notify })
                         : createGeneralPane(grid, { notify });
         body.appendChild(pane);
         root._settingsReady = pane._ready || Promise.resolve();
-        onTabChange?.(current);
+        if (!(current === 'ui' || current.startsWith('ui:'))) onTabChange?.(current);
     };
 
     for (const [id, label] of SETTINGS_TABS) {
@@ -184,7 +193,7 @@ export function createSettingsView(grid, {
  * render; each control writes through core.storage and announces itself on the
  * shared settings:changed event.
  */
-export function createGeneralPane(grid, { notify = null } = {}) {
+export function createGeneralPane(grid, { notify = null, uiOnly = false } = {}) {
     const pane = document.createElement('div');
     pane.className = 'cyb-settings-pane';
     const disposers = [];
@@ -198,11 +207,11 @@ export function createGeneralPane(grid, { notify = null } = {}) {
         disposed = true;
         for (const dispose of disposers.splice(0).reverse()) dispose();
     };
-    pane._ready = fillGeneralPane(grid, pane, { notify, use });
+    pane._ready = fillGeneralPane(grid, pane, { notify, use, uiOnly });
     return pane;
 }
 
-async function fillGeneralPane(grid, pane, { notify, use }) {
+async function fillGeneralPane(grid, pane, { notify, use, uiOnly }) {
     const settings = await grid.modules.get('core.storage')?.api?.getUserSettings?.() || {};
     // Writes resolve the module at click time: these listeners outlive a
     // core.storage hot reload, and a captured module would write into the
@@ -301,163 +310,171 @@ async function fillGeneralPane(grid, pane, { notify, use }) {
     // Start the server-backed read without holding the rest of General behind
     // it. _ready still waits below so tests and callers can observe the final
     // supported/unsupported state.
-    const mobileAccessReady = appendMobileAccessSection(
+    const mobileAccessReady = uiOnly ? Promise.resolve() : appendMobileAccessSection(
         grid,
         makeSection('Mobile Access'),
         { notify, use }
     );
 
-    const controls = makeSection('Controls');
-    toggleRow(
-        controls,
-        'doubleClickMouseLook',
-        'Double-click mouse look',
-        'Double-click empty space to lock the mouse and steer the camera; Esc or double-click again to release.'
-    );
-    toggleRow(
-        controls,
-        'showTargetingReticle',
-        'First-person targeting reticle',
-        'Show the center targeting reticle while mouse look is locked in first person.'
-    );
-    toggleRow(
-        controls,
-        'showThirdPersonTargetingReticle',
-        'Offset third-person targeting reticle',
-        'Show the center targeting reticle while mouse look is locked in third person and the camera has an X/Y position offset or a rotation offset. Camera distance (position Z) alone does not count.'
-    );
-    const touchRow = settingRow(
-        'Touch controls',
-        'Auto enables the world joystick on coarse-pointer touch devices. Force it on for testing or paired-input setups, or off to leave every touch to the page.'
-    );
-    const touchSelect = document.createElement('select');
-    touchSelect.className = 'cyb-settings-select cyb-touch-controls-select';
-    touchSelect.title = 'Touch controls';
-    touchSelect.setAttribute('aria-label', 'Touch controls');
-    const touchState = grid.modules.get('core.input')?.api?.getTouchControls?.();
-    const touchMode = ['auto', 'on', 'off'].includes(touchState?.mode)
-        ? touchState.mode
-        : 'auto';
-    for (const [value, label] of [
-        ['auto', 'Auto'],
-        ['on', 'On'],
-        ['off', 'Off']
-    ]) {
-        const option = document.createElement('option');
-        option.value = value;
-        option.textContent = label;
-        option.selected = value === touchMode;
-        touchSelect.appendChild(option);
-    }
-    touchSelect.value = touchMode;
-    touchSelect.disabled = !grid.modules.get('core.input')?.api?.setTouchControls;
-    touchSelect.addEventListener('change', () => {
-        // Resolve live: a Settings window can outlive core.input during reload.
-        const result = grid.modules.get('core.input')?.api?.setTouchControls?.(
-            touchSelect.value
+    if (!uiOnly) {
+        const controls = makeSection('Controls');
+        toggleRow(
+            controls,
+            'doubleClickMouseLook',
+            'Double-click mouse look',
+            'Double-click empty space to lock the mouse and steer the camera; Esc or double-click again to release.'
         );
-        if (result?.mode) touchSelect.value = result.mode;
-        notify?.(`Touch controls: ${touchSelect.value}`);
-    });
-    touchRow.append(touchSelect);
-    controls.appendChild(touchRow);
+        toggleRow(
+            controls,
+            'showTargetingReticle',
+            'First-person targeting reticle',
+            'Show the center targeting reticle while mouse look is locked in first person.'
+        );
+        toggleRow(
+            controls,
+            'showThirdPersonTargetingReticle',
+            'Offset third-person targeting reticle',
+            'Show the center targeting reticle while mouse look is locked in third person and the camera has an X/Y position offset or a rotation offset. Camera distance (position Z) alone does not count.'
+        );
+        const touchRow = settingRow(
+            'Touch controls',
+            'Auto enables the world joystick on coarse-pointer touch devices. Force it on for testing or paired-input setups, or off to leave every touch to the page.'
+        );
+        const touchSelect = document.createElement('select');
+        touchSelect.className = 'cyb-settings-select cyb-touch-controls-select';
+        touchSelect.title = 'Touch controls';
+        touchSelect.setAttribute('aria-label', 'Touch controls');
+        const touchState = grid.modules.get('core.input')?.api?.getTouchControls?.();
+        const touchMode = ['auto', 'on', 'off'].includes(touchState?.mode)
+            ? touchState.mode
+            : 'auto';
+        for (const [value, label] of [
+            ['auto', 'Auto'],
+            ['on', 'On'],
+            ['off', 'Off']
+        ]) {
+            const option = document.createElement('option');
+            option.value = value;
+            option.textContent = label;
+            option.selected = value === touchMode;
+            touchSelect.appendChild(option);
+        }
+        touchSelect.value = touchMode;
+        touchSelect.disabled = !grid.modules.get('core.input')?.api?.setTouchControls;
+        touchSelect.addEventListener('change', () => {
+            // Resolve live: a Settings window can outlive core.input during reload.
+            const result = grid.modules.get('core.input')?.api?.setTouchControls?.(
+                touchSelect.value
+            );
+            if (result?.mode) touchSelect.value = result.mode;
+            notify?.(`Touch controls: ${touchSelect.value}`);
+        });
+        touchRow.append(touchSelect);
+        controls.appendChild(touchRow);
 
-    const visualEffects = makeSection('Visual Effects');
-    selectRow(
-        visualEffects,
-        RENDER_QUALITY_SETTING,
-        'Rendering quality',
-        'Auto adjusts scene resolution after sustained frame-rate changes. Quality uses the display’s native scale; Balanced and Performance use progressively fewer pixels.',
-        RENDER_QUALITY_OPTIONS,
-        DEFAULT_RENDER_QUALITY
-    );
-    selectRow(
-        visualEffects,
-        SHADOW_QUALITY_SETTING,
-        'Shadow quality',
-        'Auto follows Rendering quality. This is a local display override and does not change which objects or lights the space author marked for shadows.',
-        SHADOW_QUALITY_OPTIONS,
-        DEFAULT_SHADOW_QUALITY
-    );
-    toggleRow(
-        visualEffects,
-        'allowSpaceCameraEffects',
-        'Space camera effects',
-        'Allow the active space to color and stylize the 3D world. Grid windows and controls remain unaffected.'
-    );
-    toggleRow(
-        visualEffects,
-        'allowAuthoredCameras',
-        'Authored cameras',
-        'Allow trusted spaces to switch from your navigation view to timeline and automatic cameras on this device.',
-        { defaultValue: false }
-    );
-    toggleRow(
-        visualEffects,
-        'allowCustomShaders',
-        'Custom shaders',
-        'Allow spaces to run authored material and camera GLSL on this device. Keep this off unless you trust the space.',
-        { defaultValue: false }
-    );
+        const visualEffects = makeSection('Visual Effects');
+        selectRow(
+            visualEffects,
+            RENDER_QUALITY_SETTING,
+            'Rendering quality',
+            'Auto adjusts scene resolution after sustained frame-rate changes. Quality uses the display’s native scale; Balanced and Performance use progressively fewer pixels.',
+            RENDER_QUALITY_OPTIONS,
+            DEFAULT_RENDER_QUALITY
+        );
+        selectRow(
+            visualEffects,
+            SHADOW_QUALITY_SETTING,
+            'Shadow quality',
+            'Auto follows Rendering quality. This is a local display override and does not change which objects or lights the space author marked for shadows.',
+            SHADOW_QUALITY_OPTIONS,
+            DEFAULT_SHADOW_QUALITY
+        );
+        toggleRow(
+            visualEffects,
+            'allowSpaceCameraEffects',
+            'Space camera effects',
+            'Allow the active space to color and stylize the 3D world. Grid windows and controls remain unaffected.'
+        );
+        toggleRow(
+            visualEffects,
+            'allowAuthoredCameras',
+            'Authored cameras',
+            'Allow trusted spaces to switch from your navigation view to timeline and automatic cameras on this device.',
+            { defaultValue: false }
+        );
+        toggleRow(
+            visualEffects,
+            'allowCustomShaders',
+            'Custom shaders',
+            'Allow spaces to run authored material and camera GLSL on this device. Keep this off unless you trust the space.',
+            { defaultValue: false }
+        );
 
-    const windows = makeSection('Windows');
-    toggleRow(
-        windows,
-        MAXIMIZE_WINDOWS_EDGE_TO_EDGE_SETTING,
-        'Edge-to-edge maximized windows',
-        'Let maximized desktop windows cover the full screen instead of leaving a gap around the edges.',
-        { defaultValue: DEFAULT_MAXIMIZE_WINDOWS_EDGE_TO_EDGE }
-    );
+    }
 
-    const selectionAppearance = makeSection('Selection Appearance');
-    colorRow(
-        selectionAppearance,
-        SELECTION_DRAG_COLOR_SETTING,
-        'Box selection drag',
-        'Color of the marquee drawn while selecting objects by dragging.',
-        DEFAULT_SELECTION_DRAG_COLOR
-    );
-    colorRow(
-        selectionAppearance,
-        SELECTION_HIGHLIGHT_COLOR_SETTING,
-        'Selected object outline',
-        'Color used to highlight selected and hovered objects.',
-        DEFAULT_SELECTION_HIGHLIGHT_COLOR
-    );
+    if (uiOnly) {
+        const windows = makeSection('Windows');
+        toggleRow(
+            windows,
+            MAXIMIZE_WINDOWS_EDGE_TO_EDGE_SETTING,
+            'Edge-to-edge maximized windows',
+            'Let maximized desktop windows cover the full screen instead of leaving a gap around the edges.',
+            { defaultValue: DEFAULT_MAXIMIZE_WINDOWS_EDGE_TO_EDGE }
+        );
 
-    const placement = makeSection('Placement');
-    toggleRow(
-        placement,
-        'spawnImagesAndPdfsFlat',
-        'Spawn images and PDFs flat',
-        'Lay newly placed images and PDFs face-up instead of standing them upright toward you.'
-    );
+        const selectionAppearance = makeSection('Selection Appearance');
+        colorRow(
+            selectionAppearance,
+            SELECTION_DRAG_COLOR_SETTING,
+            'Box selection drag',
+            'Color of the marquee drawn while selecting objects by dragging.',
+            DEFAULT_SELECTION_DRAG_COLOR
+        );
+        colorRow(
+            selectionAppearance,
+            SELECTION_HIGHLIGHT_COLOR_SETTING,
+            'Selected object outline',
+            'Color used to highlight selected and hovered objects.',
+            DEFAULT_SELECTION_HIGHLIGHT_COLOR
+        );
 
-    const inventory = makeSection('Inventory');
-    toggleRow(
-        inventory,
-        'inventoryCopyOnDragOut',
-        'Copy items in and out',
-        'Dragging an item into or out of Inventory makes a copy by default; hold Alt to move it instead. When off, dragging moves the item and Alt makes a copy.'
-    );
+    }
 
-    const deletion = makeSection('Object Deletion');
-    toggleRow(
-        deletion,
-        CONFIRM_SINGLE_OBJECT_DELETE_SETTING,
-        'Confirm deleting one object',
-        'Ask before deleting a single selected object or using its Delete menu action.',
-        { defaultValue: DEFAULT_CONFIRM_SINGLE_OBJECT_DELETE }
-    );
-    toggleRow(
-        deletion,
-        CONFIRM_GROUP_OBJECT_DELETE_SETTING,
-        'Confirm deleting multiple objects',
-        'Ask before deleting a group of selected objects.',
-        { defaultValue: DEFAULT_CONFIRM_GROUP_OBJECT_DELETE }
-    );
+    if (!uiOnly) {
+        const placement = makeSection('Placement');
+        toggleRow(
+            placement,
+            'spawnImagesAndPdfsFlat',
+            'Spawn images and PDFs flat',
+            'Lay newly placed images and PDFs face-up instead of standing them upright toward you.'
+        );
 
-    appendStartupSpaceSection(grid, makeSection('Startup Space'));
+        const inventory = makeSection('Inventory');
+        toggleRow(
+            inventory,
+            'inventoryCopyOnDragOut',
+            'Copy items in and out',
+            'Dragging an item into or out of Inventory makes a copy by default; hold Alt to move it instead. When off, dragging moves the item and Alt makes a copy.'
+        );
+
+        const deletion = makeSection('Object Deletion');
+        toggleRow(
+            deletion,
+            CONFIRM_SINGLE_OBJECT_DELETE_SETTING,
+            'Confirm deleting one object',
+            'Ask before deleting a single selected object or using its Delete menu action.',
+            { defaultValue: DEFAULT_CONFIRM_SINGLE_OBJECT_DELETE }
+        );
+        toggleRow(
+            deletion,
+            CONFIRM_GROUP_OBJECT_DELETE_SETTING,
+            'Confirm deleting multiple objects',
+            'Ask before deleting a group of selected objects.',
+            { defaultValue: DEFAULT_CONFIRM_GROUP_OBJECT_DELETE }
+        );
+
+        appendStartupSpaceSection(grid, makeSection('Startup Space'));
+    }
     await mobileAccessReady;
 }
 
@@ -924,12 +941,69 @@ function orderCircularWidgets(circles) {
 }
 
 /** Visibility and screen placement for every configurable managed widget. */
-export function createWidgetsPane(grid) {
+export function createUIPane(grid, { notify = null, initialTab = 'general', onTabChange = null } = {}) {
+    const root = document.createElement('div');
+    const strip = document.createElement('div');
+    strip.className = 'cyb-subtabs';
+    strip.setAttribute('role', 'tablist');
+    strip.setAttribute('aria-label', 'UI settings');
+    const body = document.createElement('div');
+    body.style.paddingTop = '12px';
+    const tabs = [
+        ['general', 'General'],
+        ['all', 'All Widgets'],
+        ['circles', 'Circle Buttons'],
+        ['panels', 'Panels']
+    ];
+    const buttons = new Map();
+    let pane;
+    const render = (id) => {
+        pane?._dispose?.();
+        body.innerHTML = '';
+        for (const [key, button] of buttons) {
+            button.className = 'cyb-subtab' + (key === id ? ' active' : '');
+            button.setAttribute('aria-selected', String(key === id));
+            button.tabIndex = key === id ? 0 : -1;
+        }
+        pane = id === 'general' ? createGeneralPane(grid, { notify, uiOnly: true })
+            : createWidgetsPane(grid, { category: id });
+        body.appendChild(pane);
+        root._ready = pane._ready || Promise.resolve();
+        onTabChange?.(id);
+    };
+    for (const [id, label] of tabs) {
+        const button = document.createElement('button');
+        button.type = 'button';
+        button.textContent = label;
+        button.setAttribute('role', 'tab');
+        button.addEventListener('click', () => render(id));
+        button.addEventListener('keydown', (event) => {
+            if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return;
+            event.preventDefault();
+            const index = tabs.findIndex(([key]) => key === id);
+            const next = event.key === 'Home' ? 0 : event.key === 'End' ? tabs.length - 1
+                : (index + (event.key === 'ArrowRight' ? 1 : -1) + tabs.length) % tabs.length;
+            render(tabs[next][0]);
+            buttons.get(tabs[next][0]).focus();
+        });
+        buttons.set(id, button);
+        strip.appendChild(button);
+    }
+    enableTabStripWheelScroll(strip);
+    root.append(strip, body);
+    root._dispose = () => pane?._dispose?.();
+    render(tabs.some(([id]) => id === initialTab) ? initialTab : 'general');
+    return root;
+}
+
+export function createWidgetsPane(grid, { category = null } = {}) {
     const pane = document.createElement('div');
     pane.className = 'cyb-settings-pane';
 
     const ui = grid.modules.get('core.ui')?.api;
-    const widgets = (ui?.listWidgets?.() || []).filter((widget) => widget.configurable);
+    const widgets = (ui?.listWidgets?.() || []).filter((widget) => widget.configurable
+        && (!category || category === 'all'
+            || (category === 'circles' ? widget.circular : !widget.circular)));
 
     const addRow = (section, widget, lead = null) => {
         const description = lead
@@ -1030,7 +1104,9 @@ export function createWidgetsPane(grid) {
         reset.className = 'cyb-btn cyb-btn-small cyb-widget-reset';
         reset.textContent = 'Reset to Defaults';
         reset.addEventListener('click', () => {
-            const { restored, skipped, failed } = ui.resetWidgetLayout();
+            const result = grid.modules.get('core.ui')?.api?.resetWidgetLayout?.();
+            if (!result) return;
+            const { restored, skipped, failed } = result;
             // Two different kinds of not-reset, and they look different on
             // screen: a skipped widget is still sitting where it was, while a
             // failed one is gone until its owner rebuilds it. A flat "reset"
@@ -1184,7 +1260,7 @@ export function createSystemPane(grid, {
     const render = (id) => {
         current = tabs.some((tab) => tab.id === id) ? id : tabs[0].id;
         for (const [tabId, button] of buttons) {
-            const active = tabId === current;
+            const active = tabId === current || (tabId === 'ui' && current.startsWith('ui:'));
             button.className = 'cyb-subtab' + (active ? ' active' : '');
             button.setAttribute('aria-selected', String(active));
             button.tabIndex = active ? 0 : -1;
@@ -1424,6 +1500,16 @@ export function ensureSettingsStyles() {
         .cyb-system-switch input { cursor:pointer;accent-color:#6366f1; }
         .cyb-system-actions { display:flex;gap:8px;flex-wrap:wrap; }
         .cyb-system-actions .cyb-btn { flex:0 0 auto; }
+        .cyb-update-token-card > summary { cursor:pointer; }
+        .cyb-update-token-card[open] > summary { margin-bottom:12px; }
+        .cyb-core-image-file { flex:1;min-width:180px;max-width:100%;padding:6px;color:var(--text-secondary,#aaa); }
+        .cyb-core-image-file::file-selector-button {
+            font:inherit;color:var(--text-primary,#eee);background:rgba(255,255,255,.08);
+            border:1px solid rgba(255,255,255,.16);border-radius:6px;
+            padding:7px 12px;margin-right:10px;cursor:pointer;
+        }
+        .cyb-core-image-file::file-selector-button:hover { background:rgba(255,255,255,.15); }
+        .cyb-core-image-file:focus-visible { outline:2px solid #70c8ff;outline-offset:2px; }
         .cyb-system-token-controls { display:flex;gap:8px;flex-wrap:wrap; }
         .cyb-system-token-input { min-width:0;flex:1 1 220px; }
         .cyb-system-log {
