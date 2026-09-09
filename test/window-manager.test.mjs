@@ -535,23 +535,63 @@ test('managed window creation clamps click-positioned panels to the viewport', (
     assert.equal(win.el.style.top, '220px');
 });
 
-test('flush panels keep all resize targets outside the content box', (t) => {
+test('flush panels clip content separately from exterior grips and retain native resizing', (t) => {
     const { manager } = createHarness(t);
     const panel = manager.create({ contentPadding: false });
     assert.match(panel.body.style.cssText, /padding:0;overflow:/);
     assert.equal(panel.el.dataset.gridWindowExteriorResize, 'true');
     assert.equal(panel.el.style.overflow, 'visible');
-    assert.equal(panel.el.style.resize, 'none', 'no native grip covers the content corner');
+    assert.equal(panel.el.style.resize, 'none', 'the placement host uses exterior grips');
     assert.ok(panel.resizeHandles['bottom-right']);
+    assert.notEqual(panel.frame, panel.el);
+    assert.ok(panel.el.children.includes(panel.frame));
+    assert.ok(panel.frame.children.includes(panel.body));
+    assert.ok(!panel.el.children.includes(panel.body));
+    assert.match(panel.frame.style.cssText, /position:relative;overflow:hidden/);
+    assert.match(panel.frame.style.cssText, /border-radius:6px/);
+    assert.equal(panel.frame.style.resize, 'both');
+    panel.preMaximize = {};
+    manager._syncMaximizeChrome(panel);
+    assert.equal(panel.frame.style.resize, 'none');
+    panel.preMaximize = null;
+    manager._syncMaximizeChrome(panel);
+    assert.equal(panel.frame.style.resize, 'both');
     const guest = manager.create({ contentPadding: false, guestResizeClearance: true });
     assert.match(guest.body.style.cssText, /padding:0;overflow:/);
     assert.equal(guest.el.dataset.gridWindowGuestClearance, 'true',
         'guest clearance moves outside the frame, not into its content');
     manager._syncMaximizeChrome(guest);
-    assert.equal(guest.el.style.resize, 'none', 'restoring chrome must not restore the overlapping native grip');
+    assert.equal(guest.el.style.resize, 'none', 'the placement host stays independent of the native frame');
     const fixed = manager.create({ contentPadding: false, resizable: false });
     assert.equal(fixed.el.dataset.gridWindowExteriorResize, 'false');
     assert.deepEqual(Object.keys(fixed.resizeHandles), []);
+});
+
+test('native frame resizing synchronizes the host and resumes fill sizing', (t) => {
+    const { manager } = createHarness(t);
+    const win = manager.create({ contentPadding: false });
+    win.el.style.maxWidth = '500px';
+    win.el.style.maxHeight = '400px';
+    for (const entityId of [null, 'placed-window']) {
+        win.entityId = entityId;
+        win.frame.style.width = '450px';
+        win.frame.style.height = '350px';
+        manager._syncNativeFrameSize(win);
+        assert.equal(win.el.style.width, '450px');
+        assert.equal(win.el.style.height, '350px');
+        assert.equal(win.frame.style.width, '100%');
+        assert.equal(win.frame.style.height, '100%');
+    }
+    win.frame.style.width = '900px';
+    win.frame.style.height = '1px';
+    manager._syncNativeFrameSize(win);
+    assert.equal(win.el.style.width, '500px');
+    assert.equal(win.el.style.height, `${win.minHeight}px`);
+    win.preMaximize = {};
+    win.frame.style.width = '300px';
+    manager._syncNativeFrameSize(win);
+    assert.equal(win.el.style.width, '500px', 'a late native observation cannot resize a maximized host');
+    assert.equal(win.frame.style.width, '100%');
 });
 
 test('placed panel hit testing includes exterior grips but not the guest clearance gap', (t) => {
