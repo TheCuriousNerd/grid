@@ -1,5 +1,5 @@
 import { captureDesktopStream } from '../src/modules/core/desktops/captureDesktopStream.js';
-import { configureDesktopAudio, supportsDesktopAudio } from '../electron/desktop-audio.js';
+import { configureDesktopAudio, desktopAudioBackend, supportsDesktopAudio } from '../electron/desktop-audio.js';
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
@@ -1371,4 +1371,56 @@ test('audio capture rejects missing/dead tracks and stops all acquired media', a
     assert.equal(await captureDesktopStream({ getDisplayMedia: async ({audio}) => {
         assert.equal(audio, false); return videoOnly;
     }}), videoOnly);
+});
+
+test('malformed audio-track lists produce the capture error and stop acquired video', async () => {
+    for (const result of [undefined, null, {}, 'audio', [null], [undefined]]) {
+        let stopped = 0;
+        const stream = {
+            getAudioTracks: () => result,
+            getTracks: () => [{ stop: () => stopped++ }]
+        };
+        await assert.rejects(captureDesktopStream({ getDisplayMedia: async () => stream }, true),
+            (error) => error.message.startsWith('Could not start computer audio.')
+                && error.cause?.message === 'The system did not provide a live audio track');
+        assert.equal(stopped, 1);
+    }
+    let stopped = 0;
+    const stream = { getTracks: () => [{ stop: () => stopped++ }] };
+    await assert.rejects(captureDesktopStream({ getDisplayMedia: async () => stream }, true),
+        /Could not start computer audio/);
+    assert.equal(stopped, 1);
+});
+
+test('older macOS automatically selects ScreenCaptureKit before audio capture', () => {
+    for (const version of ['13', '13.0', '13.6.9', '14', '14.0', '14.1', '14.1.2']) {
+        assert.equal(desktopAudioBackend('darwin', version), 'screencapturekit');
+        const switches = new Map([
+            ['enable-features', 'UserEnabledFeature'],
+            ['disable-features', 'UserDisabledFeature']
+        ]);
+        const app = { commandLine: {
+            getSwitchValue: (name) => switches.get(name),
+            appendSwitch: (name, value) => switches.set(name, value)
+        }};
+        configureDesktopAudio(app, 'darwin', version);
+        configureDesktopAudio(app, 'darwin', version);
+        assert.equal(switches.get('enable-features'), 'UserEnabledFeature');
+        assert.equal(switches.get('disable-features'),
+            'UserDisabledFeature,MacCatapLoopbackAudioForScreenShare');
+    }
+});
+
+test('modern macOS retains CoreAudio Tap and unsupported systems do not change flags', () => {
+    for (const version of ['14.2', '14.2.1', '14.7', '15.0', '26.6.2']) {
+        assert.equal(desktopAudioBackend('darwin', version), 'coreaudio-tap');
+        configureDesktopAudio({ commandLine: {
+            getSwitchValue: () => assert.fail('modern macOS must retain existing feature settings'),
+            appendSwitch: () => assert.fail('modern macOS must retain existing feature settings')
+        }}, 'darwin', version);
+    }
+    for (const version of ['12.7.6', '', 'unknown', undefined, null, 13]) {
+        assert.equal(desktopAudioBackend('darwin', version), null);
+        configureDesktopAudio({}, 'darwin', version);
+    }
 });
