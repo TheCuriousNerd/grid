@@ -1602,6 +1602,12 @@ export class WidgetManager {
     // ordinary mouseenter cannot fire. Never intercept a pressed-button drag.
     _revealCircleAtPointer(event) {
         if (this._destroyed || event.buttons || this._dragState || this._groupReorderState) return;
+        const target = event.target;
+        if (!this.circularLayer?.contains?.(target) && !target?.closest?.('.grid-window')) {
+            this._scheduleCircularLower();
+            if (this._openGroupLead && !this._groupCloseTimer) this._scheduleGroupClose(this._openGroupLead);
+            return;
+        }
         const hit = [...this.widgets.values()].reverse().find((widget) => {
             if (!this._isCircularControl(widget) || !widget.visible || widget.el.hidden || widget.el.inert) return false;
             const rect = widget.el.getBoundingClientRect();
@@ -1612,7 +1618,6 @@ export class WidgetManager {
         });
         // Other overlays (menus, pickers, etc.) keep their own interaction
         // priority. Only reach through managed desktop windows.
-        const target = event.target;
         if (hit && (hit.el.contains?.(target) || target?.closest?.('.grid-window'))) {
             this._openGroupFor(hit);
         } else {

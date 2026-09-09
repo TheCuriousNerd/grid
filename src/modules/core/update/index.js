@@ -493,6 +493,11 @@ export default {
             deletingImage = true;
             updateDeleteButton();
             const selected = installedImages.find((image) => image.imageId === imageId);
+            if (!selected) {
+                deletingImage = false;
+                updateDeleteButton();
+                return;
+            }
             if (!await confirm({ title: 'Delete installed core image?',
                 message: `${imageName(selected)}\n\nImage ID: ${imageId}\n\nThis removes the image selected in the dropdown from this machine.`,
                 confirmLabel: 'Delete image' })) {
