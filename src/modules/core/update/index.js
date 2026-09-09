@@ -468,6 +468,7 @@ export default {
         let installedImages = [];
         let nextBootImageId = null;
         let deletionError = null;
+        let deletionUnavailableReason = null;
         let deletingImage = false;
         const updateDeleteButton = () => {
             const selected = installedImages.find((image) => image.imageId === imageSelect.value);
@@ -479,10 +480,11 @@ export default {
                 `Trust: ${selected.signed ? `Signed by ${selected.signer}` : 'Unsigned'}`,
                 `Image ID: ${selected.imageId}`
             ].join('\n') : 'No installed core images.';
-            deleteCoreButton.disabled = deletingImage || !selected || !!selected.deletionReason;
+            const reason = deletionUnavailableReason || selected?.deletionReason;
+            deleteCoreButton.disabled = deletingImage || !selected || !!reason;
             activateCoreButton.disabled = !selected || selected.invalid === true;
-            deleteCoreButton.title = selected?.deletionReason || 'Delete this installed core image from this machine';
-            deleteHint.textContent = deletionError || selected?.deletionReason || 'Delete removes the image selected above from this machine.';
+            deleteCoreButton.title = reason || 'Delete this installed core image from this machine';
+            deleteHint.textContent = deletionError || reason || 'Delete removes the image selected above from this machine.';
             deleteHint.hidden = false;
         };
         imageSelect.addEventListener('change', updateDeleteButton);
@@ -547,6 +549,7 @@ export default {
                     imageSelect.value = snapshot.pendingImageId || snapshot.activeImageId;
                 }
                 installedImages = snapshot.installed || [];
+                deletionUnavailableReason = manager.coreImageDeletionUnavailableReason(snapshot);
                 nextBootImageId = snapshot.pendingImageId || snapshot.activeImageId || null;
                 imageSelect.disabled = imageSelect.options.length === 0;
                 updateDeleteButton();
