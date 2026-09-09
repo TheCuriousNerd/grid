@@ -1178,6 +1178,16 @@ async function startServerLocked(
             return coreImageRouteError(res, error, 'Install');
         }
     });
+    app.delete('/api/core-images/:imageId', (req, res) => {
+        if (!isHostMachineWriteRequest(req)) {
+            return res.status(403).json({ error: 'Core images can only be deleted from this machine' });
+        }
+        try {
+            return res.json(coreImageService.remove(req.params.imageId));
+        } catch (error) {
+            return coreImageRouteError(res, error, 'Delete');
+        }
+    });
     app.post('/api/core-images/activate', (req, res) => {
         if (!isHostMachineWriteRequest(req)) {
             return res.status(403).json({

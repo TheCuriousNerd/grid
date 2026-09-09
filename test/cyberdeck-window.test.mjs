@@ -4485,7 +4485,7 @@ test('Cyberdeck Settings persists custom shader consent and flat image/PDF place
     const toggles = inputs.filter((input) => input.type === 'checkbox');
     const settingText = pane.querySelectorAll('div').map((element) => element.textContent);
     const toggleFor = (key) => toggles.find((input) => input.dataset.settingKey === key);
-    assert.equal(inputs.filter((input) => input.type === 'color').length, 2);
+    assert.equal(inputs.filter((input) => input.type === 'color').length, 0);
     assert.ok(settingText.includes('First-person targeting reticle'));
     assert.ok(settingText.includes('Offset third-person targeting reticle'));
     assert.equal(toggleFor('showTargetingReticle').checked, true);
@@ -4577,11 +4577,11 @@ test('Cyberdeck General persists renderer and shadow quality independently', asy
     ]);
 });
 
-test('Cyberdeck General persists edge-to-edge maximized windows', async (t) => {
+test('Cyberdeck UI General persists edge-to-edge maximized windows', async (t) => {
     const harness = settingsHarness(t, {
         settings: { [MAXIMIZE_WINDOWS_EDGE_TO_EDGE_SETTING]: true }
     });
-    const pane = createGeneralPane(harness.grid);
+    const pane = createGeneralPane(harness.grid, { uiOnly: true });
     await pane._ready;
 
     const toggle = pane.querySelectorAll('input').find(
@@ -5229,12 +5229,12 @@ test('Cyberdeck Settings sub-tabs report the selection so a placed deck can rest
     });
     const tabs = view.querySelectorAll('.cyb-subtab');
     assert.deepEqual(tabs.map((tab) => tab.textContent),
-        ['General', 'Keybinds', 'Hardware', 'Permissions', 'Widgets', 'Module Settings']);
+        ['General', 'Keybinds', 'Hardware', 'Permissions', 'UI', 'Module Settings']);
     assert.deepEqual(seen, ['general'], 'the default selection is reported once');
     assert.equal(tabs[0].getAttribute('aria-selected'), 'true');
 
     tabs[4].dispatch('click');
-    assert.deepEqual(seen, ['general', 'widgets']);
+    assert.deepEqual(seen, ['general', 'ui:general']);
     assert.equal(view.querySelectorAll('.cyb-subtab')[4].getAttribute('aria-selected'), 'true');
 
     // An unknown stored sub-tab falls back rather than rendering nothing.
@@ -6512,4 +6512,30 @@ test('local self avatar stays non-pickable after a live disc rebuild', async (t)
 
     assert.equal(findTaggedObject(), null,
         'pattern changes do not make the local avatar intercept world raycasts');
+});
+
+
+test('UI subtabs separate preferences, circle buttons, and panels and restore the selected category', async (t) => {
+    const harness = settingsHarness(t, { widgets: [
+        { id: 'circle', label: 'Circle sample', configurable: true, circular: true, visible: true, placement: 'top-left' },
+        { id: 'panel', label: 'Panel sample', configurable: true, circular: false, visible: true, placement: 'top-right' }
+    ] });
+    const seen = [];
+    const view = createSettingsView(harness.grid, { initialTab: 'widgets', onTabChange: (id) => seen.push(id) });
+    assert.equal(seen.at(-1), 'ui:circles');
+    assert.deepEqual(view.querySelectorAll('.cyb-widget-visibility-toggle').map((box) => box.dataset.widgetId), ['circle']);
+    view.querySelectorAll('button').find((button) => button.textContent === 'Panels').dispatch('click');
+    assert.equal(seen.at(-1), 'ui:panels');
+    assert.deepEqual(view.querySelectorAll('.cyb-widget-visibility-toggle').map((box) => box.dataset.widgetId), ['panel']);
+    const restored = createSettingsView(harness.grid, { initialTab: seen.at(-1) });
+    assert.deepEqual(restored.querySelectorAll('.cyb-widget-visibility-toggle').map((box) => box.dataset.widgetId), ['panel']);
+    const general = createGeneralPane(harness.grid);
+    const ui = createGeneralPane(harness.grid, { uiOnly: true });
+    await Promise.all([general._ready, ui._ready]);
+    assert.equal(general.querySelectorAll('input').filter((input) => input.type === 'color').length, 0);
+    assert.equal(ui.querySelectorAll('input').filter((input) => input.type === 'color').length, 2);
+    view._disposeSettingsView();
+    restored._disposeSettingsView();
+    general._dispose();
+    ui._dispose();
 });

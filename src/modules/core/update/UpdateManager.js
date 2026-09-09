@@ -204,6 +204,10 @@ export class UpdateManager {
         return { ...installed, release: release.latest, asset };
     }
 
+    async deleteCoreImage(imageId) {
+        return await this._fetchCoreImages(`/${encodeURIComponent(imageId)}`, { method: 'DELETE' });
+    }
+
     async activateCoreImage(imageId) {
         return await this._fetchCoreImages('/activate', {
             method: 'POST',
