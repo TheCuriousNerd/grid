@@ -535,20 +535,41 @@ test('managed window creation clamps click-positioned panels to the viewport', (
     assert.equal(win.el.style.top, '220px');
 });
 
-test('flush panels keep scrollbar gutters and native guests keep resize clearance', (t) => {
+test('flush panels keep all resize targets outside the content box', (t) => {
     const { manager } = createHarness(t);
     const panel = manager.create({ contentPadding: false });
-    assert.match(panel.body.style.cssText, /padding:0;margin:0 7px 7px;/,
-        'resize handles occupy their own strip outside the scrollport');
+    assert.match(panel.body.style.cssText, /padding:0;overflow:/);
+    assert.equal(panel.el.dataset.gridWindowExteriorResize, 'true');
+    assert.equal(panel.el.style.overflow, 'visible');
+    assert.equal(panel.el.style.resize, 'none', 'no native grip covers the content corner');
+    assert.ok(panel.resizeHandles['bottom-right']);
     const guest = manager.create({ contentPadding: false, guestResizeClearance: true });
-    assert.match(guest.body.style.cssText, /padding:0 9px 9px;margin:0 7px 7px;/,
-        'native guests have nine additional pixels beyond each resize strip');
-    const fixed = manager.create({ contentPadding: false, guestResizeClearance: true, resizable: false });
-    assert.match(fixed.body.style.cssText, /padding:0;overflow:/,
-        'fixed windows do not need resize clearance');
+    assert.match(guest.body.style.cssText, /padding:0;overflow:/);
+    assert.equal(guest.el.dataset.gridWindowGuestClearance, 'true',
+        'guest clearance moves outside the frame, not into its content');
+    manager._syncMaximizeChrome(guest);
+    assert.equal(guest.el.style.resize, 'none', 'restoring chrome must not restore the overlapping native grip');
+    const fixed = manager.create({ contentPadding: false, resizable: false });
+    assert.equal(fixed.el.dataset.gridWindowExteriorResize, 'false');
+    assert.deepEqual(Object.keys(fixed.resizeHandles), []);
 });
 
-test('managed windows resize from their left, right, and bottom edges and bottom-left corner', (t) => {
+test('placed panel hit testing includes exterior grips but not the guest clearance gap', (t) => {
+    const { manager } = createHarness(t);
+    const win = manager.create({ contentPadding: false, guestResizeClearance: true });
+    const size = { width: 300, height: 200 };
+    assert.equal(manager._exteriorResizeEdge(win, -12, 100, size), 'left');
+    assert.equal(manager._exteriorResizeEdge(win, 312, 100, size), 'right');
+    assert.equal(manager._exteriorResizeEdge(win, 100, 212, size), 'bottom');
+    assert.equal(manager._exteriorResizeEdge(win, 318, 218, size), 'bottom-right');
+    assert.equal(manager._exteriorResizeEdge(win, -18, 218, size), 'bottom-left');
+    assert.equal(manager._exteriorResizeEdge(win, 304, 100, size), null);
+    assert.equal(manager._exteriorResizeEdge(win, 299, 100, size), null);
+    win.preMaximize = {};
+    assert.equal(manager._exteriorResizeEdge(win, 312, 100, size), null);
+});
+
+for (const contentPadding of [true, false]) test(`managed windows resize from every edge (contentPadding=${contentPadding})`, (t) => {
     const { document, manager } = createHarness(t);
     const listeners = new Map();
     window.addEventListener = (type, listener) => {
@@ -569,6 +590,7 @@ test('managed windows resize from their left, right, and bottom edges and bottom
 
     const win = manager.create({
         title: 'Resizable',
+        contentPadding,
         x: 120,
         y: 100,
         width: 300,
@@ -576,7 +598,9 @@ test('managed windows resize from their left, right, and bottom edges and bottom
         minWidth: 180,
         minHeight: 80
     });
-    assert.deepEqual(Object.keys(win.resizeHandles), ['left', 'right', 'bottom', 'bottom-left']);
+    assert.deepEqual(Object.keys(win.resizeHandles), contentPadding
+        ? ['left', 'right', 'bottom', 'bottom-left']
+        : ['left', 'right', 'bottom', 'bottom-left', 'bottom-right']);
     assert.equal(win.resizeHandles.left.getAttribute('aria-label'), 'Resize window from left edge');
     assert.equal(win.resizeHandles.right.getAttribute('aria-label'), 'Resize window from right edge');
     assert.equal(win.resizeHandles.bottom.getAttribute('aria-label'), 'Resize window from bottom edge');
@@ -592,12 +616,22 @@ test('managed windows resize from their left, right, and bottom edges and bottom
         'the corner is an L inside the frame the body reserves, so no pressable pixel of '
             + 'it sits within an Electron guest’s nine-pixel motion-routing clearance'
     );
-    assert.equal(win.el.style.resize, 'both', 'the native bottom-right corner remains available');
+    assert.equal(win.el.style.resize, contentPadding ? 'both' : 'none');
     assert.match(
         win.body.style.cssText,
-        /padding:10px 12px;margin:0 7px 7px/,
+        contentPadding ? /padding:10px 12px;margin:0 7px 7px/ : /padding:0;overflow:/,
         'the scrollport is inset behind the grips and guests retain at least nine pixels of clearance'
     );
+
+    if (!contentPadding) {
+        win.resizeHandles['bottom-right'].dispatch('mousedown', pointer(420, 300));
+        dispatchWindow('mousemove', pointer(460, 330));
+        assert.equal(win.el.style.width, '340px');
+        assert.equal(win.el.style.height, '230px');
+        dispatchWindow('mouseup', pointer(460, 330));
+        win.el.style.width = '300px';
+        win.el.style.height = '200px';
+    }
 
     win.resizeHandles.left.dispatch('mousedown', pointer(120));
     dispatchWindow('mousemove', pointer(80));
