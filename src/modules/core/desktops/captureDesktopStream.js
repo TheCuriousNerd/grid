@@ -17,8 +17,11 @@ export async function captureDesktopStream(mediaDevices, shareComputerAudio = fa
                 autoGainControl: false
             } : false
         });
-        if (shareComputerAudio && !stream.getAudioTracks?.().some((track) => track.readyState === 'live')) {
-            throw new Error('The system did not provide a live audio track');
+        if (shareComputerAudio) {
+            const audioTracks = stream?.getAudioTracks?.();
+            if (!Array.isArray(audioTracks) || !audioTracks.some((track) => track?.readyState === 'live')) {
+                throw new Error('The system did not provide a live audio track');
+            }
         }
         return stream;
     } catch (error) {

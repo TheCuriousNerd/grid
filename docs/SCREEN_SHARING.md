@@ -172,7 +172,10 @@ volume controls; browser autoplay rules may require a click before playback.
 
 Audio uses Electron's native backends: CoreAudio Tap on macOS 14.2+,
 ScreenCaptureKit on macOS 13–14.1, and PulseAudio loopback on Linux (including
-PipeWire installations running pipewire-pulse). Grid enables Chromium's
+PipeWire installations running pipewire-pulse). At startup Grid automatically
+selects ScreenCaptureKit on macOS 13–14.1 by disabling the CoreAudio Tap feature,
+and retains the default CoreAudio Tap path on macOS 14.2+. No user backend
+selection or version-specific setup is needed. Grid enables Chromium's
 `PulseaudioLoopbackForScreenShare` feature before app readiness. macOS 12 keeps
 video sharing but disables computer audio. No microphone fallback is used.
 
@@ -195,5 +198,9 @@ On this macOS 26.6.2 host, Electron 43.2.0 / Chromium 150.0.7871.129 provided li
 video and audio through the implemented grant/capture path. A separate renderer
 received 402 audio packets through a local WebRTC connection and measured a
 non-zero decoded peak (0.0631) after media-element playback started.
+A second run using the automatic macOS 13 backend configuration selected
+ScreenCaptureKit on the same host: the separate renderer received 401 audio
+packets and a decoded peak of 0.0297. This exercises the older capture backend,
+not an actual macOS 13 installation.
 Linux and older macOS require device verification; mocked IPC tests verify their
 grant, cancellation, and lifecycle policy but cannot prove native audio output.
