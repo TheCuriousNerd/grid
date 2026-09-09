@@ -1634,6 +1634,17 @@ export class WorldInteractions {
                         'Original files outside Grid are not deleted.',
                         ...(skipped ? [`${skipped} selected object(s) cannot be deleted with your current permissions and will stay.`] : [])
                     ].join('\n'),
+                    blocks: [
+                        { type: 'paragraph', text: `Are you sure you want to delete ${description}?` },
+                        ...allowed.map((entity) => ({
+                            type: 'code',
+                            label: entity.data?.name || entity.data?.title || entity.type || 'Object',
+                            text: entity.data?.name || entity.data?.title
+                                ? `${entity.type || 'object'}\n${entity.id}` : String(entity.id)
+                        })),
+                        { type: 'paragraph', text: 'This removes these objects from the world. You can undo this action.\nOriginal files outside Grid are not deleted.' },
+                        ...(skipped ? [{ type: 'paragraph', text: `${skipped} selected object(s) cannot be deleted with your current permissions and will stay.` }] : [])
+                    ],
                     confirmLabel: allowed.length === 1 ? 'Delete object' : `Delete ${allowed.length} objects`,
                     signal: this._confirmationLifetime?.signal
                 });

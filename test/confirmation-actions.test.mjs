@@ -53,7 +53,7 @@ test('shared dialog resolves cancellation, approval, replacement, and unload saf
     const replaced = dialog.open();
     const accepted = dialog.open();
     assert.equal(await replaced, false);
-    windows.at(-1).options.content.children.at(-1).dispatchEvent(new Event('click'));
+    windows.at(-1).options.content.children.at(-1).children.at(-1).dispatchEvent(new Event('click'));
     assert.equal(await accepted, true);
     const controller = new AbortController();
     const aborted = dialog.open({ signal: controller.signal });
