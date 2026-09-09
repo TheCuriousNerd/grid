@@ -208,6 +208,12 @@ export class UpdateManager {
     }
 
     coreImageDeletionUnavailableReason(snapshot) {
+        if (snapshot?.reason === 'standalone') {
+            return 'This standalone page uses its bundled core and has no server-managed core images to delete.';
+        }
+        if (snapshot?.unsupported === true) {
+            return 'Core image deletion is unavailable in this runtime.';
+        }
         // Deletion-capable servers before the capability flag included this
         // field even for deletable images (null). Older shells omitted it.
         const supported = snapshot?.capabilities?.deleteInstalledImage ??

@@ -352,6 +352,20 @@ test('core image deletion detects old shells without relying on shell version', 
     }), /Update/);
 });
 
+test('unsupported core image runtimes do not suggest updating a nonexistent server', () => {
+    const manager = Object.create(UpdateManager.prototype);
+    const standalone = manager.coreImageDeletionUnavailableReason({
+        unsupported: true, reason: 'standalone', installed: []
+    });
+    assert.match(standalone, /standalone page uses its bundled core/);
+    assert.doesNotMatch(standalone, /update|restart/i);
+    const unsupported = manager.coreImageDeletionUnavailableReason({
+        unsupported: true, installed: [], capabilities: { deleteInstalledImage: true }
+    });
+    assert.match(unsupported, /unavailable in this runtime/);
+    assert.doesNotMatch(unsupported, /update|restart/i);
+});
+
 test('deletion distinguishes a missing route from an image missing on a supported server', async (t) => {
     const originalFetch = globalThis.fetch;
     t.after(() => { globalThis.fetch = originalFetch; });
