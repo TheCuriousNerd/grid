@@ -98,6 +98,7 @@ export function buildDesktopSharePanel(doc = globalThis.document, {
     audioLabel.append(audio, audioText);
     container.append(bar, audioLabel, stage);
 
+    let ownerNoteTimer = null;
     let sharing = true;
     let hasStream = false;
     let destroyed = false;
@@ -219,6 +220,14 @@ export function buildDesktopSharePanel(doc = globalThis.document, {
                 stream?.getTracks?.().forEach((track) => track.stop());
                 return;
             }
+            clearTimeout(ownerNoteTimer);
+            ownerNote.hidden = !stream;
+            if (stream) {
+                ownerNoteTimer = setTimeout(() => {
+                    ownerNote.hidden = true;
+                    ownerNoteTimer = null;
+                }, 3000);
+            }
             hasStream = !!stream;
             video.srcObject = stream || null;
             empty.style.display = stream ? 'none' : 'flex';
@@ -238,6 +247,7 @@ export function buildDesktopSharePanel(doc = globalThis.document, {
         setStatus,
         destroy() {
             destroyed = true;
+            clearTimeout(ownerNoteTimer);
             video.pause?.();
             video.srcObject = null;
         }
