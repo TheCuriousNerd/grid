@@ -344,6 +344,7 @@ export default {
         this.panelContents.add(content);
         return {
             title: 'Web Browser',
+            contentPadding: false,
             content,
             width: 720,
             height: 540,
@@ -408,6 +409,7 @@ export default {
         };
         return {
             title: 'Shared Browser',
+            contentPadding: false,
             content,
             width: 720,
             height: 540,

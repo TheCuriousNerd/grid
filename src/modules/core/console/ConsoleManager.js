@@ -412,6 +412,7 @@ export class ConsoleManager {
         const root = this._buildContent();
         return {
             title: 'Developer Console',
+            contentPadding: false,
             content: root,
             width: 720,
             height: 420,
@@ -527,7 +528,7 @@ export class ConsoleManager {
         style.textContent = `
             .dev-console-root {
                 display:flex; flex-direction:column; position:relative;
-                height:calc(100% + 20px); min-height:180px; margin:-10px -12px;
+                height:100%; min-height:0; margin:0;
                 background:rgba(8,10,15,0.82); color:#d7dce5;
                 font:12px ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace;
             }
