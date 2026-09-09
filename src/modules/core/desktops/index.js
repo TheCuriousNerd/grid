@@ -80,6 +80,7 @@ export default {
 
         return {
             title: 'Screen Share',
+            contentPadding: false,
             content,
             width: 760,
             height: 560,

@@ -2138,6 +2138,7 @@ export class WindowManager {
     create({
         title = 'Window', content = null, x = 120, y = 120, width = 260,
         height = null, resizable = true, minWidth = 180, minHeight = 80,
+        contentPadding = true, guestResizeClearance = false,
         kind = null, params = null, placeable = true, privatePlacement = false,
         onDispose = null, onPlacementChange = null, onVisibilityChange = null,
         refresh = null, setTab = null
@@ -2254,14 +2255,19 @@ export class WindowManager {
         // below its content size, at which point overflow:auto kicks in.
         const body = document.createElement('div');
         body.className = 'grid-window-body';
-        // Reserve an actual frame strip for resizable-window grips so they do
-        // not cover the body's own scrollbars. The body's 10px/12px padding
-        // then keeps embedded Electron guests beyond the measured clearance.
+        // Resize grips must never overlap a content scrollbar. Native guests also
+        // need nine clear pixels beyond the grips before their surface begins.
+        // Keep this functional spacing independent of ordinary dialog padding.
         const resizeFrame = resizable
             ? `margin:0 ${WINDOW_EDGE_RESIZE_HANDLE_SIZE}px ${WINDOW_EDGE_RESIZE_HANDLE_SIZE}px;`
             : '';
+        const bodyPadding = contentPadding
+            ? `${WINDOW_BODY_VERTICAL_PADDING}px 12px`
+            : resizable && guestResizeClearance
+                ? `0 ${ELECTRON_GUEST_RESIZE_CLEARANCE}px ${ELECTRON_GUEST_RESIZE_CLEARANCE}px`
+                : '0';
         body.style.cssText =
-            `padding:${WINDOW_BODY_VERTICAL_PADDING}px 12px;${resizeFrame}` +
+            `padding:${bodyPadding};${resizeFrame}` +
             'overflow:auto;flex:1 1 auto;min-height:0;';
         if (content) body.appendChild(content);
         el.appendChild(body);
