@@ -79,7 +79,22 @@ Confirmations use standard WindowManager chrome: they open in front, can be
 dragged by their title bar, and cannot be placed into the shared world.
 The promise resolves to `true` only after explicit confirmation. Cancel, Escape,
 an aborted signal, a replacement dialog, or a UI module unload resolves it to
-`false`. Messages render as plain text. Resolve the UI API live, pass the owning
+`false`. The action row stays at the bottom-right when the window grows, and
+small windows remain scrollable. Messages render as plain-text paragraphs.
+For structured content, pass `blocks` instead of the displayed message: an array
+of `{ type: 'paragraph' | 'code', text, label? }` entries. Code blocks use a
+monospace inset panel; optional labels appear above their text. All content is
+rendered as text, never HTML. For example:
+
+```javascript
+blocks: [
+  { type: 'paragraph', text: 'Delete this saved object?' },
+  { type: 'code', label: 'Red cube', text: 'core:cube\nobject-id' },
+  { type: 'paragraph', text: 'You can undo this action.' }
+]
+```
+
+Resolve the UI API live, pass the owning
 module or view's abort signal, and account for state changes while awaiting the
 dialog. This UI does not grant privileged Electron permissions.
 
