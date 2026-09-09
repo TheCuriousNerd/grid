@@ -20,8 +20,8 @@ test('built SPZ worker resolves inside the pinned core image', { timeout: 120000
         let workers = 0;
         for (const file of Object.keys(manifest.files).filter(file => file.endsWith('.js'))) {
             const source = await fs.readFile(path.join(output, file), 'utf8');
-            for (const match of source.matchAll(/"([^"\n]*GaussianSpzWorker[^"\n]*\.js)"/g)) {
-                const url = new URL(match[1], new URL(file, mount));
+            for (const match of source.matchAll(/(["'])([^"'\r\n]*GaussianSpzWorker[^"'\r\n]*\.js)\1/g)) {
+                const url = new URL(match[2], new URL(file, mount));
                 assert.ok(url.href.startsWith(mount), `Worker escaped image: ${url}`);
                 const relative = url.href.slice(mount.length);
                 assert.ok(manifest.files[relative], `Worker missing from manifest: ${relative}`);
