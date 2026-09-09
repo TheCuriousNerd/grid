@@ -333,3 +333,55 @@ test('latest core image installation reports a release with no core image asset'
         /v0\.2\.0 has no \.gridcore asset/i
     );
 });
+
+test('core image deletion detects old shells without relying on shell version', () => {
+    const manager = Object.create(UpdateManager.prototype);
+    const old = { shellVersion: '0.0.7', installed: [{ imageId: 'image' }] };
+    assert.match(manager.coreImageDeletionUnavailableReason(old), /full Grid app\/server and restart/);
+    assert.equal(manager.coreImageDeletionUnavailableReason({
+        ...old, capabilities: { deleteInstalledImage: true }
+    }), null);
+    assert.equal(manager.coreImageDeletionUnavailableReason({
+        ...old, installed: [{ imageId: 'image', deletionReason: null }]
+    }), null);
+    assert.equal(manager.coreImageDeletionUnavailableReason({
+        ...old, installed: [{ imageId: 'image', deletionReason: 'Active image' }]
+    }), null);
+    assert.match(manager.coreImageDeletionUnavailableReason({
+        capabilities: { deleteInstalledImage: false }, installed: [{ deletionReason: null }]
+    }), /Update/);
+});
+
+test('unsupported core image runtimes do not suggest updating a nonexistent server', () => {
+    const manager = Object.create(UpdateManager.prototype);
+    const standalone = manager.coreImageDeletionUnavailableReason({
+        unsupported: true, reason: 'standalone', installed: []
+    });
+    assert.match(standalone, /standalone page uses its bundled core/);
+    assert.doesNotMatch(standalone, /update|restart/i);
+    const unsupported = manager.coreImageDeletionUnavailableReason({
+        unsupported: true, installed: [], capabilities: { deleteInstalledImage: true }
+    });
+    assert.match(unsupported, /unavailable in this runtime/);
+    assert.doesNotMatch(unsupported, /update|restart/i);
+});
+
+test('deletion distinguishes a missing route from an image missing on a supported server', async (t) => {
+    const originalFetch = globalThis.fetch;
+    t.after(() => { globalThis.fetch = originalFetch; });
+    const manager = Object.assign(Object.create(UpdateManager.prototype), {
+        coreImagesUrl: 'http://localhost:312/api/core-images',
+        ctx: { signal: new AbortController().signal }
+    });
+    globalThis.fetch = async (_url, init) => {
+        assert.equal(init.method, 'DELETE');
+        return new Response('Cannot DELETE /api/core-images/image', { status: 404 });
+    };
+    await assert.rejects(manager.deleteCoreImage('image'), /Update the full app\/server and restart/);
+    globalThis.fetch = async () => new Response(JSON.stringify({ error: 'Core image is not installed' }), { status: 404 });
+    await assert.rejects(manager.deleteCoreImage('image'), /^Error: Core image is not installed$/);
+    globalThis.fetch = async () => new Response(JSON.stringify({ error: 'Restart Grid before deleting an image served during this session.' }), { status: 409 });
+    await assert.rejects(manager.deleteCoreImage('image'), /Restart Grid before deleting/);
+    globalThis.fetch = async () => new Response(JSON.stringify({ deleted: true, imageId: 'image' }));
+    assert.deepEqual(await manager.deleteCoreImage('image'), { deleted: true, imageId: 'image' });
+});

@@ -148,6 +148,9 @@ export class UpdateManager {
         let payload = null;
         try { payload = await response.json(); } catch { /* status below */ }
         if (!response.ok) {
+            if (init.method === 'DELETE' && response.status === 404 && !payload?.error) {
+                throw new Error('This running Grid app/server does not support core image deletion. Update the full app/server and restart Grid; installing or reloading a core image does not update the server.');
+            }
             throw new Error(payload?.error || `Core image API failed (${response.status})`);
         }
         return payload;
@@ -202,6 +205,20 @@ export class UpdateManager {
         }
         const installed = await this.installCoreImageUrl(asset.apiUrl || asset.url);
         return { ...installed, release: release.latest, asset };
+    }
+
+    coreImageDeletionUnavailableReason(snapshot) {
+        if (snapshot?.reason === 'standalone') {
+            return 'This standalone page uses its bundled core and has no server-managed core images to delete.';
+        }
+        if (snapshot?.unsupported === true) {
+            return 'Core image deletion is unavailable in this runtime.';
+        }
+        // Deletion-capable servers before the capability flag included this
+        // field even for deletable images (null). Older shells omitted it.
+        const supported = snapshot?.capabilities?.deleteInstalledImage ??
+            snapshot?.installed?.some((image) => Object.hasOwn(image, 'deletionReason'));
+        return supported ? null : 'Update the full Grid app/server and restart Grid to delete core images. Installing or reloading a core image does not update the server.';
     }
 
     async deleteCoreImage(imageId) {
