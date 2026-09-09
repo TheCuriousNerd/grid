@@ -96,7 +96,8 @@ test('desktop share panel makes native-owner control and explicit selection visi
 test('desktop share notice dismisses after three seconds and cancels on teardown', (t) => {
     t.mock.timers.enable({ apis: ['setTimeout'] });
     const panel = buildDesktopSharePanel(fakeDocument());
-    const note = panel.element.children[1].children[2];
+    const stage = panel.element.children.find(node => node.children.includes(panel.video));
+    const note = stage.children.find(node => node.textContent.startsWith('Owner control:'));
     panel.setStream({});
     assert.equal(note.hidden, false);
     t.mock.timers.tick(2999);
