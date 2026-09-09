@@ -788,7 +788,7 @@ export function createCoreImageService({
         if (!fs.existsSync(imageDir(imageId))) {
             throw new CoreImageError('Core image is not installed', { status: 404 });
         }
-        fs.rmSync(imageDir(imageId), { recursive: true });
+        fs.rmSync(imageDir(imageId), { recursive: true, force: true });
         if (state.lastKnownGoodImageId === imageId) state.lastKnownGoodImageId = null;
         delete state.failures[imageId];
         writeState();

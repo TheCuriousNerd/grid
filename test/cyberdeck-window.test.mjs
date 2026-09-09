@@ -4301,6 +4301,7 @@ function settingsHarness(t, {
     let startup = startupPreference;
     let micOn = microphoneEnabled;
     let voiceUp = voiceLoaded;
+    let uiUp = true;
     let currentTouchMode = touchControlsMode;
     const currentDeviceMappings = new Map(Object.entries(deviceMappings)
         .map(([id, profile]) => [id, structuredClone(profile)]));
@@ -4380,6 +4381,7 @@ function settingsHarness(t, {
                     } };
                 }
                 if (id === 'core.ui') {
+                    if (!uiUp) return null;
                     return {
                         settingsRegistry: grid._settingsRegistry || null,
                         api: {
@@ -4456,6 +4458,7 @@ function settingsHarness(t, {
         // Stand in for a core.input hot reload: modules.get returns the new
         // instance from here on, exactly as it would after a swap.
         swapInput: (tag) => { inputApi = makeInputApi(tag); },
+        setUIAvailable: (available) => { uiUp = available === true; },
         getStartup: () => startup
     };
 }
@@ -5061,6 +5064,19 @@ test('Cyberdeck Settings says plain "reset" when nothing was left behind', (t) =
 
     createWidgetsPane(harness.grid).querySelector('.cyb-widget-reset').dispatch('click');
     assert.deepEqual(harness.notifications, ['Widget layout reset to defaults']);
+});
+
+test('Cyberdeck widget reset tolerates core.ui being temporarily unavailable', (t) => {
+    const harness = settingsHarness(t, {
+        widgets: [
+            { id: 'core.ui:fps', label: 'FPS', configurable: true, visible: true }
+        ]
+    });
+    const reset = createWidgetsPane(harness.grid).querySelector('.cyb-widget-reset');
+
+    harness.setUIAvailable(false);
+    assert.doesNotThrow(() => reset.dispatch('click'));
+    assert.deepEqual(harness.widgetCalls, []);
 });
 
 test('Toggling a minimized deck restores it instead of closing it', () => {
