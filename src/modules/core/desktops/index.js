@@ -8,6 +8,7 @@ import {
     createSharedBrowserDescriptor
 } from '../browser/SharedBrowserManager.js';
 import { parseSharedBrowserParams } from '../../../../electron/browser-sharing-policy.js';
+import { captureDesktopStream } from './captureDesktopStream.js';
 import { buildDesktopSharePanel } from './DesktopSharePanel.js';
 
 export const DESKTOP_SHARE_WINDOW_KIND = 'core.desktops:share';
@@ -129,7 +130,7 @@ export default {
         const panel = buildDesktopSharePanel(globalThis.document, {
             mode: shareMode,
             rustDesk,
-            onChooseSource: async (requestedMode) => {
+            onChooseSource: async (requestedMode, shareComputerAudio) => {
                 if (this.disabled) {
                     return {
                         selected: false,
@@ -139,7 +140,8 @@ export default {
                 }
                 const result = await bridge?.choose?.(
                     descriptor,
-                    normalizeShareMode(requestedMode)
+                    normalizeShareMode(requestedMode),
+                    shareComputerAudio
                 );
                 if (!result?.selected || !result.selectionId) return result;
                 if (!isCurrent()) {
@@ -191,7 +193,7 @@ export default {
                     enabled,
                     registration
                 );
-                if (!enabled && changed && selection?.type === 'window') {
+                if (!enabled && changed && (selection?.type === 'window' || selection?.portal === true)) {
                     const stoppedWindow = selection;
                     await releaseSelection(stoppedWindow);
                     await manager.setHostSurface(
@@ -202,7 +204,7 @@ export default {
                     panel.setSource(null);
                     panel.setSharing(false);
                     panel.setStatus(
-                        'Application window sharing stopped. Choose the window again to resume.'
+                        'Sharing stopped. Choose the source again to resume.'
                     );
                     // The panel state was applied after the exact capability
                     // release; keep its generic toggle wrapper from replacing
@@ -226,6 +228,10 @@ export default {
                 return await globalThis.gridDesktop?.rustDesk?.launch?.();
             }
         });
+
+        void Promise.resolve(bridge?.capabilities?.(descriptor)).then((capabilities) => {
+            if (capabilities) panel.setAudioSupport(capabilities.audioSupported === true);
+        }).catch(() => panel.setAudioSupport(false));
 
         registration = manager.registerHost(descriptor, panel.element, {
             entityId,
@@ -252,17 +258,7 @@ export default {
                             : 'Choose the application window or display again'
                     );
                 }
-                if (typeof mediaDevices?.getDisplayMedia !== 'function') {
-                    throw new Error('Screen capture needs the Grid desktop app');
-                }
-                return await mediaDevices.getDisplayMedia({
-                    video: {
-                        frameRate: { ideal: 20, max: 30 },
-                        width: { ideal: 1280, max: 1920 },
-                        height: { ideal: 720, max: 1080 }
-                    },
-                    audio: false
-                });
+                return await captureDesktopStream(mediaDevices, prepared.shareComputerAudio === true);
             }
         });
         if (!registration) {
@@ -651,7 +647,7 @@ export default {
             }));
         const windowShareIds = new Set(
             [...this.localShares.values()]
-                .filter((local) => local.selection?.type === 'window')
+                .filter((local) => (local.selection?.type === 'window' || local.selection?.portal === true))
                 .map((local) => local.descriptor.shareId)
         );
         await Promise.allSettled(
@@ -685,7 +681,7 @@ export default {
             if (!selection?.selectionId
                 || (reloading
                     && reloadableShareIds.has(descriptor.shareId)
-                    && selection.type !== 'window')) {
+                    && selection.type !== 'window' && !selection.portal)) {
                 continue;
             }
             releases.push(Promise.resolve(
