@@ -338,7 +338,7 @@ export default {
         imageRow.className = 'cyb-system-field';
         const imageLabel = document.createElement('span');
         imageLabel.className = 'cyb-system-field-label';
-        imageLabel.textContent = 'Installed image';
+        imageLabel.textContent = 'Image to manage (selection does not change the running core)';
         const imageSelect = document.createElement('select');
         imageSelect.className = 'cyb-settings-select cyb-system-select';
         imageRow.append(imageLabel, imageSelect);
@@ -353,13 +353,17 @@ export default {
             coreControls.appendChild(button);
             return button;
         };
-        const activateCoreButton = coreButton('Use selected core', true);
+        const activateCoreButton = coreButton('Use on next reload', true);
         const deleteCoreButton = coreButton('Delete selected image');
         const bundledCoreButton = coreButton('Use bundled core');
         const latestCoreButton = coreButton('Install latest GitHub core');
         const reloadCoreButton = coreButton('Reload into selection');
         reloadCoreButton.style.display = 'none';
 
+        const imageDetails = document.createElement('div');
+        imageDetails.className = 'cyb-settings-description';
+        imageDetails.style.whiteSpace = 'pre-wrap';
+        imageDetails.style.overflowWrap = 'anywhere';
         const deleteHint = document.createElement('div');
         deleteHint.className = 'cyb-settings-description';
         deleteHint.hidden = true;
@@ -398,6 +402,7 @@ export default {
             coreStatus,
             developerRow,
             imageRow,
+            imageDetails,
             coreControls,
             deleteHint,
             artifactControls,
@@ -454,21 +459,48 @@ export default {
             }
         };
 
+        const confirmationLifetime = new AbortController();
+        const confirm = (options) => this.grid.modules.get('core.ui')?.api?.confirm?.({
+            ...options, signal: confirmationLifetime.signal
+        }) ?? Promise.resolve(false);
+        const imageName = (image) => `${image.version} · ${image.channel} · ${image.createdAt || 'Unknown build date'} · ${image.imageId.slice(0, 19)}…`;
         let coreReloadNeeded = false;
         let installedImages = [];
+        let nextBootImageId = null;
+        let deletionError = null;
+        let deletingImage = false;
         const updateDeleteButton = () => {
             const selected = installedImages.find((image) => image.imageId === imageSelect.value);
-            deleteCoreButton.disabled = !selected || !!selected.deletionReason;
+            imageDetails.textContent = selected ? [
+                `Selected image: ${imageName(selected)}`,
+                `Running now: ${globalThis.gridCoreRuntime?.image?.imageId === selected.imageId ? 'Yes' : 'No'}`,
+                `Next boot: ${selected.imageId === nextBootImageId ? selected.pending ? 'Pending startup confirmation' : 'Configured' : 'Not selected'}`,
+                `Commit: ${selected.commit || 'Unknown'}`,
+                `Trust: ${selected.signed ? `Signed by ${selected.signer}` : 'Unsigned'}`,
+                `Image ID: ${selected.imageId}`
+            ].join('\n') : 'No installed core images.';
+            deleteCoreButton.disabled = deletingImage || !selected || !!selected.deletionReason;
             activateCoreButton.disabled = !selected || selected.invalid === true;
             deleteCoreButton.title = selected?.deletionReason || 'Delete this installed core image from this machine';
-            deleteHint.textContent = selected?.deletionReason || '';
-            deleteHint.hidden = !selected?.deletionReason;
+            deleteHint.textContent = deletionError || selected?.deletionReason || 'Delete removes the image selected above from this machine.';
+            deleteHint.hidden = false;
         };
         imageSelect.addEventListener('change', updateDeleteButton);
         deleteCoreButton.addEventListener('click', async () => {
             const imageId = imageSelect.value;
             if (!imageId || deleteCoreButton.disabled) return;
-            if (!globalThis.confirm(`Delete installed core image ${imageSelect.selectedOptions[0]?.textContent}? This removes its files from this machine.`)) return;
+            deletionError = null;
+            deletingImage = true;
+            updateDeleteButton();
+            const selected = installedImages.find((image) => image.imageId === imageId);
+            if (!await confirm({ title: 'Delete installed core image?',
+                message: `${imageName(selected)}\n\nImage ID: ${imageId}\n\nThis removes the image selected in the dropdown from this machine.`,
+                confirmLabel: 'Delete image' })) {
+                deletingImage = false;
+                if (!disposed) updateDeleteButton();
+                return;
+            }
+            if (disposed) return;
             deleteCoreButton.disabled = true;
             try {
                 await manager.deleteCoreImage(imageId);
@@ -476,8 +508,9 @@ export default {
                 notify('Core image deleted.');
                 await refreshCore();
             } catch (error) {
-                if (!disposed) coreStatus.textContent = `Could not delete core image: ${error?.message || error}`;
+                if (!disposed) deletionError = `Could not delete core image: ${error?.message || error}`;
             } finally {
+                deletingImage = false;
                 if (!disposed) updateDeleteButton();
             }
         });
@@ -499,7 +532,7 @@ export default {
                     } else {
                         const trust = image.signed ? `signed: ${image.signer}` : 'unsigned';
                         const state = image.pending ? 'pending' : image.active ? 'active' : 'installed';
-                        option.textContent = `${image.version} · ${image.channel} · ${trust} · ${state}`;
+                        option.textContent = `${imageName(image)} · ${trust} · ${state === "active" ? "configured" : state}`;
                     }
                     imageSelect.appendChild(option);
                 }
@@ -509,6 +542,7 @@ export default {
                     imageSelect.value = snapshot.pendingImageId || snapshot.activeImageId;
                 }
                 installedImages = snapshot.installed || [];
+                nextBootImageId = snapshot.pendingImageId || snapshot.activeImageId || null;
                 imageSelect.disabled = imageSelect.options.length === 0;
                 updateDeleteButton();
                 bundledCoreButton.disabled = snapshot.unsupported === true ||
@@ -620,12 +654,14 @@ export default {
             this.grid.modules.get('core.ui')?.api?.showNotification?.(message, duration);
         developerToggle.addEventListener('change', async () => {
             const enabled = developerToggle.checked;
-            if (enabled && globalThis.confirm && !globalThis.confirm(
-                'Developer Mode allows unsigned core code to run with first-party module privileges. Enable it only for images you built or reviewed.'
-            )) {
+            if (enabled && !await confirm({ title: 'Enable Developer Mode?',
+                message: 'Developer Mode allows unsigned core code to run with first-party module privileges. Enable it only for images you built or reviewed.',
+                confirmLabel: 'Enable Developer Mode'
+            })) {
                 developerToggle.checked = false;
                 return;
             }
+            if (disposed) return;
             developerToggle.disabled = true;
             try {
                 const result = await manager.setCoreImageDeveloperMode(enabled);
@@ -727,6 +763,7 @@ export default {
         }, 3000);
         return () => {
             disposed = true;
+            confirmationLifetime.abort();
             clearInterval(timer);
         };
     },

@@ -747,6 +747,7 @@ const MODULE_STATE_META = {
 export class CyberdeckWindow {
     constructor(grid, windowManager) {
         this.grid = grid;
+        this._confirmationLifetime = new AbortController();
         this.windowManager = windowManager;
         this._moduleErrors = new Map(); // moduleId -> last error message
         // Live module-row drag (dataTransfer is unreadable during dragover,
@@ -905,6 +906,7 @@ export class CyberdeckWindow {
     }
 
     destroy() {
+        this._confirmationLifetime.abort();
         this._destroyed = true;
         const input = this.grid.modules.get('core.input');
         if (input?.api && this._toggleHandler) {
@@ -4539,7 +4541,10 @@ export class CyberdeckWindow {
             `Clear all data ${row.id} registered for this profile?\n\n` +
             'This keeps the module installed, but resets its saved settings, ' +
             'threads, workspaces, and other custom data. This cannot be undone.';
-        if (typeof globalThis.confirm === 'function' && !globalThis.confirm(message)) return;
+        if (!await this.grid.modules.get('core.ui')?.api?.confirm?.({
+            title: 'Clear module data?', message, confirmLabel: 'Clear data',
+            signal: this._confirmationLifetime.signal
+        }) || this._destroyed) return;
         await this._moduleOp(async () => {
             const result = await this.grid.modules.clearRelatedData(row.id);
             const cleared = result.localDataCleared || result.custom;

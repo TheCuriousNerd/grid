@@ -169,6 +169,7 @@ function harness(t, {
             }
         } } : {}),
         'core.ui': { api: {
+            confirm: async ({ message }) => globalThis.confirm(message),
             showNotification: (text) => calls.push(['notify', text]),
             showContextMenu: (x, y, items, context) =>
                 calls.push(['showContextMenu', x, y, items, context])
@@ -230,7 +231,7 @@ test('teardown uses the kind disposer instead of closing a placed Friends window
     assert.ok(calls.some(([name]) => name === 'disposeKind'));
 });
 
-test('a friend can be removed, and it asks first', (t) => {
+test('a friend can be removed, and it asks first', async (t) => {
     const { open, calls } = harness(t, {
         friends: [{ publicKey: 'friend-key', name: 'Bob', status: 'online' }]
     });
@@ -239,13 +240,13 @@ test('a friend can be removed, and it asks first', (t) => {
     let asked = null;
     globalThis.confirm = (message) => { asked = message; return false; };
     assert.ok(root.button('Remove Friend'), 'the destructive action says exactly what it removes');
-    root.button('Remove Friend').onclick();
+    await root.button('Remove Friend').onclick();
     assert.match(asked, /remove Bob/i);
     assert.deepEqual(calls.filter(([name]) => name === 'removeFriend'), [],
         'declining the prompt must not remove anyone');
 
     globalThis.confirm = () => true;
-    root.button('Remove Friend').onclick();
+    await root.button('Remove Friend').onclick();
     assert.deepEqual(calls.at(-1), ['removeFriend', 'friend-key']);
 });
 
@@ -437,7 +438,7 @@ test('the blocked tab lists whole keys with names and unblocks', (t) => {
     assert.match(calls.find(([name]) => name === 'notify')?.[1] || '', /Unblocked Known Name/);
 });
 
-test('requests can be accepted, rejected, blocked, and withdrawn', (t) => {
+test('requests can be accepted, rejected, blocked, and withdrawn', async (t) => {
     const { open, calls } = harness(t, {
         requests: {
             incoming: [{ publicKey: 'asker', message: 'hello there' }],
@@ -453,7 +454,7 @@ test('requests can be accepted, rejected, blocked, and withdrawn', (t) => {
     assert.deepEqual(calls.at(-1), ['accept', 'asker']);
     incoming.button('Reject').onclick();
     assert.deepEqual(calls.at(-1), ['reject', 'asker']);
-    incoming.button('Block').onclick();
+    await incoming.button('Block').onclick();
     assert.deepEqual(calls.at(-1), ['blockUser', 'asker']);
 
     outgoing.button('Cancel').onclick();

@@ -277,6 +277,8 @@ test('object delete warnings cancel or allow deletion according to single and gr
                 if (id === 'core.storage') return {
                     api: { getUserSettings: async () => ({ ...settings }) }
                 };
+                if (id === 'core.ui') return { api: { confirm: async ({ message }) => globalThis.confirm(message) } };
+                if (id === 'core.entities') return { api: { get: (id) => [first, second].find((entity) => entity.id === id) } };
                 return null;
             }
         }
@@ -8735,4 +8737,37 @@ test('core.ui binds static API delegates without replacing runtime-installed del
     const removeFileReferences = module.api.removeFileReferences;
     assert.equal(removeFileReferences(['a'.repeat(64)], 'forget missing file'), 2);
     assert.deepEqual(calls, [[['a'.repeat(64)], 'forget missing file']]);
+});
+
+test('world deletion lists targets and rejects changed objects while the Grid dialog is open', async () => {
+    let approve;
+    let dialog;
+    let deleted = false;
+    const first = { id: 'cube-one', type: 'core:cube', data: { name: 'Red cube' } };
+    const second = { id: 'cube-two', type: 'core:cube', data: { name: 'Blue cube' } };
+    const registry = new Map([[first.id, first], [second.id, second]]);
+    const interactions = Object.assign(Object.create(WorldInteractions.prototype), {
+        _confirmationLifetime: new AbortController(),
+        _canLocally: () => true,
+        _deleteEntities: () => { deleted = true; return true; },
+        grid: { modules: { get: (id) => ({
+            'core.storage': { api: { getUserSettings: async () => ({}) } },
+            'core.entities': { api: { get: (id) => registry.get(id) } },
+            'core.ui': { api: { confirm: (options) => {
+                dialog = options;
+                return new Promise((resolve) => { approve = resolve; });
+            }, showNotification() {} } }
+        })[id] } }
+    });
+    const result = interactions._confirmAndDeleteEntities([first, second]);
+    await Promise.resolve();
+    assert.match(dialog.title, /2 objects/);
+    assert.match(dialog.message, /Red cube/);
+    assert.match(dialog.message, /Blue cube/);
+    assert.match(dialog.message, /undo/);
+    assert.equal(deleted, false);
+    registry.delete(second.id);
+    approve(true);
+    assert.equal(await result, false);
+    assert.equal(deleted, false);
 });

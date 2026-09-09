@@ -413,6 +413,7 @@ export class WorldInteractions {
         this._selectionSettingsRevision = 0;
         this._destroyed = false;
         this._deleteConfirmationPending = false;
+        this._confirmationLifetime = new AbortController();
         this.transformClipboard = null; // { position, rotation, scale } plain objects
         this.freeTransform = null; // { entity, controls, hud }
         this._propertyTransformSyncs = new Map(); // entityId -> Set<sync callback>
@@ -574,6 +575,7 @@ export class WorldInteractions {
 
     destroy() {
         this._destroyed = true;
+        this._confirmationLifetime.abort();
 
         // End any active gesture so its capture-phase window listeners and
         // scene-graph helpers (gizmos, outlines) don't outlive the module.
@@ -1603,6 +1605,7 @@ export class WorldInteractions {
             entity.data?.mutationAccess
         ));
         if (!allowed.length) return false;
+        const activeLayer = this.grid.modules.get('core.spaces')?.api?.getActiveLayer?.();
 
         try {
             this._deleteConfirmationPending = true;
@@ -1619,12 +1622,33 @@ export class WorldInteractions {
                 const description = allowed.length === 1
                     ? 'this object'
                     : `these ${allowed.length} objects`;
-                const confirmed = globalThis.confirm?.(
-                    `Are you sure you want to delete ${description}? You can undo this action.`
-                ) === true;
+                const objects = allowed.map((entity) => {
+                    const name = entity.data?.name || entity.data?.title || entity.type || 'Object';
+                    return `• ${name} (${entity.type || 'object'} · ${entity.id})`;
+                });
+                const skipped = list.length - allowed.length;
+                const confirmed = await this.grid.modules.get('core.ui')?.api?.confirm?.({
+                    title: allowed.length === 1 ? 'Delete object?' : `Delete ${allowed.length} objects?`,
+                    message: [`Are you sure you want to delete ${description}?`, '', ...objects, '',
+                        'This removes these objects from the world. You can undo this action.',
+                        'Original files outside Grid are not deleted.',
+                        ...(skipped ? [`${skipped} selected object(s) cannot be deleted with your current permissions and will stay.`] : [])
+                    ].join('\n'),
+                    confirmLabel: allowed.length === 1 ? 'Delete object' : `Delete ${allowed.length} objects`,
+                    signal: this._confirmationLifetime?.signal
+                });
                 if (!confirmed) return false;
             }
 
+            if (this._destroyed) return false;
+            const entities = this.grid.modules.get('core.entities')?.api;
+            if (activeLayer !== this.grid.modules.get('core.spaces')?.api?.getActiveLayer?.() ||
+                allowed.some((entity) => entities?.get?.(entity.id) !== entity ||
+                    !this._canLocally('entity:delete', entity.data?.owner, entity.data?.mutationAccess))) {
+                this.grid.modules.get('core.ui')?.api?.showNotification?.(
+                    'The objects or permissions changed. Review the deletion again.', 4000);
+                return false;
+            }
             return this._deleteEntities(allowed, label);
         } finally {
             this._deleteConfirmationPending = false;
