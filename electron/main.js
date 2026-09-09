@@ -7,6 +7,8 @@ import {
     ipcMain,
     safeStorage,
     session,
+    shell,
+    systemPreferences,
     webContents
 } from 'electron';
 import fs from 'fs';
@@ -54,6 +56,7 @@ import { resolveGridUserDataPath } from './data-paths.js';
 import { launchQueryParams, parseLaunchFlags, spendLaunchFlags } from './launch-flags.js';
 import { setupRustDeskIntegration } from './rustdesk.js';
 import { TimedProfileUnlockStore } from './timed-profile-unlock.js';
+import { registerSystemPermissionsIpc } from './system-permissions.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const releaseFeedConfig = (() => {
@@ -229,6 +232,8 @@ const authorizedGridWindow = (event) => {
         return null;
     }
 };
+
+registerSystemPermissionsIpc({ ipcMain, auth: authorizedGridWindow, systemPreferences, shell });
 
 // A narrow, host-only bridge for the optional timed profile unlock. The
 // renderer supplies only the already-derived vault key; main seals it with the
