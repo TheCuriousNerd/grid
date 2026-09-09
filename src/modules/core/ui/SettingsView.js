@@ -1098,7 +1098,9 @@ export function createWidgetsPane(grid, { category = null } = {}) {
         reset.className = 'cyb-btn cyb-btn-small cyb-widget-reset';
         reset.textContent = 'Reset to Defaults';
         reset.addEventListener('click', () => {
-            const { restored, skipped, failed } = grid.modules.get('core.ui').api.resetWidgetLayout();
+            const result = grid.modules.get('core.ui')?.api?.resetWidgetLayout?.();
+            if (!result) return;
+            const { restored, skipped, failed } = result;
             // Two different kinds of not-reset, and they look different on
             // screen: a skipped widget is still sitting where it was, while a
             // failed one is gone until its owner rebuilds it. A flat "reset"
