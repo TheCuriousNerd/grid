@@ -2268,7 +2268,22 @@ export class WindowManager {
             minimizeBtn,
             closeBtn
         );
-        el.appendChild(header);
+        const exteriorResize = resizable && !contentPadding;
+        const frame = exteriorResize ? document.createElement('div') : el;
+        if (exteriorResize) {
+            frame.className = 'grid-window-frame';
+            frame.style.cssText = 'position:relative;overflow:hidden;flex:none;box-sizing:border-box;' +
+                'background:rgb(20,20,30);border:1px solid #444;border-radius:6px;' +
+                'box-shadow:0 4px 16px rgba(0,0,0,0.5);';
+            frame.style.width = '100%';
+            frame.style.height = '100%';
+            el.style.background = 'transparent';
+            el.style.border = 'none';
+            el.style.borderRadius = '0';
+            el.style.boxShadow = 'none';
+            el.appendChild(frame);
+        }
+        frame.appendChild(header);
 
         // Body: caller content goes here. flex + min-height:0 lets it shrink
         // below its content size, at which point overflow:auto kicks in.
@@ -2277,7 +2292,6 @@ export class WindowManager {
         // Flush panels resize from outside their visible frame. This keeps
         // scrollbars unobstructed and native guests clear of the press targets
         // without reserving a visible gutter inside the window.
-        const exteriorResize = resizable && !contentPadding;
         el.dataset.gridWindowExteriorResize = String(exteriorResize);
         el.dataset.gridWindowGuestClearance = String(exteriorResize && guestResizeClearance);
         const resizeFrame = resizable && contentPadding
@@ -2288,14 +2302,17 @@ export class WindowManager {
             `padding:${bodyPadding};${resizeFrame}` +
             'overflow:auto;flex:1 1 auto;min-height:0;';
         if (content) body.appendChild(content);
-        el.appendChild(body);
+        frame.appendChild(body);
 
         const resizeHandles = {};
         if (resizable) {
-            // Flush panels use exterior controls on every edge, including the
-            // bottom-right corner. Padded dialogs retain the native resizer.
+            // The clipped frame retains the native corner in both desktop and
+            // CSS3D forms; exterior mouse grips are siblings, never content.
             el.style.resize = exteriorResize ? 'none' : 'both';
             el.style.overflow = exteriorResize ? 'visible' : 'hidden';
+            frame.style.resize = 'both';
+            frame.style.minWidth = `${minWidth}px`;
+            frame.style.minHeight = `${minHeight}px`;
             el.style.minWidth = `${minWidth}px`;
             el.style.minHeight = `${minHeight}px`;
             // The corner grip is appended last so that it, not an edge strip,
@@ -2325,7 +2342,7 @@ export class WindowManager {
         }
 
         const win = {
-            el, body, header, titleEl, title, resizable, kind, params,
+            el, frame, body, header, titleEl, title, resizable, kind, params,
             minWidth, minHeight, resizeHandles, exteriorResize, guestResizeClearance,
             desktopWidth: width,
             desktopHeight: height || 200,
@@ -2575,8 +2592,12 @@ export class WindowManager {
         // the hot-reload matrix. The guard is required — the fake DOM in
         // test/window-manager.test.mjs has no ResizeObserver.
         if (typeof ResizeObserver === 'function') {
-            win.resizeObserver = new ResizeObserver(() => this._onWindowElementResize(win));
+            win.resizeObserver = new ResizeObserver(() => {
+                this._syncNativeFrameSize(win);
+                this._onWindowElementResize(win);
+            });
             win.resizeObserver.observe(el);
+            if (frame !== el) win.resizeObserver.observe(frame);
         }
         // A back-reference from the content node to its own window, so content can
         // close itself or start a drag without the code that BUILT it having to
@@ -2586,6 +2607,25 @@ export class WindowManager {
         // the one case unable to act on its own window.
         if (content && typeof content === 'object') content._gridWindowHandle = win;
         return win;
+    }
+
+    _syncNativeFrameSize(win) {
+        const frame = win?.frame;
+        if (!win?.exteriorResize || !frame || !this.windows.has(win)) return;
+        // Chromium writes pixel dimensions on the element it natively resizes.
+        // Reflect those onto the placement host, then return the frame to fill
+        // sizing so custom edge drags, restores, and network sizes still work.
+        if (frame.style.width === '100%' && frame.style.height === '100%') return;
+        if (win.preMaximize === null) {
+            const width = finiteDimension(frame.offsetWidth, Number.parseFloat(frame.style.width));
+            const height = finiteDimension(frame.offsetHeight, Number.parseFloat(frame.style.height));
+            const maxWidth = Number.parseFloat(win.el.style.maxWidth) || window.innerWidth;
+            const maxHeight = Number.parseFloat(win.el.style.maxHeight) || window.innerHeight;
+            win.el.style.width = `${Math.round(THREE.MathUtils.clamp(width, win.minWidth, Math.max(win.minWidth, maxWidth)))}px`;
+            win.el.style.height = `${Math.round(THREE.MathUtils.clamp(height, win.minHeight, Math.max(win.minHeight, maxHeight)))}px`;
+        }
+        frame.style.width = '100%';
+        frame.style.height = '100%';
     }
 
     _placedWindowResizePoint(win, clientX, clientY) {
@@ -2861,6 +2901,7 @@ export class WindowManager {
                 ? 'none'
                 : win.resizable && !win.exteriorResize ? 'both' : 'none';
         }
+        if (win.frame?.style) win.frame.style.resize = !maximized && win.resizable ? 'both' : 'none';
         setGridIcon(button, maximized ? 'windowRestore' : 'windowMaximize', { size: 13 });
         button.title = maximized ? 'Restore' : 'Maximize';
         button.setAttribute('aria-label', button.title);
@@ -2952,7 +2993,7 @@ export class WindowManager {
         // Rewrite the owned sheet when used so a hot-reloaded manager never
         // inherits stale window rules from an earlier generation.
         style.textContent = `
-            .grid-window { display: flex; flex-direction: column; }
+            .grid-window, .grid-window-frame { display: flex; flex-direction: column; }
             .grid-window[hidden] { display: none; }
             .grid-window-resize-handle {
                 position: absolute;
@@ -3009,7 +3050,7 @@ export class WindowManager {
             .grid-window[data-grid-window-guest-clearance="true"] {
                 --resize-gap: ${ELECTRON_GUEST_RESIZE_CLEARANCE}px;
             }
-            .grid-window[data-grid-window-exterior-resize="true"] > .grid-window-body {
+            .grid-window[data-grid-window-exterior-resize="true"] > .grid-window-frame > .grid-window-body {
                 border-radius: 0 0 5px 5px;
             }
             .grid-window[data-grid-window-exterior-resize="true"] > .grid-window-resize-handle[data-edge="left"] {
@@ -3045,7 +3086,9 @@ export class WindowManager {
                 pointer-events: none;
             }
             .grid-window[data-grid-window-edge-to-edge="true"],
-            .grid-window[data-grid-window-edge-to-edge="true"] > .grid-window-body {
+            .grid-window[data-grid-window-edge-to-edge="true"] > .grid-window-body,
+            .grid-window[data-grid-window-edge-to-edge="true"] > .grid-window-frame,
+            .grid-window[data-grid-window-edge-to-edge="true"] > .grid-window-frame > .grid-window-body {
                 border-radius: 0 !important;
             }
             .grid-window-resize-shield,
@@ -4114,6 +4157,7 @@ export class WindowManager {
         win.el.style.left = win.prev2D?.left || '120px';
         win.el.style.top = win.prev2D?.top || '120px';
         win.el.style.resize = win.resizable && !win.exteriorResize ? 'both' : 'none';
+        if (win.frame?.style) win.frame.style.resize = win.resizable ? 'both' : 'none';
         win.el.style.zIndex = `${++this.zCounter}`;
         delete win.el.dataset.gridWindowPlacement;
         win.header.style.cursor = 'move';
