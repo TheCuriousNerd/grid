@@ -5531,7 +5531,7 @@ export class SpaceManager {
 
     listNetworkLayers() {
         const network = this.grid.modules.get('core.network');
-        if (network?.api?.getConnectionStatus?.() !== 'connected') return [];
+        if (!LIVE_NETWORK_STATUSES.has(network?.api?.getConnectionStatus?.())) return [];
 
         const peersByKey = new Map(
             (network.api.getPeers?.() || [])
