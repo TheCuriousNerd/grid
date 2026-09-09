@@ -4,6 +4,7 @@ import {
     resolveAttachmentWorldMatrix
 } from '../components/builtins/ParentAttachmentComponent.js';
 import { SelectionBoxHelper } from './SelectionBoxHelper.js';
+import { enableTabStripWheelScroll } from './TabStripScroll.js';
 import { captureScrollOffsets, focusWithoutScrolling } from './ScrollPreservation.js';
 import {
     DEFAULT_SELECTION_HIGHLIGHT_COLOR,
@@ -1418,6 +1419,7 @@ export class ObjectsMenu {
         const rootId = `objects-menu-${++this._rootSerial}`;
         const tabs = document.createElement('div');
         tabs.className = 'objects-menu-tabs';
+        enableTabStripWheelScroll(tabs);
         tabs.setAttribute('role', 'tablist');
         tabs.setAttribute('aria-label', 'Objects window sections');
 
