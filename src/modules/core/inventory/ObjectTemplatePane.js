@@ -22,6 +22,7 @@ function templateIcon(type) {
 export class ObjectTemplatePane {
     constructor(grid, manager, { openProperties = null } = {}) {
         this.grid = grid;
+        this._confirmationLifetime = new AbortController();
         this.manager = manager;
         this.openProperties = openProperties;
         this.placements = new Set();
@@ -127,6 +128,7 @@ export class ObjectTemplatePane {
     }
 
     destroy() {
+        this._confirmationLifetime.abort();
         this._marquee?.destroy();
         this._marquee = null;
     }
@@ -691,7 +693,10 @@ export class ObjectTemplatePane {
     }
 
     async _delete(template) {
-        if (!window.confirm(`Delete the Prefab “${template.name}”?`)) return;
+        if (!await this.grid.modules.get('core.ui')?.api?.confirm?.({
+            title: 'Delete Prefab?', message: `Delete the Prefab “${template.name}”?`,
+            confirmLabel: 'Delete Prefab', signal: this._confirmationLifetime.signal
+        }) || this._confirmationLifetime.signal.aborted) return;
         try {
             await this.manager.remove(template.id);
         } catch (error) {

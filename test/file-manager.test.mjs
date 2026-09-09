@@ -1891,7 +1891,9 @@ test('local deletion names every affected space and inventory item before removi
         }
     });
     const getModule = grid.modules.get;
-    grid.modules.get = (id) => id === 'core.inventory'
+    grid.modules.get = (id) => id === 'core.ui'
+        ? { api: { confirm: async ({ message }) => globalThis.confirm(message) } }
+        : id === 'core.inventory'
         ? { manager: { items: [{ cid: 'inventory-photo', name: 'Saved Photo', hash }] } }
         : getModule(id);
     const manager = new FileManager(grid);

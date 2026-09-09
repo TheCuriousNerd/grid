@@ -214,8 +214,12 @@ export default {
 
         const actions = document.createElement('div');
         actions.className = 'cyb-system-actions';
-        const switchTo = (enable, message) => {
-            if (typeof globalThis.confirm === 'function' && !globalThis.confirm(message)) return;
+        const confirmationLifetime = new AbortController();
+        const switchTo = async (enable, message) => {
+            if (!await this.grid.modules.get('core.ui')?.api?.confirm?.({
+                title: 'Switch storage mode?', message, confirmLabel: 'Switch and reload',
+                signal: confirmationLifetime.signal
+            }) || confirmationLifetime.signal.aborted) return;
             globalThis.location?.assign?.(standaloneModeUrl(enable));
         };
         if (standalone && canReachServer) {
@@ -241,7 +245,7 @@ export default {
         card.append(heading, status, hint);
         if (actions.childElementCount > 0) card.appendChild(actions);
         container.appendChild(card);
-        return null;
+        return () => confirmationLifetime.abort();
     },
 
     api: {
