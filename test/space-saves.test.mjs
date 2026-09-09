@@ -541,6 +541,44 @@ test('network layer catalogs survive a health dip and refresh when it recovers',
     });
 });
 
+test('signed layer targets remain listed during degradation but disappear on disconnect', () => {
+    const harness = createHarness({ currentUserKey: VISITOR_KEY });
+    const ownerPeer = harness.networkApi.getPeerById('owner-peer');
+    harness.networkApi.getPeers = () => [ownerPeer];
+    let status = 'connected';
+    harness.networkApi.getConnectionStatus = () => status;
+    harness.manager._onNetworkLayerCatalogResponse({
+        verified: true,
+        signer: OWNER_KEY,
+        fromPeerId: ownerPeer.id,
+        payload: {
+            ownerPublicKey: OWNER_KEY,
+            layers: [{ id: PERSONAL_LAYER, name: 'Shared Gallery', accessLevel: 1 }]
+        }
+    });
+    const network = new NetworkManager({ modules: { get(id) {
+        return id === 'core.spaces' ? { api: {
+            listNetworkLayers: () => harness.manager.listNetworkLayers(),
+            refreshNetworkLayers: () => harness.manager.refreshNetworkLayers()
+        } } : null;
+    } } });
+    for (status of ['connected', 'unstable', 'connected']) {
+        harness.manager._onNetworkStatusChanged({ status });
+        assert.deepEqual(harness.manager.listNetworkLayers().map(layer => layer.name),
+            ['Shared Gallery'], `${status} retains reachable catalog targets`);
+        assert.deepEqual(network._buildEnterLayerSubmenu(OWNER_KEY).map(item => item.label),
+            ['Shared Gallery'], `${status} retains the Enter Layer option`);
+    }
+    status = 'disconnected';
+    assert.deepEqual(harness.manager.listNetworkLayers(), [],
+        'the listing fails closed even before disconnect cleanup runs');
+    assert.deepEqual(network._buildEnterLayerSubmenu(OWNER_KEY), [
+        { label: 'No accessible layers', disabled: true }
+    ]);
+    harness.manager._onNetworkStatusChanged({ status });
+    assert.equal(harness.manager.networkLayerCatalogs.size, 0);
+});
+
 test('a flapping health grade cannot become a catalog request storm', () => {
     const harness = createHarness({ currentUserKey: VISITOR_KEY });
     const ownerPeer = harness.networkApi.getPeerById('owner-peer');
