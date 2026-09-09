@@ -1586,6 +1586,9 @@ export class ObjectsMenu {
             // A completed box drag may produce a click; only the next press
             // should restore ordinary row-click selection.
             root._objectsMenuState.suppressSelectionClick = false;
+            // Touch pans belong to the scrolling list, including empty space.
+            // Starting a marquee here would compete with native scrolling.
+            if (event.pointerType === 'touch') return;
             if (event.button !== 0 || event.target?.closest?.('button, input, select, textarea')) return;
             const row = event.target?.closest?.('.objects-menu-row');
             if (row && this._selectionMap().has(String(row.dataset.entityId))) return;

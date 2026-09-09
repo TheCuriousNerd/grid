@@ -954,6 +954,7 @@ function createHarness(t, { entities = [], activeIds = [], currentUser = null, l
         emitted,
         listeners,
         window: fakeWindow,
+        windowListeners,
         windowManager,
         modulesById
     };
@@ -4440,11 +4441,34 @@ test('object rows synchronize click, modifier, shift-range, marquee, and drag se
     assert.equal(harness.menu._listMarquee.active, false);
     // A stationary press on an unselected row leaves selection to click.
     harness.menu._setSelectedEntityIds(['c']);
-    list.dispatch('pointerdown', { button: 0, target: rows[0], clientY: 10 });
-    harness.menu._finishMarquee({});
+    let stationaryPrevented = 0;
+    list.dispatch('pointerdown', {
+        button: 0, target: rows[0], clientY: 10,
+        preventDefault() { stationaryPrevented++; }
+    });
+    harness.menu._finishMarquee({ preventDefault() { stationaryPrevented++; } });
+    assert.equal(stationaryPrevented, 0,
+        'stationary row presses must leave browser click synthesis intact');
     assert.deepEqual([...selection.keys()], ['c']);
     rows[0].dispatch('click');
     assert.deepEqual([...selection.keys()], ['a']);
+
+    // Native touch scrolling must not start a marquee or change selection,
+    // whether the pan starts on an unselected row or below the rows.
+    for (const target of [rows[1], list]) {
+        let touchPrevented = false;
+        const moveListeners = harness.windowListeners.get('pointermove')?.length ?? 0;
+        list.dispatch('pointerdown', {
+            button: 0, pointerType: 'touch', target, clientY: 10,
+            preventDefault() { touchPrevented = true; }
+        });
+        assert.equal(harness.menu._listMarquee.active, false);
+        assert.equal(touchPrevented, false);
+        assert.equal(harness.windowListeners.get('pointermove')?.length ?? 0, moveListeners);
+        harness.window.dispatch('pointermove', { pointerType: 'touch', clientY: 40 });
+        harness.window.dispatch('pointercancel', { pointerType: 'touch' });
+        assert.deepEqual([...selection.keys()], ['a']);
+    }
 
     // Select All / Deselect All, both by keyboard and from the list menu.
     harness.menu._setSelectedEntityIds([]);

@@ -158,7 +158,9 @@ export class ListMarquee {
         this._upHandler = (upEvent) => this.finish(upEvent);
         globalThis.window?.addEventListener?.('pointermove', this._moveHandler, true);
         globalThis.window?.addEventListener?.('pointerup', this._upHandler, true);
-        event?.preventDefault?.();
+        // A row owns its stationary click. Do not suppress the browser's
+        // compatibility mouse/click events before this becomes a drag.
+        if (clearOnClick) event?.preventDefault?.();
     }
 
     update(event) {
@@ -243,7 +245,7 @@ export class ListMarquee {
             if (this.onEmptyClick) this.onEmptyClick();
             else this.onSelect([], { additive: false, baseIds: state.baseIds });
         }
-        event?.preventDefault?.();
+        if (state.moved || state.clearOnClick) event?.preventDefault?.();
     }
 
     destroy() {
