@@ -225,7 +225,8 @@ function harness(t, {
     const modules = {
         'core.spaces': { party },
         'core.users': { api: { getCurrentUser: () => ({ publicKey: 'self-key', name: 'Alex' }) } },
-        'core.input': { api: input }
+        'core.input': { api: input },
+        'core.ui': { api: { confirm: async ({ message }) => globalThis.confirm(message) } }
     };
     const grid = {
         moduleId: 'core.ui',
@@ -420,7 +421,7 @@ test('active party actions reflect permissions and operate on live state', async
     await Promise.resolve();
     assert.ok(h.calls.some(([name, key]) => name === 'invite' && key === 'friend-two'));
 
-    root.button('Dissolve party').onclick();
+    await root.button('Dissolve party').onclick();
     assert.ok(h.calls.some(([name, reason]) => name === 'leave' && reason === 'left'));
     assert.match(root.text, /Your group, in one place/);
 });

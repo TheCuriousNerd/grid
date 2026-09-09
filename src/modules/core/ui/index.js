@@ -1,3 +1,4 @@
+import { ConfirmationDialog } from './ConfirmationDialog.js';
 import { UIManager } from './UIManager.js';
 import { MainMenu } from './MainMenu.js';
 import { SpaceMap } from './SpaceMap.js';
@@ -128,6 +129,9 @@ const CoreUI = {
         this.mainMenu.init();
 
         this.windowManager = new WindowManager(grid);
+        this.confirmationDialog = new ConfirmationDialog(this.windowManager);
+        const confirmationDialog = this.confirmationDialog;
+        ctx.use(() => confirmationDialog.destroy());
         // Hot reload: window kinds other modules registered survive the swap.
         this.windowManager.init(
             ctx?.previousState?.windowKinds,
@@ -432,6 +436,9 @@ const CoreUI = {
     },
 
     api: {
+        confirm(options) {
+            return this.confirmationDialog?.open(options) ?? Promise.resolve(false);
+        },
         showNotification(text, duration) {
             this.manager.showNotification(text, duration);
         },

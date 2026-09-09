@@ -2323,13 +2323,21 @@ const aiDev = {
         }
     },
 
+    async _confirmAction(title, message, confirmLabel = 'Confirm') {
+        const ctx = this.ctx;
+        const confirmed = await this.grid.modules.get('core.ui')?.api?.confirm?.({
+            title, message, confirmLabel, signal: ctx?.signal
+        });
+        return confirmed === true && !this.disposed && this.ctx === ctx && !ctx?.signal?.aborted;
+    },
+
     async _createThread(view) {
         const mode = view?.mode?.value === 'repo' ? 'repo' : 'module';
         if (mode === 'repo' && !this.repoAvailable) {
             this._notify('Repository mode is unavailable in this Grid build');
             return null;
         }
-        if (mode === 'repo' && !window.confirm(
+        if (mode === 'repo' && !await this._confirmAction('Authorize repository editing?',
             'Repository mode lets Codex edit this Grid checkout inside a restricted-read workspace-write sandbox. This confirmation is signed by your active Grid profile. Continue?'
         )) return null;
         try {
@@ -2764,10 +2772,19 @@ const aiDev = {
             return null;
         }
         const action = persist ? 'load and install' : 'load for this session';
-        if (!window.confirm(
+        const reviewedSource = review.source;
+        const reviewedModuleId = review.moduleId;
+        const reviewedIntegrity = review.integrity;
+        if (review.applying) return null;
+        if (!await this._confirmAction('Load reviewed module?',
             `This will ${action} ${review.moduleId}. JavaScript can act with your Grid module permissions. Continue?`
         )) return null;
 
+        if (this.review !== review || review.source !== reviewedSource ||
+            review.integrity !== reviewedIntegrity || review.moduleId !== reviewedModuleId || !review.testOk || review.applying) {
+            this._notify('The reviewed module changed. Review and confirm it again.');
+            return null;
+        }
         review.applying = true;
         this._renderAll();
         try {
@@ -2877,7 +2894,7 @@ const aiDev = {
             );
             return false;
         }
-        if (!window.confirm(
+        if (!await this._confirmAction('Delete workspace file?',
             `Permanently delete ${safePath} from the private AI Dev workspace? ` +
             'This cannot be undone.'
         )) return false;
@@ -2899,17 +2916,20 @@ const aiDev = {
     },
 
     async _resetWorkspace() {
-        // Checked before the modal: confirm() blocks this thread, so no upload
-        // can start or finish between this check and the request going out.
+        // Recheck after the asynchronous dialog: transfers can begin while it is open.
         if (this._hasPendingFileTransfers()) {
             this._notify('Wait for the pending file uploads to finish before resetting');
             return false;
         }
-        if (!window.confirm(
+        if (!await this._confirmAction('Reset workspace?',
             'Reset the private AI Dev workspace to its default sandbox? Every file Codex ' +
             'created, and every file you dropped into this window, is deleted. ' +
             'This cannot be undone.'
         )) return false;
+        if (this._hasPendingFileTransfers()) {
+            this._notify('Wait for the pending file uploads to finish before resetting');
+            return false;
+        }
         let result;
         try {
             result = await this._request('workspace/reset');

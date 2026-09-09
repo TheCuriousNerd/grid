@@ -1213,3 +1213,52 @@ test('module unload purges an inline widget owned by that module', (t) => {
         event === 'widget:removed' && payload.id === 'inline-owned'
     ));
 });
+
+test('covered circular controls rise above live windows, then restore their resting layer', async (t) => {
+    const harness = createHarness(t);
+    const get = harness.grid.modules.get;
+    const windowManager = { zCounter: 9200, windows: new Set([{ el: { style: { zIndex: '9500' } } }]) };
+    harness.grid.modules.get = (id) => id === 'core.ui'
+        ? { ...get(id), windowManager } : get(id);
+    const manager = initManager(harness);
+    const circle = manager.create({ id: 'hover-circle', chrome: 'bare', cornerSnapping: true, width: 48 });
+    circle.el.getBoundingClientRect = () => ({ left: 100, top: 100, width: 48, height: 48 });
+    const covered = { closest: (selector) => selector === '.grid-window' ? {} : null };
+    const hover = { clientX: 124, clientY: 124, buttons: 0, target: covered };
+    manager._revealCircleAtPointer({ ...hover, buttons: 1 });
+    assert.ok(!manager.circularLayer.style.zIndex, 'window drags do not reveal controls');
+    manager._revealCircleAtPointer({ ...hover, clientX: 100, clientY: 100 });
+    assert.ok(!manager.circularLayer.style.zIndex, 'square corners outside the circle do not steal hover');
+    manager._revealCircleAtPointer(hover);
+    assert.equal(manager.circularLayer.style.zIndex, '9501');
+    windowManager.zCounter = 10010;
+    manager._revealCircleAtPointer(hover);
+    assert.equal(manager.circularLayer.style.zIndex, '10011', 'uses current desktop stacking order');
+    manager._revealCircleAtPointer({ ...hover, clientX: 400 });
+    await new Promise((resolve) => setTimeout(resolve, 180));
+    assert.equal(manager.circularLayer.style.zIndex, '');
+    circle.hide();
+    manager._revealCircleAtPointer(hover);
+    assert.equal(manager.circularLayer.style.zIndex, '', 'hidden widgets never reveal');
+});
+
+test('opening a circle group raises the whole fan and moving to its members keeps it raised', async (t) => {
+    const harness = createHarness(t);
+    const manager = initManager(harness);
+    manager.layer.getBoundingClientRect = () => ({ left: 0, top: 0, width: 800, height: 600 });
+    const make = (id) => manager.create({ id, chrome: 'bare', cornerSnapping: true, width: 48 });
+    const lead = make('hover-lead');
+    const member = make('hover-member');
+    lead.setPosition(200, 300);
+    member.setPosition(260, 300);
+    assert.equal(manager.groupWidgets(member.id, lead.id), true);
+    manager._openGroupFor(lead);
+    assert.ok(Number(manager.circularLayer.style.zIndex) > 9000);
+    assert.equal(member.el.inert, false);
+    manager._scheduleCircularLower();
+    manager._openGroupFor(member);
+    await new Promise((resolve) => setTimeout(resolve, 180));
+    assert.ok(Number(manager.circularLayer.style.zIndex) > 9000);
+    manager._lowerCircularLayer();
+    assert.equal(manager.circularLayer.style.zIndex, '');
+});

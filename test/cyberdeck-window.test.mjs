@@ -1106,6 +1106,7 @@ test('right-clicking an external module exposes a confirmed related-data reset',
         if (id === 'core.ui') {
             return {
                 api: {
+                    confirm: async () => true,
                     showContextMenu(_x, _y, items) { menu = items; },
                     showNotification(text) { notifications.push(text); }
                 }
@@ -1150,6 +1151,7 @@ test('module rows surface registered actions as a launch button and right-click 
         if (id === 'core.ui') {
             return {
                 api: {
+                    confirm: async () => true,
                     showContextMenu(_x, _y, items) { menu = items; },
                     showNotification(text) { notifications.push(text); },
                     // The deck resolves the run through the live registry;
@@ -1254,6 +1256,7 @@ test('installed external rows can rescan source and stop without uninstalling', 
         if (id === 'core.ui') {
             return {
                 api: {
+                    confirm: async () => true,
                     showContextMenu(_x, _y, items) { menu = items; },
                     showNotification(text) { notifications.push(text); }
                 }
