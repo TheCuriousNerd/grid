@@ -342,10 +342,6 @@ function browserAnchorKindsEntry() {
 }
 
 function modelUpAxisEntry() {
-    const MODEL_EXTENSIONS = new Set([
-        'glb', 'gltf', 'vrm', 'obj', 'stl', 'ply', 'fbx',
-        'spz', 'splat', 'ksplat', 'sog', 'rad'
-    ]);
     return {
         id: 'core.legacy:model-up-axis',
         title: 'Models without an up-axis',
@@ -358,24 +354,32 @@ function modelUpAxisEntry() {
         // (Properties → Model Up Axis), because only the user knows whether a
         // rotation was an orientation fix or authored placement.
         detect: async ({ grid }) => {
-            const entities = grid.modules.get('core.entities')?.api;
-            if (!entities?.getAll) return { present: false };
-            let count = 0;
-            for (const entity of entities.getAll() || []) {
-                if (entity?.type !== 'core:file') continue;
-                if (entity.data?.modelUpAxis !== undefined) continue;
-                const name = String(entity.data?.fileName || entity.data?.name || '');
-                const extension = name.includes('.') ? name.split('.').pop().toLowerCase() : '';
-                if (MODEL_EXTENSIONS.has(extension)) count++;
-            }
+            const count = getLegacyModels(grid).length;
             if (!count) return { present: false };
             return {
                 present: true,
                 detail: `${count} model${count === 1 ? '' : 's'} in the loaded world have no up-axis. ` +
-                    'Convert each via Properties → Model Up Axis.'
+                    'Use Review Models to open each model’s Properties → Model up.'
             };
         }
     };
+}
+
+// Shared by detection and the review list so both identify the same live objects.
+export function getLegacyModels(grid) {
+    const MODEL_EXTENSIONS = new Set([
+        'glb', 'gltf', 'vrm', 'obj', 'stl', 'ply', 'fbx',
+        'spz', 'splat', 'ksplat', 'sog', 'rad'
+    ]);
+    return (grid.modules.get('core.entities')?.api?.getAll?.() || []).filter((entity) => {
+        if (entity?.type !== 'core:file' || entity.data?.modelUpAxis !== undefined) return false;
+        const name = String(entity.data?.fileName || entity.data?.name || '');
+        const extension = name.includes('.') ? name.split('.').pop().toLowerCase() : '';
+        return MODEL_EXTENSIONS.has(extension);
+    }).map((entity) => ({
+        id: entity.id,
+        name: String(entity.data?.displayLabel || entity.data?.name || entity.data?.fileName || 'Unnamed model')
+    }));
 }
 
 export function builtinMigrations() {

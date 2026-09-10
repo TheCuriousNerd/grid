@@ -8771,3 +8771,26 @@ test('world deletion lists targets and rejects changed objects while the Grid di
     assert.equal(await result, false);
     assert.equal(deleted, false);
 });
+
+
+test('Properties API resolves the current entity and opens the existing Properties tab', (t) => {
+    const previousWindow = globalThis.window;
+    globalThis.window = { innerWidth: 1000, innerHeight: 800 };
+    t.after(() => { globalThis.window = previousWindow; });
+    let entity = { id: 'model' };
+    const calls = [];
+    const module = {
+        grid: { modules: { get: () => ({ api: { get: () => entity } }) } },
+        worldInteractions: { _showProperties: (...args) => { calls.push(args); return {}; } },
+        api: { showEntityProperties: CoreUI.api.showEntityProperties }
+    };
+    bindUiApi(module);
+    assert.equal(module.api.showEntityProperties('model'), true);
+    assert.deepEqual(calls[0], [entity, 330, 160, 'Properties']);
+    entity = { id: 'model', replacement: true };
+    assert.equal(module.api.showEntityProperties('model'), true);
+    assert.equal(calls[1][0], entity);
+    entity = null;
+    assert.equal(module.api.showEntityProperties('model'), false);
+    assert.equal(calls.length, 2);
+});
