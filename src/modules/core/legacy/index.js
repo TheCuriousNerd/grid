@@ -271,11 +271,20 @@ export default {
                     review.type = 'button';
                     review.className = 'cyb-btn cyb-btn-small cyb-legacy-migrate';
                     review.textContent = reviewingModels ? 'Refresh Models' : 'Review Models';
+                    review.disabled = busy;
                     review.addEventListener('click', async () => {
-                        if (disposed) return;
+                        if (disposed || busy) return;
+                        busy = true;
                         reviewingModels = true;
-                        await manager.scan();
                         render();
+                        try {
+                            await manager.scan();
+                        } catch (error) {
+                            if (!disposed) feedback.textContent = `Scan failed: ${error?.message || error}`;
+                        } finally {
+                            busy = false;
+                            render();
+                        }
                     });
                     row.appendChild(review);
                     if (reviewingModels) {
