@@ -1002,7 +1002,7 @@ export class ComponentEditor {
             const query = search.value.trim().toLocaleLowerCase();
             this.addQuery = search.value;
             resultButtons = [];
-            if (!query) {
+            if (!search.value) {
                 results.replaceChildren();
                 results.hidden = true;
                 return;
