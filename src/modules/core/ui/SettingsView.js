@@ -1530,6 +1530,11 @@ export function ensureSettingsStyles() {
             color:#c7d2fe;font:12px/1.5 ui-monospace,SFMono-Regular,Menlo,monospace;
         }
         .cyb-about-maker { color:rgba(255,255,255,0.58);font-size:12px; }
+        .cyb-legacy-actions { display:flex;flex-wrap:wrap;gap:8px;margin:8px 0; }
+        .cyb-legacy-actions [aria-pressed="true"] { border-color:var(--cyb-accent, #66b3ff); }
+        .cyb-legacy-models { display:flex;flex-direction:column;gap:8px;margin-left:32px; }
+        .cyb-legacy-model { display:flex;align-items:center;flex-wrap:wrap;gap:8px; }
+        .cyb-legacy-model > span { flex:1;min-width:120px;overflow-wrap:anywhere; }
         .cyb-legacy-list { display:flex;flex-direction:column;gap:8px; }
         .cyb-legacy-row { gap:7px; }
         .cyb-legacy-row-heading { display:flex;align-items:center;gap:8px;min-width:0; }
