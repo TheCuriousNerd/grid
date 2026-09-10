@@ -1,3 +1,8 @@
+const MODEL_EXTENSIONS = new Set([
+    'glb', 'gltf', 'vrm', 'obj', 'stl', 'ply', 'fbx',
+    'spz', 'splat', 'ksplat', 'sog', 'rad'
+]);
+
 // Built-in legacy surfaces core.legacy knows how to detect — and, where a
 // safe unattended conversion exists, migrate. The catalog leans on facts
 // established elsewhere in the codebase:
@@ -351,7 +356,7 @@ function modelUpAxisEntry() {
         endOfSupport: 'The missing-field branches in FileTypeSupport and the "Current (legacy)" ' +
             'Properties option can go once no world still contains an axis-less model.',
         // Report-only: the conversion is per-entity and user-driven
-        // (Properties → Model Up Axis), because only the user knows whether a
+        // (Properties → Model up), because only the user knows whether a
         // rotation was an orientation fix or authored placement.
         detect: async ({ grid }) => {
             const count = getLegacyModels(grid).length;
@@ -367,10 +372,6 @@ function modelUpAxisEntry() {
 
 // Shared by detection and the review list so both identify the same live objects.
 export function getLegacyModels(grid) {
-    const MODEL_EXTENSIONS = new Set([
-        'glb', 'gltf', 'vrm', 'obj', 'stl', 'ply', 'fbx',
-        'spz', 'splat', 'ksplat', 'sog', 'rad'
-    ]);
     return (grid.modules.get('core.entities')?.api?.getAll?.() || []).filter((entity) => {
         if (entity?.type !== 'core:file' || entity.data?.modelUpAxis !== undefined) return false;
         const name = String(entity.data?.fileName || entity.data?.name || '');

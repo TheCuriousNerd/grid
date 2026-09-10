@@ -479,6 +479,11 @@ const CoreUI = {
 
         // Opens the existing permission-aware inspector without changing the object.
         showEntityProperties(entityId) {
+            if (typeof window === 'undefined' || !window) return false;
+            const activeIds = this.grid.modules.get('core.spaces')?.api?.getActiveEntityIds?.();
+            const isActive = activeIds instanceof Set ? activeIds.has(entityId)
+                : Array.isArray(activeIds) && activeIds.includes(entityId);
+            if (!isActive) return false;
             const entity = this.grid.modules.get('core.entities')?.api?.get?.(entityId);
             if (!entity || !this.worldInteractions) return false;
             return !!this.worldInteractions._showProperties(
