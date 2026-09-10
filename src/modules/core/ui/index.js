@@ -477,6 +477,23 @@ const CoreUI = {
             return this.worldInteractions.goToEntity(entityId);
         },
 
+        // Opens the existing permission-aware inspector without changing the object.
+        showEntityProperties(entityId) {
+            if (typeof window === 'undefined' || !window) return false;
+            const activeIds = this.grid.modules.get('core.spaces')?.api?.getActiveEntityIds?.();
+            const isActive = activeIds instanceof Set ? activeIds.has(entityId)
+                : Array.isArray(activeIds) && activeIds.includes(entityId);
+            if (!isActive) return false;
+            const entity = this.grid.modules.get('core.entities')?.api?.get?.(entityId);
+            if (!entity || !this.worldInteractions) return false;
+            return !!this.worldInteractions._showProperties(
+                entity,
+                Math.max(20, Math.round(window.innerWidth / 2 - 170)),
+                Math.max(40, Math.round(window.innerHeight / 2 - 240)),
+                'Properties'
+            );
+        },
+
         // Teleport to exact coordinates while preserving camera orientation.
         // Movement smoothing is reset by WorldInteractions just like Go To.
         teleportTo(position, options) {
