@@ -7,7 +7,7 @@ completes top-level command names.
 
 ## Filtering output
 
-**Filters** in the console's title row controls what each tab captures and
+**Filters** in the console's title row control what each tab captures and
 shows. Each tab keeps its own selection. Messages unchecked in every tab are
 dropped before formatting or storage in Grid's console; the browser's native
 console still receives them. Enable a type before reproducing an issue.

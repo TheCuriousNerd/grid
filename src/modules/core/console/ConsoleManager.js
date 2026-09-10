@@ -1353,16 +1353,29 @@ export class ConsoleManager {
         // Keep the newest bounded history requested by each tab. Search is
         // deliberately excluded: clearing a search must reveal captured output.
         // Shared entries are stored once, so the bound is maxLines * tab count.
-        const counts = this.tabs.map(() => 0);
+        const pending = this.tabs
+            .filter((tab) => tab.filters.size && this.maxLines > 0)
+            .map((tab) => ({ tab, count: 0 }));
         const kept = [];
         const removed = [];
         for (let i = this.entries.length - 1; i >= 0; i--) {
+            // Entries are ordered oldest to newest. Once every tab is full
+            // or cleared, older entries need no further filter checks.
+            if (!pending.length) {
+                for (; i >= 0; i--) removed.push(this.entries[i]);
+                break;
+            }
             const entry = this.entries[i];
             let retain = false;
-            this.tabs.forEach((tab, index) => {
-                if (entry.id <= tab.clearedThrough || !this._entryPassesFilters(entry, tab)) return;
-                if (counts[index]++ < this.maxLines) retain = true;
-            });
+            for (let index = pending.length - 1; index >= 0; index--) {
+                const state = pending[index];
+                if (entry.id <= state.tab.clearedThrough) {
+                    pending.splice(index, 1);
+                } else if (this._entryPassesFilters(entry, state.tab)) {
+                    retain = true;
+                    if (++state.count >= this.maxLines) pending.splice(index, 1);
+                }
+            }
             (retain ? kept : removed).push(entry);
         }
         this.entries = kept.reverse();
