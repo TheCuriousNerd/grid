@@ -1,5 +1,5 @@
 import { LegacyManager } from './LegacyManager.js';
-import { builtinMigrations } from './builtinMigrations.js';
+import { builtinMigrations, getLegacyModels } from './builtinMigrations.js';
 import { setGridIcon } from '../ui/icons/GridIcon.js';
 
 // How long after boot the automatic legacy scan waits. Migration state
@@ -190,18 +190,44 @@ export default {
         summary.textContent = 'Scanning...';
         const list = document.createElement('div');
         list.className = 'cyb-legacy-list';
-        container.append(summary, list);
+        const actions = document.createElement('div');
+        actions.className = 'cyb-legacy-actions';
+        const migrateAll = document.createElement('button');
+        migrateAll.type = 'button';
+        migrateAll.className = 'cyb-btn cyb-btn-small';
+        migrateAll.textContent = 'Migrate All Available';
+        migrateAll.disabled = true;
+        const filter = document.createElement('button');
+        filter.type = 'button';
+        filter.className = 'cyb-btn cyb-btn-small';
+        filter.textContent = 'Detected Only';
+        filter.setAttribute('aria-pressed', 'true');
+        const feedback = document.createElement('div');
+        feedback.className = 'cyb-settings-description';
+        feedback.setAttribute('role', 'status');
+        actions.append(migrateAll, filter);
+        container.append(summary, actions, feedback, list);
 
         let disposed = false;
+        let busy = false;
+        let detectedOnly = true;
+        let reviewingModels = false;
         const render = () => {
             if (disposed) return;
             list.innerHTML = '';
             const entries = manager.list();
             const present = entries.filter((entry) => entry.lastResult?.present);
+            const failed = entries.filter((entry) => entry.lastResult?.error).length;
             summary.textContent = present.length
                 ? `${present.length} of ${entries.length} known legacy surfaces are present on this install.`
-                : `All ${entries.length} known legacy surfaces are clean.`;
+                : failed ? `${failed} legacy scan${failed === 1 ? '' : 's'} failed; see details below.`
+                    : `All ${entries.length} known legacy surfaces are clean.`;
+            const available = present.filter((entry) => entry.actionable && !entry.lastResult?.error);
+            migrateAll.disabled = busy || available.length === 0;
+            migrateAll.textContent = busy ? 'Working…' : `Migrate All Available (${available.length})`;
             for (const entry of entries) {
+                if (detectedOnly && !entry.lastResult?.present && !entry.lastResult?.error
+                    && !(reviewingModels && entry.id === 'core.legacy:model-up-axis')) continue;
                 const row = document.createElement('div');
                 row.className = 'cyb-system-card cyb-legacy-row';
                 const statusIcon = entry.lastResult?.error ? 'warning'
@@ -234,27 +260,108 @@ export default {
                     detail.textContent = detailText;
                     row.appendChild(detail);
                 }
+                if (!entry.actionable && entry.lastResult?.present) {
+                    const guidance = document.createElement('div');
+                    guidance.className = 'cyb-settings-description cyb-legacy-detail';
+                    guidance.textContent = 'Automatic migration is not available for this item. Follow the details above; this data will be left in place.';
+                    row.appendChild(guidance);
+                }
+                if (entry.id === 'core.legacy:model-up-axis' && (entry.lastResult?.present || reviewingModels)) {
+                    const review = document.createElement('button');
+                    review.type = 'button';
+                    review.className = 'cyb-btn cyb-btn-small cyb-legacy-migrate';
+                    review.textContent = reviewingModels ? 'Refresh Models' : 'Review Models';
+                    review.disabled = busy;
+                    review.addEventListener('click', async () => {
+                        if (disposed || busy) return;
+                        busy = true;
+                        reviewingModels = true;
+                        render();
+                        try {
+                            await manager.scan();
+                        } catch (error) {
+                            if (!disposed) feedback.textContent = `Scan failed: ${error?.message || error}`;
+                        } finally {
+                            busy = false;
+                            render();
+                        }
+                    });
+                    row.appendChild(review);
+                    if (reviewingModels) {
+                        const models = getLegacyModels(this.grid);
+                        const modelList = document.createElement('div');
+                        modelList.className = 'cyb-legacy-models';
+                        if (!models.length) modelList.textContent = 'No models without an up-axis remain in the loaded world.';
+                        for (const model of models) {
+                            const modelRow = document.createElement('div');
+                            modelRow.className = 'cyb-legacy-model';
+                            const name = document.createElement('span');
+                            name.textContent = `${model.name} · ${model.id}`;
+                            const open = document.createElement('button');
+                            open.type = 'button';
+                            open.className = 'cyb-btn cyb-btn-small';
+                            open.textContent = 'Open Properties';
+                            open.setAttribute('aria-label', `Open Properties for ${model.name}`);
+                            open.addEventListener('click', () => {
+                                if (disposed) return;
+                                if (!getLegacyModels(this.grid).some((current) => current.id === model.id)) {
+                                    feedback.textContent = 'This model was removed or already has an up-axis. Refresh Models to update the list.';
+                                    return;
+                                }
+                                const opened = this.grid.modules.get('core.ui')?.api?.showEntityProperties?.(model.id);
+                                feedback.textContent = opened
+                                    ? 'Choose Model up in Properties, then use Refresh Models to update this list.'
+                                    : 'Properties is unavailable. Reopen Legacy Data after the UI finishes loading.';
+                            });
+                            modelRow.append(name, open);
+                            modelList.appendChild(modelRow);
+                        }
+                        row.appendChild(modelList);
+                    }
+                }
                 if (entry.actionable && entry.lastResult?.present) {
                     const button = document.createElement('button');
                     button.type = 'button';
                     button.className = 'cyb-btn cyb-btn-small cyb-legacy-migrate';
                     button.textContent = 'Migrate';
-                    button.addEventListener('click', async () => {
-                        button.disabled = true;
-                        const result = await manager.migrate(entry.id);
-                        if (disposed) return;
-                        this.grid.modules.get('core.ui')?.api?.showNotification?.(
-                            result.ok
-                                ? `${entry.title}: migrated`
-                                : `${entry.title}: ${result.detail || result.skipped || 'failed'}`,
-                            6000);
-                        render();
-                    });
+                    button.disabled = busy;
+                    button.addEventListener('click', () => runMigration(entry.id));
                     row.appendChild(button);
                 }
                 list.appendChild(row);
             }
         };
+
+        const runMigration = async (id) => {
+            if (busy || disposed) return;
+            busy = true;
+            feedback.textContent = 'Migrating legacy data…';
+            render();
+            try {
+                const results = id ? [await manager.migrate(id)] : await manager.migrateAll();
+                if (disposed) return;
+                const completed = results.filter((result) => result.ok && !result.skipped && !result.stillPresent).length;
+                const attention = results.filter((result) => !result.ok || result.stillPresent);
+                feedback.textContent = `${completed} migration${completed === 1 ? '' : 's'} completed.` +
+                    (attention.length ? ` ${attention.length} item${attention.length === 1 ? '' : 's'} still need attention. ` +
+                        attention.map((result) => {
+                            const title = manager.list().find((entry) => entry.id === result.id)?.title || result.id;
+                            return `${title}: ${result.detail || result.skipped || 'Legacy data remains'}`;
+                        }).join('; ') : '');
+                await manager.scan();
+            } catch (error) {
+                if (!disposed) feedback.textContent = `Migration failed: ${error?.message || error}`;
+            } finally {
+                busy = false;
+                render();
+            }
+        };
+        migrateAll.addEventListener('click', () => runMigration());
+        filter.addEventListener('click', () => {
+            detectedOnly = !detectedOnly;
+            filter.setAttribute('aria-pressed', String(detectedOnly));
+            render();
+        });
 
         manager.scan().then(render).catch(() => {
             if (!disposed) summary.textContent = 'Scan failed; see the console for details.';

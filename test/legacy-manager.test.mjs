@@ -3,7 +3,7 @@ import test from 'node:test';
 
 import { ModuleManager } from '../src/core/ModuleManager.js';
 import { LegacyManager } from '../src/modules/core/legacy/LegacyManager.js';
-import { builtinMigrations, scanLegacyNamespaces } from '../src/modules/core/legacy/builtinMigrations.js';
+import { builtinMigrations, getLegacyModels, scanLegacyNamespaces } from '../src/modules/core/legacy/builtinMigrations.js';
 import CoreLegacy from '../src/modules/core/legacy/index.js';
 import CoreUpdate from '../src/modules/core/update/index.js';
 
@@ -451,4 +451,26 @@ test('core.legacy and core.update load, reload, and unload through the module ma
     await manager.unloadModule('core.legacy', { force: true });
     assert.equal(manager.has('core.legacy'), false);
     assert.equal(manager.has('core.update'), false);
+});
+
+
+test('model review matches detection and follows live world replacements without modifying models', async () => {
+    const { grid, modules } = makeGrid();
+    const legacy = { id: 'old', type: 'core:file', data: { name: 'Old.GLB', displayLabel: 'My model' } };
+    const modern = { id: 'new', type: 'core:file', data: { name: 'New.glb', modelUpAxis: 'auto' } };
+    const text = { id: 'text', type: 'core:file', data: { name: 'Notes.txt' } };
+    const before = structuredClone(legacy);
+    modules.set('core.entities', { api: { getAll: () => [legacy, modern, text] } });
+    assert.deepEqual(getLegacyModels(grid), [{ id: 'old', name: 'My model' }]);
+    const entry = builtin('core.legacy:model-up-axis');
+    assert.equal((await entry.detect({ grid })).present, true);
+    assert.equal(entry.migrate, undefined, 'review must not guess orientation');
+    assert.deepEqual(legacy, before);
+    legacy.data.modelUpAxis = 'y-up';
+    assert.deepEqual(getLegacyModels(grid), []);
+    assert.equal((await entry.detect({ grid })).present, false);
+    modules.set('core.entities', { api: { getAll: () => [before] } });
+    assert.equal(getLegacyModels(grid).length, 1);
+    modules.delete('core.entities');
+    assert.deepEqual(getLegacyModels(grid), []);
 });

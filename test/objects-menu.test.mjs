@@ -35,6 +35,7 @@ import {
     isMarkdownFile,
     renderMarkdown
 } from '../src/modules/core/ui/MarkdownRenderer.js';
+import CoreLegacy from '../src/modules/core/legacy/index.js';
 import CoreUI, { bindUiApi } from '../src/modules/core/ui/index.js';
 import CoreScene, {
     intersectEntityPickupTarget
@@ -8770,4 +8771,92 @@ test('world deletion lists targets and rejects changed objects while the Grid di
     approve(true);
     assert.equal(await result, false);
     assert.equal(deleted, false);
+});
+
+
+test('Properties API resolves the current entity and opens the existing Properties tab', (t) => {
+    const previousWindow = Object.getOwnPropertyDescriptor(globalThis, 'window');
+    globalThis.window = { innerWidth: 1000, innerHeight: 800 };
+    t.after(() => {
+        if (previousWindow) Object.defineProperty(globalThis, 'window', previousWindow);
+        else delete globalThis.window;
+    });
+    let entity = { id: 'model' };
+    const calls = [];
+    let activeIds = new Set(['model']);
+    const module = {
+        grid: { modules: { get: (id) => id === 'core.spaces'
+            ? { api: { getActiveEntityIds: () => activeIds } }
+            : { api: { get: () => entity } } } },
+        worldInteractions: { _showProperties: (...args) => { calls.push(args); return {}; } },
+        api: { showEntityProperties: CoreUI.api.showEntityProperties }
+    };
+    bindUiApi(module);
+    assert.equal(module.api.showEntityProperties('model'), true);
+    assert.deepEqual(calls[0], [entity, 330, 160, 'Properties']);
+    entity = { id: 'model', replacement: true };
+    assert.equal(module.api.showEntityProperties('model'), true);
+    assert.equal(calls[1][0], entity);
+    activeIds = new Set();
+    assert.equal(module.api.showEntityProperties('model'), false, 'hidden background entity cannot open');
+    activeIds = undefined;
+    assert.equal(module.api.showEntityProperties('model'), false, 'missing spaces API fails closed');
+    activeIds = ['model'];
+    delete globalThis.window;
+    assert.equal(module.api.showEntityProperties('model'), false, 'no browser window fails closed');
+    globalThis.window = { innerWidth: 1000, innerHeight: 800 };
+    entity = null;
+    assert.equal(module.api.showEntityProperties('model'), false);
+    assert.equal(calls.length, 2);
+});
+
+
+test('Legacy Data serializes review scans and migrations in both directions', async (t) => {
+    const previous = Object.getOwnPropertyDescriptor(globalThis, 'document');
+    globalThis.document = new FakeDocument();
+    t.after(() => {
+        if (previous) Object.defineProperty(globalThis, 'document', previous);
+        else delete globalThis.document;
+    });
+    const container = document.createElement('div');
+    let finishScan;
+    let finishMigration;
+    let scans = 0;
+    let migrations = 0;
+    const manager = {
+        list: () => [
+            { id: 'core.legacy:model-up-axis', title: 'Models', lastResult: { present: true } },
+            { id: 'test:auto', title: 'Automatic', actionable: true, lastResult: { present: true } }
+        ],
+        scan: () => {
+            scans++;
+            return scans === 2 ? new Promise(resolve => { finishScan = resolve; }) : Promise.resolve();
+        },
+        migrateAll: () => {
+            migrations++;
+            return new Promise(resolve => { finishMigration = resolve; });
+        }
+    };
+    const dispose = CoreLegacy._renderSettings.call({ manager, grid: { modules: { get: () => null } } }, container);
+    t.after(dispose);
+    await Promise.resolve();
+    const buttons = () => container.querySelectorAll('button');
+    const review = () => buttons().find(button => /^(Review|Refresh) Models$/.test(button.textContent));
+    const migrateButton = buttons().find(button => button.textContent.startsWith('Migrate All'));
+    const migrate = () => migrateButton;
+    const click = button => button.listeners.get('click')[0]();
+    const scanning = click(review());
+    assert.equal(review().disabled, true);
+    await click(migrate());
+    assert.equal(migrations, 0);
+    finishScan();
+    await scanning;
+    const migrating = click(migrate());
+    assert.equal(review().disabled, true);
+    await click(review());
+    assert.equal(scans, 2, 'review cannot scan during migration');
+    finishMigration([]);
+    await migrating;
+    assert.equal(scans, 3, 'migration performs its own final scan');
+    assert.equal(review().disabled, false);
 });
