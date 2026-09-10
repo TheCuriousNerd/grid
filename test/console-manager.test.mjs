@@ -1229,3 +1229,36 @@ test('interception forwards unchecked messages without serializing them', (t) =>
     assert.equal(formatted, 0);
     assert.equal(manager.entries.length, 0);
 });
+
+
+test('retention stops checking full or cleared tabs before scanning older history', () => {
+    const manager = createManager();
+    manager.maxLines = 2;
+    manager._activeTab().filters = new Set(['log']);
+    manager._openTab();
+    manager._activeTab().filters = new Set(['error']);
+    manager._activeTab().clearedThrough = 1001;
+    manager._openTab();
+    manager._activeTab().filters = new Set(['info']);
+    manager._activeTab().clearedThrough = 1001;
+    manager.entries = Array.from({ length: 1004 }, (_, index) => ({
+        id: index + 1,
+        level: index === 1001 ? 'info' : index >= 1002 ? 'log' : 'error',
+        message: `entry ${index + 1}`
+    }));
+    const checks = new Map();
+    const passesFilters = manager._entryPassesFilters.bind(manager);
+    manager._entryPassesFilters = (entry, tab) => {
+        checks.set(tab.id, (checks.get(tab.id) || 0) + 1);
+        return passesFilters(entry, tab);
+    };
+
+    const removed = manager._trimEntries();
+    assert.deepEqual(manager.entries.map((entry) => entry.id), [1002, 1003, 1004]);
+    assert.equal(removed.length, 1001);
+    assert.deepEqual(removed.map((entry) => entry.id),
+        Array.from({ length: 1001 }, (_, index) => 1001 - index));
+    assert.equal(checks.get(manager.tabs[0].id), 2, 'full tab stops after two matches');
+    assert.equal(checks.get(manager.tabs[1].id), 3, 'cleared tab checks only newer entries');
+    assert.equal(checks.get(manager.tabs[2].id), 3, 'partially full tab stops at clear boundary');
+});
