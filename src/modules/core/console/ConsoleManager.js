@@ -292,7 +292,7 @@ export class ConsoleManager {
 
     _restoreState(previousState) {
         const restoredEntries = Array.isArray(previousState?.entries)
-            ? previousState.entries.slice(-this.maxLines)
+            ? previousState.entries
             : [];
         this.entries = restoredEntries
             .filter((entry) => entry && typeof entry.message === 'string')
@@ -323,6 +323,7 @@ export class ConsoleManager {
         this.activeTabId = this.tabs.some((tab) => tab.id === previousState?.activeTabId)
             ? previousState.activeTabId
             : this.tabs[0].id;
+        this._trimEntries();
     }
 
     _sanitizeTab(tab) {
@@ -885,6 +886,7 @@ export class ConsoleManager {
         if (this.activeTabId === tabId) {
             this.activeTabId = this.tabs[Math.min(index, this.tabs.length - 1)].id;
         }
+        this._trimEntries();
         this._syncViews({ focusInput: true, scrollToBottom: true });
     }
 
@@ -1100,6 +1102,7 @@ export class ConsoleManager {
         const toggle = (key) => {
             if (tab.filters.has(key)) tab.filters.delete(key);
             else tab.filters.add(key);
+            this._trimEntries();
             this._syncViews({ scrollToBottom: true, preserveFilterMenu: true });
         };
 
@@ -1146,6 +1149,7 @@ export class ConsoleManager {
                 const filters = new Set(levels);
                 if (tab.filters.has(COMMAND_FILTER)) filters.add(COMMAND_FILTER);
                 tab.filters = filters;
+                this._trimEntries();
                 this._syncViews({ scrollToBottom: true, preserveFilterMenu: true });
             });
             actions.appendChild(action);
@@ -1170,6 +1174,10 @@ export class ConsoleManager {
             ? 'Stays visible even when every log type above is hidden.'
             : 'Off: command output is filtered by its log type instead.';
         filterMenu.appendChild(hint);
+        const captureHint = document.createElement('div');
+        captureHint.className = 'dev-console-filter-hint';
+        captureHint.textContent = 'Only checked types are captured. Other tabs keep their own selections. Enable a type before reproducing an issue.';
+        filterMenu.appendChild(captureHint);
 
         filterMenu.hidden = wasHidden;
         filterButton.setAttribute('aria-expanded', String(!wasHidden));
@@ -1304,6 +1312,7 @@ export class ConsoleManager {
         const resolvedSource = source === undefined
             ? (this._commandDepth > 0 ? 'command' : null)
             : (source === 'command' ? 'command' : null);
+        if (!this._shouldCapture(level, resolvedSource)) return null;
         const entry = {
             id: this.nextEntryId++,
             level,
@@ -1314,8 +1323,7 @@ export class ConsoleManager {
         };
         this.entries.push(entry);
 
-        let removed = null;
-        if (this.entries.length > this.maxLines) removed = this.entries.shift();
+        const removed = this._trimEntries();
 
         this._pruneViews();
         const tab = this._activeTab();
@@ -1323,8 +1331,8 @@ export class ConsoleManager {
             const output = root._els.output;
             const nearBottom = output.scrollHeight - output.scrollTop - output.clientHeight < 36;
             output.querySelector('.dev-console-empty')?.remove();
-            if (removed) {
-                output.querySelector(`[data-entry-id="${removed.id}"]`)?.remove();
+            for (const oldEntry of removed) {
+                output.querySelector(`[data-entry-id="${oldEntry.id}"]`)?.remove();
             }
             if (this._entryVisible(entry, tab)) output.appendChild(this._createLine(entry));
 
@@ -1337,6 +1345,43 @@ export class ConsoleManager {
         return entry;
     }
 
+    _shouldCapture(level, source = this._commandDepth > 0 ? 'command' : null) {
+        return this.tabs.some((tab) => this._entryPassesFilters({ level, source }, tab));
+    }
+
+    _trimEntries() {
+        // Keep the newest bounded history requested by each tab. Search is
+        // deliberately excluded: clearing a search must reveal captured output.
+        // Shared entries are stored once, so the bound is maxLines * tab count.
+        const pending = this.tabs
+            .filter((tab) => tab.filters.size && this.maxLines > 0)
+            .map((tab) => ({ tab, count: 0 }));
+        const kept = [];
+        const removed = [];
+        for (let i = this.entries.length - 1; i >= 0; i--) {
+            // Entries are ordered oldest to newest. Once every tab is full
+            // or cleared, older entries need no further filter checks.
+            if (!pending.length) {
+                for (; i >= 0; i--) removed.push(this.entries[i]);
+                break;
+            }
+            const entry = this.entries[i];
+            let retain = false;
+            for (let index = pending.length - 1; index >= 0; index--) {
+                const state = pending[index];
+                if (entry.id <= state.tab.clearedThrough) {
+                    pending.splice(index, 1);
+                } else if (this._entryPassesFilters(entry, state.tab)) {
+                    retain = true;
+                    if (++state.count >= this.maxLines) pending.splice(index, 1);
+                }
+            }
+            (retain ? kept : removed).push(entry);
+        }
+        this.entries = kept.reverse();
+        return removed;
+    }
+
     clearActiveTab() {
         const tab = this._activeTab();
         if (!tab) return;
@@ -1346,7 +1391,8 @@ export class ConsoleManager {
     _clearTab(tabId) {
         const tab = this.tabs.find((candidate) => candidate.id === tabId);
         if (!tab) return false;
-        tab.clearedThrough = this.entries.at(-1)?.id || tab.clearedThrough;
+        tab.clearedThrough = this.nextEntryId - 1;
+        this._trimEntries();
         this._syncViews({ scrollToBottom: true });
         return true;
     }
@@ -1362,6 +1408,7 @@ export class ConsoleManager {
             this._originalConsole[level] = original;
             const wrapper = (...args) => {
                 original.apply(console, args);
+                if (!this._shouldCapture(level)) return;
                 this.log(
                     args.map((arg) => this._formatArg(arg)).join(' '),
                     LEVELS[level].color,

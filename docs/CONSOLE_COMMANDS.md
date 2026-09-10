@@ -7,8 +7,10 @@ completes top-level command names.
 
 ## Filtering output
 
-**Filters** in the console's title row controls what the active tab shows; each
-tab keeps its own selection, and hidden output is still captured.
+**Filters** in the console's title row control what each tab captures and
+shows. Each tab keeps its own selection. Messages unchecked in every tab are
+dropped before formatting or storage in Grid's console; the browser's native
+console still receives them. Enable a type before reproducing an issue.
 
 - The **Log types** section toggles `log`, `info`, `debug`, `warn`, and `error`.
   **All** / **None** apply to those five rows only.
@@ -17,6 +19,13 @@ tab keeps its own selection, and hidden output is still captured.
   While it is on, that output stays visible even with every log type hidden, so
   **None** leaves a clean command transcript behind. Switch it off and command
   output is filtered by its own log type like any other line.
+
+Retention keeps the newest 500 matching entries for each tab, storing shared
+entries once. A noisy tab cannot evict a commands-only tab's transcript. Changing
+filters, closing tabs, or clearing output releases entries no remaining tab
+needs. Enabling a type later does not recover discarded messages. Search only
+narrows the display and does not change capture or retention. Tab selections
+and retained output survive module reloads.
 
 Command output is drawn with an accent gutter, and its informational badges
 (`LOG`, `INFO`, `DEBUG`) are dropped so multi-line replies such as `help` read
