@@ -368,7 +368,7 @@ test('captureState snapshots and restores entries, tabs, and id counters', () =>
     assert.deepEqual(restored.tabs[1].history, ['second']);
     assert.equal(restored.tabs[1].draft, 'second draft');
 
-    assert.equal(restored.log('next').id, 3);
+    assert.equal(restored.log('next', null, 'info').id, 3);
     restored._openTab();
     assert.equal(restored.activeTabId, 'console-3');
 });
@@ -1174,4 +1174,58 @@ test('console interception forwards, formats, is idempotent, and restores origin
 
     manager.restoreConsole();
     for (const level of levels) assert.equal(console[level], standIns.get(level));
+});
+
+
+test('unchecked spam is dropped before formatting and cannot evict help', async () => {
+    const manager = createManager();
+    manager._activeTab().filters = new Set(['command']);
+    manager._registerDefaultCommands();
+    await manager.executeCommand('help');
+    const transcript = [...manager.entries];
+    assert.ok(transcript.length > 0);
+    let formatted = 0;
+    const message = { toString() { formatted++; return 'spam'; } };
+    for (let i = 0; i < 1000; i++) {
+        for (const level of CONSOLE_LEVELS.slice(0, -1)) {
+            assert.equal(manager.log(message, null, level), null);
+        }
+    }
+    assert.equal(formatted, 0);
+    assert.deepEqual(manager.entries, transcript);
+    manager._activeTab().filters.add('debug');
+    assert.equal(manager.log('new debug', null, 'debug').message, 'new debug');
+    assert.equal(manager.entries.length, transcript.length + 1);
+});
+
+test('a noisy second tab preserves the bounded command transcript across reload', async () => {
+    const manager = createManager();
+    manager._activeTab().filters = new Set(['command']);
+    manager.log('help result', null, 'info', 'command');
+    manager._openTab();
+    manager._activeTab().filters = new Set(['debug']);
+    manager._activeTab().searchQuery = 'not present';
+    for (let i = 0; i < 1000; i++) manager.log(`debug ${i}`, null, 'debug');
+    assert.equal(manager.entries.length, manager.maxLines + 1);
+    assert.equal(manager.entries[0].message, 'help result');
+    const restored = createManager(manager.captureState());
+    assert.deepEqual(restored.entries, manager.entries);
+    restored._closeTab(restored.tabs[1].id);
+    assert.deepEqual(restored.entries.map((entry) => entry.message), ['help result']);
+});
+
+test('interception forwards unchecked messages without serializing them', (t) => {
+    const original = console.debug;
+    const forwarded = [];
+    console.debug = (...args) => forwarded.push(args);
+    const manager = createManager();
+    manager._activeTab().filters = new Set(['command']);
+    t.after(() => { manager.restoreConsole(); console.debug = original; });
+    manager.interceptConsole();
+    let formatted = 0;
+    const value = { toJSON() { formatted++; return 'detail'; } };
+    console.debug(value);
+    assert.deepEqual(forwarded, [[value]]);
+    assert.equal(formatted, 0);
+    assert.equal(manager.entries.length, 0);
 });
