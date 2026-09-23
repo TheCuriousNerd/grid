@@ -10,6 +10,7 @@ import {
     minimalChildEnvironment
 } from './CodexAppServerAdapter.js';
 import { MockAgentAdapter } from './MockAgentAdapter.js';
+import { DelegationBridge } from './DelegationBridge.js';
 
 const AGENT_PATH = '/api/addons/ai-dev';
 const MAX_SESSIONS = 16;
@@ -791,6 +792,7 @@ export class AgentHost {
         this.threads = new Map();
         this.pendingApprovals = new Map();
         this.pendingSpaceTools = new Map();
+        this.delegations = new Map();
         this.adapter = null;
         this.adapterReady = null;
         this.closed = false;
@@ -890,6 +892,7 @@ export class AgentHost {
         }
         return {
             id: value.id,
+            delegated: value.delegated === true,
             mode,
             model: typeof value.model === 'string' ? value.model.slice(0, 160) : null,
             effort: typeof value.effort === 'string' ? value.effort.slice(0, 40) : null,
@@ -901,6 +904,7 @@ export class AgentHost {
     _serializeThread(thread) {
         return {
             id: thread.id,
+            delegated: thread.delegated === true,
             mode: thread.mode,
             model: thread.model || null,
             effort: thread.effort || null,
@@ -983,6 +987,7 @@ export class AgentHost {
                 const events = Array.isArray(saved.events) ? saved.events : [];
                 const thread = {
                     id: resumed.threadId || saved.id,
+                    delegated: saved.delegated === true,
                     sessionId: session.id,
                     mode,
                     cwd,
@@ -1130,6 +1135,7 @@ export class AgentHost {
             ws.aiPairingConfirmation = null;
             const session = ws.aiSession;
             if (!session) return;
+            if (this.delegations.get(session.id)?.controllerSocket === ws) this._revokeDelegation(session);
             this._failSpaceToolsForSocket(ws, 'The Grid window handling this action disconnected');
             session.sockets.delete(ws);
             for (const threadId of session.threads) {
@@ -1316,12 +1322,14 @@ export class AgentHost {
                 ownerPublicKey: session.ownerPublicKey,
                 adapter: this.adapterName,
                 repoAvailable: !!this.repoDir,
+                delegation: this.delegations.get(session.id)?.publicStatus() || { enabled: false },
                 limits: session.limits,
                 limitRanges: AI_DEV_LIMIT_RANGES,
                 threads: [...session.threads].map((id) => {
                     const thread = this.threads.get(id);
                     return thread ? {
                         threadId: thread.id,
+                        delegated: thread.delegated === true,
                         mode: thread.mode,
                         model: thread.model,
                         effort: thread.effort,
@@ -1349,6 +1357,15 @@ export class AgentHost {
             ? message.payload
             : {};
         switch (message?.type) {
+            case 'inspection/respond': {
+                const bridge = this.delegations.get(session.id);
+                if (!bridge) throw new Error('Grid delegation is disconnected');
+                this._result(ws, message.requestId, true, bridge.respondInspection(ws, payload));
+                break;
+            }
+            case 'delegation/set':
+                this._result(ws, message.requestId, true, await this._setDelegation(ws, payload));
+                break;
             case 'status/read':
                 this._result(ws, message.requestId, true, await this._status());
                 break;
@@ -1465,6 +1482,38 @@ export class AgentHost {
                 error: boundedText(error.message || 'Codex is unavailable', 2_000)
             };
         }
+    }
+
+    async _setDelegation(ws, payload) {
+        const session = ws.aiSession;
+        if (typeof payload.enabled !== 'boolean') throw new Error('Choose whether to enable delegation');
+        if (!payload.enabled) {
+            this._revokeDelegation(session);
+            return { enabled: false };
+        }
+        const existing = this.delegations.get(session.id);
+        if (existing) {
+            if (existing.controllerSocket !== ws) throw new Error('Disconnect delegation in the other Grid window first');
+            await existing.starting;
+            return existing.publicStatus();
+        }
+        const bridge = new DelegationBridge(this, session, ws);
+        this.delegations.set(session.id, bridge);
+        bridge.starting = bridge.start();
+        try {
+            const status = await bridge.starting;
+            this._broadcastSession(session, { type: 'delegation/updated', payload: status });
+            return status;
+        } catch (error) {
+            if (this.delegations.get(session.id) === bridge) this._revokeDelegation(session);
+            throw error;
+        }
+    }
+
+    _revokeDelegation(session) {
+        this.delegations.get(session.id)?.close();
+        this.delegations.delete(session.id);
+        this._broadcastSession(session, { type: 'delegation/updated', payload: { enabled: false } });
     }
 
     async _pushStatus(session) {
@@ -1722,6 +1771,7 @@ export class AgentHost {
     }
 
     async _clearProfileData(session) {
+        this._revokeDelegation(session);
         const adapter = await this._getAdapter();
         if (typeof adapter.deleteThread !== 'function') {
             throw new Error('The active Codex adapter cannot delete saved threads');
@@ -1817,7 +1867,7 @@ export class AgentHost {
         session.sockets.clear();
     }
 
-    async _startTurn(session, payload, controllerSocket = null) {
+    async _startTurn(session, payload, controllerSocket = null, delegation = null) {
         const thread = this._ownedThread(session, payload.threadId);
         if (thread.activeTurnId || thread.turnStarting) {
             throw new Error('That thread already has an active turn');
@@ -1831,6 +1881,7 @@ export class AgentHost {
         // even when other same-profile windows remain connected, without ever
         // broadcasting a tool request across tabs.
         if (controllerSocket) thread.controllerSocket = controllerSocket;
+        thread.delegation = delegation;
         this._appendEvent(thread, {
             kind: 'user-message',
             text: prompt,
@@ -1840,6 +1891,7 @@ export class AgentHost {
         thread.completedUnknownTurnWhileStarting = false;
         try {
             const adapter = await this._getAdapter();
+            delegation?.assertActive();
             const started = await adapter.startTurn({
                 threadId: thread.id,
                 prompt,
@@ -2454,7 +2506,7 @@ export class AgentHost {
         const threadId = request.params?.threadId;
         const thread = this.threads.get(threadId);
         const session = thread && this.sessions.get(thread.sessionId);
-        if (!thread || !session) {
+        if (!thread || !session || thread.delegation?.closed) {
             this._denyUpstreamRequest(request);
             return;
         }
@@ -2540,6 +2592,7 @@ export class AgentHost {
                 'accept', ...(asksForExpandedAuthority ? [] : ['acceptForSession']), 'decline', 'cancel'
             ]
         };
+        pending.publicRequest = approval;
         this._appendEvent(thread, approval);
     }
 
@@ -2579,7 +2632,7 @@ export class AgentHost {
             return;
         }
         const controllerSocket = thread.controllerSocket;
-        if (!controllerSocket || controllerSocket.readyState !== 1 ||
+        if (thread.delegation?.closed || !controllerSocket || controllerSocket.readyState !== 1 ||
             controllerSocket.aiSession !== session || !session.sockets.has(controllerSocket)) {
             this._respondSpaceToolUpstream(request.id, false, {
                 error: 'Open the owning DEV window before asking Codex to act in Grid'
@@ -2685,13 +2738,15 @@ export class AgentHost {
         }, timeoutMs);
         pending.timer.unref?.();
         this.pendingApprovals.set(publicId, pending);
-        this._appendEvent(thread, {
+        const questionRequest = {
             kind: 'user-input-requested',
             requestId: publicId,
             turnId: request.params?.turnId || null,
             itemId: request.params?.itemId || null,
             questions
-        });
+        };
+        pending.publicRequest = questionRequest;
+        this._appendEvent(thread, questionRequest);
     }
 
     _denyUpstreamRequest(request, decision = 'decline') {
@@ -2735,6 +2790,7 @@ export class AgentHost {
         }
         const session = this.sessions.get(thread.sessionId);
         if (session) this._broadcastSession(session, { type: 'thread/event', payload: entry });
+        if (session) this.delegations.get(session.id)?.emit('progress', thread.id);
         this._scheduleThreadStatePersist();
     }
 
@@ -2803,6 +2859,7 @@ export class AgentHost {
     }
 
     _removeSession(session) {
+        this._revokeDelegation(session);
         clearTimeout(session.disconnectTimer);
         this._syncSessionThreadState(session);
         try {
@@ -2850,6 +2907,7 @@ export class AgentHost {
     async close() {
         if (this.closed) return;
         this.closed = true;
+        for (const session of this.sessions.values()) this._revokeDelegation(session);
         clearInterval(this.sweepTimer);
         for (const pending of [...this.pendingApprovals.values()]) {
             clearTimeout(pending.timer);

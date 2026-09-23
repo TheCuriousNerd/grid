@@ -991,6 +991,24 @@ export class WorldInteractions {
         const active = Array.from(entitiesApi?.getAll?.() || [])
             .filter((entity) => entity?.id && activeIds.has(entity.id))
             .sort((left, right) => String(left.id).localeCompare(String(right.id)));
+        // Search only fields already exposed by _activeEntitySummary. Never
+        // search arbitrary data: even a match count could reveal private data.
+        const query = typeof options?.query === 'string'
+            ? options.query.slice(0, 120).trim().toLowerCase() : '';
+        const entityId = typeof options?.entityId === 'string' ? options.entityId : null;
+        const after = typeof options?.after === 'string' ? options.after : null;
+        const matching = active.filter((entity) => {
+            if (entityId !== null && entity.id !== entityId) return false;
+            const name = entity.data?.name || entity.data?.title ||
+                String(entity.type || 'entity').split(':').pop() || 'entity';
+            return !query || [String(entity.id).slice(0, 512),
+                String(entity.type || 'unknown').slice(0, 256), String(name).slice(0, 512)]
+                .some((value) => value.toLowerCase().includes(query));
+        });
+        const remaining = after === null ? matching
+            : matching.filter((entity) => String(entity.id).localeCompare(after) > 0);
+        const page = remaining.slice(0, limit)
+            .map((entity) => this._activeEntitySummary(entity)).filter(Boolean);
         const rawContext = spacesApi?.getContext?.() || {};
         const context = {
             type: typeof rawContext.type === 'string'
@@ -1008,10 +1026,10 @@ export class WorldInteractions {
             context,
             activeLayer: Number.isSafeInteger(activeLayer) ? activeLayer : null,
             total: active.length,
-            truncated: active.length > limit,
-            entities: active.slice(0, limit)
-                .map((entity) => this._activeEntitySummary(entity))
-                .filter(Boolean)
+            matchedTotal: matching.length,
+            truncated: remaining.length > limit,
+            nextCursor: remaining.length > limit ? page.at(-1)?.id || null : null,
+            entities: page
         };
     }
 

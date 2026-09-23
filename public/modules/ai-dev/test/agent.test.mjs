@@ -211,6 +211,7 @@ test('Codex adapter uses a process-local restricted-read permission profile', as
     assert.deepEqual(codexAppServerArgs(), [
         '-c', AI_DEV_PERMISSION_CONFIG,
         '-c', AI_DEV_DEFAULT_PERMISSION_CONFIG,
+        '-c', 'mcp_servers.grid-dev={command="node",enabled=false}',
         'app-server', '--stdio'
     ]);
 
@@ -291,6 +292,8 @@ test('Codex adapter uses a process-local restricted-read permission profile', as
         threadStart.dynamicTools.map((tool) => tool.name),
         [
             'grid_observe_space',
+            'grid_inspect_modules',
+            'grid_remove_entity',
             'grid_move_self',
             'grid_spawn_primitive',
             'grid_transform_entity',
@@ -299,6 +302,8 @@ test('Codex adapter uses a process-local restricted-read permission profile', as
         ]
     );
     assert.match(threadStart.developerInstructions, /embodied as DEV/i);
+    assert.match(threadStart.developerInstructions, /inspection, action, and verification/);
+    assert.equal(threadResume.developerInstructions, threadStart.developerInstructions);
     assert.match(
         threadStart.developerInstructions,
         /Workspace -> Review -> Syntax test -> Load for session/
