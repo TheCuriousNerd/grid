@@ -1,0 +1,376 @@
+import http from 'node:http';
+import fs from 'node:fs';
+import path from 'node:path';
+import crypto from 'node:crypto';
+import { EventEmitter } from 'node:events';
+
+const MAX_BYTES = 256 * 1024;
+const text = (value, max = 4000) => typeof value === 'string' ? value.slice(0, max) : null;
+
+// Native, local capability endpoint. Only the stdio MCP companion reads its
+// credential file. Renderer sockets never receive the token, and native clients
+// never join the renderer session or answer its world-tool callbacks.
+export class DelegationBridge extends EventEmitter {
+    constructor(host, session, controllerSocket) {
+        super();
+        this.host = host;
+        this.session = session;
+        this.controllerSocket = controllerSocket;
+        this.closed = false;
+        this.token = crypto.randomBytes(32).toString('hex');
+        this.connectionId = crypto.randomUUID();
+        this.inspections = new Map();
+        this.file = path.join(host.stateRoot, 'delegation', `${session.workspaceKey}.json`);
+        this.mcpFile = path.join(host.stateRoot, 'delegation', 'grid-dev.mjs');
+        this.requests = new Map();
+        this.inFlight = 0;
+        this.server = http.createServer((req, res) => void this._handle(req, res));
+        this.server.requestTimeout = 10_000;
+        this.server.headersTimeout = 10_000;
+        this.server.maxConnections = 16;
+    }
+
+    assertActive() {
+        if (this.closed || this.host.closed || this.controllerSocket.readyState !== 1 ||
+            this.controllerSocket.aiSession !== this.session ||
+            !this.session.sockets.has(this.controllerSocket)) {
+            throw new Error('Grid delegation is disconnected. Enable it again in the owning AI Dev window.');
+        }
+    }
+
+    async start() {
+        await new Promise((resolve, reject) => {
+            this.server.once('error', reject);
+            this.server.listen(0, '127.0.0.1', () => {
+                this.server.off('error', reject);
+                resolve();
+            });
+        });
+        try {
+            this.assertActive();
+            const directory = path.dirname(this.file);
+            fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
+            if (fs.lstatSync(directory).isSymbolicLink()) throw new Error('Invalid delegation directory');
+            const scriptTemp = `${this.mcpFile}.${crypto.randomUUID()}.tmp`;
+            try {
+                fs.writeFileSync(scriptTemp, fs.readFileSync(new URL('../mcp/index.mjs', import.meta.url)),
+                    { mode: 0o600, flag: 'wx' });
+                fs.renameSync(scriptTemp, this.mcpFile);
+            } finally { fs.rmSync(scriptTemp, { force: true }); }
+            const temp = `${this.file}.${crypto.randomUUID()}.tmp`;
+            try {
+                fs.writeFileSync(temp, JSON.stringify({
+                    version: 1, port: this.server.address().port, token: this.token
+                }), { mode: 0o600, flag: 'wx' });
+                fs.renameSync(temp, this.file);
+            } finally {
+                fs.rmSync(temp, { force: true });
+            }
+            return this.publicStatus();
+        } catch (error) {
+            this.close();
+            this.server.close(); // Also handles revocation while listen was starting.
+            throw error;
+        }
+    }
+
+    publicStatus() {
+        const quote = (value) => `'${value.replaceAll("'", "'\\''")}'`;
+        return {
+            enabled: !this.closed,
+            connectionId: this.connectionId,
+            connectionFile: this.closed ? null : this.file,
+            setupCommand: this.closed ? null :
+                `codex mcp add grid-dev -- node ${quote(this.mcpFile)} --connection-file ${quote(this.file)}`
+        };
+    }
+
+    async _handle(req, res) {
+        const reply = (code, value) => {
+            if (res.destroyed) return;
+            res.writeHead(code, { 'content-type': 'application/json', 'cache-control': 'no-store' });
+            res.end(JSON.stringify(value));
+        };
+        const token = Buffer.from(String(req.headers.authorization || '').replace(/^Bearer /, ''));
+        const expected = Buffer.from(this.token);
+        if (this.closed || req.headers.origin !== undefined || req.method !== 'POST' ||
+            req.url !== '/delegate' || req.headers.host !== `127.0.0.1:${this.server.address()?.port}` ||
+            token.length !== expected.length || !crypto.timingSafeEqual(token, expected)) {
+            req.resume();
+            reply(403, { error: 'Grid delegation authorization was rejected' });
+            return;
+        }
+        if (this.inFlight >= 8) {
+            req.resume();
+            reply(429, { error: 'Too many pending delegation requests' });
+            return;
+        }
+        this.inFlight++;
+        const controller = new AbortController();
+        res.once('close', () => controller.abort());
+        try {
+            const chunks = [];
+            let bytes = 0;
+            for await (const chunk of req) {
+                bytes += chunk.length;
+                if (bytes > MAX_BYTES) throw new Error('Delegation request is too large');
+                chunks.push(chunk);
+            }
+            const request = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+            const result = await this.invoke(request.method, request.params || {}, controller.signal);
+            this.assertActive();
+            reply(200, { result });
+        } catch (error) {
+            reply(400, { error: text(error.message) || 'Grid delegation failed' });
+        } finally {
+            this.inFlight--;
+        }
+    }
+
+    _task(taskId) {
+        const thread = this.host._ownedThread(this.session, taskId);
+        if (!thread.delegated || thread.mode !== 'module') throw new Error('This is not a delegated Grid task');
+        return thread;
+    }
+
+    _snapshot(thread, after = 0) {
+        const pending = [...this.host.pendingApprovals.values()].filter((item) => item.threadId === thread.id);
+        const lastTurn = thread.events.findLast((event) => event.kind === 'turn-completed');
+        const remaining = thread.events.filter((event) => event.sequence > after);
+        // Export only task conversation/progress, never raw approvals, file
+        // changes, command output, workspace bytes, or another conversation.
+        const events = [];
+        let bytes = 0;
+        for (const event of remaining.slice(0, 30)) {
+            const message = event.text || (event.kind === 'assistant-delta' ? event.delta : null) ||
+                event.summary || event.reason || (event.item?.type === 'agentMessage' ? event.item.text : null);
+            const entry = {
+                sequence: event.sequence, kind: event.kind, at: event.at,
+                ...(event.turnId ? { turnId: event.turnId } : {}),
+                text: text(message, 32_000), textTruncated: typeof message === 'string' && message.length > 32_000,
+                status: text(event.status, 80), error: text(event.error, 1000)
+            };
+            const size = Buffer.byteLength(JSON.stringify(entry));
+            if (events.length && bytes + size > 128 * 1024) break;
+            events.push(entry);
+            bytes += size;
+        }
+        return {
+            taskId: thread.id,
+            status: pending.length ? 'waiting_for_user' : thread.turnStarting || thread.activeTurnId
+                ? 'running' : lastTurn?.status || 'idle',
+            activeTurnId: thread.activeTurnId,
+            needsUserAction: pending.length > 0,
+            approvals: pending.slice(0, 1).map((item) => item.publicRequest).filter(Boolean),
+            events,
+            nextSequence: events.at(-1)?.sequence ?? after,
+            hasMore: remaining.length > events.length,
+            historyTruncated: after > 0 && after < (thread.events[0]?.sequence || 0) - 1
+        };
+    }
+
+    async invoke(method, params, signal) {
+        this.assertActive();
+        if (!params || typeof params !== 'object' || Array.isArray(params)) throw new Error('Invalid delegation arguments');
+        if (['context', 'screenshot', 'diagnostics'].includes(method)) {
+            return await this.inspect(method, params, signal);
+        }
+        if (method === 'status') {
+            return {
+                connected: true,
+                tasks: [...this.session.threads].map((id) => this.host.threads.get(id))
+                    .filter((thread) => thread?.delegated && thread.mode === 'module')
+                    .map((thread) => {
+                        const { taskId, status, needsUserAction } = this._snapshot(thread);
+                        return { taskId, status, needsUserAction };
+                    })
+            };
+        }
+        if (method === 'read') {
+            const thread = this._task(params.taskId);
+            const after = params.afterSequence ?? 0;
+            const waitMs = params.waitMs ?? 0;
+            if (!Number.isSafeInteger(after) || after < 0 ||
+                !Number.isSafeInteger(waitMs) || waitMs < 0 || waitMs > 25_000) {
+                throw new Error('Invalid progress cursor or wait time');
+            }
+            let snapshot = this._snapshot(thread, after);
+            if (waitMs && snapshot.status === 'running' && !snapshot.events.length) {
+                await new Promise((resolve) => {
+                    const done = (id) => {
+                        if (id && id !== thread.id) return;
+                        clearTimeout(timer);
+                        this.off('progress', done);
+                        signal?.removeEventListener('abort', cancel);
+                        resolve();
+                    };
+                    const cancel = () => done();
+                    const timer = setTimeout(done, waitMs);
+                    this.on('progress', done);
+                    signal?.addEventListener('abort', cancel, { once: true });
+                    if (signal?.aborted) cancel();
+                });
+                this.assertActive();
+                snapshot = this._snapshot(this._task(params.taskId), after);
+            }
+            return snapshot;
+        }
+        if (method === 'approval_wait' || method === 'approval_respond') {
+            const thread = this._task(params.taskId);
+            const getPending = () => {
+                const pending = this.host.pendingApprovals.get(params.requestId);
+                return pending?.threadId === thread.id && pending.sessionId === this.session.id ? pending : null;
+            };
+            if (method === 'approval_wait') {
+                if (getPending()) {
+                    await new Promise((resolve) => {
+                        const finish = () => {
+                            clearTimeout(timer);
+                            this.off('progress', done);
+                            signal?.removeEventListener('abort', finish);
+                            resolve();
+                        };
+                        const done = () => {
+                            if (this.closed || !getPending()) finish();
+                        };
+                        const timer = setTimeout(finish, 25_000);
+                        this.on('progress', done);
+                        signal?.addEventListener('abort', finish, { once: true });
+                        if (signal?.aborted) finish();
+                    });
+                }
+                this.assertActive();
+                return { pending: !!getPending() };
+            }
+            const pending = getPending();
+            if (!pending) return { resolved: false, alreadyResolved: true };
+            if (pending.questions) {
+                if (pending.questions.some((question) => question.isSecret)) {
+                    throw new Error('Answer sensitive questions in Grid');
+                }
+                return await this.host._respondUserInput(this.session, {
+                    requestId: params.requestId, answers: params.answers
+                });
+            }
+            const decisions = pending.publicRequest?.availableDecisions || [];
+            if (!decisions.includes(params.decision)) throw new Error('That approval decision is unavailable');
+            return await this.host._respondApproval(this.session, {
+                requestId: params.requestId, decision: params.decision
+            });
+        }
+        if (method === 'interrupt') {
+            const thread = this._task(params.taskId);
+            if (thread.turnStarting) throw new Error('Task is starting; read its status and retry shortly');
+            if (thread.activeTurnId) await this.host._interruptTurn(this.session, { threadId: thread.id });
+            return this._snapshot(thread);
+        }
+        if (!['delegate', 'follow_up'].includes(method)) throw new Error('Unsupported delegation method');
+        if (typeof params.prompt !== 'string' || !params.prompt.trim() || params.prompt.length > 64 * 1024 ||
+            typeof params.requestId !== 'string' || !/^[a-zA-Z0-9_-]{1,100}$/.test(params.requestId)) {
+            throw new Error('Supply a prompt and a stable requestId for safe retries');
+        }
+        const signature = JSON.stringify([method, params.taskId || null, params.prompt]);
+        const previous = this.requests.get(params.requestId);
+        if (previous) {
+            if (previous.signature !== signature) throw new Error('requestId was already used for different work');
+            return await previous.promise;
+        }
+        if (this.requests.size >= 100) throw new Error('Reconnect delegation before sending more requests');
+        // Store before awaiting so concurrent retries cannot create two turns.
+        const promise = this._submit(method, params);
+        this.requests.set(params.requestId, { signature, promise });
+        return await promise;
+    }
+
+    async _submit(method, params) {
+        let thread;
+        if (method === 'delegate') {
+            const started = await this.host._startThread(this.session, { mode: 'module' }, this.controllerSocket);
+            thread = this.host.threads.get(started.threadId);
+            thread.delegated = true;
+            this.host._persistThreadStateNow();
+            this.host._broadcastSession(this.session, {
+                type: 'delegation/task', payload: { ...started, delegated: true }
+            });
+        } else {
+            thread = this._task(params.taskId);
+        }
+        this.assertActive();
+        const started = await this.host._startTurn(this.session, {
+            threadId: thread.id, prompt: params.prompt
+        }, this.controllerSocket, this);
+        if (this.closed) {
+            await this.host._interruptTurn(this.session, { threadId: thread.id }).catch(() => {});
+            this.assertActive();
+        }
+        return { taskId: thread.id, turnId: started.turnId, status: this._snapshot(thread).status };
+    }
+
+    inspect(method, args, signal) {
+        this.assertActive();
+        if (this.inspections.size >= 4) throw new Error('Too many pending Grid inspections');
+        if (signal?.aborted) throw new Error('Grid inspection cancelled');
+        return new Promise((resolve, reject) => {
+            const requestId = crypto.randomUUID();
+            const finish = (error, value) => {
+                clearTimeout(timer);
+                signal?.removeEventListener('abort', abort);
+                this.inspections.delete(requestId);
+                if (error) reject(error); else resolve(value);
+            };
+            const abort = () => finish(new Error('Grid inspection cancelled'));
+            const timer = setTimeout(() => finish(new Error('Grid inspection timed out')), 10_000);
+            this.inspections.set(requestId, { method, finish });
+            signal?.addEventListener('abort', abort, { once: true });
+            try {
+                this.controllerSocket.send(JSON.stringify({ type: 'inspection/request', payload: {
+                    requestId, connectionId: this.connectionId, method, arguments: args
+                } }));
+            } catch (error) { finish(error); }
+        });
+    }
+
+    respondInspection(ws, payload) {
+        this.assertActive();
+        const pending = this.inspections.get(payload.requestId);
+        if (ws !== this.controllerSocket || payload.connectionId !== this.connectionId || !pending) {
+            throw new Error('That Grid inspection is no longer available');
+        }
+        if (payload.success !== true) {
+            pending.finish(new Error(text(payload.error) || 'Grid inspection failed'));
+            return { resolved: true };
+        }
+        try {
+            const result = payload.result;
+            const bytes = Buffer.byteLength(JSON.stringify(result) || '');
+            if (!result || bytes > (pending.method === 'screenshot' ? 800_000 : 128 * 1024)) {
+                throw new Error('Grid inspection exceeded its result limit');
+            }
+            if (pending.method === 'screenshot' && (result.mimeType !== 'image/jpeg' ||
+                typeof result.data !== 'string' || result.data.length > 750_000 ||
+                !/^[A-Za-z0-9+/]+={0,2}$/.test(result.data) ||
+                !Buffer.from(result.data, 'base64').subarray(0, 3).equals(Buffer.from([255, 216, 255])))) {
+                throw new Error('Invalid Grid screenshot');
+            }
+            pending.finish(null, result);
+        } catch (error) { pending.finish(error); }
+        return { resolved: true };
+    }
+
+    close() {
+        if (this.closed) return;
+        this.closed = true; // Revoke synchronously before any asynchronous stop.
+        for (const pending of this.inspections.values()) pending.finish(new Error('Grid delegation disconnected'));
+        this.emit('progress');
+        try { fs.unlinkSync(this.file); } catch { /* already removed */ }
+        for (const id of this.session.threads) {
+            const thread = this.host.threads.get(id);
+            if (thread?.delegation !== this) continue;
+            this.host._clearThreadApprovals(id, 'cancel');
+            this.host._clearThreadSpaceTools(id, 'Codex delegation was disconnected');
+            if (thread.activeTurnId) void this.host._interruptTurn(this.session, { threadId: id }).catch(() => {});
+        }
+        this.server.close();
+        this.server.closeAllConnections();
+    }
+}

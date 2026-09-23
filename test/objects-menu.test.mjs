@@ -8413,6 +8413,21 @@ test('generic world inspection is active-only, bounded, and omits arbitrary enti
     });
     assert.equal(Object.hasOwn(snapshot.entities[0], 'data'), false);
     assert.doesNotMatch(JSON.stringify(snapshot), /must-not-leak|inactive-secret/);
+    assert.equal(snapshot.matchedTotal, 2);
+    assert.equal(snapshot.nextCursor, first.id);
+    const nextPage = interactions.inspectActiveWorld({ limit: 1, after: snapshot.nextCursor });
+    assert.deepEqual(nextPage.entities.map((entity) => entity.id), [second.id]);
+    assert.equal(nextPage.truncated, false);
+    assert.equal(nextPage.nextCursor, null);
+    const found = interactions.inspectActiveWorld({ query: 'SECOND' });
+    assert.equal(found.total, 2);
+    assert.equal(found.matchedTotal, 1);
+    assert.deepEqual(found.entities.map((entity) => entity.id), [second.id]);
+    assert.deepEqual(interactions.inspectActiveWorld({ entityId: second.id }).entities, nextPage.entities);
+    assert.equal(interactions.inspectActiveWorld({ entityId: inactive.id }).matchedTotal, 0);
+    assert.equal(interactions.inspectActiveWorld({ query: 'must-not-leak' }).matchedTotal, 0);
+    assert.equal(interactions.inspectActiveWorld({ query: 'inactive-secret' }).matchedTotal, 0);
+    assert.equal(interactions.inspectActiveWorld({ query: 'core:cube', after: second.id }).entities.length, 0);
     assert.ok(permissionCalls.some(({ action, options }) =>
         action === 'entity:modify' && options.layerId === 7 &&
         options.targetOwnerId === 'owner-key' &&
