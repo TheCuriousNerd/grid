@@ -12,7 +12,7 @@
 export const manifest = {
     id: 'ext.ai-dev',
     name: 'AI Dev',
-    version: '0.3.0',
+    version: '0.6.0',
     description: 'Private Codex presence, workspace review, and development inside Grid',
     dataLifecycle: true,
     dependencies: [
@@ -43,7 +43,8 @@ const SPACE_PRIMITIVES = new Set([
 ]);
 const SPACE_TOOLS = new Set([
     'grid_observe_space', 'grid_move_self', 'grid_spawn_primitive',
-    'grid_transform_entity', 'grid_rename_entity', 'grid_interact_entity'
+    'grid_transform_entity', 'grid_rename_entity', 'grid_interact_entity',
+    'grid_inspect_modules', 'grid_remove_entity'
 ]);
 const DEFAULT_LIMITS = Object.freeze({
     approvalTimeoutSeconds: 120,
@@ -966,6 +967,12 @@ const aiDev = {
         };
         this.models = [];
         this.repoAvailable = false;
+        this.delegation = { enabled: false };
+        this.delegationUpdating = false;
+        this.inspectionInFlight = new Set();
+        this.diagnosticErrors = [];
+        this.diagnosticSequence = 0;
+        this.diagnosticStartedAt = Date.now();
         this.threads = new Map();
         this.currentThreadId = null;
         this.events = new Map();
@@ -1040,7 +1047,7 @@ const aiDev = {
         ctx.use(ui?.registerModuleAction?.({
             id: `${grid.moduleId}:open`,
             label: 'Open AI Dev',
-            icon: '⌁',
+            icon: 'grid:sparkles',
             description: 'Open the private Codex development surface',
             primary: true,
             run: () => this.open({ mode: 'module' })
@@ -1055,6 +1062,15 @@ const aiDev = {
 
         grid.modules.on('entity:removed', ({ id }) => {
             if (id === this.embodimentId) this.embodimentId = null;
+        });
+        grid.modules.on('module:error', ({ id, phase, error }) => {
+            this.diagnosticErrors.push({
+                sequence: ++this.diagnosticSequence, at: Date.now(),
+                moduleId: String(id || 'unknown').slice(0, 160),
+                phase: String(phase || 'unknown').slice(0, 40),
+                message: String(error?.message || error || 'Module failed').slice(0, 512)
+            });
+            if (this.diagnosticErrors.length > 64) this.diagnosticErrors.shift();
         });
         grid.modules.on('module-artifact:review-requested', ({ entityId }) => {
             void this.reviewSharedModule(entityId);
@@ -1084,7 +1100,7 @@ const aiDev = {
 
         ctx.use(() => this._closeSocket());
         void this._connect().catch(() => {});
-        ui?.showNotification?.('AI Dev loaded — right-click the Codex capsule to open DEV', 4200);
+        ui?.showNotification?.('AI Dev loaded — open it from Cyberdeck → Modules or the Codex capsule', 4200);
     },
 
     async onReady() {
@@ -1103,6 +1119,7 @@ const aiDev = {
     },
 
     async onDisable() {
+        if (this.socketReady) await this._request('delegation/set', { enabled: false }).catch(() => {});
         await this._removeEmbodiment();
     },
 
@@ -1301,6 +1318,12 @@ const aiDev = {
         const limitsHelp = makeElement('div', '', 'color:#7f899f;font-size:10px;line-height:1.35;');
         limitsHelp.textContent = '0 minutes disables the turn timer. Server hard ceilings still apply.';
         const saveLimits = button('Save limits', 'Apply these limits to this private AI Dev session');
+        const delegationToggle = button('Enable Codex delegation', 'Let Codex inspect this Grid scene and delegate tasks to DEV');
+        const delegationCopy = button('Copy Codex setup', 'Copy the one-time command that connects the Codex app to this Grid profile');
+        const delegationHelp = makeElement('div', '', 'color:#9fa8bf;font-size:11px;line-height:1.4;');
+        const delegationSetup = makeElement('textarea', '', 'width:100%;box-sizing:border-box;min-height:64px;background:#0d1018;color:#dce5f5;border:1px solid #34394b;border-radius:5px;font:10px/1.4 monospace;');
+        delegationSetup.readOnly = true;
+        delegationSetup.setAttribute('aria-label', 'Codex delegation setup command');
         settingsPanel.append(
             optionRow('Workspace', mode),
             optionRow('Model', model),
@@ -1313,6 +1336,7 @@ const aiDev = {
             optionRow('File size (MB)', maxAttachmentSize),
             limitsHelp,
             saveLimits,
+            delegationToggle, delegationHelp, delegationSetup, delegationCopy,
             closeThread
         );
         settings.append(settingsSummary, settingsPanel);
@@ -1577,6 +1601,7 @@ const aiDev = {
             disposed: false, disposePromise: null, fileTasks: new Set(),
             approvalTimeout, turnTimeout, maxSpaceActions, maxAttachments, maxAttachmentSize,
             saveLimits, limitsRevision: -1,
+            delegationToggle, delegationHelp, delegationSetup, delegationCopy,
             pairingInfo, pairingLabel, pairingInput, pair,
             chatTab, workspaceTab, conversation, workspace, activeTab: 'chat',
             workspaceList, workspaceStatus, refreshWorkspace, resetWorkspace,
@@ -1621,6 +1646,16 @@ const aiDev = {
         mode.onchange = () => this._renderView(view);
         model.onchange = () => this._syncEffortOptions(view);
         saveLimits.onclick = () => void this._saveLimits(view);
+        delegationToggle.onclick = () => void this._setDelegationEnabled(!this.delegation.enabled);
+        delegationCopy.onclick = async () => {
+            try {
+                await navigator.clipboard.writeText(this.delegation.setupCommand || '');
+                this._notify('Codex setup command copied');
+            } catch {
+                delegationSetup.select();
+                this._notify('Select and copy the setup command');
+            }
+        };
         chatTab.onclick = () => this._setViewTab(view, 'chat');
         workspaceTab.onclick = () => this._setViewTab(view, 'workspace');
         refreshWorkspace.onclick = () => void this._refreshWorkspaceFiles();
@@ -1750,6 +1785,7 @@ const aiDev = {
         };
         socket.onclose = (event) => {
             const wasReady = this.socketReady;
+            this.delegation = { enabled: false };
             this.socketReady = false;
             this.socket = null;
             this.bootstrapChallenge = null;
@@ -1912,6 +1948,7 @@ const aiDev = {
             this.pairingCode = '';
             this.bootstrapChallenge = null;
             this.repoAvailable = message.payload?.repoAvailable === true;
+            this.delegation = message.payload?.delegation || { enabled: false };
             this.limitRanges = message.payload?.limitRanges || DEFAULT_LIMIT_RANGES;
             this.limits = normalizeLimits(message.payload?.limits, this.limits);
             this.limitsRevision += 1;
@@ -1921,16 +1958,16 @@ const aiDev = {
                     sessionSecret: message.payload.sessionSecret
                 });
             }
+            this.threads.clear();
             for (const summary of message.payload?.threads || []) {
                 this.threads.set(summary.threadId, summary);
                 if (!this.currentThreadId) this.currentThreadId = summary.threadId;
-                if (summary.activeTurnId) this.busy = true;
             }
             this.status = { ...this.status, connected: true, message: 'Connected' };
             this.connectResolve?.(true);
             this.connectPromise = null;
             this.connectResolve = this.connectReject = null;
-            this._setEmbodimentBusy(this.busy);
+            this._syncThreadBusy();
             this._renderAll();
             const savedLimits = this._dataGet(LIMITS_DATA_KEY, null);
             if (savedLimits) void this._updateLimits(savedLimits, { quiet: true });
@@ -1956,6 +1993,20 @@ const aiDev = {
             this._renderAll();
             return;
         }
+        if (message.type === 'delegation/updated') {
+            this.delegation = message.payload || { enabled: false };
+            this._renderAll();
+            return;
+        }
+        if (message.type === 'delegation/task') {
+            const summary = message.payload;
+            if (!summary?.threadId) return;
+            this.threads.set(summary.threadId, summary);
+            if (!this.currentThreadId) this.currentThreadId = summary.threadId;
+            this._notify('Codex delegated a task to DEV');
+            this._renderAll();
+            return;
+        }
         if (message.type === 'thread/event') {
             const event = message.payload;
             if (!event?.threadId) return;
@@ -1963,8 +2014,11 @@ const aiDev = {
             events.push(event);
             if (events.length > 500) events.splice(0, events.length - 500);
             this.events.set(event.threadId, events);
-            if (event.kind === 'turn-started') this._setEmbodimentBusy(true);
-            if (event.kind === 'turn-completed') this._setEmbodimentBusy(false);
+            const thread = this.threads.get(event.threadId);
+            if (thread && event.kind === 'turn-started') thread.activeTurnId = event.turnId || true;
+            if (thread && event.kind === 'turn-completed' &&
+                (!event.turnId || thread.activeTurnId === event.turnId)) thread.activeTurnId = null;
+            this._syncThreadBusy();
             if (event.kind === 'approval-requested') {
                 this.currentThreadId = event.threadId;
                 for (const view of this.views) view.dismissedApprovals.delete(event.requestId);
@@ -1972,6 +2026,10 @@ const aiDev = {
                 this._notify('Codex needs your approval');
             }
             this._renderAll();
+            return;
+        }
+        if (message.type === 'inspection/request') {
+            await this._handleInspectionRequest(message.payload || {});
             return;
         }
         if (message.type === 'space/tool/request') {
@@ -1983,6 +2041,110 @@ const aiDev = {
             this._setEmbodimentBusy(false);
             this._renderAll();
         }
+    },
+
+    async _handleInspectionRequest(payload) {
+        const ctx = this.ctx;
+        const requests = this.inspectionInFlight;
+        if (!payload.requestId || requests.has(payload.requestId) || requests.size >= 4) return;
+        const current = () => this.ctx === ctx && !this.disposed && !ctx?.signal?.aborted &&
+            this.delegation?.enabled && this.delegation.connectionId === payload.connectionId &&
+            this.sessionOwnerKey === this.grid.modules.get('core.users')?.api?.getCurrentUser?.()?.publicKey;
+        if (!current()) return;
+        requests.add(payload.requestId);
+        const reply = { requestId: payload.requestId, connectionId: payload.connectionId };
+        try {
+            const result = await this._inspectGrid(payload.method, payload.arguments || {});
+            if (current()) await this._request('inspection/respond', { ...reply, success: true, result });
+        } catch (error) {
+            if (current()) await this._request('inspection/respond', {
+                ...reply, success: false, error: error?.message || 'Grid inspection failed'
+            }).catch(() => {});
+        } finally { requests.delete(payload.requestId); }
+    },
+
+    async _inspectGrid(method, args) {
+        const fields = {
+            context: ['query', 'entityId', 'after', 'limit', 'moduleAfter'],
+            screenshot: [], diagnostics: ['afterSequence', 'moduleAfter']
+        }[method];
+        if (!fields || !args || typeof args !== 'object' || Array.isArray(args) ||
+            Object.keys(args).some((key) => !fields.includes(key))) throw new Error('Invalid Grid inspection arguments');
+        // Reuse the same active-profile guard and sanitized module summaries
+        // as DEV's own tools, resolving all dependencies live on every call.
+        const modules = (await this._executeSpaceTool('grid_inspect_modules',
+            args.moduleAfter === undefined ? {} : { after: args.moduleAfter })).result;
+        const scene = this.grid.modules.get('core.scene');
+        const sceneApi = scene?.api;
+        const ui = this.grid.modules.get('core.ui')?.api;
+        const number = (value) => typeof value === 'number' && Number.isFinite(value) ? value : null;
+        const pickNumbers = (value, keys) => Object.fromEntries(keys.map((key) => [key, number(value?.[key])]));
+        if (method === 'context') {
+            const { moduleAfter, ...worldArgs } = args;
+            const world = (await this._executeSpaceTool('grid_observe_space', worldArgs)).result;
+            const camera = sceneApi?.getRenderCamera?.();
+            const position = camera?.position?.clone && camera?.getWorldPosition
+                ? camera.getWorldPosition(camera.position.clone()) : camera?.position;
+            const orientation = camera?.quaternion?.clone && camera?.getWorldQuaternion
+                ? camera.getWorldQuaternion(camera.quaternion.clone()) : camera?.quaternion;
+            const candidates = ui?.getSelectedObjectIds?.() || [];
+            const selected = candidates.slice(0, 25).filter((id) =>
+                typeof id === 'string' && id.length <= 160 &&
+                ui.inspectActiveWorld({ entityId: id, limit: 1 })?.entities?.some((entity) => entity.id === id));
+            return { capturedAt: Date.now(), world, modules,
+                selection: { entityIds: selected, truncated: candidates.length > 25 },
+                camera: camera ? {
+                    projection: camera.isOrthographicCamera ? 'orthographic' : camera.isPerspectiveCamera ? 'perspective' : 'unknown',
+                    position: pickNumbers(position, ['x', 'y', 'z']),
+                    quaternion: pickNumbers(orientation, ['x', 'y', 'z', 'w']),
+                    ...pickNumbers(camera, ['fov', 'aspect', 'zoom', 'near', 'far'])
+                } : null
+            };
+        }
+        if (method === 'screenshot') {
+            if (scene?.renderer?.xr?.isPresenting) throw new Error('Grid camera capture is unavailable during immersive XR');
+            const source = scene?.renderer?.domElement;
+            if (!source?.width || !source?.height) throw new Error('Grid camera capture is unavailable');
+            const ratio = Math.min(1, 1280 / source.width, 720 / source.height);
+            const canvas = sceneApi?.captureCameraFrame?.({
+                width: Math.max(1, Math.round(source.width * ratio)),
+                height: Math.max(1, Math.round(source.height * ratio))
+            });
+            if (!canvas) throw new Error('Grid camera capture is unavailable');
+            for (const quality of [0.82, 0.6, 0.4]) {
+                const url = canvas.toDataURL('image/jpeg', quality);
+                if (!url.startsWith('data:image/jpeg;base64,')) throw new Error('Grid camera capture failed');
+                const data = url.slice('data:image/jpeg;base64,'.length);
+                if (data.length <= 750_000) return {
+                    capturedAt: Date.now(), scope: '3d-scene-only',
+                    excludes: ['DOM panels', 'browser guests', 'private window contents', 'desktop UI'],
+                    width: canvas.width, height: canvas.height, mimeType: 'image/jpeg', data
+                };
+            }
+            throw new Error('Grid camera image exceeded its size limit');
+        }
+        const after = args.afterSequence ?? 0;
+        if (!Number.isSafeInteger(after) || after < 0) throw new Error('Invalid diagnostic cursor');
+        const performance = sceneApi?.getPerformanceStatus?.();
+        const network = this.grid.modules.get('core.network')?.api?.getDiagnostics?.();
+        const remaining = this.diagnosticErrors.filter((event) => event.sequence > after);
+        const errors = remaining.slice(0, 25);
+        const short = (value) => typeof value === 'string' ? value.slice(0, 64) : null;
+        return { capturedAt: Date.now(), since: this.diagnosticStartedAt, modules, errors,
+            nextSequence: errors.at(-1)?.sequence ?? after, hasMore: remaining.length > errors.length,
+            historyTruncated: (this.diagnosticErrors[0]?.sequence || 0) > after + 1,
+            performance: performance ? {
+                renderQuality: short(performance.renderQuality), pending: performance.pending === true,
+                xrPresenting: performance.xrPresenting === true,
+                ...pickNumbers(performance, ['appliedPixelRatio', 'averageFrameMs', 'estimatedFps']),
+                render: pickNumbers(performance.render, ['calls', 'triangles', 'points', 'lines', 'geometries', 'textures'])
+            } : null,
+            network: network ? {
+                status: short(network.connection?.status), health: short(network.connection?.health),
+                ...pickNumbers(network.connection, ['uptimeMs', 'reconnectAttempts', 'bufferedBytes']),
+                latency: pickNumbers(network.latency, ['last', 'jitterMs', 'packetLoss'])
+            } : null
+        };
     },
 
     async _handleSpaceToolRequest(payload) {
@@ -2009,6 +2171,7 @@ const aiDev = {
     },
 
     async _executeSpaceTool(tool, args = {}) {
+        if (this.disposed || this.ctx?.signal?.aborted) throw new Error('DEV is no longer active');
         if (!SPACE_TOOLS.has(tool)) throw new Error('Unsupported Grid space action');
         if (!args || typeof args !== 'object' || Array.isArray(args)) {
             throw new Error('Invalid Grid space-action arguments');
@@ -2018,17 +2181,76 @@ const aiDev = {
         if (!currentOwner || !this.sessionOwnerKey || currentOwner !== this.sessionOwnerKey) {
             throw new Error('The active Grid profile no longer owns this DEV session');
         }
+        if (tool === 'grid_inspect_modules') {
+            if (Object.keys(args).some((key) => !['moduleId', 'after'].includes(key)) ||
+                Object.values(args).some((value) => typeof value !== 'string' ||
+                    !value.trim() || value.length > 160)) {
+                throw new Error('Invalid module inspection arguments');
+            }
+            const list = this.grid.modules.list?.();
+            if (!Array.isArray(list)) throw new Error('Grid module inspection is unavailable');
+            const matching = args.moduleId === undefined ? list
+                : list.filter((entry) => entry.id === args.moduleId);
+            const remaining = matching.filter((entry) => !args.after ||
+                entry.id.localeCompare(args.after) > 0)
+                .sort((left, right) => left.id.localeCompare(right.id));
+            const page = remaining.slice(0, 25);
+            const text = (value, max) => typeof value === 'string' ? value.slice(0, max) : null;
+            return {
+                result: {
+                    total: matching.length,
+                    truncated: remaining.length > 25,
+                    nextCursor: remaining.length > 25 ? page.at(-1).id : null,
+                    modules: page.map((entry) => ({
+                        id: text(entry.id, 160),
+                        name: text(entry.manifest?.name, 120),
+                        version: text(entry.manifest?.version, 60),
+                        state: text(entry.state, 40)
+                    }))
+                },
+                summary: `Inspected ${page.length} of ${matching.length} Grid modules`
+            };
+        }
+
         const ui = this.grid.modules.get('core.ui')?.api;
         if (!ui) throw new Error('Grid world actions are unavailable');
 
         if (tool === 'grid_observe_space') {
-            const world = ui.inspectActiveWorld?.({ limit: 100 });
+            const options = { limit: 25 };
+            if (Object.keys(args).some((key) => !['query', 'entityId', 'after', 'limit'].includes(key))) {
+                throw new Error('Invalid world inspection arguments');
+            }
+            for (const [key, max] of [['query', 120], ['entityId', 160], ['after', 512]]) {
+                if (args[key] === undefined) continue;
+                if (typeof args[key] !== 'string' || args[key].length > max ||
+                    (key !== 'query' && !args[key].trim())) {
+                    throw new Error('Invalid world inspection filter');
+                }
+                options[key] = args[key];
+            }
+            if (args.limit !== undefined) {
+                if (!Number.isSafeInteger(args.limit) || args.limit < 1 || args.limit > 25) {
+                    throw new Error('World inspection limit must be between 1 and 25');
+                }
+                options.limit = args.limit;
+            }
+            const world = ui.inspectActiveWorld?.(options);
             if (!world) throw new Error('The active Grid space could not be inspected');
-            const self = this.embodimentId &&
-                world.entities?.find?.((entity) => entity.id === this.embodimentId);
+            // Leave headroom beneath the host's 64 KiB tool-result ceiling,
+            // even when public labels contain multibyte text or long owners.
+            const result = { ...world, entities: [...(world.entities || [])] };
+            while (result.entities.length > 1 &&
+                new TextEncoder().encode(JSON.stringify(result)).byteLength > 48 * 1024) {
+                result.entities.pop();
+                result.truncated = true;
+                result.nextCursor = result.entities.at(-1).id;
+            }
+            const self = this.embodimentId && ui.inspectActiveWorld?.({
+                entityId: this.embodimentId, limit: 1
+            })?.entities?.find((entity) => entity.id === this.embodimentId);
             return {
-                result: { ...world, selfEntityId: self?.id || null },
-                summary: `Observed ${world.total || 0} active Grid ${world.total === 1 ? 'object' : 'objects'}`
+                result: { ...result, selfEntityId: self?.id || null },
+                summary: `Observed ${result.entities.length} of ${world.matchedTotal ?? world.total ?? 0} matching Grid objects (${world.total || 0} active total)`
             };
         }
 
@@ -2099,6 +2321,17 @@ const aiDev = {
             : '';
         if (!entityId) throw new Error('Choose an active Grid object');
 
+        if (tool === 'grid_remove_entity') {
+            if (Object.keys(args).some((key) => key !== 'entityId') || args.entityId.length > 160) {
+                throw new Error('Invalid object removal arguments');
+            }
+            if (entityId === this.embodimentId) throw new Error('DEV cannot remove its own presence');
+            if (ui.removeEntity?.(entityId, 'DEV remove') !== true) {
+                throw new Error('Grid did not allow that object to be removed');
+            }
+            return { result: { entityId, removed: true }, summary: 'Removed the Grid object' };
+        }
+
         if (tool === 'grid_transform_entity') {
             const patch = {};
             if (args.position !== undefined) patch.position = finiteVector(args.position);
@@ -2147,6 +2380,25 @@ const aiDev = {
             this.pending.set(requestId, { resolve, reject, timer });
             this.socket.send(JSON.stringify({ type, requestId, payload }));
         });
+    },
+
+    async _setDelegationEnabled(enabled) {
+        if (this.delegationUpdating) return;
+        const ctx = this.ctx;
+        const current = () => this.ctx === ctx && !this.disposed && !ctx?.signal?.aborted;
+        this.delegationUpdating = true;
+        this._renderAll();
+        try {
+            const result = await this._request('delegation/set', { enabled });
+            if (current()) this.delegation = result;
+        } catch (error) {
+            if (current()) this._notify(error.message);
+        } finally {
+            if (current()) {
+                this.delegationUpdating = false;
+                this._renderAll();
+            }
+        }
     },
 
     async _loadModels() {
@@ -2373,8 +2625,7 @@ const aiDev = {
             this.threads.delete(threadId);
             this.events.delete(threadId);
             this.currentThreadId = this.threads.keys().next().value || null;
-            this.busy = false;
-            this._setEmbodimentBusy(false);
+            this._syncThreadBusy();
             this._renderAll();
         } catch (error) {
             this._notify(error.message);
@@ -2394,7 +2645,8 @@ const aiDev = {
         if (!thread) return;
         view.prompt.value = '';
         view.prompt.style.height = 'auto';
-        this._setEmbodimentBusy(true);
+        thread.turnStarting = true;
+        this._syncThreadBusy();
         this._renderAll();
         try {
             await this._request('turn/start', {
@@ -2407,13 +2659,17 @@ const aiDev = {
             view.attachments = [];
             this._renderView(view);
         } catch (error) {
-            this._setEmbodimentBusy(false);
             this._notify(error.message);
+        } finally {
+            thread.turnStarting = false;
+            this._syncThreadBusy();
         }
     },
 
     async _stopTurn() {
-        const thread = this.currentThreadId && this.threads.get(this.currentThreadId);
+        const selected = this.currentThreadId && this.threads.get(this.currentThreadId);
+        const thread = selected?.activeTurnId ? selected
+            : [...this.threads.values()].find((item) => item.activeTurnId);
         if (!thread) return;
         try {
             await this._request('turn/interrupt', { threadId: thread.threadId });
@@ -3183,6 +3439,11 @@ const aiDev = {
         this.embodimentId = null;
     },
 
+    _syncThreadBusy() {
+        this._setEmbodimentBusy([...this.threads.values()].some((thread) =>
+            thread.activeTurnId || thread.turnStarting));
+    },
+
     _setEmbodimentBusy(busy) {
         this.busy = busy === true;
         const entity = this.embodimentId && this.grid.modules.get('core.entities')?.api?.get?.(this.embodimentId);
@@ -3489,6 +3750,18 @@ const aiDev = {
     _renderView(view) {
         const connected = this.status.connected === true;
         const authenticated = this.status.authenticated === true;
+        if (view.delegationToggle) {
+            const enabled = connected && this.delegation?.enabled;
+            view.delegationToggle.textContent = enabled ? 'Disconnect Codex delegation' : 'Enable Codex delegation';
+            setButtonEnabled(view.delegationToggle, connected && !this.delegationUpdating);
+            view.delegationHelp.textContent = enabled
+                ? `Codex can send tasks to DEV. Run this setup command once in ${this.delegation.setupShell || 'a POSIX shell'}, then reconnect MCP in Codex. Answer approvals in Codex or Grid.`
+                : 'Connect Codex to inspect the 3D scene, capture scene images, read diagnostics, and delegate tasks into this Grid profile.';
+            view.delegationSetup.value = enabled ? this.delegation.setupCommand || '' : '';
+            view.delegationSetup.hidden = !enabled;
+            view.delegationCopy.hidden = !enabled;
+            setButtonEnabled(view.delegationCopy, !!enabled);
+        }
         if (view.limitsRevision !== this.limitsRevision) {
             const controls = {
                 approvalTimeoutSeconds: view.approvalTimeout,
@@ -3562,7 +3835,7 @@ const aiDev = {
         for (const [threadId, thread] of this.threads) {
             threadNumber += 1;
             view.threadSelect.append(new Option(
-                `Thread ${threadNumber}`,
+                `${thread.delegated ? 'Codex task' : 'Thread'} ${threadNumber}`,
                 threadId
             ));
         }

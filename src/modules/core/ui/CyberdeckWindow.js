@@ -4306,9 +4306,11 @@ export class CyberdeckWindow {
         const rowActions = row.state === 'active' ? (options.moduleActions || []) : [];
         if (rowActions.length) {
             const top = rowActions[0];
-            actions.appendChild(actionBtn(top.icon,
+            const launch = actionBtn(top.icon,
                 top.description ? `${top.label} — ${top.description}` : top.label,
-                () => this._runModuleAction(top)));
+                () => this._runModuleAction(top));
+            launch.setAttribute('aria-label', top.description ? `${top.label} — ${top.description}` : top.label);
+            actions.appendChild(launch);
         }
 
         // A module that documents itself in the manual is reachable from the
