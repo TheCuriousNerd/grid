@@ -74,14 +74,17 @@ export class DelegationBridge extends EventEmitter {
         }
     }
 
-    publicStatus() {
+    publicStatus(platform = process.platform) {
         const quote = (value) => `'${value.replaceAll("'", "'\\''")}'`;
+        const shellQuote = platform === 'win32'
+            ? (value) => `'${value.replaceAll("'", "''")}'` : quote;
         return {
+            setupShell: platform === 'win32' ? 'PowerShell' : 'a POSIX shell',
             enabled: !this.closed,
             connectionId: this.connectionId,
             connectionFile: this.closed ? null : this.file,
             setupCommand: this.closed ? null :
-                `codex mcp add grid-dev -- node ${quote(this.mcpFile)} --connection-file ${quote(this.file)}`
+                `codex mcp add grid-dev -- node ${shellQuote(this.mcpFile)} --connection-file ${shellQuote(this.file)}`
         };
     }
 

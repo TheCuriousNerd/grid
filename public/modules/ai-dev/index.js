@@ -1958,16 +1958,16 @@ const aiDev = {
                     sessionSecret: message.payload.sessionSecret
                 });
             }
+            this.threads.clear();
             for (const summary of message.payload?.threads || []) {
                 this.threads.set(summary.threadId, summary);
                 if (!this.currentThreadId) this.currentThreadId = summary.threadId;
-                if (summary.activeTurnId) this.busy = true;
             }
             this.status = { ...this.status, connected: true, message: 'Connected' };
             this.connectResolve?.(true);
             this.connectPromise = null;
             this.connectResolve = this.connectReject = null;
-            this._setEmbodimentBusy(this.busy);
+            this._syncThreadBusy();
             this._renderAll();
             const savedLimits = this._dataGet(LIMITS_DATA_KEY, null);
             if (savedLimits) void this._updateLimits(savedLimits, { quiet: true });
@@ -2014,8 +2014,11 @@ const aiDev = {
             events.push(event);
             if (events.length > 500) events.splice(0, events.length - 500);
             this.events.set(event.threadId, events);
-            if (event.kind === 'turn-started') this._setEmbodimentBusy(true);
-            if (event.kind === 'turn-completed') this._setEmbodimentBusy(false);
+            const thread = this.threads.get(event.threadId);
+            if (thread && event.kind === 'turn-started') thread.activeTurnId = event.turnId || true;
+            if (thread && event.kind === 'turn-completed' &&
+                (!event.turnId || thread.activeTurnId === event.turnId)) thread.activeTurnId = null;
+            this._syncThreadBusy();
             if (event.kind === 'approval-requested') {
                 this.currentThreadId = event.threadId;
                 for (const view of this.views) view.dismissedApprovals.delete(event.requestId);
@@ -2247,7 +2250,7 @@ const aiDev = {
             })?.entities?.find((entity) => entity.id === this.embodimentId);
             return {
                 result: { ...result, selfEntityId: self?.id || null },
-                summary: `Observed ${result.entities.length} of ${world.total || 0} active Grid objects`
+                summary: `Observed ${result.entities.length} of ${world.matchedTotal ?? world.total ?? 0} matching Grid objects (${world.total || 0} active total)`
             };
         }
 
@@ -2622,8 +2625,7 @@ const aiDev = {
             this.threads.delete(threadId);
             this.events.delete(threadId);
             this.currentThreadId = this.threads.keys().next().value || null;
-            this.busy = false;
-            this._setEmbodimentBusy(false);
+            this._syncThreadBusy();
             this._renderAll();
         } catch (error) {
             this._notify(error.message);
@@ -2643,7 +2645,8 @@ const aiDev = {
         if (!thread) return;
         view.prompt.value = '';
         view.prompt.style.height = 'auto';
-        this._setEmbodimentBusy(true);
+        thread.turnStarting = true;
+        this._syncThreadBusy();
         this._renderAll();
         try {
             await this._request('turn/start', {
@@ -2656,13 +2659,17 @@ const aiDev = {
             view.attachments = [];
             this._renderView(view);
         } catch (error) {
-            this._setEmbodimentBusy(false);
             this._notify(error.message);
+        } finally {
+            thread.turnStarting = false;
+            this._syncThreadBusy();
         }
     },
 
     async _stopTurn() {
-        const thread = this.currentThreadId && this.threads.get(this.currentThreadId);
+        const selected = this.currentThreadId && this.threads.get(this.currentThreadId);
+        const thread = selected?.activeTurnId ? selected
+            : [...this.threads.values()].find((item) => item.activeTurnId);
         if (!thread) return;
         try {
             await this._request('turn/interrupt', { threadId: thread.threadId });
@@ -3432,6 +3439,11 @@ const aiDev = {
         this.embodimentId = null;
     },
 
+    _syncThreadBusy() {
+        this._setEmbodimentBusy([...this.threads.values()].some((thread) =>
+            thread.activeTurnId || thread.turnStarting));
+    },
+
     _setEmbodimentBusy(busy) {
         this.busy = busy === true;
         const entity = this.embodimentId && this.grid.modules.get('core.entities')?.api?.get?.(this.embodimentId);
@@ -3743,7 +3755,7 @@ const aiDev = {
             view.delegationToggle.textContent = enabled ? 'Disconnect Codex delegation' : 'Enable Codex delegation';
             setButtonEnabled(view.delegationToggle, connected && !this.delegationUpdating);
             view.delegationHelp.textContent = enabled
-                ? 'Codex can send tasks to DEV. Run this setup command once, then reconnect MCP in Codex. Answer approvals in Codex or Grid.'
+                ? `Codex can send tasks to DEV. Run this setup command once in ${this.delegation.setupShell || 'a POSIX shell'}, then reconnect MCP in Codex. Answer approvals in Codex or Grid.`
                 : 'Connect Codex to inspect the 3D scene, capture scene images, read diagnostics, and delegate tasks into this Grid profile.';
             view.delegationSetup.value = enabled ? this.delegation.setupCommand || '' : '';
             view.delegationSetup.hidden = !enabled;
