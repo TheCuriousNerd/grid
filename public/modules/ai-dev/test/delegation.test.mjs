@@ -301,3 +301,15 @@ test('pending inspections stop on abort and revocation; invalid or oversized res
     await assert.rejects(pending, /disconnected/);
     assert.equal(bridge.inspections.size, 0);
 });
+
+test('setup commands quote paths for the explicitly advertised shell', async () => {
+    const { DelegationBridge } = await import('../server/DelegationBridge.js');
+    const bridge = Object.create(DelegationBridge.prototype);
+    Object.assign(bridge, { closed: false, mcpFile: "C:\\Users\\O'Brien $name\\grid-dev.mjs", file: "C:\\Users\\O'Brien $name\\connection.json" });
+    const windows = bridge.publicStatus('win32');
+    assert.equal(windows.setupShell, 'PowerShell');
+    assert.ok(windows.setupCommand.includes("'C:\\Users\\O''Brien $name\\grid-dev.mjs'"));
+    assert.ok(windows.setupCommand.includes("'C:\\Users\\O''Brien $name\\connection.json'"));
+    assert.equal(bridge.publicStatus('darwin').setupShell, 'a POSIX shell');
+    assert.ok(bridge.publicStatus('darwin').setupCommand.includes("O'\\''Brien"));
+});

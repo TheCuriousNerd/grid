@@ -91,7 +91,8 @@ stays visible until it is answered or expires.
 
 AI Dev can act as a delegated agent for Codex on the same computer. In the DEV
 window, open **Options**, select **Enable Codex delegation**, and copy the setup
-command. Run that command in a terminal with `codex` and `node` available, then
+command. Run that command in the indicated shell (PowerShell on Windows, a
+POSIX shell on macOS/Linux) with `codex` and `node` available, then
 reconnect the MCP server in Codex (or restart Codex). The command registers the
 `grid-dev` stdio MCP companion using a private connection file; enabling the
 feature does not change your Codex configuration automatically.

@@ -1894,3 +1894,40 @@ test('inspection responses cannot survive profile changes or a revoked connectio
     assert.deepEqual(replies, []);
     assert.equal(instance.inspectionInFlight.size, 0);
 });
+
+test('concurrent delegated turns retain busy state and Stop targets remaining work', async () => {
+    const interrupted = [];
+    const instance = Object.assign({}, aiDev, {
+        threads: new Map(['a', 'b'].map(threadId => [threadId, { threadId }])),
+        events: new Map(), currentThreadId: 'a', views: [],
+        _renderAll() {}, _setEmbodimentBusy(value) { this.busy = value; },
+        async _request(method, args) { interrupted.push([method, args.threadId]); }
+    });
+    const event = (threadId, kind, turnId) => instance._onSocketMessage(JSON.stringify({
+        type: 'thread/event', payload: { threadId, kind, turnId }
+    }));
+    await event('a', 'turn-started', 'a1');
+    await event('b', 'turn-started', 'b1');
+    await event('a', 'turn-completed', 'a1');
+    assert.equal(instance.busy, true);
+    await instance._stopTurn();
+    assert.deepEqual(interrupted, [['turn/interrupt', 'b']]);
+    await event('b', 'turn-completed', 'old-turn');
+    assert.equal(instance.busy, true, 'stale completion cannot clear a newer turn');
+    await event('b', 'turn-completed', 'b1');
+    assert.equal(instance.busy, false);
+});
+
+test('filtered observation summary distinguishes matching and active totals', async () => {
+    const instance = Object.assign({}, aiDev, {
+        sessionOwnerKey: 'owner',
+        grid: { modules: { get(id) {
+            if (id === 'core.users') return { api: { getCurrentUser: () => ({ publicKey: 'owner' }) } };
+            if (id === 'core.ui') return { api: { inspectActiveWorld: () => ({
+                total: 100, matchedTotal: 3, entities: [{ id: 'match' }], truncated: true
+            }) } };
+        } } }
+    });
+    const value = await instance._executeSpaceTool('grid_observe_space', { query: 'cube', after: 'earlier' });
+    assert.equal(value.summary, 'Observed 1 of 3 matching Grid objects (100 active total)');
+});

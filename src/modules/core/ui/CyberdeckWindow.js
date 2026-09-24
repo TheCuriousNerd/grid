@@ -4309,7 +4309,7 @@ export class CyberdeckWindow {
             const launch = actionBtn(top.icon,
                 top.description ? `${top.label} — ${top.description}` : top.label,
                 () => this._runModuleAction(top));
-            launch.setAttribute('aria-label', top.label);
+            launch.setAttribute('aria-label', top.description ? `${top.label} — ${top.description}` : top.label);
             actions.appendChild(launch);
         }
 
