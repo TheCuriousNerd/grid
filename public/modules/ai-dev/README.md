@@ -38,7 +38,9 @@ Install DEV once from Grid's console (backquote):
 mod install /modules/ai-dev/index.js
 ```
 
-The Codex capsule appears in the active space. Right-click it and choose
+Open **Cyberdeck → Modules** and click the sparkles button on the **AI Dev**
+row (tooltip: **Open AI Dev**). The row's right-click menu offers the same action.
+The Codex capsule also appears in the active space; right-click it and choose
 **Open DEV window**. The console command `ai_dev` remains a keyboard-friendly
 shortcut; other forms are `ai_dev sandbox`, `ai_dev repo`, and `ai_dev status`.
 
@@ -84,6 +86,68 @@ less-frequent controls:
 Approval requests now open a blocking card over the DEV conversation and also
 remain in the transcript. **Review later** dismisses only the popup; the request
 stays visible until it is answered or expires.
+
+## Delegate from the Codex app
+
+AI Dev can act as a delegated agent for Codex on the same computer. In the DEV
+window, open **Options**, select **Enable Codex delegation**, and copy the setup
+command. Run that command in the indicated shell (PowerShell on Windows, a
+POSIX shell on macOS/Linux) with `codex` and `node` available, then
+reconnect the MCP server in Codex (or restart Codex). The command registers the
+`grid-dev` stdio MCP companion using a private connection file; enabling the
+feature does not change your Codex configuration automatically.
+
+Codex receives task tools: `grid_dev_status`, `grid_dev_delegate`,
+`grid_dev_read`, `grid_dev_follow_up`, and `grid_dev_interrupt`. For example,
+ask Codex to delegate arranging objects in your active Grid space to DEV.
+Tasks appear as **Codex task** conversations in Grid. Codex reads progress with
+cursors and bounded waits, can send follow-ups, and can interrupt a running turn.
+Submission IDs make retries safe within the current connection.
+
+Three direct inspection tools work without starting a delegated conversation:
+
+- `grid_dev_context` reads sanitized active-world objects with per-object edit
+  permissions, up to 25 active selection IDs, the camera pose, and module summaries.
+  Object filters/cursors follow `grid_observe_space`; `moduleAfter` independently
+  pages the module list. Selection can include objects outside the object page;
+  inspect their exact IDs to read them.
+- `grid_dev_screenshot` returns a JPEG image of the current 3D camera view, at
+  most 1280 × 720 with the original aspect ratio. It uses Grid's scene capture
+  API, excludes DOM panels, browser guests, and desktop UI, and cannot verify
+  their layouts. Immersive XR capture is unavailable.
+- `grid_dev_diagnostics` returns module states, rendering counters, connection
+  health and latency, and bounded module failure messages recorded since AI Dev
+  loaded. It excludes raw console logs, command output, addresses, and peer
+  identities. `afterSequence` pages the last 64 failures, 25 at a time; `since`
+  changes on module reload, when callers should reset their cursor.
+
+These tools share the explicit delegation grant and are routed only to the
+Grid window that enabled it. Reload, profile changes, or disconnect cancel
+pending inspections. Diagnostics are observations, not a guarantee that a module
+works; use the context and image to verify its effects.
+
+Approvals appear in Grid and, when Codex reads the task, through the client's
+native MCP elicitation UI. **Answer in either client; the first answer wins.**
+Answering in Grid cancels the outstanding native prompt, and answering in Codex
+resolves the Grid card. Dismissing the native form leaves the request available
+in Grid. Ordinary clarification questions work in both clients too; sensitive
+questions and clients without elicitation support use Grid. Existing approval
+timeouts and sandbox limits still apply. There is no agent-callable approval
+tool: choices come from the client's user-facing form.
+
+Delegated tasks use the profile's private sandbox and the exact Grid window
+that enabled delegation. The connector cannot read personal AI Dev conversations
+or choose repository mode. Grid must remain open and connected. **Disconnect
+Codex delegation**, profile changes, module unload/reload, or losing that Grid
+connection revoke access and stop its active delegated turns. Saved conversations
+remain available. Enable delegation again to reconnect using the same profile's
+setup. AI Dev disables its own `grid-dev` connector to prevent recursive
+self-delegation.
+
+The bridge listens only on an ephemeral loopback port and rejects browser
+Origins. Its token is kept in a file private to the OS user, outside shared world
+data. The standalone companion is copied out of Grid's package so external Node
+can run it in packaged installations as well as source checkouts.
 
 ## Durable conversations and reset
 
@@ -192,11 +256,32 @@ GRID_AI_DEV_REPO="/absolute/path/to/grid" npm run mvp
 The adapter registers fixed Codex dynamic tools at thread start:
 
 - `grid_observe_space`
+- `grid_inspect_modules`
+- `grid_remove_entity`
 - `grid_move_self`
 - `grid_spawn_primitive`
 - `grid_transform_entity`
 - `grid_rename_entity`
 - `grid_interact_entity`
+
+DEV follows an inspect → act → verify workflow for authorized tasks. Observation
+accepts a `query` over public names, types, and IDs, an exact `entityId` for
+verification, and `after`/`limit` pagination (up to 25 objects per call). Use the
+returned `nextCursor` as `after` with the same filters. `total` counts active
+objects, `matchedTotal` counts matches, and `truncated` means more results remain.
+Large responses may return fewer objects to fit the transport budget. Pages are
+live observations; after world changes, restart the search or verify exact IDs.
+
+Module inspection reports only live IDs, names, versions, and lifecycle states
+for up to 25 modules per page. Pass `nextCursor` as `after` for more, or supply an
+exact `moduleId` to check one module. A loaded module still needs its behavior tested. Object removal uses the
+ordinary permission-aware delete action and undo history; it does not delete
+underlying file bytes. DEV can use it for requested removals or to clean up an
+object it created for the current task.
+
+After updating AI Dev, restart the Grid server and select **New conversation**
+to receive the new tool definitions. Saved Codex conversations retain the tools
+registered when they were created; their histories remain available.
 
 Tool calls return to the exact Grid window that starts the current turn; they
 are never broadcast to every tab or player. The client verifies that the active

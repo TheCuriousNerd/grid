@@ -1192,6 +1192,7 @@ test('module rows surface registered actions as a launch button and right-click 
     const launch = row.children[2].children[0];
     assert.equal(launch.textContent, '🚀');
     assert.equal(launch.title, 'Open Tool — The main window');
+    assert.equal(launch.getAttribute('aria-label'), launch.title);
     assert.match(row.dataset.searchText, /open tool/);
     launch.onclick({ stopPropagation() {} });
     assert.deepEqual(ran, ['ext.tool:open']);
