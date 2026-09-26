@@ -291,7 +291,9 @@ test('Codex adapter uses a process-local restricted-read permission profile', as
     assert.deepEqual(
         threadStart.dynamicTools.map((tool) => tool.name),
         [
-            'grid_observe_space',
+            'grid_create_batch', 'grid_set_presentation', 'grid_configure_component',
+        'grid_frame_entities', 'grid_capture_scene', 'grid_save_space', 'grid_export_space',
+        'grid_observe_space',
             'grid_inspect_modules',
             'grid_remove_entity',
             'grid_move_self',
@@ -807,6 +809,14 @@ test('AI Dev resumes profile threads after host restart and clears them only on 
             kind: 'user-message',
             text: 'Keep this after restart'
         });
+        for (let chunk = 0; chunk < 1200; chunk++) {
+            firstHost._appendEvent(firstHost.threads.get(started.threadId), {
+                kind: 'assistant-delta', turnId: 'long-turn', itemId: 'answer', delta: `part-${chunk} `
+            });
+        }
+        const live = firstHost.threads.get(started.threadId);
+        assert.equal(live.events.length, 500, 'delegation keeps its bounded raw cursor log');
+        assert.ok(live.chatHistory.events.some(event => event.text === 'Keep this after restart'));
         firstHost._persistThreadStateNow();
         await firstHost.close();
         firstHost = null;
@@ -826,8 +836,11 @@ test('AI Dev resumes profile threads after host restart and clears them only on 
         assert.deepEqual([...secondSession.threads], [started.threadId]);
         const restored = secondHost.threads.get(started.threadId);
         assert.ok(restored);
-        assert.ok(restored.events.some((event) =>
+        assert.ok(restored.chatHistory.events.some((event) =>
             event.kind === 'user-message' && event.text === 'Keep this after restart'));
+        const answer = restored.chatHistory.events.find(event => event.kind === 'assistant-delta');
+        assert.equal(answer.delta, Array.from({ length: 1200 }, (_, i) => `part-${i} `).join(''));
+        assert.equal(restored.chatHistory.truncated, false);
         assert.equal(secondHost.persistedProfiles.has(ownerPublicKey), true);
 
         secondSession.deferredThreads.push({
@@ -1812,4 +1825,33 @@ User-authored legacy AGENTS note.
         await host.close();
         await fs.rm(dataDir, { recursive: true, force: true });
     }
+});
+
+test('scene capture uses native image content only for the screenshot tool', async () => {
+    const host = Object.create(AgentHost.prototype);
+    const replies = [];
+    host.adapter = { respond: (id, response) => replies.push(response) };
+    const screenshot = { mimeType: 'image/jpeg', scope: '3d-scene-only', width: 640, height: 360, data: Buffer.from([255,216,255,0]).toString('base64') };
+    host._respondSpaceToolUpstream('image', true, screenshot, 'grid_capture_scene');
+    assert.deepEqual(replies[0].contentItems.map(i => i.type), ['inputText','inputImage']);
+    assert.equal(replies[0].contentItems[1].imageUrl, `data:image/jpeg;base64,${screenshot.data}`);
+    assert.doesNotMatch(replies[0].contentItems[0].text, /"data"/);
+    host._respondSpaceToolUpstream('ordinary', true, screenshot, 'grid_observe_space');
+    assert.deepEqual(replies[1].contentItems.map(i => i.type), ['inputText']);
+    host._respondSpaceToolUpstream('bad', true, { ...screenshot, data: 'not-an-image' }, 'grid_capture_scene');
+    assert.equal(replies[2].success, false);
+});
+
+test('batch objects consume individual world-action allowances', async () => {
+    const host = Object.create(AgentHost.prototype);
+    const responses = [], sent = [];
+    const session = { id: 's', limits: { maxSpaceActionsPerTurn: 2 }, sockets: new Set() };
+    const socket = { readyState: 1, aiSession: session, send: raw => sent.push(JSON.parse(raw)) };
+    session.sockets.add(socket);
+    const thread = { id: 't', sessionId: 's', controllerSocket: socket, spaceToolCallsByTurn: new Map([['turn', 1]]) };
+    Object.assign(host, { threads: new Map([['t',thread]]), sessions: new Map([['s',session]]), adapter: { respond: (id,r) => responses.push(r) } });
+    host._queueSpaceToolRequest({ id: 1, params: { threadId: 't', turnId: 'turn', tool: 'grid_create_batch', arguments: { objects: [{},{}] } } });
+    assert.equal(sent.length, 0);
+    assert.equal(responses[0].success, false);
+    assert.match(responses[0].contentItems[0].text, /world actions/);
 });

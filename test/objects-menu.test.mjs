@@ -8401,6 +8401,10 @@ test('generic world inspection is active-only, bounded, and omits arbitrary enti
         id: 'active-a',
         type: 'core:cube',
         name: 'Private control surface',
+        components: [],
+        appearance: { color: null, opacity: 1, wireframe: false },
+        motion: { rotate: false, rotateX: false, rotateZ: false, bob: false, rotationSpeed: 60 },
+        geometry: null,
         position: { x: 1, y: 2, z: 3 },
         rotation: { x: 0, y: 0, z: 0 },
         scale: { x: 1, y: 1, z: 1 },
@@ -8874,4 +8878,77 @@ test('Legacy Data serializes review scans and migrations in both directions', as
     await migrating;
     assert.equal(scans, 3, 'migration performs its own final scan');
     assert.equal(review().disabled, false);
+});
+
+test('presentation edits enforce active-object permissions and restore authored values through undo', async () => {
+    const entity = { id: 'styled', type: 'core:cube', data: { owner: 'owner', color: '#112233' },
+        position: new THREE.Vector3(), rotation: new THREE.Euler(), scale: new THREE.Vector3(1,1,1),
+        mesh: new THREE.Mesh(new THREE.BoxGeometry(), new THREE.MeshBasicMaterial()), applyStoredAppearance() { return true; } };
+    let allowed = true;
+    const modules = new Map([
+        ['core.entities', { api: { get: id => id === entity.id ? entity : null } }],
+        ['core.permissions', { api: { can: () => allowed } }],
+        ['core.spaces', { api: { getActiveEntityIds: () => new Set([entity.id]), commitEntityTransform() {} } }]
+    ]);
+    const interactions = new WorldInteractions({ modules: { get: id => modules.get(id), emit() {} } });
+    assert.throws(() => interactions.setEntityPresentation(entity.id, { owner: 'other' }), /Invalid presentation/);
+    assert.throws(() => interactions.setEntityPresentation(entity.id, { color: '#ffffff', rotationSpeed: Infinity }), /Invalid presentation/);
+    assert.equal(entity.data.color, '#112233');
+    const result = interactions.setEntityPresentation(entity.id, { color: '#abcdef', rotate: true, rotationSpeed: 20 });
+    assert.equal(result.appearance.color, '#abcdef');
+    assert.equal(result.motion.rotationSpeed, 20);
+    await interactions.history.undo();
+    assert.equal(entity.data.color, '#112233');
+    assert.equal(entity.data.rotate, undefined);
+    await interactions.history.redo();
+    assert.equal(entity.data.rotate, true);
+    allowed = false;
+    assert.equal(interactions.setEntityPresentation(entity.id, { color: '#000000' }), null);
+    assert.equal(interactions.setEntityPresentation('inactive', { color: '#000000' }), null);
+});
+
+test('camera framing contains active bounds and refuses XR and inactive targets', () => {
+    const camera = new THREE.PerspectiveCamera(55, 0.7, .1, 1000);
+    camera.zoom = 2;
+    camera.updateProjectionMatrix();
+    camera.position.set(0, 5, 10); camera.lookAt(0,0,0);
+    const mesh = new THREE.Mesh(new THREE.BoxGeometry(6, 3, 2));
+    mesh.position.set(2,2,0); mesh.updateMatrixWorld(true);
+    const entity = { id: 'visible', mesh };
+    const scene = { camera, renderer: { xr: { isPresenting: false } }, api: { getRenderCamera: () => camera, resetMovement() {} } };
+    const modules = new Map([
+        ['core.scene', scene], ['core.entities', { api: { get: id => id === entity.id ? entity : null } }],
+        ['core.spaces', { api: { getActiveEntityIds: () => new Set([entity.id]) } }]
+    ]);
+    const interactions = new WorldInteractions({ modules: { get: id => modules.get(id) } });
+    const pose = interactions.frameEntities([entity.id]);
+    assert.equal(pose.target.x, 2);
+    camera.updateMatrixWorld(true);
+    const frustum = new THREE.Frustum().setFromProjectionMatrix(new THREE.Matrix4().multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse));
+    const bounds = new THREE.Box3().setFromObject(mesh);
+    for (const x of [bounds.min.x,bounds.max.x]) for (const y of [bounds.min.y,bounds.max.y]) for (const z of [bounds.min.z,bounds.max.z]) assert.ok(frustum.containsPoint(new THREE.Vector3(x,y,z)));
+    assert.throws(() => interactions.frameEntities(['inactive']), /active objects/);
+    scene.renderer.xr.isPresenting = true;
+    assert.throws(() => interactions.frameEntities([entity.id]), /outside XR/);
+});
+
+test('batch cancellation after an awaited spawn rolls back all created objects before attaching runtimes', async () => {
+    const live = new Map(); let current = true, attached = 0;
+    const interactions = new WorldInteractions({ modules: { get: id => id === 'core.entities' ? { api: {
+        getTypes: () => ['core:cube'], get: key => live.get(key),
+        async spawn(type,data) { const e = { id: data.id }; live.set(e.id,e); current = false; return e; },
+        remove: id => live.delete(id)
+    } } : id === 'core.components' ? { api: { attachObject: () => attached++ } } : null } });
+    await assert.rejects(interactions.spawnEntityGraphFromData([{ type: 'core:cube', data: { id: 'new', position: { x: 0, y: 0, z: 0 } } }], 'batch', { isCurrent: () => current }), /cancelled/);
+    assert.equal(live.size, 0); assert.equal(attached, 0); assert.equal(interactions.history.undoStack.length, 0);
+});
+
+test('torus authored dimensions produce thin geometry', async () => {
+    const { PrimitiveEntity } = await import('../src/modules/core/entities/default/PrimitiveEntity.js');
+    const entity = new PrimitiveEntity('thin-ring', 'core:torus', { torusRadius: 1.5, torusTube: .025 });
+    await entity.onCreate();
+    assert.equal(entity.mesh.geometry.parameters.radius, 1.5);
+    assert.equal(entity.mesh.geometry.parameters.tube, .025);
+    assert.equal(entity.data.torusRadius, 1.5);
+    entity.mesh.geometry.dispose(); entity.mesh.material.dispose();
 });

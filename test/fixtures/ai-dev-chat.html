@@ -1,0 +1,86 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>AI Dev conversation regression</title>
+<style>
+body { background:#10141e;color:#eef;font:14px system-ui;margin:20px; }
+#panel { position:relative;display:flex;flex-direction:column;width:min(650px,95vw);height:360px;border:1px solid #63718c; }
+#transcript { position:relative;overflow:auto;overflow-anchor:none;min-height:0;flex:1;padding:18px; }
+#jump { position:absolute;bottom:8px;left:40%; }
+button { cursor:pointer;padding:7px; }
+</style>
+<h1>AI Dev conversation regression</h1>
+<p>Uses synthetic conversations only. Run through Vite or serve with the AI Dev module.</p>
+<button id="run">Run scrolling checks</button>
+<p id="results">Ready</p>
+<div id="panel"><div id="transcript" role="region" aria-label="Test conversation"></div><button id="jump" hidden>Jump to bottom</button></div>
+<script type="module">
+import aiDev, { createChatHistory, appendChatHistory } from '/modules/ai-dev/index.js';
+const instance = Object.assign(Object.create(aiDev), {
+    currentThreadId: 'long', status: { authenticated: true }, events: new Map(), chatHistories: new Map()
+});
+const view = {
+    transcript: document.getElementById('transcript'), jumpBottom: document.getElementById('jump'),
+    transcriptStates: new Map(), transcriptRows: new Map(), activeTab: 'chat'
+};
+instance._setupTranscript(view);
+let sequence = 1;
+function add(kind, text, turnId = 'stream') {
+    const history = instance.chatHistories.get(instance.currentThreadId);
+    appendChatHistory(history, { kind, text: kind === 'user-message' ? text : undefined,
+        delta: kind === 'assistant-delta' ? text : undefined, threadId: instance.currentThreadId,
+        turnId, itemId: 'reply', sequence: sequence++ });
+    instance.events.set(instance.currentThreadId, history.events);
+}
+for (const id of ['long', 'other']) instance.chatHistories.set(id, createChatHistory());
+for (let i = 0; i < 180; i++) {
+    add('user-message', `Prompt ${i}: keep this message available.`, String(i));
+    add('assistant-delta', `Reply ${i}. This is a retained paragraph with enough text to wrap naturally at the current width.\n\nMore context for this answer.`, String(i));
+}
+instance._renderTranscript(view);
+const frame = () => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+const check = (condition, message) => { if (!condition) throw new Error(message); };
+document.getElementById('run').onclick = async () => {
+    const results = document.getElementById('results');
+    try {
+        const element = view.transcript;
+        view.jumpBottom.click();
+        add('assistant-delta', '\n\nStreaming at the bottom.');
+        instance._renderTranscript(view);
+        await frame();
+        check(element.scrollHeight - element.scrollTop - element.clientHeight < 2, 'Following reply lost bottom');
+        element.scrollTop = 180;
+        element.dispatchEvent(new Event('scroll'));
+        check(!view.jumpBottom.hidden, 'Jump button missing while scrolled away');
+        const anchor = [...element.children].find(node => node.offsetTop + node.offsetHeight > element.scrollTop);
+        const offset = anchor.offsetTop - element.scrollTop;
+        for (let i = 0; i < 650; i++) add('assistant-delta', ` chunk-${i}`);
+        instance._renderTranscript(view);
+        await frame();
+        check(element.contains(anchor), 'Unchanged message DOM was replaced');
+        check(Math.abs(anchor.offsetTop - element.scrollTop - offset) < 2, 'Streaming moved the reading anchor');
+        check(!view.jumpBottom.hidden, 'New content hid jump button');
+        const position = element.scrollTop;
+        instance.currentThreadId = 'other';
+        add('user-message', 'Other conversation');
+        instance._renderTranscript(view);
+        await frame();
+        instance.currentThreadId = 'long';
+        instance._renderTranscript(view);
+        await frame();
+        check(Math.abs(element.scrollTop - position) < 2, 'Switching threads lost the saved scroll position');
+        const retained = [...element.children].find(node => node.offsetTop + node.offsetHeight > element.scrollTop);
+        const retainedOffset = retained.offsetTop - element.scrollTop;
+        element.querySelector('button').click();
+        await frame();
+        check(element.contains(retained), 'Loading earlier history replaced existing rows');
+        check(Math.abs(retained.offsetTop - element.scrollTop - retainedOffset) < 2, 'Loading earlier history moved the reading anchor');
+        while (element.querySelector('button')?.textContent.startsWith('Load earlier')) element.querySelector('button').click();
+        check(element.textContent.includes('Prompt 0:'), 'Earliest prompt is inaccessible');
+        check(element.textContent.includes('chunk-0') && element.textContent.includes('chunk-649'), 'Streaming lost earlier reply text');
+        view.jumpBottom.click();
+        await frame();
+        check(element.scrollHeight - element.scrollTop - element.clientHeight < 2 && view.jumpBottom.hidden, 'Jump to bottom did not resume following');
+        results.textContent = 'PASS: streaming retention, stable message DOM, scroll anchoring, thread restoration, earlier-history paging, and jump-to-bottom.';
+    } catch (error) { results.textContent = `FAIL: ${error.message}`; }
+};
+</script>

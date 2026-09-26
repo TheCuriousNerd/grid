@@ -939,6 +939,57 @@ export class WorldInteractions {
         return value.trim().slice(0, 80) || fallback;
     }
 
+    setEntityPresentation(entityId, patch) {
+        const entity = this._getActiveEntity(entityId);
+        if (!entity || !this._canLocally('entity:modify', entity.data?.owner, entity.data?.mutationAccess)) return null;
+        if (!patch || typeof patch !== 'object' || Array.isArray(patch)) throw new Error('Invalid presentation patch');
+        const keys = Object.keys(patch);
+        if (!keys.length) throw new Error('Choose a presentation property');
+        for (const key of keys) {
+            const value = patch[key];
+            const valid = key === 'color' ? typeof value === 'string' && /^#[0-9a-f]{6}$/i.test(value)
+                : key === 'opacity' ? typeof value === 'number' && Number.isFinite(value) && value >= 0 && value <= 1
+                : key === 'rotationSpeed' ? typeof value === 'number' && Number.isFinite(value) && value >= 0 && value <= 360
+                : ['rotate', 'rotateX', 'rotateZ', 'bob', 'wireframe'].includes(key) && typeof value === 'boolean';
+            if (!valid) throw new Error(`Invalid presentation property: ${key}`);
+        }
+        const before = this._captureAuthoredProperties([entity], keys);
+        this._writeAuthoredProperties(entity, keys.map(key => ({ key, hasValue: true, value: patch[key] })));
+        this._pushAuthoredPropertyUndo('edit presentation', before);
+        this._refreshAuthoredPropertyInspectors([entity.id]);
+        return this._activeEntitySummary(entity);
+    }
+
+    frameEntities(entityIds) {
+        if (!Array.isArray(entityIds) || !entityIds.length || entityIds.length > 64 ||
+            new Set(entityIds).size !== entityIds.length) throw new Error('Choose 1–64 distinct active objects');
+        const scene = this.grid.modules.get('core.scene');
+        const camera = scene?.api?.getRenderCamera?.() || scene?.camera;
+        if (scene?.renderer?.xr?.isPresenting || !camera?.isPerspectiveCamera || camera !== scene?.camera) {
+            throw new Error('Framing requires the normal perspective navigation camera, outside XR or cinematic control');
+        }
+        const box = new THREE.Box3();
+        for (const id of entityIds) {
+            const entity = this._getActiveEntity(id);
+            if (!entity?.mesh || entity.mesh.visible === false) throw new Error('Only visible active objects can be framed');
+            entity.mesh.updateWorldMatrix?.(true, true);
+            box.expandByObject(entity.mesh);
+        }
+        if (box.isEmpty()) throw new Error('The objects have no visible bounds');
+        const center = box.getCenter(new THREE.Vector3());
+        const radius = Math.max(0.5, box.getSize(new THREE.Vector3()).length() / 2);
+        const vertical = THREE.MathUtils.degToRad(camera.getEffectiveFOV()) / 2;
+        const angle = Math.min(vertical, Math.atan(Math.tan(vertical) * camera.aspect));
+        const distance = radius / Math.sin(angle) * 1.2;
+        const direction = camera.getWorldDirection(new THREE.Vector3());
+        const position = center.clone().addScaledVector(direction, -distance);
+        if (![...position.toArray(), distance].every(Number.isFinite) || distance > camera.far * 0.8) {
+            throw new Error('These objects are too spread out to frame');
+        }
+        if (!this.teleportTo(position, { lookAt: center })) throw new Error('Camera framing failed');
+        return { position: this._plainFiniteVector(position), target: this._plainFiniteVector(center), entityIds };
+    }
+
     _plainFiniteVector(value) {
         const vector = {
             x: value?.x,
@@ -969,6 +1020,31 @@ export class WorldInteractions {
             position: this._plainFiniteVector(entity.position),
             rotation: this._plainFiniteVector(entity.rotation),
             scale: this._plainFiniteVector(entity.scale),
+            components: (Array.isArray(entity.data?.components) ? entity.data.components : [])
+                .filter(c => ['light', 'material-surface'].includes(c?.type)).slice(0, 16).map(c => ({
+                    id: String(c.id || '').slice(0, 160), type: c.type, enabled: c.enabled !== false,
+                    properties: Object.fromEntries(Object.entries(c.properties || {}).filter(([key, value]) =>
+                        ['lightType', 'color', 'intensity', 'distance', 'angle', 'penumbra', 'tint', 'emissive',
+                            'emissiveIntensity', 'roughness', 'metalness', 'opacity', 'wireframe',
+                            'mode', 'shaderPreset', 'shaderIntensity', 'shaderScale', 'shaderSpeed', 'shaderColorA', 'shaderColorB', 'syncTime',
+                            'shaderRotation', 'shaderRelief', 'shaderUsePresetPalette',
+                            'overrideBaseColor', 'overrideEmissive', 'overrideRoughness', 'overrideMetalness'].includes(key) &&
+                        (typeof value === 'boolean' || typeof value === 'number' && Number.isFinite(value) ||
+                            typeof value === 'string' && value.length <= 20)))
+                })),
+            appearance: {
+                color: typeof entity.data?.color === 'string' ? entity.data.color.slice(0, 9)
+                    : Number.isInteger(entity.data?.color) ? `#${(entity.data.color >>> 0).toString(16).padStart(6, '0').slice(-6)}` : null,
+                opacity: typeof entity.data?.opacity === 'number' ? entity.data.opacity : 1,
+                wireframe: entity.data?.wireframe === true
+            },
+            motion: { rotate: entity.data?.rotate === true, rotateX: entity.data?.rotateX === true,
+                rotateZ: entity.data?.rotateZ === true, bob: entity.data?.bob === true,
+                rotationSpeed: Number.isFinite(entity.data?.rotationSpeed) ? entity.data.rotationSpeed : DEFAULT_OBJECT_ROTATION_SPEED },
+            geometry: entity.type === 'core:torus' ? {
+                torusRadius: Number.isFinite(entity.data?.torusRadius) ? entity.data.torusRadius : 0.45,
+                torusTube: Number.isFinite(entity.data?.torusTube) ? entity.data.torusTube : 0.18
+            } : null,
             visible: entity.mesh?.visible !== false && entity.data?.visible !== false,
             owner,
             canModify: this._canLocally('entity:modify', owner, targetAccess),
@@ -2748,12 +2824,12 @@ export class WorldInteractions {
         return entity;
     }
 
-    async spawnEntityGraphFromData(records, historyLabel = 'spawn graph') {
+    async spawnEntityGraphFromData(records, historyLabel = 'spawn graph', options = {}) {
         if (!this._canLocally('entity:spawn')) {
             throw new Error('You do not have permission to spawn entities here');
         }
         this._validateGraphRecords(records);
-        const spawned = await this._spawnGraphRecords(records);
+        const spawned = await this._spawnGraphRecords(records, options);
         this._pushGraphSpawnUndo(historyLabel, spawned);
         return spawned;
     }
@@ -2793,19 +2869,21 @@ export class WorldInteractions {
      * until every object exists, removing everything already created if any
      * child fails.
      */
-    async _spawnGraphRecords(records) {
+    async _spawnGraphRecords(records, options = {}) {
         const entities = this.grid.modules.get('core.entities');
         const scene = this.grid.modules.get('core.scene');
         records = scene?.api?.preparePlacementGraph?.(records) || records;
         const spawned = [];
         try {
             for (const record of records) {
+                if (options.signal?.aborted || options.isCurrent?.() === false || !this._canLocally('entity:spawn')) throw new Error('Placement was cancelled');
                 const entity = await entities.api.spawn(record.type, record.data, {
                     requiredId: record.data.id,
                     deferComponentRuntime: true
                 });
                 if (!entity) throw new Error(`Could not create '${record.type}'`);
                 spawned.push(entity);
+                if (options.signal?.aborted || options.isCurrent?.() === false || !this._canLocally('entity:spawn')) throw new Error('Placement was cancelled');
             }
         } catch (error) {
             for (const entity of [...spawned].reverse()) {

@@ -89,9 +89,10 @@ const isDevLocalData = process.env.DEV_LOCAL_DATA === 'true';
 const userDataPath = resolveGridUserDataPath({
     appDataPath: app.getPath('appData'),
     projectRoot: path.join(__dirname, '..'),
-    devLocalData: isDevLocalData
+    devLocalData: isDevLocalData,
+    userDataOverride: process.env.GRID_USER_DATA_DIR || ''
 });
-if (!isDevLocalData) {
+if (!isDevLocalData || process.env.GRID_USER_DATA_DIR) {
     fs.mkdirSync(userDataPath, { recursive: true });
     app.setPath('userData', userDataPath);
 }

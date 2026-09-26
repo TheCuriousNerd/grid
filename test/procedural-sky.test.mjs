@@ -1,0 +1,256 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import * as THREE from 'three';
+import { skyConfiguration, sampleProceduralSky, createProceduralSkyTexture } from '../src/modules/core/components/builtins/proceduralSky.js';
+import { SpaceLightingComponentRuntime } from '../src/modules/core/components/builtins/SpaceLightingComponent.js';
+
+test('sky direction agrees with sunlight; samples are continuous and finite at poles and seam', () => {
+    const config = skyConfiguration({}, {x:0,y:-1,z:0});
+    assert.deepEqual(config.sun, [-0,1,-0]);
+    assert.ok(sampleProceduralSky(0,1,0,config)[0] > sampleProceduralSky(1,0,0,config)[0]*5);
+    for (const direction of [[0,1,0],[0,-1,0],[-1,0,0],[1,0,0]]) {
+        assert.ok(sampleProceduralSky(...direction,config).every(v => Number.isFinite(v) && v >= 0));
+    }
+    const left = sampleProceduralSky(-1,0.2,1e-8,config);
+    const right = sampleProceduralSky(-1,0.2,-1e-8,config);
+    left.forEach((v,i) => assert.ok(Math.abs(v-right[i]) < 1e-6));
+    const texture = createProceduralSkyTexture(config,64,32);
+    assert.equal(texture.mapping, THREE.EquirectangularReflectionMapping);
+    assert.equal(texture.image.data.length,64*32*4);
+    texture.dispose();
+});
+
+test('lighting edits reuse sky textures; sky changes and destruction dispose borrowed textures', () => {
+    const component = {version:2,properties:{skyMode:'procedural',keyX:0,keyY:-1,keyZ:0}};
+    let activeOwner, texture;
+    const api = {applyLighting:()=>true,resetLighting:()=>true,
+        applyAtmosphere(owner,value){activeOwner=owner;texture=value.texture;return true;},
+        resetAtmosphere(owner){if(owner===activeOwner)texture=null;}};
+    const runtime = new SpaceLightingComponentRuntime({getComponent:()=>component,grid:{modules:{get:()=>({api})}}});
+    runtime.start(); const first=texture;
+    let disposed=0;first.addEventListener('dispose',()=>disposed++);
+    component.properties.fillIntensity=2;runtime.update();assert.equal(texture,first);
+    component.properties.skyHaze=0.8;runtime.update();assert.notEqual(texture,first);assert.equal(disposed,1);
+    const second=texture;second.addEventListener('dispose',()=>disposed++);
+    runtime.destroy();assert.equal(texture,null);assert.equal(disposed,2);
+    runtime.destroy();assert.equal(disposed,2);
+});
+
+import { resolveSkyTime } from '../src/modules/core/components/builtins/skyTime.js';
+import { ProceduralSkyGenerator } from '../src/modules/core/components/builtins/proceduralSkyGpu.js';
+
+test('day clock wraps, rotates sun path, fades illumination and respects duration', () => {
+    const noon=resolveSkyTime({skyTimeOfDay:12});
+    const midnight=resolveSkyTime({skyTimeOfDay:0});
+    assert.ok(noon.direction.y < -.999);assert.ok(midnight.direction.y > .999);
+    assert.equal(noon.sunlight,1);assert.equal(midnight.sunlight,0);
+    assert.ok(midnight.ambient < .03);
+    assert.equal(resolveSkyTime({skyTimeOfDay:18,skyDayMinutes:2,skyCycle:true},60).hour,6);
+    assert.equal(resolveSkyTime({skyTimeOfDay:18,skyDayMinutes:2,skyCycle:false},60).hour,18);
+    assert.ok(resolveSkyTime({skyTimeOfDay:6,skyNorth:90}).direction.z < -.999);
+});
+
+test('GPU sky preserves render and XR state even on a failed render; environments update sparsely', () => {
+    const sky=new ProceduralSkyGenerator();const original={id:'main'};
+    let current=original,renders=0,fail=false;
+    const renderer={xr:{enabled:true},autoClear:false,getRenderTarget:()=>current,
+        getActiveCubeFace:()=>2,getActiveMipmapLevel:()=>1,
+        setRenderTarget(target){current=target;},render(){renders++;if(fail)throw new Error('GPU failure');}};
+    const config=skyConfiguration({}, {x:0,y:-1,z:0});
+    sky.render(renderer,config,0);assert.equal(renders,2);
+    sky.render(renderer,config,.1);assert.equal(renders,3);
+    sky.render(renderer,config,1.1);assert.equal(renders,5);
+    fail=true;assert.throws(()=>sky.render(renderer,config,2),/GPU failure/);
+    assert.equal(current,original);assert.equal(renderer.xr.enabled,true);assert.equal(renderer.autoClear,false);
+    sky.dispose();
+});
+
+test('cycle advances only while enabled and stops after destruction', () => {
+    const component={version:2,properties:{skySunControl:'time',skyTimeOfDay:12,skyCycle:true,skyDayMinutes:1,keyIntensity:1,fillIntensity:1}};
+    let value;
+    const api={applyLighting(_owner,next){value=next;return true;},resetLighting(){}};
+    const runtime=new SpaceLightingComponentRuntime({getComponent:()=>component,grid:{modules:{get:()=>({api})}}});
+    runtime.start();assert.ok(value.directionalDirection.y < -.99);
+    runtime.updateFrame(30);assert.ok(value.directionalDirection.y > .99);assert.equal(value.directionalIntensity,0);
+    component.properties.skyCycle=false;runtime.update();runtime.updateFrame(30);
+    assert.ok(value.directionalDirection.y < -.99);
+    runtime.destroy();runtime.updateFrame(30);assert.equal(runtime.elapsed,0);
+});
+
+import { resolveMoon } from '../src/modules/core/components/builtins/skyTime.js';
+import { createSpaceLightingComponentDefinition } from '../src/modules/core/components/builtins/SpaceLightingComponent.js';
+
+test('moon has independent elongation, month, inclined position and size', () => {
+    const p={skyTimeOfDay:12,skyCycle:true,skyDayMinutes:1,moonCycleDays:30,moonAgeDays:0};
+    const initial=resolveMoon(p,0), nextDay=resolveMoon(p,60),full=resolveMoon(p,60*15);
+    assert.notDeepEqual(initial.direction,nextDay.direction,'same solar hour has a different moon position next day');
+    assert.equal(full.phase,.5);assert.ok(full.direction[1]<-.99);
+    assert.notDeepEqual(resolveMoon({...p,moonAgeDays:7,moonInclination:0}).direction,
+        resolveMoon({...p,moonAgeDays:7,moonInclination:30}).direction);
+    assert.equal(resolveMoon({...p,moonSize:2,moonEnabled:false}).size,2);
+    assert.equal(resolveMoon({...p,moonEnabled:false}).enabled,false);
+});
+
+test('late visitor uses owner clock despite device skew; stale configuration and destroyed runtimes reject state', async () => {
+    let now=1_000_000;let baseline;
+    const component={version:2,properties:{skySunControl:'time',skyTimeOfDay:17,skyCycle:true,skyDayMinutes:1,keyIntensity:1,fillIntensity:1}};
+    function client(authority){
+        let light;
+        const modules={
+            'core.scene':{api:{applyLighting(_o,value){light=value;return true;},resetLighting(){}}},
+            'core.network':{api:{getNetworkTime:()=>now,getClockDiagnostics:()=>({synchronized:true,clockId:'same-server'})}},
+            'core.spaces':{api:{getContext:()=>({type:'personal'})}}
+        };
+        const context={getComponent:()=>component,grid:{modules:{get:id=>modules[id]}},
+            replication:{isEnabled:()=>true,isShared:()=>true,isAuthority:()=>authority,
+                publishBaseline:async state=>{baseline=state;}}};
+        const runtime=new SpaceLightingComponentRuntime(context);runtime.start();
+        return {runtime,light:()=>light};
+    }
+    const owner=client(true);await owner.runtime.onReplicationRegistered();
+    baseline=owner.runtime.captureReplicatedState();now+=15000;
+    const visitor=client(false);
+    assert.equal(visitor.runtime.applyReplicatedState(baseline),true);
+    assert.ok(Math.abs(visitor.runtime.elapsed-15)<.01);
+    const expected=resolveSkyTime(component.properties,15);
+    for(const key of ['x','y','z']) assert.ok(Math.abs(visitor.light().directionalDirection[key]-expected.direction[key])<1e-4);
+    assert.ok(Math.abs(resolveMoon(component.properties,visitor.runtime.elapsed).phase-resolveMoon(component.properties,15).phase)<1e-5);
+    assert.equal(visitor.runtime.applyReplicatedState({...baseline,configuration:'stale'}),false);
+    visitor.runtime.destroy();assert.equal(visitor.runtime.applyReplicatedState(baseline),false);
+    owner.runtime.destroy();
+    const definition=createSpaceLightingComponentDefinition();
+    assert.equal(definition.replication.runtime.authority,'layer-owner');
+    assert.equal(definition.replication.runtime.validateState(baseline),true);
+});
+
+import { discCoverage, solarEclipseCoverage, moonIllumination } from '../src/modules/core/components/builtins/skyEclipses.js';
+
+test('eclipse disc overlap distinguishes no eclipse, partial, total and annular alignment', () => {
+    assert.equal(discCoverage(1,1,3),0);
+    assert.equal(discCoverage(1,1,0),1);
+    assert.equal(discCoverage(1,.5,0),.25);
+    assert.ok(discCoverage(1,1,1)>0 && discCoverage(1,1,1)<1);
+    assert.equal(solarEclipseCoverage([0,1,0],{enabled:true,direction:[0,1,0],size:.6},.55),1);
+    assert.equal(solarEclipseCoverage([0,-1,0],{enabled:true,direction:[0,-1,0],size:.6},.55),0);
+    assert.equal(solarEclipseCoverage([0,1,0],{enabled:true,direction:[0,1,0],size:.6},.55,false),0);
+});
+
+test('moon hemisphere illumination follows the sun, including opposite quarter phases', () => {
+    assert.equal(moonIllumination([0,0,-1],[0,0,-1]),1,'full moon center');
+    assert.equal(moonIllumination([0,0,-1],[0,0,1]),0,'new moon center');
+    assert.ok(moonIllumination([.7,0,-.7],[1,0,0])>.7,'right side lit by right sun');
+    assert.equal(moonIllumination([-.7,0,-.7],[1,0,0]),0);
+    assert.ok(moonIllumination([-.7,0,-.7],[-1,0,0])>.7,'opposite quarter lights the left');
+});
+
+test('annual movement shifts lunar node alignment between successive new moons', () => {
+    const p={skyCycle:true,skyTimeOfDay:12,skyDayMinutes:1,moonAgeDays:0,moonCycleDays:29.53,moonInclination:5.1};
+    const first=resolveMoon(p,0),next=resolveMoon(p,29.53*60);
+    assert.equal(first.phase,0);assert.ok(Math.abs(next.phase)<1e-10);
+    assert.ok(Math.abs(next.direction[2])>.02,'new moon is away from the node the following month');
+});
+
+test('lunar texture frame stays continuous through zenith, nadir and a complete orbit', () => {
+    const dot=(a,b)=>a.reduce((s,v,i)=>s+v*b[i],0);
+    for(const inclination of [0,5.1,90]) {
+        let previous;
+        for(let hour=0;hour<=24;hour+=.01) {
+            const moon=resolveMoon({skyTimeOfDay:hour,moonAgeDays:0,moonInclination:inclination,skyNorth:73});
+            for(const vector of [moon.direction,moon.right,moon.up]) assert.ok(Math.abs(dot(vector,vector)-1)<1e-10);
+            assert.ok(Math.abs(dot(moon.direction,moon.right))<1e-10);
+            assert.ok(Math.abs(dot(moon.direction,moon.up))<1e-10);
+            if(previous) {
+                assert.ok(dot(previous.right,moon.right)>.9999,'no right-axis flip');
+                assert.ok(dot(previous.up,moon.up)>.9999,'no up-axis flip');
+            }
+            previous=moon;
+        }
+    }
+});
+
+test('daylight moon is above the horizon and separated from the sun', () => {
+    const p={skyTimeOfDay:12,moonCycleDays:30,moonAgeDays:5,moonInclination:0};
+    const moon=resolveMoon(p),sun=resolveSkyTime(p);
+    assert.ok(moon.direction[1]>.4);
+    assert.ok(sun.direction.y<-.99);
+    assert.ok(Math.abs(moon.direction[0])>.8,'moon is offset from the noon sun');
+});
+
+test('typed celestial sizes exceed the convenient slider range', () => {
+    const schema=createSpaceLightingComponentDefinition().propertySchema;
+    assert.equal(resolveMoon({moonSize:25}).size,25);
+    assert.equal(skyConfiguration({skySunSize:25},{x:0,y:-1,z:0}).sunSize,25);
+    assert.equal(schema.moonSize.sliderMax,5);
+    assert.equal(schema.moonSize.max,179);
+    assert.equal(schema.skySunSize.sliderMax,5);
+});
+
+import { resolveMoonlight } from '../src/modules/core/components/builtins/skyEclipses.js';
+test('reflected moonlight follows phase, horizon, visibility and lunar eclipse', () => {
+    const moon={enabled:true,direction:[0,1,0],size:.52};
+    assert.equal(resolveMoonlight([0,-1,0],moon,false),1);
+    assert.equal(resolveMoonlight([0,1,0],moon,false),0);
+    assert.equal(resolveMoonlight([1,0,0],moon,false),.25);
+    assert.equal(resolveMoonlight([0,-1,0],{...moon,enabled:false}),0);
+    assert.equal(resolveMoonlight([0,1,0],{...moon,direction:[0,-1,0]},false),0);
+    assert.ok(resolveMoonlight([0,-1,0],moon,true)<.01);
+});
+
+test('cloud motion is deterministic and supports speed, wind, and pause', () => {
+    const direction={x:0,y:-1,z:0};
+    assert.deepEqual(skyConfiguration({skyCloudSpeed:.1,skyCloudWind:0},direction,10).cloudOffset,[1,0,0]);
+    assert.ok(skyConfiguration({skyCloudSpeed:.1,skyCloudWind:90},direction,10).cloudOffset[2]>.99);
+    assert.deepEqual(skyConfiguration({skyCloudAnimate:false},direction,10).cloudOffset,[0,0,0]);
+});
+
+test('night fill and moon light remain available, while overcast dims both lights', () => {
+    let applied;
+    const p={skyMode:'procedural',skySunControl:'time',skyTimeOfDay:0,moonCycleDays:30,moonAgeDays:15,moonInclination:0,skyEclipses:false,fillIntensity:.9,keyIntensity:1.6,skyClouds:0};
+    const context={getComponent:()=>({version:2,properties:p}),grid:{modules:{get:()=>({api:{applyLighting(_o,v){applied=v;return true},applyAtmosphere(){return true},resetAtmosphere(){},resetLighting(){}}})}}};
+    const runtime=new SpaceLightingComponentRuntime(context);runtime.start();
+    assert.equal(applied.moonLight.intensity,.35);
+    assert.ok(applied.hemisphereIntensity>.1);
+    const clear=applied.hemisphereIntensity;p.skyClouds=1;runtime.update();
+    assert.ok(applied.moonLight.intensity<.08);assert.ok(applied.hemisphereIntensity<clear);
+    p.moonAgeDays=0;runtime.update();assert.equal(applied.moonLight.intensity,0);assert.ok(applied.hemisphereIntensity>0);
+    p.skyCycle=false;p.skyCloudAnimate=true;runtime.updateFrame(2);assert.equal(runtime.elapsed,2);
+    runtime.destroy();
+});
+
+import { sampleCloudDensity } from '../src/modules/core/components/builtins/skyClouds.js';
+test('moving cloud field ranges from clear gaps to opaque occlusion at the sun', () => {
+    const direction=[0,1,0];
+    const config={clouds:.6,cloudScale:1,cloudOffset:[0,0,0]};
+    const samples=Array.from({length:300},(_,i)=>sampleCloudDensity(direction,{...config,cloudOffset:[i*.1,0,0]}));
+    assert.ok(Math.min(...samples)<.01);assert.ok(Math.max(...samples)>.99);
+    assert.equal(sampleCloudDensity(direction,{...config,clouds:0}),0);
+    assert.equal(sampleCloudDensity([0,-1,0],config),0);
+    assert.equal(sampleCloudDensity(direction,config),sampleCloudDensity(direction,config));
+    assert.ok(samples.every(v=>v>=0&&v<=1));
+});
+
+import { skyHorizonVisibility, SKY_HORIZON_DEPTH } from '../src/modules/core/components/builtins/skyHorizon.js';
+test('celestial visibility spans the whole atmospheric ground transition', () => {
+    assert.equal(skyHorizonVisibility(.01),1);
+    assert.equal(skyHorizonVisibility(0),1);
+    assert.equal(skyHorizonVisibility(-SKY_HORIZON_DEPTH/2),.5);
+    assert.equal(skyHorizonVisibility(-SKY_HORIZON_DEPTH),0);
+    assert.equal(skyHorizonVisibility(-1),0);
+    let previous=1;
+    for(let i=0;i<=1000;i++) {
+        const value=skyHorizonVisibility(-SKY_HORIZON_DEPTH*i/1000);
+        assert.ok(value<=previous && previous-value<.002);previous=value;
+    }
+});
+
+test('sun pixels remain visible below the geometric horizon and vanish at the ground fade edge', () => {
+    for(const y of [-.001,-.03,-.065,-.129,-.14]) {
+        const x=Math.sqrt(1-y*y);
+        const cfg=skyConfiguration({skyClouds:0},{x:-x,y:-y,z:0});
+        const lit=sampleProceduralSky(x,y,0,cfg);
+        const unlit=sampleProceduralSky(x,y,0,{...cfg,enabled:false});
+        const energy=lit.reduce((sum,v,i)=>sum+v-unlit[i],0);
+        if(y>-.13) assert.ok(energy>0,`sun remains visible at ${y}`);
+        else assert.ok(Math.abs(energy)<1e-10);
+    }
+});

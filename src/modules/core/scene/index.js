@@ -1,3 +1,4 @@
+import { PROCEDURAL_SKY_GLSL } from './ProceduralSkyShader.js';
 import * as THREE from 'three';
 import { composeMovementInput } from '../../../core/movementInput.js';
 import { AVATAR_DISC_CENTER_HEIGHT } from '../../../core/avatarDisc.js';
@@ -539,7 +540,9 @@ export function createLiveEquirectangularBackground() {
         uniform bool decodeVideoTexture;
 
         varying vec3 vWorldDirection;
-
+        #ifdef GRID_PROCEDURAL_SKY
+        ${PROCEDURAL_SKY_GLSL}
+        #endif
         #include <common>
 
         void main() {
@@ -556,6 +559,9 @@ export function createLiveEquirectangularBackground() {
                 ), texColor.w);
             }
 
+            #ifdef GRID_PROCEDURAL_SKY
+                texColor = vec4(gridProceduralSky(direction),1.0);
+            #endif
             gl_FragColor = texColor;
             #include <tonemapping_fragment>
             #include <colorspace_fragment>
@@ -992,6 +998,17 @@ export function normalizeSceneLighting(value = {}) {
     };
 }
 
+export function applyMoonLight(light, value) {
+    if (!light) return;
+    light.intensity=normalizeFiniteNumber(value?.intensity,0,0,MAX_LIGHT_INTENSITY);
+    const direction=Array.isArray(value?.direction) ? value.direction : [0,1,0];
+    light.position.set(...direction.map((v,i)=>normalizeFiniteNumber(v,i===1?1:0,-1,1)));
+    if (light.position.lengthSq()<1e-8) light.position.set(0,1,0);
+    light.position.normalize().multiplyScalar(100);
+    light.castShadow=value?.castShadow !== false && light.intensity>0.0001;
+    fitKeyLightShadowCamera(light);
+}
+
 export function normalizeSceneEnvironment(value = {}) {
     const environment = value && typeof value === 'object' ? value : {};
     const fog = environment.fog && typeof environment.fog === 'object'
@@ -1027,10 +1044,16 @@ function applySceneEnvironment(sceneModule, value = {}) {
         sceneModule.renderer.toneMappingExposure = environment.exposure;
     }
     if (sceneModule.directionalLight) {
-        sceneModule.directionalLight.castShadow = environment.keyCastShadow;
+        sceneModule.directionalLight.castShadow = environment.keyCastShadow && sceneModule.directionalLight.intensity>0.0001;
     }
     if (sceneModule.shadowCatcher) {
         sceneModule.shadowCatcher.visible = environment.shadowCatcher;
+        // ShadowMaterial otherwise paints equally dark silhouettes even when a
+        // celestial light fades to zero. Match the catcher to available light.
+        const sun=sceneModule.directionalLight?.castShadow ? sceneModule.directionalLight.intensity : 0;
+        const moon=sceneModule.moonLight?.castShadow ? sceneModule.moonLight.intensity : 0;
+        if (sceneModule.shadowCatcher.material) sceneModule.shadowCatcher.material.opacity=
+            SHADOW_CATCHER_OPACITY*Math.min(1,(sun+moon)/DEFAULT_SCENE_LIGHTING.directionalIntensity);
     }
     if (sceneModule.scene) {
         sceneModule.scene.fog = environment.fog.enabled
@@ -1528,6 +1551,7 @@ export default {
         // ownership through its own hot-reload state.
         this._lightingOwner = null;
         this._backgroundOwner = null;
+        this._atmosphere = null;
         this._backgroundTexture = null;
         this._backgroundLive = false;
         this._backgroundColor = splitSerializedColor(
@@ -1592,6 +1616,12 @@ export default {
         this.directionalLight.shadow.normalBias = KEY_LIGHT_SHADOW.normalBias;
         fitKeyLightShadowCamera(this.directionalLight);
         this.scene.add(this.directionalLight);
+        this.moonLight = new THREE.DirectionalLight('#c6d7ff',0);
+        this.moonLight.shadow.mapSize.set(KEY_LIGHT_SHADOW.mapSize,KEY_LIGHT_SHADOW.mapSize);
+        this.moonLight.shadow.bias=KEY_LIGHT_SHADOW.bias;
+        this.moonLight.shadow.normalBias=KEY_LIGHT_SHADOW.normalBias;
+        fitKeyLightShadowCamera(this.moonLight);
+        this.scene.add(this.moonLight);
 
         // The legacy 100x100 grid remains the no-component default. Floor
         // resources are scene-owned and untagged so they never participate in
@@ -2074,8 +2104,13 @@ export default {
         this.renderer = null;
         this.hemisphereLight = null;
         this.directionalLight = null;
+        this.moonLight?.removeFromParent();
+        this.moonLight?.shadow?.dispose?.();
+        this.moonLight?.dispose?.();
+        this.moonLight = null;
         this._lightingOwner = null;
         this._backgroundOwner = null;
+        this._atmosphere = null;
         this._backgroundTexture = null;
         this._backgroundLive = false;
         this._backgroundColor = null;
@@ -2930,6 +2965,7 @@ export default {
                 lighting.directionalPosition.z
             );
             fitKeyLightShadowCamera(this.directionalLight);
+            applyMoonLight(this.moonLight, value.moonLight);
             applySceneEnvironment(this, value);
             this._lightingOwner = ownerToken;
             return true;
@@ -2951,6 +2987,7 @@ export default {
                 lighting.directionalPosition.z
             );
             fitKeyLightShadowCamera(this.directionalLight);
+            applyMoonLight(this.moonLight, null);
             applySceneEnvironment(this, DEFAULT_SCENE_ENVIRONMENT);
             this._lightingOwner = null;
             return true;
@@ -2963,6 +3000,29 @@ export default {
         // Three's one-time cubemap conversion and sample the texture directly.
         // Still equirectangular sources may pass { environment: true } to
         // also drive image-based lighting through scene.environment.
+        renderAtmosphereTexture(generator, config, now) {
+            if (!this.renderer) throw new Error('Sky rendering is unavailable');
+            return generator.render(this.renderer, config, now);
+        },
+
+        applyAtmosphere(ownerToken, value = {}) {
+            if (ownerToken == null || !this.scene || !value.texture?.isTexture) return false;
+            const explicitOwner = this._backgroundOwner;
+            const oldAtmosphere = this._atmosphere;
+            this._atmosphere = { ownerToken, value };
+            if (explicitOwner == null || explicitOwner === oldAtmosphere?.ownerToken) {
+                return this.api.applyBackground(ownerToken, value);
+            }
+            return true;
+        },
+
+        resetAtmosphere(ownerToken) {
+            if (ownerToken == null || this._atmosphere?.ownerToken !== ownerToken) return false;
+            this._atmosphere = null;
+            if (this._backgroundOwner === ownerToken) this.api.resetBackground(ownerToken);
+            return true;
+        },
+
         applyBackground(ownerToken, value = {}) {
             if (ownerToken === null || ownerToken === undefined || !this.scene) return false;
             const directTexture = value?.isTexture ? value : null;
@@ -2976,6 +3036,22 @@ export default {
                 DEFAULT_SCENE_BACKGROUND_COLOR
             );
             const liveTexture = !!texture && value?.live === true;
+            const backgroundMaterial = this.liveEquirectangularBackground?.material;
+            const toneMapped = value?.dynamicEnvironment === true;
+            if (backgroundMaterial) {
+                const procedural = !!value?.proceduralUniforms;
+                const wasProcedural = backgroundMaterial.defines?.GRID_PROCEDURAL_SKY === 1;
+                if (procedural) {
+                    backgroundMaterial.defines ||= {};
+                    backgroundMaterial.defines.GRID_PROCEDURAL_SKY = 1;
+                    Object.assign(backgroundMaterial.uniforms,value.proceduralUniforms);
+                } else if (backgroundMaterial.defines) delete backgroundMaterial.defines.GRID_PROCEDURAL_SKY;
+                if (procedural !== wasProcedural) backgroundMaterial.needsUpdate = true;
+            }
+            if (backgroundMaterial && backgroundMaterial.toneMapped !== toneMapped) {
+                backgroundMaterial.toneMapped = toneMapped;
+                backgroundMaterial.needsUpdate = true;
+            }
             this._backgroundTexture = texture;
             this._backgroundLive = liveTexture;
             this._backgroundColor = backgroundColor;
@@ -2988,8 +3064,8 @@ export default {
             // Live textures never enter scene.environment: PMREM would freeze
             // a video/GIF on its first prefiltered frame, exactly like the
             // cached background cubemap conversion.
-            this.scene.environment = texture && !liveTexture && value?.environment === true
-                ? texture
+            this.scene.environment = texture && (!liveTexture || value?.dynamicEnvironment === true) && value?.environment === true
+                ? (value?.environmentTexture?.isTexture ? value.environmentTexture : texture)
                 : null;
             this.renderer?.setClearColor?.(backgroundColor.rgb, backgroundColor.alpha);
             this._backgroundOwner = ownerToken;
@@ -3009,6 +3085,7 @@ export default {
             this.scene.environment = null;
             this.renderer?.setClearColor?.(DEFAULT_SCENE_BACKGROUND_COLOR, 1);
             this._backgroundOwner = null;
+            if (this._atmosphere) this.api.applyBackground(this._atmosphere.ownerToken, this._atmosphere.value);
             return true;
         },
 

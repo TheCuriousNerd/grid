@@ -37,7 +37,12 @@ export class PrimitiveEntity extends Entity {
                 geometry = new THREE.CapsuleGeometry(0.35, 0.6, 8, 16);
                 break;
             case 'torus':
-                geometry = new THREE.TorusGeometry(0.45, 0.18, 16, 32);
+                // Authored dimensions survive saves/prefabs; keep legacy defaults.
+                geometry = new THREE.TorusGeometry(
+                    typeof this.data.torusRadius === 'number' && Number.isFinite(this.data.torusRadius)
+                        ? Math.min(10, Math.max(0.05, this.data.torusRadius)) : 0.45,
+                    typeof this.data.torusTube === 'number' && Number.isFinite(this.data.torusTube)
+                        ? Math.min(5, Math.max(0.01, this.data.torusTube)) : 0.18, 16, 48);
                 break;
             default:
                 geometry = new THREE.BoxGeometry(1, 1, 1);

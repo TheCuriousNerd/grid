@@ -12,7 +12,7 @@
 export const manifest = {
     id: 'ext.ai-dev',
     name: 'AI Dev',
-    version: '0.6.0',
+    version: '0.7.0',
     description: 'Private Codex presence, workspace review, and development inside Grid',
     dataLifecycle: true,
     dependencies: [
@@ -30,7 +30,7 @@ const SESSION_DATA_KEY = 'capabilitySession';
 const LIMITS_DATA_KEY = 'limits';
 const LEGACY_SESSION_STORAGE_KEY = 'aiDevCapabilitySession:v1';
 const LEGACY_LIMITS_STORAGE_KEY = 'aiDevLimits:v1';
-const MAX_RENDERED_EVENTS = 250;
+const TRANSCRIPT_PAGE_SIZE = 80;
 export const MAX_WORKSPACE_FILE_BYTES = 10 * 1024 * 1024;
 export const MAX_REVIEW_SOURCE_BYTES = 1024 * 1024;
 export const MAX_WORKSPACE_CACHE_BYTES = 32 * 1024 * 1024;
@@ -44,8 +44,48 @@ const SPACE_PRIMITIVES = new Set([
 const SPACE_TOOLS = new Set([
     'grid_observe_space', 'grid_move_self', 'grid_spawn_primitive',
     'grid_transform_entity', 'grid_rename_entity', 'grid_interact_entity',
-    'grid_inspect_modules', 'grid_remove_entity'
+    'grid_inspect_modules', 'grid_remove_entity', 'grid_create_batch',
+    'grid_set_presentation', 'grid_configure_component', 'grid_frame_entities',
+    'grid_capture_scene', 'grid_save_space', 'grid_export_space'
 ]);
+const PRESENTATION_KEYS = ['color', 'opacity', 'wireframe', 'rotate', 'rotateX', 'rotateZ', 'rotationSpeed', 'bob'];
+const COMPONENT_FIELDS = {
+    'material-surface': {
+        tint: 'color', emissive: 'color', emissiveIntensity: [0, 10], roughness: [0, 1], metalness: [0, 1], opacity: [0, 1], wireframe: 'boolean',
+        mode: ['standard', 'surface-shader'],
+        shaderPreset: ['hologram', 'pulse', 'scanlines', 'iridescent', 'posterize', 'marble', 'contours', 'energy-grid', 'plasma', 'stone', 'dirt', 'grass', 'water', 'wood', 'floorboards'],
+        shaderIntensity: [0, 4], shaderScale: [0.1, 20], shaderSpeed: [0, 4], shaderColorA: 'color', shaderColorB: 'color', syncTime: 'boolean',
+        shaderRotation: [0, 360], shaderRelief: [0, 1], shaderUsePresetPalette: 'boolean'
+    },
+    light: { lightType: ['point', 'spot'], color: 'color', intensity: [0, 20], distance: [0.1, 100], angle: [1, 90], penumbra: [0, 1] }
+};
+function strictFields(args, fields) {
+    if (!args || typeof args !== 'object' || Array.isArray(args) || Object.keys(args).some(key => !fields.includes(key))) {
+        throw new Error('Unsupported authoring arguments');
+    }
+}
+function primitiveRecord(args, fallbackPosition) {
+    strictFields(args, ['primitive', 'name', 'color', 'position', 'rotation', 'scale', 'torusRadius', 'torusTube']);
+    if (!SPACE_PRIMITIVES.has(args.primitive)) throw new Error('Unsupported Grid primitive');
+    const data = {
+        position: args.position === undefined ? fallbackPosition : finiteVector(args.position),
+        rotation: args.rotation === undefined ? { x: 0, y: 0, z: 0 } : finiteVector(args.rotation, { min: -1000, max: 1000 }),
+        scale: args.scale === undefined ? { x: 1, y: 1, z: 1 } : finiteVector(args.scale, { min: 0.05, max: 50 }),
+        color: args.color ?? '#18c7ff'
+    };
+    if (!data.position || !data.rotation || !data.scale || typeof data.color !== 'string' || !/^#[0-9a-f]{6}$/i.test(data.color)) throw new Error('Invalid primitive transform or color');
+    if (args.name !== undefined) {
+        if (typeof args.name !== 'string' || args.name.length > 120) throw new Error('Invalid object name');
+        data.name = args.name.trim();
+    }
+    for (const [key, min, max] of [['torusRadius', 0.05, 10], ['torusTube', 0.01, 5]]) {
+        if (args[key] === undefined) continue;
+        if (args.primitive !== 'torus' || typeof args[key] !== 'number' || !Number.isFinite(args[key]) || args[key] < min || args[key] > max) throw new Error('Invalid torus dimensions');
+        data[key] = args[key];
+    }
+    return { type: `core:${args.primitive}`, data };
+}
+
 const DEFAULT_LIMITS = Object.freeze({
     approvalTimeoutSeconds: 120,
     turnTimeoutMinutes: 0,
@@ -676,6 +716,35 @@ function activityEntry(activity, id, label, text, { append = false } = {}) {
 // conversation before rendering. Lifecycle notifications drive state and
 // activity notifications live behind one disclosure instead of masquerading as
 // messages from Codex.
+// Pure history reducer, also used by the server. This module has no DOM work
+// at import time and remains a self-contained source module for Grid's loader.
+export const CHAT_HISTORY_LIMITS = Object.freeze({ events: 5000, bytes: 8 * 1024 * 1024 });
+export function appendChatHistory(history, event) {
+    const size = (value) => new TextEncoder().encode(JSON.stringify(value)).length;
+    const previous = history.events.at(-1);
+    const combine = previous && ['assistant-delta', 'command-output'].includes(event.kind)
+        && previous.kind === event.kind && previous.threadId === event.threadId
+        && previous.turnId === event.turnId && previous.itemId === event.itemId
+        && (previous.delta || '').length + (event.delta || '').length <= 256 * 1024;
+    const entry = combine ? { ...event, firstSequence: previous.firstSequence || previous.sequence,
+        delta: (previous.delta || '') + (event.delta || '') } : { ...event };
+    if (combine) history.bytes -= size(history.events.pop());
+    history.events.push(entry);
+    history.bytes += size(entry);
+    while (history.events.length > CHAT_HISTORY_LIMITS.events || history.bytes > CHAT_HISTORY_LIMITS.bytes) {
+        history.bytes -= size(history.events.shift());
+        history.truncated = true;
+    }
+    return history;
+}
+export function createChatHistory(events = [], truncated = false) {
+    const history = { events: [], bytes: 0, truncated };
+    for (const event of Array.isArray(events) ? events : []) {
+        if (event && typeof event === 'object' && !Array.isArray(event)) appendChatHistory(history, event);
+    }
+    return history;
+}
+
 export function projectTranscriptEvents(events = []) {
     const resolvedApprovals = new Set();
     const resolvedQuestions = new Set();
@@ -976,6 +1045,7 @@ const aiDev = {
         this.threads = new Map();
         this.currentThreadId = null;
         this.events = new Map();
+        this.chatHistories = new Map();
         this.workspaceFiles = [];
         this.workspaceFilesTruncated = false;
         this.workspaceSelectedPath = null;
@@ -1146,6 +1216,7 @@ const aiDev = {
 
         this.threads.clear();
         this.events.clear();
+        this.chatHistories?.clear();
         this.currentThreadId = null;
         this.workspaceFiles = [];
         this.workspaceFilesTruncated = false;
@@ -1380,7 +1451,14 @@ const aiDev = {
 
         const conversation = makeElement('div', '', 'display:flex;flex-direction:column;min-width:0;min-height:0;flex:1;border:1px solid #292e3d;border-radius:10px;overflow:hidden;background:#0d0f16;');
         const transcript = makeElement('div', '', 'min-height:0;flex:1;overflow:auto;padding:18px 20px;background:#0d0f16;');
-        transcript.setAttribute('aria-live', 'polite');
+        transcript.setAttribute('aria-label', 'Conversation history');
+        transcript.setAttribute('role', 'region');
+        transcript.style.overflowAnchor = 'none';
+        const jumpBottom = button('↓ Jump to bottom', 'Jump to latest messages');
+        jumpBottom.style.cssText += ';position:absolute;bottom:10px;left:50%;transform:translateX(-50%);z-index:2;box-shadow:0 3px 12px #0008;white-space:nowrap;';
+        jumpBottom.hidden = true;
+        const transcriptArea = makeElement('div', '', 'position:relative;display:flex;flex-direction:column;min-height:0;flex:1;');
+        transcriptArea.append(transcript, jumpBottom);
         const busyIndicator = makeElement('div', '', 'display:none;align-items:center;gap:7px;padding:5px 20px 9px;color:#8f9bb2;font-size:12px;');
         busyIndicator.textContent = '● Codex is working…';
         const composer = makeElement('div', '', 'border-top:1px solid #292e3d;background:#151924;');
@@ -1404,7 +1482,7 @@ const aiDev = {
         stop.style.color = '#ffb7bf';
         promptRow.append(attach, prompt, send, stop, fileInput);
         composer.append(attachmentTray, dropHint, promptRow);
-        conversation.append(transcript, busyIndicator, composer);
+        conversation.append(transcriptArea, busyIndicator, composer);
         conversation.id = `${tabSuffix}-chat-panel`;
         conversation.setAttribute('role', 'tabpanel');
         conversation.setAttribute('aria-labelledby', chatTab.id);
@@ -1596,7 +1674,8 @@ const aiDev = {
 
         const view = {
             root, status, mode, model, effort, newThread, threadSelect, closeThread, login, stop,
-            transcript, busyIndicator, prompt, send, loginInfo, attach, fileInput, attachmentTray,
+            transcript, jumpBottom, transcriptStates: new Map(), transcriptRows: new Map(),
+            busyIndicator, prompt, send, loginInfo, attach, fileInput, attachmentTray,
             dropHint, approvalPopup, attachments: [], uploadingFiles: 0, dismissedApprovals: new Set(),
             disposed: false, disposePromise: null, fileTasks: new Set(),
             approvalTimeout, turnTimeout, maxSpaceActions, maxAttachments, maxAttachmentSize,
@@ -1613,6 +1692,7 @@ const aiDev = {
         };
         this.views.add(view);
 
+        this._setupTranscript(view);
         send.onclick = () => void this._sendPrompt(view);
         attach.onclick = () => fileInput.click();
         fileInput.onchange = () => {
@@ -1656,7 +1736,7 @@ const aiDev = {
                 this._notify('Select and copy the setup command');
             }
         };
-        chatTab.onclick = () => this._setViewTab(view, 'chat');
+        chatTab.onclick = () => { this._setViewTab(view, 'chat'); this._renderTranscript(view); };
         workspaceTab.onclick = () => this._setViewTab(view, 'workspace');
         refreshWorkspace.onclick = () => void this._refreshWorkspaceFiles();
         resetWorkspace.onclick = () => void this._resetWorkspace();
@@ -1989,7 +2069,12 @@ const aiDev = {
         }
         if (message.type === 'thread/snapshot') {
             const threadId = message.payload?.threadId;
-            if (threadId) this.events.set(threadId, message.payload.events || []);
+            if (threadId) {
+                this.chatHistories ||= new Map();
+                const history = createChatHistory(message.payload.events || [], message.payload.historyTruncated === true);
+                this.chatHistories.set(threadId, history);
+                this.events.set(threadId, history.events);
+            }
             this._renderAll();
             return;
         }
@@ -2010,10 +2095,12 @@ const aiDev = {
         if (message.type === 'thread/event') {
             const event = message.payload;
             if (!event?.threadId) return;
-            const events = this.events.get(event.threadId) || [];
-            events.push(event);
-            if (events.length > 500) events.splice(0, events.length - 500);
-            this.events.set(event.threadId, events);
+            this.chatHistories ||= new Map();
+            const history = this.chatHistories.get(event.threadId)
+                || createChatHistory(this.events.get(event.threadId) || []);
+            appendChatHistory(history, event);
+            this.chatHistories.set(event.threadId, history);
+            this.events.set(event.threadId, history.events);
             const thread = this.threads.get(event.threadId);
             if (thread && event.kind === 'turn-started') thread.activeTurnId = event.turnId || true;
             if (thread && event.kind === 'turn-completed' &&
@@ -2170,6 +2257,83 @@ const aiDev = {
         }
     },
 
+    async _configureAuthoringComponent(entityId, args) {
+        const owner = this.sessionOwnerKey;
+        strictFields(args, ['entityId', 'type', 'componentId', 'properties', 'enabled', 'toggleLabel']);
+        const fields = COMPONENT_FIELDS[args.type];
+        if (!fields) throw new Error('Only material-surface and light components are supported');
+        strictFields(args.properties, Object.keys(fields));
+        for (const [key, value] of Object.entries(args.properties)) {
+            const rule = fields[key];
+            const valid = rule === 'color' ? typeof value === 'string' && /^#[0-9a-f]{6}$/i.test(value)
+                : rule === 'boolean' ? typeof value === 'boolean'
+                : typeof rule[0] === 'number' ? typeof value === 'number' && Number.isFinite(value) && value >= rule[0] && value <= rule[1]
+                : rule.includes(value);
+            if (!valid) throw new Error(`Invalid ${key}`);
+        }
+        if (args.enabled !== undefined && typeof args.enabled !== 'boolean') throw new Error('Invalid enabled flag');
+        if (args.toggleLabel !== undefined && (typeof args.toggleLabel !== 'string' || !args.toggleLabel.trim() || args.toggleLabel.length > 120)) throw new Error('Invalid interaction label');
+        const grid = this.grid;
+        const ui = grid.modules.get('core.ui')?.api;
+        const active = ui?.inspectActiveWorld?.({ entityId, limit: 1 })?.entities?.find(e => e.id === entityId);
+        if (!active?.canModify) throw new Error('Choose an editable active object');
+        const api = grid.modules.get('core.components')?.api;
+        const target = { kind: 'object', id: entityId };
+        const before = api?.getComponentsWithRevision?.(target);
+        if (!before || !api.applyComponentTransaction || !ui.registerUndo) throw new Error('Component authoring is unavailable');
+        const selected = args.componentId ? before.components.find(c => c.id === args.componentId)
+            : args.type === 'material-surface' ? before.components.find(c => c.type === args.type) : null;
+        if (args.componentId && (!selected || selected.type !== args.type)) throw new Error('That component does not match the requested type');
+        const componentId = selected?.id || crypto.randomUUID();
+        const properties = { ...args.properties };
+        if (args.type === 'material-surface') {
+            // Explicit colors should visibly take effect. Selecting a natural
+            // preset without colors opts back into its bundled palette.
+            if (!('shaderUsePresetPalette' in properties)) {
+                if ('shaderColorA' in properties || 'shaderColorB' in properties) properties.shaderUsePresetPalette = false;
+                else if (['stone', 'dirt', 'grass', 'water', 'wood', 'floorboards'].includes(properties.shaderPreset)) properties.shaderUsePresetPalette = true;
+            }
+            if ('tint' in properties) properties.overrideBaseColor = true;
+            if ('emissive' in properties || 'emissiveIntensity' in properties) properties.overrideEmissive = true;
+            if ('roughness' in properties) properties.overrideRoughness = true;
+            if ('metalness' in properties) properties.overrideMetalness = true;
+        }
+        const operations = selected ? [
+            ...(Object.keys(properties).length ? [{ op: 'set-properties', componentId, updates: properties }] : []),
+            ...(args.enabled === undefined ? [] : [{ op: 'enable', componentId, enabled: args.enabled }])
+        ] : [{ op: 'add', type: args.type, id: componentId, properties, enabled: args.enabled !== false }];
+        let interactionId = null;
+        if (args.toggleLabel !== undefined) {
+            interactionId = crypto.randomUUID();
+            operations.push({ op: 'add', type: 'trigger', id: interactionId, properties: {
+                event: 'interact', audience: 'owner', prompt: args.toggleLabel,
+                actions: [{ type: 'toggle-component', target: { kind: 'component', componentId } }]
+            } });
+        }
+        if (!operations.length) throw new Error('Choose properties or an enabled state to change');
+        const after = await api.applyComponentTransaction(target, operations, {
+            expectedRevision: before.revision, signal: this.ctx?.signal,
+            isCurrent: () => !this.disposed && grid.modules.get('core.components')?.api === api &&
+                grid.modules.get('core.users')?.api?.getCurrentUser?.()?.publicKey === owner &&
+                grid.modules.get('core.ui')?.api?.inspectActiveWorld?.({ entityId, limit: 1 })?.entities?.some(e => e.id === entityId && e.canModify) === true
+        });
+        let expected = after.revision;
+        const restore = async (components) => {
+            const currentUi = grid.modules.get('core.ui')?.api;
+            if (!currentUi?.inspectActiveWorld?.({ entityId, limit: 1 })?.entities?.some(e => e.id === entityId && e.canModify)) throw new Error('Object is no longer editable in the active world');
+            const currentApi = grid.modules.get('core.components')?.api;
+            if (!await currentApi?.restoreComponentsSnapshot?.(target, components, { expectedRevision: expected })) throw new Error('Component history was rejected');
+            expected = currentApi.getComponentRevision(target);
+        };
+        grid.modules.get('core.ui')?.api?.registerUndo({ label: 'DEV configure component',
+            undo: () => restore(before.components), redo: () => restore(after.components) });
+        // Read back only the public allowlist, never asset references or scripts.
+        const configured = after.components.find(c => c.id === componentId);
+        return { result: { componentId, interactionId, type: args.type, enabled: configured.enabled !== false,
+            properties: Object.fromEntries(Object.keys(fields).filter(k => configured.properties[k] !== undefined).map(k => [k, configured.properties[k]])) },
+            summary: `Configured ${args.type}${interactionId ? ' with an owner-only toggle interaction' : ''}` };
+    },
+
     async _executeSpaceTool(tool, args = {}) {
         if (this.disposed || this.ctx?.signal?.aborted) throw new Error('DEV is no longer active');
         if (!SPACE_TOOLS.has(tool)) throw new Error('Unsupported Grid space action');
@@ -2203,8 +2367,8 @@ const aiDev = {
                     nextCursor: remaining.length > 25 ? page.at(-1).id : null,
                     modules: page.map((entry) => ({
                         id: text(entry.id, 160),
-                        name: text(entry.manifest?.name, 120),
-                        version: text(entry.manifest?.version, 60),
+                        name: text(entry.manifest?.name ?? entry.name, 120),
+                        version: text(entry.manifest?.version ?? entry.version, 60),
                         state: text(entry.state, 40)
                     }))
                 },
@@ -2279,47 +2443,89 @@ const aiDev = {
             };
         }
 
-        if (tool === 'grid_spawn_primitive') {
-            const primitive = typeof args.primitive === 'string'
-                ? args.primitive.toLowerCase()
-                : '';
-            if (!SPACE_PRIMITIVES.has(primitive)) throw new Error('Unsupported Grid primitive');
-            const self = this.embodimentId &&
-                this.grid.modules.get('core.entities')?.api?.get?.(this.embodimentId);
-            const selfPosition = self ? vectorFromEntity(self.position) : { x: 0, y: 1, z: 0 };
-            const position = args.position === undefined
-                ? { x: selfPosition.x + 1.5, y: selfPosition.y, z: selfPosition.z }
-                : finiteVector(args.position);
-            const scale = args.scale === undefined
-                ? { x: 1, y: 1, z: 1 }
-                : finiteVector(args.scale, { min: 0.05, max: 50 });
-            if (!position || !scale) throw new Error('Invalid primitive position or scale');
-            const name = typeof args.name === 'string' ? args.name.trim().slice(0, 120) : '';
-            const color = typeof args.color === 'string' && /^#[0-9a-f]{6}$/i.test(args.color)
-                ? args.color
-                : '#18c7ff';
-            const entity = await ui.spawnEntityFromData?.(`core:${primitive}`, {
-                position,
-                scale,
-                color,
-                ...(name ? { name } : {})
-            }, 'DEV create');
-            if (!entity) throw new Error('Grid did not allow that object to be created');
-            return {
-                result: {
-                    entityId: entity.id,
-                    type: entity.type,
-                    name: entity.data?.name || name || primitive,
-                    position: vectorFromEntity(entity.position)
-                },
-                summary: `Created ${name || `a ${primitive}`}`
-            };
+        if (tool === 'grid_capture_scene') {
+            strictFields(args, []);
+            return { result: await this._inspectGrid('screenshot', {}), summary: 'Captured the 3D scene (no DOM panels)' };
+        }
+        if (tool === 'grid_frame_entities') {
+            strictFields(args, ['entityIds']);
+            if (!ui.frameEntities) throw new Error('Update Grid to enable camera framing');
+            return { result: ui.frameEntities(args.entityIds), summary: 'Framed active objects with the local camera' };
+        }
+        if (tool === 'grid_save_space' || tool === 'grid_export_space') {
+            strictFields(args, tool === 'grid_save_space' ? ['name'] : ['saveId']);
+            const spaces = this.grid.modules.get('core.spaces')?.api;
+            // Saves can contain private window/file records. Keep all bytes in
+            // Grid; only save metadata crosses the agent boundary.
+            if (tool === 'grid_save_space') {
+                if (typeof args.name !== 'string' || !args.name.trim() || args.name.length > 80) throw new Error('Supply a name of 1–80 characters');
+                const layer = spaces?.getActiveLayer?.();
+                const context = JSON.stringify(spaces?.getContext?.());
+                const saved = await spaces?.createWorldSave?.(args.name, null, {
+                    signal: this.ctx?.signal,
+                    isCurrent: () => !this.disposed && this.grid.modules.get('core.spaces')?.api === spaces &&
+                        spaces.getActiveLayer?.() === layer && JSON.stringify(spaces.getContext?.()) === context &&
+                        this.grid.modules.get('core.users')?.api?.getCurrentUser?.()?.publicKey === currentOwner
+                });
+                if (!saved) throw new Error('Grid could not save this space');
+                return { result: { saveId: saved.id, name: saved.name }, summary: `Saved space: ${saved.name}` };
+            }
+            if (typeof args.saveId !== 'string' || !args.saveId || args.saveId.length > 160) throw new Error('Supply a saveId returned by grid_save_space');
+            const exported = spaces?.exportWorldSave?.(args.saveId);
+            if (!exported) throw new Error('That named save is unavailable');
+            const file = new File([exported.text], exported.name, { type: exported.mimeType });
+            if (!downloadBrowserFile(file)) throw new Error('Grid could not start the local export download');
+            return { result: { name: exported.name, bytes: file.size, downloadStarted: true }, summary: 'Started local space export download' };
+        }
+        if (tool === 'grid_create_batch' || tool === 'grid_spawn_primitive') {
+            const self = this.embodimentId && this.grid.modules.get('core.entities')?.api?.get?.(this.embodimentId);
+            const base = self ? vectorFromEntity(self.position) : { x: 0, y: 1, z: 0 };
+            const fallback = { x: base.x + 1.5, y: base.y, z: base.z };
+            if (tool === 'grid_spawn_primitive') {
+                const record = primitiveRecord(args, fallback);
+                const entity = await ui.spawnEntityFromData?.(record.type, record.data, 'DEV create');
+                if (!entity) throw new Error('Grid did not allow that object to be created');
+                return { result: { entityId: entity.id, type: entity.type, name: record.data.name || args.primitive,
+                    position: vectorFromEntity(entity.position) }, summary: `Created ${record.data.name || args.primitive}` };
+            }
+            strictFields(args, ['objects']);
+            if (!Array.isArray(args.objects) || !args.objects.length || args.objects.length > 32) throw new Error('Batch must contain 1–32 primitives');
+            // Validate the entire batch before any mutation. Graph placement
+            // supplies rollback and one undo entry, with stable IDs for redo.
+            const records = args.objects.map(item => {
+                if (!item?.position) throw new Error('Batch objects require explicit positions');
+                const record = primitiveRecord(item, fallback);
+                record.data.id = crypto.randomUUID();
+                return record;
+            });
+            const world = JSON.stringify([this.grid.modules.get('core.spaces')?.api?.getContext?.(), this.grid.modules.get('core.spaces')?.api?.getActiveLayer?.()]);
+            if (!ui.spawnEntityGraphFromData) throw new Error('Update Grid to enable batch placement');
+            const entities = await ui.spawnEntityGraphFromData(records, 'DEV create batch', {
+                signal: this.ctx?.signal,
+                isCurrent: () => !this.disposed && this.grid.modules.get('core.ui')?.api === ui &&
+                    this.grid.modules.get('core.users')?.api?.getCurrentUser?.()?.publicKey === currentOwner &&
+                    JSON.stringify([this.grid.modules.get('core.spaces')?.api?.getContext?.(), this.grid.modules.get('core.spaces')?.api?.getActiveLayer?.()]) === world
+            });
+            return { result: { entities: entities.map(e => ({ entityId: e.id, name: e.data?.name, position: vectorFromEntity(e.position) })) },
+                summary: `Created ${entities.length} primitives as one undoable batch` };
         }
 
         const entityId = typeof args.entityId === 'string'
             ? args.entityId.trim().slice(0, 160)
             : '';
         if (!entityId) throw new Error('Choose an active Grid object');
+
+        if (tool === 'grid_set_presentation') {
+            strictFields(args, ['entityId', 'properties']);
+            strictFields(args.properties, PRESENTATION_KEYS);
+            if (!ui.setEntityPresentation) throw new Error('Update Grid to enable presentation edits');
+            const entity = ui.setEntityPresentation(entityId, args.properties);
+            if (!entity) throw new Error('Grid did not allow that presentation edit');
+            return { result: { entity }, summary: 'Updated appearance and motion' };
+        }
+        if (tool === 'grid_configure_component') {
+            return await this._configureAuthoringComponent(entityId, args);
+        }
 
         if (tool === 'grid_remove_entity') {
             if (Object.keys(args).some((key) => key !== 'entityId') || args.entityId.length > 160) {
@@ -2495,6 +2701,7 @@ const aiDev = {
     _disposeView(view) {
         if (!view || view.disposePromise) return view?.disposePromise || Promise.resolve();
         view.disposed = true;
+        view.transcriptResize?.disconnect();
         this.views.delete(view);
         const attachments = view.attachments.splice(0);
         const task = Promise.allSettled([
@@ -2624,6 +2831,7 @@ const aiDev = {
             await this._request('thread/close', { threadId });
             this.threads.delete(threadId);
             this.events.delete(threadId);
+            this.chatHistories?.delete(threadId);
             this.currentThreadId = this.threads.keys().next().value || null;
             this._syncThreadBusy();
             this._renderAll();
@@ -2643,6 +2851,7 @@ const aiDev = {
             thread = await this._createThread(view);
         }
         if (!thread) return;
+        view.jumpBottom?.onclick();
         view.prompt.value = '';
         view.prompt.style.height = 'auto';
         thread.turnStarting = true;
@@ -3747,6 +3956,251 @@ const aiDev = {
                 : 'Delete every workspace file and restore the default sandbox';
     },
 
+    _setupTranscript(view) {
+        view.transcript.onscroll = () => {
+            const state = view.transcriptStates.get(view.renderedThreadId);
+            if (!state || view.renderingTranscript) return;
+            state.follow = view.transcript.scrollHeight - view.transcript.scrollTop - view.transcript.clientHeight < 40;
+            state.scrollTop = view.transcript.scrollTop;
+            view.jumpBottom.hidden = state.follow;
+        };
+        view.jumpBottom.onclick = () => {
+            const state = view.transcriptStates.get(view.renderedThreadId);
+            if (state) state.follow = true;
+            view.transcript.scrollTop = view.transcript.scrollHeight;
+            view.jumpBottom.hidden = true;
+        };
+        if (typeof ResizeObserver === 'function') {
+            view.transcriptResize = new ResizeObserver(() => {
+                if (view.disposed || view.activeTab === 'workspace' || !view.transcript.clientHeight) return;
+                const state = view.transcriptStates.get(view.renderedThreadId);
+                if (state?.follow) view.transcript.scrollTop = view.transcript.scrollHeight;
+                if (state) view.jumpBottom.hidden = state.follow
+                    || view.transcript.scrollHeight <= view.transcript.clientHeight + 40;
+            });
+            view.transcriptResize.observe(view.transcript);
+        }
+    },
+
+    _renderTranscript(view) {
+        if (view.activeTab === 'workspace' || view.disposed) return;
+        // Each view remembers each thread independently. Keep keyed rows in the
+        // DOM while streaming so selections, expanded activity and form inputs
+        // survive unrelated updates.
+        const element = view.transcript;
+        view.transcriptStates ||= new Map();
+        view.transcriptRows ||= new Map();
+        const switched = view.renderedThreadId !== this.currentThreadId;
+        const oldState = view.transcriptStates.get(view.renderedThreadId);
+        if (oldState) oldState.scrollTop = element.scrollTop;
+        if (switched) view.transcriptRows.clear();
+        view.renderedThreadId = this.currentThreadId;
+        let state = view.transcriptStates.get(this.currentThreadId);
+        if (!state) {
+            state = { follow: true, scrollTop: 0, count: TRANSCRIPT_PAGE_SIZE, expanded: new Set(), start: null };
+            view.transcriptStates.set(this.currentThreadId, state);
+        }
+        const authenticated = this.status.authenticated === true;
+        const allItems = projectTranscriptEvents(this.events.get(this.currentThreadId) || []);
+        // Once the user reveals history, keep its starting row fixed as new
+        // messages arrive instead of sliding an N-item window underneath them.
+        const itemKey = item => item.type === 'activity' ? `activity:${item.key}`
+            : `${item.type}:${item.event?.requestId || item.event?.firstSequence || item.event?.sequence || allItems.indexOf(item)}`;
+        const previousStart = state.start === null ? -1 : allItems.findIndex(item => itemKey(item) === state.start);
+        const start = previousStart >= 0 ? Math.min(previousStart, Math.max(0, allItems.length - state.count))
+            : Math.max(0, allItems.length - state.count);
+        const items = allItems.slice(start);
+        state.start = items.length ? itemKey(items[0]) : null;
+        const anchor = !switched && !state.follow ? [...element.children].find(node =>
+            node.offsetTop + node.offsetHeight > element.scrollTop) : null;
+        const anchorKey = anchor?.dataset.transcriptKey;
+        const anchorOffset = anchor ? anchor.offsetTop - element.scrollTop : 0;
+        const priorScroll = switched ? state.scrollTop : element.scrollTop;
+        const nodes = [], rows = new Map();
+        let rowKey = 'empty', rowSignature = '';
+        const appendRow = node => {
+            node.dataset.transcriptKey = rowKey;
+            nodes.push(node);
+            rows.set(rowKey, { node, signature: rowSignature || view.transcriptRows.get(rowKey)?.signature });
+            rowSignature = '';
+        };
+        if (start > 0) {
+            rowKey = 'older';
+            const older = button(`Load earlier messages (${start})`, 'Load earlier messages');
+            older.onclick = () => { state.count = items.length + TRANSCRIPT_PAGE_SIZE; this._renderTranscript(view); };
+            appendRow(older);
+        } else if (this.chatHistories?.get(this.currentThreadId)?.truncated) {
+            rowKey = 'truncated';
+            const notice = makeElement('p', '', 'color:#9aa6bc;font-size:11px;');
+            notice.textContent = 'Earlier history exceeded the local storage limit. This is the retained conversation.';
+            appendRow(notice);
+        }
+        if (!items.length) {
+            const empty = makeElement('div', '', 'padding:36px 20px;color:#7f899f;text-align:center;');
+            empty.textContent = authenticated
+                ? 'What should we make in Grid?'
+                : 'Connect and sign in to Codex. OAuth stays in the local app-server.';
+            appendRow(empty);
+        }
+        for (const item of items) {
+            rowKey = item.type === 'activity' ? `activity:${item.key}`
+                : `${item.type}:${item.event?.requestId || item.event?.firstSequence || item.event?.sequence || items.indexOf(item)}`;
+            const signature = JSON.stringify(item);
+            const cached = view.transcriptRows.get(rowKey);
+            if (cached?.signature === signature) {
+                appendRow(cached.node);
+                continue;
+            }
+            rowSignature = signature;
+            if (item.type === 'message') {
+                const mine = item.role === 'user';
+                const row = makeElement('div', '', `display:flex;margin:0 0 14px;justify-content:${mine ? 'flex-end' : 'flex-start'};`);
+                const bubble = makeElement(
+                    'div',
+                    '',
+                    `max-width:${mine ? '82%' : '92%'};padding:${mine ? '9px 11px' : '5px 2px'};border-radius:12px;` +
+                    (mine
+                        ? 'border:1px solid #31527b;background:#18314d;color:#f0f5ff;'
+                        : 'color:#e5eaf3;')
+                );
+                const label = makeElement('div', '', `margin-bottom:4px;color:${mine ? '#a9c9ee' : '#89d3ef'};font-size:11px;font-weight:650;`);
+                label.textContent = mine ? 'You' : 'Codex';
+                const content = makeElement('div', '', 'word-break:break-word;font:13px/1.58 system-ui;');
+                appendRichText(content, item.text);
+                bubble.append(label, content);
+                if (item.attachments?.length) {
+                    const files = makeElement('div', '', 'display:flex;gap:5px;flex-wrap:wrap;margin-top:6px;');
+                    for (const attachment of item.attachments) {
+                        const file = makeElement('span', '', 'padding:3px 6px;border:1px solid #3d5d7e;border-radius:6px;color:#b9dafb;font-size:10px;');
+                        file.textContent = `${attachment.name} · ${formatBytes(attachment.size)}`;
+                        files.append(file);
+                    }
+                    bubble.append(files);
+                }
+                row.append(bubble);
+                appendRow(row);
+                continue;
+            }
+
+            if (item.type === 'activity') {
+                const details = makeElement('details', '', 'margin:0 0 13px;color:#9aa6bc;font-size:11px;');
+                const summary = makeElement('summary', '', 'cursor:pointer;user-select:none;color:#8f9bb2;');
+                summary.textContent = `Activity · ${item.entries.length} ${item.entries.length === 1 ? 'step' : 'steps'}`;
+                const activityBody = makeElement('div', '', 'margin:6px 0 0 10px;padding-left:9px;border-left:1px solid #2f3544;');
+                for (const entry of item.entries) {
+                    const entryWrap = makeElement('div', '', 'margin:0 0 7px;');
+                    const entryLabel = makeElement('div', '', 'margin-bottom:2px;color:#aeb8ca;font-weight:650;');
+                    entryLabel.textContent = entry.label;
+                    const output = makeElement('pre', '', 'margin:0;max-height:220px;overflow:auto;white-space:pre-wrap;word-break:break-word;color:#9fa9bb;font:10px/1.45 ui-monospace,monospace;');
+                    output.textContent = entry.text;
+                    entryWrap.append(entryLabel, output);
+                    activityBody.append(entryWrap);
+                }
+                details.open = cached?.node.open || state.expanded.has(rowKey);
+                const activityKey = rowKey;
+                details.ontoggle = () => {
+                    if (details.open) state.expanded.add(activityKey);
+                    else state.expanded.delete(activityKey);
+                };
+                details.append(summary, activityBody);
+                appendRow(details);
+                continue;
+            }
+
+            if (item.type === 'error') {
+                const notice = makeElement('div', '', 'margin:0 0 13px;padding:9px 11px;border:1px solid #6b3943;border-radius:8px;background:#29171c;color:#ffb9c0;');
+                const title = makeElement('strong', '', 'display:block;margin-bottom:3px;');
+                title.textContent = 'Codex stopped';
+                const content = document.createElement('div');
+                appendRichText(content, item.text);
+                notice.append(title, content);
+                appendRow(notice);
+                continue;
+            }
+
+            const event = item.event;
+            const card = makeElement(
+                'div',
+                '',
+                `margin:0 0 13px;padding:10px 11px;border-radius:9px;border:1px solid ${item.type === 'approval' ? '#7b5b25' : '#3d4f70'};` +
+                `background:${item.type === 'approval' ? '#2b2112' : '#172036'};`
+            );
+            const title = makeElement('strong', '', 'display:block;color:#dce5f5;margin-bottom:5px;');
+            title.textContent = item.type === 'approval' ? 'Approval needed' : 'Codex has a question';
+            const content = makeElement('div', '', 'color:#dce2ed;word-break:break-word;');
+            appendRichText(content, eventText(event));
+            card.append(title, content);
+            if (item.type === 'approval') {
+                const actions = makeElement('div', '', 'display:flex;gap:5px;flex-wrap:wrap;margin-top:8px;');
+                const once = button('Allow once');
+                const session = button('Allow for session');
+                const deny = button('Decline');
+                const cancel = button('Decline & stop');
+                once.onclick = () => void this._answerApproval(event.requestId, 'accept');
+                session.onclick = () => void this._answerApproval(event.requestId, 'acceptForSession');
+                deny.onclick = () => void this._answerApproval(event.requestId, 'decline');
+                cancel.onclick = () => void this._answerApproval(event.requestId, 'cancel');
+                const available = event.availableDecisions || [
+                    'accept', 'acceptForSession', 'decline', 'cancel'
+                ];
+                if (available.includes('accept')) actions.append(once);
+                if (available.includes('acceptForSession')) actions.append(session);
+                if (available.includes('decline')) actions.append(deny);
+                if (available.includes('cancel')) actions.append(cancel);
+                card.append(actions);
+            }
+            if (item.type === 'question') {
+                const fields = [];
+                const form = makeElement('div', '', 'display:flex;flex-direction:column;gap:7px;margin-top:8px;');
+                for (const question of event.questions || []) {
+                    const label = makeElement('label', '', 'display:flex;flex-direction:column;gap:3px;color:#cbd5e1;');
+                    const caption = makeElement('span');
+                    caption.textContent = question.question || question.header || 'Answer';
+                    let input;
+                    if (question.options?.length && !question.isOther) {
+                        input = makeElement('select', '', 'background:#111522;color:#eef;border:1px solid #4a5268;border-radius:5px;padding:5px;');
+                        for (const option of question.options) {
+                            const choice = new Option(option.label, option.label);
+                            choice.title = option.description || '';
+                            input.append(choice);
+                        }
+                    } else {
+                        input = makeElement('input', '', 'background:#111522;color:#eef;border:1px solid #4a5268;border-radius:5px;padding:5px;');
+                        input.type = question.isSecret ? 'password' : 'text';
+                        input.placeholder = question.options?.length
+                            ? `Choose or enter: ${question.options.map((option) => option.label).join(', ')}`
+                            : 'Type your answer';
+                    }
+                    label.append(caption, input);
+                    form.append(label);
+                    fields.push({ id: question.id, input });
+                }
+                const submit = button('Send answer');
+                submit.onclick = () => {
+                    const answers = {};
+                    for (const field of fields) answers[field.id] = [field.input.value];
+                    void this._answerUserInput(event.requestId, answers);
+                };
+                form.append(submit);
+                card.append(form);
+            }
+            appendRow(card);
+        }
+        view.renderingTranscript = true;
+        for (let index = 0; index < nodes.length; index++) {
+            if (element.children[index] !== nodes[index]) element.insertBefore(nodes[index], element.children[index] || null);
+        }
+        while (element.children.length > nodes.length) element.lastElementChild.remove();
+        view.transcriptRows = rows;
+        const restoredAnchor = anchorKey && rows.get(anchorKey)?.node;
+        element.scrollTop = state.follow ? element.scrollHeight
+            : restoredAnchor ? restoredAnchor.offsetTop - anchorOffset : priorScroll;
+        state.scrollTop = element.scrollTop;
+        if (view.jumpBottom) view.jumpBottom.hidden = state.follow
+            || element.scrollHeight <= element.clientHeight + 40;
+        view.renderingTranscript = false;
+    },
+
     _renderView(view) {
         const connected = this.status.connected === true;
         const authenticated = this.status.authenticated === true;
@@ -3874,148 +4328,7 @@ const aiDev = {
             : 'none';
         this._renderWorkspace(view, connected);
 
-        const nearBottom = view.transcript.scrollHeight - view.transcript.scrollTop - view.transcript.clientHeight < 90;
-        view.transcript.replaceChildren();
-        const items = projectTranscriptEvents(
-            this.events.get(this.currentThreadId) || []
-        ).slice(-MAX_RENDERED_EVENTS);
-        if (!items.length) {
-            const empty = makeElement('div', '', 'padding:36px 20px;color:#7f899f;text-align:center;');
-            empty.textContent = authenticated
-                ? 'What should we make in Grid?'
-                : 'Connect and sign in to Codex. OAuth stays in the local app-server.';
-            view.transcript.append(empty);
-        }
-        for (const item of items) {
-            if (item.type === 'message') {
-                const mine = item.role === 'user';
-                const row = makeElement('div', '', `display:flex;margin:0 0 14px;justify-content:${mine ? 'flex-end' : 'flex-start'};`);
-                const bubble = makeElement(
-                    'div',
-                    '',
-                    `max-width:${mine ? '82%' : '92%'};padding:${mine ? '9px 11px' : '5px 2px'};border-radius:12px;` +
-                    (mine
-                        ? 'border:1px solid #31527b;background:#18314d;color:#f0f5ff;'
-                        : 'color:#e5eaf3;')
-                );
-                const label = makeElement('div', '', `margin-bottom:4px;color:${mine ? '#a9c9ee' : '#89d3ef'};font-size:11px;font-weight:650;`);
-                label.textContent = mine ? 'You' : 'Codex';
-                const content = makeElement('div', '', 'word-break:break-word;font:13px/1.58 system-ui;');
-                appendRichText(content, item.text);
-                bubble.append(label, content);
-                if (item.attachments?.length) {
-                    const files = makeElement('div', '', 'display:flex;gap:5px;flex-wrap:wrap;margin-top:6px;');
-                    for (const attachment of item.attachments) {
-                        const file = makeElement('span', '', 'padding:3px 6px;border:1px solid #3d5d7e;border-radius:6px;color:#b9dafb;font-size:10px;');
-                        file.textContent = `${attachment.name} · ${formatBytes(attachment.size)}`;
-                        files.append(file);
-                    }
-                    bubble.append(files);
-                }
-                row.append(bubble);
-                view.transcript.append(row);
-                continue;
-            }
-
-            if (item.type === 'activity') {
-                const details = makeElement('details', '', 'margin:0 0 13px;color:#9aa6bc;font-size:11px;');
-                const summary = makeElement('summary', '', 'cursor:pointer;user-select:none;color:#8f9bb2;');
-                summary.textContent = `Activity · ${item.entries.length} ${item.entries.length === 1 ? 'step' : 'steps'}`;
-                const activityBody = makeElement('div', '', 'margin:6px 0 0 10px;padding-left:9px;border-left:1px solid #2f3544;');
-                for (const entry of item.entries) {
-                    const entryWrap = makeElement('div', '', 'margin:0 0 7px;');
-                    const entryLabel = makeElement('div', '', 'margin-bottom:2px;color:#aeb8ca;font-weight:650;');
-                    entryLabel.textContent = entry.label;
-                    const output = makeElement('pre', '', 'margin:0;max-height:220px;overflow:auto;white-space:pre-wrap;word-break:break-word;color:#9fa9bb;font:10px/1.45 ui-monospace,monospace;');
-                    output.textContent = entry.text;
-                    entryWrap.append(entryLabel, output);
-                    activityBody.append(entryWrap);
-                }
-                details.append(summary, activityBody);
-                view.transcript.append(details);
-                continue;
-            }
-
-            if (item.type === 'error') {
-                const notice = makeElement('div', '', 'margin:0 0 13px;padding:9px 11px;border:1px solid #6b3943;border-radius:8px;background:#29171c;color:#ffb9c0;');
-                const title = makeElement('strong', '', 'display:block;margin-bottom:3px;');
-                title.textContent = 'Codex stopped';
-                const content = document.createElement('div');
-                appendRichText(content, item.text);
-                notice.append(title, content);
-                view.transcript.append(notice);
-                continue;
-            }
-
-            const event = item.event;
-            const card = makeElement(
-                'div',
-                '',
-                `margin:0 0 13px;padding:10px 11px;border-radius:9px;border:1px solid ${item.type === 'approval' ? '#7b5b25' : '#3d4f70'};` +
-                `background:${item.type === 'approval' ? '#2b2112' : '#172036'};`
-            );
-            const title = makeElement('strong', '', 'display:block;color:#dce5f5;margin-bottom:5px;');
-            title.textContent = item.type === 'approval' ? 'Approval needed' : 'Codex has a question';
-            const content = makeElement('div', '', 'color:#dce2ed;word-break:break-word;');
-            appendRichText(content, eventText(event));
-            card.append(title, content);
-            if (item.type === 'approval') {
-                const actions = makeElement('div', '', 'display:flex;gap:5px;flex-wrap:wrap;margin-top:8px;');
-                const once = button('Allow once');
-                const session = button('Allow for session');
-                const deny = button('Decline');
-                const cancel = button('Decline & stop');
-                once.onclick = () => void this._answerApproval(event.requestId, 'accept');
-                session.onclick = () => void this._answerApproval(event.requestId, 'acceptForSession');
-                deny.onclick = () => void this._answerApproval(event.requestId, 'decline');
-                cancel.onclick = () => void this._answerApproval(event.requestId, 'cancel');
-                const available = event.availableDecisions || [
-                    'accept', 'acceptForSession', 'decline', 'cancel'
-                ];
-                if (available.includes('accept')) actions.append(once);
-                if (available.includes('acceptForSession')) actions.append(session);
-                if (available.includes('decline')) actions.append(deny);
-                if (available.includes('cancel')) actions.append(cancel);
-                card.append(actions);
-            }
-            if (item.type === 'question') {
-                const fields = [];
-                const form = makeElement('div', '', 'display:flex;flex-direction:column;gap:7px;margin-top:8px;');
-                for (const question of event.questions || []) {
-                    const label = makeElement('label', '', 'display:flex;flex-direction:column;gap:3px;color:#cbd5e1;');
-                    const caption = makeElement('span');
-                    caption.textContent = question.question || question.header || 'Answer';
-                    let input;
-                    if (question.options?.length && !question.isOther) {
-                        input = makeElement('select', '', 'background:#111522;color:#eef;border:1px solid #4a5268;border-radius:5px;padding:5px;');
-                        for (const option of question.options) {
-                            const choice = new Option(option.label, option.label);
-                            choice.title = option.description || '';
-                            input.append(choice);
-                        }
-                    } else {
-                        input = makeElement('input', '', 'background:#111522;color:#eef;border:1px solid #4a5268;border-radius:5px;padding:5px;');
-                        input.type = question.isSecret ? 'password' : 'text';
-                        input.placeholder = question.options?.length
-                            ? `Choose or enter: ${question.options.map((option) => option.label).join(', ')}`
-                            : 'Type your answer';
-                    }
-                    label.append(caption, input);
-                    form.append(label);
-                    fields.push({ id: question.id, input });
-                }
-                const submit = button('Send answer');
-                submit.onclick = () => {
-                    const answers = {};
-                    for (const field of fields) answers[field.id] = [field.input.value];
-                    void this._answerUserInput(event.requestId, answers);
-                };
-                form.append(submit);
-                card.append(form);
-            }
-            view.transcript.append(card);
-        }
-        if (nearBottom) view.transcript.scrollTop = view.transcript.scrollHeight;
+        this._renderTranscript(view);
 
         const approval = pendingApprovalEvents(this.events)
             .find((event) => !view.dismissedApprovals.has(event.requestId));
