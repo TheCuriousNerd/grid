@@ -1305,3 +1305,15 @@ test('component undo stores accepted revisions across cycles and rejects interve
     await assert.rejects(entry.undo, (error) => error.code === 'COMPONENT_REVISION_CONFLICT');
     assert.equal(restores.length, 2, 'stale undo is rejected before applying a snapshot');
 });
+
+test('authoring scope changes during preparation prevent component mutation', async () => {
+    let current = true;
+    const { coordinator, state, calls } = createHarness({ async prepareOperations({ operations }) {
+        current = false; return operations;
+    } });
+    await assert.rejects(coordinator.execute(state.target,
+        [{ op: 'set-properties', componentId: 'meter', updates: { value: 8 } }],
+        { isCurrent: () => current }), /cancelled|aborted|active|available/i);
+    assert.equal(state.components[0].properties.value, 1);
+    assert.ok(!calls.includes('apply'));
+});

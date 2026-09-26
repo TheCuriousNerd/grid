@@ -1,6 +1,8 @@
 import * as THREE from 'three';
 import { splitSerializedColor } from '../../../../core/color.js';
 import { updateSharedPresentationTime } from '../SharedPresentationTime.js';
+import { PROCEDURAL_SURFACE_PRESETS } from './proceduralSurfacePresets.js';
+import { NATURAL_SURFACE_GLSL, NATURAL_SURFACE_PRESETS } from './naturalSurfacePresets.js';
 import {
     MATERIAL_SLOTS_FIELD,
     publishMaterialSlots,
@@ -25,6 +27,7 @@ const MAX_TEXTURE_OFFSET = 1;
 export const MAX_MATERIAL_SHADER_SOURCE_LENGTH = 4096;
 
 export const MATERIAL_SURFACE_SHADER_PRESETS = Object.freeze({
+    ...PROCEDURAL_SURFACE_PRESETS,
     custom: Object.freeze({
         label: 'Custom only',
         body: ''
@@ -70,7 +73,7 @@ outgoingLight = mix(outgoingLight, gridPosterized, clamp(gridIntensity, 0.0, 1.0
 const MATERIAL_SHADER_MODES = new Set(['standard', 'surface-shader']);
 const MATERIAL_SHADER_INPUT_DESCRIPTION =
     'Runs before Three.js opaque output, tone mapping, color conversion, and fog. ' +
-    'Statements may read gridTime, gridDeltaTime, gridIntensity, gridLocalPosition, and gridUv, ' +
+    'Statements may read gridTime, gridDeltaTime, gridIntensity, gridScale, gridColorA, gridColorB, gridLocalPosition, and gridUv, ' +
     'and may modify outgoingLight or diffuseColor.a. Custom source only runs when ' +
     'Cyberdeck (C) > Settings > General > Visual Effects > Custom shaders is enabled locally. ' +
     'main(), preprocessor directives, early exits, ' +
@@ -78,6 +81,8 @@ const MATERIAL_SHADER_INPUT_DESCRIPTION =
 const GRID_VERTEX_DECLARATIONS = `
 // GRID material surface inputs
 varying vec3 vGridMaterialLocalPosition;
+varying vec3 vGridMaterialSizedPosition;
+varying vec3 vGridMaterialWorldPosition;
 varying vec2 vGridMaterialUv;
 `;
 const GRID_FRAGMENT_DECLARATIONS = `
@@ -85,7 +90,15 @@ const GRID_FRAGMENT_DECLARATIONS = `
 uniform float gridTime;
 uniform float gridDeltaTime;
 uniform float gridIntensity;
+uniform float gridScale;
+uniform float gridMapping;
+uniform float gridRotation;
+uniform float gridRelief;
+uniform vec3 gridColorA;
+uniform vec3 gridColorB;
 varying vec3 vGridMaterialLocalPosition;
+varying vec3 vGridMaterialSizedPosition;
+varying vec3 vGridMaterialWorldPosition;
 varying vec2 vGridMaterialUv;
 `;
 
@@ -133,13 +146,24 @@ function shaderConfiguration(properties = {}, allowCustomShaders = false) {
     const authoredCustomBody = typeof properties.shaderFragmentBody === 'string'
         ? properties.shaderFragmentBody
         : '';
+    const palette = properties.shaderUsePresetPalette !== false
+        ? MATERIAL_SURFACE_SHADER_PRESETS[preset]?.palette : null;
     return {
         mode,
         preset,
         authoredCustomBody,
         customBody: allowCustomShaders ? authoredCustomBody : '',
         customBlocked: !allowCustomShaders && authoredCustomBody.trim().length > 0,
-        intensity: finiteNumber(properties.shaderIntensity, 1, 0, 4)
+        intensity: finiteNumber(properties.shaderIntensity, 1, 0, 4),
+        scale: finiteNumber(properties.shaderScale, 1, 0.1, 20),
+        mapping: properties.shaderMapping === 'world' ? 2
+            : properties.shaderMapping === 'object' ? 0
+                : properties.shaderMapping === 'sized' || Object.hasOwn(NATURAL_SURFACE_PRESETS, preset) ? 1 : 0,
+        speed: finiteNumber(properties.shaderSpeed, 1, 0, 4),
+        rotation: THREE.MathUtils.degToRad(finiteNumber(properties.shaderRotation, 0, 0, 360)),
+        relief: finiteNumber(properties.shaderRelief, 0.4, 0, 1),
+        colorA: palette?.[0] || splitSerializedColor(properties.shaderColorA, '#18c7ff').rgb,
+        colorB: palette?.[1] || splitSerializedColor(properties.shaderColorB, '#8b5cf6').rgb
     };
 }
 
@@ -147,7 +171,7 @@ function shaderKeyMaterial(inherited, preset, body) {
     // The authored source is bounded to 4 KiB. Keeping the complete tuple in
     // an unambiguous JSON encoding avoids hash collisions both when deciding
     // whether to replace hooks and in Three's program cache.
-    return JSON.stringify(['grid-material-surface-v2', inherited, preset, body]);
+    return JSON.stringify(['grid-material-surface-v7', inherited, preset, body]);
 }
 
 function injectBeforeMain(source, declarations) {
@@ -156,27 +180,76 @@ function injectBeforeMain(source, declarations) {
     return `${source.slice(0, match.index)}${declarations}\n${source.slice(match.index)}`;
 }
 
-function injectSurfaceShader(shader, body) {
+function injectSurfaceShader(shader, body, preset) {
     const projectAnchor = '#include <project_vertex>';
     const opaqueAnchor = '#include <opaque_fragment>';
     if (!shader?.vertexShader?.includes(projectAnchor)
         || !shader?.fragmentShader?.includes(opaqueAnchor)) return false;
 
+    const surfaceBody = preset?.surfaceBody || '';
+    const normalAnchor = '#include <normal_fragment_maps>';
+    const litSurface = surfaceBody && shader.fragmentShader.includes(normalAnchor);
     const vertexShader = injectBeforeMain(shader.vertexShader, GRID_VERTEX_DECLARATIONS);
-    const fragmentShader = injectBeforeMain(shader.fragmentShader, GRID_FRAGMENT_DECLARATIONS);
+    const fragmentShader = injectBeforeMain(shader.fragmentShader,
+        GRID_FRAGMENT_DECLARATIONS + (surfaceBody ? NATURAL_SURFACE_GLSL : ''));
     if (!vertexShader || !fragmentShader) return false;
 
     shader.vertexShader = vertexShader.replace(projectAnchor, `
 vGridMaterialLocalPosition = transformed;
+vec4 gridMappedPosition = vec4(transformed, 1.0);
+#ifdef USE_BATCHING
+    gridMappedPosition = batchingMatrix * gridMappedPosition;
+#endif
+#ifdef USE_INSTANCING
+    gridMappedPosition = instanceMatrix * gridMappedPosition;
+#endif
+vGridMaterialWorldPosition = (modelMatrix * gridMappedPosition).xyz;
+vGridMaterialSizedPosition = gridMappedPosition.xyz * vec3(
+    length(modelMatrix[0].xyz), length(modelMatrix[1].xyz), length(modelMatrix[2].xyz));
 vGridMaterialUv = uv;
 ${projectAnchor}`);
+    const coordinates = `
+    mat2 gridTurn = mat2(cos(gridRotation), -sin(gridRotation), sin(gridRotation), cos(gridRotation));
+    vec3 gridPosition = gridMapping > 1.5 ? vGridMaterialWorldPosition
+        : gridMapping > 0.5 ? vGridMaterialSizedPosition : vGridMaterialLocalPosition;
+    vec3 gridLocalPosition = gridPosition * gridScale;
+    gridLocalPosition.xz = gridTurn * gridLocalPosition.xz;
+    vec2 gridUv = gridTurn * (vGridMaterialUv - 0.5) + 0.5;
+    if (gridMapping > 0.5) {
+        // Planar boards follow each flat face, with dimensions measured in scene units.
+        vec3 gridFace = abs(cross(dFdx(gridPosition), dFdy(gridPosition)));
+        vec2 gridPlane = gridFace.y >= max(gridFace.x, gridFace.z) ? gridPosition.xz
+            : gridFace.x > gridFace.z ? gridPosition.zy : gridPosition.xy;
+        gridUv = gridTurn * gridPlane;
+    }`;
     shader.fragmentShader = fragmentShader.replace(opaqueAnchor, `
 {
-    vec3 gridLocalPosition = vGridMaterialLocalPosition;
-    vec2 gridUv = vGridMaterialUv;
+${coordinates}
+${surfaceBody && !litSurface ? `
+    vec3 gridSurfaceColor = vec3(1.0);
+    float gridSurfaceHeight = 0.0;
+    vec3 gridSurfaceGradient = vec3(0.0);
+${surfaceBody}
+    outgoingLight *= mix(vec3(1.0), gridSurfaceColor, clamp(gridIntensity, 0.0, 1.0));` : ''}
+${litSurface ? preset?.lightingBody || '' : ''}
 ${body || ''}
 }
 ${opaqueAnchor}`);
+    if (litSurface) shader.fragmentShader = shader.fragmentShader.replace(normalAnchor, `${normalAnchor}
+{
+${coordinates}
+    vec3 gridSurfaceColor = vec3(1.0);
+    float gridSurfaceHeight = 0.0;
+    vec3 gridSurfaceGradient = vec3(0.0);
+${surfaceBody}
+    float gridBlend = clamp(gridIntensity, 0.0, 1.0);
+    diffuseColor.rgb *= mix(vec3(1.0), gridSurfaceColor, gridBlend);
+${preset.analyticGradient ? `
+    vec2 gridScreenGradient = vec2(dot(gridSurfaceGradient, dFdx(gridLocalPosition)),
+        dot(gridSurfaceGradient, dFdy(gridLocalPosition)));
+    normal = gridNaturalNormalGradient(-vViewPosition, normal, gridScreenGradient, gridRelief * gridBlend);` : `
+    normal = gridNaturalNormal(-vViewPosition, normal, gridSurfaceHeight, gridRelief * gridBlend);`}
+}`);
     return true;
 }
 
@@ -263,7 +336,9 @@ export class MaterialSurfaceComponentRuntime {
     async update() {
         await this._refreshCustomShaderPermission();
         if (this.destroyed) return false;
-        this._reconcileMaterials(true);
+        // Reconciliation detects shader/structural changes itself. Uniform-only
+        // edits must retain the program and compiled uniform handles.
+        this._reconcileMaterials(false);
         this._setRuntimeStatus();
         return await this._syncConfiguredTextures();
     }
@@ -419,7 +494,9 @@ export class MaterialSurfaceComponentRuntime {
 
         const presetBody = MATERIAL_SURFACE_SHADER_PRESETS[config.preset]?.body || '';
         const body = `${presetBody}\n${config.customBody}`;
-        const shaderKey = shaderKeyMaterial('', config.preset, body);
+        const preset = MATERIAL_SURFACE_SHADER_PRESETS[config.preset];
+        const cacheBody = `${preset?.surfaceBody || ''}\n${preset?.lightingBody || ''}\n${body}`;
+        const shaderKey = shaderKeyMaterial('', config.preset, cacheBody);
         if (state.appliedKey === shaderKey
             && state.baseHook === baseHook
             && state.baseCacheKey === baseCacheKey
@@ -433,18 +510,25 @@ export class MaterialSurfaceComponentRuntime {
         const runtime = this;
         override.onBeforeCompile = function onBeforeGridMaterialSurfaceCompile(shader, renderer) {
             baseHook?.call(this, shader, renderer);
-            if (!injectSurfaceShader(shader, body)) {
+            if (!injectSurfaceShader(shader, body, preset)) {
                 console.warn(
                     '[Material / Surface] The authored material does not expose the standard opaque shader hooks'
                 );
                 return;
             }
-            shader.uniforms.gridTime = { value: runtime.shaderTime };
-            shader.uniforms.gridDeltaTime = { value: runtime.shaderDeltaTime };
-            shader.uniforms.gridIntensity = { value: shaderConfiguration(
+            const current = shaderConfiguration(
                 runtime.context.getComponent()?.properties || {},
                 runtime.allowCustomShaders
-            ).intensity };
+            );
+            shader.uniforms.gridTime = { value: runtime.shaderTime * current.speed };
+            shader.uniforms.gridDeltaTime = { value: runtime.shaderDeltaTime * current.speed };
+            shader.uniforms.gridIntensity = { value: current.intensity };
+            shader.uniforms.gridScale = { value: current.scale };
+            shader.uniforms.gridMapping = { value: current.mapping };
+            shader.uniforms.gridRotation = { value: current.rotation };
+            shader.uniforms.gridRelief = { value: current.relief };
+            shader.uniforms.gridColorA = { value: new THREE.Color(current.colorA) };
+            shader.uniforms.gridColorB = { value: new THREE.Color(current.colorB) };
             state.uniformSets.add(shader.uniforms);
         };
         override.customProgramCacheKey = function gridMaterialSurfaceProgramCacheKey() {
@@ -458,7 +542,7 @@ export class MaterialSurfaceComponentRuntime {
                 // A third-party cache-key hook should not prevent GRID from
                 // assigning a deterministic key to this shader variant.
             }
-            return shaderKeyMaterial(inherited, config.preset, body);
+            return shaderKeyMaterial(inherited, config.preset, cacheBody);
         };
         state.installedHook = override.onBeforeCompile;
         state.installedCacheKey = override.customProgramCacheKey;
@@ -473,9 +557,15 @@ export class MaterialSurfaceComponentRuntime {
         for (const record of this.records.values()) {
             for (const state of record.shaderStates || []) {
                 for (const uniforms of state.uniformSets || []) {
-                    if (uniforms.gridTime) uniforms.gridTime.value = this.shaderTime;
-                    if (uniforms.gridDeltaTime) uniforms.gridDeltaTime.value = this.shaderDeltaTime;
+                    if (uniforms.gridTime) uniforms.gridTime.value = this.shaderTime * config.speed;
+                    if (uniforms.gridDeltaTime) uniforms.gridDeltaTime.value = this.shaderDeltaTime * config.speed;
                     if (uniforms.gridIntensity) uniforms.gridIntensity.value = config.intensity;
+                    if (uniforms.gridScale) uniforms.gridScale.value = config.scale;
+                    if (uniforms.gridMapping) uniforms.gridMapping.value = config.mapping;
+                    if (uniforms.gridRotation) uniforms.gridRotation.value = config.rotation;
+                    if (uniforms.gridRelief) uniforms.gridRelief.value = config.relief;
+                    if (uniforms.gridColorA) uniforms.gridColorA.value.set(config.colorA);
+                    if (uniforms.gridColorB) uniforms.gridColorB.value.set(config.colorB);
                 }
             }
         }
@@ -653,7 +743,8 @@ export class MaterialSurfaceComponentRuntime {
         record.overrides.forEach((override, index) => {
             const original = record.originals[index];
             if (!original) return;
-            if (force || record.versions[index] !== original.version) {
+            const resynced = force || record.versions[index] !== original.version;
+            if (resynced) {
                 override.copy(original);
                 override[MATERIAL_SURFACE_ORIGINAL] = original;
                 record.versions[index] = original.version;
@@ -663,6 +754,7 @@ export class MaterialSurfaceComponentRuntime {
             // material exactly, including any shader hook the source installed.
             const targeted = targetsThisMesh && (!selectedIndices || selectedIndices.has(index));
             if (!targeted) {
+                const wasTargeted = record.targeted[index];
                 // A slot that was being overridden until this pass has to be
                 // resynced, or it keeps whatever was last written to it. The
                 // copy() above only runs on a forced rebuild or an authored
@@ -674,9 +766,9 @@ export class MaterialSurfaceComponentRuntime {
                     record.versions[index] = original.version;
                     record.targeted[index] = false;
                 }
-                this._syncShaderHook(
+                const shaderChanged = this._syncShaderHook(
                     override, original, record.shaderStates?.[index], shaderConfiguration({}, false));
-                override.needsUpdate = true;
+                if (resynced || wasTargeted || shaderChanged) override.needsUpdate = true;
                 return;
             }
             record.targeted[index] = true;
@@ -812,7 +904,7 @@ export class MaterialSurfaceComponentRuntime {
             override.side = nextSide;
             override.visible = original.visible;
             if (nextWireframe !== undefined) override.wireframe = nextWireframe;
-            if (force || structuralChange || mapsChanged || shaderChanged) override.needsUpdate = true;
+            if (resynced || structuralChange || mapsChanged || shaderChanged) override.needsUpdate = true;
         });
     }
 
@@ -865,7 +957,7 @@ export function createMaterialSurfaceComponentDefinition() {
         type: 'material-surface',
         version: 3,
         displayName: 'Material / Surface',
-        description: 'Non-destructively restyles this object, targets individual material slots, and can add a bounded PBR-preserving surface shader.',
+        description: 'Restyles material slots with PBR controls and built-in, asset-free procedural surfaces, or optional custom shaders.',
         category: 'Appearance',
         targets: ['object'],
         runtimeScope: 'visible',
@@ -902,10 +994,109 @@ export function createMaterialSurfaceComponentDefinition() {
             syncTime: true,
             shaderPreset: 'hologram',
             shaderIntensity: 1,
+            shaderScale: 1,
+            shaderMapping: 'auto',
+            shaderSpeed: 1,
+            shaderRotation: 0,
+            shaderRelief: 0.4,
+            shaderUsePresetPalette: true,
+            shaderColorA: '#18c7ff',
+            shaderColorB: '#8b5cf6',
             shaderFragmentBody: ''
         },
         propertySchema: {
             materialSlots: MATERIAL_SLOTS_FIELD,
+            mode: {
+                type: 'enum', label: 'Material mode',
+                options: [
+                    { value: 'standard', label: 'Standard surface' },
+                    { value: 'surface-shader', label: 'Surface shader' }
+                ],
+                description: 'Surface shaders modify the lit result while preserving authored PBR maps, tone mapping, and fog.'
+            },
+            syncTime: {
+                type: 'boolean',
+                label: 'Synchronize shader time',
+                description: 'Resolve procedural material time from the shared network clock.',
+                visibleWhen: { property: 'mode', equals: 'surface-shader' }
+            },
+            shaderPreset: {
+                type: 'enum', label: 'Shader preset',
+                options: Object.entries(MATERIAL_SURFACE_SHADER_PRESETS).map(([value, preset]) => ({
+                    value,
+                    label: preset.label
+                })),
+                visibleWhen: { property: 'mode', equals: 'surface-shader' }
+            },
+            shaderIntensity: {
+                type: 'number', label: 'Shader intensity', min: 0, max: 4, step: 0.05,
+                visibleWhen: { property: 'mode', equals: 'surface-shader' }
+            },
+            shaderMapping: {
+                type: 'enum', label: 'Pattern coordinates',
+                options: [
+                    { value: 'auto', label: 'Automatic (natural materials keep size)' },
+                    { value: 'sized', label: 'Object aligned, constant size' },
+                    { value: 'world', label: 'World aligned, seamless across objects' },
+                    { value: 'object', label: 'Stretch with object (legacy)' }
+                ],
+                description: 'Constant size follows the object while keeping pattern density when resized. World aligned shares coordinates across adjacent objects; moving objects move through the pattern. Floorboards project onto flat faces.',
+                visibleWhen: { property: 'mode', equals: 'surface-shader' }
+            },
+            shaderScale: {
+                type: 'number', label: 'Pattern scale', min: 0.1, max: 20, step: 0.1,
+                description: 'Higher values repeat the pattern more densely. Constant-size and world coordinates measure density in scene units.',
+                visibleWhen: { property: 'mode', equals: 'surface-shader' }
+            },
+            shaderSpeed: {
+                type: 'number', label: 'Animation speed', min: 0, max: 4, step: 0.05,
+                description: 'Time multiplier. Zero shows a stationary pattern at its initial phase. Marble uses slow drift; set zero for stone.',
+                visibleWhen: { property: 'mode', equals: 'surface-shader' }
+            },
+            shaderRotation: {
+                type: 'number', label: 'Pattern direction °', min: 0, max: 360, step: 1,
+                description: 'Turns the pattern across the local X/Z plane or UVs. Use to align wood grain and floorboards.',
+                visibleWhen: { property: 'mode', equals: 'surface-shader' }
+            },
+            shaderRelief: {
+                type: 'number', label: 'Surface relief', min: 0, max: 1, step: 0.05,
+                description: 'Bump shading for natural surfaces. Zero keeps color variation without relief; geometry and collision stay unchanged.',
+                visibleWhen: { allOf: [
+                    { property: 'mode', equals: 'surface-shader' },
+                    { property: 'shaderPreset', oneOf: Object.keys(NATURAL_SURFACE_PRESETS) }
+                ] }
+            },
+            shaderUsePresetPalette: {
+                type: 'boolean', label: 'Use natural colors',
+                description: 'Uses the selected natural material’s palette. Turn off to choose your own two colors. Use low roughness for water, high roughness for soil and grass.',
+                visibleWhen: { allOf: [
+                    { property: 'mode', equals: 'surface-shader' },
+                    { property: 'shaderPreset', oneOf: Object.keys(NATURAL_SURFACE_PRESETS) }
+                ] }
+            },
+            shaderColorA: {
+                type: 'color', alpha: false, label: 'Pattern base color',
+                description: 'A white base material keeps the pattern palette clear.',
+                visibleWhen: { allOf: [
+                    { property: 'mode', equals: 'surface-shader' },
+                    { property: 'shaderPreset', oneOf: Object.keys(PROCEDURAL_SURFACE_PRESETS) },
+                    { anyOf: [
+                        { property: 'shaderPreset', oneOf: Object.keys(PROCEDURAL_SURFACE_PRESETS).filter(key => !NATURAL_SURFACE_PRESETS[key]) },
+                        { property: 'shaderUsePresetPalette', equals: false }
+                    ] }
+                ] }
+            },
+            shaderColorB: {
+                type: 'color', alpha: false, label: 'Pattern accent color',
+                visibleWhen: { allOf: [
+                    { property: 'mode', equals: 'surface-shader' },
+                    { property: 'shaderPreset', oneOf: Object.keys(PROCEDURAL_SURFACE_PRESETS) },
+                    { anyOf: [
+                        { property: 'shaderPreset', oneOf: Object.keys(PROCEDURAL_SURFACE_PRESETS).filter(key => !NATURAL_SURFACE_PRESETS[key]) },
+                        { property: 'shaderUsePresetPalette', equals: false }
+                    ] }
+                ] }
+            },
             overrideBaseColor: {
                 type: 'boolean', label: 'Replace base color',
                 description: 'Set an absolute color instead of multiplying the authored one. Needed to express a glTF base color.'
@@ -991,31 +1182,6 @@ export function createMaterialSurfaceComponentDefinition() {
             alphaCutoff: {
                 type: 'number', label: 'Alpha cutoff', min: 0, max: 1, step: 0.01,
                 visibleWhen: { property: 'transparencyMode', equals: 'cutout' }
-            },
-            mode: {
-                type: 'enum', label: 'Material mode',
-                options: [
-                    { value: 'standard', label: 'Standard surface' },
-                    { value: 'surface-shader', label: 'Surface shader' }
-                ],
-                description: 'Surface shaders modify the lit result while preserving authored PBR maps, tone mapping, and fog.'
-            },
-            syncTime: {
-                type: 'boolean',
-                label: 'Synchronize shader time',
-                description: 'Resolve procedural material time from the shared network clock.'
-            },
-            shaderPreset: {
-                type: 'enum', label: 'Shader preset',
-                options: Object.entries(MATERIAL_SURFACE_SHADER_PRESETS).map(([value, preset]) => ({
-                    value,
-                    label: preset.label
-                })),
-                visibleWhen: { property: 'mode', equals: 'surface-shader' }
-            },
-            shaderIntensity: {
-                type: 'number', label: 'Shader intensity', min: 0, max: 4, step: 0.05,
-                visibleWhen: { property: 'mode', equals: 'surface-shader' }
             },
             shaderFragmentBody: {
                 type: 'string', label: 'Custom fragment statements',

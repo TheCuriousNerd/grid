@@ -11,6 +11,8 @@ import {
 } from './CodexAppServerAdapter.js';
 import { MockAgentAdapter } from './MockAgentAdapter.js';
 import { DelegationBridge } from './DelegationBridge.js';
+// Pure reducer exported by the self-contained client entry (no DOM on import).
+import { createChatHistory, appendChatHistory } from '../index.js';
 
 const AGENT_PATH = '/api/addons/ai-dev';
 const MAX_SESSIONS = 16;
@@ -897,7 +899,8 @@ export class AgentHost {
             model: typeof value.model === 'string' ? value.model.slice(0, 160) : null,
             effort: typeof value.effort === 'string' ? value.effort.slice(0, 40) : null,
             createdAt: Number.isFinite(value.createdAt) ? value.createdAt : Date.now(),
-            events: boundedEvents
+            events: boundedEvents,
+            chatHistory: createChatHistory(value.chatHistory?.events || events, value.chatHistory?.truncated === true)
         };
     }
 
@@ -909,7 +912,8 @@ export class AgentHost {
             model: thread.model || null,
             effort: thread.effort || null,
             createdAt: thread.createdAt || Date.now(),
-            events: thread.events || []
+            events: thread.events || [],
+            chatHistory: thread.chatHistory || createChatHistory(thread.events || [])
         };
     }
 
@@ -1001,6 +1005,7 @@ export class AgentHost {
                     controllerSocket,
                     spaceToolCallsByTurn: new Map(),
                     events,
+                    chatHistory: saved.chatHistory || createChatHistory(events),
                     eventBytes: events.reduce((total, event) =>
                         total + Buffer.byteLength(JSON.stringify(event), 'utf8'), 0),
                     turnTimeout: null,
@@ -1340,10 +1345,11 @@ export class AgentHost {
         });
         for (const threadId of session.threads) {
             const thread = this.threads.get(threadId);
-            if (thread?.events?.length) {
+            if (thread?.chatHistory?.events?.length || thread?.events?.length) {
                 this._send(ws, {
                     type: 'thread/snapshot',
-                    payload: { threadId, events: thread.events }
+                    payload: { threadId, events: thread.chatHistory?.events || thread.events,
+                        historyTruncated: thread.chatHistory?.truncated === true }
                 });
             }
         }
@@ -1725,6 +1731,7 @@ export class AgentHost {
                 controllerSocket,
                 spaceToolCallsByTurn: new Map(),
                 events: [],
+                chatHistory: createChatHistory(),
                 eventBytes: 0,
                 turnTimeout: null,
                 createdAt: Date.now()
@@ -2042,14 +2049,14 @@ export class AgentHost {
         clearTimeout(pending.timer);
         const success = payload.success === true;
         const safeResult = success
-            ? boundedJson(payload.result ?? {}, MAX_SPACE_TOOL_RESULT_BYTES)
+            ? boundedJson(payload.result ?? {}, pending.tool === 'grid_capture_scene' ? 800_000 : MAX_SPACE_TOOL_RESULT_BYTES)
             : {
                 error: boundedText(
                     typeof payload.error === 'string' ? payload.error : 'Grid could not complete the action',
                     4_000
                 )
             };
-        this._respondSpaceToolUpstream(pending.upstreamId, success, safeResult);
+        this._respondSpaceToolUpstream(pending.upstreamId, success, safeResult, pending.tool);
         if (success) {
             this._appendEvent(this.threads.get(pending.threadId), {
                 kind: 'space-action',
@@ -2642,14 +2649,15 @@ export class AgentHost {
         const turnId = request.params?.turnId || thread.activeTurnId || 'unknown';
         const used = thread.spaceToolCallsByTurn?.get(turnId) || 0;
         const maxActions = normalizeAiDevLimits(session.limits).maxSpaceActionsPerTurn;
-        if (used >= maxActions) {
+        const cost = tool === 'grid_create_batch' && Array.isArray(args.objects) ? Math.max(1, args.objects.length) : 1;
+        if (used + cost > maxActions) {
             this._respondSpaceToolUpstream(request.id, false, {
                 error: `Grid stopped this turn after ${maxActions} world actions`
             });
             return;
         }
         if (!thread.spaceToolCallsByTurn) thread.spaceToolCallsByTurn = new Map();
-        thread.spaceToolCallsByTurn.set(turnId, used + 1);
+        thread.spaceToolCallsByTurn.set(turnId, used + cost);
 
         const publicId = crypto.randomUUID();
         const pending = {
@@ -2683,7 +2691,21 @@ export class AgentHost {
         });
     }
 
-    _respondSpaceToolUpstream(upstreamId, success, value) {
+    _respondSpaceToolUpstream(upstreamId, success, value, tool = null) {
+        if (success && tool === 'grid_capture_scene') {
+            const data = value?.data;
+            if (value?.mimeType !== 'image/jpeg' || value?.scope !== '3d-scene-only' ||
+                typeof data !== 'string' || data.length > 750_000 || !/^[A-Za-z0-9+/]+={0,2}$/.test(data) ||
+                !Buffer.from(data, 'base64').subarray(0, 3).equals(Buffer.from([255, 216, 255]))) {
+                return this._respondSpaceToolUpstream(upstreamId, false, { error: 'Invalid scene capture' });
+            }
+            const { data: _, ...metadata } = value;
+            this.adapter?.respond(upstreamId, { success: true, contentItems: [
+                { type: 'inputText', text: JSON.stringify(metadata) },
+                { type: 'inputImage', imageUrl: `data:image/jpeg;base64,${data}` }
+            ] });
+            return;
+        }
         const safeValue = boundedJson(value, MAX_SPACE_TOOL_RESULT_BYTES) || {};
         this.adapter?.respond(upstreamId, {
             contentItems: [{
@@ -2780,6 +2802,8 @@ export class AgentHost {
             sequence: this.nextSequence++,
             at: Date.now()
         };
+        thread.chatHistory ||= createChatHistory(thread.events || []);
+        appendChatHistory(thread.chatHistory, entry);
         const bytes = Buffer.byteLength(JSON.stringify(entry), 'utf8');
         thread.events.push(entry);
         thread.eventBytes += bytes;

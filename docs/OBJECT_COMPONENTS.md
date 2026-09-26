@@ -755,6 +755,72 @@ the source's fade-in; a later shared play edge still applies the authored fade.
 
 ### Space Lighting
 
+Select **Sky → Procedural atmosphere** to generate a seamless linear-HDR sky
+without an asset. Its visible sun follows the existing directional light (the
+opposite of the ray-travel vector). Sun height blends daylight, sunset and night;
+haze, brightness, cloud coverage/detail and sun diameter are editable. Enable
+**Sky reflections and ambient light** to also use it as the PBR environment.
+Ambient hemisphere intensity/color remain independently editable. Clouds are
+static procedural coverage, not simulated weather or volumetric clouds; direct
+sun intensity remains authored separately from sky brightness. The GPU-generated HDR panorama is cached until its sky settings change. While
+cycling, the sky updates at up to 30 Hz and a smaller PBR lighting panorama is
+refreshed once per second to bound reflection-filtering cost.
+
+Select **Sun position → Time of day** for a 0–24 hour slider (6 sunrise,
+12 noon, 18 sunset). **Animate day / night** advances from that starting time;
+**Full day length (minutes)** controls the complete 24-hour loop. The sun path
+can rotate around the horizon. Direct sunlight fades out below the horizon and
+ambient fill falls to a small night floor. The sky adds twilight, a moon and
+stars. The layer owner publishes a timestamped sky-clock baseline at 2 Hz. Visitors
+extrapolate using Grid's shared network clock, including late join and reconnect;
+backgrounded owners publish the age of their last presented phase. Authored
+clock edits reset the baseline and stale configurations are rejected. Existing
+replication authority and provenance rules apply. Restored runtime baselines
+preserve phase where available; a fresh owner runtime starts at the authored
+time. Plaza has no fixed owner and retains local playback. Manual sun direction
+remains available in Manual mode.
+
+The moon has its own synodic cycle (default 29.53 game days), starting lunar age,
+orbit inclination, ascending-node rotation, angular diameter, and visibility.
+Its changing elongation shifts moonrise relative to sunrise. Illumination comes
+from the relative sun/moon directions, producing crescent, quarter, gibbous and
+full phases; the moon can be visible in daylight. The perspective sky shades the
+moon at screen resolution, with procedural maria, crater relief, and a curved
+terminator. Its texture frame follows the orbit continuously through the zenith.
+Sun and moon discs fade per pixel through the same below-horizon band as the
+atmosphere, rather than being clipped at the geometric horizon.
+Sun and moon diameter sliders cover the common range up to 5 degrees; number
+fields accept up to 179 degrees for oversized skies. No image assets are required.
+
+**Simulate eclipses** enables disc-overlap solar eclipses (partial, total, or
+annular), a corona near totality, and matching sunlight/ambient dimming. Near
+full moon, an Earth-shadow approximation adds a soft penumbra and reddish umbra.
+Starting day of year and year length move the lunar node alignment through
+eclipse seasons. These effects use the shared sky clock and authored angular
+diameters. This is an artistic orbital model with an approximate Earth shadow,
+not a date/location astronomical ephemeris.
+
+The procedural atmosphere supplies a separate cool directional moon light.
+**Moon shadows** enables a separate lunar shadow map, respecting the viewer
+shadow quality setting. Shadow contrast fades with the available moonlight,
+including on the ground shadow catcher. **Full moon light intensity** is scaled by illuminated phase, horizon visibility,
+and lunar eclipse shadow. **Night visibility floor** supplies faint indirect
+fill and sky-reflection radiance even at new moon; set it to zero for darker
+nights. These are artistic exposure controls rather than physical illuminance.
+Cloud coverage reduces direct sun/moon light and ambient fill according to
+**Cloud light attenuation**. The moving cloud field also occludes the visible
+sun and samples density toward the sun and moon to reduce their direct light.
+Opaque clouds fully hide the sun disc. This does not project spatially varying
+cloud shadows onto the ground. **Animate clouds**, **Cloud speed**, and **Cloud wind
+direction** move the cloud field using the shared clock, including with the
+day/night cycle paused.
+
+An enabled Space Skybox, including its fallback color, takes precedence. Disable
+that component to show the atmosphere; its media and settings are retained.
+Turning off/removing Space Lighting releases its generated texture, and stale
+runtime cleanup cannot remove a replacement sky. Existing spaces default to
+**Background / authored skybox** so this feature does not replace saved looks.
+
 The `space-lighting` component is the space's world-lighting panel. Its ambient
 sky and ground colors provide orientation-aware fill, while its directional sun
 illuminates the whole space from one authorable yaw/pitch direction. Ambient
