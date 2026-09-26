@@ -34,7 +34,9 @@ export const PROCEDURAL_SKY_GLSL = `
                 float detail=1.-smoothstep(.009,.035,footprint);
                 float eps=.002;
                 vec2 slope=vec2(lunarRelief((uv+vec2(eps,0))*15.)-h,
-                    lunarRelief((uv+vec2(0,eps))*15.)-h)/eps;
+                    lunarRelief((uv+vec2(0,eps))*15.)-h);
+                // Normalize both finite differences by the sample spacing.
+                slope /= eps;
                 vec3 perturbed=normalize(n-(right*slope.x+up*slope.y)*.015*detail);
                 float incidence=max(dot(perturbed,sun),0.);
                 // Lunar diffuse response keeps the full moon from looking like a smooth ball.

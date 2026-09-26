@@ -2,6 +2,8 @@ import * as THREE from 'three';
 import { PROCEDURAL_SKY_GLSL } from '../../scene/ProceduralSkyShader.js';
 import { resolveMoon } from './skyTime.js';
 
+// Three r180 WebGLRenderer requires WebGL2 (WebGL1 was removed in r163).
+// ShaderMaterial is translated to GLSL ES 3.00, including uint/bitwise cloud noise.
 // GPU-generated HDR panorama. Kept live to bypass Three's cached background
 // cubemap, while environment prefilter updates are explicitly throttled.
 export class ProceduralSkyGenerator {
