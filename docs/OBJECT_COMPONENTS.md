@@ -760,8 +760,7 @@ without an asset. Its visible sun follows the existing directional light (the
 opposite of the ray-travel vector). Sun height blends daylight, sunset and night;
 haze, brightness, cloud coverage/detail and sun diameter are editable. Enable
 **Sky reflections and ambient light** to also use it as the PBR environment.
-Ambient hemisphere intensity/color remain independently editable. Clouds are
-static procedural coverage, not simulated weather or volumetric clouds; direct
+Ambient hemisphere intensity/color remain independently editable. Clouds use an animated procedural volume approximation; direct
 sun intensity remains authored separately from sky brightness. The GPU-generated HDR panorama is cached until its sky settings change. While
 cycling, the sky updates at up to 30 Hz and a smaller PBR lighting panorama is
 refreshed once per second to bound reflection-filtering cost.
@@ -810,10 +809,22 @@ nights. These are artistic exposure controls rather than physical illuminance.
 Cloud coverage reduces direct sun/moon light and ambient fill according to
 **Cloud light attenuation**. The moving cloud field also occludes the visible
 sun and samples density toward the sun and moon to reduce their direct light.
-Opaque clouds fully hide the sun disc. This does not project spatially varying
+Cloud optical thickness controls exponential absorption through a bounded,
+three-sample procedural cloud volume. Sun and phase/eclipsed moon lighting use
+light-facing density probes for self-shading and forward-scattered edge light;
+Cloud backlighting adjusts its strength. The same optical-depth calculation
+attenuates direct scene lights. Dense clouds hide the HDR celestial discs.
+This is a lightweight sky-volume approximation, not a weather simulation or a
+camera-traversable cloud volume. This does not project spatially varying
 cloud shadows onto the ground. **Animate clouds**, **Cloud speed**, and **Cloud wind
 direction** move the cloud field using the shared clock, including with the
-day/night cycle paused.
+day/night cycle paused. **Cloud evolution speed** changes the relative motion of
+noise octaves so formations billow and dissolve independently of wind. It defaults
+to 0.015 per real second; zero keeps fixed shapes. Turning off **Animate clouds**
+stops both wind and evolution. Evolution, visible absorption, and direct-light
+occlusion all sample the same field at the shared clock position, including when
+wind speed and day/night cycling are zero. Editing animation settings restarts
+the shared preview clock.
 
 An enabled Space Skybox, including its fallback color, takes precedence. Disable
 that component to show the atmosphere; its media and settings are retained.
