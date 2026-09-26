@@ -73,6 +73,11 @@ layers, access file bytes, or call arbitrary Grid methods.
 
 ## Conversation options
 
+New replies follow the bottom while you are reading the latest messages.
+Scrolling up pauses following and reveals **Jump to bottom**. Each thread keeps
+its reading position while you switch conversations. **Load earlier messages**
+reveals more retained history without moving the message you are reading.
+
 The main surface is intentionally just the thread. **Options** contains the
 less-frequent controls:
 
@@ -157,6 +162,14 @@ Grid/server restart it resumes each thread by Codex thread id with the same
 restricted permission profile and current workspace roots. Reloading,
 unloading, uninstalling, or reinstalling `ext.ai-dev` does not delete this
 state or the profile's private workspace.
+
+Conversation retention is separate from the short raw event log used by MCP
+progress cursors. Adjacent streamed text chunks are combined before storage;
+each thread retains up to 5,000 records or 8 MiB. If that limit is reached, the
+chat explicitly marks the omitted earlier history. Text discarded by an older
+build's 500-event limit cannot be recovered from that local replay file.
+The browser regression at `/test/fixtures/ai-dev-chat.html` (Vite) exercises
+streaming, paging, message identity, and scroll restoration with synthetic data.
 
 To return AI Dev to factory settings for the active Grid profile, open
 Cyberdeck → Modules, right-click `ext.ai-dev`, and choose **Clear related
@@ -358,3 +371,107 @@ For release validation, reload `ext.ai-dev` twice and reload `core.ui`,
 formatting, an observe/create/transform/interact sequence, undo/redo,
 persistence, and two-profile privacy. In Electron, confirm the same flow on the
 packaged HTTP path.
+
+## Scene authoring (0.7.0)
+
+DEV can create complete layouts with `grid_create_batch`: up to 32 primitives,
+validated before placement, with rollback and one undo entry. Each object counts
+against the per-turn world-action limit. Both batch and single creation accept
+rotation (radians), defaulting to zero rather than facing the camera. Tori also
+accept `torusRadius` and `torusTube`, so thin orbital rings need only one object.
+
+`grid_set_presentation` edits color, opacity, wireframe, bobbing, and per-axis
+rotation with a bounded speed in degrees per second. `grid_configure_component`
+creates or edits a bounded `material-surface` or point/spot `light` component.
+Material controls include tint, emission, roughness, metalness, and opacity.
+A `toggleLabel` adds an owner-only interaction that toggles that component on the
+same object. Component edits use revision-checked transactions and undo; no
+arbitrary scripts, asset URLs, or cross-object action targets are accepted.
+Inspection includes authored appearance, motion, torus dimensions, and a bounded
+allowlist of light/material properties, never full component records.
+
+`grid_frame_entities` frames up to 64 visible active objects using the local
+perspective navigation camera; it refuses XR, orthographic, and cinematic views.
+`grid_capture_scene` returns a native image to the embedded Codex agent, using
+the same scene-only capture boundary as MCP screenshots. Frame and capture to
+verify appearance; `visible: true` alone does not establish camera visibility.
+
+`grid_save_space` creates a new named active-layer snapshot in **Space Map →
+Saves**, without overwriting existing saves. `grid_export_space` starts a local
+download of a named save. These tools return IDs, names and sizes only: snapshot
+bytes, private window records and file contents are never sent to the agent.
+They do not publish or upload the scene.
+
+### Asset-free procedural materials
+
+Use `grid_configure_component` with `type: "material-surface"` and
+`mode: "surface-shader"`. Built-in presets include `marble`, `contours`,
+`energy-grid`, and `plasma`, plus `hologram`, `pulse`, `scanlines`, `iridescent`,
+and `posterize`. The four new presets use `shaderColorA` / `shaderColorB` for
+their palette. `shaderScale` (0.1–20) controls pattern density, `shaderSpeed`
+(0–4) multiplies animation time, and `shaderIntensity` blends the effect.
+Use speed zero for stationary stone. Palette and motion edits update uniforms
+without rebuilding the shader. These built-in programs need no asset downloads
+and work with Custom shaders disabled; AI Dev cannot submit custom GLSL.
+
+Example properties for a warm stone surface:
+
+```json
+{
+  "mode": "surface-shader", "shaderPreset": "marble",
+  "tint": "#ffffff", "roughness": 0.65,
+  "shaderColorA": "#eadfc9", "shaderColorB": "#332a23",
+  "shaderScale": 1.2, "shaderSpeed": 0, "shaderIntensity": 1
+}
+```
+
+The same controls appear in **Material / Surface → Surface shader**. Marble,
+contours, and plasma use object-space coordinates; Energy grid uses mesh UVs.
+These are surface color/light effects, not displacement or a replacement for
+scene lighting. Bright patterns do not illuminate nearby objects; add a light
+component when that is needed. Frame and capture the result to verify it.
+
+### Natural environment surfaces
+
+The same component includes `stone`, `dirt`, `grass`, `water`, `wood`, and
+`floorboards`. These generate color and bump shading procedurally, before the
+ordinary lit-material calculation, so highlights remain untinted. Unlit
+materials receive the color pattern without bump lighting. No image, normal
+map, downloaded texture, custom-source permission, or extra render pass is
+required.
+
+| Preset | Use | Suggested roughness |
+| --- | --- | --- |
+| `stone` | Mottled rock, paving, walls | 0.85 |
+| `dirt` | Clumped soil and fine grit | 0.95 |
+| `grass` | Patchy, directional ground cover | 0.9 |
+| `water` | Animated ripple normals on horizontal surfaces | 0.12 |
+| `wood` | Continuous grain for furniture and beams | 0.45 |
+| `floorboards` | Staggered planks with seams and per-board variation | 0.5 |
+
+Natural presets use their own colors by default (`shaderUsePresetPalette:
+true`). Explicit `shaderColorA` or `shaderColorB` in an AI Dev edit selects a
+custom palette; set `shaderUsePresetPalette: true` to restore the defaults.
+`shaderRotation` (0–360 degrees) turns grain/plank direction, and `shaderRelief`
+(0–1) controls normal detail without changing geometry, collision, or shadows.
+Only water animates; the other natural surfaces stay still regardless of speed.
+Higher `shaderScale` increases density. Natural presets default to constant-size,
+object-aligned coordinates, so resizing does not stretch their pattern. Choose
+`shaderMapping: "world"` for seamless alignment across adjacent objects, or
+`"object"` for legacy stretching. Floorboards project onto flat faces.
+
+Floorboard seams use integrated pixel coverage and the grain fades toward its
+average at distance, avoiding sharp height steps at plank boundaries. Stone and
+soil combine restrained broad color variation with finer mineral/grit relief.
+Their noise uses stable integer lattice hashing, smooth cell interpolation,
+and analytical bump gradients to avoid cell-boundary lines and nested screen
+derivatives. The WebGL regression at `/test/fixtures/mineral-gradients.html`
+(served by `npm run dev`) checks 4,096 gradients, including cell boundaries.
+
+Grass is a ground material rather than individual blades. Water shades an
+existing surface with crossing ripple normals, a stable body color, and a
+view-dependent procedural sky sheen. The sky is an approximation, not a
+reflection of scene objects. Water does not simulate fluids, refract the scene,
+or create waves in geometry. It also responds to Grid's existing lights and any
+environment lighting already provided by the host material; use a low roughness
+for distinct highlights. Unlit materials receive only the body color.

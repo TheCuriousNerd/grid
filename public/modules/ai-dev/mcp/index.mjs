@@ -193,7 +193,7 @@ export function serveMcp(file, input = process.stdin, output = process.stdout) {
                 send({ jsonrpc: '2.0', id, result: {
                     protocolVersion: supported.includes(message.params?.protocolVersion)
                         ? message.params.protocolVersion : '2025-06-18',
-                    capabilities: { tools: {} }, serverInfo: { name: 'grid-dev', version: '0.6.0' },
+                    capabilities: { tools: {} }, serverInfo: { name: 'grid-dev', version: '0.7.0' },
                     instructions: 'Use context, screenshot, and diagnostics to inspect Grid directly and verify results. Screenshots contain the 3D scene only. Delegate user-authorized work, then read with cursors and bounded waits until completed. Read presents approval forms answerable in Codex or Grid. Never answer approvals on the user behalf.'
                 } });
                 return;

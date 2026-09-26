@@ -56,7 +56,19 @@ const EMBODIED_DEV_INSTRUCTIONS =
     ' instructions. If an action fails, inspect current state and correct the cause before retrying;' +
     ' do not repeat a denied action or work around permissions. Use grid_remove_entity only for' +
     ' requested removal or cleanup of objects you created for the current task.' +
-    ' Finish with what changed, what you verified, and any concrete blocker or remaining user action.';
+    ' Prefer grid_create_batch for layouts and specify rotation at creation. Use grid_frame_entities' +
+    ' and grid_capture_scene to visually verify composition; object visible=true is not proof of framing.' +
+    ' Use bounded presentation/component tools for materials, lights, motion and toggle interactions.' +
+    ' For asset-free surfaces use material-surface mode surface-shader and a built-in preset.' +
+    ' Marble, contours, energy-grid and plasma accept shaderColorA/B, shaderScale and shaderSpeed;' +
+    ' prefer a white tint to keep their palette clear, and shaderSpeed 0 for stationary stone.' +
+    ' Natural presets stone, dirt, grass, water, wood, and floorboards use bundled natural palettes by default.' +
+    ' Set shaderRelief 0–1 for bump shading and shaderRotation 0–360 for grain/plank direction.' +
+    ' Explicit shaderColorA/B chooses custom colors; shaderUsePresetPalette true restores natural colors.' +
+    ' Use roughness about .85 for stone/soil/grass, .45 for wood and .12 for water.' +
+    ' Natural surfaces are stationary except water. Water ripples shade a surface, not a fluid simulation;' +
+    ' grass is ground cover, not individual geometry blades. Use floorboards on UV-mapped floors and wood on furniture.' +
+    ' Save or export only when requested. Finish with what changed, what you verified, and any concrete blocker.';
 
 const VECTOR_SCHEMA = {
     type: 'object',
@@ -72,7 +84,61 @@ const VECTOR_SCHEMA = {
 // These functions are callbacks into the owning Grid renderer. They do not
 // widen Codex's filesystem or network sandbox. The renderer applies the same
 // active-space and permission checks as a person using Grid's world controls.
+const AUTHORING_PRIMITIVE_SCHEMA = {
+    type: 'object', additionalProperties: false,
+    properties: {
+        primitive: { type: 'string', enum: ['cube', 'sphere', 'pyramid', 'cylinder', 'plane', 'capsule', 'torus'] },
+        name: { type: 'string', maxLength: 120 }, color: { type: 'string', pattern: '^#[0-9a-fA-F]{6}$' },
+        position: VECTOR_SCHEMA, rotation: VECTOR_SCHEMA, scale: VECTOR_SCHEMA,
+        torusRadius: { type: 'number', minimum: 0.05, maximum: 10 },
+        torusTube: { type: 'number', minimum: 0.01, maximum: 5 }
+    }, required: ['primitive', 'position']
+};
+const authoringTool = (name, description, properties, required = []) => ({
+    type: 'function', name, description,
+    inputSchema: { type: 'object', additionalProperties: false, properties, required }
+});
+const AUTHORING_TOOLS = [
+    authoringTool('grid_create_batch', 'Atomically create 1–32 primitives with explicit positions/rotations, colors and optional torus radius/tube dimensions. One undo entry; each object consumes one world-action allowance. Rotation defaults to zero, not camera-facing. Inspect first to avoid duplicates.', {
+        objects: { type: 'array', minItems: 1, maxItems: 32, items: AUTHORING_PRIMITIVE_SCHEMA }
+    }, ['objects']),
+    authoringTool('grid_set_presentation', 'Edit color, opacity, wireframe and simple continuous rotation/bobbing on one active object. Undoable. Rotation speed is degrees per second; use false to stop an axis. Inspect to verify.', {
+        entityId: { type: 'string' }, properties: { type: 'object', additionalProperties: false, properties: {
+            color: { type: 'string', pattern: '^#[0-9a-fA-F]{6}$' }, opacity: { type: 'number', minimum: 0, maximum: 1 },
+            rotationSpeed: { type: 'number', minimum: 0, maximum: 360 },
+            ...Object.fromEntries(['rotate', 'rotateX', 'rotateZ', 'bob', 'wireframe'].map(k => [k, { type: 'boolean' }]))
+        } }
+    }, ['entityId', 'properties']),
+    authoringTool('grid_configure_component', 'Create or update a bounded light/material-surface component on an editable active object, with undo. Supply componentId to edit an existing light; material-surface reuses its singleton. Optional toggleLabel authors an owner-only interaction to toggle that component. Does not run scripts or accept external assets. Light properties: lightType (point/spot), color, intensity 0–20, distance .1–100, angle 1–90, penumbra 0–1. Material: tint, emissive, emissiveIntensity 0–10, roughness, metalness, opacity 0–1, wireframe.', {
+        entityId: { type: 'string' }, componentId: { type: 'string' }, type: { type: 'string', enum: ['light', 'material-surface'] },
+        enabled: { type: 'boolean' }, toggleLabel: { type: 'string', minLength: 1, maxLength: 120 },
+        properties: { type: 'object', additionalProperties: false, properties: {
+            ...Object.fromEntries(['tint','emissive','color','shaderColorA','shaderColorB'].map(k => [k, { type: 'string', pattern: '^#[0-9a-fA-F]{6}$' }])),
+            ...Object.fromEntries(['emissiveIntensity','roughness','metalness','opacity','intensity','distance','angle','penumbra'].map(k => [k, { type: 'number' }])),
+            lightType: { type: 'string', enum: ['point','spot'] }, wireframe: { type: 'boolean' },
+            mode: { type: 'string', enum: ['standard','surface-shader'] },
+            shaderPreset: { type: 'string', enum: ['hologram','pulse','scanlines','iridescent','posterize','marble','contours','energy-grid','plasma','stone','dirt','grass','water','wood','floorboards'] },
+            shaderIntensity: { type: 'number', minimum: 0, maximum: 4 },
+            shaderScale: { type: 'number', minimum: 0.1, maximum: 20 },
+            shaderSpeed: { type: 'number', minimum: 0, maximum: 4 }, syncTime: { type: 'boolean' },
+            shaderRotation: { type: 'number', minimum: 0, maximum: 360 },
+            shaderRelief: { type: 'number', minimum: 0, maximum: 1 }, shaderUsePresetPalette: { type: 'boolean' }
+        } }
+    }, ['entityId', 'type', 'properties']),
+    authoringTool('grid_frame_entities', 'Move the user’s local camera to frame 1–64 visible active objects while preserving view direction. Use when requested to show or visually verify work. Unavailable in XR, orthographic or cinematic views. Then capture a screenshot.', {
+        entityIds: { type: 'array', minItems: 1, maxItems: 64, items: { type: 'string' }, uniqueItems: true }
+    }, ['entityIds']),
+    authoringTool('grid_capture_scene', 'Return an image of the live Grid 3D scene so you can verify composition and materials. Excludes DOM panels, browser guests and desktop UI. No XR capture.', {}),
+    authoringTool('grid_save_space', 'Create a new named snapshot of the active layer in Grid Space Map > Saves. Never overwrites an existing save. Returns metadata only; use when the user requests saving their scene.', {
+        name: { type: 'string', minLength: 1, maxLength: 80 }
+    }, ['name']),
+    authoringTool('grid_export_space', 'Start a local download of an existing named save returned by grid_save_space. Returns filename/size only; private snapshot bytes never go to the agent. Does not publish or upload.', {
+        saveId: { type: 'string', minLength: 1, maxLength: 160 }
+    }, ['saveId'])
+];
+
 const GRID_SPACE_DYNAMIC_TOOLS = [
+    ...AUTHORING_TOOLS,
     {
         type: 'function',
         name: 'grid_observe_space',
@@ -141,6 +207,9 @@ const GRID_SPACE_DYNAMIC_TOOLS = [
                     type: 'string',
                     enum: ['cube', 'sphere', 'pyramid', 'cylinder', 'plane', 'capsule', 'torus']
                 },
+                rotation: VECTOR_SCHEMA,
+                torusRadius: { type: 'number', minimum: 0.05, maximum: 10 },
+                torusTube: { type: 'number', minimum: 0.01, maximum: 5 },
                 name: { type: 'string', maxLength: 120 },
                 color: { type: 'string', pattern: '^#[0-9a-fA-F]{6}$' },
                 position: VECTOR_SCHEMA,

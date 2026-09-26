@@ -1022,3 +1022,71 @@ test('Walk Up action binding is single-owner and cleans up across input reloads'
     assert.equal(scene._lastWalkUpTapAt, null);
     assert.equal(scene._lastWalkUpTapCode, null);
 });
+
+test('procedural atmosphere defers to authored backgrounds and survives stale runtime cleanup', () => {
+    const scene = createHarness();
+    scene.api = {};
+    for (const name of ['applyBackground','resetBackground','applyAtmosphere','resetAtmosphere']) {
+        scene.api[name] = SceneModule.api[name].bind(scene);
+    }
+    const first=Symbol('sky'), replacement=Symbol('new sky'), media=Symbol('skybox');
+    const sky=new THREE.Texture(), next=new THREE.Texture(), image=new THREE.Texture();
+    scene.api.applyAtmosphere(first,{texture:sky,environment:true});
+    assert.equal(scene.scene.background,sky);assert.equal(scene.scene.environment,sky);
+    scene.api.applyBackground(media,{texture:image,environment:true});
+    scene.api.applyAtmosphere(replacement,{texture:next,environment:true});
+    assert.equal(scene.scene.background,image);
+    scene.api.resetAtmosphere(first);assert.equal(scene.scene.background,image);
+    scene.api.resetBackground(media);assert.equal(scene.scene.background,next);
+    scene.api.resetAtmosphere(replacement);assert.equal(scene.scene.environment,null);
+    sky.dispose();next.dispose();image.dispose();
+});
+
+test('HDR procedural backgrounds use tone mapping and their separate lighting texture', () => {
+    const scene=createHarness();const texture=new THREE.Texture(),environment=new THREE.Texture();
+    SceneModule.api.applyBackground.call(scene,Symbol('sky'),{texture,live:true,dynamicEnvironment:true,environment:true,environmentTexture:environment});
+    assert.equal(scene.liveEquirectangularBackground.material.toneMapped,true);
+    assert.equal(scene.scene.environment,environment);
+    SceneModule.api.applyBackground.call(scene,Symbol('video'),{texture,live:true,environment:true});
+    assert.equal(scene.liveEquirectangularBackground.material.toneMapped,false);
+    assert.equal(scene.scene.environment,null);
+    texture.dispose();environment.dispose();
+});
+
+test('screen-resolution procedural sky borrows current uniforms and detaches for media backgrounds', () => {
+    const scene=createHarness(),texture=new THREE.Texture();
+    const uniforms={moonSize:{value:.52}};
+    SceneModule.api.applyBackground.call(scene,Symbol('sky'),{texture,live:true,dynamicEnvironment:true,proceduralUniforms:uniforms});
+    assert.equal(scene.liveEquirectangularBackground.material.defines.GRID_PROCEDURAL_SKY,1);
+    assert.equal(scene.liveEquirectangularBackground.material.uniforms.moonSize,uniforms.moonSize);
+    SceneModule.api.applyBackground.call(scene,Symbol('media'),{texture,live:true});
+    assert.equal(scene.liveEquirectangularBackground.material.defines.GRID_PROCEDURAL_SKY,undefined);
+    texture.dispose();
+});
+
+test('moon light is directional, bounded, and clears independently of the sun', async () => {
+    const {applyMoonLight}=await import('../src/modules/core/scene/index.js');
+    const light=new THREE.DirectionalLight();
+    applyMoonLight(light,{intensity:.3,direction:[1,1,0]});
+    assert.equal(light.intensity,.3);assert.ok(Math.abs(light.position.length()-100)<1e-8);
+    assert.ok(light.position.x>0 && light.position.y>0);
+    applyMoonLight(light,null);assert.equal(light.intensity,0);
+    applyMoonLight(light,{intensity:NaN,direction:[NaN,Infinity,0]});
+    assert.equal(light.intensity,0);assert.ok(light.position.toArray().every(Number.isFinite));
+});
+
+test('moon shadows follow the moon and turn off when eclipsed or disabled', async () => {
+    const {applyMoonLight}=await import('../src/modules/core/scene/index.js');
+    const light=new THREE.DirectionalLight();
+    applyMoonLight(light,{intensity:.35,direction:[1,1,0]});
+    assert.equal(light.castShadow,true);
+    assert.ok(light.shadow.camera.far>light.position.length());
+    const before=light.position.clone();
+    applyMoonLight(light,{intensity:.1,direction:[-1,1,0]});
+    assert.ok(light.position.x<0 && before.x>0);
+    applyMoonLight(light,{intensity:.35,direction:[0,1,0],castShadow:false});
+    assert.equal(light.castShadow,false);
+    applyMoonLight(light,{intensity:0,direction:[0,1,0]});
+    assert.equal(light.castShadow,false);
+    applyMoonLight(light,null);assert.equal(light.castShadow,false);
+});

@@ -1,3 +1,4 @@
+import { BUNDLED_CORE_MODULES } from '../src/core/coreImageDefinitions.js';
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import * as THREE from 'three';
@@ -2815,6 +2816,7 @@ test('engine startup restores marked background layers after the active layer is
         }
     };
     const engine = Object.create(Engine.prototype);
+    engine.coreModules = BUNDLED_CORE_MODULES;
     engine.modules = {
         async loadModule(id) {
             return id === 'core.spaces' ? spacesModule : null;
@@ -4488,4 +4490,12 @@ test('remote replacements and deltas reject replays, stale signatures, and unsig
         timestamp: Date.now() - 10 * 60 * 1000
     });
     assert.equal(harness.entities.has('after-delta'), true, 'stale signed replacement must be ignored');
+});
+
+test('world saves reject cancelled authoring contexts at snapshot time', async () => {
+    const harness = createHarness();
+    await assert.rejects(harness.manager.createWorldSave('Wrong layer', null, { isCurrent: () => false }), /cancelled/);
+    const controller = new AbortController(); controller.abort();
+    await assert.rejects(harness.manager.createWorldSave('Cancelled', null, { signal: controller.signal }), /cancelled/);
+    assert.equal(harness.manager.listWorldSaves().length, 0);
 });
