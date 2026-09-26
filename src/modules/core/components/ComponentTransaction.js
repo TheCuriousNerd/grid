@@ -336,7 +336,7 @@ export class ComponentTransactionCoordinator {
     }
 
     _assertActive(options, generation = options?.transactionGeneration) {
-        if (this.destroyed || generation !== this.generation || options?.signal?.aborted) {
+        if (this.destroyed || generation !== this.generation || options?.signal?.aborted || options?.isCurrent?.() === false) {
             throw new ComponentTransactionError('The component transaction was cancelled', {
                 code: 'COMPONENT_TRANSACTION_CANCELLED'
             });

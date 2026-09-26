@@ -1547,6 +1547,7 @@ test('AI Dev executes allowlisted world tools through generic core.ui actions', 
         'core:sphere',
         {
             position: { x: 4.5, y: 2, z: 2 },
+            rotation: { x: 0, y: 0, z: 0 },
             scale: { x: 1, y: 1, z: 1 },
             color: '#abcdef',
             name: 'Orb'
@@ -1930,4 +1931,157 @@ test('filtered observation summary distinguishes matching and active totals', as
     });
     const value = await instance._executeSpaceTool('grid_observe_space', { query: 'cube', after: 'earlier' });
     assert.equal(value.summary, 'Observed 1 of 3 matching Grid objects (100 active total)');
+});
+
+test('batch authoring validates before mutation and forwards authored rotation and lifecycle guard', async () => {
+    const calls = [];
+    const ui = { async spawnEntityGraphFromData(records, label, options) {
+        calls.push({ records, label, options });
+        return records.map(r => ({ id: r.data.id, data: r.data, position: r.data.position }));
+    } };
+    const spaces = { getContext: () => ({ type: 'personal' }), getActiveLayer: () => 2 };
+    let owner = 'owner';
+    const instance = Object.assign({}, aiDev, { sessionOwnerKey: owner, ctx: { signal: new AbortController().signal },
+        grid: { modules: { get: id => id === 'core.ui' ? { api: ui } : id === 'core.spaces' ? { api: spaces }
+            : id === 'core.users' ? { api: { getCurrentUser: () => ({ publicKey: owner }) } } : null } } });
+    const item = { primitive: 'torus', position: { x: 1, y: 2, z: 3 }, rotation: { x: 0.4, y: 0, z: 0 }, torusTube: 0.02, torusRadius: 1.5 };
+    await assert.rejects(instance._executeSpaceTool('grid_create_batch', { objects: [item, { ...item, torusTube: -1 }] }));
+    assert.equal(calls.length, 0, 'invalid tail cannot partially place a batch');
+    await assert.rejects(instance._executeSpaceTool('grid_create_batch', { objects: Array(33).fill(item) }));
+    const result = await instance._executeSpaceTool('grid_create_batch', { objects: [item, { primitive: 'cube', position: item.position }] });
+    assert.equal(result.result.entities.length, 2);
+    assert.deepEqual(calls[0].records[0].data.rotation, item.rotation);
+    assert.equal(calls[0].records[0].data.torusTube, 0.02);
+    assert.deepEqual(calls[0].records[1].data.rotation, { x: 0, y: 0, z: 0 });
+    assert.notEqual(calls[0].records[0].data.id, calls[0].records[1].data.id);
+    assert.equal(calls[0].options.isCurrent(), true);
+    owner = 'other';
+    assert.equal(calls[0].options.isCurrent(), false);
+});
+
+test('authoring components enforce property allowlists, keep toggle actions local, and use revisioned undo', async () => {
+    let components = [], revision = 'before';
+    let owner = 'owner';
+    const transactions = [], history = [];
+    const api = {
+        getComponentsWithRevision: () => ({ components: structuredClone(components), revision }),
+        async applyComponentTransaction(target, operations, options) {
+            transactions.push({ target, operations, options });
+            components = operations.map(op => ({ id: op.id, type: op.type, enabled: op.enabled !== false, properties: op.properties }));
+            revision = 'after';
+            return { components: structuredClone(components), revision };
+        },
+        async restoreComponentsSnapshot(target, snapshot, options) {
+            assert.equal(options.expectedRevision, revision);
+            components = structuredClone(snapshot); revision += '-restored'; return true;
+        },
+        getComponentRevision: () => revision
+    };
+    const ui = { inspectActiveWorld: () => ({ entities: [{ id: 'object', canModify: true }] }), registerUndo: entry => history.push(entry) };
+    const instance = Object.assign({}, aiDev, { sessionOwnerKey: 'owner',
+        grid: { modules: { get: id => id === 'core.components' ? { api } : id === 'core.ui' ? { api: ui }
+            : id === 'core.users' ? { api: { getCurrentUser: () => ({ publicKey: owner }) } } : null } } });
+    for (const properties of [{ intensity: 100 }, { url: 'https://example.com' }, { castShadow: true }]) {
+        await assert.rejects(instance._executeSpaceTool('grid_configure_component', { entityId: 'object', type: 'light', properties }));
+    }
+    assert.equal(transactions.length, 0);
+    for (const properties of [{ shaderFragmentBody: 'outgoingLight = vec3(1.);' }, { shaderPreset: 'custom' },
+        { shaderScale: 0 }, { shaderSpeed: 5 }, { shaderColorA: 'url(secret)' }]) {
+        await assert.rejects(instance._executeSpaceTool('grid_configure_component', { entityId: 'object', type: 'material-surface', properties }));
+    }
+    const value = await instance._executeSpaceTool('grid_configure_component', { entityId: 'object', type: 'light', properties: { intensity: 3, color: '#00ffff' }, toggleLabel: 'Toggle light' });
+    const trigger = transactions[0].operations[1];
+    assert.equal(trigger.properties.audience, 'owner');
+    assert.deepEqual(trigger.properties.actions, [{ type: 'toggle-component', target: { kind: 'component', componentId: value.result.componentId } }]);
+    assert.equal(transactions[0].options.expectedRevision, 'before');
+    await history[0].undo(); assert.equal(components.length, 0);
+    await history[0].redo(); assert.equal(components.length, 2);
+    assert.equal(transactions[0].options.isCurrent(), true);
+    owner = instance.sessionOwnerKey = 'replacement-owner';
+    assert.equal(transactions[0].options.isCurrent(), false, 'a replacement session must not inherit an in-flight edit');
+});
+
+test('named save returns only metadata and captures active-world cancellation', async () => {
+    let options, layer = 2;
+    const spaces = { getActiveLayer: () => layer, getContext: () => ({ type: 'personal' }),
+        async createWorldSave(name, preview, value) { options = value; return { id: 'save', name, snapshot: { secret: 'private' } }; } };
+    const instance = Object.assign({}, aiDev, { sessionOwnerKey: 'owner',
+        grid: { modules: { get: id => id === 'core.spaces' ? { api: spaces } : id === 'core.ui' ? { api: {} }
+            : id === 'core.users' ? { api: { getCurrentUser: () => ({ publicKey: 'owner' }) } } : null } } });
+    const result = await instance._executeSpaceTool('grid_save_space', { name: 'Orbit Garden' });
+    assert.deepEqual(result.result, { saveId: 'save', name: 'Orbit Garden' });
+    assert.equal(options.isCurrent(), true); layer = 3; assert.equal(options.isCurrent(), false);
+    await assert.rejects(instance._executeSpaceTool('grid_save_space', { name: 'x', overwrite: true }));
+});
+
+test('natural material authoring selects default palettes and explicit colors opt into customization', async () => {
+    const calls = [];
+    const api = {
+        getComponentsWithRevision: () => ({ components: [], revision: 'before' }),
+        async applyComponentTransaction(target, operations) {
+            calls.push(operations[0]);
+            return { revision: 'after', components: [{ ...operations[0], enabled: true }] };
+        }
+    };
+    const ui = { inspectActiveWorld: () => ({ entities: [{ id: 'sample', canModify: true }] }), registerUndo() {} };
+    const instance = Object.assign({}, aiDev, { sessionOwnerKey: 'owner',
+        grid: { modules: { get: id => id === 'core.components' ? { api } : id === 'core.ui' ? { api: ui }
+            : id === 'core.users' ? { api: { getCurrentUser: () => ({ publicKey: 'owner' }) } } : null } } });
+    const configure = properties => instance._executeSpaceTool('grid_configure_component', {
+        entityId: 'sample', type: 'material-surface', properties
+    });
+    for (const shaderPreset of ['stone', 'dirt', 'grass', 'water', 'wood', 'floorboards']) {
+        const result = await configure({ mode: 'surface-shader', shaderPreset, shaderRotation: 90, shaderRelief: 0.7 });
+        assert.equal(result.result.properties.shaderUsePresetPalette, true);
+        assert.equal(result.result.properties.shaderRotation, 90);
+        assert.equal(result.result.properties.shaderRelief, 0.7);
+    }
+    await configure({ shaderPreset: 'water', shaderColorA: '#008877' });
+    assert.equal(calls.at(-1).properties.shaderUsePresetPalette, false);
+    await configure({ shaderPreset: 'water', shaderColorA: '#008877', shaderUsePresetPalette: true });
+    assert.equal(calls.at(-1).properties.shaderUsePresetPalette, true, 'explicit palette selection takes precedence');
+    for (const properties of [{ shaderRotation: 361 }, { shaderRelief: -0.1 }, { shaderUsePresetPalette: 'true' }]) {
+        await assert.rejects(configure(properties));
+    }
+});
+
+test('chat history retains early messages across thousands of streamed chunks', async () => {
+    const { createChatHistory, appendChatHistory } = await import('../index.js');
+    const history = createChatHistory();
+    let sequence = 1;
+    appendChatHistory(history, { kind: 'user-message', threadId: 'long', text: 'The first prompt', sequence: sequence++ });
+    for (let turn = 0; turn < 20; turn++) {
+        for (let chunk = 0; chunk < 600; chunk++) {
+            appendChatHistory(history, { kind: 'assistant-delta', threadId: 'long', turnId: String(turn),
+                itemId: 'reply', delta: `${chunk},`, sequence: sequence++ });
+        }
+    }
+    assert.equal(history.events.length, 21);
+    assert.equal(history.truncated, false);
+    const items = projectTranscriptEvents(history.events);
+    assert.equal(items[0].text, 'The first prompt');
+    assert.equal(items.length, 21);
+    assert.equal(items[1].text, Array.from({ length: 600 }, (_, i) => `${i},`).join(''));
+    assert.equal(items[1].event.firstSequence, 2);
+    const restored = createChatHistory(JSON.parse(JSON.stringify(history.events)));
+    assert.deepEqual(projectTranscriptEvents(restored.events), items);
+});
+
+test('chat retention reports its bound and does not merge different turns or activity into a reply', async () => {
+    const { createChatHistory, appendChatHistory, CHAT_HISTORY_LIMITS } = await import('../index.js');
+    const history = createChatHistory();
+    for (let i = 0; i <= CHAT_HISTORY_LIMITS.events; i++) {
+        appendChatHistory(history, { kind: 'user-message', text: `Message ${i}`, sequence: i + 1 });
+    }
+    assert.equal(history.truncated, true);
+    assert.equal(history.events.length, CHAT_HISTORY_LIMITS.events);
+    assert.ok(history.bytes <= CHAT_HISTORY_LIMITS.bytes);
+    const interleaved = createChatHistory([
+        { kind: 'assistant-delta', turnId: 'a', delta: 'One' },
+        { kind: 'command-output', turnId: 'a', delta: 'Log' },
+        { kind: 'assistant-delta', turnId: 'a', delta: 'Two' },
+        { kind: 'assistant-delta', turnId: 'b', delta: 'Three' }
+    ]);
+    assert.equal(interleaved.events.length, 4);
+    assert.equal(projectTranscriptEvents(interleaved.events)[0].text, 'OneTwo');
 });

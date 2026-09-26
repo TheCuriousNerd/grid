@@ -1685,14 +1685,14 @@ export class SpaceManager {
 
     // Read-only capture is allowed in personal layers, visited layers, and the
     // plaza. Avatars/transient folder views are excluded by _snapshotLayer.
-    createWorldSave(name = '', preview = null) {
+    createWorldSave(name = '', preview = null, options = {}) {
         if (!this._acceptingWorldSaveOperations) return Promise.resolve(null);
         return this._queueWorldSaveMutation(async () => {
             const normalizedPreview = preview == null ? null : normalizeWorldSavePreview(preview);
             if (preview != null && !normalizedPreview) {
                 throw new Error('World save preview is invalid or too large');
             }
-            const save = await this._captureWorldSave(name, crypto.randomUUID(), normalizedPreview);
+            const save = await this._captureWorldSave(name, crypto.randomUUID(), normalizedPreview, options);
             if (!save) return null;
 
             this.worldSaves.push(save);
@@ -1744,7 +1744,7 @@ export class SpaceManager {
         });
     }
 
-    async _captureWorldSave(name = '', id = crypto.randomUUID(), preview = null) {
+    async _captureWorldSave(name = '', id = crypto.randomUUID(), preview = null, options = {}) {
         // A layer entry can discover a dropped revision while it drains
         // buffered messages and immediately require another signed snapshot.
         // Do not capture the intermediate, known-stale view.
@@ -1762,6 +1762,7 @@ export class SpaceManager {
             await this._worldRestoreQueue.catch(() => {});
             if (!this._acceptingWorldSaveOperations) return null;
 
+            if (options.signal?.aborted || options.isCurrent?.() === false) throw new Error('Space save was cancelled because the active world changed');
             const createdAt = Date.now();
             const current = this._snapshotLayer(this.activeLayer);
             const snapshot = {

@@ -544,8 +544,8 @@ export default {
             return this.manager.listWorldEntries();
         },
 
-        async createWorldSave(name, preview = null) {
-            return await this.manager.createWorldSave(name, preview);
+        async createWorldSave(name, preview = null, options = {}) {
+            return await this.manager.createWorldSave(name, preview, options);
         },
 
         exportWorldSave(saveId) {

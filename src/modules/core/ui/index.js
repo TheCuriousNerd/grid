@@ -527,8 +527,8 @@ const CoreUI = {
 
         // Atomic, permission-aware graph placement used by multi-object
         // Prefabs. Component runtimes start only after every object exists.
-        spawnEntityGraphFromData(records, historyLabel = 'spawn graph') {
-            return this.worldInteractions.spawnEntityGraphFromData(records, historyLabel);
+        spawnEntityGraphFromData(records, historyLabel = 'spawn graph', options = {}) {
+            return this.worldInteractions.spawnEntityGraphFromData(records, historyLabel, options);
         },
 
         // Swap one object for a whole graph as a single undo entry, restoring
@@ -558,6 +558,14 @@ const CoreUI = {
         // request followed by owner-authoritative validation and rebroadcast.
         transformEntity(entityId, patch, historyLabel = 'transform') {
             return this.worldInteractions.transformEntity(entityId, patch, historyLabel);
+        },
+
+        setEntityPresentation(entityId, patch) {
+            return this.worldInteractions.setEntityPresentation(entityId, patch);
+        },
+
+        frameEntities(entityIds) {
+            return this.worldInteractions.frameEntities(entityIds);
         },
 
         renameEntity(entityId, name, historyLabel = 'rename') {
