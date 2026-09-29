@@ -1848,6 +1848,116 @@ test('a deferred placeholder cannot start component records through direct recon
     harness.runtime.destroy();
 });
 
+test('dependency refresh keeps lighting owned by the active layer through later reconciliation', async () => {
+    const registry = new ComponentRegistry();
+    registry.register(createSpaceLightingComponentDefinition());
+    const components = new Map([1, 2].map((layer) => [layer, [registry.create(
+        'space-lighting', { exposure: layer }, { id: `lighting-${layer}`, targetKind: 'space' }
+    )]]));
+    let owner = null;
+    let exposure = null;
+    const applications = [];
+    const scene = { api: {
+        applyLighting(nextOwner, lighting) {
+            owner = nextOwner;
+            exposure = lighting.exposure;
+            applications.push(exposure);
+            return true;
+        },
+        resetLighting(previousOwner) {
+            if (owner !== previousOwner) return false;
+            owner = null;
+            exposure = null;
+            return true;
+        }
+    } };
+    const grid = { modules: {
+        get(id) {
+            if (id === 'core.scene') return scene;
+            if (id === 'core.spaces') return { api: {
+                getActiveLayer: () => 1,
+                getLoadedLayerIds: () => [1, 2],
+                getSpaceComponents: (layer) => components.get(Number(layer))
+            } };
+            return null;
+        },
+        emit() {}
+    } };
+    const runtime = new ComponentRuntimeManager(grid, registry, { get: () => null }, { api: {} });
+    try {
+        runtime.syncLoadedSpaces();
+        await waitForAsyncWork();
+        for (let reload = 0; reload < 2; reload++) {
+            runtime.suspendTypes(['space-lighting']);
+            runtime.refreshTypes(['space-lighting']);
+            await waitForAsyncWork();
+            assert.equal(exposure, 1, 'dependency reload must not apply lighting from a retained layer');
+            assert.equal(runtime.getRecord('lighting-2').runtime, null);
+            assert.equal(runtime.getRecord('lighting-2').status.state, 'paused');
+            const restoredOwner = owner;
+            // UI queries drain pending target reconciliation, including when a
+            // context menu opens. This must not reset restored lighting.
+            runtime.syncActiveSpace();
+            await waitForAsyncWork();
+            assert.equal(owner, restoredOwner);
+            assert.equal(exposure, 1);
+        }
+        assert.deepEqual(applications, [1, 1, 1]);
+    } finally {
+        runtime.destroy();
+    }
+});
+
+for (const refresh of ['types', 'assets', 'behaviors']) {
+    for (const scope of ['active', 'visible', 'background']) {
+        test(`${refresh} refresh respects ${scope} scope in active, overlaid and hidden layers`, async () => {
+            const registry = new ComponentRegistry();
+            const starts = [];
+            const type = refresh === 'behaviors' ? 'behavior' : 'refresh-probe';
+            registry.register({
+                type, version: 1, displayName: 'Refresh probe', targets: ['space'],
+                runtimeScope: scope,
+                defaultProperties: { asset: null, behaviorType: 'refresh-probe' },
+                propertySchema: { asset: { type: 'asset' }, behaviorType: { type: 'string' } },
+                createRuntime(context) {
+                    return { start() { starts.push(Number(context.target.id)); } };
+                }
+            });
+            const components = new Map([1, 2, 3].map((layer) => [layer, [registry.create(type, {
+                asset: { hash: 'a'.repeat(64), name: 'sky.png' }
+            }, { id: `probe-${layer}`, targetKind: 'space' })]]));
+            const grid = { modules: {
+                get: (id) => id === 'core.spaces' ? { api: {
+                    getActiveLayer: () => 1,
+                    getVisibleLayerIds: () => [1, 2],
+                    getLoadedLayerIds: () => [1, 2, 3],
+                    getSpaceComponents: (layer) => components.get(Number(layer))
+                } } : null,
+                emit() {}
+            } };
+            const runtime = new ComponentRuntimeManager(grid, registry, { get: () => null }, { api: {} });
+            try {
+                runtime.syncLoadedSpaces();
+                await waitForAsyncWork();
+                starts.length = 0;
+                if (refresh === 'types') runtime.refreshTypes([type]);
+                if (refresh === 'assets') runtime.refreshAssets('a'.repeat(64));
+                if (refresh === 'behaviors') runtime.refreshBehaviorTypes(['refresh-probe']);
+                await waitForAsyncWork();
+                const expected = scope === 'active' ? [1] : scope === 'visible' ? [1, 2] : [1, 2, 3];
+                assert.deepEqual(starts, expected);
+                for (const layer of [1, 2, 3]) {
+                    const record = runtime.getRecord(`probe-${layer}`);
+                    assert.equal(Boolean(record.runtime), expected.includes(layer));
+                    assert.equal(record.status.state, expected.includes(layer) ? 'ready' : 'paused');
+                }
+            } finally {
+                runtime.destroy();
+            }
+        });
+    }
+}
+
 test('background-scoped runtimes continue in a loaded inactive layer and stop on release', async () => {
     const registry = new ComponentRegistry();
     const entities = new Map();
