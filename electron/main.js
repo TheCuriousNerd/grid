@@ -641,6 +641,7 @@ app.whenReady().then(async () => {
 
 const createWindow = () => {
     const win = new BrowserWindow({
+        backgroundColor: '#10121a',
         width: 1200,
         height: 800,
         webPreferences: {

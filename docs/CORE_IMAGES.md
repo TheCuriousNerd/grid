@@ -148,8 +148,30 @@ update core activate <image-id>
 update core bundled
 update core dev on
 update core dev off
-update restart
+update core reload
 ```
+
+**Reload into selection**, `update core reload`, and AI Dev's core reload action
+reload the renderer in the existing desktop window. Ordinary `update restart`
+still relaunches the app when a shell/server update requires it.
+
+The recovery shell shows a short loading curtain and hands supported desktop
+windows to the new core after startup. Their registered kind, params, geometry,
+stacking order, minimized/maximized state, and body scroll position are retained.
+Browser panels also retain each window's ordinary tabs and active tab; incognito
+and sign-in-flow tabs are excluded. Placed windows use their existing world
+restoration path, so they are not duplicated. A kind can supply
+`captureReloadState()` in its window options and read that serializable value as
+`context.reloadState` in its builder (`context.restoring` is true).
+
+The handoff is one-shot sessionStorage data, bound to the current profile and URL
+and expiring after two minutes. It contains no authentication grant and does not
+bypass the profile gate. Safe boot skips it, missing kinds are skipped, and a
+failed image can still roll back. Both the recovery shell and selected core need
+this support; older versions still reload but may not restore desktop windows.
+Arbitrary DOM state, unsaved forms, running media, and live browser guests cannot
+survive a clean core boot. Module authors must explicitly capture additional
+presentation state they want to carry; it must not include credentials or grants.
 
 For developer edits that truly need to update while Grid remains open, the Vite
 development runtime still uses the existing module-aware HMR path. Core images

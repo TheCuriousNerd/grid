@@ -1,4 +1,5 @@
 import { isStandaloneRuntime, resolveServerApiBase } from '../../../core/serverEndpoint.js';
+import { reloadCoreRenderer } from '../../../core/CoreReload.js';
 
 // How long after boot the first automatic check waits. Boot competes for the
 // network with space restore and presence; an update check is never urgent.
@@ -591,5 +592,11 @@ export class UpdateManager {
         }
         globalThis.location?.reload?.();
         return 'reloading';
+    }
+
+    async reloadCore({ canReload = () => true } = {}) {
+        return reloadCoreRenderer(this.grid, {
+            canReload: () => !this.ctx.signal.aborted && canReload()
+        });
     }
 }

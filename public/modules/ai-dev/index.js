@@ -2199,7 +2199,12 @@ const aiDev = {
             // cancelled on unload and rechecks opt-in/ownership before reload.
             const grant = this.delegation;
             this.ctx.setTimeout(() => {
-                if (current() && this.delegation === grant && grant.coreImagesEnabled) globalThis.location?.reload?.();
+                const canReload = () => current() && this.delegation === grant && grant.coreImagesEnabled;
+                if (!canReload()) return;
+                const liveManager = this.grid.modules.get('core.update')?.manager;
+                if (liveManager?.reloadCore) {
+                    void liveManager.reloadCore({ canReload }).catch(error => console.warn('[AI Dev] Core reload failed:', error));
+                } else globalThis.location?.reload?.();
             }, 500);
             return { reloadScheduled: true, reconnectRequired: true };
         }

@@ -5348,3 +5348,42 @@ test('manager teardown removes minimized chrome and its owned stylesheet', (t) =
     assert.equal(document.getElementById('grid-window-styles'), null);
     assert.equal(document.body.children.length, 0);
 });
+
+test('desktop core reload restores independent windows and layout but excludes placed and unavailable kinds', t => {
+    const { manager } = createHarness(t);
+    const restoredStates = [];
+    const create = manager.create.bind(manager);
+    manager.create = options => {
+        const win = create(options);
+        win.el.getBoundingClientRect = () => ({ width: parseFloat(win.el.style.width) || options.width || 260, height: parseFloat(win.el.style.height) || options.height || 200 });
+        return win;
+    };
+    manager.registerKind('test:resume', (params, context) => {
+        restoredStates.push(context.reloadState);
+        return { title: params.title };
+    });
+    const first = manager.create({ kind: 'test:resume', params: { title: 'one' }, x: 50, y: 60, width: 400, height: 300, captureReloadState: () => ({ tabs: ['https://example.com'] }) });
+    const second = manager.create({ kind: 'test:resume', params: { title: 'two' }, x: 100, y: 120, width: 300, height: 200 });
+    first.toggleMaximize();
+    second.minimize();
+    const placed = manager.create({ kind: 'test:resume', params: { title: 'placed' } });
+    placed.entityId = 'world-anchor';
+    manager.create({ title: 'Unknown', kind: 'missing' });
+    const session = manager.captureDesktopSession();
+    assert.equal(session.length, 2);
+    first.close(); second.close();
+    manager.restoreDesktopSession([...session, { ...session[0], kind: 'missing' }]);
+    const desktop = [...manager.windows].filter(win => win.kind === 'test:resume' && !win.entityId);
+    assert.equal(desktop.length, 2);
+    assert.deepEqual(restoredStates, [undefined, { tabs: ['https://example.com'] }]);
+    const one = desktop.find(win => win.params.title === 'one');
+    const two = desktop.find(win => win.params.title === 'two');
+    assert.equal(one.isMaximized(), true);
+    one.toggleMaximize();
+    assert.equal(one.el.style.left, '50px');
+    assert.equal(one.el.style.width, '400px');
+    assert.equal(two.minimized, true);
+    assert.equal([...manager.windows].filter(win => win.entityId === 'world-anchor').length, 1);
+    manager.restoreDesktopSession(session);
+    assert.equal([...manager.windows].filter(win => win.kind === 'test:resume' && !win.entityId).length, 2, 'already open boot windows are reused');
+});

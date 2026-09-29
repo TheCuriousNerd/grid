@@ -1,10 +1,12 @@
 import { Engine } from './core/Engine.js';
+import { isSafeBoot } from './core/ModuleManager.js';
 import { loadCoreImage } from './core/CoreImageLoader.js';
 import { lockGuestIsolation } from './core/guestIsolation.js';
 import { activateLocalGridStore } from './core/LocalGridStore.js';
 import { detectGridServer, resolveStandalonePreference } from './core/serverEndpoint.js';
 import { LocalProfileTransport } from './profiles/LocalProfileTransport.js';
 import { ProfileManager } from './profiles/ProfileManager.js';
+import { takeCoreReloadSession, finishCoreReloadTransition } from './core/CoreReload.js';
 
 // Before anything else runs, and long before any external module is loaded:
 // the browser panel's guest must stay unreachable from renderer code.
@@ -50,6 +52,16 @@ window.addEventListener('DOMContentLoaded', async () => {
             fallbackReason: engine.coreImage.fallbackReason || null
         };
         await engine.ready;
+        const desktopSession = takeCoreReloadSession(profileManager.session?.profileId);
+        try {
+            if (!isSafeBoot(location.search)) {
+                engine.modules.get('core.ui')?.windowManager?.restoreDesktopSession?.(desktopSession);
+            }
+        } catch (restoreError) {
+            // Optional presentation must not turn a healthy core into a failed
+            // boot (including when trying older/custom window managers).
+            console.warn('[CoreImages] Could not restore desktop windows:', restoreError);
+        }
         try {
             const confirmation = await engine.coreImage.confirmBoot?.();
             if (confirmation?.confirmed && window.gridCoreRuntime?.image) {
@@ -65,6 +77,7 @@ window.addEventListener('DOMContentLoaded', async () => {
             console.warn('[CoreImages] Could not confirm the successful core boot:', confirmationError);
         }
         console.log('Grid Engine Initialized');
+        finishCoreReloadTransition();
     } catch (error) {
         console.error('[Profiles] Grid could not start:', error);
         if (coreImage?.source === 'overlay') {
@@ -80,5 +93,6 @@ window.addEventListener('DOMContentLoaded', async () => {
             }
         }
         profileManager.gate?.showFatalError?.(error);
+        finishCoreReloadTransition();
     }
 });
