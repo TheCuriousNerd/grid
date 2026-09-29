@@ -11,7 +11,14 @@
     />
     <title>Grid Zero</title>
     <style>
-      body { margin: 0; overflow: hidden; background: #000; }
+      body { margin: 0; overflow: hidden; background: #10121a; }
+      #grid-core-transition { position: fixed; inset: 0; z-index: 2147483647;
+        display: grid; place-content: center; gap: 12px; text-align: center;
+        background: #10121a; color: #ccd0df; font: 14px system-ui;
+        transition: opacity 160ms ease; }
+      #grid-core-transition[hidden], body:has(#grid-profile-gate) #grid-core-transition { display: none; }
+      #grid-core-transition button { color: #aaaec0; background: none; border: 0; cursor: pointer; }
+      @media (prefers-reduced-motion: reduce) { #grid-core-transition { transition: none; } }
       /* Pull-to-refresh reloads the world mid-gesture when a joystick push
          starts near the top of the screen. Text selection stays available:
          windows, chat, and the console all rely on it. */
@@ -33,6 +40,27 @@
     </style>
   </head>
   <body>
+    <div id="grid-core-transition" role="status" hidden>
+      <span>Loading core…</span>
+      <button type="button">Show Grid</button>
+    </div>
+    <script>
+      // Run before module downloads, including the recovery core, to avoid a
+      // blank frame. Never render saved window content over the profile gate.
+      (() => {
+        const curtain = document.getElementById('grid-core-transition');
+        curtain.querySelector('button').onclick = () => { curtain.hidden = true; };
+        try {
+          const record = JSON.parse(sessionStorage.getItem('grid-core-reload-v1'));
+          const age = Date.now() - record?.createdAt;
+          if (record?.version === 1 && record.href === location.href && age >= 0 && age < 120000) {
+            curtain.hidden = false;
+          }
+        } catch {}
+        // A stalled/older core must never leave the UI permanently covered.
+        setTimeout(() => { curtain.hidden = true; }, 30000);
+      })();
+    </script>
     <script type="module" src="/src/main.js"></script>
   </body>
 </html>

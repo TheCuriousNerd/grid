@@ -312,8 +312,8 @@ export function buildBrowserGuestContent(
     let scope = options.entityId || null;
     let persistTimer = null;
     let released = false;
-    const writeSession = () => {
-        if (sharedMode) return;
+    const captureSession = () => {
+        if (sharedMode) return null;
         // Only tabs with an address can be restored, so the active index has to be
         // counted among those — against the full list it points at the wrong page
         // whenever an earlier tab is still on its empty address bar. Incognito
@@ -338,7 +338,11 @@ export function buildBrowserGuestContent(
                 if (panel.tabs.indexOf(tab) < activePosition) activeIndex = index;
             }
         }
-        const session = { tabs: restorable.map((tab) => tab.url), activeIndex };
+        return { tabs: restorable.map((tab) => tab.url), activeIndex };
+    };
+    const writeSession = () => {
+        const session = captureSession();
+        if (!session) return;
         if (scope) {
             writePlacedTabs(scope, session);
             return;
@@ -2516,6 +2520,7 @@ export function buildBrowserGuestContent(
     // What the module drives the panel through, so it never touches surface ids
     // or tabs directly.
     container._gridBrowserPanel = {
+        captureSession,
         get tabCount() { return panel.tabs.length; },
         get activeSurfaceId() { return activeTab()?.surfaceId || null; },
         get shareEnabled() { return panel.shareEnabled; },

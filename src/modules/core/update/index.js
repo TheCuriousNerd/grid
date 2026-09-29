@@ -100,15 +100,17 @@ export default {
                                 consoleLog(`  ${image.imageId}  ${image.version}  ${image.channel}  ${state}`);
                             }
                         }
+                    } else if (action === 'reload') {
+                        await manager.reloadCore();
                     } else if (action === 'activate' && args[2]) {
                         const result = await manager.activateCoreImage(args[2]);
                         consoleLog(result.reloadRequired
-                            ? 'Core image selected. Run `update restart` to try it.'
+                            ? 'Core image selected. Run `update core reload` to try it.'
                             : 'That core image is already active.');
                     } else if (action === 'bundled') {
                         const result = await manager.useBundledCore();
                         consoleLog(result.reloadRequired
-                            ? 'Bundled recovery core selected. Run `update restart` to use it.'
+                            ? 'Bundled recovery core selected. Run `update core reload` to use it.'
                             : 'Bundled recovery core is already selected.');
                     } else if (action === 'install' && args[2]) {
                         const result = await manager.installCoreImageUrl(args[2]);
@@ -122,7 +124,7 @@ export default {
                         consoleLog(`Core image Developer Mode is ${result.developerMode ? 'on' : 'off'}.` +
                             (result.reloadRequired ? ' Restart Grid to finish returning to bundled core.' : ''));
                     } else {
-                        consoleLog('Usage: update core [status|list|latest|activate <image-id>|bundled|install <github-url>|dev on|off]', '#ffbd66');
+                        consoleLog('Usage: update core [status|list|latest|reload|activate <image-id>|bundled|install <github-url>|dev on|off]', '#ffbd66');
                     }
                 } else if (sub === 'auto') {
                     const value = (args[1] || '').toLowerCase();
@@ -758,7 +760,10 @@ export default {
             }
             await refreshCore();
         });
-        reloadCoreButton.addEventListener('click', () => { manager.restart(); });
+        reloadCoreButton.addEventListener('click', async () => {
+            try { await manager.reloadCore(); }
+            catch (error) { coreStatus.textContent = error?.message || 'Could not reload Grid'; }
+        });
 
         refresh();
         refreshTokenStatus();

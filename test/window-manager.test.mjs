@@ -5348,3 +5348,61 @@ test('manager teardown removes minimized chrome and its owned stylesheet', (t) =
     assert.equal(document.getElementById('grid-window-styles'), null);
     assert.equal(document.body.children.length, 0);
 });
+
+test('desktop core reload restores independent windows and layout but excludes placed and unavailable kinds', t => {
+    const { manager } = createHarness(t);
+    const restoredStates = [];
+    const create = manager.create.bind(manager);
+    manager.create = options => {
+        const win = create(options);
+        win.el.getBoundingClientRect = () => ({ width: parseFloat(win.el.style.width) || options.width || 260, height: parseFloat(win.el.style.height) || options.height || 200 });
+        return win;
+    };
+    manager.registerKind('test:resume', (params, context) => {
+        restoredStates.push(context.reloadState);
+        return { title: params.title };
+    });
+    const first = manager.create({ kind: 'test:resume', params: { title: 'one' }, x: 50, y: 60, width: 400, height: 300, captureReloadState: () => ({ tabs: ['https://example.com'] }) });
+    const second = manager.create({ kind: 'test:resume', params: { title: 'two' }, x: 100, y: 120, width: 300, height: 200 });
+    first.toggleMaximize();
+    second.minimize();
+    manager._applyFreeMinimizedPosition(second, { x: 420, y: 280 });
+    const placed = manager.create({ kind: 'test:resume', params: { title: 'placed' } });
+    placed.entityId = 'world-anchor';
+    manager.create({ title: 'Unknown', kind: 'missing' });
+    const session = manager.captureDesktopSession();
+    assert.equal(session.length, 2);
+    first.close(); second.close();
+    manager.restoreDesktopSession([...session, { ...session[0], kind: 'missing' }]);
+    const desktop = [...manager.windows].filter(win => win.kind === 'test:resume' && !win.entityId);
+    assert.equal(desktop.length, 2);
+    assert.deepEqual(restoredStates, [undefined, { tabs: ['https://example.com'] }]);
+    const one = desktop.find(win => win.params.title === 'one');
+    const two = desktop.find(win => win.params.title === 'two');
+    assert.equal(one.isMaximized(), true);
+    one.toggleMaximize();
+    assert.equal(one.el.style.left, '50px');
+    assert.equal(one.el.style.width, '400px');
+    assert.equal(two.minimized, true);
+    assert.deepEqual(two.minimizedFreePosition, { x: 420, y: 280 });
+    assert.equal(two.minimizedEl.style.left, '420px');
+    assert.equal(two.minimizedEl.style.top, '280px');
+    assert.equal(two.minimizedEl.classList.contains('grid-window-minimized--free'), true);
+    assert.equal([...manager.windows].filter(win => win.entityId === 'world-anchor').length, 1);
+    manager.restoreDesktopSession(session);
+    assert.equal([...manager.windows].filter(win => win.kind === 'test:resume' && !win.entityId).length, 2, 'already open boot windows are reused');
+    assert.deepEqual(two.minimizedFreePosition, { x: 420, y: 280 });
+    two.restore();
+    const visibleSession = manager.captureDesktopSession();
+    two.close();
+    manager.restoreDesktopSession(visibleSession);
+    const reopened = [...manager.windows].find(win => win.params?.title === 'two');
+    assert.equal(reopened.minimized, false);
+    reopened.minimize();
+    assert.deepEqual(reopened.minimizedFreePosition, { x: 420, y: 280 }, 'visible windows retain where their minimized box was parked');
+    for (const position of [undefined, null, { x: '420', y: 280 }, { x: 420, y: Infinity }]) {
+        manager.restoreDesktopSession([{ ...session.find(record => record.params.title === 'two'), minimizedFreePosition: position }]);
+        assert.equal(reopened.minimizedFreePosition, null, 'legacy or invalid positions return to the dock');
+        assert.equal(reopened.minimizedEl.classList.contains('grid-window-minimized--free'), false);
+    }
+});
