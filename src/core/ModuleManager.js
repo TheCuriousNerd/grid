@@ -152,7 +152,12 @@ export class ModuleManager {
         this.modules.set(id, module);
         this.contexts.set(id, context);
         this.scopedGrids.set(id, scopedGrid);
-        this.loadOrder.push(id);
+        // Reload keeps its update slot: moving core.scene behind presence
+        // makes the local avatar follow the previous frame's camera pose.
+        const orderIndex = Number.isInteger(options.loadOrderIndex) && options.loadOrderIndex >= 0
+            ? Math.min(options.loadOrderIndex, this.loadOrder.length)
+            : this.loadOrder.length;
+        this.loadOrder.splice(orderIndex, 0, id);
         this.states.set(id, LOADING);
 
         try {
@@ -303,11 +308,13 @@ export class ModuleManager {
             throw new Error(`Reload of '${id}' vetoed by a module:load hook`);
         }
 
+        const loadOrderIndex = this.loadOrder.indexOf(id);
         const state = await this.unloadModule(id, { force: true, reloading: true });
 
         try {
             const module = await this.loadModule(id, newDef || oldDef, newManifest || oldManifest, {
                 previousState: state,
+                loadOrderIndex,
             });
             if (module === null) {
                 throw new Error(`Reload of '${id}' vetoed by a module:load hook`);
@@ -323,7 +330,7 @@ export class ModuleManager {
         } catch (e) {
             console.error(`[Modules] Reload of '${id}' failed, restoring previous version:`, e);
             try {
-                await this.loadModule(id, oldDef, oldManifest, { previousState: state });
+                await this.loadModule(id, oldDef, oldManifest, { previousState: state, loadOrderIndex });
                 this.emit('module:reloaded', { id });
             } catch (rollbackError) {
                 this.emit('module:error', { id, error: rollbackError, phase: 'rollback' });
