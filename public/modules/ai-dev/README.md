@@ -54,8 +54,16 @@ Then type normally. Enter sends; Shift+Enter adds a line. Transport events such
 as turn start/completion are not shown as messages. Commands and file activity
 stay in an optional collapsed Activity row.
 
+Conversations appear as scrollable tabs above the chat. Tabs use the first
+message as their title and show a working indicator for active turns. Use
+**+** to start another thread, or a tab's **×** to delete its saved messages
+after confirmation. Active threads must be stopped before deletion. Left/Right
+and Home/End navigate the tabs from the keyboard. Mouse wheels and trackpads
+scroll across overflowing tabs.
+The composer starts at one line and grows with your message up to six lines.
+
 Drop files from the space, Inventory, or your computer anywhere on the DEV
-window, or use **+ File** beside the composer for computer files. Grid reads
+window, or use **+ (Attach files)** beside the composer for computer files. Grid reads
 internal drops with copy semantics, so the source entity or Inventory item
 stays in place, then copies each bounded attachment into the paired profile's
 private AI Dev workspace. Source/doc files are passed to Codex as workspace

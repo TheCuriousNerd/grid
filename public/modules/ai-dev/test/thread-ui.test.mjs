@@ -1,0 +1,83 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import aiDev, { scrollConversationTabs } from '../index.js';
+
+test('conversation tabs scroll with vertical wheels, horizontal trackpads, and line/page deltas', () => {
+    const strip = { scrollLeft: 0, scrollWidth: 1200, clientWidth: 400 };
+    const wheel = (deltaX, deltaY, deltaMode = 0, ctrlKey = false) => {
+        let prevented = false;
+        scrollConversationTabs(strip, { deltaX, deltaY, deltaMode, ctrlKey,
+            preventDefault() { prevented = true; }, stopPropagation() {} });
+        return prevented;
+    };
+    assert.equal(wheel(0, 120), true);
+    assert.equal(strip.scrollLeft, 120);
+    wheel(80, 2);
+    assert.equal(strip.scrollLeft, 200);
+    wheel(0, -3, 1);
+    assert.equal(strip.scrollLeft, 152);
+    wheel(0, 1, 2);
+    assert.equal(strip.scrollLeft, 552);
+    assert.equal(wheel(0, 100, 0, true), false);
+    assert.equal(strip.scrollLeft, 552);
+    wheel(0, 1000);
+    assert.equal(strip.scrollLeft, 800);
+    assert.equal(wheel(0, 1), false);
+    strip.scrollWidth = strip.clientWidth;
+    strip.scrollLeft = 0;
+    assert.equal(wheel(0, 120), false);
+});
+
+function harness() {
+    const requests = [];
+    const instance = Object.assign({}, aiDev, {
+        threads: new Map([['a', { threadId: 'a' }], ['b', { threadId: 'b' }]]),
+        currentThreadId: 'a', events: new Map([['b', [{ kind: 'user-message', text: 'Make a\nblue cube' }]]]),
+        chatHistories: new Map(), views: new Set(),
+        _confirmAction: async () => true, _request: async (...args) => requests.push(args),
+        _syncThreadBusy() {}, _renderAll() {}, _notify(message) { throw new Error(message); }
+    });
+    return { instance, requests };
+}
+
+test('deleting a background tab keeps the selected conversation and removes only its own history', async () => {
+    const { instance, requests } = harness();
+    instance.chatHistories.set('a', {});
+    instance.chatHistories.set('b', {});
+    await instance._closeCurrentThread('b');
+    assert.deepEqual(requests, [['thread/close', { threadId: 'b' }]]);
+    assert.equal(instance.currentThreadId, 'a');
+    assert.equal(instance.threads.has('a'), true);
+    assert.equal(instance.events.has('b'), false);
+    assert.equal(instance.chatHistories.has('b'), false);
+    assert.equal(instance.chatHistories.has('a'), true);
+});
+
+test('deleting the selected tab chooses a remaining thread then returns to an empty conversation', async () => {
+    const { instance } = harness();
+    await instance._closeCurrentThread('a');
+    assert.equal(instance.currentThreadId, 'b');
+    await instance._closeCurrentThread('b');
+    assert.equal(instance.currentThreadId, null);
+});
+
+test('cancelled deletion and a thread starting while confirmation is open do not send a delete request', async () => {
+    const { instance, requests } = harness();
+    instance._confirmAction = async () => false;
+    await instance._closeCurrentThread('b');
+    instance._confirmAction = async () => { instance.threads.get('b').activeTurnId = 'turn'; return true; };
+    await instance._closeCurrentThread('b');
+    assert.deepEqual(requests, []);
+    assert.equal(instance.threads.size, 2);
+});
+
+test('conversation titles use bounded plain first-message text with an empty-thread fallback', () => {
+    const { instance } = harness();
+    assert.equal(instance._threadTitle('a', 3), 'Thread 3');
+    instance.events.clear();
+    assert.equal(instance._threadTitle('b'), 'Thread 2');
+    instance.events.set('b', [{ kind: 'user-message', text: 'Make a\nblue cube' }]);
+    assert.equal(instance._threadTitle('b'), 'Make a blue cube');
+    instance.events.set('b', [{ kind: 'user-message', text: 'x'.repeat(500) }]);
+    assert.equal(instance._threadTitle('b').length, 80);
+});
