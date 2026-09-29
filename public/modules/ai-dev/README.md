@@ -2,7 +2,7 @@
 
 AI Dev is a self-contained external add-on that gives Codex a visible presence,
 a clean private conversation, and an explicit workspace handoff inside Grid.
-DEV can also inspect the active space, move its capsule, create primitives,
+DEV can also inspect the active space, move its avatar, create primitives,
 transform or rename objects, and use interactions that already exist on an
 object.
 
@@ -44,8 +44,12 @@ mod install /modules/ai-dev/index.js
 
 Open **Cyberdeck → Modules** and click the sparkles button on the **AI Dev**
 row (tooltip: **Open AI Dev**). The row's right-click menu offers the same action.
-The Codex capsule also appears in the active space; right-click it and choose
-**Open DEV window**. The console command `ai_dev` remains a keyboard-friendly
+AI Dev starts without a world object. In its **gear → Settings** view, enable **Show launcher
+button** for a movable circular launcher, or **Spawn avatar in space** for a world
+representation. Both controls also appear in **Cyberdeck → Settings → Module
+Settings → AI Dev**, and default off. The launcher supports dragging, corner
+snapping, grouping, and hiding; recover it through AI Dev settings or **Widgets**.
+Right-click your spawned avatar and choose **Open DEV window**. The console command `ai_dev` remains a keyboard-friendly
 shortcut; other forms are `ai_dev sandbox`, `ai_dev repo`, and `ai_dev status`.
 
 On first use, select **Authorize profile** in the Codex window. If Codex is not
@@ -54,8 +58,55 @@ Then type normally. Enter sends; Shift+Enter adds a line. Transport events such
 as turn start/completion are not shown as messages. Commands and file activity
 stay in an optional collapsed Activity row.
 
+Conversations appear as scrollable tabs above the chat. Tabs use the first
+message as their title and show a working indicator for active turns. Use
+**+** to start another thread, or a tab's **×** to delete its saved messages
+after confirmation. Active threads must be stopped before deletion. Left/Right
+and Home/End navigate the tabs from the keyboard. Mouse wheels and trackpads
+scroll across overflowing tabs.
+The composer starts at one line and grows with your message up to six lines.
+
+The header shows the current thread's **model**, **reasoning**, and **Fast**
+setting beside the **gear** button. These choices are saved with each conversation
+and restored when switching tabs or reopening Grid. Changes during a response
+apply to the next message. Reasoning choices follow the selected model; Fast is
+enabled only for models that advertise a priority tier. Its tooltip includes the
+provider's speed/usage description. Turning Fast off explicitly requests standard
+speed. These controls require the updated AI Dev server as well as its client.
+
+Settings fills the window with sections for **Identity & presence**, **Appearance &
+animation**, **Workspace & limits**, and **Codex connection**. Use Chat or Workspace
+to leave settings; the gear also returns to Chat.
+
+The window and avatar label default to **AI Dev**. Set **Identity & presence → Bot name**
+to use a custom profile-wide name, or save an empty name to restore the default.
+The name survives module and application reloads and applies to either the capsule
+or a selected VRM. Each profile owns its bot and settings. Multiple users can show
+their own capsules or VRMs in the same space; each bot keeps its owner's name,
+appearance, animation, and private launcher. Spawning respects the active space's
+create permission, including when visiting another user's layer. Changing your
+settings or disabling AI Dev only changes your own bot. Turning spawning off
+removes your world avatar while keeping your chosen appearance for later.
+**Name placement** chooses above (the default), below, or hidden; **Gap from avatar**
+adjusts spacing from 0 to 2 meters. It applies to capsules and VRMs and survives
+reloads, appearance changes, and working/idle transitions. Player avatars have
+the same controls in **Cyberdeck → Avatar**; those preferences are
+included in profile backups and shared with peers through presence.
+
+Codex can delegate independent work to native sub-agents and coordinate their
+results. A conversation with children gains a **Sub-agents** view; conversations
+without children keep that tab hidden. Each child has a selectable tab with its
+status, task when available, model, messages, and activity. Nested agents stay under the original
+conversation. Completed tabs remain available for review. **Stop agent** interrupts
+that child and its descendants; the main chat's Stop interrupts the conversation's
+active agent tree. Approvals still appear in Grid and identify the requesting agent.
+Sub-agents inherit the parent's sandbox and owning Grid window, share its world-action
+budget, and stop on delegation revocation or disconnection. Grid retains up to 24
+children per conversation; Codex is configured for up to six concurrent agents.
+This requires the updated server, not just a client module reload.
+
 Drop files from the space, Inventory, or your computer anywhere on the DEV
-window, or use **+ File** beside the composer for computer files. Grid reads
+window, or use **+ (Attach files)** beside the composer for computer files. Grid reads
 internal drops with copy semantics, so the source entity or Inventory item
 stays in place, then copies each bounded attachment into the paired profile's
 private AI Dev workspace. Source/doc files are passed to Codex as workspace
@@ -74,6 +125,46 @@ Examples of things you can ask:
 DEV receives only a sanitized active-space view. It cannot use this bridge to
 run arbitrary renderer code, read private window contents, inspect inactive
 layers, access file bytes, or call arbitrary Grid methods.
+
+## VRM avatar
+
+When spawning is enabled, DEV uses the capsule by default. No avatar model, textures, or authoring outputs
+are bundled; choosing a VRM is optional and belongs to the current profile.
+
+Open **Options → DEV avatar → Choose VRM…** to give DEV a local VRM 0.x or
+1.0 model. Self-contained files up to 64 MiB are supported. The file is checked
+and parsed before the existing appearance is replaced; invalid files leave the
+current avatar in place. **Use capsule** restores the default appearance.
+Grid's configured model preview size and vertex limits also apply.
+
+The selection belongs to the current profile and survives module reload and
+disable/enable. A copy in Inventory retains the bytes while AI Dev is unloaded;
+choosing the capsule leaves that reusable file in Inventory. Its bytes use
+Grid's content-addressed blob storage. The existing
+DEV object, position, owner-only launcher, and movement tools are retained. A
+standard Model component provides rendering, humanoid constraints, spring bones,
+asset retention/transfer, and cleanup. New cores support its optional **VRM pose
+→ Relaxed arms** setting. DEV uses a subtle breathing, blinking and head-motion
+idle, switches to a thinking animation during work, and displays
+**Codex · Working**. **Wave** plays a brief greeting before returning to the
+current state. These are ordinary **Model Animation** clips, so its clip,
+speed, pause and playback controls also work. Existing authored clips are kept.
+**Options → Animation** lists all available clips, including authored ones.
+Choose a clip and press **Preview** to loop it from the beginning. **Automatic**
+returns to idle/thinking; previewing does not change the saved animation settings.
+The standing idle uses relaxed shoulders, soft elbows, an asymmetric stance,
+and a slightly bent resting knee.
+Thinking brings a hand near the chin, with a small head tilt and upward gaze;
+the arm gesture adapts to the avatar's bone lengths.
+This is avatar presentation, without webcam tracking or lip sync.
+
+DEV uses the model's bounding box for selection to avoid expensive animated
+triangle hit-tests. VRM loading also removes unused vertices and combines
+compatible skeletons; avatars without authored animation clips have their
+expression morphs combined. The original VRM file remains unchanged.
+
+An avatar is visible content in any shared space where DEV appears; private
+conversations remain private. The VRM is not bundled with the add-on.
 
 ## Conversation options
 
@@ -231,10 +322,23 @@ directory under:
 ├── README.md
 ├── module.js
 └── references/
+    ├── API_QUICK_REFERENCE.md
     ├── hello-grid.js
     ├── MODULE_SYSTEM.md
     └── HOT_RELOAD.md
 ```
+
+The bundled defaults are maintained as readable files in `workspace/`. The agent
+instructions favor targeted inspection, bounded tool calls, focused delegation,
+public APIs, stale-work cancellation, and explicit verification. The quick API
+reference separates implemented calls from the larger aspirational module guide.
+The starter is an on-demand counter window with profile storage and managed
+cleanup; it creates no world objects and runs no frame loop.
+
+Existing workspaces receive updated managed guidance without Reset. The server
+upgrades starter/reference files only when their complete bytes match a known
+shipped version. Edited files and notes outside the guidance markers remain
+unchanged. Source and packaged installs use the same compact defaults.
 
 ### Cleaning up the workspace
 

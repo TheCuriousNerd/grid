@@ -1,4 +1,5 @@
 import express from 'express';
+import { normalizeAvatarNameLabel } from '../shared/avatar-name-label.js';
 import http from 'http';
 import https from 'https';
 import cors from 'cors';
@@ -152,6 +153,7 @@ function normalizeMeshProfile(value) {
         bio: typeof value.bio === 'string' ? value.bio.slice(0, 200) : '',
         discoverable: value.discoverable !== false
     };
+    if (value.avatarNameLabel) profile.avatarNameLabel = normalizeAvatarNameLabel(value.avatarNameLabel);
     if (value.avatarDisc && typeof value.avatarDisc === 'object') {
         try {
             const serialized = JSON.stringify(value.avatarDisc);
@@ -4859,6 +4861,7 @@ async function startServerLocked(
             color: client.user?.color,
             bio: client.user?.bio,
             avatarDisc: client.user?.avatarDisc,
+            avatarNameLabel: client.user?.avatarNameLabel,
             discoverable: client.discoverable
         }) || {
             id: client.id,

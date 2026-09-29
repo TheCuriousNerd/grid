@@ -265,6 +265,7 @@ test('AI Dev factory reset clears its client cache after the server confirms pro
                 }
             }
         },
+        agentName: 'Aster', views: new Set(),
         socket: { close() { closed += 1; } },
         threads: new Map([['thread-1', {}]]),
         events: new Map([['thread-1', [{}]]]),
@@ -299,6 +300,7 @@ test('AI Dev factory reset clears its client cache after the server confirms pro
     assert.equal(instance.currentThreadId, null);
     assert.equal(instance.busy, false);
     assert.equal(closed, 1);
+    assert.equal(instance.agentName, '');
 });
 
 test('AI Dev embodiment components link an interact trigger to the custom launcher', () => {
@@ -310,7 +312,7 @@ test('AI Dev embodiment components link an interact trigger to the custom launch
     const launcher = components[1];
     const trigger = components[2];
     assert.equal(components[0].properties.backgroundOpacity, 0);
-    assert.equal(components[0].properties.offsetY, 0.85);
+    assert.ok(Math.abs(components[0].properties.offsetY - 0.99) < 1e-9);
     assert.equal(trigger.properties.event, 'interact');
     assert.equal(trigger.properties.prompt, 'Open DEV window');
     assert.equal(trigger.properties.audience, 'owner');
@@ -334,7 +336,7 @@ test('AI Dev embodiment components link an interact trigger to the custom launch
     delete trigger.properties.audience;
     assert.equal(ensureAiDevEmbodimentComponents(entity, () => 'unexpected-id'), true);
     assert.equal(components[0].properties.backgroundOpacity, 0);
-    assert.equal(components[0].properties.offsetY, 0.85);
+    assert.ok(Math.abs(components[0].properties.offsetY - 0.99) < 1e-9);
     assert.equal(trigger.properties.audience, 'owner',
         'existing capsules migrate to the owner-only interaction audience');
     assert.equal(entity.data.components.length, 3);
@@ -633,6 +635,9 @@ test('AI Dev registers an owned command and rejects foreign private-window adopt
     instance.reviewSharedModule = async (entityId) => reviewedArtifacts.push(entityId);
     await instance.onLoad(grid, ctx);
 
+    assert.equal(instance.avatar, null, 'a fresh profile selects the capsule appearance');
+    assert.equal(instance.spawnAvatar, false, 'a fresh profile does not spawn an avatar');
+    assert.equal(instance.showLauncher, false, 'the circular launcher is opt-in');
     assert.equal(registeredCommand.name, 'ai_dev');
     assert.equal(registeredCommand.metadata.owner, 'ext.ai-dev');
     assert.equal(registeredCommand.metadata.category, 'Development');
@@ -666,7 +671,7 @@ test('AI Dev managed windows request private 3D placement and dispose their view
     });
     const options = instance._buildWindowOptions({});
     assert.equal(options.privatePlacement, true);
-    assert.equal(options.title, 'Codex');
+    assert.equal(options.title, 'AI Dev');
     options.onDispose();
     await new Promise((resolve) => setImmediate(resolve));
     assert.equal(disposedView.root, options.content);
@@ -1730,6 +1735,7 @@ test('AI Dev upgrades an existing embodiment once and persists its component pai
     const commits = [];
     const instance = Object.assign({}, aiDev, {
         embodimentId: null,
+        spawnAvatar: true,
         busy: false,
         _setEmbodimentBusy() {}
     });
@@ -1765,6 +1771,12 @@ test('AI Dev upgrades an existing embodiment once and persists its component pai
         }
     };
 
+    const resolveModule = instance.grid.modules.get;
+    const moduleCache = new Map();
+    instance.grid.modules.get = id => {
+        if (!moduleCache.has(id)) moduleCache.set(id, resolveModule(id));
+        return moduleCache.get(id);
+    };
     assert.equal(await instance._ensureEmbodiment(), entity);
     assert.deepEqual(entity.data.components.map((component) => component.type), [
         'text-sign', AI_DEV_LAUNCHER_COMPONENT_TYPE, 'trigger'

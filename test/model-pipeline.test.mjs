@@ -8,6 +8,7 @@ import createSpzModule from '@adobe/spz';
 import * as spark from '@sparkjsdev/spark';
 
 import { AssetManager } from '../src/modules/core/assets/AssetManager.js';
+import { VRM_AVATAR_CLIPS } from '../src/modules/core/assets/VRMAvatarAnimations.js';
 import {
     BASIS_TRANSCODER_PATH,
     DRACO_DECODER_PATH,
@@ -23,6 +24,7 @@ import {
     isGaussianSplatModel,
     markGltfMaterialConvention,
     parseModelAsset,
+    setModelAssetPose,
     updateModelAssetRuntime
 } from '../src/modules/core/assets/ModelAssetLoader.js';
 import {
@@ -249,13 +251,14 @@ const REQUIRED_VRM_HUMAN_BONES = [
  * synthetic avoids checking a large third-party avatar into the repository.
  */
 function makeMinimalVRMBlob() {
-    const binary = new ArrayBuffer(44);
+    const binary = new ArrayBuffer(80);
     new Float32Array(binary, 0, 9).set([
         0, 0, 0,
         1, 0, 0,
         0, 1, 0
     ]);
     new Uint16Array(binary, 36, 3).set([0, 1, 2]);
+    new Float32Array(binary, 44, 9).set([0, 0.1, 0, 0, 0.1, 0, 0, 0.1, 0]);
 
     const nodes = REQUIRED_VRM_HUMAN_BONES.map((name, index) => ({
         name,
@@ -278,7 +281,11 @@ function makeMinimalVRMBlob() {
                     humanBones: Object.fromEntries(
                         REQUIRED_VRM_HUMAN_BONES.map((name, node) => [name, { node }])
                     )
-                }
+                },
+                expressions: { preset: {
+                    blink: { morphTargetBinds: [{ node: 2, index: 0, weight: 1 }] },
+                    happy: { morphTargetBinds: [{ node: 2, index: 0, weight: 0.5 }] }
+                } }
             }
         },
         scene: 0,
@@ -287,7 +294,8 @@ function makeMinimalVRMBlob() {
         buffers: [{ byteLength: binary.byteLength }],
         bufferViews: [
             { buffer: 0, byteOffset: 0, byteLength: 36, target: 34962 },
-            { buffer: 0, byteOffset: 36, byteLength: 6, target: 34963 }
+            { buffer: 0, byteOffset: 36, byteLength: 6, target: 34963 },
+            { buffer: 0, byteOffset: 44, byteLength: 36, target: 34962 }
         ],
         accessors: [
             {
@@ -298,9 +306,10 @@ function makeMinimalVRMBlob() {
                 min: [0, 0, 0],
                 max: [1, 1, 0]
             },
-            { bufferView: 1, componentType: 5123, count: 3, type: 'SCALAR' }
+            { bufferView: 1, componentType: 5123, count: 3, type: 'SCALAR' },
+            { bufferView: 2, componentType: 5126, count: 3, type: 'VEC3' }
         ],
-        meshes: [{ primitives: [{ attributes: { POSITION: 0 }, indices: 1, material: 0 }] }],
+        meshes: [{ primitives: [{ attributes: { POSITION: 0 }, indices: 1, material: 0, targets: [{ POSITION: 2 }] }] }],
         materials: [{
             name: 'Avatar MToon',
             pbrMetallicRoughness: {
@@ -808,6 +817,59 @@ test('parseModelAsset loads VRM 1.0 MToon and keeps its live runtime clone-safe'
         assert.equal(parsed.getObjectByName('head')?.name, 'head');
         assert.equal(material?.isMToonMaterial, true);
         assert.equal(hasModelAssetRuntime(parsed), true);
+        const upperArm = parsed.getObjectByName('leftUpperArm');
+        const authoredArm = upperArm.quaternion.clone();
+        assert.equal(setModelAssetPose(parsed, 'relaxed'), true);
+        assert.ok(upperArm.quaternion.angleTo(authoredArm) > 1,
+            'the real VRM humanoid lowers its arm');
+        const relaxedArm = upperArm.quaternion.clone();
+        assert.equal(setModelAssetPose(parsed, 'relaxed'), true);
+        assert.ok(upperArm.quaternion.angleTo(relaxedArm) < 1e-6,
+            'reapplying the pose does not accumulate rotation');
+        upperArm.rotation.x += 0.3;
+        const animatedArm = upperArm.quaternion.clone();
+        updateModelAssetRuntime(parsed, 0);
+        assert.ok(upperArm.quaternion.angleTo(animatedArm) < 1e-6,
+            'later raw-bone animation is not overwritten by humanoid updates');
+        assert.equal(setModelAssetPose(parsed, 'authored'), true);
+        assert.ok(upperArm.quaternion.angleTo(authoredArm) < 1e-6,
+            'restoring the authored pose preserves the imported rig');
+        assert.equal(setModelAssetPose(new THREE.Group(), 'relaxed'), false);
+
+        for (const name of Object.values(VRM_AVATAR_CLIPS)) {
+            assert.ok(parsed.animations.some(clip => clip.name === name));
+        }
+        const mixer = new THREE.AnimationMixer(parsed);
+        const idle = mixer.clipAction(THREE.AnimationClip.findByName(parsed.animations, VRM_AVATAR_CLIPS.idle));
+        idle.play();
+        mixer.update(0.5);
+        const head = parsed.getObjectByName('head');
+        const startHead = head.quaternion.clone();
+        assert.ok(parsed.getObjectByName('rightLowerLeg').quaternion.angleTo(new THREE.Quaternion()) > 0.05,
+            'the standing pose keeps a knee softly bent');
+        assert.ok(parsed.getObjectByName('leftLowerArm').quaternion.angleTo(new THREE.Quaternion()) > 0.15,
+            'the standing pose does not lock the elbows');
+        for (const track of idle.getClip().tracks.filter(track => track.name.endsWith('.quaternion'))) {
+            const first = new THREE.Quaternion().fromArray(track.values, 0);
+            const last = new THREE.Quaternion().fromArray(track.values, track.values.length - 4);
+            assert.ok(first.angleTo(last) < 0.001, 'the idle loop closes without a pose snap');
+        }
+        mixer.update(0.7);
+        assert.ok(head.quaternion.angleTo(startHead) > 0.005, 'idle moves the humanoid head');
+        const animatedHead = head.quaternion.clone();
+        updateModelAssetRuntime(parsed, 0);
+        assert.ok(head.quaternion.angleTo(animatedHead) < 1e-6, 'VRM constraints keep the mixer pose');
+        let face;
+        parsed.traverse(node => { if (node.isMesh && node.morphTargetDictionary?.blink !== undefined) face = node; });
+        assert.ok(face, 'optimized morphs remain bound to VRM expressions');
+        mixer.setTime(2.32);
+        updateModelAssetRuntime(parsed, 0);
+        assert.ok(face.morphTargetInfluences[face.morphTargetDictionary.blink] > 0.99, 'idle closes the eyes');
+        mixer.setTime(3);
+        updateModelAssetRuntime(parsed, 0);
+        assert.equal(face.morphTargetInfluences[face.morphTargetDictionary.blink], 0, 'eyes reopen');
+        mixer.stopAllAction();
+        mixer.uncacheRoot(parsed);
 
         const hiddenRuntimeSymbol = Object.getOwnPropertySymbols(parsed).find((symbol) => {
             const descriptor = Object.getOwnPropertyDescriptor(parsed, symbol);
@@ -1514,6 +1576,28 @@ test('model runtime updates after attachment transforms and before pre-render ta
     assert.equal(runtime.updatePriority, 90);
     assert.ok(runtime.updatePriority > 50, 'VRM runs after parent attachment priority');
     assert.ok(runtime.updatePriority < 100, 'VRM remains before pre-render tasks');
+});
+
+test('bounding-box selection skips model triangles and restores exact picking without reloading', async () => {
+    const harness = makeModelRuntimeHarness({ properties: { picking: 'bounds' } });
+    const runtime = new ModelComponentRuntime(harness.context);
+    await runtime.start();
+    const imported = harness.leases[0].model;
+    let expensiveCalls = 0;
+    const saved = runtime.meshRaycasts.get(imported);
+    runtime.meshRaycasts.set(imported, (...args) => { expensiveCalls++; return saved.apply(imported, args); });
+    runtime.root.updateMatrixWorld(true);
+    const ray = new THREE.Raycaster(new THREE.Vector3(0, 0, 5), new THREE.Vector3(0, 0, -1));
+    const hits = ray.intersectObjects([imported, runtime.hitProxy], false);
+    assert.equal(expensiveCalls, 0);
+    assert.ok(hits.length > 0, 'the existing hit box remains selectable');
+    assert.equal(hits[0].object.userData.entityId, runtime.object.id);
+    const previous = harness.setProperties({ picking: 'geometry' });
+    await runtime.update(harness.component, JSON.stringify(previous));
+    ray.intersectObject(imported, false);
+    assert.equal(expensiveCalls, 1);
+    assert.equal(harness.leases.length, 1);
+    await runtime.destroy();
 });
 
 test('switching scale settings rebuilds the model while shadows use the fast path', async () => {

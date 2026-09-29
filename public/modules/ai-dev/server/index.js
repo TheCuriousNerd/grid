@@ -9,8 +9,10 @@ import {
     boundedText,
     minimalChildEnvironment
 } from './CodexAppServerAdapter.js';
+import { WORKSPACE_DEFAULTS, LEGACY_DEFAULT_HASHES, WORKSPACE_GUIDANCE_START, WORKSPACE_GUIDANCE_END, managedGuidance } from './workspaceDefaults.js';
 import { MockAgentAdapter } from './MockAgentAdapter.js';
 import { DelegationBridge } from './DelegationBridge.js';
+import { subagentFields, threadSummary, subagentHostMethods, MAX_TRACKED_THREADS } from './SubAgents.js';
 // Pure reducer exported by the self-contained client entry (no DOM on import).
 import { createChatHistory, appendChatHistory } from '../index.js';
 
@@ -139,148 +141,8 @@ const WORKSPACE_MIME_TYPES = new Map([
 // the whole sandbox instead.
 const WORKSPACE_MANAGED_FILES = new Set(['AGENTS.md', 'README.md']);
 
-const WORKSPACE_GUIDANCE_VERSION = 2;
-const WORKSPACE_GUIDANCE_START = '<!-- grid-ai-dev-managed-guidance:start -->';
-const WORKSPACE_GUIDANCE_END = '<!-- grid-ai-dev-managed-guidance:end -->';
-const WORKSPACE_MANAGED_GUIDANCE = `${WORKSPACE_GUIDANCE_START}
-Managed guidance version: ${WORKSPACE_GUIDANCE_VERSION}
-
-## Hand off generated modules through Grid
-
-- Use **Workspace -> Review -> Syntax test -> Load for session** for a temporary run, or choose **Load & install** after the syntax test to persist the exact reviewed module.
-- Review and syntax testing do not execute the module. Grid runs or persists generated code only after the user clicks the final action.
-- Never claim that a module is loaded, reloaded, or installed until Grid reports that result after the user's explicit click.
-- Never invent or refer to invisible controls. If the Workspace tab or one of those actions is unavailable, say that this Grid build needs to be updated or restarted instead of directing the user to a nonexistent DEV window.
-${WORKSPACE_GUIDANCE_END}`;
-
-const WORKSPACE_AGENTS = `# Grid AI Dev sandbox
-
-This directory is a dedicated coding sandbox for Grid's AI Dev.
-
-- Build, explain, and test self-contained Grid code. \`module.js\` is a starter, not a required workflow.
-- Read \`references/hello-grid.js\` and \`references/MODULE_SYSTEM.md\` before relying on an API.
-- Keep module state serializable and follow the hot-reload cleanup rules in the references.
-- Do not place secrets in module source, entity data, window params, or logs.
-- Do not install dependencies or access the network. External modules must be self-contained.
-- Use repository mode only when the user intentionally wants changes applied to the Grid checkout.
-
-${WORKSPACE_MANAGED_GUIDANCE}
-`;
-
-const WORKSPACE_README = `# Grid AI Dev sandbox
-
-Ask Codex to inspect, edit, and test files here. Use repository mode only when you intentionally want changes applied to the Grid checkout.
-
-${WORKSPACE_MANAGED_GUIDANCE}
-`;
-
-const STARTER_MODULE = `/**
- * Grid AI Dev sandbox starter.
- * Ask Codex to replace this starter with the module you want.
- */
-export const manifest = {
-    id: 'ext.ai-dev-workspace',
-    name: 'AI Dev Workspace Module',
-    version: '0.1.0',
-    description: 'Starter code for the sandboxed AI Dev workspace.'
-};
-
-export default {
-    onLoad(grid, ctx) {
-        this.grid = grid;
-        this.ctx = ctx;
-        console.log('AI Dev workspace module loaded');
-    },
-
-    onUnload() {
-        this.grid = null;
-        this.ctx = null;
-    }
-};
-`;
-
-// Packaged Grid builds do not contain the repository's docs tree. Keep a
-// compact, executable reference set inside the add-on so sandbox mode remains
-// useful when the macOS app is launched from Finder or /Applications.
-const WORKSPACE_HELLO_GRID = `export const manifest = {
-    id: 'ext.hello-workspace',
-    name: 'Hello Workspace',
-    version: '1.0.0',
-    dependencies: ['core.entities', 'core.console']
-};
-
-export default {
-    async onLoad(grid, ctx) {
-        this.grid = grid;
-        this.spawnedIds = new Set();
-        const consoleApi = grid.modules.get('core.console')?.api;
-        ctx.use(consoleApi?.registerCommand?.('hello_workspace', async () => {
-            const entity = await grid.modules.get('core.entities')?.api?.spawn?.('core:cube', {
-                position: { x: 0, y: 1, z: -3 }
-            });
-            if (entity) this.spawnedIds.add(entity.id);
-        }, 'Spawn a cube owned by this example', { owner: grid.moduleId }));
-    },
-
-    onUnload(grid) {
-        const entities = grid.modules.get('core.entities');
-        for (const id of this.spawnedIds || []) entities?.api?.remove?.(id);
-        this.spawnedIds?.clear?.();
-        this.grid = null;
-    }
-};
-`;
-
-const WORKSPACE_MODULE_SYSTEM = `# Grid external module reference
-
-External modules are native ES modules. Export a manifest with an ext.* id,
-version, and dependency ids, plus a default lifecycle definition.
-
-Supported lifecycle methods:
-- onLoad(grid, ctx)
-- onReady(grid)
-- onUpdate(deltaTime)
-- onUnload(grid, { reloading })
-- onEnable(grid) and onDisable(grid)
-- onSpaceEnter(space) and onSpaceLeave(space)
-
-The supplied grid facade is scoped to the module. Use grid.moduleId for
-ownership, grid.modules.get(id) to resolve live dependencies, grid.modules.on
-for owned bus listeners, and ctx.hooks for owned hooks.
-
-Useful current APIs:
-- core.entities: registerType, spawn, get, getAll, remove
-- core.ui: createWindow and windowManager.registerKind
-- core.console: registerCommand and log
-- core.input: registerAction and keybinding helpers
-- core.files: content-addressed file manifests and transfer helpers
-- core.spaces: active context, layer lifecycle, and persistence commits
-- core.storage: profile-scoped preferences and server-backed documents
-
-Keep entity data and window params JSON-serializable. Register a stable managed
-window kind for anything that can be placed or restored. Shared anchors must
-never contain secrets, transcripts, filesystem paths, or capability tokens.
-
-Generated source is trusted renderer JavaScript, so execute it only through an
-explicit Grid install or load action. Do not fetch dependencies or embed credentials.
-`;
-
-const WORKSPACE_HOT_RELOAD = `# Grid hot-reload checklist
-
-1. Make onLoad safe to run repeatedly.
-2. Register bus listeners with grid.modules.on.
-3. Register DOM listeners, timers, RAF, hooks, and cleanup through ctx.
-4. Store and remove handlers attached to foreign emitters.
-5. Resolve dependency modules live instead of caching their instances.
-6. Guard asynchronous completion with ctx.signal or a destroyed flag.
-7. Preserve reload state through onUnload(..., { reloading: true }) and
-   ctx.previousState; destroy resources on a real unload.
-8. Tag shared registrations with grid.moduleId and keep their unregister
-   disposer.
-9. Dispose geometry, materials, textures, media nodes, and DOM surfaces.
-10. Reload the module twice, then reload its core dependencies and test
-    disable, enable, and real unload for duplicates or stale references.
-`;
+const WORKSPACE_AGENTS = WORKSPACE_DEFAULTS.get('AGENTS.md');
+const WORKSPACE_README = WORKSPACE_DEFAULTS.get('README.md');
 
 function writeHttpRejection(socket, status, message) {
     if (!socket?.writable) return;
@@ -375,6 +237,8 @@ function sanitizeItem(item) {
         type: item.type || null,
         status: item.status || null
     };
+    if (item.type === 'subAgentActivity') result.text = `${item.kind === 'started' ? 'Started' : item.kind === 'completed' ? 'Completed' : item.kind === 'interrupted' ? 'Stopped' : 'Updated'} sub-agent ${boundedText(item.agentPath?.split('/').filter(Boolean).at(-1) || 'task', 80)}`;
+    if (item.type === 'collabAgentToolCall') result.text = `${({ spawnAgent: 'Delegate task', wait: 'Wait for agents', closeAgent: 'Close agent', interruptAgent: 'Stop agent', sendMessage: 'Message agent', followupTask: 'Follow up with agent', sendInput: 'Follow up with agent' })[item.tool] || 'Coordinate agents'} · ${item.status || 'working'}`;
     if (item.name) result.name = boundedText(item.name, 500);
     if (item.command) result.command = Array.isArray(item.command)
         ? item.command.slice(0, 50).map((part) => boundedText(String(part), 2_000))
@@ -643,6 +507,7 @@ function updateBoundedWorkspaceFile(filename, {
 }
 
 function refreshManagedGuidance(filename, fallback, replacements = []) {
+    const guidance = managedGuidance(fallback);
     updateBoundedWorkspaceFile(filename, {
         fallback,
         limit: MAX_MANAGED_GUIDANCE_BYTES,
@@ -654,7 +519,7 @@ function refreshManagedGuidance(filename, fallback, replacements = []) {
             const start = next.indexOf(WORKSPACE_GUIDANCE_START);
             const end = next.indexOf(WORKSPACE_GUIDANCE_END);
             if (start >= 0 && end >= start) {
-                next = `${next.slice(0, start)}${WORKSPACE_MANAGED_GUIDANCE}` +
+                next = `${next.slice(0, start)}${guidance}` +
                     `${next.slice(end + WORKSPACE_GUIDANCE_END.length)}`;
             } else {
                 // A partially edited marker must never make the server discard
@@ -670,7 +535,7 @@ function refreshManagedGuidance(filename, fallback, replacements = []) {
                         WORKSPACE_GUIDANCE_END,
                         '<!-- malformed grid-ai-dev guidance end preserved -->'
                     );
-                next = `${next.trimEnd()}\n\n${WORKSPACE_MANAGED_GUIDANCE}\n`;
+                next = `${next.trimEnd()}\n\n${guidance}\n`;
             }
             return next;
         }
@@ -842,7 +707,7 @@ export class AgentHost {
             for (const profile of parsed.profiles) {
                 const ownerPublicKey = normalizedPublicKey(profile?.ownerPublicKey);
                 if (!ownerPublicKey || !Array.isArray(profile?.threads)) continue;
-                const threads = profile.threads.slice(0, MAX_THREADS_PER_SESSION)
+                const threads = profile.threads.slice(0, MAX_TRACKED_THREADS)
                     .map((thread) => this._normalizePersistedThread(thread))
                     .filter(Boolean);
                 if (!threads.length) continue;
@@ -894,10 +759,12 @@ export class AgentHost {
         }
         return {
             id: value.id,
+            ...subagentFields(value),
             delegated: value.delegated === true,
             mode,
             model: typeof value.model === 'string' ? value.model.slice(0, 160) : null,
             effort: typeof value.effort === 'string' ? value.effort.slice(0, 40) : null,
+            serviceTier: value.serviceTier === 'priority' ? 'priority' : 'default',
             createdAt: Number.isFinite(value.createdAt) ? value.createdAt : Date.now(),
             events: boundedEvents,
             chatHistory: createChatHistory(value.chatHistory?.events || events, value.chatHistory?.truncated === true)
@@ -907,10 +774,12 @@ export class AgentHost {
     _serializeThread(thread) {
         return {
             id: thread.id,
+            ...subagentFields(thread),
             delegated: thread.delegated === true,
             mode: thread.mode,
             model: thread.model || null,
             effort: thread.effort || null,
+            serviceTier: thread.serviceTier || 'default',
             createdAt: thread.createdAt || Date.now(),
             events: thread.events || [],
             chatHistory: thread.chatHistory || createChatHistory(thread.events || [])
@@ -924,7 +793,7 @@ export class AgentHost {
             .filter(Boolean)
             .map((thread) => this._serializeThread(thread))
             .concat(Array.isArray(session.deferredThreads) ? session.deferredThreads : [])
-            .slice(0, MAX_THREADS_PER_SESSION);
+            .slice(0, MAX_TRACKED_THREADS);
         if (!threads.length) {
             this.persistedProfiles.delete(session.ownerPublicKey);
             return;
@@ -971,7 +840,7 @@ export class AgentHost {
 
         const adapter = await this._getAdapter();
         let prunedMissingThread = false;
-        for (const saved of profile.threads.slice(0, MAX_THREADS_PER_SESSION)) {
+        for (const saved of profile.threads.slice(0, MAX_TRACKED_THREADS)) {
             const mode = saved.mode === 'repo' ? 'repo' : 'module';
             if (mode === 'repo' && !this.repoDir) {
                 session.deferredThreads.push(saved);
@@ -981,7 +850,7 @@ export class AgentHost {
             const attachmentRoot = this._ensureWorkspace(session);
             const runtimeWorkspaceRoots = [...new Set([cwd, attachmentRoot])];
             try {
-                const resumed = await adapter.resumeThread({
+                const resumed = saved.parentThreadId ? { threadId: saved.id, model: saved.model } : await adapter.resumeThread({
                     threadId: saved.id,
                     cwd,
                     model: saved.model,
@@ -991,13 +860,15 @@ export class AgentHost {
                 const events = Array.isArray(saved.events) ? saved.events : [];
                 const thread = {
                     id: resumed.threadId || saved.id,
+                    ...subagentFields(saved),
                     delegated: saved.delegated === true,
                     sessionId: session.id,
                     mode,
                     cwd,
                     runtimeWorkspaceRoots,
                     model: resumed.model || saved.model || null,
-                    effort: resumed.effort || saved.effort || null,
+                    effort: saved.effort || resumed.effort || null,
+                    serviceTier: saved.serviceTier || 'default',
                     activeTurnId: null,
                     turnStarting: false,
                     completedTurnIds: new Set(),
@@ -1025,6 +896,18 @@ export class AgentHost {
                     `[AI Dev] Could not resume thread ${saved.id}: ${error.message}`
                 );
             }
+        }
+        for (const id of session.threads) {
+            const child = this.threads.get(id);
+            if (!child?.parentThreadId) continue;
+            const parent = this.threads.get(child.parentThreadId);
+            if (!parent || parent.sessionId !== session.id) {
+                const saved = profile.threads.find(thread => thread.id === id);
+                if (saved) session.deferredThreads.push(saved);
+                session.threads.delete(id); this.threads.delete(id);
+                continue;
+            }
+            void this._watchSubagent(child);
         }
         if (prunedMissingThread) {
             this._syncSessionThreadState(session);
@@ -1332,14 +1215,7 @@ export class AgentHost {
                 limitRanges: AI_DEV_LIMIT_RANGES,
                 threads: [...session.threads].map((id) => {
                     const thread = this.threads.get(id);
-                    return thread ? {
-                        threadId: thread.id,
-                        delegated: thread.delegated === true,
-                        mode: thread.mode,
-                        model: thread.model,
-                        effort: thread.effort,
-                        activeTurnId: thread.activeTurnId
-                    } : null;
+                    return thread ? threadSummary(thread) : null;
                 }).filter(Boolean)
             }
         });
@@ -1464,6 +1340,9 @@ export class AgentHost {
                 break;
             case 'thread/start':
                 this._result(ws, message.requestId, true, await this._startThread(session, payload, ws));
+                break;
+            case 'thread/settings':
+                this._result(ws, message.requestId, true, await this._updateThreadSettings(session, payload));
                 break;
             case 'repo/authorization/challenge':
                 this._result(ws, message.requestId, true, this._issueRepoAuthorization(session));
@@ -1711,7 +1590,7 @@ export class AgentHost {
     }
 
     async _startThread(session, payload, controllerSocket = null) {
-        if (session.threads.size + (session.pendingThreadStarts || 0) >= MAX_THREADS_PER_SESSION) {
+        if ([...session.threads].filter(id => !this.threads.get(id)?.parentThreadId).length + (session.pendingThreadStarts || 0) >= MAX_THREADS_PER_SESSION) {
             throw new Error('Close an AI Dev thread before starting another');
         }
         session.pendingThreadStarts = (session.pendingThreadStarts || 0) + 1;
@@ -1725,9 +1604,11 @@ export class AgentHost {
             const attachmentRoot = this._ensureWorkspace(session);
             const runtimeWorkspaceRoots = [...new Set([cwd, attachmentRoot])];
             const adapter = await this._getAdapter();
+            const settings = payload.effort !== undefined || payload.serviceTier !== undefined
+                ? await this._validateThreadSettings(payload) : null;
             const started = await adapter.startThread({
                 cwd,
-                model: typeof payload.model === 'string' ? payload.model : null,
+                model: settings?.model || (typeof payload.model === 'string' ? payload.model : null),
                 mode,
                 runtimeWorkspaceRoots
             });
@@ -1739,7 +1620,8 @@ export class AgentHost {
                 cwd,
                 runtimeWorkspaceRoots,
                 model: started.model || null,
-                effort: started.effort || null,
+                effort: settings?.effort || started.effort || null,
+                serviceTier: settings?.serviceTier || 'default',
                 activeTurnId: null,
                 turnStarting: false,
                 completedTurnIds: new Set(),
@@ -1766,15 +1648,49 @@ export class AgentHost {
                 threadId: thread.id,
                 mode,
                 model: thread.model,
-                effort: thread.effort
+                effort: thread.effort,
+                serviceTier: thread.serviceTier
             };
         } finally {
             session.pendingThreadStarts = Math.max(0, (session.pendingThreadStarts || 1) - 1);
         }
     }
 
+    async _validateThreadSettings(payload) {
+        const models = await (await this._getAdapter()).listModels();
+        const model = payload.model || null;
+        if (model !== null && (typeof model !== 'string' || model.length > 160)) throw new Error('Invalid model');
+        const selected = model ? models.find(item => item.id === model) : models.find(item => item.isDefault);
+        if (model && !selected) throw new Error('That model is not available');
+        const effort = payload.effort || selected?.defaultReasoningEffort || null;
+        const allowed = selected?.supportedReasoningEfforts?.length ? selected.supportedReasoningEfforts
+            : ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'];
+        if (effort !== null && !allowed.includes(effort)) throw new Error('That reasoning level is not supported by this model');
+        const serviceTier = payload.serviceTier || 'default';
+        if (serviceTier !== 'default' && !(serviceTier === 'priority' && selected?.serviceTiers?.some(tier => tier.id === 'priority'))) {
+            throw new Error('Fast mode is not available for this model');
+        }
+        return { model: selected?.id || model, effort, serviceTier };
+    }
+
+    async _updateThreadSettings(session, payload) {
+        const thread = this._ownedThread(session, payload.threadId);
+        const settings = await this._validateThreadSettings(payload);
+        if (this._ownedThread(session, payload.threadId) !== thread) throw new Error('The thread changed');
+        const previous = { model: thread.model, effort: thread.effort, serviceTier: thread.serviceTier };
+        Object.assign(thread, settings);
+        try { this._persistThreadStateNow(); }
+        catch (error) { Object.assign(thread, previous); throw error; }
+        const result = { threadId: thread.id, ...settings };
+        this._broadcastSession(session, { type: 'thread/settings', payload: result });
+        return result;
+    }
+
     async _closeThread(session, payload) {
         const thread = this._ownedThread(session, payload.threadId);
+        for (const id of [...session.threads]) {
+            if (this.threads.get(id)?.parentThreadId === thread.id) await this._closeThread(session, { threadId: id });
+        }
         this._clearTurnTimeout(thread);
         if (thread.activeTurnId) {
             const adapter = await this._getAdapter();
@@ -1921,7 +1837,8 @@ export class AgentHost {
                 cwd: thread.cwd,
                 mode: thread.mode,
                 model: typeof payload.model === 'string' ? payload.model : thread.model,
-                effort: typeof payload.effort === 'string' ? payload.effort : null,
+                effort: typeof payload.effort === 'string' ? payload.effort : thread.effort,
+                serviceTier: thread.serviceTier || 'default',
                 attachments,
                 runtimeWorkspaceRoots: thread.runtimeWorkspaceRoots || [thread.cwd]
             });
@@ -1951,10 +1868,21 @@ export class AgentHost {
 
     async _interruptTurn(session, payload) {
         const thread = this._ownedThread(session, payload.threadId);
+        let stoppedChild = false;
+        for (const id of session.threads) {
+            const child = this.threads.get(id);
+            if (child?.parentThreadId === thread.id) {
+                await this._interruptTurn(session, { threadId: id }).then(() => { stoppedChild = true; }).catch(error => {
+                    if (!/No active turn/.test(error.message)) throw error;
+                });
+            }
+        }
         const turnId = payload.turnId || thread.activeTurnId;
+        if (!turnId && stoppedChild) return { interrupted: true };
         if (!turnId) throw new Error('No active turn to stop');
         this._clearTurnTimeout(thread);
         this._clearThreadSpaceTools(thread.id, 'The user stopped the Codex turn');
+        this._clearThreadApprovals(thread.id, 'cancel');
         const adapter = await this._getAdapter();
         return await adapter.interruptTurn(thread.id, turnId);
     }
@@ -1971,7 +1899,7 @@ export class AgentHost {
                 turnId,
                 reason: `Turn stopped after the configured ${minutes} minute limit`
             });
-            void this.adapter?.interruptTurn?.(thread.id, turnId).catch((error) => {
+            void this._interruptTurn(this.sessions.get(thread.sessionId), { threadId: thread.id, turnId }).catch((error) => {
                 this._appendEvent(thread, {
                     kind: 'turn-completed',
                     turnId,
@@ -2090,7 +2018,7 @@ export class AgentHost {
         return thread;
     }
 
-    _refreshWorkspaceGuidance(workspace) {
+    _refreshWorkspaceGuidance(workspace, { seedMissing = false } = {}) {
         refreshManagedGuidance(path.join(workspace, 'AGENTS.md'), WORKSPACE_AGENTS, [
             ['# Grid external-module workspace', '# Grid AI Dev sandbox'],
             ["This directory is a dedicated, sandboxed workspace for Grid's ai_dev module.",
@@ -2105,18 +2033,26 @@ export class AgentHost {
             '# Grid AI Dev sandbox\n\n' +
             'Ask Codex to inspect, edit, and test files here. Use repository mode only when you intentionally want changes applied to the Grid checkout.\n'
         ]]);
-        updateBoundedWorkspaceFile(path.join(workspace, 'module.js'), {
-            limit: MAX_WORKSPACE_REVIEW_BYTES,
-            label: 'AI Dev module.js',
-            skipInvalidUtf8: true,
-            skipOversized: true,
-            transform(current) {
-                return current.replace(
-                    "description: 'Generated in Grid and loaded only after review.'",
-                    "description: 'Starter code for the sandboxed AI Dev workspace.'"
-                );
-            }
-        });
+        const references = path.join(workspace, 'references');
+        fs.mkdirSync(references, { recursive: true, mode: 0o700 });
+        const stat = fs.lstatSync(references);
+        if (stat.isSymbolicLink() || !stat.isDirectory()
+            || !fs.realpathSync(references).startsWith(`${workspace}${path.sep}`)) {
+            throw new Error('AI Dev references must be a regular workspace directory');
+        }
+        for (const [name, contents] of WORKSPACE_DEFAULTS) {
+            if (WORKSPACE_MANAGED_FILES.has(name)) continue;
+            updateBoundedWorkspaceFile(path.join(workspace, name), {
+                fallback: seedMissing ? contents : null, limit: MAX_WORKSPACE_REVIEW_BYTES,
+                label: 'AI Dev workspace default', skipInvalidUtf8: true, skipOversized: true,
+                transform(current) {
+                    const previous = LEGACY_DEFAULT_HASHES[name] || [];
+                    if (!previous.length || current === contents) return current;
+                    const digest = crypto.createHash('sha256').update(current).digest('hex');
+                    return previous.includes(digest) ? contents : current;
+                }
+            });
+        }
     }
 
     _ensureWorkspace(session) {
@@ -2151,52 +2087,7 @@ export class AgentHost {
             !workspace.startsWith(`${root}${path.sep}`)) {
             throw new Error('AI Dev workspace must be a regular private directory');
         }
-        const references = path.join(workspace, 'references');
-        fs.mkdirSync(references, { recursive: true, mode: 0o700 });
-        const referencesStat = fs.lstatSync(references);
-        if (referencesStat.isSymbolicLink() || !referencesStat.isDirectory() ||
-            !fs.realpathSync(references).startsWith(`${workspace}${path.sep}`)) {
-            throw new Error('AI Dev references must be a regular workspace directory');
-        }
-        const writeOnce = (filename, value) => {
-            try {
-                const stat = fs.lstatSync(filename);
-                if (stat.isSymbolicLink() || !stat.isFile()) {
-                    throw new Error('AI Dev workspace entries must be regular files');
-                }
-                return;
-            } catch (error) {
-                if (error?.code !== 'ENOENT') throw error;
-            }
-            fs.writeFileSync(filename, value, { flag: 'wx', mode: 0o600 });
-        };
-        const agentsPath = path.join(workspace, 'AGENTS.md');
-        const modulePath = path.join(workspace, 'module.js');
-        const readmePath = path.join(workspace, 'README.md');
-        writeOnce(agentsPath, WORKSPACE_AGENTS);
-        writeOnce(modulePath, STARTER_MODULE);
-        writeOnce(readmePath, WORKSPACE_README);
-        this._refreshWorkspaceGuidance(workspace);
-        if (this.repoDir) {
-            const referenceFiles = [
-                ['public/modules/hello-grid.js', 'hello-grid.js'],
-                ['docs/MODULE_SYSTEM.md', 'MODULE_SYSTEM.md'],
-                ['docs/HOT_RELOAD.md', 'HOT_RELOAD.md']
-            ];
-            for (const [source, target] of referenceFiles) {
-                const sourcePath = path.join(this.repoDir, source);
-                const targetPath = path.join(references, target);
-                if (fs.existsSync(sourcePath)) writeOnce(targetPath, fs.readFileSync(sourcePath));
-            }
-        }
-        const bundledReferences = [
-            ['hello-grid.js', WORKSPACE_HELLO_GRID],
-            ['MODULE_SYSTEM.md', WORKSPACE_MODULE_SYSTEM],
-            ['HOT_RELOAD.md', WORKSPACE_HOT_RELOAD]
-        ];
-        for (const [target, contents] of bundledReferences) {
-            writeOnce(path.join(references, target), contents);
-        }
+        this._refreshWorkspaceGuidance(workspace, { seedMissing: true });
         session.workspace = fs.realpathSync(workspace);
         return session.workspace;
     }
@@ -2485,6 +2376,7 @@ export class AgentHost {
     }
 
     _onAdapterNotification({ method, params }) {
+        this._observeSubagents(method, params);
         if (method.startsWith('account/')) {
             for (const session of this.sessions.values()) void this._pushStatus(session);
             return;
@@ -2493,7 +2385,11 @@ export class AgentHost {
         if (!event?.threadId) return;
         const thread = this.threads.get(event.threadId);
         if (!thread) return;
-        if (event.kind === 'turn-started' && event.turnId) thread.activeTurnId = event.turnId;
+        if (event.kind === 'turn-started' && event.turnId) {
+            thread.activeTurnId = event.turnId;
+            thread.lastTurnId = event.turnId;
+            if (thread.parentThreadId) this._scheduleTurnTimeout(thread, event.turnId, this.sessions.get(thread.sessionId)?.limits);
+        }
         if (event.kind === 'turn-completed' && (!event.turnId || thread.activeTurnId === event.turnId)) {
             this._clearTurnTimeout(thread);
             thread.activeTurnId = null;
@@ -2510,6 +2406,11 @@ export class AgentHost {
             } else if (thread.turnStarting) {
                 thread.completedUnknownTurnWhileStarting = true;
             }
+        }
+        if (thread.parentThreadId) {
+            if (event.kind === 'turn-started') thread.agentStatus = 'running';
+            if (event.kind === 'turn-completed') thread.agentStatus = event.error ? 'errored' : event.status === 'interrupted' ? 'interrupted' : 'completed';
+            this._publishSubagent(thread);
         }
         this._appendEvent(thread, event);
     }
@@ -2529,7 +2430,7 @@ export class AgentHost {
         const threadId = request.params?.threadId;
         const thread = this.threads.get(threadId);
         const session = thread && this.sessions.get(thread.sessionId);
-        if (!thread || !session || thread.delegation?.closed) {
+        if (!thread || !session || this._rootThread(thread).delegation?.closed) {
             this._denyUpstreamRequest(request);
             return;
         }
@@ -2654,8 +2555,9 @@ export class AgentHost {
             });
             return;
         }
-        const controllerSocket = thread.controllerSocket;
-        if (thread.delegation?.closed || !controllerSocket || controllerSocket.readyState !== 1 ||
+        const authority = this._rootThread(thread);
+        const controllerSocket = authority.controllerSocket;
+        if (authority.delegation?.closed || !controllerSocket || controllerSocket.readyState !== 1 ||
             controllerSocket.aiSession !== session || !session.sockets.has(controllerSocket)) {
             this._respondSpaceToolUpstream(request.id, false, {
                 error: 'Open the owning DEV window before asking Codex to act in Grid'
@@ -2663,7 +2565,8 @@ export class AgentHost {
             return;
         }
         const turnId = request.params?.turnId || thread.activeTurnId || 'unknown';
-        const used = thread.spaceToolCallsByTurn?.get(turnId) || 0;
+        const budgetTurnId = authority.activeTurnId || authority.lastTurnId || turnId;
+        const used = authority.spaceToolCallsByTurn?.get(budgetTurnId) || 0;
         const maxActions = normalizeAiDevLimits(session.limits).maxSpaceActionsPerTurn;
         const cost = tool === 'grid_create_batch' && Array.isArray(args.objects) ? Math.max(1, args.objects.length) : 1;
         if (used + cost > maxActions) {
@@ -2672,8 +2575,8 @@ export class AgentHost {
             });
             return;
         }
-        if (!thread.spaceToolCallsByTurn) thread.spaceToolCallsByTurn = new Map();
-        thread.spaceToolCallsByTurn.set(turnId, used + cost);
+        if (!authority.spaceToolCallsByTurn) authority.spaceToolCallsByTurn = new Map();
+        authority.spaceToolCallsByTurn.set(budgetTurnId, used + cost);
 
         const publicId = crypto.randomUUID();
         const pending = {
@@ -2989,6 +2892,8 @@ export class AgentHost {
         await this.adapter?.stop?.();
     }
 }
+
+Object.assign(AgentHost.prototype, subagentHostMethods);
 
 export function createAgentHost(options) {
     const host = new AgentHost(options);

@@ -1,3 +1,4 @@
+import { normalizeAvatarNameLabel } from '../../../../shared/avatar-name-label.js';
 import { ModuleEntity } from './ModuleEntity.js';
 import {
     ESSENTIAL_MODULES,
@@ -2222,6 +2223,48 @@ export class CyberdeckWindow {
         form.className = 'cyb-fields';
 
         form.appendChild(this._buildNameField(info));
+
+        let currentNameLabel = normalizeAvatarNameLabel(info.profile?.avatarNameLabel);
+        const nameLabelRow = this._fieldRow('Name label');
+        const namePlacement = document.createElement('select');
+        namePlacement.className = 'cyb-input';
+        namePlacement.setAttribute('aria-label', 'Player name placement');
+        for (const [value, text] of [['above', 'Above avatar'], ['below', 'Below avatar'], ['hidden', 'Hidden']]) {
+            const option = document.createElement('option');
+            option.value = value;
+            option.textContent = text;
+            namePlacement.appendChild(option);
+        }
+        const nameDistance = document.createElement('input');
+        nameDistance.type = 'number';
+        nameDistance.className = 'cyb-input';
+        nameDistance.min = '0';
+        nameDistance.max = '2';
+        nameDistance.step = '0.05';
+        nameDistance.setAttribute('aria-label', 'Player name gap in meters');
+        const distanceLabel = document.createElement('label');
+        distanceLabel.textContent = 'Gap from avatar (m)';
+        distanceLabel.appendChild(nameDistance);
+        const syncNameLabel = () => {
+            namePlacement.value = currentNameLabel.placement;
+            nameDistance.value = String(currentNameLabel.distance);
+            nameDistance.disabled = currentNameLabel.placement === 'hidden';
+            previewName.hidden = currentNameLabel.placement === 'hidden';
+            previewName.style.order = currentNameLabel.placement === 'above' ? '-1' : '0';
+            previewName.style.margin = currentNameLabel.placement === 'above'
+                ? `0 0 ${currentNameLabel.distance * 24}px` : `${currentNameLabel.distance * 24}px 0 0`;
+        };
+        const commitNameLabel = () => {
+            currentNameLabel = normalizeAvatarNameLabel({ placement: namePlacement.value, distance: nameDistance.value === '' ? undefined : Number(nameDistance.value) });
+            syncNameLabel();
+            this._commit({ avatarNameLabel: currentNameLabel });
+        };
+        namePlacement.onchange = commitNameLabel;
+        nameDistance.onchange = commitNameLabel;
+        nameDistance.onkeydown = event => event.stopPropagation();
+        nameLabelRow.append(namePlacement, distanceLabel);
+        form.appendChild(nameLabelRow);
+        syncNameLabel();
 
         // Pattern gallery. Every tile renders the real layer descriptors in
         // the user's own colors, so choosing is a matter of looking rather

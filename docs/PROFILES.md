@@ -75,6 +75,20 @@ asked, and when the settings document cannot be read back at connect time,
 default. The opposite direction only warns, because the Network panel can
 restore discoverability from inside the session.
 
+## Avatar name labels
+
+**Cyberdeck → Avatar** includes name placement (above, below, hidden)
+and the gap from the disc (0–2 meters). Above with a 0.15 m gap is the default,
+including existing profiles without a saved preference. Changes update the
+local third-person/Flatland avatar immediately and travel in appearance
+presence messages to other users. Motion-only packets preserve the last saved
+appearance. The small normalized `avatarNameLabel` record is part of the
+public profile descriptor and included in profile backups, independently of
+the disc design.
+
+AI Dev has separate bot-label controls in its gear settings; changing those
+does not change the player's label.
+
 ## Where profile data lives
 
 Production Electron uses:
@@ -133,6 +147,20 @@ platform equivalent) when the whole data directory needs protection.
   its password separately.
 - Guest profiles cannot be exported as encrypted identity backups until they
   are upgraded with a password.
+
+### Reloading an unlocked desktop window
+
+An ordinary renderer or core-image reload resumes the profile already unlocked
+in that same desktop window, even with **Every launch** selected. Electron keeps
+the derived vault key only in process memory. A same-address reload makes it
+available once, for up to 60 seconds; the new renderer still decrypts and
+validates the vault before starting Grid. No password or reload credential is
+written to browser storage or disk.
+
+Locking, switching profiles, deleting the profile, closing the window, a failed
+navigation, a redirect, or a renderer crash cancels the handoff. A full app
+restart still follows the separate reopen-window setting below. Older desktop
+shells, browser clients, and standalone pages continue to use the password gate.
 
 ### Password-free reopen window
 
