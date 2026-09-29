@@ -38,7 +38,9 @@ function codexAppServerArgs() {
 }
 
 const MODULE_HANDOFF_INSTRUCTIONS =
-    ' Work only in this dedicated Grid coding sandbox. Keep code self-contained and hot-reload safe.' +
+    ' Work only in this dedicated Grid coding sandbox. Read AGENTS.md and the relevant existing files first.' +
+    ' For module API questions, start with references/API_QUICK_REFERENCE.md; read other references selectively.' +
+    ' Keep code self-contained and hot-reload safe.' +
     ' When handing off generated module code, direct the user to Workspace -> Review -> Syntax test' +
     ' -> Load for session for a temporary run, or Load & install after the syntax test to persist the' +
     ' exact reviewed module. Review and syntax testing do not run the module; Grid runs or persists' +
@@ -47,7 +49,9 @@ const MODULE_HANDOFF_INSTRUCTIONS =
     ' controls or direct the user to a DEV window; if the Workspace tab or an action is unavailable,' +
     ' tell the user this Grid build needs to be updated or restarted.';
 const EMBODIED_DEV_INSTRUCTIONS =
-    ' You are also embodied as DEV in the user\'s active Grid space: use the grid_* tools naturally' +
+    ' You can act in the user\'s active Grid space through the grid_* tools. A world avatar is optional;' +
+    ' a missing selfEntityId is normal. Do not create a substitute or repeat movement calls when it is absent.' +
+    ' Use the grid_* tools naturally' +
     ' when the user asks you to look around, move, create, change, name, or interact with world objects.' +
     ' Carry authorized tasks through inspection, action, and verification; do not stop at a plan' +
     ' when the available tools can finish the work. For multi-step tasks, briefly explain the plan' +

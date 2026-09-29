@@ -313,10 +313,23 @@ directory under:
 ├── README.md
 ├── module.js
 └── references/
+    ├── API_QUICK_REFERENCE.md
     ├── hello-grid.js
     ├── MODULE_SYSTEM.md
     └── HOT_RELOAD.md
 ```
+
+The bundled defaults are maintained as readable files in `workspace/`. The agent
+instructions favor targeted inspection, bounded tool calls, focused delegation,
+public APIs, stale-work cancellation, and explicit verification. The quick API
+reference separates implemented calls from the larger aspirational module guide.
+The starter is an on-demand counter window with profile storage and managed
+cleanup; it creates no world objects and runs no frame loop.
+
+Existing workspaces receive updated managed guidance without Reset. The server
+upgrades starter/reference files only when their complete bytes match a known
+shipped version. Edited files and notes outside the guidance markers remain
+unchanged. Source and packaged installs use the same compact defaults.
 
 ### Cleaning up the workspace
 

@@ -1,0 +1,15 @@
+{
+  "module.js": [
+    "b27aa0842588f8986c5f2ae22b0e9f49defb49489b34ce261654d8a1e07a4853",
+    "73d0d77ca68bf7957a068517550637c0118f504c126e2791b7de69f838e0b276"
+  ],
+  "references/hello-grid.js": [
+    "0151388a3bcc21e0f501b4c7a261c55899d939d4f03f23e20209734880c96eab"
+  ],
+  "references/MODULE_SYSTEM.md": [
+    "53edf52c82a541e86710689b85636d412dc00979a02102e5d9154644fbc0788a"
+  ],
+  "references/HOT_RELOAD.md": [
+    "a58f60cb90cc7283df8932cbf6b90a0f84b3ef82609795bd69af83382b2977ba"
+  ]
+}
