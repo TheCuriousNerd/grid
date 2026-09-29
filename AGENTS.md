@@ -6,10 +6,11 @@ Grid is a local-first spatial computing environment. The renderer is a Three.js 
 
 The repository is native ES modules (`"type": "module"`). The main runtime stack is Node.js 22.13+, npm 9+, Three.js 0.180, Spark 2.1, Electron 43 (Chromium 150, bundled Node 24), Vite 5, Express 5, `ws`, and `pdfjs-dist` 6. The Node floor comes from `pdfjs-dist` 6's own `engines` (`>=22.13.0 || >=24`), not from Grid's own code.
 
-Electron 43 is deliberate rather than incidental: Electron supports only its three
-newest majors, and 43 is the newest. It is also the last major that publishes
-Windows 32-bit binaries — Electron 44 removes `ia32`, so `build:win` must lose its
-32-bit target before that bump. Electron 43 requires macOS 12 or later.
+Electron 43 is an intentional compatibility pin (the lockfile selects 43.2.0),
+not a rolling latest-version requirement. Preserve the macOS 12 and Windows
+32-bit compatibility assumptions when changing it; recheck Electron's support
+schedule and platform requirements before carrying `build:win`'s `ia32` target
+into a newer major.
 
 Several properties of the browser panel are empirical findings about Electron
 rather than documented contracts, and every one must be re-measured on each
@@ -91,7 +92,7 @@ npm run serve:remote    # Build + serve renderer/API/WS on one proxy-ready origi
 npm run build:web       # dist/ for any static host + single-file dist/grid.html
 npm run build:core-image # Portable coherent core-module image in dist-core-image/
 npm run electron        # Vite + Electron + embedded server; renderer HMR enabled
-npm run mvp             # Electron with DEV_LOCAL_DATA=true (repo-local grid_data)
+npm run mvp             # Repo-local data; Electron serves existing dist/ (build first)
 
 npm run smoke:test      # Deterministic server/WebSocket smoke suite
 npm run test:console    # Console manager lifecycle
@@ -148,16 +149,30 @@ for the changed surface plus `npm run build` and/or `npm run smoke:test` as the
 verification matrix requires, then exercise affected UI in the browser or
 Electron. Some tests are not wired into a package script; inspect
 `test/*.test.mjs` and `public/modules/*/test/` for adjacent coverage. `npm run
-mvp` is the Vite-backed `electron:dev` path with `DEV_LOCAL_DATA=true`; it does
-not consume `dist/`. Use a packaged/static command when the behavior under test
-depends on built output.
+mvp` invokes `electron:dev`, which starts Vite but launches Electron with
+`npm_lifecycle_event=electron:dev`. `electron/main.js` selects Vite only for
+`npm_lifecycle_event=electron`, so `mvp` serves existing `dist/` and requires
+`npm run build` first. Use `DEV_LOCAL_DATA=true npm run electron` for repository
+data with live renderer HMR. For local macOS packaging, default to
+`npm run build:mac:unsigned`; signed or release builds need explicit intent.
+
+For runtime triage, the console supports `uptime`, `status`/`sysinfo`,
+`memory`/`mem`, `errors [1-100|summary]`, `perf
+[status|render|physics|components|nav|audio]`, and `doctor [--verbose]`/`health`.
+Modules also own `storage [status|blobs|missing]`, `windows
+[list|summary|info <id|title>]`, and `voice [status|peers|devices]`. These are
+read-only observations, including graceful unavailable results. Preserve live
+module lookups, owner-scoped registration/disposers, and bounded output without
+private paths or credentials. See `docs/CONSOLE_COMMANDS.md` for usage.
 
 ## Runtime Topology and Data
 
 - `src/main.js` creates `Engine` on `DOMContentLoaded` and exposes it as `window.grid` for devtools and automation.
 - `src/core/Engine.js` loads core modules in dependency order, loads installed external modules, restores the startup space, and starts the update loop.
 - Browser development normally uses Vite on 5173 and `server/server.js` on 312.
-- Electron starts the backend itself. Development loads Vite over HTTP; the packaged/static path serves `dist/` from the backend and loads `http://localhost:<port>/index.html`.
+- Electron starts the backend itself. `npm run electron` loads Vite over HTTP;
+  the packaged/static path (including the current `mvp` launcher) serves `dist/`
+  from the backend and loads `http://localhost:<port>/index.html`.
 - A server-backed boot may select one verified core image from
   `grid_data/.core-images/` before `Engine` initializes any `core.*` module.
   Electron main/preload, the server, profile gate, Engine/ModuleManager, image
@@ -200,6 +215,11 @@ depends on built output.
   content-addressed blobs live under the backend data directory. See
   `docs/PROFILES.md`.
 - `DEV_LOCAL_DATA=true` places Electron data in this repository's `grid_data/`; production Electron uses its application data directory.
+- `GRID_USER_DATA_DIR=/absolute/path` overrides both Electron defaults, sets its
+  `userData` root, and stores backend data in that root's `grid_data/`. Relative
+  paths are rejected. Use a separate root for isolated build/scene QA; changing
+  `?profile=` does not isolate modern profile data. Backend-only launchers have
+  their own data-directory options, including `GRID_DATA_DIR` for `serve:remote`.
 - `GRID_DISABLE_P2P=true` disables the server mesh. `GRID_P2P_NO_UDP=true` keeps a mesh test from using LAN discovery.
 - `GRID_TRUSTED_ORIGINS` is a comma-separated allowlist of extra browser origins that may act as a renderer, empty by default. See "Remote access" below before adding one.
 - Render quality is viewer-local preference, never authored scene state. Auto
@@ -215,7 +235,10 @@ src/
 ├── main.js                         Browser entry; exposes window.grid
 ├── profiles/                       Pre-engine profile picker and encrypted identity vaults
 ├── core/
-│   ├── Engine.js                   Module load order, HMR boundary, update loop
+│   ├── Engine.js                   Module load order, startup, update loop
+│   ├── coreImageDefinitions.js     Bundled core definitions, image entry, Vite HMR
+│   ├── CoreImageLoader.js          Pre-engine image selection/import and fallback
+│   ├── CoreReload.js               Renderer reload and one-shot desktop handoff
 │   ├── ModuleManager.js            Lifecycle, event bus, dependency checks
 │   ├── ModuleContext.js            Tracked cleanup and scoped module facade
 │   ├── HookRegistry.js             Priority hooks with owner cleanup
@@ -223,7 +246,7 @@ src/
 │   ├── LocalGridStore.js            Standalone IndexedDB storage backend
 │   ├── serverEndpoint.js            Server/standalone mode selection and API base
 │   ├── launchOptions.js            Guest/discoverability boot parameters read before the gate
-│   └── semver.js                   Manifest dependency range matching
+│   └── semver.js                   Compatibility re-export of shared/semver.js
 └── modules/core/
     ├── storage/                    localStorage + server files/blob store
     ├── crypto/                     ECDSA identity/signing
@@ -246,6 +269,7 @@ src/
     ├── navigation/                 Nav data/queries, agents, perception, behavior trees
     ├── inventory/                  Per-user file/folder stash window, world drag in/out
     ├── browser/                    Placeable web panels, desktop browser windows
+    ├── desktops/                   OS Screen Share and RustDesk launch boundary
     ├── voice/                      WebRTC voice, VAD, spatial audio
     ├── console/                    In-world console and module commands
     ├── legacy/                     Registry of deprecated formats and their migrations
@@ -254,7 +278,11 @@ src/
 
 electron/main.js                    Electron process and embedded HTTP server
 electron/release-updater.js         Packaged-build update state machine (electron-updater)
+electron/timed-profile-unlock.js    OS-sealed, bounded password-free profile reopen
+shared/core-image-contract.js      Ordered core IDs, API/schema and image identity
+shared/semver.js                   Shared module/image compatibility matching
 server/server.js                    Express storage/static API + WebSocket router
+server/core-images.js               Host verifier, install/selection, boot/rollback
 server/update.js                    Self-update service: git fast-forward + release checks
 server/addons.js                    Generic lazy server-addon discovery and WS routing
 server/p2p.js                       UDP discovery and inter-server mesh
@@ -264,6 +292,7 @@ server/public-mesh.js               Opt-in public TLS listener and authenticated
 vite.config.js                      Build config and PDF runtime asset copying
 public/modules/hello-grid.js        Working external-module example
 public/modules/*/addon.json         Optional self-contained client/server add-on manifests
+public/modules/ai-dev/              AI Dev client, server adapter, MCP companion, tests
 scripts/smoke-test.mjs              Server/network smoke checks
 test/                               Focused Node test suites
 docs/                               Architecture and feature documentation
@@ -286,6 +315,32 @@ path. Unsigned images require the host-only Developer Mode switch, while normal
 packaged use requires an Ed25519 signer trusted by the recovery runtime. See
 `docs/CORE_IMAGES.md`.
 
+The ordered IDs/API/data schema in `shared/core-image-contract.js`, definitions
+and HMR in `src/core/coreImageDefinitions.js`, and boot order in `Engine.js`
+must agree. Image v1 uses data schema 1; durable writes must remain readable by
+the bundled recovery core. Include workers and dynamic chunks in the hashed
+graph, with asset URLs relative to their importing chunk. Images cannot update
+Electron/preload, the backend/verifier, profile gate, Engine/ModuleManager, or
+external add-ons; those need their own host/application or add-on update.
+
+Install, select, reload, and confirm are separate steps. `update core latest`
+and file/URL installation only store verified bytes; `update core activate
+<image-id>` selects a pending next boot. `update core reload` reloads the current
+renderer; `update restart` remains the shell/server restart path. Check running
+and configured state plus boot confirmation after reconnecting. GitHub downloads
+are HTTPS/host-allowlisted and bounded; never forward the read-only token to a
+redirected content host. Installed-image deletion is host guarded and refuses
+pending/active images, the image served this session, and last-known-good while
+a pending image needs it for rollback. Capability-detect deletion
+through `capabilities.deleteInstalledImage` (legacy `deletionReason` fallback);
+an older backend cannot gain that operation from a newer core image.
+
+Core reload uses `CoreReload.js` and the recovery page's loading curtain. Its
+one-shot `sessionStorage` handoff is profile/URL-bound, expires after two minutes,
+and carries presentation only. It never bypasses the profile gate; safe boot
+skips restoration. The selected core and recovery shell both need support.
+Immersive XR refuses reload. See the managed-window handoff rules below.
+
 Core load order is defined explicitly in `Engine.js`: foundation (`storage`,
 `crypto`, `console`, `users`, `input`), rendering (`scene`, `audio`, `assets`,
 `ui`), collaboration (`network`, `chat`, `permissions`, `entities`, `spaces`,
@@ -296,7 +351,13 @@ Core load order is defined explicitly in `Engine.js`: foundation (`storage`,
 registry of deprecated formats: entries detect legacy state and, when a safe
 unattended conversion exists, migrate it (`legacy` console command; other
 modules may register their own entries and they survive a core.legacy reload).
-`core.update` fronts the backend's loopback-only `/api/update` routes.
+Cyberdeck → Data → Legacy exposes **Migrate All Available**: `migrateAll()` runs
+sequentially, re-detects before each write, and reports remaining/report-only
+entries. **Review Models** lists legacy model up-axis records and opens their
+Properties for a user decision; never infer orientation or silently migrate
+those report-only records. `test/legacy-manager.test.mjs` covers both boundaries.
+`core.update` fronts the backend's guarded `/api/update` routes; privileged
+update operations remain host-only.
 `core.feedback` is a non-essential, isolated alpha surface: it registers one
 managed circular widget that opens the hosted feedback site's alpha access link
 through `core.browser`. The hosted form submits to its own same-origin guarded service;
@@ -468,13 +529,27 @@ Important entity rules:
   appear only after the space join commits successfully.
 - Module-authored user-visible changes must use the permission-aware active-world
   actions on `core.ui.api`: `spawnEntityFromData`,
-  `spawnEntityGraphFromData`, `transformEntity`, `renameEntity`,
+  `spawnEntityGraphFromData`, `transformEntity`, `setEntityPresentation`, `renameEntity`,
   `removeEntity`, and `interactEntity`. `inspectActiveWorld` is the matching
   sanitized read path. These APIs keep edits in the active layer, enforce
   layer permissions and per-object `mutationAccess`, reuse undo/persistence,
   and preserve the owner-authoritative request/validation path when a visitor
   edits someone else's layer. Do not bypass that boundary with raw registry
   mutations.
+- `inspectActiveWorld({ query, entityId, after, limit })` pages only active
+  objects; search matches public name/type/ID, never arbitrary data. Follow
+  `nextCursor` with the same filters and re-inspect exact IDs after changes.
+  Summaries include bounded appearance/motion/torus geometry and allowlisted
+  light/material fields, not full component records, window params, or file
+  bytes. The generic API caps pages at 500; AI Dev caps them at 25.
+- `setEntityPresentation` validates a fixed appearance/motion patch and uses the
+  existing property commit and undo path. `frameEntities` moves only the local
+  navigation camera around 1–64 distinct visible active objects; XR,
+  orthographic, and cinematic cameras are refused. A `visible` flag alone does
+  not establish that an object is in the captured view.
+- Async graph placement accepts `{ signal, isCurrent }`, rechecks cancellation
+  and spawn permission during placement, rolls back partial creation, and adds
+  one undo entry only after success. Pass the caller's lifecycle boundary.
 - History closures must re-resolve entities by id so delete/respawn sequences remain undoable.
 - Inventory placement is the mirror of capture and is undoable in the same way.
   `InventoryManager._registerGroupedPlacementUndo` owns both halves of the
@@ -556,6 +631,44 @@ and cancellation for asynchronous navigation builds. Pair registrations with
 their matching remove/owner-unregister calls through `ctx.use()`; never retain
 live Three.js, DOM, or service internals in persisted records.
 
+### Procedural environments and surfaces
+
+`SpaceLightingComponent` owns the optional asset-free HDR atmosphere. Existing
+spaces retain Background/authored skybox mode by default. An enabled Space
+Skybox, including its fallback color, takes precedence without deleting either
+component's settings. Atmosphere registrations use owner tokens, so stale
+cleanup cannot clear a replacement; dispose generated targets on teardown.
+
+Time-of-day, moon phase/orbit, eclipses, cloud wind, and cloud evolution share
+the sky clock. The layer owner publishes a timestamped baseline at 2 Hz;
+visitors use network time for late join/reconnect and reject stale configuration.
+Authored clock edits reset the baseline; Plaza retains local playback. These
+are artistic sky/orbit controls, not a date/location ephemeris.
+
+The WebGL2 GPU sky preserves render target, cube face/mip, XR, and auto-clear
+state even on failure. Visible sky refresh is bounded to 30 Hz and the smaller
+PBR panorama to once per second while animating. Keep HDR tone mapping and
+screen-resolution celestial shading distinct from environment filtering.
+Moon illumination/shadows respect phase, horizon, eclipse, and viewer quality.
+
+Clouds use a bounded three-sample optical-depth approximation with self-shading
+and sun/moon backlighting. CPU light attenuation and GPU visible absorption
+must use the same field, clock, wind, and evolution parameters. Evolution can
+continue with wind/day cycling paused; disabling Animate clouds stops both wind
+and evolution. This is not weather simulation, a traversable volume, or projected
+ground cloud shadows. Numerical attenuation alone does not prove the rendered
+sun, moon, twilight, or clouds look correct; verify them in the target runtime.
+
+Material / Surface's built-in procedural and natural presets need no assets or
+custom-GLSL permission. Palette/motion edits update uniforms. Natural surfaces
+apply color and bump before ordinary lighting; unlit materials get color only.
+Relief changes normals, not geometry, collision, or shadows. Natural presets
+default to constant-size object-aligned mapping; world mapping aligns adjacent
+objects and object mapping retains legacy stretching. Only water animates among
+the natural presets; it has no fluid simulation or scene refraction. Preserve
+analytical gradients and filtered seams, and verify scale/orientation/distance
+in rendered material QA. See `docs/OBJECT_COMPONENTS.md` and AI Dev's README.
+
 ### Prefabs and portable world saves
 
 Prefab is the current product term; the durable Object Template filename,
@@ -628,6 +741,24 @@ their placeholder anchors intact. Builders must create fresh DOM and tolerate
 referenced entities/modules not being ready yet. Unknown kinds remain
 placeholder panels.
 
+For a clean core reload, `WindowManager.captureDesktopSession()` retains up to
+64 registered, unplaced windows in stacking order, including geometry,
+minimized/maximized state, privacy choice, and body scroll. A producer may add
+serializable `captureReloadState()` to its options; its builder receives
+`{ restoring: true, reloadState }`. Keep credentials/grants out of this data.
+Missing/invalid/oversized records are skipped, and matching boot-opened windows
+are reused once. Placed windows restore through their world records instead.
+Ordinary browser panels carry tabs and active index but exclude incognito and
+sign-in flows. Live guests, unsaved forms, media, and arbitrary DOM do not survive
+this clean boot; this mechanism is separate from module HMR state carry-over.
+
+Destructive or privileged UI actions must await `core.ui.api.confirm(options)`.
+Pass a lifecycle `signal`; cancellation, replacement, UI loss, or unload resolves
+false. After approval, re-resolve live modules/targets and recheck permissions,
+revisions, and destructive scope. A confirmation is not authority to mutate a
+different object, changed file usage, or a replacement module instance. See
+`ConfirmationDialog.js` and `test/confirmation-actions.test.mjs`.
+
 Public and private placement have different serialization boundaries:
 
 - A public `core:window` anchor stores the real `kind` and serializable
@@ -646,6 +777,11 @@ Preserve these CSS3D invariants introduced with the in-space viewer work:
 - Placed-window wheel input is intercepted in capture phase and re-hit-tested by `WindowManager`. Do not let world zoom/drag handlers consume a wheel aimed at window content.
 - A tab strip inside a window goes through `ui/TabStripScroll.js`: give the strip `overflow-x:auto`, keep its tabs from shrinking below their labels (`flex:1 0 0; min-width:max-content` where the row divides evenly, `flex:0 0 auto` otherwise), and call `enableTabStripWheelScroll(strip)` so the wheel reaches tabs a resize pushed past the edge — Chromium, unlike Firefox, does not turn a vertical wheel into horizontal scrolling on its own. The marker attribute it sets is also how `WindowManager` recognises the strip on the placed-window wheel path, where the strip's own listener never runs. A panel that rebuilds its strip should read `captureTabStripOffset(oldStrip)` before the rebuild and pass the result to `restoreTabStripOffset(newStrip, offset)`; where the user scrolled to outranks revealing the selected tab, and a strip scrolled to its left edge is a position to restore, not a missing one. Pass `null` for the renders where the selection should win instead — a first render, or one that switched tabs, since a tab chosen from outside the strip can sit past its right edge.
 - Keep the native resize handle usable for placed windows and verify both desktop and 3D forms.
+- `contentPadding:false` creates a clipped inner `win.frame` inside an
+  overflow-visible placement host, with exterior edge/corner grips. Native frame
+  resizing synchronizes the host. Browser guests also use
+  `guestResizeClearance:true`; the gap outside the frame is not content or a
+  resize target. Preserve both hit-testing and maximize behavior.
 - Store UI listener functions and implement `destroy()`; core UI destroys components in reverse creation order during hot reload.
 
 Managed widgets use a different, owner-aware registry. External modules must
@@ -694,6 +830,10 @@ widgets back to the layer implied by their kind, and measure visible rendered
 widgets across both layers when avoiding overlap. Hidden, collapsed, or
 grouped-away widgets have no occupied rectangle; do not infer obstruction from
 their saved placement or assume `#grid-widget-layer` contains every widget.
+The circular layer rises temporarily on pointer/focus interaction, then returns
+to its resting layer. Pointer geometry can reach a circle covered by a managed
+window, but must skip pressed-button drags and unrelated overlays; expanded
+group fans stay reachable. Do not replace this with a permanently high z-index.
 
 A grouped circular member names `groupLeadId` instead of reserving its own
 corner slot. Open groups may reorder members by dragging along the pop-out lane;
@@ -758,9 +898,8 @@ catalog is Help → Icon Reference (a live page built from the manifest); the
 contract is in `docs/ICONS.md`.
 
 User settings live in the Cyberdeck, not the Escape menu. The deck's Settings
-tab (`ui/SettingsView.js`) holds three sub-tabs — General (the keybind editor
-plus controls, visual effects, selection colors, placement, inventory, object
-deletion, and the startup space), Widgets, and Module Settings — and the
+tab (`ui/SettingsView.js`) holds six sub-tabs — General, Keybinds, Hardware,
+Permissions, UI, and Module Settings — and the
 selected sub-tab round-trips through the window's `settingsTab` param like
 `dataTab` does. Modules contribute their own section with
 `core.ui.api.registerSettingsSection(section, { owner: grid.moduleId })`, which
@@ -770,6 +909,14 @@ profile session panel; add settings to the deck rather than growing it back.
 The one setting that cannot live there is startup discoverability: it has to be
 decided before a session exists, so the profile picker's switch and
 `--discoverable` write it directly (see `docs/PROFILES.md`).
+Sections with `system:true` or `data:true` route to the top-level System or Data
+page, including foreign module sections; preserve classification across
+`core.ui` reload. Dispose the old pane on tab change/close so key capture,
+polling, pending confirmations, and async device work cannot outlive it. Saved
+`sound` and `widgets` tab IDs map to `hardware` and `ui:all`. Permissions uses
+`electron/system-permissions.js` for bounded status and fixed macOS Settings
+IDs; it accepts no arbitrary URL/pane and never treats an unknown status as a
+grant. Local Network and folder permission status require manual OS inspection.
 
 ### Shared browser boundary
 
@@ -859,8 +1006,8 @@ Shared browser and Screen Share must use the single broker in
 `electron/display-capture.js`: an Electron Session has only one
 `setDisplayMediaRequestHandler`, so a second independent handler would overwrite
 the first feature's policy. Both paths prepare an exact-frame, one-shot,
-five-second grant immediately before `getDisplayMedia()`. Desktop capture is
-video-only for now, targets 1280×720 at 20 fps (1920×1080/30 fps maxima), and
+five-second grant immediately before `getDisplayMedia()`. Desktop capture
+targets 1280×720 at 20 fps (1920×1080/30 fps maxima), and
 excludes Grid's own application windows from the native window picker.
 Picker concurrency is one modal per owning Grid window, across all share
 descriptors. Screen sources require a bounded, nonempty Electron `display_id`
@@ -869,10 +1016,20 @@ capture because native window handles are recyclable: pause, capture loss, or
 UI/module/renderer reload must clear the selection and require another explicit
 choice. A screen selection may be reused only while its stable display identity
 still matches.
-Electron's Linux PipeWire path returns one portal-selected source for both
-screens and windows. The initial catalog-based flow fails closed on detected
-Wayland/PipeWire sessions; keep it disabled until `core.desktops` has a
-dedicated single-portal selection and liveness flow.
+On Wayland/PipeWire, enumerate through the portal once, confirm that exact
+source, and pass it directly to capture without re-enumeration. Portal sources
+are one-shot, including displays; pause, loss, or UI/module reload requires a
+new choice. Portal UI may choose either source type despite a dedicated shortcut.
+
+Computer audio defaults off and requires explicit selection-time confirmation;
+it can include other applications even when sharing one window. Bind audio to
+the confirmed main-process selection so prepare cannot upgrade a video-only
+grant. Windows, macOS 13+, and Linux support it: macOS 13–14.1 selects
+ScreenCaptureKit, macOS 14.2+ uses CoreAudio Tap, and Linux enables PulseAudio
+loopback (including pipewire-pulse). macOS 12 stays video-only; never fall back
+to microphone capture. Keep owner preview muted and viewer mute/volume local.
+Denied or missing/ended audio stops acquired media and reports failure; silence
+alone does not. Mock tests cannot establish native audio or portal behavior.
 
 The owner previews the stream in 2D or 3D and operates the original native
 window. Every remote viewer is view-only: the viewer does not emit input and the
@@ -1049,6 +1206,17 @@ authorization boundary. Guests have the same signed identity and scoped data as
 full profiles, but their vault has no secret and may be upgraded in place. A
 profile password encrypts only the identity vault, not worlds, messages,
 settings/preferences, Plaza state, or content-addressed blob bytes.
+
+Desktop full profiles can opt into password-free timed reopen (5 minutes to
+24 hours). Enabling it verifies the current password and seals the derived vault
+key through Electron OS secure storage; no password or key goes into ordinary
+preferences. Linux `basic_text` and unavailable secure storage fail closed.
+The timer starts on clean quit, and main consumes a credential before returning
+it; successful unlock re-arms it. Crash residue, expiry, backward clock changes,
+or corruption require a password. Explicit guest/picker actions still win.
+Switch Profile can authorize reuse within the same process; Lock revokes all
+session credentials, and profile deletion revokes its credential. Preserve the
+distinction in `ProfileManager` and `electron/timed-profile-unlock.js`.
 
 Escape → Delete Profile is intentionally destructive and two-step: the user
 must type the active display name with exact case and separately choose **Yes,
@@ -1234,6 +1402,14 @@ the discovery prune loop deterministically redial the one designated side (with
 the bounded reverse-direction fallback for one-way inbound blocking).
 Renderer-side recent-connection persistence remains debounced.
 
+Layer discovery belongs to `SpaceManager`'s targeted, owner-signed catalogs.
+Filter every response for the requesting identity's visit permission before
+including layer IDs/names. Require a verified signer matching both the live
+peer and payload owner; bound and validate catalog entries. Presence must not
+broadcast layer lists or restore them from old hot-reload state. Catalogs are
+navigation metadata, not authorization to enter a layer. Preserve refresh/rate
+limits and keep reachable catalogs through a connection-health dip.
+
 ### Self-contained server add-ons
 
 Packages under `public/modules/<slug>/` become add-ons only through a validated,
@@ -1252,6 +1428,58 @@ deliberately separate from renderer identify/roster/broadcast/heartbeat and the
 P2P mesh. Therefore every add-on still owns its own authentication,
 authorization, payload/rate/idle limits, protocol validation, socket cleanup,
 and private state; passing Grid's origin gate is not application authentication.
+
+### AI Dev and local MCP delegation
+
+`public/modules/ai-dev/` is a removable external add-on (`ext.ai-dev`), not part
+of a core image. Its client owns the private DEV window and allowlisted world
+actions; `server/index.js` owns paired-profile sessions, private workspaces,
+durable threads, approval routing, and replay. `CodexAppServerAdapter.js` runs
+`codex app-server --stdio`; OAuth secrets and raw RPC stay out of the renderer.
+Install with `mod install /modules/ai-dev/index.js`. Codex executable candidates
+must answer `--version`; `GRID_CODEX_BIN` can prefer an absolute installation.
+
+The loopback/trusted-Origin add-on gate is followed by unlocked P-256 identity
+proof and explicit socket-bound pairing. Thread data, approvals, and actions
+belong to that capability session. Default workspaces use an enforced restricted
+permission profile with networking disabled; unsupported enforcement fails
+closed. Repository threads require `GRID_AI_DEV_REPO` plus fresh signed consent.
+Reload/uninstall preserves private workspace and threads; explicit **Clear
+related data** resets only the active profile's AI Dev state.
+
+Delegation is a separate opt-in through `DelegationBridge.js` and the stdio MCP
+companion. It uses an ephemeral loopback port, rejects browser Origins, and
+keeps its bearer token in an OS-user-private connection file, never renderer
+state. It targets the exact enabling Grid window, exposes only delegated tasks,
+and cannot select repository mode or read personal conversations. Disconnect,
+profile change, disable, or unload/reload revokes access and pending work. Shared
+approvals use native user elicitation or the Grid card, first answer wins;
+there is no agent-callable approval tool. Test the actual native approval UI
+before claiming end-to-end support.
+
+Direct context/diagnostic tools return bounded sanitized observations. Scene
+screenshots exclude DOM panels, browser guests, and desktop UI and refuse XR.
+World tools use permission-aware `core.ui` actions and revision-checked component
+transactions. Batch authoring caps at 32 primitives with rollback and one undo;
+component edits allow only bounded built-in light/material fields, not arbitrary
+scripts/asset URLs. Observe, edit, frame/capture, and re-inspect IDs to verify.
+Saving creates a named snapshot; export starts a local download, which does not
+prove a file was written or publish/upload the scene. Saved Codex threads keep
+their original tool definitions; after updating the add-on, restart the server
+and start a new conversation for new tools. Reconnect delegation after reload.
+
+`grid_dev_core_image` additionally requires **Enable core image testing**, scoped
+to the current connection. It allows machine-wide selection and connected-page
+reload; unsigned images separately require host Developer Mode. Install reads
+an absolute local `.gridcore` file (70 MiB maximum), then uses the existing host
+verifier. Install → activate → reload → reconnect → compare running/pending and
+confirmed status are separate operations. A scheduled reload proves no boot.
+Mutations require `coreImageAbortSupported`; older cores must be updated through
+Core runtime settings first. Revocation aborts outstanding calls but cannot undo
+a host operation already committed. This grant cannot update the backend,
+Electron, or AI Dev itself. See `public/modules/ai-dev/README.md` for the full
+workflow and `GRID_DISABLE_P2P=true node --test public/modules/ai-dev/test/*.test.mjs`
+for add-on tests, which are not covered by `test:addons` alone.
 
 ### Remote access
 
@@ -1612,29 +1840,34 @@ Choose tests based on the changed surface, and report what was not exercised.
 | Server/network transport | `npm run test:network` and `npm run smoke:test`; signed identify, exact-id/key-fallback routing, relayed-proof rejection, mesh heartbeat/redial, and targeted WebSocket behavior |
 | Storage/reference/recovery | `npm run test:storage` and `npm run smoke:test`; passive status versus explicit revalidation, known-location then chosen-folder recovery, consumer-named local deletion, cross-profile protection, thumbnail reads that do not touch `lastAccessAt`, document/blob/partial APIs, native authority, and cancellation |
 | Self-contained server add-on | `npm run test:addons`; exact-route/trusted-origin activation, bounded waiters, failure closure, socket separation, and awaited shutdown |
+| AI Dev/delegation | `GRID_DISABLE_P2P=true node --test public/modules/ai-dev/test/*.test.mjs`, `npm run test:addons`, `npm run test:modules`, `npm run test:windows`, `npm run test:objects`, `npm run test:spaces`, `npm run smoke:test`, and `npm run build`; two-profile privacy, actual native/Grid approval routing, exact-window inspection, cancellation/revocation, reload dependencies, observe/edit/undo/save/capture; for core-image tools add core-image checks, session opt-in, abort-capability refusal, and reconnect/running-image confirmation |
 | Standalone/static-host storage | `npm run test:standalone`; document/blob/partial parity against the server shapes, profile vault round-trip on the local transport, standalone preference/probe decisions, and the server-only surfaces standing down |
 | Public peer connections | `npm run test:public-peers`, plus `npm run test:network` and `npm run test:remote` for the LAN/origin regressions; verify endpoint parsing and DNS rebinding rejection, the claim lifecycle (claim, refresh, transfer, revoke, rotate, destructive recovery), a forged `x-grid-p2p` header and a replayed transcript both failing admission, the public listener 404ing every renderer/storage/admin route, invite single-use and expiry, and an ownership change hard-stopping instead of connecting |
 | Remote access/origin guards | `npm run test:remote`; confirm a LAN client is still refused the bundle, storage API, CA download, and WebSocket upgrade — including one forging an allowlisted `Host` — with Mobile access off; with it on, verify a trusted direct TLS handshake, HTTPS storage, `wss://`, stable CA across restart, and that a remote client still cannot write `/api/app-settings` |
 | Touch/input | `npm run test:input`; keyboard, touch, gamepad mapping/disconnect/reload, bounded owner adapters, and preserved browser zoom with 16px iOS editable controls; on a coarse viewport drive joystick/look/altitude, long-press both context menus, enter interact mode, drag/box-select, and swap modes mid-drag |
 | Module lifecycle/registry | `npm run test:modules`; reload self plus `core.network`, `core.ui`, `core.scene`, `core.entities`; unload and disable/enable; distinguish pending `module:source-scan` from the last executed scan |
-| Core images | `npm run test:core-images`, `npm run build:core-image`, and `npm run build`; verify a real browser imports the served entry/chunks, a pending image confirms only after full startup, import/init/process-exit failures return to last-known-good or bundled core, unsigned images require host-only Developer Mode, and remote origins cannot install or activate |
-| Legacy migrations | `npm run test:legacy`; a migration must re-detect before writing, never touch a foreign identity's namespace, and refuse while `legacyFiles` is still pending |
+| Core images | `npm run test:core-images`, `npm run test:modules`, `npm run test:update`, `npm run build:core-image`, and `npm run build`; real served entry/chunks/workers, install versus activation, full-startup confirmation, import/init/process-exit rollback, host-only unsigned Developer Mode, token/redirect policy, deletion guards and older-backend capability detection |
+| Core renderer reload | Core-image checks plus `npm run test:windows` and `npm run test:browser`; retain desktop geometry/order/scroll and ordinary tabs, skip placed/incognito/sign-in records, reuse boot-opened windows once, consume handoff once, enforce profile/URL/expiry/safe-boot gates, reject XR and cancelled reload, retain rollback; verify in Electron that its native window stays alive |
+| Legacy migrations | `npm run test:legacy`; re-detect before each write, sequential bulk results and report-only retention, manual model up-axis review, foreign identity isolation, and refusal while `legacyFiles` is pending |
 | Self-update service/routes | `npm run test:update` and `npm run test:remote`; confirm a foreign origin is refused, apply refuses a dirty tree and diverged history, install/build steps run only when their inputs changed, and an invalid channel is a 400 |
 | Packaged release updates | `npm run test:update`; support detection must name why a build cannot self-replace, packaged feed metadata comes from `app-update.yml`, every private check rebuilds the provider with the current token, downloads stay explicit, and unsigned/missing-feed errors surface with a hint |
 | Alpha feedback widget/service | `npm run test:feedback`, `npm run test:widgets`, and `npm run build`; confirm the launcher opens the hosted access URL through `core.browser`, drag does not open it, hide/restore works, direct-call local compatibility routes stay guarded, and routine QA creates no real issue |
-| Entity/world interaction | `npm run test:objects`, `npm run test:spaces`, and focused entity tests; spawn, persist/reload, select/raycast, transform, live Properties-field preview without overwriting the active editor, one commit/undo, delete/restore, unavailable-provider placeholder round-trip and same-ID reconciliation |
-| Managed window | `npm run test:windows`; desktop drag/resize/scroll/maximize, public/private placement, wheel, resize, retract, persistence reload, owner unload, and UI reload; a public resize must reach a second profile while private kind/params remain owner-local |
+| Entity/world interaction | `npm run test:objects`, `npm run test:spaces`, and focused entity tests; filtered/cursored inspection, presentation validation/undo, framing restrictions, cancelled graph rollback, spawn/persist/reload/select/transform/delete/restore, live Properties preview without overwriting active input, one commit/undo, unavailable-provider same-ID round-trip |
+| Managed window/confirmation | `npm run test:windows`; desktop/placed drag/resize/scroll/maximize including flush frames/exterior grips/guest clearance, privacy/replicated resizing, retract/persistence/owner unload/UI reload; confirmation must await, abort with lifecycle, fail closed, and recheck changed targets after approval |
+| Settings | `npm run test:inventory` and `npm run test:build-mac`; six-tab navigation and saved-ID compatibility, System/Data routing, section survival on UI reload, pane/key-capture teardown, fixed-id OS permission bridge and unknown-status fallback |
+| Console diagnostics | `npm run test:console`, `npm run test:windows`, `npm run test:voice`, and `npm run test:storage`; read-only bounded output, unavailable metrics, live dependency lookup, owner unload and console reload |
 | Browsed web content | `npm run test:browser`; the panel reload matrix below; right-click, full screen, zoom, and Ctrl/Cmd+Shift shortcuts in both a desktop and a placed panel |
 | Shared browser | `npm run test:browser`, `npm run build`, and the two-client matrix below; verify the narrow anchor, temporary partition, live/pause/control/revoke/reconnect lifecycle, and full teardown |
-| Screen Share / RustDesk | `npm run test:desktops`, `npm run test:browser`, `npm run test:windows`, and `npm run build`; verify explicit default-Cancel selection, 2D preview, place/retract, view-only second client, source change/end, renderer/module/UI reload, redacted RustDesk launch, and no source metadata in the anchor |
-| Managed widget | `npm run test:widgets`; stable-id restore, six-region/four-corner docking, circular groups and persisted in-group reorder, circle-below-window/panel-above-window layering, free drag, movement lock, hide/re-enable, owner unload, persistence, and UI reload |
+| Screen Share / RustDesk | `npm run test:desktops`, `npm run test:browser`, `npm run test:windows`, and `npm run build`; explicit default-Cancel source/audio consent, view-only second client picture/sound and mute/volume, source end/reload/denial cleanup, one-shot Wayland portal re-selection, redacted RustDesk launch, private source metadata; repeat native audio/portal checks on supported platforms |
+| Managed widget | `npm run test:widgets`; stable-id restore, six-region/four-corner docking, circular groups/reorder, resting split layers and temporary pointer/focus raising without stealing drags/overlays, free drag, movement lock, hide/re-enable, owner unload, persistence, and UI reload |
 | Help/manual page | `npm run test:help`; links/history/search, cross-module and outbound links, owner unload, UI reload, placed-window restore |
 | Semantic icons | `npm run generate:icons` then `npm run test:icons`; manifest groups, generated asset parity, accessible SVG, and unknown-token text fallback |
 | Files/models/media | `npm run test:files`, `npm run test:components`, and `npm run test:storage`; fresh/persisted/remote bytes, background-layer custody, passive/lazy previews, Gaussian-splat formats, budgets, independent leases, depth order, iOS LOD, Safari shader compilation, and cleanup |
 | Components/creator runtime/VFX | `npm run test:components`; transaction rollback, Worker/grant/quota/cancellation boundaries, replicated disable checkpoint invalidation, constructor-time sleeping GIF schedule/wake, inert accessible property rows, edit, persist/reload, duplicate, sync, and cleanup |
+| Procedural sky/materials | `npm run test:components`, `npm run test:replication`, `node --test test/scene-environment.test.mjs`, and `npm run build`; skybox precedence, GPU/XR state restoration, texture cleanup, clock join/reconnect, cloud optical-depth/evolution CPU/GPU parity, moon/eclipse/horizon continuity, uniform-only material edits and gradient/seam filtering; visually check day/night, clouds, shadows and material scale/orientation in the target build |
 | Runtime replication | `npm run test:replication`; two profiles, reconnect/late join, authority transfer, rejection and budget diagnostics |
 | Prefabs | `npm run test:prefabs`; detached/linked/nested/variant placement, explicit references, limits, atomic rollback/reconciliation, undo, legacy projection, and recursive asset retention |
-| Portable world saves/layers | `npm run test:spaces`; `.grid-save` version/size/preview rejection, independent import, owner-only atomic restore, and active/visible/background layer-runtime boundaries |
+| Portable world saves/layers | `npm run test:spaces`; `.grid-save` validation, independent import, owner-only atomic restore, active/visible/background runtimes, requester-filtered owner-signed catalogs, rejection of unsigned/mismatched responses, presence privacy and health-dip retention |
 | Cameras/animation/timelines | `npm run test:cinematics`; activate/consent, blend, scrub/restore, reverse/loop/seek, missing-target fallback |
 | Navigation/AI | `npm run test:navigation` and `npm run test:physics`; rebuild/cancel, path invalidation, agent budgets, authority fail-closed |
 | Audio/rendering/World UI | `npm run test:rendering`; viewer-local adaptive quality/hysteresis, renderer plus post-process resize, desired-versus-applied WebXR state, Performance monitor counters, accessibility fallbacks, budgets, focus/navigation, dependency reload and cleanup |
@@ -1642,7 +1875,7 @@ Choose tests based on the changed surface, and report what was not exercised.
 | PDF or Electron loading | `npm run build`; packaged/static HTTP path; real image-bearing PDF and fallback |
 | macOS packaging paths | `npm run test:build-mac`; use `npm run build:mac:unsigned` for an unsigned local packaging smoke build, `build:mac:local` only with a signing identity, and release `build:mac` only with complete notarization credentials |
 | Multiplayer/permissions | At least two isolated profiles; owner and visitor behavior; reconnect/reload |
-| Profiles/identity/chat signing | `npm run test:profiles`; create/full/guest upgrade, wrong-password rejection, unlock, switch/lock, exact-name two-step deletion and local/shared cleanup boundary, password change, backup/import, legacy migration, and signed-message reload |
+| Profiles/identity/chat signing | `npm run test:profiles`; create/full/guest upgrade, wrong-password rejection, unlock/switch/lock/delete, local/shared cleanup, password change, backup/import, migration, signed-message reload; timed unlock secure-storage refusal, clean-quit timing, consume/re-arm, switch authorization, Lock revocation, crash/expiry/clock/corruption; absolute `GRID_USER_DATA_DIR` isolation |
 | Profile launch flags/discoverability | `npm run test:profiles`; `--guest` with and without `--discoverable=off`, the picker switch across views, and a relaunch that keeps the state |
 
 The automated smoke suite covers server boot, peer discovery, room broadcast, direct-message routing, and voice signaling. It is not a UI or Electron end-to-end suite.

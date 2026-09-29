@@ -132,8 +132,8 @@ Use this decision order for user-visible space content:
    Grid installation, they require no external module to render or operate.
 2. **Create and change content through `core.ui` active-world actions.** Use
    `spawnEntityFromData`, `spawnEntityGraphFromData`, `transformEntity`,
-   `renameEntity`, `removeEntity`, and `interactEntity`. They keep the active
-   layer's permission, owner-authority, undo, persistence, and synchronization
+   `setEntityPresentation`, `renameEntity`, `removeEntity`, and `interactEntity`.
+   They keep the active layer's permission, owner-authority, undo, persistence, and synchronization
    boundaries intact. Do not use the raw entity registry for ordinary
    user-visible edits.
 3. **Keep module-only state outside the shared object shape.** Preferences,
@@ -314,8 +314,8 @@ space authority flows:
 const ui = grid.modules.get('core.ui')?.api;
 
 const world = ui.inspectActiveWorld({ limit: 100 });
-// Each entity summary contains only id/type/name, finite transforms,
-// visibility, interaction metadata, and canModify/canDelete flags.
+// Bounded summaries: identity, finite transforms, appearance/motion,
+// supported geometry/component fields, interaction and permission flags.
 
 await ui.spawnEntityFromData('core:cube', {
   position: { x: 0, y: 1, z: -3 },
@@ -327,6 +327,8 @@ ui.transformEntity(entityId, {
   position: { x: 1, y: 2, z: 3 }
 }, 'example move');
 ui.renameEntity(entityId, 'Renamed object', 'example rename');
+ui.setEntityPresentation(entityId, { color: '#66ccff', opacity: 0.8 });
+ui.frameEntities([entityId]); // Local navigation camera only; not a world edit.
 ui.removeEntity(entityId, 'example delete');
 ui.interactEntity(entityId, grid.moduleId);
 ```
@@ -336,12 +338,43 @@ params, file manifests/bytes, and inactive layers. `interactEntity()` only
 dispatches an interaction already authored for that active object; it does not
 create a general event or script-execution capability.
 
+Inspection accepts `{ query, entityId, after, limit }` (100 records by default,
+500 maximum). Search only matches exposed name/type/ID; follow `nextCursor` as
+`after` with the same filters. Appearance/motion, torus geometry, and
+allowlisted light/material fields are summaries, not arbitrary component data.
+Re-inspect exact IDs after changes instead of assuming a truncated page contains
+every object.
+
+`setEntityPresentation()` validates color, opacity, rotation/bob flags and
+speed, and wireframe through the existing permission-aware property/undo path.
+`frameEntities()` accepts 1–64 distinct visible active objects and refuses XR,
+orthographic, and cinematic cameras. Object visibility does not prove that it
+is inside the current camera frame.
+
+`spawnEntityGraphFromData(records, historyLabel, { signal, isCurrent })` rechecks
+cancellation and spawn permission during placement, rolls back partial creation,
+and adds one undo entry only on success. Tie asynchronous placement to the
+caller's lifecycle.
+
 Create DOM panels with `core.ui.api.createWindow()`, register a stable kind for
 reload/persistence reconstruction, and keep params serializable. Every managed
 desktop window has Grid's world-placement privacy toggle. A producer may set
 `privatePlacement: true` as its initial default, but the privacy control and
 serialization boundary belong to `WindowManager`, not the module. Placement
 privacy cannot change while a window is in 3D; retract it before toggling.
+
+Pass the token-aware window-kind registration disposer to `ctx.use()`; these
+kinds are not automatically purged by owner. For a clean core reload, an
+unplaced registered window can supply serializable `captureReloadState()` in
+its creation options; its kind builder receives `{ restoring: true,
+reloadState }`. This is bounded presentation-only state, never credentials or
+grants, and is separate from module HMR. Placed windows restore from world
+records. See [Core Images](./CORE_IMAGES.md).
+
+Await `core.ui.api.confirm(options)` for destructive or privileged UI actions,
+passing a lifecycle `signal`. Cancellation or UI teardown resolves false.
+After approval, re-resolve targets/modules and recheck permissions and scope;
+an answer for an old target cannot authorize changing its replacement.
 
 ### World templates
 
