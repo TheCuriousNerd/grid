@@ -354,3 +354,96 @@ test('evolution alone advances the shared sky clock and late clients reproduce c
     owner.runtime.updateFrame(10);assert.equal(owner.config().cloudEvolution,0);
     owner.runtime.destroy();visitor.runtime.destroy();
 });
+
+import { skyPaletteConfiguration, sampleSkyGradient, applySkyLowerOverlay } from '../src/modules/core/components/builtins/skyPalette.js';
+import { toSceneLighting } from '../src/modules/core/components/builtins/SpaceLightingComponent.js';
+
+function closeColor(actual, expected, epsilon = 1e-6) {
+    actual.forEach((value, index) => assert.ok(Math.abs(value - expected[index]) < epsilon, `${actual} != ${expected}`));
+}
+test('custom sky gradients interpolate in linear light and support alpha, moved, removed and single stops', () => {
+    const palette = skyPaletteConfiguration({ skyColorMode: 'gradient', skyGradient: [
+        { t: 1, color: '#0000ff' }, { t: 0, color: '#ff000080' }
+    ] });
+    closeColor(sampleSkyGradient(0, palette), [1, 0, 0, 128 / 255]);
+    closeColor(sampleSkyGradient(Math.sin(Math.PI / 4), palette), [.5, 0, .5, (1 + 128 / 255) / 2]);
+    closeColor(sampleSkyGradient(1, palette), [0, 0, 1, 1]);
+    const single = skyPaletteConfiguration({ skyColorMode: 'gradient', skyGradient: [{ t: .7, color: '#00ff00' }] });
+    closeColor(sampleSkyGradient(0, single), [0, 1, 0, 1]);
+    closeColor(sampleSkyGradient(1, single), [0, 1, 0, 1]);
+    const short = skyPaletteConfiguration({ skyColorMode: 'gradient', skyGradientHeight: 30,
+        skyGradient: [{ t: 0, color: '#ff0000' }, { t: 1, color: '#0000ff' }] });
+    closeColor(sampleSkyGradient(.5, short), [0, 0, 1, 1]);
+    assert.equal(skyPaletteConfiguration({skyGradient:[], skyColorMode:'gradient'}).gradientEnabled, false);
+});
+test('full-sphere sky continues below the horizon while legacy hemispheres and surface lights stay unchanged', () => {
+    const properties = { sunEnabled: false, skyClouds: 0, skyBrightness: 1 };
+    const legacy = skyConfiguration(properties, { x: 0, y: -1, z: 0 });
+    const explicit = skyConfiguration({ ...properties, skyColorMode: 'natural', skyFullSphere: false, skyLowerOverlay: false }, { x: 0, y: -1, z: 0 });
+    for (const direction of [[0,1,0], [0,-1,0], [1,0,0]]) {
+        closeColor(sampleProceduralSky(...direction, legacy), sampleProceduralSky(...direction, explicit));
+    }
+    const full = skyConfiguration({ ...properties, skyFullSphere: true }, { x: 0, y: -1, z: 0 });
+    closeColor(sampleProceduralSky(0,-1,0,full), sampleProceduralSky(0,1,0,full));
+    assert.notDeepEqual(sampleProceduralSky(0,-1,0,full), sampleProceduralSky(0,-1,0,legacy));
+    const custom = { ...properties, skyFullSphere: true, skyColorMode: 'gradient', skyGradient:[{t:0,color:'#ff0000'},{t:1,color:'#0000ff'}] };
+    const sky = skyConfiguration(custom, { x: 0, y: -1, z: 0 });
+    closeColor(sampleProceduralSky(1,0,0,sky), [1,0,0]);
+    closeColor(sampleProceduralSky(0,-1,0,sky), [0,0,1]);
+    assert.deepEqual(toSceneLighting(custom), toSceneLighting(properties), 'sky authoring does not overwrite ambient or directional lighting');
+});
+test('lower-half overlay blends over both sky coverage modes without leaking above the horizon', () => {
+    for (const skyFullSphere of [false, true]) {
+        const properties = { sunEnabled:false, skyClouds:0, skyFullSphere, skyLowerOverlay:true, skyLowerColor:'#00ff00' };
+        const base = skyConfiguration({ ...properties, skyLowerOpacity:0 }, {x:0,y:-1,z:0});
+        const half = skyConfiguration({ ...properties, skyLowerOpacity:.5 }, {x:0,y:-1,z:0});
+        const opaque = skyConfiguration({ ...properties, skyLowerOpacity:1 }, {x:0,y:-1,z:0});
+        const bottom = sampleProceduralSky(0,-1,0,base);
+        closeColor(sampleProceduralSky(0,-1,0,half), bottom.map((v,i) => (v + Number(i === 1))/2));
+        closeColor(sampleProceduralSky(0,-1,0,opaque), [0,1,0]);
+        closeColor(sampleProceduralSky(0,1,0,opaque), sampleProceduralSky(0,1,0,base));
+        closeColor(applySkyLowerOverlay([.3,.4,.5], 0, opaque.palette), [.3,.4,.5]);
+    }
+    const sharp = skyPaletteConfiguration({skyLowerOverlay:true,skyLowerColor:'#00ff00',skyLowerFeather:0});
+    closeColor(applySkyLowerOverlay([.3,.4,.5], -.000001, sharp), [0,1,0]);
+    closeColor(applySkyLowerOverlay([.3,.4,.5], .000001, sharp), [.3,.4,.5]);
+});
+test('palette uniforms update live after stop removal and malformed numeric controls remain bounded', () => {
+    const sky = new ProceduralSkyGenerator();
+    const renderer = {xr:{enabled:false},autoClear:true,getRenderTarget:()=>null,getActiveCubeFace:()=>0,getActiveMipmapLevel:()=>0,setRenderTarget(){},render(){}};
+    const config = skyConfiguration({skyColorMode:'gradient',skyFullSphere:true,skyLowerOverlay:true,skyLowerOpacity:2,skyLowerFeather:NaN,skyGradientHeight:0}, {x:0,y:-1,z:0});
+    sky.render(renderer, config);
+    const u = sky.material.uniforms;
+    assert.equal(u.skyFullSphere.value, 1);
+    assert.equal(u.skyGradientCount.value, 3);
+    assert.equal(u.skyLowerOpacity.value, 1);
+    assert.ok(Number.isFinite(u.skyLowerDepth.value));
+    assert.ok(u.skyGradientHeight.value > 0);
+    config.palette = skyPaletteConfiguration({skyColorMode:'gradient',skyGradient:[{t:.4,color:'#00ff00'}]});
+    sky.render(renderer, config);
+    assert.equal(u.skyGradientCount.value, 1, 'removed stops are no longer sampled');
+    assert.equal(u.skyFullSphere.value, 0);
+    assert.equal(u.skyLowerOverlay.value, 0);
+    assert.deepEqual(u.skyGradientColors.value[0].toArray(), [0,1,0,1]);
+    sky.dispose();
+});
+
+test('cloud colors are independent of the atmosphere and propagate to the live GPU uniforms', () => {
+    const props = {skyColorMode:'gradient',skyGradient:[{t:0,color:'#223344'}],skyCloudColorMode:'custom',skyCloudLitColor:'#ff0000',skyCloudShadowColor:'#0000ff'};
+    const clear = skyConfiguration({...props,skyClouds:0,sunEnabled:false},{x:0,y:-1,z:0});
+    const natural = skyConfiguration({...props,skyCloudColorMode:'natural',skyClouds:0,sunEnabled:false},{x:0,y:-1,z:0});
+    closeColor(sampleProceduralSky(0,1,0,clear),sampleProceduralSky(0,1,0,natural));
+    const clouds = skyConfiguration({...props,skyClouds:1,sunEnabled:false},{x:0,y:-1,z:0});
+    const green = skyConfiguration({...props,skyClouds:1,sunEnabled:false,skyCloudLitColor:'#00ff00',skyCloudShadowColor:'#00ff00'},{x:0,y:-1,z:0});
+    assert.notDeepEqual(sampleProceduralSky(0,1,0,clouds),sampleProceduralSky(0,1,0,green));
+    assert.deepEqual(toSceneLighting(props),toSceneLighting({}), 'cloud palette does not recolor scene lights');
+    const sky = new ProceduralSkyGenerator();
+    const renderer = {xr:{enabled:false},autoClear:true,getRenderTarget:()=>null,getActiveCubeFace:()=>0,getActiveMipmapLevel:()=>0,setRenderTarget(){},render(){}};
+    sky.render(renderer, clouds);
+    assert.equal(sky.material.uniforms.skyCloudColorsEnabled.value,1);
+    assert.deepEqual(sky.material.uniforms.skyCloudLitColor.value.toArray(),[1,0,0]);
+    assert.deepEqual(sky.material.uniforms.skyCloudShadowColor.value.toArray(),[0,0,1]);
+    sky.render(renderer, natural);
+    assert.equal(sky.material.uniforms.skyCloudColorsEnabled.value,0);
+    sky.dispose();
+});
