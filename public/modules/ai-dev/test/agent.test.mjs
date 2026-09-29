@@ -21,7 +21,8 @@ import {
     AI_DEV_PERMISSION_PROFILE,
     CodexAppServerAdapter,
     GRID_SPACE_DYNAMIC_TOOLS,
-    codexAppServerArgs
+    codexAppServerArgs,
+    codexBinaryCandidates
 } from '../server/CodexAppServerAdapter.js';
 import { startServer } from '../../../../server/server.js';
 
@@ -1854,4 +1855,17 @@ test('batch objects consume individual world-action allowances', async () => {
     assert.equal(sent.length, 0);
     assert.equal(responses[0].success, false);
     assert.match(responses[0].contentItems[0].text, /world actions/);
+});
+
+
+test('Codex discovery supports current and legacy macOS bundles without relying on shell PATH', () => {
+    const candidates = codexBinaryCandidates('/custom/codex', { platform: 'darwin', homeDir: '/Users/test' });
+    assert.deepEqual(candidates.slice(0, 2), ['/custom/codex', 'codex']);
+    assert.ok(candidates.includes('/Applications/Codex.app/Contents/Resources/codex-cli/bin/codex'));
+    assert.ok(candidates.includes('/Applications/Codex.app/Contents/Resources/codex'));
+    assert.ok(candidates.includes('/Users/test/Applications/Codex.app/Contents/Resources/codex-cli/bin/codex'));
+    assert.ok(candidates.includes('/opt/homebrew/bin/codex'));
+    assert.ok(candidates.includes('/usr/local/bin/codex'));
+    assert.equal(codexBinaryCandidates('codex', { platform: 'darwin', homeDir: '/Users/test' }).filter(value => value === 'codex').length, 1);
+    assert.deepEqual(codexBinaryCandidates('/custom/codex', { platform: 'linux' }), ['/custom/codex', 'codex']);
 });

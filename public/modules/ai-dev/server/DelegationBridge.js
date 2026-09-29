@@ -17,6 +17,7 @@ export class DelegationBridge extends EventEmitter {
         this.session = session;
         this.controllerSocket = controllerSocket;
         this.closed = false;
+        this.coreImagesEnabled = false;
         this.token = crypto.randomBytes(32).toString('hex');
         this.connectionId = crypto.randomUUID();
         this.inspections = new Map();
@@ -81,6 +82,7 @@ export class DelegationBridge extends EventEmitter {
         return {
             setupShell: platform === 'win32' ? 'PowerShell' : 'a POSIX shell',
             enabled: !this.closed,
+            coreImagesEnabled: !this.closed && this.coreImagesEnabled,
             connectionId: this.connectionId,
             connectionFile: this.closed ? null : this.file,
             setupCommand: this.closed ? null :
@@ -175,6 +177,31 @@ export class DelegationBridge extends EventEmitter {
     async invoke(method, params, signal) {
         this.assertActive();
         if (!params || typeof params !== 'object' || Array.isArray(params)) throw new Error('Invalid delegation arguments');
+        if (method === 'core_image') {
+            if (!this.coreImagesEnabled) throw new Error('Enable core image testing in AI Dev Options first');
+            const fields = { status: [], install: ['path'], activate: ['imageId'], bundled: [], reload: [] };
+            const allowed = Object.hasOwn(fields, params.action) ? fields[params.action] : null;
+            if (!allowed || Object.keys(params).some(key => key !== 'action' && !allowed.includes(key))) {
+                throw new Error('Invalid core image action or arguments');
+            }
+            const args = { ...params };
+            if (params.action === 'install') {
+                if (typeof params.path !== 'string' || !path.isAbsolute(params.path) || !params.path.endsWith('.gridcore')) {
+                    throw new Error('Supply an absolute local .gridcore path');
+                }
+                const fd = fs.openSync(params.path, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0) | (fs.constants.O_NONBLOCK || 0));
+                try {
+                    const stat = fs.fstatSync(fd);
+                    if (!stat.isFile() || stat.size > 70 * 1024 * 1024) throw new Error('Core image file exceeds the 70 MiB limit');
+                    args.artifact = JSON.parse(fs.readFileSync(fd, 'utf8'));
+                    delete args.path;
+                } finally { fs.closeSync(fd); }
+            }
+            if (params.action === 'activate' && !/^sha256-[a-f0-9]{64}$/.test(params.imageId || '')) {
+                throw new Error('Supply a valid core image ID');
+            }
+            return await this.inspect(method, args, signal);
+        }
         if (['context', 'screenshot', 'diagnostics'].includes(method)) {
             return await this.inspect(method, params, signal);
         }
@@ -322,7 +349,7 @@ export class DelegationBridge extends EventEmitter {
                 if (error) reject(error); else resolve(value);
             };
             const abort = () => finish(new Error('Grid inspection cancelled'));
-            const timer = setTimeout(() => finish(new Error('Grid inspection timed out')), 10_000);
+            const timer = setTimeout(() => finish(new Error('Grid inspection timed out')), method === 'core_image' ? 30_000 : 10_000);
             this.inspections.set(requestId, { method, finish });
             signal?.addEventListener('abort', abort, { once: true });
             try {

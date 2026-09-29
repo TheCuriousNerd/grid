@@ -250,7 +250,7 @@ test('copied MCP companion runs standalone and emits only MCP JSON on stdout', a
     assert.equal(await exit, 0);
     assert.equal(stderr, '');
     const replies = stdout.trim().split('\n').map((line) => JSON.parse(line));
-    assert.equal(replies.find((reply) => reply.id === 2).result.tools.length, 8);
+    assert.equal(replies.find((reply) => reply.id === 2).result.tools.length, TOOLS.length);
     assert.equal(JSON.parse(replies.find((reply) => reply.id === 3).result.content[0].text).connected, true);
     assert.doesNotMatch(stdout, new RegExp(readConnection(file).token));
 });
@@ -312,4 +312,36 @@ test('setup commands quote paths for the explicitly advertised shell', async () 
     assert.ok(windows.setupCommand.includes("'C:\\Users\\O''Brien $name\\connection.json'"));
     assert.equal(bridge.publicStatus('darwin').setupShell, 'a POSIX shell');
     assert.ok(bridge.publicStatus('darwin').setupCommand.includes("O'\\''Brien"));
+});
+
+test('core image tools require owner opt-in, bound local files, and revoke pending work', async (t) => {
+    const { host, socket, bridge, file, root, session } = await fixture(t);
+    assert.equal(bridge.publicStatus().coreImagesEnabled, false);
+    await assert.rejects(callGrid(file, 'core_image', { action: 'status' }), /Enable core image testing/);
+    const other = { aiSession: session };
+    await assert.rejects(host._handleMessage(other, { type: 'delegation/core-images', payload: { enabled: true } }), /this window/);
+    await host._handleMessage(socket, { type: 'delegation/core-images', payload: { enabled: true } });
+    assert.equal(bridge.publicStatus().coreImagesEnabled, true);
+    await assert.rejects(callGrid(file, 'core_image', { action: 'developer-mode' }), /Invalid/);
+    await assert.rejects(callGrid(file, 'core_image', { action: 'install', path: 'relative.gridcore' }), /absolute/);
+    await assert.rejects(callGrid(file, 'core_image', { action: 'activate', imageId: 'bad' }), /valid core image ID/);
+    const oversized = path.join(root, 'oversized.gridcore');
+    fs.writeFileSync(oversized, '');
+    fs.truncateSync(oversized, 70 * 1024 * 1024 + 1);
+    await assert.rejects(callGrid(file, 'core_image', { action: 'install', path: oversized }), /limit/);
+    const artifact = { manifest: { format: 'grid-core-image' }, files: {} };
+    const imagePath = path.join(root, 'local.gridcore');
+    fs.writeFileSync(imagePath, JSON.stringify(artifact));
+    const pending = bridge.invoke('core_image', { action: 'install', path: imagePath });
+    const request = socket.sent.findLast(message => message.type === 'inspection/request').payload;
+    assert.deepEqual(request.arguments, { action: 'install', artifact });
+    bridge.respondInspection(socket, { requestId: request.requestId, connectionId: bridge.connectionId, success: true, result: { installed: true } });
+    assert.deepEqual(await pending, { installed: true });
+    const cancelled = bridge.invoke('core_image', { action: 'status' });
+    const rejected = assert.rejects(cancelled, /disabled/);
+    await host._handleMessage(socket, { type: 'delegation/core-images', payload: { enabled: false } });
+    await rejected;
+    assert.equal(bridge.inspections.size, 0);
+    assert.equal(bridge.publicStatus().coreImagesEnabled, false);
+    assert.ok(TOOLS.some(tool => tool.name === 'grid_dev_core_image'));
 });
