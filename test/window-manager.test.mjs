@@ -5366,6 +5366,7 @@ test('desktop core reload restores independent windows and layout but excludes p
     const second = manager.create({ kind: 'test:resume', params: { title: 'two' }, x: 100, y: 120, width: 300, height: 200 });
     first.toggleMaximize();
     second.minimize();
+    manager._applyFreeMinimizedPosition(second, { x: 420, y: 280 });
     const placed = manager.create({ kind: 'test:resume', params: { title: 'placed' } });
     placed.entityId = 'world-anchor';
     manager.create({ title: 'Unknown', kind: 'missing' });
@@ -5383,7 +5384,25 @@ test('desktop core reload restores independent windows and layout but excludes p
     assert.equal(one.el.style.left, '50px');
     assert.equal(one.el.style.width, '400px');
     assert.equal(two.minimized, true);
+    assert.deepEqual(two.minimizedFreePosition, { x: 420, y: 280 });
+    assert.equal(two.minimizedEl.style.left, '420px');
+    assert.equal(two.minimizedEl.style.top, '280px');
+    assert.equal(two.minimizedEl.classList.contains('grid-window-minimized--free'), true);
     assert.equal([...manager.windows].filter(win => win.entityId === 'world-anchor').length, 1);
     manager.restoreDesktopSession(session);
     assert.equal([...manager.windows].filter(win => win.kind === 'test:resume' && !win.entityId).length, 2, 'already open boot windows are reused');
+    assert.deepEqual(two.minimizedFreePosition, { x: 420, y: 280 });
+    two.restore();
+    const visibleSession = manager.captureDesktopSession();
+    two.close();
+    manager.restoreDesktopSession(visibleSession);
+    const reopened = [...manager.windows].find(win => win.params?.title === 'two');
+    assert.equal(reopened.minimized, false);
+    reopened.minimize();
+    assert.deepEqual(reopened.minimizedFreePosition, { x: 420, y: 280 }, 'visible windows retain where their minimized box was parked');
+    for (const position of [undefined, null, { x: '420', y: 280 }, { x: 420, y: Infinity }]) {
+        manager.restoreDesktopSession([{ ...session.find(record => record.params.title === 'two'), minimizedFreePosition: position }]);
+        assert.equal(reopened.minimizedFreePosition, null, 'legacy or invalid positions return to the dock');
+        assert.equal(reopened.minimizedEl.classList.contains('grid-window-minimized--free'), false);
+    }
 });
