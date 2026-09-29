@@ -504,3 +504,9 @@ Boot confirmation and rollback remain handled by the existing core-image runtime
 Core images replace the complete JavaScript core graph on clean boot; changes to
 Electron, the backend, or this external AI Dev add-on need their own update.
 An older installed AI Dev package must first be updated to expose these tools.
+
+MCP core-image mutations require a core runtime that advertises abort-signal
+support. Older cores are refused rather than ignoring cancellation; update them
+through the Core runtime settings first. Disabling the opt-in, disconnecting
+delegation, or unloading AI Dev aborts outstanding requests. Cancellation does
+not undo an operation that the host has already committed.

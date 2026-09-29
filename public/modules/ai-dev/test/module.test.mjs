@@ -10,6 +10,8 @@ import {
 import { createTriggerComponentDefinition } from '../../../../src/modules/core/components/builtins/TriggerComponent.js';
 import { WorldInteractions } from '../../../../src/modules/core/ui/WorldInteractions.js';
 
+import { UpdateManager } from '../../../../src/modules/core/update/UpdateManager.js';
+
 import aiDev, {
     AI_DEV_INVENTORY_FILE_MIME,
     AI_DEV_WORKSPACE_FILE_MIME,
@@ -2096,6 +2098,7 @@ test('core image testing uses the live verifier and selection manager with revoc
     t.after(() => { globalThis.location = previousLocation; });
     instance.ctx.setTimeout = callback => { timer = callback; };
     const manager = {
+        coreImageAbortSupported: true,
         getCoreImageStatus: async () => ({ pendingImageId: 'pending' }),
         installCoreImageArtifact: async artifact => { calls.push(['install', artifact]); return { installed: true }; },
         activateCoreImage: async id => { calls.push(['activate', id]); return { reloadRequired: true }; },
@@ -2124,4 +2127,93 @@ test('core image testing uses the live verifier and selection manager with revoc
     await assert.rejects(instance._handleCoreImage({ action: 'reload' }, () => true), /XR/);
     modules.set('core.update', { manager: { getCoreImageStatus: async () => ({ replacement: true }) } });
     assert.equal((await instance._handleCoreImage({ action: 'status' }, () => true)).replacement, true);
+});
+
+
+for (const action of ['install', 'activate', 'bundled']) {
+    test(`revoking core image opt-in aborts pending ${action} HTTP requests`, async (t) => {
+        const { instance, modules } = inspectionHarness();
+        const oldFetch = globalThis.fetch;
+        t.after(() => { globalThis.fetch = oldFetch; });
+        const manager = Object.assign(Object.create(UpdateManager.prototype), {
+            ctx: { signal: new AbortController().signal }, coreImagesUrl: 'http://localhost/api/core-images'
+        });
+        modules.set('core.update', { manager });
+        const grant = { enabled: true, coreImagesEnabled: true, connectionId: 'current' };
+        instance._setDelegationState(grant);
+        let requestSignal;
+        let finish;
+        let committed = false;
+        globalThis.fetch = async (_url, { signal }) => {
+            requestSignal = signal;
+            await new Promise((resolve, reject) => {
+                finish = resolve;
+                signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+            });
+            signal.throwIfAborted();
+            committed = true;
+            return { ok: true, json: async () => ({ done: true }) };
+        };
+        const pending = instance._handleCoreImage({ action, ...(action === 'install' ? { artifact: {} } : action === 'activate' ? { imageId: 'example' } : {}) }, () => true);
+        assert.equal(requestSignal.aborted, false);
+        instance._setDelegationState({ ...grant, coreImagesEnabled: false });
+        assert.equal(requestSignal.aborted, true);
+        // A newly enabled grant must never revive requests from the old one.
+        instance._setDelegationState(grant);
+        finish();
+        await assert.rejects(pending, /revoked/);
+        assert.equal(committed, false);
+    });
+}
+
+test('grant changes and module cancellation revoke core image requests; old cores fail closed', async () => {
+    const { instance, modules } = inspectionHarness();
+    for (const next of [{ enabled: false }, { enabled: true, coreImagesEnabled: true, connectionId: 'other' }]) {
+        instance._setDelegationState({ enabled: true, coreImagesEnabled: true, connectionId: 'current' });
+        instance.coreImageGrant = new AbortController();
+        const old = instance.coreImageGrant.signal;
+        instance._setDelegationState(next);
+        assert.equal(old.aborted, true);
+    }
+    instance._setDelegationState({ enabled: true, coreImagesEnabled: true, connectionId: 'current' });
+    modules.set('core.update', { manager: { getCoreImageStatus() {}, installCoreImageArtifact() { assert.fail('old core must not mutate'); } } });
+    await assert.rejects(instance._handleCoreImage({ action: 'install', artifact: {} }, () => true), /Update the core runtime/);
+    const moduleController = new AbortController();
+    instance.ctx.signal = moduleController.signal;
+    let requestSignal;
+    modules.set('core.update', { manager: {
+        coreImageAbortSupported: true, getCoreImageStatus() {},
+        installCoreImageArtifact(_artifact, { signal }) {
+            requestSignal = signal;
+            return new Promise((resolve, reject) => signal.addEventListener('abort', () => reject(signal.reason), { once: true }));
+        }
+    } });
+    const pending = instance._handleCoreImage({ action: 'install', artifact: {} }, () => true);
+    moduleController.abort();
+    await assert.rejects(pending, /abort/i);
+    assert.equal(requestSignal.aborted, true);
+});
+
+test('core update requests preserve both caller and core-module cancellation', async (t) => {
+    const oldFetch = globalThis.fetch;
+    t.after(() => { globalThis.fetch = oldFetch; });
+    for (const abortOwner of ['caller', 'core']) {
+        const caller = new AbortController();
+        const core = new AbortController();
+        const manager = Object.assign(Object.create(UpdateManager.prototype), {
+            ctx: { signal: core.signal }, coreImagesUrl: 'http://localhost/api/core-images'
+        });
+        let requests = 0;
+        globalThis.fetch = async (_url, { signal }) => {
+            requests++;
+            return await new Promise((resolve, reject) => {
+                signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+            });
+        };
+        const pending = manager.activateCoreImage('example', { signal: caller.signal });
+        (abortOwner === 'caller' ? caller : core).abort();
+        await assert.rejects(pending, /abort/i);
+        await assert.rejects(manager.activateCoreImage('example', { signal: caller.signal }), /abort/i);
+        assert.equal(requests, 1, 'an already-revoked signal must not start another HTTP request');
+    }
 });

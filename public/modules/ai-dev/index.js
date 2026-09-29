@@ -1036,7 +1036,7 @@ const aiDev = {
         };
         this.models = [];
         this.repoAvailable = false;
-        this.delegation = { enabled: false };
+        this._setDelegationState({ enabled: false });
         this.delegationUpdating = false;
         this.inspectionInFlight = new Set();
         this.diagnosticErrors = [];
@@ -1189,6 +1189,7 @@ const aiDev = {
     },
 
     async onDisable() {
+        this._setDelegationState({ enabled: false });
         if (this.socketReady) await this._request('delegation/set', { enabled: false }).catch(() => {});
         await this._removeEmbodiment();
     },
@@ -1198,6 +1199,7 @@ const aiDev = {
     },
 
     async onUnload(grid, { reloading } = {}) {
+        this._setDelegationState({ enabled: false });
         this.disposed = true;
         const viewDisposals = [...this.views].map((view) => this._disposeView(view));
         await Promise.allSettled([...viewDisposals, ...this.viewDisposals]);
@@ -1736,7 +1738,7 @@ const aiDev = {
             try {
                 const enabled = !this.delegation.coreImagesEnabled;
                 // Revoke locally before waiting for the server acknowledgement.
-                if (!enabled) this.delegation.coreImagesEnabled = false;
+                if (!enabled) this._setDelegationState({ ...this.delegation, coreImagesEnabled: false });
                 await this._request('delegation/core-images', { enabled });
             } catch (error) { if (current()) this._notify(error.message); }
             if (current()) this._renderAll();
@@ -1879,7 +1881,7 @@ const aiDev = {
         };
         socket.onclose = (event) => {
             const wasReady = this.socketReady;
-            this.delegation = { enabled: false };
+            this._setDelegationState({ enabled: false });
             this.socketReady = false;
             this.socket = null;
             this.bootstrapChallenge = null;
@@ -1914,6 +1916,7 @@ const aiDev = {
     },
 
     _closeSocket() {
+        this._setDelegationState({ enabled: false });
         this.disposed = true;
         const socket = this.socket;
         this.socket = null;
@@ -2042,7 +2045,7 @@ const aiDev = {
             this.pairingCode = '';
             this.bootstrapChallenge = null;
             this.repoAvailable = message.payload?.repoAvailable === true;
-            this.delegation = message.payload?.delegation || { enabled: false };
+            this._setDelegationState(message.payload?.delegation || { enabled: false });
             this.limitRanges = message.payload?.limitRanges || DEFAULT_LIMIT_RANGES;
             this.limits = normalizeLimits(message.payload?.limits, this.limits);
             this.limitsRevision += 1;
@@ -2093,7 +2096,7 @@ const aiDev = {
             return;
         }
         if (message.type === 'delegation/updated') {
-            this.delegation = message.payload || { enabled: false };
+            this._setDelegationState(message.payload || { enabled: false });
             this._renderAll();
             return;
         }
@@ -2166,6 +2169,14 @@ const aiDev = {
         } finally { requests.delete(payload.requestId); }
     },
 
+    _setDelegationState(next) {
+        if (!next.enabled || !next.coreImagesEnabled || next.connectionId !== this.delegation?.connectionId) {
+            this.coreImageGrant?.abort(new Error('Core image testing revoked'));
+            this.coreImageGrant = null;
+        }
+        this.delegation = next;
+    },
+
     async _handleCoreImage(args, current) {
         const check = () => {
             if (!current() || !this.delegation.coreImagesEnabled) throw new Error('Core image testing is disabled or disconnected');
@@ -2192,9 +2203,21 @@ const aiDev = {
             }, 500);
             return { reloadScheduled: true, reconnectRequired: true };
         }
-        if (args.action === 'install') return await manager.installCoreImageArtifact(args.artifact);
-        if (args.action === 'activate') return await manager.activateCoreImage(args.imageId);
-        return await manager.useBundledCore();
+        // Older core images silently ignore extra method arguments. Fail closed
+        // rather than issuing a mutation they cannot cancel when this grant ends.
+        if (manager.coreImageAbortSupported !== true) {
+            throw new Error('Update the core runtime before using cancellable MCP core image mutations');
+        }
+        this.coreImageGrant ||= new AbortController();
+        const signal = AbortSignal.any([this.coreImageGrant.signal, this.ctx.signal]);
+        signal.throwIfAborted();
+        let result;
+        if (args.action === 'install') result = await manager.installCoreImageArtifact(args.artifact, { signal });
+        else if (args.action === 'activate') result = await manager.activateCoreImage(args.imageId, { signal });
+        else result = await manager.useBundledCore({ signal });
+        signal.throwIfAborted();
+        check();
+        return result;
     },
 
     async _inspectGrid(method, args) {
@@ -2636,6 +2659,7 @@ const aiDev = {
     },
 
     async _setDelegationEnabled(enabled) {
+        if (!enabled) this._setDelegationState({ enabled: false });
         if (this.delegationUpdating) return;
         const ctx = this.ctx;
         const current = () => this.ctx === ctx && !this.disposed && !ctx?.signal?.aborted;
@@ -2643,7 +2667,7 @@ const aiDev = {
         this._renderAll();
         try {
             const result = await this._request('delegation/set', { enabled });
-            if (current()) this.delegation = result;
+            if (current()) this._setDelegationState(result);
         } catch (error) {
             if (current()) this._notify(error.message);
         } finally {

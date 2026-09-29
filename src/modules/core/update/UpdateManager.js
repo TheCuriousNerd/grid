@@ -137,14 +137,16 @@ export class UpdateManager {
         return payload?.githubTokenConfigured === true;
     }
 
+    get coreImageAbortSupported() { return true; }
+
     async _fetchCoreImages(path, init = {}) {
         if (isStandaloneRuntime()) {
             throw new Error('A standalone page uses the bundled core supplied by its host site');
         }
-        const response = await fetch(`${this.coreImagesUrl}${path}`, {
-            ...init,
-            signal: this.ctx.signal
-        });
+        const signal = init.signal
+            ? AbortSignal.any([this.ctx.signal, init.signal]) : this.ctx.signal;
+        signal.throwIfAborted();
+        const response = await fetch(`${this.coreImagesUrl}${path}`, { ...init, signal });
         let payload = null;
         try { payload = await response.json(); } catch { /* status below */ }
         if (!response.ok) {
@@ -177,9 +179,10 @@ export class UpdateManager {
         });
     }
 
-    async installCoreImageArtifact(artifact) {
+    async installCoreImageArtifact(artifact, { signal } = {}) {
         return await this._fetchCoreImages('/install', {
             method: 'POST',
+            signal,
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ artifact })
         });
@@ -225,17 +228,19 @@ export class UpdateManager {
         return await this._fetchCoreImages(`/${encodeURIComponent(imageId)}`, { method: 'DELETE' });
     }
 
-    async activateCoreImage(imageId) {
+    async activateCoreImage(imageId, { signal } = {}) {
         return await this._fetchCoreImages('/activate', {
             method: 'POST',
+            signal,
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ imageId })
         });
     }
 
-    async useBundledCore() {
+    async useBundledCore({ signal } = {}) {
         return await this._fetchCoreImages('/activate', {
             method: 'POST',
+            signal,
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ source: 'bundled' })
         });
