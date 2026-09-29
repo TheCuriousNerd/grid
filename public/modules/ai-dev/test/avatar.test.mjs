@@ -164,7 +164,7 @@ test('avatar selection replaces only DEV visual, restores capsule, and keeps lau
     instance._setEmbodimentBusy(true);
     assert.equal(motion.properties.clip, 'Grid Avatar / Thinking');
     assert.equal(entity.data.rotate, false);
-    assert.equal(entity.data.components[0].properties.text, 'Codex · Working');
+    assert.equal(entity.data.components[0].properties.text, 'AI Dev · Working');
     await instance._restoreAvatar(entity);
     assert.equal(transactions.length, 1, 'reload does not add another model');
     await instance._selectAvatar(null);
