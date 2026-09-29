@@ -37,6 +37,8 @@ export function skyConfiguration(properties, direction, elapsed = 0) {
 // Values remain linear HDR so the same sky can illuminate PBR materials.
 export function sampleProceduralSky(x, y, z, config, pixelAngle = 0.003) {
     const mix = THREE.MathUtils.lerp, smooth = THREE.MathUtils.smoothstep;
+    const direction = [x,y,z];
+    const transmission = sampleCloudTransmission(direction,config);
     const altitude = config.sun[1];
     const day = smooth(altitude, -0.16, 0.12);
     const dusk = (1 - smooth(Math.abs(altitude), 0.04, 0.4)) * day;
@@ -49,15 +51,15 @@ export function sampleProceduralSky(x, y, z, config, pixelAngle = 0.003) {
     const groundBlend = 1-skyHorizonVisibility(y);
     color = color.map((v,i) => mix(v, [0.075,0.065,0.055][i]*day+0.002, groundBlend));
     if (config.clouds > 0 && y > 0) {
-        const n = sampleCloudDensity([x,y,z],config);
-        const cloud = 1-sampleCloudTransmission([x,y,z],config);
+        const n = sampleCloudDensity(direction,config);
+        const cloud = 1-transmission;
         color = color.map((v,i) => mix(v, mix(0.018,0.8+n*0.5,day)*mix(1,edge[i],dusk*0.65),cloud));
     }
     if (config.enabled) {
         const angle = Math.acos(THREE.MathUtils.clamp(alignment, -1, 1));
         const radius = config.sunSize * Math.PI / 360;
         const disc = 1-smooth(angle, Math.max(0,radius-pixelAngle), radius+pixelAngle);
-        const visible = skyHorizonVisibility(y)*sampleCloudTransmission([x,y,z],config);
+        const visible = skyHorizonVisibility(y)*transmission;
         color = color.map((v,i) => v + visible * config.sunColor[i]
             * (disc*12 + glow*day*(0.08+config.haze*0.3)*[1,1-dusk*0.5,1-dusk*0.85][i]));
     }
