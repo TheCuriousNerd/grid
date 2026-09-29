@@ -1390,6 +1390,9 @@ const aiDev = {
         limitsHelp.textContent = '0 minutes disables the turn timer. Server hard ceilings still apply.';
         const saveLimits = button('Save limits', 'Apply these limits to this private AI Dev session');
         const delegationToggle = button('Enable Codex delegation', 'Let Codex inspect this Grid scene and delegate tasks to DEV');
+        const coreImagesToggle = button('Enable core image testing', 'Allow Codex to install and select core images and reload this client');
+        const coreImagesHelp = makeElement('div', '', 'color:#9fa8bf;font-size:11px;line-height:1.4;');
+        coreImagesHelp.textContent = 'Session only. Allows installing local .gridcore files, selecting the machine-wide core, and reloading this client. Save work first. Unsigned images also require Developer Mode in Core runtime settings.';
         const delegationCopy = button('Copy Codex setup', 'Copy the one-time command that connects the Codex app to this Grid profile');
         const delegationHelp = makeElement('div', '', 'color:#9fa8bf;font-size:11px;line-height:1.4;');
         const delegationSetup = makeElement('textarea', '', 'width:100%;box-sizing:border-box;min-height:64px;background:#0d1018;color:#dce5f5;border:1px solid #34394b;border-radius:5px;font:10px/1.4 monospace;');
@@ -1407,7 +1410,7 @@ const aiDev = {
             optionRow('File size (MB)', maxAttachmentSize),
             limitsHelp,
             saveLimits,
-            delegationToggle, delegationHelp, delegationSetup, delegationCopy,
+            delegationToggle, delegationHelp, delegationSetup, delegationCopy, coreImagesToggle, coreImagesHelp,
             closeThread
         );
         settings.append(settingsSummary, settingsPanel);
@@ -1680,7 +1683,7 @@ const aiDev = {
             disposed: false, disposePromise: null, fileTasks: new Set(),
             approvalTimeout, turnTimeout, maxSpaceActions, maxAttachments, maxAttachmentSize,
             saveLimits, limitsRevision: -1,
-            delegationToggle, delegationHelp, delegationSetup, delegationCopy,
+            delegationToggle, delegationHelp, delegationSetup, delegationCopy, coreImagesToggle, coreImagesHelp,
             pairingInfo, pairingLabel, pairingInput, pair,
             chatTab, workspaceTab, conversation, workspace, activeTab: 'chat',
             workspaceList, workspaceStatus, refreshWorkspace, resetWorkspace,
@@ -1727,6 +1730,17 @@ const aiDev = {
         model.onchange = () => this._syncEffortOptions(view);
         saveLimits.onclick = () => void this._saveLimits(view);
         delegationToggle.onclick = () => void this._setDelegationEnabled(!this.delegation.enabled);
+        coreImagesToggle.onclick = async () => {
+            const ctx = this.ctx;
+            const current = () => this.ctx === ctx && !this.disposed && !ctx?.signal?.aborted;
+            try {
+                const enabled = !this.delegation.coreImagesEnabled;
+                // Revoke locally before waiting for the server acknowledgement.
+                if (!enabled) this.delegation.coreImagesEnabled = false;
+                await this._request('delegation/core-images', { enabled });
+            } catch (error) { if (current()) this._notify(error.message); }
+            if (current()) this._renderAll();
+        };
         delegationCopy.onclick = async () => {
             try {
                 await navigator.clipboard.writeText(this.delegation.setupCommand || '');
@@ -2141,13 +2155,46 @@ const aiDev = {
         requests.add(payload.requestId);
         const reply = { requestId: payload.requestId, connectionId: payload.connectionId };
         try {
-            const result = await this._inspectGrid(payload.method, payload.arguments || {});
+            const result = payload.method === 'core_image'
+                ? await this._handleCoreImage(payload.arguments || {}, current)
+                : await this._inspectGrid(payload.method, payload.arguments || {});
             if (current()) await this._request('inspection/respond', { ...reply, success: true, result });
         } catch (error) {
             if (current()) await this._request('inspection/respond', {
                 ...reply, success: false, error: error?.message || 'Grid inspection failed'
             }).catch(() => {});
         } finally { requests.delete(payload.requestId); }
+    },
+
+    async _handleCoreImage(args, current) {
+        const check = () => {
+            if (!current() || !this.delegation.coreImagesEnabled) throw new Error('Core image testing is disabled or disconnected');
+        };
+        check();
+        const manager = this.grid.modules.get('core.update')?.manager;
+        if (!manager?.getCoreImageStatus) throw new Error('This client does not support core images');
+        const fields = { status: [], install: ['artifact'], activate: ['imageId'], bundled: [], reload: [] };
+        if (!Object.hasOwn(fields, args.action) || Object.keys(args).some(key => key !== 'action' && !fields[args.action].includes(key))) {
+            throw new Error('Invalid core image arguments');
+        }
+        if (args.action === 'status') {
+            const status = await manager.getCoreImageStatus();
+            check();
+            return { ...status, running: globalThis.gridCoreRuntime || null };
+        }
+        if (args.action === 'reload') {
+            if (this.grid.modules.get('core.scene')?.renderer?.xr?.isPresenting) throw new Error('Exit immersive XR before reloading');
+            // Respond before tearing down this connection; the scoped timer is
+            // cancelled on unload and rechecks opt-in/ownership before reload.
+            const grant = this.delegation;
+            this.ctx.setTimeout(() => {
+                if (current() && this.delegation === grant && grant.coreImagesEnabled) globalThis.location?.reload?.();
+            }, 500);
+            return { reloadScheduled: true, reconnectRequired: true };
+        }
+        if (args.action === 'install') return await manager.installCoreImageArtifact(args.artifact);
+        if (args.action === 'activate') return await manager.activateCoreImage(args.imageId);
+        return await manager.useBundledCore();
     },
 
     async _inspectGrid(method, args) {
@@ -4204,6 +4251,10 @@ const aiDev = {
     _renderView(view) {
         const connected = this.status.connected === true;
         const authenticated = this.status.authenticated === true;
+        if (view.coreImagesToggle) {
+            view.coreImagesToggle.textContent = this.delegation?.coreImagesEnabled ? 'Disable core image testing' : 'Enable core image testing';
+            setButtonEnabled(view.coreImagesToggle, connected && this.delegation?.enabled && !this.delegationUpdating);
+        }
         if (view.delegationToggle) {
             const enabled = connected && this.delegation?.enabled;
             view.delegationToggle.textContent = enabled ? 'Disconnect Codex delegation' : 'Enable Codex delegation';
