@@ -1,5 +1,6 @@
 import * as THREE from 'three';
 import { normalizeAvatarDisc } from '../../../core/avatarDisc.js';
+import { normalizeAvatarNameLabel } from '../../../../shared/avatar-name-label.js';
 
 // Wire rounding. Non-finite values pass through untouched so a caller that
 // hands us a null gaze or a missing axis gets the same shape back.
@@ -49,6 +50,7 @@ export class PresenceManager {
             userId: currentUser?.id || null,
             publicKey: currentUser?.publicKey || null,
             name: currentUser?.name || 'Unknown',
+            avatarNameLabel: normalizeAvatarNameLabel(currentUser?.avatarNameLabel),
             color,
             avatarDisc: currentUser?.avatarDisc
                 ? normalizeAvatarDisc(currentUser.avatarDisc, color)
@@ -105,6 +107,7 @@ export class PresenceManager {
         if (!profile || !this.localPresence) return;
         if (profile.name) this.localPresence.name = profile.name;
         if (profile.color) this.localPresence.color = profile.color;
+        if (profile.avatarNameLabel) this.localPresence.avatarNameLabel = normalizeAvatarNameLabel(profile.avatarNameLabel);
         if (profile.avatarDisc) {
             this.localPresence.avatarDisc = normalizeAvatarDisc(
                 profile.avatarDisc,
@@ -118,6 +121,7 @@ export class PresenceManager {
         // flag turns into a full one; the local self avatar updates now.
         this.selfAvatar?.setPresence?.({
             name: this.localPresence.name,
+            avatarNameLabel: this.localPresence.avatarNameLabel,
             color: this.localPresence.color,
             avatarDisc: this.localPresence.avatarDisc
         });
@@ -146,6 +150,7 @@ export class PresenceManager {
                 userId: this.localPresence.userId,
                 publicKey: this.localPresence.publicKey,
                 name: this.localPresence.name,
+                avatarNameLabel: this.localPresence.avatarNameLabel,
                 color: this.localPresence.color,
                 avatarDisc: this.localPresence.avatarDisc,
                 localUser: true
@@ -547,6 +552,9 @@ export class PresenceManager {
 
         const publicKey = presence.publicKey;
         const previous = this.remotePresences.get(publicKey);
+        if (Object.hasOwn(presence, 'avatarNameLabel')) {
+            presence = { ...presence, avatarNameLabel: normalizeAvatarNameLabel(presence.avatarNameLabel) };
+        }
         if (presence.avatarDisc && typeof presence.avatarDisc === 'object') {
             // Normalize once at the network boundary so the stored presence,
             // roster/profile preview, initial avatar spawn, and later updates
@@ -631,6 +639,7 @@ export class PresenceManager {
             if (known && (
                 (presence.name && known.name !== presence.name) ||
                 (presence.color && known.color !== presence.color) ||
+                (presence.avatarNameLabel && JSON.stringify(known.avatarNameLabel) !== JSON.stringify(presence.avatarNameLabel)) ||
                 (presence.avatarDisc && JSON.stringify(known.avatarDisc) !==
                     JSON.stringify(presence.avatarDisc)) ||
                 (presence.bio !== undefined && known.bio !== presence.bio))) {
@@ -639,6 +648,7 @@ export class PresenceManager {
                     name: presence.name || known.name,
                     color: presence.color || known.color,
                     avatarDisc: presence.avatarDisc || known.avatarDisc,
+                    avatarNameLabel: presence.avatarNameLabel || known.avatarNameLabel,
                     bio: presence.bio !== undefined ? presence.bio : known.bio
                 });
                 // The peer record feeds roster reconciliation on every
@@ -648,6 +658,7 @@ export class PresenceManager {
                     if (presence.name) peerRecord.name = presence.name;
                     if (presence.color) peerRecord.color = presence.color;
                     if (presence.avatarDisc) peerRecord.avatarDisc = presence.avatarDisc;
+                    if (presence.avatarNameLabel) peerRecord.avatarNameLabel = presence.avatarNameLabel;
                 }
             }
         }
@@ -701,6 +712,7 @@ export class PresenceManager {
                 userId: presence.userId,
                 publicKey: presence.publicKey,
                 name: presence.name,
+                avatarNameLabel: presence.avatarNameLabel,
                 color: presence.color,
                 avatarDisc: presence.avatarDisc
             });

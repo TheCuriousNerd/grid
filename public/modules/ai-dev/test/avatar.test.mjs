@@ -172,7 +172,7 @@ test('avatar selection replaces only DEV visual, restores capsule, and keeps lau
     assert.equal(entity.data.components.some(c => c.id === 'launcher'), true);
     assert.equal(entity.data.components.some(c => c.type === 'model'), false);
     assert.equal(entity.data.components.some(c => c.type === 'model-animation'), false);
-    assert.equal(entity.data.components[0].properties.offsetY, 0.85);
+    assert.ok(Math.abs(entity.data.components[0].properties.offsetY - 0.99) < 1e-9);
     assert.equal(entity.data.bob, true);
     assert.equal(entity.data.rotate, true);
     assert.equal(saved.get('avatar'), null);
@@ -199,7 +199,7 @@ test('failed preference persistence restores the previous DEV appearance', async
     instance.grid.storage.set = () => false;
     await assert.rejects(instance._selectAvatar(avatar), /could not be saved/);
     assert.equal(entity.data.components.some(c => c.type === 'model'), false);
-    assert.equal(entity.data.components[0].properties.offsetY, 0.85);
+    assert.ok(Math.abs(entity.data.components[0].properties.offsetY - 0.99) < 1e-9);
     assert.equal(instance.avatar, null);
 });
 

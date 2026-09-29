@@ -1,7 +1,8 @@
+import { normalizeAvatarNameLabel } from '../../../../shared/avatar-name-label.js';
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { Vector3 } from 'three';
-import aiDev, { createAiDevEmbodimentComponents } from '../index.js';
+import aiDev, { createAiDevEmbodimentComponents, normalizeAiDevNameLabel, aiDevNameLabelLayout } from '../index.js';
 
 function world() {
     const entities = new Map();
@@ -180,4 +181,53 @@ test('launcher visibility persists from either settings or the widget hide menu;
     assert.equal(widget, null);
     await instance.onEnable();
     assert.equal(widget.visible, true);
+});
+
+
+test('player and standalone AI Dev name-label boundaries agree and reject invalid distances', () => {
+    for (const value of [null, [], {}, { placement: 'bad', distance: Infinity }, { placement: 'hidden', distance: -3 }, { placement: 'below', distance: 40 }, { placement: 'above', distance: 0.274 }, { distance: null }]) {
+        assert.deepEqual(normalizeAiDevNameLabel(value), normalizeAvatarNameLabel(value));
+    }
+    const entity = { id: 'bot', data: { scale: { y: 0.5 }, components: [] } };
+    const above = aiDevNameLabelLayout(entity, { placement: 'above', distance: 0.4 });
+    const below = aiDevNameLabelLayout(entity, { placement: 'below', distance: 0.4 });
+    assert.equal(above.offsetY, -below.offsetY);
+    assert.ok(Math.abs((above.offsetY - 0.65 - 0.19) * 0.5 - 0.4) < 1e-9);
+    assert.ok(aiDevNameLabelLayout(entity, null, true).offsetY > aiDevNameLabelLayout(entity).offsetY);
+    assert.equal(aiDevNameLabelLayout(entity, { placement: 'hidden' }).enabled, false);
+});
+
+test('bot name preferences update only the owned avatar and survive later state changes', async () => {
+    const { client, entities } = world();
+    const { instance, saved } = client('alice', 'Aster');
+    const peer = { id: 'peer', data: { aiDevAgent: true, owner: 'bob', components: createAiDevEmbodimentComponents() } };
+    entities.set(peer.id, peer);
+    const peerBefore = JSON.stringify(peer);
+    await withThree(async () => { await instance._setSpawnAvatar(true); });
+    const bot = instance._ownedEmbodiment();
+    instance._setNameLabel({ placement: 'below', distance: 0.4 });
+    assert.deepEqual(saved.get('nameLabel'), { placement: 'below', distance: 0.4 });
+    const sign = bot.data.components.find(c => c.type === 'text-sign');
+    assert.ok(sign.properties.offsetY < 0);
+    instance._setNameLabel({ placement: 'hidden', distance: 0.4 });
+    instance._setEmbodimentBusy(true);
+    assert.equal(sign.enabled, false);
+    assert.equal(JSON.stringify(peer), peerBefore);
+    instance._setNameLabel({ placement: 'above', distance: 0.4 });
+    assert.equal(sign.enabled, true);
+    assert.ok(sign.properties.offsetY > 0);
+});
+
+test('full settings view hides conversation and workspace and returns to chat', () => {
+    const node = () => ({ style: {}, setAttribute() {} });
+    const view = { conversation: node(), workspace: node(), settingsPanel: node(), settingsSummary: node(), chatTab: { ...node(), id: 'chat' }, workspaceTab: node() };
+    const instance = Object.assign({}, aiDev, { _subagents: () => [] });
+    instance._setViewTab(view, 'settings');
+    assert.equal(view.activeTab, 'settings');
+    assert.equal(view.settingsPanel.style.display, 'block');
+    assert.equal(view.conversation.style.display, 'none');
+    assert.equal(view.workspace.style.display, 'none');
+    instance._setViewTab(view, 'chat');
+    assert.equal(view.settingsPanel.style.display, 'none');
+    assert.equal(view.conversation.style.display, 'flex');
 });

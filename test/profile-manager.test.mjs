@@ -501,6 +501,7 @@ test('encrypted profile backups import without exposing or changing the identity
         password: 'portable profile password'
     });
     await source.updateProfile({
+        avatarNameLabel: { placement: 'below', distance: 0.4 },
         avatarDisc: {
             style: 'orbit',
             body: '#123456',
@@ -523,6 +524,7 @@ test('encrypted profile backups import without exposing or changing the identity
 
     assert.equal(backup.format, 'grid-profile');
     assert.equal(restored.profile.publicKey, original.profile.publicKey);
+    assert.deepEqual(restored.profile.avatarNameLabel, { placement: 'below', distance: 0.4 });
     assert.deepEqual(restored.profile.avatarDisc, {
         style: 'orbit',
         body: '#123456',

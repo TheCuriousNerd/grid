@@ -44,7 +44,7 @@ mod install /modules/ai-dev/index.js
 
 Open **Cyberdeck → Modules** and click the sparkles button on the **AI Dev**
 row (tooltip: **Open AI Dev**). The row's right-click menu offers the same action.
-AI Dev starts without a world object. In its **gear menu**, enable **Show launcher
+AI Dev starts without a world object. In its **gear → Settings** view, enable **Show launcher
 button** for a movable circular launcher, or **Spawn avatar in space** for a world
 representation. Both controls also appear in **Cyberdeck → Settings → Module
 Settings → AI Dev**, and default off. The launcher supports dragging, corner
@@ -67,14 +67,18 @@ scroll across overflowing tabs.
 The composer starts at one line and grows with your message up to six lines.
 
 The header shows the current thread's **model**, **reasoning**, and **Fast**
-setting beside the **gear** menu. These choices are saved with each conversation
+setting beside the **gear** button. These choices are saved with each conversation
 and restored when switching tabs or reopening Grid. Changes during a response
 apply to the next message. Reasoning choices follow the selected model; Fast is
 enabled only for models that advertise a priority tier. Its tooltip includes the
 provider's speed/usage description. Turning Fast off explicitly requests standard
 speed. These controls require the updated AI Dev server as well as its client.
 
-The window and avatar label default to **AI Dev**. Set **Options → Bot name**
+Settings fills the window with sections for **Identity & presence**, **Appearance &
+animation**, **Workspace & limits**, and **Codex connection**. Use Chat or Workspace
+to leave settings; the gear also returns to Chat.
+
+The window and avatar label default to **AI Dev**. Set **Identity & presence → Bot name**
 to use a custom profile-wide name, or save an empty name to restore the default.
 The name survives module and application reloads and applies to either the capsule
 or a selected VRM. Each profile owns its bot and settings. Multiple users can show
@@ -83,6 +87,11 @@ appearance, animation, and private launcher. Spawning respects the active space'
 create permission, including when visiting another user's layer. Changing your
 settings or disabling AI Dev only changes your own bot. Turning spawning off
 removes your world avatar while keeping your chosen appearance for later.
+**Name placement** chooses above (the default), below, or hidden; **Gap from avatar**
+adjusts spacing from 0 to 2 meters. It applies to capsules and VRMs and survives
+reloads, appearance changes, and working/idle transitions. Player avatars have
+the same controls in **Cyberdeck → Avatar**; those preferences are
+included in profile backups and shared with peers through presence.
 
 Codex can delegate independent work to native sub-agents and coordinate their
 results. A conversation with children gains a **Sub-agents** view; conversations
