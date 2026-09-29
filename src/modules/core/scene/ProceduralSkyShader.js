@@ -1,9 +1,11 @@
 import { SKY_HORIZON_GLSL } from '../components/builtins/skyHorizon.js';
 import { CLOUD_GLSL } from '../components/builtins/skyClouds.js';
+import { SKY_PALETTE_GLSL } from '../components/builtins/skyPalette.js';
 export const PROCEDURAL_SKY_GLSL = `
             precision highp float;
             ${CLOUD_GLSL}
             ${SKY_HORIZON_GLSL}
+            ${SKY_PALETTE_GLSL}
 
             uniform vec3 cloudOffset;
             uniform float nightFill,cloudThickness,cloudBacklight,moonCloudLight;
@@ -48,10 +50,12 @@ export const PROCEDURAL_SKY_GLSL = `
                 return albedo*(.006+diffuse*.9);
             }
             vec3 gridProceduralSky(vec3 d){
-                float horizonVisibility=gridHorizonVisibility(d.y);
+                float skyY=skyFullSphere>.5 ? abs(d.y) : d.y;
+                vec3 skyDirection=vec3(d.x,skyY,d.z);
+                float horizonVisibility=skyFullSphere>.5 ? 1. : gridHorizonVisibility(d.y);
                 float day=smoothstep(-.12,.18,sun.y);
                 float twilight=exp(-pow((sun.y+.025)/.16,2.));
-                float horizon=exp(-max(d.y,0.)*mix(7.,3.,haze));
+                float horizon=exp(-max(skyY,0.)*mix(7.,3.,haze));
                 float alignment=clamp(dot(d,sun),-1.,1.);
                 float toward=pow(max(dot(normalize(d.xz+vec2(.00001)),normalize(sun.xz+vec2(.00001))),0.),3.);
                 vec3 zenith=mix(vec3(.0006,.0013,.004),vec3(.045,.19,.52),day);
@@ -59,17 +63,18 @@ export const PROCEDURAL_SKY_GLSL = `
                 // Broad warm horizon facing the sun, violet opposite it, blue overhead.
                 edge=mix(edge,vec3(.62,.13,.035),twilight*(.32+.68*toward));
                 vec3 color=mix(zenith,edge,horizon);
-                color+=vec3(.09,.025,.075)*twilight*exp(-pow((d.y-.18)/.16,2.))*(1.-toward);
-                color+=vec3(.42,.09,.012)*twilight*toward*exp(-max(d.y,0.)*9.);
+                color+=vec3(.09,.025,.075)*twilight*exp(-pow((skyY-.18)/.16,2.))*(1.-toward);
+                color+=vec3(.42,.09,.012)*twilight*toward*exp(-max(skyY,0.)*9.);
+                color=gridSkyGradient(color,skyY);
                 color=mix(color,vec3(.022,.026,.032)*day+.0005,1.-horizonVisibility);
                 float eclipseAmbient=mix(1.,.025,pow(solarCoverage,3.));
                 color*=eclipseAmbient;
                 color+=vec3(.65,.78,1.)*nightFill;
                 float cloud=0.;
-                if(clouds>0. && d.y>0.){
+                if(clouds>0. && skyY>0.){
                     // Compress vertical cloud structure into broad horizontal banks.
-                    vec3 p=d*cloudScale*8.;p.y*=2.;p+=cloudOffset;
-                    float tau=gridCloudOpticalDepth(p,d,clouds,cloudThickness);
+                    vec3 p=skyDirection*cloudScale*8.;p.y*=2.;p+=cloudOffset;
+                    float tau=gridCloudOpticalDepth(p,skyDirection,clouds,cloudThickness);
                     cloud=1.-exp(-tau);
                     // Short volume integration plus light-facing density probes:
                     // dark interiors, illuminated faces, and forward-scattered edges.
@@ -80,9 +85,14 @@ export const PROCEDURAL_SKY_GLSL = `
                     float edgeTransmission=exp(-tau*.16);
                     vec3 warm=mix(vec3(1.,.86,.7),vec3(1.,.22,.045),twilight);
                     float sunAbove=smoothstep(-.12,.12,sun.y)*sunEnabled*(1.-solarCoverage);
-                    vec3 cloudLight=vec3(.055,.075,.11)*day*eclipseAmbient+vec3(.65,.78,1.)*nightFill;
+                    vec3 cloudAmbient=vec3(.055,.075,.11), cloudNight=vec3(.65,.78,1.), moonTint=vec3(.62,.75,1.);
+                    if(skyCloudColorsEnabled>.5){
+                        cloudAmbient=skyCloudShadowColor;cloudNight=skyCloudShadowColor;
+                        warm=skyCloudLitColor;moonTint=skyCloudLitColor;
+                    }
+                    vec3 cloudLight=cloudAmbient*day*eclipseAmbient+cloudNight*nightFill;
                     cloudLight+=warm*sunColor*sunAbove*sunScatter*edgeTransmission*cloudBacklight;
-                    cloudLight+=vec3(.62,.75,1.)*moonCloudLight*moonScatter*edgeTransmission*cloudBacklight;
+                    cloudLight+=moonTint*moonCloudLight*moonScatter*edgeTransmission*cloudBacklight;
                     color=mix(color,cloudLight,cloud);
                 }
                 // Small angular disc with limb darkening, warm extinction at low altitude,
@@ -128,6 +138,6 @@ export const PROCEDURAL_SKY_GLSL = `
                 }
                 vec3 cell=floor(d*550.);
                 float stars=step(.9988,hash(cell))*pow(max(0.,1.-length(fract(d*550.)-.5)*2.),6.);
-                color+=vec3(.65,.76,1.)*stars*night*(1.-cloud)*(1.-moonCover)*smoothstep(0.,.15,d.y);
-                return max(color,vec3(0.))*brightness;
+                color+=vec3(.65,.76,1.)*stars*night*(1.-cloud)*(1.-moonCover)*(skyFullSphere>.5 ? 1. : smoothstep(0.,.15,d.y));
+                return max(gridSkyLowerOverlay(color,d.y),vec3(0.))*brightness;
             }`;
