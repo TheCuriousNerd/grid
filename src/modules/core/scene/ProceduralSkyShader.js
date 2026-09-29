@@ -6,7 +6,7 @@ export const PROCEDURAL_SKY_GLSL = `
             ${SKY_HORIZON_GLSL}
 
             uniform vec3 cloudOffset;
-            uniform float nightFill;
+            uniform float nightFill,cloudThickness,cloudBacklight,moonCloudLight;
             uniform vec3 sun, sunColor, moonDirection, moonRight, moonUp;
             uniform float moonSize,moonEnabled,eclipsesEnabled,solarCoverage;
             uniform float haze,brightness,clouds,cloudScale,sunSize,sunEnabled;
@@ -67,16 +67,23 @@ export const PROCEDURAL_SKY_GLSL = `
                 color+=vec3(.65,.78,1.)*nightFill;
                 float cloud=0.;
                 if(clouds>0. && d.y>0.){
-                    vec3 p=d*cloudScale*8.;p.y*=.45;p+=cloudOffset;
-                    float n=gridCloudField(p);
-                    cloud=smoothstep(.76-clouds*.52,.9-clouds*.52,n)*smoothstep(0.,.1,d.y);
-                    vec3 cloudLight=mix(vec3(.008,.012,.022),vec3(.7,.77,.86),day);
-                    cloudLight=mix(cloudLight,vec3(.85,.28,.09),twilight*(.3+.7*toward));
-                    float rim=pow(max(alignment,0.),16.)*twilight;
-                    cloudLight*=.55+n*.8;
-                    cloudLight+=vec3(.65,.78,1.)*nightFill;
-                    cloudLight+=vec3(.7,.21,.06)*rim*(1.-cloud);
-                    color=mix(color,cloudLight*eclipseAmbient,cloud*.95);
+                    // Compress vertical cloud structure into broad horizontal banks.
+                    vec3 p=d*cloudScale*8.;p.y*=2.;p+=cloudOffset;
+                    float tau=gridCloudOpticalDepth(p,d,clouds,cloudThickness);
+                    cloud=1.-exp(-tau);
+                    // Short volume integration plus light-facing density probes:
+                    // dark interiors, illuminated faces, and forward-scattered edges.
+                    float sunDepth=gridCloudDensityAt(p+sun*.6,clouds)*cloudThickness;
+                    float moonDepth=gridCloudDensityAt(p+moonDirection*.6,clouds)*cloudThickness;
+                    float sunScatter=exp(-sunDepth*.8)*(.28+2.8*pow(max(alignment,0.),24.));
+                    float moonScatter=exp(-moonDepth*.8)*(.28+2.8*pow(max(dot(d,moonDirection),0.),24.));
+                    float edgeTransmission=exp(-tau*.16);
+                    vec3 warm=mix(vec3(1.,.86,.7),vec3(1.,.22,.045),twilight);
+                    float sunAbove=smoothstep(-.12,.12,sun.y)*sunEnabled*(1.-solarCoverage);
+                    vec3 cloudLight=vec3(.055,.075,.11)*day*eclipseAmbient+vec3(.65,.78,1.)*nightFill;
+                    cloudLight+=warm*sunColor*sunAbove*sunScatter*edgeTransmission*cloudBacklight;
+                    cloudLight+=vec3(.62,.75,1.)*moonCloudLight*moonScatter*edgeTransmission*cloudBacklight;
+                    color=mix(color,cloudLight,cloud);
                 }
                 // Small angular disc with limb darkening, warm extinction at low altitude,
                 // and separate soft aureole. Edge width tracks panorama pixel footprint.

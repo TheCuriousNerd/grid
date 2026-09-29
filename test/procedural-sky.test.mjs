@@ -254,3 +254,103 @@ test('sun pixels remain visible below the geometric horizon and vanish at the gr
         else assert.ok(Math.abs(energy)<1e-10);
     }
 });
+
+import { sampleCloudTransmission } from '../src/modules/core/components/builtins/skyClouds.js';
+test('CPU sky preserves clear pixels at zero thickness and attenuates the sun through dense clouds', () => {
+    const clear=skyConfiguration({skyClouds:0},{x:0,y:-1,z:0});
+    const transparent={...clear,clouds:1,cloudThickness:0};
+    for(const enabled of [false,true]) {
+        for(const ray of [[0,1,0],[1,0,0],[0,-1,0]]) {
+            assert.deepEqual(sampleProceduralSky(...ray,{...transparent,enabled}),
+                sampleProceduralSky(...ray,{...clear,enabled}));
+        }
+    }
+    const sunEnergy=cfg=>{
+        const lit=sampleProceduralSky(0,1,0,{...cfg,enabled:true});
+        const unlit=sampleProceduralSky(0,1,0,{...cfg,enabled:false});
+        return lit.reduce((sum,v,i)=>sum+v-unlit[i],0);
+    };
+    const fullSun=sunEnergy(clear);
+    assert.ok(fullSun>30);
+    const dense={...clear,clouds:1,cloudThickness:3};
+    assert.ok(sunEnergy(dense)<fullSun*.001);
+    assert.ok(Math.abs(sunEnergy(dense)/fullSun-sampleCloudTransmission([0,1,0],dense))<1e-12);
+});
+
+test('cloud volume transmission darkens monotonically with thickness and preserves empty sky', () => {
+    const ray=[0,1,0], cfg={clouds:1,cloudScale:1,cloudOffset:[0,0,0]};
+    const thin=sampleCloudTransmission(ray,{...cfg,cloudThickness:.2});
+    const thick=sampleCloudTransmission(ray,{...cfg,cloudThickness:3});
+    assert.ok(thin>thick);assert.ok(thick<.001,'dense cloud hides HDR celestial discs');
+    assert.equal(sampleCloudTransmission(ray,{...cfg,cloudThickness:0}),1);
+    assert.equal(sampleCloudTransmission(ray,{...cfg,clouds:0}),1);
+    assert.equal(sampleCloudTransmission([0,-1,0],cfg),1);
+    let previous=1;
+    for(let thickness=0;thickness<=20;thickness+=.1) {
+        const t=sampleCloudTransmission(ray,{...cfg,cloudThickness:thickness});
+        assert.ok(t<=previous && t>=0);previous=t;
+    }
+});
+
+test('cloud volume samples remain continuous as shared wind advances', () => {
+    const cfg={clouds:.6,cloudScale:1,cloudThickness:3};
+    let previous;
+    for(let x=0;x<4;x+=.001) {
+        const t=sampleCloudTransmission([0,1,0],{...cfg,cloudOffset:[x,0,0]});
+        if(previous!==undefined) assert.ok(Math.abs(t-previous)<.03);
+        previous=t;
+    }
+});
+
+test('cloud evolution changes density continuously without wind and zero freezes shape', () => {
+    const direction={x:0,y:-1,z:0};
+    const p={skyCloudSpeed:0,skyCloudEvolutionSpeed:.1,skyClouds:.6};
+    const initial=skyConfiguration(p,direction,0), evolved=skyConfiguration(p,direction,30);
+    assert.deepEqual(evolved.cloudOffset,[0,0,0]);
+    assert.equal(evolved.cloudEvolution,3);
+    const rays=Array.from({length:40},(_,i)=>new THREE.Vector3(Math.cos(i),.3,Math.sin(i)).normalize().toArray());
+    assert.ok(rays.some(ray=>Math.abs(sampleCloudDensity(ray,initial)-sampleCloudDensity(ray,evolved))>.1));
+    for(const elapsed of [1,30,600]) {
+        assert.deepEqual(skyConfiguration({...p,skyCloudEvolutionSpeed:0},direction,elapsed),initial);
+        assert.equal(skyConfiguration({...p,skyCloudAnimate:false},direction,elapsed).cloudEvolution,0);
+        const a=skyConfiguration(p,direction,elapsed),b=skyConfiguration(p,direction,elapsed+.001);
+        for(const ray of rays) assert.ok(Math.abs(sampleCloudTransmission(ray,a)-sampleCloudTransmission(ray,b))<.001);
+    }
+});
+
+test('evolution alone advances the shared sky clock and late clients reproduce cloud occlusion', async t => {
+    let now=1_000_000;
+    t.mock.method(globalThis.performance,'now',()=>now);
+    const component={version:2,properties:{skyMode:'procedural',skySunControl:'time',skyCycle:false,
+        skyCloudSpeed:0,skyCloudEvolutionSpeed:.1,skyClouds:.6,skyTimeOfDay:12}};
+    function client(authority) {
+        let config;
+        const modules={
+            'core.scene':{api:{applyLighting:()=>true,applyAtmosphere:()=>true,resetAtmosphere(){},resetLighting(){},
+                renderAtmosphereTexture(_generator,value){config=value;return null;}}},
+            'core.network':{api:{getNetworkTime:()=>now,getClockDiagnostics:()=>({synchronized:true,clockId:'same-server'})}},
+            'core.spaces':{api:{getContext:()=>({type:'personal'})}}
+        };
+        const context={getComponent:()=>component,grid:{modules:{get:id=>modules[id]}},
+            replication:{isEnabled:()=>true,isShared:()=>true,isAuthority:()=>authority,publishBaseline:async()=>{}}};
+        const runtime=new SpaceLightingComponentRuntime(context);runtime.start();
+        return {runtime,config:()=>config};
+    }
+    const owner=client(true);await owner.runtime.onReplicationRegistered();
+    const baseline=owner.runtime.captureReplicatedState();assert.equal(baseline.playing,true);
+    now+=30000;owner.runtime.updateFrame(.001);
+    const visitor=client(false);assert.equal(visitor.runtime.applyReplicatedState(baseline),true);
+    assert.ok(owner.config().cloudEvolution>0);
+    assert.equal(visitor.config().cloudEvolution,owner.config().cloudEvolution);
+    assert.deepEqual(owner.config().sun,visitor.config().sun);
+    assert.deepEqual(owner.config().cloudOffset,[0,0,0]);
+    assert.equal(sampleCloudTransmission([0,1,0],owner.config()),sampleCloudTransmission([0,1,0],visitor.config()));
+    component.properties.skyCloudEvolutionSpeed=0;owner.runtime.update();
+    assert.equal(owner.runtime.applyReplicatedState(baseline),false,'old speed configuration is rejected');
+    assert.equal(owner.runtime.captureReplicatedState().playing,false);
+    owner.runtime.updateFrame(10);assert.equal(owner.runtime.elapsed,0);
+    component.properties.skyCloudEvolutionSpeed=.1;component.properties.skyCloudAnimate=false;owner.runtime.update();
+    assert.equal(owner.runtime.captureReplicatedState().playing,false);
+    owner.runtime.updateFrame(10);assert.equal(owner.config().cloudEvolution,0);
+    owner.runtime.destroy();visitor.runtime.destroy();
+});

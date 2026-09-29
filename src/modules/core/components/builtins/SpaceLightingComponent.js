@@ -1,4 +1,4 @@
-import { sampleCloudDensity } from './skyClouds.js';
+import { sampleCloudTransmission } from './skyClouds.js';
 import { solarEclipseCoverage, resolveMoonlight } from './skyEclipses.js';
 import { createSharedPlaybackReplication, createSharedPlaybackState, validateSharedPlaybackState,
     usesSharedPlayback, sharedPlaybackDelta, sharedPlaybackSampleClock, sharedPlaybackResolveNow,
@@ -6,7 +6,7 @@ import { createSharedPlaybackReplication, createSharedPlaybackState, validateSha
 import * as THREE from 'three';
 import { ProceduralSkyGenerator } from './proceduralSkyGpu.js';
 import { resolveSkyTime, resolveMoon, MOON_DEFAULTS } from './skyTime.js';
-import { PROCEDURAL_SKY_DEFAULTS, skyConfiguration, createProceduralSkyTexture } from './proceduralSky.js';
+import { PROCEDURAL_SKY_DEFAULTS, cloudAnimationPlaying, skyConfiguration, createProceduralSkyTexture } from './proceduralSky.js';
 import {
     DEFAULT_SCENE_ENVIRONMENT,
     DEFAULT_SCENE_LIGHTING
@@ -139,16 +139,17 @@ export class SpaceLightingComponentRuntime {
             lighting.directionalIntensity=(Number(lighting.directionalIntensity)||0)*(1-solarCoverage);
             lighting.hemisphereIntensity=(Number(lighting.hemisphereIntensity)||0)*(1-.975*Math.pow(solarCoverage,3));
         }
-        let nightFill=0;
+        let nightFill=0, moonCloudLight=0;
         if (properties.skyMode === 'procedural') {
             const cloudAttenuation=sky.clouds*THREE.MathUtils.clamp(Number(properties.skyCloudLightAttenuation ?? .8)||0,0,1);
-            lighting.directionalIntensity=(Number(lighting.directionalIntensity)||0)*(1-cloudAttenuation)*(1-sampleCloudDensity(sky.sun,sky));
+            lighting.directionalIntensity=(Number(lighting.directionalIntensity)||0)*(1-cloudAttenuation)*sampleCloudTransmission(sky.sun,sky);
             lighting.hemisphereIntensity=(Number(lighting.hemisphereIntensity)||0)*(1-cloudAttenuation*.5);
             const reflected=properties.sunEnabled === false ? 0 : resolveMoonlight(sky.sun,moon,properties.skyEclipses !== false);
             const night=1-THREE.MathUtils.smoothstep(sky.sun[1],-.12,.08);
             const intensity=THREE.MathUtils.clamp(Number(properties.moonLightIntensity ?? .35)||0,0,100);
+            moonCloudLight=reflected*intensity;
             const floor=THREE.MathUtils.clamp(Number(properties.nightAmbientIntensity ?? .06)||0,0,100);
-            lighting.moonLight={castShadow:properties.moonCastShadow !== false,direction:moon.direction,intensity:reflected*intensity*(1-cloudAttenuation)*(1-sampleCloudDensity(moon.direction,sky))};
+            lighting.moonLight={castShadow:properties.moonCastShadow !== false,direction:moon.direction,intensity:reflected*intensity*(1-cloudAttenuation)*sampleCloudTransmission(moon.direction,sky)};
             lighting.hemisphereIntensity=(Number(lighting.hemisphereIntensity)||0)+night*(floor+reflected*intensity*.3)*(1-cloudAttenuation*.5);
             nightFill=night*(floor*.08+reflected*intensity*.04)*(1-cloudAttenuation*.5);
         }
@@ -157,7 +158,7 @@ export class SpaceLightingComponentRuntime {
         if (properties.skyMode === 'procedural') {
             if (!scene.api.applyAtmosphere) throw new Error('Procedural sky is unavailable');
             const direction = lighting.directionalDirection;
-            const config = { ...sky, nightFill, moon, solarCoverage, eclipsesEnabled: properties.skyEclipses !== false };
+            const config = { ...sky, nightFill, moonCloudLight, moon, solarCoverage, eclipsesEnabled: properties.skyEclipses !== false };
             const key = JSON.stringify(config);
             const previous = this.skyTexture;
             if (scene.api.renderAtmosphereTexture) {
@@ -188,7 +189,7 @@ export class SpaceLightingComponentRuntime {
 
     update() {
         const p = this.context.getComponent()?.properties || {};
-        const key = JSON.stringify([p.skyTimeOfDay,p.skyCycle,p.skyDayMinutes,p.skySunControl,p.skyCloudAnimate,p.skyCloudSpeed,p.skyCloudWind]);
+        const key = JSON.stringify([p.skyTimeOfDay,p.skyCycle,p.skyDayMinutes,p.skySunControl,p.skyCloudAnimate,p.skyCloudSpeed,p.skyCloudWind,p.skyCloudEvolutionSpeed]);
         if (key !== this.timeKey) { this.elapsed = 0; this.timeKey = key; }
         if (this.usesSharedPlayback() && this.context.replication?.isAuthority?.()) {
             reanchorSharedPlaybackDelta(this.context,this.clockTracker);
@@ -212,7 +213,7 @@ export class SpaceLightingComponentRuntime {
         const p=this.context.getComponent()?.properties || {};
         const clock=sharedPlaybackSampleClock(this.context,this.clockTracker);
         return {...createSharedPlaybackState({enabled:true,time:this.elapsed,rate:1,
-            playing:p.skyCycle===true || (p.skyMode==='procedural' && p.skyCloudAnimate!==false && Number(p.skyCloudSpeed ?? .02)>0),sampledAt:clock.now,clockSynchronized:clock.synchronized,
+            playing:p.skyCycle===true || cloudAnimationPlaying(p),sampledAt:clock.now,clockSynchronized:clock.synchronized,
             clockId:clock.id,phaseAge:clock.phaseAge}),configuration:this.timeKey || ''};
     }
 
@@ -229,7 +230,7 @@ export class SpaceLightingComponentRuntime {
         if (this.destroyed) return;
         const p = this.context.getComponent()?.properties || {};
         if (!(p.skySunControl === 'time' && p.skyCycle === true)
-            && !(p.skyMode === 'procedural' && p.skyCloudAnimate !== false && Number(p.skyCloudSpeed ?? .02)>0)) return;
+            && !cloudAnimationPlaying(p)) return;
         this.elapsed += this.usesSharedPlayback()
             ? sharedPlaybackDelta(this.context,this.clockTracker,deltaTime)
             : Math.max(0, Number(deltaTime) || 0);
@@ -259,9 +260,12 @@ export function createSpaceLightingComponentDefinition() {
         defaultProperties: { ...SPACE_LIGHTING_DEFAULTS, ...PROCEDURAL_SKY_DEFAULTS, ...MOON_DEFAULTS, skyEclipses: true, moonCastShadow: true, moonLightIntensity: .35, nightAmbientIntensity: .06,
             skySunControl: 'direction', skyTimeOfDay: 17.5, skyCycle: false, skyDayMinutes: 20, skyNorth: 0 },
         propertySchema: {
+            skyCloudThickness:{type:'number',editor:'range-number',label:'Cloud optical thickness',min:0,max:20,sliderMax:8,step:.1,description:'Depth of light absorption through the cloud volume. Thick clouds hide the sun and moon; zero is transparent.'},
+            skyCloudBacklight:{type:'number',editor:'range-number',label:'Cloud backlighting',min:0,max:4,sliderMax:2,step:.05,description:'Sun and phase-dependent moon scattering through thin edges, with darker self-shaded interiors.'},
             moonCastShadow:{type:'boolean',label:'Moon shadows',description:'Cast shadows from the moon direction, fading with phase, clouds and eclipses. Uses the viewer shadow quality setting.'},
             skyCloudAnimate:{type:'boolean',label:'Animate clouds'},
             skyCloudSpeed:{type:'number',editor:'range-number',label:'Cloud speed',min:0,max:10,sliderMax:.2,step:.005,description:'Movement per real second, synchronized through the shared sky clock.'},
+            skyCloudEvolutionSpeed:{type:'number',editor:'range-number',label:'Cloud evolution speed',min:0,max:10,sliderMax:.2,step:.005,description:'Shape change per real second, independent of wind. Zero keeps fixed shapes; Animate clouds controls both motion and evolution. Uses the shared sky clock.'},
             skyCloudWind:{type:'number',editor:'range-number',label:'Cloud wind direction °',min:0,max:360,step:1},
             skyCloudLightAttenuation:{type:'number',editor:'range-number',label:'Cloud light attenuation',min:0,max:1,step:.01,description:'Cloud coverage dims direct sun and moon light and softens ambient light. This is overall overcast lighting, not projected moving cloud shadows.'},
             moonLightIntensity:{type:'number',editor:'range-number',label:'Full moon light intensity',min:0,max:100,sliderMax:2,step:.01,description:'Reflected light fades with lunar phase, horizon and lunar eclipse shadow.'},
