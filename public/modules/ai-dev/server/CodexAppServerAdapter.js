@@ -642,6 +642,8 @@ export class CodexAppServerAdapter extends EventEmitter {
             description: boundedText(model.description || '', 2_000),
             isDefault: model.isDefault === true || model.default === true,
             defaultReasoningEffort: model.defaultReasoningEffort || model.defaultEffort || null,
+            serviceTiers: (model.serviceTiers || []).filter(tier => tier?.id === 'priority')
+                .map(tier => ({ id: tier.id, name: boundedText(tier.name || 'Fast', 80), description: boundedText(tier.description || '', 240) })),
             supportedReasoningEfforts: (
                 model.supportedReasoningEfforts || model.reasoningEfforts || []
             ).map((entry) => typeof entry === 'string' ? entry : entry?.effort).filter(Boolean)
@@ -718,6 +720,7 @@ export class CodexAppServerAdapter extends EventEmitter {
         cwd,
         model = null,
         effort = null,
+        serviceTier = 'default',
         attachments = [],
         runtimeWorkspaceRoots = [cwd]
     } = {}) {
@@ -749,6 +752,7 @@ export class CodexAppServerAdapter extends EventEmitter {
         };
         if (model) params.model = model;
         if (effort) params.effort = effort;
+        params.serviceTier = serviceTier;
         const result = await this.request('turn/start', params);
         return {
             turnId: result?.turn?.id || result?.turnId || result?.id,

@@ -898,6 +898,7 @@ export class AgentHost {
             mode,
             model: typeof value.model === 'string' ? value.model.slice(0, 160) : null,
             effort: typeof value.effort === 'string' ? value.effort.slice(0, 40) : null,
+            serviceTier: value.serviceTier === 'priority' ? 'priority' : 'default',
             createdAt: Number.isFinite(value.createdAt) ? value.createdAt : Date.now(),
             events: boundedEvents,
             chatHistory: createChatHistory(value.chatHistory?.events || events, value.chatHistory?.truncated === true)
@@ -911,6 +912,7 @@ export class AgentHost {
             mode: thread.mode,
             model: thread.model || null,
             effort: thread.effort || null,
+            serviceTier: thread.serviceTier || 'default',
             createdAt: thread.createdAt || Date.now(),
             events: thread.events || [],
             chatHistory: thread.chatHistory || createChatHistory(thread.events || [])
@@ -997,7 +999,8 @@ export class AgentHost {
                     cwd,
                     runtimeWorkspaceRoots,
                     model: resumed.model || saved.model || null,
-                    effort: resumed.effort || saved.effort || null,
+                    effort: saved.effort || resumed.effort || null,
+                    serviceTier: saved.serviceTier || 'default',
                     activeTurnId: null,
                     turnStarting: false,
                     completedTurnIds: new Set(),
@@ -1338,6 +1341,7 @@ export class AgentHost {
                         mode: thread.mode,
                         model: thread.model,
                         effort: thread.effort,
+                        serviceTier: thread.serviceTier || 'default',
                         activeTurnId: thread.activeTurnId
                     } : null;
                 }).filter(Boolean)
@@ -1464,6 +1468,9 @@ export class AgentHost {
                 break;
             case 'thread/start':
                 this._result(ws, message.requestId, true, await this._startThread(session, payload, ws));
+                break;
+            case 'thread/settings':
+                this._result(ws, message.requestId, true, await this._updateThreadSettings(session, payload));
                 break;
             case 'repo/authorization/challenge':
                 this._result(ws, message.requestId, true, this._issueRepoAuthorization(session));
@@ -1725,9 +1732,11 @@ export class AgentHost {
             const attachmentRoot = this._ensureWorkspace(session);
             const runtimeWorkspaceRoots = [...new Set([cwd, attachmentRoot])];
             const adapter = await this._getAdapter();
+            const settings = payload.effort !== undefined || payload.serviceTier !== undefined
+                ? await this._validateThreadSettings(payload) : null;
             const started = await adapter.startThread({
                 cwd,
-                model: typeof payload.model === 'string' ? payload.model : null,
+                model: settings?.model || (typeof payload.model === 'string' ? payload.model : null),
                 mode,
                 runtimeWorkspaceRoots
             });
@@ -1739,7 +1748,8 @@ export class AgentHost {
                 cwd,
                 runtimeWorkspaceRoots,
                 model: started.model || null,
-                effort: started.effort || null,
+                effort: settings?.effort || started.effort || null,
+                serviceTier: settings?.serviceTier || 'default',
                 activeTurnId: null,
                 turnStarting: false,
                 completedTurnIds: new Set(),
@@ -1766,11 +1776,42 @@ export class AgentHost {
                 threadId: thread.id,
                 mode,
                 model: thread.model,
-                effort: thread.effort
+                effort: thread.effort,
+                serviceTier: thread.serviceTier
             };
         } finally {
             session.pendingThreadStarts = Math.max(0, (session.pendingThreadStarts || 1) - 1);
         }
+    }
+
+    async _validateThreadSettings(payload) {
+        const models = await (await this._getAdapter()).listModels();
+        const model = payload.model || null;
+        if (model !== null && (typeof model !== 'string' || model.length > 160)) throw new Error('Invalid model');
+        const selected = model ? models.find(item => item.id === model) : models.find(item => item.isDefault);
+        if (model && !selected) throw new Error('That model is not available');
+        const effort = payload.effort || selected?.defaultReasoningEffort || null;
+        const allowed = selected?.supportedReasoningEfforts?.length ? selected.supportedReasoningEfforts
+            : ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'];
+        if (effort !== null && !allowed.includes(effort)) throw new Error('That reasoning level is not supported by this model');
+        const serviceTier = payload.serviceTier || 'default';
+        if (serviceTier !== 'default' && !(serviceTier === 'priority' && selected?.serviceTiers?.some(tier => tier.id === 'priority'))) {
+            throw new Error('Fast mode is not available for this model');
+        }
+        return { model: selected?.id || model, effort, serviceTier };
+    }
+
+    async _updateThreadSettings(session, payload) {
+        const thread = this._ownedThread(session, payload.threadId);
+        const settings = await this._validateThreadSettings(payload);
+        if (this._ownedThread(session, payload.threadId) !== thread) throw new Error('The thread changed');
+        const previous = { model: thread.model, effort: thread.effort, serviceTier: thread.serviceTier };
+        Object.assign(thread, settings);
+        try { this._persistThreadStateNow(); }
+        catch (error) { Object.assign(thread, previous); throw error; }
+        const result = { threadId: thread.id, ...settings };
+        this._broadcastSession(session, { type: 'thread/settings', payload: result });
+        return result;
     }
 
     async _closeThread(session, payload) {
@@ -1921,7 +1962,8 @@ export class AgentHost {
                 cwd: thread.cwd,
                 mode: thread.mode,
                 model: typeof payload.model === 'string' ? payload.model : thread.model,
-                effort: typeof payload.effort === 'string' ? payload.effort : null,
+                effort: typeof payload.effort === 'string' ? payload.effort : thread.effort,
+                serviceTier: thread.serviceTier || 'default',
                 attachments,
                 runtimeWorkspaceRoots: thread.runtimeWorkspaceRoots || [thread.cwd]
             });
