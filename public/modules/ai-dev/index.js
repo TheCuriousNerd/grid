@@ -12,7 +12,7 @@
 export const manifest = {
     id: 'ext.ai-dev',
     name: 'AI Dev',
-    version: '0.10.0',
+    version: '0.11.0',
     description: 'Private Codex presence, workspace review, and development inside Grid',
     dataLifecycle: true,
     dependencies: [
@@ -381,6 +381,19 @@ function makeElement(tag, className = '', style = '') {
     if (className) element.className = className;
     if (style) element.style.cssText = style;
     return element;
+}
+
+export function scrollConversationTabs(element, event) {
+    // Preserve browser zoom and use the dominant axis for both mouse wheels
+    // and trackpads. Consume only motion this strip can actually scroll.
+    if (event.ctrlKey) return;
+    const delta = Math.abs(event.deltaX) > Math.abs(event.deltaY) ? event.deltaX : event.deltaY;
+    const unit = event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? element.clientWidth : 1;
+    const next = Math.max(0, Math.min(element.scrollWidth - element.clientWidth, element.scrollLeft + delta * unit));
+    if (next === element.scrollLeft) return;
+    element.scrollLeft = next;
+    event.preventDefault();
+    event.stopPropagation();
 }
 
 function button(label, title = '') {
@@ -1388,7 +1401,7 @@ const aiDev = {
         const root = makeElement(
             'div',
             'ai-dev-root',
-            'position:relative;height:100%;min-height:390px;display:flex;flex-direction:column;gap:8px;padding:2px;' +
+            'position:relative;height:100%;box-sizing:border-box;min-height:0;display:flex;flex-direction:column;gap:8px;padding:2px;' +
             'color:#e8eaf2;font:13px/1.5 system-ui;background:#11131c;'
         );
         root.dataset.gridEntityDrop = 'core:file';
@@ -1398,9 +1411,12 @@ const aiDev = {
             '',
             'border:1px solid #34394b;border-radius:999px;padding:4px 8px;color:#aeb6cc;white-space:nowrap;'
         );
-        const threadSelect = makeElement('select', '', 'min-width:0;max-width:220px;background:#171b27;color:#eef;border:1px solid #34394b;border-radius:7px;padding:5px 7px;');
-        threadSelect.append(new Option('New conversation', ''));
-        const newThread = button('+ New', 'Start a new Codex thread');
+        const threadTabs = makeElement('div', '', 'display:flex;align-items:center;gap:4px;min-width:0;flex:1;overflow-x:auto;scrollbar-width:thin;padding:4px;');
+        threadTabs.setAttribute('role', 'tablist');
+        threadTabs.setAttribute('aria-label', 'Conversations');
+        const newThread = button('+', 'New conversation');
+        newThread.setAttribute('aria-label', 'New conversation');
+        newThread.style.cssText += ';flex:0 0 28px;width:28px;height:28px;padding:0;font-size:20px;line-height:1;';
         const login = button('Sign in', 'Authenticate Codex using ChatGPT OAuth');
 
         const settings = makeElement('details', '', 'position:relative;margin-left:auto;');
@@ -1426,7 +1442,6 @@ const aiDev = {
         const effort = makeElement('select', '', 'width:100%;background:#202436;color:#eef;border:1px solid #3b4054;border-radius:6px;padding:6px;');
         for (const value of ALLOWED_EFFORTS) effort.append(new Option(value, value));
         effort.value = 'high';
-        const closeThread = button('Close current thread', 'Delete the selected saved Codex thread');
         const stop = button('Stop', 'Interrupt the active Codex turn');
         const optionRow = (labelText, control) => {
             const label = makeElement('label', '', 'display:flex;flex-direction:column;gap:3px;color:#9fa8bf;font-size:11px;');
@@ -1497,11 +1512,10 @@ const aiDev = {
             optionRow('File size (MB)', maxAttachmentSize),
             limitsHelp,
             saveLimits,
-            delegationToggle, delegationHelp, delegationSetup, delegationCopy, coreImagesToggle, coreImagesHelp,
-            closeThread
+            delegationToggle, delegationHelp, delegationSetup, delegationCopy, coreImagesToggle, coreImagesHelp
         );
         settings.append(settingsSummary, settingsPanel);
-        top.append(status, threadSelect, newThread, login, settings);
+        top.append(status, login, settings);
 
         const tabSuffix = createComponentId();
         const tabList = makeElement(
@@ -1540,7 +1554,10 @@ const aiDev = {
         pairingInfo.append(pairingLabel, pairingInput, pair);
 
         const conversation = makeElement('div', '', 'display:flex;flex-direction:column;min-width:0;min-height:0;flex:1;border:1px solid #292e3d;border-radius:10px;overflow:hidden;background:#0d0f16;');
+        const threadBar = makeElement('div', '', 'display:flex;align-items:center;gap:6px;flex-shrink:0;min-width:0;padding:3px 8px;border-bottom:1px solid #292e3d;background:#131620;');
+        threadBar.append(threadTabs, newThread);
         const transcript = makeElement('div', '', 'min-height:0;flex:1;overflow:auto;padding:18px 20px;background:#0d0f16;');
+        transcript.id = `${tabSuffix}-transcript`;
         transcript.setAttribute('aria-label', 'Conversation history');
         transcript.setAttribute('role', 'region');
         transcript.style.overflowAnchor = 'none';
@@ -1551,28 +1568,41 @@ const aiDev = {
         transcriptArea.append(transcript, jumpBottom);
         const busyIndicator = makeElement('div', '', 'display:none;align-items:center;gap:7px;padding:5px 20px 9px;color:#8f9bb2;font-size:12px;');
         busyIndicator.textContent = '● Codex is working…';
-        const composer = makeElement('div', '', 'border-top:1px solid #292e3d;background:#151924;');
+        const composer = makeElement('div', '', 'flex-shrink:0;margin:8px;border:1px solid #3a4154;border-radius:12px;background:#171b27;');
         const attachmentTray = makeElement('div', '', 'display:none;gap:6px;flex-wrap:wrap;padding:8px 9px 0;');
         const dropHint = makeElement('div', '', 'display:none;margin:8px 9px 0;padding:8px;border:1px dashed #4c7899;border-radius:7px;color:#9edcff;text-align:center;');
         dropHint.textContent = 'Drop files from the space, Inventory, or your computer';
-        const promptRow = makeElement('div', '', 'display:flex;align-items:flex-end;gap:7px;padding:9px;');
-        const prompt = makeElement('textarea', '', 'flex:1;min-height:42px;max-height:150px;resize:none;overflow:auto;background:#0d0f16;color:#f3f4f8;border:1px solid #3a4154;border-radius:9px;padding:10px 11px;font:13px/1.45 system-ui;');
+        const promptRow = makeElement('div', '', 'display:flex;align-items:flex-end;gap:5px;padding:5px;');
+        const prompt = makeElement('textarea', '', 'box-sizing:border-box;flex:1;min-width:0;height:32px;min-height:32px;max-height:132px;resize:none;overflow-y:auto;background:transparent;color:#f3f4f8;border:0;border-radius:7px;padding:6px;font:13px/20px system-ui;');
         prompt.rows = 1;
         prompt.placeholder = 'Message Codex…';
+        prompt.setAttribute('aria-label', 'Message Codex');
         const attach = button(
-            '＋ File',
+            '+',
             'Attach files from your computer, or drop them from the space or Inventory'
         );
         const fileInput = makeElement('input');
         fileInput.type = 'file';
         fileInput.multiple = true;
         fileInput.style.display = 'none';
-        const send = button('Send', 'Start a Codex turn');
+        const send = button('↑', 'Send message (Enter)');
+        attach.setAttribute('aria-label', 'Attach files');
+        send.setAttribute('aria-label', 'Send message');
+        stop.setAttribute('aria-label', 'Stop response');
+        stop.textContent = '■';
+        for (const control of [attach, send, stop]) {
+            control.style.cssText += ';box-sizing:border-box;flex:0 0 32px;width:32px;height:32px;padding:0;border-radius:8px;font-size:20px;line-height:1;';
+        }
+        attach.style.background = 'transparent';
+        attach.style.borderColor = 'transparent';
+        send.style.background = '#95d9d1';
+        send.style.color = '#102622';
+        send.style.borderColor = 'transparent';
         stop.style.borderColor = '#6a3c45';
         stop.style.color = '#ffb7bf';
         promptRow.append(attach, prompt, send, stop, fileInput);
         composer.append(attachmentTray, dropHint, promptRow);
-        conversation.append(transcriptArea, busyIndicator, composer);
+        conversation.append(threadBar, transcriptArea, busyIndicator, composer);
         conversation.id = `${tabSuffix}-chat-panel`;
         conversation.setAttribute('role', 'tabpanel');
         conversation.setAttribute('aria-labelledby', chatTab.id);
@@ -1763,7 +1793,7 @@ const aiDev = {
         root.append(top, tabList, pairingInfo, loginInfo, conversation, workspace, approvalPopup);
 
         const view = {
-            root, status, mode, model, effort, newThread, threadSelect, closeThread, login, stop,
+            root, status, mode, model, effort, newThread, threadTabs, threadTabNodes: new Map(), login, stop,
             transcript, jumpBottom, transcriptStates: new Map(), transcriptRows: new Map(),
             busyIndicator, prompt, send, loginInfo, attach, fileInput, attachmentTray,
             dropHint, approvalPopup, attachments: [], uploadingFiles: 0, dismissedApprovals: new Set(),
@@ -1782,6 +1812,8 @@ const aiDev = {
             downloadWorkspace, placeWorkspace, deleteWorkspace
         };
         this.views.add(view);
+
+        this.ctx.addDOMListener(threadTabs, 'wheel', (event) => scrollConversationTabs(threadTabs, event), { passive: false });
 
         avatarChoose.onclick = () => avatarInput.click();
         avatarInput.onchange = () => {
@@ -1811,7 +1843,7 @@ const aiDev = {
         };
         prompt.oninput = () => {
             prompt.style.height = 'auto';
-            prompt.style.height = `${Math.min(prompt.scrollHeight, 150)}px`;
+            prompt.style.height = `${Math.max(32, Math.min(prompt.scrollHeight, 132))}px`;
             setButtonEnabled(
                 send,
                 this.status.connected === true && this.status.authenticated === true &&
@@ -1820,11 +1852,6 @@ const aiDev = {
             );
         };
         newThread.onclick = () => void this._createThread(view);
-        threadSelect.onchange = () => {
-            this.currentThreadId = threadSelect.value || null;
-            this._renderAll();
-        };
-        closeThread.onclick = () => void this._closeCurrentThread();
         stop.onclick = () => void this._stopTurn();
         login.onclick = () => void this._startLogin();
         mode.onchange = () => this._renderView(view);
@@ -2999,15 +3026,86 @@ const aiDev = {
         }
     },
 
-    async _closeCurrentThread() {
-        const threadId = this.currentThreadId;
-        if (!threadId) return;
+    _threadTitle(threadId, number = [...this.threads.keys()].indexOf(threadId) + 1) {
+        const thread = this.threads.get(threadId);
+        const firstMessage = this.events.get(threadId)?.find(event => event.kind === 'user-message')?.text;
+        return String(thread?.title || firstMessage || `${thread?.delegated ? 'Codex task' : 'Thread'} ${number}`)
+            .replace(/\s+/g, ' ').trim().slice(0, 80);
+    },
+
+    _renderThreadTabs(view, connected) {
+        if (!view.threadTabs) return;
+        const ids = [...this.threads.keys()];
+        if (!ids.length) ids.push('');
+        for (const [id, node] of view.threadTabNodes) {
+            if (!ids.includes(id)) { node.root.remove(); view.threadTabNodes.delete(id); }
+        }
+        ids.forEach((id, index) => {
+            let node = view.threadTabNodes.get(id);
+            if (!node) {
+                const root = makeElement('div', '', 'display:flex;align-items:center;flex-shrink:0;border:1px solid transparent;border-radius:7px;overflow:hidden;');
+                root.setAttribute('role', 'presentation');
+                const tab = button('');
+                tab.setAttribute('role', 'tab');
+                tab.setAttribute('aria-controls', view.transcript.id);
+                tab.style.cssText += ';max-width:180px;overflow:hidden;text-overflow:ellipsis;border:0;background:transparent;padding:6px 8px;';
+                const remove = button('×');
+                remove.style.cssText += ';border:0;background:transparent;padding:3px 7px;font-size:16px;';
+                tab.onclick = () => {
+                    this.currentThreadId = id || null;
+                    if (this.threads.get(id)?.mode) view.mode.value = this.threads.get(id).mode;
+                    this._renderAll();
+                };
+                tab.onkeydown = (event) => {
+                    const tabs = [...view.threadTabNodes.values()].map(item => item.tab);
+                    const position = tabs.indexOf(tab);
+                    let target;
+                    if (event.key === 'ArrowRight') target = tabs[(position + 1) % tabs.length];
+                    if (event.key === 'ArrowLeft') target = tabs[(position - 1 + tabs.length) % tabs.length];
+                    if (event.key === 'Home') target = tabs[0];
+                    if (event.key === 'End') target = tabs.at(-1);
+                    if (!target) return;
+                    event.preventDefault(); event.stopPropagation();
+                    target.click(); target.focus(); target.scrollIntoView?.({ block: 'nearest', inline: 'nearest' });
+                };
+                remove.onclick = () => void this._closeCurrentThread(id);
+                root.append(tab, remove);
+                view.threadTabs.append(root);
+                node = { root, tab, remove };
+                view.threadTabNodes.set(id, node);
+            }
+            const thread = this.threads.get(id);
+            const title = id ? this._threadTitle(id, index + 1) : 'New conversation';
+            const selected = id === (this.currentThreadId || '');
+            const working = !!(thread?.activeTurnId || thread?.turnStarting);
+            node.tab.textContent = `${working ? '● ' : ''}${title}`;
+            node.tab.title = title;
+            node.tab.setAttribute('aria-selected', String(selected));
+            node.tab.tabIndex = selected ? 0 : -1;
+            node.root.style.background = selected ? '#263149' : 'transparent';
+            node.root.style.borderColor = selected ? '#46536d' : 'transparent';
+            node.remove.hidden = !id;
+            node.remove.title = working ? 'Stop this conversation before deleting it' : `Delete ${title}`;
+            node.remove.setAttribute('aria-label', `Delete conversation: ${title}`);
+            setButtonEnabled(node.remove, connected && !working);
+            if (selected && view.visibleThreadId !== id) node.root.scrollIntoView?.({ block: 'nearest', inline: 'nearest' });
+        });
+        view.visibleThreadId = this.currentThreadId || '';
+    },
+
+    async _closeCurrentThread(threadId = this.currentThreadId) {
+        const thread = this.threads.get(threadId);
+        if (!thread || thread.activeTurnId || thread.turnStarting) return;
+        if (!await this._confirmAction('Delete conversation?',
+            `Delete “${this._threadTitle(threadId)}” and its saved messages? This cannot be undone.`, 'Delete')) return;
+        if (this.threads.get(threadId) !== thread || thread.activeTurnId || thread.turnStarting) return;
         try {
             await this._request('thread/close', { threadId });
             this.threads.delete(threadId);
             this.events.delete(threadId);
             this.chatHistories?.delete(threadId);
-            this.currentThreadId = this.threads.keys().next().value || null;
+            if (this.currentThreadId === threadId) this.currentThreadId = this.threads.keys().next().value || null;
+            for (const view of this.views) view.transcriptStates?.delete(threadId);
             this._syncThreadBusy();
             this._renderAll();
         } catch (error) {
@@ -3028,7 +3126,7 @@ const aiDev = {
         if (!thread) return;
         view.jumpBottom?.onclick();
         view.prompt.value = '';
-        view.prompt.style.height = 'auto';
+        view.prompt.style.height = '32px';
         thread.turnStarting = true;
         this._syncThreadBusy();
         this._renderAll();
@@ -4684,23 +4782,7 @@ const aiDev = {
         view.stop.style.display = this.busy ? '' : 'none';
         view.busyIndicator.style.display = this.busy ? 'flex' : 'none';
         setButtonEnabled(view.newThread, connected && authenticated);
-        const selectedThread = view.threadSelect.value || this.currentThreadId || '';
-        view.threadSelect.replaceChildren(new Option('New conversation', ''));
-        let threadNumber = 0;
-        for (const [threadId, thread] of this.threads) {
-            threadNumber += 1;
-            view.threadSelect.append(new Option(
-                `${thread.delegated ? 'Codex task' : 'Thread'} ${threadNumber}`,
-                threadId
-            ));
-        }
-        if ([...view.threadSelect.options].some((option) => option.value === selectedThread)) {
-            view.threadSelect.value = selectedThread;
-        } else if (this.currentThreadId && this.threads.has(this.currentThreadId)) {
-            view.threadSelect.value = this.currentThreadId;
-        }
-        setButtonEnabled(view.threadSelect, this.threads.size > 0);
-        setButtonEnabled(view.closeThread, connected && !!this.currentThreadId && !this.busy);
+        this._renderThreadTabs(view, connected);
         view.prompt.disabled = !connected || !authenticated || this.busy;
         setButtonEnabled(
             view.attach,
