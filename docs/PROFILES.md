@@ -75,6 +75,20 @@ asked, and when the settings document cannot be read back at connect time,
 default. The opposite direction only warns, because the Network panel can
 restore discoverability from inside the session.
 
+## Avatar name labels
+
+**Cyberdeck → Avatar** includes name placement (above, below, hidden)
+and the gap from the disc (0–2 meters). Above with a 0.15 m gap is the default,
+including existing profiles without a saved preference. Changes update the
+local third-person/Flatland avatar immediately and travel in appearance
+presence messages to other users. Motion-only packets preserve the last saved
+appearance. The small normalized `avatarNameLabel` record is part of the
+public profile descriptor and included in profile backups, independently of
+the disc design.
+
+AI Dev has separate bot-label controls in its gear settings; changing those
+does not change the player's label.
+
 ## Where profile data lives
 
 Production Electron uses:

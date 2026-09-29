@@ -12,7 +12,7 @@
 export const manifest = {
     id: 'ext.ai-dev',
     name: 'AI Dev',
-    version: '0.15.0',
+    version: '0.16.0',
     description: 'Private Codex presence, workspace review, and development inside Grid',
     dataLifecycle: true,
     dependencies: [
@@ -311,7 +311,8 @@ export function ensureAiDevEmbodimentComponents(entity, createId = createCompone
             textSign.properties.backgroundOpacity = 0;
             changed = true;
         }
-        const offsetY = components.some((component) => component.id === `ai-dev-avatar-${entity.id}`) ? 1.45 : 0.85;
+        const { offsetY, enabled } = aiDevNameLabelLayout(entity);
+        if (textSign.enabled !== enabled) { textSign.enabled = enabled; changed = true; }
         if (textSign.properties.offsetY !== offsetY) {
             textSign.properties.offsetY = offsetY;
             changed = true;
@@ -350,6 +351,24 @@ export function ensureAiDevEmbodimentComponents(entity, createId = createCompone
 
 export function normalizeAgentName(value) {
     return typeof value === 'string' ? value.replace(/[\u0000-\u001f\u007f]/g, '').trim().slice(0, 48) : '';
+}
+
+// Kept self-contained because AI Dev can be installed from this single source file.
+export function normalizeAiDevNameLabel(value) {
+    const raw = value && typeof value === 'object' && !Array.isArray(value) ? value : {};
+    return {
+        placement: ['above', 'below', 'hidden'].includes(raw.placement) ? raw.placement : 'above',
+        distance: typeof raw.distance === 'number' && Number.isFinite(raw.distance)
+            ? Math.round(Math.min(2, Math.max(0, raw.distance)) * 100) / 100 : 0.15
+    };
+}
+
+export function aiDevNameLabelLayout(entity, value = entity?.data?.aiDevNameLabel, hasVrm) {
+    const label = normalizeAiDevNameLabel(value);
+    const vrm = hasVrm ?? entity?.data?.components?.some(component => component.id === `ai-dev-avatar-${entity.id}`);
+    const scaleY = Math.abs(Number(entity?.data?.scale?.y)) || 1;
+    const offset = (vrm ? 1.2 : 0.65) + 0.19 + label.distance / scaleY;
+    return { enabled: label.placement !== 'hidden', offsetY: (label.placement === 'below' ? -1 : 1) * offset };
 }
 
 export function createAiDevEmbodimentComponents(createId = createComponentId) {
@@ -1131,6 +1150,7 @@ const aiDev = {
         this.embodimentId = ctx.previousState?.embodimentId || null;
         this.avatar = normalizeAiDevAvatar(grid.storage?.get?.(AVATAR_DATA_KEY, null));
         this.agentName = normalizeAgentName(grid.storage?.get?.('agentName', ''));
+        this.nameLabel = normalizeAiDevNameLabel(grid.storage?.get?.('nameLabel', null));
         this.spawnAvatar = grid.storage?.get?.('spawnAvatar', false) === true;
         this.showLauncher = grid.storage?.get?.('showLauncher', false) === true;
         this.embodimentOwner = grid.modules.get('core.users')?.api?.getCurrentUser?.()?.publicKey;
@@ -1520,6 +1540,7 @@ const aiDev = {
         const result = await this._request('data/clear');
         this._clearClientData();
         this.agentName = '';
+        this.nameLabel = normalizeAiDevNameLabel(null);
         this.spawnAvatar = false;
         this._setLauncherVisible(false);
         await this._removeEmbodiment();
@@ -1658,24 +1679,14 @@ const aiDev = {
         newThread.style.cssText += ';flex:0 0 28px;width:28px;height:28px;padding:0;font-size:20px;line-height:1;';
         const login = button('Sign in', 'Authenticate Codex using ChatGPT OAuth');
 
-        const settings = makeElement('details', '', 'position:relative;flex-shrink:0;');
-        const settingsSummary = makeElement(
-            'summary',
-            '',
-            'list-style:none;cursor:pointer;border:1px solid #34394b;border-radius:7px;padding:5px 8px;' +
-            'background:#171b27;color:#cbd3e4;user-select:none;white-space:nowrap;'
-        );
-        settingsSummary.textContent = '⚙';
-        settingsSummary.title = 'Options';
-        settingsSummary.setAttribute('aria-label', 'Options');
-        settingsSummary.style.cssText += ';box-sizing:border-box;width:30px;height:30px;padding:2px;text-align:center;font-size:20px;line-height:24px;';
-        const settingsPanel = makeElement(
-            'div',
-            '',
-            'position:absolute;right:0;top:34px;z-index:20;width:270px;max-height:470px;overflow:auto;' +
-            'display:flex;flex-direction:column;gap:8px;padding:10px;border:1px solid #3a4052;border-radius:9px;' +
-            'background:#171b27;box-shadow:0 10px 30px #0009;'
-        );
+        const settingsSummary = button('⚙', 'AI Dev settings');
+        settingsSummary.setAttribute('aria-label', 'AI Dev settings');
+        settingsSummary.setAttribute('aria-pressed', 'false');
+        settingsSummary.style.cssText += ';width:30px;height:30px;padding:2px;font-size:20px;line-height:24px;';
+        const settingsPanel = makeElement('div', '',
+            'display:none;flex:1;min-height:0;overflow:auto;padding:16px;box-sizing:border-box;background:#10141e;border-radius:10px;');
+        settingsPanel.setAttribute('role', 'region');
+        settingsPanel.setAttribute('aria-label', 'AI Dev settings');
         const agentName = makeElement('input', '', 'width:100%;box-sizing:border-box;background:#202436;color:#eef;border:1px solid #3b4054;border-radius:6px;padding:6px;');
         agentName.placeholder = 'AI Dev';
         agentName.maxLength = 48;
@@ -1723,8 +1734,6 @@ const aiDev = {
         const maxSpaceActions = limitInput('maxSpaceActionsPerTurn');
         const maxAttachments = limitInput('maxAttachmentsPerTurn');
         const maxAttachmentSize = limitInput('maxAttachmentSizeMb');
-        const limitsHeading = makeElement('div', '', 'margin-top:2px;padding-top:8px;border-top:1px solid #303647;color:#d8deeb;font-size:11px;font-weight:700;');
-        limitsHeading.textContent = 'Safety limits';
         const limitsHelp = makeElement('div', '', 'color:#7f899f;font-size:10px;line-height:1.35;');
         limitsHelp.textContent = '0 minutes disables the turn timer. Server hard ceilings still apply.';
         const saveLimits = button('Save limits', 'Apply these limits to this private AI Dev session');
@@ -1737,8 +1746,6 @@ const aiDev = {
         const delegationSetup = makeElement('textarea', '', 'width:100%;box-sizing:border-box;min-height:64px;background:#0d1018;color:#dce5f5;border:1px solid #34394b;border-radius:5px;font:10px/1.4 monospace;');
         delegationSetup.readOnly = true;
         delegationSetup.setAttribute('aria-label', 'Codex delegation setup command');
-        const avatarHeading = makeElement('div', '', 'font-weight:700;color:#d8deeb;');
-        avatarHeading.textContent = 'Avatar appearance';
         const presentation = this._buildPresentationControls();
         const avatarStatus = makeElement('div', '', 'font-size:11px;color:#aeb6cc;overflow-wrap:anywhere;');
         avatarStatus.setAttribute('role', 'status');
@@ -1758,23 +1765,46 @@ const aiDev = {
         avatarInput.setAttribute('aria-label', 'DEV avatar VRM file');
         const avatarHelp = makeElement('div', '', 'font-size:11px;color:#9fa8bf;');
         avatarHelp.textContent = 'Saved for your profile, with a copy in Inventory. Enable Spawn avatar in space to show it. VRM 0.x or 1.0, up to 64 MiB.';
-        settingsPanel.append(
-            optionRow('Bot name', agentName), saveAgentName, presentation.root,
-            avatarHeading, avatarStatus, avatarChoose, avatarReset, avatarWave,
-            optionRow('Animation', avatarAnimation), avatarPreview, avatarAutomatic, avatarPreviewStatus, avatarInput, avatarHelp,
-            optionRow('Workspace', mode),
-            limitsHeading,
-            optionRow('Approval wait (seconds)', approvalTimeout),
-            optionRow('Turn time (minutes)', turnTimeout),
-            optionRow('World actions per turn', maxSpaceActions),
-            optionRow('Files per turn', maxAttachments),
-            optionRow('File size (MB)', maxAttachmentSize),
-            limitsHelp,
-            saveLimits,
-            delegationToggle, delegationHelp, delegationSetup, delegationCopy, coreImagesToggle, coreImagesHelp
-        );
-        settings.append(settingsSummary, settingsPanel);
-        threadControls.append(model, effort, fast, settings);
+        const namePlacement = makeElement('select', '', mode.style.cssText);
+        namePlacement.setAttribute('aria-label', 'Bot name placement');
+        namePlacement.append(new Option('Above avatar', 'above'), new Option('Below avatar', 'below'), new Option('Hidden', 'hidden'));
+        const nameDistance = makeElement('input', '', agentName.style.cssText);
+        Object.assign(nameDistance, { type: 'number', min: '0', max: '2', step: '0.05' });
+        nameDistance.setAttribute('aria-label', 'Bot name gap in meters');
+        const heading = makeElement('h2', '', 'margin:0;font-size:19px;color:#edf4ff;');
+        heading.textContent = 'Settings';
+        const settingsHelp = makeElement('p', '', 'margin:5px 0 16px;color:#9fa8bf;font-size:12px;');
+        settingsHelp.textContent = 'Personalize your bot and configure how it works. Model, reasoning, and Fast mode stay with each conversation.';
+        const sections = makeElement('div', '', 'display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,260px),1fr));gap:14px;align-items:start;');
+        const section = (title, help, ...controls) => {
+            const card = makeElement('section', '', 'min-width:0;display:flex;flex-direction:column;gap:10px;padding:14px;border:1px solid #30394c;border-radius:10px;background:#171d2a;');
+            const titleNode = makeElement('h3', '', 'margin:0;color:#e2edfc;font-size:14px;');
+            titleNode.textContent = title;
+            const description = makeElement('p', '', 'margin:0 0 3px;color:#98a7be;font-size:11px;line-height:1.5;');
+            description.textContent = help;
+            card.append(titleNode, description, ...controls);
+            sections.append(card);
+        };
+        const actions = (...controls) => {
+            const row = makeElement('div', '', 'display:flex;gap:6px;flex-wrap:wrap;');
+            row.append(...controls);
+            return row;
+        };
+        section('Identity & presence', 'Saved for your profile. Each user controls their own bot.',
+            optionRow('Bot name', agentName), actions(saveAgentName), presentation.root,
+            optionRow('Name placement', namePlacement), optionRow('Gap from avatar (m)', nameDistance));
+        section('Appearance & animation', 'Choose a capsule or your own VRM model.',
+            avatarStatus, actions(avatarChoose, avatarReset),
+            optionRow('Animation', avatarAnimation), actions(avatarPreview, avatarAutomatic, avatarWave),
+            avatarPreviewStatus, avatarInput, avatarHelp);
+        section('Workspace & limits', 'Choose where the agent works and bound each turn.',
+            optionRow('Workspace', mode), optionRow('Approval wait (seconds)', approvalTimeout),
+            optionRow('Turn time (minutes)', turnTimeout), optionRow('World actions per turn', maxSpaceActions),
+            optionRow('Files per turn', maxAttachments), optionRow('File size (MB)', maxAttachmentSize), limitsHelp, actions(saveLimits));
+        section('Codex connection', 'Optional access from the Codex app to this Grid session.',
+            delegationToggle, delegationHelp, delegationSetup, delegationCopy, coreImagesToggle, coreImagesHelp);
+        settingsPanel.append(heading, settingsHelp, sections);
+        threadControls.append(model, effort, fast, settingsSummary);
         top.append(status, login, threadControls);
 
         const tabSuffix = createComponentId();
@@ -2063,10 +2093,10 @@ const aiDev = {
         );
 
         const loginInfo = makeElement('div', '', 'display:none;padding:7px;border:1px solid #384568;border-radius:6px;background:#172036;');
-        root.append(top, tabList, pairingInfo, loginInfo, conversation, workspace, approvalPopup);
+        root.append(top, tabList, pairingInfo, loginInfo, conversation, workspace, settingsPanel, approvalPopup);
 
         const view = {
-            root, status, presentation, agentName, saveAgentName, mode, model, effort, fast, newThread, threadTabs, threadTabNodes: new Map(), login, stop,
+            root, status, presentation, agentName, saveAgentName, settingsSummary, settingsPanel, namePlacement, nameDistance, mode, model, effort, fast, newThread, threadTabs, threadTabNodes: new Map(), login, stop,
             transcript, jumpBottom, transcriptStates: new Map(), transcriptRows: new Map(),
             busyIndicator, prompt, send, loginInfo, attach, fileInput, attachmentTray,
             dropHint, approvalPopup, attachments: [], uploadingFiles: 0, dismissedApprovals: new Set(),
@@ -2090,6 +2120,10 @@ const aiDev = {
         this.ctx.addDOMListener(subagentTabs, 'wheel', (event) => scrollConversationTabs(subagentTabs, event), { passive: false });
         this.ctx.addDOMListener(threadTabs, 'wheel', (event) => scrollConversationTabs(threadTabs, event), { passive: false });
 
+        settingsSummary.onclick = () => this._setViewTab(view, view.activeTab === 'settings' ? 'chat' : 'settings');
+        const saveNameLabel = () => this._setNameLabel({ placement: namePlacement.value, distance: nameDistance.value === '' ? undefined : Number(nameDistance.value) });
+        namePlacement.onchange = saveNameLabel;
+        nameDistance.onchange = saveNameLabel;
         saveAgentName.onclick = () => {
             this.agentName = normalizeAgentName(agentName.value);
             this.grid.storage?.set?.('agentName', this.agentName);
@@ -3505,10 +3539,13 @@ const aiDev = {
     _setViewTab(view, tab) {
         if (!view) return;
         const children = this._subagents();
-        view.activeTab = tab === 'workspace' ? 'workspace' : tab === 'subagents' && children.length ? 'subagents' : 'chat';
+        view.activeTab = tab === 'settings' ? 'settings' : tab === 'workspace' ? 'workspace' : tab === 'subagents' && children.length ? 'subagents' : 'chat';
+        const settingsActive = view.activeTab === 'settings';
+        if (view.settingsPanel) view.settingsPanel.style.display = settingsActive ? 'block' : 'none';
+        view.settingsSummary?.setAttribute('aria-pressed', String(settingsActive));
         const workspaceActive = view.activeTab === 'workspace';
         const agentsActive = view.activeTab === 'subagents';
-        view.conversation.style.display = workspaceActive ? 'none' : 'flex';
+        view.conversation.style.display = workspaceActive || settingsActive ? 'none' : 'flex';
         view.workspace.style.display = workspaceActive ? 'flex' : 'none';
         if (view.composer) view.composer.style.display = agentsActive ? 'none' : '';
         if (view.subagentBar) view.subagentBar.style.display = agentsActive ? 'flex' : 'none';
@@ -4358,7 +4395,7 @@ const aiDev = {
                 autoplay: true, loop: 'repeat', speed: 1, crossFade: 0.35, syncPlayback: true } });
         const sign = before.components.find((component) => component.type === 'text-sign');
         if (sign) operations.push({ op: 'set-properties', componentId: sign.id,
-            updates: { offsetY: asset ? 1.45 : 0.85 } });
+            updates: { offsetY: aiDevNameLabelLayout(entity, this.nameLabel, !!asset).offsetY } });
         const ctx = this.ctx;
         const owner = this.grid.modules.get('core.users')?.api?.getCurrentUser?.()?.publicKey;
         await api.applyComponentTransaction(target, operations, {
@@ -4497,6 +4534,7 @@ const aiDev = {
                 }
             }
             if (!entity || !current()) return null;
+            entity.data.aiDevNameLabel = normalizeAiDevNameLabel(this.nameLabel);
             if (ensureAiDevEmbodimentComponents(entity)) {
                 this.grid.modules.get('core.components')?.api?.reconcileObject?.(entity);
                 spaces?.commitEntityTransform?.(entity.id, { components: true });
@@ -4558,10 +4596,12 @@ const aiDev = {
             entity.data.bob = bob;
             this.grid.modules.get('core.spaces')?.api?.commitEntityTransform?.(entity.id);
         }
+        entity.data.aiDevNameLabel = normalizeAiDevNameLabel(this.nameLabel);
+        const labelChanged = ensureAiDevEmbodimentComponents(entity);
         const sign = entity.data.components?.find((component) => component.type === 'text-sign');
         const motion = entity.data.components?.find((component) => component.id === `ai-dev-avatar-motion-${entity.id}`);
         const clip = this.busy ? AVATAR_THINKING_CLIP : AVATAR_IDLE_CLIP;
-        let componentsChanged = false;
+        let componentsChanged = labelChanged;
         if (!this.avatarPreviewClip && motion?.properties && motion.properties.clip !== clip) {
             motion.properties.clip = clip;
             componentsChanged = true;
@@ -4576,6 +4616,12 @@ const aiDev = {
             this.grid.modules.get('core.spaces')?.api?.commitEntityTransform?.(entity.id, { components: true });
         }
         this._renderAll();
+    },
+
+    _setNameLabel(value) {
+        this.nameLabel = normalizeAiDevNameLabel(value);
+        this.grid.storage?.set?.('nameLabel', this.nameLabel);
+        this._setEmbodimentBusy(this.busy);
     },
 
     _agentDisplayName() { return this.agentName || 'AI Dev'; },
@@ -5178,6 +5224,12 @@ const aiDev = {
     },
 
     _renderView(view) {
+        if (view.namePlacement) {
+            const label = normalizeAiDevNameLabel(this.nameLabel);
+            if (globalThis.document?.activeElement !== view.namePlacement) view.namePlacement.value = label.placement;
+            if (globalThis.document?.activeElement !== view.nameDistance) view.nameDistance.value = String(label.distance);
+            view.nameDistance.disabled = label.placement === 'hidden';
+        }
         if (view.avatarStatus) {
             view.avatarStatus.textContent = this.avatarLoading ? 'Loading VRM…'
                 : this.avatarError || this.avatar?.name || 'Default capsule';

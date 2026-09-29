@@ -8,6 +8,7 @@ import {
 } from '../../../../core/avatarDisc.js';
 import { splitSerializedColor } from '../../../../core/color.js';
 import { Entity } from '../../entities/Entity.js';
+import { normalizeAvatarNameLabel } from '../../../../../shared/avatar-name-label.js';
 
 /**
  * AvatarEntity - Disc-style avatar for user presence
@@ -29,7 +30,7 @@ import { Entity } from '../../entities/Entity.js';
  *      │      ○      │ ← disc
  *       ╲           ╱
  *        └─────────┘
- *          Name
+ * Name appears above by default; placement and gap belong to the profile.
  */
 export class AvatarEntity extends Entity {
     static type = 'core:avatar';
@@ -76,7 +77,7 @@ export class AvatarEntity extends Entity {
 
         // Create name label
         this.nameLabel = this.createNameLabel(this.data.name || 'User');
-        this.nameLabel.position.y = 0.05; // Below the disc
+        this.setNameLabel(this.data.avatarNameLabel);
         this.mesh.add(this.nameLabel);
 
         // Quality indicator (for voice/video connections)
@@ -906,12 +907,24 @@ export class AvatarEntity extends Entity {
         this.qualityIndicator.userData.metrics = metrics;
     }
 
+    setNameLabel(value) {
+        const label = normalizeAvatarNameLabel(value);
+        this.data.avatarNameLabel = label;
+        if (!this.nameLabel) return;
+        this.nameLabel.visible = label.placement !== 'hidden';
+        // Clear the disc surface and the label's half-height, then add the gap.
+        const offset = 0.04 + 0.0625 + label.distance;
+        this.nameLabel.position.y = AVATAR_DISC_CENTER_HEIGHT
+            + (label.placement === 'below' ? -offset : offset);
+    }
+
     setPresence(presence, { immediate = false } = {}) {
         // Presence broadcasts carry name/color on every tick; apply live
         // profile edits (both no-ops when unchanged).
         if (presence.name) this.setName(presence.name);
         if (presence.color) this.setColor(presence.color);
         if (presence.avatarDisc) this.setAvatarDisc(presence.avatarDisc);
+        if (presence.avatarNameLabel) this.setNameLabel(presence.avatarNameLabel);
         if (presence.position) {
             // Store previous target to calculate velocity
             this.previousTargetPosition.copy(this.targetPosition);

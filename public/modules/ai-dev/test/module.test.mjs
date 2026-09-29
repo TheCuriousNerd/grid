@@ -312,7 +312,7 @@ test('AI Dev embodiment components link an interact trigger to the custom launch
     const launcher = components[1];
     const trigger = components[2];
     assert.equal(components[0].properties.backgroundOpacity, 0);
-    assert.equal(components[0].properties.offsetY, 0.85);
+    assert.ok(Math.abs(components[0].properties.offsetY - 0.99) < 1e-9);
     assert.equal(trigger.properties.event, 'interact');
     assert.equal(trigger.properties.prompt, 'Open DEV window');
     assert.equal(trigger.properties.audience, 'owner');
@@ -336,7 +336,7 @@ test('AI Dev embodiment components link an interact trigger to the custom launch
     delete trigger.properties.audience;
     assert.equal(ensureAiDevEmbodimentComponents(entity, () => 'unexpected-id'), true);
     assert.equal(components[0].properties.backgroundOpacity, 0);
-    assert.equal(components[0].properties.offsetY, 0.85);
+    assert.ok(Math.abs(components[0].properties.offsetY - 0.99) < 1e-9);
     assert.equal(trigger.properties.audience, 'owner',
         'existing capsules migrate to the owner-only interaction audience');
     assert.equal(entity.data.components.length, 3);
