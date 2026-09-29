@@ -47,7 +47,17 @@ still shown by its own log type and never disappears.
 | `clear` (`cls`) | Clear the active console tab. |
 | `echo [text...]` | Print text to the console. |
 | `reload` (`refresh`) | Reload the full page. |
+| `uptime` | Report this runtime's elapsed time. |
+| `status` (`sysinfo`) | Summarize the current runtime and loaded services. |
+| `memory` (`mem`) | Report available memory/resource counters; unsupported metrics remain unavailable. |
+| `errors [1-100\|summary]` (`error`) | Inspect bounded retained errors or their summary. |
+| `perf [status\|render\|physics\|components\|nav\|audio]` (`performance`) | Inspect live subsystem performance counters. |
+| `doctor [--verbose]` (`health`) | Run read-only runtime health checks. |
 | `mod ...` (`module`, `modules`) | Manage runtime modules — see [Modules](#modules) below. `mod ls` aliases `mod list`; `mod remove` aliases `mod uninstall`. |
+
+Diagnostics read the currently loaded services; they do not repair state or
+enable a missing subsystem. Keep output bounded and sanitized, and distinguish
+an unavailable measurement from a measured zero.
 
 ## Modules
 
@@ -145,6 +155,7 @@ respectively.
 | `browse [panel\|window\|shared] [url]` | Open a private browser panel, external browser window, or owner-authoritative shared browser. |
 | `share [window\|screen\|rustdesk]` | Explicitly choose an OS source for a placeable Screen Share. `rustdesk` opens the panel and launches an allowlisted installed RustDesk client; choose its window once visible. Remote viewers are view-only. |
 | `screen-share` / `window-share` | Open Screen Share directly in display-only or application-window-only mode. |
+| `windows [list\|summary\|info <id\|title>]` | Inspect managed windows without changing placement, focus, or privacy. |
 
 Screen Share is available only in the Electron app. Its public world anchor
 contains opaque share identity only; OS source IDs, titles, and RustDesk state
@@ -173,6 +184,29 @@ stay local. See [Screen Sharing and RustDesk](./SCREEN_SHARING.md).
 | `update restart` | Relaunch the desktop app (or reload the page) to finish an applied update. |
 | `update auto on\|off` | Toggle the periodic background update check. |
 | `update channel auto\|commits\|releases` | Choose the update channel. Auto follows commits on a git checkout and releases on a packaged build. |
+| `update core status\|list` | Inspect running/configured core state and installed images. |
+| `update core latest` | Download and verify the latest core image; does not activate it. |
+| `update core install <github-url>` | Download and verify an allowed GitHub image URL; does not activate it. |
+| `update core activate <image-id>` | Select an installed image for the next boot. |
+| `update core bundled` | Select the bundled recovery core. |
+| `update core dev on\|off` | Change host-only Developer Mode for unsigned images. |
+| `update core reload` | Reload this renderer to boot the selected core without relaunching the Electron window/server. |
+
+Core image installation, selection, reload, and successful boot confirmation are
+separate outcomes. The clean reload refuses immersive XR and uses a bounded,
+one-shot, profile/URL-bound desktop handoff. It restores supported window
+presentation and ordinary browser tabs, not live guests, incognito/sign-in
+flows, unsaved forms, or privileges. Safe boot skips restoration. Use
+`update restart` for shell/backend updates: a core image cannot update those
+layers. See [Core Images](./CORE_IMAGES.md).
+
+`legacy migrate all` runs safe migrations sequentially and re-detects before
+writing. Model up-axis review is report-only: use Cyberdeck → Data → Legacy →
+Review Models and choose orientation explicitly.
+
+Module-owned read-only diagnostics also include `storage [status|blobs|missing]`
+for blob/reference state and `voice [status|peers|devices]` for voice runtime
+state. They do not delete/revalidate files or start capture.
 
 The backend performs the privileged commit-channel steps behind loopback-only
 routes, so only this machine's own renderer can trigger them. Replacing a
