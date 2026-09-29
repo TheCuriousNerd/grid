@@ -1849,7 +1849,7 @@ export class ComponentEditor {
         } else if (type === 'gradient') {
             control = this._buildGradientControl(component, key, value, (nextValue) => {
                 this._previewProperty(component, key, nextValue, { final: true });
-            });
+            }, schema);
         } else if (type === 'objectRef') {
             control = this._buildObjectRefControl(value, (nextValue) => {
                 this._setProperty(component, key, nextValue);
@@ -3622,7 +3622,8 @@ export class ComponentEditor {
         return container;
     }
 
-    _buildGradientControl(component, key, value, onChange) {
+    _buildGradientControl(component, key, value, onChange, schema = {}) {
+        const colorSpace = schema.colorSpace === 'srgb-linear' ? 'srgb-linear' : 'srgb';
         const selectionKey = `${component.id}:${key}`;
         let stops = sanitizeGradient(value);
         if (!stops.length) stops = [{ t: 0, color: '#ffffff' }];
@@ -3652,7 +3653,7 @@ export class ComponentEditor {
         const refresh = () => {
             fill.style.background = stops.length === 1
                 ? serializedColorToCSS(stops[0].color)
-                : `linear-gradient(90deg, ${stops
+                : `linear-gradient(90deg${colorSpace === 'srgb-linear' ? ' in srgb-linear' : ''}, ${stops
                     .map((stop) => `${serializedColorToCSS(stop.color)} ${(stop.t * 100).toFixed(1)}%`)
                     .join(', ')})`;
             handles.forEach((handle, index) => {
@@ -3778,7 +3779,7 @@ export class ComponentEditor {
             if (stops.length >= GRADIENT_MAX_STOPS) return;
             const rect = bar.getBoundingClientRect();
             const t = Math.min(1, Math.max(0, (event.clientX - rect.left) / Math.max(1, rect.width)));
-            const stop = { t, color: evaluateGradient(stops, t) };
+            const stop = { t, color: evaluateGradient(stops, t, colorSpace) };
             commitStops([...stops, stop], stop);
         });
 
