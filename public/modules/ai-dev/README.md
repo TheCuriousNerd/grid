@@ -44,8 +44,12 @@ mod install /modules/ai-dev/index.js
 
 Open **Cyberdeck → Modules** and click the sparkles button on the **AI Dev**
 row (tooltip: **Open AI Dev**). The row's right-click menu offers the same action.
-The Codex capsule also appears in the active space; right-click it and choose
-**Open DEV window**. The console command `ai_dev` remains a keyboard-friendly
+AI Dev starts without a world object. In its **gear menu**, enable **Show launcher
+button** for a movable circular launcher, or **Spawn avatar in space** for a world
+representation. Both controls also appear in **Cyberdeck → Settings → Module
+Settings → AI Dev**, and default off. The launcher supports dragging, corner
+snapping, grouping, and hiding; recover it through AI Dev settings or **Widgets**.
+Right-click your spawned avatar and choose **Open DEV window**. The console command `ai_dev` remains a keyboard-friendly
 shortcut; other forms are `ai_dev sandbox`, `ai_dev repo`, and `ai_dev status`.
 
 On first use, select **Authorize profile** in the Codex window. If Codex is not
@@ -73,7 +77,12 @@ speed. These controls require the updated AI Dev server as well as its client.
 The window and avatar label default to **AI Dev**. Set **Options → Bot name**
 to use a custom profile-wide name, or save an empty name to restore the default.
 The name survives module and application reloads and applies to either the capsule
-or a selected VRM.
+or a selected VRM. Each profile owns its bot and settings. Multiple users can show
+their own capsules or VRMs in the same space; each bot keeps its owner's name,
+appearance, animation, and private launcher. Spawning respects the active space's
+create permission, including when visiting another user's layer. Changing your
+settings or disabling AI Dev only changes your own bot. Turning spawning off
+removes your world avatar while keeping your chosen appearance for later.
 
 Codex can delegate independent work to native sub-agents and coordinate their
 results. A conversation with children gains a **Sub-agents** view; conversations
@@ -110,7 +119,7 @@ layers, access file bytes, or call arbitrary Grid methods.
 
 ## VRM avatar
 
-DEV uses the capsule by default. No avatar model, textures, or authoring outputs
+When spawning is enabled, DEV uses the capsule by default. No avatar model, textures, or authoring outputs
 are bundled; choosing a VRM is optional and belongs to the current profile.
 
 Open **Options → DEV avatar → Choose VRM…** to give DEV a local VRM 0.x or

@@ -134,7 +134,7 @@ function harness({ reject = false } = {}) {
     ]);
     const instance = Object.assign({}, aiDev, {
         ctx: { signal: new AbortController().signal }, disposed: false, avatarDisabled: false,
-        avatarLoading: false, avatarOperation: 0, avatar: null, embodimentId: 'dev', busy: false,
+        spawnAvatar: true, avatarLoading: false, avatarOperation: 0, avatar: null, embodimentId: 'dev', busy: false,
         views: new Set(), _renderAll() {}, _notify() {},
         grid: { modules: { get: id => modules.get(id) }, storage: { set: (key, value) => saved.set(key, value) } }
     });

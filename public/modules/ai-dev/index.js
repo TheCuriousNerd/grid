@@ -12,7 +12,7 @@
 export const manifest = {
     id: 'ext.ai-dev',
     name: 'AI Dev',
-    version: '0.13.0',
+    version: '0.14.0',
     description: 'Private Codex presence, workspace review, and development inside Grid',
     dataLifecycle: true,
     dependencies: [
@@ -23,6 +23,7 @@ export const manifest = {
 };
 
 const WINDOW_KIND = 'ai-dev-agent';
+const LAUNCHER_WIDGET = 'ext.ai-dev:launcher';
 export const AI_DEV_LAUNCHER_COMPONENT_TYPE = 'ext.ai-dev:launcher';
 const AI_DEV_LAUNCHER_ACTION = 'open-window';
 const AI_DEV_LAUNCHER_PROMPT = 'Open DEV window';
@@ -1130,6 +1131,13 @@ const aiDev = {
         this.embodimentId = ctx.previousState?.embodimentId || null;
         this.avatar = normalizeAiDevAvatar(grid.storage?.get?.(AVATAR_DATA_KEY, null));
         this.agentName = normalizeAgentName(grid.storage?.get?.('agentName', ''));
+        this.spawnAvatar = grid.storage?.get?.('spawnAvatar', false) === true;
+        this.showLauncher = grid.storage?.get?.('showLauncher', false) === true;
+        this.embodimentOwner = grid.modules.get('core.users')?.api?.getCurrentUser?.()?.publicKey;
+        this.embodimentGeneration = 0;
+        this.embodimentPending = null;
+        this.presentationControls = new Set();
+        this.launcherButtons = new Set();
         this.avatarLoading = false;
         this.avatarError = '';
         this.avatarOperation = 0;
@@ -1158,6 +1166,7 @@ const aiDev = {
             return this._buildWindowOptions(params);
         });
         ctx.use(kindDisposer);
+        this._registerPresentation(ui, ctx);
 
         const commandDisposer = grid.modules.get('core.console')?.api?.registerCommand?.(
             'ai_dev',
@@ -1249,14 +1258,220 @@ const aiDev = {
 
         ctx.use(() => this._closeSocket());
         void this._connect().catch(() => {});
-        ui?.showNotification?.('AI Dev loaded — open it from Cyberdeck → Modules or its avatar', 4200);
+        ui?.showNotification?.('AI Dev loaded — open it from Cyberdeck → Modules', 4200);
+    },
+
+    _registerPresentation(ui, ctx) {
+        ctx.use(ui?.registerWidgetKind?.(LAUNCHER_WIDGET, () =>
+            this.disposed || this.avatarDisabled ? null : this._buildLauncherDefinition(), {
+                owner: this.grid.moduleId, label: 'AI Dev button',
+                description: 'Circular launcher for your private AI Dev window.',
+                defaultPlacement: 'bottom-right', defaultVisible: false, configurable: true
+            }));
+        ui?.createWidget?.({ id: LAUNCHER_WIDGET, kind: LAUNCHER_WIDGET });
+        this.grid.modules.on('widget:visibility-changed', ({ id, visible }) => {
+            if (id !== LAUNCHER_WIDGET || this.disposed || this.avatarDisabled) return;
+            this.showLauncher = visible === true;
+            this.grid.storage?.set?.('showLauncher', this.showLauncher);
+            this._syncPresentationControls();
+        });
+        ctx.use(ui?.registerSettingsSection?.({
+            id: 'ext.ai-dev:presentation', label: 'AI Dev', icon: 'grid:sparkles', order: 1000,
+            description: 'Choose how to open AI Dev and whether your bot appears in the space.',
+            render: container => {
+                const controls = this._buildPresentationControls();
+                container.append(controls.root);
+                const open = document.createElement('button');
+                open.type = 'button';
+                open.textContent = 'Open AI Dev';
+                open.onclick = () => this.open();
+                container.append(open);
+                return () => this.presentationControls.delete(controls);
+            }
+        }, { owner: this.grid.moduleId }));
+    },
+
+    _buildPresentationControls() {
+        const root = makeElement('div', '', 'display:flex;flex-direction:column;gap:10px;font:12px/1.4 system-ui;color:inherit;');
+        const toggle = (title, description, run) => {
+            const row = makeElement('label', '', 'display:flex;align-items:flex-start;gap:8px;cursor:pointer;');
+            const input = document.createElement('input');
+            input.type = 'checkbox';
+            input.setAttribute('aria-label', title);
+            input.style.cssText = 'margin:3px 0;accent-color:#55c7e8;';
+            const copy = document.createElement('span');
+            copy.textContent = title;
+            const help = makeElement('small', '', 'display:block;color:#9fa8bf;');
+            help.textContent = description;
+            copy.append(help);
+            row.append(input, copy);
+            input.onchange = () => run(input.checked);
+            root.append(row);
+            return input;
+        };
+        const launcher = toggle('Show launcher button', 'A movable circle that opens your AI Dev window.', value => this._setLauncherVisible(value));
+        const avatar = toggle('Spawn avatar in space', 'Show your bot in spaces where you can create objects. Off keeps AI Dev in its window.', value => void this._setSpawnAvatar(value));
+        const status = makeElement('small', '', 'color:#9fa8bf;');
+        status.setAttribute('role', 'status');
+        root.append(status);
+        const controls = { root, launcher, avatar, status };
+        this.presentationControls.add(controls);
+        this._syncPresentationControls();
+        return controls;
+    },
+
+    _syncPresentationControls() {
+        const visible = this.grid?.modules?.get('core.ui')?.api?.getWidget?.(LAUNCHER_WIDGET)?.visible;
+        for (const controls of this.presentationControls || []) {
+            controls.launcher.checked = visible ?? this.showLauncher;
+            controls.avatar.checked = this.spawnAvatar === true;
+            controls.status.textContent = this.spawnAvatar
+                ? this.embodimentPending ? 'Spawning avatar…'
+                    : this._ownedEmbodiment() ? 'Your avatar is in this space.' : 'No avatar here. Enter a space where you can create objects, or toggle this again to retry.'
+                : 'Window only · your selected appearance is kept for later.';
+        }
+    },
+
+    _setLauncherVisible(value) {
+        this.showLauncher = value === true;
+        this.grid?.storage?.set?.('showLauncher', this.showLauncher);
+        this.grid?.modules?.get('core.ui')?.api?.setWidgetVisible?.(LAUNCHER_WIDGET, this.showLauncher);
+        this._syncPresentationControls();
+    },
+
+    async _setSpawnAvatar(value) {
+        this.spawnAvatar = value === true;
+        this.grid.storage?.set?.('spawnAvatar', this.spawnAvatar);
+        if (!this.spawnAvatar) await this._removeEmbodiment();
+        // A rapid off/on can overlap a pending spawn. Removal waits for it
+        // before the latest preference creates a replacement.
+        if (this.spawnAvatar && !this.disposed && !this.avatarDisabled) await this._ensureEmbodiment();
+        this._renderAll();
+    },
+
+    _buildLauncherDefinition() {
+        const launcher = makeElement('button', 'ai-dev-launcher');
+        launcher.type = 'button';
+        launcher.textContent = '✦';
+        launcher.style.cssText = 'width:48px;height:48px;border-radius:50%;border:1px solid #427f98;background:#102733;color:#8de8ff;box-shadow:0 3px 14px #0006;cursor:pointer;font:26px system-ui;';
+        this.launcherButtons.add(launcher);
+        launcher.title = `Open ${this._agentDisplayName()}`;
+        launcher.setAttribute('aria-label', `Open ${this._agentDisplayName()}`);
+
+        let drag = null;
+        let dragListeners = null;
+        let suppressClick = false;
+
+        const detachDragListeners = () => {
+            if (!dragListeners) return;
+            globalThis.window?.removeEventListener?.('mousemove', dragListeners.move);
+            globalThis.window?.removeEventListener?.('mouseup', dragListeners.up);
+            globalThis.window?.removeEventListener?.('blur', dragListeners.blur);
+            dragListeners = null;
+        };
+
+        const finishDrag = () => {
+            const finished = drag;
+            drag = null;
+            detachDragListeners();
+            if (!finished) return;
+            finished.widget.el.classList.remove('grid-widget--dragging');
+            if (!finished.moved) return;
+
+            suppressClick = true;
+            this.ctx.setTimeout(() => {
+                suppressClick = false;
+            }, 0);
+            finished.widget.setPosition(finished.x, finished.y);
+            finished.widget.snapToCorner({
+                distance: 80,
+                grouping: true
+            });
+        };
+
+        const moveDrag = (event) => {
+            if (!drag || drag.widget.movementLocked) return;
+            if (!drag.moved) {
+                const distance = Math.hypot(
+                    event.clientX - drag.startX,
+                    event.clientY - drag.startY
+                );
+                if (distance < 5) return;
+                drag.moved = true;
+                const bounds = drag.widget.el.getBoundingClientRect();
+                drag.offsetX = drag.startX - bounds.left;
+                drag.offsetY = drag.startY - bounds.top;
+                drag.widget.el.classList.add('grid-widget--dragging');
+            }
+            const layer = drag.widget.el.closest?.('.grid-widget-layer');
+            const layerBounds = layer?.getBoundingClientRect?.() || { left: 0, top: 0 };
+            drag.x = event.clientX - layerBounds.left - drag.offsetX;
+            drag.y = event.clientY - layerBounds.top - drag.offsetY;
+            // Preview directly and commit once on mouseup. The public handle
+            // then performs viewport clamping, persistence, and corner snap;
+            // module code does not need WidgetManager internals.
+            drag.widget.el.style.left = `${drag.x}px`;
+            drag.widget.el.style.top = `${drag.y}px`;
+        };
+
+        const beginDrag = (event) => {
+            const widget = this.grid.modules.get('core.ui')?.api?.getWidget?.(LAUNCHER_WIDGET);
+            if (event.button !== 0 || !widget || widget.movementLocked) return;
+            event.preventDefault();
+            event.stopPropagation();
+            detachDragListeners();
+            drag = {
+                widget,
+                startX: event.clientX,
+                startY: event.clientY,
+                moved: false,
+                offsetX: 0,
+                offsetY: 0,
+                x: widget.x,
+                y: widget.y
+            };
+            const move = (moveEvent) => moveDrag(moveEvent);
+            const up = () => finishDrag();
+            const blur = () => finishDrag();
+            globalThis.window?.addEventListener?.('mousemove', move);
+            globalThis.window?.addEventListener?.('mouseup', up);
+            globalThis.window?.addEventListener?.('blur', blur);
+            dragListeners = { move, up, blur };
+        };
+
+        const onClick = (event) => {
+            if (suppressClick) {
+                suppressClick = false;
+                event.preventDefault();
+                event.stopPropagation();
+                return;
+            }
+            void this.open();
+        };
+        launcher.addEventListener('mousedown', beginDrag);
+        launcher.addEventListener('click', onClick);
+
+        return {
+            chrome: 'bare', content: launcher, width: 48,
+            ariaLabel: 'AI Dev launcher', visible: this.showLauncher,
+            cornerSnapping: { size: 48, gap: 10, edge: 20, snapDistance: 80 },
+            cornerSlot: { corner: 'bottom-right', axis: 'vertical', index: 5 },
+            contextMenuItems: widget => [{ label: 'Hide AI Dev button', icon: 'grid:close', action: () => widget.hide() }],
+            onDestroy: () => {
+                detachDragListeners();
+                drag = null;
+                launcher.removeEventListener('mousedown', beginDrag);
+                launcher.removeEventListener('click', onClick);
+                this.launcherButtons.delete(launcher);
+            }
+        };
     },
 
     async onReady() {
         // At boot, onReady runs just before the startup space is loaded; the
         // documented onSpaceEnter hook below is authoritative. This short
         // fallback is for installing AI Dev into an already-running world.
-        this.ctx.setTimeout(() => void this._ensureEmbodiment(), 300);
+        this.ctx.setTimeout(() => void this.onSpaceEnter(), 300);
     },
 
     async onSpaceLeave() {
@@ -1264,11 +1479,13 @@ const aiDev = {
     },
 
     async onSpaceEnter() {
-        await this._ensureEmbodiment();
+        if (this.spawnAvatar) await this._ensureEmbodiment();
+        else await this._removeEmbodiment();
     },
 
     async onDisable() {
         this.avatarDisabled = true;
+        this.grid?.modules?.get('core.ui')?.api?.getWidget?.(LAUNCHER_WIDGET)?.destroy();
         this.avatarOperation++;
         this.avatarLoading = false;
         this._setDelegationState({ enabled: false });
@@ -1278,12 +1495,15 @@ const aiDev = {
 
     async onEnable() {
         this.avatarDisabled = false;
+        this.grid?.modules?.get('core.ui')?.api?.createWidget?.({ id: LAUNCHER_WIDGET, kind: LAUNCHER_WIDGET });
         await this._ensureEmbodiment();
     },
 
     async onUnload(grid, { reloading } = {}) {
         this._setDelegationState({ enabled: false });
         this.disposed = true;
+        this.embodimentGeneration++;
+        await this.embodimentPending;
         const viewDisposals = [...this.views].map((view) => this._disposeView(view));
         await Promise.allSettled([...viewDisposals, ...this.viewDisposals]);
         this._closeSocket();
@@ -1300,6 +1520,9 @@ const aiDev = {
         const result = await this._request('data/clear');
         this._clearClientData();
         this.agentName = '';
+        this.spawnAvatar = false;
+        this._setLauncherVisible(false);
+        await this._removeEmbodiment();
         for (const view of this.views) if (view.agentName) view.agentName.value = '';
         this.avatarOperation++;
         this.avatarLoading = false;
@@ -1515,7 +1738,8 @@ const aiDev = {
         delegationSetup.readOnly = true;
         delegationSetup.setAttribute('aria-label', 'Codex delegation setup command');
         const avatarHeading = makeElement('div', '', 'font-weight:700;color:#d8deeb;');
-        avatarHeading.textContent = 'DEV avatar';
+        avatarHeading.textContent = 'Avatar appearance';
+        const presentation = this._buildPresentationControls();
         const avatarStatus = makeElement('div', '', 'font-size:11px;color:#aeb6cc;overflow-wrap:anywhere;');
         avatarStatus.setAttribute('role', 'status');
         const avatarChoose = button('Choose VRM…', 'Choose a local VRM 0.x or 1.0 avatar');
@@ -1533,9 +1757,9 @@ const aiDev = {
         avatarInput.hidden = true;
         avatarInput.setAttribute('aria-label', 'DEV avatar VRM file');
         const avatarHelp = makeElement('div', '', 'font-size:11px;color:#9fa8bf;');
-        avatarHelp.textContent = 'Saved for this profile, with a copy in Inventory. The avatar appears wherever DEV appears in your spaces. VRM 0.x or 1.0, up to 64 MiB.';
+        avatarHelp.textContent = 'Saved for your profile, with a copy in Inventory. Enable Spawn avatar in space to show it. VRM 0.x or 1.0, up to 64 MiB.';
         settingsPanel.append(
-            optionRow('Bot name', agentName), saveAgentName,
+            optionRow('Bot name', agentName), saveAgentName, presentation.root,
             avatarHeading, avatarStatus, avatarChoose, avatarReset, avatarWave,
             optionRow('Animation', avatarAnimation), avatarPreview, avatarAutomatic, avatarPreviewStatus, avatarInput, avatarHelp,
             optionRow('Workspace', mode),
@@ -1842,7 +2066,7 @@ const aiDev = {
         root.append(top, tabList, pairingInfo, loginInfo, conversation, workspace, approvalPopup);
 
         const view = {
-            root, status, agentName, saveAgentName, mode, model, effort, fast, newThread, threadTabs, threadTabNodes: new Map(), login, stop,
+            root, status, presentation, agentName, saveAgentName, mode, model, effort, fast, newThread, threadTabs, threadTabNodes: new Map(), login, stop,
             transcript, jumpBottom, transcriptStates: new Map(), transcriptRows: new Map(),
             busyIndicator, prompt, send, loginInfo, attach, fileInput, attachmentTray,
             dropHint, approvalPopup, attachments: [], uploadingFiles: 0, dismissedApprovals: new Set(),
@@ -2715,7 +2939,7 @@ const aiDev = {
 
         if (tool === 'grid_move_self') {
             const self = await this._ensureEmbodiment();
-            if (!self) throw new Error('DEV is not present in this Grid space');
+            if (!self) throw new Error('Your avatar is not present. Enable Spawn avatar in space in AI Dev settings, in a space where you can create objects.');
             const position = args.position === undefined ? null : finiteVector(args.position);
             const offset = args.offset === undefined
                 ? null
@@ -2995,6 +3219,7 @@ const aiDev = {
     },
 
     _disposeView(view) {
+        this.presentationControls?.delete(view?.presentation);
         if (!view || view.disposePromise) return view?.disposePromise || Promise.resolve();
         view.disposed = true;
         view.transcriptResize?.disconnect();
@@ -4090,7 +4315,7 @@ const aiDev = {
         if (asset !== null && !avatar) throw new Error('Invalid VRM avatar');
         if (!this.grid.storage?.set) throw new Error('Profile storage is unavailable');
         if (!isCurrent()) return;
-        const entity = this.embodimentId && this.grid.modules.get('core.entities')?.api?.get?.(this.embodimentId);
+        const entity = this._ownedEmbodiment();
         if (entity) await this._applyAvatarToEmbodiment(entity, avatar, isCurrent);
         if (!isCurrent()) return;
         if (this.grid.storage.set(AVATAR_DATA_KEY, avatar) === false) {
@@ -4138,7 +4363,7 @@ const aiDev = {
         const owner = this.grid.modules.get('core.users')?.api?.getCurrentUser?.()?.publicKey;
         await api.applyComponentTransaction(target, operations, {
             expectedRevision: before.revision, signal: ctx?.signal,
-            isCurrent: () => isCurrent() && this.ctx === ctx && !this.disposed && !this.avatarDisabled
+            isCurrent: () => isCurrent() && this.ctx === ctx && !this.disposed && !this.avatarDisabled && this.spawnAvatar
                 && this.grid.modules.get('core.components')?.api === api
                 && this.grid.modules.get('core.users')?.api?.getCurrentUser?.()?.publicKey === owner
                 && entity.data.owner === owner && entity.data.aiDevAgent === true
@@ -4147,6 +4372,7 @@ const aiDev = {
     },
 
     _avatarAnimationClips() {
+        if (!this._ownedEmbodiment()) return [];
         return this.grid.modules.get('core.components')?.api?.getComponentRuntimeState?.(
             { kind: 'object', id: this.embodimentId }, `ai-dev-avatar-motion-${this.embodimentId}`
         )?.clips || [];
@@ -4172,7 +4398,7 @@ const aiDev = {
     },
 
     async _previewAvatar(clip) {
-        if (this.disposed || this.avatarDisabled || !this.avatar) return;
+        if (this.disposed || this.avatarDisabled || !this.avatar || !this._ownedEmbodiment()) return;
         if (clip !== null && !this._avatarAnimationClips().includes(clip)) throw new Error('That avatar animation is not available yet');
         const ctx = this.ctx;
         const entityId = this.embodimentId;
@@ -4192,7 +4418,7 @@ const aiDev = {
         const entityId = this.embodimentId;
         const sequence = this.avatarWaveSequence = (this.avatarWaveSequence || 0) + 1;
         const current = () => this.ctx === ctx && !ctx.signal.aborted && !this.disposed
-            && !this.avatarDisabled && this.avatar && this.embodimentId === entityId
+            && !this.avatarDisabled && this.avatar && this._ownedEmbodiment()?.id === entityId
             && this.avatarWaveSequence === sequence;
         if (!current()) return;
         const componentId = `ai-dev-avatar-motion-${entityId}`;
@@ -4216,69 +4442,98 @@ const aiDev = {
         }
     },
 
+    _ownedEmbodiment() {
+        if (!this.spawnAvatar || this.avatarDisabled || this.disposed) return null;
+        const owner = this.grid?.modules?.get('core.users')?.api?.getCurrentUser?.()?.publicKey;
+        const entity = this.embodimentId && this.grid?.modules?.get('core.entities')?.api?.get?.(this.embodimentId);
+        const activeIds = this.grid?.modules?.get('core.spaces')?.api?.getActiveEntityIds?.();
+        return owner && (!this.embodimentOwner || owner === this.embodimentOwner)
+            && entity?.data?.aiDevAgent === true && entity.data.owner === owner
+            && (!activeIds || activeIds.has(entity.id)) ? entity : null;
+    },
+
     async _ensureEmbodiment() {
-        if (this.disposed || this.avatarDisabled) return null;
-        const spaces = this.grid.modules.get('core.spaces')?.api;
-        if (spaces?.getContext?.()?.type === 'visiting') return null;
+        if (this.disposed || this.avatarDisabled || !this.spawnAvatar) return null;
+        if (this.embodimentPending) return this.embodimentPending;
+        const ctx = this.ctx;
+        const generation = this.embodimentGeneration;
         const entities = this.grid.modules.get('core.entities');
+        const spaces = this.grid.modules.get('core.spaces')?.api;
         const owner = this.grid.modules.get('core.users')?.api?.getCurrentUser?.()?.publicKey;
-        if (!entities?.api?.spawn || !owner) return null;
-        let entity = this.embodimentId && entities.api.get(this.embodimentId);
-        if (!entity) {
-            entity = (entities.api.getAll?.() || []).find((candidate) =>
-                candidate.data?.aiDevAgent === true && candidate.data?.owner === owner);
-        }
-        if (entity) {
+        if (!entities?.api || !owner || (this.embodimentOwner && this.embodimentOwner !== owner)) return null;
+        const current = () => this.ctx === ctx && !ctx?.signal?.aborted && !this.disposed
+            && !this.avatarDisabled && this.spawnAvatar && this.embodimentGeneration === generation
+            && this.grid.modules.get('core.entities') === entities
+            && this.grid.modules.get('core.users')?.api?.getCurrentUser?.()?.publicKey === owner;
+        const pending = (async () => {
+            const activeIds = spaces?.getActiveEntityIds?.();
+            let entity = this._ownedEmbodiment() || (entities.api.getAll?.() || []).find(candidate =>
+                candidate.data?.aiDevAgent === true && candidate.data.owner === owner
+                && (!activeIds || activeIds.has(candidate.id)));
+            if (!entity) {
+                const scene = this.grid.modules.get('core.scene');
+                if (!scene?.camera) return null;
+                const direction = scene.camera.getWorldDirection(new window.THREE.Vector3());
+                const position = scene.camera.position.clone().addScaledVector(direction, 2.4);
+                position.y = Math.max(0.75, position.y);
+                const components = createAiDevEmbodimentComponents();
+                components[0].properties.text = this._agentDisplayName();
+                // The shared-world entry point checks the active layer's spawn
+                // permission, including visitor access. Never borrow a peer's bot.
+                entity = await this.grid.modules.get('core.ui')?.api?.spawnEntityFromData?.('core:capsule', {
+                    position: { x: position.x, y: position.y, z: position.z },
+                    scale: { x: 0.72, y: 0.72, z: 0.72 }, owner,
+                    displayLabel: this._agentDisplayName(), color: '#18c7ff', opacity: 0.94,
+                    bob: true, rotate: this.busy, rotationSpeed: 90, movementLocked: true,
+                    mutationAccess: { mode: 'owner', users: [] },
+                    aiDevAgent: true, aiDevProvider: 'codex', components
+                }, 'spawn AI Dev avatar');
+                if (!current()) {
+                    // Cancel only the exact object created by this operation.
+                    // Lifecycle cleanup must not leave a late spawn behind.
+                    if (entity?.data?.owner === owner && entity.data.aiDevAgent === true
+                        && entities.api.get(entity.id) === entity) entities.api.remove(entity.id);
+                    return null;
+                }
+            }
+            if (!entity || !current()) return null;
             if (ensureAiDevEmbodimentComponents(entity)) {
                 this.grid.modules.get('core.components')?.api?.reconcileObject?.(entity);
                 spaces?.commitEntityTransform?.(entity.id, { components: true });
             }
             this.embodimentId = entity.id;
             await this._restoreAvatar(entity);
+            if (!current()) return null;
             this._setEmbodimentBusy(this.busy);
             return entity;
-        }
-        const scene = this.grid.modules.get('core.scene');
-        if (!scene?.camera) return null;
-        const direction = scene.camera.getWorldDirection(new window.THREE.Vector3());
-        const position = scene.camera.position.clone().addScaledVector(direction, 2.4);
-        position.y = Math.max(0.75, position.y);
-        entity = await entities.api.spawn('core:capsule', {
-            position: { x: position.x, y: position.y, z: position.z },
-            scale: { x: 0.72, y: 0.72, z: 0.72 },
-            owner,
-            color: '#18c7ff',
-            opacity: 0.94,
-            bob: true,
-            rotate: this.busy,
-            rotationSpeed: 90,
-            movementLocked: true,
-            mutationAccess: { mode: 'owner', users: [] },
-            aiDevAgent: true,
-            aiDevProvider: 'codex',
-            components: createAiDevEmbodimentComponents()
+        })().catch(error => {
+            if (current()) this._notify(error.message || 'Avatar could not be spawned');
+            return null;
         });
-        if (entity) {
-            this.embodimentId = entity.id;
-            await this._restoreAvatar(entity);
-            this._setEmbodimentBusy(this.busy);
+        this.embodimentPending = pending;
+        try { return await pending; }
+        finally {
+            if (this.ctx === ctx && this.embodimentPending === pending) {
+                this.embodimentPending = null;
+                this._syncPresentationControls();
+            }
         }
-        return entity;
     },
 
     async _removeEmbodiment(grid = this.grid) {
+        this.embodimentGeneration = (this.embodimentGeneration || 0) + 1;
+        this.avatarWaveSequence = (this.avatarWaveSequence || 0) + 1;
+        this.avatarPreviewClip = null;
+        await this.embodimentPending;
         const entities = grid?.modules?.get('core.entities');
-        const owner = grid?.modules?.get('core.users')?.api?.getCurrentUser?.()?.publicKey;
-        if (!entities?.api || !owner) {
-            this.embodimentId = null;
-            return;
-        }
-        for (const entity of entities.api.getAll?.() || []) {
-            if (entity.data?.aiDevAgent === true && entity.data?.owner === owner) {
-                entities.api.remove(entity.id);
-            }
+        const owner = this.embodimentOwner || grid?.modules?.get('core.users')?.api?.getCurrentUser?.()?.publicKey;
+        // These are module-owned runtime objects. Teardown is deliberately
+        // owner-scoped, even if the user's profile changed during an await.
+        if (owner) for (const entity of entities?.api?.getAll?.() || []) {
+            if (entity.data?.aiDevAgent === true && entity.data.owner === owner) entities.api.remove(entity.id);
         }
         this.embodimentId = null;
+        this._syncPresentationControls();
     },
 
     _syncThreadBusy() {
@@ -4288,7 +4543,7 @@ const aiDev = {
 
     _setEmbodimentBusy(busy) {
         this.busy = busy === true;
-        const entity = this.embodimentId && this.grid.modules.get('core.entities')?.api?.get?.(this.embodimentId);
+        const entity = this._ownedEmbodiment();
         if (!entity) {
             if (this.busy) void this._ensureEmbodiment();
             this._renderAll();
@@ -4297,7 +4552,8 @@ const aiDev = {
         const hasAvatar = entity.data.components?.some((component) => component.id === `ai-dev-avatar-${entity.id}`);
         const rotate = !hasAvatar && this.busy;
         const bob = !hasAvatar;
-        if (entity.data.rotate !== rotate || entity.data.bob !== bob) {
+        if (entity.data.rotate !== rotate || entity.data.bob !== bob || entity.data.displayLabel !== this._agentDisplayName()) {
+            entity.data.displayLabel = this._agentDisplayName();
             entity.data.rotate = rotate;
             entity.data.bob = bob;
             this.grid.modules.get('core.spaces')?.api?.commitEntityTransform?.(entity.id);
@@ -4326,6 +4582,11 @@ const aiDev = {
 
     _syncAgentName() {
         const name = this._agentDisplayName();
+        this._syncPresentationControls();
+        for (const button of this.launcherButtons || []) {
+            button.title = `Open ${name}`;
+            button.setAttribute('aria-label', button.title);
+        }
         for (const win of this.grid.modules.get('core.ui')?.windowManager?.windows || []) {
             if (win.kind === WINDOW_KIND && win.title !== name) win.setTitle?.(name);
         }
@@ -4923,7 +5184,7 @@ const aiDev = {
             view.avatarStatus.style.color = this.avatarError ? '#ff9696' : '#aeb6cc';
             setButtonEnabled(view.avatarChoose, !this.avatarLoading && !this.avatarDisabled);
             setButtonEnabled(view.avatarReset, !!this.avatar && !this.avatarLoading && !this.avatarDisabled);
-            setButtonEnabled(view.avatarWave, !!this.avatar && !this.avatarLoading && !this.avatarDisabled);
+            setButtonEnabled(view.avatarWave, !!this.avatar && !!this._ownedEmbodiment() && !this.avatarLoading && !this.avatarDisabled);
             this._renderAvatarAnimations(view);
         }
         const connected = this.status.connected === true;
