@@ -11,6 +11,7 @@ import {
 } from './CodexAppServerAdapter.js';
 import { MockAgentAdapter } from './MockAgentAdapter.js';
 import { DelegationBridge } from './DelegationBridge.js';
+import { subagentFields, threadSummary, subagentHostMethods, MAX_TRACKED_THREADS } from './SubAgents.js';
 // Pure reducer exported by the self-contained client entry (no DOM on import).
 import { createChatHistory, appendChatHistory } from '../index.js';
 
@@ -375,6 +376,8 @@ function sanitizeItem(item) {
         type: item.type || null,
         status: item.status || null
     };
+    if (item.type === 'subAgentActivity') result.text = `${item.kind === 'started' ? 'Started' : item.kind === 'completed' ? 'Completed' : item.kind === 'interrupted' ? 'Stopped' : 'Updated'} sub-agent ${boundedText(item.agentPath?.split('/').filter(Boolean).at(-1) || 'task', 80)}`;
+    if (item.type === 'collabAgentToolCall') result.text = `${({ spawnAgent: 'Delegate task', wait: 'Wait for agents', closeAgent: 'Close agent', interruptAgent: 'Stop agent', sendMessage: 'Message agent', followupTask: 'Follow up with agent', sendInput: 'Follow up with agent' })[item.tool] || 'Coordinate agents'} · ${item.status || 'working'}`;
     if (item.name) result.name = boundedText(item.name, 500);
     if (item.command) result.command = Array.isArray(item.command)
         ? item.command.slice(0, 50).map((part) => boundedText(String(part), 2_000))
@@ -842,7 +845,7 @@ export class AgentHost {
             for (const profile of parsed.profiles) {
                 const ownerPublicKey = normalizedPublicKey(profile?.ownerPublicKey);
                 if (!ownerPublicKey || !Array.isArray(profile?.threads)) continue;
-                const threads = profile.threads.slice(0, MAX_THREADS_PER_SESSION)
+                const threads = profile.threads.slice(0, MAX_TRACKED_THREADS)
                     .map((thread) => this._normalizePersistedThread(thread))
                     .filter(Boolean);
                 if (!threads.length) continue;
@@ -894,6 +897,7 @@ export class AgentHost {
         }
         return {
             id: value.id,
+            ...subagentFields(value),
             delegated: value.delegated === true,
             mode,
             model: typeof value.model === 'string' ? value.model.slice(0, 160) : null,
@@ -908,6 +912,7 @@ export class AgentHost {
     _serializeThread(thread) {
         return {
             id: thread.id,
+            ...subagentFields(thread),
             delegated: thread.delegated === true,
             mode: thread.mode,
             model: thread.model || null,
@@ -926,7 +931,7 @@ export class AgentHost {
             .filter(Boolean)
             .map((thread) => this._serializeThread(thread))
             .concat(Array.isArray(session.deferredThreads) ? session.deferredThreads : [])
-            .slice(0, MAX_THREADS_PER_SESSION);
+            .slice(0, MAX_TRACKED_THREADS);
         if (!threads.length) {
             this.persistedProfiles.delete(session.ownerPublicKey);
             return;
@@ -973,7 +978,7 @@ export class AgentHost {
 
         const adapter = await this._getAdapter();
         let prunedMissingThread = false;
-        for (const saved of profile.threads.slice(0, MAX_THREADS_PER_SESSION)) {
+        for (const saved of profile.threads.slice(0, MAX_TRACKED_THREADS)) {
             const mode = saved.mode === 'repo' ? 'repo' : 'module';
             if (mode === 'repo' && !this.repoDir) {
                 session.deferredThreads.push(saved);
@@ -983,7 +988,7 @@ export class AgentHost {
             const attachmentRoot = this._ensureWorkspace(session);
             const runtimeWorkspaceRoots = [...new Set([cwd, attachmentRoot])];
             try {
-                const resumed = await adapter.resumeThread({
+                const resumed = saved.parentThreadId ? { threadId: saved.id, model: saved.model } : await adapter.resumeThread({
                     threadId: saved.id,
                     cwd,
                     model: saved.model,
@@ -993,6 +998,7 @@ export class AgentHost {
                 const events = Array.isArray(saved.events) ? saved.events : [];
                 const thread = {
                     id: resumed.threadId || saved.id,
+                    ...subagentFields(saved),
                     delegated: saved.delegated === true,
                     sessionId: session.id,
                     mode,
@@ -1028,6 +1034,18 @@ export class AgentHost {
                     `[AI Dev] Could not resume thread ${saved.id}: ${error.message}`
                 );
             }
+        }
+        for (const id of session.threads) {
+            const child = this.threads.get(id);
+            if (!child?.parentThreadId) continue;
+            const parent = this.threads.get(child.parentThreadId);
+            if (!parent || parent.sessionId !== session.id) {
+                const saved = profile.threads.find(thread => thread.id === id);
+                if (saved) session.deferredThreads.push(saved);
+                session.threads.delete(id); this.threads.delete(id);
+                continue;
+            }
+            void this._watchSubagent(child);
         }
         if (prunedMissingThread) {
             this._syncSessionThreadState(session);
@@ -1335,15 +1353,7 @@ export class AgentHost {
                 limitRanges: AI_DEV_LIMIT_RANGES,
                 threads: [...session.threads].map((id) => {
                     const thread = this.threads.get(id);
-                    return thread ? {
-                        threadId: thread.id,
-                        delegated: thread.delegated === true,
-                        mode: thread.mode,
-                        model: thread.model,
-                        effort: thread.effort,
-                        serviceTier: thread.serviceTier || 'default',
-                        activeTurnId: thread.activeTurnId
-                    } : null;
+                    return thread ? threadSummary(thread) : null;
                 }).filter(Boolean)
             }
         });
@@ -1718,7 +1728,7 @@ export class AgentHost {
     }
 
     async _startThread(session, payload, controllerSocket = null) {
-        if (session.threads.size + (session.pendingThreadStarts || 0) >= MAX_THREADS_PER_SESSION) {
+        if ([...session.threads].filter(id => !this.threads.get(id)?.parentThreadId).length + (session.pendingThreadStarts || 0) >= MAX_THREADS_PER_SESSION) {
             throw new Error('Close an AI Dev thread before starting another');
         }
         session.pendingThreadStarts = (session.pendingThreadStarts || 0) + 1;
@@ -1816,6 +1826,9 @@ export class AgentHost {
 
     async _closeThread(session, payload) {
         const thread = this._ownedThread(session, payload.threadId);
+        for (const id of [...session.threads]) {
+            if (this.threads.get(id)?.parentThreadId === thread.id) await this._closeThread(session, { threadId: id });
+        }
         this._clearTurnTimeout(thread);
         if (thread.activeTurnId) {
             const adapter = await this._getAdapter();
@@ -1993,10 +2006,21 @@ export class AgentHost {
 
     async _interruptTurn(session, payload) {
         const thread = this._ownedThread(session, payload.threadId);
+        let stoppedChild = false;
+        for (const id of session.threads) {
+            const child = this.threads.get(id);
+            if (child?.parentThreadId === thread.id) {
+                await this._interruptTurn(session, { threadId: id }).then(() => { stoppedChild = true; }).catch(error => {
+                    if (!/No active turn/.test(error.message)) throw error;
+                });
+            }
+        }
         const turnId = payload.turnId || thread.activeTurnId;
+        if (!turnId && stoppedChild) return { interrupted: true };
         if (!turnId) throw new Error('No active turn to stop');
         this._clearTurnTimeout(thread);
         this._clearThreadSpaceTools(thread.id, 'The user stopped the Codex turn');
+        this._clearThreadApprovals(thread.id, 'cancel');
         const adapter = await this._getAdapter();
         return await adapter.interruptTurn(thread.id, turnId);
     }
@@ -2013,7 +2037,7 @@ export class AgentHost {
                 turnId,
                 reason: `Turn stopped after the configured ${minutes} minute limit`
             });
-            void this.adapter?.interruptTurn?.(thread.id, turnId).catch((error) => {
+            void this._interruptTurn(this.sessions.get(thread.sessionId), { threadId: thread.id, turnId }).catch((error) => {
                 this._appendEvent(thread, {
                     kind: 'turn-completed',
                     turnId,
@@ -2527,6 +2551,7 @@ export class AgentHost {
     }
 
     _onAdapterNotification({ method, params }) {
+        this._observeSubagents(method, params);
         if (method.startsWith('account/')) {
             for (const session of this.sessions.values()) void this._pushStatus(session);
             return;
@@ -2535,7 +2560,11 @@ export class AgentHost {
         if (!event?.threadId) return;
         const thread = this.threads.get(event.threadId);
         if (!thread) return;
-        if (event.kind === 'turn-started' && event.turnId) thread.activeTurnId = event.turnId;
+        if (event.kind === 'turn-started' && event.turnId) {
+            thread.activeTurnId = event.turnId;
+            thread.lastTurnId = event.turnId;
+            if (thread.parentThreadId) this._scheduleTurnTimeout(thread, event.turnId, this.sessions.get(thread.sessionId)?.limits);
+        }
         if (event.kind === 'turn-completed' && (!event.turnId || thread.activeTurnId === event.turnId)) {
             this._clearTurnTimeout(thread);
             thread.activeTurnId = null;
@@ -2552,6 +2581,11 @@ export class AgentHost {
             } else if (thread.turnStarting) {
                 thread.completedUnknownTurnWhileStarting = true;
             }
+        }
+        if (thread.parentThreadId) {
+            if (event.kind === 'turn-started') thread.agentStatus = 'running';
+            if (event.kind === 'turn-completed') thread.agentStatus = event.error ? 'errored' : event.status === 'interrupted' ? 'interrupted' : 'completed';
+            this._publishSubagent(thread);
         }
         this._appendEvent(thread, event);
     }
@@ -2571,7 +2605,7 @@ export class AgentHost {
         const threadId = request.params?.threadId;
         const thread = this.threads.get(threadId);
         const session = thread && this.sessions.get(thread.sessionId);
-        if (!thread || !session || thread.delegation?.closed) {
+        if (!thread || !session || this._rootThread(thread).delegation?.closed) {
             this._denyUpstreamRequest(request);
             return;
         }
@@ -2696,8 +2730,9 @@ export class AgentHost {
             });
             return;
         }
-        const controllerSocket = thread.controllerSocket;
-        if (thread.delegation?.closed || !controllerSocket || controllerSocket.readyState !== 1 ||
+        const authority = this._rootThread(thread);
+        const controllerSocket = authority.controllerSocket;
+        if (authority.delegation?.closed || !controllerSocket || controllerSocket.readyState !== 1 ||
             controllerSocket.aiSession !== session || !session.sockets.has(controllerSocket)) {
             this._respondSpaceToolUpstream(request.id, false, {
                 error: 'Open the owning DEV window before asking Codex to act in Grid'
@@ -2705,7 +2740,8 @@ export class AgentHost {
             return;
         }
         const turnId = request.params?.turnId || thread.activeTurnId || 'unknown';
-        const used = thread.spaceToolCallsByTurn?.get(turnId) || 0;
+        const budgetTurnId = authority.activeTurnId || authority.lastTurnId || turnId;
+        const used = authority.spaceToolCallsByTurn?.get(budgetTurnId) || 0;
         const maxActions = normalizeAiDevLimits(session.limits).maxSpaceActionsPerTurn;
         const cost = tool === 'grid_create_batch' && Array.isArray(args.objects) ? Math.max(1, args.objects.length) : 1;
         if (used + cost > maxActions) {
@@ -2714,8 +2750,8 @@ export class AgentHost {
             });
             return;
         }
-        if (!thread.spaceToolCallsByTurn) thread.spaceToolCallsByTurn = new Map();
-        thread.spaceToolCallsByTurn.set(turnId, used + cost);
+        if (!authority.spaceToolCallsByTurn) authority.spaceToolCallsByTurn = new Map();
+        authority.spaceToolCallsByTurn.set(budgetTurnId, used + cost);
 
         const publicId = crypto.randomUUID();
         const pending = {
@@ -3031,6 +3067,8 @@ export class AgentHost {
         await this.adapter?.stop?.();
     }
 }
+
+Object.assign(AgentHost.prototype, subagentHostMethods);
 
 export function createAgentHost(options) {
     const host = new AgentHost(options);

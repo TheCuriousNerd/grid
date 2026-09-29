@@ -70,6 +70,23 @@ enabled only for models that advertise a priority tier. Its tooltip includes the
 provider's speed/usage description. Turning Fast off explicitly requests standard
 speed. These controls require the updated AI Dev server as well as its client.
 
+The window and avatar label default to **AI Dev**. Set **Options → Bot name**
+to use a custom profile-wide name, or save an empty name to restore the default.
+The name survives module and application reloads and applies to either the capsule
+or a selected VRM.
+
+Codex can delegate independent work to native sub-agents and coordinate their
+results. A conversation with children gains a **Sub-agents** view; conversations
+without children keep that tab hidden. Each child has a selectable tab with its
+status, task when available, model, messages, and activity. Nested agents stay under the original
+conversation. Completed tabs remain available for review. **Stop agent** interrupts
+that child and its descendants; the main chat's Stop interrupts the conversation's
+active agent tree. Approvals still appear in Grid and identify the requesting agent.
+Sub-agents inherit the parent's sandbox and owning Grid window, share its world-action
+budget, and stop on delegation revocation or disconnection. Grid retains up to 24
+children per conversation; Codex is configured for up to six concurrent agents.
+This requires the updated server, not just a client module reload.
+
 Drop files from the space, Inventory, or your computer anywhere on the DEV
 window, or use **+ (Attach files)** beside the composer for computer files. Grid reads
 internal drops with copy semantics, so the source entity or Inventory item

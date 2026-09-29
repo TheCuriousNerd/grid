@@ -265,6 +265,7 @@ test('AI Dev factory reset clears its client cache after the server confirms pro
                 }
             }
         },
+        agentName: 'Aster', views: new Set(),
         socket: { close() { closed += 1; } },
         threads: new Map([['thread-1', {}]]),
         events: new Map([['thread-1', [{}]]]),
@@ -299,6 +300,7 @@ test('AI Dev factory reset clears its client cache after the server confirms pro
     assert.equal(instance.currentThreadId, null);
     assert.equal(instance.busy, false);
     assert.equal(closed, 1);
+    assert.equal(instance.agentName, '');
 });
 
 test('AI Dev embodiment components link an interact trigger to the custom launcher', () => {
@@ -667,7 +669,7 @@ test('AI Dev managed windows request private 3D placement and dispose their view
     });
     const options = instance._buildWindowOptions({});
     assert.equal(options.privatePlacement, true);
-    assert.equal(options.title, 'Codex');
+    assert.equal(options.title, 'AI Dev');
     options.onDispose();
     await new Promise((resolve) => setImmediate(resolve));
     assert.equal(disposedView.root, options.content);

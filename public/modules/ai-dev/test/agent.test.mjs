@@ -212,6 +212,8 @@ test('Codex adapter uses a process-local restricted-read permission profile', as
     assert.deepEqual(codexAppServerArgs(), [
         '-c', AI_DEV_PERMISSION_CONFIG,
         '-c', AI_DEV_DEFAULT_PERMISSION_CONFIG,
+        '-c', 'features.multi_agent=true',
+        '-c', 'agents.max_threads=6',
         '-c', 'mcp_servers.grid-dev={command="node",enabled=false}',
         'app-server', '--stdio'
     ]);

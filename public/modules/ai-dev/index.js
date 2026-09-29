@@ -12,7 +12,7 @@
 export const manifest = {
     id: 'ext.ai-dev',
     name: 'AI Dev',
-    version: '0.12.0',
+    version: '0.13.0',
     description: 'Private Codex presence, workspace review, and development inside Grid',
     dataLifecycle: true,
     dependencies: [
@@ -347,6 +347,10 @@ export function ensureAiDevEmbodimentComponents(entity, createId = createCompone
     return changed;
 }
 
+export function normalizeAgentName(value) {
+    return typeof value === 'string' ? value.replace(/[\u0000-\u001f\u007f]/g, '').trim().slice(0, 48) : '';
+}
+
 export function createAiDevEmbodimentComponents(createId = createComponentId) {
     const entity = {
         data: {
@@ -356,7 +360,7 @@ export function createAiDevEmbodimentComponents(createId = createComponentId) {
                 version: 1,
                 enabled: true,
                 properties: {
-                    text: 'Codex',
+                    text: 'AI Dev',
                     fontSize: 92,
                     color: '#dffbff',
                     backgroundColor: '#07131c',
@@ -838,6 +842,13 @@ export function projectTranscriptEvents(events = []) {
             });
             continue;
         }
+        if (event.kind === 'item-completed' && event.item?.type === 'agentMessage' && event.item.id && event.item.text) {
+            const key = `${event.threadId || ''}:${event.turnId || ''}:${event.item.id || 'message'}`;
+            let item = assistantItems.get(key);
+            if (!item) { item = { type: 'message', role: 'assistant', text: '', event }; assistantItems.set(key, item); items.push(item); }
+            item.text = event.item.text;
+            continue;
+        }
         if (event.kind === 'assistant-delta') {
             const key = `${event.threadId || ''}:${event.turnId || ''}:${event.itemId || 'message'}`;
             let item = assistantItems.get(key);
@@ -1118,6 +1129,7 @@ const aiDev = {
         this.limitsRevision = 0;
         this.embodimentId = ctx.previousState?.embodimentId || null;
         this.avatar = normalizeAiDevAvatar(grid.storage?.get?.(AVATAR_DATA_KEY, null));
+        this.agentName = normalizeAgentName(grid.storage?.get?.('agentName', ''));
         this.avatarLoading = false;
         this.avatarError = '';
         this.avatarOperation = 0;
@@ -1287,6 +1299,8 @@ const aiDev = {
     async onClearData() {
         const result = await this._request('data/clear');
         this._clearClientData();
+        this.agentName = '';
+        for (const view of this.views) if (view.agentName) view.agentName.value = '';
         this.avatarOperation++;
         this.avatarLoading = false;
         this.avatar = null;
@@ -1387,7 +1401,7 @@ const aiDev = {
     _buildWindowOptions(params = {}) {
         const view = this._buildView(params.initialMode || 'module');
         return {
-            title: 'Codex',
+            title: this._agentDisplayName(),
             content: view.root,
             width: 720,
             height: 620,
@@ -1439,6 +1453,12 @@ const aiDev = {
             'display:flex;flex-direction:column;gap:8px;padding:10px;border:1px solid #3a4052;border-radius:9px;' +
             'background:#171b27;box-shadow:0 10px 30px #0009;'
         );
+        const agentName = makeElement('input', '', 'width:100%;box-sizing:border-box;background:#202436;color:#eef;border:1px solid #3b4054;border-radius:6px;padding:6px;');
+        agentName.placeholder = 'AI Dev';
+        agentName.maxLength = 48;
+        agentName.value = this.agentName || '';
+        agentName.setAttribute('aria-label', 'Bot name');
+        const saveAgentName = button('Save name', 'Use this name for the window and avatar; leave blank for AI Dev');
         const mode = makeElement('select', '', 'width:100%;background:#202436;color:#eef;border:1px solid #3b4054;border-radius:6px;padding:6px;');
         mode.append(new Option('Sandbox', 'module'), new Option('Grid repository', 'repo'));
         mode.value = initialMode === 'repo' ? 'repo' : 'module';
@@ -1515,6 +1535,7 @@ const aiDev = {
         const avatarHelp = makeElement('div', '', 'font-size:11px;color:#9fa8bf;');
         avatarHelp.textContent = 'Saved for this profile, with a copy in Inventory. The avatar appears wherever DEV appears in your spaces. VRM 0.x or 1.0, up to 64 MiB.';
         settingsPanel.append(
+            optionRow('Bot name', agentName), saveAgentName,
             avatarHeading, avatarStatus, avatarChoose, avatarReset, avatarWave,
             optionRow('Animation', avatarAnimation), avatarPreview, avatarAutomatic, avatarPreviewStatus, avatarInput, avatarHelp,
             optionRow('Workspace', mode),
@@ -1542,6 +1563,11 @@ const aiDev = {
         tabList.setAttribute('aria-label', 'AI Dev views');
         const chatTab = button('Chat');
         const workspaceTab = button('Workspace');
+        const subagentsTab = button('Sub-agents');
+        subagentsTab.hidden = true;
+        subagentsTab.setAttribute('role', 'tab');
+        subagentsTab.id = `${tabSuffix}-subagents-tab`;
+        subagentsTab.setAttribute('aria-controls', `${tabSuffix}-chat-panel`);
         chatTab.id = `${tabSuffix}-chat-tab`;
         workspaceTab.id = `${tabSuffix}-workspace-tab`;
         chatTab.setAttribute('role', 'tab');
@@ -1552,7 +1578,7 @@ const aiDev = {
         chatTab.style.borderBottomRightRadius = '0';
         workspaceTab.style.borderBottomLeftRadius = '0';
         workspaceTab.style.borderBottomRightRadius = '0';
-        tabList.append(chatTab, workspaceTab);
+        tabList.append(chatTab, workspaceTab, subagentsTab);
 
         const pairingInfo = makeElement(
             'div',
@@ -1571,6 +1597,14 @@ const aiDev = {
         const conversation = makeElement('div', '', 'display:flex;flex-direction:column;min-width:0;min-height:0;flex:1;border:1px solid #292e3d;border-radius:10px;overflow:hidden;background:#0d0f16;');
         const threadBar = makeElement('div', '', 'display:flex;align-items:center;gap:6px;flex-shrink:0;min-width:0;padding:3px 8px;border-bottom:1px solid #292e3d;background:#131620;');
         threadBar.append(threadTabs, newThread);
+        const subagentBar = makeElement('div', '', 'display:none;flex-direction:column;gap:6px;padding:8px;border-bottom:1px solid #292e3d;');
+        const subagentTabs = makeElement('div', '', 'display:flex;gap:5px;overflow-x:auto;min-width:0;scrollbar-width:thin;');
+        subagentTabs.setAttribute('role', 'tablist');
+        subagentTabs.setAttribute('aria-label', 'Sub-agents');
+        const subagentDetails = makeElement('div', '', 'font-size:11px;color:#aeb6cc;white-space:pre-wrap;overflow-wrap:anywhere;max-height:82px;overflow:auto;');
+        const subagentStop = button('Stop agent', 'Interrupt this agent and its children');
+        subagentStop.style.alignSelf = 'flex-start';
+        subagentBar.append(subagentTabs, subagentDetails, subagentStop);
         const transcript = makeElement('div', '', 'min-height:0;flex:1;overflow:auto;padding:18px 20px;background:#0d0f16;');
         transcript.id = `${tabSuffix}-transcript`;
         transcript.setAttribute('aria-label', 'Conversation history');
@@ -1617,7 +1651,7 @@ const aiDev = {
         stop.style.color = '#ffb7bf';
         promptRow.append(attach, prompt, send, stop, fileInput);
         composer.append(attachmentTray, dropHint, promptRow);
-        conversation.append(threadBar, transcriptArea, busyIndicator, composer);
+        conversation.append(threadBar, subagentBar, transcriptArea, busyIndicator, composer);
         conversation.id = `${tabSuffix}-chat-panel`;
         conversation.setAttribute('role', 'tabpanel');
         conversation.setAttribute('aria-labelledby', chatTab.id);
@@ -1808,7 +1842,7 @@ const aiDev = {
         root.append(top, tabList, pairingInfo, loginInfo, conversation, workspace, approvalPopup);
 
         const view = {
-            root, status, mode, model, effort, fast, newThread, threadTabs, threadTabNodes: new Map(), login, stop,
+            root, status, agentName, saveAgentName, mode, model, effort, fast, newThread, threadTabs, threadTabNodes: new Map(), login, stop,
             transcript, jumpBottom, transcriptStates: new Map(), transcriptRows: new Map(),
             busyIndicator, prompt, send, loginInfo, attach, fileInput, attachmentTray,
             dropHint, approvalPopup, attachments: [], uploadingFiles: 0, dismissedApprovals: new Set(),
@@ -1818,7 +1852,8 @@ const aiDev = {
             avatarStatus, avatarChoose, avatarReset, avatarWave, avatarAnimation, avatarPreview, avatarAutomatic, avatarPreviewStatus, avatarInput,
             delegationToggle, delegationHelp, delegationSetup, delegationCopy, coreImagesToggle, coreImagesHelp,
             pairingInfo, pairingLabel, pairingInput, pair,
-            chatTab, workspaceTab, conversation, workspace, activeTab: 'chat',
+            chatTab, workspaceTab, subagentsTab, subagentBar, subagentTabs, subagentDetails, subagentStop,
+            selectedSubagents: new Map(), subagentNodes: new Map(), composer, conversation, workspace, activeTab: 'chat',
             workspaceList, workspaceStatus, refreshWorkspace, resetWorkspace,
             workspaceSearch, workspaceSort, workspaceSortDirection,
             workspaceQuery: '', workspaceSortBy: 'name', workspaceSortDir: 'asc',
@@ -1828,8 +1863,19 @@ const aiDev = {
         };
         this.views.add(view);
 
+        this.ctx.addDOMListener(subagentTabs, 'wheel', (event) => scrollConversationTabs(subagentTabs, event), { passive: false });
         this.ctx.addDOMListener(threadTabs, 'wheel', (event) => scrollConversationTabs(threadTabs, event), { passive: false });
 
+        saveAgentName.onclick = () => {
+            this.agentName = normalizeAgentName(agentName.value);
+            this.grid.storage?.set?.('agentName', this.agentName);
+            for (const other of this.views) {
+                if (other.agentName) other.agentName.value = this.agentName;
+                other.transcriptRows?.clear();
+            }
+            this._setEmbodimentBusy(this.busy);
+        };
+        agentName.onkeydown = event => { if (event.key === 'Enter') { event.preventDefault(); saveAgentName.click(); } };
         avatarChoose.onclick = () => avatarInput.click();
         avatarInput.onchange = () => {
             const file = avatarInput.files?.[0];
@@ -1903,6 +1949,11 @@ const aiDev = {
         };
         chatTab.onclick = () => { this._setViewTab(view, 'chat'); this._renderTranscript(view); };
         workspaceTab.onclick = () => this._setViewTab(view, 'workspace');
+        subagentsTab.onclick = () => { this._setViewTab(view, 'subagents'); this._renderTranscript(view); };
+        subagentStop.onclick = async () => {
+            try { await this._request('turn/interrupt', { threadId: this._displayThreadId(view) }); }
+            catch (error) { this._notify(error.message); }
+        };
         refreshWorkspace.onclick = () => void this._refreshWorkspaceFiles();
         resetWorkspace.onclick = () => void this._resetWorkspace();
         workspaceSearch.oninput = () => {
@@ -2207,7 +2258,7 @@ const aiDev = {
             this.threads.clear();
             for (const summary of message.payload?.threads || []) {
                 this.threads.set(summary.threadId, summary);
-                if (!this.currentThreadId) this.currentThreadId = summary.threadId;
+                if (!this.currentThreadId && !summary.parentThreadId) this.currentThreadId = summary.threadId;
             }
             this.status = { ...this.status, connected: true, message: 'Connected' };
             this.connectResolve?.(true);
@@ -2230,6 +2281,14 @@ const aiDev = {
         }
         if (message.type === 'status/updated') {
             this.status = { ...message.payload, connected: true, message: message.payload?.unavailable ? message.payload.error : 'Connected' };
+            this._renderAll();
+            return;
+        }
+        if (message.type === 'subagent/updated') {
+            const summary = message.payload;
+            if (!summary?.threadId || !summary.parentThreadId) return;
+            this.threads.set(summary.threadId, { ...this.threads.get(summary.threadId), ...summary });
+            this._syncThreadBusy();
             this._renderAll();
             return;
         }
@@ -2259,7 +2318,7 @@ const aiDev = {
             const summary = message.payload;
             if (!summary?.threadId) return;
             this.threads.set(summary.threadId, summary);
-            if (!this.currentThreadId) this.currentThreadId = summary.threadId;
+            if (!this.currentThreadId && !summary.parentThreadId) this.currentThreadId = summary.threadId;
             this._notify('Codex delegated a task to DEV');
             this._renderAll();
             return;
@@ -2279,8 +2338,14 @@ const aiDev = {
                 (!event.turnId || thread.activeTurnId === event.turnId)) thread.activeTurnId = null;
             this._syncThreadBusy();
             if (event.kind === 'approval-requested') {
-                this.currentThreadId = event.threadId;
-                for (const view of this.views) view.dismissedApprovals.delete(event.requestId);
+                this.currentThreadId = thread?.rootThreadId || event.threadId;
+                for (const view of this.views) {
+                    view.dismissedApprovals.delete(event.requestId);
+                    if (thread?.parentThreadId) {
+                        view.selectedSubagents.set(this.currentThreadId, event.threadId);
+                        this._setViewTab(view, 'subagents');
+                    }
+                }
                 this.open();
                 this._notify('Codex needs your approval');
             }
@@ -3066,7 +3131,7 @@ const aiDev = {
 
     _renderThreadTabs(view, connected) {
         if (!view.threadTabs) return;
-        const ids = [...this.threads.keys()];
+        const ids = [...this.threads.keys()].filter(id => !this.threads.get(id)?.parentThreadId);
         if (!ids.length) ids.push('');
         for (const [id, node] of view.threadTabNodes) {
             if (!ids.includes(id)) { node.root.remove(); view.threadTabNodes.delete(id); }
@@ -3132,6 +3197,10 @@ const aiDev = {
         if (this.threads.get(threadId) !== thread || thread.activeTurnId || thread.turnStarting) return;
         try {
             await this._request('thread/close', { threadId });
+            for (const [id, child] of this.threads) {
+                if (child.rootThreadId !== threadId) continue;
+                this.threads.delete(id); this.events.delete(id); this.chatHistories?.delete(id);
+            }
             this.threads.delete(threadId);
             this.events.delete(threadId);
             this.chatHistories?.delete(threadId);
@@ -3181,7 +3250,7 @@ const aiDev = {
 
     async _stopTurn() {
         const selected = this.currentThreadId && this.threads.get(this.currentThreadId);
-        const thread = selected?.activeTurnId ? selected
+        const thread = selected && (selected.activeTurnId || this._subagents(selected.threadId).some(child => child.activeTurnId)) ? selected
             : [...this.threads.values()].find((item) => item.activeTurnId);
         if (!thread) return;
         try {
@@ -3200,18 +3269,86 @@ const aiDev = {
         }
     },
 
+    _subagents(threadId = this.currentThreadId) {
+        return [...this.threads.values()].filter(thread => thread.parentThreadId && thread.rootThreadId === threadId);
+    },
+
+    _displayThreadId(view) {
+        return view.activeTab === 'subagents' ? view.selectedSubagents?.get(this.currentThreadId) : this.currentThreadId;
+    },
+
     _setViewTab(view, tab) {
         if (!view) return;
-        view.activeTab = tab === 'workspace' ? 'workspace' : 'chat';
+        const children = this._subagents();
+        view.activeTab = tab === 'workspace' ? 'workspace' : tab === 'subagents' && children.length ? 'subagents' : 'chat';
         const workspaceActive = view.activeTab === 'workspace';
+        const agentsActive = view.activeTab === 'subagents';
         view.conversation.style.display = workspaceActive ? 'none' : 'flex';
         view.workspace.style.display = workspaceActive ? 'flex' : 'none';
-        view.chatTab.setAttribute('aria-selected', workspaceActive ? 'false' : 'true');
-        view.workspaceTab.setAttribute('aria-selected', workspaceActive ? 'true' : 'false');
-        view.chatTab.tabIndex = workspaceActive ? -1 : 0;
-        view.workspaceTab.tabIndex = workspaceActive ? 0 : -1;
-        view.chatTab.style.background = workspaceActive ? '#171b27' : '#263149';
-        view.workspaceTab.style.background = workspaceActive ? '#263149' : '#171b27';
+        if (view.composer) view.composer.style.display = agentsActive ? 'none' : '';
+        if (view.subagentBar) view.subagentBar.style.display = agentsActive ? 'flex' : 'none';
+        if (view.subagentsTab) {
+            view.subagentsTab.hidden = !children.length;
+            const running = children.filter(child => child.activeTurnId || ['pendingInit', 'running', 'waitingApproval'].includes(child.agentStatus)).length;
+            view.subagentsTab.textContent = `Sub-agents${running ? ` · ${running} active` : children.length ? ` · ${children.length}` : ''}`;
+        }
+        for (const [kind, control] of [['chat', view.chatTab], ['workspace', view.workspaceTab], ['subagents', view.subagentsTab]]) {
+            if (!control) continue;
+            const selected = view.activeTab === kind;
+            control.setAttribute('aria-selected', String(selected));
+            control.tabIndex = selected ? 0 : -1;
+            control.style.background = selected ? '#263149' : '#171b27';
+        }
+        view.conversation.setAttribute?.('aria-labelledby', agentsActive ? view.subagentsTab?.id : view.chatTab.id);
+        if (agentsActive) this._renderSubagents(view, children);
+    },
+
+    _renderSubagents(view, children = this._subagents()) {
+        let selected = view.selectedSubagents.get(this.currentThreadId);
+        if (!children.some(child => child.threadId === selected)) {
+            selected = children[0]?.threadId;
+            view.selectedSubagents.set(this.currentThreadId, selected);
+        }
+        const ids = new Set(children.map(child => child.threadId));
+        for (const [id, node] of view.subagentNodes) {
+            if (!ids.has(id)) { node.remove(); view.subagentNodes.delete(id); }
+        }
+        for (const child of children) {
+            let node = view.subagentNodes.get(child.threadId);
+            if (!node) {
+                node = button('');
+                node.setAttribute('role', 'tab');
+                node.setAttribute('aria-controls', view.transcript.id);
+                node.style.cssText += ';flex-shrink:0;max-width:220px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;';
+                node.onclick = () => {
+                    view.selectedSubagents.set(this.currentThreadId, child.threadId);
+                    this._renderSubagents(view); this._renderTranscript(view);
+                };
+                node.onkeydown = event => {
+                    const tabs = [...view.subagentNodes.values()];
+                    const index = tabs.indexOf(node);
+                    const next = event.key === 'ArrowRight' ? tabs[(index + 1) % tabs.length]
+                        : event.key === 'ArrowLeft' ? tabs[(index - 1 + tabs.length) % tabs.length] : null;
+                    if (next) { event.preventDefault(); event.stopPropagation(); next.click(); next.focus(); }
+                };
+                view.subagentNodes.set(child.threadId, node);
+                view.subagentTabs.append(node);
+            }
+            const active = child.threadId === selected;
+            node.textContent = `${child.activeTurnId ? '● ' : ''}${child.agentName || 'Agent'}`;
+            node.title = `${child.agentName || 'Agent'} · ${child.agentStatus || 'pending'}`;
+            node.setAttribute('aria-selected', String(active));
+            node.tabIndex = active ? 0 : -1;
+            node.style.background = active ? '#263149' : '#171b27';
+        }
+        const child = this.threads.get(selected);
+        const parent = this.threads.get(child?.parentThreadId);
+        const status = { pendingInit: 'Starting', running: 'Working', waitingApproval: 'Approval needed', completed: 'Completed', interrupted: 'Stopped', errored: 'Failed', shutdown: 'Closed', notFound: 'Unavailable', unavailable: 'Updates unavailable' }[child?.agentStatus] || 'Waiting';
+        view.subagentDetails.textContent = [
+            `${status}${child?.agentRole ? ` · ${child.agentRole}` : ''}${child?.model ? ` · ${child.model}` : ''}`,
+            parent?.parentThreadId ? `Delegated by ${parent.agentName || 'Agent'}` : '', child?.agentTask || ''
+        ].filter(Boolean).join('\n');
+        setButtonEnabled(view.subagentStop, this.status.connected && !!child?.activeTurnId);
     },
 
     async _refreshWorkspaceFiles() {
@@ -4173,7 +4310,7 @@ const aiDev = {
             motion.properties.clip = clip;
             componentsChanged = true;
         }
-        const text = this.busy ? 'Codex · Working' : 'Codex';
+        const text = this.busy ? `${this._agentDisplayName()} · Working` : this._agentDisplayName();
         if (sign?.properties && sign.properties.text !== text) {
             sign.properties.text = text;
             componentsChanged = true;
@@ -4183,6 +4320,20 @@ const aiDev = {
             this.grid.modules.get('core.spaces')?.api?.commitEntityTransform?.(entity.id, { components: true });
         }
         this._renderAll();
+    },
+
+    _agentDisplayName() { return this.agentName || 'AI Dev'; },
+
+    _syncAgentName() {
+        const name = this._agentDisplayName();
+        for (const win of this.grid.modules.get('core.ui')?.windowManager?.windows || []) {
+            if (win.kind === WINDOW_KIND && win.title !== name) win.setTitle?.(name);
+        }
+        for (const view of this.views) {
+            view.prompt.placeholder = `Message ${name}…`;
+            view.prompt.setAttribute('aria-label', `Message ${name}`);
+            view.busyIndicator.textContent = `● ${name} is working…`;
+        }
     },
 
     _threadSettings() {
@@ -4244,6 +4395,7 @@ const aiDev = {
     },
 
     _renderAll() {
+        this._syncAgentName();
         for (const view of this.views) this._renderView(view);
     },
 
@@ -4546,24 +4698,25 @@ const aiDev = {
 
     _renderTranscript(view) {
         if (view.activeTab === 'workspace' || view.disposed) return;
+        const displayedThreadId = this._displayThreadId(view);
         // Each view remembers each thread independently. Keep keyed rows in the
         // DOM while streaming so selections, expanded activity and form inputs
         // survive unrelated updates.
         const element = view.transcript;
         view.transcriptStates ||= new Map();
         view.transcriptRows ||= new Map();
-        const switched = view.renderedThreadId !== this.currentThreadId;
+        const switched = view.renderedThreadId !== displayedThreadId;
         const oldState = view.transcriptStates.get(view.renderedThreadId);
         if (oldState) oldState.scrollTop = element.scrollTop;
         if (switched) view.transcriptRows.clear();
-        view.renderedThreadId = this.currentThreadId;
-        let state = view.transcriptStates.get(this.currentThreadId);
+        view.renderedThreadId = displayedThreadId;
+        let state = view.transcriptStates.get(displayedThreadId);
         if (!state) {
             state = { follow: true, scrollTop: 0, count: TRANSCRIPT_PAGE_SIZE, expanded: new Set(), start: null };
-            view.transcriptStates.set(this.currentThreadId, state);
+            view.transcriptStates.set(displayedThreadId, state);
         }
         const authenticated = this.status.authenticated === true;
-        const allItems = projectTranscriptEvents(this.events.get(this.currentThreadId) || []);
+        const allItems = projectTranscriptEvents(this.events.get(displayedThreadId) || []);
         // Once the user reveals history, keep its starting row fixed as new
         // messages arrive instead of sliding an N-item window underneath them.
         const itemKey = item => item.type === 'activity' ? `activity:${item.key}`
@@ -4591,7 +4744,7 @@ const aiDev = {
             const older = button(`Load earlier messages (${start})`, 'Load earlier messages');
             older.onclick = () => { state.count = items.length + TRANSCRIPT_PAGE_SIZE; this._renderTranscript(view); };
             appendRow(older);
-        } else if (this.chatHistories?.get(this.currentThreadId)?.truncated) {
+        } else if (this.chatHistories?.get(displayedThreadId)?.truncated) {
             rowKey = 'truncated';
             const notice = makeElement('p', '', 'color:#9aa6bc;font-size:11px;');
             notice.textContent = 'Earlier history exceeded the local storage limit. This is the retained conversation.';
@@ -4626,7 +4779,7 @@ const aiDev = {
                         : 'color:#e5eaf3;')
                 );
                 const label = makeElement('div', '', `margin-bottom:4px;color:${mine ? '#a9c9ee' : '#89d3ef'};font-size:11px;font-weight:650;`);
-                label.textContent = mine ? 'You' : 'Codex';
+                label.textContent = mine ? 'You' : (this.threads.get(view.renderedThreadId)?.agentName || this._agentDisplayName());
                 const content = makeElement('div', '', 'word-break:break-word;font:13px/1.58 system-ui;');
                 appendRichText(content, item.text);
                 bubble.append(label, content);
@@ -4810,7 +4963,7 @@ const aiDev = {
         view.status.textContent = this.status.unavailable
             ? '● unavailable'
             : connected
-                ? authenticated ? '● Codex ready' : '● sign-in needed'
+                ? authenticated ? `● ${this._agentDisplayName()} ready` : '● sign-in needed'
                 : '○ disconnected';
         view.status.style.color = this.status.unavailable
             ? '#ff8585'
@@ -4869,7 +5022,7 @@ const aiDev = {
         setButtonEnabled(view.stop, connected && this.busy);
         view.send.style.display = this.busy ? 'none' : '';
         view.stop.style.display = this.busy ? '' : 'none';
-        view.busyIndicator.style.display = this.busy ? 'flex' : 'none';
+        view.busyIndicator.style.display = this.busy && view.activeTab !== 'subagents' ? 'flex' : 'none';
         setButtonEnabled(view.newThread, connected && authenticated);
         this._renderThreadTabs(view, connected);
         view.prompt.disabled = !connected || !authenticated || this.busy;
@@ -4911,7 +5064,7 @@ const aiDev = {
             dialog.setAttribute('role', 'alertdialog');
             dialog.setAttribute('aria-modal', 'true');
             const title = makeElement('strong', '', 'display:block;margin-bottom:7px;color:#ffe0a1;font-size:15px;');
-            title.textContent = 'Codex needs approval';
+            title.textContent = `${this.threads.get(approval.threadId)?.agentName || this._agentDisplayName()} needs approval`;
             const content = makeElement('div', '', 'max-height:270px;overflow:auto;color:#f0e4cf;word-break:break-word;');
             appendRichText(content, eventText(approval));
             const actions = makeElement('div', '', 'display:flex;gap:6px;flex-wrap:wrap;margin-top:12px;');

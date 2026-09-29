@@ -28,6 +28,8 @@ function codexAppServerArgs() {
     return [
         '-c', AI_DEV_PERMISSION_CONFIG,
         '-c', AI_DEV_DEFAULT_PERMISSION_CONFIG,
+        '-c', 'features.multi_agent=true',
+        '-c', 'agents.max_threads=6',
         // A disabled entry still needs a valid transport when no grid-dev
         // server exists in the user's configuration yet.
         '-c', 'mcp_servers.grid-dev={command="node",enabled=false}',
@@ -70,6 +72,9 @@ const EMBODIED_DEV_INSTRUCTIONS =
     ' Use roughness about .85 for stone/soil/grass, .45 for wood and .12 for water.' +
     ' Natural surfaces are stationary except water. Water ripples shade a surface, not a fluid simulation;' +
     ' grass is ground cover, not individual geometry blades. Use floorboards on UV-mapped floors and wood on furniture.' +
+    ' Use sub-agents for useful independent subtasks. Give each a focused task, coordinate their work,' +
+    ' collect their results and verify the combined outcome. Grid shows their status and messages under' +
+    ' the parent conversation. Sub-agents inherit the same sandbox; never use delegation to bypass a denial.' +
     ' Save or export only when requested. Finish with what changed, what you verified, and any concrete blocker.';
 
 const VECTOR_SCHEMA = {
@@ -758,6 +763,14 @@ export class CodexAppServerAdapter extends EventEmitter {
             turnId: result?.turn?.id || result?.turnId || result?.id,
             status: result?.turn?.status || 'inProgress'
         };
+    }
+
+    async watchSubagent(threadId) {
+        // Subscribe to the native child without overriding its inherited task,
+        // model, instructions, permissions, or workspace.
+        const result = await this.request('thread/resume', { threadId, excludeTurns: true });
+        const history = await this.request('thread/turns/list', { threadId, limit: 5, sortDirection: 'desc', itemsView: 'full' });
+        return { thread: result.thread, turns: (history.data || []).slice().reverse() };
     }
 
     async interruptTurn(threadId, turnId) {
