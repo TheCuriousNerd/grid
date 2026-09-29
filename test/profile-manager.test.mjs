@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 
 import { ProfileManager, ProfileFiles } from '../src/profiles/ProfileManager.js';
+import { ProfileReloadSessionStore } from '../electron/profile-reload-session.js';
 import {
     profileFileId,
     profileScopedFile,
@@ -14,6 +15,55 @@ const TEST_KDF = {
     parallelism: 1,
     hashLength: 32
 };
+
+test('an unlocked desktop profile resumes across reload with timed unlock disabled; explicit lock revokes it', async (t) => {
+    const priorWindow = globalThis.window;
+    const store = new ProfileReloadSessionStore();
+    const url = 'http://localhost:312/index.html';
+    const bridge = {
+        arm: async (id, key) => ({ armed: store.arm(1, url, id, key) }),
+        consume: async () => store.consume(1, url),
+        revoke: async () => store.revoke(1)
+    };
+    globalThis.window = { gridDesktop: { profileReloadSession: bridge } };
+    t.after(() => { globalThis.window = priorWindow; });
+    const transport = new MemoryTransport();
+    const first = makeManager(transport);
+    await first._loadIndex();
+    const original = await first.createProfile({ name: 'Reload', password: 'reload profile password' });
+    for (let i = 0; i < 2; i++) {
+        store.navigate(1, url);
+        const next = makeManager(transport);
+        next.gate.open = () => assert.fail('a same-window reload should not open the password gate');
+        assert.equal((await next.start()).profileId, original.profileId);
+    }
+    const last = makeManager(transport);
+    store.navigate(1, url);
+    await last.start();
+    last._navigateToPicker = () => {};
+    await last.exitSession('lock');
+    store.navigate(1, url);
+    assert.equal(store.consume(1, url), null);
+});
+
+test('invalid reload credentials fall back to the normal password gate without starting a session', async (t) => {
+    const previous = globalThis.window;
+    t.after(() => { globalThis.window = previous; });
+    const transport = new MemoryTransport();
+    const manager = makeManager(transport);
+    await manager._loadIndex();
+    const profile = await manager.createProfile({ name: 'Reload', password: 'reload profile password' });
+    let revoked = false;
+    globalThis.window = { gridDesktop: { profileReloadSession: {
+        consume: async () => ({ profileId: profile.profileId, vaultKey: Buffer.alloc(32, 1).toString('base64') }),
+        revoke: async () => { revoked = true; }
+    } } };
+    const next = makeManager(transport);
+    next.gate.open = async () => 'password-gate';
+    assert.equal(await next.start(), 'password-gate');
+    assert.equal(next.session, null);
+    assert.equal(revoked, true);
+});
 
 class MemoryTransport {
     constructor() {

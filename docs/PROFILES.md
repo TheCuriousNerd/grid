@@ -134,6 +134,20 @@ platform equivalent) when the whole data directory needs protection.
 - Guest profiles cannot be exported as encrypted identity backups until they
   are upgraded with a password.
 
+### Reloading an unlocked desktop window
+
+An ordinary renderer or core-image reload resumes the profile already unlocked
+in that same desktop window, even with **Every launch** selected. Electron keeps
+the derived vault key only in process memory. A same-address reload makes it
+available once, for up to 60 seconds; the new renderer still decrypts and
+validates the vault before starting Grid. No password or reload credential is
+written to browser storage or disk.
+
+Locking, switching profiles, deleting the profile, closing the window, a failed
+navigation, a redirect, or a renderer crash cancels the handoff. A full app
+restart still follows the separate reopen-window setting below. Older desktop
+shells, browser clients, and standalone pages continue to use the password gate.
+
 ### Password-free reopen window
 
 The Electron desktop app can remember a full profile for a bounded window after

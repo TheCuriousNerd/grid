@@ -261,7 +261,7 @@ export class ProfileManager {
         // key before returning it, so any failure below falls back to the
         // ordinary password gate on the next launch too.
         if (!launch.guest && !action) {
-            const timedSession = await this._tryTimedUnlock();
+            const timedSession = await this._tryReloadSession() || await this._tryTimedUnlock();
             if (timedSession) {
                 this._clearActionFromUrl();
                 return timedSession;
@@ -566,7 +566,38 @@ export class ProfileManager {
         }
     }
 
+    async _tryReloadSession() {
+        const bridge = globalThis.window?.gridDesktop?.profileReloadSession;
+        if (!bridge?.consume) return null;
+        try {
+            const remembered = await bridge.consume();
+            if (!remembered) return null;
+            const descriptor = this.index.profiles.find(profile => profile.id === remembered.profileId);
+            if (!descriptor || descriptor.guest) return null;
+            const vault = await this.transport.load(profileFile(descriptor.id));
+            const decrypted = await this._decryptVaultWithKeyBytes(vault, base64ToBytes(remembered.vaultKey));
+            if (decrypted.payload?.identity?.publicKeyHex !== descriptor.publicKey) throw new Error('Profile identity mismatch');
+            const session = await this._activate(descriptor, decrypted.payload, decrypted.key, decrypted.runtimeIdentity);
+            await this._armTimedUnlock(decrypted.keyBytes);
+            return session;
+        } catch {
+            await bridge.revoke?.().catch(() => {});
+            this.gate.setNotice('This session could not resume. Enter your profile password.');
+            return null;
+        }
+    }
+
+    async _armReloadSession(vaultKeyBytes) {
+        if (!this.session || this.session.isGuest || !vaultKeyBytes) return;
+        const bridge = globalThis.window?.gridDesktop?.profileReloadSession;
+        if (!bridge?.arm) return;
+        this._clearActionFromUrl();
+        try { await bridge.arm(this.session.profileId, bytesToBase64(vaultKeyBytes)); }
+        catch { /* Unsupported shell or unavailable bridge: ordinary password gate. */ }
+    }
+
     async _armTimedUnlock(vaultKeyBytes) {
+        await this._armReloadSession(vaultKeyBytes);
         const bridge = globalThis.window?.gridDesktop?.timedProfileUnlock;
         if (!this.session || this.session.isGuest || !vaultKeyBytes || !bridge?.arm) return false;
         try {
@@ -609,7 +640,9 @@ export class ProfileManager {
         this.index.profiles.push(descriptor);
         this.index.lastUsedId = descriptor.id;
         await this._saveIndex();
-        return await this._activate(descriptor, payload, encrypted.key);
+        const session = await this._activate(descriptor, payload, encrypted.key);
+        await this._armReloadSession(encrypted.keyBytes);
+        return session;
     }
 
     async enterGuestProfile() {
@@ -931,6 +964,7 @@ export class ProfileManager {
         }
 
         await this.#vaultWriteQueue;
+        await globalThis.window?.gridDesktop?.profileReloadSession?.revoke?.();
         await this._revokeTimedUnlock({ disable: true });
         // Verify the storage enumeration path before shutting down a healthy
         // session. Shutdown then flushes every module-owned document; the
@@ -1011,6 +1045,7 @@ export class ProfileManager {
 
     async exitSession(action = 'switch') {
         await this.#vaultWriteQueue;
+        await globalThis.window?.gridDesktop?.profileReloadSession?.revoke?.();
         if (action === 'lock') await this._revokeTimedUnlock({ allSession: true });
         if (globalThis.window?.grid?.shutdown) {
             await globalThis.window.grid.shutdown();

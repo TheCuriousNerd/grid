@@ -1,7 +1,7 @@
 {
   "id": "ext.ai-dev",
   "name": "AI Dev",
-  "version": "0.7.0",
+  "version": "0.10.0",
   "description": "Private Codex conversation, workspace review, and embodied Grid development",
   "client": {
     "entry": "index.js"
