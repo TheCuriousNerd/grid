@@ -2123,6 +2123,14 @@ test('core image testing uses the live verifier and selection manager with revoc
     await instance._handleCoreImage({ action: 'reload' }, () => true);
     timer();
     assert.equal(reloads, 1);
+    let reloadGuard;
+    manager.reloadCore = async ({ canReload }) => { reloadGuard = canReload; };
+    await instance._handleCoreImage({ action: 'reload' }, () => true);
+    timer();
+    assert.equal(reloadGuard(), true, 'uses the graceful reload when available');
+    instance.delegation.coreImagesEnabled = false;
+    assert.equal(reloadGuard(), false, 'the graceful transition rechecks the original grant');
+    instance.delegation.coreImagesEnabled = true;
     scene.renderer.xr.isPresenting = true;
     await assert.rejects(instance._handleCoreImage({ action: 'reload' }, () => true), /XR/);
     modules.set('core.update', { manager: { getCoreImageStatus: async () => ({ replacement: true }) } });
