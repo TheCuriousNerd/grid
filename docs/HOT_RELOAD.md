@@ -90,6 +90,10 @@ module's contributions (entity types, console commands).
   by a `module:load` hook), the previous definition is restored.
 - **Failed loads are torn down**: if `onLoad` throws, everything the
   module registered up to that point is cleaned up.
+- **Reload preserves update order**: both the replacement and any rollback
+  occupy the original module's slot before load callbacks run. Reloading
+  scene/input dependencies cannot move camera motion behind local presence
+  and leave the visible avatar a frame behind its camera.
 - **Persistent disables never evaluate skipped code**: `setEnabled(id,
   false, { persist: true })` records the id under the `disabledModules`
   storage key — written *before* the runtime flip, so a failed write
