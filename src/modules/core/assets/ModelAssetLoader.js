@@ -9,6 +9,7 @@ import { STLLoader } from 'three/examples/jsm/loaders/STLLoader.js';
 import { MeshoptDecoder } from 'three/examples/jsm/libs/meshopt_decoder.module.js';
 import { clone as cloneSkeleton } from 'three/examples/jsm/utils/SkeletonUtils.js';
 import { VRMLoaderPlugin, VRMUtils } from '@pixiv/three-vrm';
+import { createVRMAvatarAnimations } from './VRMAvatarAnimations.js';
 import { resolveModelNodePath } from './ModelGraph.js';
 import {
     disposeGaussianSplatModels,
@@ -366,13 +367,57 @@ export function prepareModelGLTF(gltf) {
     if (!scene?.isObject3D) throw new Error('The glTF asset did not contain a scene');
 
     const vrm = gltf?.userData?.vrm;
+    let avatarClips = [];
     if (vrm && !scene[MODEL_ASSET_RUNTIME]) {
+        VRMUtils.removeUnnecessaryVertices(scene);
+        VRMUtils.combineSkeletons(scene);
+        // Combining morphs rewrites their indices. Preserve authored glTF
+        // animation bindings when the file already includes clips.
+        if (!gltf.animations?.length) VRMUtils.combineMorphs(vrm);
         // VRM 0.x faces the opposite direction from VRM 1.0. Normalize once at
         // import so both generations have the same local facing in Grid.
         VRMUtils.rotateVRM0(vrm);
+        avatarClips = createVRMAvatarAnimations(vrm);
         let disposed = false;
+        let pose = 'authored';
+        let authoredPose = null;
         const runtime = {
             type: 'vrm',
+            setPose(nextPose) {
+                if (disposed || !vrm.humanoid || !['authored', 'relaxed'].includes(nextPose)) return false;
+                if (nextPose === pose) return true;
+                if (nextPose === 'relaxed') {
+                    authoredPose = {
+                        normalized: vrm.humanoid.getNormalizedPose(),
+                        raw: vrm.humanoid.getRawPose()
+                    };
+                    const rotation = (x, y, z) => new THREE.Quaternion()
+                        .setFromEuler(new THREE.Euler(x, y, z)).toArray();
+                    vrm.humanoid.setNormalizedPose({
+                        leftUpperArm: { rotation: rotation(0, 0, -1.12) },
+                        rightUpperArm: { rotation: rotation(0, 0, 1.12) },
+                        leftLowerArm: { rotation: rotation(0, -0.08, -0.06) },
+                        rightLowerArm: { rotation: rotation(0, 0.08, 0.06) }
+                    });
+                    // Transfer once. Keep per-frame raw-bone animation ownership
+                    // with Grid's AnimationMixer rather than resetting it.
+                    const autoUpdate = vrm.humanoid.autoUpdateHumanBones;
+                    try {
+                        vrm.humanoid.autoUpdateHumanBones = true;
+                        vrm.humanoid.update();
+                    } finally {
+                        vrm.humanoid.autoUpdateHumanBones = autoUpdate;
+                    }
+                } else if (authoredPose) {
+                    vrm.humanoid.setNormalizedPose(authoredPose.normalized);
+                    vrm.humanoid.setRawPose(authoredPose.raw);
+                    authoredPose = null;
+                }
+                pose = nextPose;
+                vrm.update(0);
+                scene.updateMatrixWorld(true);
+                return true;
+            },
             update(deltaTime) {
                 if (disposed) return false;
                 const numeric = Number(deltaTime);
@@ -395,7 +440,8 @@ export function prepareModelGLTF(gltf) {
     // GLTFLoader returns animation clips beside the scene. Preserve them on
     // the Object3D root so file entities, components, and model tools expose
     // the same animation source.
-    scene.animations = Array.isArray(gltf.animations) ? gltf.animations : [];
+    scene.animations = [...(Array.isArray(gltf.animations) ? gltf.animations : []),
+        ...(avatarClips.length ? avatarClips : scene.animations?.filter(clip => clip.name.startsWith('Grid Avatar / ')) || [])];
     markGltfMaterialConvention(scene);
     return scene;
 }
@@ -406,6 +452,11 @@ export function hasModelAssetRuntime(model) {
 
 export function updateModelAssetRuntime(model, deltaTime) {
     return model?.[MODEL_ASSET_RUNTIME]?.update?.(deltaTime) === true;
+}
+
+// Optional presentation for a humanoid avatar; ordinary models remain unchanged.
+export function setModelAssetPose(model, pose = 'authored') {
+    return model?.[MODEL_ASSET_RUNTIME]?.setPose?.(pose) === true;
 }
 
 function disposeModelAssetRuntime(model) {

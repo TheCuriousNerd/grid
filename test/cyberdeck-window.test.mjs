@@ -3488,6 +3488,7 @@ test('a motion tick merges onto stored appearance instead of replacing it', () =
     manager._handlePresenceUpdate({
         publicKey: PEER_KEY, userId: 'peer', name: 'Peer', color: '#336699',
         avatarDisc: { style: 'signature', markerAlpha: 40 },
+        avatarNameLabel: { placement: 'below', distance: 0.35 },
         bio: 'about me', activity: { context: 'plaza' },
         position: { x: 0, y: 0.3, z: 0 }
     }, 'peer-1');
@@ -3511,6 +3512,7 @@ test('a motion tick merges onto stored appearance instead of replacing it', () =
     assert.equal(stored.color, '#336699');
     assert.equal(stored.avatarDisc.style, 'signature');
     assert.equal(stored.avatarDisc.markerAlpha, 40);
+    assert.deepEqual(stored.avatarNameLabel, { placement: 'below', distance: 0.35 });
     assert.equal(stored.bio, 'about me');
     assert.deepEqual(stored.activity, { context: 'plaza' });
     assert.equal(stored.position.x, 20, 'while motion still advances');
@@ -6574,4 +6576,47 @@ test('presence broadcasts omit layer catalogs, including state restored by hot r
     assert.equal(sent.length, 2);
     for (const payload of sent) assert.equal(Object.hasOwn(payload, 'layers'), false);
     assert.equal(Object.hasOwn(manager.localPresence, 'layers'), false);
+});
+
+
+test('name placement defaults above and updates without rebuilding the avatar', async (t) => {
+    const harness = createHarness(t);
+    const avatar = new AvatarEntity('name-test', 'core:avatar', { name: 'Alex' }, { modules: { get: () => null } });
+    await avatar.onCreate();
+    const original = avatar.nameLabel;
+    assert.equal(original.visible, true);
+    assert.ok(original.position.y > avatar.discGroup.position.y);
+    avatar.setPresence({ avatarNameLabel: { placement: 'below', distance: 0.4 } });
+    assert.equal(avatar.nameLabel, original);
+    assert.ok(original.position.y < avatar.discGroup.position.y - 0.4);
+    avatar.setPresence({ avatarNameLabel: { placement: 'hidden', distance: 0.4 } });
+    assert.equal(original.visible, false);
+    avatar.setPresence({ avatarNameLabel: { placement: 'above', distance: Infinity } });
+    assert.equal(original.visible, true);
+    assert.deepEqual(avatar.data.avatarNameLabel, { placement: 'above', distance: 0.15 });
+    avatar.onDestroy?.();
+});
+
+test('player name controls save placement and bounded gap and preview hidden labels', t => {
+    const harness = createHarness(t);
+    const commits = [];
+    harness.cyberdeck._commit = value => commits.push(value);
+    const pane = harness.document.createElement('div');
+    harness.cyberdeck._renderAvatarPane(pane, { isSelf: true, name: 'Alex', profile: { name: 'Alex' } });
+    const placement = pane.querySelector('[aria-label="Player name placement"]');
+    const gap = pane.querySelector('[aria-label="Player name gap in meters"]');
+    assert.equal(placement.value, 'above');
+    placement.value = 'below';
+    gap.value = '0.45';
+    placement.onchange();
+    assert.deepEqual(commits.at(-1), { avatarNameLabel: { placement: 'below', distance: 0.45 } });
+    placement.value = 'hidden';
+    placement.onchange();
+    assert.equal(gap.disabled, true);
+    assert.equal(pane.querySelector('.cyb-avatar-stage-name').hidden, true);
+    placement.value = 'above';
+    gap.value = '99';
+    placement.onchange();
+    assert.equal(gap.value, '2');
+    assert.equal(pane.querySelector('.cyb-avatar-stage-name').style.order, '-1');
 });

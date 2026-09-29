@@ -44,7 +44,7 @@
         "test:remote": "GRID_DISABLE_P2P=true node --test test/remote-access.test.mjs",
         "test:standalone": "GRID_DISABLE_P2P=true node --test test/local-grid-store.test.mjs test/local-profile-transport.test.mjs test/standalone-mode.test.mjs",
         "test:camera": "node --test test/camera-fov.test.mjs test/third-person-camera.test.mjs test/flatland-camera.test.mjs",
-        "test:profiles": "node --test test/profile-manager.test.mjs test/profile-gate.test.mjs test/timed-profile-unlock.test.mjs test/launch-options.test.mjs test/signed-chat.test.mjs test/party-manager.test.mjs",
+        "test:profiles": "node --test test/profile-manager.test.mjs test/profile-gate.test.mjs test/timed-profile-unlock.test.mjs test/profile-reload-session.test.mjs test/launch-options.test.mjs test/signed-chat.test.mjs test/party-manager.test.mjs",
         "test:users": "node --test test/known-peers.test.mjs test/user-settings.test.mjs test/friends-window.test.mjs",
         "test:prefabs": "node --test test/object-templates.test.mjs",
         "test:templates": "node --test test/object-templates.test.mjs",

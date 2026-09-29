@@ -1159,6 +1159,18 @@ export class ComponentRuntimeManager {
     }
 
     _createRuntime(record) {
+        if (this._destroyed || record.destroyed) return;
+        if (record.component.enabled === false) {
+            record.status = { state: 'disabled', message: '' };
+            return;
+        }
+        // Dependency, asset and behavior refreshes also enter here directly.
+        // Recheck scope at creation so retained layers cannot claim global
+        // lighting/sky state while bypassing normal target reconciliation.
+        if (!this._recordShouldRun(record)) {
+            record.status = { state: 'paused', message: this._pausedRuntimeMessage(record) };
+            return;
+        }
         const factory = record.definition?.createRuntime;
         if (typeof factory !== 'function') {
             record.status = { state: 'ready', message: '' };

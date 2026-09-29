@@ -12,22 +12,28 @@
 export const manifest = {
     id: 'ext.ai-dev',
     name: 'AI Dev',
-    version: '0.7.0',
+    version: '0.16.0',
     description: 'Private Codex presence, workspace review, and development inside Grid',
     dataLifecycle: true,
     dependencies: [
         'core.console', 'core.ui', 'core.entities', 'core.scene',
         'core.spaces', 'core.files', 'core.storage', 'core.users', 'core.crypto',
-        'core.components', 'core.inventory'
+        'core.components', 'core.inventory', 'core.assets'
     ]
 };
 
 const WINDOW_KIND = 'ai-dev-agent';
+const LAUNCHER_WIDGET = 'ext.ai-dev:launcher';
 export const AI_DEV_LAUNCHER_COMPONENT_TYPE = 'ext.ai-dev:launcher';
 const AI_DEV_LAUNCHER_ACTION = 'open-window';
 const AI_DEV_LAUNCHER_PROMPT = 'Open DEV window';
 const SESSION_DATA_KEY = 'capabilitySession';
 const LIMITS_DATA_KEY = 'limits';
+const AVATAR_DATA_KEY = 'avatar';
+const AVATAR_IDLE_CLIP = 'Grid Avatar / Idle';
+const AVATAR_THINKING_CLIP = 'Grid Avatar / Thinking';
+const AVATAR_WAVE_CLIP = 'Grid Avatar / Wave';
+export const MAX_AVATAR_BYTES = 64 * 1024 * 1024;
 const LEGACY_SESSION_STORAGE_KEY = 'aiDevCapabilitySession:v1';
 const LEGACY_LIMITS_STORAGE_KEY = 'aiDevLimits:v1';
 const TRANSCRIPT_PAGE_SIZE = 80;
@@ -37,7 +43,7 @@ export const MAX_WORKSPACE_CACHE_BYTES = 32 * 1024 * 1024;
 export const AI_DEV_WORKSPACE_FILE_MIME = 'application/x-grid-ai-dev-workspace-file';
 export const AI_DEV_INVENTORY_FILE_MIME = 'application/x-grid-inventory';
 export const AI_DEV_LOCAL_FILE_MIME = 'application/x-grid-local-file';
-const ALLOWED_EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'];
+const ALLOWED_EFFORTS = ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'];
 const SPACE_PRIMITIVES = new Set([
     'cube', 'sphere', 'pyramid', 'cylinder', 'plane', 'capsule', 'torus'
 ]);
@@ -180,6 +186,42 @@ function createComponentId() {
         || `ai-dev-${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
 }
 
+export function normalizeAiDevAvatar(value) {
+    if (!value || typeof value !== 'object' || !/^[a-f0-9]{64}$/.test(value.hash)
+        || typeof value.name !== 'string' || value.name.length > 240 || !/\.vrm$/i.test(value.name)
+        || !Number.isSafeInteger(value.size) || value.size <= 0 || value.size > MAX_AVATAR_BYTES) return null;
+    return { hash: value.hash, name: value.name, size: value.size, mimeType: 'model/gltf-binary' };
+}
+
+// Check before the loader can resolve glTF resources: avatars must be local,
+// self-contained VRM files, not a renamed model or a manifest of remote URLs.
+export async function validateAiDevAvatarFile(file) {
+    if (!file || !/\.vrm$/i.test(file.name || '')) throw new Error('Choose a .vrm avatar file');
+    if (file.size < 20 || file.size > MAX_AVATAR_BYTES) throw new Error('Choose a VRM file no larger than 64 MiB');
+    const header = new DataView(await file.slice(0, 20).arrayBuffer());
+    const jsonLength = header.getUint32(12, true);
+    if (header.getUint32(0, true) !== 0x46546c67 || header.getUint32(4, true) !== 2
+        || header.getUint32(8, true) !== file.size || header.getUint32(16, true) !== 0x4e4f534a
+        || jsonLength > 8 * 1024 * 1024 || jsonLength + 20 > file.size) throw new Error('This is not a valid VRM binary');
+    let document;
+    try { document = JSON.parse(await file.slice(20, 20 + jsonLength).text()); }
+    catch { throw new Error('This VRM has invalid model metadata'); }
+    const vrm = document.extensions?.VRMC_vrm || document.extensions?.VRM;
+    if (!vrm?.humanoid) throw new Error('This file does not contain a VRM humanoid');
+    for (const resource of [...(document.buffers || []), ...(document.images || [])]) {
+        if (resource.uri && !/^data:/i.test(resource.uri)) throw new Error('Choose a self-contained VRM with embedded textures');
+    }
+    return true;
+}
+
+export function createAiDevAvatarModelProperties(asset) {
+    return {
+        asset, showModel: true, modelUpAxis: 'y-up', vrmPose: 'relaxed', picking: 'bounds',
+        scaleMode: 'fit', fitSize: 2.4, center: true, replaceBaseVisual: true,
+        castShadow: true, receiveShadow: true, opacity: 1
+    };
+}
+
 export function createAiDevLauncherComponentDefinition() {
     return {
         type: AI_DEV_LAUNCHER_COMPONENT_TYPE,
@@ -269,8 +311,10 @@ export function ensureAiDevEmbodimentComponents(entity, createId = createCompone
             textSign.properties.backgroundOpacity = 0;
             changed = true;
         }
-        if (textSign.properties.offsetY !== 0.85) {
-            textSign.properties.offsetY = 0.85;
+        const { offsetY, enabled } = aiDevNameLabelLayout(entity);
+        if (textSign.enabled !== enabled) { textSign.enabled = enabled; changed = true; }
+        if (textSign.properties.offsetY !== offsetY) {
+            textSign.properties.offsetY = offsetY;
             changed = true;
         }
     }
@@ -305,6 +349,28 @@ export function ensureAiDevEmbodimentComponents(entity, createId = createCompone
     return changed;
 }
 
+export function normalizeAgentName(value) {
+    return typeof value === 'string' ? value.replace(/[\u0000-\u001f\u007f]/g, '').trim().slice(0, 48) : '';
+}
+
+// Kept self-contained because AI Dev can be installed from this single source file.
+export function normalizeAiDevNameLabel(value) {
+    const raw = value && typeof value === 'object' && !Array.isArray(value) ? value : {};
+    return {
+        placement: ['above', 'below', 'hidden'].includes(raw.placement) ? raw.placement : 'above',
+        distance: typeof raw.distance === 'number' && Number.isFinite(raw.distance)
+            ? Math.round(Math.min(2, Math.max(0, raw.distance)) * 100) / 100 : 0.15
+    };
+}
+
+export function aiDevNameLabelLayout(entity, value = entity?.data?.aiDevNameLabel, hasVrm) {
+    const label = normalizeAiDevNameLabel(value);
+    const vrm = hasVrm ?? entity?.data?.components?.some(component => component.id === `ai-dev-avatar-${entity.id}`);
+    const scaleY = Math.abs(Number(entity?.data?.scale?.y)) || 1;
+    const offset = (vrm ? 1.2 : 0.65) + 0.19 + label.distance / scaleY;
+    return { enabled: label.placement !== 'hidden', offsetY: (label.placement === 'below' ? -1 : 1) * offset };
+}
+
 export function createAiDevEmbodimentComponents(createId = createComponentId) {
     const entity = {
         data: {
@@ -314,7 +380,7 @@ export function createAiDevEmbodimentComponents(createId = createComponentId) {
                 version: 1,
                 enabled: true,
                 properties: {
-                    text: 'Codex',
+                    text: 'AI Dev',
                     fontSize: 92,
                     color: '#dffbff',
                     backgroundColor: '#07131c',
@@ -339,6 +405,19 @@ function makeElement(tag, className = '', style = '') {
     if (className) element.className = className;
     if (style) element.style.cssText = style;
     return element;
+}
+
+export function scrollConversationTabs(element, event) {
+    // Preserve browser zoom and use the dominant axis for both mouse wheels
+    // and trackpads. Consume only motion this strip can actually scroll.
+    if (event.ctrlKey) return;
+    const delta = Math.abs(event.deltaX) > Math.abs(event.deltaY) ? event.deltaX : event.deltaY;
+    const unit = event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? element.clientWidth : 1;
+    const next = Math.max(0, Math.min(element.scrollWidth - element.clientWidth, element.scrollLeft + delta * unit));
+    if (next === element.scrollLeft) return;
+    element.scrollLeft = next;
+    event.preventDefault();
+    event.stopPropagation();
 }
 
 function button(label, title = '') {
@@ -783,6 +862,13 @@ export function projectTranscriptEvents(events = []) {
             });
             continue;
         }
+        if (event.kind === 'item-completed' && event.item?.type === 'agentMessage' && event.item.id && event.item.text) {
+            const key = `${event.threadId || ''}:${event.turnId || ''}:${event.item.id || 'message'}`;
+            let item = assistantItems.get(key);
+            if (!item) { item = { type: 'message', role: 'assistant', text: '', event }; assistantItems.set(key, item); items.push(item); }
+            item.text = event.item.text;
+            continue;
+        }
         if (event.kind === 'assistant-delta') {
             const key = `${event.threadId || ''}:${event.turnId || ''}:${event.itemId || 'message'}`;
             let item = assistantItems.get(key);
@@ -1035,6 +1121,8 @@ const aiDev = {
             message: 'Connecting to the local Grid agent host…'
         };
         this.models = [];
+        this.threadSettingsPending = new Set();
+        this.draftThreadSettings = { model: null, effort: 'high', serviceTier: 'default' };
         this.repoAvailable = false;
         this._setDelegationState({ enabled: false });
         this.delegationUpdating = false;
@@ -1060,8 +1148,27 @@ const aiDev = {
         this.limitRanges = { ...DEFAULT_LIMIT_RANGES };
         this.limitsRevision = 0;
         this.embodimentId = ctx.previousState?.embodimentId || null;
+        this.avatar = normalizeAiDevAvatar(grid.storage?.get?.(AVATAR_DATA_KEY, null));
+        this.agentName = normalizeAgentName(grid.storage?.get?.('agentName', ''));
+        this.nameLabel = normalizeAiDevNameLabel(grid.storage?.get?.('nameLabel', null));
+        this.spawnAvatar = grid.storage?.get?.('spawnAvatar', false) === true;
+        this.showLauncher = grid.storage?.get?.('showLauncher', false) === true;
+        this.embodimentOwner = grid.modules.get('core.users')?.api?.getCurrentUser?.()?.publicKey;
+        this.embodimentGeneration = 0;
+        this.embodimentPending = null;
+        this.presentationControls = new Set();
+        this.launcherButtons = new Set();
+        this.avatarLoading = false;
+        this.avatarError = '';
+        this.avatarOperation = 0;
+        this.avatarDisabled = false;
+        this.avatarPreviewClip = ctx.previousState?.avatarPreviewClip || null;
         this.busy = false;
         this.disposed = false;
+
+        grid.hooks?.register?.('files:gc-keep', (keep) => {
+            if (this.avatar?.hash) keep.add(this.avatar.hash);
+        });
 
         const componentDisposer = grid.modules.get('core.components')?.api
             ?.registerDefinition?.(createAiDevLauncherComponentDefinition(), {
@@ -1079,6 +1186,7 @@ const aiDev = {
             return this._buildWindowOptions(params);
         });
         ctx.use(kindDisposer);
+        this._registerPresentation(ui, ctx);
 
         const commandDisposer = grid.modules.get('core.console')?.api?.registerCommand?.(
             'ai_dev',
@@ -1170,14 +1278,220 @@ const aiDev = {
 
         ctx.use(() => this._closeSocket());
         void this._connect().catch(() => {});
-        ui?.showNotification?.('AI Dev loaded — open it from Cyberdeck → Modules or the Codex capsule', 4200);
+        ui?.showNotification?.('AI Dev loaded — open it from Cyberdeck → Modules', 4200);
+    },
+
+    _registerPresentation(ui, ctx) {
+        ctx.use(ui?.registerWidgetKind?.(LAUNCHER_WIDGET, () =>
+            this.disposed || this.avatarDisabled ? null : this._buildLauncherDefinition(), {
+                owner: this.grid.moduleId, label: 'AI Dev button',
+                description: 'Circular launcher for your private AI Dev window.',
+                defaultPlacement: 'bottom-right', defaultVisible: false, configurable: true
+            }));
+        ui?.createWidget?.({ id: LAUNCHER_WIDGET, kind: LAUNCHER_WIDGET });
+        this.grid.modules.on('widget:visibility-changed', ({ id, visible }) => {
+            if (id !== LAUNCHER_WIDGET || this.disposed || this.avatarDisabled) return;
+            this.showLauncher = visible === true;
+            this.grid.storage?.set?.('showLauncher', this.showLauncher);
+            this._syncPresentationControls();
+        });
+        ctx.use(ui?.registerSettingsSection?.({
+            id: 'ext.ai-dev:presentation', label: 'AI Dev', icon: 'grid:sparkles', order: 1000,
+            description: 'Choose how to open AI Dev and whether your bot appears in the space.',
+            render: container => {
+                const controls = this._buildPresentationControls();
+                container.append(controls.root);
+                const open = document.createElement('button');
+                open.type = 'button';
+                open.textContent = 'Open AI Dev';
+                open.onclick = () => this.open();
+                container.append(open);
+                return () => this.presentationControls.delete(controls);
+            }
+        }, { owner: this.grid.moduleId }));
+    },
+
+    _buildPresentationControls() {
+        const root = makeElement('div', '', 'display:flex;flex-direction:column;gap:10px;font:12px/1.4 system-ui;color:inherit;');
+        const toggle = (title, description, run) => {
+            const row = makeElement('label', '', 'display:flex;align-items:flex-start;gap:8px;cursor:pointer;');
+            const input = document.createElement('input');
+            input.type = 'checkbox';
+            input.setAttribute('aria-label', title);
+            input.style.cssText = 'margin:3px 0;accent-color:#55c7e8;';
+            const copy = document.createElement('span');
+            copy.textContent = title;
+            const help = makeElement('small', '', 'display:block;color:#9fa8bf;');
+            help.textContent = description;
+            copy.append(help);
+            row.append(input, copy);
+            input.onchange = () => run(input.checked);
+            root.append(row);
+            return input;
+        };
+        const launcher = toggle('Show launcher button', 'A movable circle that opens your AI Dev window.', value => this._setLauncherVisible(value));
+        const avatar = toggle('Spawn avatar in space', 'Show your bot in spaces where you can create objects. Off keeps AI Dev in its window.', value => void this._setSpawnAvatar(value));
+        const status = makeElement('small', '', 'color:#9fa8bf;');
+        status.setAttribute('role', 'status');
+        root.append(status);
+        const controls = { root, launcher, avatar, status };
+        this.presentationControls.add(controls);
+        this._syncPresentationControls();
+        return controls;
+    },
+
+    _syncPresentationControls() {
+        const visible = this.grid?.modules?.get('core.ui')?.api?.getWidget?.(LAUNCHER_WIDGET)?.visible;
+        for (const controls of this.presentationControls || []) {
+            controls.launcher.checked = visible ?? this.showLauncher;
+            controls.avatar.checked = this.spawnAvatar === true;
+            controls.status.textContent = this.spawnAvatar
+                ? this.embodimentPending ? 'Spawning avatar…'
+                    : this._ownedEmbodiment() ? 'Your avatar is in this space.' : 'No avatar here. Enter a space where you can create objects, or toggle this again to retry.'
+                : 'Window only · your selected appearance is kept for later.';
+        }
+    },
+
+    _setLauncherVisible(value) {
+        this.showLauncher = value === true;
+        this.grid?.storage?.set?.('showLauncher', this.showLauncher);
+        this.grid?.modules?.get('core.ui')?.api?.setWidgetVisible?.(LAUNCHER_WIDGET, this.showLauncher);
+        this._syncPresentationControls();
+    },
+
+    async _setSpawnAvatar(value) {
+        this.spawnAvatar = value === true;
+        this.grid.storage?.set?.('spawnAvatar', this.spawnAvatar);
+        if (!this.spawnAvatar) await this._removeEmbodiment();
+        // A rapid off/on can overlap a pending spawn. Removal waits for it
+        // before the latest preference creates a replacement.
+        if (this.spawnAvatar && !this.disposed && !this.avatarDisabled) await this._ensureEmbodiment();
+        this._renderAll();
+    },
+
+    _buildLauncherDefinition() {
+        const launcher = makeElement('button', 'ai-dev-launcher');
+        launcher.type = 'button';
+        launcher.textContent = '✦';
+        launcher.style.cssText = 'width:48px;height:48px;border-radius:50%;border:1px solid #427f98;background:#102733;color:#8de8ff;box-shadow:0 3px 14px #0006;cursor:pointer;font:26px system-ui;';
+        this.launcherButtons.add(launcher);
+        launcher.title = `Open ${this._agentDisplayName()}`;
+        launcher.setAttribute('aria-label', `Open ${this._agentDisplayName()}`);
+
+        let drag = null;
+        let dragListeners = null;
+        let suppressClick = false;
+
+        const detachDragListeners = () => {
+            if (!dragListeners) return;
+            globalThis.window?.removeEventListener?.('mousemove', dragListeners.move);
+            globalThis.window?.removeEventListener?.('mouseup', dragListeners.up);
+            globalThis.window?.removeEventListener?.('blur', dragListeners.blur);
+            dragListeners = null;
+        };
+
+        const finishDrag = () => {
+            const finished = drag;
+            drag = null;
+            detachDragListeners();
+            if (!finished) return;
+            finished.widget.el.classList.remove('grid-widget--dragging');
+            if (!finished.moved) return;
+
+            suppressClick = true;
+            this.ctx.setTimeout(() => {
+                suppressClick = false;
+            }, 0);
+            finished.widget.setPosition(finished.x, finished.y);
+            finished.widget.snapToCorner({
+                distance: 80,
+                grouping: true
+            });
+        };
+
+        const moveDrag = (event) => {
+            if (!drag || drag.widget.movementLocked) return;
+            if (!drag.moved) {
+                const distance = Math.hypot(
+                    event.clientX - drag.startX,
+                    event.clientY - drag.startY
+                );
+                if (distance < 5) return;
+                drag.moved = true;
+                const bounds = drag.widget.el.getBoundingClientRect();
+                drag.offsetX = drag.startX - bounds.left;
+                drag.offsetY = drag.startY - bounds.top;
+                drag.widget.el.classList.add('grid-widget--dragging');
+            }
+            const layer = drag.widget.el.closest?.('.grid-widget-layer');
+            const layerBounds = layer?.getBoundingClientRect?.() || { left: 0, top: 0 };
+            drag.x = event.clientX - layerBounds.left - drag.offsetX;
+            drag.y = event.clientY - layerBounds.top - drag.offsetY;
+            // Preview directly and commit once on mouseup. The public handle
+            // then performs viewport clamping, persistence, and corner snap;
+            // module code does not need WidgetManager internals.
+            drag.widget.el.style.left = `${drag.x}px`;
+            drag.widget.el.style.top = `${drag.y}px`;
+        };
+
+        const beginDrag = (event) => {
+            const widget = this.grid.modules.get('core.ui')?.api?.getWidget?.(LAUNCHER_WIDGET);
+            if (event.button !== 0 || !widget || widget.movementLocked) return;
+            event.preventDefault();
+            event.stopPropagation();
+            detachDragListeners();
+            drag = {
+                widget,
+                startX: event.clientX,
+                startY: event.clientY,
+                moved: false,
+                offsetX: 0,
+                offsetY: 0,
+                x: widget.x,
+                y: widget.y
+            };
+            const move = (moveEvent) => moveDrag(moveEvent);
+            const up = () => finishDrag();
+            const blur = () => finishDrag();
+            globalThis.window?.addEventListener?.('mousemove', move);
+            globalThis.window?.addEventListener?.('mouseup', up);
+            globalThis.window?.addEventListener?.('blur', blur);
+            dragListeners = { move, up, blur };
+        };
+
+        const onClick = (event) => {
+            if (suppressClick) {
+                suppressClick = false;
+                event.preventDefault();
+                event.stopPropagation();
+                return;
+            }
+            void this.open();
+        };
+        launcher.addEventListener('mousedown', beginDrag);
+        launcher.addEventListener('click', onClick);
+
+        return {
+            chrome: 'bare', content: launcher, width: 48,
+            ariaLabel: 'AI Dev launcher', visible: this.showLauncher,
+            cornerSnapping: { size: 48, gap: 10, edge: 20, snapDistance: 80 },
+            cornerSlot: { corner: 'bottom-right', axis: 'vertical', index: 5 },
+            contextMenuItems: widget => [{ label: 'Hide AI Dev button', icon: 'grid:close', action: () => widget.hide() }],
+            onDestroy: () => {
+                detachDragListeners();
+                drag = null;
+                launcher.removeEventListener('mousedown', beginDrag);
+                launcher.removeEventListener('click', onClick);
+                this.launcherButtons.delete(launcher);
+            }
+        };
     },
 
     async onReady() {
         // At boot, onReady runs just before the startup space is loaded; the
         // documented onSpaceEnter hook below is authoritative. This short
         // fallback is for installing AI Dev into an already-running world.
-        this.ctx.setTimeout(() => void this._ensureEmbodiment(), 300);
+        this.ctx.setTimeout(() => void this.onSpaceEnter(), 300);
     },
 
     async onSpaceLeave() {
@@ -1185,22 +1499,31 @@ const aiDev = {
     },
 
     async onSpaceEnter() {
-        await this._ensureEmbodiment();
+        if (this.spawnAvatar) await this._ensureEmbodiment();
+        else await this._removeEmbodiment();
     },
 
     async onDisable() {
+        this.avatarDisabled = true;
+        this.grid?.modules?.get('core.ui')?.api?.getWidget?.(LAUNCHER_WIDGET)?.destroy();
+        this.avatarOperation++;
+        this.avatarLoading = false;
         this._setDelegationState({ enabled: false });
         if (this.socketReady) await this._request('delegation/set', { enabled: false }).catch(() => {});
         await this._removeEmbodiment();
     },
 
     async onEnable() {
+        this.avatarDisabled = false;
+        this.grid?.modules?.get('core.ui')?.api?.createWidget?.({ id: LAUNCHER_WIDGET, kind: LAUNCHER_WIDGET });
         await this._ensureEmbodiment();
     },
 
     async onUnload(grid, { reloading } = {}) {
         this._setDelegationState({ enabled: false });
         this.disposed = true;
+        this.embodimentGeneration++;
+        await this.embodimentPending;
         const viewDisposals = [...this.views].map((view) => this._disposeView(view));
         await Promise.allSettled([...viewDisposals, ...this.viewDisposals]);
         this._closeSocket();
@@ -1209,12 +1532,25 @@ const aiDev = {
             await this._removeEmbodiment(grid);
             return null;
         }
-        return { embodimentId: this.embodimentId };
+        return { embodimentId: this.embodimentId,
+            ...(this.avatarPreviewClip ? { avatarPreviewClip: this.avatarPreviewClip } : {}) };
     },
 
     async onClearData() {
         const result = await this._request('data/clear');
         this._clearClientData();
+        this.agentName = '';
+        this.nameLabel = normalizeAiDevNameLabel(null);
+        this.spawnAvatar = false;
+        this._setLauncherVisible(false);
+        await this._removeEmbodiment();
+        for (const view of this.views) if (view.agentName) view.agentName.value = '';
+        this.avatarOperation++;
+        this.avatarLoading = false;
+        this.avatar = null;
+        this.avatarError = '';
+        const avatarEntity = this.embodimentId && this.grid.modules.get('core.entities')?.api?.get?.(this.embodimentId);
+        if (avatarEntity) await this._applyAvatarToEmbodiment(avatarEntity, null);
 
         this.threads.clear();
         this.events.clear();
@@ -1309,7 +1645,7 @@ const aiDev = {
     _buildWindowOptions(params = {}) {
         const view = this._buildView(params.initialMode || 'module');
         return {
-            title: 'Codex',
+            title: this._agentDisplayName(),
             content: view.root,
             width: 720,
             height: 620,
@@ -1325,36 +1661,38 @@ const aiDev = {
         const root = makeElement(
             'div',
             'ai-dev-root',
-            'position:relative;height:100%;min-height:390px;display:flex;flex-direction:column;gap:8px;padding:2px;' +
+            'position:relative;height:100%;box-sizing:border-box;min-height:0;display:flex;flex-direction:column;gap:8px;padding:2px;' +
             'color:#e8eaf2;font:13px/1.5 system-ui;background:#11131c;'
         );
         root.dataset.gridEntityDrop = 'core:file';
-        const top = makeElement('div', '', 'display:flex;align-items:center;gap:7px;min-height:32px;');
+        const top = makeElement('div', '', 'display:flex;align-items:center;flex-wrap:wrap;gap:7px;min-height:32px;');
         const status = makeElement(
             'span',
             '',
             'border:1px solid #34394b;border-radius:999px;padding:4px 8px;color:#aeb6cc;white-space:nowrap;'
         );
-        const threadSelect = makeElement('select', '', 'min-width:0;max-width:220px;background:#171b27;color:#eef;border:1px solid #34394b;border-radius:7px;padding:5px 7px;');
-        threadSelect.append(new Option('New conversation', ''));
-        const newThread = button('+ New', 'Start a new Codex thread');
+        const threadTabs = makeElement('div', '', 'display:flex;align-items:center;gap:4px;min-width:0;flex:1;overflow-x:auto;scrollbar-width:thin;padding:4px;');
+        threadTabs.setAttribute('role', 'tablist');
+        threadTabs.setAttribute('aria-label', 'Conversations');
+        const newThread = button('+', 'New conversation');
+        newThread.setAttribute('aria-label', 'New conversation');
+        newThread.style.cssText += ';flex:0 0 28px;width:28px;height:28px;padding:0;font-size:20px;line-height:1;';
         const login = button('Sign in', 'Authenticate Codex using ChatGPT OAuth');
 
-        const settings = makeElement('details', '', 'position:relative;margin-left:auto;');
-        const settingsSummary = makeElement(
-            'summary',
-            '',
-            'list-style:none;cursor:pointer;border:1px solid #34394b;border-radius:7px;padding:5px 8px;' +
-            'background:#171b27;color:#cbd3e4;user-select:none;white-space:nowrap;'
-        );
-        settingsSummary.textContent = 'Options';
-        const settingsPanel = makeElement(
-            'div',
-            '',
-            'position:absolute;right:0;top:34px;z-index:20;width:270px;max-height:470px;overflow:auto;' +
-            'display:flex;flex-direction:column;gap:8px;padding:10px;border:1px solid #3a4052;border-radius:9px;' +
-            'background:#171b27;box-shadow:0 10px 30px #0009;'
-        );
+        const settingsSummary = button('⚙', 'AI Dev settings');
+        settingsSummary.setAttribute('aria-label', 'AI Dev settings');
+        settingsSummary.setAttribute('aria-pressed', 'false');
+        settingsSummary.style.cssText += ';width:30px;height:30px;padding:2px;font-size:20px;line-height:24px;';
+        const settingsPanel = makeElement('div', '',
+            'display:none;flex:1;min-height:0;overflow:auto;padding:16px;box-sizing:border-box;background:#10141e;border-radius:10px;');
+        settingsPanel.setAttribute('role', 'region');
+        settingsPanel.setAttribute('aria-label', 'AI Dev settings');
+        const agentName = makeElement('input', '', 'width:100%;box-sizing:border-box;background:#202436;color:#eef;border:1px solid #3b4054;border-radius:6px;padding:6px;');
+        agentName.placeholder = 'AI Dev';
+        agentName.maxLength = 48;
+        agentName.value = this.agentName || '';
+        agentName.setAttribute('aria-label', 'Bot name');
+        const saveAgentName = button('Save name', 'Use this name for the window and avatar; leave blank for AI Dev');
         const mode = makeElement('select', '', 'width:100%;background:#202436;color:#eef;border:1px solid #3b4054;border-radius:6px;padding:6px;');
         mode.append(new Option('Sandbox', 'module'), new Option('Grid repository', 'repo'));
         mode.value = initialMode === 'repo' ? 'repo' : 'module';
@@ -1363,7 +1701,17 @@ const aiDev = {
         const effort = makeElement('select', '', 'width:100%;background:#202436;color:#eef;border:1px solid #3b4054;border-radius:6px;padding:6px;');
         for (const value of ALLOWED_EFFORTS) effort.append(new Option(value, value));
         effort.value = 'high';
-        const closeThread = button('Close current thread', 'Delete the selected saved Codex thread');
+        model.setAttribute('aria-label', 'Thread model');
+        model.title = 'Model for this conversation';
+        model.style.cssText = 'min-width:70px;max-width:200px;flex:1;height:30px;background:#171b27;color:#eef;border:1px solid #34394b;border-radius:6px;padding:4px;font:11px system-ui;';
+        effort.setAttribute('aria-label', 'Thread reasoning');
+        effort.title = 'Reasoning for this conversation';
+        effort.style.cssText = 'width:76px;height:30px;background:#171b27;color:#eef;border:1px solid #34394b;border-radius:6px;padding:4px;font:11px system-ui;';
+        const fast = button('Fast', 'Fast mode for this conversation');
+        fast.setAttribute('aria-label', 'Fast mode');
+        fast.setAttribute('aria-pressed', 'false');
+        fast.style.cssText += ';height:30px;padding:4px 7px;font-size:11px;';
+        const threadControls = makeElement('div', '', 'display:flex;align-items:center;gap:5px;flex:1;min-width:280px;max-width:400px;margin-left:auto;justify-content:flex-end;');
         const stop = button('Stop', 'Interrupt the active Codex turn');
         const optionRow = (labelText, control) => {
             const label = makeElement('label', '', 'display:flex;flex-direction:column;gap:3px;color:#9fa8bf;font-size:11px;');
@@ -1386,8 +1734,6 @@ const aiDev = {
         const maxSpaceActions = limitInput('maxSpaceActionsPerTurn');
         const maxAttachments = limitInput('maxAttachmentsPerTurn');
         const maxAttachmentSize = limitInput('maxAttachmentSizeMb');
-        const limitsHeading = makeElement('div', '', 'margin-top:2px;padding-top:8px;border-top:1px solid #303647;color:#d8deeb;font-size:11px;font-weight:700;');
-        limitsHeading.textContent = 'Safety limits';
         const limitsHelp = makeElement('div', '', 'color:#7f899f;font-size:10px;line-height:1.35;');
         limitsHelp.textContent = '0 minutes disables the turn timer. Server hard ceilings still apply.';
         const saveLimits = button('Save limits', 'Apply these limits to this private AI Dev session');
@@ -1400,23 +1746,66 @@ const aiDev = {
         const delegationSetup = makeElement('textarea', '', 'width:100%;box-sizing:border-box;min-height:64px;background:#0d1018;color:#dce5f5;border:1px solid #34394b;border-radius:5px;font:10px/1.4 monospace;');
         delegationSetup.readOnly = true;
         delegationSetup.setAttribute('aria-label', 'Codex delegation setup command');
-        settingsPanel.append(
-            optionRow('Workspace', mode),
-            optionRow('Model', model),
-            optionRow('Reasoning', effort),
-            limitsHeading,
-            optionRow('Approval wait (seconds)', approvalTimeout),
-            optionRow('Turn time (minutes)', turnTimeout),
-            optionRow('World actions per turn', maxSpaceActions),
-            optionRow('Files per turn', maxAttachments),
-            optionRow('File size (MB)', maxAttachmentSize),
-            limitsHelp,
-            saveLimits,
-            delegationToggle, delegationHelp, delegationSetup, delegationCopy, coreImagesToggle, coreImagesHelp,
-            closeThread
-        );
-        settings.append(settingsSummary, settingsPanel);
-        top.append(status, threadSelect, newThread, login, settings);
+        const presentation = this._buildPresentationControls();
+        const avatarStatus = makeElement('div', '', 'font-size:11px;color:#aeb6cc;overflow-wrap:anywhere;');
+        avatarStatus.setAttribute('role', 'status');
+        const avatarChoose = button('Choose VRM…', 'Choose a local VRM 0.x or 1.0 avatar');
+        const avatarReset = button('Use capsule', 'Restore the default DEV capsule');
+        const avatarWave = button('Wave', 'Wave, then return to the current animation');
+        const avatarAnimation = makeElement('select', '', 'width:100%;background:#171b27;color:#eef;border:1px solid #34394b;border-radius:7px;padding:6px;');
+        avatarAnimation.setAttribute('aria-label', 'Avatar animation');
+        const avatarPreview = button('Preview', 'Loop the selected animation from its beginning');
+        const avatarAutomatic = button('Automatic', 'Return to idle or thinking as Codex works');
+        const avatarPreviewStatus = makeElement('div', '', 'font-size:11px;color:#aeb6cc;');
+        avatarPreviewStatus.setAttribute('role', 'status');
+        const avatarInput = document.createElement('input');
+        avatarInput.type = 'file';
+        avatarInput.accept = '.vrm';
+        avatarInput.hidden = true;
+        avatarInput.setAttribute('aria-label', 'DEV avatar VRM file');
+        const avatarHelp = makeElement('div', '', 'font-size:11px;color:#9fa8bf;');
+        avatarHelp.textContent = 'Saved for your profile, with a copy in Inventory. Enable Spawn avatar in space to show it. VRM 0.x or 1.0, up to 64 MiB.';
+        const namePlacement = makeElement('select', '', mode.style.cssText);
+        namePlacement.setAttribute('aria-label', 'Bot name placement');
+        namePlacement.append(new Option('Above avatar', 'above'), new Option('Below avatar', 'below'), new Option('Hidden', 'hidden'));
+        const nameDistance = makeElement('input', '', agentName.style.cssText);
+        Object.assign(nameDistance, { type: 'number', min: '0', max: '2', step: '0.05' });
+        nameDistance.setAttribute('aria-label', 'Bot name gap in meters');
+        const heading = makeElement('h2', '', 'margin:0;font-size:19px;color:#edf4ff;');
+        heading.textContent = 'Settings';
+        const settingsHelp = makeElement('p', '', 'margin:5px 0 16px;color:#9fa8bf;font-size:12px;');
+        settingsHelp.textContent = 'Personalize your bot and configure how it works. Model, reasoning, and Fast mode stay with each conversation.';
+        const sections = makeElement('div', '', 'display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,260px),1fr));gap:14px;align-items:start;');
+        const section = (title, help, ...controls) => {
+            const card = makeElement('section', '', 'min-width:0;display:flex;flex-direction:column;gap:10px;padding:14px;border:1px solid #30394c;border-radius:10px;background:#171d2a;');
+            const titleNode = makeElement('h3', '', 'margin:0;color:#e2edfc;font-size:14px;');
+            titleNode.textContent = title;
+            const description = makeElement('p', '', 'margin:0 0 3px;color:#98a7be;font-size:11px;line-height:1.5;');
+            description.textContent = help;
+            card.append(titleNode, description, ...controls);
+            sections.append(card);
+        };
+        const actions = (...controls) => {
+            const row = makeElement('div', '', 'display:flex;gap:6px;flex-wrap:wrap;');
+            row.append(...controls);
+            return row;
+        };
+        section('Identity & presence', 'Saved for your profile. Each user controls their own bot.',
+            optionRow('Bot name', agentName), actions(saveAgentName), presentation.root,
+            optionRow('Name placement', namePlacement), optionRow('Gap from avatar (m)', nameDistance));
+        section('Appearance & animation', 'Choose a capsule or your own VRM model.',
+            avatarStatus, actions(avatarChoose, avatarReset),
+            optionRow('Animation', avatarAnimation), actions(avatarPreview, avatarAutomatic, avatarWave),
+            avatarPreviewStatus, avatarInput, avatarHelp);
+        section('Workspace & limits', 'Choose where the agent works and bound each turn.',
+            optionRow('Workspace', mode), optionRow('Approval wait (seconds)', approvalTimeout),
+            optionRow('Turn time (minutes)', turnTimeout), optionRow('World actions per turn', maxSpaceActions),
+            optionRow('Files per turn', maxAttachments), optionRow('File size (MB)', maxAttachmentSize), limitsHelp, actions(saveLimits));
+        section('Codex connection', 'Optional access from the Codex app to this Grid session.',
+            delegationToggle, delegationHelp, delegationSetup, delegationCopy, coreImagesToggle, coreImagesHelp);
+        settingsPanel.append(heading, settingsHelp, sections);
+        threadControls.append(model, effort, fast, settingsSummary);
+        top.append(status, login, threadControls);
 
         const tabSuffix = createComponentId();
         const tabList = makeElement(
@@ -1428,6 +1817,11 @@ const aiDev = {
         tabList.setAttribute('aria-label', 'AI Dev views');
         const chatTab = button('Chat');
         const workspaceTab = button('Workspace');
+        const subagentsTab = button('Sub-agents');
+        subagentsTab.hidden = true;
+        subagentsTab.setAttribute('role', 'tab');
+        subagentsTab.id = `${tabSuffix}-subagents-tab`;
+        subagentsTab.setAttribute('aria-controls', `${tabSuffix}-chat-panel`);
         chatTab.id = `${tabSuffix}-chat-tab`;
         workspaceTab.id = `${tabSuffix}-workspace-tab`;
         chatTab.setAttribute('role', 'tab');
@@ -1438,7 +1832,7 @@ const aiDev = {
         chatTab.style.borderBottomRightRadius = '0';
         workspaceTab.style.borderBottomLeftRadius = '0';
         workspaceTab.style.borderBottomRightRadius = '0';
-        tabList.append(chatTab, workspaceTab);
+        tabList.append(chatTab, workspaceTab, subagentsTab);
 
         const pairingInfo = makeElement(
             'div',
@@ -1455,7 +1849,18 @@ const aiDev = {
         pairingInfo.append(pairingLabel, pairingInput, pair);
 
         const conversation = makeElement('div', '', 'display:flex;flex-direction:column;min-width:0;min-height:0;flex:1;border:1px solid #292e3d;border-radius:10px;overflow:hidden;background:#0d0f16;');
+        const threadBar = makeElement('div', '', 'display:flex;align-items:center;gap:6px;flex-shrink:0;min-width:0;padding:3px 8px;border-bottom:1px solid #292e3d;background:#131620;');
+        threadBar.append(threadTabs, newThread);
+        const subagentBar = makeElement('div', '', 'display:none;flex-direction:column;gap:6px;padding:8px;border-bottom:1px solid #292e3d;');
+        const subagentTabs = makeElement('div', '', 'display:flex;gap:5px;overflow-x:auto;min-width:0;scrollbar-width:thin;');
+        subagentTabs.setAttribute('role', 'tablist');
+        subagentTabs.setAttribute('aria-label', 'Sub-agents');
+        const subagentDetails = makeElement('div', '', 'font-size:11px;color:#aeb6cc;white-space:pre-wrap;overflow-wrap:anywhere;max-height:82px;overflow:auto;');
+        const subagentStop = button('Stop agent', 'Interrupt this agent and its children');
+        subagentStop.style.alignSelf = 'flex-start';
+        subagentBar.append(subagentTabs, subagentDetails, subagentStop);
         const transcript = makeElement('div', '', 'min-height:0;flex:1;overflow:auto;padding:18px 20px;background:#0d0f16;');
+        transcript.id = `${tabSuffix}-transcript`;
         transcript.setAttribute('aria-label', 'Conversation history');
         transcript.setAttribute('role', 'region');
         transcript.style.overflowAnchor = 'none';
@@ -1466,28 +1871,41 @@ const aiDev = {
         transcriptArea.append(transcript, jumpBottom);
         const busyIndicator = makeElement('div', '', 'display:none;align-items:center;gap:7px;padding:5px 20px 9px;color:#8f9bb2;font-size:12px;');
         busyIndicator.textContent = '● Codex is working…';
-        const composer = makeElement('div', '', 'border-top:1px solid #292e3d;background:#151924;');
+        const composer = makeElement('div', '', 'flex-shrink:0;margin:8px;border:1px solid #3a4154;border-radius:12px;background:#171b27;');
         const attachmentTray = makeElement('div', '', 'display:none;gap:6px;flex-wrap:wrap;padding:8px 9px 0;');
         const dropHint = makeElement('div', '', 'display:none;margin:8px 9px 0;padding:8px;border:1px dashed #4c7899;border-radius:7px;color:#9edcff;text-align:center;');
         dropHint.textContent = 'Drop files from the space, Inventory, or your computer';
-        const promptRow = makeElement('div', '', 'display:flex;align-items:flex-end;gap:7px;padding:9px;');
-        const prompt = makeElement('textarea', '', 'flex:1;min-height:42px;max-height:150px;resize:none;overflow:auto;background:#0d0f16;color:#f3f4f8;border:1px solid #3a4154;border-radius:9px;padding:10px 11px;font:13px/1.45 system-ui;');
+        const promptRow = makeElement('div', '', 'display:flex;align-items:flex-end;gap:5px;padding:5px;');
+        const prompt = makeElement('textarea', '', 'box-sizing:border-box;flex:1;min-width:0;height:32px;min-height:32px;max-height:132px;resize:none;overflow-y:auto;background:transparent;color:#f3f4f8;border:0;border-radius:7px;padding:6px;font:13px/20px system-ui;');
         prompt.rows = 1;
         prompt.placeholder = 'Message Codex…';
+        prompt.setAttribute('aria-label', 'Message Codex');
         const attach = button(
-            '＋ File',
+            '+',
             'Attach files from your computer, or drop them from the space or Inventory'
         );
         const fileInput = makeElement('input');
         fileInput.type = 'file';
         fileInput.multiple = true;
         fileInput.style.display = 'none';
-        const send = button('Send', 'Start a Codex turn');
+        const send = button('↑', 'Send message (Enter)');
+        attach.setAttribute('aria-label', 'Attach files');
+        send.setAttribute('aria-label', 'Send message');
+        stop.setAttribute('aria-label', 'Stop response');
+        stop.textContent = '■';
+        for (const control of [attach, send, stop]) {
+            control.style.cssText += ';box-sizing:border-box;flex:0 0 32px;width:32px;height:32px;padding:0;border-radius:8px;font-size:20px;line-height:1;';
+        }
+        attach.style.background = 'transparent';
+        attach.style.borderColor = 'transparent';
+        send.style.background = '#95d9d1';
+        send.style.color = '#102622';
+        send.style.borderColor = 'transparent';
         stop.style.borderColor = '#6a3c45';
         stop.style.color = '#ffb7bf';
         promptRow.append(attach, prompt, send, stop, fileInput);
         composer.append(attachmentTray, dropHint, promptRow);
-        conversation.append(transcriptArea, busyIndicator, composer);
+        conversation.append(threadBar, subagentBar, transcriptArea, busyIndicator, composer);
         conversation.id = `${tabSuffix}-chat-panel`;
         conversation.setAttribute('role', 'tabpanel');
         conversation.setAttribute('aria-labelledby', chatTab.id);
@@ -1675,19 +2093,21 @@ const aiDev = {
         );
 
         const loginInfo = makeElement('div', '', 'display:none;padding:7px;border:1px solid #384568;border-radius:6px;background:#172036;');
-        root.append(top, tabList, pairingInfo, loginInfo, conversation, workspace, approvalPopup);
+        root.append(top, tabList, pairingInfo, loginInfo, conversation, workspace, settingsPanel, approvalPopup);
 
         const view = {
-            root, status, mode, model, effort, newThread, threadSelect, closeThread, login, stop,
+            root, status, presentation, agentName, saveAgentName, settingsSummary, settingsPanel, namePlacement, nameDistance, mode, model, effort, fast, newThread, threadTabs, threadTabNodes: new Map(), login, stop,
             transcript, jumpBottom, transcriptStates: new Map(), transcriptRows: new Map(),
             busyIndicator, prompt, send, loginInfo, attach, fileInput, attachmentTray,
             dropHint, approvalPopup, attachments: [], uploadingFiles: 0, dismissedApprovals: new Set(),
             disposed: false, disposePromise: null, fileTasks: new Set(),
             approvalTimeout, turnTimeout, maxSpaceActions, maxAttachments, maxAttachmentSize,
             saveLimits, limitsRevision: -1,
+            avatarStatus, avatarChoose, avatarReset, avatarWave, avatarAnimation, avatarPreview, avatarAutomatic, avatarPreviewStatus, avatarInput,
             delegationToggle, delegationHelp, delegationSetup, delegationCopy, coreImagesToggle, coreImagesHelp,
             pairingInfo, pairingLabel, pairingInput, pair,
-            chatTab, workspaceTab, conversation, workspace, activeTab: 'chat',
+            chatTab, workspaceTab, subagentsTab, subagentBar, subagentTabs, subagentDetails, subagentStop,
+            selectedSubagents: new Map(), subagentNodes: new Map(), composer, conversation, workspace, activeTab: 'chat',
             workspaceList, workspaceStatus, refreshWorkspace, resetWorkspace,
             workspaceSearch, workspaceSort, workspaceSortDirection,
             workspaceQuery: '', workspaceSortBy: 'name', workspaceSortDir: 'asc',
@@ -1696,6 +2116,36 @@ const aiDev = {
             downloadWorkspace, placeWorkspace, deleteWorkspace
         };
         this.views.add(view);
+
+        this.ctx.addDOMListener(subagentTabs, 'wheel', (event) => scrollConversationTabs(subagentTabs, event), { passive: false });
+        this.ctx.addDOMListener(threadTabs, 'wheel', (event) => scrollConversationTabs(threadTabs, event), { passive: false });
+
+        settingsSummary.onclick = () => this._setViewTab(view, view.activeTab === 'settings' ? 'chat' : 'settings');
+        const saveNameLabel = () => this._setNameLabel({ placement: namePlacement.value, distance: nameDistance.value === '' ? undefined : Number(nameDistance.value) });
+        namePlacement.onchange = saveNameLabel;
+        nameDistance.onchange = saveNameLabel;
+        saveAgentName.onclick = () => {
+            this.agentName = normalizeAgentName(agentName.value);
+            this.grid.storage?.set?.('agentName', this.agentName);
+            for (const other of this.views) {
+                if (other.agentName) other.agentName.value = this.agentName;
+                other.transcriptRows?.clear();
+            }
+            this._setEmbodimentBusy(this.busy);
+        };
+        agentName.onkeydown = event => { if (event.key === 'Enter') { event.preventDefault(); saveAgentName.click(); } };
+        avatarChoose.onclick = () => avatarInput.click();
+        avatarInput.onchange = () => {
+            const file = avatarInput.files?.[0];
+            avatarInput.value = '';
+            if (file) void this._importAvatarFile(file);
+        };
+        avatarReset.onclick = () => void this._selectAvatar(null).catch((error) => this._notify(error.message));
+        avatarWave.onclick = () => void this._waveAvatar().catch((error) => this._notify(error.message));
+
+        avatarAnimation.onfocus = () => this._renderAvatarAnimations(view);
+        avatarPreview.onclick = () => void this._previewAvatar(avatarAnimation.value).catch((error) => this._notify(error.message));
+        avatarAutomatic.onclick = () => void this._previewAvatar(null).catch((error) => this._notify(error.message));
 
         this._setupTranscript(view);
         send.onclick = () => void this._sendPrompt(view);
@@ -1712,24 +2162,27 @@ const aiDev = {
         };
         prompt.oninput = () => {
             prompt.style.height = 'auto';
-            prompt.style.height = `${Math.min(prompt.scrollHeight, 150)}px`;
+            prompt.style.height = `${Math.max(32, Math.min(prompt.scrollHeight, 132))}px`;
             setButtonEnabled(
                 send,
                 this.status.connected === true && this.status.authenticated === true &&
-                    !this.busy && !view.uploadingFiles &&
+                    !this.busy && !view.uploadingFiles && !this.threadSettingsPending?.has(this.currentThreadId) &&
                     (!!prompt.value.trim() || view.attachments.length > 0)
             );
         };
         newThread.onclick = () => void this._createThread(view);
-        threadSelect.onchange = () => {
-            this.currentThreadId = threadSelect.value || null;
-            this._renderAll();
-        };
-        closeThread.onclick = () => void this._closeCurrentThread();
         stop.onclick = () => void this._stopTurn();
         login.onclick = () => void this._startLogin();
         mode.onchange = () => this._renderView(view);
-        model.onchange = () => this._syncEffortOptions(view);
+        model.onchange = () => {
+            this._syncEffortOptions(view);
+            void this._saveThreadSettings(view, { model: model.value || null, effort: effort.value });
+        };
+        effort.onchange = () => void this._saveThreadSettings(view, { effort: effort.value });
+        fast.onclick = () => {
+            const settings = this._threadSettings();
+            void this._saveThreadSettings(view, { serviceTier: settings.serviceTier === 'priority' ? 'default' : 'priority' });
+        };
         saveLimits.onclick = () => void this._saveLimits(view);
         delegationToggle.onclick = () => void this._setDelegationEnabled(!this.delegation.enabled);
         coreImagesToggle.onclick = async () => {
@@ -1754,6 +2207,11 @@ const aiDev = {
         };
         chatTab.onclick = () => { this._setViewTab(view, 'chat'); this._renderTranscript(view); };
         workspaceTab.onclick = () => this._setViewTab(view, 'workspace');
+        subagentsTab.onclick = () => { this._setViewTab(view, 'subagents'); this._renderTranscript(view); };
+        subagentStop.onclick = async () => {
+            try { await this._request('turn/interrupt', { threadId: this._displayThreadId(view) }); }
+            catch (error) { this._notify(error.message); }
+        };
         refreshWorkspace.onclick = () => void this._refreshWorkspaceFiles();
         resetWorkspace.onclick = () => void this._resetWorkspace();
         workspaceSearch.oninput = () => {
@@ -2058,7 +2516,7 @@ const aiDev = {
             this.threads.clear();
             for (const summary of message.payload?.threads || []) {
                 this.threads.set(summary.threadId, summary);
-                if (!this.currentThreadId) this.currentThreadId = summary.threadId;
+                if (!this.currentThreadId && !summary.parentThreadId) this.currentThreadId = summary.threadId;
             }
             this.status = { ...this.status, connected: true, message: 'Connected' };
             this.connectResolve?.(true);
@@ -2084,6 +2542,20 @@ const aiDev = {
             this._renderAll();
             return;
         }
+        if (message.type === 'subagent/updated') {
+            const summary = message.payload;
+            if (!summary?.threadId || !summary.parentThreadId) return;
+            this.threads.set(summary.threadId, { ...this.threads.get(summary.threadId), ...summary });
+            this._syncThreadBusy();
+            this._renderAll();
+            return;
+        }
+        if (message.type === 'thread/settings') {
+            const thread = this.threads.get(message.payload?.threadId);
+            if (thread) Object.assign(thread, message.payload);
+            this._renderAll();
+            return;
+        }
         if (message.type === 'thread/snapshot') {
             const threadId = message.payload?.threadId;
             if (threadId) {
@@ -2104,7 +2576,7 @@ const aiDev = {
             const summary = message.payload;
             if (!summary?.threadId) return;
             this.threads.set(summary.threadId, summary);
-            if (!this.currentThreadId) this.currentThreadId = summary.threadId;
+            if (!this.currentThreadId && !summary.parentThreadId) this.currentThreadId = summary.threadId;
             this._notify('Codex delegated a task to DEV');
             this._renderAll();
             return;
@@ -2124,8 +2596,14 @@ const aiDev = {
                 (!event.turnId || thread.activeTurnId === event.turnId)) thread.activeTurnId = null;
             this._syncThreadBusy();
             if (event.kind === 'approval-requested') {
-                this.currentThreadId = event.threadId;
-                for (const view of this.views) view.dismissedApprovals.delete(event.requestId);
+                this.currentThreadId = thread?.rootThreadId || event.threadId;
+                for (const view of this.views) {
+                    view.dismissedApprovals.delete(event.requestId);
+                    if (thread?.parentThreadId) {
+                        view.selectedSubagents.set(this.currentThreadId, event.threadId);
+                        this._setViewTab(view, 'subagents');
+                    }
+                }
                 this.open();
                 this._notify('Codex needs your approval');
             }
@@ -2495,7 +2973,7 @@ const aiDev = {
 
         if (tool === 'grid_move_self') {
             const self = await this._ensureEmbodiment();
-            if (!self) throw new Error('DEV is not present in this Grid space');
+            if (!self) throw new Error('Your avatar is not present. Enable Spawn avatar in space in AI Dev settings, in a space where you can create objects.');
             const position = args.position === undefined ? null : finiteVector(args.position);
             const offset = args.offset === undefined
                 ? null
@@ -2775,6 +3253,7 @@ const aiDev = {
     },
 
     _disposeView(view) {
+        this.presentationControls?.delete(view?.presentation);
         if (!view || view.disposePromise) return view?.disposePromise || Promise.resolve();
         view.disposed = true;
         view.transcriptResize?.disconnect();
@@ -2887,6 +3366,8 @@ const aiDev = {
             const result = await this._request('thread/start', {
                 mode,
                 model: view?.model?.value || null,
+                effort: view?.effort?.value || null,
+                serviceTier: this._threadSettings().serviceTier || 'default',
                 ...(repoProof ? { repoProof } : {})
             });
             this.threads.set(result.threadId, result);
@@ -2900,15 +3381,90 @@ const aiDev = {
         }
     },
 
-    async _closeCurrentThread() {
-        const threadId = this.currentThreadId;
-        if (!threadId) return;
+    _threadTitle(threadId, number = [...this.threads.keys()].indexOf(threadId) + 1) {
+        const thread = this.threads.get(threadId);
+        const firstMessage = this.events.get(threadId)?.find(event => event.kind === 'user-message')?.text;
+        return String(thread?.title || firstMessage || `${thread?.delegated ? 'Codex task' : 'Thread'} ${number}`)
+            .replace(/\s+/g, ' ').trim().slice(0, 80);
+    },
+
+    _renderThreadTabs(view, connected) {
+        if (!view.threadTabs) return;
+        const ids = [...this.threads.keys()].filter(id => !this.threads.get(id)?.parentThreadId);
+        if (!ids.length) ids.push('');
+        for (const [id, node] of view.threadTabNodes) {
+            if (!ids.includes(id)) { node.root.remove(); view.threadTabNodes.delete(id); }
+        }
+        ids.forEach((id, index) => {
+            let node = view.threadTabNodes.get(id);
+            if (!node) {
+                const root = makeElement('div', '', 'display:flex;align-items:center;flex-shrink:0;border:1px solid transparent;border-radius:7px;overflow:hidden;');
+                root.setAttribute('role', 'presentation');
+                const tab = button('');
+                tab.setAttribute('role', 'tab');
+                tab.setAttribute('aria-controls', view.transcript.id);
+                tab.style.cssText += ';max-width:180px;overflow:hidden;text-overflow:ellipsis;border:0;background:transparent;padding:6px 8px;';
+                const remove = button('×');
+                remove.style.cssText += ';border:0;background:transparent;padding:3px 7px;font-size:16px;';
+                tab.onclick = () => {
+                    this.currentThreadId = id || null;
+                    if (this.threads.get(id)?.mode) view.mode.value = this.threads.get(id).mode;
+                    this._renderAll();
+                };
+                tab.onkeydown = (event) => {
+                    const tabs = [...view.threadTabNodes.values()].map(item => item.tab);
+                    const position = tabs.indexOf(tab);
+                    let target;
+                    if (event.key === 'ArrowRight') target = tabs[(position + 1) % tabs.length];
+                    if (event.key === 'ArrowLeft') target = tabs[(position - 1 + tabs.length) % tabs.length];
+                    if (event.key === 'Home') target = tabs[0];
+                    if (event.key === 'End') target = tabs.at(-1);
+                    if (!target) return;
+                    event.preventDefault(); event.stopPropagation();
+                    target.click(); target.focus(); target.scrollIntoView?.({ block: 'nearest', inline: 'nearest' });
+                };
+                remove.onclick = () => void this._closeCurrentThread(id);
+                root.append(tab, remove);
+                view.threadTabs.append(root);
+                node = { root, tab, remove };
+                view.threadTabNodes.set(id, node);
+            }
+            const thread = this.threads.get(id);
+            const title = id ? this._threadTitle(id, index + 1) : 'New conversation';
+            const selected = id === (this.currentThreadId || '');
+            const working = !!(thread?.activeTurnId || thread?.turnStarting);
+            node.tab.textContent = `${working ? '● ' : ''}${title}`;
+            node.tab.title = title;
+            node.tab.setAttribute('aria-selected', String(selected));
+            node.tab.tabIndex = selected ? 0 : -1;
+            node.root.style.background = selected ? '#263149' : 'transparent';
+            node.root.style.borderColor = selected ? '#46536d' : 'transparent';
+            node.remove.hidden = !id;
+            node.remove.title = working ? 'Stop this conversation before deleting it' : `Delete ${title}`;
+            node.remove.setAttribute('aria-label', `Delete conversation: ${title}`);
+            setButtonEnabled(node.remove, connected && !working);
+            if (selected && view.visibleThreadId !== id) node.root.scrollIntoView?.({ block: 'nearest', inline: 'nearest' });
+        });
+        view.visibleThreadId = this.currentThreadId || '';
+    },
+
+    async _closeCurrentThread(threadId = this.currentThreadId) {
+        const thread = this.threads.get(threadId);
+        if (!thread || thread.activeTurnId || thread.turnStarting) return;
+        if (!await this._confirmAction('Delete conversation?',
+            `Delete “${this._threadTitle(threadId)}” and its saved messages? This cannot be undone.`, 'Delete')) return;
+        if (this.threads.get(threadId) !== thread || thread.activeTurnId || thread.turnStarting) return;
         try {
             await this._request('thread/close', { threadId });
+            for (const [id, child] of this.threads) {
+                if (child.rootThreadId !== threadId) continue;
+                this.threads.delete(id); this.events.delete(id); this.chatHistories?.delete(id);
+            }
             this.threads.delete(threadId);
             this.events.delete(threadId);
             this.chatHistories?.delete(threadId);
-            this.currentThreadId = this.threads.keys().next().value || null;
+            if (this.currentThreadId === threadId) this.currentThreadId = this.threads.keys().next().value || null;
+            for (const view of this.views) view.transcriptStates?.delete(threadId);
             this._syncThreadBusy();
             this._renderAll();
         } catch (error) {
@@ -2921,7 +3477,7 @@ const aiDev = {
         const prompt = enteredPrompt || (view.attachments.length
             ? 'Please review the attached files.'
             : '');
-        if (!prompt || this.busy || view.uploadingFiles) return;
+        if (!prompt || this.busy || view.uploadingFiles || this.threadSettingsPending?.has(this.currentThreadId)) return;
         let thread = this.currentThreadId && this.threads.get(this.currentThreadId);
         if (!thread || thread.mode !== view.mode.value) {
             thread = await this._createThread(view);
@@ -2929,7 +3485,7 @@ const aiDev = {
         if (!thread) return;
         view.jumpBottom?.onclick();
         view.prompt.value = '';
-        view.prompt.style.height = 'auto';
+        view.prompt.style.height = '32px';
         thread.turnStarting = true;
         this._syncThreadBusy();
         this._renderAll();
@@ -2953,7 +3509,7 @@ const aiDev = {
 
     async _stopTurn() {
         const selected = this.currentThreadId && this.threads.get(this.currentThreadId);
-        const thread = selected?.activeTurnId ? selected
+        const thread = selected && (selected.activeTurnId || this._subagents(selected.threadId).some(child => child.activeTurnId)) ? selected
             : [...this.threads.values()].find((item) => item.activeTurnId);
         if (!thread) return;
         try {
@@ -2972,18 +3528,89 @@ const aiDev = {
         }
     },
 
+    _subagents(threadId = this.currentThreadId) {
+        return [...this.threads.values()].filter(thread => thread.parentThreadId && thread.rootThreadId === threadId);
+    },
+
+    _displayThreadId(view) {
+        return view.activeTab === 'subagents' ? view.selectedSubagents?.get(this.currentThreadId) : this.currentThreadId;
+    },
+
     _setViewTab(view, tab) {
         if (!view) return;
-        view.activeTab = tab === 'workspace' ? 'workspace' : 'chat';
+        const children = this._subagents();
+        view.activeTab = tab === 'settings' ? 'settings' : tab === 'workspace' ? 'workspace' : tab === 'subagents' && children.length ? 'subagents' : 'chat';
+        const settingsActive = view.activeTab === 'settings';
+        if (view.settingsPanel) view.settingsPanel.style.display = settingsActive ? 'block' : 'none';
+        view.settingsSummary?.setAttribute('aria-pressed', String(settingsActive));
         const workspaceActive = view.activeTab === 'workspace';
-        view.conversation.style.display = workspaceActive ? 'none' : 'flex';
+        const agentsActive = view.activeTab === 'subagents';
+        view.conversation.style.display = workspaceActive || settingsActive ? 'none' : 'flex';
         view.workspace.style.display = workspaceActive ? 'flex' : 'none';
-        view.chatTab.setAttribute('aria-selected', workspaceActive ? 'false' : 'true');
-        view.workspaceTab.setAttribute('aria-selected', workspaceActive ? 'true' : 'false');
-        view.chatTab.tabIndex = workspaceActive ? -1 : 0;
-        view.workspaceTab.tabIndex = workspaceActive ? 0 : -1;
-        view.chatTab.style.background = workspaceActive ? '#171b27' : '#263149';
-        view.workspaceTab.style.background = workspaceActive ? '#263149' : '#171b27';
+        if (view.composer) view.composer.style.display = agentsActive ? 'none' : '';
+        if (view.subagentBar) view.subagentBar.style.display = agentsActive ? 'flex' : 'none';
+        if (view.subagentsTab) {
+            view.subagentsTab.hidden = !children.length;
+            const running = children.filter(child => child.activeTurnId || ['pendingInit', 'running', 'waitingApproval'].includes(child.agentStatus)).length;
+            view.subagentsTab.textContent = `Sub-agents${running ? ` · ${running} active` : children.length ? ` · ${children.length}` : ''}`;
+        }
+        for (const [kind, control] of [['chat', view.chatTab], ['workspace', view.workspaceTab], ['subagents', view.subagentsTab]]) {
+            if (!control) continue;
+            const selected = view.activeTab === kind;
+            control.setAttribute('aria-selected', String(selected));
+            control.tabIndex = selected ? 0 : -1;
+            control.style.background = selected ? '#263149' : '#171b27';
+        }
+        view.conversation.setAttribute?.('aria-labelledby', agentsActive ? view.subagentsTab?.id : view.chatTab.id);
+        if (agentsActive) this._renderSubagents(view, children);
+    },
+
+    _renderSubagents(view, children = this._subagents()) {
+        let selected = view.selectedSubagents.get(this.currentThreadId);
+        if (!children.some(child => child.threadId === selected)) {
+            selected = children[0]?.threadId;
+            view.selectedSubagents.set(this.currentThreadId, selected);
+        }
+        const ids = new Set(children.map(child => child.threadId));
+        for (const [id, node] of view.subagentNodes) {
+            if (!ids.has(id)) { node.remove(); view.subagentNodes.delete(id); }
+        }
+        for (const child of children) {
+            let node = view.subagentNodes.get(child.threadId);
+            if (!node) {
+                node = button('');
+                node.setAttribute('role', 'tab');
+                node.setAttribute('aria-controls', view.transcript.id);
+                node.style.cssText += ';flex-shrink:0;max-width:220px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;';
+                node.onclick = () => {
+                    view.selectedSubagents.set(this.currentThreadId, child.threadId);
+                    this._renderSubagents(view); this._renderTranscript(view);
+                };
+                node.onkeydown = event => {
+                    const tabs = [...view.subagentNodes.values()];
+                    const index = tabs.indexOf(node);
+                    const next = event.key === 'ArrowRight' ? tabs[(index + 1) % tabs.length]
+                        : event.key === 'ArrowLeft' ? tabs[(index - 1 + tabs.length) % tabs.length] : null;
+                    if (next) { event.preventDefault(); event.stopPropagation(); next.click(); next.focus(); }
+                };
+                view.subagentNodes.set(child.threadId, node);
+                view.subagentTabs.append(node);
+            }
+            const active = child.threadId === selected;
+            node.textContent = `${child.activeTurnId ? '● ' : ''}${child.agentName || 'Agent'}`;
+            node.title = `${child.agentName || 'Agent'} · ${child.agentStatus || 'pending'}`;
+            node.setAttribute('aria-selected', String(active));
+            node.tabIndex = active ? 0 : -1;
+            node.style.background = active ? '#263149' : '#171b27';
+        }
+        const child = this.threads.get(selected);
+        const parent = this.threads.get(child?.parentThreadId);
+        const status = { pendingInit: 'Starting', running: 'Working', waitingApproval: 'Approval needed', completed: 'Completed', interrupted: 'Stopped', errored: 'Failed', shutdown: 'Closed', notFound: 'Unavailable', unavailable: 'Updates unavailable' }[child?.agentStatus] || 'Waiting';
+        view.subagentDetails.textContent = [
+            `${status}${child?.agentRole ? ` · ${child.agentRole}` : ''}${child?.model ? ` · ${child.model}` : ''}`,
+            parent?.parentThreadId ? `Delegated by ${parent.agentName || 'Agent'}` : '', child?.agentTask || ''
+        ].filter(Boolean).join('\n');
+        setButtonEnabled(view.subagentStop, this.status.connected && !!child?.activeTurnId);
     },
 
     async _refreshWorkspaceFiles() {
@@ -3664,64 +4291,287 @@ const aiDev = {
         }
     },
 
-    async _ensureEmbodiment() {
-        if (this.disposed) return null;
-        const spaces = this.grid.modules.get('core.spaces')?.api;
-        if (spaces?.getContext?.()?.type === 'visiting') return null;
-        const entities = this.grid.modules.get('core.entities');
+    async _importAvatarFile(file) {
+        if (this.avatarLoading || this.disposed || this.avatarDisabled) return;
+        const operation = ++this.avatarOperation;
+        const ctx = this.ctx;
         const owner = this.grid.modules.get('core.users')?.api?.getCurrentUser?.()?.publicKey;
-        if (!entities?.api?.spawn || !owner) return null;
-        let entity = this.embodimentId && entities.api.get(this.embodimentId);
-        if (!entity) {
-            entity = (entities.api.getAll?.() || []).find((candidate) =>
-                candidate.data?.aiDevAgent === true && candidate.data?.owner === owner);
+        const current = () => this.ctx === ctx && !this.disposed && !this.avatarDisabled
+            && !ctx?.signal?.aborted && this.avatarOperation === operation && owner
+            && this.grid.modules.get('core.users')?.api?.getCurrentUser?.()?.publicKey === owner;
+        this.avatarLoading = true;
+        this.avatarError = '';
+        this._renderAll();
+        let lease;
+        try {
+            await validateAiDevAvatarFile(file);
+            if (!current()) return;
+            const assets = this.grid.modules.get('core.assets')?.api;
+            if (!assets?.acquireModelAsset) throw new Error('Model loading is unavailable');
+            lease = await assets.acquireModelAsset(`ai-dev-avatar-preview:${operation}`, file, {
+                name: file.name, mimeType: 'model/gltf-binary'
+            });
+            if (!current()) return;
+            if (!lease?.model) throw new Error('The VRM could not be loaded');
+            // Validate before committing a preference or replacing the live visual.
+            lease.release();
+            lease = null;
+            const hash = [...new Uint8Array(await crypto.subtle.digest('SHA-256', await file.arrayBuffer()))]
+                .map((byte) => byte.toString(16).padStart(2, '0')).join('');
+            if (!current()) return;
+            const inventory = this.grid.modules.get('core.inventory')?.api;
+            // A durable Inventory reference keeps the file available even while
+            // AI Dev is unloaded, when its live blob-GC hook is absent.
+            const stored = inventory?.getItems?.().find((item) => item.hash === hash)
+                || await inventory?.addFile?.(new File([file], file.name, { type: 'model/gltf-binary' }));
+            if (!current()) return;
+            const avatar = normalizeAiDevAvatar({ hash: stored?.hash, name: file.name, size: file.size });
+            if (!avatar) throw new Error('The VRM could not be saved locally');
+            await this._selectAvatar(avatar, current);
+        } catch (error) {
+            if (current()) {
+                this.avatarError = error.message || 'The VRM could not be loaded';
+                this._notify(this.avatarError);
+            }
+        } finally {
+            lease?.release?.();
+            if (this.ctx === ctx && this.avatarOperation === operation && !this.disposed) {
+                this.avatarLoading = false;
+                this._renderAll();
+            }
         }
-        if (entity) {
+    },
+
+    async _selectAvatar(asset, allow = () => true) {
+        const ctx = this.ctx;
+        const owner = this.grid.modules.get('core.users')?.api?.getCurrentUser?.()?.publicKey;
+        const isCurrent = () => allow() && this.ctx === ctx && !ctx?.signal?.aborted
+            && !this.disposed && !this.avatarDisabled && owner
+            && this.grid.modules.get('core.users')?.api?.getCurrentUser?.()?.publicKey === owner;
+        const avatar = asset === null ? null : normalizeAiDevAvatar(asset);
+        if (asset !== null && !avatar) throw new Error('Invalid VRM avatar');
+        if (!this.grid.storage?.set) throw new Error('Profile storage is unavailable');
+        if (!isCurrent()) return;
+        const entity = this._ownedEmbodiment();
+        if (entity) await this._applyAvatarToEmbodiment(entity, avatar, isCurrent);
+        if (!isCurrent()) return;
+        if (this.grid.storage.set(AVATAR_DATA_KEY, avatar) === false) {
+            if (entity) await this._applyAvatarToEmbodiment(entity, this.avatar || null, isCurrent);
+            throw new Error('The avatar preference could not be saved');
+        }
+        this.avatarPreviewClip = null;
+        this.avatarWaveSequence = (this.avatarWaveSequence || 0) + 1;
+        this.avatar = avatar;
+        this.avatarError = '';
+        this._setEmbodimentBusy(this.busy);
+        this._renderAll();
+    },
+
+    async _applyAvatarToEmbodiment(entity, asset, isCurrent = () => true) {
+        const componentId = `ai-dev-avatar-${entity.id}`;
+        const motionId = `ai-dev-avatar-motion-${entity.id}`;
+        const components = entity.data.components || [];
+        const existing = components.find((component) => component.id === componentId);
+        const motion = components.find((component) => component.id === motionId);
+        const otherMotion = components.some((component) => component.type === 'model-animation' && component.id !== motionId);
+        const sameAsset = asset && existing?.properties?.asset?.hash === asset.hash && existing.enabled !== false;
+        if (!asset && !existing && !motion) return;
+        if (sameAsset && existing.properties.picking === 'bounds' && (motion || otherMotion)) return;
+        if (asset && components.some((component) => component.type === 'model' && component.id !== componentId)) {
+            throw new Error('Remove the other Model component from DEV before choosing an avatar');
+        }
+        const api = this.grid.modules.get('core.components')?.api;
+        const target = { kind: 'object', id: entity.id };
+        const before = api?.getComponentsWithRevision?.(target);
+        if (!before || !api.applyComponentTransaction) throw new Error('Avatar components are unavailable');
+        const operations = [];
+        if (existing && !sameAsset) operations.push({ op: 'remove', componentId });
+        if (sameAsset) operations.push({ op: 'set-properties', componentId, updates: { picking: 'bounds' } });
+        else if (asset) operations.push({ op: 'add', type: 'model', id: componentId,
+            properties: createAiDevAvatarModelProperties(asset) });
+        if (!asset && motion) operations.push({ op: 'remove', componentId: motionId });
+        if (asset && !motion && !otherMotion) operations.push({ op: 'add', type: 'model-animation', id: motionId,
+            properties: { clip: this.busy ? AVATAR_THINKING_CLIP : AVATAR_IDLE_CLIP,
+                autoplay: true, loop: 'repeat', speed: 1, crossFade: 0.35, syncPlayback: true } });
+        const sign = before.components.find((component) => component.type === 'text-sign');
+        if (sign) operations.push({ op: 'set-properties', componentId: sign.id,
+            updates: { offsetY: aiDevNameLabelLayout(entity, this.nameLabel, !!asset).offsetY } });
+        const ctx = this.ctx;
+        const owner = this.grid.modules.get('core.users')?.api?.getCurrentUser?.()?.publicKey;
+        await api.applyComponentTransaction(target, operations, {
+            expectedRevision: before.revision, signal: ctx?.signal,
+            isCurrent: () => isCurrent() && this.ctx === ctx && !this.disposed && !this.avatarDisabled && this.spawnAvatar
+                && this.grid.modules.get('core.components')?.api === api
+                && this.grid.modules.get('core.users')?.api?.getCurrentUser?.()?.publicKey === owner
+                && entity.data.owner === owner && entity.data.aiDevAgent === true
+                && this.grid.modules.get('core.entities')?.api?.get?.(entity.id) === entity
+        });
+    },
+
+    _avatarAnimationClips() {
+        if (!this._ownedEmbodiment()) return [];
+        return this.grid.modules.get('core.components')?.api?.getComponentRuntimeState?.(
+            { kind: 'object', id: this.embodimentId }, `ai-dev-avatar-motion-${this.embodimentId}`
+        )?.clips || [];
+    },
+
+    _renderAvatarAnimations(view) {
+        if (!view.avatarAnimation) return;
+        const clips = this._avatarAnimationClips();
+        const signature = JSON.stringify(clips);
+        if (view.avatarAnimation.dataset.clips !== signature) {
+            const selected = view.avatarAnimation.value;
+            view.avatarAnimation.replaceChildren(...clips.map(clip => new Option(clip.replace(/^Grid Avatar \/ /, ''), clip)));
+            if (clips.includes(selected)) view.avatarAnimation.value = selected;
+            view.avatarAnimation.dataset.clips = signature;
+        }
+        const enabled = !!this.avatar && !this.avatarLoading && !this.avatarDisabled && clips.length > 0;
+        view.avatarAnimation.disabled = !enabled;
+        setButtonEnabled(view.avatarPreview, enabled);
+        setButtonEnabled(view.avatarAutomatic, enabled && !!this.avatarPreviewClip);
+        view.avatarPreviewStatus.textContent = this.avatarPreviewClip
+            ? `Previewing ${this.avatarPreviewClip.replace(/^Grid Avatar \/ /, '')} · loops until Automatic`
+            : 'Automatic · idle when ready, thinking while working';
+    },
+
+    async _previewAvatar(clip) {
+        if (this.disposed || this.avatarDisabled || !this.avatar || !this._ownedEmbodiment()) return;
+        if (clip !== null && !this._avatarAnimationClips().includes(clip)) throw new Error('That avatar animation is not available yet');
+        const ctx = this.ctx;
+        const entityId = this.embodimentId;
+        const sequence = this.avatarWaveSequence = (this.avatarWaveSequence || 0) + 1;
+        const selected = clip || (this.busy ? AVATAR_THINKING_CLIP : AVATAR_IDLE_CLIP);
+        const accepted = await this.grid.modules.get('core.components')?.api?.invokeComponentAction?.(
+            `ai-dev-avatar-motion-${entityId}`, 'restart', { clip: selected });
+        if (this.ctx !== ctx || ctx.signal.aborted || this.disposed || this.avatarDisabled
+            || this.embodimentId !== entityId || this.avatarWaveSequence !== sequence) return;
+        if (accepted !== true) throw new Error('Avatar animation could not start');
+        this.avatarPreviewClip = clip;
+        this._setEmbodimentBusy(this.busy);
+    },
+
+    async _waveAvatar() {
+        const ctx = this.ctx;
+        const entityId = this.embodimentId;
+        const sequence = this.avatarWaveSequence = (this.avatarWaveSequence || 0) + 1;
+        const current = () => this.ctx === ctx && !ctx.signal.aborted && !this.disposed
+            && !this.avatarDisabled && this.avatar && this._ownedEmbodiment()?.id === entityId
+            && this.avatarWaveSequence === sequence;
+        if (!current()) return;
+        const componentId = `ai-dev-avatar-motion-${entityId}`;
+        const play = (clip) => this.grid.modules.get('core.components')?.api
+            ?.invokeComponentAction?.(componentId, 'play', { clip, fadeSeconds: 0.3 });
+        await this.grid.modules.get('core.components')?.api?.invokeComponentAction?.(componentId, 'restart', { clip: AVATAR_WAVE_CLIP });
+        if (!current()) return;
+        ctx.setTimeout(() => {
+            if (current()) void Promise.resolve(play(this.avatarPreviewClip || (this.busy ? AVATAR_THINKING_CLIP : AVATAR_IDLE_CLIP)))
+                .catch((error) => this._notify(error.message));
+        }, 3000);
+    },
+
+    async _restoreAvatar(entity) {
+        try { await this._applyAvatarToEmbodiment(entity, this.avatar || null); }
+        catch (error) {
+            if (!this.disposed) {
+                this.avatarError = error.message;
+                this._renderAll();
+            }
+        }
+    },
+
+    _ownedEmbodiment() {
+        if (!this.spawnAvatar || this.avatarDisabled || this.disposed) return null;
+        const owner = this.grid?.modules?.get('core.users')?.api?.getCurrentUser?.()?.publicKey;
+        const entity = this.embodimentId && this.grid?.modules?.get('core.entities')?.api?.get?.(this.embodimentId);
+        const activeIds = this.grid?.modules?.get('core.spaces')?.api?.getActiveEntityIds?.();
+        return owner && (!this.embodimentOwner || owner === this.embodimentOwner)
+            && entity?.data?.aiDevAgent === true && entity.data.owner === owner
+            && (!activeIds || activeIds.has(entity.id)) ? entity : null;
+    },
+
+    async _ensureEmbodiment() {
+        if (this.disposed || this.avatarDisabled || !this.spawnAvatar) return null;
+        if (this.embodimentPending) return this.embodimentPending;
+        const ctx = this.ctx;
+        const generation = this.embodimentGeneration;
+        const entities = this.grid.modules.get('core.entities');
+        const spaces = this.grid.modules.get('core.spaces')?.api;
+        const owner = this.grid.modules.get('core.users')?.api?.getCurrentUser?.()?.publicKey;
+        if (!entities?.api || !owner || (this.embodimentOwner && this.embodimentOwner !== owner)) return null;
+        const current = () => this.ctx === ctx && !ctx?.signal?.aborted && !this.disposed
+            && !this.avatarDisabled && this.spawnAvatar && this.embodimentGeneration === generation
+            && this.grid.modules.get('core.entities') === entities
+            && this.grid.modules.get('core.users')?.api?.getCurrentUser?.()?.publicKey === owner;
+        const pending = (async () => {
+            const activeIds = spaces?.getActiveEntityIds?.();
+            let entity = this._ownedEmbodiment() || (entities.api.getAll?.() || []).find(candidate =>
+                candidate.data?.aiDevAgent === true && candidate.data.owner === owner
+                && (!activeIds || activeIds.has(candidate.id)));
+            if (!entity) {
+                const scene = this.grid.modules.get('core.scene');
+                if (!scene?.camera) return null;
+                const direction = scene.camera.getWorldDirection(new window.THREE.Vector3());
+                const position = scene.camera.position.clone().addScaledVector(direction, 2.4);
+                position.y = Math.max(0.75, position.y);
+                const components = createAiDevEmbodimentComponents();
+                components[0].properties.text = this._agentDisplayName();
+                // The shared-world entry point checks the active layer's spawn
+                // permission, including visitor access. Never borrow a peer's bot.
+                entity = await this.grid.modules.get('core.ui')?.api?.spawnEntityFromData?.('core:capsule', {
+                    position: { x: position.x, y: position.y, z: position.z },
+                    scale: { x: 0.72, y: 0.72, z: 0.72 }, owner,
+                    displayLabel: this._agentDisplayName(), color: '#18c7ff', opacity: 0.94,
+                    bob: true, rotate: this.busy, rotationSpeed: 90, movementLocked: true,
+                    mutationAccess: { mode: 'owner', users: [] },
+                    aiDevAgent: true, aiDevProvider: 'codex', components
+                }, 'spawn AI Dev avatar');
+                if (!current()) {
+                    // Cancel only the exact object created by this operation.
+                    // Lifecycle cleanup must not leave a late spawn behind.
+                    if (entity?.data?.owner === owner && entity.data.aiDevAgent === true
+                        && entities.api.get(entity.id) === entity) entities.api.remove(entity.id);
+                    return null;
+                }
+            }
+            if (!entity || !current()) return null;
+            entity.data.aiDevNameLabel = normalizeAiDevNameLabel(this.nameLabel);
             if (ensureAiDevEmbodimentComponents(entity)) {
                 this.grid.modules.get('core.components')?.api?.reconcileObject?.(entity);
                 spaces?.commitEntityTransform?.(entity.id, { components: true });
             }
             this.embodimentId = entity.id;
+            await this._restoreAvatar(entity);
+            if (!current()) return null;
             this._setEmbodimentBusy(this.busy);
             return entity;
-        }
-        const scene = this.grid.modules.get('core.scene');
-        if (!scene?.camera) return null;
-        const direction = scene.camera.getWorldDirection(new window.THREE.Vector3());
-        const position = scene.camera.position.clone().addScaledVector(direction, 2.4);
-        position.y = Math.max(0.75, position.y);
-        entity = await entities.api.spawn('core:capsule', {
-            position: { x: position.x, y: position.y, z: position.z },
-            scale: { x: 0.72, y: 0.72, z: 0.72 },
-            owner,
-            color: '#18c7ff',
-            opacity: 0.94,
-            bob: true,
-            rotate: this.busy,
-            rotationSpeed: 90,
-            movementLocked: true,
-            mutationAccess: { mode: 'owner', users: [] },
-            aiDevAgent: true,
-            aiDevProvider: 'codex',
-            components: createAiDevEmbodimentComponents()
+        })().catch(error => {
+            if (current()) this._notify(error.message || 'Avatar could not be spawned');
+            return null;
         });
-        if (entity) this.embodimentId = entity.id;
-        return entity;
+        this.embodimentPending = pending;
+        try { return await pending; }
+        finally {
+            if (this.ctx === ctx && this.embodimentPending === pending) {
+                this.embodimentPending = null;
+                this._syncPresentationControls();
+            }
+        }
     },
 
     async _removeEmbodiment(grid = this.grid) {
+        this.embodimentGeneration = (this.embodimentGeneration || 0) + 1;
+        this.avatarWaveSequence = (this.avatarWaveSequence || 0) + 1;
+        this.avatarPreviewClip = null;
+        await this.embodimentPending;
         const entities = grid?.modules?.get('core.entities');
-        const owner = grid?.modules?.get('core.users')?.api?.getCurrentUser?.()?.publicKey;
-        if (!entities?.api || !owner) {
-            this.embodimentId = null;
-            return;
-        }
-        for (const entity of entities.api.getAll?.() || []) {
-            if (entity.data?.aiDevAgent === true && entity.data?.owner === owner) {
-                entities.api.remove(entity.id);
-            }
+        const owner = this.embodimentOwner || grid?.modules?.get('core.users')?.api?.getCurrentUser?.()?.publicKey;
+        // These are module-owned runtime objects. Teardown is deliberately
+        // owner-scoped, even if the user's profile changed during an await.
+        if (owner) for (const entity of entities?.api?.getAll?.() || []) {
+            if (entity.data?.aiDevAgent === true && entity.data.owner === owner) entities.api.remove(entity.id);
         }
         this.embodimentId = null;
+        this._syncPresentationControls();
     },
 
     _syncThreadBusy() {
@@ -3731,33 +4581,128 @@ const aiDev = {
 
     _setEmbodimentBusy(busy) {
         this.busy = busy === true;
-        const entity = this.embodimentId && this.grid.modules.get('core.entities')?.api?.get?.(this.embodimentId);
+        const entity = this._ownedEmbodiment();
         if (!entity) {
             if (this.busy) void this._ensureEmbodiment();
             this._renderAll();
             return;
         }
-        if (entity.data.rotate !== this.busy) {
-            entity.data.rotate = this.busy;
+        const hasAvatar = entity.data.components?.some((component) => component.id === `ai-dev-avatar-${entity.id}`);
+        const rotate = !hasAvatar && this.busy;
+        const bob = !hasAvatar;
+        if (entity.data.rotate !== rotate || entity.data.bob !== bob || entity.data.displayLabel !== this._agentDisplayName()) {
+            entity.data.displayLabel = this._agentDisplayName();
+            entity.data.rotate = rotate;
+            entity.data.bob = bob;
             this.grid.modules.get('core.spaces')?.api?.commitEntityTransform?.(entity.id);
+        }
+        entity.data.aiDevNameLabel = normalizeAiDevNameLabel(this.nameLabel);
+        const labelChanged = ensureAiDevEmbodimentComponents(entity);
+        const sign = entity.data.components?.find((component) => component.type === 'text-sign');
+        const motion = entity.data.components?.find((component) => component.id === `ai-dev-avatar-motion-${entity.id}`);
+        const clip = this.busy ? AVATAR_THINKING_CLIP : AVATAR_IDLE_CLIP;
+        let componentsChanged = labelChanged;
+        if (!this.avatarPreviewClip && motion?.properties && motion.properties.clip !== clip) {
+            motion.properties.clip = clip;
+            componentsChanged = true;
+        }
+        const text = this.busy ? `${this._agentDisplayName()} · Working` : this._agentDisplayName();
+        if (sign?.properties && sign.properties.text !== text) {
+            sign.properties.text = text;
+            componentsChanged = true;
+        }
+        if (componentsChanged) {
+            this.grid.modules.get('core.components')?.api?.reconcileObject?.(entity);
+            this.grid.modules.get('core.spaces')?.api?.commitEntityTransform?.(entity.id, { components: true });
         }
         this._renderAll();
     },
 
+    _setNameLabel(value) {
+        this.nameLabel = normalizeAiDevNameLabel(value);
+        this.grid.storage?.set?.('nameLabel', this.nameLabel);
+        this._setEmbodimentBusy(this.busy);
+    },
+
+    _agentDisplayName() { return this.agentName || 'AI Dev'; },
+
+    _syncAgentName() {
+        const name = this._agentDisplayName();
+        this._syncPresentationControls();
+        for (const button of this.launcherButtons || []) {
+            button.title = `Open ${name}`;
+            button.setAttribute('aria-label', button.title);
+        }
+        for (const win of this.grid.modules.get('core.ui')?.windowManager?.windows || []) {
+            if (win.kind === WINDOW_KIND && win.title !== name) win.setTitle?.(name);
+        }
+        for (const view of this.views) {
+            view.prompt.placeholder = `Message ${name}…`;
+            view.prompt.setAttribute('aria-label', `Message ${name}`);
+            view.busyIndicator.textContent = `● ${name} is working…`;
+        }
+    },
+
+    _threadSettings() {
+        return this.threads.get(this.currentThreadId) || this.draftThreadSettings
+            || { model: null, effort: 'high', serviceTier: 'default' };
+    },
+
+    _fastTier(model) {
+        const selected = this.models.find(item => model ? item.id === model : item.isDefault);
+        return selected?.serviceTiers?.find(tier => tier.id === 'priority');
+    },
+
+    async _saveThreadSettings(view, updates) {
+        const ctx = this.ctx;
+        const threadId = this.currentThreadId;
+        const thread = this.threads.get(threadId);
+        if (this.threadSettingsPending.has(threadId)) return;
+        const previous = this._threadSettings();
+        const settings = {
+            model: previous.model || null, effort: previous.effort || 'high',
+            serviceTier: previous.serviceTier || 'default', ...updates
+        };
+        if (!this._fastTier(settings.model)) settings.serviceTier = 'default';
+        if (!thread) {
+            this.draftThreadSettings = settings;
+            this._renderAll();
+            return;
+        }
+        this.threadSettingsPending.add(threadId);
+        this._renderAll();
+        try {
+            const result = await this._request('thread/settings', { threadId, ...settings });
+            if (this.ctx !== ctx || this.disposed || this.threads.get(threadId) !== thread) return;
+            Object.assign(thread, result);
+        } catch (error) { if (this.ctx === ctx && !this.disposed) this._notify(error.message); }
+        finally {
+            if (this.ctx === ctx && !this.disposed) {
+                this.threadSettingsPending.delete(threadId);
+                this._renderAll();
+            }
+        }
+    },
+
     _syncEffortOptions(view) {
-        const selected = this.models.find((candidate) => candidate.id === view.model.value);
+        const selected = this.models.find((candidate) => view.model.value ? candidate.id === view.model.value : candidate.isDefault);
         const efforts = selected?.supportedReasoningEfforts?.length
             ? selected.supportedReasoningEfforts
             : ALLOWED_EFFORTS;
         const previous = view.effort.value;
-        view.effort.replaceChildren();
-        for (const effort of efforts) view.effort.append(new Option(effort, effort));
+        const signature = JSON.stringify(efforts);
+        // Preserve open native menus during streaming and status updates.
+        if (view.effortOptionsSignature !== signature) {
+            view.effort.replaceChildren(...efforts.map(effort => new Option(effort, effort)));
+            view.effortOptionsSignature = signature;
+        }
         view.effort.value = efforts.includes(previous)
             ? previous
             : selected?.defaultReasoningEffort || efforts[0] || 'high';
     },
 
     _renderAll() {
+        this._syncAgentName();
         for (const view of this.views) this._renderView(view);
     },
 
@@ -4060,24 +5005,25 @@ const aiDev = {
 
     _renderTranscript(view) {
         if (view.activeTab === 'workspace' || view.disposed) return;
+        const displayedThreadId = this._displayThreadId(view);
         // Each view remembers each thread independently. Keep keyed rows in the
         // DOM while streaming so selections, expanded activity and form inputs
         // survive unrelated updates.
         const element = view.transcript;
         view.transcriptStates ||= new Map();
         view.transcriptRows ||= new Map();
-        const switched = view.renderedThreadId !== this.currentThreadId;
+        const switched = view.renderedThreadId !== displayedThreadId;
         const oldState = view.transcriptStates.get(view.renderedThreadId);
         if (oldState) oldState.scrollTop = element.scrollTop;
         if (switched) view.transcriptRows.clear();
-        view.renderedThreadId = this.currentThreadId;
-        let state = view.transcriptStates.get(this.currentThreadId);
+        view.renderedThreadId = displayedThreadId;
+        let state = view.transcriptStates.get(displayedThreadId);
         if (!state) {
             state = { follow: true, scrollTop: 0, count: TRANSCRIPT_PAGE_SIZE, expanded: new Set(), start: null };
-            view.transcriptStates.set(this.currentThreadId, state);
+            view.transcriptStates.set(displayedThreadId, state);
         }
         const authenticated = this.status.authenticated === true;
-        const allItems = projectTranscriptEvents(this.events.get(this.currentThreadId) || []);
+        const allItems = projectTranscriptEvents(this.events.get(displayedThreadId) || []);
         // Once the user reveals history, keep its starting row fixed as new
         // messages arrive instead of sliding an N-item window underneath them.
         const itemKey = item => item.type === 'activity' ? `activity:${item.key}`
@@ -4105,7 +5051,7 @@ const aiDev = {
             const older = button(`Load earlier messages (${start})`, 'Load earlier messages');
             older.onclick = () => { state.count = items.length + TRANSCRIPT_PAGE_SIZE; this._renderTranscript(view); };
             appendRow(older);
-        } else if (this.chatHistories?.get(this.currentThreadId)?.truncated) {
+        } else if (this.chatHistories?.get(displayedThreadId)?.truncated) {
             rowKey = 'truncated';
             const notice = makeElement('p', '', 'color:#9aa6bc;font-size:11px;');
             notice.textContent = 'Earlier history exceeded the local storage limit. This is the retained conversation.';
@@ -4140,7 +5086,7 @@ const aiDev = {
                         : 'color:#e5eaf3;')
                 );
                 const label = makeElement('div', '', `margin-bottom:4px;color:${mine ? '#a9c9ee' : '#89d3ef'};font-size:11px;font-weight:650;`);
-                label.textContent = mine ? 'You' : 'Codex';
+                label.textContent = mine ? 'You' : (this.threads.get(view.renderedThreadId)?.agentName || this._agentDisplayName());
                 const content = makeElement('div', '', 'word-break:break-word;font:13px/1.58 system-ui;');
                 appendRichText(content, item.text);
                 bubble.append(label, content);
@@ -4278,6 +5224,21 @@ const aiDev = {
     },
 
     _renderView(view) {
+        if (view.namePlacement) {
+            const label = normalizeAiDevNameLabel(this.nameLabel);
+            if (globalThis.document?.activeElement !== view.namePlacement) view.namePlacement.value = label.placement;
+            if (globalThis.document?.activeElement !== view.nameDistance) view.nameDistance.value = String(label.distance);
+            view.nameDistance.disabled = label.placement === 'hidden';
+        }
+        if (view.avatarStatus) {
+            view.avatarStatus.textContent = this.avatarLoading ? 'Loading VRM…'
+                : this.avatarError || this.avatar?.name || 'Default capsule';
+            view.avatarStatus.style.color = this.avatarError ? '#ff9696' : '#aeb6cc';
+            setButtonEnabled(view.avatarChoose, !this.avatarLoading && !this.avatarDisabled);
+            setButtonEnabled(view.avatarReset, !!this.avatar && !this.avatarLoading && !this.avatarDisabled);
+            setButtonEnabled(view.avatarWave, !!this.avatar && !!this._ownedEmbodiment() && !this.avatarLoading && !this.avatarDisabled);
+            this._renderAvatarAnimations(view);
+        }
         const connected = this.status.connected === true;
         const authenticated = this.status.authenticated === true;
         if (view.coreImagesToggle) {
@@ -4315,7 +5276,7 @@ const aiDev = {
         view.status.textContent = this.status.unavailable
             ? '● unavailable'
             : connected
-                ? authenticated ? '● Codex ready' : '● sign-in needed'
+                ? authenticated ? `● ${this._agentDisplayName()} ready` : '● sign-in needed'
                 : '○ disconnected';
         view.status.style.color = this.status.unavailable
             ? '#ff8585'
@@ -4340,46 +5301,43 @@ const aiDev = {
         view.mode.options[1].disabled = !this.repoAvailable;
         if (!this.repoAvailable && view.mode.value === 'repo') view.mode.value = 'module';
 
-        const modelValue = view.model.value;
-        view.model.replaceChildren(new Option('Default model', ''));
-        for (const model of this.models) {
-            view.model.append(new Option(
-                `${model.displayName || model.id}${model.isDefault ? ' · default' : ''}`,
-                model.id
-            ));
+        const settings = this._threadSettings();
+        const modelValue = settings.model || '';
+        view.effort.value = settings.effort || 'high';
+        const defaultModel = this.models.find(model => model.isDefault);
+        const options = [[defaultModel ? `Default · ${defaultModel.displayName || defaultModel.id}` : 'Default model', ''],
+            ...this.models.map(model => [`${model.displayName || model.id}${model.isDefault ? ' · default' : ''}`, model.id])];
+        if (modelValue && !this.models.some(model => model.id === modelValue)) options.push([modelValue, modelValue]);
+        const modelSignature = JSON.stringify(options);
+        if (view.modelOptionsSignature !== modelSignature) {
+            view.model.replaceChildren(...options.map(([label, value]) => new Option(label, value)));
+            view.modelOptionsSignature = modelSignature;
         }
-        if ([...view.model.options].some((option) => option.value === modelValue)) {
-            view.model.value = modelValue;
-        }
+        view.model.value = modelValue;
         this._syncEffortOptions(view);
+        if (settings.effort && [...view.effort.options].some(option => option.value === settings.effort)) view.effort.value = settings.effort;
+        const changingSettings = this.threadSettingsPending?.has(this.currentThreadId);
+        setButtonEnabled(view.model, connected && authenticated && !changingSettings);
+        setButtonEnabled(view.effort, connected && authenticated && !changingSettings);
+        if (view.fast) {
+            const tier = this._fastTier(view.model.value);
+            setButtonEnabled(view.fast, connected && authenticated && !changingSettings && !!tier);
+            view.fast.setAttribute('aria-pressed', String(settings.serviceTier === 'priority'));
+            view.fast.style.background = settings.serviceTier === 'priority' ? '#28564e' : '#202436';
+            view.fast.title = tier ? `Fast mode: ${tier.description || 'Priority processing'}. Changes apply to the next message.` : 'Fast mode is unavailable for this model';
+        }
 
         setButtonEnabled(
             view.send,
-            connected && authenticated && !this.busy && !view.uploadingFiles &&
+            connected && authenticated && !this.busy && !view.uploadingFiles && !changingSettings &&
                 (!!view.prompt.value.trim() || view.attachments.length > 0)
         );
         setButtonEnabled(view.stop, connected && this.busy);
         view.send.style.display = this.busy ? 'none' : '';
         view.stop.style.display = this.busy ? '' : 'none';
-        view.busyIndicator.style.display = this.busy ? 'flex' : 'none';
+        view.busyIndicator.style.display = this.busy && view.activeTab !== 'subagents' ? 'flex' : 'none';
         setButtonEnabled(view.newThread, connected && authenticated);
-        const selectedThread = view.threadSelect.value || this.currentThreadId || '';
-        view.threadSelect.replaceChildren(new Option('New conversation', ''));
-        let threadNumber = 0;
-        for (const [threadId, thread] of this.threads) {
-            threadNumber += 1;
-            view.threadSelect.append(new Option(
-                `${thread.delegated ? 'Codex task' : 'Thread'} ${threadNumber}`,
-                threadId
-            ));
-        }
-        if ([...view.threadSelect.options].some((option) => option.value === selectedThread)) {
-            view.threadSelect.value = selectedThread;
-        } else if (this.currentThreadId && this.threads.has(this.currentThreadId)) {
-            view.threadSelect.value = this.currentThreadId;
-        }
-        setButtonEnabled(view.threadSelect, this.threads.size > 0);
-        setButtonEnabled(view.closeThread, connected && !!this.currentThreadId && !this.busy);
+        this._renderThreadTabs(view, connected);
         view.prompt.disabled = !connected || !authenticated || this.busy;
         setButtonEnabled(
             view.attach,
@@ -4419,7 +5377,7 @@ const aiDev = {
             dialog.setAttribute('role', 'alertdialog');
             dialog.setAttribute('aria-modal', 'true');
             const title = makeElement('strong', '', 'display:block;margin-bottom:7px;color:#ffe0a1;font-size:15px;');
-            title.textContent = 'Codex needs approval';
+            title.textContent = `${this.threads.get(approval.threadId)?.agentName || this._agentDisplayName()} needs approval`;
             const content = makeElement('div', '', 'max-height:270px;overflow:auto;color:#f0e4cf;word-break:break-word;');
             appendRichText(content, eventText(approval));
             const actions = makeElement('div', '', 'display:flex;gap:6px;flex-wrap:wrap;margin-top:12px;');

@@ -225,6 +225,11 @@ contextBridge.exposeInMainWorld('gridDesktop', Object.freeze({
     // Profile timed unlock. Main owns OS secure storage and validates the
     // calling top-level Grid window; the renderer never receives a filesystem
     // path or a general encryption primitive.
+    profileReloadSession: Object.freeze({
+        arm: (profileId, vaultKey) => ipcRenderer.invoke('grid:profile-reload-session', { action: 'arm', profileId, vaultKey }),
+        consume: () => ipcRenderer.invoke('grid:profile-reload-session', { action: 'consume' }),
+        revoke: () => ipcRenderer.invoke('grid:profile-reload-session', { action: 'revoke' })
+    }),
     timedProfileUnlock: Object.freeze({
         async status(profileId) {
             return await ipcRenderer.invoke('grid:timed-profile-unlock', {

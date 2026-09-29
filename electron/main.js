@@ -1,4 +1,5 @@
 import crypto from 'crypto';
+import { ProfileReloadSessionStore } from './profile-reload-session.js';
 import {
     app,
     BrowserWindow,
@@ -97,6 +98,7 @@ if (!isDevLocalData || process.env.GRID_USER_DATA_DIR) {
     app.setPath('userData', userDataPath);
 }
 const dataDir = path.join(userDataPath, 'grid_data');
+const profileReloadSessions = new ProfileReloadSessionStore();
 const timedProfileUnlock = new TimedProfileUnlockStore({
     filePath: path.join(dataDir, '.timed-profile-unlock.json'),
     safeStorage
@@ -238,6 +240,16 @@ const authorizedGridWindow = (event) => {
 };
 
 registerSystemPermissionsIpc({ ipcMain, auth: authorizedGridWindow, systemPreferences, shell });
+
+ipcMain.handle('grid:profile-reload-session', (event, payload = {}) => {
+    const win = authorizedGridWindow(event);
+    if (!win) throw new Error('Profile reload session is not authorized');
+    const url = event.senderFrame.url;
+    if (payload.action === 'arm') return { armed: profileReloadSessions.arm(win.id, url, payload.profileId, payload.vaultKey) };
+    if (payload.action === 'consume') return profileReloadSessions.consume(win.id, url);
+    if (payload.action === 'revoke') return { revoked: profileReloadSessions.revoke(win.id) };
+    throw new Error('Unknown profile reload session action');
+});
 
 // A narrow, host-only bridge for the optional timed profile unlock. The
 // renderer supplies only the already-derived vault key; main seals it with the
@@ -669,6 +681,7 @@ const createWindow = () => {
         // Profile startup spends one-shot query parameters with history.replaceState.
         // Electron reports that as a same-document navigation, but the renderer,
         // its profile binding, and its browser guests are all still the same.
+        if (isMainFrame) profileReloadSessions.navigate(win.id, _url, isInPlace);
         if (!isMainFrame || isInPlace) return;
         retireWindowMissingFileSearches(win);
         gridWindowBrowserProfiles.delete(win);
@@ -678,7 +691,14 @@ const createWindow = () => {
         // window's cap until the window closed.
         releaseBrowserPanelGeneration(win, gridWindowGeneration(win));
     });
+    win.webContents.on('did-fail-load', (_event, _code, _description, _url, isMainFrame) => {
+        if (isMainFrame) profileReloadSessions.revoke(win.id);
+    });
+    win.webContents.on('did-redirect-navigation', (_event, _url, _inPlace, isMainFrame) => {
+        if (isMainFrame) profileReloadSessions.revoke(win.id);
+    });
     win.webContents.on('render-process-gone', (_event, details = {}) => {
+        profileReloadSessions.revoke(win.id);
         // A renderer crash is not a clean close and must never start a fresh
         // no-password window on the next launch. Do not treat Chromium's
         // ordinary clean exit during app shutdown as a crash.
@@ -689,6 +709,7 @@ const createWindow = () => {
         releaseBrowserPanelGeneration(win, gridWindowGeneration(win));
     });
     win.once('closed', () => {
+        profileReloadSessions.revoke(win.id);
         retireWindowMissingFileSearches(win);
         desktopSharing?.releaseOwner?.(win);
         releaseBrowserPanelsForWindow(win);

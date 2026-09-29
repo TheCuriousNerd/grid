@@ -28,6 +28,8 @@ function codexAppServerArgs() {
     return [
         '-c', AI_DEV_PERMISSION_CONFIG,
         '-c', AI_DEV_DEFAULT_PERMISSION_CONFIG,
+        '-c', 'features.multi_agent=true',
+        '-c', 'agents.max_threads=6',
         // A disabled entry still needs a valid transport when no grid-dev
         // server exists in the user's configuration yet.
         '-c', 'mcp_servers.grid-dev={command="node",enabled=false}',
@@ -36,7 +38,9 @@ function codexAppServerArgs() {
 }
 
 const MODULE_HANDOFF_INSTRUCTIONS =
-    ' Work only in this dedicated Grid coding sandbox. Keep code self-contained and hot-reload safe.' +
+    ' Work only in this dedicated Grid coding sandbox. Read AGENTS.md and the relevant existing files first.' +
+    ' For module API questions, start with references/API_QUICK_REFERENCE.md; read other references selectively.' +
+    ' Keep code self-contained and hot-reload safe.' +
     ' When handing off generated module code, direct the user to Workspace -> Review -> Syntax test' +
     ' -> Load for session for a temporary run, or Load & install after the syntax test to persist the' +
     ' exact reviewed module. Review and syntax testing do not run the module; Grid runs or persists' +
@@ -45,7 +49,9 @@ const MODULE_HANDOFF_INSTRUCTIONS =
     ' controls or direct the user to a DEV window; if the Workspace tab or an action is unavailable,' +
     ' tell the user this Grid build needs to be updated or restarted.';
 const EMBODIED_DEV_INSTRUCTIONS =
-    ' You are also embodied as DEV in the user\'s active Grid space: use the grid_* tools naturally' +
+    ' You can act in the user\'s active Grid space through the grid_* tools. A world avatar is optional;' +
+    ' a missing selfEntityId is normal. Do not create a substitute or repeat movement calls when it is absent.' +
+    ' Use the grid_* tools naturally' +
     ' when the user asks you to look around, move, create, change, name, or interact with world objects.' +
     ' Carry authorized tasks through inspection, action, and verification; do not stop at a plan' +
     ' when the available tools can finish the work. For multi-step tasks, briefly explain the plan' +
@@ -70,6 +76,9 @@ const EMBODIED_DEV_INSTRUCTIONS =
     ' Use roughness about .85 for stone/soil/grass, .45 for wood and .12 for water.' +
     ' Natural surfaces are stationary except water. Water ripples shade a surface, not a fluid simulation;' +
     ' grass is ground cover, not individual geometry blades. Use floorboards on UV-mapped floors and wood on furniture.' +
+    ' Use sub-agents for useful independent subtasks. Give each a focused task, coordinate their work,' +
+    ' collect their results and verify the combined outcome. Grid shows their status and messages under' +
+    ' the parent conversation. Sub-agents inherit the same sandbox; never use delegation to bypass a denial.' +
     ' Save or export only when requested. Finish with what changed, what you verified, and any concrete blocker.';
 
 const VECTOR_SCHEMA = {
@@ -642,6 +651,8 @@ export class CodexAppServerAdapter extends EventEmitter {
             description: boundedText(model.description || '', 2_000),
             isDefault: model.isDefault === true || model.default === true,
             defaultReasoningEffort: model.defaultReasoningEffort || model.defaultEffort || null,
+            serviceTiers: (model.serviceTiers || []).filter(tier => tier?.id === 'priority')
+                .map(tier => ({ id: tier.id, name: boundedText(tier.name || 'Fast', 80), description: boundedText(tier.description || '', 240) })),
             supportedReasoningEfforts: (
                 model.supportedReasoningEfforts || model.reasoningEfforts || []
             ).map((entry) => typeof entry === 'string' ? entry : entry?.effort).filter(Boolean)
@@ -718,6 +729,7 @@ export class CodexAppServerAdapter extends EventEmitter {
         cwd,
         model = null,
         effort = null,
+        serviceTier = 'default',
         attachments = [],
         runtimeWorkspaceRoots = [cwd]
     } = {}) {
@@ -749,11 +761,20 @@ export class CodexAppServerAdapter extends EventEmitter {
         };
         if (model) params.model = model;
         if (effort) params.effort = effort;
+        params.serviceTier = serviceTier;
         const result = await this.request('turn/start', params);
         return {
             turnId: result?.turn?.id || result?.turnId || result?.id,
             status: result?.turn?.status || 'inProgress'
         };
+    }
+
+    async watchSubagent(threadId) {
+        // Subscribe to the native child without overriding its inherited task,
+        // model, instructions, permissions, or workspace.
+        const result = await this.request('thread/resume', { threadId, excludeTurns: true });
+        const history = await this.request('thread/turns/list', { threadId, limit: 5, sortDirection: 'desc', itemsView: 'full' });
+        return { thread: result.thread, turns: (history.data || []).slice().reverse() };
     }
 
     async interruptTurn(threadId, turnId) {

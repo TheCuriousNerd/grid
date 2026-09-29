@@ -212,6 +212,8 @@ test('Codex adapter uses a process-local restricted-read permission profile', as
     assert.deepEqual(codexAppServerArgs(), [
         '-c', AI_DEV_PERMISSION_CONFIG,
         '-c', AI_DEV_DEFAULT_PERMISSION_CONFIG,
+        '-c', 'features.multi_agent=true',
+        '-c', 'agents.max_threads=6',
         '-c', 'mcp_servers.grid-dev={command="node",enabled=false}',
         'app-server', '--stdio'
     ]);
@@ -304,7 +306,7 @@ test('Codex adapter uses a process-local restricted-read permission profile', as
             'grid_interact_entity'
         ]
     );
-    assert.match(threadStart.developerInstructions, /embodied as DEV/i);
+    assert.match(threadStart.developerInstructions, /world avatar is optional/i);
     assert.match(threadStart.developerInstructions, /inspection, action, and verification/);
     assert.equal(threadResume.developerInstructions, threadStart.developerInstructions);
     assert.match(
@@ -1306,13 +1308,14 @@ test('workspace delete removes one sandbox file and reset restores the default s
             'AGENTS.md',
             'README.md',
             'module.js',
+            'references/API_QUICK_REFERENCE.md',
             'references/hello-grid.js',
             'references/MODULE_SYSTEM.md',
             'references/HOT_RELOAD.md'
         ]) {
             assert.ok(restored.files.some((file) => file.path === expected), expected);
         }
-        assert.equal(restored.files.length, 6, 'reset leaves only the default scaffold');
+        assert.equal(restored.files.length, 7, 'reset leaves only the default scaffold');
         assert.match(
             await fs.readFile(path.join(workspace, 'module.js'), 'utf8'),
             /ext\.ai-dev-workspace/,
@@ -1374,6 +1377,7 @@ test('module workspace requests review, syntax-check, and integrity-pin source w
             file.size === largeAttachmentBytes.length &&
             file.category === 'import'));
         for (const reference of [
+            'references/API_QUICK_REFERENCE.md',
             'references/hello-grid.js',
             'references/MODULE_SYSTEM.md',
             'references/HOT_RELOAD.md'
@@ -1673,6 +1677,7 @@ test('AI Dev refreshes bounded versioned Workspace guidance without following sw
         const modulePath = path.join(workspace, 'module.js');
         const readmePath = path.join(workspace, 'README.md');
         for (const reference of [
+            'references/API_QUICK_REFERENCE.md',
             'references/hello-grid.js',
             'references/MODULE_SYSTEM.md',
             'references/HOT_RELOAD.md'
@@ -1680,7 +1685,7 @@ test('AI Dev refreshes bounded versioned Workspace guidance without following sw
             assert.equal(await fs.stat(path.join(workspace, reference)).then(() => true), true);
         }
         const initialAgents = await fs.readFile(agentsPath, 'utf8');
-        assert.match(initialAgents, /Managed guidance version: 2/);
+        assert.match(initialAgents, /Managed guidance version: 3/);
         assert.match(initialAgents, /Workspace -> Review -> Syntax test -> Load for session/);
         assert.match(initialAgents, /Load & install/);
         assert.match(initialAgents, /Never claim[\s\S]*loaded[\s\S]*installed/i);
@@ -1726,7 +1731,7 @@ test('AI Dev refreshes bounded versioned Workspace guidance without following sw
         assert.equal(session.workspace, cachedWorkspace);
 
         const refreshedAgents = await fs.readFile(agentsPath, 'utf8');
-        assert.match(refreshedAgents, /Managed guidance version: 2/);
+        assert.match(refreshedAgents, /Managed guidance version: 3/);
         assert.match(refreshedAgents, /Workspace -> Review -> Syntax test -> Load for session/);
         assert.match(refreshedAgents, /Load & install/);
         assert.match(refreshedAgents, /User-authored AGENTS note/);
@@ -1742,7 +1747,7 @@ test('AI Dev refreshes bounded versioned Workspace guidance without following sw
         assert.match(refreshedReadme, /User-authored README note/);
 
         const refreshedModule = await fs.readFile(modulePath, 'utf8');
-        assert.match(refreshedModule, /Starter code for the sandboxed AI Dev workspace/);
+        assert.match(refreshedModule, /A small, reload-safe window with profile-local state/);
         assert.match(refreshedModule, /user-authored change/);
 
         await fs.writeFile(

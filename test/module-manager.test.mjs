@@ -105,6 +105,40 @@ test('reload lifecycle events identify transient unloads', async () => {
     ]);
 });
 
+test('reloading camera and presence modules preserves same-frame avatar updates', async () => {
+    const manager = new ModuleManager({ profileManager: null });
+    let playerPosition = 0;
+    let avatarPosition = 0;
+    const order = ['core.input', 'core.scene', 'core.entities', 'core.presence'];
+    await manager.loadModule('core.input', {});
+    await manager.loadModule('core.scene', { onUpdate() { playerPosition++; } });
+    await manager.loadModule('core.entities', {});
+    await manager.loadModule('core.presence', { onUpdate() { avatarPosition = playerPosition; } });
+    const loadedOrders = [];
+    manager.on('module:loaded', () => loadedOrders.push([...manager.loadOrder]));
+    for (const id of ['core.scene', 'core.presence', 'core.entities', 'core.scene']) {
+        await manager.reloadModule(id);
+        manager.update(1 / 60);
+        assert.equal(avatarPosition, playerPosition, 'the avatar follows this frame, not the previous frame');
+        assert.deepEqual(manager.loadOrder, order);
+    }
+    assert.ok(loadedOrders.every(value => JSON.stringify(value) === JSON.stringify(order)),
+        'dependency callbacks also observe the preserved order');
+});
+
+test('failed reload restores the original update slot along with the old module', async () => {
+    const manager = new ModuleManager({ profileManager: null });
+    const calls = [];
+    for (const id of ['first', 'middle', 'last']) {
+        await manager.loadModule(id, { onUpdate() { calls.push(id); } });
+    }
+    await assert.rejects(manager.reloadModule('middle', {
+        onLoad() { throw new Error('reload probe failed'); }
+    }), /reload probe failed/);
+    manager.update(1 / 60);
+    assert.deepEqual(calls, ['first', 'middle', 'last']);
+});
+
 test('external source rejects a core target before evaluating top-level code', async () => {
     const manager = new ModuleManager({ profileManager: null });
     delete globalThis.__coreSourceMustNotRun;

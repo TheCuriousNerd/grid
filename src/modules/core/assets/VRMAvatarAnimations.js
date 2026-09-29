@@ -1,0 +1,133 @@
+import * as THREE from 'three';
+
+export const VRM_AVATAR_CLIPS = Object.freeze({
+    idle: 'Grid Avatar / Idle',
+    thinking: 'Grid Avatar / Thinking',
+    wave: 'Grid Avatar / Wave'
+});
+
+const BONES = ['hips', 'spine', 'chest', 'neck', 'head',
+    'leftShoulder', 'rightShoulder', 'leftUpperArm', 'rightUpperArm',
+    'leftLowerArm', 'rightLowerArm', 'leftHand', 'rightHand',
+    'leftUpperLeg', 'rightUpperLeg', 'leftLowerLeg', 'rightLowerLeg', 'leftFoot', 'rightFoot'];
+
+// Solve against each avatar's normalized arm lengths instead of assuming
+// VRoid proportions. The elbow pole keeps the gesture in front of the torso.
+function poseThinkingArm(humanoid, phase) {
+    const upper = humanoid.getNormalizedBoneNode('rightUpperArm');
+    const lower = humanoid.getNormalizedBoneNode('rightLowerArm');
+    const hand = humanoid.getNormalizedBoneNode('rightHand');
+    const head = humanoid.getNormalizedBoneNode('head');
+    if (!upper || !lower || !hand || !head) return;
+    const point = node => node.getWorldPosition(new THREE.Vector3());
+    const shoulder = point(upper);
+    const elbow = point(lower);
+    const wrist = point(hand);
+    const a = shoulder.distanceTo(elbow);
+    const b = elbow.distanceTo(wrist);
+    if (a < 0.001 || b < 0.001) return;
+    const size = (a + b) / 0.5;
+    const target = point(head).add(new THREE.Vector3(-0.045, -0.085 + 0.006 * Math.sin(phase), 0.12).multiplyScalar(size));
+    const axis = target.clone().sub(shoulder);
+    const distance = THREE.MathUtils.clamp(axis.length(), Math.abs(a - b) + 0.001, a + b - 0.001);
+    axis.normalize();
+    const pole = new THREE.Vector3(-0.22, -0.45, 0.25);
+    pole.addScaledVector(axis, -pole.dot(axis)).normalize();
+    const along = (a * a - b * b + distance * distance) / (2 * distance);
+    const goalElbow = shoulder.clone().addScaledVector(axis, along)
+        .addScaledVector(pole, Math.sqrt(Math.max(0, a * a - along * along)));
+    const aim = (bone, child, targetPoint) => {
+        const origin = point(bone);
+        const from = point(child).sub(origin).normalize();
+        const to = targetPoint.clone().sub(origin).normalize();
+        const world = bone.getWorldQuaternion(new THREE.Quaternion());
+        world.premultiply(new THREE.Quaternion().setFromUnitVectors(from, to));
+        const parent = bone.parent.getWorldQuaternion(new THREE.Quaternion()).invert();
+        bone.quaternion.copy(parent.multiply(world));
+        bone.updateWorldMatrix(false, true);
+    };
+    aim(upper, lower, goalElbow);
+    aim(lower, hand, shoulder.clone().addScaledVector(axis, distance));
+}
+
+/** Bake a few small humanoid clips once, then use Grid's ordinary mixer,
+ * cross-fades and playback replication. Normalized poses make VRM 0/1 rigs
+ * agree; tracks target raw bones so the mixer retains animation ownership. */
+export function createVRMAvatarAnimations(vrm) {
+    const humanoid = vrm?.humanoid;
+    if (!humanoid) return [];
+    const normalized = humanoid.getNormalizedPose();
+    const raw = humanoid.getRawPose();
+    const autoUpdate = humanoid.autoUpdateHumanBones;
+    const quaternion = new THREE.Quaternion();
+    const euler = new THREE.Euler();
+    const rotation = (x, y, z) => quaternion.setFromEuler(euler.set(x, y, z)).toArray();
+    const nodes = BONES.map(name => [name, humanoid.getRawBoneNode(name)]).filter(([, node]) => node);
+    const clips = [];
+    try {
+        humanoid.autoUpdateHumanBones = true;
+        for (const [mode, duration] of [['idle', 8], ['thinking', 6], ['wave', 3]]) {
+            const times = [];
+            const values = new Map(nodes.map(([name]) => [name, []]));
+            const steps = duration * 8;
+            for (let i = 0; i <= steps; i++) {
+                const t = i / steps;
+                const breath = Math.sin(t * Math.PI * 4);
+                const sway = Math.sin(t * Math.PI * 2);
+                const thinking = mode === 'thinking';
+                const wave = mode === 'wave' ? Math.sin(Math.PI * t) ** 2 : 0;
+                // A quiet, asymmetric stance: arms hang near the torso rather
+                // than an A-pose, elbows stay soft, and one knee is unlocked.
+                // Keep the leg pose steady so breathing does not slide feet.
+                humanoid.setNormalizedPose({
+                    hips: { rotation: rotation(0, 0.025, 0.018) },
+                    spine: { rotation: rotation(0.018 + 0.012 * breath, -0.015, -0.018 + 0.009 * sway) },
+                    chest: { rotation: rotation(-0.018 - 0.014 * breath, 0.008 * sway, -0.006 * sway) },
+                    neck: { rotation: rotation(thinking ? 0.045 + 0.015 * breath : 0, thinking ? -0.025 : 0, thinking ? -0.055 : 0) },
+                    head: { rotation: rotation((thinking ? -0.035 : 0) + 0.018 * breath,
+                        (thinking ? -0.055 : 0) + 0.045 * sway, thinking ? -0.045 + 0.012 * breath : 0.015 * sway) },
+                    leftShoulder: { rotation: rotation(0, 0.015, -0.035) },
+                    rightShoulder: { rotation: rotation(0, -0.02, 0.025) },
+                    leftUpperArm: { rotation: rotation(0.025, -0.08, -1.34 + 0.015 * breath) },
+                    rightUpperArm: { rotation: rotation(-0.015, 0.06, 1.30 - 2.13 * wave - 0.012 * breath) },
+                    leftLowerArm: { rotation: rotation(0, -0.24, -0.12) },
+                    rightLowerArm: { rotation: rotation(0, 0.20, 0.16 - 1.15 * wave) },
+                    leftHand: { rotation: rotation(0.04, 0.025, -0.06) },
+                    rightHand: { rotation: rotation(thinking ? 0.22 : 0.035,
+                        (thinking ? -0.18 : -0.02) + 0.3 * wave * Math.sin(t * Math.PI * 12), thinking ? 0.15 : 0.07) },
+                    leftUpperLeg: { rotation: rotation(-0.015, 0, -0.018) },
+                    leftLowerLeg: { rotation: rotation(0.03, 0, 0) },
+                    leftFoot: { rotation: rotation(-0.015, 0, 0) },
+                    rightUpperLeg: { rotation: rotation(-0.055, -0.015, -0.018) },
+                    rightLowerLeg: { rotation: rotation(0.11, 0, 0) },
+                    rightFoot: { rotation: rotation(-0.055, 0.015, 0) }
+                });
+                if (thinking) poseThinkingArm(humanoid, t * Math.PI * 2);
+                humanoid.update();
+                times.push(t * duration);
+                for (const [name, node] of nodes) values.get(name).push(...node.quaternion.toArray());
+            }
+            const tracks = nodes.map(([name, node]) => new THREE.QuaternionKeyframeTrack(
+                `${node.uuid}.quaternion`, times, values.get(name)
+            ));
+            const blink = vrm.expressionManager?.getExpressionTrackName('blink');
+            if (blink) tracks.push(new THREE.NumberKeyframeTrack(blink,
+                [0, duration * 0.28, duration * 0.28 + 0.08, duration * 0.28 + 0.2,
+                    duration * 0.74, duration * 0.74 + 0.08, duration * 0.74 + 0.2, duration],
+                [0, 0, 1, 0, 0, 1, 0, 0]));
+            const happy = vrm.expressionManager?.getExpressionTrackName('happy');
+            if (happy) tracks.push(new THREE.NumberKeyframeTrack(happy,
+                [0, duration / 2, duration], mode === 'wave' ? [0.08, 0.4, 0.08] : [0.06, 0.1, 0.06]));
+            const lookUp = vrm.expressionManager?.getExpressionTrackName('lookUp');
+            if (lookUp) tracks.push(new THREE.NumberKeyframeTrack(lookUp,
+                [0, duration * 0.35, duration * 0.6, duration], mode === 'thinking' ? [0.06, 0.22, 0.12, 0.06] : [0, 0, 0, 0]));
+            clips.push(new THREE.AnimationClip(VRM_AVATAR_CLIPS[mode], duration, tracks));
+        }
+    } finally {
+        humanoid.setNormalizedPose(normalized);
+        humanoid.setRawPose(raw);
+        humanoid.autoUpdateHumanBones = autoUpdate;
+        vrm.scene.updateMatrixWorld(true);
+    }
+    return clips;
+}
