@@ -1369,6 +1369,22 @@ export class AgentHost {
                 this._result(ws, message.requestId, true, bridge.respondInspection(ws, payload));
                 break;
             }
+            case 'delegation/core-images': {
+                const bridge = this.delegations.get(session.id);
+                if (!bridge || bridge.controllerSocket !== ws) throw new Error('Enable delegation in this window first');
+                bridge.assertActive();
+                if (typeof payload.enabled !== 'boolean') throw new Error('Choose whether to enable core image testing');
+                bridge.coreImagesEnabled = payload.enabled;
+                if (!payload.enabled) {
+                    for (const pending of bridge.inspections.values()) {
+                        if (pending.method === 'core_image') pending.finish(new Error('Core image testing disabled'));
+                    }
+                }
+                const status = bridge.publicStatus();
+                this._broadcastSession(session, { type: 'delegation/updated', payload: status });
+                this._result(ws, message.requestId, true, status);
+                break;
+            }
             case 'delegation/set':
                 this._result(ws, message.requestId, true, await this._setDelegation(ws, payload));
                 break;

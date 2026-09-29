@@ -329,8 +329,12 @@ npm run build:mac
 ```
 
 Quit any running copy before installing the DMG. The packaged app locates Codex
-at `/Applications/Codex.app/Contents/Resources/codex`; set `GRID_CODEX_BIN` to
-an absolute executable path if it is installed elsewhere. The current macOS
+through `PATH`, the current `Codex.app/Contents/Resources/codex-cli/bin/codex`
+launcher, and the older `Contents/Resources/codex` layout. It checks both
+`/Applications` and `~/Applications`, plus common Homebrew executable paths.
+Each candidate must successfully answer `--version`; a broken npm wrapper does
+not prevent trying the app bundle. Set `GRID_CODEX_BIN` to an absolute executable
+path to prefer a particular installation. The current macOS
 target is unsigned and unnotarized, so normal Gatekeeper/signing constraints
 remain separate from AI Dev.
 
@@ -475,3 +479,28 @@ reflection of scene objects. Water does not simulate fluids, refract the scene,
 or create waves in geometry. It also responds to Grid's existing lights and any
 environment lighting already provided by the host material; use a low roughness
 for distinct highlights. Unlit materials receive only the body color.
+
+### Testing custom core images from MCP
+
+Enable Codex delegation, then **Enable core image testing** in AI Dev → Options.
+This opt-in lasts for the current connection only and allows machine-wide core
+selection plus reload of the connected client. Enable Developer Mode separately
+in Cyberdeck → System → Updates → Core runtime when testing unsigned images.
+
+1. Build your checkout with `npm run build:core-image`.
+2. Call `grid_dev_core_image` with `action: "install"` and an absolute `path` to
+   the resulting `.gridcore` on the Grid host (maximum 70 MiB). The existing host
+   verifier checks compatibility, hashes, and signature policy; install does not
+   select or run the image.
+3. Use `action: "activate"` with the returned `imageId` to select it for next boot.
+4. Save your work, then use `action: "reload"`. This reloads the connected page,
+   disconnects delegation, and may require unlocking the profile again.
+5. Re-enable delegation and core image testing, then use `action: "status"` to
+   compare `running` with the configured/pending image and check boot success.
+   A scheduled reload alone is not proof that the image booted successfully.
+
+Use `action: "bundled"` followed by reload to return to the bundled recovery core.
+Boot confirmation and rollback remain handled by the existing core-image runtime.
+Core images replace the complete JavaScript core graph on clean boot; changes to
+Electron, the backend, or this external AI Dev add-on need their own update.
+An older installed AI Dev package must first be updated to expose these tools.

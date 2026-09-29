@@ -1,6 +1,8 @@
 import { EventEmitter } from 'events';
 import { spawn } from 'child_process';
 import fs from 'fs';
+import os from 'node:os';
+import path from 'node:path';
 
 const MAX_PROTOCOL_LINE_BYTES = 2 * 1024 * 1024;
 const MAX_STDERR_BYTES = 256 * 1024;
@@ -287,6 +289,21 @@ function boundedText(value, limit = 128 * 1024) {
     return value.length > limit ? `${value.slice(0, limit)}\n… output truncated by Grid …` : value;
 }
 
+function codexBinaryCandidates(configuredBin, { platform = process.platform, homeDir = os.homedir() } = {}) {
+    const candidates = [configuredBin, 'codex'];
+    if (platform === 'darwin') {
+        // Finder-launched apps often lack the shell PATH. Codex's current app
+        // bundle uses a launcher under codex-cli/bin; retain the older layout.
+        for (const appsDir of ['/Applications', path.join(homeDir, 'Applications')]) {
+            const resources = path.join(appsDir, 'Codex.app', 'Contents', 'Resources');
+            candidates.push(path.join(resources, 'codex-cli', 'bin', 'codex'));
+            candidates.push(path.join(resources, 'codex'));
+        }
+        candidates.push('/opt/homebrew/bin/codex', '/usr/local/bin/codex');
+    }
+    return [...new Set(candidates.filter(Boolean))];
+}
+
 function spawnAndCollect(command, args, { env, timeoutMs = 4_000 } = {}) {
     return new Promise((resolve) => {
         let settled = false;
@@ -425,20 +442,11 @@ export class CodexAppServerAdapter extends EventEmitter {
     }
 
     async _resolveBinary() {
-        const candidates = [];
-        if (this.configuredBin) candidates.push(this.configuredBin);
-        // Validate PATH instead of trusting command -v: an npm wrapper may be
-        // installed while its platform package is absent.
-        candidates.push('codex');
-        if (process.platform === 'darwin') {
-            candidates.push('/Applications/Codex.app/Contents/Resources/codex');
-        }
-
-        const seen = new Set();
+        const candidates = codexBinaryCandidates(this.configuredBin);
+        // Probe every candidate: an npm wrapper can exist while its platform
+        // package is absent. A broken PATH install must not hide the app CLI.
         const failures = [];
         for (const candidate of candidates) {
-            if (!candidate || seen.has(candidate)) continue;
-            seen.add(candidate);
             if (candidate.includes('/') && !fs.existsSync(candidate)) {
                 failures.push(`${candidate}: not found`);
                 continue;
@@ -796,5 +804,6 @@ export {
     GRID_SPACE_DYNAMIC_TOOLS,
     boundedText,
     codexAppServerArgs,
+    codexBinaryCandidates,
     minimalChildEnvironment
 };

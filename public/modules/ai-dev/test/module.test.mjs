@@ -2085,3 +2085,43 @@ test('chat retention reports its bound and does not merge different turns or act
     assert.equal(interleaved.events.length, 4);
     assert.equal(projectTranscriptEvents(interleaved.events)[0].text, 'OneTwo');
 });
+
+test('core image testing uses the live verifier and selection manager with revocable reload', async (t) => {
+    const { instance, modules, scene } = inspectionHarness();
+    const calls = [];
+    let timer;
+    let reloads = 0;
+    const previousLocation = globalThis.location;
+    globalThis.location = { reload: () => reloads++ };
+    t.after(() => { globalThis.location = previousLocation; });
+    instance.ctx.setTimeout = callback => { timer = callback; };
+    const manager = {
+        getCoreImageStatus: async () => ({ pendingImageId: 'pending' }),
+        installCoreImageArtifact: async artifact => { calls.push(['install', artifact]); return { installed: true }; },
+        activateCoreImage: async id => { calls.push(['activate', id]); return { reloadRequired: true }; },
+        useBundledCore: async () => ({ source: 'bundled' })
+    };
+    modules.set('core.update', { manager });
+    await assert.rejects(instance._handleCoreImage({ action: 'status' }, () => true), /disabled/);
+    instance.delegation.coreImagesEnabled = true;
+    assert.equal((await instance._handleCoreImage({ action: 'status' }, () => true)).pendingImageId, 'pending');
+    await instance._handleCoreImage({ action: 'install', artifact: { example: true } }, () => true);
+    await instance._handleCoreImage({ action: 'activate', imageId: 'example' }, () => true);
+    assert.deepEqual(calls, [['install', { example: true }], ['activate', 'example']]);
+    manager.installCoreImageArtifact = async () => { throw new Error('unsigned image rejected'); };
+    await assert.rejects(instance._handleCoreImage({ action: 'install', artifact: {} }, () => true), /unsigned/);
+    await assert.rejects(instance._handleCoreImage({ action: 'bundled' }, () => false), /disconnected/);
+    await assert.rejects(instance._handleCoreImage({ action: 'developer-mode' }, () => true), /Invalid/);
+    await instance._handleCoreImage({ action: 'reload' }, () => true);
+    instance.delegation.coreImagesEnabled = false;
+    timer();
+    assert.equal(reloads, 0);
+    instance.delegation.coreImagesEnabled = true;
+    await instance._handleCoreImage({ action: 'reload' }, () => true);
+    timer();
+    assert.equal(reloads, 1);
+    scene.renderer.xr.isPresenting = true;
+    await assert.rejects(instance._handleCoreImage({ action: 'reload' }, () => true), /XR/);
+    modules.set('core.update', { manager: { getCoreImageStatus: async () => ({ replacement: true }) } });
+    assert.equal((await instance._handleCoreImage({ action: 'status' }, () => true)).replacement, true);
+});
