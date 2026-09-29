@@ -12,7 +12,7 @@
 export const manifest = {
     id: 'ext.ai-dev',
     name: 'AI Dev',
-    version: '0.11.0',
+    version: '0.12.0',
     description: 'Private Codex presence, workspace review, and development inside Grid',
     dataLifecycle: true,
     dependencies: [
@@ -42,7 +42,7 @@ export const MAX_WORKSPACE_CACHE_BYTES = 32 * 1024 * 1024;
 export const AI_DEV_WORKSPACE_FILE_MIME = 'application/x-grid-ai-dev-workspace-file';
 export const AI_DEV_INVENTORY_FILE_MIME = 'application/x-grid-inventory';
 export const AI_DEV_LOCAL_FILE_MIME = 'application/x-grid-local-file';
-const ALLOWED_EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'];
+const ALLOWED_EFFORTS = ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'];
 const SPACE_PRIMITIVES = new Set([
     'cube', 'sphere', 'pyramid', 'cylinder', 'plane', 'capsule', 'torus'
 ]);
@@ -1090,6 +1090,8 @@ const aiDev = {
             message: 'Connecting to the local Grid agent host…'
         };
         this.models = [];
+        this.threadSettingsPending = new Set();
+        this.draftThreadSettings = { model: null, effort: 'high', serviceTier: 'default' };
         this.repoAvailable = false;
         this._setDelegationState({ enabled: false });
         this.delegationUpdating = false;
@@ -1405,7 +1407,7 @@ const aiDev = {
             'color:#e8eaf2;font:13px/1.5 system-ui;background:#11131c;'
         );
         root.dataset.gridEntityDrop = 'core:file';
-        const top = makeElement('div', '', 'display:flex;align-items:center;gap:7px;min-height:32px;');
+        const top = makeElement('div', '', 'display:flex;align-items:center;flex-wrap:wrap;gap:7px;min-height:32px;');
         const status = makeElement(
             'span',
             '',
@@ -1419,14 +1421,17 @@ const aiDev = {
         newThread.style.cssText += ';flex:0 0 28px;width:28px;height:28px;padding:0;font-size:20px;line-height:1;';
         const login = button('Sign in', 'Authenticate Codex using ChatGPT OAuth');
 
-        const settings = makeElement('details', '', 'position:relative;margin-left:auto;');
+        const settings = makeElement('details', '', 'position:relative;flex-shrink:0;');
         const settingsSummary = makeElement(
             'summary',
             '',
             'list-style:none;cursor:pointer;border:1px solid #34394b;border-radius:7px;padding:5px 8px;' +
             'background:#171b27;color:#cbd3e4;user-select:none;white-space:nowrap;'
         );
-        settingsSummary.textContent = 'Options';
+        settingsSummary.textContent = '⚙';
+        settingsSummary.title = 'Options';
+        settingsSummary.setAttribute('aria-label', 'Options');
+        settingsSummary.style.cssText += ';box-sizing:border-box;width:30px;height:30px;padding:2px;text-align:center;font-size:20px;line-height:24px;';
         const settingsPanel = makeElement(
             'div',
             '',
@@ -1442,6 +1447,17 @@ const aiDev = {
         const effort = makeElement('select', '', 'width:100%;background:#202436;color:#eef;border:1px solid #3b4054;border-radius:6px;padding:6px;');
         for (const value of ALLOWED_EFFORTS) effort.append(new Option(value, value));
         effort.value = 'high';
+        model.setAttribute('aria-label', 'Thread model');
+        model.title = 'Model for this conversation';
+        model.style.cssText = 'min-width:70px;max-width:200px;flex:1;height:30px;background:#171b27;color:#eef;border:1px solid #34394b;border-radius:6px;padding:4px;font:11px system-ui;';
+        effort.setAttribute('aria-label', 'Thread reasoning');
+        effort.title = 'Reasoning for this conversation';
+        effort.style.cssText = 'width:76px;height:30px;background:#171b27;color:#eef;border:1px solid #34394b;border-radius:6px;padding:4px;font:11px system-ui;';
+        const fast = button('Fast', 'Fast mode for this conversation');
+        fast.setAttribute('aria-label', 'Fast mode');
+        fast.setAttribute('aria-pressed', 'false');
+        fast.style.cssText += ';height:30px;padding:4px 7px;font-size:11px;';
+        const threadControls = makeElement('div', '', 'display:flex;align-items:center;gap:5px;flex:1;min-width:280px;max-width:400px;margin-left:auto;justify-content:flex-end;');
         const stop = button('Stop', 'Interrupt the active Codex turn');
         const optionRow = (labelText, control) => {
             const label = makeElement('label', '', 'display:flex;flex-direction:column;gap:3px;color:#9fa8bf;font-size:11px;');
@@ -1502,8 +1518,6 @@ const aiDev = {
             avatarHeading, avatarStatus, avatarChoose, avatarReset, avatarWave,
             optionRow('Animation', avatarAnimation), avatarPreview, avatarAutomatic, avatarPreviewStatus, avatarInput, avatarHelp,
             optionRow('Workspace', mode),
-            optionRow('Model', model),
-            optionRow('Reasoning', effort),
             limitsHeading,
             optionRow('Approval wait (seconds)', approvalTimeout),
             optionRow('Turn time (minutes)', turnTimeout),
@@ -1515,7 +1529,8 @@ const aiDev = {
             delegationToggle, delegationHelp, delegationSetup, delegationCopy, coreImagesToggle, coreImagesHelp
         );
         settings.append(settingsSummary, settingsPanel);
-        top.append(status, login, settings);
+        threadControls.append(model, effort, fast, settings);
+        top.append(status, login, threadControls);
 
         const tabSuffix = createComponentId();
         const tabList = makeElement(
@@ -1793,7 +1808,7 @@ const aiDev = {
         root.append(top, tabList, pairingInfo, loginInfo, conversation, workspace, approvalPopup);
 
         const view = {
-            root, status, mode, model, effort, newThread, threadTabs, threadTabNodes: new Map(), login, stop,
+            root, status, mode, model, effort, fast, newThread, threadTabs, threadTabNodes: new Map(), login, stop,
             transcript, jumpBottom, transcriptStates: new Map(), transcriptRows: new Map(),
             busyIndicator, prompt, send, loginInfo, attach, fileInput, attachmentTray,
             dropHint, approvalPopup, attachments: [], uploadingFiles: 0, dismissedApprovals: new Set(),
@@ -1847,7 +1862,7 @@ const aiDev = {
             setButtonEnabled(
                 send,
                 this.status.connected === true && this.status.authenticated === true &&
-                    !this.busy && !view.uploadingFiles &&
+                    !this.busy && !view.uploadingFiles && !this.threadSettingsPending?.has(this.currentThreadId) &&
                     (!!prompt.value.trim() || view.attachments.length > 0)
             );
         };
@@ -1855,7 +1870,15 @@ const aiDev = {
         stop.onclick = () => void this._stopTurn();
         login.onclick = () => void this._startLogin();
         mode.onchange = () => this._renderView(view);
-        model.onchange = () => this._syncEffortOptions(view);
+        model.onchange = () => {
+            this._syncEffortOptions(view);
+            void this._saveThreadSettings(view, { model: model.value || null, effort: effort.value });
+        };
+        effort.onchange = () => void this._saveThreadSettings(view, { effort: effort.value });
+        fast.onclick = () => {
+            const settings = this._threadSettings();
+            void this._saveThreadSettings(view, { serviceTier: settings.serviceTier === 'priority' ? 'default' : 'priority' });
+        };
         saveLimits.onclick = () => void this._saveLimits(view);
         delegationToggle.onclick = () => void this._setDelegationEnabled(!this.delegation.enabled);
         coreImagesToggle.onclick = async () => {
@@ -2207,6 +2230,12 @@ const aiDev = {
         }
         if (message.type === 'status/updated') {
             this.status = { ...message.payload, connected: true, message: message.payload?.unavailable ? message.payload.error : 'Connected' };
+            this._renderAll();
+            return;
+        }
+        if (message.type === 'thread/settings') {
+            const thread = this.threads.get(message.payload?.threadId);
+            if (thread) Object.assign(thread, message.payload);
             this._renderAll();
             return;
         }
@@ -3013,6 +3042,8 @@ const aiDev = {
             const result = await this._request('thread/start', {
                 mode,
                 model: view?.model?.value || null,
+                effort: view?.effort?.value || null,
+                serviceTier: this._threadSettings().serviceTier || 'default',
                 ...(repoProof ? { repoProof } : {})
             });
             this.threads.set(result.threadId, result);
@@ -3118,7 +3149,7 @@ const aiDev = {
         const prompt = enteredPrompt || (view.attachments.length
             ? 'Please review the attached files.'
             : '');
-        if (!prompt || this.busy || view.uploadingFiles) return;
+        if (!prompt || this.busy || view.uploadingFiles || this.threadSettingsPending?.has(this.currentThreadId)) return;
         let thread = this.currentThreadId && this.threads.get(this.currentThreadId);
         if (!thread || thread.mode !== view.mode.value) {
             thread = await this._createThread(view);
@@ -4154,14 +4185,59 @@ const aiDev = {
         this._renderAll();
     },
 
+    _threadSettings() {
+        return this.threads.get(this.currentThreadId) || this.draftThreadSettings
+            || { model: null, effort: 'high', serviceTier: 'default' };
+    },
+
+    _fastTier(model) {
+        const selected = this.models.find(item => model ? item.id === model : item.isDefault);
+        return selected?.serviceTiers?.find(tier => tier.id === 'priority');
+    },
+
+    async _saveThreadSettings(view, updates) {
+        const ctx = this.ctx;
+        const threadId = this.currentThreadId;
+        const thread = this.threads.get(threadId);
+        if (this.threadSettingsPending.has(threadId)) return;
+        const previous = this._threadSettings();
+        const settings = {
+            model: previous.model || null, effort: previous.effort || 'high',
+            serviceTier: previous.serviceTier || 'default', ...updates
+        };
+        if (!this._fastTier(settings.model)) settings.serviceTier = 'default';
+        if (!thread) {
+            this.draftThreadSettings = settings;
+            this._renderAll();
+            return;
+        }
+        this.threadSettingsPending.add(threadId);
+        this._renderAll();
+        try {
+            const result = await this._request('thread/settings', { threadId, ...settings });
+            if (this.ctx !== ctx || this.disposed || this.threads.get(threadId) !== thread) return;
+            Object.assign(thread, result);
+        } catch (error) { if (this.ctx === ctx && !this.disposed) this._notify(error.message); }
+        finally {
+            if (this.ctx === ctx && !this.disposed) {
+                this.threadSettingsPending.delete(threadId);
+                this._renderAll();
+            }
+        }
+    },
+
     _syncEffortOptions(view) {
-        const selected = this.models.find((candidate) => candidate.id === view.model.value);
+        const selected = this.models.find((candidate) => view.model.value ? candidate.id === view.model.value : candidate.isDefault);
         const efforts = selected?.supportedReasoningEfforts?.length
             ? selected.supportedReasoningEfforts
             : ALLOWED_EFFORTS;
         const previous = view.effort.value;
-        view.effort.replaceChildren();
-        for (const effort of efforts) view.effort.append(new Option(effort, effort));
+        const signature = JSON.stringify(efforts);
+        // Preserve open native menus during streaming and status updates.
+        if (view.effortOptionsSignature !== signature) {
+            view.effort.replaceChildren(...efforts.map(effort => new Option(effort, effort)));
+            view.effortOptionsSignature = signature;
+        }
         view.effort.value = efforts.includes(previous)
             ? previous
             : selected?.defaultReasoningEffort || efforts[0] || 'high';
@@ -4759,22 +4835,35 @@ const aiDev = {
         view.mode.options[1].disabled = !this.repoAvailable;
         if (!this.repoAvailable && view.mode.value === 'repo') view.mode.value = 'module';
 
-        const modelValue = view.model.value;
-        view.model.replaceChildren(new Option('Default model', ''));
-        for (const model of this.models) {
-            view.model.append(new Option(
-                `${model.displayName || model.id}${model.isDefault ? ' · default' : ''}`,
-                model.id
-            ));
+        const settings = this._threadSettings();
+        const modelValue = settings.model || '';
+        view.effort.value = settings.effort || 'high';
+        const defaultModel = this.models.find(model => model.isDefault);
+        const options = [[defaultModel ? `Default · ${defaultModel.displayName || defaultModel.id}` : 'Default model', ''],
+            ...this.models.map(model => [`${model.displayName || model.id}${model.isDefault ? ' · default' : ''}`, model.id])];
+        if (modelValue && !this.models.some(model => model.id === modelValue)) options.push([modelValue, modelValue]);
+        const modelSignature = JSON.stringify(options);
+        if (view.modelOptionsSignature !== modelSignature) {
+            view.model.replaceChildren(...options.map(([label, value]) => new Option(label, value)));
+            view.modelOptionsSignature = modelSignature;
         }
-        if ([...view.model.options].some((option) => option.value === modelValue)) {
-            view.model.value = modelValue;
-        }
+        view.model.value = modelValue;
         this._syncEffortOptions(view);
+        if (settings.effort && [...view.effort.options].some(option => option.value === settings.effort)) view.effort.value = settings.effort;
+        const changingSettings = this.threadSettingsPending?.has(this.currentThreadId);
+        setButtonEnabled(view.model, connected && authenticated && !changingSettings);
+        setButtonEnabled(view.effort, connected && authenticated && !changingSettings);
+        if (view.fast) {
+            const tier = this._fastTier(view.model.value);
+            setButtonEnabled(view.fast, connected && authenticated && !changingSettings && !!tier);
+            view.fast.setAttribute('aria-pressed', String(settings.serviceTier === 'priority'));
+            view.fast.style.background = settings.serviceTier === 'priority' ? '#28564e' : '#202436';
+            view.fast.title = tier ? `Fast mode: ${tier.description || 'Priority processing'}. Changes apply to the next message.` : 'Fast mode is unavailable for this model';
+        }
 
         setButtonEnabled(
             view.send,
-            connected && authenticated && !this.busy && !view.uploadingFiles &&
+            connected && authenticated && !this.busy && !view.uploadingFiles && !changingSettings &&
                 (!!view.prompt.value.trim() || view.attachments.length > 0)
         );
         setButtonEnabled(view.stop, connected && this.busy);

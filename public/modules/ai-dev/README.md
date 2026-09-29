@@ -62,6 +62,14 @@ and Home/End navigate the tabs from the keyboard. Mouse wheels and trackpads
 scroll across overflowing tabs.
 The composer starts at one line and grows with your message up to six lines.
 
+The header shows the current thread's **model**, **reasoning**, and **Fast**
+setting beside the **gear** menu. These choices are saved with each conversation
+and restored when switching tabs or reopening Grid. Changes during a response
+apply to the next message. Reasoning choices follow the selected model; Fast is
+enabled only for models that advertise a priority tier. Its tooltip includes the
+provider's speed/usage description. Turning Fast off explicitly requests standard
+speed. These controls require the updated AI Dev server as well as its client.
+
 Drop files from the space, Inventory, or your computer anywhere on the DEV
 window, or use **+ (Attach files)** beside the composer for computer files. Grid reads
 internal drops with copy semantics, so the source entity or Inventory item
