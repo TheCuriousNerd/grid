@@ -543,6 +543,7 @@ export class WindowManager {
                     width: parseFloat(base.width) || rect.width || win.desktopWidth,
                     height: parseFloat(base.height) || rect.height || win.desktopHeight,
                     minimized: win.minimized, maximized: win.preMaximize !== null,
+                    minimizedFreePosition: win.minimizedFreePosition,
                     privatePlacement: win.privatePlacement,
                     scrollTop: win.body.scrollTop || 0
                 }));
@@ -585,6 +586,11 @@ export class WindowManager {
                 }
                 this._activate(win);
                 if (record.maximized === true) this._toggleMaximize(win, { maximized: true });
+                const freePosition = record.minimizedFreePosition;
+                win.minimizedFreePosition = freePosition
+                    && Number.isFinite(freePosition.x) && Number.isFinite(freePosition.y)
+                    ? { x: freePosition.x, y: freePosition.y }
+                    : null;
                 if (record.minimized === true) this._minimize(win);
                 win.body.scrollTop = Math.max(0, Number(record.scrollTop) || 0);
             } catch (error) {
