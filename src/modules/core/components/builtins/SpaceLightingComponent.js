@@ -308,7 +308,7 @@ export function createSpaceLightingComponentDefinition() {
                 { value: 'gradient', label: 'Custom sky gradient' }
             ], description: 'Colors the visible sky itself. Ambient sky and ground colors below still control surface lighting.',
             visibleWhen: { property: 'skyMode', equals: 'procedural' } },
-            skyGradient: { type: 'gradient', label: 'Horizon → overhead colors',
+            skyGradient: { type: 'gradient', colorSpace: 'srgb-linear', label: 'Horizon → overhead colors',
                 description: 'Left is the horizon; right is overhead. Add, drag, or remove stops. Stop transparency reveals the natural atmosphere. Colors are also used by sky reflections when enabled.',
                 visibleWhen: { allOf: [{ property: 'skyMode', equals: 'procedural' }, { property: 'skyColorMode', equals: 'gradient' }] } },
             skyGradientHeight: { type: 'number', editor: 'range-number', label: 'Gradient height °', min: 1, max: 90, step: 1,
