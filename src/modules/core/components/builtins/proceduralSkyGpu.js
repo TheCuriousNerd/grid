@@ -21,7 +21,7 @@ export class ProceduralSkyGenerator {
         this.camera=new THREE.Camera();
         this.material=new THREE.ShaderMaterial({
             depthTest:false,depthWrite:false,toneMapped:false,
-            uniforms:{ cloudOffset:{value:new THREE.Vector3()},nightFill:{value:0},eclipsesEnabled:{value:1},solarCoverage:{value:0},moonDirection:{value:new THREE.Vector3()},moonRight:{value:new THREE.Vector3()},moonUp:{value:new THREE.Vector3()},moonSize:{value:.52},moonEnabled:{value:1},sun:{value:new THREE.Vector3()},sunColor:{value:new THREE.Color()},
+            uniforms:{ cloudEvolution:{value:0},cloudThickness:{value:3},cloudBacklight:{value:1},moonCloudLight:{value:0},cloudOffset:{value:new THREE.Vector3()},nightFill:{value:0},eclipsesEnabled:{value:1},solarCoverage:{value:0},moonDirection:{value:new THREE.Vector3()},moonRight:{value:new THREE.Vector3()},moonUp:{value:new THREE.Vector3()},moonSize:{value:.52},moonEnabled:{value:1},sun:{value:new THREE.Vector3()},sunColor:{value:new THREE.Color()},
                 haze:{value:0.35},brightness:{value:1},clouds:{value:0.25},cloudScale:{value:1},
                 sunSize:{value:0.55},sunEnabled:{value:1} },
             vertexShader:'varying vec2 skyUv; void main(){skyUv=uv;gl_Position=vec4(position.xy,0.,1.);}',
@@ -37,7 +37,9 @@ export class ProceduralSkyGenerator {
     }
     render(renderer,config,now=0) {
         const u=this.material.uniforms;
+        u.cloudEvolution.value=config.cloudEvolution ?? 0;
         u.cloudOffset.value.fromArray(config.cloudOffset || [0,0,0]);u.nightFill.value=config.nightFill || 0;
+        u.cloudThickness.value=config.cloudThickness ?? 3;u.cloudBacklight.value=config.cloudBacklight ?? 1;u.moonCloudLight.value=config.moonCloudLight || 0;
         u.sun.value.fromArray(config.sun);u.sunColor.value.fromArray(config.sunColor);
         for(const key of ['haze','brightness','clouds','cloudScale','sunSize'])u[key].value=config[key];
         u.sunEnabled.value=config.enabled?1:0;
