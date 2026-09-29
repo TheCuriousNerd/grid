@@ -12,13 +12,13 @@
 export const manifest = {
     id: 'ext.ai-dev',
     name: 'AI Dev',
-    version: '0.7.0',
+    version: '0.10.0',
     description: 'Private Codex presence, workspace review, and development inside Grid',
     dataLifecycle: true,
     dependencies: [
         'core.console', 'core.ui', 'core.entities', 'core.scene',
         'core.spaces', 'core.files', 'core.storage', 'core.users', 'core.crypto',
-        'core.components', 'core.inventory'
+        'core.components', 'core.inventory', 'core.assets'
     ]
 };
 
@@ -28,6 +28,11 @@ const AI_DEV_LAUNCHER_ACTION = 'open-window';
 const AI_DEV_LAUNCHER_PROMPT = 'Open DEV window';
 const SESSION_DATA_KEY = 'capabilitySession';
 const LIMITS_DATA_KEY = 'limits';
+const AVATAR_DATA_KEY = 'avatar';
+const AVATAR_IDLE_CLIP = 'Grid Avatar / Idle';
+const AVATAR_THINKING_CLIP = 'Grid Avatar / Thinking';
+const AVATAR_WAVE_CLIP = 'Grid Avatar / Wave';
+export const MAX_AVATAR_BYTES = 64 * 1024 * 1024;
 const LEGACY_SESSION_STORAGE_KEY = 'aiDevCapabilitySession:v1';
 const LEGACY_LIMITS_STORAGE_KEY = 'aiDevLimits:v1';
 const TRANSCRIPT_PAGE_SIZE = 80;
@@ -180,6 +185,42 @@ function createComponentId() {
         || `ai-dev-${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
 }
 
+export function normalizeAiDevAvatar(value) {
+    if (!value || typeof value !== 'object' || !/^[a-f0-9]{64}$/.test(value.hash)
+        || typeof value.name !== 'string' || value.name.length > 240 || !/\.vrm$/i.test(value.name)
+        || !Number.isSafeInteger(value.size) || value.size <= 0 || value.size > MAX_AVATAR_BYTES) return null;
+    return { hash: value.hash, name: value.name, size: value.size, mimeType: 'model/gltf-binary' };
+}
+
+// Check before the loader can resolve glTF resources: avatars must be local,
+// self-contained VRM files, not a renamed model or a manifest of remote URLs.
+export async function validateAiDevAvatarFile(file) {
+    if (!file || !/\.vrm$/i.test(file.name || '')) throw new Error('Choose a .vrm avatar file');
+    if (file.size < 20 || file.size > MAX_AVATAR_BYTES) throw new Error('Choose a VRM file no larger than 64 MiB');
+    const header = new DataView(await file.slice(0, 20).arrayBuffer());
+    const jsonLength = header.getUint32(12, true);
+    if (header.getUint32(0, true) !== 0x46546c67 || header.getUint32(4, true) !== 2
+        || header.getUint32(8, true) !== file.size || header.getUint32(16, true) !== 0x4e4f534a
+        || jsonLength > 8 * 1024 * 1024 || jsonLength + 20 > file.size) throw new Error('This is not a valid VRM binary');
+    let document;
+    try { document = JSON.parse(await file.slice(20, 20 + jsonLength).text()); }
+    catch { throw new Error('This VRM has invalid model metadata'); }
+    const vrm = document.extensions?.VRMC_vrm || document.extensions?.VRM;
+    if (!vrm?.humanoid) throw new Error('This file does not contain a VRM humanoid');
+    for (const resource of [...(document.buffers || []), ...(document.images || [])]) {
+        if (resource.uri && !/^data:/i.test(resource.uri)) throw new Error('Choose a self-contained VRM with embedded textures');
+    }
+    return true;
+}
+
+export function createAiDevAvatarModelProperties(asset) {
+    return {
+        asset, showModel: true, modelUpAxis: 'y-up', vrmPose: 'relaxed', picking: 'bounds',
+        scaleMode: 'fit', fitSize: 2.4, center: true, replaceBaseVisual: true,
+        castShadow: true, receiveShadow: true, opacity: 1
+    };
+}
+
 export function createAiDevLauncherComponentDefinition() {
     return {
         type: AI_DEV_LAUNCHER_COMPONENT_TYPE,
@@ -269,8 +310,9 @@ export function ensureAiDevEmbodimentComponents(entity, createId = createCompone
             textSign.properties.backgroundOpacity = 0;
             changed = true;
         }
-        if (textSign.properties.offsetY !== 0.85) {
-            textSign.properties.offsetY = 0.85;
+        const offsetY = components.some((component) => component.id === `ai-dev-avatar-${entity.id}`) ? 1.45 : 0.85;
+        if (textSign.properties.offsetY !== offsetY) {
+            textSign.properties.offsetY = offsetY;
             changed = true;
         }
     }
@@ -1060,8 +1102,18 @@ const aiDev = {
         this.limitRanges = { ...DEFAULT_LIMIT_RANGES };
         this.limitsRevision = 0;
         this.embodimentId = ctx.previousState?.embodimentId || null;
+        this.avatar = normalizeAiDevAvatar(grid.storage?.get?.(AVATAR_DATA_KEY, null));
+        this.avatarLoading = false;
+        this.avatarError = '';
+        this.avatarOperation = 0;
+        this.avatarDisabled = false;
+        this.avatarPreviewClip = ctx.previousState?.avatarPreviewClip || null;
         this.busy = false;
         this.disposed = false;
+
+        grid.hooks?.register?.('files:gc-keep', (keep) => {
+            if (this.avatar?.hash) keep.add(this.avatar.hash);
+        });
 
         const componentDisposer = grid.modules.get('core.components')?.api
             ?.registerDefinition?.(createAiDevLauncherComponentDefinition(), {
@@ -1170,7 +1222,7 @@ const aiDev = {
 
         ctx.use(() => this._closeSocket());
         void this._connect().catch(() => {});
-        ui?.showNotification?.('AI Dev loaded — open it from Cyberdeck → Modules or the Codex capsule', 4200);
+        ui?.showNotification?.('AI Dev loaded — open it from Cyberdeck → Modules or its avatar', 4200);
     },
 
     async onReady() {
@@ -1189,12 +1241,16 @@ const aiDev = {
     },
 
     async onDisable() {
+        this.avatarDisabled = true;
+        this.avatarOperation++;
+        this.avatarLoading = false;
         this._setDelegationState({ enabled: false });
         if (this.socketReady) await this._request('delegation/set', { enabled: false }).catch(() => {});
         await this._removeEmbodiment();
     },
 
     async onEnable() {
+        this.avatarDisabled = false;
         await this._ensureEmbodiment();
     },
 
@@ -1209,12 +1265,19 @@ const aiDev = {
             await this._removeEmbodiment(grid);
             return null;
         }
-        return { embodimentId: this.embodimentId };
+        return { embodimentId: this.embodimentId,
+            ...(this.avatarPreviewClip ? { avatarPreviewClip: this.avatarPreviewClip } : {}) };
     },
 
     async onClearData() {
         const result = await this._request('data/clear');
         this._clearClientData();
+        this.avatarOperation++;
+        this.avatarLoading = false;
+        this.avatar = null;
+        this.avatarError = '';
+        const avatarEntity = this.embodimentId && this.grid.modules.get('core.entities')?.api?.get?.(this.embodimentId);
+        if (avatarEntity) await this._applyAvatarToEmbodiment(avatarEntity, null);
 
         this.threads.clear();
         this.events.clear();
@@ -1400,7 +1463,29 @@ const aiDev = {
         const delegationSetup = makeElement('textarea', '', 'width:100%;box-sizing:border-box;min-height:64px;background:#0d1018;color:#dce5f5;border:1px solid #34394b;border-radius:5px;font:10px/1.4 monospace;');
         delegationSetup.readOnly = true;
         delegationSetup.setAttribute('aria-label', 'Codex delegation setup command');
+        const avatarHeading = makeElement('div', '', 'font-weight:700;color:#d8deeb;');
+        avatarHeading.textContent = 'DEV avatar';
+        const avatarStatus = makeElement('div', '', 'font-size:11px;color:#aeb6cc;overflow-wrap:anywhere;');
+        avatarStatus.setAttribute('role', 'status');
+        const avatarChoose = button('Choose VRM…', 'Choose a local VRM 0.x or 1.0 avatar');
+        const avatarReset = button('Use capsule', 'Restore the default DEV capsule');
+        const avatarWave = button('Wave', 'Wave, then return to the current animation');
+        const avatarAnimation = makeElement('select', '', 'width:100%;background:#171b27;color:#eef;border:1px solid #34394b;border-radius:7px;padding:6px;');
+        avatarAnimation.setAttribute('aria-label', 'Avatar animation');
+        const avatarPreview = button('Preview', 'Loop the selected animation from its beginning');
+        const avatarAutomatic = button('Automatic', 'Return to idle or thinking as Codex works');
+        const avatarPreviewStatus = makeElement('div', '', 'font-size:11px;color:#aeb6cc;');
+        avatarPreviewStatus.setAttribute('role', 'status');
+        const avatarInput = document.createElement('input');
+        avatarInput.type = 'file';
+        avatarInput.accept = '.vrm';
+        avatarInput.hidden = true;
+        avatarInput.setAttribute('aria-label', 'DEV avatar VRM file');
+        const avatarHelp = makeElement('div', '', 'font-size:11px;color:#9fa8bf;');
+        avatarHelp.textContent = 'Saved for this profile, with a copy in Inventory. The avatar appears wherever DEV appears in your spaces. VRM 0.x or 1.0, up to 64 MiB.';
         settingsPanel.append(
+            avatarHeading, avatarStatus, avatarChoose, avatarReset, avatarWave,
+            optionRow('Animation', avatarAnimation), avatarPreview, avatarAutomatic, avatarPreviewStatus, avatarInput, avatarHelp,
             optionRow('Workspace', mode),
             optionRow('Model', model),
             optionRow('Reasoning', effort),
@@ -1685,6 +1770,7 @@ const aiDev = {
             disposed: false, disposePromise: null, fileTasks: new Set(),
             approvalTimeout, turnTimeout, maxSpaceActions, maxAttachments, maxAttachmentSize,
             saveLimits, limitsRevision: -1,
+            avatarStatus, avatarChoose, avatarReset, avatarWave, avatarAnimation, avatarPreview, avatarAutomatic, avatarPreviewStatus, avatarInput,
             delegationToggle, delegationHelp, delegationSetup, delegationCopy, coreImagesToggle, coreImagesHelp,
             pairingInfo, pairingLabel, pairingInput, pair,
             chatTab, workspaceTab, conversation, workspace, activeTab: 'chat',
@@ -1696,6 +1782,19 @@ const aiDev = {
             downloadWorkspace, placeWorkspace, deleteWorkspace
         };
         this.views.add(view);
+
+        avatarChoose.onclick = () => avatarInput.click();
+        avatarInput.onchange = () => {
+            const file = avatarInput.files?.[0];
+            avatarInput.value = '';
+            if (file) void this._importAvatarFile(file);
+        };
+        avatarReset.onclick = () => void this._selectAvatar(null).catch((error) => this._notify(error.message));
+        avatarWave.onclick = () => void this._waveAvatar().catch((error) => this._notify(error.message));
+
+        avatarAnimation.onfocus = () => this._renderAvatarAnimations(view);
+        avatarPreview.onclick = () => void this._previewAvatar(avatarAnimation.value).catch((error) => this._notify(error.message));
+        avatarAutomatic.onclick = () => void this._previewAvatar(null).catch((error) => this._notify(error.message));
 
         this._setupTranscript(view);
         send.onclick = () => void this._sendPrompt(view);
@@ -3664,8 +3763,195 @@ const aiDev = {
         }
     },
 
+    async _importAvatarFile(file) {
+        if (this.avatarLoading || this.disposed || this.avatarDisabled) return;
+        const operation = ++this.avatarOperation;
+        const ctx = this.ctx;
+        const owner = this.grid.modules.get('core.users')?.api?.getCurrentUser?.()?.publicKey;
+        const current = () => this.ctx === ctx && !this.disposed && !this.avatarDisabled
+            && !ctx?.signal?.aborted && this.avatarOperation === operation && owner
+            && this.grid.modules.get('core.users')?.api?.getCurrentUser?.()?.publicKey === owner;
+        this.avatarLoading = true;
+        this.avatarError = '';
+        this._renderAll();
+        let lease;
+        try {
+            await validateAiDevAvatarFile(file);
+            if (!current()) return;
+            const assets = this.grid.modules.get('core.assets')?.api;
+            if (!assets?.acquireModelAsset) throw new Error('Model loading is unavailable');
+            lease = await assets.acquireModelAsset(`ai-dev-avatar-preview:${operation}`, file, {
+                name: file.name, mimeType: 'model/gltf-binary'
+            });
+            if (!current()) return;
+            if (!lease?.model) throw new Error('The VRM could not be loaded');
+            // Validate before committing a preference or replacing the live visual.
+            lease.release();
+            lease = null;
+            const hash = [...new Uint8Array(await crypto.subtle.digest('SHA-256', await file.arrayBuffer()))]
+                .map((byte) => byte.toString(16).padStart(2, '0')).join('');
+            if (!current()) return;
+            const inventory = this.grid.modules.get('core.inventory')?.api;
+            // A durable Inventory reference keeps the file available even while
+            // AI Dev is unloaded, when its live blob-GC hook is absent.
+            const stored = inventory?.getItems?.().find((item) => item.hash === hash)
+                || await inventory?.addFile?.(new File([file], file.name, { type: 'model/gltf-binary' }));
+            if (!current()) return;
+            const avatar = normalizeAiDevAvatar({ hash: stored?.hash, name: file.name, size: file.size });
+            if (!avatar) throw new Error('The VRM could not be saved locally');
+            await this._selectAvatar(avatar, current);
+        } catch (error) {
+            if (current()) {
+                this.avatarError = error.message || 'The VRM could not be loaded';
+                this._notify(this.avatarError);
+            }
+        } finally {
+            lease?.release?.();
+            if (this.ctx === ctx && this.avatarOperation === operation && !this.disposed) {
+                this.avatarLoading = false;
+                this._renderAll();
+            }
+        }
+    },
+
+    async _selectAvatar(asset, allow = () => true) {
+        const ctx = this.ctx;
+        const owner = this.grid.modules.get('core.users')?.api?.getCurrentUser?.()?.publicKey;
+        const isCurrent = () => allow() && this.ctx === ctx && !ctx?.signal?.aborted
+            && !this.disposed && !this.avatarDisabled && owner
+            && this.grid.modules.get('core.users')?.api?.getCurrentUser?.()?.publicKey === owner;
+        const avatar = asset === null ? null : normalizeAiDevAvatar(asset);
+        if (asset !== null && !avatar) throw new Error('Invalid VRM avatar');
+        if (!this.grid.storage?.set) throw new Error('Profile storage is unavailable');
+        if (!isCurrent()) return;
+        const entity = this.embodimentId && this.grid.modules.get('core.entities')?.api?.get?.(this.embodimentId);
+        if (entity) await this._applyAvatarToEmbodiment(entity, avatar, isCurrent);
+        if (!isCurrent()) return;
+        if (this.grid.storage.set(AVATAR_DATA_KEY, avatar) === false) {
+            if (entity) await this._applyAvatarToEmbodiment(entity, this.avatar || null, isCurrent);
+            throw new Error('The avatar preference could not be saved');
+        }
+        this.avatarPreviewClip = null;
+        this.avatarWaveSequence = (this.avatarWaveSequence || 0) + 1;
+        this.avatar = avatar;
+        this.avatarError = '';
+        this._setEmbodimentBusy(this.busy);
+        this._renderAll();
+    },
+
+    async _applyAvatarToEmbodiment(entity, asset, isCurrent = () => true) {
+        const componentId = `ai-dev-avatar-${entity.id}`;
+        const motionId = `ai-dev-avatar-motion-${entity.id}`;
+        const components = entity.data.components || [];
+        const existing = components.find((component) => component.id === componentId);
+        const motion = components.find((component) => component.id === motionId);
+        const otherMotion = components.some((component) => component.type === 'model-animation' && component.id !== motionId);
+        const sameAsset = asset && existing?.properties?.asset?.hash === asset.hash && existing.enabled !== false;
+        if (!asset && !existing && !motion) return;
+        if (sameAsset && existing.properties.picking === 'bounds' && (motion || otherMotion)) return;
+        if (asset && components.some((component) => component.type === 'model' && component.id !== componentId)) {
+            throw new Error('Remove the other Model component from DEV before choosing an avatar');
+        }
+        const api = this.grid.modules.get('core.components')?.api;
+        const target = { kind: 'object', id: entity.id };
+        const before = api?.getComponentsWithRevision?.(target);
+        if (!before || !api.applyComponentTransaction) throw new Error('Avatar components are unavailable');
+        const operations = [];
+        if (existing && !sameAsset) operations.push({ op: 'remove', componentId });
+        if (sameAsset) operations.push({ op: 'set-properties', componentId, updates: { picking: 'bounds' } });
+        else if (asset) operations.push({ op: 'add', type: 'model', id: componentId,
+            properties: createAiDevAvatarModelProperties(asset) });
+        if (!asset && motion) operations.push({ op: 'remove', componentId: motionId });
+        if (asset && !motion && !otherMotion) operations.push({ op: 'add', type: 'model-animation', id: motionId,
+            properties: { clip: this.busy ? AVATAR_THINKING_CLIP : AVATAR_IDLE_CLIP,
+                autoplay: true, loop: 'repeat', speed: 1, crossFade: 0.35, syncPlayback: true } });
+        const sign = before.components.find((component) => component.type === 'text-sign');
+        if (sign) operations.push({ op: 'set-properties', componentId: sign.id,
+            updates: { offsetY: asset ? 1.45 : 0.85 } });
+        const ctx = this.ctx;
+        const owner = this.grid.modules.get('core.users')?.api?.getCurrentUser?.()?.publicKey;
+        await api.applyComponentTransaction(target, operations, {
+            expectedRevision: before.revision, signal: ctx?.signal,
+            isCurrent: () => isCurrent() && this.ctx === ctx && !this.disposed && !this.avatarDisabled
+                && this.grid.modules.get('core.components')?.api === api
+                && this.grid.modules.get('core.users')?.api?.getCurrentUser?.()?.publicKey === owner
+                && entity.data.owner === owner && entity.data.aiDevAgent === true
+                && this.grid.modules.get('core.entities')?.api?.get?.(entity.id) === entity
+        });
+    },
+
+    _avatarAnimationClips() {
+        return this.grid.modules.get('core.components')?.api?.getComponentRuntimeState?.(
+            { kind: 'object', id: this.embodimentId }, `ai-dev-avatar-motion-${this.embodimentId}`
+        )?.clips || [];
+    },
+
+    _renderAvatarAnimations(view) {
+        if (!view.avatarAnimation) return;
+        const clips = this._avatarAnimationClips();
+        const signature = JSON.stringify(clips);
+        if (view.avatarAnimation.dataset.clips !== signature) {
+            const selected = view.avatarAnimation.value;
+            view.avatarAnimation.replaceChildren(...clips.map(clip => new Option(clip.replace(/^Grid Avatar \/ /, ''), clip)));
+            if (clips.includes(selected)) view.avatarAnimation.value = selected;
+            view.avatarAnimation.dataset.clips = signature;
+        }
+        const enabled = !!this.avatar && !this.avatarLoading && !this.avatarDisabled && clips.length > 0;
+        view.avatarAnimation.disabled = !enabled;
+        setButtonEnabled(view.avatarPreview, enabled);
+        setButtonEnabled(view.avatarAutomatic, enabled && !!this.avatarPreviewClip);
+        view.avatarPreviewStatus.textContent = this.avatarPreviewClip
+            ? `Previewing ${this.avatarPreviewClip.replace(/^Grid Avatar \/ /, '')} · loops until Automatic`
+            : 'Automatic · idle when ready, thinking while working';
+    },
+
+    async _previewAvatar(clip) {
+        if (this.disposed || this.avatarDisabled || !this.avatar) return;
+        if (clip !== null && !this._avatarAnimationClips().includes(clip)) throw new Error('That avatar animation is not available yet');
+        const ctx = this.ctx;
+        const entityId = this.embodimentId;
+        const sequence = this.avatarWaveSequence = (this.avatarWaveSequence || 0) + 1;
+        const selected = clip || (this.busy ? AVATAR_THINKING_CLIP : AVATAR_IDLE_CLIP);
+        const accepted = await this.grid.modules.get('core.components')?.api?.invokeComponentAction?.(
+            `ai-dev-avatar-motion-${entityId}`, 'restart', { clip: selected });
+        if (this.ctx !== ctx || ctx.signal.aborted || this.disposed || this.avatarDisabled
+            || this.embodimentId !== entityId || this.avatarWaveSequence !== sequence) return;
+        if (accepted !== true) throw new Error('Avatar animation could not start');
+        this.avatarPreviewClip = clip;
+        this._setEmbodimentBusy(this.busy);
+    },
+
+    async _waveAvatar() {
+        const ctx = this.ctx;
+        const entityId = this.embodimentId;
+        const sequence = this.avatarWaveSequence = (this.avatarWaveSequence || 0) + 1;
+        const current = () => this.ctx === ctx && !ctx.signal.aborted && !this.disposed
+            && !this.avatarDisabled && this.avatar && this.embodimentId === entityId
+            && this.avatarWaveSequence === sequence;
+        if (!current()) return;
+        const componentId = `ai-dev-avatar-motion-${entityId}`;
+        const play = (clip) => this.grid.modules.get('core.components')?.api
+            ?.invokeComponentAction?.(componentId, 'play', { clip, fadeSeconds: 0.3 });
+        await this.grid.modules.get('core.components')?.api?.invokeComponentAction?.(componentId, 'restart', { clip: AVATAR_WAVE_CLIP });
+        if (!current()) return;
+        ctx.setTimeout(() => {
+            if (current()) void Promise.resolve(play(this.avatarPreviewClip || (this.busy ? AVATAR_THINKING_CLIP : AVATAR_IDLE_CLIP)))
+                .catch((error) => this._notify(error.message));
+        }, 3000);
+    },
+
+    async _restoreAvatar(entity) {
+        try { await this._applyAvatarToEmbodiment(entity, this.avatar || null); }
+        catch (error) {
+            if (!this.disposed) {
+                this.avatarError = error.message;
+                this._renderAll();
+            }
+        }
+    },
+
     async _ensureEmbodiment() {
-        if (this.disposed) return null;
+        if (this.disposed || this.avatarDisabled) return null;
         const spaces = this.grid.modules.get('core.spaces')?.api;
         if (spaces?.getContext?.()?.type === 'visiting') return null;
         const entities = this.grid.modules.get('core.entities');
@@ -3682,6 +3968,7 @@ const aiDev = {
                 spaces?.commitEntityTransform?.(entity.id, { components: true });
             }
             this.embodimentId = entity.id;
+            await this._restoreAvatar(entity);
             this._setEmbodimentBusy(this.busy);
             return entity;
         }
@@ -3705,7 +3992,11 @@ const aiDev = {
             aiDevProvider: 'codex',
             components: createAiDevEmbodimentComponents()
         });
-        if (entity) this.embodimentId = entity.id;
+        if (entity) {
+            this.embodimentId = entity.id;
+            await this._restoreAvatar(entity);
+            this._setEmbodimentBusy(this.busy);
+        }
         return entity;
     },
 
@@ -3737,9 +4028,30 @@ const aiDev = {
             this._renderAll();
             return;
         }
-        if (entity.data.rotate !== this.busy) {
-            entity.data.rotate = this.busy;
+        const hasAvatar = entity.data.components?.some((component) => component.id === `ai-dev-avatar-${entity.id}`);
+        const rotate = !hasAvatar && this.busy;
+        const bob = !hasAvatar;
+        if (entity.data.rotate !== rotate || entity.data.bob !== bob) {
+            entity.data.rotate = rotate;
+            entity.data.bob = bob;
             this.grid.modules.get('core.spaces')?.api?.commitEntityTransform?.(entity.id);
+        }
+        const sign = entity.data.components?.find((component) => component.type === 'text-sign');
+        const motion = entity.data.components?.find((component) => component.id === `ai-dev-avatar-motion-${entity.id}`);
+        const clip = this.busy ? AVATAR_THINKING_CLIP : AVATAR_IDLE_CLIP;
+        let componentsChanged = false;
+        if (!this.avatarPreviewClip && motion?.properties && motion.properties.clip !== clip) {
+            motion.properties.clip = clip;
+            componentsChanged = true;
+        }
+        const text = this.busy ? 'Codex · Working' : 'Codex';
+        if (sign?.properties && sign.properties.text !== text) {
+            sign.properties.text = text;
+            componentsChanged = true;
+        }
+        if (componentsChanged) {
+            this.grid.modules.get('core.components')?.api?.reconcileObject?.(entity);
+            this.grid.modules.get('core.spaces')?.api?.commitEntityTransform?.(entity.id, { components: true });
         }
         this._renderAll();
     },
@@ -4278,6 +4590,15 @@ const aiDev = {
     },
 
     _renderView(view) {
+        if (view.avatarStatus) {
+            view.avatarStatus.textContent = this.avatarLoading ? 'Loading VRM…'
+                : this.avatarError || this.avatar?.name || 'Default capsule';
+            view.avatarStatus.style.color = this.avatarError ? '#ff9696' : '#aeb6cc';
+            setButtonEnabled(view.avatarChoose, !this.avatarLoading && !this.avatarDisabled);
+            setButtonEnabled(view.avatarReset, !!this.avatar && !this.avatarLoading && !this.avatarDisabled);
+            setButtonEnabled(view.avatarWave, !!this.avatar && !this.avatarLoading && !this.avatarDisabled);
+            this._renderAvatarAnimations(view);
+        }
         const connected = this.status.connected === true;
         const authenticated = this.status.authenticated === true;
         if (view.coreImagesToggle) {

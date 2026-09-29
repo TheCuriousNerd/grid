@@ -6,6 +6,7 @@ import {
     hasModelAssetRuntime,
     resolveModelPreviewLimit,
     resolveModelVertexLimit,
+    setModelAssetPose,
     updateModelAssetRuntime
 } from '../../assets/ModelAssetLoader.js';
 import { getModelOrientationCorrection } from '../../files/FileTypeSupport.js';
@@ -23,6 +24,8 @@ import {
     tagModelMeshes
 } from './modelPresentation.js';
 
+function skipGeometryRaycast() {}
+
 export class ModelComponentRuntime {
     constructor(context) {
         this.context = context;
@@ -34,6 +37,7 @@ export class ModelComponentRuntime {
         this.referenceId = null;
         this.hiddenMaterials = [];
         this.modelMaterialStates = [];
+        this.meshRaycasts = new Map();
         this.destroyed = false;
         this.needsUpdate = false;
         // Humanoid constraints and spring bones consume both the pose from the
@@ -93,6 +97,7 @@ export class ModelComponentRuntime {
         const model = lease?.model;
         if (!model) throw new Error('The selected asset did not contain a model');
         this.needsUpdate = hasModelAssetRuntime(model);
+        setModelAssetPose(model, component.properties.vrmPose || 'authored');
         const complexity = getModelAssetComplexity(model);
         if (complexity.total > vertexLimit) {
             throw new Error(
@@ -174,12 +179,27 @@ export class ModelComponentRuntime {
         this._applyMaterialSettings(component);
         this._applyShadowSettings(component);
         this._applyVisibility(component);
+        this._applyPicking(component);
         this.object.nameTag?.refreshBounds?.(this.object.mesh);
     }
 
     updateFrame(deltaTime) {
         if (!this.needsUpdate || !this.root?.visible) return;
         updateModelAssetRuntime(this.lease?.model, deltaTime);
+    }
+
+    _applyPicking(component = this.context.getComponent()) {
+        const boundsOnly = component?.properties?.picking === 'bounds' && !!this.hitProxy;
+        this.lease?.model?.traverse?.((mesh) => {
+            if (!mesh.isMesh) return;
+            if (boundsOnly) {
+                if (!this.meshRaycasts.has(mesh)) this.meshRaycasts.set(mesh, mesh.raycast);
+                mesh.raycast = skipGeometryRaycast;
+            } else if (this.meshRaycasts.has(mesh)) {
+                mesh.raycast = this.meshRaycasts.get(mesh);
+                this.meshRaycasts.delete(mesh);
+            }
+        });
     }
 
     _applyLocalTransform(component = this.context.getComponent()) {
@@ -225,6 +245,7 @@ export class ModelComponentRuntime {
         const next = nextComponent?.properties || {};
         const sameAsset = before.asset?.hash && before.asset.hash === next.asset?.hash;
         const sameGeometrySettings = before.modelUpAxis === next.modelUpAxis
+            && before.vrmPose === next.vrmPose
             && before.fitSize === next.fitSize
             && before.center === next.center
             && before.scaleMode === next.scaleMode
@@ -236,6 +257,7 @@ export class ModelComponentRuntime {
             this._applyMaterialSettings(nextComponent);
             this._applyShadowSettings(nextComponent);
             this._applyVisibility(nextComponent);
+            this._applyPicking(nextComponent);
             this.object.nameTag?.refreshBounds?.(this.object.mesh);
             return;
         }
@@ -255,6 +277,8 @@ export class ModelComponentRuntime {
 
     async _reset() {
         this.needsUpdate = false;
+        for (const [mesh, raycast] of this.meshRaycasts) mesh.raycast = raycast;
+        this.meshRaycasts.clear();
         this.root?.removeFromParent?.();
         this.root = null;
         this.modelGroup = null;
@@ -293,6 +317,8 @@ export function createModelComponentDefinition() {
             asset: null,
             showModel: true,
             modelUpAxis: 'auto',
+            vrmPose: 'authored',
+            picking: 'geometry',
             scaleMode: 'fit',
             fitSize: 1,
             scaleMultiplier: 1,
@@ -331,6 +357,23 @@ export function createModelComponentDefinition() {
                     { value: 'y-up', label: 'Y-up' },
                     { value: 'z-up', label: 'Z-up' },
                     { value: 'legacy', label: 'As authored (no correction)' }
+                ]
+            },
+            vrmPose: {
+                type: 'enum',
+                label: 'VRM pose',
+                description: 'Relax the arms of a VRM avatar. Other model formats are unchanged.',
+                options: [
+                    { value: 'authored', label: 'As authored' },
+                    { value: 'relaxed', label: 'Relaxed arms' }
+                ]
+            },
+            picking: {
+                type: 'enum', label: 'Selection shape',
+                description: 'Bounding box avoids expensive triangle hit-tests on animated avatars.',
+                options: [
+                    { value: 'geometry', label: 'Exact geometry' },
+                    { value: 'bounds', label: 'Bounding box (fast)' }
                 ]
             },
             scaleMode: {

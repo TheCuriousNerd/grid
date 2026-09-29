@@ -2,7 +2,7 @@
 
 AI Dev is a self-contained external add-on that gives Codex a visible presence,
 a clean private conversation, and an explicit workspace handoff inside Grid.
-DEV can also inspect the active space, move its capsule, create primitives,
+DEV can also inspect the active space, move its avatar, create primitives,
 transform or rename objects, and use interactions that already exist on an
 object.
 
@@ -74,6 +74,46 @@ Examples of things you can ask:
 DEV receives only a sanitized active-space view. It cannot use this bridge to
 run arbitrary renderer code, read private window contents, inspect inactive
 layers, access file bytes, or call arbitrary Grid methods.
+
+## VRM avatar
+
+DEV uses the capsule by default. No avatar model, textures, or authoring outputs
+are bundled; choosing a VRM is optional and belongs to the current profile.
+
+Open **Options → DEV avatar → Choose VRM…** to give DEV a local VRM 0.x or
+1.0 model. Self-contained files up to 64 MiB are supported. The file is checked
+and parsed before the existing appearance is replaced; invalid files leave the
+current avatar in place. **Use capsule** restores the default appearance.
+Grid's configured model preview size and vertex limits also apply.
+
+The selection belongs to the current profile and survives module reload and
+disable/enable. A copy in Inventory retains the bytes while AI Dev is unloaded;
+choosing the capsule leaves that reusable file in Inventory. Its bytes use
+Grid's content-addressed blob storage. The existing
+DEV object, position, owner-only launcher, and movement tools are retained. A
+standard Model component provides rendering, humanoid constraints, spring bones,
+asset retention/transfer, and cleanup. New cores support its optional **VRM pose
+→ Relaxed arms** setting. DEV uses a subtle breathing, blinking and head-motion
+idle, switches to a thinking animation during work, and displays
+**Codex · Working**. **Wave** plays a brief greeting before returning to the
+current state. These are ordinary **Model Animation** clips, so its clip,
+speed, pause and playback controls also work. Existing authored clips are kept.
+**Options → Animation** lists all available clips, including authored ones.
+Choose a clip and press **Preview** to loop it from the beginning. **Automatic**
+returns to idle/thinking; previewing does not change the saved animation settings.
+The standing idle uses relaxed shoulders, soft elbows, an asymmetric stance,
+and a slightly bent resting knee.
+Thinking brings a hand near the chin, with a small head tilt and upward gaze;
+the arm gesture adapts to the avatar's bone lengths.
+This is avatar presentation, without webcam tracking or lip sync.
+
+DEV uses the model's bounding box for selection to avoid expensive animated
+triangle hit-tests. VRM loading also removes unused vertices and combines
+compatible skeletons; avatars without authored animation clips have their
+expression morphs combined. The original VRM file remains unchanged.
+
+An avatar is visible content in any shared space where DEV appears; private
+conversations remain private. The VRM is not bundled with the add-on.
 
 ## Conversation options
 

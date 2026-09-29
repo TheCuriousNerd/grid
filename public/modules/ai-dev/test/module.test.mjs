@@ -633,6 +633,7 @@ test('AI Dev registers an owned command and rejects foreign private-window adopt
     instance.reviewSharedModule = async (entityId) => reviewedArtifacts.push(entityId);
     await instance.onLoad(grid, ctx);
 
+    assert.equal(instance.avatar, null, 'a fresh profile defaults to the capsule');
     assert.equal(registeredCommand.name, 'ai_dev');
     assert.equal(registeredCommand.metadata.owner, 'ext.ai-dev');
     assert.equal(registeredCommand.metadata.category, 'Development');
