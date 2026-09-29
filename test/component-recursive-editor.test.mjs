@@ -949,3 +949,31 @@ test('picker thumbnail observers release their rows on rerender and retire on cl
     assert.equal(editor._thumbObservers.size, 0,
         'closing the picker retires its observer instead of keeping it for the editor lifetime');
 });
+
+test('sky gradient stop insertion preserves linear radiance and alpha', async (t) => {
+    installDOM(t);
+    const { createSpaceLightingComponentDefinition } = await import('../src/modules/core/components/builtins/SpaceLightingComponent.js');
+    const { skyPaletteConfiguration, sampleSkyGradient } = await import('../src/modules/core/components/builtins/skyPalette.js');
+    const schema = createSpaceLightingComponentDefinition().propertySchema.skyGradient;
+    const original = [{ t: 0, color: '#ff000040' }, { t: 1, color: '#0000ffc0' }];
+    for (const [options, expected] of [[schema, '#bc00bc80'], [{}, '#80008080']]) {
+        const changes = [];
+        const control = createEditor()._buildGradientControl(
+            { id: 'sky-colors' }, 'skyGradient', original, (next) => changes.push(next), options);
+        const bar = control.querySelector('.ce-gradient-bar');
+        bar.dispatch('pointerdown', { button: 0, clientX: 140 });
+        assert.equal(changes.length, 1);
+        assert.equal(changes[0][1].color, expected);
+        if (options !== schema) continue;
+        assert.match(control.querySelector('.ce-gradient-fill').style.background, /in srgb-linear/);
+        const before = skyPaletteConfiguration({ skyColorMode: 'gradient', skyGradient: original });
+        const after = skyPaletteConfiguration({ skyColorMode: 'gradient', skyGradient: changes[0] });
+        for (const elevation of [0, 0.2, 0.5, 0.8, 1]) {
+            const y = Math.sin(elevation * Math.PI / 2);
+            const a = sampleSkyGradient(y, before);
+            const b = sampleSkyGradient(y, after);
+            a.forEach((channel, index) => assert.ok(Math.abs(channel - b[index]) < 0.003,
+                'inserting a stop preserves sampled RGBA within 8-bit serialization precision'));
+        }
+    }
+});

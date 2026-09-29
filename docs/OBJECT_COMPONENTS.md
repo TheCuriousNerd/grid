@@ -828,6 +828,34 @@ the shared preview clock.
 
 An enabled Space Skybox, including its fallback color, takes precedence. Disable
 that component to show the atmosphere; its media and settings are retained.
+With **Sky colors → Custom sky gradient**, the gradient editor colors the visible
+atmosphere: the left edge is the horizon and the right edge is overhead. Add or
+remove color stops, drag their positions, and use stop alpha to reveal the natural
+day/night atmosphere underneath. **Gradient height °** sets the elevation where
+the final color is reached, allowing narrow horizon bands as well as broad sky
+gradients. Colors interpolate in linear light and are affected by sky brightness,
+exposure, and eclipse dimming. Opaque stops keep their authored colors through
+the day/night cycle; clouds, the sun, moon, and stars retain their own shading.
+
+**Full 360° sky** continues the upper atmosphere and cloud field into the lower
+hemisphere instead of fading to dark ground. The atmosphere mirrors across the
+horizon; celestial bodies keep their actual directions and can be seen below
+the horizon. This is a background presentation option, not a change to physical
+sun/moon light direction or intensity. **Lower-half color overlay** works in
+either mode: choose a color, opacity, and angular edge softness. Opacity zero
+reveals the sky and one covers it, including clouds and celestial bodies. Zero
+edge softness produces a sharp horizon. The overlay only blends below the horizon.
+
+These controls also affect the generated reflection/environment texture when
+**Sky reflections and ambient light** is enabled; they do not overwrite the
+separate **Ambient sky color**, **Ambient ground color**, or **Sun color** settings.
+Existing atmospheres retain natural colors, hemisphere coverage, and no overlay.
+**Cloud colors → Custom cloud colors** adds independent **Lit cloud color** and
+**Cloud shadow color** pickers. They color illuminated faces/backlit edges and
+ambient cloud interiors respectively, while retaining cloud density, absorption,
+sun/moon illumination, and day/night/eclipse dimming. These choices do not recolor
+the atmosphere or change the scene light colors. Natural cloud lighting remains
+the default.
 Turning off/removing Space Lighting releases its generated texture, and stale
 runtime cleanup cannot remove a replacement sky. Existing spaces default to
 **Background / authored skybox** so this feature does not replace saved looks.

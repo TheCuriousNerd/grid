@@ -1,6 +1,7 @@
 import * as THREE from 'three';
 import { PROCEDURAL_SKY_GLSL } from '../../scene/ProceduralSkyShader.js';
 import { resolveMoon } from './skyTime.js';
+import { createSkyPaletteUniforms, updateSkyPaletteUniforms } from './skyPalette.js';
 
 // Three r180 WebGLRenderer requires WebGL2 (WebGL1 was removed in r163).
 // ShaderMaterial is translated to GLSL ES 3.00, including uint/bitwise cloud noise.
@@ -23,7 +24,7 @@ export class ProceduralSkyGenerator {
             depthTest:false,depthWrite:false,toneMapped:false,
             uniforms:{ cloudEvolution:{value:0},cloudThickness:{value:3},cloudBacklight:{value:1},moonCloudLight:{value:0},cloudOffset:{value:new THREE.Vector3()},nightFill:{value:0},eclipsesEnabled:{value:1},solarCoverage:{value:0},moonDirection:{value:new THREE.Vector3()},moonRight:{value:new THREE.Vector3()},moonUp:{value:new THREE.Vector3()},moonSize:{value:.52},moonEnabled:{value:1},sun:{value:new THREE.Vector3()},sunColor:{value:new THREE.Color()},
                 haze:{value:0.35},brightness:{value:1},clouds:{value:0.25},cloudScale:{value:1},
-                sunSize:{value:0.55},sunEnabled:{value:1} },
+                sunSize:{value:0.55},sunEnabled:{value:1}, ...createSkyPaletteUniforms() },
             vertexShader:'varying vec2 skyUv; void main(){skyUv=uv;gl_Position=vec4(position.xy,0.,1.);}',
             fragmentShader: PROCEDURAL_SKY_GLSL + `
                 varying vec2 skyUv;
@@ -37,6 +38,7 @@ export class ProceduralSkyGenerator {
     }
     render(renderer,config,now=0) {
         const u=this.material.uniforms;
+        updateSkyPaletteUniforms(u, config.palette);
         u.cloudEvolution.value=config.cloudEvolution ?? 0;
         u.cloudOffset.value.fromArray(config.cloudOffset || [0,0,0]);u.nightFill.value=config.nightFill || 0;
         u.cloudThickness.value=config.cloudThickness ?? 3;u.cloudBacklight.value=config.cloudBacklight ?? 1;u.moonCloudLight.value=config.moonCloudLight || 0;
