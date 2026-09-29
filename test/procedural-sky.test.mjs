@@ -256,6 +256,27 @@ test('sun pixels remain visible below the geometric horizon and vanish at the gr
 });
 
 import { sampleCloudTransmission } from '../src/modules/core/components/builtins/skyClouds.js';
+test('CPU sky preserves clear pixels at zero thickness and attenuates the sun through dense clouds', () => {
+    const clear=skyConfiguration({skyClouds:0},{x:0,y:-1,z:0});
+    const transparent={...clear,clouds:1,cloudThickness:0};
+    for(const enabled of [false,true]) {
+        for(const ray of [[0,1,0],[1,0,0],[0,-1,0]]) {
+            assert.deepEqual(sampleProceduralSky(...ray,{...transparent,enabled}),
+                sampleProceduralSky(...ray,{...clear,enabled}));
+        }
+    }
+    const sunEnergy=cfg=>{
+        const lit=sampleProceduralSky(0,1,0,{...cfg,enabled:true});
+        const unlit=sampleProceduralSky(0,1,0,{...cfg,enabled:false});
+        return lit.reduce((sum,v,i)=>sum+v-unlit[i],0);
+    };
+    const fullSun=sunEnergy(clear);
+    assert.ok(fullSun>30);
+    const dense={...clear,clouds:1,cloudThickness:3};
+    assert.ok(sunEnergy(dense)<fullSun*.001);
+    assert.ok(Math.abs(sunEnergy(dense)/fullSun-sampleCloudTransmission([0,1,0],dense))<1e-12);
+});
+
 test('cloud volume transmission darkens monotonically with thickness and preserves empty sky', () => {
     const ray=[0,1,0], cfg={clouds:1,cloudScale:1,cloudOffset:[0,0,0]};
     const thin=sampleCloudTransmission(ray,{...cfg,cloudThickness:.2});
