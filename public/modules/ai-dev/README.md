@@ -28,9 +28,13 @@ makes its first trusted loopback connection.
 
 ```bash
 npm run dev:full
-# or the Electron build
-npm run mvp
+# or Electron with repo-local data and live renderer HMR
+DEV_LOCAL_DATA=true npm run electron
 ```
+
+The current `npm run mvp` launcher starts Vite but selects Electron's static
+`dist/` path; run `npm run build` first if using it. Use the command above when
+testing source edits with HMR.
 
 Install DEV once from Grid's console (backquote):
 
@@ -322,21 +326,24 @@ presence and rotates while Codex is working.
 
 ## Packaged macOS app
 
-The add-on and its tests/assets are copied into the macOS package. Build with:
+The add-on and its tests/assets are copied into the macOS package. For local
+packaging QA, use the unsigned, non-distributable build:
 
 ```bash
-npm run build:mac
+npm run build:mac:unsigned
 ```
 
-Quit any running copy before installing the DMG. The packaged app locates Codex
+Use the resulting app under `dist-electron/`. Release `npm run build:mac`
+requires signing/notarization credentials; `build:mac:local` is signed but
+unnotarized and is also for local testing. Quit any running copy before
+installing a release DMG. The packaged app locates Codex
 through `PATH`, the current `Codex.app/Contents/Resources/codex-cli/bin/codex`
 launcher, and the older `Contents/Resources/codex` layout. It checks both
 `/Applications` and `~/Applications`, plus common Homebrew executable paths.
 Each candidate must successfully answer `--version`; a broken npm wrapper does
 not prevent trying the app bundle. Set `GRID_CODEX_BIN` to an absolute executable
-path to prefer a particular installation. The current macOS
-target is unsigned and unnotarized, so normal Gatekeeper/signing constraints
-remain separate from AI Dev.
+path to prefer a particular installation. Gatekeeper/signing constraints depend
+on the packaging mode and remain separate from AI Dev.
 
 ## Security boundaries
 
