@@ -526,6 +526,73 @@ export class WindowManager {
         };
     }
 
+    captureDesktopSession() {
+        const records = [];
+        let size = 0;
+        const windows = [...this.windows].sort((a, b) =>
+            (Number(a.el.style.zIndex) || 0) - (Number(b.el.style.zIndex) || 0));
+        for (const win of windows) {
+            if (win.entityId || !this.kinds.has(win.kind) || records.length >= 64) continue;
+            try {
+                const rect = win.el.getBoundingClientRect();
+                const base = win.preMaximize || win.el.style;
+                const record = JSON.parse(JSON.stringify({
+                    kind: win.kind, params: win.params || {},
+                    state: win.captureReloadState?.(),
+                    x: parseFloat(base.left) || 0, y: parseFloat(base.top) || 0,
+                    width: parseFloat(base.width) || rect.width || win.desktopWidth,
+                    height: parseFloat(base.height) || rect.height || win.desktopHeight,
+                    minimized: win.minimized, maximized: win.preMaximize !== null,
+                    privatePlacement: win.privatePlacement,
+                    scrollTop: win.body.scrollTop || 0
+                }));
+                // A broken or oversized producer must not cost other windows.
+                const length = JSON.stringify(record).length;
+                if (length <= 32 * 1024 && size + length <= 240 * 1024) {
+                    records.push(record);
+                    size += length;
+                }
+            } catch { /* non-serializable producer: skip */ }
+        }
+        return records;
+    }
+
+    restoreDesktopSession(records) {
+        if (!Array.isArray(records)) return;
+        const existing = [...this.windows].filter(win => !win.entityId);
+        for (const record of records.slice(0, 64)) {
+            try {
+                if (!record || !isPlainParamsObject(record.params)) continue;
+                const builder = this.kinds.get(record.kind);
+                if (!builder) continue;
+                const { x, y, width, height } = record;
+                if (![x, y, width, height].every(Number.isFinite) || width <= 0 || height <= 0) continue;
+                // A producer may already open a default window on boot. Match
+                // each once, while still allowing several windows of one kind.
+                const index = existing.findIndex(win => win.kind === record.kind
+                    && haveSameSerializedParams(win.params || {}, record.params));
+                let win = index < 0 ? null : existing.splice(index, 1)[0];
+                if (!win) {
+                    const options = builder(record.params, { restoring: true, reloadState: record.state });
+                    if (!options) continue;
+                    win = this.create({ ...options, kind: record.kind, params: record.params,
+                        x, y, width, height, privatePlacement: record.privatePlacement === true });
+                } else {
+                    if (win.minimized) this._restoreMinimized(win, { focus: false });
+                    if (win.preMaximize) this._toggleMaximize(win, { maximized: false });
+                    Object.assign(win.el.style, { left: `${x}px`, top: `${y}px`, width: `${width}px`, height: `${height}px` });
+                    this._clampDesktopWindow(win);
+                }
+                this._activate(win);
+                if (record.maximized === true) this._toggleMaximize(win, { maximized: true });
+                if (record.minimized === true) this._minimize(win);
+                win.body.scrollTop = Math.max(0, Number(record.scrollTop) || 0);
+            } catch (error) {
+                console.warn('[Windows] Could not restore a desktop window:', error);
+            }
+        }
+    }
+
     destroy() {
         this._destroyed = true;
 
@@ -2160,7 +2227,7 @@ export class WindowManager {
         contentPadding = true, guestResizeClearance = false,
         kind = null, params = null, placeable = true, privatePlacement = false,
         onDispose = null, onPlacementChange = null, onVisibilityChange = null,
-        refresh = null, setTab = null
+        refresh = null, setTab = null, captureReloadState = null
     } = {}) {
         // Flex column so the body is the part that gives when the window is
         // resized smaller than its content — it scrolls instead of clipping.
@@ -2342,6 +2409,7 @@ export class WindowManager {
         }
 
         const win = {
+            captureReloadState: typeof captureReloadState === 'function' ? captureReloadState : null,
             el, frame, body, header, titleEl, title, resizable, kind, params,
             minWidth, minHeight, resizeHandles, exteriorResize, guestResizeClearance,
             desktopWidth: width,
