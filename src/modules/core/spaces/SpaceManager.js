@@ -1,3 +1,4 @@
+import { TransformPreview, normalizeTransformPreview } from './TransformPreview.js';
 import { normalizeAnimationSpeed } from '../files/FileTypeSupport.js';
 import { normalizeStrokeData } from '../entities/default/StrokeEntity.js';
 import { clampWindowPanelPixels } from '../entities/default/WindowEntity.js';
@@ -88,6 +89,7 @@ const PLAZA_TOMBSTONE_TTL_MS = 30 * 24 * 60 * 60 * 1000;
 export class SpaceManager {
     constructor(grid) {
         this.grid = grid;
+        this.transformPreview = new TransformPreview(this);
         this.spaces = new Map();
         // id -> { id, definition, owner, builtIn }. Keep registration
         // ownership separate from the compatibility Map above so existing
@@ -415,6 +417,7 @@ export class SpaceManager {
     }
 
     destroy() {
+        this.transformPreview.destroy();
         // Flush pending debounced persists instead of dropping them.
         if (this.persistTimer) {
             clearTimeout(this.persistTimer);
@@ -3224,6 +3227,7 @@ export class SpaceManager {
 
     _onEntityRemoved({ id }) {
         if (!id) return;
+        this.transformPreview.clear(id);
 
         this.pendingLocalEntities.delete(id);
 
@@ -3731,7 +3735,7 @@ export class SpaceManager {
         }
 
         return this._queueAuthoritativeBroadcast(async () => {
-            const revision = this._nextWorldRevision(scope.ownerPublicKey, scope.layerId);
+            const revision = action === 'preview' ? undefined : this._nextWorldRevision(scope.ownerPublicKey, scope.layerId);
             const liveNetwork = this.grid.modules.get('core.network');
             if (liveNetwork?.api?.getConnectionStatus?.() !== 'connected'
                 || !liveNetwork?.api?.broadcastSigned) {
@@ -3782,6 +3786,17 @@ export class SpaceManager {
         const targetRuntime = delta?.context === 'layer'
             ? this._resolveRemoteDeltaLayer(delta)
             : null;
+
+        if (delta?.action === 'preview') {
+            if (message?.verified !== true || delta.context !== 'layer'
+                || !message.signer || message.signer !== delta.ownerPublicKey || senderPublicKey !== message.signer
+                || !Number.isFinite(signedAt) || Math.abs(now-signedAt) > 5000 || targetRuntime === null) return false;
+            const preview = normalizeTransformPreview(delta.preview);
+            if (!preview) return false;
+            const ids = this._remoteIdMapForRuntime(targetRuntime);
+            preview.transforms = preview.transforms.map(record => ({...record, entityId:ids.get(record.entityId)}));
+            return this.transformPreview.receive(preview,targetRuntime);
+        }
 
         if (message?.verified !== true
             || delta?.context !== 'layer'
@@ -3962,6 +3977,7 @@ export class SpaceManager {
 
     // Apply a spawn/remove/move delta to a layer that is loaded in memory.
     async _applyDeltaLive(delta, layerId) {
+        if (delta.action === 'preview') return this.transformPreview.receive(delta.preview,layerId);
         if (delta.action === 'space-components') {
             if (layerId === PLAZA_LAYER) return false;
             const components = this._cloneComponentRecords(delta.components, null);
@@ -4018,6 +4034,7 @@ export class SpaceManager {
             } else if (delta.action === 'move' && delta.entityId) {
                 const entity = entitiesModule.api.get(delta.entityId);
                 if (entity && this.layerEntities.get(layerId)?.has(delta.entityId)) {
+                    this.transformPreview.clear(entity.id);
                     const visibilityBefore = entity.data?.visible !== false;
                     const accessChanged = Object.prototype.hasOwnProperty.call(
                         delta.properties || {}, 'mutationAccess');
@@ -4058,6 +4075,7 @@ export class SpaceManager {
     // (e.g. a visitor edits our layer 0 while we are in the plaza and the
     // layer is not currently loaded).
     _applyDeltaCold(delta, layerId) {
+        if (delta.action === 'preview') return true;
         if (!this.persistedState) {
             this.persistedState = { version: 1, savedAt: Date.now(), activeLayer: 0, layers: {} };
         }
@@ -4197,6 +4215,25 @@ export class SpaceManager {
         }
 
         const permissions = this.grid.modules.get('core.permissions');
+        if (action === 'preview') {
+            const preview = normalizeTransformPreview(data.preview);
+            if (!preview) return;
+            const loaded = this.layerEntities.get(layerId);
+            const coldRecords = loaded ? null : new Map(
+                (this._getPersistedLayerSnapshot(layerId)?.entities || []).map(record=>[record.id,record.data]));
+            const entities = this.grid.modules.get('core.entities')?.api;
+            preview.transforms = preview.transforms.filter(pose => {
+                const target = loaded?.has(pose.entityId)
+                    ? entities?.get?.(pose.entityId)?.data : coldRecords?.get(pose.entityId);
+                return target && permissions?.api?.canUser?.(requesterPublicKey,'entity:modify',{
+                    layerId,targetOwnerId:target.owner,targetAccess:target.mutationAccess
+                }) === true;
+            });
+            if (!preview.transforms.length) {deny('not permitted');return;}
+            if (this.layerEntities.has(layerId)) this.transformPreview.receive(preview,layerId);
+            await this._broadcastEntityDeltaNow('preview',{preview},{context:'layer',ownerPublicKey:myPublicKey,layerId});
+            return;
+        }
         const permAction = {
             spawn: 'entity:spawn',
             remove: 'entity:delete',

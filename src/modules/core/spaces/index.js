@@ -369,6 +369,10 @@ export default {
         if (state) return state;
     },
 
+    onUpdate() {
+        this.manager?.transformPreview.updateOutgoing();
+    },
+
     api: {
         async load(id, layer = 0) {
             return await this.manager.load(id, layer);
@@ -607,6 +611,18 @@ export default {
         // Get current context (plaza, personal, or visiting)
         getContext() {
             return this.manager.getContext();
+        },
+
+        beginTransformPreview(entityIds) {
+            return this.manager.transformPreview.begin(entityIds);
+        },
+
+        updateTransformPreview(token) {
+            this.manager.transformPreview.send(token);
+        },
+
+        endTransformPreview(token) {
+            this.manager.transformPreview.send(token,true);
         },
 
         // Persist + sync an entity transform changed locally (move tool)

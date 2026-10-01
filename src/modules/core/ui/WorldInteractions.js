@@ -1451,7 +1451,7 @@ export class WorldInteractions {
         entity.nameTag?.update?.(entity);
     }
 
-    _beginTransformEdit(targets) {
+    _beginTransformEdit(targets, { live = false } = {}) {
         const before = this._snapshotTransforms(targets);
         const entities = this.grid.modules.get('core.entities');
         for (const snapshot of before) {
@@ -1468,7 +1468,23 @@ export class WorldInteractions {
             this._applyPlainTransform(entity, snapshot);
             this._syncPreviewMesh(entity, snapshot);
         }
+        const preview = live && this.grid.modules.get('core.spaces')?.api?.beginTransformPreview?.(before.map(record=>record.id));
+        if (preview) {
+            this._transformPreviews ??= new WeakMap();
+            this._transformPreviews.set(before,preview);
+        }
         return before;
+    }
+
+    _previewTransformEdit(before) {
+        const token=this._transformPreviews?.get(before);
+        if (token) this.grid.modules.get('core.spaces')?.api?.updateTransformPreview?.(token);
+    }
+
+    _endTransformPreview(before) {
+        const token=this._transformPreviews?.get(before);
+        if (token) this.grid.modules.get('core.spaces')?.api?.endTransformPreview?.(token);
+        this._transformPreviews?.delete(before);
     }
 
     _releaseTransformEdit(entity) {
@@ -1569,7 +1585,10 @@ export class WorldInteractions {
             }
         }
         this._syncPropertiesTransformFields(live.map(({ entity }) => entity.id));
-        if (commit) this._commitTransformSnapshots(changed);
+        if (commit) {
+            this._commitTransformSnapshots(changed);
+            if (!keepSuspended) this._endTransformPreview(before);
+        }
         return after;
     }
 
@@ -1597,6 +1616,7 @@ export class WorldInteractions {
 
     _cancelTransformEdit(before) {
         this._applyTransformSnapshots(before, { commit: false });
+        this._endTransformPreview(before);
     }
 
     _recordTransformUndo(label, before, after) {
@@ -7156,7 +7176,7 @@ export class WorldInteractions {
     _beginMove(entity) {
         this._cancelMove();
 
-        const undoBefore = this._beginTransformEdit([entity]);
+        const undoBefore = this._beginTransformEdit([entity], { live: true });
 
         this.moveState = {
             entity,
@@ -7194,6 +7214,7 @@ export class WorldInteractions {
             if (!point) return;
             entity.position.y = Math.max(0, grid(point.y));
         }
+        this._previewTransformEdit(this.moveState.undoBefore);
     }
 
     _onMoveClick(event) {
@@ -7329,7 +7350,7 @@ export class WorldInteractions {
             }
         }
 
-        const undoBefore = this._beginTransformEdit(group);
+        const undoBefore = this._beginTransformEdit(group, { live: true });
 
         // Anchor the drag to the point actually grabbed (raycast hit), not
         // the object's center, so the object doesn't jump under the cursor.
@@ -7421,6 +7442,7 @@ export class WorldInteractions {
         if (drag.rotating) {
             // Rotate while the cursor stays put (lastX/lastY frozen).
             this._rotateEntities(drag.members.map(m => m.entity), event.movementX, event.movementY, event.altKey);
+            this._previewTransformEdit(drag.undoBefore);
             return;
         }
 
@@ -7509,6 +7531,7 @@ export class WorldInteractions {
             if (member.entity.position.y < 0) member.entity.position.y = 0;
         }
 
+        this._previewTransformEdit(drag.undoBefore);
         this._updateDropTargetHighlight();
         this._updateDomDropHover();
     }
@@ -7556,31 +7579,35 @@ export class WorldInteractions {
         window.addEventListener('click', suppress, { capture: true, once: true });
         setTimeout(() => window.removeEventListener('click', suppress, true), 0);
 
-        // Fold attached objects' desired world poses into component-local
-        // fields before any DOM/folder drop serializes or removes them.
-        const after = this._finishTransformEdit(undoBefore, { commit: false });
+        try {
+            // Fold attached objects' desired world poses into component-local
+            // fields before any DOM/folder drop serializes or removes them.
+            const after = this._finishTransformEdit(undoBefore, { commit: false });
 
-        // Released over a DOM drop target (e.g. an inventory window)?
-        // A listener that consumes the event takes the dragged entities.
-        if (await this._handleDomDrop(event, members, duplicated, undoBefore)) return;
+            // Released over a DOM drop target (e.g. an inventory window)?
+            // A listener that consumes the event takes the dragged entities.
+            if (await this._handleDomDrop(event, members, duplicated, undoBefore)) return;
 
-        // Files/folders released over a folder move into it; folder
-        // children released elsewhere move out. Members consumed by a
-        // folder are gone afterwards — commit only the survivors.
-        await this._handleFolderDrop(grabbed, members);
+            // Files/folders released over a folder move into it; folder
+            // children released elsewhere move out. Members consumed by a
+            // folder are gone afterwards — commit only the survivors.
+            await this._handleFolderDrop(grabbed, members);
 
-        const entities = this.grid.modules.get('core.entities');
-        const survivors = members.filter((m) => entities?.api?.get?.(m.entity.id));
-        const survivorIds = new Set(survivors.map((member) => member.entity.id));
-        const survivorBefore = undoBefore.filter((snapshot) => survivorIds.has(snapshot.id));
-        const survivorAfter = after.filter((snapshot) => survivorIds.has(snapshot.id));
-        this._commitTransformSnapshots(survivorAfter.filter((snapshot, index) =>
-            JSON.stringify(snapshot) !== JSON.stringify(survivorBefore[index])));
+            const entities = this.grid.modules.get('core.entities');
+            const survivors = members.filter((m) => entities?.api?.get?.(m.entity.id));
+            const survivorIds = new Set(survivors.map((member) => member.entity.id));
+            const survivorBefore = undoBefore.filter((snapshot) => survivorIds.has(snapshot.id));
+            const survivorAfter = after.filter((snapshot) => survivorIds.has(snapshot.id));
+            this._commitTransformSnapshots(survivorAfter.filter((snapshot, index) =>
+                JSON.stringify(snapshot) !== JSON.stringify(survivorBefore[index])));
 
-        if (duplicated) {
-            if (survivors.length) this._pushSpawnUndo('duplicate', survivors.map(m => m.entity));
-        } else {
-            this._recordTransformUndo('move', survivorBefore, survivorAfter);
+            if (duplicated) {
+                if (survivors.length) this._pushSpawnUndo('duplicate', survivors.map(m => m.entity));
+            } else {
+                this._recordTransformUndo('move', survivorBefore, survivorAfter);
+            }
+        } finally {
+            this._endTransformPreview(undoBefore);
         }
     }
 
