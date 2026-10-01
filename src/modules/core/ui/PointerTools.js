@@ -57,15 +57,7 @@ export class PointerTools {
             widgets.remove(panel.kind);
             widgets.create({ id: panel.kind, kind: panel.kind, params: {} });
         }
-        if (widgets) {
-            this.disposers.push(widgets.registerKind(DRAWING_TOOLS_KIND, () => buildDrawingTools(this), {
-                owner: 'core.ui', label: 'Drawing Tools',
-                description: 'Shared brush width, ink and camera distance. Opens when you select Draw.',
-                defaultPlacement: 'top-right', defaultVisible: false, configurable: true
-            }));
-            widgets.remove(DRAWING_TOOLS_KIND);
-            widgets.create({ id: DRAWING_TOOLS_KIND, kind: DRAWING_TOOLS_KIND, params: {} });
-        }
+        this.disposers.push(this.windowManager.registerKind(DRAWING_TOOLS_KIND, () => buildDrawingTools(this)));
         const listen = (target, event, handler, capture = false) => {
             target.addEventListener(event, handler, capture);
             this.disposers.push(() => target.removeEventListener(event, handler, capture));
@@ -132,10 +124,13 @@ export class PointerTools {
     }
 
     openDrawingTools() {
-        const widgets = this.grid.modules.get('core.ui')?.widgetManager;
-        const widget = widgets?.get(DRAWING_TOOLS_KIND);
-        widget?.show();
-        widget?.expand();
+        const existing = [...this.windowManager.windows.values()].find(win => win.kind === DRAWING_TOOLS_KIND);
+        if (existing) {
+            if (existing.minimized) existing.restore?.();
+            existing.activate?.();
+            return;
+        }
+        this.windowManager.create({ kind:DRAWING_TOOLS_KIND, params:{}, ...buildDrawingTools(this) });
     }
 
     buildWindow(buttonKey = null) {

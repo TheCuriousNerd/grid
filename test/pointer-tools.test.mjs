@@ -96,7 +96,7 @@ function harness(t, mode = 'perspective') {
             }
         }
     };
-    const tools = new PointerTools(grid, { registerKind: () => () => {} }, { _canLocally: () => allow });
+    const tools = new PointerTools(grid, { registerKind: () => () => {}, windows:new Map([['drawing', { kind:'core.ui:drawing-tools', activate() {} }]]), create() {} }, { _canLocally: () => allow });
     tools.init();
     t.after(() => tools.destroy());
     const event = (overrides = {}) => ({ button: 0, buttons: 1, pointerId: 1, clientX: 400, clientY: 300, preventDefault() {}, stopPropagation() {}, ...overrides });
@@ -294,7 +294,7 @@ test('right Menu selection restores camera drag; a manual off override persists 
     assert.equal(h.tools.isRightDragCameraEnabled(), false);
 });
 
-test('compact assignments open the separate managed Drawing Tools; brush updates synchronize without resetting tools', (t) => {
+test('Drawing Tools opens as a normal managed window, restores and activates without duplication, and preserves brush/tool preferences', (t) => {
     const oldDocument = globalThis.document, oldWindow = globalThis.window;
     class Node {
         constructor(tag) { this.tagName=tag; this.children=[];this.dataset={};this.style={};this.attributes={};this.listeners={};this.classList={add:()=>{}}; }
@@ -324,20 +324,27 @@ test('compact assignments open the separate managed Drawing Tools; brush updates
         get:id=>instances.get(id)
     };
     const grid={storage:{get:()=>({left:'default',right:'default'}),set:(key,value)=>saved.set(key,structuredClone(value))},modules:{get:id=>id==='core.ui'?{widgetManager:widgets}:null,on(){},off(){}}};
-    const tools=new PointerTools(grid,{registerKind:()=>()=>{}},{});
+    const windowKinds=new Map(), windows=new Map();
+    let activated=0,created=0;
+    const windowManager={windows,
+        registerKind(kind,builder){windowKinds.set(kind,builder);return()=>{windowKinds.delete(kind);};},
+        create(options){created++;const win={...options,minimized:false,restore(){this.minimized=false;},activate(){activated++;}};windows.set('drawing',win);return win;}
+    };
+    const tools=new PointerTools(grid,windowManager,{});
     tools.init();
     const kind='core.ui:drawing-tools';
-    assert.equal(kinds.get(kind).meta.configurable,true);
-    assert.equal(kinds.get(kind).meta.defaultVisible,false);
+    assert.equal(kinds.has(kind),false,'Drawing Tools is not a widget');
+    assert.equal(windowKinds.has(kind),true,'registered for window restoration and placement');
     const assignments=tools.buildWindow().content;
-    const drawing=kinds.get(kind).builder().content;
+    const drawing=windowKinds.get(kind)().content;
     body.append(assignments,drawing);
     assert.equal(assignments.querySelectorAll('[data-brush-preference]').length,0,'brush fields are not duplicated in assignments');
     assert.equal(drawing.querySelectorAll('[data-brush-preference]').length,3);
     const rightDraw=assignments.querySelectorAll('[data-tool-button]').find(n=>n.dataset.toolButton==='right'&&n.dataset.tool==='draw');
     rightDraw.listeners.click();
-    assert.equal(instances.get(kind).visible,true);
-    assert.equal(instances.get(kind).collapsed,false);
+    assert.equal(created,1);
+    assert.equal(windows.get('drawing').resizable,true);
+    assert.equal(windows.get('drawing').kind,kind);
     assert.equal(tools.preferences.rightDragCamera,false);
     assert.equal(rightDraw.attributes['aria-pressed'],'true');
     const width=drawing.querySelectorAll('[data-brush-preference]').find(n=>n.dataset.brushPreference==='width');
@@ -346,16 +353,21 @@ test('compact assignments open the separate managed Drawing Tools; brush updates
     assert.equal(tools.preferences.right,'draw');
     assert.equal(tools.preferences.rightDragCamera,false);
     assert.ok(Number(drawing.querySelector('[data-brush-preview]').attributes['stroke-width'])>6);
-    instances.get(kind).visible=false;
+    windows.get('drawing').minimized=true;
     tools.setPreferences({color:'#123456'});
-    assert.equal(instances.get(kind).visible,false,'editing/rendering does not reopen a hidden widget');
+    assert.equal(windows.get('drawing').minimized,true,'preference changes do not restore a minimized window');
     rightDraw.listeners.click();
-    assert.equal(instances.get(kind).visible,true,'deliberate Draw reselection reopens it');
+    assert.equal(windows.get('drawing').minimized,false,'Draw reselection restores the window');
+    assert.equal(activated,1,'Draw reselection brings the window forward');
+    assert.equal(created,1,'no duplicate window');
+    windows.clear();
+    tools.openDrawingTools();
+    assert.equal(created,2,'reopens after Close');
     const reset=drawing.children.find(n=>n.attributes['aria-label']==='Reset brush settings');
     reset.listeners.click();
     assert.equal(tools.preferences.width,0.04);
     assert.equal(tools.preferences.color,'#ffcc00');
     assert.equal(tools.preferences.right,'draw','brush reset preserves assignment');
     tools.destroy();
-    assert.equal(kinds.has(kind),false,'owner teardown removes the new kind');
+    assert.equal(windowKinds.has(kind),false,'teardown removes the registered window builder');
 });
