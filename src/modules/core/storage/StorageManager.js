@@ -1064,6 +1064,7 @@ export class StorageManager {
             inventoryCopyOnDragOut: true,
             spawnImagesAndPdfsFlat: false,
             maximizeWindowsEdgeToEdge: false,
+            autoHideButtons: false,
             confirmSingleObjectDelete: false,
             confirmGroupObjectDelete: true,
             selectionDragColor: '#44aaff',
