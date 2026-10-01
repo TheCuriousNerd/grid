@@ -4,6 +4,10 @@ import { createStrokeGeometry, MAX_STROKE_POINTS } from '../entities/default/Str
 const PREFERENCES_KEY = 'pointerTools:v1';
 const TOOL_WINDOW_KIND = 'pointer-tools';
 const BUTTONS = [0, 2];
+export const POINTER_TOOL_PANELS = Object.freeze([
+    { key: 'left', label: 'Left mouse tools', kind: 'core.ui:pointer-tools:left', placement: 'top-left' },
+    { key: 'right', label: 'Right mouse tools', kind: 'core.ui:pointer-tools:right', placement: 'top-right' }
+]);
 
 export function normalizePointerTools(value = {}) {
     const bounded = (n, fallback, min, max) => typeof n === 'number' && Number.isFinite(n)
@@ -35,6 +39,20 @@ export class PointerTools {
     init() {
         this.preferences = normalizePointerTools(this.grid.storage?.get?.(PREFERENCES_KEY, {}));
         this.disposers.push(this.windowManager.registerKind(TOOL_WINDOW_KIND, () => this.buildWindow()));
+        const widgets = this.grid.modules.get('core.ui')?.widgetManager;
+        for (const panel of POINTER_TOOL_PANELS) {
+            if (!widgets) break;
+            this.disposers.push(widgets.registerKind(panel.kind, () => ({
+                ...this.buildWindow(panel.key), title: panel.label, width: 280
+            }), {
+                owner: 'core.ui', label: panel.label,
+                description: 'Mouse assignment and shared brush properties. Hiding this panel keeps the assignment active.',
+                defaultPlacement: panel.placement, defaultVisible: false, configurable: true
+            }));
+            // Rebuild a restored descriptor while retaining its saved layout.
+            widgets.remove(panel.kind);
+            widgets.create({ id: panel.kind, kind: panel.kind, params: {} });
+        }
         const listen = (target, event, handler, capture = false) => {
             target.addEventListener(event, handler, capture);
             this.disposers.push(() => target.removeEventListener(event, handler, capture));
@@ -88,12 +106,15 @@ export class PointerTools {
         this.windowManager.create({ kind: TOOL_WINDOW_KIND, params: {}, ...this.buildWindow() });
     }
 
-    buildWindow() {
+    buildWindow(buttonKey = null) {
         const root = document.createElement('div');
         root.dataset.pointerTools = '';
+        if (buttonKey) root.dataset.pointerButton = buttonKey;
         root.style.cssText = 'display:grid;gap:14px;padding:4px;color:#ddd;font:13px system-ui;';
         const text = document.createElement('p');
-        text.textContent = 'Assign a tool to each mouse button. Draw replaces that button’s usual world action.';
+        text.textContent = buttonKey
+            ? 'Draw replaces this button’s usual world action. Brush properties are shared by both mouse buttons.'
+            : 'Assign a tool to each mouse button. Draw replaces that button’s usual world action. Show the separate mouse panels in Settings → UI → Panels.';
         text.style.margin = '0';
         root.append(text);
         root.addEventListener('keydown', (event) => event.stopPropagation());
@@ -101,6 +122,7 @@ export class PointerTools {
         for (const [key, label, defaultLabel] of [
             ['left', 'Left mouse', 'Selection / drag box'], ['right', 'Right mouse', 'Context menu / camera look']
         ]) {
+            if (buttonKey && key !== buttonKey) continue;
             const row = document.createElement('label');
             row.style.cssText = 'display:grid;gap:6px;';
             row.append(document.createTextNode(label));
@@ -148,8 +170,9 @@ export class PointerTools {
         detail.textContent = 'Regular view: draw on a plane in front of you, fixed when you press. Flatland: draw on the ground grid. Release to save a drawing object. Escape cancels the current stroke.';
         detail.style.cssText = 'margin:0;color:#aaa;font-size:12px;line-height:1.5;';
         const reset = document.createElement('button');
-        reset.textContent = 'Restore default mouse actions';
-        reset.addEventListener('click', () => this.setPreferences({ left: 'default', right: 'default' }));
+        reset.textContent = buttonKey ? 'Restore default mouse action' : 'Restore default mouse actions';
+        reset.addEventListener('click', () => this.setPreferences(buttonKey
+            ? { [buttonKey]: 'default' } : { left: 'default', right: 'default' }));
         root.append(properties, detail, reset);
         this.refreshPanel(root);
         return { title: 'Pointer Tools', content: root, width: 360, height: 570, resizable: true };
@@ -160,7 +183,9 @@ export class PointerTools {
             if (input !== document.activeElement) input.value = this.preferences[input.dataset.preference];
         }
         const properties = root.querySelector('[data-draw-properties]');
-        const visible = this.preferences.left === 'draw' || this.preferences.right === 'draw';
+        const buttonKey = root.dataset.pointerButton;
+        const visible = buttonKey ? this.preferences[buttonKey] === 'draw'
+            : this.preferences.left === 'draw' || this.preferences.right === 'draw';
         properties.hidden = !visible;
         properties.style.display = visible ? 'grid' : 'none';
     }
