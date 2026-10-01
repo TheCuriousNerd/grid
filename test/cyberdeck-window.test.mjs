@@ -5260,6 +5260,10 @@ test('Module Hub uses themed tabs with Installed / Runtime first and selected by
     tabs[0].dispatch('click');
     assert.equal(root._cyb.moduleView, 'installed');
     assert.ok(root.querySelector('.cyb-mod-toolbar'), 'installed controls return');
+    root.querySelectorAll('.cyb-subtab')[0].dispatch('keydown', { key: 'End' });
+    assert.equal(root._cyb.moduleView, 'browse', 'keyboard navigation reaches the second tab');
+    root.querySelectorAll('.cyb-subtab')[1].dispatch('keydown', { key: 'Home' });
+    assert.equal(root._cyb.moduleView, 'installed');
 });
 
 test('Reopening the deck restores it when it sits minimized in the dock', (t) => {

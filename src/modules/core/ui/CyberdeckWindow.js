@@ -3739,6 +3739,14 @@ export class CyberdeckWindow {
                 button.setAttribute('aria-selected', String(root._cyb.moduleView === id));
                 button.tabIndex = root._cyb.moduleView === id ? 0 : -1;
                 button.addEventListener('click', () => { root._cyb.moduleView = id; this._render(root); });
+                button.addEventListener('keydown', (event) => {
+                    if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return;
+                    event.preventDefault();
+                    root._cyb.moduleView = event.key === 'Home' ? 'installed'
+                        : event.key === 'End' ? 'browse' : id === 'installed' ? 'browse' : 'installed';
+                    this._render(root);
+                    root.querySelector('.cyb-subtab.active')?.focus();
+                });
                 views.append(button);
             }
             enableTabStripWheelScroll(views);
