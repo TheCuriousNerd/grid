@@ -15,9 +15,6 @@ export function buildDrawingTools(tools) {
     root.dataset.drawingTools = '';
     const style = element('style');
     style.textContent = `
-        .grid-widget:has(.grid-drawing-tools) { display:flex;flex-direction:column;flex:0 0 auto;max-height:calc(100vh - 80px); }
-        .grid-widget:has(.grid-drawing-tools) > .grid-widget__header { flex:0 0 auto; }
-        .grid-widget:has(.grid-drawing-tools) > .grid-widget__body { flex:1 1 auto;min-height:0;max-height:calc(100vh - 150px); }
         .grid-drawing-tools { display:grid;gap:16px;color:#e2e8f0;font:13px/1.5 system-ui; }
         .grid-drawing-tools p { margin:0;color:#94a3b8;font-size:11px; }
         .grid-drawing-tools button,.grid-drawing-tools input { font:inherit;box-sizing:border-box; }
@@ -97,7 +94,7 @@ export function buildDrawingTools(tools) {
     reset.addEventListener('click', () => tools.setPreferences(BRUSH_DEFAULTS));
     root.append(reset);
     refreshDrawingTools(root, tools.preferences);
-    return { title:'Drawing Tools', icon:createGridIcon('edit', {size:18}), content:root, width:420 };
+    return { title:'Drawing Tools', icon:createGridIcon('edit', {size:18}), content:root, width:460, height:520, resizable:true };
 }
 
 export function refreshDrawingTools(root, preferences) {
