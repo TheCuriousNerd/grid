@@ -4,6 +4,39 @@ import * as THREE from 'three';
 import { TransformPreview, normalizeTransformPreview } from '../src/modules/core/spaces/TransformPreview.js';
 import { Entity, getEntityPersistenceTransform } from '../src/modules/core/entities/Entity.js';
 import { WorldInteractions } from '../src/modules/core/ui/WorldInteractions.js';
+import SpacesModule from '../src/modules/core/spaces/index.js';
+import { SpaceManager } from '../src/modules/core/spaces/SpaceManager.js';
+import { PartyManager } from '../src/modules/core/spaces/PartyManager.js';
+
+test('loaded spaces preview APIs support world edits and use the replacement manager after reload', async t => {
+    const calls = [];
+    t.mock.method(SpaceManager.prototype, 'init', async function () {
+        this.transformPreview = {
+            begin: ids => { const token = { manager: this, ids }; calls.push(['begin', token]); return token; },
+            send: (token, ended = false) => calls.push(['send', this, token, ended])
+        };
+    });
+    t.mock.method(PartyManager.prototype, 'init', async () => {});
+    const module = { ...SpacesModule, api: { ...SpacesModule.api } };
+    const grid = { modules: { get: id => id === 'core.spaces' ? module : null } };
+    const wi = Object.create(WorldInteractions.prototype);
+    wi.grid = grid;
+    wi._snapshotTransforms = () => [{ id: 'one' }];
+    let previousManager;
+    for (let load = 0; load < 2; load++) {
+        await module.onLoad(grid, {});
+        assert.notEqual(module.manager, previousManager);
+        const before = wi._beginTransformEdit([], { live: true });
+        const token = calls.at(-1)[1];
+        assert.equal(token.manager, module.manager);
+        assert.deepEqual(token.ids, ['one']);
+        wi._previewTransformEdit(before);
+        assert.deepEqual(calls.at(-1), ['send', module.manager, token, false]);
+        wi._endTransformPreview(before);
+        assert.deepEqual(calls.at(-1), ['send', module.manager, token, true]);
+        previousManager = module.manager;
+    }
+});
 
 function fixture(t) {
     const entities=new Map(),messages=[];

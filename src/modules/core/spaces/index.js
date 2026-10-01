@@ -326,6 +326,9 @@ export default {
         this.api.returnToPlaza = this.api.returnToPlaza.bind(this);
         this.api.returnHome = this.api.returnHome.bind(this);
         this.api.getContext = this.api.getContext.bind(this);
+        this.api.beginTransformPreview = this.api.beginTransformPreview.bind(this);
+        this.api.updateTransformPreview = this.api.updateTransformPreview.bind(this);
+        this.api.endTransformPreview = this.api.endTransformPreview.bind(this);
         this.api.commitEntityTransform = this.api.commitEntityTransform.bind(this);
         this.api.getStartupPreference = this.api.getStartupPreference.bind(this);
         this.api.setStartupPreference = this.api.setStartupPreference.bind(this);
