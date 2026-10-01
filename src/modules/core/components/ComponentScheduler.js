@@ -1800,6 +1800,12 @@ export class ComponentScheduler {
         for (const scope of this._scopeDescriptors(task)) {
             const usage = this._usage(scope.kind, scope.key);
             for (const metric of ['cpuMs', 'gpu', 'events']) {
+                // Required transforms cannot be deferred to respect these
+                // pools. Charging their CPU here would instead starve later
+                // optional work (such as the sky clock) every frame. Keep the
+                // instance charge and measured profiler timing, while shared
+                // CPU pools account only for work they can actually defer.
+                if (metric === 'cpuMs' && task.requiredCpu && scope.kind !== 'instance') continue;
                 usage[metric] += nonNegative(cost[metric], 0);
             }
         }
@@ -1809,6 +1815,7 @@ export class ComponentScheduler {
         for (const scope of this._scopeDescriptors(task)) {
             const usage = this._usage(scope.kind, scope.key);
             for (const metric of ['cpuMs', 'gpu', 'events']) {
+                if (metric === 'cpuMs' && task.requiredCpu && scope.kind !== 'instance') continue;
                 usage[metric] = Math.max(0, usage[metric] - nonNegative(cost[metric], 0));
             }
         }

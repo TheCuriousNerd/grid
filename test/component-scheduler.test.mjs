@@ -514,6 +514,49 @@ test('required structural CPU work runs after the shared CPU budget is exhausted
     scheduler.destroy();
 });
 
+test('required attachment CPU stays profiled without starving budgeted sky updates', () => {
+    let now = 0;
+    const calls = [];
+    const scheduler = new ComponentScheduler({
+        now: () => now,
+        budgets: {
+            instance: { cpuMs: 1, gpu: 100, events: 100, queue: 100 },
+            type: { cpuMs: 1, gpu: 100, events: 100, queue: 100 },
+            space: { cpuMs: 1, gpu: 100, events: 100, queue: 100 },
+            global: { cpuMs: 1, gpu: 100, events: 100, queue: 100 },
+            throttleFrames: 1
+        }
+    });
+    scheduler.registerTask(task('attachment', 'late-transform', calls, {
+        type: 'parent-attachment', continuous: true,
+        [REQUIRED_COMPONENT_CPU]: true,
+        run() { calls.push('attachment'); now += 18; }
+    }));
+    scheduler.registerTask(task('sky', 'render-adjacent', calls, {
+        type: 'space-lighting', continuous: true, cost: { cpuMs: 0.1 },
+        run() { calls.push('sky'); now += 0.75; }
+    }));
+    scheduler.registerTask(task('later', 'render-adjacent', calls, {
+        type: 'optional', continuous: true, after: ['sky'], cost: { cpuMs: 0.5 }
+    }));
+
+    for (let frame = 0; frame < 3; frame++) scheduler.runFrame(1 / 60);
+
+    assert.deepEqual(calls, ['attachment', 'sky', 'attachment', 'sky', 'attachment', 'sky']);
+    const snapshot = scheduler.getProfilerSnapshot();
+    const attachment = snapshot.instances.find((entry) => entry.id === 'attachment');
+    const sky = snapshot.instances.find((entry) => entry.id === 'sky');
+    assert.equal(attachment.timing.lastMs, 18, 'required work remains visible in timing');
+    assert.equal(attachment.budgets.usage.instance.cpuMs, 18);
+    assert.equal(sky.budgets.usage.space.cpuMs, 0.75);
+    assert.equal(sky.budgets.usage.global.cpuMs, 0.75);
+    assert.equal(sky.updateCount, 3, 'sky keeps advancing under structural CPU load');
+    assert.equal(sky.deferrals, 0);
+    assert.equal(scheduler.getTaskStatus('later')[0].status, 'throttled',
+        'ordinary tasks still compete for the bounded CPU pool');
+    scheduler.destroy();
+});
+
 test('a CPU runaway is attributed, throttled, and disabled without charging later frames forever', () => {
     let now = 0;
     let runs = 0;
