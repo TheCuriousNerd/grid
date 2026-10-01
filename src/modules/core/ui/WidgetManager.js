@@ -1,3 +1,4 @@
+import { ButtonAutoHide } from './ButtonAutoHide.js';
 import { isGridIconToken, renderIconValue, setGridIcon } from './icons/GridIcon.js';
 
 const WIDGET_LAYOUT_KEY = 'widgetLayout:v1';
@@ -138,6 +139,8 @@ export class WidgetManager {
         globalThis.window?.addEventListener?.('resize', this._onWindowResize);
         this._onCirclePointerMove = (event) => this._revealCircleAtPointer(event);
         document.addEventListener?.('mousemove', this._onCirclePointerMove, true);
+        this.buttonAutoHide = new ButtonAutoHide(this);
+        this.buttonAutoHide.init();
         this._onCircleWindowBlur = () => this._lowerCircularLayer();
         globalThis.window?.addEventListener?.('blur', this._onCircleWindowBlur);
     }
@@ -211,6 +214,8 @@ export class WidgetManager {
 
     destroy() {
         this._destroyed = true;
+        this.buttonAutoHide?.destroy();
+        this.buttonAutoHide = null;
         document.removeEventListener?.('mousemove', this._onCirclePointerMove, true);
         globalThis.window?.removeEventListener?.('blur', this._onCircleWindowBlur);
         this._lowerCircularLayer();
@@ -1613,7 +1618,8 @@ export class WidgetManager {
             return;
         }
         const hit = [...this.widgets.values()].reverse().find((widget) => {
-            if (!this._isCircularControl(widget) || !widget.visible || widget.el.hidden || widget.el.inert) return false;
+            if (!this._isCircularControl(widget) || !widget.visible || widget.el.hidden || widget.el.inert
+                || widget.el.classList.contains('grid-button-tucked')) return false;
             const rect = widget.el.getBoundingClientRect();
             if (!rect.width || !rect.height) return false;
             const dx = (event.clientX - rect.left - rect.width / 2) / (rect.width / 2);
@@ -2278,6 +2284,25 @@ export class WidgetManager {
         const style = document.createElement('style');
         style.id = 'grid-widget-styles';
         style.textContent = `
+            .grid-button-edges { position: fixed; inset: 0; pointer-events: none; z-index: 9000; }
+            .grid-button-edge { position: absolute; pointer-events: auto; border: 0; padding: 0;
+                background: transparent; color: #818cf8; }
+            .grid-button-edge[hidden] { display: none; }
+            .grid-button-edge[data-edge="left"] { left: 0; top: 12px; bottom: 12px; width: 8px; }
+            .grid-button-edge[data-edge="right"] { right: 0; top: 12px; bottom: 12px; width: 8px; }
+            .grid-button-edge[data-edge="top"] { top: 0; left: 12px; right: 12px; height: 8px; }
+            .grid-button-edge[data-edge="bottom"] { bottom: 0; left: 12px; right: 12px; height: 8px; }
+            .grid-button-edge:focus-visible { outline: 2px solid #818cf8; outline-offset: -2px; }
+            .grid-button-auto-hide { transition: opacity 160ms ease; }
+            .grid-button-auto-hide > .grid-widget__body { transition: translate 160ms ease; }
+            .grid-button-tucked { opacity: 0 !important; pointer-events: none !important; }
+            .grid-button-tucked * { pointer-events: none !important; }
+            .grid-button-tucked > .grid-widget__body {
+                translate: var(--button-hide-x, 0px) var(--button-hide-y, 0px);
+            }
+            @media (prefers-reduced-motion: reduce) {
+                .grid-button-auto-hide, .grid-button-auto-hide > .grid-widget__body { transition: none; }
+            }
             .grid-widget-layer {
                 --widget-gap: 12px;
                 --widget-edge: 20px;
