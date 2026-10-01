@@ -338,10 +338,28 @@ export class PointerTools {
             if (event.buttons !== 0) this.cancel();
             return;
         }
-        this.sampleEvent(event);
+        if (s.preferences.drawingTool === 'erase') {
+            // Preserve a bounded path, but do expensive cuts only on a render
+            // frame. Coalesced hardware samples otherwise multiply full scans.
+            const queue = s.eraseQueue ||= [];
+            if (queue.length >= 32) queue.splice(1, 1);
+            queue.push({ clientX: event.clientX, clientY: event.clientY });
+        } else this.sampleEvent(event);
+    }
+
+    flushEraseSamples() {
+        const s = this.session;
+        const queue = s?.eraseQueue || [];
+        s.eraseQueue = [];
+        for (const event of queue) this.sample(event);
     }
 
     sampleEvent(event) {
+        if (this.session?.preferences.drawingTool === 'erase') {
+            this.flushEraseSamples();
+            this.sample(event);
+            return;
+        }
         const samples = event.getCoalescedEvents?.() || [];
         for (const sample of samples.slice(-(this.session?.preferences.drawingTool === 'erase' ? 32 : MAX_STROKE_POINTS))) this.sample(sample);
         this.sample(event);
@@ -350,23 +368,48 @@ export class PointerTools {
     sampleErase(event) {
         const s=this.session, api=this.grid.modules.get('core.entities')?.api;
         if(!s || !api?.getAll)return;
+        if(s.eraseCursor?.x===event.clientX && s.eraseCursor?.y===event.clientY)return;
         const rect=s.canvas.getBoundingClientRect();
         const start=s.eraseCursor || {x:event.clientX,y:event.clientY};
         const steps=Math.min(128,Math.max(1,Math.ceil(Math.hypot(event.clientX-start.x,event.clientY-start.y)/6)));
-        const entities=Array.from(api.getAll()).filter(entity=>entity.mesh);
+        const entities=Array.from(api.getAll()).filter(entity=>{
+            if(!entity.mesh)return false;
+            // Raycaster does not honor Object3D.visible. Filtering hits after
+            // intersection still traverses hidden models and their triangles.
+            for(let object=entity.mesh;object;object=object.parent)if(object.visible===false)return false;
+            return true;
+        });
         const meshEntities=new Map(entities.map(entity=>[entity.mesh,entity]));
-        const meshes=[...meshEntities.keys()];
-        for(const mesh of meshes)mesh.updateWorldMatrix?.(true,true);
+        // Ink never occludes ink. Avoid triangle raycasts on the expensive
+        // stroke meshes entirely; only ordinary scene objects can block a cut.
+        const meshes=[];
+        for(const entity of entities) {
+            entity.mesh.updateWorldMatrix?.(true,true);
+            if(entity.type!=='core:stroke')entity.mesh.traverseVisible(object=>meshes.push(object));
+        }
+        const bounds=new Map();
+        for(const entity of entities) {
+            if(entity.type!=='core:stroke')continue;
+            const geometry=entity.mesh.geometry;
+            if(!geometry.boundingBox)geometry.computeBoundingBox();
+            const scale=new THREE.Vector3().setFromMatrixScale(entity.mesh.matrixWorld);
+            const padding=(entity.data.strokeWidth || 0.04)*Math.max(Math.abs(scale.x),Math.abs(scale.y),Math.abs(scale.z))/2;
+            bounds.set(entity.id,geometry.boundingBox.clone().applyMatrix4(entity.mesh.matrixWorld)
+                .expandByScalar(s.preferences.eraserSize/2+padding));
+        }
         const raycaster=new THREE.Raycaster();
         raycaster.layers.mask=s.camera.layers.mask;
         const active=this.interactions._activeEntityIds();
+        // Permissions cannot change during this synchronous sweep. Recheck on
+        // the next sample and again at commit, rather than once per ray step.
+        const allowed=new Map(), canDelete=new Map();
         for(let i=1;i<=steps;i++) {
             const x=start.x+(event.clientX-start.x)*i/steps,y=start.y+(event.clientY-start.y)*i/steps;
             if(document.elementFromPoint(x,y)!==s.canvas)continue;
             raycaster.setFromCamera(new THREE.Vector2((x-rect.left)/rect.width*2-1,-(y-rect.top)/rect.height*2+1),s.camera);
             // Ordinary visible objects occlude the eraser. Drawings do not:
             // the eraser radius should affect every eligible stroke in its path.
-            const blocker=raycaster.intersectObjects(meshes,true).find(hit=>{
+            const blocker=raycaster.intersectObjects(meshes,false).find(hit=>{
                 let object=hit.object;
                 for(let parent=object;parent;parent=parent.parent)if(parent.visible===false)return false;
                 while(object && !meshEntities.has(object))object=object.parent;
@@ -378,25 +421,28 @@ export class PointerTools {
                 if(existing?.after===null || (!existing && s.eraseEdits.size>=128))continue;
                 if(!existing && entity.mesh.visible===false)continue;
                 if(Math.abs(entity.mesh.matrixWorld.determinant())<1e-12)continue;
-                const permission=s.preferences.eraserMode==='whole'?'entity:delete':'entity:modify';
-                if(!this.interactions._canLocally(permission,entity.data.owner,entity.data.mutationAccess))continue;
                 const data=existing?.after || entity.data;
                 const normal=new THREE.Vector3(...data.strokeNormal).applyNormalMatrix(new THREE.Matrix3().getNormalMatrix(entity.mesh.matrixWorld));
                 const origin=new THREE.Vector3(...data.strokePoints[0]).applyMatrix4(entity.mesh.matrixWorld);
                 const point=raycaster.ray.intersectPlane(new THREE.Plane().setFromNormalAndCoplanarPoint(normal,origin),new THREE.Vector3());
                 if(!point || blocker && raycaster.ray.origin.distanceTo(point)>blocker.distance+s.preferences.eraserSize/2)continue;
+                if(!bounds.get(entity.id)?.containsPoint(point))continue;
+                const permission=s.preferences.eraserMode==='whole'?'entity:delete':'entity:modify';
+                if(!allowed.has(entity.id))allowed.set(entity.id,this.interactions._canLocally(permission,entity.data.owner,entity.data.mutationAccess));
+                if(!allowed.get(entity.id))continue;
                 const cut=cutStroke(data,entity.mesh.matrixWorld,point,s.preferences.eraserSize/2,s.preferences.eraserMode==='whole');
                 if(cut===undefined)continue;
                 const after=s.preferences.eraserMode==='whole'?null:cut;
-                if(!after && !this.interactions._canLocally('entity:delete',entity.data.owner,entity.data.mutationAccess))continue;
+                if(!after) {
+                    if(!canDelete.has(entity.id))canDelete.set(entity.id,s.preferences.eraserMode==='whole'
+                        ? allowed.get(entity.id) : this.interactions._canLocally('entity:delete',entity.data.owner,entity.data.mutationAccess));
+                    if(!canDelete.get(entity.id))continue;
+                }
                 const edit=existing || {entity,id:entity.id,before:JSON.parse(JSON.stringify({strokePoints:entity.data.strokePoints,strokeBreaks:entity.data.strokeBreaks || []})),
                     originalGeometry:entity.mesh.geometry,originalVisible:entity.mesh.visible};
-                if(edit.previewGeometry)edit.previewGeometry.dispose();
                 edit.after=after;
-                if(after) {
-                    edit.previewGeometry=createStrokeGeometry(after);
-                    entity.mesh.geometry=edit.previewGeometry;
-                } else entity.mesh.visible=false;
+                edit.dirty=true;
+                if(!after)entity.mesh.visible=false;
                 s.eraseEdits.set(entity.id,edit);
             }
         }
@@ -417,6 +463,21 @@ export class PointerTools {
 
     update() {
         const s = this.session;
+        if (s?.preferences.drawingTool === 'erase') {
+            this.flushEraseSamples();
+            // A stroke may be cut many times in one sweep. Upload one final
+            // geometry per frame instead of rebuilding at every sample.
+            for (const edit of s.eraseEdits.values()) {
+                if (!edit.dirty) continue;
+                edit.dirty = false;
+                if (edit.after) {
+                    edit.previewGeometry?.dispose();
+                    edit.previewGeometry = createStrokeGeometry(edit.after);
+                    edit.entity.mesh.geometry = edit.previewGeometry;
+                }
+            }
+            return;
+        }
         if (!s?.dirty || !s.points.length) return;
         s.dirty = false;
         const data = this.strokeData(s);
