@@ -440,6 +440,7 @@ test('whole-stroke eraser visibly sweeps multiple drawings before release and ca
     h.tools.setPreferences({drawingTool:'erase',eraserMode:'whole'});
     assert.equal(h.tools.begin(h.event({clientX:340})),true);
     h.tools.move(h.event({clientX:540}));
+    h.tools.update();
     assert.equal(strokes[0].mesh.visible,false,'deleted ink is hidden while held');
     assert.equal(strokes[1].mesh.visible,false,'fast movement sweeps intervening ink');
     assert.equal(strokes[2].mesh.visible,true,'ordinary objects are untouched');
@@ -481,4 +482,107 @@ test('section eraser cuts a long sparse stroke immediately while keeping durable
     assert.equal(committed.length,1);
     assert.deepEqual(committed[0][0].after.strokeBreaks,[2]);
     mesh.geometry.dispose();mesh.material.dispose();
+});
+
+test('dense ink is never triangle-raycast and a burst of eraser moves uploads one preview per frame', (t) => {
+    const h=harness(t);
+    const data={strokePoints:Array.from({length:1024},(_,i)=>[-2+i*4/1023,0,0]),
+        strokeNormal:[0,0,1],strokeWidth:0.04,strokeThickness:0.02};
+    const mesh=new THREE.Mesh(createStrokeGeometry(data),new THREE.MeshBasicMaterial({side:THREE.DoubleSide}));
+    mesh.position.z=-3;mesh.updateMatrixWorld();
+    const entity={id:'dense',type:'core:stroke',mesh,data};
+    const originalGet=h.tools.grid.modules.get;
+    h.tools.grid.modules.get=id=>id==='core.entities'?{api:{getAll:()=>[entity],get:()=>entity}}:originalGet(id);
+    h.tools.interactions._activeEntityIds=()=>new Set(['dense']);
+    h.tools.interactions._canLocally=()=>true;
+    let rays=0,disposed=0,commits=0;
+    mesh.raycast=()=>{rays++;};
+    h.tools.interactions.applyDrawingEraseEdits=edits=>{commits++;assert.ok(edits[0].after.strokeBreaks.length);};
+    h.tools.setPreferences({drawingTool:'erase'});
+    h.tools.begin(h.event({clientX:280}));
+    const preview=mesh.geometry;
+    preview.addEventListener('dispose',()=>disposed++);
+    for(let x=281;x<=500;x++) h.tools.move(h.event({clientX:x,
+        getCoalescedEvents:()=>{throw new Error('eraser must not replay hardware samples');}}));
+    assert.equal(mesh.geometry,preview,'input handlers do not rebuild geometry');
+    assert.ok(h.tools.session.eraseQueue.length<=32,'pending input is bounded');
+    h.tools.update();
+    assert.notEqual(mesh.geometry,preview);
+    assert.equal(disposed,1,'all swept cuts share one preview rebuild');
+    assert.equal(rays,0,'dense ink is not tested as an occluder');
+    h.tools.move(h.event({clientX:510}));
+    h.tools.release(h.event({clientX:520}));
+    assert.equal(commits,1,'release flushes pending movement into one transaction');
+    mesh.geometry.dispose();mesh.material.dispose();
+});
+
+test('ordinary objects still occlude the batched eraser and cancelling drops queued cuts', (t) => {
+    const h=harness(t);
+    const data={strokePoints:[[-1,0,0],[1,0,0]],strokeNormal:[0,0,1],strokeWidth:0.04};
+    const mesh=new THREE.Mesh(createStrokeGeometry(data),new THREE.MeshBasicMaterial({side:THREE.DoubleSide}));
+    mesh.position.z=-3;
+    const wall=new THREE.Mesh(new THREE.BoxGeometry(5,5,0.1),new THREE.MeshBasicMaterial());
+    wall.position.z=-2;
+    const entities=[{id:'line',type:'core:stroke',mesh,data},{id:'wall',type:'core:cube',mesh:wall,data:{}}];
+    const originalGet=h.tools.grid.modules.get;
+    h.tools.grid.modules.get=id=>id==='core.entities'?{api:{getAll:()=>entities,get:id=>entities.find(e=>e.id===id)}}:originalGet(id);
+    h.tools.interactions._activeEntityIds=()=>new Set(['line','wall']);
+    h.tools.interactions._canLocally=()=>true;
+    h.tools.setPreferences({drawingTool:'erase'});
+    h.tools.begin(h.event());h.tools.move(h.event({clientX:450}));h.tools.update();
+    assert.equal(h.tools.session.eraseEdits.size,0,'foreground wall blocks ink');
+    wall.visible=false;
+    h.tools.move(h.event({clientX:400}));h.tools.cancel();h.tools.update();
+    assert.equal(mesh.visible,true);assert.deepEqual(data.strokePoints,[[-1,0,0],[1,0,0]]);
+    mesh.geometry.dispose();mesh.material.dispose();wall.geometry.dispose();wall.material.dispose();
+});
+
+test('eraser checks permissions once per relevant sweep and rechecks after revocation', (t) => {
+    const h=harness(t);
+    const data={strokePoints:[[-2,0,0],[2,0,0]],strokeNormal:[0,0,1],strokeWidth:0.04};
+    const mesh=new THREE.Mesh(createStrokeGeometry(data),new THREE.MeshBasicMaterial());mesh.position.z=-3;
+    const entity={id:'line',type:'core:stroke',mesh,data},originalGet=h.tools.grid.modules.get;
+    h.tools.grid.modules.get=id=>id==='core.entities'?{api:{getAll:()=>[entity],get:()=>entity}}:originalGet(id);
+    h.tools.interactions._activeEntityIds=()=>new Set(['line']);
+    let allowed=true,checks=0;
+    h.tools.interactions._canLocally=()=>{checks++;return allowed;};
+    h.tools.setPreferences({drawingTool:'erase'});
+    h.tools.begin(h.event({clientX:280}));checks=0;
+    h.tools.move(h.event({clientX:500}));h.tools.update();
+    assert.equal(checks,1,'interpolated rays share one fresh permission check');
+    const shape=structuredClone(h.tools.session.eraseEdits.get('line').after);
+    allowed=false;checks=0;
+    h.tools.move(h.event({clientX:550}));h.tools.update();
+    assert.equal(checks,1);assert.deepEqual(h.tools.session.eraseEdits.get('line').after,shape);
+    checks=0;h.tools.sampleErase(h.event({clientX:550}));
+    assert.equal(checks,0,'stationary release does not repeat the same sweep');
+    h.tools.cancel();mesh.geometry.dispose();mesh.material.dispose();
+});
+
+test('eraser excludes hidden model roots, ancestors and descendants before raycasting', (t) => {
+    const h=harness(t);
+    const data={strokePoints:[[-1,0,0],[1,0,0]],strokeNormal:[0,0,1],strokeWidth:0.04};
+    const mesh=new THREE.Mesh(createStrokeGeometry(data),new THREE.MeshBasicMaterial());mesh.position.z=-3;
+    const hiddenRoot=new THREE.Group();hiddenRoot.visible=false;
+    hiddenRoot.updateWorldMatrix=()=>{throw new Error('hidden model matrices must not be updated');};
+    const hiddenAncestor=new THREE.Group();hiddenAncestor.visible=false;
+    const child=new THREE.Group();hiddenAncestor.add(child);
+    const visibleRoot=new THREE.Group();
+    const hiddenMesh=new THREE.Mesh(new THREE.BoxGeometry(10,10,1),new THREE.MeshBasicMaterial());
+    hiddenMesh.visible=false;hiddenMesh.position.z=-2;
+    hiddenMesh.raycast=()=>{throw new Error('hidden descendant triangles must not be visited');};
+    visibleRoot.add(hiddenMesh);
+    const all=[{id:'ink',type:'core:stroke',mesh,data},
+        {id:'root',type:'core:file',mesh:hiddenRoot,data:{}},
+        {id:'ancestor',type:'core:file',mesh:child,data:{}},
+        {id:'descendant',type:'core:file',mesh:visibleRoot,data:{}}];
+    const originalGet=h.tools.grid.modules.get;
+    h.tools.grid.modules.get=id=>id==='core.entities'?{api:{getAll:()=>all,get:id=>all.find(e=>e.id===id)}}:originalGet(id);
+    h.tools.interactions._activeEntityIds=()=>new Set(['ink']);h.tools.interactions._canLocally=()=>true;
+    h.tools.setPreferences({drawingTool:'erase'});
+    h.tools.begin(h.event());
+    assert.ok(h.tools.session.eraseEdits.has('ink'),'hidden models do not block visible ink');
+    h.tools.move(h.event({clientX:450}));h.tools.update();h.tools.cancel();
+    assert.deepEqual(data.strokePoints,[[-1,0,0],[1,0,0]]);
+    mesh.geometry.dispose();mesh.material.dispose();hiddenMesh.geometry.dispose();hiddenMesh.material.dispose();
 });
