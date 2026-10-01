@@ -144,3 +144,30 @@ test('point-budget protection preserves untouched sections and still permits who
     assert.equal(cutStroke(data,identity,origin,0.1),undefined);
     assert.equal(cutStroke(data,identity,origin,0.1,true),null);
 });
+
+test('dense stroke buffers preserve triangle budgets, breaks and degenerate segments without padding geometry', () => {
+    for(const thickness of [0,0.02]) {
+        const points=Array.from({length:1024},(_,i)=>[i/100,Math.sin(i/20),0]);
+        points[5]=points[4].slice();
+        const geometry=createStrokeGeometry({...ink(),strokePoints:points,strokeThickness:thickness,strokeBreaks:[10,100]});
+        const dotVertices=thickness?132:36,segmentVertices=thickness?36:6;
+        assert.equal(geometry.attributes.position.count,1024*dotVertices+(1023-2-1)*segmentVertices);
+        assert.ok(geometry.attributes.position.array instanceof Float32Array);
+        assert.ok(geometry.attributes.normal.array.every(Number.isFinite));
+        geometry.computeBoundingBox();
+        assert.ok(geometry.boundingBox.max.x<10.3);
+        geometry.dispose();
+    }
+});
+
+test('committed erased shape stays stable over subsequent frames without repeated geometry rebuilds', async () => {
+    const entity=new StrokeEntity('ink','core:stroke',ink(),{modules:{get:()=>null}});
+    await entity.onCreate();
+    entity.setStrokeData(cutStroke(entity.data,identity,origin,0.1));
+    const geometry=entity.mesh.geometry;
+    let disposed=0;geometry.addEventListener('dispose',()=>disposed++);
+    for(let i=0;i<120;i++)entity.onUpdate(1/60);
+    assert.equal(entity.mesh.geometry,geometry);
+    assert.equal(disposed,0);
+    entity.onDestroy();
+});
