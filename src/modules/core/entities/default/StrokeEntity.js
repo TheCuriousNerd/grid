@@ -36,41 +36,64 @@ export function normalizeStrokeData(data = {}) {
 // single click a visible dot. No canvas texture, background, or panel frame.
 export function createStrokeGeometry(data) {
     const { points, normal, width, thickness, breaks } = normalizeStrokeData(data);
-    const vertices = [];
-    const triangle = (a, b, c) => vertices.push(...a.toArray(), ...b.toArray(), ...c.toArray());
+    // Allocate the final GPU buffer once. Preview rebuilding used to create
+    // arrays and cloned vectors for every triangle, leaving substantial GC
+    // work after a dense erase gesture had already ended.
+    const dotFloats = thickness ? 396 : 108;
+    const segmentFloats = thickness ? 108 : 18;
+    const vertices = new Float32Array(points.length * dotFloats
+        + (points.length - 1 - breaks.size) * segmentFloats);
+    let offset = 0;
+    const write = (point, depth = 0) => {
+        vertices[offset++] = point.x + normal.x * depth;
+        vertices[offset++] = point.y + normal.y * depth;
+        vertices[offset++] = point.z + normal.z * depth;
+    };
+    const triangle = (a, b, c, depth = 0) => { write(a, depth); write(b, depth); write(c, depth); };
     const surface = (polygon) => {
         if (!thickness) {
-            for(let i=1;i<polygon.length-1;i++) triangle(polygon[0],polygon[i],polygon[i+1]);
+            for (let i=1;i<polygon.length-1;i++) triangle(polygon[0],polygon[i],polygon[i+1]);
             return;
         }
-        const offset=normal.clone().multiplyScalar(thickness/2);
-        const top=polygon.map(point=>point.clone().add(offset));
-        const bottom=polygon.map(point=>point.clone().sub(offset));
-        for(let i=1;i<polygon.length-1;i++) { triangle(top[0],top[i],top[i+1]);triangle(bottom[0],bottom[i+1],bottom[i]); }
-        for(let i=0;i<polygon.length;i++) { const j=(i+1)%polygon.length;triangle(top[i],bottom[i],top[j]);triangle(bottom[i],bottom[j],top[j]); }
+        const depth = thickness / 2;
+        for (let i=1;i<polygon.length-1;i++) {
+            triangle(polygon[0],polygon[i],polygon[i+1],depth);
+            triangle(polygon[0],polygon[i+1],polygon[i],-depth);
+        }
+        for (let i=0;i<polygon.length;i++) {
+            const j=(i+1)%polygon.length;
+            write(polygon[i],depth); write(polygon[i],-depth); write(polygon[j],depth);
+            write(polygon[i],-depth); write(polygon[j],-depth); write(polygon[j],depth);
+        }
     };
     const radius = width / 2;
     const reference = Math.abs(normal.y) < 0.9 ? new THREE.Vector3(0, 1, 0) : new THREE.Vector3(1, 0, 0);
     const u = reference.cross(normal).normalize();
     const v = normal.clone().cross(u).normalize();
-    for (let i = 0; i < points.length; i++) {
-        const point = points[i];
-        const circle=Array.from({length:12}, (_,j)=>point.clone()
-            .addScaledVector(u,Math.cos(j*Math.PI/6)*radius).addScaledVector(v,Math.sin(j*Math.PI/6)*radius));
+    const circle = Array.from({length:12}, () => new THREE.Vector3());
+    const circleOffsets = circle.map((_,j) => u.clone().multiplyScalar(Math.cos(j*Math.PI/6)*radius)
+        .addScaledVector(v,Math.sin(j*Math.PI/6)*radius));
+    const corners = Array.from({length:4}, () => new THREE.Vector3());
+    const side = new THREE.Vector3();
+    for (let i=0;i<points.length;i++) {
+        const point=points[i];
+        for (let j=0;j<12;j++) circle[j].copy(point).add(circleOffsets[j]);
         if (!thickness) {
-            for(let j=0;j<12;j++) triangle(point,circle[j],circle[(j+1)%12]);
+            for (let j=0;j<12;j++) triangle(point,circle[j],circle[(j+1)%12]);
         } else surface(circle);
         if (!i || breaks.has(i)) continue;
-        const previous = points[i - 1];
-        const side = point.clone().sub(previous).cross(normal);
-        if (side.lengthSq() < 1e-12) continue;
+        const previous=points[i-1];
+        side.copy(point).sub(previous).cross(normal);
+        if (side.lengthSq()<1e-12) continue;
         side.normalize().multiplyScalar(radius);
-        const a = previous.clone().add(side), b = previous.clone().sub(side);
-        const c = point.clone().add(side), d = point.clone().sub(side);
-        surface([a,b,d,c]);
+        corners[0].copy(previous).add(side);
+        corners[1].copy(previous).sub(side);
+        corners[2].copy(point).sub(side);
+        corners[3].copy(point).add(side);
+        surface(corners);
     }
     const geometry = new THREE.BufferGeometry();
-    geometry.setAttribute('position', new THREE.Float32BufferAttribute(vertices, 3));
+    geometry.setAttribute('position', new THREE.BufferAttribute(vertices.subarray(0,offset), 3));
     geometry.computeVertexNormals();
     geometry.computeBoundingSphere();
     return geometry;
