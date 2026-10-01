@@ -819,9 +819,9 @@ on screen or not, so a family of launchers that ship hidden must default to a
 `defaultPlacement` region (only visible widgets take up room there) and keep
 `cornerSnapping` for docking after a drag; see `WindowLauncherWidgets`. Hiding
 or removing a launcher does not erase its saved layout. Any hideable
-configurable widget must remain listed in Cyberdeck → Settings → UI → Circle
-Buttons or Panels so the user can re-enable it. Settings → UI → All Widgets is
-the compatibility view for Cyberdecks that saved the former `widgets` tab id.
+configurable widget must remain listed in Cyberdeck → Settings → UI → Buttons
+or Panels so the user can re-enable it. Settings → UI → General contains Reset All for the UI preferences and shipped
+widget layout/visibility. Saved `widgets` and `ui:all` ids migrate to `ui:general`.
 
 Circular launchers and panel widgets deliberately live in two sibling layers.
 Corner-snapping circles use `grid-circular-widget-layer` below desktop windows;
@@ -913,7 +913,7 @@ Sections with `system:true` or `data:true` route to the top-level System or Data
 page, including foreign module sections; preserve classification across
 `core.ui` reload. Dispose the old pane on tab change/close so key capture,
 polling, pending confirmations, and async device work cannot outlive it. Saved
-`sound` and `widgets` tab IDs map to `hardware` and `ui:all`. Permissions uses
+`sound` and `widgets` tab IDs map to `hardware` and `ui:general`. Permissions uses
 `electron/system-permissions.js` for bounded status and fixed macOS Settings
 IDs; it accepts no arbitrary URL/pane and never treats an unknown status as a
 grant. Local Network and folder permission status require manual OS inspection.

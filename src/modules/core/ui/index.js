@@ -358,6 +358,7 @@ const CoreUI = {
         // Keep the Objects hierarchy XYZ readouts live without rebuilding its
         // focused/searchable DOM every frame.
         this.objectsMenu?.update?.(deltaTime);
+        this.worldInteractions?.pointerTools?.update();
         // Renders windows placed into 3D space.
         this.windowManager?.onUpdate?.(deltaTime);
         // Lightweight Canvas2D redraw, throttled internally and skipped while hidden.
@@ -521,8 +522,20 @@ const CoreUI = {
         // Permission-aware, undoable spawn with authored serializable data.
         // Used by local object templates so components and appearance travel
         // through the same history path as ordinary world creation.
-        spawnEntityFromData(type, data, historyLabel = 'spawn') {
-            return this.worldInteractions.spawnEntityFromData(type, data, historyLabel);
+        openPointerTools() {
+            return this.worldInteractions?.pointerTools?.open();
+        },
+
+        isPointerToolAssigned(button) {
+            return this.worldInteractions?.pointerTools?.isAssigned(button) === true;
+        },
+
+        beginPointerTool(event) {
+            return this.worldInteractions?.pointerTools?.begin(event) === true;
+        },
+
+        spawnEntityFromData(type, data, historyLabel = 'spawn', options = {}) {
+            return this.worldInteractions.spawnEntityFromData(type, data, historyLabel, options);
         },
 
         // Atomic, permission-aware graph placement used by multi-object

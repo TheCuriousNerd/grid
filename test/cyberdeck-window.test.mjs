@@ -4299,6 +4299,8 @@ function settingsHarness(t, {
     const bindingCalls = [];
     const notifications = [];
     const stored = { ...settings };
+    const moduleCache = new Map();
+    const confirmations = [];
     const voiceCalls = [];
     const mobileAccessCalls = [];
     const voiceListeners = new Map();
@@ -4374,8 +4376,10 @@ function settingsHarness(t, {
         },
         modules: {
             get(id) {
+                if (id === 'core.ui' && !uiUp) return null;
+                if (moduleCache.has(id)) return moduleCache.get(id);
                 if (id === 'core.storage') {
-                    return { api: {
+                    const module = { api: {
                         getUserSettings: async () => ({ ...stored }),
                         setUserSetting: async (key, value) => {
                             writes.push({ key, value });
@@ -4383,12 +4387,15 @@ function settingsHarness(t, {
                             return true;
                         }
                     } };
+                    moduleCache.set(id, module);
+                    return module;
                 }
                 if (id === 'core.ui') {
                     if (!uiUp) return null;
-                    return {
-                        settingsRegistry: grid._settingsRegistry || null,
+                    const module = {
+                        get settingsRegistry() { return grid._settingsRegistry || null; },
                         api: {
+                            confirm: async (options) => { confirmations.push(options); return true; },
                             listWidgets: () => widgets.map((widget) => ({ ...widget })),
                             setWidgetVisible: (widgetId, visible) =>
                                 widgetCalls.push({ op: 'visible', widgetId, visible }),
@@ -4401,6 +4408,8 @@ function settingsHarness(t, {
                             showNotification: (message) => notifications.push(message)
                         }
                     };
+                    moduleCache.set(id, module);
+                    return module;
                 }
                 if (id === 'core.input') return { api: inputApi };
                 if (id === 'core.audio') {
@@ -4448,7 +4457,7 @@ function settingsHarness(t, {
     };
 
     return {
-        grid, document, writes, events, widgetCalls, bindingCalls, notifications,
+        grid, document, writes, events, widgetCalls, bindingCalls, notifications, confirmations,
         voiceCalls, mobileAccessCalls, inputApi, cameraCalls, cameraTracks,
         releaseCamera: () => cameraResolvers.shift()?.(),
         loadVoice: () => {
@@ -5009,7 +5018,7 @@ test('Cyberdeck Settings lists circle buttons as their groups, above the panels'
     const pane = createWidgetsPane(harness.grid);
     assert.deepEqual(
         pane.querySelectorAll('.cyb-settings-heading').map((el) => el.textContent),
-        ['Circle Buttons', 'Panels', 'Layout']
+        ['Buttons', 'Panels']
     );
     assert.deepEqual(
         pane.querySelectorAll('.cyb-widget-visibility-toggle').map((box) => box.dataset.widgetId),
@@ -5033,54 +5042,95 @@ test('Cyberdeck Settings lists circle buttons as their groups, above the panels'
     );
 });
 
-test('Cyberdeck Settings resets the widget layout and reports what stayed put', (t) => {
+test('UI Reset All confirms and restores only UI preferences, with partial widget reporting', async (t) => {
     const harness = settingsHarness(t, {
-        widgets: [
-            { id: 'core.ui:fps', label: 'FPS', configurable: true, visible: true }
-        ],
-        widgetLayoutReset: {
-            restored: Array.from({ length: 12 }, (unused, index) => `widget:${index}`),
-            skipped: ['ext.notes:pinned'],
-            failed: ['ext.camera:launcher', 'ext.midi:pads']
-        }
+        settings: { maximizeWindowsEdgeToEdge: true, selectionDragColor: '#ff0000',
+            selectionHighlightColor: '#00ff00', inventoryCopyOnDragOut: false, allowCustomShaders: true },
+        widgetLayoutReset: { restored: ['button', 'panel'], skipped: ['inline'], failed: ['camera'] }
     });
-
-    const pane = createWidgetsPane(harness.grid);
-    const reset = pane.querySelector('.cyb-widget-reset');
-    assert.ok(reset, 'the reset lives with the widget list it undoes');
-
+    const pane = createGeneralPane(harness.grid, { uiOnly: true });
+    await pane._ready;
+    const reset = pane.querySelector('.cyb-ui-reset');
+    assert.equal(reset.textContent, 'Reset All');
     reset.dispatch('click');
+    reset.dispatch('click');
+    assert.equal(harness.widgetCalls.length, 0, 'nothing resets before asynchronous approval');
+    await flush();
+    assert.equal(harness.confirmations.length, 1, 'double clicks cannot duplicate approval');
+    assert.match(harness.confirmations[0].message, /panel visibility/);
+    assert.deepEqual(harness.writes, [
+        { key: 'maximizeWindowsEdgeToEdge', value: false },
+        { key: 'selectionDragColor', value: '#44aaff' },
+        { key: 'selectionHighlightColor', value: '#44aaff' }
+    ]);
     assert.deepEqual(harness.widgetCalls, [{ op: 'reset' }]);
-    // Left in place and unavailable look different on screen — one is still
-    // sitting there, the other is gone — so a flat "reset" would claim more
-    // than the screen shows, and one shared count would hide which is which.
-    assert.deepEqual(harness.notifications,
-        ['Widget layout reset (12 restored, 1 left in place, 2 unavailable)']);
+    assert.deepEqual(harness.notifications, ['UI preferences reset; widgets: 2 restored, 1 left in place, 1 unavailable']);
+    const settings = await harness.grid.modules.get('core.storage').api.getUserSettings();
+    assert.equal(settings.inventoryCopyOnDragOut, false);
+    assert.equal(settings.allowCustomShaders, true);
+    assert.equal(pane.querySelector('[data-setting-key="maximizeWindowsEdgeToEdge"]').checked, false);
+    assert.equal(pane.querySelector('[data-setting-key="selectionDragColor"]').value, '#44aaff');
+    const reopened = createGeneralPane(harness.grid, { uiOnly: true });
+    await reopened._ready;
+    assert.equal(reopened.querySelector('[data-setting-key="selectionHighlightColor"]').value, '#44aaff');
+    reset.dispatch('click');
+    await flush();
+    assert.equal(harness.widgetCalls.length, 2, 'repeat resets work');
+    assert.equal(reset.disabled, false);
+    pane._dispose(); reopened._dispose();
+    assert.equal(createWidgetsPane(harness.grid).querySelector('.cyb-ui-reset'), null);
 });
 
-test('Cyberdeck Settings says plain "reset" when nothing was left behind', (t) => {
-    const harness = settingsHarness(t, {
-        widgets: [
-            { id: 'core.ui:fps', label: 'FPS', configurable: true, visible: true }
-        ],
-        widgetLayoutReset: { restored: ['core.ui:fps'], skipped: [], failed: [] }
-    });
-
-    createWidgetsPane(harness.grid).querySelector('.cyb-widget-reset').dispatch('click');
-    assert.deepEqual(harness.notifications, ['Widget layout reset to defaults']);
+test('UI Reset All reports success when every widget is restored', async (t) => {
+    const harness = settingsHarness(t, { widgetLayoutReset: { restored: ['button'], skipped: [], failed: [] } });
+    const pane = createGeneralPane(harness.grid, { uiOnly: true });
+    await pane._ready;
+    pane.querySelector('.cyb-ui-reset').dispatch('click');
+    await flush();
+    assert.deepEqual(harness.notifications, ['UI reset to defaults']);
+    pane._dispose();
 });
 
-test('Cyberdeck widget reset tolerates core.ui being temporarily unavailable', (t) => {
-    const harness = settingsHarness(t, {
-        widgets: [
-            { id: 'core.ui:fps', label: 'FPS', configurable: true, visible: true }
-        ]
-    });
-    const reset = createWidgetsPane(harness.grid).querySelector('.cyb-widget-reset');
+test('UI Reset All fails closed on cancellation, disposal, missing or replaced modules', async (t) => {
+    for (const mode of ['cancel', 'dispose', 'missing', 'replace', 'replace-storage', 'missing-confirm']) {
+        const harness = settingsHarness(t);
+        const api = harness.grid.modules.get('core.ui').api;
+        let approve;
+        api.confirm = () => new Promise((resolve) => { approve = resolve; });
+        const pane = createGeneralPane(harness.grid, { uiOnly: true });
+        await pane._ready;
+        if (mode === 'missing-confirm') delete api.confirm;
+        pane.querySelector('.cyb-ui-reset').dispatch('click');
+        if (mode === 'dispose') pane._dispose();
+        if (mode === 'missing') harness.setUIAvailable(false);
+        if (mode === 'replace-storage') {
+            const get = harness.grid.modules.get.bind(harness.grid.modules);
+            harness.grid.modules.get = (id) => id === 'core.storage' ? { api: { ...get(id).api } } : get(id);
+        }
+        if (mode === 'replace') {
+            const get = harness.grid.modules.get.bind(harness.grid.modules);
+            harness.grid.modules.get = (id) => id === 'core.ui' ? { api: { ...api } } : get(id);
+        }
+        approve?.(mode !== 'cancel');
+        await flush();
+        assert.deepEqual(harness.widgetCalls, [], mode);
+        assert.deepEqual(harness.writes, [], mode);
+        pane._dispose();
+    }
+});
 
-    harness.setUIAvailable(false);
-    assert.doesNotThrow(() => reset.dispatch('click'));
+test('UI Reset All reports failed persistence without resetting widgets', async (t) => {
+    const harness = settingsHarness(t);
+    harness.grid.modules.get('core.storage').api.setUserSetting = async () => false;
+    const pane = createGeneralPane(harness.grid, { uiOnly: true });
+    await pane._ready;
+    const reset = pane.querySelector('.cyb-ui-reset');
+    reset.dispatch('click');
+    await flush();
+    assert.equal(reset.disabled, false);
     assert.deepEqual(harness.widgetCalls, []);
+    assert.match(harness.notifications[0], /could not finish/);
+    pane._dispose();
 });
 
 test('Toggling a minimized deck restores it instead of closing it', () => {
@@ -6542,12 +6592,16 @@ test('UI subtabs separate preferences, circle buttons, and panels and restore th
     ] });
     const seen = [];
     const view = createSettingsView(harness.grid, { initialTab: 'widgets', onTabChange: (id) => seen.push(id) });
-    assert.equal(seen.at(-1), 'ui:all');
+    assert.equal(seen.at(-1), 'ui:general');
+    const legacy = createSettingsView(harness.grid, { initialTab: 'ui:all', onTabChange: (id) => seen.push(id) });
+    assert.equal(seen.at(-1), 'ui:general');
+    legacy._disposeSettingsView();
     assert.deepEqual(
         view.querySelectorAll('.cyb-widget-visibility-toggle').map((box) => box.dataset.widgetId).sort(),
-        ['circle', 'panel']
+        []
     );
-    view.querySelectorAll('button').find((button) => button.textContent === 'Circle Buttons').dispatch('click');
+    assert.equal(view.querySelectorAll('button').some((button) => button.textContent === 'All Widgets'), false);
+    view.querySelectorAll('button').find((button) => button.textContent === 'Buttons').dispatch('click');
     assert.equal(seen.at(-1), 'ui:circles');
     assert.deepEqual(view.querySelectorAll('.cyb-widget-visibility-toggle').map((box) => box.dataset.widgetId), ['circle']);
     view.querySelectorAll('button').find((button) => button.textContent === 'Panels').dispatch('click');

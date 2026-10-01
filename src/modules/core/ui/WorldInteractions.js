@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import { PointerTools } from './PointerTools.js';
 import { serializeColor, splitSerializedColor } from '../../../core/color.js';
 import { FlatlandTransformAdapter } from '../../../core/FlatlandPresentation.js';
 import { TransformControls } from 'three/examples/jsm/controls/TransformControls.js';
@@ -448,6 +449,8 @@ export class WorldInteractions {
     }
 
     init() {
+        this.pointerTools = new PointerTools(this.grid, this.windowManager, this);
+        this.pointerTools.init();
         this.grid.modules.on('world:rightclicked', (data) => this._onWorldRightClick(data));
         this.grid.modules.on('entity:rightclicked', (data) => this._onEntityRightClick(data));
         this.grid.modules.on('entity:dblclicked', (data) => this._onEntityDoubleClick(data));
@@ -574,6 +577,7 @@ export class WorldInteractions {
     }
 
     destroy() {
+        this.pointerTools?.destroy();
         this._destroyed = true;
         this._confirmationLifetime.abort();
 
@@ -2797,7 +2801,8 @@ export class WorldInteractions {
         return await this.spawnEntityFromData(type, { position }, 'spawn');
     }
 
-    async spawnEntityFromData(type, data, historyLabel = 'spawn') {
+    async spawnEntityFromData(type, data, historyLabel = 'spawn', options = {}) {
+        if (options.signal?.aborted || options.isCurrent?.() === false) return null;
         if (!this._canLocally('entity:spawn')) {
             this.grid.modules.get('core.ui')?.api?.showNotification?.(
                 'You do not have permission to spawn entities here', 2500);
@@ -2814,10 +2819,14 @@ export class WorldInteractions {
         const entities = this.grid.modules.get('core.entities');
         if (!entities?.api?.spawn) return null;
 
-        const entity = await entities.api.spawn(type, data, { placement: true });
+        const entity = await entities.api.spawn(type, data, { placement: options.placement !== false });
 
         if (!entity) {
             this.grid.modules.get('core.ui')?.api?.showNotification?.(`Could not spawn ${type}`, 2500);
+            return null;
+        }
+        if (options.signal?.aborted || options.isCurrent?.() === false || !this._canLocally('entity:spawn')) {
+            entities.api.remove(entity.id, { reason: 'placement-cancelled' });
             return null;
         }
         this._pushSpawnUndo(historyLabel, [entity]);
@@ -3415,6 +3424,18 @@ export class WorldInteractions {
     }
 
     // --- Free transform: drag gizmos for move / rotate / per-axis scale ---
+    _configureFlatlandRotationMath(controls) {
+        const pointerMove = controls.pointerMove;
+        controls.pointerMove = function(pointer) {
+            // Three selects its planar-ring math only for an EXACTLY
+            // parallel eye/axis. The overhead camera quaternion leaves a
+            // ~2e-16 Z component, which otherwise selects perspective
+            // rotation speed tied to the 250-unit camera altitude.
+            if (this.mode === 'rotate' && this.axis === 'Y') this.eye.set(0, 1, 0);
+            return pointerMove.call(this, pointer);
+        };
+    }
+
     _configureFreeTransformControls(controls, {
         flatland = false,
         resizeOnly = false
@@ -3485,13 +3506,16 @@ export class WorldInteractions {
         const transformObject = flatlandAdapter?.proxy || entity.mesh;
 
         const controls = new TransformControls(activeCamera, scene.renderer.domElement);
+        if (flatlandAdapter) this._configureFlatlandRotationMath(controls);
         controls.setMode('scale');
         this._configureFreeTransformControls(controls, {
             flatland: !!flatlandAdapter,
             resizeOnly
         });
         controls.attach(transformObject);
-        scene.scene.add(controls);
+        const helper = controls.getHelper();
+        helper.traverse(node => { node.renderOrder = 1_000_000; });
+        scene.scene.add(helper);
 
         // Spatial mode drives the mesh directly. Flatland drives a presented
         // proxy and maps its canvas-aligned deltas back to canonical state.
@@ -3709,7 +3733,7 @@ export class WorldInteractions {
         entity._suspendAmbientMotion = false;
         hud?.el?.remove();
         controls.detach();
-        controls.removeFromParent();
+        controls.getHelper().removeFromParent();
         controls.dispose();
         flatlandAdapter?.proxy?.removeFromParent?.();
         const scene = this.grid.modules.get('core.scene');
@@ -8012,7 +8036,12 @@ export class WorldInteractions {
     // remaps horizontal movement to roll (the otherwise unreachable axis).
     _rotateEntities(entityList, movementX, movementY, alt = false) {
         const speed = 0.01; // rad/px
+        const flatland = this.grid.modules.get('core.scene')?.api?.isFlatlandPresentationActive?.() === true;
         for (const entity of entityList) {
+            if (flatland) {
+                this._rotateFlatlandEntity(entity, (movementX || 0) * speed);
+                continue;
+            }
             if (alt) {
                 entity.rotation.z += (movementX || 0) * speed;
             } else {
@@ -8020,6 +8049,13 @@ export class WorldInteractions {
             }
             entity.rotation.x += (movementY || 0) * speed;
         }
+    }
+
+    _rotateFlatlandEntity(entity, angle, start = entity.rotation) {
+        const quaternion = new THREE.Quaternion().setFromEuler(start);
+        quaternion.premultiply(new THREE.Quaternion().setFromAxisAngle(
+            new THREE.Vector3(0, 1, 0), angle));
+        entity.rotation.setFromQuaternion(quaternion, entity.rotation.order);
     }
 
     // --- Rotate mode (context menu): mouse rotates, click locks in ---
@@ -8034,6 +8070,8 @@ export class WorldInteractions {
             // Unsnapped accumulator: Shift quantizes the displayed rotation
             // to 15° steps without freezing the mouse input.
             raw: entity.rotation.clone(),
+            flatland: this.grid.modules.get('core.scene')?.api?.isFlatlandPresentationActive?.() === true,
+            planarAngle: 0,
             undoBefore
         };
 
@@ -8041,13 +8079,25 @@ export class WorldInteractions {
         window.addEventListener('mousedown', this._onRotateMouseDown, true);
         window.addEventListener('keydown', this._onRotateKeyDown, true);
 
-        this._showModeChip('Rotating — hold Alt for roll, Shift to snap · click to lock in · Esc to cancel');
+        this._showModeChip(this.rotateState.flatland
+            ? 'Rotating in Flatland — move horizontally, Shift to snap · click to lock in · Esc to cancel'
+            : 'Rotating — hold Alt for roll, Shift to snap · click to lock in · Esc to cancel');
     }
 
     _onRotateMouseMove(event) {
         if (!this.rotateState) return;
         const { entity, raw } = this.rotateState;
         const speed = 0.01; // rad/px
+
+        if (this.rotateState.flatland) {
+            this.rotateState.planarAngle += (event.movementX || 0) * speed;
+            const step = THREE.MathUtils.degToRad(SNAP_ROTATION);
+            const angle = event.shiftKey
+                ? Math.round(this.rotateState.planarAngle / step) * step
+                : this.rotateState.planarAngle;
+            this._rotateFlatlandEntity(entity, angle, this.rotateState.originalRotation);
+            return;
+        }
 
         if (event.altKey) {
             raw.z += (event.movementX || 0) * speed;

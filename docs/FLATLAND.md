@@ -100,6 +100,35 @@ presentation. Releasing the authored camera resumes Flatland at the retained
 anchor. WebXR entry suspends Flatland and restores it only after the immersive
 session has returned control to desktop navigation.
 
+## Object presentation and overlap
+
+Upright objects use their projected front to determine the canvas angle;
+objects already authored flat use their projected up axis. The stronger of
+these projections determines the angle, so small upright pitch does not turn
+an almost-zero projected up vector into an arbitrary canvas roll. Intentional
+world yaw remains visible. Saved rotations are unchanged by a view switch.
+
+Objects overlap as seen from a point infinitely south looking north: greater
+world-anchor Z renders on top of smaller Z, regardless of avatar position,
+object height, rotation, or media/model type. Exact-Z ties use ascending entity
+ID, with the later ID on top. Hierarchy roots use their actual world anchors.
+Ground-policy surfaces retain ordinary floor depth behind presented objects.
+
+Viewer-local material copies map each object's projected geometry into a
+separate bounded clip-depth band. Internal model depth remains ordered within
+its band, and geometry, lighting and shadow transforms remain unchanged.
+Transparent content also draws north to south for correct blending. Picking
+uses the same entity ordering. Leaving Flatland restores the original materials,
+render order and matrices; scene unload also disposes cached temporary materials.
+No presentation depth is saved or replicated.
+
+Flatland Rotate mode and middle-drag rotation turn around world Y using
+horizontal movement. Vertical movement and Alt do not introduce hidden pitch
+or roll; Shift in Rotate mode snaps the planar turn to 15-degree increments.
+Free Transform uses X/Z translation, Y rotation and local width/height scaling.
+The Y rotation ring uses planar angular motion, independent of camera altitude,
+and its helper renders above object content.
+
 ## Navigation and input
 
 The initial control contract is:

@@ -1,3 +1,5 @@
+import { ModuleHubView } from './ModuleHubView.js';
+import { fetchCatalogSource } from './ModuleCatalog.js';
 import { normalizeAvatarNameLabel } from '../../../../shared/avatar-name-label.js';
 import { ModuleEntity } from './ModuleEntity.js';
 import {
@@ -750,6 +752,7 @@ export class CyberdeckWindow {
         this.grid = grid;
         this._confirmationLifetime = new AbortController();
         this.windowManager = windowManager;
+        this._moduleHub = new ModuleHubView(grid, (entry, signal) => this._reviewCatalogModule(entry, signal));
         this._moduleErrors = new Map(); // moduleId -> last error message
         // Live module-row drag (dataTransfer is unreadable during dragover,
         // so validity checks ride instance state instead).
@@ -909,6 +912,7 @@ export class CyberdeckWindow {
     destroy() {
         this._confirmationLifetime.abort();
         this._destroyed = true;
+        this._moduleHub?.destroy();
         const input = this.grid.modules.get('core.input');
         if (input?.api && this._toggleHandler) {
             input.api.off('toggleCyberdeck', this._toggleHandler);
@@ -1047,6 +1051,7 @@ export class CyberdeckWindow {
             systemTab: params.systemTab || 'core.update:updates',
             moduleCoreExpanded: false,
             moduleFilter: '',
+            moduleView: 'browse',
             privateTabs
         };
         // Read-only peer adoptions never rewrite the serialized owner view.
@@ -3093,6 +3098,36 @@ export class CyberdeckWindow {
         return rows;
     }
 
+    async _reviewCatalogModule(entry, signal) {
+        if (this._moduleImportBusy || this._moduleReview) {
+            throw new Error('Finish or cancel the current module review first');
+        }
+        this._moduleImportBusy = true;
+        try {
+            const resolved = await fetchCatalogSource(entry, signal);
+            const id = resolved.id || extractExternalManifestId(resolved.source);
+            const integrity = await computeCodeIntegrity(resolved.source);
+            if (resolved.integrity && resolved.integrity !== integrity) {
+                throw new Error('Module source does not match the catalog integrity pin');
+            }
+            const descriptor = createGridModuleDescriptor({
+                id, source: resolved.source, integrity,
+                name: resolved.name, sourceUrl: resolved.url
+            });
+            const text = JSON.stringify(descriptor);
+            const candidate = await candidateFromModuleDrop({ kind: 'files', files: [{
+                name: `${id}.grid-module.json`, size: sourceBytes(text), text: async () => text
+            }] });
+            candidate.origin = resolved.url;
+            candidate.note = [candidate.note, resolved.server
+                ? 'Only the client entry is installed. Server add-on files must already be available on this Grid host.'
+                : null].filter(Boolean).join(' ');
+            if (this._destroyed || signal?.aborted) return;
+            this._moduleReview = Object.freeze(candidate);
+            this._openModuleReviewPopup(candidate);
+        } finally { this._moduleImportBusy = false; }
+    }
+
     async _stageNativeModuleImport(snapshot) {
         if (this._moduleImportBusy) {
             this._notify('A module import is already being inspected');
@@ -3539,7 +3574,7 @@ export class CyberdeckWindow {
         const warning = document.createElement('div');
         warning.className = 'cyb-mod-review-warning';
         warning.textContent = installable
-            ? 'Installing executes this JavaScript with Grid renderer/module authority. Review the exact bytes below. The file/folder drop itself has not run any code.'
+            ? 'Installing executes this JavaScript with Grid renderer/module authority. Review the exact bytes below. Preparing this review has not run any code.'
             : 'This is the exact JavaScript inspected by the rescan. Rescanning did not execute, reload, enable, or unload the module.';
         review.appendChild(warning);
 
@@ -3611,6 +3646,7 @@ export class CyberdeckWindow {
                 install.disabled = false;
                 cancel.disabled = false;
                 this._refreshAll();
+                this._moduleHub?.notify();
             }
         };
         actions.append(cancel, install);
@@ -3686,6 +3722,25 @@ export class CyberdeckWindow {
 
     _renderModulesPane(pane) {
         pane.classList.add('cyb-pane-modules');
+        const root = pane.closest?.('.cyb-root');
+        if (root?._cyb && this._moduleHub) {
+            const views = document.createElement('div');
+            views.className = 'cyb-mod-toolbar';
+            for (const [id, label] of [['browse', 'Browse'], ['installed', 'Installed & runtime']]) {
+                const button = document.createElement('button');
+                button.type = 'button';
+                button.className = 'cyb-btn';
+                button.textContent = label;
+                button.setAttribute('aria-pressed', String(root._cyb.moduleView === id));
+                button.onclick = () => { root._cyb.moduleView = id; this._render(root); };
+                views.append(button);
+            }
+            pane.append(views);
+            if (root._cyb.moduleView === 'browse') {
+                this._moduleHub.render(pane);
+                return;
+            }
+        }
         this._renderModuleImportControls(pane);
 
         const rows = this._moduleRows();
@@ -5940,6 +5995,17 @@ export class CyberdeckWindow {
                 gap: 6px;
                 flex-shrink: 0;
             }
+            .cyb-hub { display: flex; flex-direction: column; gap: 10px; }
+            .cyb-hub h3, .cyb-hub p { margin: 0; }
+            .cyb-hub .cyb-input { flex: 1; min-width: 0; }
+            .cyb-hub-sources summary { cursor: pointer; padding: 8px 0; }
+            .cyb-hub-registry { padding: 10px 0; border-bottom: 1px solid #ffffff18; }
+            .cyb-hub-registry small, .cyb-hub-info small { overflow-wrap: anywhere; color: #aaa; }
+            .cyb-hub-status, .cyb-hub-error { color: #fbbf24; font-size: 12px; overflow-wrap: anywhere; }
+            .cyb-hub-row { display: flex; align-items: center; gap: 14px; padding: 14px 0; border-bottom: 1px solid #ffffff18; }
+            .cyb-hub-info { flex: 1; min-width: 0; }
+            .cyb-hub-info p { margin: 5px 0; font-size: 12px; }
+            .cyb-hub-row .cyb-btn { flex-shrink: 0; }
             .cyb-mod-review-install {
                 border-color: rgba(245,158,11,0.65);
                 background: rgba(245,158,11,0.16);

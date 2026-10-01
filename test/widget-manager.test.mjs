@@ -1276,3 +1276,69 @@ test('pointer movement outside circles and managed windows skips all widget hit-
         manager.widgets.values = originalValues;
     }
 });
+
+
+test('reset restores visible and hidden panels and survives repeat, restart, and UI reload', (t) => {
+    const harness = createHarness(t);
+    const manager = initManager(harness);
+    const register = (target) => {
+        for (const [kind, visible] of [['shown', true], ['hidden', false]]) {
+            target.registerKind(`example:${kind}`, () => ({ title: kind, content: kind }),
+                { owner: 'ext.example', defaultPlacement: 'bottom-left', defaultVisible: visible });
+        }
+    };
+    register(manager);
+    for (const kind of ['shown', 'hidden']) manager.create({ id: kind, kind: `example:${kind}` });
+    manager.setVisible('shown', false);
+    manager.setVisible('hidden', true);
+    manager.setPosition('shown', 100, 200);
+    manager.setCollapsed('shown', true);
+    manager.setMovementLocked('shown', true);
+    manager.resetLayout();
+    assert.equal(manager.get('shown').visible, true);
+    assert.equal(manager.get('hidden').visible, false);
+    assert.equal(manager.get('shown').collapsed, false);
+    assert.equal(manager.get('shown').movementLocked, false);
+    assert.equal(manager.get('shown').placement, 'bottom-left');
+    const defaults = clone(harness.storage.get(WIDGET_LAYOUT_KEY));
+    manager.resetLayout();
+    assert.deepEqual(harness.storage.get(WIDGET_LAYOUT_KEY), defaults);
+    const snapshot = manager.captureState();
+    manager.destroy();
+    const hot = initManager(harness, snapshot);
+    hot.restore();
+    assert.equal(hot.get('shown').visible, true);
+    assert.equal(hot.get('hidden').visible, false);
+    const secondSnapshot = hot.captureState();
+    hot.destroy();
+    const secondHot = initManager(harness, secondSnapshot);
+    secondHot.restore();
+    assert.equal(secondHot.get('shown').visible, true);
+    assert.equal(secondHot.get('hidden').visible, false);
+    secondHot.destroy();
+    const restarted = initManager(harness);
+    register(restarted);
+    for (const kind of ['shown', 'hidden']) restarted.create({ id: kind, kind: `example:${kind}` });
+    assert.equal(restarted.get('shown').visible, true);
+    assert.equal(restarted.get('hidden').visible, false);
+    assert.equal(restarted.get('shown').placement, 'bottom-left');
+});
+
+test('reset clears layout overrides held by pending reload descriptors', (t) => {
+    const harness = createHarness(t);
+    const manager = initManager(harness, { widgets: [{
+        id: 'pending', kind: 'example:pending', owner: 'ext.example', params: { note: 'keep' },
+        visible: true, placement: 'top-right', collapsed: true, movementLocked: true,
+        x: 150, y: 200, groupLeadId: 'old-group'
+    }] });
+    manager.resetLayout();
+    manager.registerKind('example:pending', (params) => ({ title: params.note, content: 'Pending' }),
+        { owner: 'ext.example', defaultVisible: false, defaultPlacement: 'bottom-left' });
+    const widget = manager.get('pending');
+    assert.equal(widget.visible, false);
+    assert.equal(widget.placement, 'bottom-left');
+    assert.equal(widget.collapsed, false);
+    assert.equal(widget.movementLocked, false);
+    assert.equal(widget.groupLeadId, null);
+    assert.deepEqual(widget.params, { note: 'keep' });
+});
