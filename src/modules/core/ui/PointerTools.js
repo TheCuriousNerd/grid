@@ -18,6 +18,7 @@ export function normalizePointerTools(value = {}) {
     return {
         left: value.left === 'draw' ? 'draw' : 'default',
         right: value.right === 'draw' ? 'draw' : 'default',
+        drawingTool: value.drawingTool === 'erase' ? 'erase' : 'brush',
         rightDragCamera: typeof value.rightDragCamera === 'boolean' ? value.rightDragCamera : value.right !== 'draw',
         width: bounded(value.width, 0.04, 0.005, 2),
         distance: bounded(value.distance, 3, 0.2, 100),
@@ -64,8 +65,19 @@ export class PointerTools {
         };
         listen(window, 'pointermove', (event) => this.move(event));
         listen(window, 'pointerup', (event) => this.release(event), true);
+        // Mouse release is a fallback when pointer capture transitions or another
+        // listener prevent the pointer release route. The matching session is
+        // consumed exactly once; ordinary mouseup after pointerup is a no-op.
+        listen(window, 'mouseup', (event) => {
+            if (event.isTrusted === false || event.sourceCapabilities?.firesTouchEvents === true) return;
+            const session = this.session;
+            if (session) this.release({ pointerId:session.pointerId, button:event.button,
+                clientX:event.clientX, clientY:event.clientY });
+        }, true);
         listen(window, 'pointercancel', (event) => { if (this.session?.pointerId === event.pointerId) this.cancel(); });
-        listen(window, 'lostpointercapture', (event) => { if (this.session?.pointerId === event.pointerId) this.cancel(); });
+        listen(window, 'lostpointercapture', (event) => {
+            if (this.session?.pointerId === event.pointerId && event.buttons !== 0) this.cancel();
+        });
         listen(document, 'pointerlockchange', () => this.cancel());
         listen(window, 'blur', () => this.cancel());
         listen(window, 'keydown', (event) => {
@@ -76,7 +88,10 @@ export class PointerTools {
         }, true);
         for (const event of ['camera:view-mode-changed', 'camera:mode-changed', 'space:loaded',
             'space:leave', 'layer:changed', 'context:changed', 'camera:active-changed', 'webxr:session-started']) {
-            const handler = () => this.cancel();
+            const handler = () => {
+                this.cancel();
+                for (const root of document.querySelectorAll('[data-drawing-tools]')) refreshDrawingTools(root, this.preferences, this.isFlatland());
+            };
             this.grid.modules.on(event, handler);
             this.disposers.push(() => this.grid.modules.off?.(event, handler));
         }
@@ -99,7 +114,7 @@ export class PointerTools {
         this.preferences = normalizePointerTools({ ...this.preferences, ...patch });
         this.grid.storage?.set?.(PREFERENCES_KEY, this.preferences);
         for (const root of document.querySelectorAll('[data-pointer-tools]')) this.refreshPanel(root);
-        for (const root of document.querySelectorAll('[data-drawing-tools]')) refreshDrawingTools(root, this.preferences);
+        for (const root of document.querySelectorAll('[data-drawing-tools]')) refreshDrawingTools(root, this.preferences, this.isFlatland());
     }
 
     open() {
@@ -121,6 +136,16 @@ export class PointerTools {
 
     isRightDragCameraEnabled() {
         return this.preferences.rightDragCamera;
+    }
+
+    isFlatland() {
+        return this.grid.modules.get('core.scene')?.api?.getViewMode?.() === 'flatland';
+    }
+
+    setFlatland(enabled) {
+        this.cancel();
+        this.grid.modules.get('core.scene')?.api?.setViewMode?.(enabled ? 'flatland' : 'spatial');
+        for (const root of document.querySelectorAll('[data-drawing-tools]')) refreshDrawingTools(root, this.preferences, this.isFlatland());
     }
 
     openDrawingTools() {
@@ -257,7 +282,7 @@ export class PointerTools {
         const camera = scene?._getInteractionCamera?.() || scene?.camera;
         if (!camera || scene.freeLookActive || scene.cameraDirector?.activeId != null
             || this.grid.modules.get('core.webxr')?.api?.isPresenting?.()
-            || !wi._canLocally('entity:spawn')) return true;
+            || (this.preferences.drawingTool !== 'erase' && !wi._canLocally('entity:spawn'))) return true;
         const normal = scene.api.getViewMode?.() === 'flatland'
             ? new THREE.Vector3(0, 1, 0) : camera.getWorldDirection(new THREE.Vector3()).negate();
         const origin = scene.api.getViewMode?.() === 'flatland' ? new THREE.Vector3(0, 0.01, 0)
@@ -265,12 +290,12 @@ export class PointerTools {
         const session = {
             button: event.button, pointerId: event.pointerId, canvas: scene.renderer.domElement,
             camera, plane: new THREE.Plane().setFromNormalAndCoplanarPoint(normal, origin),
-            normal, points: [], preferences: { ...this.preferences }, preview: null, scene: scene.scene, dirty: true
+            normal, points: [], eraseTargets:new Set(), preferences: { ...this.preferences }, preview: null, scene: scene.scene, dirty: true
         };
         this.session = session;
         document.activeElement?.blur?.();
         this.sample(event);
-        if (!session.points.length) { this.cancel(); return true; }
+        if (!session.points.length && session.preferences.drawingTool !== 'erase') { this.cancel(); return true; }
         try { session.canvas.setPointerCapture(event.pointerId); } catch { /* Window release remains a fallback. */ }
         this.update();
         return true;
@@ -279,6 +304,7 @@ export class PointerTools {
     sample(event) {
         const s = this.session;
         if (!s || document.elementFromPoint(event.clientX, event.clientY) !== s.canvas) return;
+        if (s.preferences.drawingTool === 'erase') { this.sampleErase(event); return; }
         const rect = s.canvas.getBoundingClientRect();
         const raycaster = new THREE.Raycaster();
         raycaster.setFromCamera(new THREE.Vector2(
@@ -302,8 +328,47 @@ export class PointerTools {
         const s = this.session;
         if (!s || event.pointerId !== s.pointerId) return;
         const mask = s.button === 0 ? 1 : 2;
-        if (!(event.buttons & mask)) { this.cancel(); return; }
+        if (!(event.buttons & mask)) {
+            // A final no-button move/capture transition may precede release.
+            // Never sample it as held input, but do not discard a valid press.
+            if (event.buttons !== 0) this.cancel();
+            return;
+        }
+        this.sampleEvent(event);
+    }
+
+    sampleEvent(event) {
+        const samples = event.getCoalescedEvents?.() || [];
+        for (const sample of samples.slice(-MAX_STROKE_POINTS)) this.sample(sample);
         this.sample(event);
+    }
+
+    sampleErase(event) {
+        const s = this.session;
+        const api = this.grid.modules.get('core.entities')?.api;
+        if (!s || !api?.getAll) return;
+        const rect = s.canvas.getBoundingClientRect();
+        const start = s.eraseCursor || {x:event.clientX, y:event.clientY};
+        const steps = Math.min(128, Math.max(1, Math.ceil(Math.hypot(event.clientX-start.x, event.clientY-start.y)/8)));
+        const entities = Array.from(api.getAll()).filter(entity => entity.mesh);
+        const byMesh = new Map(entities.map(entity => [entity.mesh, entity]));
+        const meshes = entities.map(entity => entity.mesh);
+        const raycaster = new THREE.Raycaster();
+        raycaster.layers.mask = s.camera.layers.mask;
+        for (const mesh of meshes) mesh.updateWorldMatrix?.(true, true);
+        for (let i=1;i<=steps && s.eraseTargets.size<128;i++) {
+            const x=start.x+(event.clientX-start.x)*i/steps, y=start.y+(event.clientY-start.y)*i/steps;
+            if (document.elementFromPoint(x,y)!==s.canvas) continue;
+            raycaster.setFromCamera(new THREE.Vector2((x-rect.left)/rect.width*2-1, -(y-rect.top)/rect.height*2+1), s.camera);
+            const hit = raycaster.intersectObjects(meshes, true).find(hit => {
+                for (let object=hit.object;object;object=object.parent) if (object.visible === false) return false;
+                return true;
+            });
+            let object=hit?.object, entity;
+            while(object && !entity) { entity=byMesh.get(object);object=object.parent; }
+            if (entity?.type === 'core:stroke') s.eraseTargets.add(entity.id);
+        }
+        s.eraseCursor={x:event.clientX,y:event.clientY};
     }
 
     strokeData(s) {
@@ -338,7 +403,13 @@ export class PointerTools {
         const s = this.session;
         if (!s || event.pointerId !== s.pointerId || event.button !== s.button) return;
         if (document.elementFromPoint(event.clientX, event.clientY) !== s.canvas) { this.cancel(); return; }
-        this.sample(event);
+        this.sampleEvent(event);
+        if (s.preferences.drawingTool === 'erase') {
+            const ids=[...s.eraseTargets];
+            this.clearPreview();
+            this.interactions.eraseDrawingEntities(ids);
+            return;
+        }
         const data = this.strokeData(s);
         this.clearPreview();
         const controller = new AbortController();

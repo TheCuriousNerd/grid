@@ -13,7 +13,7 @@ const drawing = () => ({
 });
 
 test('assignments are independent and recover corrupt preferences within bounds', () => {
-    assert.deepEqual(normalizePointerTools(), { left: 'default', right: 'default', rightDragCamera: true, width: 0.04, distance: 3, color: '#ffcc00' });
+    assert.deepEqual(normalizePointerTools(), { left: 'default', right: 'default', drawingTool: 'brush', rightDragCamera: true, width: 0.04, distance: 3, color: '#ffcc00' });
     const tools = new PointerTools({ modules: {} }, {}, {});
     tools.preferences = normalizePointerTools({ right: 'draw', width: -3, distance: Infinity, color: '<bad>' });
     assert.equal(tools.isAssigned(0), false);
@@ -323,7 +323,8 @@ test('Drawing Tools opens as a normal managed window, restores and activates wit
         create({id,kind}) {const item={kind,visible:false,collapsed:true,show(){this.visible=true;},expand(){this.collapsed=false;}};instances.set(id,item);return item;},
         get:id=>instances.get(id)
     };
-    const grid={storage:{get:()=>({left:'default',right:'default'}),set:(key,value)=>saved.set(key,structuredClone(value))},modules:{get:id=>id==='core.ui'?{widgetManager:widgets}:null,on(){},off(){}}};
+    let viewMode='spatial';
+    const grid={storage:{get:()=>({left:'default',right:'default'}),set:(key,value)=>saved.set(key,structuredClone(value))},modules:{get:id=>id==='core.ui'?{widgetManager:widgets}:id==='core.scene'?{api:{getViewMode:()=>viewMode,setViewMode:mode=>{viewMode=mode;}}}:null,on(){},off(){}}};
     const windowKinds=new Map(), windows=new Map();
     let activated=0,created=0;
     const windowManager={windows,
@@ -340,6 +341,20 @@ test('Drawing Tools opens as a normal managed window, restores and activates wit
     body.append(assignments,drawing);
     assert.equal(assignments.querySelectorAll('[data-brush-preference]').length,0,'brush fields are not duplicated in assignments');
     assert.equal(drawing.querySelectorAll('[data-brush-preference]').length,3);
+    assert.equal(windowKinds.get(kind)().icon,undefined,'no Drawing Tools title icon');
+    const flatland=drawing.querySelector('[data-flatland]');
+    flatland.checked=true;flatland.listeners.change();
+    assert.equal(viewMode,'flatland');
+    const erase=drawing.querySelectorAll('[data-drawing-tool]').find(n=>n.dataset.drawingTool==='erase');
+    erase.listeners.click();
+    assert.equal(tools.preferences.drawingTool,'erase');
+    assert.equal(erase.attributes['aria-pressed'],'true');
+    assert.equal(flatland.checked,true,'tool selection preserves Flatland');
+    drawing.querySelectorAll('[data-drawing-tool]').find(n=>n.dataset.drawingTool==='brush').listeners.click();
+    assert.equal(tools.preferences.drawingTool,'brush');
+    assert.equal(viewMode,'flatland');
+    flatland.checked=false;flatland.listeners.change();
+    assert.equal(viewMode,'spatial');
     const rightDraw=assignments.querySelectorAll('[data-tool-button]').find(n=>n.dataset.toolButton==='right'&&n.dataset.tool==='draw');
     rightDraw.listeners.click();
     assert.equal(created,1);
@@ -370,4 +385,69 @@ test('Drawing Tools opens as a normal managed window, restores and activates wit
     assert.equal(tools.preferences.right,'draw','brush reset preserves assignment');
     tools.destroy();
     assert.equal(windowKinds.has(kind),false,'teardown removes the registered window builder');
+});
+
+test('fast final no-button motion and release capture loss preserve brush lines and dots until one actual release', (t) => {
+    const h=harness(t);
+    h.tools.begin(h.event());
+    h.tools.move(h.event({clientX:460,getCoalescedEvents:()=>[h.event({clientX:420}),h.event({clientX:440})]}));
+    assert.equal(h.tools.session.points.length,4);
+    h.tools.move(h.event({clientX:480,buttons:0}));
+    assert.equal(h.tools.session.points.length,4,'unheld movement is not drawn or treated as cancellation');
+    for(const listener of h.listeners.get('lostpointercapture')) listener(h.event({buttons:0}));
+    assert.ok(h.tools.session,'release capture transition does not discard the gesture');
+    for(const listener of h.listeners.get('mouseup')) listener(h.event({clientX:480}));
+    h.tools.release(h.event({clientX:480}));
+    assert.equal(h.placements.length,1,'pointerup and mouseup cannot double-save');
+    assert.ok(h.placements[0][1].strokePoints.length>=5);
+    h.tools.begin(h.event());
+    h.tools.release(h.event());
+    assert.equal(h.placements.length,2);
+    assert.equal(h.placements[1][1].strokePoints.length,1,'a quick down/up creates a dot without a hold');
+});
+
+test('erase sweeps drawings across a fast gesture, defers deletion to release, and never selects ordinary objects', (t) => {
+    const h=harness(t);
+    const make=(id,type,x)=>{
+        const mesh=new THREE.Mesh(createStrokeGeometry({strokePoints:[[0,0,0]],strokeNormal:[0,0,1],strokeWidth:0.15}),new THREE.MeshBasicMaterial({side:THREE.DoubleSide}));
+        mesh.position.set(x,0,-3);mesh.updateMatrixWorld();
+        t.after(()=>{mesh.geometry.dispose();mesh.material.dispose();});return {id,type,mesh};
+    };
+    const strokes=[make('first','core:stroke',-0.25),make('second','core:stroke',0.25),make('ordinary','core:cube',0.65)];
+    const originalGet=h.tools.grid.modules.get;
+    h.tools.grid.modules.get=id=>id==='core.entities'?{api:{getAll:()=>strokes}}:originalGet(id);
+    let removed=[];
+    h.tools.interactions.eraseDrawingEntities=ids=>{removed.push(ids);};
+    h.tools.setPreferences({drawingTool:'erase'});
+    h.setAllowed(false); // spawn permission is not required to erase permitted objects.
+    assert.equal(h.tools.begin(h.event({clientX:340})),true);
+    h.tools.move(h.event({clientX:540}));
+    assert.equal(removed.length,0,'erase is committed on release only');
+    h.tools.release(h.event({clientX:540}));
+    assert.deepEqual(removed,[['first','second']]);
+    assert.equal(h.placements.length,0);
+    h.tools.begin(h.event({clientX:370}));h.tools.cancel();
+    h.tools.release(h.event({clientX:460}));
+    assert.equal(removed.length,1,'cancel leaves drawings untouched');
+});
+
+test('eraser transaction filters active strokes and rechecks delete permission with one undo entry', () => {
+    const entities=new Map([['yes',{id:'yes',type:'core:stroke',data:{owner:'allowed'}}],['no',{id:'no',type:'core:stroke',data:{owner:'denied'}}],['cube',{id:'cube',type:'core:cube',data:{owner:'allowed'}}],['inactive',{id:'inactive',type:'core:stroke',data:{owner:'allowed'}}]]);
+    const wi=Object.create(WorldInteractions.prototype), history=[];
+    wi._activeEntityIds=()=>new Set(['yes','no','cube']);
+    wi.grid={modules:{get:()=>({api:{get:id=>entities.get(id)}})}};
+    wi._canLocally=(action,owner)=>action==='entity:delete'&&owner==='allowed';
+    wi._serializeEntity=e=>({id:e.id,type:e.type});
+    wi._removeByIds=ids=>ids.forEach(id=>entities.delete(id));
+    let restored=[];
+    wi._respawnSnapshots=records=>{restored=records;};
+    wi.history={push:entry=>history.push(entry)};
+    assert.equal(wi.eraseDrawingEntities(['yes','yes','no','cube','inactive']),true);
+    assert.equal(entities.has('yes'),false);
+    assert.equal(entities.has('no'),true);
+    assert.equal(entities.has('cube'),true);
+    assert.equal(entities.has('inactive'),true);
+    assert.equal(history.length,1);
+    history[0].undo();
+    assert.deepEqual(restored,[{id:'yes',type:'core:stroke'}]);
 });

@@ -1,5 +1,3 @@
-import { createGridIcon } from './icons/GridIcon.js';
-
 const BRUSH_DEFAULTS = Object.freeze({ width:0.04, distance:3, color:'#ffcc00' });
 const SVG_NS = 'http://www.w3.org/2000/svg';
 
@@ -21,14 +19,42 @@ export function buildDrawingTools(tools) {
         .grid-drawing-tools input:focus-visible,.grid-drawing-tools button:focus-visible { outline:2px solid #a5b4fc;outline-offset:3px; }
         .grid-drawing-tools input:not([type="range"]) { min-width:0;width:100%;height:34px;background:#202331;color:#e2e8f0;border:1px solid #343849;border-radius:6px;padding:5px 8px; }
         .grid-drawing-tools input[type="range"] { min-width:0;width:100%;accent-color:#818cf8;cursor:pointer; }
-        .grid-drawing-tools .drawing-field { display:grid;grid-template-columns:20px 100px minmax(60px,1fr) 76px;align-items:center;gap:10px; }
-        .grid-drawing-tools .drawing-field > .grid-icon { color:#a5b4fc; }
+        .grid-drawing-tools .drawing-field { display:grid;grid-template-columns:100px minmax(60px,1fr) 76px;align-items:center;gap:10px; }
         .grid-drawing-tools .drawing-preview { display:block;width:100%;height:74px;border:1px solid #343849;border-radius:8px;background:#202331; }
+        .grid-drawing-tools .drawing-toolbar { display:flex;align-items:center;gap:8px;border-bottom:1px solid #343849;padding-bottom:12px; }
+        .grid-drawing-tools .drawing-tool { min-height:36px;padding:6px 16px;border:1px solid #343849;border-radius:6px;background:#202331;color:#94a3b8;cursor:pointer; }
+        .grid-drawing-tools .drawing-tool[aria-pressed="true"] { border-color:#818cf8;background:rgba(99,102,241,.22);color:#e0e7ff; }
+        .grid-drawing-tools .drawing-flatland { margin-left:auto;display:flex;align-items:center;gap:8px;cursor:pointer; }
+        .grid-drawing-tools input[type="checkbox"] { width:16px;height:16px;accent-color:#818cf8; }
+        .grid-drawing-tools .drawing-brush-controls { display:grid;gap:16px; }
+        .grid-drawing-tools[data-drawing-mode="erase"] .drawing-brush-controls { display:none; }
         .grid-drawing-tools input[type="color"] { cursor:pointer;padding:3px; }
         .grid-drawing-tools .drawing-reset { display:flex;align-items:center;justify-content:center;gap:7px;min-height:34px;border:1px solid #343849;border-radius:6px;background:transparent;color:#94a3b8;cursor:pointer; }
-        @media(max-width:520px) { .grid-drawing-tools .drawing-field { grid-template-columns:18px 80px minmax(40px,1fr) 65px;gap:6px; } }
+        @media(max-width:520px) { .grid-drawing-tools .drawing-field { grid-template-columns:80px minmax(40px,1fr) 65px;gap:6px; } }
     `;
-    root.append(style, element('p', 'One brush shared by both mouse buttons. Select Draw to paint in the scene.'));
+    root.append(style);
+    const toolbar=element('div', '', 'drawing-toolbar');
+    toolbar.setAttribute('role', 'group');
+    toolbar.setAttribute('aria-label', 'Drawing tools');
+    for (const [tool, label] of [['brush','Brush'],['erase','Erase']]) {
+        const button=element('button', label, 'drawing-tool');
+        button.type='button';
+        button.dataset.drawingTool=tool;
+        button.title=tool === 'erase' ? 'Erase whole drawing strokes. Release to commit; undo restores them.' : 'Paint drawing strokes in the scene.';
+        button.addEventListener('click',()=>tools.setPreferences({drawingTool:tool}));
+        toolbar.append(button);
+    }
+    const flatlandRow=element('label', '', 'drawing-flatland');
+    const flatland=element('input');
+    flatland.type='checkbox';
+    flatland.dataset.flatland='';
+    flatland.title='Switch to the ground-grid Flatland view for either Brush or Erase. Tool changes keep this view.';
+    flatland.addEventListener('change',()=>tools.setFlatland(flatland.checked));
+    flatlandRow.append(flatland, element('span','Flatland'));
+    toolbar.append(flatlandRow);
+    root.append(toolbar);
+    const controls=element('div', '', 'drawing-brush-controls');
+    root.append(controls);
     root.addEventListener('keydown', event => event.stopPropagation());
     root.addEventListener('keyup', event => event.stopPropagation());
 
@@ -43,12 +69,12 @@ export function buildDrawingTools(tools) {
     path.setAttribute('fill', 'none');
     path.setAttribute('stroke-linecap', 'round');
     svg.append(path);
-    root.append(svg);
-    root.append(element('strong', 'Brush Settings'));
+    controls.append(svg);
+    controls.append(element('strong', 'Brush Settings'));
 
-    for (const [key, label, icon, min, max, step] of [
-        ['width', 'Width', 'edit', 0.005, 2, 0.005],
-        ['distance', 'Camera distance', 'camera', 0.2, 100, 0.1]
+    for (const [key, label, min, max, step] of [
+        ['width', 'Width', 0.005, 2, 0.005],
+        ['distance', 'Camera distance', 0.2, 100, 0.1]
     ]) {
         const row = element('div', '', 'drawing-field');
         const slider = element('input');
@@ -65,39 +91,42 @@ export function buildDrawingTools(tools) {
         // nearby planes while retaining the complete existing numeric range.
         slider.addEventListener('input', () => tools.setPreferences({ [key]: min * (max / min) ** (Number(slider.value) / 1000) }));
         number.addEventListener('change', () => {
-            if (!number.checkValidity()) { number.value = tools.preferences[key]; refreshDrawingTools(root, tools.preferences); return; }
+            if (!number.checkValidity()) { number.value = tools.preferences[key]; refreshDrawingTools(root, tools.preferences, tools.isFlatland()); return; }
             tools.setPreferences({ [key]: number.valueAsNumber });
         });
-        row.append(createGridIcon(icon, {size:18}), element('span', label), slider, number);
-        root.append(row);
+        row.append(element('span', label), slider, number);
+        controls.append(row);
     }
     const colorRow = element('div', '', 'drawing-field');
     const color = element('input');
     color.type = 'color';
     color.dataset.brushPreference = 'color';
     color.setAttribute('aria-label', 'Ink color');
-    color.style.gridColumn = '3 / -1';
+    color.style.gridColumn = '2 / -1';
     color.addEventListener('input', () => tools.setPreferences({ color:color.value }));
-    colorRow.append(createGridIcon('edit', {size:18}), element('span', 'Ink / Color'), color);
-    root.append(colorRow);
+    colorRow.append(element('span', 'Ink / Color'), color);
+    controls.append(colorRow);
     const hint = element('div');
     hint.style.cssText = 'border-top:1px solid #343849;padding-top:12px;display:grid;gap:6px;';
     const status = element('p');
     status.dataset.drawingAssignmentStatus = '';
     hint.append(status, element('p', '3D: draw on a camera-facing plane. Flatland: draw on the ground grid. Distances use world units.'),
-        element('p', 'Release to save a stroke · Esc cancels.'));
+        element('p', 'Brush saves on release. Erase removes whole strokes on release; undo restores them. Esc cancels.'));
     root.append(hint);
     const reset = element('button', '', 'drawing-reset');
     reset.type = 'button';
     reset.setAttribute('aria-label', 'Reset brush settings');
-    reset.append(createGridIcon('reset', {size:16}), element('span', 'Reset brush'));
+    reset.append(element('span', 'Reset brush'));
     reset.addEventListener('click', () => tools.setPreferences(BRUSH_DEFAULTS));
     root.append(reset);
-    refreshDrawingTools(root, tools.preferences);
-    return { title:'Drawing Tools', icon:createGridIcon('edit', {size:18}), content:root, width:460, height:520, resizable:true };
+    refreshDrawingTools(root, tools.preferences, tools.isFlatland());
+    return { title:'Drawing Tools', content:root, width:460, height:520, resizable:true };
 }
 
-export function refreshDrawingTools(root, preferences) {
+export function refreshDrawingTools(root, preferences, flatland = false) {
+    root.dataset.drawingMode=preferences.drawingTool;
+    for(const button of root.querySelectorAll('[data-drawing-tool]')) button.setAttribute('aria-pressed',String(button.dataset.drawingTool===preferences.drawingTool));
+    root.querySelector('[data-flatland]').checked=flatland;
     for (const input of root.querySelectorAll('[data-brush-preference]')) {
         if (input !== document.activeElement) input.value = typeof preferences[input.dataset.brushPreference] === 'number'
             ? Number(preferences[input.dataset.brushPreference].toPrecision(4)) : preferences[input.dataset.brushPreference];
@@ -114,5 +143,5 @@ export function refreshDrawingTools(root, preferences) {
     preview.setAttribute('stroke-width', Math.min(26, Math.max(2, 6 * Math.sqrt(preferences.width / 0.04))));
     const active = [preferences.left === 'draw' ? 'Left' : '', preferences.right === 'draw' && !preferences.rightDragCamera ? 'Right' : ''].filter(Boolean);
     root.querySelector('[data-drawing-assignment-status]').textContent = active.length
-        ? `Drawing with: ${active.join(' + ')} mouse` : 'No drawing button active. Select Draw in Pointer Tools.';
+        ? `${preferences.drawingTool === 'erase' ? 'Erasing' : 'Drawing'} with: ${active.join(' + ')} mouse` : 'No drawing button active. Select Draw in Pointer Tools.';
 }
