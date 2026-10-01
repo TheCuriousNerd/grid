@@ -272,3 +272,24 @@ test('camera override routes right drag to camera without drawing or context men
     SceneModule.onWindowMouseUp.call(scene, event);
     assert.equal(menus, 1);
 });
+
+
+test('right Menu selection restores camera drag; a manual off override persists until deliberate reselection', (t) => {
+    const h = harness(t);
+    let stored;
+    h.tools.grid.storage.set = (key, value) => { stored = JSON.parse(JSON.stringify(value)); };
+    h.tools.selectTool('right', 'draw');
+    assert.equal(h.tools.isRightDragCameraEnabled(), false);
+    h.tools.selectTool('right', 'default');
+    assert.equal(h.tools.preferences.right, 'default');
+    assert.equal(h.tools.isRightDragCameraEnabled(), true);
+    h.tools.setPreferences({ rightDragCamera: false });
+    assert.equal(h.tools.isRightDragCameraEnabled(), false);
+    assert.equal(normalizePointerTools(stored).rightDragCamera, false, 'restoration preserves manual off');
+    h.tools.selectTool('left', 'default');
+    assert.equal(h.tools.isRightDragCameraEnabled(), false, 'left tool does not change right camera preference');
+    h.tools.selectTool('right', 'default');
+    assert.equal(h.tools.isRightDragCameraEnabled(), true, 'Menu reselection restores camera on');
+    h.tools.selectTool('right', 'draw');
+    assert.equal(h.tools.isRightDragCameraEnabled(), false);
+});
