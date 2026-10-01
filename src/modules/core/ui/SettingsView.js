@@ -9,7 +9,7 @@
  *   keybinds — the key layout, one row per action
  *   hardware — controllers/peripherals, sound devices, voice, and camera testing
  *   permissions — operating-system permission status and settings shortcuts
- *   ui       — interface preferences, circle buttons, and panels
+ *   ui       — interface preferences, buttons, and panels
  *   modules  — settings contributed by installed modules through
  *              core.ui's registerSettingsSection (sections flagged
  *              system:true render in the deck's System tab instead)
@@ -111,8 +111,8 @@ export function createSettingsView(grid, {
     // and report the canonical id so the next persistence pass migrates it.
     const normalizeTab = (id) => id === 'sound'
         ? 'hardware'
-        : id === 'widgets' ? 'ui:all'
-            : ['ui:general', 'ui:all', 'ui:circles', 'ui:panels'].includes(id) ? id
+        : ['widgets', 'ui:all'].includes(id) ? 'ui:general'
+            : ['ui:general', 'ui:circles', 'ui:panels'].includes(id) ? id
                 : (SETTINGS_TABS.some(([tabId]) => tabId === id) ? id : 'general');
     let current = normalizeTab(initialTab);
     let pane = null;
@@ -212,7 +212,10 @@ export function createGeneralPane(grid, { notify = null, uiOnly = false } = {}) 
 }
 
 async function fillGeneralPane(grid, pane, { notify, use, uiOnly }) {
+    const controller = new AbortController();
+    use(() => controller.abort());
     const settings = await grid.modules.get('core.storage')?.api?.getUserSettings?.() || {};
+    if (controller.signal.aborted) return;
     // Writes resolve the module at click time: these listeners outlive a
     // core.storage hot reload, and a captured module would write into the
     // dead instance.
@@ -286,6 +289,7 @@ async function fillGeneralPane(grid, pane, { notify, use, uiOnly }) {
         const picker = document.createElement('input');
         picker.type = 'color';
         picker.value = normalizeSelectionColor(settings[key], defaultValue);
+        picker.dataset.settingKey = key;
         picker.title = label;
         picker.className = 'cyb-settings-color';
         picker.setAttribute('aria-label', label);
@@ -438,6 +442,67 @@ async function fillGeneralPane(grid, pane, { notify, use, uiOnly }) {
             DEFAULT_SELECTION_HIGHLIGHT_COLOR
         );
 
+        const resetSection = makeSection('Reset UI');
+        const row = settingRow('Reset All',
+            'Restore UI preferences and every button and panel to their default placement, grouping, and visibility.');
+        const reset = document.createElement('button');
+        reset.type = 'button';
+        reset.className = 'cyb-btn cyb-btn-small cyb-ui-reset';
+        reset.textContent = 'Reset All';
+        reset.addEventListener('click', async () => {
+            if (reset.disabled || controller.signal.aborted) return;
+            const ui = grid.modules.get('core.ui')?.api;
+            const storage = grid.modules.get('core.storage')?.api;
+            if (!ui?.confirm || !ui.resetWidgetLayout || !storage?.setUserSetting) return;
+            reset.disabled = true;
+            const say = (message) => grid.modules.get('core.ui')?.api?.showNotification?.(message, 2500);
+            try {
+                const accepted = await ui.confirm({
+                    title: 'Reset all UI settings?',
+                    message: 'Restore UI preferences, widgets, buttons, and panel visibility to Grid’s defaults? Your UI arrangement will be discarded.\n\nWorlds, profile and account data, keybindings, and other settings are kept.',
+                    confirmLabel: 'Reset All',
+                    signal: controller.signal
+                });
+                if (!accepted || controller.signal.aborted) return;
+                // Approval belongs to the instances that showed the dialog.
+                if (grid.modules.get('core.ui')?.api !== ui
+                    || grid.modules.get('core.storage')?.api !== storage) return;
+                const defaults = [
+                    [MAXIMIZE_WINDOWS_EDGE_TO_EDGE_SETTING, DEFAULT_MAXIMIZE_WINDOWS_EDGE_TO_EDGE],
+                    [SELECTION_DRAG_COLOR_SETTING, DEFAULT_SELECTION_DRAG_COLOR],
+                    [SELECTION_HIGHLIGHT_COLOR_SETTING, DEFAULT_SELECTION_HIGHLIGHT_COLOR]
+                ];
+                for (const [key, value] of defaults) {
+                    if (controller.signal.aborted || grid.modules.get('core.storage')?.api !== storage
+                        || grid.modules.get('core.ui')?.api !== ui) return;
+                    if (await storage.setUserSetting(key, value) === false) throw new Error('Setting write refused');
+                    grid.modules.emit('settings:changed', { key, value });
+                    const control = pane.querySelector(`[data-setting-key="${key}"]`);
+                    if (control) {
+                        if (control.type === 'checkbox') control.checked = value;
+                        else control.value = value;
+                    }
+                }
+                if (controller.signal.aborted || grid.modules.get('core.ui')?.api !== ui
+                    || grid.modules.get('core.storage')?.api !== storage) return;
+                const result = ui.resetWidgetLayout();
+                if (!result) throw new Error('Widget reset unavailable');
+                const { restored, skipped, failed } = result;
+                const notes = [
+                    skipped?.length ? `${skipped.length} left in place` : null,
+                    failed?.length ? `${failed.length} unavailable` : null
+                ].filter(Boolean);
+                say(notes.length
+                    ? `UI preferences reset; widgets: ${restored.length} restored, ${notes.join(', ')}`
+                    : 'UI reset to defaults');
+            } catch {
+                say('UI reset could not finish; some settings may have changed. Please try again.');
+            } finally {
+                reset.disabled = false;
+            }
+        });
+        row.appendChild(reset);
+        resetSection.appendChild(row);
     }
 
     if (!uiOnly) {
@@ -951,8 +1016,7 @@ export function createUIPane(grid, { notify = null, initialTab = 'general', onTa
     body.style.paddingTop = '12px';
     const tabs = [
         ['general', 'General'],
-        ['all', 'All Widgets'],
-        ['circles', 'Circle Buttons'],
+        ['circles', 'Buttons'],
         ['panels', 'Panels']
     ];
     const buttons = new Map();
@@ -1073,7 +1137,7 @@ export function createWidgetsPane(grid, { category = null } = {}) {
     const circles = orderCircularWidgets(widgets.filter((widget) => widget.circular));
     if (circles.length) {
         const section = addSection(
-            'Circle Buttons',
+            'Buttons',
             'Round launchers docked around the screen corners. '
             + 'Indented buttons are stacked behind the one above them.'
         );
@@ -1088,42 +1152,6 @@ export function createWidgetsPane(grid, { category = null } = {}) {
             'Widgets with their own title bar, docked into one of the six screen regions.'
         );
         for (const widget of panels) addRow(section, widget);
-    }
-
-    if (widgets.length && typeof ui?.resetWidgetLayout === 'function') {
-        const section = addSection(
-            'Layout',
-            'Positions, groups, and visibility are saved per profile as you arrange them.'
-        );
-        const row = settingRow(
-            'Reset widget layout',
-            'Puts every widget back where Grid ships it and discards your arrangement.'
-        );
-        const reset = document.createElement('button');
-        reset.type = 'button';
-        reset.className = 'cyb-btn cyb-btn-small cyb-widget-reset';
-        reset.textContent = 'Reset to Defaults';
-        reset.addEventListener('click', () => {
-            const result = grid.modules.get('core.ui')?.api?.resetWidgetLayout?.();
-            if (!result) return;
-            const { restored, skipped, failed } = result;
-            // Two different kinds of not-reset, and they look different on
-            // screen: a skipped widget is still sitting where it was, while a
-            // failed one is gone until its owner rebuilds it. A flat "reset"
-            // would claim more than the screen shows in either case.
-            const notes = [
-                skipped?.length ? `${skipped.length} left in place` : null,
-                failed?.length ? `${failed.length} unavailable` : null
-            ].filter(Boolean);
-            grid.modules.get('core.ui')?.api?.showNotification?.(
-                notes.length
-                    ? `Widget layout reset (${restored.length} restored, ${notes.join(', ')})`
-                    : 'Widget layout reset to defaults',
-                2500
-            );
-        });
-        row.appendChild(reset);
-        section.appendChild(row);
     }
 
     const hint = document.createElement('div');
@@ -1600,7 +1628,7 @@ export function ensureSettingsStyles() {
 
         .cyb-keybind-list { display:flex;flex-direction:column;gap:6px; }
         .cyb-keybind-reset { align-self:flex-start; }
-        .cyb-widget-reset { flex:0 0 auto; }
+        .cyb-ui-reset { flex:0 0 auto; }
         .cyb-keybind-item {
             display:flex;align-items:center;gap:10px;padding:7px 10px;
             background:rgba(0,0,0,0.3);border-radius:8px;

@@ -1177,6 +1177,10 @@ export class WidgetManager {
         }
 
         this.layout = {};
+        // Pending reload descriptors also carry saved placement/visibility.
+        // Keep their identity, but let a returning kind resolve fresh defaults.
+        this.pendingWidgets = this.pendingWidgets.map(({ id, kind, params, owner }) =>
+            ({ id, kind, params, owner }));
         this.grid.modules.get('core.storage')?.api?.set?.(WIDGET_LAYOUT_KEY, this.layout);
         // A skipped widget is still on screen, so its entry has to be written
         // back rather than dropped with the rest. Storage describes the screen;

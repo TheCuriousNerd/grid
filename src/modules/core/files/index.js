@@ -135,11 +135,17 @@ export const refreshAnimationLoopBehavior = refreshFileVisualBehavior;
 
 export function applyMediaSpawnOrientation(data, type, {
     spawnFlat = false,
+    viewMode = 'spatial',
     getRotation = null
 } = {}) {
-    if (!spawnFlat || type !== 'core:file' || data?.rotation !== undefined
-        || typeof getRotation !== 'function') return data;
+    if (type !== 'core:file' || data?.rotation !== undefined) return data;
     const mimeType = resolveMimeType(data?.mimeType, data?.name);
+    // Only new Flatland image placement authors this grid-aligned transform.
+    // Explicit rotations (restores, copies and deliberate edits) remain intact.
+    if (viewMode === 'flatland' && mimeType.startsWith('image/')) {
+        return { ...data, rotation: { x: -Math.PI / 2, y: 0, z: 0 } };
+    }
+    if (!spawnFlat || typeof getRotation !== 'function') return data;
     if (!mimeType.startsWith('image/') && mimeType !== 'application/pdf') return data;
     return {
         ...data,
@@ -176,6 +182,7 @@ export default {
         grid.hooks?.register?.('entity:spawn', (data, type) =>
             applyMediaSpawnOrientation(data, type, {
                 spawnFlat: this.spawnImagesAndPdfsFlat,
+                viewMode: this.grid.modules.get('core.scene')?.api?.getViewMode?.(),
                 // Resolve core.entities live so its hot reload cannot leave
                 // this hook calling a stale module instance.
                 getRotation: (position, options) => this.grid.modules

@@ -51,6 +51,7 @@ const PARENT_ATTACHMENT_DEFAULTS = Object.freeze({
 });
 
 const CORE_OBJECT_TYPES = new Set([
+    'core:stroke',
     'core:cube',
     'core:sphere',
     'core:pyramid',
@@ -88,6 +89,7 @@ const MEDIA_ACTIVITY_INTERVAL = 0.25;
 const ISSUE_STATUS_INTERVAL = 0.5;
 
 const TYPE_ICONS = {
+    'core:stroke': 'grid:edit',
     'core:cube': 'grid:cube',
     'core:sphere': 'grid:sphere',
     'core:pyramid': 'grid:cone',
@@ -1441,20 +1443,34 @@ export class ObjectsMenu {
         libraryTab.setAttribute('role', 'tab');
         libraryTab.setAttribute('aria-controls', `${rootId}-library-panel`);
 
+        const annotationsTab = document.createElement('button');
+        annotationsTab.className = 'objects-menu-tab';
+        annotationsTab.type = 'button';
+        annotationsTab.dataset.tab = 'annotations';
+        annotationsTab.textContent = 'Annotations';
+        annotationsTab.id = `${rootId}-annotations-tab`;
+        annotationsTab.setAttribute('role', 'tab');
+        annotationsTab.setAttribute('aria-controls', `${rootId}-objects-panel`);
+
         const selectTab = (tab, focus = false) => this._setActiveTab(root, tab, { focus });
         objectsTab.addEventListener('click', () => selectTab('objects'));
         libraryTab.addEventListener('click', () => selectTab('library'));
-        for (const tab of [objectsTab, libraryTab]) {
+        annotationsTab.addEventListener('click', () => selectTab('annotations'));
+        const sectionTabs = [objectsTab, libraryTab, annotationsTab];
+        for (const tab of sectionTabs) {
             tab.addEventListener('keydown', (event) => {
                 let next = null;
-                if (event.key === 'ArrowLeft' || event.key === 'Home') next = 'objects';
-                if (event.key === 'ArrowRight' || event.key === 'End') next = 'library';
+                const index = sectionTabs.indexOf(tab);
+                if (event.key === 'Home') next = 'objects';
+                if (event.key === 'End') next = 'annotations';
+                if (event.key === 'ArrowLeft') next = sectionTabs[(index + sectionTabs.length - 1) % sectionTabs.length].dataset.tab;
+                if (event.key === 'ArrowRight') next = sectionTabs[(index + 1) % sectionTabs.length].dataset.tab;
                 if (!next) return;
                 event.preventDefault();
                 selectTab(next, true);
             });
         }
-        tabs.append(objectsTab, libraryTab);
+        tabs.append(...sectionTabs);
 
         const objectsPanel = document.createElement('div');
         objectsPanel.className = 'objects-menu-panel objects-menu-objects-panel';
@@ -1604,7 +1620,19 @@ export class ObjectsMenu {
             this._showListMenu(event, root);
         });
 
-        objectsPanel.append(toolbar, summary, list);
+        const annotationTools = document.createElement('div');
+        annotationTools.dataset.annotationTools = '';
+        annotationTools.style.cssText = 'padding:0 12px;';
+        const pointerTools = document.createElement('button');
+        pointerTools.className = 'objects-menu-library-control';
+        pointerTools.type = 'button';
+        pointerTools.textContent = 'Pointer Tools';
+        pointerTools.addEventListener('click', () => this.grid.modules.get('core.ui')?.api?.openPointerTools?.());
+        const annotationHint = document.createElement('p');
+        annotationHint.textContent = 'Drawings are saved world objects. Assign Draw to a mouse button in Pointer Tools, then draw in the world.';
+        annotationHint.style.cssText = 'font:11px/1.5 system-ui;color:#aaa;margin:8px 0;';
+        annotationTools.append(pointerTools, annotationHint);
+        objectsPanel.append(annotationTools, toolbar, summary, list);
         const libraryPanel = this._buildLibraryPanel(root);
         libraryPanel.dataset.tab = 'library';
         libraryPanel.id = `${rootId}-library-panel`;
@@ -1637,7 +1665,7 @@ export class ObjectsMenu {
 
     _setActiveTab(root, tab, { focus = false } = {}) {
         if (!root?._objectsMenuState) return false;
-        const activeTab = tab === 'library' ? 'library' : 'objects';
+        const activeTab = ['library', 'annotations'].includes(tab) ? tab : 'objects';
         root._objectsMenuState.activeTab = activeTab;
         for (const button of root.querySelectorAll('.objects-menu-tab')) {
             const active = button.dataset.tab === activeTab;
@@ -1646,11 +1674,18 @@ export class ObjectsMenu {
             if (active && focus) button.focus?.();
         }
         for (const panel of root.querySelectorAll('.objects-menu-panel')) {
-            const active = panel.dataset.tab === activeTab;
+            const active = panel.dataset.tab === activeTab
+                || (activeTab === 'annotations' && panel.dataset.tab === 'objects');
+            if (panel.dataset.tab === 'objects') {
+                panel.setAttribute('aria-labelledby', [...root.querySelectorAll('.objects-menu-tab')].find((button) => button.dataset.tab === (activeTab === 'annotations' ? 'annotations' : 'objects'))?.id || '');
+            }
             panel.hidden = !active;
             panel.setAttribute('aria-hidden', String(!active));
         }
+        const annotationTools = root.querySelector('[data-annotation-tools]');
+        if (annotationTools) annotationTools.hidden = activeTab !== 'annotations';
         if (activeTab === 'library') this._refreshLibraryState(root);
+        else this._renderRoot(root);
         return true;
     }
 
@@ -2368,7 +2403,9 @@ export class ObjectsMenu {
             this._issueSignature(current, currentById, issuesById);
         const filtered = sortObjectMenuEntities(
             current.filter((entity) =>
-                this._categoryEnabled(getEntityCategory(entity))
+                (root._objectsMenuState.activeTab === 'annotations'
+                    ? entity.type === 'core:stroke'
+                    : this._categoryEnabled(getEntityCategory(entity)))
                 && (!this.preferences.issuesOnly
                     || issuesById.get(String(entity.id))?.length > 0)
                 && matchesEntityQuery(entity, query)
@@ -2394,7 +2431,7 @@ export class ObjectsMenu {
             : ` ${this.preferences.sortDirection === 'asc' ? 'ascending' : 'descending'}`;
         const issueLabel = this.preferences.issuesOnly ? ' · problem items' : '';
         scope.textContent =
-            `${visibleKinds.join(' + ') || 'nothing'} · ${sortLabel}${directionLabel}${issueLabel}`;
+            `${root._objectsMenuState.activeTab === 'annotations' ? 'annotations' : visibleKinds.join(' + ') || 'nothing'} · ${sortLabel}${directionLabel}${issueLabel}`;
         scope.title = scope.textContent;
         viewButton?.classList.toggle('active', !this._isDefaultView());
         if (sortDirectionButton) {
@@ -2499,6 +2536,7 @@ export class ObjectsMenu {
     }
 
     _renderEmptyState(list, spaceIsEmpty, hasQuery, issuesOnly = false) {
+        const annotations = list.closest?.('.objects-menu-root')?._objectsMenuState?.activeTab === 'annotations';
         const empty = document.createElement('div');
         empty.className = 'objects-menu-empty';
 
@@ -2508,11 +2546,13 @@ export class ObjectsMenu {
 
         const title = document.createElement('div');
         title.className = 'objects-menu-empty-title';
-        title.textContent = spaceIsEmpty ? 'No entities in this space' : 'No matching entities';
+        title.textContent = annotations && !hasQuery ? 'No drawings yet' : spaceIsEmpty ? 'No entities in this space' : 'No matching entities';
 
         const detail = document.createElement('div');
         detail.className = 'objects-menu-empty-detail';
-        detail.textContent = spaceIsEmpty
+        detail.textContent = annotations && !hasQuery && !issuesOnly
+            ? 'Assign Draw in Pointer Tools, then draw in the world.'
+            : spaceIsEmpty
             ? 'Placed objects and nearby users will appear here.'
             : hasQuery
                 ? 'Try another name, type, id, or tag.'
