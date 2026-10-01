@@ -108,6 +108,11 @@ these projections determines the angle, so small upright pitch does not turn
 an almost-zero projected up vector into an arbitrary canvas roll. Intentional
 world yaw remains visible. Saved rotations are unchanged by a view switch.
 
+New image imports placed in Flatland start flat and aligned to the square
+grid, without face-user yaw. Images placed in the normal 3D view keep their
+auto-facing rotation when entering Flatland. Explicit rotations from saves,
+copies, and later edits are preserved in both views.
+
 Objects overlap as seen from a point infinitely south looking north: greater
 world-anchor Z renders on top of smaller Z, regardless of avatar position,
 object height, rotation, or media/model type. Exact-Z ties use ascending entity
