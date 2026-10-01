@@ -1,0 +1,39 @@
+# Pointer Tools and drawing annotations
+
+Open **Objects → Annotations → Pointer Tools**. Left and right mouse buttons
+have independent assignments. Their initial/default actions remain selection
+and drag-box (left), and context menu/camera look (right). Assigning Draw
+replaces the assigned button's world action. Restore default mouse actions
+returns both buttons to their original behavior.
+
+Draw properties apply to new strokes: brush width and ink color, plus distance
+in front of the navigation camera. Regular view draws on a camera-facing plane
+fixed at press time. The default distance is **3 world units**, an implementation
+default that can be adjusted from 0.2 to 100. Flatland draws on the ground grid
+at y=0.01, just above the grid to avoid depth fighting. Points are sampled in
+world coordinates, so Flatland's ordinary new-object placement scaling is
+explicitly skipped.
+
+Release creates one `core:stroke` object containing only ink geometry, without
+a panel, frame, or background. It appears in Annotations and the ordinary
+Objects hierarchy. Normal selection, properties, transforms, duplication,
+removal, undo/redo, layer ownership, persistence, and entity synchronization
+apply. The serializable points, plane normal, color, and width recreate its
+mesh when the world is loaded. `annotationKind: 'drawing'` leaves a classification
+field for later annotation providers; sticky notes/canvas/Excalidraw are not
+implemented here.
+
+Assignments and Draw properties are profile-local `core.ui` module data.
+Stroke previews are transient and are removed on Escape, pointer cancellation,
+capture loss, blur, view/context change, dependency unload, or UI teardown.
+Pressing UI never starts a world stroke; release over UI cancels it. Unassigned
+mouse actions and TouchControls' synthetic edit route keep their existing
+behavior. Drawing is unavailable during another edit gesture, mouse look,
+authored camera shots, immersive XR, or when object creation is forbidden.
+Each stroke is capped at 1024 sampled points (with an on-screen notice); release
+and begin another stroke to continue.
+
+The single-object active-world spawn API now accepts cancellation `signal` /
+`isCurrent` options and `placement: false` for geometry already sampled in world
+coordinates. Cancellation and permission are checked again after asynchronous
+creation; cancelled placement removes the object without an undo entry.

@@ -1,0 +1,484 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import * as THREE from 'three';
+import SceneModule from '../src/modules/core/scene/index.js';
+import { PointerTools, normalizePointerTools } from '../src/modules/core/ui/PointerTools.js';
+import { StrokeEntity, createStrokeGeometry, MAX_STROKE_POINTS } from '../src/modules/core/entities/default/StrokeEntity.js';
+import { WorldInteractions } from '../src/modules/core/ui/WorldInteractions.js';
+
+const drawing = () => ({
+    position: { x: 1, y: 2, z: 3 }, rotation: { x: 0, y: 0, z: 0 },
+    strokePoints: [[0, 0, 0], [1, 0, 0], [1, 1, 0]],
+    strokeNormal: [0, 0, 1], strokeWidth: 0.08, color: '#ffcc00'
+});
+
+test('assignments are independent and recover corrupt preferences within bounds', () => {
+    assert.deepEqual(normalizePointerTools(), { left: 'default', right: 'default', drawingTool: 'brush', rightDragCamera: true, width: 0.04, thickness: 0.01, eraserMode: 'sections', eraserSize: 0.2, distance: 3, color: '#ffcc00' });
+    const tools = new PointerTools({ modules: {} }, {}, {});
+    tools.preferences = normalizePointerTools({ right: 'draw', width: -3, distance: Infinity, color: '<bad>' });
+    assert.equal(tools.isAssigned(0), false);
+    assert.equal(tools.isAssigned(2), true);
+    assert.equal(tools.isAssigned(1), false);
+    assert.equal(tools.preferences.width, 0.005);
+    assert.equal(tools.preferences.distance, 3);
+    assert.equal(tools.preferences.color, '#ffcc00');
+    tools.grid.modules.getState = () => 'disabled';
+    assert.equal(tools.isAssigned(2), false);
+});
+
+test('saved drawing reconstructs real mesh geometry and transforms and disposes cleanly', async () => {
+    const grid = { modules: { get: () => null } };
+    const first = new StrokeEntity('stroke', 'core:stroke', drawing(), grid);
+    await first.onCreate();
+    assert.ok(first.mesh.isMesh);
+    assert.equal(first.mesh.material.side, THREE.DoubleSide);
+    assert.deepEqual(first.mesh.position.toArray(), [1, 2, 3]);
+    const restored = new StrokeEntity('stroke', 'core:stroke', JSON.parse(JSON.stringify(first.data)), grid);
+    await restored.onCreate();
+    assert.deepEqual([...restored.mesh.geometry.attributes.position.array], [...first.mesh.geometry.attributes.position.array]);
+    let disposed = 0;
+    first.mesh.geometry.addEventListener('dispose', () => disposed++);
+    first.mesh.material.addEventListener('dispose', () => disposed++);
+    first.onDestroy();
+    assert.equal(disposed, 2);
+    restored.onDestroy();
+});
+
+test('dots render and malformed or oversized persisted strokes are refused', () => {
+    const dot = createStrokeGeometry({ ...drawing(), strokePoints: [[0, 0, 0]] });
+    assert.equal(dot.attributes.position.count, 36);
+    dot.computeBoundingBox();
+    assert.ok(dot.boundingBox.max.x > dot.boundingBox.min.x);
+    dot.dispose();
+    for (const strokePoints of [[], [[NaN, 0, 0]], [[Infinity, 0, 0]], Array(MAX_STROKE_POINTS + 1).fill([0, 0, 0])]) {
+        assert.throws(() => createStrokeGeometry({ ...drawing(), strokePoints }));
+    }
+});
+
+function harness(t, mode = 'perspective') {
+    const savedDocument = globalThis.document;
+    const savedWindow = globalThis.window;
+    const listeners = new Map();
+    const events = new Map();
+    const dom = {
+        addEventListener(event, handler) { (listeners.get(event) || listeners.set(event, new Set()).get(event)).add(handler); },
+        removeEventListener(event, handler) { listeners.get(event)?.delete(handler); }
+    };
+    globalThis.window = dom;
+    const canvas = {
+        capture: false,
+        getBoundingClientRect: () => ({ left: 0, top: 0, width: 800, height: 600 }),
+        setPointerCapture() { this.capture = true; },
+        hasPointerCapture() { return this.capture; },
+        releasePointerCapture() { this.capture = false; }
+    };
+    let target = canvas;
+    globalThis.document = { ...dom, activeElement: null, querySelectorAll: () => [], elementFromPoint: () => target };
+    t.after(() => { globalThis.document = savedDocument; globalThis.window = savedWindow; });
+    const camera = mode === 'flatland'
+        ? new THREE.OrthographicCamera(-4, 4, 3, -3, 0.1, 100)
+        : new THREE.PerspectiveCamera(60, 4 / 3, 0.1, 100);
+    if (mode === 'flatland') { camera.position.set(0, 10, 0); camera.up.set(0, 0, -1); camera.lookAt(0, 0, 0); }
+    camera.updateMatrixWorld();
+    const scene = { camera, scene: new THREE.Scene(), renderer: { domElement: canvas }, api: { getViewMode: () => mode } };
+    let allow = true;
+    const placements = [];
+    const grid = {
+        moduleId: 'core.ui',
+        storage: { get: () => ({ left: 'draw' }), set() {} },
+        modules: {
+            on(event, handler) { (events.get(event) || events.set(event, new Set()).get(event)).add(handler); },
+            off(event, handler) { events.get(event)?.delete(handler); },
+            get(id) {
+                if (id === 'core.scene') return scene;
+                if (id === 'core.ui') return { api: { spawnEntityFromData: (...args) => { placements.push(args); return null; } } };
+                return null;
+            }
+        }
+    };
+    const tools = new PointerTools(grid, { registerKind: () => () => {}, windows:new Map([['drawing', { kind:'core.ui:drawing-tools', activate() {} }]]), create() {} }, { _canLocally: () => allow });
+    tools.init();
+    t.after(() => tools.destroy());
+    const event = (overrides = {}) => ({ button: 0, buttons: 1, pointerId: 1, clientX: 400, clientY: 300, preventDefault() {}, stopPropagation() {}, ...overrides });
+    return { tools, event, canvas, scene, placements, listeners, events, setTarget(value) { target = value; }, setAllowed(value) { allow = value; } };
+}
+
+test('regular drawing freezes its plane and commits one persisted object on matching release', async (t) => {
+    const h = harness(t);
+    h.tools.begin(h.event());
+    assert.equal(h.canvas.capture, true);
+    assert.equal(h.tools.session.points[0].z, -3);
+    h.scene.camera.position.set(5, 3, 7);
+    h.scene.camera.updateMatrixWorld();
+    h.tools.move(h.event({ clientX: 450 }));
+    assert.ok(h.tools.session.points.length > 1);
+    assert.equal(h.tools.session.points.at(-1).z, -3);
+    h.tools.release(h.event({ pointerId: 2 }));
+    assert.equal(h.placements.length, 0);
+    h.tools.release(h.event());
+    assert.equal(h.canvas.capture, false);
+    assert.equal(h.tools.session, null);
+    assert.equal(h.scene.scene.children.length, 0);
+    assert.equal(h.placements.length, 1);
+    assert.equal(h.placements[0][0], 'core:stroke');
+    assert.equal(h.placements[0][2], 'draw');
+    assert.equal(h.placements[0][3].placement, false);
+    assert.deepEqual(h.placements[0][1].rotation, { x: 0, y: 0, z: 0 });
+    assert.ok(h.placements[0][1].strokePoints.length > 1);
+});
+
+test('Flatland drawing uses the world ground grid', (t) => {
+    const h = harness(t, 'flatland');
+    h.tools.begin(h.event());
+    h.tools.move(h.event({ clientX: 450, clientY: 350 }));
+    for (const point of h.tools.session.points) assert.ok(Math.abs(point.y - 0.01) < 1e-8);
+    assert.deepEqual(h.tools.session.normal.toArray(), [0, 1, 0]);
+    h.tools.release(h.event());
+    assert.equal(h.placements.length, 1);
+});
+
+test('UI crossing and release, permission refusal, Escape, blur, capture loss and mode changes cancel safely', (t) => {
+    const h = harness(t);
+    assert.equal(h.tools.begin(h.event({ pointerType: 'touch' })), false);
+    assert.equal(h.tools.session, null);
+    h.setAllowed(false);
+    assert.equal(h.tools.begin(h.event()), true);
+    assert.equal(h.tools.session, null);
+    h.setAllowed(true);
+    h.tools.begin(h.event());
+    h.setTarget({ ui: true });
+    h.tools.move(h.event({ clientX: 500 }));
+    assert.equal(h.tools.session.points.length, 1);
+    h.tools.release(h.event());
+    assert.equal(h.tools.session, null);
+    assert.equal(h.placements.length, 0);
+    h.setTarget(h.canvas);
+    for (const [source, name, event] of [
+        [h.listeners, 'keydown', { key: 'Escape', preventDefault() {}, stopImmediatePropagation() {} }],
+        [h.listeners, 'blur', {}], [h.listeners, 'pointercancel', { pointerId: 1 }],
+        [h.listeners, 'lostpointercapture', { pointerId: 1 }],
+        [h.events, 'camera:view-mode-changed', {}], [h.events, 'context:changed', {}],
+        [h.events, 'module:before-unload', { id: 'core.entities' }]
+    ]) {
+        h.tools.begin(h.event());
+        for (const fn of source.get(name)) fn(event);
+        assert.equal(h.tools.session, null, name);
+        assert.equal(h.canvas.capture, false, name);
+        assert.equal(h.scene.scene.children.length, 0, name);
+    }
+    assert.equal(h.placements.length, 0);
+});
+
+test('assigned right press bypasses context/camera route; defaults keep existing right action', () => {
+    const canvas = {};
+    const assigned = { renderer: { domElement: canvas }, grid: { modules: { get: () => ({ api: { isPointerToolAssigned: (b) => b === 2 } }) } }, rightDown: null };
+    let stopped = 0;
+    SceneModule.onCanvasMouseDown.call(assigned, { target: canvas, button: 2, preventDefault() {}, stopPropagation() { stopped++; } });
+    assert.equal(assigned.rightDown, null);
+    assert.equal(stopped, 1);
+    SceneModule.onCanvasMouseDown.call(assigned, { target: canvas, button: 2, isTrusted: false });
+    assert.deepEqual(assigned.rightDown, { travel: 0, moved: false });
+    assigned.rightDown = null;
+    assigned.grid.modules.get = () => ({ api: { isPointerToolAssigned: () => false } });
+    SceneModule.onCanvasMouseDown.call(assigned, { target: canvas, button: 2 });
+    assert.deepEqual(assigned.rightDown, { travel: 0, moved: false });
+});
+
+test('late cancelled placement rolls back without an undo entry', async () => {
+    const controller = new AbortController();
+    let resolveSpawn;
+    const removed = [], history = [];
+    const wi = Object.create(WorldInteractions.prototype);
+    wi._canLocally = () => true;
+    wi._pushSpawnUndo = (...args) => history.push(args);
+    wi.grid = { modules: { get: (id) => id === 'core.entities' ? {
+        api: { spawn: () => new Promise((resolve) => { resolveSpawn = resolve; }), remove: (id) => removed.push(id) }
+    } : null } };
+    const pending = wi.spawnEntityFromData('core:stroke', drawing(), 'draw', { signal: controller.signal });
+    controller.abort();
+    resolveSpawn({ id: 'cancelled' });
+    assert.equal(await pending, null);
+    assert.deepEqual(removed, ['cancelled']);
+    assert.equal(history.length, 0);
+});
+
+
+test('Draw defers completion presses to active editing modes without cancelling mouse events', (t) => {
+    const h = harness(t, 'flatland');
+    for (const key of ['rotateState', 'moveState', 'dragState', 'boxState', 'entityPick']) {
+        h.tools.interactions[key] = {};
+        let cancelled = 0;
+        assert.equal(h.tools.begin(h.event({ preventDefault() { cancelled++; }, stopPropagation() { cancelled++; } })), false, key);
+        assert.equal(cancelled, 0, key);
+        assert.equal(h.tools.session, null, key);
+        assert.equal(h.tools.isAssigned(0), true, 'preference stays assigned after editing');
+        delete h.tools.interactions[key];
+    }
+    h.tools.interactions._gizmoBusy = () => true;
+    assert.equal(h.tools.begin(h.event()), false);
+    h.tools.interactions._gizmoBusy = () => false;
+    assert.equal(h.tools.begin(h.event()), true, 'drawing resumes after the edit completes');
+    assert.ok(h.tools.session);
+});
+
+test('right Draw selection turns camera drag off; manual override survives restoration and reselection turns it off again', (t) => {
+    const h = harness(t);
+    let stored;
+    h.tools.grid.storage.set = (key, value) => { stored = JSON.parse(JSON.stringify(value)); };
+    h.tools.selectTool('right', 'draw');
+    assert.equal(h.tools.preferences.rightDragCamera, false);
+    assert.equal(h.tools.begin(h.event({ button: 2, buttons: 2 })), true);
+    h.tools.cancel();
+    h.tools.setPreferences({ rightDragCamera: true });
+    assert.equal(h.tools.preferences.right, 'draw');
+    assert.equal(h.tools.begin(h.event({ button: 2, buttons: 2 })), false);
+    assert.equal(h.tools.session, null);
+    const restored = new PointerTools(h.tools.grid, {}, {});
+    restored.preferences = normalizePointerTools(stored);
+    assert.equal(restored.isRightDragCameraEnabled(), true);
+    assert.equal(restored.isAssigned(2), true);
+    h.tools.selectTool('left', 'draw');
+    assert.equal(h.tools.preferences.rightDragCamera, true);
+    h.tools.selectTool('right', 'draw');
+    assert.equal(h.tools.preferences.rightDragCamera, false);
+    assert.equal(normalizePointerTools({ right: 'draw' }).rightDragCamera, false);
+});
+
+test('camera override routes right drag to camera without drawing or context menu; off preserves ordinary context clicks', (t) => {
+    const oldDocument = globalThis.document;
+    globalThis.document = { pointerLockElement: null };
+    t.after(() => { globalThis.document = oldDocument; });
+    let locks = 0, menus = 0, stopped = 0;
+    const canvas = { requestPointerLock() { locks++; } };
+    let cameraEnabled = true, drawAssigned = true;
+    const scene = { renderer: { domElement: canvas }, grid: { modules: { get: () => ({ api: {
+        isPointerToolAssigned: () => drawAssigned, isRightDragCameraEnabled: () => cameraEnabled
+    } }) } }, rightDown: null, onCanvasRightClick() { menus++; } };
+    const event = { target: canvas, button: 2, preventDefault() {}, stopPropagation() { stopped++; }, movementX: 10, movementY: 0 };
+    SceneModule.onCanvasMouseDown.call(scene, event);
+    assert.equal(stopped, 0);
+    SceneModule.onWindowMouseMove.call(scene, event);
+    assert.equal(locks, 1);
+    SceneModule.onWindowMouseUp.call(scene, event);
+    assert.equal(menus, 0);
+    cameraEnabled = false; drawAssigned = false;
+    SceneModule.onCanvasMouseDown.call(scene, event);
+    assert.equal(stopped, 1);
+    SceneModule.onWindowMouseUp.call(scene, event);
+    assert.equal(menus, 1);
+    SceneModule.onCanvasMouseDown.call(scene, event);
+    SceneModule.onWindowMouseMove.call(scene, event);
+    assert.equal(locks, 1);
+    SceneModule.onWindowMouseUp.call(scene, event);
+    assert.equal(menus, 1);
+});
+
+
+test('right Menu selection restores camera drag; a manual off override persists until deliberate reselection', (t) => {
+    const h = harness(t);
+    let stored;
+    h.tools.grid.storage.set = (key, value) => { stored = JSON.parse(JSON.stringify(value)); };
+    h.tools.selectTool('right', 'draw');
+    assert.equal(h.tools.isRightDragCameraEnabled(), false);
+    h.tools.selectTool('right', 'default');
+    assert.equal(h.tools.preferences.right, 'default');
+    assert.equal(h.tools.isRightDragCameraEnabled(), true);
+    h.tools.setPreferences({ rightDragCamera: false });
+    assert.equal(h.tools.isRightDragCameraEnabled(), false);
+    assert.equal(normalizePointerTools(stored).rightDragCamera, false, 'restoration preserves manual off');
+    h.tools.selectTool('left', 'default');
+    assert.equal(h.tools.isRightDragCameraEnabled(), false, 'left tool does not change right camera preference');
+    h.tools.selectTool('right', 'default');
+    assert.equal(h.tools.isRightDragCameraEnabled(), true, 'Menu reselection restores camera on');
+    h.tools.selectTool('right', 'draw');
+    assert.equal(h.tools.isRightDragCameraEnabled(), false);
+});
+
+test('Drawing Tools opens as a normal managed window, restores and activates without duplication, and preserves brush/tool preferences', (t) => {
+    const oldDocument = globalThis.document, oldWindow = globalThis.window;
+    class Node {
+        constructor(tag) { this.tagName=tag; this.children=[];this.dataset={};this.style={};this.attributes={};this.listeners={};this.classList={add:()=>{}}; }
+        append(...nodes) { this.children.push(...nodes); }
+        appendChild(node) { this.append(node); }
+        setAttribute(key,value) { this.attributes[key]=String(value); }
+        addEventListener(key,fn) { this.listeners[key]=fn; }
+        removeEventListener() {}
+        querySelectorAll(selector) {
+            const key=selector.slice(6,-1).replace(/-([a-z])/g,(_,c)=>c.toUpperCase());
+            const found=[];
+            const visit=node=>{ for(const child of node.children){ if(Object.hasOwn(child.dataset,key)) found.push(child);visit(child); } };
+            visit(this);return found;
+        }
+        querySelector(selector) { return this.querySelectorAll(selector)[0] || null; }
+        checkValidity() { return Number.isFinite(this.valueAsNumber) && this.valueAsNumber >= Number(this.min) && this.valueAsNumber <= Number(this.max); }
+    }
+    const body=new Node('body'),head=new Node('head');
+    globalThis.document={body,head,activeElement:null,createElement:tag=>new Node(tag),createElementNS:(_,tag)=>new Node(tag),getElementById:()=>null,querySelectorAll:selector=>body.querySelectorAll(selector),addEventListener(){},removeEventListener(){}};
+    globalThis.window={addEventListener(){},removeEventListener(){}};
+    t.after(()=>{globalThis.document=oldDocument;globalThis.window=oldWindow;});
+    const kinds=new Map(),instances=new Map(),saved=new Map();
+    const widgets={
+        registerKind(kind,builder,meta){kinds.set(kind,{builder,meta});return()=>{kinds.delete(kind);instances.delete(kind);};},
+        remove(id){instances.delete(id);},
+        create({id,kind}) {const item={kind,visible:false,collapsed:true,show(){this.visible=true;},expand(){this.collapsed=false;}};instances.set(id,item);return item;},
+        get:id=>instances.get(id)
+    };
+    let viewMode='spatial';
+    const grid={storage:{get:()=>({left:'default',right:'default'}),set:(key,value)=>saved.set(key,structuredClone(value))},modules:{get:id=>id==='core.ui'?{widgetManager:widgets}:id==='core.scene'?{api:{getViewMode:()=>viewMode,setViewMode:mode=>{viewMode=mode;}}}:null,on(){},off(){}}};
+    const windowKinds=new Map(), windows=new Map();
+    let activated=0,created=0;
+    const windowManager={windows,
+        registerKind(kind,builder){windowKinds.set(kind,builder);return()=>{windowKinds.delete(kind);};},
+        create(options){created++;const win={...options,minimized:false,restore(){this.minimized=false;},activate(){activated++;}};windows.set('drawing',win);return win;}
+    };
+    const tools=new PointerTools(grid,windowManager,{});
+    tools.init();
+    const kind='core.ui:drawing-tools';
+    assert.equal(kinds.has(kind),false,'Drawing Tools is not a widget');
+    assert.equal(windowKinds.has(kind),true,'registered for window restoration and placement');
+    const assignments=tools.buildWindow().content;
+    const drawing=windowKinds.get(kind)().content;
+    body.append(assignments,drawing);
+    assert.equal(assignments.querySelectorAll('[data-brush-preference]').length,0,'brush fields are not duplicated in assignments');
+    assert.equal(drawing.querySelectorAll('[data-brush-preference]').length,5);
+    assert.equal(windowKinds.get(kind)().icon,undefined,'no Drawing Tools title icon');
+    const flatland=drawing.querySelector('[data-flatland]');
+    flatland.checked=true;flatland.listeners.change();
+    assert.equal(viewMode,'flatland');
+    const erase=drawing.querySelectorAll('[data-drawing-tool]').find(n=>n.dataset.drawingTool==='erase');
+    erase.listeners.click();
+    assert.equal(tools.preferences.drawingTool,'erase');
+    assert.equal(erase.attributes['aria-pressed'],'true');
+    assert.equal(flatland.checked,true,'tool selection preserves Flatland');
+    drawing.querySelectorAll('[data-drawing-tool]').find(n=>n.dataset.drawingTool==='brush').listeners.click();
+    assert.equal(tools.preferences.drawingTool,'brush');
+    assert.equal(viewMode,'flatland');
+    flatland.checked=false;flatland.listeners.change();
+    assert.equal(viewMode,'spatial');
+    const rightDraw=assignments.querySelectorAll('[data-tool-button]').find(n=>n.dataset.toolButton==='right'&&n.dataset.tool==='draw');
+    rightDraw.listeners.click();
+    assert.equal(created,1);
+    assert.equal(windows.get('drawing').resizable,true);
+    assert.equal(windows.get('drawing').kind,kind);
+    assert.equal(tools.preferences.rightDragCamera,false);
+    assert.equal(rightDraw.attributes['aria-pressed'],'true');
+    const width=drawing.querySelectorAll('[data-brush-preference]').find(n=>n.dataset.brushPreference==='width');
+    width.valueAsNumber=0.2;width.listeners.change();
+    assert.equal(tools.preferences.width,0.2);
+    const thickness=drawing.querySelectorAll('[data-brush-preference]').find(n=>n.dataset.brushPreference==='thickness');
+    thickness.valueAsNumber=0;thickness.listeners.change();
+    assert.equal(tools.preferences.thickness,0);
+    const whole=drawing.querySelectorAll('[data-eraser-mode]').find(n=>n.dataset.eraserMode==='whole');
+    whole.listeners.click();
+    assert.equal(tools.preferences.eraserMode,'whole');
+    assert.equal(whole.attributes['aria-pressed'],'true');
+    const size=drawing.querySelectorAll('[data-brush-preference]').find(n=>n.dataset.brushPreference==='eraserSize');
+    size.valueAsNumber=0.5;size.listeners.change();
+    assert.equal(tools.preferences.eraserSize,0.5);
+    const restored=normalizePointerTools(saved.get('pointerTools:v1'));
+    assert.equal(restored.thickness,0);
+    assert.equal(restored.eraserMode,'whole');
+    assert.equal(restored.eraserSize,0.5);
+    assert.equal(tools.preferences.right,'draw');
+    assert.equal(tools.preferences.rightDragCamera,false);
+    assert.ok(Number(drawing.querySelector('[data-brush-preview]').attributes['stroke-width'])>6);
+    windows.get('drawing').minimized=true;
+    tools.setPreferences({color:'#123456'});
+    assert.equal(windows.get('drawing').minimized,true,'preference changes do not restore a minimized window');
+    rightDraw.listeners.click();
+    assert.equal(windows.get('drawing').minimized,false,'Draw reselection restores the window');
+    assert.equal(activated,1,'Draw reselection brings the window forward');
+    assert.equal(created,1,'no duplicate window');
+    windows.clear();
+    tools.openDrawingTools();
+    assert.equal(created,2,'reopens after Close');
+    const reset=drawing.children.find(n=>n.attributes['aria-label']==='Reset brush settings');
+    reset.listeners.click();
+    assert.equal(tools.preferences.width,0.04);
+    assert.equal(tools.preferences.color,'#ffcc00');
+    assert.equal(tools.preferences.thickness,0.01);
+    assert.equal(tools.preferences.eraserMode,'whole','brush reset preserves eraser mode');
+    assert.equal(tools.preferences.right,'draw','brush reset preserves assignment');
+    tools.destroy();
+    assert.equal(windowKinds.has(kind),false,'teardown removes the registered window builder');
+});
+
+test('fast final no-button motion and release capture loss preserve brush lines and dots until one actual release', (t) => {
+    const h=harness(t);
+    h.tools.begin(h.event());
+    h.tools.move(h.event({clientX:460,getCoalescedEvents:()=>[h.event({clientX:420}),h.event({clientX:440})]}));
+    assert.equal(h.tools.session.points.length,4);
+    h.tools.move(h.event({clientX:480,buttons:0}));
+    assert.equal(h.tools.session.points.length,4,'unheld movement is not drawn or treated as cancellation');
+    for(const listener of h.listeners.get('lostpointercapture')) listener(h.event({buttons:0}));
+    assert.ok(h.tools.session,'release capture transition does not discard the gesture');
+    for(const listener of h.listeners.get('mouseup')) listener(h.event({clientX:480}));
+    h.tools.release(h.event({clientX:480}));
+    assert.equal(h.placements.length,1,'pointerup and mouseup cannot double-save');
+    assert.ok(h.placements[0][1].strokePoints.length>=5);
+    h.tools.begin(h.event());
+    h.tools.release(h.event());
+    assert.equal(h.placements.length,2);
+    assert.equal(h.placements[1][1].strokePoints.length,1,'a quick down/up creates a dot without a hold');
+});
+
+test('whole-stroke eraser visibly sweeps multiple drawings before release and cancellation restores them', (t) => {
+    const h=harness(t);
+    const make=(id,type,x)=>{
+        const data={strokePoints:[[0,0,0]],strokeNormal:[0,0,1],strokeWidth:0.15};
+        const mesh=new THREE.Mesh(createStrokeGeometry(data),new THREE.MeshBasicMaterial({side:THREE.DoubleSide}));
+        mesh.position.set(x,0,-3);mesh.updateMatrixWorld();
+        t.after(()=>{mesh.geometry.dispose();mesh.material.dispose();});return {id,type,mesh,data};
+    };
+    const strokes=[make('first','core:stroke',-0.25),make('second','core:stroke',0.25),make('ordinary','core:cube',0.65)];
+    const originalGet=h.tools.grid.modules.get;
+    h.tools.grid.modules.get=id=>id==='core.entities'?{api:{getAll:()=>strokes,get:id=>strokes.find(e=>e.id===id)}}:originalGet(id);
+    h.tools.interactions._activeEntityIds=()=>new Set(strokes.map(e=>e.id));
+    h.tools.interactions._canLocally=()=>true;
+    const committed=[];
+    h.tools.interactions.applyDrawingEraseEdits=edits=>{committed.push(edits);};
+    h.tools.setPreferences({drawingTool:'erase',eraserMode:'whole'});
+    assert.equal(h.tools.begin(h.event({clientX:340})),true);
+    h.tools.move(h.event({clientX:540}));
+    assert.equal(strokes[0].mesh.visible,false,'deleted ink is hidden while held');
+    assert.equal(strokes[1].mesh.visible,false,'fast movement sweeps intervening ink');
+    assert.equal(strokes[2].mesh.visible,true,'ordinary objects are untouched');
+    assert.equal(committed.length,0,'one durable transaction on release');
+    h.tools.release(h.event({clientX:540}));
+    assert.deepEqual(committed[0].map(e=>e.id),['first','second']);
+    assert.ok(committed[0].every(e=>e.after===null));
+    assert.equal(strokes[0].mesh.visible,true,'preview restored before committing');
+    assert.equal(h.placements.length,0);
+    h.tools.begin(h.event({clientX:370}));
+    assert.equal(strokes[0].mesh.visible,false);
+    h.tools.cancel();
+    assert.equal(strokes[0].mesh.visible,true,'cancel restores live ink');
+    assert.equal(committed.length,1);
+});
+
+test('section eraser cuts a long sparse stroke immediately while keeping durable data unchanged until release', (t) => {
+    const h=harness(t);
+    const data={strokePoints:[[-1,0,0],[1,0,0]],strokeNormal:[0,0,1],strokeWidth:0.04};
+    const mesh=new THREE.Mesh(createStrokeGeometry(data),new THREE.MeshBasicMaterial({side:THREE.DoubleSide}));
+    mesh.position.z=-3;mesh.updateMatrixWorld();
+    const entity={id:'line',type:'core:stroke',mesh,data},original=mesh.geometry;
+    const originalGet=h.tools.grid.modules.get;
+    h.tools.grid.modules.get=id=>id==='core.entities'?{api:{getAll:()=>[entity],get:()=>entity}}:originalGet(id);
+    h.tools.interactions._activeEntityIds=()=>new Set(['line']);
+    h.tools.interactions._canLocally=()=>true;
+    const committed=[];
+    h.tools.interactions.applyDrawingEraseEdits=edits=>committed.push(edits);
+    h.tools.setPreferences({drawingTool:'erase',eraserMode:'sections'});
+    h.tools.begin(h.event());
+    assert.notEqual(mesh.geometry,original,'held press changes rendered ink immediately');
+    assert.equal(mesh.visible,true,'the surviving sections remain visible');
+    assert.equal(data.strokePoints.length,2,'durable points remain untouched during preview');
+    assert.deepEqual(h.tools.session.eraseEdits.get('line').after.strokeBreaks,[2]);
+    h.tools.cancel();
+    assert.equal(mesh.geometry,original);
+    assert.equal(committed.length,0);
+    h.tools.begin(h.event());h.tools.release(h.event());
+    assert.equal(committed.length,1);
+    assert.deepEqual(committed[0][0].after.strokeBreaks,[2]);
+    mesh.geometry.dispose();mesh.material.dispose();
+});
