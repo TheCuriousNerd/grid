@@ -1180,6 +1180,15 @@ export class WorldInteractions {
         ) === true;
     }
 
+    eraseDrawingEntities(ids) {
+        if (this._destroyed || !Array.isArray(ids)) return false;
+        const targets = [...new Set(ids)].slice(0, 128).map(id => this._getActiveEntity(id))
+            .filter(entity => entity?.type === 'core:stroke');
+        // The normal delete transaction rechecks per-object permissions and
+        // commits one undo entry for the whole eraser gesture.
+        return this._deleteEntities(targets, 'erase drawings');
+    }
+
     removeFileReferences(hashes, historyLabel = 'forget missing file') {
         const wanted = new Set((Array.isArray(hashes) ? hashes : [])
             .filter((hash) => typeof hash === 'string' && /^[a-f0-9]{64}$/.test(hash)));
