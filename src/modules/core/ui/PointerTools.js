@@ -109,9 +109,9 @@ export class PointerTools {
     }
 
     selectTool(key, tool) {
-        // Every deliberate Draw selection, including clicking it again, turns
-        // off camera drag. Rendering/restoration never changes this preference.
-        this.setPreferences({ [key]: tool, ...(key === 'right' && tool === 'draw' ? { rightDragCamera: false } : {}) });
+        // Deliberate right-tool selection restores that tool’s camera default,
+        // including reselection. Rendering/restoration preserves manual overrides.
+        this.setPreferences({ [key]: tool, ...(key === 'right' ? { rightDragCamera: tool !== 'draw' } : {}) });
     }
 
     isRightDragCameraEnabled() {
@@ -161,7 +161,7 @@ export class PointerTools {
                 const camera = document.createElement('input');
                 camera.type = 'checkbox';
                 camera.dataset.preference = 'rightDragCamera';
-                camera.title = 'When enabled, right-drag moves the camera instead of drawing. Selecting Draw turns this off.';
+                camera.title = 'When enabled, right-drag moves the camera instead of drawing. Selecting Draw turns this off; selecting Menu turns it on.';
                 camera.addEventListener('change', () => this.setPreferences({ rightDragCamera: camera.checked }));
                 cameraRow.append(camera, make('span', 'Right-drag moves camera'));
                 section.append(cameraRow);
@@ -176,7 +176,7 @@ export class PointerTools {
                 button.dataset.toolButton = key;
                 button.dataset.tool = tool;
                 button.setAttribute('aria-label', `${label}: ${key === 'right' && tool === 'default' ? 'Context menu' : title}`);
-                button.title = tool === 'draw' && key === 'right' ? 'Draw with the right mouse button. Selecting this turns camera drag off.' : `${label}: ${key === 'right' && tool === 'default' ? 'Context menu' : title}`;
+                button.title = tool === 'draw' && key === 'right' ? 'Draw with the right mouse button. Selecting this turns camera drag off.' : key === 'right' ? 'Open context menus. Selecting Menu turns camera drag on.' : `${label}: ${title}`;
                 button.append(createGridIcon(icon, { size: 18 }), make('span', title));
                 button.addEventListener('click', () => this.selectTool(key, tool));
                 choices.append(button);
