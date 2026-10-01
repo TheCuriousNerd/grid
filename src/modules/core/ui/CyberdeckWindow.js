@@ -34,6 +34,7 @@ import {
 import {
     createSettingsView,
     createSystemPane,
+    ensureSettingsStyles,
     removeSettingsStyles
 } from './SettingsView.js';
 import { appendIconLabel, renderIconValue, setGridIcon } from './icons/GridIcon.js';
@@ -1051,7 +1052,7 @@ export class CyberdeckWindow {
             systemTab: params.systemTab || 'core.update:updates',
             moduleCoreExpanded: false,
             moduleFilter: '',
-            moduleView: 'browse',
+            moduleView: 'installed',
             privateTabs
         };
         // Read-only peer adoptions never rewrite the serialized owner view.
@@ -3724,17 +3725,23 @@ export class CyberdeckWindow {
         pane.classList.add('cyb-pane-modules');
         const root = pane.closest?.('.cyb-root');
         if (root?._cyb && this._moduleHub) {
+            ensureSettingsStyles();
             const views = document.createElement('div');
-            views.className = 'cyb-mod-toolbar';
-            for (const [id, label] of [['browse', 'Browse'], ['installed', 'Installed & runtime']]) {
+            views.className = 'cyb-subtabs';
+            views.setAttribute('role', 'tablist');
+            views.setAttribute('aria-label', 'Module views');
+            for (const [id, label] of [['installed', 'Installed / Runtime'], ['browse', 'Browse']]) {
                 const button = document.createElement('button');
                 button.type = 'button';
-                button.className = 'cyb-btn';
+                button.className = 'cyb-subtab' + (root._cyb.moduleView === id ? ' active' : '');
                 button.textContent = label;
-                button.setAttribute('aria-pressed', String(root._cyb.moduleView === id));
-                button.onclick = () => { root._cyb.moduleView = id; this._render(root); };
+                button.setAttribute('role', 'tab');
+                button.setAttribute('aria-selected', String(root._cyb.moduleView === id));
+                button.tabIndex = root._cyb.moduleView === id ? 0 : -1;
+                button.addEventListener('click', () => { root._cyb.moduleView = id; this._render(root); });
                 views.append(button);
             }
+            enableTabStripWheelScroll(views);
             pane.append(views);
             if (root._cyb.moduleView === 'browse') {
                 this._moduleHub.render(pane);
