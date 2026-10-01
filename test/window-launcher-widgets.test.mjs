@@ -322,11 +322,11 @@ function harness(t, { layout = {}, share = null, desktopBridge = false } = {}) {
 test('every listed window gets a circular launcher, and they ship on', (t) => {
     const h = harness(t);
 
-    assert.equal(WINDOW_LAUNCHERS.length, 11);
+    assert.equal(WINDOW_LAUNCHERS.length, 12);
     assert.deepEqual(
         WINDOW_LAUNCHERS.map((launcher) => launcher.label),
         ['Cyberdeck', 'Objects', 'Inventory', 'Network', 'Space Map', 'Web Browser',
-            'Help', 'Party', 'Friends', 'Console', 'Screen Share']
+            'Help', 'Party', 'Friends', 'Console', 'Pointer Tools', 'Screen Share']
     );
 
     for (const launcher of WINDOW_LAUNCHERS) {
@@ -404,6 +404,22 @@ test('a launcher fires its window action exactly as the key does', (t) => {
 
     button.dispatch('click');
     assert.deepEqual(opened, ['inventory']);
+});
+
+test('Pointer Tools launcher resolves the live UI API without a keybind', (t) => {
+    const h = harness(t);
+    const get = h.grid.modules.get;
+    let opened = 0;
+    h.grid.modules.get = (id) => id === 'core.ui'
+        ? { api: { openPointerTools: () => opened++ } } : get(id);
+    h.launchers._render();
+    const button = h.button('pointer-tools');
+    assert.equal(button.disabled, false);
+    button.dispatch('click');
+    assert.equal(opened, 1);
+    h.grid.modules.get = get;
+    h.launchers._render();
+    assert.equal(button.disabled, true);
 });
 
 test('a cleared keybind does not disarm the button', (t) => {

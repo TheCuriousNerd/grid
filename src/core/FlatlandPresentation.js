@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import { FlatlandDepthManager } from './FlatlandDepth.js';
 
 export const FLATLAND_PRESENTATION_POLICIES = Object.freeze([
     'upright',
@@ -46,14 +47,16 @@ function shouldPresent(policy) {
  * next simulation tick. Entity position/rotation/scale are never changed.
  */
 export class FlatlandPresentationManager {
-    constructor({ getEntities, getPolicy, isActive } = {}) {
+    constructor({ getEntities, getPolicy, isActive, getCamera } = {}) {
         this.getEntities = typeof getEntities === 'function' ? getEntities : () => [];
         this.getPolicy = typeof getPolicy === 'function'
             ? getPolicy
             : () => DEFAULT_FLATLAND_PRESENTATION_POLICY;
         this.isActive = typeof isActive === 'function' ? isActive : () => false;
+        this.getCamera = typeof getCamera === 'function' ? getCamera : () => null;
         this.records = new Map();
         this.suspended = new WeakSet();
+        this.depth = new FlatlandDepthManager();
         this._position = new THREE.Vector3();
         this._quaternion = new THREE.Quaternion();
         this._scale = new THREE.Vector3();
@@ -82,19 +85,19 @@ export class FlatlandPresentationManager {
         if (!baseMatrix?.isMatrix4 || !this.presents(entity)) return null;
         baseMatrix.decompose(this._position, this._quaternion, this._scale);
 
-        // Preserve the object's current up direction when it already has a
-        // readable projection in the canvas. A vertical panel's local up is
-        // parallel to the camera ray, so use the opposite of its authored
-        // front as canvas up; this gives the neutral fixed basis. An object
-        // already authored flat retains its existing projected up exactly,
-        // avoiding a second 90-degree tilt.
+        // Use projected up for flat-authored content and projected opposite
+        // front for upright content. Both rotate with intentional world yaw;
+        // choosing the stronger projection avoids a near-singular roll.
         this._authoredUp.set(0, 1, 0).applyQuaternion(this._quaternion);
         this._displayUp.copy(this._authoredUp);
         this._displayUp.y = 0;
-        if (this._displayUp.lengthSq() <= 1e-12) {
-            this._authoredFront.set(0, 0, 1).applyQuaternion(this._quaternion);
-            this._displayUp.copy(this._authoredFront).multiplyScalar(-1);
-            this._displayUp.y = 0;
+        this._authoredFront.set(0, 0, -1).applyQuaternion(this._quaternion);
+        this._authoredFront.y = 0;
+        // Choose the well-conditioned axis. A few degrees of upright pitch
+        // must not turn a tiny projected up vector into an arbitrary roll.
+        // Flat-authored content instead has a strong projected up vector.
+        if (this._authoredFront.lengthSq() > this._displayUp.lengthSq()) {
+            this._displayUp.copy(this._authoredFront);
         }
         if (this._displayUp.lengthSq() <= 1e-12) {
             this._displayUp.copy(FLATLAND_CANVAS_UP);
@@ -150,10 +153,11 @@ export class FlatlandPresentationManager {
         // Rebase from the exact live matrix instead of compounding the basis.
         if (this.records.size) this.restoreAll();
         let count = 0;
-        const entities = this.getEntities() || [];
+        const entities = [...(this.getEntities() || [])];
         for (const entity of entities) {
             if (this.applyEntity(entity)) count++;
         }
+        this.depth.apply(entities.filter(entity => this.policyFor(entity) !== 'ground'), this.getCamera());
         return count;
     }
 
@@ -171,6 +175,7 @@ export class FlatlandPresentationManager {
     }
 
     restoreAll() {
+        this.depth.restore();
         if (!this.records.size) return 0;
         const entities = [...this.records.keys()];
         let count = 0;
@@ -208,6 +213,7 @@ export class FlatlandPresentationManager {
 
     destroy() {
         this.restoreAll();
+        this.depth.destroy();
         this.records.clear();
         this.suspended = new WeakSet();
     }

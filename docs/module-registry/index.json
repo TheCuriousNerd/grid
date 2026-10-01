@@ -1,0 +1,27 @@
+{
+  "format": "grid-module-registry",
+  "version": 1,
+  "modules": [
+    {
+      "id": "ext.ai-dev",
+      "name": "AI Dev",
+      "description": "Private Codex conversation and embodied Grid development",
+      "repository": "https://github.com/TheCuriousNerd/grid",
+      "path": "public/modules/ai-dev"
+    },
+    {
+      "id": "ext.code-ide",
+      "name": "Code IDE",
+      "description": "Embedded code-server IDE over a private per-profile workspace",
+      "repository": "https://github.com/TheCuriousNerd/grid",
+      "path": "public/modules/code-ide"
+    },
+    {
+      "id": "ext.hello-grid",
+      "name": "Hello Grid",
+      "description": "Example module with a launcher, settings, Help, and world editing",
+      "repository": "https://github.com/TheCuriousNerd/grid",
+      "path": "public/modules/hello-grid.js"
+    }
+  ]
+}

@@ -263,7 +263,7 @@ export function getFirstPersonCameraHeight(_walkMode = false) {
  * Find the nearest ordinary entity surface, falling back to interactive
  * selection chrome only when the cursor did not hit an entity itself.
  */
-export function intersectEntityPickupTarget(raycaster, scene) {
+export function intersectEntityPickupTarget(raycaster, scene, sort = hits => hits) {
     const clickableObjects = [];
     const selectionOutlines = [];
     scene?.traverseVisible?.((object) => {
@@ -275,9 +275,9 @@ export function intersectEntityPickupTarget(raycaster, scene) {
         }
     });
 
-    const entityHit = raycaster.intersectObjects(clickableObjects, false)[0];
+    const entityHit = sort(raycaster.intersectObjects(clickableObjects, false))[0];
     if (entityHit) return entityHit;
-    return raycaster.intersectObjects(selectionOutlines, false)[0] || null;
+    return sort(raycaster.intersectObjects(selectionOutlines, false))[0] || null;
 }
 
 export const DEFAULT_SCENE_BACKGROUND_COLOR = '#111111';
@@ -1847,6 +1847,7 @@ export default {
             getEntities: () => this.grid.modules.get('core.entities')?.api?.getAll?.() || [],
             getPolicy: (entity) => this.grid.modules.get('core.entities')?.api
                 ?.getFlatlandPresentationPolicy?.(entity),
+            getCamera: () => this.flatlandCamera,
             isActive: () => isFlatlandObjectPresentationActive(this)
         });
         if (this.viewMode === 'flatland') {
@@ -1978,6 +1979,11 @@ export default {
         document.body.appendChild(this.crosshair);
 
         // Click handler for entity interactions
+        ctx.addDOMListener(this.renderer.domElement, 'pointerdown', (event) => {
+            if (event.target === this.renderer.domElement) {
+                this.grid.modules.get('core.ui')?.api?.beginPointerTool?.(event);
+            }
+        });
         this.renderer.domElement.addEventListener('mousedown', this.onCanvasMouseDown.bind(this));
         this.renderer.domElement.addEventListener('click', this.onCanvasClick.bind(this));
         this.renderer.domElement.addEventListener('dblclick', this.onCanvasDoubleClick.bind(this));
@@ -3825,7 +3831,7 @@ export default {
                 }
             });
 
-            const intersects = this.raycaster.intersectObjects(hoverables, false);
+            const intersects = this._sortFlatlandIntersections(this.raycaster.intersectObjects(hoverables, false));
             entityId = intersects.length > 0 ? intersects[0].object.userData.entityId : null;
         }
 
@@ -3837,6 +3843,12 @@ export default {
         if (entityId) {
             this.grid.modules.emit('entity:hoverstart', { entityId });
         }
+    },
+
+    _sortFlatlandIntersections(hits) {
+        return isFlatlandObjectPresentationActive(this)
+            ? this.flatlandPresentationManager?.depth?.sortIntersections(hits) || hits
+            : hits;
     },
 
     _getWalkPhysicsApi() {
@@ -4414,11 +4426,24 @@ export default {
 
     onCanvasMouseDown(event) {
         if (event.target !== this.renderer.domElement) return;
+        // TouchControls synthesizes mouse events for its existing edit route;
+        // mouse-button assignments must leave that route intact.
+        if (event.isTrusted !== false && event.sourceCapabilities?.firesTouchEvents !== true
+            && this.grid.modules.get?.('core.ui')?.api?.isPointerToolAssigned?.(event.button)
+            && !(event.button === 2 && this.grid.modules.get?.('core.ui')?.api?.isRightDragCameraEnabled?.() === true)) {
+            event.preventDefault();
+            event.stopPropagation();
+            return;
+        }
 
         // Right button: arm the menu; it opens on release unless the mouse
         // dragged in between (camera look).
         if (event.button === 2) {
             this.rightDown = { travel: 0, moved: false };
+            if (this.grid.modules.get?.('core.ui')?.api?.isRightDragCameraEnabled?.() === false) {
+                event.preventDefault();
+                event.stopPropagation(); // Do not arm InputController's camera delta collector.
+            }
             return;
         }
 
@@ -4452,7 +4477,8 @@ export default {
         const screenX = this.freeLookActive ? window.innerWidth / 2 : event.clientX;
         const screenY = this.freeLookActive ? window.innerHeight / 2 : event.clientY;
 
-        const hit = intersectEntityPickupTarget(this.raycaster, this.scene);
+        const hit = intersectEntityPickupTarget(this.raycaster, this.scene,
+            hits => this._sortFlatlandIntersections(hits));
         if (hit) {
             this.grid.modules.emit('entity:mousedown', {
                 entityId: hit.object.userData.entityId
@@ -4475,6 +4501,8 @@ export default {
     },
 
     onCanvasClick(event) {
+        if (event.isTrusted !== false && event.sourceCapabilities?.firesTouchEvents !== true
+            && this.grid.modules.get?.('core.ui')?.api?.isPointerToolAssigned?.(event.button ?? 0)) return;
         // Ignore if clicking on UI elements
         if (event.target !== this.renderer.domElement) return;
 
@@ -4503,7 +4531,7 @@ export default {
         });
 
         // Find intersections
-        const intersects = this.raycaster.intersectObjects(clickableObjects, false);
+        const intersects = this._sortFlatlandIntersections(this.raycaster.intersectObjects(clickableObjects, false));
 
         if (intersects.length > 0) {
             const clickedObject = intersects[0].object;
@@ -4521,6 +4549,8 @@ export default {
     },
 
     onCanvasDoubleClick(event) {
+        if (event.isTrusted !== false && event.sourceCapabilities?.firesTouchEvents !== true
+            && this.grid.modules.get?.('core.ui')?.api?.isPointerToolAssigned?.(event.button ?? 0)) return;
         if (event.target !== this.renderer.domElement) return;
 
         // While free look is engaged the real cursor is hidden and frozen;
@@ -4544,7 +4574,7 @@ export default {
             }
         });
 
-        const intersects = this.raycaster.intersectObjects(clickableObjects, false);
+        const intersects = this._sortFlatlandIntersections(this.raycaster.intersectObjects(clickableObjects, false));
         if (intersects.length > 0) {
             // Triggering an object keeps the lock; the cursor only comes
             // back when a double-click lands on nothing.
@@ -4606,7 +4636,7 @@ export default {
         rd.travel += Math.hypot(event.movementX || 0, event.movementY || 0);
         if (rd.travel > 5) {
             rd.moved = true;
-            if (this.viewMode === 'flatland') return;
+            if (this.viewMode === 'flatland' || this.grid.modules.get?.('core.ui')?.api?.isRightDragCameraEnabled?.() === false) return;
             // Lock the pointer for the rest of the drag so the camera can
             // turn indefinitely without the cursor hitting the screen edge.
             // Pointer lock can be denied; camera look still works unlocked.
@@ -4632,6 +4662,7 @@ export default {
         // is engaged there's no cursor to use a menu with, so skip it.
         if (moved || this.freeLookActive || event.target !== this.renderer.domElement) return;
 
+        if (this.grid.modules.get?.('core.ui')?.api?.isPointerToolAssigned?.(2)) return;
         this.onCanvasRightClick(event);
     },
 
@@ -4657,7 +4688,7 @@ export default {
         });
 
         // Find intersections
-        const intersects = this.raycaster.intersectObjects(clickableObjects, false);
+        const intersects = this._sortFlatlandIntersections(this.raycaster.intersectObjects(clickableObjects, false));
 
         if (intersects.length > 0) {
             const clickedObject = intersects[0].object;

@@ -1,0 +1,201 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { BUNDLED_MODULES, catalogURL, parseModuleCatalog, discoverGitHubModules, loadModuleCatalog } from '../src/modules/core/ui/ModuleCatalog.js';
+import { ModuleHubView } from '../src/modules/core/ui/ModuleHubView.js';
+
+const index = modules => ({ format: 'grid-module-registry', version: 1, modules });
+const entry = { id: 'ext.demo', name: 'Demo', repository: 'https://github.com/owner/demo' };
+
+test('catalog validates external ids, duplicate ids, addresses, and metadata', () => {
+    assert.equal(parseModuleCatalog(index([entry]), 'fixture')[0].id, 'ext.demo');
+    for (const modules of [[{ ...entry, id: 'core.ui' }], [entry, entry], [{ ...entry, path: '../index.js' }], [{ ...entry, url: 'https://example.com/a.js' }]]) {
+        assert.throws(() => parseModuleCatalog(index(modules), 'fixture'));
+    }
+    assert.throws(() => catalogURL('https://token@example.com/index.json'));
+    assert.throws(() => catalogURL('javascript:alert(1)'));
+    assert.throws(() => parseModuleCatalog(index(Array(201).fill(entry)), 'fixture'));
+});
+
+test('built-ins and additional registries stay available when default catalog is inaccessible', () => {
+    let saved = [];
+    const hub = new ModuleHubView({ modules: { get: () => ({ api: { get: () => saved, set: (_, value) => { saved = value; } } }) } }, () => {});
+    hub.add('https://example.com/index.json');
+    assert.ok(hub.registries().includes('https://example.com/index.json'));
+    assert.deepEqual(hub.rows().map(row => row.id), BUNDLED_MODULES.map(row => row.id));
+    hub.remove('https://example.com/index.json');
+    assert.equal(saved.length, 0);
+    hub.destroy();
+});
+
+test('GitHub repo discovery pins commit, reads manifests, and does not fetch or execute client code', async t => {
+    const previous = globalThis.fetch;
+    t.after(() => { globalThis.fetch = previous; });
+    const sha = 'a'.repeat(40), calls = [];
+    globalThis.fetch = async (url, options) => {
+        calls.push(url);
+        assert.equal(options.credentials, 'omit');
+        const data = url.includes('/commits/') ? { sha }
+            : url.includes('/git/trees/') ? { tree: [{ type: 'blob', path: 'modules/demo/addon.json' }, { type: 'blob', path: 'modules/demo/index.js' }] }
+                : { id: 'ext.demo', name: 'Demo', client: { entry: 'index.js' } };
+        return new Response(JSON.stringify(data));
+    };
+    const rows = await discoverGitHubModules('https://github.com/owner/demo');
+    assert.equal(rows[0].url, `https://raw.githubusercontent.com/owner/demo/${sha}/modules/demo/index.js`);
+    assert.equal(calls.length, 3);
+    assert.ok(!calls.some(url => url.endsWith('/index.js')));
+});
+
+test('incomplete GitHub trees and private registry failures produce actionable errors', async t => {
+    const previous = globalThis.fetch;
+    t.after(() => { globalThis.fetch = previous; });
+    globalThis.fetch = async url => new Response(JSON.stringify(url.includes('/commits/') ? { sha: 'b'.repeat(40) } : { tree: [], truncated: true }));
+    await assert.rejects(discoverGitHubModules('https://github.com/owner/demo'), /incomplete/);
+    globalThis.fetch = async () => new Response('{}', { status: 404 });
+    await assert.rejects(loadModuleCatalog('https://example.com/private.json'), /Private repositories/);
+});
+
+test('catalog loader rejects oversized data before it can be parsed', async t => {
+    const previous = globalThis.fetch;
+    t.after(() => { globalThis.fetch = previous; });
+    globalThis.fetch = async () => new Response(' '.repeat(512 * 1024 + 1));
+    await assert.rejects(loadModuleCatalog('https://example.com/large.json'), /size limit/);
+});
+
+test('catalog review remains inert, retains exact source, and rejects concurrent review', async t => {
+    const { CyberdeckWindow } = await import('../src/modules/core/ui/CyberdeckWindow.js');
+    const previous = globalThis.fetch;
+    t.after(() => { globalThis.fetch = previous; });
+    let resolveFetch;
+    globalThis.fetch = () => new Promise(resolve => { resolveFetch = resolve; });
+    const deck = new CyberdeckWindow({ modules: { get: () => null } }, null);
+    let candidate;
+    deck._openModuleReviewPopup = value => { candidate = value; };
+    const source = `globalThis.__catalogMustNotExecute = true; export const manifest = {id:'ext.demo'}; export default {};`;
+    const first = deck._reviewCatalogModule({ id: 'ext.demo', name: 'Demo', url: 'https://example.com/demo.js' });
+    await assert.rejects(deck._reviewCatalogModule({ id: 'ext.other', url: 'https://example.com/other.js' }), /current module review/);
+    resolveFetch(new Response(source));
+    await first;
+    assert.equal(globalThis.__catalogMustNotExecute, undefined);
+    assert.equal(candidate.moduleId, 'ext.demo');
+    assert.equal(candidate.source, source);
+    assert.equal(candidate.origin, 'https://example.com/demo.js');
+    assert.ok(candidate.integrity.startsWith('sha256-'));
+    assert.equal(deck._moduleImportBusy, false);
+    deck._moduleHub.destroy();
+});
+
+test('mismatched catalog source id and integrity never open review', async t => {
+    const { CyberdeckWindow } = await import('../src/modules/core/ui/CyberdeckWindow.js');
+    const previous = globalThis.fetch;
+    t.after(() => { globalThis.fetch = previous; });
+    globalThis.fetch = async () => new Response(`export const manifest={id:'ext.other'};export default {};`);
+    const deck = new CyberdeckWindow({ modules: { get: () => null } }, null);
+    deck._openModuleReviewPopup = () => assert.fail('unvalidated source reached review');
+    await assert.rejects(deck._reviewCatalogModule({ id: 'ext.demo', url: 'https://example.com/demo.js' }), /does not match/);
+    await assert.rejects(deck._reviewCatalogModule({ id: 'ext.other', url: 'https://example.com/demo.js', integrity: 'sha256-' + '0'.repeat(64) }), /integrity pin/);
+    assert.equal(deck._moduleImportBusy, false);
+    assert.equal(deck._moduleReview, null);
+    deck._moduleHub.destroy();
+});
+
+test('malformed optional fields, credentials and excessive URLs are rejected', () => {
+    for (const patch of [{ description: false }, { description: 0 }, { url: null, repository: undefined }, { path: false }, { integrity: null }, { integrity: false }, { repository: ['https://github.com/owner/demo'] }]) {
+        assert.throws(() => parseModuleCatalog(index([{ ...entry, ...patch }]), 'fixture'));
+    }
+    assert.throws(() => catalogURL(['https://example.com/index.json']));
+    assert.throws(() => catalogURL('https://example.com/' + 'x'.repeat(2048)));
+});
+
+test('GitHub registry folder URL resolves its index at the pinned commit', async t => {
+    const previous = globalThis.fetch;
+    t.after(() => { globalThis.fetch = previous; });
+    const sha = 'c'.repeat(40), calls = [];
+    globalThis.fetch = async url => {
+        calls.push(url);
+        return new Response(JSON.stringify(url.includes('/commits/') ? { sha } : index([entry])));
+    };
+    await loadModuleCatalog('https://github.com/owner/demo/tree/main/catalog');
+    assert.equal(calls[1], `https://raw.githubusercontent.com/owner/demo/${sha}/catalog/index.json`);
+});
+
+test('malformed addon/tree payloads fail closed without fetching executable files', async t => {
+    const previous = globalThis.fetch;
+    t.after(() => { globalThis.fetch = previous; });
+    for (const payload of [null, { tree: [null] }, { tree: [{ type: 'blob', path: 'addon.json' }] }]) {
+        const calls = [];
+        globalThis.fetch = async url => {
+            calls.push(url);
+            return new Response(JSON.stringify(url.includes('/commits/') ? { sha: 'd'.repeat(40) } : url.endsWith('/addon.json') ? null : payload));
+        };
+        await assert.rejects(discoverGitHubModules('https://github.com/owner/demo'), /incomplete|malformed|must be an object/);
+        assert.ok(!calls.some(url => url.endsWith('/index.js')));
+    }
+});
+
+test('destroying the hub aborts an in-flight catalog read and suppresses notifications', async t => {
+    const previous = globalThis.fetch;
+    t.after(() => { globalThis.fetch = previous; });
+    let capturedSignal;
+    globalThis.fetch = async (_, { signal }) => {
+        capturedSignal = signal;
+        return await new Promise((_, reject) => signal.addEventListener('abort', () => reject(signal.reason), { once: true }));
+    };
+    const hub = new ModuleHubView({ modules: { get: () => null } }, () => {});
+    let notifications = 0;
+    hub.listeners.add(() => { notifications++; });
+    const loading = hub.load('https://example.com/index.json');
+    assert.equal(notifications, 1);
+    hub.destroy();
+    await loading;
+    assert.equal(capturedSignal.aborted, true);
+    assert.equal(notifications, 1);
+    assert.equal(hub.pending.size, 0);
+});
+
+test('disposed hub cannot persist new registry changes through stale callbacks', () => {
+    let writes = 0;
+    const hub = new ModuleHubView({ modules: { get: () => ({ api: { get: () => [], set: () => { writes++; } } }) } }, () => {});
+    hub.destroy();
+    assert.throws(() => hub.add('https://example.com/index.json'), /closed/);
+    assert.throws(() => hub.remove('https://example.com/index.json'), /closed/);
+    assert.equal(writes, 0);
+});
+
+test('GitHub discovery de-duplicates clicks and notifies the current view after a re-render', async t => {
+    const previous = globalThis.fetch;
+    t.after(() => { globalThis.fetch = previous; });
+    let finishCommit, calls = 0;
+    globalThis.fetch = async url => {
+        calls++;
+        if (url.includes('/commits/')) return await new Promise(resolve => { finishCommit = resolve; });
+        return new Response(JSON.stringify(url.includes('/git/trees/') ? { tree: [{ type: 'blob', path: 'addon.json' }] }
+            : { id: 'ext.demo', client: { entry: 'index.js' } }));
+    };
+    const hub = new ModuleHubView({ modules: { get: () => null } }, () => {});
+    let oldUpdates = 0, currentUpdates = 0;
+    const oldView = () => { oldUpdates++; };
+    hub.listeners.add(oldView);
+    const discovery = hub.discover('https://github.com/owner/demo');
+    await hub.discover('https://github.com/owner/demo');
+    assert.equal(calls, 1);
+    assert.equal(oldUpdates, 1);
+    hub.listeners.delete(oldView);
+    hub.listeners.add(() => { currentUpdates++; });
+    finishCommit(new Response(JSON.stringify({ sha: 'e'.repeat(40) })));
+    await discovery;
+    assert.equal(calls, 3);
+    assert.equal(currentUpdates, 1);
+    assert.equal(hub.discovered[0].id, 'ext.demo');
+    assert.equal(hub.pending.has('github'), false);
+    hub.destroy();
+});
+
+test('source fetch rejects oversized and malformed UTF-8 module bytes', async t => {
+    const { fetchCatalogSource } = await import('../src/modules/core/ui/ModuleCatalog.js');
+    const previous = globalThis.fetch;
+    t.after(() => { globalThis.fetch = previous; });
+    globalThis.fetch = async () => new Response(' '.repeat(1024 * 1024 + 1));
+    await assert.rejects(fetchCatalogSource({ url: 'https://example.com/large.js' }), /size limit/);
+    globalThis.fetch = async () => new Response(new Uint8Array([0xc3, 0x28]));
+    await assert.rejects(fetchCatalogSource({ url: 'https://example.com/invalid.js' }), /encoded data|encoding/i);
+});

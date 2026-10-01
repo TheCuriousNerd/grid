@@ -8,6 +8,8 @@ import {
     FlatlandTransformAdapter,
     normalizeFlatlandPresentationPolicy
 } from '../src/core/FlatlandPresentation.js';
+import { getSpawnFacingRotation } from '../src/modules/core/entities/index.js';
+import { applyMediaSpawnOrientation } from '../src/modules/core/files/index.js';
 import { PresenceManager } from '../src/modules/core/presence/PresenceManager.js';
 import SceneModule, {
     DEFAULT_FLATLAND_VIEW_HEIGHT,
@@ -583,4 +585,123 @@ test('presence uses the Flatland player pose, neutral gaze, and self-avatar poli
     assert.equal(manager._shouldShowSelfAvatar(), false);
     cameraMode = 'third';
     assert.equal(manager._shouldShowSelfAvatar(), true);
+});
+
+test('Flatland uses a well-conditioned orientation for small tilt and preserves intentional turns', () => {
+    const entity = { id: 'tilted', mesh: new THREE.Object3D() };
+    const manager = new FlatlandPresentationManager({
+        getEntities: () => [entity], getPolicy: () => 'camera-facing', isActive: () => true
+    });
+    for (const pitch of [-0.03, 0, 0.03]) {
+        for (const yaw of [0, 0.2, -0.7]) {
+            entity.mesh.quaternion.copy(new THREE.Quaternion()
+                .setFromAxisAngle(new THREE.Vector3(0, 1, 0), yaw)
+                .multiply(new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(1, 0, 0), pitch)));
+            entity.mesh.updateMatrix();
+            const base = entity.mesh.matrix.clone();
+            manager.applyAll();
+            const expected = new THREE.Matrix4().makeRotationY(yaw)
+                .multiply(FLATLAND_CAMERA_FACING_BASIS);
+            assertMatrixClose(entity.mesh.matrix, expected);
+            manager.restoreAll();
+            assertMatrixClose(entity.mesh.matrix, base);
+        }
+    }
+    manager.destroy();
+});
+
+test('Flatland depth bands order world anchors independently of height, type, rotation and enumeration', () => {
+    const north = { id: 'a-north', mesh: new THREE.Mesh(new THREE.BoxGeometry(), new THREE.MeshStandardMaterial()) };
+    const south = { id: 'z-south', mesh: new THREE.Mesh(new THREE.PlaneGeometry(), new THREE.MeshBasicMaterial({ transparent: true })) };
+    north.mesh.position.set(0, 100, -2); south.mesh.position.set(0, 1, 2);
+    south.mesh.renderOrder = -1;
+    const source = south.mesh.material;
+    let entities = [south, north];
+    let active = true;
+    const manager = new FlatlandPresentationManager({ getEntities: () => entities, getPolicy: () => 'canonical', isActive: () => active });
+    manager.applyAll();
+    const compile = mesh => {
+        const shader = { uniforms: {}, vertexShader: THREE.ShaderLib.basic.vertexShader };
+        mesh.material.onBeforeCompile(shader, {});
+        assert.match(shader.vertexShader, /atan\(eyeDepth/);
+        return shader.uniforms.gridFlatlandBand.value;
+    };
+    const nb = compile(north.mesh), sb = compile(south.mesh);
+    assert.ok(sb.x + sb.y < nb.x - nb.y, 'whole southern band is closer than the northern band');
+    const floorDepth = -1 + 2 * (250 - 0.1) / (25000 - 0.1);
+    assert.ok(nb.x + nb.y < floorDepth, 'even the northern object is ahead of the world floor');
+    assert.notEqual(south.mesh.material, source);
+    assert.equal(source.transparent, true);
+    assert.deepEqual(north.mesh.position.toArray(), [0, 100, -2]);
+    const hitN = {object: north.mesh, distance: 1}, hitS = {object:south.mesh, distance:100};
+    north.mesh.userData.entityId=north.id; south.mesh.userData.entityId=south.id;
+    assert.deepEqual(manager.depth.sortIntersections([hitN,hitS]),[hitS,hitN]);
+    manager.restoreAll();
+    assert.equal(south.mesh.material, source);
+    assert.equal(south.mesh.renderOrder, -1);
+    north.mesh.position.z = south.mesh.position.z;
+    north.mesh.rotation.y = .4;
+    entities = [north,south]; manager.applyAll();
+    assert.ok(compile(south.mesh).x < compile(north.mesh).x, 'ID determines exact-Z ties');
+    entities.reverse(); manager.applyAll();
+    assert.ok(compile(south.mesh).x < compile(north.mesh).x, 'enumeration cannot change ties');
+    active=false;manager.applyAll();
+    assert.equal(south.mesh.material, source);
+    manager.destroy();
+    for (const entity of entities) {entity.mesh.geometry.dispose();entity.mesh.material.dispose();}
+});
+
+test('Flatland depth wraps custom shader main and retains live uniforms without changing source hooks', () => {
+    const color = { value: new THREE.Color('red') };
+    const material = new THREE.ShaderMaterial({uniforms:{color}, vertexShader:'void main(void) { gl_Position = projectionMatrix * modelViewMatrix * vec4(position,1.0); }', fragmentShader:'void main() { gl_FragColor=vec4(1.0); }'});
+    let inheritedCompiles = 0;
+    material.onBeforeCompile = () => inheritedCompiles++;
+    const entity = {id:'custom', mesh:new THREE.Mesh(new THREE.BoxGeometry(),material)};
+    const manager = new FlatlandPresentationManager({getEntities:()=>[entity],getPolicy:()=>'canonical',isActive:()=>true});
+    manager.applyAll();
+    const clone = entity.mesh.material;
+    const shader={uniforms:clone.uniforms,vertexShader:clone.vertexShader};
+    clone.onBeforeCompile(shader,{});
+    assert.equal(inheritedCompiles,1);
+    assert.match(shader.vertexShader,/void gridFlatlandOriginalMain\(\)/);
+    assert.equal((shader.vertexShader.match(/void main\(/g)||[]).length,1);
+    assert.equal(shader.uniforms.color,color);
+    assert.equal(material.uniforms.gridFlatlandBand,undefined);
+    manager.restoreAll();
+    let disposed=0;clone.addEventListener('dispose',()=>disposed++);
+    manager.applyAll();manager.destroy();
+    assert.equal(disposed,1);
+    assert.equal(entity.mesh.material,material);
+    entity.mesh.geometry.dispose();material.dispose();
+});
+
+test('3D auto-facing image yaw stays visible in Flatland and survives serialized view roundtrips', () => {
+    const position = { x: 1, y: 2, z: 3 };
+    const rotation = getSpawnFacingRotation({ position: { x: 8, y: 2, z: 9 } }, position);
+    assert.ok(Math.abs(rotation.y) > .1);
+    const saved = JSON.parse(JSON.stringify({ name: 'image.png', position, rotation }));
+    assert.equal(applyMediaSpawnOrientation(saved, 'core:file', { viewMode: 'flatland' }), saved);
+    const entity = {
+        id: 'spatial-image', position: new THREE.Vector3(...Object.values(saved.position)),
+        rotation: new THREE.Euler(saved.rotation.x, saved.rotation.y, saved.rotation.z),
+        scale: new THREE.Vector3(1, 1, 1), mesh: new THREE.Object3D()
+    };
+    entity.mesh.position.copy(entity.position);
+    entity.mesh.rotation.copy(entity.rotation);
+    entity.mesh.updateMatrix();
+    const canonical = entity.mesh.matrix.clone();
+    const manager = new FlatlandPresentationManager({
+        getEntities: () => [entity], getPolicy: () => 'camera-facing', isActive: () => true
+    });
+    const expected = new THREE.Matrix4().compose(entity.position,
+        new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0, 1, 0), rotation.y)
+            .multiply(new THREE.Quaternion().setFromRotationMatrix(FLATLAND_CAMERA_FACING_BASIS)), entity.scale);
+    for (let roundtrip = 0; roundtrip < 2; roundtrip++) {
+        manager.applyAll();
+        assertMatrixClose(entity.mesh.matrix, expected);
+        assert.equal(entity.rotation.y, rotation.y);
+        manager.restoreAll();
+        assertMatrixClose(entity.mesh.matrix, canonical);
+        assert.deepEqual(JSON.parse(JSON.stringify(saved)).rotation, rotation);
+    }
 });

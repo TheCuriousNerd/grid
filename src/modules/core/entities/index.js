@@ -1,5 +1,6 @@
 import * as THREE from 'three';
 import { Entity, getEntityPersistenceTransform } from './Entity.js';
+import { StrokeEntity } from './default/StrokeEntity.js';
 import { CubeEntity } from './default/CubeEntity.js';
 import { GroupEntity } from './default/GroupEntity.js';
 import { PrimitiveEntity } from './default/PrimitiveEntity.js';
@@ -100,6 +101,9 @@ export default {
 
         // This module's own defaults; replace refreshes classes on reload.
         const upright = { owner: grid.moduleId, replace: true, flatlandPresentation: 'upright' };
+        this.api.registerType('core:stroke', StrokeEntity, {
+            owner: grid.moduleId, replace: true, flatlandPresentation: 'canonical'
+        });
         this.api.registerType('core:cube', CubeEntity, upright);
         this.api.registerType('core:sphere', PrimitiveEntity, upright);
         this.api.registerType('core:pyramid', PrimitiveEntity, upright);

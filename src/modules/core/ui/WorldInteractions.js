@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import { PointerTools } from './PointerTools.js';
 import { serializeColor, splitSerializedColor } from '../../../core/color.js';
 import { FlatlandTransformAdapter } from '../../../core/FlatlandPresentation.js';
 import { TransformControls } from 'three/examples/jsm/controls/TransformControls.js';
@@ -448,6 +449,8 @@ export class WorldInteractions {
     }
 
     init() {
+        this.pointerTools = new PointerTools(this.grid, this.windowManager, this);
+        this.pointerTools.init();
         this.grid.modules.on('world:rightclicked', (data) => this._onWorldRightClick(data));
         this.grid.modules.on('entity:rightclicked', (data) => this._onEntityRightClick(data));
         this.grid.modules.on('entity:dblclicked', (data) => this._onEntityDoubleClick(data));
@@ -574,6 +577,7 @@ export class WorldInteractions {
     }
 
     destroy() {
+        this.pointerTools?.destroy();
         this._destroyed = true;
         this._confirmationLifetime.abort();
 
@@ -1176,6 +1180,40 @@ export class WorldInteractions {
         ) === true;
     }
 
+    _applyStrokeShape(id, shape) {
+        const entity=this.grid.modules.get('core.entities')?.api?.get?.(id);
+        if(entity?.type !== 'core:stroke' || typeof entity.setStrokeData !== 'function') return false;
+        const patch=JSON.parse(JSON.stringify({strokePoints:shape.strokePoints,strokeBreaks:shape.strokeBreaks || []}));
+        entity.setStrokeData(patch);
+        this.grid.modules.get('core.spaces')?.api?.commitEntityTransform?.(id, {propertyOverrides:patch});
+        return true;
+    }
+
+    applyDrawingEraseEdits(edits) {
+        if(this._destroyed || !Array.isArray(edits))return false;
+        const removed=[],before=[],after=[];
+        for(const edit of edits.slice(0,128)) {
+            const entity=this._getActiveEntity(edit.id);
+            if(entity?.type !== 'core:stroke' || entity.data?.parentDir)continue;
+            const shape={strokePoints:entity.data.strokePoints,strokeBreaks:entity.data.strokeBreaks || []};
+            if(JSON.stringify(shape)!==JSON.stringify(edit.before))continue;
+            if(!this._canLocally(edit.after ? 'entity:modify' : 'entity:delete',entity.data.owner,entity.data.mutationAccess))continue;
+            if(!edit.after)removed.push(this._serializeEntity(entity));
+            else if(this._applyStrokeShape(entity.id,edit.after)) {
+                before.push({id:entity.id,shape:JSON.parse(JSON.stringify(shape))});
+                after.push({id:entity.id,shape:{strokePoints:edit.after.strokePoints,strokeBreaks:edit.after.strokeBreaks || []}});
+            }
+        }
+        if(!removed.length && !before.length)return false;
+        const ids=removed.map(record=>record.id);
+        this._removeByIds(ids);
+        this.history.push({label:'erase drawings',
+            undo:async()=>{await this._respawnSnapshots(removed);for(const edit of before)this._applyStrokeShape(edit.id,edit.shape);},
+            redo:()=>{this._removeByIds(ids);for(const edit of after)this._applyStrokeShape(edit.id,edit.shape);}
+        });
+        return true;
+    }
+
     removeFileReferences(hashes, historyLabel = 'forget missing file') {
         const wanted = new Set((Array.isArray(hashes) ? hashes : [])
             .filter((hash) => typeof hash === 'string' && /^[a-f0-9]{64}$/.test(hash)));
@@ -1413,7 +1451,7 @@ export class WorldInteractions {
         entity.nameTag?.update?.(entity);
     }
 
-    _beginTransformEdit(targets) {
+    _beginTransformEdit(targets, { live = false } = {}) {
         const before = this._snapshotTransforms(targets);
         const entities = this.grid.modules.get('core.entities');
         for (const snapshot of before) {
@@ -1430,7 +1468,23 @@ export class WorldInteractions {
             this._applyPlainTransform(entity, snapshot);
             this._syncPreviewMesh(entity, snapshot);
         }
+        const preview = live && this.grid.modules.get('core.spaces')?.api?.beginTransformPreview?.(before.map(record=>record.id));
+        if (preview) {
+            this._transformPreviews ??= new WeakMap();
+            this._transformPreviews.set(before,preview);
+        }
         return before;
+    }
+
+    _previewTransformEdit(before) {
+        const token=this._transformPreviews?.get(before);
+        if (token) this.grid.modules.get('core.spaces')?.api?.updateTransformPreview?.(token);
+    }
+
+    _endTransformPreview(before) {
+        const token=this._transformPreviews?.get(before);
+        if (token) this.grid.modules.get('core.spaces')?.api?.endTransformPreview?.(token);
+        this._transformPreviews?.delete(before);
     }
 
     _releaseTransformEdit(entity) {
@@ -1531,7 +1585,10 @@ export class WorldInteractions {
             }
         }
         this._syncPropertiesTransformFields(live.map(({ entity }) => entity.id));
-        if (commit) this._commitTransformSnapshots(changed);
+        if (commit) {
+            this._commitTransformSnapshots(changed);
+            if (!keepSuspended) this._endTransformPreview(before);
+        }
         return after;
     }
 
@@ -1559,6 +1616,7 @@ export class WorldInteractions {
 
     _cancelTransformEdit(before) {
         this._applyTransformSnapshots(before, { commit: false });
+        this._endTransformPreview(before);
     }
 
     _recordTransformUndo(label, before, after) {
@@ -2797,7 +2855,8 @@ export class WorldInteractions {
         return await this.spawnEntityFromData(type, { position }, 'spawn');
     }
 
-    async spawnEntityFromData(type, data, historyLabel = 'spawn') {
+    async spawnEntityFromData(type, data, historyLabel = 'spawn', options = {}) {
+        if (options.signal?.aborted || options.isCurrent?.() === false) return null;
         if (!this._canLocally('entity:spawn')) {
             this.grid.modules.get('core.ui')?.api?.showNotification?.(
                 'You do not have permission to spawn entities here', 2500);
@@ -2814,10 +2873,14 @@ export class WorldInteractions {
         const entities = this.grid.modules.get('core.entities');
         if (!entities?.api?.spawn) return null;
 
-        const entity = await entities.api.spawn(type, data, { placement: true });
+        const entity = await entities.api.spawn(type, data, { placement: options.placement !== false });
 
         if (!entity) {
             this.grid.modules.get('core.ui')?.api?.showNotification?.(`Could not spawn ${type}`, 2500);
+            return null;
+        }
+        if (options.signal?.aborted || options.isCurrent?.() === false || !this._canLocally('entity:spawn')) {
+            entities.api.remove(entity.id, { reason: 'placement-cancelled' });
             return null;
         }
         this._pushSpawnUndo(historyLabel, [entity]);
@@ -3415,6 +3478,18 @@ export class WorldInteractions {
     }
 
     // --- Free transform: drag gizmos for move / rotate / per-axis scale ---
+    _configureFlatlandRotationMath(controls) {
+        const pointerMove = controls.pointerMove;
+        controls.pointerMove = function(pointer) {
+            // Three selects its planar-ring math only for an EXACTLY
+            // parallel eye/axis. The overhead camera quaternion leaves a
+            // ~2e-16 Z component, which otherwise selects perspective
+            // rotation speed tied to the 250-unit camera altitude.
+            if (this.mode === 'rotate' && this.axis === 'Y') this.eye.set(0, 1, 0);
+            return pointerMove.call(this, pointer);
+        };
+    }
+
     _configureFreeTransformControls(controls, {
         flatland = false,
         resizeOnly = false
@@ -3485,13 +3560,16 @@ export class WorldInteractions {
         const transformObject = flatlandAdapter?.proxy || entity.mesh;
 
         const controls = new TransformControls(activeCamera, scene.renderer.domElement);
+        if (flatlandAdapter) this._configureFlatlandRotationMath(controls);
         controls.setMode('scale');
         this._configureFreeTransformControls(controls, {
             flatland: !!flatlandAdapter,
             resizeOnly
         });
         controls.attach(transformObject);
-        scene.scene.add(controls);
+        const helper = controls.getHelper();
+        helper.traverse(node => { node.renderOrder = 1_000_000; });
+        scene.scene.add(helper);
 
         // Spatial mode drives the mesh directly. Flatland drives a presented
         // proxy and maps its canvas-aligned deltas back to canonical state.
@@ -3709,7 +3787,7 @@ export class WorldInteractions {
         entity._suspendAmbientMotion = false;
         hud?.el?.remove();
         controls.detach();
-        controls.removeFromParent();
+        controls.getHelper().removeFromParent();
         controls.dispose();
         flatlandAdapter?.proxy?.removeFromParent?.();
         const scene = this.grid.modules.get('core.scene');
@@ -7098,7 +7176,7 @@ export class WorldInteractions {
     _beginMove(entity) {
         this._cancelMove();
 
-        const undoBefore = this._beginTransformEdit([entity]);
+        const undoBefore = this._beginTransformEdit([entity], { live: true });
 
         this.moveState = {
             entity,
@@ -7136,6 +7214,7 @@ export class WorldInteractions {
             if (!point) return;
             entity.position.y = Math.max(0, grid(point.y));
         }
+        this._previewTransformEdit(this.moveState.undoBefore);
     }
 
     _onMoveClick(event) {
@@ -7271,7 +7350,7 @@ export class WorldInteractions {
             }
         }
 
-        const undoBefore = this._beginTransformEdit(group);
+        const undoBefore = this._beginTransformEdit(group, { live: true });
 
         // Anchor the drag to the point actually grabbed (raycast hit), not
         // the object's center, so the object doesn't jump under the cursor.
@@ -7363,6 +7442,7 @@ export class WorldInteractions {
         if (drag.rotating) {
             // Rotate while the cursor stays put (lastX/lastY frozen).
             this._rotateEntities(drag.members.map(m => m.entity), event.movementX, event.movementY, event.altKey);
+            this._previewTransformEdit(drag.undoBefore);
             return;
         }
 
@@ -7451,6 +7531,7 @@ export class WorldInteractions {
             if (member.entity.position.y < 0) member.entity.position.y = 0;
         }
 
+        this._previewTransformEdit(drag.undoBefore);
         this._updateDropTargetHighlight();
         this._updateDomDropHover();
     }
@@ -7498,31 +7579,35 @@ export class WorldInteractions {
         window.addEventListener('click', suppress, { capture: true, once: true });
         setTimeout(() => window.removeEventListener('click', suppress, true), 0);
 
-        // Fold attached objects' desired world poses into component-local
-        // fields before any DOM/folder drop serializes or removes them.
-        const after = this._finishTransformEdit(undoBefore, { commit: false });
+        try {
+            // Fold attached objects' desired world poses into component-local
+            // fields before any DOM/folder drop serializes or removes them.
+            const after = this._finishTransformEdit(undoBefore, { commit: false });
 
-        // Released over a DOM drop target (e.g. an inventory window)?
-        // A listener that consumes the event takes the dragged entities.
-        if (await this._handleDomDrop(event, members, duplicated, undoBefore)) return;
+            // Released over a DOM drop target (e.g. an inventory window)?
+            // A listener that consumes the event takes the dragged entities.
+            if (await this._handleDomDrop(event, members, duplicated, undoBefore)) return;
 
-        // Files/folders released over a folder move into it; folder
-        // children released elsewhere move out. Members consumed by a
-        // folder are gone afterwards — commit only the survivors.
-        await this._handleFolderDrop(grabbed, members);
+            // Files/folders released over a folder move into it; folder
+            // children released elsewhere move out. Members consumed by a
+            // folder are gone afterwards — commit only the survivors.
+            await this._handleFolderDrop(grabbed, members);
 
-        const entities = this.grid.modules.get('core.entities');
-        const survivors = members.filter((m) => entities?.api?.get?.(m.entity.id));
-        const survivorIds = new Set(survivors.map((member) => member.entity.id));
-        const survivorBefore = undoBefore.filter((snapshot) => survivorIds.has(snapshot.id));
-        const survivorAfter = after.filter((snapshot) => survivorIds.has(snapshot.id));
-        this._commitTransformSnapshots(survivorAfter.filter((snapshot, index) =>
-            JSON.stringify(snapshot) !== JSON.stringify(survivorBefore[index])));
+            const entities = this.grid.modules.get('core.entities');
+            const survivors = members.filter((m) => entities?.api?.get?.(m.entity.id));
+            const survivorIds = new Set(survivors.map((member) => member.entity.id));
+            const survivorBefore = undoBefore.filter((snapshot) => survivorIds.has(snapshot.id));
+            const survivorAfter = after.filter((snapshot) => survivorIds.has(snapshot.id));
+            this._commitTransformSnapshots(survivorAfter.filter((snapshot, index) =>
+                JSON.stringify(snapshot) !== JSON.stringify(survivorBefore[index])));
 
-        if (duplicated) {
-            if (survivors.length) this._pushSpawnUndo('duplicate', survivors.map(m => m.entity));
-        } else {
-            this._recordTransformUndo('move', survivorBefore, survivorAfter);
+            if (duplicated) {
+                if (survivors.length) this._pushSpawnUndo('duplicate', survivors.map(m => m.entity));
+            } else {
+                this._recordTransformUndo('move', survivorBefore, survivorAfter);
+            }
+        } finally {
+            this._endTransformPreview(undoBefore);
         }
     }
 
@@ -8012,7 +8097,12 @@ export class WorldInteractions {
     // remaps horizontal movement to roll (the otherwise unreachable axis).
     _rotateEntities(entityList, movementX, movementY, alt = false) {
         const speed = 0.01; // rad/px
+        const flatland = this.grid.modules.get('core.scene')?.api?.isFlatlandPresentationActive?.() === true;
         for (const entity of entityList) {
+            if (flatland) {
+                this._rotateFlatlandEntity(entity, (movementX || 0) * speed);
+                continue;
+            }
             if (alt) {
                 entity.rotation.z += (movementX || 0) * speed;
             } else {
@@ -8020,6 +8110,13 @@ export class WorldInteractions {
             }
             entity.rotation.x += (movementY || 0) * speed;
         }
+    }
+
+    _rotateFlatlandEntity(entity, angle, start = entity.rotation) {
+        const quaternion = new THREE.Quaternion().setFromEuler(start);
+        quaternion.premultiply(new THREE.Quaternion().setFromAxisAngle(
+            new THREE.Vector3(0, 1, 0), angle));
+        entity.rotation.setFromQuaternion(quaternion, entity.rotation.order);
     }
 
     // --- Rotate mode (context menu): mouse rotates, click locks in ---
@@ -8034,6 +8131,8 @@ export class WorldInteractions {
             // Unsnapped accumulator: Shift quantizes the displayed rotation
             // to 15° steps without freezing the mouse input.
             raw: entity.rotation.clone(),
+            flatland: this.grid.modules.get('core.scene')?.api?.isFlatlandPresentationActive?.() === true,
+            planarAngle: 0,
             undoBefore
         };
 
@@ -8041,13 +8140,25 @@ export class WorldInteractions {
         window.addEventListener('mousedown', this._onRotateMouseDown, true);
         window.addEventListener('keydown', this._onRotateKeyDown, true);
 
-        this._showModeChip('Rotating — hold Alt for roll, Shift to snap · click to lock in · Esc to cancel');
+        this._showModeChip(this.rotateState.flatland
+            ? 'Rotating in Flatland — move horizontally, Shift to snap · click to lock in · Esc to cancel'
+            : 'Rotating — hold Alt for roll, Shift to snap · click to lock in · Esc to cancel');
     }
 
     _onRotateMouseMove(event) {
         if (!this.rotateState) return;
         const { entity, raw } = this.rotateState;
         const speed = 0.01; // rad/px
+
+        if (this.rotateState.flatland) {
+            this.rotateState.planarAngle += (event.movementX || 0) * speed;
+            const step = THREE.MathUtils.degToRad(SNAP_ROTATION);
+            const angle = event.shiftKey
+                ? Math.round(this.rotateState.planarAngle / step) * step
+                : this.rotateState.planarAngle;
+            this._rotateFlatlandEntity(entity, angle, this.rotateState.originalRotation);
+            return;
+        }
 
         if (event.altKey) {
             raw.z += (event.movementX || 0) * speed;

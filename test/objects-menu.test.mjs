@@ -3985,7 +3985,7 @@ test('Objects window separates the hierarchy and spawn library into accessible t
 
     const tabs = root.querySelectorAll('.objects-menu-tab');
     const panels = root.querySelectorAll('.objects-menu-panel');
-    assert.deepEqual(tabs.map((tab) => tab.textContent), ['Objects', 'Library']);
+    assert.deepEqual(tabs.map((tab) => tab.textContent), ['Objects', 'Library', 'Annotations']);
     assert.equal(tabs[0].getAttribute('role'), 'tab');
     assert.equal(tabs[0].getAttribute('aria-selected'), 'true');
     assert.equal(tabs[1].getAttribute('aria-selected'), 'false');
@@ -8951,4 +8951,62 @@ test('torus authored dimensions produce thin geometry', async () => {
     assert.equal(entity.mesh.geometry.parameters.tube, .025);
     assert.equal(entity.data.torusRadius, 1.5);
     entity.mesh.geometry.dispose(); entity.mesh.material.dispose();
+});
+
+test('Annotations tab lists saved drawings and opens Pointer Tools inside existing Objects flow', (t) => {
+    const entities = [makeEntity('cube', 'core:cube', { name: 'Cube' }), makeEntity('ink', 'core:stroke', { name: 'Drawing' })];
+    const harness = createHarness(t, { entities, activeIds: entities.map((entity) => entity.id) });
+    let opened = 0;
+    harness.menu.grid.modules.get('core.ui').api.openPointerTools = () => opened++;
+    const root = harness.menu._buildOptions().content;
+    harness.document.body.appendChild(root);
+    const tabs = root.querySelectorAll('.objects-menu-tab');
+    tabs[2].dispatch('click');
+    assert.equal(root._objectsMenuState.activeTab, 'annotations');
+    assert.equal(root.querySelector('.objects-menu-objects-panel').hidden, false);
+    assert.deepEqual(root.querySelectorAll('.objects-menu-row').map((row) => row.dataset.entityId), ['ink']);
+    const button = root.querySelectorAll('button').find((button) => button.textContent === 'Pointer Tools');
+    button.dispatch('click');
+    assert.equal(opened, 1);
+    tabs[0].dispatch('click');
+    assert.deepEqual(root.querySelectorAll('.objects-menu-row').map((row) => row.dataset.entityId), ['cube', 'ink']);
+    tabs[0].dispatch('keydown', { key: 'ArrowLeft' });
+    assert.equal(root._objectsMenuState.activeTab, 'annotations');
+    assert.equal(harness.document.activeElement, tabs[2]);
+});
+
+test('Flatland rotate mode changes only the canvas angle and snaps the delta', () => {
+    const interactions = Object.create(WorldInteractions.prototype);
+    const entity = {rotation:new THREE.Euler(.2,.3,-.4)};
+    const initial=entity.rotation.clone();
+    interactions.rotateState={entity,raw:initial.clone(),originalRotation:initial,flatland:true,planarAngle:0};
+    interactions._onRotateMouseMove({movementX:20,movementY:70,altKey:true,shiftKey:false});
+    const expected=new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0,1,0),.2)
+        .multiply(new THREE.Quaternion().setFromEuler(initial));
+    assert.ok(1-Math.abs(new THREE.Quaternion().setFromEuler(entity.rotation).dot(expected))<1e-12);
+    interactions._onRotateMouseMove({movementX:0,movementY:70,altKey:false,shiftKey:true});
+    expected.setFromAxisAngle(new THREE.Vector3(0,1,0),Math.PI/12)
+        .multiply(new THREE.Quaternion().setFromEuler(initial));
+    assert.ok(1-Math.abs(new THREE.Quaternion().setFromEuler(entity.rotation).dot(expected))<1e-12);
+    assert.deepEqual(initial.toArray(),[.2,.3,-.4,'XYZ']);
+});
+
+test('Flatland rotation ring follows the dragged angle despite near-parallel camera roundoff', async () => {
+    const {TransformControls} = await import('three/examples/jsm/controls/TransformControls.js');
+    const camera = new THREE.OrthographicCamera(-5,5,5,-5,.1,25000);
+    camera.position.set(0,250,0);camera.up.set(0,0,-1);camera.lookAt(0,0,0);camera.updateMatrixWorld(true);
+    const world = new THREE.Scene(), proxy=new THREE.Object3D();world.add(proxy);
+    const controls=new TransformControls(camera);
+    controls.attach(proxy);controls.setMode('rotate');controls.setSpace('world');world.add(controls.getHelper());
+    const interactions=Object.create(WorldInteractions.prototype);
+    interactions._configureFlatlandRotationMath(controls);
+    world.updateMatrixWorld(true);
+    assert.ok(Math.abs(controls.eye.z)>0 && Math.abs(controls.eye.z)<1e-12, 'fixture exposes actual quaternion roundoff');
+    const pointer=(x,z,button)=>{const p=new THREE.Vector3(x,0,z).project(camera);return{x:p.x,y:p.y,button}};
+    controls.axis='Y';controls.pointerDown(pointer(0,1.5,0));
+    controls.pointerMove(pointer(1.5*Math.sin(.6),1.5*Math.cos(.6),-1));
+    assert.ok(Math.abs(controls.rotationAngle-.6)<1e-10);
+    assert.ok(1-Math.abs(proxy.quaternion.dot(new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0,1,0),.6)))<1e-12);
+    controls.pointerUp({button:0});
+    controls.getHelper().removeFromParent();
 });

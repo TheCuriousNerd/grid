@@ -708,7 +708,7 @@ const BUILT_IN_HELP_PAGES = [
                     Camera section for choosing and locally testing a camera.
                     The round microphone button above the chat bubble does the same voice job on
                     screen, and right-clicking it switches modes or hides it.
-                    <strong>UI</strong> groups interface preferences, Circle Buttons, and Panels.
+                    <strong>UI</strong> groups General, Buttons, and Panels. General’s Reset All restores UI preferences and widget placement, grouping, and visibility to defaults.
                     <strong>Module Settings</strong> collects the settings installed modules contribute.</li>
                 <li><strong>Modules</strong> — inspect live module state; enable, disable, reload, install, or
                     uninstall external modules. A module can hook its own entry points onto its row: the
