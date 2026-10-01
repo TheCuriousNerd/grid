@@ -5225,6 +5225,43 @@ test('Cyberdeck defaults to a useful content workspace while keeping compact min
         'new decks remember the Updates maintenance sub-tab by default');
 });
 
+test('Module Hub uses themed tabs with Installed / Runtime first and selected by default', (t) => {
+    const harness = createHarness(t);
+    harness.cyberdeck._render = () => {};
+    const root = harness.cyberdeck._buildOptions({ user: 'me', tab: 'modules' }).content;
+    assert.equal(root._cyb.moduleView, 'installed');
+    let browsed = 0;
+    harness.cyberdeck._moduleHub.render = (pane) => {
+        browsed++;
+        const catalog = harness.document.createElement('div');
+        catalog.textContent = 'catalog content';
+        pane.appendChild(catalog);
+    };
+    harness.cyberdeck._render = () => {
+        root.innerHTML = '';
+        const pane = harness.document.createElement('div');
+        root.appendChild(pane);
+        harness.cyberdeck._renderModulesPane(pane);
+    };
+    harness.cyberdeck._render(root);
+    let tabs = root.querySelectorAll('.cyb-subtab');
+    assert.deepEqual(tabs.map((tab) => tab.textContent), ['Installed / Runtime', 'Browse']);
+    assert.equal(root.querySelector('.cyb-subtabs').getAttribute('role'), 'tablist');
+    assert.equal(tabs[0].getAttribute('role'), 'tab');
+    assert.equal(tabs[0].getAttribute('aria-selected'), 'true');
+    assert.equal(tabs[0].classList.contains('active'), true);
+    assert.equal(browsed, 0, 'opening Modules does not switch to the catalog');
+    assert.ok(root.querySelector('.cyb-mod-toolbar'), 'installed import controls remain');
+    tabs[1].dispatch('click');
+    tabs = root.querySelectorAll('.cyb-subtab');
+    assert.equal(root._cyb.moduleView, 'browse');
+    assert.equal(tabs[1].getAttribute('aria-selected'), 'true');
+    assert.equal(browsed, 1);
+    tabs[0].dispatch('click');
+    assert.equal(root._cyb.moduleView, 'installed');
+    assert.ok(root.querySelector('.cyb-mod-toolbar'), 'installed controls return');
+});
+
 test('Reopening the deck restores it when it sits minimized in the dock', (t) => {
     const previousMouseEvent = globalThis.MouseEvent;
     if (previousMouseEvent === undefined) {
