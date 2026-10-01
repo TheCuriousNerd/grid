@@ -510,6 +510,13 @@ silently change semantics. Per-instance, per-type, per-space, and global CPU,
 declared or runtime-reported GPU-unit, scheduled-event, and queue budgets bound
 scheduled work.
 
+Core parent attachments must update their structural poses every frame, so they
+are exempt from CPU deferral and CPU strikes. Their measured CPU time remains in
+profiler timings and instance usage, but does not consume the shared type, space,
+or global CPU pools: those pools budget work the scheduler can defer. This keeps
+required transforms from starving later sky, render, and event updates. GPU,
+event, and queue limits still apply.
+
 Only the **per-instance** budget measures a task's own appetite. Type, space and
 global are pools shared with every other component in the scene, and being
 refused a share of one says nothing about the task that was refused, so the two
