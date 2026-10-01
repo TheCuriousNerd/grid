@@ -138,9 +138,8 @@ test('space property deltas apply validated section cuts to live strokes and sav
 });
 
 test('point-budget protection preserves untouched sections and still permits whole-stroke removal', () => {
-    const data={...ink(),strokePoints:Array.from({length:1024},(_,i)=>[i<512?-1:1,0,0])};
-    // Every duplicate survives independently until normalized fragments merge;
-    // use a weaving line to create more cut boundaries than the source budget.
+    const data=ink();
+    // Use a weaving line to create more cut boundaries than the source budget.
     data.strokePoints=Array.from({length:1024},(_,i)=>[i%2?-1:1,i/100000,0]);
     assert.equal(cutStroke(data,identity,origin,0.1),undefined);
     assert.equal(cutStroke(data,identity,origin,0.1,true),null);
