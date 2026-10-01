@@ -4429,7 +4429,8 @@ export default {
         // TouchControls synthesizes mouse events for its existing edit route;
         // mouse-button assignments must leave that route intact.
         if (event.isTrusted !== false && event.sourceCapabilities?.firesTouchEvents !== true
-            && this.grid.modules.get?.('core.ui')?.api?.isPointerToolAssigned?.(event.button)) {
+            && this.grid.modules.get?.('core.ui')?.api?.isPointerToolAssigned?.(event.button)
+            && !(event.button === 2 && this.grid.modules.get?.('core.ui')?.api?.isRightDragCameraEnabled?.() === true)) {
             event.preventDefault();
             event.stopPropagation();
             return;
@@ -4439,6 +4440,10 @@ export default {
         // dragged in between (camera look).
         if (event.button === 2) {
             this.rightDown = { travel: 0, moved: false };
+            if (this.grid.modules.get?.('core.ui')?.api?.isRightDragCameraEnabled?.() === false) {
+                event.preventDefault();
+                event.stopPropagation(); // Do not arm InputController's camera delta collector.
+            }
             return;
         }
 
@@ -4631,7 +4636,7 @@ export default {
         rd.travel += Math.hypot(event.movementX || 0, event.movementY || 0);
         if (rd.travel > 5) {
             rd.moved = true;
-            if (this.viewMode === 'flatland') return;
+            if (this.viewMode === 'flatland' || this.grid.modules.get?.('core.ui')?.api?.isRightDragCameraEnabled?.() === false) return;
             // Lock the pointer for the rest of the drag so the camera can
             // turn indefinitely without the cursor hitting the screen edge.
             // Pointer lock can be denied; camera look still works unlocked.
@@ -4657,6 +4662,7 @@ export default {
         // is engaged there's no cursor to use a menu with, so skip it.
         if (moved || this.freeLookActive || event.target !== this.renderer.domElement) return;
 
+        if (this.grid.modules.get?.('core.ui')?.api?.isPointerToolAssigned?.(2)) return;
         this.onCanvasRightClick(event);
     },
 

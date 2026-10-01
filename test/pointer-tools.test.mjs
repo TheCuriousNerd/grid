@@ -13,7 +13,7 @@ const drawing = () => ({
 });
 
 test('assignments are independent and recover corrupt preferences within bounds', () => {
-    assert.deepEqual(normalizePointerTools(), { left: 'default', right: 'default', width: 0.04, distance: 3, color: '#ffcc00' });
+    assert.deepEqual(normalizePointerTools(), { left: 'default', right: 'default', rightDragCamera: true, width: 0.04, distance: 3, color: '#ffcc00' });
     const tools = new PointerTools({ modules: {} }, {}, {});
     tools.preferences = normalizePointerTools({ right: 'draw', width: -3, distance: Infinity, color: '<bad>' });
     assert.equal(tools.isAssigned(0), false);
@@ -219,4 +219,56 @@ test('Draw defers completion presses to active editing modes without cancelling 
     h.tools.interactions._gizmoBusy = () => false;
     assert.equal(h.tools.begin(h.event()), true, 'drawing resumes after the edit completes');
     assert.ok(h.tools.session);
+});
+
+test('right Draw selection turns camera drag off; manual override survives restoration and reselection turns it off again', (t) => {
+    const h = harness(t);
+    let stored;
+    h.tools.grid.storage.set = (key, value) => { stored = JSON.parse(JSON.stringify(value)); };
+    h.tools.selectTool('right', 'draw');
+    assert.equal(h.tools.preferences.rightDragCamera, false);
+    assert.equal(h.tools.begin(h.event({ button: 2, buttons: 2 })), true);
+    h.tools.cancel();
+    h.tools.setPreferences({ rightDragCamera: true });
+    assert.equal(h.tools.preferences.right, 'draw');
+    assert.equal(h.tools.begin(h.event({ button: 2, buttons: 2 })), false);
+    assert.equal(h.tools.session, null);
+    const restored = new PointerTools(h.tools.grid, {}, {});
+    restored.preferences = normalizePointerTools(stored);
+    assert.equal(restored.isRightDragCameraEnabled(), true);
+    assert.equal(restored.isAssigned(2), true);
+    h.tools.selectTool('left', 'draw');
+    assert.equal(h.tools.preferences.rightDragCamera, true);
+    h.tools.selectTool('right', 'draw');
+    assert.equal(h.tools.preferences.rightDragCamera, false);
+    assert.equal(normalizePointerTools({ right: 'draw' }).rightDragCamera, false);
+});
+
+test('camera override routes right drag to camera without drawing or context menu; off preserves ordinary context clicks', (t) => {
+    const oldDocument = globalThis.document;
+    globalThis.document = { pointerLockElement: null };
+    t.after(() => { globalThis.document = oldDocument; });
+    let locks = 0, menus = 0, stopped = 0;
+    const canvas = { requestPointerLock() { locks++; } };
+    let cameraEnabled = true, drawAssigned = true;
+    const scene = { renderer: { domElement: canvas }, grid: { modules: { get: () => ({ api: {
+        isPointerToolAssigned: () => drawAssigned, isRightDragCameraEnabled: () => cameraEnabled
+    } }) } }, rightDown: null, onCanvasRightClick() { menus++; } };
+    const event = { target: canvas, button: 2, preventDefault() {}, stopPropagation() { stopped++; }, movementX: 10, movementY: 0 };
+    SceneModule.onCanvasMouseDown.call(scene, event);
+    assert.equal(stopped, 0);
+    SceneModule.onWindowMouseMove.call(scene, event);
+    assert.equal(locks, 1);
+    SceneModule.onWindowMouseUp.call(scene, event);
+    assert.equal(menus, 0);
+    cameraEnabled = false; drawAssigned = false;
+    SceneModule.onCanvasMouseDown.call(scene, event);
+    assert.equal(stopped, 1);
+    SceneModule.onWindowMouseUp.call(scene, event);
+    assert.equal(menus, 1);
+    SceneModule.onCanvasMouseDown.call(scene, event);
+    SceneModule.onWindowMouseMove.call(scene, event);
+    assert.equal(locks, 1);
+    SceneModule.onWindowMouseUp.call(scene, event);
+    assert.equal(menus, 1);
 });
