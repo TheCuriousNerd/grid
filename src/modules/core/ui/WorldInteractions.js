@@ -1180,13 +1180,38 @@ export class WorldInteractions {
         ) === true;
     }
 
-    eraseDrawingEntities(ids) {
-        if (this._destroyed || !Array.isArray(ids)) return false;
-        const targets = [...new Set(ids)].slice(0, 128).map(id => this._getActiveEntity(id))
-            .filter(entity => entity?.type === 'core:stroke');
-        // The normal delete transaction rechecks per-object permissions and
-        // commits one undo entry for the whole eraser gesture.
-        return this._deleteEntities(targets, 'erase drawings');
+    _applyStrokeShape(id, shape) {
+        const entity=this.grid.modules.get('core.entities')?.api?.get?.(id);
+        if(entity?.type !== 'core:stroke' || typeof entity.setStrokeData !== 'function') return false;
+        const patch=JSON.parse(JSON.stringify({strokePoints:shape.strokePoints,strokeBreaks:shape.strokeBreaks || []}));
+        entity.setStrokeData(patch);
+        this.grid.modules.get('core.spaces')?.api?.commitEntityTransform?.(id, {propertyOverrides:patch});
+        return true;
+    }
+
+    applyDrawingEraseEdits(edits) {
+        if(this._destroyed || !Array.isArray(edits))return false;
+        const removed=[],before=[],after=[];
+        for(const edit of edits.slice(0,128)) {
+            const entity=this._getActiveEntity(edit.id);
+            if(entity?.type !== 'core:stroke' || entity.data?.parentDir)continue;
+            const shape={strokePoints:entity.data.strokePoints,strokeBreaks:entity.data.strokeBreaks || []};
+            if(JSON.stringify(shape)!==JSON.stringify(edit.before))continue;
+            if(!this._canLocally(edit.after ? 'entity:modify' : 'entity:delete',entity.data.owner,entity.data.mutationAccess))continue;
+            if(!edit.after)removed.push(this._serializeEntity(entity));
+            else if(this._applyStrokeShape(entity.id,edit.after)) {
+                before.push({id:entity.id,shape:JSON.parse(JSON.stringify(shape))});
+                after.push({id:entity.id,shape:{strokePoints:edit.after.strokePoints,strokeBreaks:edit.after.strokeBreaks || []}});
+            }
+        }
+        if(!removed.length && !before.length)return false;
+        const ids=removed.map(record=>record.id);
+        this._removeByIds(ids);
+        this.history.push({label:'erase drawings',
+            undo:async()=>{await this._respawnSnapshots(removed);for(const edit of before)this._applyStrokeShape(edit.id,edit.shape);},
+            redo:()=>{this._removeByIds(ids);for(const edit of after)this._applyStrokeShape(edit.id,edit.shape);}
+        });
+        return true;
     }
 
     removeFileReferences(hashes, historyLabel = 'forget missing file') {

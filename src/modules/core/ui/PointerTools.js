@@ -1,5 +1,6 @@
 import * as THREE from 'three';
 import { createGridIcon } from './icons/GridIcon.js';
+import { cutStroke } from './StrokeErase.js';
 import { buildDrawingTools, refreshDrawingTools } from './DrawingToolsPanel.js';
 import { createStrokeGeometry, MAX_STROKE_POINTS } from '../entities/default/StrokeEntity.js';
 
@@ -21,6 +22,9 @@ export function normalizePointerTools(value = {}) {
         drawingTool: value.drawingTool === 'erase' ? 'erase' : 'brush',
         rightDragCamera: typeof value.rightDragCamera === 'boolean' ? value.rightDragCamera : value.right !== 'draw',
         width: bounded(value.width, 0.04, 0.005, 2),
+        thickness: bounded(value.thickness, 0.01, 0, 2),
+        eraserMode: value.eraserMode === 'whole' ? 'whole' : 'sections',
+        eraserSize: bounded(value.eraserSize, 0.2, 0.01, 2),
         distance: bounded(value.distance, 3, 0.2, 100),
         color: /^#[0-9a-f]{6}$/i.test(value.color) ? value.color : '#ffcc00'
     };
@@ -290,7 +294,7 @@ export class PointerTools {
         const session = {
             button: event.button, pointerId: event.pointerId, canvas: scene.renderer.domElement,
             camera, plane: new THREE.Plane().setFromNormalAndCoplanarPoint(normal, origin),
-            normal, points: [], eraseTargets:new Set(), preferences: { ...this.preferences }, preview: null, scene: scene.scene, dirty: true
+            normal, points: [], eraseEdits:new Map(), preferences: { ...this.preferences }, preview: null, scene: scene.scene, dirty: true
         };
         this.session = session;
         document.activeElement?.blur?.();
@@ -339,34 +343,62 @@ export class PointerTools {
 
     sampleEvent(event) {
         const samples = event.getCoalescedEvents?.() || [];
-        for (const sample of samples.slice(-MAX_STROKE_POINTS)) this.sample(sample);
+        for (const sample of samples.slice(-(this.session?.preferences.drawingTool === 'erase' ? 32 : MAX_STROKE_POINTS))) this.sample(sample);
         this.sample(event);
     }
 
     sampleErase(event) {
-        const s = this.session;
-        const api = this.grid.modules.get('core.entities')?.api;
-        if (!s || !api?.getAll) return;
-        const rect = s.canvas.getBoundingClientRect();
-        const start = s.eraseCursor || {x:event.clientX, y:event.clientY};
-        const steps = Math.min(128, Math.max(1, Math.ceil(Math.hypot(event.clientX-start.x, event.clientY-start.y)/8)));
-        const entities = Array.from(api.getAll()).filter(entity => entity.mesh);
-        const byMesh = new Map(entities.map(entity => [entity.mesh, entity]));
-        const meshes = entities.map(entity => entity.mesh);
-        const raycaster = new THREE.Raycaster();
-        raycaster.layers.mask = s.camera.layers.mask;
-        for (const mesh of meshes) mesh.updateWorldMatrix?.(true, true);
-        for (let i=1;i<=steps && s.eraseTargets.size<128;i++) {
-            const x=start.x+(event.clientX-start.x)*i/steps, y=start.y+(event.clientY-start.y)*i/steps;
-            if (document.elementFromPoint(x,y)!==s.canvas) continue;
-            raycaster.setFromCamera(new THREE.Vector2((x-rect.left)/rect.width*2-1, -(y-rect.top)/rect.height*2+1), s.camera);
-            const hit = raycaster.intersectObjects(meshes, true).find(hit => {
-                for (let object=hit.object;object;object=object.parent) if (object.visible === false) return false;
-                return true;
+        const s=this.session, api=this.grid.modules.get('core.entities')?.api;
+        if(!s || !api?.getAll)return;
+        const rect=s.canvas.getBoundingClientRect();
+        const start=s.eraseCursor || {x:event.clientX,y:event.clientY};
+        const steps=Math.min(128,Math.max(1,Math.ceil(Math.hypot(event.clientX-start.x,event.clientY-start.y)/6)));
+        const entities=Array.from(api.getAll()).filter(entity=>entity.mesh);
+        const meshEntities=new Map(entities.map(entity=>[entity.mesh,entity]));
+        const meshes=[...meshEntities.keys()];
+        for(const mesh of meshes)mesh.updateWorldMatrix?.(true,true);
+        const raycaster=new THREE.Raycaster();
+        raycaster.layers.mask=s.camera.layers.mask;
+        const active=this.interactions._activeEntityIds();
+        for(let i=1;i<=steps;i++) {
+            const x=start.x+(event.clientX-start.x)*i/steps,y=start.y+(event.clientY-start.y)*i/steps;
+            if(document.elementFromPoint(x,y)!==s.canvas)continue;
+            raycaster.setFromCamera(new THREE.Vector2((x-rect.left)/rect.width*2-1,-(y-rect.top)/rect.height*2+1),s.camera);
+            // Ordinary visible objects occlude the eraser. Drawings do not:
+            // the eraser radius should affect every eligible stroke in its path.
+            const blocker=raycaster.intersectObjects(meshes,true).find(hit=>{
+                let object=hit.object;
+                for(let parent=object;parent;parent=parent.parent)if(parent.visible===false)return false;
+                while(object && !meshEntities.has(object))object=object.parent;
+                return meshEntities.get(object)?.type !== 'core:stroke';
             });
-            let object=hit?.object, entity;
-            while(object && !entity) { entity=byMesh.get(object);object=object.parent; }
-            if (entity?.type === 'core:stroke') s.eraseTargets.add(entity.id);
+            for(const entity of entities) {
+                if(entity.type!=='core:stroke' || !active.has(entity.id) || entity.data.parentDir)continue;
+                const existing=s.eraseEdits.get(entity.id);
+                if(existing?.after===null || (!existing && s.eraseEdits.size>=128))continue;
+                if(!existing && entity.mesh.visible===false)continue;
+                if(Math.abs(entity.mesh.matrixWorld.determinant())<1e-12)continue;
+                const permission=s.preferences.eraserMode==='whole'?'entity:delete':'entity:modify';
+                if(!this.interactions._canLocally(permission,entity.data.owner,entity.data.mutationAccess))continue;
+                const data=existing?.after || entity.data;
+                const normal=new THREE.Vector3(...data.strokeNormal).applyNormalMatrix(new THREE.Matrix3().getNormalMatrix(entity.mesh.matrixWorld));
+                const origin=new THREE.Vector3(...data.strokePoints[0]).applyMatrix4(entity.mesh.matrixWorld);
+                const point=raycaster.ray.intersectPlane(new THREE.Plane().setFromNormalAndCoplanarPoint(normal,origin),new THREE.Vector3());
+                if(!point || blocker && raycaster.ray.origin.distanceTo(point)>blocker.distance+s.preferences.eraserSize/2)continue;
+                const cut=cutStroke(data,entity.mesh.matrixWorld,point,s.preferences.eraserSize/2,s.preferences.eraserMode==='whole');
+                if(cut===undefined)continue;
+                const after=s.preferences.eraserMode==='whole'?null:cut;
+                if(!after && !this.interactions._canLocally('entity:delete',entity.data.owner,entity.data.mutationAccess))continue;
+                const edit=existing || {entity,id:entity.id,before:JSON.parse(JSON.stringify({strokePoints:entity.data.strokePoints,strokeBreaks:entity.data.strokeBreaks || []})),
+                    originalGeometry:entity.mesh.geometry,originalVisible:entity.mesh.visible};
+                if(edit.previewGeometry)edit.previewGeometry.dispose();
+                edit.after=after;
+                if(after) {
+                    edit.previewGeometry=createStrokeGeometry(after);
+                    entity.mesh.geometry=edit.previewGeometry;
+                } else entity.mesh.visible=false;
+                s.eraseEdits.set(entity.id,edit);
+            }
         }
         s.eraseCursor={x:event.clientX,y:event.clientY};
     }
@@ -379,7 +411,7 @@ export class PointerTools {
             scale: { x: 1, y: 1, z: 1 },
             name: 'Drawing', annotationKind: 'drawing',
             strokePoints: s.points.map((p) => p.clone().sub(origin).toArray()),
-            strokeNormal: s.normal.toArray(), strokeWidth: s.preferences.width, color: s.preferences.color
+            strokeNormal: s.normal.toArray(), strokeWidth: s.preferences.width, strokeThickness:s.preferences.thickness, color: s.preferences.color
         };
     }
 
@@ -405,9 +437,9 @@ export class PointerTools {
         if (document.elementFromPoint(event.clientX, event.clientY) !== s.canvas) { this.cancel(); return; }
         this.sampleEvent(event);
         if (s.preferences.drawingTool === 'erase') {
-            const ids=[...s.eraseTargets];
+            const edits=[...s.eraseEdits.values()].map(({id,before,after})=>({id,before,after}));
             this.clearPreview();
-            this.interactions.eraseDrawingEntities(ids);
+            this.interactions.applyDrawingEraseEdits(edits);
             return;
         }
         const data = this.strokeData(s);
@@ -427,6 +459,20 @@ export class PointerTools {
         const s = this.session;
         this.session = null;
         if (!s) return;
+        for(const edit of s.eraseEdits.values()) {
+            const entity=this.grid.modules.get('core.entities')?.api?.get?.(edit.id);
+            if(entity === edit.entity) {
+                const live={strokePoints:entity.data.strokePoints,strokeBreaks:entity.data.strokeBreaks || []};
+                const ownsGeometry=entity.mesh.geometry===edit.previewGeometry || entity.mesh.geometry===edit.originalGeometry;
+                if(ownsGeometry) {
+                    entity.mesh.geometry=JSON.stringify(live)===JSON.stringify(edit.before)
+                        ? edit.originalGeometry : createStrokeGeometry(entity.data);
+                }
+                entity.mesh.visible=edit.originalVisible && entity.data.visible !== false;
+                if(entity.mesh.geometry!==edit.originalGeometry)edit.originalGeometry.dispose();
+            } else edit.originalGeometry.dispose();
+            edit.previewGeometry?.dispose();
+        }
         s.preview?.removeFromParent();
         s.preview?.geometry.dispose();
         s.preview?.material.dispose();

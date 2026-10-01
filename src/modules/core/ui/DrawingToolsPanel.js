@@ -1,4 +1,4 @@
-const BRUSH_DEFAULTS = Object.freeze({ width:0.04, distance:3, color:'#ffcc00' });
+const BRUSH_DEFAULTS = Object.freeze({ width:0.04, thickness:0.01, distance:3, color:'#ffcc00' });
 const SVG_NS = 'http://www.w3.org/2000/svg';
 
 function element(tag, text = '', className = '') {
@@ -27,7 +27,10 @@ export function buildDrawingTools(tools) {
         .grid-drawing-tools .drawing-flatland { margin-left:auto;display:flex;align-items:center;gap:8px;cursor:pointer; }
         .grid-drawing-tools input[type="checkbox"] { width:16px;height:16px;accent-color:#818cf8; }
         .grid-drawing-tools .drawing-brush-controls { display:grid;gap:16px; }
-        .grid-drawing-tools[data-drawing-mode="erase"] .drawing-brush-controls { display:none; }
+        .grid-drawing-tools .drawing-erase-controls { display:grid;gap:16px; }
+        .grid-drawing-tools[data-drawing-mode="erase"] .drawing-brush-controls,
+        .grid-drawing-tools[data-drawing-mode="brush"] .drawing-erase-controls { display:none; }
+        .grid-drawing-tools .drawing-erase-modes { display:flex;gap:8px; }
         .grid-drawing-tools input[type="color"] { cursor:pointer;padding:3px; }
         .grid-drawing-tools .drawing-reset { display:flex;align-items:center;justify-content:center;gap:7px;min-height:34px;border:1px solid #343849;border-radius:6px;background:transparent;color:#94a3b8;cursor:pointer; }
         @media(max-width:520px) { .grid-drawing-tools .drawing-field { grid-template-columns:80px minmax(40px,1fr) 65px;gap:6px; } }
@@ -40,7 +43,7 @@ export function buildDrawingTools(tools) {
         const button=element('button', label, 'drawing-tool');
         button.type='button';
         button.dataset.drawingTool=tool;
-        button.title=tool === 'erase' ? 'Erase whole drawing strokes. Release to commit; undo restores them.' : 'Paint drawing strokes in the scene.';
+        button.title=tool === 'erase' ? 'Erase sections or whole strokes while dragging. Release to commit; undo restores them.' : 'Paint drawing strokes in the scene.';
         button.addEventListener('click',()=>tools.setPreferences({drawingTool:tool}));
         toolbar.append(button);
     }
@@ -72,10 +75,7 @@ export function buildDrawingTools(tools) {
     controls.append(svg);
     controls.append(element('strong', 'Brush Settings'));
 
-    for (const [key, label, min, max, step] of [
-        ['width', 'Width', 0.005, 2, 0.005],
-        ['distance', 'Camera distance', 0.2, 100, 0.1]
-    ]) {
+    const addField = (container, key, label, min, max, step) => {
         const row = element('div', '', 'drawing-field');
         const slider = element('input');
         slider.type = 'range';
@@ -88,15 +88,20 @@ export function buildDrawingTools(tools) {
         number.dataset.brushPreference = key;
         number.setAttribute('aria-label', `${label} (world units)`);
         // Logarithmic travel gives useful precision for small brush sizes and
-        // nearby planes while retaining the complete existing numeric range.
-        slider.addEventListener('input', () => tools.setPreferences({ [key]: min * (max / min) ** (Number(slider.value) / 1000) }));
+        // nearby planes while retaining the complete numeric range. Thickness
+        // uses quadratic travel to include zero with useful precision near it.
+        slider.addEventListener('input', () => tools.setPreferences({ [key]: min === 0 ? max * (Number(slider.value) / 1000) ** 2 : min * (max / min) ** (Number(slider.value) / 1000) }));
         number.addEventListener('change', () => {
             if (!number.checkValidity()) { number.value = tools.preferences[key]; refreshDrawingTools(root, tools.preferences, tools.isFlatland()); return; }
             tools.setPreferences({ [key]: number.valueAsNumber });
         });
         row.append(element('span', label), slider, number);
-        controls.append(row);
-    }
+        container.append(row);
+    };
+    addField(controls, 'width', 'Width', 0.005, 2, 0.005);
+    addField(controls, 'thickness', '3D thickness', 0, 2, 'any');
+    controls.append(element('p', 'Thickness adds depth to new strokes. Set it to 0 for flat ink.'));
+    addField(controls, 'distance', 'Camera distance', 0.2, 100, 0.1);
     const colorRow = element('div', '', 'drawing-field');
     const color = element('input');
     color.type = 'color';
@@ -106,12 +111,29 @@ export function buildDrawingTools(tools) {
     color.addEventListener('input', () => tools.setPreferences({ color:color.value }));
     colorRow.append(element('span', 'Ink / Color'), color);
     controls.append(colorRow);
+    const eraseControls = element('div', '', 'drawing-erase-controls');
+    eraseControls.append(element('strong', 'Erase Settings'));
+    const modes = element('div', '', 'drawing-erase-modes');
+    modes.setAttribute('role', 'group');
+    modes.setAttribute('aria-label', 'Eraser mode');
+    for (const [mode, label] of [['sections', 'Sections'], ['whole', 'Whole stroke']]) {
+        const button = element('button', label, 'drawing-tool');
+        button.type = 'button';
+        button.dataset.eraserMode = mode;
+        button.title = mode === 'sections' ? 'Cut away only the ink under the eraser.' : 'Remove every drawing stroke touched by the eraser.';
+        button.addEventListener('click', () => tools.setPreferences({eraserMode: mode}));
+        modes.append(button);
+    }
+    eraseControls.append(modes);
+    addField(eraseControls, 'eraserSize', 'Eraser size', 0.01, 2, 0.01);
+    eraseControls.append(element('p', 'Hold and drag over ink to erase. Size is the eraser diameter in world units.'));
+    root.append(eraseControls);
     const hint = element('div');
     hint.style.cssText = 'border-top:1px solid #343849;padding-top:12px;display:grid;gap:6px;';
     const status = element('p');
     status.dataset.drawingAssignmentStatus = '';
     hint.append(status, element('p', '3D: draw on a camera-facing plane. Flatland: draw on the ground grid. Distances use world units.'),
-        element('p', 'Brush saves on release. Erase removes whole strokes on release; undo restores them. Esc cancels.'));
+        element('p', 'Brush saves on release. Erasing appears while you drag; release saves one undo action. Esc restores the preview.'));
     root.append(hint);
     const reset = element('button', '', 'drawing-reset');
     reset.type = 'button';
@@ -125,6 +147,7 @@ export function buildDrawingTools(tools) {
 
 export function refreshDrawingTools(root, preferences, flatland = false) {
     root.dataset.drawingMode=preferences.drawingTool;
+    for(const button of root.querySelectorAll('[data-eraser-mode]')) button.setAttribute('aria-pressed', String(button.dataset.eraserMode === preferences.eraserMode));
     for(const button of root.querySelectorAll('[data-drawing-tool]')) button.setAttribute('aria-pressed',String(button.dataset.drawingTool===preferences.drawingTool));
     root.querySelector('[data-flatland]').checked=flatland;
     for (const input of root.querySelectorAll('[data-brush-preference]')) {
@@ -133,9 +156,8 @@ export function refreshDrawingTools(root, preferences, flatland = false) {
     }
     for (const slider of root.querySelectorAll('[data-brush-range]')) {
         const key = slider.dataset.brushRange;
-        const min = key === 'width' ? 0.005 : 0.2;
-        const max = key === 'width' ? 2 : 100;
-        if (slider !== document.activeElement) slider.value = Math.round(Math.log(preferences[key] / min) / Math.log(max / min) * 1000);
+        const [min, max] = key === 'width' ? [0.005, 2] : key === 'thickness' ? [0, 2] : key === 'eraserSize' ? [0.01, 2] : [0.2, 100];
+        if (slider !== document.activeElement) slider.value = Math.round((min === 0 ? Math.sqrt(preferences[key] / max) : Math.log(preferences[key] / min) / Math.log(max / min)) * 1000);
         slider.setAttribute('aria-valuetext', `${Number(preferences[key].toPrecision(4))} world units`);
     }
     const preview = root.querySelector('[data-brush-preview]');

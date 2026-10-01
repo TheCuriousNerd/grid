@@ -1,4 +1,5 @@
 import { normalizeAnimationSpeed } from '../files/FileTypeSupport.js';
+import { normalizeStrokeData } from '../entities/default/StrokeEntity.js';
 import { clampWindowPanelPixels } from '../entities/default/WindowEntity.js';
 import {
     getEntityPersistenceTransform,
@@ -3514,6 +3515,19 @@ export class SpaceManager {
                 applied = true;
             }
             return applied;
+        }
+
+        if (entity.type === 'core:stroke' && Object.prototype.hasOwnProperty.call(properties, 'strokePoints')) {
+            // Peer cuts use the existing permission-checked property delta.
+            // Validate geometry budgets before updating a live mesh or snapshot.
+            const shape = {strokePoints:properties.strokePoints, strokeBreaks:properties.strokeBreaks ?? []};
+            try {
+                normalizeStrokeData({...entity.data, ...shape});
+                const patch = JSON.parse(JSON.stringify(shape));
+                if (entity.setStrokeData) entity.setStrokeData(patch);
+                else Object.assign(entity.data, patch);
+                applied = true;
+            } catch { /* Invalid ink patches leave the current drawing intact. */ }
         }
 
         if (entity.type !== 'core:file') return applied;
