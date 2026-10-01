@@ -293,3 +293,69 @@ test('right Menu selection restores camera drag; a manual off override persists 
     h.tools.selectTool('right', 'draw');
     assert.equal(h.tools.isRightDragCameraEnabled(), false);
 });
+
+test('compact assignments open the separate managed Drawing Tools; brush updates synchronize without resetting tools', (t) => {
+    const oldDocument = globalThis.document, oldWindow = globalThis.window;
+    class Node {
+        constructor(tag) { this.tagName=tag; this.children=[];this.dataset={};this.style={};this.attributes={};this.listeners={};this.classList={add:()=>{}}; }
+        append(...nodes) { this.children.push(...nodes); }
+        appendChild(node) { this.append(node); }
+        setAttribute(key,value) { this.attributes[key]=String(value); }
+        addEventListener(key,fn) { this.listeners[key]=fn; }
+        removeEventListener() {}
+        querySelectorAll(selector) {
+            const key=selector.slice(6,-1).replace(/-([a-z])/g,(_,c)=>c.toUpperCase());
+            const found=[];
+            const visit=node=>{ for(const child of node.children){ if(Object.hasOwn(child.dataset,key)) found.push(child);visit(child); } };
+            visit(this);return found;
+        }
+        querySelector(selector) { return this.querySelectorAll(selector)[0] || null; }
+        checkValidity() { return Number.isFinite(this.valueAsNumber) && this.valueAsNumber >= Number(this.min) && this.valueAsNumber <= Number(this.max); }
+    }
+    const body=new Node('body'),head=new Node('head');
+    globalThis.document={body,head,activeElement:null,createElement:tag=>new Node(tag),createElementNS:(_,tag)=>new Node(tag),getElementById:()=>null,querySelectorAll:selector=>body.querySelectorAll(selector),addEventListener(){},removeEventListener(){}};
+    globalThis.window={addEventListener(){},removeEventListener(){}};
+    t.after(()=>{globalThis.document=oldDocument;globalThis.window=oldWindow;});
+    const kinds=new Map(),instances=new Map(),saved=new Map();
+    const widgets={
+        registerKind(kind,builder,meta){kinds.set(kind,{builder,meta});return()=>{kinds.delete(kind);instances.delete(kind);};},
+        remove(id){instances.delete(id);},
+        create({id,kind}) {const item={kind,visible:false,collapsed:true,show(){this.visible=true;},expand(){this.collapsed=false;}};instances.set(id,item);return item;},
+        get:id=>instances.get(id)
+    };
+    const grid={storage:{get:()=>({left:'default',right:'default'}),set:(key,value)=>saved.set(key,structuredClone(value))},modules:{get:id=>id==='core.ui'?{widgetManager:widgets}:null,on(){},off(){}}};
+    const tools=new PointerTools(grid,{registerKind:()=>()=>{}},{});
+    tools.init();
+    const kind='core.ui:drawing-tools';
+    assert.equal(kinds.get(kind).meta.configurable,true);
+    assert.equal(kinds.get(kind).meta.defaultVisible,false);
+    const assignments=tools.buildWindow().content;
+    const drawing=kinds.get(kind).builder().content;
+    body.append(assignments,drawing);
+    assert.equal(assignments.querySelectorAll('[data-brush-preference]').length,0,'brush fields are not duplicated in assignments');
+    assert.equal(drawing.querySelectorAll('[data-brush-preference]').length,3);
+    const rightDraw=assignments.querySelectorAll('[data-tool-button]').find(n=>n.dataset.toolButton==='right'&&n.dataset.tool==='draw');
+    rightDraw.listeners.click();
+    assert.equal(instances.get(kind).visible,true);
+    assert.equal(instances.get(kind).collapsed,false);
+    assert.equal(tools.preferences.rightDragCamera,false);
+    assert.equal(rightDraw.attributes['aria-pressed'],'true');
+    const width=drawing.querySelectorAll('[data-brush-preference]').find(n=>n.dataset.brushPreference==='width');
+    width.valueAsNumber=0.2;width.listeners.change();
+    assert.equal(tools.preferences.width,0.2);
+    assert.equal(tools.preferences.right,'draw');
+    assert.equal(tools.preferences.rightDragCamera,false);
+    assert.ok(Number(drawing.querySelector('[data-brush-preview]').attributes['stroke-width'])>6);
+    instances.get(kind).visible=false;
+    tools.setPreferences({color:'#123456'});
+    assert.equal(instances.get(kind).visible,false,'editing/rendering does not reopen a hidden widget');
+    rightDraw.listeners.click();
+    assert.equal(instances.get(kind).visible,true,'deliberate Draw reselection reopens it');
+    const reset=drawing.children.find(n=>n.attributes['aria-label']==='Reset brush settings');
+    reset.listeners.click();
+    assert.equal(tools.preferences.width,0.04);
+    assert.equal(tools.preferences.color,'#ffcc00');
+    assert.equal(tools.preferences.right,'draw','brush reset preserves assignment');
+    tools.destroy();
+    assert.equal(kinds.has(kind),false,'owner teardown removes the new kind');
+});

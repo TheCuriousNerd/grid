@@ -1,10 +1,12 @@
 import * as THREE from 'three';
 import { createGridIcon } from './icons/GridIcon.js';
+import { buildDrawingTools, refreshDrawingTools } from './DrawingToolsPanel.js';
 import { createStrokeGeometry, MAX_STROKE_POINTS } from '../entities/default/StrokeEntity.js';
 
 const PREFERENCES_KEY = 'pointerTools:v1';
 const TOOL_WINDOW_KIND = 'pointer-tools';
 const BUTTONS = [0, 2];
+export const DRAWING_TOOLS_KIND = 'core.ui:drawing-tools';
 export const POINTER_TOOL_PANELS = Object.freeze([
     { key: 'left', label: 'Left mouse tools', kind: 'core.ui:pointer-tools:left', placement: 'top-left' },
     { key: 'right', label: 'Right mouse tools', kind: 'core.ui:pointer-tools:right', placement: 'top-right' }
@@ -48,12 +50,21 @@ export class PointerTools {
                 ...this.buildWindow(panel.key), title: panel.label, width: 296
             }), {
                 owner: 'core.ui', label: panel.label,
-                description: 'Mouse assignment and shared brush properties. Hiding this panel keeps the assignment active.',
+                description: 'Mouse tool assignment. Brush controls live in Drawing Tools. Hiding this panel keeps its assignment active.',
                 defaultPlacement: panel.placement, defaultVisible: false, configurable: true
             }));
             // Rebuild a restored descriptor while retaining its saved layout.
             widgets.remove(panel.kind);
             widgets.create({ id: panel.kind, kind: panel.kind, params: {} });
+        }
+        if (widgets) {
+            this.disposers.push(widgets.registerKind(DRAWING_TOOLS_KIND, () => buildDrawingTools(this), {
+                owner: 'core.ui', label: 'Drawing Tools',
+                description: 'Shared brush width, ink and camera distance. Opens when you select Draw.',
+                defaultPlacement: 'top-right', defaultVisible: false, configurable: true
+            }));
+            widgets.remove(DRAWING_TOOLS_KIND);
+            widgets.create({ id: DRAWING_TOOLS_KIND, kind: DRAWING_TOOLS_KIND, params: {} });
         }
         const listen = (target, event, handler, capture = false) => {
             target.addEventListener(event, handler, capture);
@@ -96,6 +107,7 @@ export class PointerTools {
         this.preferences = normalizePointerTools({ ...this.preferences, ...patch });
         this.grid.storage?.set?.(PREFERENCES_KEY, this.preferences);
         for (const root of document.querySelectorAll('[data-pointer-tools]')) this.refreshPanel(root);
+        for (const root of document.querySelectorAll('[data-drawing-tools]')) refreshDrawingTools(root, this.preferences);
     }
 
     open() {
@@ -112,10 +124,18 @@ export class PointerTools {
         // Deliberate right-tool selection restores that tool’s camera default,
         // including reselection. Rendering/restoration preserves manual overrides.
         this.setPreferences({ [key]: tool, ...(key === 'right' ? { rightDragCamera: tool !== 'draw' } : {}) });
+        if (tool === 'draw') this.openDrawingTools();
     }
 
     isRightDragCameraEnabled() {
         return this.preferences.rightDragCamera;
+    }
+
+    openDrawingTools() {
+        const widgets = this.grid.modules.get('core.ui')?.widgetManager;
+        const widget = widgets?.get(DRAWING_TOOLS_KIND);
+        widget?.show();
+        widget?.expand();
     }
 
     buildWindow(buttonKey = null) {
@@ -123,20 +143,24 @@ export class PointerTools {
         root.dataset.pointerTools = '';
         root.className = 'grid-pointer-tools';
         if (buttonKey) root.dataset.pointerButton = buttonKey;
-        root.style.cssText = 'display:grid;gap:12px;padding:4px;color:#e2e8f0;font:13px system-ui;';
         const style = document.createElement('style');
         style.textContent = `
-            .grid-widget:has(.grid-pointer-tools) { flex:0 0 auto;max-height:calc(100vh - 80px); }
-            .grid-widget:has(.grid-pointer-tools) > .grid-widget__body { max-height:min(72vh,520px); }
-            .grid-pointer-tools button,.grid-pointer-tools input { font:inherit; box-sizing:border-box; }
+            .grid-pointer-tools { container-type:inline-size;color:#e2e8f0;font:13px/1.5 system-ui; }
+            .grid-pointer-tools button,.grid-pointer-tools input { font:inherit;box-sizing:border-box; }
             .grid-pointer-tools button { cursor:pointer; }
             .grid-pointer-tools button:focus-visible,.grid-pointer-tools input:focus-visible { outline:2px solid #a5b4fc;outline-offset:3px; }
-            .grid-pointer-tools .pointer-tool { display:flex;align-items:center;justify-content:center;gap:8px;min-height:38px;border:1px solid #343849;border-radius:8px;background:#202331;color:#94a3b8; }
+            .grid-pointer-tools .pointer-row { display:grid;grid-template-columns:40px minmax(110px,1fr) minmax(200px,1.4fr);gap:14px;align-items:center;padding:16px 0;border-top:1px solid #343849; }
+            .grid-pointer-tools .pointer-badge { display:grid;place-items:center;width:40px;height:40px;border-radius:8px;background:rgba(99,102,241,.22);color:#c7d2fe;font-weight:700;font-size:18px;border:1px solid #4b527a; }
+            .grid-pointer-tools .pointer-tool { display:flex;align-items:center;justify-content:center;gap:8px;min-height:38px;border:1px solid #343849;border-radius:7px;background:#202331;color:#94a3b8; }
             .grid-pointer-tools .pointer-tool:hover { background:#2b3044;color:#e2e8f0; }
             .grid-pointer-tools .pointer-tool[aria-pressed="true"] { border-color:#818cf8;background:rgba(99,102,241,.22);color:#e0e7ff; }
-            .grid-pointer-tools input:not([type="checkbox"]) { width:100%;min-width:0;height:34px;border:1px solid #343849;border-radius:6px;background:#202331;color:#e2e8f0;padding:5px 8px; }
-            .grid-pointer-tools input[type="checkbox"] { accent-color:#818cf8;width:16px;height:16px;margin:0; }
-            .grid-pointer-tools input[type="color"] { padding:3px;cursor:pointer; }
+            .grid-pointer-tools .pointer-camera { grid-column:2 / -1;display:flex;align-items:center;gap:8px;color:#94a3b8;font-size:11px;cursor:pointer; }
+            .grid-pointer-tools input[type="checkbox"] { accent-color:#818cf8;width:15px;height:15px;margin:0; }
+            .grid-pointer-tools[data-pointer-button] .pointer-row { grid-template-columns:32px 1fr;gap:10px; }
+            .grid-pointer-tools[data-pointer-button] .pointer-badge { width:32px;height:32px;font-size:15px; }
+            .grid-pointer-tools[data-pointer-button] .pointer-choices { grid-column:1 / -1; }
+            .grid-pointer-tools[data-pointer-button] .pointer-camera { grid-column:1 / -1; }
+            @container(max-width:460px) { .grid-pointer-tools .pointer-row { grid-template-columns:32px 1fr;gap:10px; } .grid-pointer-tools .pointer-choices { grid-column:1 / -1; } }
         `;
         root.append(style);
         root.addEventListener('keydown', (event) => event.stopPropagation());
@@ -147,26 +171,19 @@ export class PointerTools {
             if (css) element.style.cssText = css;
             return element;
         };
-        for (const [key, label, defaultLabel] of [
-            ['left', 'Left mouse', 'Select'], ['right', 'Right mouse', 'Menu']
-        ]) {
+        root.append(make('p', 'Choose how each mouse button interacts with the scene.', 'margin:0 0 12px;color:#94a3b8;font-size:12px;'));
+        for (const [key, label, defaultLabel] of [['left', 'Left mouse', 'Select'], ['right', 'Right mouse', 'Menu']]) {
             if (buttonKey && key !== buttonKey) continue;
-            const section = make('section', '', 'display:grid;gap:10px;');
-            const heading = make('div', '', 'display:flex;align-items:center;gap:8px;');
-            const badge = make('span', key === 'left' ? 'L' : 'R', 'display:grid;place-items:center;width:25px;height:25px;border-radius:6px;background:#30354c;color:#a5b4fc;font-size:11px;font-weight:700;');
-            heading.append(badge, make('strong', label));
-            section.append(heading);
-            if (key === 'right') {
-                const cameraRow = make('label', '', 'display:flex;gap:9px;align-items:center;font-size:12px;cursor:pointer;');
-                const camera = document.createElement('input');
-                camera.type = 'checkbox';
-                camera.dataset.preference = 'rightDragCamera';
-                camera.title = 'When enabled, right-drag moves the camera instead of drawing. Selecting Draw turns this off; selecting Menu turns it on.';
-                camera.addEventListener('change', () => this.setPreferences({ rightDragCamera: camera.checked }));
-                cameraRow.append(camera, make('span', 'Right-drag moves camera'));
-                section.append(cameraRow);
-            }
-            const choices = make('div', '', 'display:grid;grid-template-columns:1fr 1fr;gap:8px;');
+            const section = make('section', '');
+            section.className = 'pointer-row';
+            const badge = make('span', key === 'left' ? 'L' : 'R');
+            badge.className = 'pointer-badge';
+            const identity = make('div', '');
+            const status = make('p', '', 'margin:3px 0 0;color:#94a3b8;font-size:11px;');
+            status.dataset.pointerStatus = key;
+            identity.append(make('strong', label), status);
+            const choices = make('div', '', 'display:grid;grid-template-columns:1fr 1fr;gap:6px;');
+            choices.className = 'pointer-choices';
             choices.setAttribute('role', 'group');
             choices.setAttribute('aria-label', `${label} tool`);
             for (const [tool, title, icon] of [['default', defaultLabel, key === 'left' ? 'pointer' : 'menu'], ['draw', 'Draw', 'edit']]) {
@@ -176,77 +193,55 @@ export class PointerTools {
                 button.dataset.toolButton = key;
                 button.dataset.tool = tool;
                 button.setAttribute('aria-label', `${label}: ${key === 'right' && tool === 'default' ? 'Context menu' : title}`);
-                button.title = tool === 'draw' && key === 'right' ? 'Draw with the right mouse button. Selecting this turns camera drag off.' : key === 'right' ? 'Open context menus. Selecting Menu turns camera drag on.' : `${label}: ${title}`;
-                button.append(createGridIcon(icon, { size: 18 }), make('span', title));
+                button.title = tool === 'draw' ? 'Draw in the scene and open Drawing Tools.' + (key === 'right' ? ' Camera drag turns off.' : '')
+                    : key === 'right' ? 'Open context menus. Selecting Menu turns camera drag on.' : 'Select objects or drag a selection box.';
+                button.append(createGridIcon(icon, { size:18 }), make('span', title));
                 button.addEventListener('click', () => this.selectTool(key, tool));
                 choices.append(button);
             }
-            const status = make('p', '', 'margin:0;color:#94a3b8;font-size:11px;line-height:1.5;');
-            status.dataset.pointerStatus = key;
-            section.append(choices, status);
+            section.append(badge, identity, choices);
+            if (key === 'right') {
+                const cameraRow = make('label', '');
+                cameraRow.className = 'pointer-camera';
+                const camera = document.createElement('input');
+                camera.type = 'checkbox';
+                camera.dataset.preference = 'rightDragCamera';
+                camera.title = 'When enabled, right-drag moves the camera instead of drawing. Draw turns this off; Menu turns it on. You can override it afterward.';
+                camera.addEventListener('change', () => this.setPreferences({ rightDragCamera: camera.checked }));
+                cameraRow.append(camera, createGridIcon('camera', { size:15 }), make('span', 'Right-drag moves camera'));
+                section.append(cameraRow);
+            }
             root.append(section);
         }
-        const properties = make('section', '', 'display:grid;gap:12px;border-top:1px solid #343849;padding-top:14px;');
-        properties.dataset.drawProperties = '';
-        const brushTitle = make('div', '', 'display:flex;align-items:center;gap:8px;color:#c7d2fe;font-weight:600;');
-        brushTitle.append(createGridIcon('edit', { size:16 }), make('span', 'Brush'));
-        properties.append(brushTitle);
-        const fields = make('div', '', 'display:grid;grid-template-columns:1fr 72px;gap:10px;');
-        for (const [key, label, type, min, max, step] of [
-            ['width', 'Width', 'number', 0.005, 2, 0.005],
-            ['color', 'Ink', 'color'],
-            ['distance', 'Camera distance', 'number', 0.2, 100, 0.1]
-        ]) {
-            const row = make('label', '', 'display:grid;gap:6px;color:#94a3b8;font-size:11px;');
-            if (key === 'distance') row.style.gridColumn = '1 / -1';
-            row.append(make('span', label));
-            const input = document.createElement('input');
-            input.type = type;
-            input.dataset.preference = key;
-            input.setAttribute('aria-label', key === 'width' ? 'Brush width (world units)' : key === 'distance' ? 'Distance in front of camera (world units)' : 'Ink color');
-            if (min !== undefined) { input.min = min; input.max = max; input.step = step; }
-            input.addEventListener('change', () => {
-                if (!input.checkValidity()) { this.refreshPanel(root); return; }
-                this.setPreferences({ [key]: type === 'number' ? input.valueAsNumber : input.value });
-            });
-            row.append(input);
-            fields.append(row);
-        }
-        properties.append(fields, make('p', 'Shared by both buttons · distances in world units', 'margin:0;color:#64748b;font-size:10px;line-height:1.5;'));
-        const detail = make('p', 'Drag to draw · release to save · Esc to cancel. Flatland draws on the ground grid.', 'margin:0;color:#94a3b8;font-size:11px;line-height:1.6;');
-        const reset = make('button', '', 'display:flex;align-items:center;justify-content:center;gap:7px;min-height:32px;border:1px solid #343849;border-radius:7px;background:transparent;color:#94a3b8;font-size:11px;');
+        const footer = make('div', '', 'display:flex;align-items:center;justify-content:space-between;gap:10px;border-top:1px solid #343849;padding-top:12px;');
+        const draw = make('button', '', 'display:flex;align-items:center;gap:6px;padding:6px 9px;border:1px solid #343849;border-radius:6px;background:#202331;color:#c7d2fe;font-size:11px;');
+        draw.type = 'button';
+        draw.append(createGridIcon('edit', {size:15}), make('span', 'Drawing Tools'));
+        draw.addEventListener('click', () => this.openDrawingTools());
+        const reset = make('button', '', 'display:flex;align-items:center;gap:6px;padding:6px 9px;border:0;border-radius:6px;background:transparent;color:#94a3b8;font-size:11px;');
         reset.type = 'button';
-        reset.append(createGridIcon('reset', {size:14}), make('span', 'Reset mouse action' + (buttonKey ? '' : 's')));
+        reset.append(createGridIcon('reset', {size:14}), make('span', 'Reset'));
+        reset.setAttribute('aria-label', buttonKey ? `Reset ${buttonKey} mouse action` : 'Reset mouse actions');
         reset.addEventListener('click', () => this.setPreferences(buttonKey
-            ? { [buttonKey]: 'default', ...(buttonKey === 'right' ? { rightDragCamera: true } : {}) }
-            : { left: 'default', right: 'default', rightDragCamera: true }));
-        root.append(properties, detail, reset);
-        if (!buttonKey) root.append(make('p', 'Separate panels: Settings → UI → Panels', 'margin:0;color:#64748b;font-size:11px;'));
+            ? { [buttonKey]: 'default', ...(buttonKey === 'right' ? { rightDragCamera:true } : {}) }
+            : { left:'default', right:'default', rightDragCamera:true }));
+        footer.append(draw, reset);
+        root.append(footer);
         this.refreshPanel(root);
-        return { title: 'Pointer Tools', content: root, width: 340, height: buttonKey ? 460 : 600, resizable: true };
+        return { title:'Pointer Tools', content:root, width:620, height:buttonKey ? 290 : 350, resizable:true };
     }
 
     refreshPanel(root) {
-        for (const input of root.querySelectorAll('[data-preference]')) {
-            if (input.type === 'checkbox') input.checked = this.preferences[input.dataset.preference];
-            else if (input !== document.activeElement) input.value = this.preferences[input.dataset.preference];
-        }
+        for (const input of root.querySelectorAll('[data-preference]')) input.checked = this.preferences[input.dataset.preference];
         for (const button of root.querySelectorAll('[data-tool-button]')) {
             button.setAttribute('aria-pressed', String(this.preferences[button.dataset.toolButton] === button.dataset.tool));
         }
         for (const status of root.querySelectorAll('[data-pointer-status]')) {
             const key = status.dataset.pointerStatus;
             status.textContent = key === 'right' && this.preferences.rightDragCamera
-                ? 'Camera drag enabled' + (this.preferences.right === 'draw' ? ' · Draw paused' : ' · click for menu')
-                : this.preferences[key] === 'draw' ? 'Draw on the canvas with this button'
-                    : key === 'left' ? 'Select objects or drag a selection box' : 'Click for menu · camera drag off';
+                ? this.preferences.right === 'draw' ? 'Camera drag · Draw paused' : 'Menu + camera drag'
+                : this.preferences[key] === 'draw' ? 'Draw in the scene' : key === 'left' ? 'Select objects' : 'Context menu';
         }
-        const properties = root.querySelector('[data-draw-properties]');
-        const buttonKey = root.dataset.pointerButton;
-        const visible = buttonKey ? this.preferences[buttonKey] === 'draw'
-            : this.preferences.left === 'draw' || this.preferences.right === 'draw';
-        properties.hidden = !visible;
-        properties.style.display = visible ? 'grid' : 'none';
     }
 
     begin(event) {
