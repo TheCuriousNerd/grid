@@ -163,7 +163,7 @@ export function refreshDrawingTools(root, preferences, flatland = false) {
     const preview = root.querySelector('[data-brush-preview]');
     preview.setAttribute('stroke', preferences.color);
     preview.setAttribute('stroke-width', Math.min(26, Math.max(2, 6 * Math.sqrt(preferences.width / 0.04))));
-    const active = [preferences.left === 'draw' ? 'Left' : '', preferences.right === 'draw' && !preferences.rightDragCamera ? 'Right' : ''].filter(Boolean);
+    const active = [preferences.left === 'draw' && !preferences.leftDragCamera ? 'Left' : '', preferences.right === 'draw' && !preferences.rightDragCamera ? 'Right' : ''].filter(Boolean);
     root.querySelector('[data-drawing-assignment-status]').textContent = active.length
         ? `${preferences.drawingTool === 'erase' ? 'Erasing' : 'Drawing'} with: ${active.join(' + ')} mouse` : 'No drawing button active. Select Draw in Pointer Tools.';
 }

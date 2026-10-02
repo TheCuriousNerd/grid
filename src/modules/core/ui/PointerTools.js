@@ -20,6 +20,7 @@ export function normalizePointerTools(value = {}) {
         left: value.left === 'draw' ? 'draw' : 'default',
         right: value.right === 'draw' ? 'draw' : 'default',
         drawingTool: value.drawingTool === 'erase' ? 'erase' : 'brush',
+        leftDragCamera: value.leftDragCamera === true,
         rightDragCamera: typeof value.rightDragCamera === 'boolean' ? value.rightDragCamera : value.right !== 'draw',
         width: bounded(value.width, 0.04, 0.005, 2),
         thickness: bounded(value.thickness, 0.01, 0, 2),
@@ -132,10 +133,14 @@ export class PointerTools {
     }
 
     selectTool(key, tool) {
-        // Deliberate right-tool selection restores that tool’s camera default,
+        // Deliberate tool selection restores that side’s camera default,
         // including reselection. Rendering/restoration preserves manual overrides.
-        this.setPreferences({ [key]: tool, ...(key === 'right' ? { rightDragCamera: tool !== 'draw' } : {}) });
+        this.setPreferences({ [key]: tool, [`${key}DragCamera`]: key === 'right' && tool !== 'draw' });
         if (tool === 'draw') this.openDrawingTools();
+    }
+
+    isLeftDragCameraEnabled() {
+        return this.preferences.leftDragCamera;
     }
 
     isRightDragCameraEnabled() {
@@ -217,22 +222,25 @@ export class PointerTools {
                 button.dataset.toolButton = key;
                 button.dataset.tool = tool;
                 button.setAttribute('aria-label', `${label}: ${key === 'right' && tool === 'default' ? 'Context menu' : title}`);
-                button.title = tool === 'draw' ? 'Draw in the scene and open Drawing Tools.' + (key === 'right' ? ' Camera drag turns off.' : '')
+                button.title = tool === 'draw' ? 'Draw in the scene and open Drawing Tools. Camera drag turns off.'
                     : key === 'right' ? 'Open context menus. Selecting Menu turns camera drag on.' : 'Select objects or drag a selection box.';
                 button.append(createGridIcon(icon, { size:18 }), make('span', title));
                 button.addEventListener('click', () => this.selectTool(key, tool));
                 choices.append(button);
             }
             section.append(badge, identity, choices);
-            if (key === 'right') {
+            {
                 const cameraRow = make('label', '');
                 cameraRow.className = 'pointer-camera';
                 const camera = document.createElement('input');
                 camera.type = 'checkbox';
-                camera.dataset.preference = 'rightDragCamera';
-                camera.title = 'When enabled, right-drag moves the camera instead of drawing. Draw turns this off; Menu turns it on. You can override it afterward.';
-                camera.addEventListener('change', () => this.setPreferences({ rightDragCamera: camera.checked }));
-                cameraRow.append(camera, createGridIcon('camera', { size:15 }), make('span', 'Right-drag moves camera'));
+                const cameraKey = `${key}DragCamera`;
+                camera.dataset.preference = cameraKey;
+                camera.title = key === 'left'
+                    ? 'When enabled, left-drag moves the camera instead of box selection or drawing. Clicks still select. Draw and Select turn this off; you can override it afterward.'
+                    : 'When enabled, right-drag moves the camera instead of drawing. Draw turns this off; Menu turns it on. You can override it afterward.';
+                camera.addEventListener('change', () => this.setPreferences({ [cameraKey]: camera.checked }));
+                cameraRow.append(camera, createGridIcon('camera', { size:15 }), make('span', `${key === 'left' ? 'Left' : 'Right'}-drag moves camera`));
                 section.append(cameraRow);
             }
             root.append(section);
@@ -247,8 +255,8 @@ export class PointerTools {
         reset.append(createGridIcon('reset', {size:14}), make('span', 'Reset'));
         reset.setAttribute('aria-label', buttonKey ? `Reset ${buttonKey} mouse action` : 'Reset mouse actions');
         reset.addEventListener('click', () => this.setPreferences(buttonKey
-            ? { [buttonKey]: 'default', ...(buttonKey === 'right' ? { rightDragCamera:true } : {}) }
-            : { left:'default', right:'default', rightDragCamera:true }));
+            ? { [buttonKey]: 'default', [`${buttonKey}DragCamera`]: buttonKey === 'right' }
+            : { left:'default', right:'default', leftDragCamera:false, rightDragCamera:true }));
         footer.append(draw, reset);
         root.append(footer);
         this.refreshPanel(root);
@@ -262,8 +270,8 @@ export class PointerTools {
         }
         for (const status of root.querySelectorAll('[data-pointer-status]')) {
             const key = status.dataset.pointerStatus;
-            status.textContent = key === 'right' && this.preferences.rightDragCamera
-                ? this.preferences.right === 'draw' ? 'Camera drag · Draw paused' : 'Menu + camera drag'
+            status.textContent = this.preferences[`${key}DragCamera`]
+                ? this.preferences[key] === 'draw' ? 'Camera drag · Draw paused' : key === 'left' ? 'Select clicks + camera drag' : 'Menu + camera drag'
                 : this.preferences[key] === 'draw' ? 'Draw in the scene' : key === 'left' ? 'Select objects' : 'Context menu';
         }
     }
@@ -271,7 +279,7 @@ export class PointerTools {
     begin(event) {
         if (event.pointerType && event.pointerType !== 'mouse') return false;
         if (this.session && event.pointerId === this.session.pointerId && event.button !== this.session.button) this.cancel();
-        if (!this.isAssigned(event.button) || (event.button === 2 && this.isRightDragCameraEnabled())) return false;
+        if (!this.isAssigned(event.button) || this.preferences[`${event.button === 0 ? 'left' : 'right'}DragCamera`]) return false;
         const wi = this.interactions;
         // Active edit modes own their completion press. Cancelling pointerdown
         // here would suppress the mousedown Rotate/Move need to commit.

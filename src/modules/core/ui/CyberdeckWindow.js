@@ -1050,6 +1050,7 @@ export class CyberdeckWindow {
             tab: params.tab || 'profile',
             dataTab: params.dataTab || 'overview',
             settingsTab: params.settingsTab || 'general',
+            avatarTab: ['general', 'disc', 'vrm'].includes(params.avatarTab) ? params.avatarTab : 'general',
             systemTab: params.systemTab || 'core.update:updates',
             moduleCoreExpanded: false,
             moduleFilter: '',
@@ -1369,7 +1370,7 @@ export class CyberdeckWindow {
         form.className = 'cyb-fields';
 
         if (info.isSelf) {
-            form.appendChild(this._buildNameField(info));
+            generalForm.appendChild(this._buildNameField(info));
             form.appendChild(this._buildBioField(info));
         } else {
             const availability = info.presence?.availability || info.presence?.status
@@ -2144,7 +2145,55 @@ export class CyberdeckWindow {
     }
 
     _renderAvatarPane(pane, info) {
-        renderAvatarModelSettings(pane, this.grid, info.profile, fields => this._commit(fields));
+        ensureSettingsStyles();
+        const root = pane.closest?.('.cyb-root');
+        const state = root?._cyb || { avatarTab: 'general' };
+        const tabs = document.createElement('div');
+        tabs.className = 'cyb-subtabs';
+        tabs.setAttribute('role', 'tablist');
+        tabs.setAttribute('aria-label', 'Avatar settings');
+        const panels = new Map();
+        const buttons = [];
+        const definitions = [['general', 'General'], ['disc', 'Identity Disk'], ['vrm', 'VRM']];
+        const select = id => {
+            state.avatarTab = id;
+            if (root?._paramsRef) root._paramsRef.avatarTab = id;
+            for (const [index, [key]] of definitions.entries()) {
+                const active = key === id;
+                buttons[index].className = 'cyb-subtab' + (active ? ' active' : '');
+                buttons[index].setAttribute('aria-selected', String(active));
+                buttons[index].tabIndex = active ? 0 : -1;
+                panels.get(key).hidden = !active;
+                panels.get(key).style.display = active ? '' : 'none';
+            }
+        };
+        for (const [id, label] of definitions) {
+            const button = document.createElement('button');
+            button.type = 'button'; button.textContent = label;
+            button.setAttribute('role', 'tab');
+            button.addEventListener('click', () => select(id));
+            button.addEventListener('keydown', event => {
+                if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return;
+                event.preventDefault();
+                const index = definitions.findIndex(([key]) => key === id);
+                const next = event.key === 'Home' ? 0 : event.key === 'End' ? 2
+                    : (index + (event.key === 'ArrowRight' ? 1 : 2)) % 3;
+                select(definitions[next][0]); buttons[next].focus();
+            });
+            buttons.push(button); tabs.append(button);
+            const panel = document.createElement('section');
+            panel.className = 'cyb-avatar-tab-pane'; panel.dataset.avatarTab = id;
+            panel.setAttribute('role', 'tabpanel'); panel.setAttribute('aria-label', label);
+            panels.set(id, panel);
+        }
+        renderAvatarModelSettings(pane, this.grid, info.profile, fields => this._commit(fields),
+            { controlsPane: panels.get('vrm') });
+        pane.append(tabs, ...panels.values());
+        enableTabStripWheelScroll(tabs);
+        select(panels.has(state.avatarTab) ? state.avatarTab : 'general');
+        const generalForm = document.createElement('div'); generalForm.className = 'cyb-fields';
+        panels.get('general').append(generalForm);
+        const diskPane = panels.get('disc');
         const color = splitSerializedColor(this._color(info), '#6366f1');
         const seed = info.key || info.profile?.publicKey || '';
         let currentRgb = color.rgb;
@@ -2183,7 +2232,7 @@ export class CyberdeckWindow {
         const previewMeta = document.createElement('div');
         previewMeta.className = 'cyb-avatar-stage-meta';
         preview.append(previewName, previewMeta);
-        pane.appendChild(preview);
+        diskPane.appendChild(preview);
 
         const updateStageMeta = () => {
             const style = getAvatarDiscStyle(currentDisc.style);
@@ -2271,7 +2320,7 @@ export class CyberdeckWindow {
         nameDistance.onchange = commitNameLabel;
         nameDistance.onkeydown = event => event.stopPropagation();
         nameLabelRow.append(namePlacement, distanceLabel);
-        form.appendChild(nameLabelRow);
+        generalForm.appendChild(nameLabelRow);
         syncNameLabel();
 
         // Pattern gallery. Every tile renders the real layer descriptors in
@@ -2886,9 +2935,9 @@ export class CyberdeckWindow {
             'orthographic canvas; scroll over the world to zoom it. FOV changes only the ' +
             'spatial first- and third-person views.';
         camRow.appendChild(camHint);
-        form.appendChild(camRow);
+        generalForm.appendChild(camRow);
 
-        pane.appendChild(form);
+        diskPane.appendChild(form);
     }
 
     _buildThirdPersonOffsetControls(

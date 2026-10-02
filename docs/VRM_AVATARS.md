@@ -1,6 +1,9 @@
 # VRM player avatars
 
-Open Cyberdeck → Avatar. Choose a `.vrm` file already in inventory or use
+Open Cyberdeck → Avatar. Avatar selection stays above three settings tabs:
+**General** (shared name/camera/movement/FOV), **Identity Disk** (existing disc
+customization), and **VRM** (height and locomotion animation). Switching tabs
+keeps the selected avatar and settings. Choose a `.vrm` file already in inventory or use
 **Import VRM avatar…**. Import validates the humanoid before adding the file to
 inventory or changing the selection. Height (0.8–2.4 m), locomotion animation,
 and selection persist with the active profile. Choose **Identity disc** to
@@ -47,3 +50,11 @@ No third-party avatar or animation assets are shipped.
 VRM 0 locomotion rotations account for its opposite normalized X/Z bone basis.
 Flatland currently shows player avatars from above; camera-facing file models use
 the separate Flatland presentation system.
+
+Camera orbit changes the view without turning a stationary avatar. Avatar facing
+follows actual horizontal travel. Pointer Tools has independent left/right camera
+drag toggles. **Left-drag moves camera** defaults off: off preserves marquee
+selection, on uses drag for camera look while plain clicks still select. Selecting
+Draw turns that side’s camera drag off; manually rechecking it pauses drawing.
+The existing Select/Menu/Draw tool names are unchanged. Flatland keeps its
+north-up camera and does not apply spatial orbit input.
