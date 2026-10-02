@@ -13,6 +13,8 @@ export class ButtonAutoHide {
         this.pointer = null;
         this.pressed = false;
         this.destroyed = false;
+        this.timers = new Map();
+        this.held = new Set();
     }
 
     init() {
@@ -48,14 +50,20 @@ export class ButtonAutoHide {
         listen(document, 'pointerdown', () => { this.pressed = true; this.refresh(); });
         listen(document, 'pointerup', () => { this.pressed = false; this.refresh(); });
         listen(document, 'pointercancel', () => { this.pressed = false; this.refresh(); });
+        // Menu dismissal and drag cleanup run after capture listeners. Observe
+        // the settled interaction state so idle hiding resumes without a move.
+        const settled = () => queueMicrotask(() => this.refresh());
+        listen(document, 'click', settled);
+        listen(document, 'keyup', settled);
+        listen(document, 'pointerup', settled);
         listen(document, 'focusin', () => this.refresh());
-        listen(document, 'focusout', () => this.schedule());
+        listen(document, 'focusout', () => queueMicrotask(() => this.refresh()));
         listen(globalThis.window, 'resize', () => this.refresh());
-        listen(document, 'mouseleave', () => { this.pointer = null; this.schedule(); });
+        listen(document, 'mouseleave', () => { this.pointer = null; this.refresh(); });
         listen(globalThis.window, 'blur', () => {
             this.pointer = null;
             this.pressed = false;
-            this.schedule();
+            this.refresh();
         });
         const bus = this.manager.grid.modules;
         const on = (type, handler) => {
@@ -80,7 +88,8 @@ export class ButtonAutoHide {
 
     setEnabled(value) {
         this.enabled = value === true;
-        this.revealed = new Set(EDGES);
+        this.revealed.clear();
+        this.clearTimers();
         this.refresh();
     }
 
@@ -93,19 +102,31 @@ export class ButtonAutoHide {
     }
 
     schedule() {
-        clearTimeout(this.timer);
         if (!this.enabled || this.destroyed) return;
-        this.timer = setTimeout(() => {
-            this.revealed.clear();
-            this.refresh(false);
-        }, HIDE_DELAY);
+        for (const edge of EDGES) {
+            if (this.held.has(edge) || this.interacting || !this.revealed.has(edge)) {
+                clearTimeout(this.timers.get(edge));
+                this.timers.delete(edge);
+            } else if (!this.timers.has(edge)) {
+                this.timers.set(edge, setTimeout(() => {
+                    this.timers.delete(edge);
+                    this.revealed.delete(edge);
+                    this.refresh(false);
+                }, HIDE_DELAY));
+            }
+        }
+    }
+
+    clearTimers() {
+        for (const timer of this.timers.values()) clearTimeout(timer);
+        this.timers.clear();
     }
 
     refresh(schedule = true) {
         if (this.destroyed) return;
         const active = this.enabled && !this.coarse?.matches;
         if (!active) {
-            clearTimeout(this.timer);
+            this.clearTimers();
             for (const widget of this.manager.widgets.values()) {
                 widget.el.classList.remove('grid-button-auto-hide', 'grid-button-tucked');
             }
@@ -135,9 +156,15 @@ export class ButtonAutoHide {
             if (widget.visible && !widget.temporarilyHidden && !widget.el.hidden) occupied.add(edge);
             const p = this.pointer;
             const shown = !widget.el.classList.contains('grid-button-tucked');
-            const hovered = shown && !widget.el.inert && p && ownRect
-                && p.x >= ownRect.left - 12 && p.x <= ownRect.right + 12
-                && p.y >= ownRect.top - 12 && p.y <= ownRect.bottom + 12;
+            // Only the body translates; the root stays at its authored slot.
+            // Reveal from that slot and its corridor to the nearest edge,
+            // including while tucked, so the pointer can approach naturally.
+            const eligible = widget.visible && !widget.temporarilyHidden && !widget.el.hidden && !widget.el.inert;
+            const hovered = eligible && (!this.pressed || shown) && p && ownRect
+                && p.x >= (edge === 'left' ? 0 : ownRect.left - 16)
+                && p.x <= (edge === 'right' ? width : ownRect.right + 16)
+                && p.y >= (edge === 'top' ? 0 : ownRect.top - 16)
+                && p.y <= (edge === 'bottom' ? height : ownRect.bottom + 16);
             const focused = widget.el.contains?.(document.activeElement);
             if (hovered || focused || this.targets.get(edge)?.contains?.(document.activeElement)) held.add(edge);
             candidates.push({ widget, edge });
@@ -152,6 +179,8 @@ export class ButtonAutoHide {
         for (const edge of held) this.revealed.add(edge);
         const interacting = this.pressed || this.manager._dragState || this.manager._groupReorderState
             || this.manager.grid.modules.get('core.ui')?.contextMenu?.visible;
+        this.held = held;
+        this.interacting = interacting;
         for (const { widget, edge } of candidates) {
             const heldInteraction = interacting && !widget.el.classList.contains('grid-button-tucked');
             const tucked = active && !heldInteraction && !held.has(edge) && !this.revealed.has(edge);
@@ -165,7 +194,7 @@ export class ButtonAutoHide {
 
     destroy() {
         this.destroyed = true;
-        clearTimeout(this.timer);
+        this.clearTimers();
         for (const dispose of this.disposers.splice(0)) dispose();
         this.layer?.remove();
         for (const widget of this.manager.widgets.values()) {
