@@ -2287,6 +2287,9 @@ export class WidgetManager {
             .grid-button-edges { position: fixed; inset: 0; pointer-events: none; z-index: 9000; }
             .grid-button-edge { position: absolute; pointer-events: auto; border: 0; padding: 0;
                 background: transparent; color: #818cf8; }
+            /* Edge targets are invisible hit areas, including on hover.
+               Override the shared menu button hover background. */
+            .grid-button-edge:hover, .grid-button-edge:active { background: transparent; }
             .grid-button-edge[hidden] { display: none; }
             .grid-button-edge[data-edge="left"] { left: 0; top: 12px; bottom: 12px; width: 8px; }
             .grid-button-edge[data-edge="right"] { right: 0; top: 12px; bottom: 12px; width: 8px; }
