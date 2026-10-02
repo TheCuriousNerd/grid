@@ -1,3 +1,4 @@
+import { AUTO_HIDE_BUTTONS_SETTING } from './ButtonAutoHide.js';
 /**
  * SettingsView - the Cyberdeck's Settings tab.
  *
@@ -417,6 +418,10 @@ async function fillGeneralPane(grid, pane, { notify, use, uiOnly }) {
     }
 
     if (uiOnly) {
+        const buttons = makeSection('Buttons');
+        toggleRow(buttons, AUTO_HIDE_BUTTONS_SETTING, 'Auto-hide buttons',
+            'Tuck idle buttons into their nearest screen edge. Move to that edge or focus a button with Tab to reveal them. Buttons stay visible on touch devices.',
+            { defaultValue: false });
         const windows = makeSection('Windows');
         toggleRow(
             windows,
@@ -468,6 +473,7 @@ async function fillGeneralPane(grid, pane, { notify, use, uiOnly }) {
                 if (grid.modules.get('core.ui')?.api !== ui
                     || grid.modules.get('core.storage')?.api !== storage) return;
                 const defaults = [
+                    [AUTO_HIDE_BUTTONS_SETTING, false],
                     [MAXIMIZE_WINDOWS_EDGE_TO_EDGE_SETTING, DEFAULT_MAXIMIZE_WINDOWS_EDGE_TO_EDGE],
                     [SELECTION_DRAG_COLOR_SETTING, DEFAULT_SELECTION_DRAG_COLOR],
                     [SELECTION_HIGHLIGHT_COLOR_SETTING, DEFAULT_SELECTION_HIGHLIGHT_COLOR]
