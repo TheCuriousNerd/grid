@@ -13,7 +13,7 @@ const drawing = () => ({
 });
 
 test('assignments are independent and recover corrupt preferences within bounds', () => {
-    assert.deepEqual(normalizePointerTools(), { left: 'default', right: 'default', drawingTool: 'brush', leftDragCamera: false, rightDragCamera: true, width: 0.04, thickness: 0.01, eraserMode: 'sections', eraserSize: 0.2, distance: 3, color: '#ffcc00' });
+    assert.deepEqual(normalizePointerTools(), { left: 'default', right: 'default', drawingTool: 'brush', leftDragCamera: false, rightDragCamera: true, leftDragSelection: true, rightDragSelection: false, width: 0.04, thickness: 0.01, eraserMode: 'sections', eraserSize: 0.2, distance: 3, color: '#ffcc00' });
     const tools = new PointerTools({ modules: {} }, {}, {});
     tools.preferences = normalizePointerTools({ right: 'draw', width: -3, distance: Infinity, color: '<bad>' });
     assert.equal(tools.isAssigned(0), false);
@@ -42,6 +42,49 @@ test('saved drawing reconstructs real mesh geometry and transforms and disposes 
     first.onDestroy();
     assert.equal(disposed, 2);
     restored.onDestroy();
+});
+
+test('each mouse button has persistent drag selection that excludes camera and drawing', (t) => {
+    const h = harness(t);
+    for (const [key, button] of [['left', 0], ['right', 2]]) {
+        h.tools.selectTool(key, 'draw');
+        h.tools.setPreferences({ [`${key}DragSelection`]: true });
+        assert.equal(h.tools.isDragSelectionEnabled(button), true);
+        assert.equal(h.tools.isAssigned(button), false);
+        assert.equal(h.tools.preferences[`${key}DragCamera`], false);
+        assert.equal(normalizePointerTools(h.tools.preferences)[`${key}DragSelection`], true);
+        h.tools.setPreferences({ [`${key}DragCamera`]: true });
+        assert.equal(h.tools.isDragSelectionEnabled(button), false);
+        h.tools.selectTool(key, 'draw');
+        assert.equal(h.tools.isDragSelectionEnabled(button), false);
+    }
+});
+
+test('right selection arms a marquee while preserving stationary context clicks', async (t) => {
+    const h = harness(t);
+    h.tools.setPreferences({ rightDragSelection: true });
+    let payload;
+    const scene = { renderer: { domElement: h.canvas }, grid: { modules: {
+        get: () => ({ api: { isPointerDragSelectionEnabled: () => true,
+            isRightDragCameraEnabled: () => false, isPointerToolAssigned: () => false } }),
+        emit: (event, data) => { if (event === 'world:mousedown') payload = data; }
+    } } };
+    SceneModule.onCanvasMouseDown.call(scene, h.event({ target: h.canvas, button: 2 }));
+    assert.equal(payload.button, 2);
+    assert.equal(scene.rightDown.moved, false);
+    SceneModule.onWindowMouseMove.call(scene, { movementX: 5, movementY: 0 });
+    assert.equal(scene.rightDown.moved, true, 'selection drag suppresses the context menu');
+    let cleared = 0, selected = 0;
+    const wi = { boxState: { button: 2, active: false }, _endBoxSelect() { this.boxState = null; },
+        _clearSelection() { cleared++; }, _selectInRect() { selected++; } };
+    WorldInteractions.prototype._onBoxMouseUp.call(wi, { button: 0 });
+    assert.ok(wi.boxState, 'wrong button release does not end the marquee');
+    WorldInteractions.prototype._onBoxMouseUp.call(wi, { button: 2 });
+    assert.equal(cleared, 0, 'stationary right click leaves selection intact');
+    wi.boxState = { button: 2, active: true, startX: 0, startY: 0, lastX: 20, lastY: 20 };
+    WorldInteractions.prototype._onBoxMouseUp.call(wi, { button: 2 });
+    assert.equal(selected, 1);
+    await new Promise(resolve => setTimeout(resolve, 0));
 });
 
 test('dots render and malformed or oversized persisted strokes are refused', () => {

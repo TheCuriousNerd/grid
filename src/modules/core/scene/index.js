@@ -1872,7 +1872,8 @@ export default {
             ? new THREE.Euler().setFromQuaternion(spatialQuaternion, 'YXZ').y
             : 0;
         // The third-person quaternion owns camera orbit, not body facing.
-        // Facing follows planar travel and survives stationary view changes.
+        // Facing follows planar travel and, by default, right camera drags.
+        // Other stationary orbit changes retain the body's facing.
         this.spatialPlayerYaw = Number.isFinite(previousState?.spatialPlayerYaw)
             ? previousState.spatialPlayerYaw : spatialYaw;
         this.flatlandPlayerYaw = Number.isFinite(previousState?.flatlandPlayerYaw)
@@ -1952,11 +1953,13 @@ export default {
         this._freeLookRequested = false;
         this.freeLookDelta = { x: 0, y: 0 };
         this.doubleClickMouseLook = initialUserSettings?.doubleClickMouseLook !== false;
+        this.disableRightDragCharacterTurning = initialUserSettings?.disableRightDragCharacterTurning === true;
         this.showTargetingReticle = initialUserSettings?.showTargetingReticle !== false;
         this.showThirdPersonTargetingReticle =
             initialUserSettings?.showThirdPersonTargetingReticle !== false;
         grid.modules.on('settings:changed', ({ key, value }) => {
             if (key === 'doubleClickMouseLook') this.doubleClickMouseLook = value !== false;
+            if (key === 'disableRightDragCharacterTurning') this.disableRightDragCharacterTurning = value === true;
             if (key === 'showTargetingReticle') {
                 this.showTargetingReticle = value !== false;
                 this._updateTargetingReticleVisibility();
@@ -4378,6 +4381,9 @@ export default {
 
         // Mouse Look
         const mouseDelta = input.getMouseDelta();
+        const turnCharacter = this.rightDown?.moved === true && !this.disableRightDragCharacterTurning
+            && (mouseDelta.x !== 0 || mouseDelta.y !== 0)
+            && this.grid.modules.get?.('core.ui')?.api?.isRightDragCameraEnabled?.() !== false;
         if (this.leftCameraDelta) {
             mouseDelta.x += this.leftCameraDelta.x;
             mouseDelta.y += this.leftCameraDelta.y;
@@ -4391,6 +4397,10 @@ export default {
             }
             if (!this._rotateThirdPersonOrbitOnLocalX?.(pitch)) {
                 this._rotateFirstPersonPitch(pitch);
+            }
+            if (turnCharacter) {
+                const facing = this.cameraMode === 'third' ? this.thirdPersonPlayerQuaternion : this.camera.quaternion;
+                this.spatialPlayerYaw = new THREE.Euler().setFromQuaternion(facing, 'YXZ').y;
             }
         }
 
@@ -4591,6 +4601,12 @@ export default {
         // dragged in between (camera look).
         if (event.button === 2) {
             this.rightDown = { travel: 0, moved: false };
+            if (ui?.isPointerDragSelectionEnabled?.(2) === true && !this.freeLookActive) {
+                document.activeElement?.blur?.();
+                this.grid.modules.emit('world:mousedown', {
+                    screenX: event.clientX, screenY: event.clientY, shift: event.shiftKey, button: 2
+                });
+            }
             if (this.grid.modules.get?.('core.ui')?.api?.isRightDragCameraEnabled?.() === false) {
                 event.preventDefault();
                 event.stopPropagation(); // Do not arm InputController's camera delta collector.
@@ -4816,7 +4832,8 @@ export default {
         // Use movement deltas rather than client coords: they keep working
         // under pointer lock, where the cursor position freezes.
         rd.travel += Math.hypot(event.movementX || 0, event.movementY || 0);
-        if (rd.travel > 5) {
+        const selecting = this.grid.modules.get?.('core.ui')?.api?.isPointerDragSelectionEnabled?.(2) === true;
+        if (selecting ? rd.travel >= 4 : rd.travel > 5) {
             rd.moved = true;
             if (this.viewMode === 'flatland' || this.grid.modules.get?.('core.ui')?.api?.isRightDragCameraEnabled?.() === false) return;
             // Lock the pointer for the rest of the drag so the camera can

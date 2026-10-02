@@ -1061,6 +1061,27 @@ test('stationary camera yaw/pitch and free look leave avatar facing unchanged, m
 });
 
 
+test('right camera drag turns the shared player facing by default and can be disabled', () => {
+    for (const mode of ['first', 'third']) {
+        const input = createLookInput();
+        const { scene } = createHarness({ input });
+        scene.api.setCameraMode(mode);
+        scene.rightDown = { moved: true };
+        const root = { ...scene.api.getPlayerPose().position };
+        input.look(45, 12); scene.handleInput(0.016);
+        const orbit = mode === 'third' ? scene.thirdPersonPlayerQuaternion : scene.camera.quaternion;
+        const yaw = new THREE.Euler().setFromQuaternion(orbit, 'YXZ').y;
+        assert.ok(Math.abs(scene.api.getPlayerPose().rotation.y - yaw) < 1e-8);
+        assert.notEqual(yaw, 0);
+        assert.deepEqual(scene.api.getPlayerPose().position, root, 'turning does not move the body');
+        scene.disableRightDragCharacterTurning = true;
+        const view = scene.camera.quaternion.clone();
+        input.look(30, 0); scene.handleInput(0.016);
+        assert.ok(view.angleTo(scene.camera.quaternion) > 0.01);
+        assert.equal(scene.api.getPlayerPose().rotation.y, yaw);
+    }
+});
+
 function avatarHeightHarness(options) {
     const h = createHarness(options);
     for (const name of ['_persistAvatarCameraHeight', '_restoreAvatarCameraHeight']) h.scene[name] = SceneModule[name].bind(h.scene);

@@ -6738,6 +6738,22 @@ test('player name controls save placement and bounded gap and preview hidden lab
 });
 
 
+test('General settings can disable character turning on right-drag and default to turning', async (t) => {
+    const harness = settingsHarness(t);
+    const pane = createGeneralPane(harness.grid);
+    await pane._ready;
+    const toggle = pane.querySelector('[data-setting-key="disableRightDragCharacterTurning"]');
+    assert.equal(toggle.checked, false);
+    toggle.checked = true;
+    toggle.dispatch('change');
+    await flush();
+    assert.deepEqual(harness.writes, [{ key: 'disableRightDragCharacterTurning', value: true }]);
+    const reopened = createGeneralPane(harness.grid);
+    await reopened._ready;
+    assert.equal(reopened.querySelector('[data-setting-key="disableRightDragCharacterTurning"]').checked, true);
+    pane._dispose(); reopened._dispose();
+});
+
 test('UI General auto-hide buttons defaults off and persists when toggled', async (t) => {
     const harness = settingsHarness(t);
     const pane = createGeneralPane(harness.grid, { uiOnly: true });
