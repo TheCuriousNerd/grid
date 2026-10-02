@@ -58,7 +58,7 @@ export function gridIconName(value) {
 }
 
 export function hasGridIcon(name) {
-    return typeof name === 'string' && ICON_NAME_RE.test(name) && !!GRID_ICON_NODES[name];
+    return typeof name === 'string' && ICON_NAME_RE.test(name) && Object.hasOwn(GRID_ICON_NODES, name);
 }
 
 export function isGridIconToken(value) {

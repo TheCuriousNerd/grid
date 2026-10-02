@@ -179,6 +179,11 @@ test('icon layout helpers preserve the hidden state of controls and labels', () 
 });
 
 test('semantic tokens reject unknown names and round-trip known names', () => {
+    for (const name of ['constructor', 'toString', 'hasOwnProperty']) {
+        assert.equal(hasGridIcon(name), false);
+        assert.equal(gridIconName(`grid:${name}`), null);
+        assert.throws(() => iconToken(name), /Unknown Grid icon/);
+    }
     assert.equal(hasGridIcon('settings'), true);
     assert.equal(iconToken('settings'), 'grid:settings');
     assert.equal(gridIconName('grid:settings'), 'settings');
