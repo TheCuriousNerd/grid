@@ -80,7 +80,7 @@ export function createVRMAvatarAnimations(vrm) {
         for (const [mode, duration] of [['idle', 8], ['thinking', 6], ['wave', 3], ['walk', 1], ['run', 0.65], ['jump', 1]]) {
             const times = [];
             const values = new Map(nodes.map(([name]) => [name, []]));
-            const steps = duration * 8;
+            const steps = Math.ceil(duration * 8);
             for (let i = 0; i <= steps; i++) {
                 const t = i / steps;
                 const breath = Math.sin(t * Math.PI * 4);
@@ -138,9 +138,12 @@ export function createVRMAvatarAnimations(vrm) {
                 `${node.uuid}.quaternion`, times, values.get(name)
             ));
             const blink = vrm.expressionManager?.getExpressionTrackName('blink');
+            // Short locomotion loops must close the second blink before
+            // their final key, keeping expression times ordered and in range.
+            const blinkDuration = Math.min(0.2, duration * 0.24);
             if (blink) tracks.push(new THREE.NumberKeyframeTrack(blink,
-                [0, duration * 0.28, duration * 0.28 + 0.08, duration * 0.28 + 0.2,
-                    duration * 0.74, duration * 0.74 + 0.08, duration * 0.74 + 0.2, duration],
+                [0, duration * 0.28, duration * 0.28 + blinkDuration * 0.4, duration * 0.28 + blinkDuration,
+                    duration * 0.74, duration * 0.74 + blinkDuration * 0.4, duration * 0.74 + blinkDuration, duration],
                 [0, 0, 1, 0, 0, 1, 0, 0]));
             const happy = vrm.expressionManager?.getExpressionTrackName('happy');
             if (happy) tracks.push(new THREE.NumberKeyframeTrack(happy,

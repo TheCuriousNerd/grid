@@ -162,7 +162,7 @@ export class PresenceManager {
     }
 
     async _ensureSelfAvatar() {
-        if (this._paused || this.selfAvatar || this._spawningSelfAvatar) return;
+        if (this._paused || this._destroyed || this.selfAvatar || this._spawningSelfAvatar) return;
         const entities = this.grid.modules.get('core.entities');
         if (!entities?.api?.spawn || !this.localPresence) return;
 
@@ -208,6 +208,11 @@ export class PresenceManager {
             (this._destroyed ||
              !this._shouldShowSelfAvatar())) {
             this._removeSelfAvatar();
+        } else if (this._paused && this.selfAvatar) {
+            // Disable can race the awaited spawn, before onDisable has an
+            // instance to pause. Retain it for enable, but stop its resources.
+            this.selfAvatar.pauseAvatarModel?.(true);
+            if (this.selfAvatar.mesh) this.selfAvatar.mesh.visible = false;
         }
     }
 
@@ -339,7 +344,7 @@ export class PresenceManager {
         for (const [publicKey, entity] of this.avatarEntities) {
             if (!entity.mesh) continue;
             const presence = this.remotePresences.get(publicKey);
-            entity.mesh.visible = this._isColocated(presence);
+            entity.mesh.visible = !this._paused && this._isColocated(presence);
         }
     }
 
@@ -772,10 +777,18 @@ export class PresenceManager {
             });
 
             if (entity) {
+                // An unload may finish while entity construction awaits. Do
+                // not adopt its result or remove a newer entity with that ID.
+                if (this._destroyed) {
+                    if (!entities.api.get || entities.api.get(entity.id) === entity) entities.api.remove(entity.id);
+                    else entity.onDestroy?.();
+                    return;
+                }
+                if (this._paused) entity.pauseAvatarModel?.(true);
                 this.avatarEntities.set(presence.publicKey, entity);
                 if (entity.mesh) {
                     // Only show avatars that are in the same space/layer as us.
-                    entity.mesh.visible = this._isColocated(presence);
+                    entity.mesh.visible = !this._paused && this._isColocated(presence);
                 }
                 console.log(`[Presence] Spawned avatar for ${presence.name}`);
             }
@@ -790,7 +803,7 @@ export class PresenceManager {
 
         // Track layer/space changes: hide avatars that moved elsewhere.
         if (entity.mesh) {
-            entity.mesh.visible = this._isColocated(presence);
+            entity.mesh.visible = !this._paused && this._isColocated(presence);
         }
 
         // Update entity position (will be interpolated by entity)

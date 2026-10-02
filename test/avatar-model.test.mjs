@@ -234,3 +234,83 @@ test('viewer-local opacity cannot hide a remote avatar', () => {
     assert.equal(local.mesh.visible, false); assert.equal(local._avatarLease.opacity, 0);
     assert.equal(remote.mesh.visible, true); assert.equal(remote._avatarLease.opacity, undefined);
 });
+
+test('remote presence ticks and layer refreshes cannot reveal paused avatars', async () => {
+    const { PresenceManager } = await import('../src/modules/core/presence/PresenceManager.js');
+    const manager = new PresenceManager({ modules: { get: () => null } });
+    const entity = { mesh: new THREE.Group(), setPresence(value) { this.latest = value; } };
+    manager.avatarEntities.set('peer', entity);
+    manager.remotePresences.set('peer', { publicKey: 'peer' });
+    manager._isColocated = () => true;
+    manager._paused = true; entity.mesh.visible = false;
+    manager._updateAvatar('peer', { publicKey: 'peer', name: 'Updated while paused' });
+    assert.equal(entity.mesh.visible, false, 'a network tick must not undo disable');
+    assert.equal(entity.latest.name, 'Updated while paused', 'presence metadata still stays current');
+    manager._refreshAvatarVisibility();
+    assert.equal(entity.mesh.visible, false, 'a layer event must not undo disable');
+    manager._paused = false; manager._refreshAvatarVisibility();
+    assert.equal(entity.mesh.visible, true, 'enable can restore colocated avatars');
+});
+
+for (const local of [true, false]) test(`pending ${local ? 'local' : 'remote'} avatar spawn stays hidden and releases its model when presence is disabled`, async () => {
+    const { PresenceManager } = await import('../src/modules/core/presence/PresenceManager.js');
+    let complete;
+    const entity = { id: local ? 'avatar-local-self' : 'avatar-peer', mesh: new THREE.Group(), pauseAvatarModel(value) { this.paused = value; } };
+    const entities = { api: { spawn: () => new Promise(resolve => { complete = resolve; }) } };
+    const scene = { api: { getCameraMode: () => 'third' } };
+    const manager = new PresenceManager({ modules: { get: id => id === 'core.entities' ? entities : id === 'core.scene' ? scene : null } });
+    manager.localPresence = { publicKey: 'local', avatarModel: { kind: 'vrm' } };
+    manager._isColocated = () => true;
+    const pending = local ? manager._ensureSelfAvatar() : manager._spawnAvatar({ publicKey: 'peer' });
+    manager._paused = true;
+    complete(entity); await pending;
+    assert.equal(entity.mesh.visible, false, 'a spawn finishing after disable must not become visible');
+    assert.equal(entity.paused, true, 'VRM resources must be paused too');
+    assert.equal(local ? manager.selfAvatar : manager.avatarEntities.get('peer'), entity, 'enable retains a tracked instance to resume');
+});
+
+test('remote spawn completing after unload is removed instead of leaving a ghost avatar', async () => {
+    const { PresenceManager } = await import('../src/modules/core/presence/PresenceManager.js');
+    let complete, removed;
+    const entity = { id: 'avatar-peer', mesh: new THREE.Group() };
+    const entities = { api: { spawn: () => new Promise(resolve => { complete = resolve; }), get: () => entity, remove: id => { removed = id; } } };
+    const manager = new PresenceManager({ modules: { get: id => id === 'core.entities' ? entities : null } });
+    manager._isColocated = () => true;
+    const pending = manager._spawnAvatar({ publicKey: 'peer' });
+    manager.destroy(); complete(entity); await pending;
+    assert.equal(removed, entity.id);
+    assert.equal(manager.avatarEntities.size, 0);
+});
+
+test('run animation completes its cycle with matching boundary bone poses', async () => {
+    const assets = new AssetManager({ modules: { get: () => null } });
+    const blob = makeMinimalVRMBlob();
+    const grid = { modules: { get: () => ({ api: { acquireModelAsset: (...args) => assets.acquireModelAsset(...args) } }) } };
+    const lease = await acquireAvatarModel(grid, await selection(blob), blob);
+    try {
+        const run = lease.group.children[0].animations.find(clip => clip.name === 'Grid Avatar / Run');
+        for (const track of run.tracks.filter(track => track.name.endsWith('.quaternion'))) {
+            assert.ok(Math.abs(track.times.at(-1) - run.duration) < 1e-7, 'last bone sample reaches the end of the clip');
+            const first = new THREE.Quaternion().fromArray(track.values);
+            const last = new THREE.Quaternion().fromArray(track.values, track.values.length - 4);
+            assert.ok(1 - Math.abs(first.dot(last)) < 1e-7, 'loop boundary preserves the same bone pose');
+        }
+    } finally { lease.release(); assets.destroy(); }
+});
+
+test('short locomotion clips keep expression keys sorted and inside their duration', async () => {
+    const assets = new AssetManager({ modules: { get: () => null } });
+    const blob = makeMinimalVRMBlob();
+    const grid = { modules: { get: () => ({ api: { acquireModelAsset: (...args) => assets.acquireModelAsset(...args) } }) } };
+    const lease = await acquireAvatarModel(grid, await selection(blob), blob);
+    try {
+        for (const clip of lease.group.children[0].animations.filter(clip => clip.name.startsWith('Grid Avatar / '))) {
+            for (const track of clip.tracks) {
+                for (let i = 1; i < track.times.length; i++) {
+                    assert.ok(track.times[i] >= track.times[i - 1], `${clip.name}: expression/bone keys are in time order`);
+                    assert.ok(track.times[i] <= clip.duration + 1e-7, `${clip.name}: no key extends beyond the loop`);
+                }
+            }
+        }
+    } finally { lease.release(); assets.destroy(); }
+});
