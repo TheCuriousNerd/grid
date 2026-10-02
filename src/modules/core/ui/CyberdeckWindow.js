@@ -6010,17 +6010,44 @@ export class CyberdeckWindow {
                 gap: 6px;
                 flex-shrink: 0;
             }
-            .cyb-hub { display: flex; flex-direction: column; gap: 10px; }
+            .cyb-hub { display: flex; flex-direction: column; gap: 16px; flex: 1; min-width: 0; min-height: 0; overflow-y: auto; scrollbar-width: thin; container-type: inline-size; }
+            .cyb-hub > * { flex-shrink: 0; }
             .cyb-hub h3, .cyb-hub p { margin: 0; }
+            .cyb-hub-intro { display: flex; flex-direction: column; gap: 7px; padding-top: 6px; }
+            .cyb-hub-intro h3 { font-size: 24px; line-height: 1.2; font-weight: 700; letter-spacing: -0.02em; }
+            .cyb-hub-intro p { font-size: 13px; line-height: 1.5; color: var(--text-secondary, #94a3b8); }
             .cyb-hub .cyb-input { flex: 1; min-width: 0; }
-            .cyb-hub-sources summary { cursor: pointer; padding: 8px 0; }
+            .cyb-hub-search { display: flex; align-items: center; gap: 10px; padding: 0 12px; min-height: 40px; border: 1px solid #3f3f46; border-radius: 7px; background: rgba(255,255,255,0.04); color: #94a3b8; }
+            .cyb-hub-search:focus-within { border-color: #6366f1; outline: 2px solid rgba(99,102,241,0.3); outline-offset: 1px; }
+            .cyb-hub-search .cyb-input { border: 0; background: transparent; padding: 10px 0; font-size: 13px; outline: none; }
+            .cyb-hub-search > .grid-icon { flex-shrink: 0; }
+            .cyb-hub-sources summary { cursor: pointer; padding: 2px 0; font-size: 13px; }
+            .cyb-hub-sources summary:focus-visible { outline: 2px solid #6366f1; outline-offset: 4px; border-radius: 3px; }
+            .cyb-hub-sources-label { display: inline-flex; align-items: center; gap: 9px; vertical-align: middle; margin-left: 5px; }
+            .cyb-hub-sources-label .grid-icon { color: #94a3b8; }
+            .cyb-hub-sources[open] > .cyb-mod-toolbar { margin-top: 12px; }
             .cyb-hub-registry { padding: 10px 0; border-bottom: 1px solid #ffffff18; }
-            .cyb-hub-registry small, .cyb-hub-info small { overflow-wrap: anywhere; color: #aaa; }
+            .cyb-hub-registry small, .cyb-hub-info small { overflow-wrap: anywhere; color: var(--text-secondary, #94a3b8); line-height: 1.5; }
             .cyb-hub-status, .cyb-hub-error { color: #fbbf24; font-size: 12px; overflow-wrap: anywhere; }
-            .cyb-hub-row { display: flex; align-items: center; gap: 14px; padding: 14px 0; border-bottom: 1px solid #ffffff18; }
-            .cyb-hub-info { flex: 1; min-width: 0; }
-            .cyb-hub-info p { margin: 5px 0; font-size: 12px; }
-            .cyb-hub-row .cyb-btn { flex-shrink: 0; }
+            .cyb-hub-status { display: flex; align-items: flex-start; gap: 8px; line-height: 1.5; }
+            .cyb-hub-status[hidden] { display: none; }
+            .cyb-hub-status .grid-icon { flex-shrink: 0; margin-top: 1px; }
+            .cyb-hub-list { border-top: 1px solid #ffffff18; }
+            .cyb-hub-row { display: grid; grid-template-columns: 44px minmax(0,1fr) auto; align-items: center; gap: 14px; padding: 18px 0; border-bottom: 1px solid #ffffff18; }
+            .cyb-hub-row:last-child { border-bottom: 0; }
+            .cyb-hub-icon { display: flex; align-items: center; justify-content: center; width: 44px; height: 44px; border: 1px solid #343849; border-radius: 10px; background: #202331; color: #a5b4fc; }
+            .cyb-hub-info { min-width: 0; }
+            .cyb-hub-info strong { font-size: 15px; line-height: 1.35; font-weight: 650; }
+            .cyb-hub-info p { margin: 5px 0; font-size: 13px; line-height: 1.5; overflow-wrap: anywhere; }
+            .cyb-hub-info small { font-size: 11px; }
+            .cyb-hub-row .cyb-btn { min-height: 34px; padding: 7px 12px; font-size: 12px; white-space: nowrap; }
+            .cyb-hub-row .cyb-btn:focus-visible { outline: 2px solid #6366f1; outline-offset: 3px; }
+            .cyb-hub-list > .cyb-mod-hint { padding: 20px 0; line-height: 1.5; }
+            @container (max-width: 440px) {
+                .cyb-hub-row { grid-template-columns: 36px minmax(0,1fr); gap: 10px 12px; padding: 16px 0; }
+                .cyb-hub-icon { width: 36px; height: 36px; align-self: start; }
+                .cyb-hub-row .cyb-btn { grid-column: 2; justify-self: start; }
+            }
             .cyb-mod-review-install {
                 border-color: rgba(245,158,11,0.65);
                 background: rgba(245,158,11,0.16);

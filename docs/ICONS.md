@@ -1,5 +1,13 @@
 # Grid icon system
 
+Module Hub catalog entries and GitHub `addon.json` metadata may specify an
+optional `icon` such as `"grid:sparkles"`, `"grid:code"`, or `"grid:cube"`.
+Browse accepts only existing `grid:<name>` tokens; missing, unknown, malformed,
+URL, or markup values display the built-in `grid:puzzle` fallback. Discovery
+reads this metadata without running module code. Bundled modules also declare
+the same icon in their exported manifest. Artwork does not change source review
+or installation permissions.
+
 Grid uses a semantic icon layer backed by the MIT-licensed Tabler Icons
 outline set. The selected visual language is a 24×24 grid, 2 px rounded
 monoline stroke, `currentColor` theming, and sparse semantic color.
