@@ -58,7 +58,8 @@ For a VRM, **Cyberdeck → Avatar → VRM → Camera orbit origin** saves a base
 height above that avatar’s feet. Adjust camera Position Y (or Ctrl-scroll) to
 place the pivot at the head, then choose **Use current camera height**. Capture
 preserves the view and resets relative Position Y to zero. **Origin height (m)**
-sets the baseline manually. The origin follows the VRM’s content hash across
+sets the baseline manually. **Clear saved origin** removes the saved baseline
+and restores the corresponding relative Y offset without moving the view. The origin follows the VRM’s content hash across
 renames, switches, restarts and reloads; each VRM has its own value. Subsequent
 Y offsets are relative to that origin, and first-person handoffs use the same
 eye height. Setting an origin never moves the avatar or collision body.

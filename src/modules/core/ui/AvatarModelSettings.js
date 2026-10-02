@@ -104,6 +104,7 @@ export function renderAvatarModelSettings(pane, grid, profile, commit, { control
     const origin = document.createElement('input'); origin.type = 'number'; origin.className = 'cyb-input'; origin.style.width = '100px';
     origin.min = '0'; origin.max = '50'; origin.step = '0.05'; origin.setAttribute('aria-label', 'VRM orbit origin height');
     const capture = document.createElement('button'); capture.type = 'button'; capture.className = 'cyb-btn'; capture.textContent = 'Use current camera height';
+    const clearOrigin = document.createElement('button'); clearOrigin.type = 'button'; clearOrigin.className = 'cyb-btn'; clearOrigin.textContent = 'Clear saved origin';
     const originStatus = document.createElement('p'); originStatus.className = 'cyb-hint'; originStatus.style.margin = '0'; originStatus.setAttribute('role', 'status');
     const originApi = () => grid.modules.get('core.scene')?.api;
     const syncOrigin = () => {
@@ -111,6 +112,7 @@ export function renderAvatarModelSettings(pane, grid, profile, commit, { control
         const available = selection.kind === 'vrm' && state?.avatarKey === `vrm:${selection.hash}`
             && typeof originApi()?.setAvatarOrbitOriginHeight === 'function';
         origin.disabled = capture.disabled = !available;
+        clearOrigin.disabled = !available || !state.custom;
         origin.value = String(available ? state.height : 0.3);
         originStatus.textContent = available ? (state.custom ? 'Custom origin saved for this VRM.' : 'Adjust camera Y, then capture it, or enter a height manually.') : 'Select a VRM avatar to set its orbit origin.';
     };
@@ -128,8 +130,13 @@ export function renderAvatarModelSettings(pane, grid, profile, commit, { control
         if (state?.avatarKey === `vrm:${selection.hash}`) originApi()?.captureAvatarOrbitOrigin?.({ avatarKey: state.avatarKey });
         syncOrigin();
     });
+    clearOrigin.addEventListener('click', () => {
+        const result = originApi()?.resetAvatarOrbitOrigin?.({ avatarKey: `vrm:${selection.hash}` });
+        syncOrigin();
+        if (!result) originStatus.textContent = 'Reduce the camera Y offset before clearing this origin.';
+    });
     originLabel.append(origin);
-    originSection.append(originTitle, originHint, originLabel, capture, originStatus);
+    originSection.append(originTitle, originHint, originLabel, capture, clearOrigin, originStatus);
     controls.append(originSection);
     syncOrigin();
     (controlsPane || section).append(controls);
