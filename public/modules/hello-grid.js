@@ -81,6 +81,7 @@ function formatDuration(totalSeconds) {
 export const manifest = {
     id: MODULE_ID,
     name: 'Hello Grid',
+    icon: 'grid:cube',
     version: '2.0.0',
     description: 'Reference module with a launcher widget, managed window, settings, Help, storage, and world actions',
     dependencies: ['core.console', 'core.entities', 'core.scene', 'core.ui']
