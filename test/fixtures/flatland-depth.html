@@ -1,0 +1,91 @@
+<!-- Authored test geometry; no third-party model asset. MToon uses the project dependency. -->
+<!doctype html>
+<html>
+  <body
+    style="margin: 0; background: #111; color: white; font: 20px sans-serif"
+  >
+    <div id="label"></div>
+    <script type="module">
+      import * as THREE from "three";
+      import { MToonMaterial } from "@pixiv/three-vrm";
+      import { FlatlandDepthManager } from "/src/core/FlatlandDepth.js";
+      import { FlatlandDepthManager as Before } from "/output/playwright/FlatlandDepth-before.js";
+      const renderer = new THREE.WebGLRenderer({
+        antialias: false,
+        preserveDrawingBuffer: true,
+      });
+      renderer.setSize(640, 640);
+      document.body.append(renderer.domElement);
+      const camera = new THREE.OrthographicCamera(-1, 1, 1, -1, 0.1, 25000);
+      camera.position.set(0, 250, 0);
+      camera.up.set(0, 0, -1);
+      camera.lookAt(0, 0, 0);
+      camera.updateMatrixWorld();
+      const scene = new THREE.Scene();
+      scene.background = new THREE.Color("#222222");
+      scene.add(new THREE.AmbientLight(0xffffff, 3));
+      const entities = [];
+      const root = new THREE.Group();
+      root.position.z = 0.2;
+      scene.add(root);
+      entities.push({ id: "model", mesh: root });
+      function plane(color, y, material) {
+        const m = new THREE.Mesh(
+          new THREE.PlaneGeometry(1.5, 1.5),
+          material || new THREE.MeshBasicMaterial({ color }),
+        );
+        m.rotation.x = -Math.PI / 2;
+        m.position.y = y;
+        root.add(m);
+        return m;
+      }
+      const front = plane(
+        "green",
+        0.01,
+        new MToonMaterial({ color: new THREE.Color("#00ff00") }),
+      );
+      const inside = plane(
+        "red",
+        0,
+        new MToonMaterial({ color: new THREE.Color("#ff0000") }),
+      );
+      // Mesh insertion order deliberately puts internal surface last, as in multipart avatars.
+      for (let i = 0; i < 199; i++) {
+        const mesh = new THREE.Object3D();
+        mesh.position.set(10, 0, -10 - i);
+        scene.add(mesh);
+        entities.push({ id: "offscreen" + i, mesh });
+      }
+      window.qa = {
+        renderer,
+        scene,
+        camera,
+        entities,
+        root,
+        front,
+        inside,
+        THREE,
+        MToonMaterial,
+        FlatlandDepthManager,
+        Before,
+      };
+      window.draw = (mode) => {
+        window.manager?.destroy();
+        window.manager =
+          mode === "before"
+            ? new Before()
+            : mode === "after"
+              ? new FlatlandDepthManager()
+              : null;
+        window.manager?.apply(entities, camera);
+        renderer.render(scene, camera);
+        document.querySelector("#label").textContent = mode;
+        const p = new Uint8Array(4),
+          gl = renderer.getContext();
+        gl.readPixels(320, 320, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, p);
+        return [...p];
+      };
+      window.draw("spatial");
+    </script>
+  </body>
+</html>
