@@ -2,6 +2,9 @@ import * as THREE from 'three';
 
 export const VRM_AVATAR_CLIPS = Object.freeze({
     idle: 'Grid Avatar / Idle',
+    walk: 'Grid Avatar / Walk',
+    run: 'Grid Avatar / Run',
+    jump: 'Grid Avatar / Jump',
     thinking: 'Grid Avatar / Thinking',
     wave: 'Grid Avatar / Wave'
 });
@@ -66,7 +69,7 @@ export function createVRMAvatarAnimations(vrm) {
     const clips = [];
     try {
         humanoid.autoUpdateHumanBones = true;
-        for (const [mode, duration] of [['idle', 8], ['thinking', 6], ['wave', 3]]) {
+        for (const [mode, duration] of [['idle', 8], ['thinking', 6], ['wave', 3], ['walk', 1], ['run', 0.65], ['jump', 1]]) {
             const times = [];
             const values = new Map(nodes.map(([name]) => [name, []]));
             const steps = duration * 8;
@@ -102,6 +105,22 @@ export function createVRMAvatarAnimations(vrm) {
                     rightLowerLeg: { rotation: rotation(0.11, 0, 0) },
                     rightFoot: { rotation: rotation(-0.055, 0.015, 0) }
                 });
+                if (mode === 'walk' || mode === 'run' || mode === 'jump') {
+                    const jumping = mode === 'jump';
+                    const stride = jumping ? 0 : Math.sin(t * Math.PI * 2);
+                    const amplitude = mode === 'run' ? 0.85 : 0.45;
+                    humanoid.setNormalizedPose({
+                        hips: { rotation: rotation(jumping ? -0.12 : mode === 'run' ? 0.12 : 0, 0, 0) },
+                        leftUpperLeg: { rotation: rotation(jumping ? -0.45 : stride * amplitude, 0, 0) },
+                        rightUpperLeg: { rotation: rotation(jumping ? -0.35 : -stride * amplitude, 0, 0) },
+                        leftLowerLeg: { rotation: rotation(jumping ? 0.8 : Math.max(0, -stride) * amplitude * 1.5, 0, 0) },
+                        rightLowerLeg: { rotation: rotation(jumping ? 0.7 : Math.max(0, stride) * amplitude * 1.5, 0, 0) },
+                        leftFoot: { rotation: rotation(0, 0, 0) },
+                        rightFoot: { rotation: rotation(0, 0, 0) },
+                        leftUpperArm: { rotation: rotation(jumping ? -0.4 : -stride * amplitude * 0.6, 0, -1.34) },
+                        rightUpperArm: { rotation: rotation(jumping ? -0.4 : stride * amplitude * 0.6, 0, 1.34) }
+                    });
+                }
                 if (thinking) poseThinkingArm(humanoid, t * Math.PI * 2);
                 humanoid.update();
                 times.push(t * duration);

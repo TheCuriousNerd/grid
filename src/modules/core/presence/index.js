@@ -16,6 +16,11 @@ export default {
             flatlandPresentation: 'ground'
         });
 
+        grid.hooks?.register?.('files:gc-keep', keep => {
+            const hash = grid.modules.get('core.users')?.api?.getCurrentUser?.()?.avatarModel?.hash;
+            if (/^[a-f0-9]{64}$/.test(hash || '')) keep.add(hash);
+            return keep;
+        });
         this.manager = new PresenceManager(grid);
         await this.manager.init();
 
@@ -94,6 +99,27 @@ export default {
     // instead of its own timer, which browsers throttle in background tabs.
     onUpdate(deltaTime) {
         this.manager?.update?.(deltaTime);
+    },
+
+    onDisable() {
+        this.manager._paused = true;
+        for (const entity of [this.manager.selfAvatar, ...this.manager.avatarEntities.values()]) {
+            entity?.pauseAvatarModel?.(true);
+            if (entity?.mesh) entity.mesh.visible = false;
+        }
+    },
+
+    onEnable() {
+        this.manager._paused = false;
+        for (const entity of [this.manager.selfAvatar, ...this.manager.avatarEntities.values()]) {
+            entity?.pauseAvatarModel?.(false);
+            if (entity?.mesh) entity.mesh.visible = true;
+        }
+        if (this.manager._shouldShowSelfAvatar()) this.manager._ensureSelfAvatar();
+        for (const presence of this.manager.remotePresences.values()) {
+            if (!this.manager.avatarEntities.has(presence.publicKey)) this.manager._spawnAvatar(presence);
+        }
+        this.manager._refreshAvatarVisibility();
     },
 
     onUnload(grid) {
