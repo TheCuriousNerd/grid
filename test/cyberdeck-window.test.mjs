@@ -6738,19 +6738,26 @@ test('player name controls save placement and bounded gap and preview hidden lab
 });
 
 
-test('General settings can disable character turning on right-drag and default to turning', async (t) => {
+test('General settings keep independent right-drag turning preferences with avatar-specific defaults', async (t) => {
     const harness = settingsHarness(t);
     const pane = createGeneralPane(harness.grid);
     await pane._ready;
-    const toggle = pane.querySelector('[data-setting-key="disableRightDragCharacterTurning"]');
-    assert.equal(toggle.checked, false);
-    toggle.checked = true;
-    toggle.dispatch('change');
+    const vrm = pane.querySelector('[data-setting-key="disableRightDragVrmTurning"]');
+    const disk = pane.querySelector('[data-setting-key="disableRightDragDiscTurning"]');
+    assert.equal(vrm.checked, true);
+    assert.equal(disk.checked, false);
+    vrm.checked = false; vrm.dispatch('change');
     await flush();
-    assert.deepEqual(harness.writes, [{ key: 'disableRightDragCharacterTurning', value: true }]);
+    disk.checked = true; disk.dispatch('change');
+    await flush();
+    assert.deepEqual(harness.writes, [
+        { key: 'disableRightDragVrmTurning', value: false },
+        { key: 'disableRightDragDiscTurning', value: true }
+    ]);
     const reopened = createGeneralPane(harness.grid);
     await reopened._ready;
-    assert.equal(reopened.querySelector('[data-setting-key="disableRightDragCharacterTurning"]').checked, true);
+    assert.equal(reopened.querySelector('[data-setting-key="disableRightDragVrmTurning"]').checked, false);
+    assert.equal(reopened.querySelector('[data-setting-key="disableRightDragDiscTurning"]').checked, true);
     pane._dispose(); reopened._dispose();
 });
 

@@ -13,11 +13,13 @@ context menu; stationary right clicks still open the menu. Shift-drag toggles
 the objects inside the box. Camera drag and Draw disable drag selection for
 their button, and the preferences survive reloads.
 
-Right camera drag turns the player with the camera by default, for both VRM
-avatars and the identity disk. **Cyberdeck → Settings → General → Controls →
-Disable character turning on right-drag** defaults off. Enabling it allows
-independent camera orbit. Left camera drag always leaves body facing unchanged;
-these controls do not move the player's position.
+Right camera drag turns the identity disk with the camera by default and leaves
+VRM body facing unchanged. **Cyberdeck → Settings → General → Controls** has
+separate **Disable VRM turning on right-drag** (defaults on) and **Disable
+identity disk turning on right-drag** (defaults off) toggles. Each preference
+persists independently and applies when that avatar type is selected. Left
+camera drag always leaves body facing unchanged; these controls do not move
+the player's position.
 
 Draw properties apply to new strokes: brush width and ink color, plus distance
 in front of the navigation camera. Regular view draws on a camera-facing plane

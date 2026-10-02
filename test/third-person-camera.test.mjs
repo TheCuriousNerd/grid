@@ -1061,7 +1061,7 @@ test('stationary camera yaw/pitch and free look leave avatar facing unchanged, m
 });
 
 
-test('right camera drag turns the shared player facing by default and can be disabled', () => {
+test('right camera drag turns the identity disk by default and can be disabled', () => {
     for (const mode of ['first', 'third']) {
         const input = createLookInput();
         const { scene } = createHarness({ input });
@@ -1074,11 +1074,37 @@ test('right camera drag turns the shared player facing by default and can be dis
         assert.ok(Math.abs(scene.api.getPlayerPose().rotation.y - yaw) < 1e-8);
         assert.notEqual(yaw, 0);
         assert.deepEqual(scene.api.getPlayerPose().position, root, 'turning does not move the body');
-        scene.disableRightDragCharacterTurning = true;
+        scene.disableRightDragDiscTurning = true;
         const view = scene.camera.quaternion.clone();
         input.look(30, 0); scene.handleInput(0.016);
         assert.ok(view.angleTo(scene.camera.quaternion) > 0.01);
         assert.equal(scene.api.getPlayerPose().rotation.y, yaw);
+    }
+});
+
+test('right-drag turning defaults off for VRMs and switches between independent avatar preferences', () => {
+    for (const mode of ['first', 'third']) {
+        const input = createLookInput();
+        const { scene } = createHarness({ input });
+        scene.api.setCameraMode(mode);
+        scene.rightDown = { moved: true };
+        scene.avatarCameraKey = 'vrm:' + 'a'.repeat(64);
+        const originalYaw = scene.api.getPlayerPose().rotation.y;
+        const originalView = scene.camera.quaternion.clone();
+        input.look(45, 0); scene.handleInput(0.016);
+        assert.equal(scene.api.getPlayerPose().rotation.y, originalYaw, 'VRM remains independent by default');
+        assert.ok(originalView.angleTo(scene.camera.quaternion) > 0.01, 'camera still orbits');
+        scene.disableRightDragVrmTurning = false;
+        scene.disableRightDragDiscTurning = true;
+        input.look(30, 0); scene.handleInput(0.016);
+        const vrmYaw = scene.api.getPlayerPose().rotation.y;
+        assert.notEqual(vrmYaw, originalYaw, 'VRM can opt into turning independently');
+        scene.avatarCameraKey = 'disc';
+        input.look(30, 0); scene.handleInput(0.016);
+        assert.equal(scene.api.getPlayerPose().rotation.y, vrmYaw, 'disk setting applies as soon as the avatar changes');
+        scene.disableRightDragDiscTurning = false;
+        input.look(30, 0); scene.handleInput(0.016);
+        assert.notEqual(scene.api.getPlayerPose().rotation.y, vrmYaw, 'disk can turn independently');
     }
 });
 
