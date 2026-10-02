@@ -544,6 +544,10 @@ const CoreUI = {
             return this.worldInteractions?.pointerTools?.isRightDragCameraEnabled() !== false;
         },
 
+        isPointerDragSelectionEnabled(button) {
+            return this.worldInteractions?.pointerTools?.isDragSelectionEnabled(button) ?? button === 0;
+        },
+
         beginPointerTool(event) {
             return this.worldInteractions?.pointerTools?.begin(event) === true;
         },

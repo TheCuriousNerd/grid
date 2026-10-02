@@ -6,6 +6,19 @@ and drag-box (left), and context menu/camera look (right). Assigning Draw
 replaces the assigned button's world action. Restore default mouse actions
 returns both buttons to their original behavior.
 
+Each button has a **Drag selection** checkbox. Left drag selection defaults on;
+right drag selection defaults off. Enabling it turns off that button's camera
+drag and Draw assignment. Right selection drags select a box without opening a
+context menu; stationary right clicks still open the menu. Shift-drag toggles
+the objects inside the box. Camera drag and Draw disable drag selection for
+their button, and the preferences survive reloads.
+
+Right camera drag turns the player with the camera by default, for both VRM
+avatars and the identity disk. **Cyberdeck → Settings → General → Controls →
+Disable character turning on right-drag** defaults off. Enabling it allows
+independent camera orbit. Left camera drag always leaves body facing unchanged;
+these controls do not move the player's position.
+
 Draw properties apply to new strokes: brush width and ink color, plus distance
 in front of the navigation camera. Regular view draws on a camera-facing plane
 fixed at press time. The default distance is **3 world units**, an implementation

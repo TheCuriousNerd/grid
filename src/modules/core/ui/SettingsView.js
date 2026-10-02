@@ -325,6 +325,13 @@ async function fillGeneralPane(grid, pane, { notify, use, uiOnly }) {
         const controls = makeSection('Controls');
         toggleRow(
             controls,
+            'disableRightDragCharacterTurning',
+            'Disable character turning on right-drag',
+            'Orbit the camera without turning your VRM avatar or identity disk. Off by default: right-drag turns your character with the camera.',
+            { defaultValue: false }
+        );
+        toggleRow(
+            controls,
             'doubleClickMouseLook',
             'Double-click mouse look',
             'Double-click empty space to lock the mouse and steer the camera; Esc or double-click again to release.'

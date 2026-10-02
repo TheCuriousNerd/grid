@@ -8224,13 +8224,14 @@ export class WorldInteractions {
         window.removeEventListener('keydown', this._onRotateKeyDown, true);
     }
 
-    // --- Box selection: left-drag on empty space selects entities ---
-    _onWorldMouseDown({ screenX, screenY, shift = false }) {
+    // --- Box selection: configured mouse drag selects entities ---
+    _onWorldMouseDown({ screenX, screenY, shift = false, button = 0 }) {
         if (this.entityPick) {
             this._finishEntityPick(null);
             return;
         }
         if (this.moveState || this.dragState || this.boxState || this.rotateState || this._gizmoBusy()) return;
+        if (this.pointerTools?.isDragSelectionEnabled(button) === false) return;
 
         this.boxState = {
             startX: screenX,
@@ -8239,7 +8240,8 @@ export class WorldInteractions {
             lastY: screenY,
             active: false,
             el: null,
-            toggle: shift
+            toggle: shift,
+            button
         };
 
         window.addEventListener('mousemove', this._onBoxMouseMove);
@@ -8272,7 +8274,7 @@ export class WorldInteractions {
     }
 
     _onBoxMouseUp(event) {
-        if (event.button !== 0 || !this.boxState) return;
+        if (!this.boxState || event.button !== (this.boxState.button ?? 0)) return;
 
         const box = this.boxState;
         this._endBoxSelect();
@@ -8281,7 +8283,7 @@ export class WorldInteractions {
         if (!box.active) {
             // Plain click on empty space drops the current selection; a
             // Shift-click preserves it when a marquee never activates.
-            if (!toggle) this._clearSelection();
+            if (event.button === 0 && !toggle) this._clearSelection();
             return;
         }
 
