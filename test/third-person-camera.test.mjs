@@ -5,6 +5,8 @@ import * as THREE from 'three';
 import { AVATAR_DISC_CENTER_HEIGHT } from '../src/core/avatarDisc.js';
 import SceneModule, {
     CAMERA_MODE_TRANSITION_DURATION,
+    avatarCameraHeightKey,
+    normalizeAvatarCameraHeightOffsets,
     DEFAULT_THIRD_PERSON_POSITION_OFFSET,
     DEFAULT_THIRD_PERSON_ROTATION_OFFSET,
     MAX_LOOK_PITCH,
@@ -1056,4 +1058,71 @@ test('stationary camera yaw/pitch and free look leave avatar facing unchanged, m
     scene.api.setCameraMode('first'); input.look(20, 0); scene.handleInput(0.016);
     assert.equal(scene.api.getPlayerPose().rotation.y, facing);
     scene.api.setCameraMode('third'); assert.equal(scene.api.getPlayerPose().rotation.y, facing);
+});
+
+
+function avatarHeightHarness(options) {
+    const h = createHarness(options);
+    for (const name of ['_persistAvatarCameraHeight', '_restoreAvatarCameraHeight']) h.scene[name] = SceneModule[name].bind(h.scene);
+    h.scene.avatarCameraKey = 'disc'; h.scene.avatarCameraHeightOffsets = {};
+    return h;
+}
+const avatarA = { kind: 'vrm', hash: 'a'.repeat(64), name: 'A.vrm', size: 100 };
+const avatarB = { kind: 'vrm', hash: 'b'.repeat(64), name: 'B.vrm', size: 100 };
+
+test('VRM orbit height remains the first-person eye origin during wheel handoff, without moving the body or capsule', () => {
+    const { scene } = avatarHeightHarness({ walkMode: true });
+    const root = scene.api.getPlayerPose().position;
+    scene._restoreAvatarCameraHeight({ avatarModel: avatarA });
+    scene.api.setCameraMode('third');
+    scene.api.setThirdPersonPositionOffset({ y: 1.5, z: 0.4 });
+    const capsule = SceneModule._walkPhysicsCenter.call(scene, scene.thirdPersonPlayerPosition);
+    scene._beginCameraModeTransition('first');
+    scene._updateCameraModeTransition(CAMERA_MODE_TRANSITION_DURATION);
+    assert.equal(scene.cameraMode, 'first');
+    assert.ok(Math.abs(scene.camera.position.y - (root.y + AVATAR_DISC_CENTER_HEIGHT + 1.5)) < 1e-9);
+    assert.deepEqual(scene.api.getPlayerPose().position, root);
+    assert.deepEqual(SceneModule._walkPhysicsCenter.call(scene, scene.camera.position), capsule);
+    scene._updateWalkVertical(0.016, { usePhysics: false });
+    assert.deepEqual(scene.api.getPlayerPose().position, root);
+    scene.api.setCameraMode('third');
+    assert.deepEqual(scene.api.getPlayerPose().position, root);
+});
+
+test('camera Y is stored separately for the disc and each stable VRM hash, restored on switches and persisted independently of filename', () => {
+    const { scene, storageWrites } = avatarHeightHarness();
+    const root = scene.api.getPlayerPose().position;
+    scene.api.setThirdPersonPositionOffset({ y: 0.4 });
+    scene._restoreAvatarCameraHeight({ avatarModel: avatarA });
+    assert.equal(scene.thirdPersonPositionOffset.y, 0);
+    scene.api.setThirdPersonPositionOffset({ y: 1.7 });
+    scene._restoreAvatarCameraHeight({ avatarModel: avatarB });
+    assert.equal(scene.thirdPersonPositionOffset.y, 0);
+    scene.api.setThirdPersonPositionOffset({ y: 2.1 });
+    scene._restoreAvatarCameraHeight({ avatarModel: { ...avatarA, name: 'Renamed.vrm' } });
+    assert.equal(scene.thirdPersonPositionOffset.y, 1.7);
+    assert.ok(Math.abs(scene.api.getPlayerPose().position.y - root.y) < 1e-9);
+    assert.equal(scene.api.getPlayerPose().position.x, root.x);
+    assert.equal(scene.api.getPlayerPose().position.z, root.z);
+    assert.ok(Math.abs(scene.camera.position.y - (root.y + AVATAR_DISC_CENTER_HEIGHT + 1.7)) < 1e-9);
+    scene._restoreAvatarCameraHeight({ avatarModel: { kind: 'disc' } });
+    assert.equal(scene.thirdPersonPositionOffset.y, 0.4);
+    assert.ok(Math.abs(scene.api.getPlayerPose().position.y - root.y) < 1e-9);
+    assert.equal(scene.api.getPlayerPose().position.x, root.x);
+    assert.equal(scene.api.getPlayerPose().position.z, root.z);
+    const saved = storageWrites.filter(({ key }) => key === 'avatarCameraHeightOffsets').at(-1).value;
+    assert.deepEqual(saved, { disc: 0.4, [avatarCameraHeightKey(avatarA)]: 1.7, [avatarCameraHeightKey(avatarB)]: 2.1 });
+    const restored = avatarHeightHarness().scene;
+    restored.avatarCameraHeightOffsets = normalizeAvatarCameraHeightOffsets(JSON.parse(JSON.stringify(saved)));
+    restored.thirdPersonPositionOffset.y = restored.avatarCameraHeightOffsets.disc;
+    restored._restoreAvatarCameraHeight({ avatarModel: avatarA });
+    assert.equal(restored.thirdPersonPositionOffset.y, 1.7, 'explicit VRM Y=1.7 is not a legacy disc default');
+    restored._restoreAvatarCameraHeight({ avatarModel: avatarB });
+    assert.equal(restored.thirdPersonPositionOffset.y, 2.1);
+});
+
+test('avatar camera height persistence drops invalid identities/values and clamps authored offsets', () => {
+    const key = avatarCameraHeightKey(avatarA);
+    assert.deepEqual(normalizeAvatarCameraHeightOffsets({ disc: 0.5, [key]: 100000, fake: 1, ['vrm:'+'c'.repeat(64)]: NaN }),
+        { disc: 0.5, [key]: MAX_THIRD_PERSON_POSITION_OFFSET });
 });
