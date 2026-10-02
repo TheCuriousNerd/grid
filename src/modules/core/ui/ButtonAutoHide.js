@@ -1,6 +1,7 @@
 export const AUTO_HIDE_BUTTONS_SETTING = 'autoHideButtons';
 const EDGES = ['left', 'right', 'top', 'bottom'];
 const HIDE_DELAY = 900;
+const CORNER_REVEAL_DISTANCE = 32;
 
 /** Presentation only: never writes widget visibility, placement or grouping. */
 export class ButtonAutoHide {
@@ -149,11 +150,17 @@ export class ButtonAutoHide {
             // A group uses its displayed lead's nearest edge; ties prefer sides.
             const distances = [rect.left, width - rect.right, rect.top, height - rect.bottom];
             const edge = EDGES[distances.indexOf(Math.min(...distances))];
+            // Corner controls can be approached from either adjoining edge.
+            // Keep the nearest edge for the tuck animation, but share reveal
+            // membership without revealing the rest of the neighboring rail.
+            const revealEdges = EDGES.filter((candidate, index) => candidate === edge || distances[index] <= CORNER_REVEAL_DISTANCE);
             widget.el.dataset.autoHideEdge = edge;
             const ownRect = widget.el.getBoundingClientRect?.() || rect;
             widget.el.style['--button-hide-x'] = `${edge === 'left' ? -ownRect.right - 12 : edge === 'right' ? width - ownRect.left + 12 : 0}px`;
             widget.el.style['--button-hide-y'] = `${edge === 'top' ? -ownRect.bottom - 12 : edge === 'bottom' ? height - ownRect.top + 12 : 0}px`;
-            if (widget.visible && !widget.temporarilyHidden && !widget.el.hidden) occupied.add(edge);
+            if (widget.visible && !widget.temporarilyHidden && !widget.el.hidden) {
+                for (const candidate of revealEdges) occupied.add(candidate);
+            }
             const p = this.pointer;
             const shown = !widget.el.classList.contains('grid-button-tucked');
             // Only the body translates; the root stays at its authored slot.
@@ -161,13 +168,14 @@ export class ButtonAutoHide {
             // including while tucked, so the pointer can approach naturally.
             const eligible = widget.visible && !widget.temporarilyHidden && !widget.el.hidden && !widget.el.inert;
             const hovered = eligible && (!this.pressed || shown) && p && ownRect
-                && p.x >= (edge === 'left' ? 0 : ownRect.left - 16)
-                && p.x <= (edge === 'right' ? width : ownRect.right + 16)
-                && p.y >= (edge === 'top' ? 0 : ownRect.top - 16)
-                && p.y <= (edge === 'bottom' ? height : ownRect.bottom + 16);
+                && revealEdges.some((candidate) =>
+                    p.x >= (candidate === 'left' ? 0 : ownRect.left - 16)
+                    && p.x <= (candidate === 'right' ? width : ownRect.right + 16)
+                    && p.y >= (candidate === 'top' ? 0 : ownRect.top - 16)
+                    && p.y <= (candidate === 'bottom' ? height : ownRect.bottom + 16));
             const focused = widget.el.contains?.(document.activeElement);
-            if (hovered || focused || this.targets.get(edge)?.contains?.(document.activeElement)) held.add(edge);
-            candidates.push({ widget, edge });
+            if (hovered || focused) held.add(edge);
+            candidates.push({ widget, revealEdges });
         }
         if (this.pointer && !this.pressed) {
             const { x, y } = this.pointer;
@@ -176,16 +184,19 @@ export class ButtonAutoHide {
             if (y <= 12) held.add('top');
             if (y >= height - 12) held.add('bottom');
         }
+        for (const [edge, target] of this.targets) {
+            if (target.contains?.(document.activeElement)) held.add(edge);
+        }
         for (const edge of held) this.revealed.add(edge);
         const interacting = this.pressed || this.manager._dragState || this.manager._groupReorderState
             || this.manager.grid.modules.get('core.ui')?.contextMenu?.visible;
         this.held = held;
         this.interacting = interacting;
-        for (const { widget, edge } of candidates) {
+        for (const { widget, revealEdges } of candidates) {
             const heldInteraction = interacting && !widget.el.classList.contains('grid-button-tucked');
-            const tucked = active && !heldInteraction && !held.has(edge) && !this.revealed.has(edge);
+            const tucked = active && !heldInteraction && !revealEdges.some((edge) => held.has(edge) || this.revealed.has(edge));
             widget.el.classList.toggle('grid-button-tucked', tucked);
-            if (active && held.has(edge) && !interacting) this.manager._raiseCircularLayer(widget);
+            if (active && revealEdges.some((edge) => held.has(edge)) && !interacting) this.manager._raiseCircularLayer(widget);
         }
         if (!held.size && !interacting) this.manager._scheduleCircularLower();
         for (const [edge, target] of this.targets) target.hidden = !active || !occupied.has(edge);

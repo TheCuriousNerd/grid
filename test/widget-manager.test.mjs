@@ -1478,3 +1478,41 @@ test('auto-hide loads preferences, respects a newer toggle and removes pending r
     assert.equal(replacement.buttonAutoHide.enabled, true);
     assert.equal(harness.document.body.children.filter((el) => el.className === 'grid-button-edges').length, 1);
 });
+
+
+test('auto-hide corner controls reveal from either adjoining edge without exposing other rails', (t) => {
+    const previousWindow = globalThis.window;
+    globalThis.window = { innerWidth: 800, innerHeight: 600 };
+    t.after(() => { globalThis.window = previousWindow; });
+    const harness = createHarness(t);
+    const manager = initManager(harness);
+    const make = (id, left, top) => {
+        const widget = manager.create({ id, chrome: 'bare', cornerSnapping: true, width: 48 });
+        widget.el.getBoundingClientRect = () => ({ left, top, right: left + 48, bottom: top + 48, width: 48, height: 48 });
+        return widget;
+    };
+    const corners = [make('tl', 20, 20), make('tr', 732, 20), make('bl', 20, 532), make('br', 732, 532)];
+    const rails = [make('left', 20, 250), make('right', 732, 250), make('top', 376, 20), make('bottom', 376, 532)];
+    const auto = manager.buttonAutoHide;
+    const cases = [
+        [{ x: 400, y: 599 }, [2, 3], 3],
+        [{ x: 400, y: 1 }, [0, 1], 2],
+        [{ x: 1, y: 300 }, [0, 2], 0],
+        [{ x: 799, y: 300 }, [1, 3], 1]
+    ];
+    for (const [pointer, visibleCorners, visibleRail] of cases) {
+        auto.pointer = null;
+        auto.setEnabled(true);
+        auto.pointer = pointer;
+        auto.refresh(false);
+        corners.forEach((widget, index) => assert.equal(widget.el.classList.contains('grid-button-tucked'), !visibleCorners.includes(index), widget.id));
+        rails.forEach((widget, index) => assert.equal(widget.el.classList.contains('grid-button-tucked'), index !== visibleRail, widget.id));
+    }
+    auto.pointer = null;
+    auto.setEnabled(true);
+    harness.document.activeElement = auto.targets.get('bottom');
+    auto.refresh(false);
+    assert.equal(corners[2].el.classList.contains('grid-button-tucked'), false);
+    assert.equal(corners[3].el.classList.contains('grid-button-tucked'), false);
+    manager.destroy();
+});
