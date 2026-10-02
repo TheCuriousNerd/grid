@@ -15,10 +15,10 @@ async function mutateBlob(mutator) {
     const source = await makeMinimalVRMBlob().arrayBuffer();
     const sourceView = new DataView(source);
     const doc = JSON.parse(new TextDecoder().decode(new Uint8Array(source, 20, sourceView.getUint32(12, true))));
-    mutator(doc);
+    const bin = source.slice(20 + sourceView.getUint32(12, true));
+    mutator(doc, new DataView(bin, 8));
     const json = new TextEncoder().encode(JSON.stringify(doc));
     const length = (json.length + 3) & ~3;
-    const bin = source.slice(20 + sourceView.getUint32(12, true));
     const bytes = new ArrayBuffer(20 + length + bin.byteLength), view = new DataView(bytes);
     view.setUint32(0, 0x46546c67, true); view.setUint32(4, 2, true); view.setUint32(8, bytes.byteLength, true);
     view.setUint32(12, length, true); view.setUint32(16, 0x4e4f534a, true);
@@ -109,4 +109,51 @@ test('presence adopts replacement avatars by stable id after entity reconciliati
     manager.update();
     assert.equal(manager.selfAvatar, replacement);
     assert.equal(updates, 2); // appearance adoption plus current motion
+});
+
+
+test('texture budgets accept detailed avatars with headroom and reject count, dimensions and decoded expansion', async () => {
+    async function textured(count, width, height) {
+        return mutateBlob((doc, data) => {
+            data.setUint32(0, 0x89504e47); data.setUint32(12, 0x49484452);
+            data.setUint32(16, width); data.setUint32(20, height);
+            const bufferView = doc.bufferViews.length;
+            doc.bufferViews.push({ buffer: 0, byteOffset: 0, byteLength: 24 });
+            doc.images = Array.from({ length: count }, () => ({ bufferView, mimeType: 'image/png' }));
+            doc.textures = Array.from({ length: count }, (_, source) => ({ source }));
+        });
+    }
+    await validateAvatarBlob(await textured(35, 1024, 1280)); // comparable to Aster decoded footprint
+    await validateAvatarBlob(await textured(64, 1024, 1024)); // upper boundary
+    await assert.rejects(validateAvatarBlob(await textured(65, 8, 8)), /textures budget/);
+    await assert.rejects(validateAvatarBlob(await textured(17, 2048, 2048)), /texture budget/);
+    await assert.rejects(validateAvatarBlob(await textured(1, 8192, 8)), /texture budget/);
+});
+
+
+test('VRM 0 and 1 locomotion lower both arms in their opposite normalized bases', async () => {
+    const { createVRMAvatarAnimations, VRM_AVATAR_CLIPS } = await import('../src/modules/core/assets/VRMAvatarAnimations.js');
+    const clipsFor = legacy => {
+        const bones = new Map(['leftUpperArm', 'leftLowerArm', 'leftHand', 'rightUpperArm'].map(name => [name, new THREE.Object3D()]));
+        const humanoid = {
+            getNormalizedPose: () => ({}), getRawPose: () => ({}), setRawPose() {}, update() {},
+            getRawBoneNode: name => bones.get(name),
+            getNormalizedBoneNode: name => bones.get(name),
+            setNormalizedPose(pose) { for (const [name, value] of Object.entries(pose)) bones.get(name)?.quaternion.fromArray(value.rotation); }
+        };
+        return { bones, clips: createVRMAvatarAnimations({ humanoid, scene: new THREE.Group(), meta: { metaVersion: legacy ? '0' : '1' } }) };
+    };
+    for (const legacy of [false, true]) {
+        const { bones, clips } = clipsFor(legacy);
+        for (const mode of ['idle', 'walk', 'run', 'jump']) {
+            const clip = clips.find(clip => clip.name === VRM_AVATAR_CLIPS[mode]);
+            for (const side of ['left', 'right']) {
+                const track = clip.tracks.find(track => track.name === bones.get(side + 'UpperArm').uuid + '.quaternion');
+                const q = new THREE.Quaternion().fromArray(track.values);
+                const restDirection = (side === 'left' ? 1 : -1) * (legacy ? -1 : 1);
+                const arm = new THREE.Vector3(restDirection, 0, 0).applyQuaternion(q);
+                assert.ok(arm.y < -0.85, `${legacy ? 'VRM0' : 'VRM1'} ${mode} ${side} arm points down`);
+            }
+        }
+    }
 });
