@@ -1113,7 +1113,7 @@ function avatarHeightHarness(options) {
     const h = createHarness(options);
     for (const name of ['_persistAvatarCameraHeight', '_restoreAvatarCameraHeight']) h.scene[name] = SceneModule[name].bind(h.scene);
     h.scene.avatarCameraKey = 'disc'; h.scene.avatarCameraHeightOffsets = {}; h.scene.avatarOrbitOrigins = {};
-    for (const name of ['getAvatarOrbitOrigin', 'setAvatarOrbitOriginHeight', 'captureAvatarOrbitOrigin']) h.scene.api[name] = SceneModule.api[name].bind(h.scene);
+    for (const name of ['getAvatarOrbitOrigin', 'setAvatarOrbitOriginHeight', 'captureAvatarOrbitOrigin', 'resetAvatarOrbitOrigin']) h.scene.api[name] = SceneModule.api[name].bind(h.scene);
     return h;
 }
 const avatarA = { kind: 'vrm', hash: 'a'.repeat(64), name: 'A.vrm', size: 100 };
@@ -1197,6 +1197,12 @@ test('capturing a VRM orbit origin preserves camera and body pose while making c
         assert.equal(scene.api.getAvatarOrbitOrigin().currentHeight, 1.8);
         assert.equal(scene.api.getAvatarOrbitOrigin().height, 1.6);
         assert.equal(storageWrites.filter(write => write.key === 'avatarOrbitOrigins').at(-1).value[avatarCameraHeightKey(avatarA)], 1.6);
+        const beforeClear = scene.camera.position.clone();
+        const cleared = scene.api.resetAvatarOrbitOrigin();
+        assert.equal(cleared.custom, false);
+        assert.equal(cleared.height, AVATAR_DISC_CENTER_HEIGHT);
+        assert.ok(beforeClear.distanceTo(scene.camera.position) < 1e-9);
+        assert.equal(storageWrites.filter(write => write.key === 'avatarOrbitOrigins').at(-1).value[avatarCameraHeightKey(avatarA)], undefined);
     }
 });
 

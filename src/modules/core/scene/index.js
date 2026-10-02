@@ -2662,6 +2662,24 @@ export default {
             return this.api.getAvatarOrbitOrigin();
         },
 
+        resetAvatarOrbitOrigin({ avatarKey = this.avatarCameraKey } = {}) {
+            if (!avatarKey?.startsWith('vrm:') || avatarKey !== this.avatarCameraKey) return null;
+            const height = this.api.getAvatarOrbitOrigin().currentHeight;
+            const y = height - AVATAR_DISC_CENTER_HEIGHT;
+            if (Math.abs(y) > MAX_THIRD_PERSON_POSITION_OFFSET) return null;
+            delete this.avatarOrbitOrigins?.[avatarKey];
+            // Transfer the baseline into Y without changing the eye/orbit height.
+            this.thirdPersonPositionOffset = { ...this.thirdPersonPositionOffset, y };
+            if (this.cameraMode === 'third') this._syncThirdPersonCamera();
+            this._updateTargetingReticleVisibility();
+            this._persistAvatarCameraHeight?.();
+            const storage = this.grid.modules.get('core.storage')?.api;
+            storage?.setUserSetting?.('thirdPersonPositionOffset', { ...this.thirdPersonPositionOffset });
+            storage?.setUserSetting?.('avatarOrbitOrigins', { ...this.avatarOrbitOrigins });
+            this._emitThirdPersonOffsetsChanged();
+            return this.api.getAvatarOrbitOrigin();
+        },
+
         captureAvatarOrbitOrigin({ avatarKey = this.avatarCameraKey } = {}) {
             const height = this.api.getAvatarOrbitOrigin().currentHeight;
             if (height < 0 || height > MAX_THIRD_PERSON_POSITION_OFFSET) return null;
