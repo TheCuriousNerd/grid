@@ -1233,3 +1233,44 @@ test('manual VRM origins persist by hash and restore across avatar switches with
     assert.equal(getFirstPersonCameraHeight(false, restored), AVATAR_DISC_CENTER_HEIGHT);
     assert.deepEqual(normalizeAvatarOrbitOrigins({ [avatarCameraHeightKey(avatarA)]: 100, disc: 2, invalid: 3, [avatarCameraHeightKey(avatarB)]: NaN }), { [avatarCameraHeightKey(avatarA)]: MAX_THIRD_PERSON_POSITION_OFFSET });
 });
+
+test('VRM proximity fade follows the rendered camera while zoom preserves body and capsule origins', () => {
+    const { scene } = createHarness({ walkMode: true });
+    scene.api.getLocalAvatarOpacity = SceneModule.api.getLocalAvatarOpacity.bind(scene);
+    scene.avatarCameraKey = 'vrm:' + 'a'.repeat(64);
+    scene.avatarOrbitOrigins = { [scene.avatarCameraKey]: 1.5 };
+    scene.camera.position.y = 1.5;
+    scene.api.setCameraMode('third', { persist: false });
+    const root = scene.api.getPlayerPose().position;
+    const center = () => SceneModule._walkPhysicsCenter.call(scene, scene._getMovementPosition());
+    const capsule = center();
+    const zoom = deltaY => scene.onCanvasWheel({ deltaY, preventDefault() {} });
+    for (const z of [1.1, 0.75, 0.4]) {
+        scene.api.setThirdPersonPositionOffset({ z }, { persist: false });
+        const alpha = scene.api.getLocalAvatarOpacity();
+        assert.ok(Math.abs(alpha - (z === 1.1 ? 1 : z === 0.75 ? 0.5 : 0)) < 1e-9);
+        assert.deepEqual(scene.api.getPlayerPose().position, root);
+        assert.deepEqual(center(), capsule);
+    }
+    for (let cycle = 0; cycle < 3; cycle++) {
+        zoom(-240);
+        for (let frame = 0; frame < 20; frame++) {
+            scene._updateCameraModeTransition(0.01);
+            assert.deepEqual(scene.api.getPlayerPose().position, root);
+            assert.deepEqual(center(), capsule);
+            assert.equal(scene.api.getLocalAvatarOpacity(), 0);
+        }
+        assert.equal(scene.cameraMode, 'first');
+        zoom(240);
+        for (let frame = 0; frame < 20; frame++) {
+            scene._updateCameraModeTransition(0.01);
+            assert.deepEqual(scene.api.getPlayerPose().position, root);
+            assert.deepEqual(center(), capsule);
+        }
+        scene.api.setThirdPersonPositionOffset({ z: 0.4 }, { persist: false });
+    }
+    scene.avatarCameraKey = 'disc';
+    assert.equal(scene.api.getLocalAvatarOpacity(), 1, 'third-person discs retain their presentation');
+    scene.viewMode = 'flatland';
+    assert.equal(scene.api.getLocalAvatarOpacity(), 1, 'Flatland avatars remain visible');
+});

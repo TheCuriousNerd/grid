@@ -126,9 +126,35 @@ export async function acquireAvatarModel(grid, value, blob = null) {
             const clip = model.animations.find(item => item.name === name);
             return [key, clip ? mixer.clipAction(clip) : null];
         }));
-        let active = null, released = false;
+        // Materials belong to this lease. Keep authored alpha/blending intact
+        // when the viewer-local fade returns to full opacity.
+        const materials = new Map();
+        model.traverse(object => {
+            for (const material of Array.isArray(object.material) ? object.material : [object.material]) {
+                if (material && !materials.has(material)) materials.set(material, {
+                    opacity: material.opacity, transparent: material.transparent, depthWrite: material.depthWrite
+                });
+            }
+        });
+        let active = null, released = false, opacity = 1;
         return {
             group,
+            setOpacity(value) {
+                if (released || !Number.isFinite(value)) return;
+                const next = THREE.MathUtils.clamp(value, 0, 1);
+                if (next === opacity) return;
+                opacity = next;
+                group.visible = opacity > 0;
+                for (const [material, authored] of materials) {
+                    const transparent = opacity < 1 || authored.transparent;
+                    if (material.transparent !== transparent) {
+                        material.transparent = transparent;
+                        material.needsUpdate = true;
+                    }
+                    material.opacity = authored.opacity * opacity;
+                    material.depthWrite = opacity < 1 ? false : authored.depthWrite;
+                }
+            },
             update(delta, motion) {
                 if (released) return;
                 const key = selection.animate ? (actions.has(motion) ? motion : 'idle') : 'idle';
@@ -137,6 +163,9 @@ export async function acquireAvatarModel(grid, value, blob = null) {
                     next?.reset().fadeIn(0.18).play(); active?.fadeOut(0.18); active = next;
                 }
                 mixer.update(Math.min(0.1, Math.max(0, delta)));
+                // Spring bones consume world transforms, including the avatar's
+                // parent rig. Camera presentation never changes that rig.
+                group.updateWorldMatrix(true, true);
                 updateModelAssetRuntime(model, delta);
             },
             release() {

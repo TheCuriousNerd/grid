@@ -157,3 +157,73 @@ test('VRM 0 and 1 locomotion lower both arms in their opposite normalized bases'
         }
     }
 });
+
+test('local fade preserves authored materials, remote leases and hidden VRM updates', async () => {
+    const assets = new AssetManager({ modules: { get: () => null } });
+    const blob = makeMinimalVRMBlob(), meta = await selection(blob);
+    const grid = { modules: { get: () => ({ api: { acquireModelAsset: (...args) => assets.acquireModelAsset(...args) } }) } };
+    const local = await acquireAvatarModel(grid, meta, blob);
+    const remote = await acquireAvatarModel(grid, meta, blob);
+    const materials = lease => {
+        const result = new Set();
+        lease.group.traverse(object => { for (const m of Array.isArray(object.material) ? object.material : [object.material]) if (m) result.add(m); });
+        return [...result];
+    };
+    const authored = materials(local).map(m => ({ m, opacity: m.opacity, transparent: m.transparent, depthWrite: m.depthWrite }));
+    assert.ok(authored.length);
+    local.setOpacity(0.5);
+    for (const { m, opacity } of authored) { assert.equal(m.opacity, opacity * 0.5); assert.equal(m.transparent, true); assert.equal(m.depthWrite, false); }
+    assert.ok(materials(remote).every(m => m.opacity === 1 && m.transparent === false));
+    local.setOpacity(0);
+    assert.equal(local.group.visible, false);
+    const runtime = local.group.children[0][Symbol.for('grid.modelAsset.runtime')];
+    const update = runtime.update;
+    let ticks = 0;
+    const rig = new THREE.Group(); rig.add(local.group); rig.position.set(7, 3, 9);
+    runtime.update = delta => {
+        ticks++;
+        assert.deepEqual(local.group.getWorldPosition(new THREE.Vector3()).toArray(), [7, 3, 9], 'runtime sees the current body rig world transform');
+        return update.call(runtime, delta);
+    };
+    local.update(0.016, 'walk');
+    assert.equal(ticks, 1, 'hidden avatars continue their existing VRM simulation');
+    runtime.update = update;
+    assert.equal(local.group.visible, false);
+    local.setOpacity(1);
+    assert.equal(local.group.visible, true);
+    for (const { m, opacity, transparent, depthWrite } of authored) {
+        assert.equal(m.opacity, opacity); assert.equal(m.transparent, transparent); assert.equal(m.depthWrite, depthWrite);
+    }
+    local.release(); remote.release(); assets.destroy();
+});
+
+test('first-person VRM handoffs keep one local entity and model lease until a real selection change', async () => {
+    const { PresenceManager } = await import('../src/modules/core/presence/PresenceManager.js');
+    let mode = 'third', opacity = 1, spawned = 0, removed = 0;
+    const entity = { id: 'avatar-local-self', mesh: new THREE.Group(), setPresence() {}, setLocalAvatarOpacity(value) { this.opacity = value; } };
+    const entities = { api: { spawn: async () => { spawned++; return entity; }, get: () => entity, remove: () => { removed++; } } };
+    const scene = { api: { getCameraMode: () => mode, getLocalAvatarOpacity: () => opacity, getPlayerPose: () => ({ position: { x: 0, y: 0, z: 0 }, rotation: { y: 0 } }) } };
+    const manager = new PresenceManager({ modules: { get: id => id === 'core.scene' ? scene : id === 'core.entities' ? entities : null } });
+    manager.localPresence = { publicKey: 'local', avatarModel: { kind: 'vrm' } };
+    await manager._ensureSelfAvatar();
+    for (let cycle = 0; cycle < 3; cycle++) {
+        for (const alpha of [1, 0.5, 0]) { opacity = alpha; manager.update(); assert.equal(entity.opacity, alpha); }
+        mode = 'first'; manager._syncSelfAvatarVisibility(); manager.update();
+        assert.equal(manager.selfAvatar, entity);
+        mode = 'third'; opacity = 0.5; manager._syncSelfAvatarVisibility(); manager.update();
+        assert.equal(manager.selfAvatar, entity);
+    }
+    assert.equal(spawned, 1); assert.equal(removed, 0);
+    mode = 'first'; manager.localPresence.avatarModel = { kind: 'disc' }; manager._syncSelfAvatarVisibility();
+    assert.equal(manager.selfAvatar, null); assert.equal(removed, 1);
+});
+
+test('viewer-local opacity cannot hide a remote avatar', () => {
+    const local = Object.create(AvatarEntity.prototype), remote = Object.create(AvatarEntity.prototype);
+    for (const [entity, localUser] of [[local, true], [remote, false]]) {
+        Object.assign(entity, { data: { localUser }, mesh: new THREE.Group(), _avatarLease: { setOpacity(value) { this.opacity = value; } } });
+        entity.setLocalAvatarOpacity(0);
+    }
+    assert.equal(local.mesh.visible, false); assert.equal(local._avatarLease.opacity, 0);
+    assert.equal(remote.mesh.visible, true); assert.equal(remote._avatarLease.opacity, undefined);
+});

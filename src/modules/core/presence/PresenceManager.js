@@ -101,14 +101,8 @@ export class PresenceManager {
             if (id === 'core.network') { this._setupNetworkListeners(); this._markAppearanceChanged(); }
             if (id === 'core.users') this.grid.modules.get(id)?.api?.on?.('profile-updated', this._profileUpdatedHandler);
         });
-        this.grid.modules.on('camera:mode-changed', ({ mode }) => {
-            if (mode === 'third' || this._shouldShowSelfAvatar()) this._ensureSelfAvatar();
-            else this._removeSelfAvatar();
-        });
-        this.grid.modules.on('camera:view-mode-changed', () => {
-            if (this._shouldShowSelfAvatar()) this._ensureSelfAvatar();
-            else this._removeSelfAvatar();
-        });
+        this.grid.modules.on('camera:mode-changed', () => this._syncSelfAvatarVisibility());
+        this.grid.modules.on('camera:view-mode-changed', () => this._syncSelfAvatarVisibility());
         // The scene may already need a self avatar (hot reload, persisted
         // setting restored before this module loaded).
         if (this._shouldShowSelfAvatar()) {
@@ -142,14 +136,29 @@ export class PresenceManager {
             avatarModel: this.localPresence.avatarModel,
             avatarDisc: this.localPresence.avatarDisc
         });
+        this._syncSelfAvatarVisibility();
     }
 
     // --- Viewer-local self avatar ---
 
     _shouldShowSelfAvatar() {
         const sceneApi = this.grid.modules.get('core.scene')?.api;
-        return sceneApi?.getViewMode?.() === 'flatland'
+        // Keep the local VRM and its spring simulation alive while hidden in
+        // first person. Recreating it on every zoom restarts spring settling.
+        return this.localPresence?.avatarModel?.kind === 'vrm'
+            || sceneApi?.getViewMode?.() === 'flatland'
             || sceneApi?.getCameraMode?.() === 'third';
+    }
+
+    _syncSelfAvatarVisibility() {
+        if (this._paused || this._destroyed) return;
+        const sceneApi = this.grid.modules.get('core.scene')?.api;
+        if (!sceneApi) return; // dependency may be between reload generations
+        if (!this._shouldShowSelfAvatar()) { this._removeSelfAvatar(); return; }
+        if (!this.selfAvatar) { this._ensureSelfAvatar(); return; }
+        const opacity = sceneApi?.getLocalAvatarOpacity?.()
+            ?? (sceneApi?.getViewMode?.() === 'flatland' || sceneApi?.getCameraMode?.() === 'third' ? 1 : 0);
+        this.selfAvatar.setLocalAvatarOpacity?.(opacity);
     }
 
     async _ensureSelfAvatar() {
@@ -186,6 +195,7 @@ export class PresenceManager {
                 });
             }
             this.selfAvatar = entity || null;
+            this._syncSelfAvatarVisibility();
         } catch (e) {
             console.warn('[Presence] Failed to spawn self avatar:', e);
         } finally {
@@ -368,6 +378,7 @@ export class PresenceManager {
             }
         }
 
+        this._syncSelfAvatarVisibility();
         this.localPresence.motion = playerAvatarMotion(this.grid.modules.get('core.scene'));
         this.selfAvatar?.setPresence?.({ motion: this.localPresence.motion });
         const now = performance.now();

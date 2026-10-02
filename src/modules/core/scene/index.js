@@ -3274,6 +3274,20 @@ export default {
             return this.gridFloorTexture?.material || null;
         },
 
+        // Viewer-local presentation only; neither player pose nor collision
+        // controller consumes this value. Fade before entering the model.
+        getLocalAvatarOpacity() {
+            if (this.viewMode === 'flatland') return 1;
+            if (this.cameraMode !== 'third') return 0;
+            if (!this.avatarCameraKey?.startsWith('vrm:')) return 1;
+            if (!this.camera || !this.thirdPersonPlayerPosition) return 0;
+            const root = this.thirdPersonPlayerPosition;
+            const eye = this.camera.position;
+            const distance = Math.hypot(eye.x - root.x,
+                eye.y - root.y - getFirstPersonCameraHeight(this.walkMode, this), eye.z - root.z);
+            return THREE.MathUtils.smoothstep(distance, THIRD_PERSON_FIRST_PERSON_DISTANCE, 1.1);
+        },
+
         // Where the player "is" for presence, avatars, trigger volumes, and
         // other spatial features. Third person returns its stable avatar
         // root; first person converts its camera height back to that root.
