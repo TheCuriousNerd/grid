@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import { normalizeAvatarModel, normalizeAvatarMotion, playerAvatarMotion } from '../../../../shared/avatar-model.js';
 import { normalizeAvatarDisc } from '../../../core/avatarDisc.js';
 import { normalizeAvatarNameLabel } from '../../../../shared/avatar-name-label.js';
 
@@ -50,6 +51,8 @@ export class PresenceManager {
             userId: currentUser?.id || null,
             publicKey: currentUser?.publicKey || null,
             name: currentUser?.name || 'Unknown',
+            avatarModel: normalizeAvatarModel(currentUser?.avatarModel),
+            motion: 'idle',
             avatarNameLabel: normalizeAvatarNameLabel(currentUser?.avatarNameLabel),
             color,
             avatarDisc: currentUser?.avatarDisc
@@ -86,6 +89,18 @@ export class PresenceManager {
 
         // Third person and Flatland show your own avatar disc at the player pose.
         // Module-bus registration: auto-removed when core.presence unloads.
+        this.grid.modules.on('module:before-unload', ({ id }) => {
+            if (id === 'core.network') {
+                const api = this.grid.modules.get(id)?.api;
+                for (const [event, handler] of Object.entries(this._networkHandlers || {})) api?.off?.(event, handler);
+                this._networkHandlers = null;
+            }
+            if (id === 'core.users') this.grid.modules.get(id)?.api?.off?.('profile-updated', this._profileUpdatedHandler);
+        });
+        this.grid.modules.on('module:loaded', ({ id }) => {
+            if (id === 'core.network') { this._setupNetworkListeners(); this._markAppearanceChanged(); }
+            if (id === 'core.users') this.grid.modules.get(id)?.api?.on?.('profile-updated', this._profileUpdatedHandler);
+        });
         this.grid.modules.on('camera:mode-changed', ({ mode }) => {
             if (mode === 'third' || this._shouldShowSelfAvatar()) this._ensureSelfAvatar();
             else this._removeSelfAvatar();
@@ -114,6 +129,7 @@ export class PresenceManager {
                 this.localPresence.color
             );
         }
+        if (Object.hasOwn(profile, 'avatarModel')) this.localPresence.avatarModel = normalizeAvatarModel(profile.avatarModel);
         if (profile.bio !== undefined) this.localPresence.bio = profile.bio;
         this.localPresence.lastUpdate = Date.now();
         this._markAppearanceChanged();
@@ -123,6 +139,7 @@ export class PresenceManager {
             name: this.localPresence.name,
             avatarNameLabel: this.localPresence.avatarNameLabel,
             color: this.localPresence.color,
+            avatarModel: this.localPresence.avatarModel,
             avatarDisc: this.localPresence.avatarDisc
         });
     }
@@ -136,7 +153,7 @@ export class PresenceManager {
     }
 
     async _ensureSelfAvatar() {
-        if (this.selfAvatar || this._spawningSelfAvatar) return;
+        if (this._paused || this.selfAvatar || this._spawningSelfAvatar) return;
         const entities = this.grid.modules.get('core.entities');
         if (!entities?.api?.spawn || !this.localPresence) return;
 
@@ -152,6 +169,7 @@ export class PresenceManager {
                 name: this.localPresence.name,
                 avatarNameLabel: this.localPresence.avatarNameLabel,
                 color: this.localPresence.color,
+                avatarModel: this.localPresence.avatarModel,
                 avatarDisc: this.localPresence.avatarDisc,
                 localUser: true
             });
@@ -319,6 +337,23 @@ export class PresenceManager {
     // which keeps ticking while the window is hidden (worker-backed).
     update() {
         if (!this.localPresence) return;
+        // Entity-type reconciliation can rebuild instances during a producer
+        // or core.entities reload. Adopt by stable ID instead of retaining a
+        // destroyed avatar (and its released VRM lease).
+        const entities = this.grid.modules.get('core.entities')?.api;
+        if (typeof entities?.get === 'function') {
+            if (this.selfAvatar && entities.get(this.selfAvatar.id) !== this.selfAvatar) {
+                this.selfAvatar = entities.get(this.selfAvatar.id) || null;
+                this.selfAvatar?.setPresence?.(this.localPresence, { immediate: true });
+            }
+            if (!this.selfAvatar && this._shouldShowSelfAvatar()) this._ensureSelfAvatar();
+            for (const [key, avatar] of this.avatarEntities) {
+                const live = entities.get(avatar.id);
+                if (live === avatar) continue;
+                if (live) { this.avatarEntities.set(key, live); live.setPresence?.(this.remotePresences.get(key) || {}); }
+                else { this.avatarEntities.delete(key); const presence = this.remotePresences.get(key); if (presence) this._spawnAvatar(presence); }
+            }
+        }
 
         // The local third-person avatar is part of the camera/player rig, so
         // apply its pose immediately. Remote avatars still interpolate their
@@ -333,6 +368,8 @@ export class PresenceManager {
             }
         }
 
+        this.localPresence.motion = playerAvatarMotion(this.grid.modules.get('core.scene'));
+        this.selfAvatar?.setPresence?.({ motion: this.localPresence.motion });
         const now = performance.now();
         if (now - this._lastBroadcastAt >= 1000 / this.broadcastRate) {
             this._lastBroadcastAt = now;
@@ -415,6 +452,7 @@ export class PresenceManager {
             // speaking; the receive boundary zeroes the stored level on a
             // speaking:false payload, since the party HUD meters it without
             // consulting `speaking`.
+            motion: this.localPresence.motion,
             speaking: this.localPresence.speaking === true,
             ...(this.localPresence.speaking
                 ? { audioLevel: roundNumber(this.localPresence.audioLevel, 3) }
@@ -526,6 +564,8 @@ export class PresenceManager {
 
     _handlePresenceUpdate(presence, fromPeerId) {
         if (!presence) return;
+        if (Object.hasOwn(presence, 'avatarModel')) presence = { ...presence, avatarModel: normalizeAvatarModel(presence.avatarModel) };
+        if (Object.hasOwn(presence, 'motion')) presence = { ...presence, motion: normalizeAvatarMotion(presence.motion) };
 
         // Motion ticks identify by short key; the full key arrived on an
         // appearance packet. A tick for a prefix we have not learned belongs
@@ -698,6 +738,7 @@ export class PresenceManager {
     }
 
     async _spawnAvatar(presence) {
+        if (this._paused || this._destroyed) return;
         const entities = this.grid.modules.get('core.entities');
         if (!entities) return;
 
@@ -714,6 +755,8 @@ export class PresenceManager {
                 name: presence.name,
                 avatarNameLabel: presence.avatarNameLabel,
                 color: presence.color,
+                avatarModel: presence.avatarModel,
+                motion: presence.motion,
                 avatarDisc: presence.avatarDisc
             });
 
