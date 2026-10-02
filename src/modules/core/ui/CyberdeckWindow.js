@@ -1370,7 +1370,7 @@ export class CyberdeckWindow {
         form.className = 'cyb-fields';
 
         if (info.isSelf) {
-            generalForm.appendChild(this._buildNameField(info));
+            form.appendChild(this._buildNameField(info));
             form.appendChild(this._buildBioField(info));
         } else {
             const availability = info.presence?.availability || info.presence?.status

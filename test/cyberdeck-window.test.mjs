@@ -4124,6 +4124,23 @@ test('presence broadcasts and remote avatars keep one normalized disc palette', 
     assert.equal(remoteAvatar.discBody.material.color.getHex(), 0x252936);
 });
 
+test('Cyberdeck renders the local Profile pane with editable name and bio', (t) => {
+    const harness = createHarness(t);
+    const pane = harness.document.createElement('div');
+    harness.cyberdeck._buildHeader = () => harness.document.createElement('div');
+    harness.cyberdeck._renderProfilePane(pane, {
+        isSelf: true,
+        key: 'local-user',
+        name: 'Local User',
+        profile: { name: 'Local User', bio: 'Hello Grid', publicKey: 'local-user' }
+    });
+
+    const form = pane.querySelector('.cyb-fields');
+    assert.ok(form);
+    assert.equal(form.querySelector('input').value, 'Local User');
+    assert.equal(form.querySelector('textarea').value, 'Hello Grid');
+});
+
 test('Cyberdeck profile security section exposes password, backup, and timed reopen controls', async (t) => {
     const harness = createHarness(t);
     const timedChanges = [];
