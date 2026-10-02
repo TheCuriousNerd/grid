@@ -1,3 +1,4 @@
+import { renderAvatarModelSettings } from './AvatarModelSettings.js';
 import { ModuleHubView } from './ModuleHubView.js';
 import { fetchCatalogSource } from './ModuleCatalog.js';
 import { normalizeAvatarNameLabel } from '../../../../shared/avatar-name-label.js';
@@ -2143,6 +2144,7 @@ export class CyberdeckWindow {
     }
 
     _renderAvatarPane(pane, info) {
+        renderAvatarModelSettings(pane, this.grid, info.profile, fields => this._commit(fields));
         const color = splitSerializedColor(this._color(info), '#6366f1');
         const seed = info.key || info.profile?.publicKey || '';
         let currentRgb = color.rgb;
