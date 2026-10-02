@@ -5238,6 +5238,7 @@ export class CyberdeckWindow {
                 flex-shrink: 0;
             }
 
+            .cyb-avatar-tab-pane { padding-top: 12px; }
             .cyb-fields { display: flex; flex-direction: column; gap: 12px; }
             .cyb-field { display: flex; flex-direction: column; gap: 5px; }
             .cyb-label {
