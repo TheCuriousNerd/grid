@@ -2293,8 +2293,8 @@ export class WidgetManager {
             .grid-button-edge[data-edge="top"] { top: 0; left: 12px; right: 12px; height: 8px; }
             .grid-button-edge[data-edge="bottom"] { bottom: 0; left: 12px; right: 12px; height: 8px; }
             .grid-button-edge:focus-visible { outline: 2px solid #818cf8; outline-offset: -2px; }
-            .grid-button-auto-hide { transition: opacity 160ms ease; }
-            .grid-button-auto-hide > .grid-widget__body { transition: translate 160ms ease; }
+            .grid-button-auto-hide { transition: opacity 220ms ease-out; }
+            .grid-button-auto-hide > .grid-widget__body { transition: translate 220ms cubic-bezier(.2,.8,.2,1); }
             .grid-button-tucked { opacity: 0 !important; pointer-events: none !important; }
             .grid-button-tucked * { pointer-events: none !important; }
             .grid-button-tucked > .grid-widget__body {

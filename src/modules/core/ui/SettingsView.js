@@ -427,7 +427,7 @@ async function fillGeneralPane(grid, pane, { notify, use, uiOnly }) {
     if (uiOnly) {
         const buttons = makeSection('Buttons');
         toggleRow(buttons, AUTO_HIDE_BUTTONS_SETTING, 'Auto-hide buttons',
-            'Tuck idle buttons into their nearest screen edge. Move to that edge or focus a button with Tab to reveal them. Buttons stay visible on touch devices.',
+            'Tuck idle buttons into their nearest screen edge. Move over their usual position or toward that edge to reveal them. Buttons stay visible while hovered or focused with Tab, and on touch devices.',
             { defaultValue: false });
         const windows = makeSection('Windows');
         toggleRow(

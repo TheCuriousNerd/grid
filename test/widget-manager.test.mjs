@@ -1396,6 +1396,64 @@ test('auto-hide is reversible presentation for buttons, with edge, focus and dra
     assert.equal(circle.el.classList.contains('grid-button-auto-hide'), false);
 });
 
+test('auto-hide toggles immediately and reveals from the tucked button footprint', (t) => {
+    const previousWindow = globalThis.window;
+    globalThis.window = { innerWidth: 800, innerHeight: 600 };
+    t.after(() => { globalThis.window = previousWindow; });
+    const harness = createHarness(t);
+    const manager = initManager(harness);
+    const circle = manager.create({ id: 'slot-circle', chrome: 'bare', cornerSnapping: true, width: 48 });
+    circle.el.getBoundingClientRect = () => ({ left: 700, right: 748, top: 250, bottom: 298, width: 48, height: 48 });
+    const auto = manager.buttonAutoHide;
+    for (let cycle = 0; cycle < 3; cycle++) {
+        auto.pointer = { x: 400, y: 300 };
+        auto.setEnabled(true);
+        assert.equal(circle.el.classList.contains('grid-button-tucked'), true);
+        auto.pointer = { x: 725, y: 275 };
+        auto.refresh();
+        assert.equal(circle.el.classList.contains('grid-button-tucked'), false, 'the original footprint reveals without touching the screen edge');
+        auto.setEnabled(false);
+        assert.equal(circle.el.classList.contains('grid-button-auto-hide'), false);
+        assert.equal(circle.el.classList.contains('grid-button-tucked'), false);
+        assert.equal(auto.timers.size, 0);
+    }
+});
+
+test('auto-hide delay starts on leaving each edge and unrelated mouse motion cannot postpone it', (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const previousWindow = globalThis.window;
+    globalThis.window = { innerWidth: 800, innerHeight: 600 };
+    t.after(() => { globalThis.window = previousWindow; });
+    const harness = createHarness(t);
+    const manager = initManager(harness);
+    const right = manager.create({ id: 'right-circle', chrome: 'bare', cornerSnapping: true, width: 48 });
+    const left = manager.create({ id: 'left-circle', chrome: 'bare', cornerSnapping: true, width: 48 });
+    right.el.getBoundingClientRect = () => ({ left: 700, right: 748, top: 250, bottom: 298, width: 48, height: 48 });
+    left.el.getBoundingClientRect = () => ({ left: 20, right: 68, top: 250, bottom: 298, width: 48, height: 48 });
+    const auto = manager.buttonAutoHide;
+    auto.pointer = { x: 725, y: 275 };
+    auto.setEnabled(true);
+    t.mock.timers.tick(1500);
+    assert.equal(right.el.classList.contains('grid-button-tucked'), false, 'hover stays revealed');
+    auto.pointer = { x: 400, y: 300 }; auto.refresh();
+    t.mock.timers.tick(500);
+    auto.pointer = { x: 410, y: 310 }; auto.refresh();
+    t.mock.timers.tick(300);
+    auto.pointer = { x: 40, y: 275 }; auto.refresh();
+    t.mock.timers.tick(100);
+    assert.equal(right.el.classList.contains('grid-button-tucked'), true, 'right edge hides on time even while left is hovered');
+    assert.equal(left.el.classList.contains('grid-button-tucked'), false);
+    auto.pointer = { x: 785, y: 275 }; auto.refresh();
+    assert.equal(right.el.classList.contains('grid-button-tucked'), false, 'corridor between button and edge reveals');
+    auto.pointer = { x: 400, y: 300 }; auto.refresh();
+    t.mock.timers.tick(800);
+    auto.pointer = { x: 725, y: 275 }; auto.refresh();
+    t.mock.timers.tick(200);
+    assert.equal(right.el.classList.contains('grid-button-tucked'), false, 'returning cancels the pending hide');
+    manager.destroy();
+    assert.equal(auto.timers.size, 0);
+});
+
 test('auto-hide loads preferences, respects a newer toggle and removes pending resources on unload', async (t) => {
     const harness = createHarness(t);
     let resolveSettings;
