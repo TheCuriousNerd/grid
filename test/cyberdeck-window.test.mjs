@@ -6860,6 +6860,10 @@ test('avatar dropdown has red delete actions only for VRMs and deletes through t
     assert.equal(trigger.getAttribute('aria-expanded'), 'true');
     let remove = pane.querySelector('[aria-label="Delete B.vrm"]');
     assert.match(remove.style.cssText, /color:#f87171/);
+    h.document.activeElement = h.document.body;
+    menu.parentNode.dispatch('focusout', { relatedTarget: remove });
+    await flush();
+    assert.equal(menu.hidden, false, 'moving focus from the trigger to a menu action must not close it before the click');
     owner = 'replacement'; remove.click(); await flush();
     assert.deepEqual(calls[0], { cid: 'b', path: ['folder'], hash: b.hash, owner: 'replacement' });
     assert.ok(pane.querySelector('[aria-label="Delete B.vrm"]'), 'cancel keeps the entry');
