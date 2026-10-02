@@ -1419,6 +1419,37 @@ test('auto-hide toggles immediately and reveals from the tucked button footprint
     }
 });
 
+test('auto-hide writes CSS custom properties for each edge and refreshes them on resize', (t) => {
+    const previousWindow = globalThis.window;
+    globalThis.window = { innerWidth: 800, innerHeight: 600 };
+    t.after(() => { globalThis.window = previousWindow; });
+    const manager = initManager(createHarness(t));
+    const cases = [
+        ['left', 16, 250, '-76px', '0px'],
+        ['right', 736, 250, '76px', '0px'],
+        ['top', 375, 16, '0px', '-76px'],
+        ['bottom', 375, 536, '0px', '76px']
+    ];
+    const widgets = cases.map(([edge, left, top]) => {
+        const widget = manager.create({ id: `css-${edge}`, chrome: 'bare', cornerSnapping: true, width: 48 });
+        widget.el.getBoundingClientRect = () => ({ left, right: left + 48, top, bottom: top + 48, width: 48, height: 48 });
+        // Browser custom properties live in the CSS declaration, independently
+        // of JavaScript expando properties on the style object.
+        const declarations = new Map();
+        widget.el.style.setProperty = (key, value) => declarations.set(key, value);
+        widget.el.style.getPropertyValue = key => declarations.get(key) || '';
+        return widget;
+    });
+    manager.buttonAutoHide.setEnabled(true);
+    widgets.forEach((widget, index) => {
+        assert.equal(widget.el.style.getPropertyValue('--button-hide-x'), cases[index][3]);
+        assert.equal(widget.el.style.getPropertyValue('--button-hide-y'), cases[index][4]);
+    });
+    globalThis.window.innerWidth = 900;
+    manager.buttonAutoHide.refresh(false);
+    assert.equal(widgets[1].el.style.getPropertyValue('--button-hide-x'), '176px');
+});
+
 test('auto-hide delay starts on leaving each edge and unrelated mouse motion cannot postpone it', (t) => {
     t.mock.timers.enable({ apis: ['setTimeout'] });
     const previousWindow = globalThis.window;

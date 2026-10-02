@@ -156,8 +156,13 @@ export class ButtonAutoHide {
             const revealEdges = EDGES.filter((candidate, index) => candidate === edge || distances[index] <= CORNER_REVEAL_DISTANCE);
             widget.el.dataset.autoHideEdge = edge;
             const ownRect = widget.el.getBoundingClientRect?.() || rect;
-            widget.el.style['--button-hide-x'] = `${edge === 'left' ? -ownRect.right - 12 : edge === 'right' ? width - ownRect.left + 12 : 0}px`;
-            widget.el.style['--button-hide-y'] = `${edge === 'top' ? -ownRect.bottom - 12 : edge === 'bottom' ? height - ownRect.top + 12 : 0}px`;
+            const hideX = `${edge === 'left' ? -ownRect.right - 12 : edge === 'right' ? width - ownRect.left + 12 : 0}px`;
+            const hideY = `${edge === 'top' ? -ownRect.bottom - 12 : edge === 'bottom' ? height - ownRect.top + 12 : 0}px`;
+            widget.el.style.setProperty?.('--button-hide-x', hideX);
+            widget.el.style.setProperty?.('--button-hide-y', hideY);
+            // Keep the plain style object used by the test DOM inspectable.
+            widget.el.style['--button-hide-x'] = hideX;
+            widget.el.style['--button-hide-y'] = hideY;
             if (widget.visible && !widget.temporarilyHidden && !widget.el.hidden) {
                 for (const candidate of revealEdges) occupied.add(candidate);
             }

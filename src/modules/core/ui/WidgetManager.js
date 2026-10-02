@@ -2285,7 +2285,9 @@ export class WidgetManager {
         style.id = 'grid-widget-styles';
         style.textContent = `
             .grid-button-edges { position: fixed; inset: 0; pointer-events: none; z-index: 9000; }
-            .grid-button-edge { position: absolute; pointer-events: auto; border: 0; padding: 0;
+            /* Document mouse movement reveals edges without intercepting
+               scrollbars or resize handles. Targets remain keyboard reachable. */
+            .grid-button-edge { position: absolute; pointer-events: none; border: 0; padding: 0;
                 background: transparent; color: #818cf8; }
             /* Edge targets are invisible hit areas, including on hover.
                Override the shared menu button hover background. */
