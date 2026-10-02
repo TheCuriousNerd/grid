@@ -71,8 +71,8 @@ file-removal confirmation and removes only that inventory entry. Deleting the
 active VRM switches to the Identity Disk. A selected VRM whose inventory entry
 is already missing can also be removed from the avatar selection.
 
-Your own VRM fades as the camera approaches its first-person origin, becoming
-invisible before the camera enters the model. Zoom keeps the same avatar and
+Your own VRM stays fully opaque in third person and fades only during the
+actual camera handoff into first person. Pulling back reverses the fade. Zoom keeps the same avatar and
 spring simulation alive through first person, so pulling back does not reload
 the model or restart its physics. This is viewer-local: peers see your normal
 avatar, and zoom does not move the player body or Walk Mode capsule.

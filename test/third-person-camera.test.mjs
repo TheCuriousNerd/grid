@@ -1234,7 +1234,7 @@ test('manual VRM origins persist by hash and restore across avatar switches with
     assert.deepEqual(normalizeAvatarOrbitOrigins({ [avatarCameraHeightKey(avatarA)]: 100, disc: 2, invalid: 3, [avatarCameraHeightKey(avatarB)]: NaN }), { [avatarCameraHeightKey(avatarA)]: MAX_THIRD_PERSON_POSITION_OFFSET });
 });
 
-test('VRM proximity fade follows the rendered camera while zoom preserves body and capsule origins', () => {
+test('VRM fades only during camera mode handoff while zoom preserves body and capsule origins', () => {
     const { scene } = createHarness({ walkMode: true });
     scene.api.getLocalAvatarOpacity = SceneModule.api.getLocalAvatarOpacity.bind(scene);
     scene.avatarCameraKey = 'vrm:' + 'a'.repeat(64);
@@ -1248,7 +1248,7 @@ test('VRM proximity fade follows the rendered camera while zoom preserves body a
     for (const z of [1.1, 0.75, 0.4]) {
         scene.api.setThirdPersonPositionOffset({ z }, { persist: false });
         const alpha = scene.api.getLocalAvatarOpacity();
-        assert.ok(Math.abs(alpha - (z === 1.1 ? 1 : z === 0.75 ? 0.5 : 0)) < 1e-9);
+        assert.equal(alpha, 1, 'even close third-person views stay fully opaque before handoff');
         assert.deepEqual(scene.api.getPlayerPose().position, root);
         assert.deepEqual(center(), capsule);
     }
@@ -1258,15 +1258,20 @@ test('VRM proximity fade follows the rendered camera while zoom preserves body a
             scene._updateCameraModeTransition(0.01);
             assert.deepEqual(scene.api.getPlayerPose().position, root);
             assert.deepEqual(center(), capsule);
-            assert.equal(scene.api.getLocalAvatarOpacity(), 0);
+            const expected = scene._getCameraModeTransitionBlend();
+            assert.equal(scene.api.getLocalAvatarOpacity(), expected);
+            if (frame === 9) assert.ok(Math.abs(expected - 0.5) < 1e-9);
         }
         assert.equal(scene.cameraMode, 'first');
+        assert.equal(scene.api.getLocalAvatarOpacity(), 0);
         zoom(240);
+        assert.equal(scene.api.getLocalAvatarOpacity(), 0, 'reverse handoff starts hidden');
         for (let frame = 0; frame < 20; frame++) {
             scene._updateCameraModeTransition(0.01);
             assert.deepEqual(scene.api.getPlayerPose().position, root);
             assert.deepEqual(center(), capsule);
         }
+        assert.equal(scene.api.getLocalAvatarOpacity(), 1, 'completed third-person entry restores full opacity');
         scene.api.setThirdPersonPositionOffset({ z: 0.4 }, { persist: false });
     }
     scene.avatarCameraKey = 'disc';
