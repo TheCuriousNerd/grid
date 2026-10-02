@@ -52,3 +52,13 @@ The single-object active-world spawn API now accepts cancellation `signal` /
 `isCurrent` options and `placement: false` for geometry already sampled in world
 coordinates. Cancellation and permission are checked again after asynchronous
 creation; cancelled placement removes the object without an undo entry.
+
+
+For a VRM, **Cyberdeck → Avatar → VRM → Camera orbit origin** saves a baseline
+height above that avatar’s feet. Adjust camera Position Y (or Ctrl-scroll) to
+place the pivot at the head, then choose **Use current camera height**. Capture
+preserves the view and resets relative Position Y to zero. **Origin height (m)**
+sets the baseline manually. The origin follows the VRM’s content hash across
+renames, switches, restarts and reloads; each VRM has its own value. Subsequent
+Y offsets are relative to that origin, and first-person handoffs use the same
+eye height. Setting an origin never moves the avatar or collision body.

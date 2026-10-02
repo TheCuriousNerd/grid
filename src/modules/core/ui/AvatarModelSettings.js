@@ -30,7 +30,7 @@ export function renderAvatarModelSettings(pane, grid, profile, commit, { control
         const option = document.createElement('option'); option.value = 'current'; option.textContent = selection.name + ' (selected)';
         picker.append(option); picker.value = 'current';
     }
-    const save = next => { selection = normalizeAvatarModel(next); commit({ avatarModel: selection }); };
+    const save = next => { selection = normalizeAvatarModel(next); commit({ avatarModel: selection }); syncOrigin(); };
     const use = async (meta, blob, importing = false) => {
         const token = ++operation;
         status.textContent = 'Validating avatar…';
@@ -94,6 +94,44 @@ export function renderAvatarModelSettings(pane, grid, profile, commit, { control
     controls.className = 'cyb-section';
     controls.style.cssText = 'display:flex;flex-direction:column;gap:10px';
     controls.append(heightLabel, animationLabel);
+    const originSection = document.createElement('section');
+    originSection.className = 'cyb-section';
+    originSection.style.cssText = 'display:flex;flex-direction:column;gap:10px;margin-top:12px';
+    const originTitle = document.createElement('h3'); originTitle.textContent = 'Camera orbit origin'; originTitle.style.margin = '0';
+    const originHint = document.createElement('p'); originHint.className = 'cyb-hint'; originHint.style.margin = '0';
+    originHint.textContent = 'Set the height above this avatar’s feet to orbit around its head. Saved separately for each VRM. This becomes the zero point for camera Y offsets and the first-person eye origin.';
+    const originLabel = document.createElement('label'); originLabel.textContent = 'Origin height (m) ';
+    const origin = document.createElement('input'); origin.type = 'number'; origin.className = 'cyb-input'; origin.style.width = '100px';
+    origin.min = '0'; origin.max = '50'; origin.step = '0.05'; origin.setAttribute('aria-label', 'VRM orbit origin height');
+    const capture = document.createElement('button'); capture.type = 'button'; capture.className = 'cyb-btn'; capture.textContent = 'Use current camera height';
+    const originStatus = document.createElement('p'); originStatus.className = 'cyb-hint'; originStatus.style.margin = '0'; originStatus.setAttribute('role', 'status');
+    const originApi = () => grid.modules.get('core.scene')?.api;
+    const syncOrigin = () => {
+        const state = originApi()?.getAvatarOrbitOrigin?.();
+        const available = selection.kind === 'vrm' && state?.avatarKey === `vrm:${selection.hash}`
+            && typeof originApi()?.setAvatarOrbitOriginHeight === 'function';
+        origin.disabled = capture.disabled = !available;
+        origin.value = String(available ? state.height : 0.3);
+        originStatus.textContent = available ? (state.custom ? 'Custom origin saved for this VRM.' : 'Adjust camera Y, then capture it, or enter a height manually.') : 'Select a VRM avatar to set its orbit origin.';
+    };
+    origin.addEventListener('change', () => {
+        if (!origin.value.trim() || !Number.isFinite(Number(origin.value))) { syncOrigin(); return; }
+        originApi()?.setAvatarOrbitOriginHeight?.(Number(origin.value), { avatarKey: `vrm:${selection.hash}` });
+        syncOrigin();
+    });
+    capture.addEventListener('click', () => {
+        const state = originApi()?.getAvatarOrbitOrigin?.();
+        if (state?.currentHeight < 0 || state?.currentHeight > 50) {
+            originStatus.textContent = 'Set the camera origin between 0 and 50 metres above the avatar’s feet before capturing.';
+            return;
+        }
+        if (state?.avatarKey === `vrm:${selection.hash}`) originApi()?.captureAvatarOrbitOrigin?.({ avatarKey: state.avatarKey });
+        syncOrigin();
+    });
+    originLabel.append(origin);
+    originSection.append(originTitle, originHint, originLabel, capture, originStatus);
+    controls.append(originSection);
+    syncOrigin();
     (controlsPane || section).append(controls);
     pane.append(section);
 }
