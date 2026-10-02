@@ -29,9 +29,9 @@ profile backup contains selection metadata rather than the VRM itself.
 Player loading intentionally accepts a narrower subset than world models:
 self-contained uncompressed binary GLB; one embedded buffer; embedded PNG/JPEG
 images; at most 32 MiB source and 2 MiB JSON; 512 nodes, 128 meshes/primitives,
-64 materials, 32 textures/images/skins, 256 joints per skin, 512 morph targets,
-2 million accessor elements, and 32 million decoded texture pixels. Images are
-at most 4096×4096. External URIs, compressed extensions, sparse accessors,
+64 materials/textures/images, 32 skins, 256 joints per skin, 512 morph targets,
+2 million accessor elements, and 64 Mi decoded texture pixels (256 MiB RGBA
+before mipmaps). Images are at most 4096×4096. External URIs, compressed extensions, sparse accessors,
 cyclic/shared-parent hierarchies and unknown extensions fail before model parse.
 SHA-256 and byte size are verified before loading. A missing/invalid avatar
 keeps the disc. Selection replacement, disable, unload and stale async results
@@ -43,3 +43,7 @@ The dependency's contracts are documented in the
 [normalized humanoid API](https://pixiv.github.io/three-vrm/docs/classes/three-vrm.VRMHumanoid.html)
 and [VRMUtils](https://pixiv.github.io/three-vrm/docs/classes/three-vrm.VRMUtils.html).
 No third-party avatar or animation assets are shipped.
+
+VRM 0 locomotion rotations account for its opposite normalized X/Z bone basis.
+Flatland currently shows player avatars from above; camera-facing file models use
+the separate Flatland presentation system.

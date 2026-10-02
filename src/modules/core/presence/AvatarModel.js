@@ -28,7 +28,7 @@ export async function validateAvatarBlob(blob) {
     if ((doc.extensionsUsed || []).some(name => !allowed.has(name))) throw new Error('Unsupported compressed or extended avatar');
     if (!Array.isArray(doc.buffers) || doc.buffers.length !== 1 || doc.buffers[0].uri
         || doc.buffers[0].byteLength > binLength) throw new Error('Avatar buffers must be embedded');
-    for (const [key, cap] of [['nodes', 512], ['meshes', 128], ['materials', 64], ['textures', 32], ['images', 32], ['accessors', 2048], ['bufferViews', 2048], ['animations', 16]]) {
+    for (const [key, cap] of [['nodes', 512], ['meshes', 128], ['materials', 64], ['textures', 64], ['images', 64], ['accessors', 2048], ['bufferViews', 2048], ['animations', 16]]) {
         if (doc[key] && (!Array.isArray(doc[key]) || doc[key].length > cap)) throw new Error(`Avatar exceeds ${key} budget`);
     }
     let primitives = 0, targets = 0;
@@ -90,7 +90,7 @@ export async function validateAvatarBlob(blob) {
             }
         }
         pixels += width * height;
-        if (!width || !height || width > 4096 || height > 4096 || pixels > 32 * 1024 * 1024) throw new Error('Avatar exceeds texture budget');
+        if (!width || !height || width > 4096 || height > 4096 || pixels > 64 * 1024 * 1024) throw new Error('Avatar exceeds texture budget');
     }
     return doc;
 }

@@ -64,7 +64,15 @@ export function createVRMAvatarAnimations(vrm) {
     const autoUpdate = humanoid.autoUpdateHumanBones;
     const quaternion = new THREE.Quaternion();
     const euler = new THREE.Euler();
-    const rotation = (x, y, z) => quaternion.setFromEuler(euler.set(x, y, z)).toArray();
+    // rotateVRM0 turns the scene, but normalized bone coordinates retain
+    // VRM 0's opposite X/Z basis. Conjugate authored VRM 1 rotations by Y=pi
+    // before transferring them to raw bones (including arm lowering/stride).
+    const legacy = vrm.meta?.metaVersion === '0';
+    const rotation = (x, y, z) => {
+        quaternion.setFromEuler(euler.set(x, y, z));
+        if (legacy) { quaternion.x *= -1; quaternion.z *= -1; }
+        return quaternion.toArray();
+    };
     const nodes = BONES.map(name => [name, humanoid.getRawBoneNode(name)]).filter(([, node]) => node);
     const clips = [];
     try {
