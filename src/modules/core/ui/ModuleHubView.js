@@ -1,7 +1,8 @@
 import {
     BUNDLED_MODULES, DEFAULT_MODULE_REGISTRY, MODULE_REGISTRIES_KEY,
-    catalogURL, discoverGitHubModules, loadModuleCatalog
+    catalogURL, discoverGitHubModules, loadModuleCatalog, moduleCatalogIcon
 } from './ModuleCatalog.js';
+import { createGridIcon, gridIconName } from './icons/GridIcon.js';
 
 const element = (tag, className, text = '') => {
     const node = document.createElement(tag);
@@ -107,16 +108,24 @@ export class ModuleHubView {
     }
     render(pane) {
         const root = element('section', 'cyb-hub');
-        root.append(element('h3', '', 'Module Hub'), element('p', 'cyb-mod-hint',
+        const intro = element('header', 'cyb-hub-intro');
+        intro.append(element('h3', '', 'Module Hub'), element('p', 'cyb-mod-hint',
             'Browse modules from Grid and your registries. Review source before installing.'));
+        root.append(intro);
         const search = input('Search name, description, id, or registry…', 'Search Module Hub');
         search.type = 'search'; search.value = this.query;
         search.oninput = () => { this.query = search.value; paintRows(); };
-        root.append(search);
+        const searchBar = element('div', 'cyb-hub-search');
+        searchBar.append(createGridIcon('search', { size: 18 }), search);
+        root.append(searchBar);
         const sources = element('details', 'cyb-hub-sources');
         sources.open = this.sourcesExpanded;
         sources.ontoggle = () => { this.sourcesExpanded = sources.open; };
-        sources.append(element('summary', '', 'Registries and GitHub'));
+        const summary = element('summary', '');
+        const sourcesLabel = element('span', 'cyb-hub-sources-label');
+        sourcesLabel.append(createGridIcon('database', { size: 18 }), document.createTextNode('Registries and GitHub'));
+        summary.append(sourcesLabel);
+        sources.append(summary);
         const registryBar = element('div', 'cyb-mod-toolbar');
         const registryInput = input('Registry index.json or GitHub catalog URL', 'Registry URL');
         registryInput.value = this.registryDraft;
@@ -138,7 +147,9 @@ export class ModuleHubView {
         githubBar.append(githubInput, discover);
         sources.append(registryBar, registryList, githubBar, element('p', 'cyb-mod-hint',
             'GitHub discovery reads addon.json or a conventional root entry at a fixed commit. Server add-ons need their server files already available on this host. Private GitHub authentication is not supported here.'));
-        const message = element('p', 'cyb-hub-status'); message.setAttribute('role', 'status');
+        const message = element('div', 'cyb-hub-status'); message.setAttribute('role', 'status');
+        const messageText = element('span', '');
+        message.append(createGridIcon('warning', { size: 16 }), messageText);
         const list = element('div', 'cyb-hub-list');
         root.append(sources, message, list); pane.append(root);
         const paintRows = () => {
@@ -148,6 +159,8 @@ export class ModuleHubView {
             const rows = this.rows().filter(entry => `${entry.name} ${entry.id || ''} ${entry.description || ''} ${entry.origin}`.toLowerCase().includes(query));
             for (const entry of rows) {
                 const row = element('article', 'cyb-hub-row');
+                const moduleIcon = element('span', 'cyb-hub-icon');
+                moduleIcon.append(createGridIcon(gridIconName(moduleCatalogIcon(entry.icon)), { size: 26 }));
                 const info = element('div', 'cyb-hub-info');
                 info.append(element('strong', '', entry.name), element('p', '', entry.description || entry.id || ''),
                     element('small', '', `${entry.origin}${entry.server ? ' · Server add-on' : ''}`));
@@ -161,7 +174,7 @@ export class ModuleHubView {
                     finally { this.pending.delete(key); if (!this.abort.signal.aborted) this.notify(); }
                 });
                 action.disabled = !!isInstalled || this.pending.has(entry.url || entry.repository);
-                row.append(info, action); list.append(row);
+                row.append(moduleIcon, info, action); list.append(row);
             }
             if (!rows.length) list.append(element('p', 'cyb-mod-hint', 'No modules match your search. Try another name or registry.'));
         };
@@ -171,7 +184,8 @@ export class ModuleHubView {
             wasConnected ||= root.isConnected;
             discover.disabled = this.pending.has('github');
             const unavailable = this.registries().filter(url => this.catalogs.get(url)?.error).length;
-            message.textContent = this.message || (unavailable ? `${unavailable} registry unavailable. Open Registries and GitHub for details or retry.` : '');
+            messageText.textContent = this.message || (unavailable ? `${unavailable} registry unavailable. Open Registries and GitHub for details or retry.` : '');
+            message.hidden = !messageText.textContent;
             registryList.replaceChildren();
             for (const url of this.registries()) {
                 const row = element('div', 'cyb-hub-registry');

@@ -1,0 +1,191 @@
+import * as THREE from 'three';
+import { MAX_AVATAR_BYTES, normalizeAvatarModel } from '../../../../shared/avatar-model.js';
+import { hasModelAssetRuntime, updateModelAssetRuntime } from '../assets/ModelAssetLoader.js';
+import { VRM_AVATAR_CLIPS } from '../assets/VRMAvatarAnimations.js';
+
+// Player avatars are deliberately narrower than arbitrary world models. A
+// self-contained, uncompressed GLB prevents external requests and bounds the
+// expensive decode work before the loader creates CPU/GPU resources.
+export async function validateAvatarBlob(blob) {
+    if (!blob || blob.size < 20) throw new Error('Expected a binary VRM file');
+    if (blob.size > MAX_AVATAR_BYTES) throw new Error('VRM must be at most 32 MiB');
+    const bytes = await blob.arrayBuffer();
+    const view = new DataView(bytes);
+    if (view.getUint32(0, true) !== 0x46546c67 || view.getUint32(4, true) !== 2
+        || view.getUint32(8, true) !== bytes.byteLength) throw new Error('Expected a binary VRM file');
+    const jsonLength = view.getUint32(12, true);
+    if (view.getUint32(16, true) !== 0x4e4f534a || jsonLength > 2 * 1024 * 1024
+        || 20 + jsonLength + 8 > bytes.byteLength) throw new Error('Invalid VRM manifest');
+    const doc = JSON.parse(new TextDecoder().decode(new Uint8Array(bytes, 20, jsonLength)));
+    const binStart = 20 + jsonLength;
+    if (view.getUint32(binStart + 4, true) !== 0x004e4942
+        || binStart + 8 + view.getUint32(binStart, true) !== bytes.byteLength) throw new Error('Expected one embedded binary buffer');
+    const binLength = view.getUint32(binStart, true);
+    if (!doc.extensions?.VRM && !doc.extensions?.VRMC_vrm) throw new Error('File has no VRM 0.x or 1.0 humanoid');
+    const allowed = new Set(['VRM', 'VRMC_vrm', 'VRMC_materials_mtoon', 'VRMC_springBone',
+        'VRMC_node_constraint', 'VRMC_materials_hdr_emissiveMultiplier', 'KHR_materials_unlit',
+        'KHR_texture_transform', 'KHR_materials_emissive_strength']);
+    if ((doc.extensionsUsed || []).some(name => !allowed.has(name))) throw new Error('Unsupported compressed or extended avatar');
+    if (!Array.isArray(doc.buffers) || doc.buffers.length !== 1 || doc.buffers[0].uri
+        || doc.buffers[0].byteLength > binLength) throw new Error('Avatar buffers must be embedded');
+    for (const [key, cap] of [['nodes', 512], ['meshes', 128], ['materials', 64], ['textures', 64], ['images', 64], ['accessors', 2048], ['bufferViews', 2048], ['animations', 16]]) {
+        if (doc[key] && (!Array.isArray(doc[key]) || doc[key].length > cap)) throw new Error(`Avatar exceeds ${key} budget`);
+    }
+    let primitives = 0, targets = 0;
+    const inspect = value => {
+        if (!value || typeof value !== 'object') return;
+        if (Object.hasOwn(value, 'uri')) throw new Error('External avatar resources are forbidden');
+        if (value.extensions && Object.keys(value.extensions).some(name => !allowed.has(name))) throw new Error('Unsupported avatar extension');
+        for (const child of Object.values(value)) inspect(child);
+    };
+    inspect(doc);
+    for (const mesh of doc.meshes || []) {
+        primitives += mesh.primitives?.length || 0;
+        for (const primitive of mesh.primitives || []) targets += primitive.targets?.length || 0;
+    }
+    if (primitives > 128 || targets > 512 || (doc.skins?.length || 0) > 32) throw new Error('Avatar exceeds rig budget');
+    for (const skin of doc.skins || []) if ((skin.joints?.length || 0) > 256) throw new Error('Avatar exceeds joint budget');
+    const parents = new Set();
+    const walk = (index, ancestors = new Set()) => {
+        if (!Number.isInteger(index) || !doc.nodes?.[index] || ancestors.has(index) || ancestors.size > 64) throw new Error('Invalid avatar hierarchy');
+        const next = new Set(ancestors); next.add(index);
+        for (const child of doc.nodes[index].children || []) walk(child, next);
+    };
+    for (let i = 0; i < (doc.nodes?.length || 0); i++) {
+        for (const child of doc.nodes[i].children || []) {
+            if (parents.has(child)) throw new Error('Avatar node has multiple parents');
+            parents.add(child);
+        }
+        walk(i);
+    }
+    let elements = 0;
+    for (const accessor of doc.accessors || []) {
+        if (!Number.isSafeInteger(accessor.count) || accessor.count < 0 || accessor.sparse) throw new Error('Unsupported avatar accessor');
+        elements += accessor.count;
+    }
+    if (elements > 2_000_000) throw new Error('Avatar exceeds geometry budget');
+    for (const buffer of doc.bufferViews || []) {
+        if (buffer.buffer !== 0 || !Number.isSafeInteger(buffer.byteLength) || buffer.byteLength < 0
+            || !Number.isSafeInteger(buffer.byteOffset || 0) || (buffer.byteOffset || 0) < 0
+            || (buffer.byteOffset || 0) + buffer.byteLength > binLength) throw new Error('Invalid embedded buffer');
+    }
+    let pixels = 0;
+    for (const image of doc.images || []) {
+        const buffer = doc.bufferViews?.[image.bufferView];
+        if (image.uri || !buffer || !['image/png', 'image/jpeg'].includes(image.mimeType)) throw new Error('Avatar images must be embedded PNG/JPEG');
+        const data = new DataView(bytes, binStart + 8 + (buffer.byteOffset || 0), buffer.byteLength);
+        let width = 0, height = 0;
+        if (image.mimeType === 'image/png' && data.byteLength >= 24 && data.getUint32(0) === 0x89504e47 && data.getUint32(12) === 0x49484452) {
+            width = data.getUint32(16); height = data.getUint32(20);
+        } else if (image.mimeType === 'image/jpeg' && data.byteLength > 4 && data.getUint16(0) === 0xffd8) {
+            let offset = 2;
+            while (offset + 9 <= data.byteLength) {
+                if (data.getUint8(offset) !== 0xff) break;
+                const marker = data.getUint8(offset + 1), size = data.getUint16(offset + 2);
+                if ([0xc0, 0xc1, 0xc2].includes(marker)) {
+                    height = data.getUint16(offset + 5); width = data.getUint16(offset + 7); break;
+                }
+                if (size < 2) break;
+                offset += size + 2;
+            }
+        }
+        pixels += width * height;
+        if (!width || !height || width > 4096 || height > 4096 || pixels > 64 * 1024 * 1024) throw new Error('Avatar exceeds texture budget');
+    }
+    return doc;
+}
+
+export async function acquireAvatarModel(grid, value, blob = null) {
+    const selection = normalizeAvatarModel(value);
+    if (selection.kind !== 'vrm') throw new Error('Select a VRM avatar');
+    blob ||= await grid.modules.get('core.files')?.api?.ensureBlob?.(null, selection);
+    if (!blob) throw new Error('Avatar bytes unavailable; import it or share the file in this space');
+    if (blob.size !== selection.size) throw new Error('Avatar size mismatch');
+    const digest = await crypto.subtle.digest('SHA-256', await blob.arrayBuffer());
+    const hash = [...new Uint8Array(digest)].map(byte => byte.toString(16).padStart(2, '0')).join('');
+    if (hash !== selection.hash) throw new Error('Avatar hash mismatch');
+    await validateAvatarBlob(blob);
+    const lease = await grid.modules.get('core.assets')?.api?.acquireModelAsset?.(
+        `avatar:${selection.hash}`, blob, { name: 'avatar.vrm', mimeType: 'model/vrm' });
+    if (!lease?.model || !hasModelAssetRuntime(lease.model)) {
+        lease?.release(); throw new Error('Avatar humanoid could not be loaded');
+    }
+    const model = lease.model;
+    try {
+        const box = new THREE.Box3().setFromObject(model);
+        const size = box.getSize(new THREE.Vector3());
+        if (!Number.isFinite(size.y) || size.y < 0.1 || size.y > 100) throw new Error('Invalid avatar bounds');
+        const scale = selection.height / size.y;
+        const group = new THREE.Group();
+        group.add(model); group.scale.setScalar(scale);
+        model.position.y -= box.min.y;
+        // VRM 1 faces +Z; Grid's camera/player forward is -Z.
+        group.rotation.y = Math.PI;
+        const mixer = new THREE.AnimationMixer(model);
+        const actions = new Map(Object.entries(VRM_AVATAR_CLIPS).map(([key, name]) => {
+            const clip = model.animations.find(item => item.name === name);
+            return [key, clip ? mixer.clipAction(clip) : null];
+        }));
+        // A shared screen-space coverage fade discards the same pixels on
+        // every layer, preserving authored depth/alpha and self-occlusion.
+        // Alpha blending the whole rig exposes clothing/body interiors.
+        const materials = new Set();
+        model.traverse(object => {
+            for (const material of Array.isArray(object.material) ? object.material : [object.material]) {
+                if (material) materials.add(material);
+            }
+        });
+        const fade = { value: 1 };
+        const fadeHooks = new Map();
+        let active = null, released = false;
+        return {
+            group,
+            setOpacity(value) {
+                if (released || !Number.isFinite(value)) return;
+                fade.value = THREE.MathUtils.clamp(value, 0, 1);
+                group.visible = fade.value > 0;
+                if (fade.value === 1 || fadeHooks.size) return;
+                for (const material of materials) {
+                    const compile = material.onBeforeCompile;
+                    const cacheKey = material.customProgramCacheKey;
+                    const key = cacheKey.call(material);
+                    fadeHooks.set(material, { compile, cacheKey });
+                    material.onBeforeCompile = function(shader, renderer) {
+                        compile.call(this, shader, renderer);
+                        shader.uniforms.gridAvatarOpacity = fade;
+                        shader.fragmentShader = 'uniform float gridAvatarOpacity;\n' + shader.fragmentShader.replace(
+                            /void\s+main\s*\(\s*\)\s*\{/, `$&
+    float gridAvatarCoverage = fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715))));
+    if (gridAvatarOpacity < 1.0 && gridAvatarCoverage >= gridAvatarOpacity) discard;`
+                        );
+                    };
+                    material.customProgramCacheKey = () => key + ':grid-avatar-coverage-v1';
+                    material.needsUpdate = true;
+                }
+            },
+            update(delta, motion) {
+                if (released) return;
+                const key = selection.animate ? (actions.has(motion) ? motion : 'idle') : 'idle';
+                const next = actions.get(key);
+                if (next !== active) {
+                    next?.reset().fadeIn(0.18).play(); active?.fadeOut(0.18); active = next;
+                }
+                mixer.update(Math.min(0.1, Math.max(0, delta)));
+                // Spring bones consume world transforms, including the avatar's
+                // parent rig. Camera presentation never changes that rig.
+                group.updateWorldMatrix(true, true);
+                updateModelAssetRuntime(model, delta);
+            },
+            release() {
+                if (released) return;
+                released = true; mixer.stopAllAction(); mixer.uncacheRoot(model);
+                for (const [material, hooks] of fadeHooks) {
+                    material.onBeforeCompile = hooks.compile;
+                    material.customProgramCacheKey = hooks.cacheKey;
+                }
+                fadeHooks.clear();
+                group.removeFromParent(); lease.release();
+            }
+        };
+    } catch (error) { lease.release(); throw error; }
+}

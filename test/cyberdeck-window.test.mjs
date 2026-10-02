@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import * as THREE from 'three';
+import InventoryModule from '../src/modules/core/inventory/index.js';
 
 import {
     GRID_AUTHOR,
@@ -682,6 +683,8 @@ class FakeElement {
     remove() {
         this.parentNode?.removeChild(this);
     }
+
+    get isConnected() { return this.ownerDocument?.body?.contains(this) || false; }
 
     contains(node) {
         return this === node || this.children.some((child) => child.contains(node));
@@ -2816,7 +2819,8 @@ test('Cyberdeck Walk Mode uses the live scene API and synchronizes every open co
         assert.equal(button.disabled, false);
     }
 
-    const hint = panes[0].querySelector('.cyb-hint');
+    const hint = panes[0].querySelectorAll('.cyb-hint')
+        .find((node) => /Walk Mode adds gravity/i.test(node.textContent));
     assert.ok(panes[0].querySelectorAll('.cyb-label')
         .some((label) => label.textContent === 'Camera & movement'));
     assert.match(hint.textContent, /Walk Mode adds gravity/i);
@@ -2882,8 +2886,8 @@ test('Cyberdeck exposes Flatland beside the spatial camera choices', (t) => {
     assert.deepEqual(labels, ['First Person', 'Third Person', 'Flatland']);
     const flatland = buttons[2];
     assert.equal(flatland.disabled, false);
-    assert.match(pane.querySelector('.cyb-hint').textContent,
-        /Flatland is a north-up orthographic canvas/);
+    assert.ok(pane.querySelectorAll('.cyb-hint').some((node) =>
+        /Flatland is a north-up orthographic canvas/.test(node.textContent)));
     flatland.click();
     assert.deepEqual(harness.getCameraSelectionCalls(), ['flatland']);
 });
@@ -2923,7 +2927,7 @@ test('Cyberdeck exposes live XYZ third-person position and rotation offsets', (t
     const cameraHint = pane.querySelectorAll('.cyb-hint').find((element) =>
         element.textContent.includes('Position X and Y are measured'));
     assert.match(cameraHint?.textContent || '',
-        /Position X and Y are measured from the avatar disc center in both Fly and Walk Mode; their reset value is 0/);
+        /for VRMs, Y is relative to the saved orbit origin. Their reset value is 0/);
 
     positionX.value = '2.5';
     positionX.dispatch('input');
@@ -4123,6 +4127,23 @@ test('presence broadcasts and remote avatars keep one normalized disc palette', 
     assert.equal(remoteAvatar.discBody.material.color.getHex(), 0x252936);
 });
 
+test('Cyberdeck renders the local Profile pane with editable name and bio', (t) => {
+    const harness = createHarness(t);
+    const pane = harness.document.createElement('div');
+    harness.cyberdeck._buildHeader = () => harness.document.createElement('div');
+    harness.cyberdeck._renderProfilePane(pane, {
+        isSelf: true,
+        key: 'local-user',
+        name: 'Local User',
+        profile: { name: 'Local User', bio: 'Hello Grid', publicKey: 'local-user' }
+    });
+
+    const form = pane.querySelector('.cyb-fields');
+    assert.ok(form);
+    assert.equal(form.querySelector('input').value, 'Local User');
+    assert.equal(form.querySelector('textarea').value, 'Hello Grid');
+});
+
 test('Cyberdeck profile security section exposes password, backup, and timed reopen controls', async (t) => {
     const harness = createHarness(t);
     const timedChanges = [];
@@ -5044,7 +5065,7 @@ test('Cyberdeck Settings lists circle buttons as their groups, above the panels'
 
 test('UI Reset All confirms and restores only UI preferences, with partial widget reporting', async (t) => {
     const harness = settingsHarness(t, {
-        settings: { maximizeWindowsEdgeToEdge: true, selectionDragColor: '#ff0000',
+        settings: { autoHideButtons: true, maximizeWindowsEdgeToEdge: true, selectionDragColor: '#ff0000',
             selectionHighlightColor: '#00ff00', inventoryCopyOnDragOut: false, allowCustomShaders: true },
         widgetLayoutReset: { restored: ['button', 'panel'], skipped: ['inline'], failed: ['camera'] }
     });
@@ -5059,6 +5080,7 @@ test('UI Reset All confirms and restores only UI preferences, with partial widge
     assert.equal(harness.confirmations.length, 1, 'double clicks cannot duplicate approval');
     assert.match(harness.confirmations[0].message, /panel visibility/);
     assert.deepEqual(harness.writes, [
+        { key: 'autoHideButtons', value: false },
         { key: 'maximizeWindowsEdgeToEdge', value: false },
         { key: 'selectionDragColor', value: '#44aaff' },
         { key: 'selectionHighlightColor', value: '#44aaff' }
@@ -5066,6 +5088,8 @@ test('UI Reset All confirms and restores only UI preferences, with partial widge
     assert.deepEqual(harness.widgetCalls, [{ op: 'reset' }]);
     assert.deepEqual(harness.notifications, ['UI preferences reset; widgets: 2 restored, 1 left in place, 1 unavailable']);
     const settings = await harness.grid.modules.get('core.storage').api.getUserSettings();
+    assert.equal(settings.autoHideButtons, false);
+    assert.equal(pane.querySelector('[data-setting-key="autoHideButtons"]').checked, false);
     assert.equal(settings.inventoryCopyOnDragOut, false);
     assert.equal(settings.allowCustomShaders, true);
     assert.equal(pane.querySelector('[data-setting-key="maximizeWindowsEdgeToEdge"]').checked, false);
@@ -6714,4 +6738,185 @@ test('player name controls save placement and bounded gap and preview hidden lab
     placement.onchange();
     assert.equal(gap.value, '2');
     assert.equal(pane.querySelector('.cyb-avatar-stage-name').style.order, '-1');
+});
+
+
+test('General settings keep independent right-drag turning preferences with avatar-specific defaults', async (t) => {
+    const harness = settingsHarness(t);
+    const pane = createGeneralPane(harness.grid);
+    await pane._ready;
+    const vrm = pane.querySelector('[data-setting-key="disableRightDragVrmTurning"]');
+    const disk = pane.querySelector('[data-setting-key="disableRightDragDiscTurning"]');
+    assert.equal(vrm.checked, true);
+    assert.equal(disk.checked, false);
+    vrm.checked = false; vrm.dispatch('change');
+    await flush();
+    disk.checked = true; disk.dispatch('change');
+    await flush();
+    assert.deepEqual(harness.writes, [
+        { key: 'disableRightDragVrmTurning', value: false },
+        { key: 'disableRightDragDiscTurning', value: true }
+    ]);
+    const reopened = createGeneralPane(harness.grid);
+    await reopened._ready;
+    assert.equal(reopened.querySelector('[data-setting-key="disableRightDragVrmTurning"]').checked, false);
+    assert.equal(reopened.querySelector('[data-setting-key="disableRightDragDiscTurning"]').checked, true);
+    pane._dispose(); reopened._dispose();
+});
+
+test('UI General auto-hide buttons defaults off and persists when toggled', async (t) => {
+    const harness = settingsHarness(t);
+    const pane = createGeneralPane(harness.grid, { uiOnly: true });
+    await pane._ready;
+    const toggle = pane.querySelector('[data-setting-key="autoHideButtons"]');
+    assert.equal(toggle.checked, false);
+    assert.equal(toggle.getAttribute('aria-label'), 'Auto-hide buttons');
+    toggle.checked = true;
+    toggle.dispatch('change');
+    await flush();
+    assert.deepEqual(harness.writes, [{ key: 'autoHideButtons', value: true }]);
+    const reopened = createGeneralPane(harness.grid, { uiOnly: true });
+    await reopened._ready;
+    assert.equal(reopened.querySelector('[data-setting-key="autoHideButtons"]').checked, true);
+    pane._dispose(); reopened._dispose();
+});
+
+test('Avatar keeps selection above General, Identity Disk and VRM tabs and switches without changing settings', (t) => {
+    const h = createHarness(t);
+    const root = h.document.createElement('div'); root.className = 'cyb-root';
+    root._cyb = { avatarTab: 'general' }; root._paramsRef = { avatarTab: 'general' };
+    const pane = h.document.createElement('div'); root.append(pane); h.document.body.append(root);
+    const profile = { name: 'Alex', avatarModel: { kind: 'vrm', name: 'Chosen.vrm', hash: 'a'.repeat(64), size: 100, height: 1.8, animate: false }, avatarDisc: { style: 'relay' } };
+    h.cyberdeck._renderAvatarPane(pane, { isSelf: true, name: 'Alex', profile });
+    const tabs = pane.querySelectorAll('button').filter(button => button.getAttribute('role') === 'tab');
+    assert.deepEqual(tabs.map(tab => tab.textContent), ['General', 'Identity Disk', 'VRM']);
+    assert.ok(pane.children[0].querySelector('[aria-label="Avatar from inventory"]'), 'avatar selection stays before the tabs');
+    const panels = pane.querySelectorAll('.cyb-avatar-tab-pane');
+    const [general, disk, vrm] = panels;
+    assert.equal(general.hidden, false); assert.equal(disk.hidden, true); assert.equal(vrm.hidden, true);
+    assert.ok(general.querySelector('.cyb-cam-buttons')); assert.equal(disk.querySelector('.cyb-cam-buttons'), null);
+    assert.ok(disk.querySelector('.cyb-avatar-stage')); assert.equal(general.querySelector('.cyb-avatar-stage'), null);
+    assert.equal(vrm.querySelectorAll('input').find(input => input.type === 'number').value, '1.8');
+    assert.equal(vrm.querySelectorAll('input').find(input => input.type === 'checkbox').checked, false);
+    tabs[2].click(); assert.equal(vrm.hidden, false); assert.equal(general.hidden, true);
+    assert.equal(root._paramsRef.avatarTab, 'vrm');
+    tabs[1].click(); assert.equal(disk.hidden, false); assert.equal(vrm.hidden, true);
+    tabs[1].dispatch('keydown', { key: 'Home', preventDefault() {} });
+    assert.equal(general.hidden, false); assert.equal(root._paramsRef.avatarTab, 'general');
+    assert.equal(profile.avatarModel.height, 1.8); assert.equal(profile.avatarModel.animate, false);
+});
+
+
+test('VRM orbit origin supports manual height and current-height capture using the live scene API', (t) => {
+    const h = createHarness(t);
+    const model = { kind: 'vrm', hash: 'a'.repeat(64), name: 'A.vrm', size: 100, height: 1.7 };
+    const get = h.grid.modules.get;
+    const calls = [];
+    let state = { avatarKey: `vrm:${model.hash}`, height: 0.3, currentHeight: 1.6, custom: false };
+    let owner = 'original';
+    h.grid.modules.get = id => id === 'core.scene' ? { api: {
+        ...get(id).api,
+        getAvatarOrbitOrigin: () => state,
+        captureAvatarOrbitOrigin(options) { return this.setAvatarOrbitOriginHeight(state.currentHeight, options); },
+        setAvatarOrbitOriginHeight(value, options) { calls.push({ value, options, owner }); state = { ...state, height: value, currentHeight: value, custom: true }; return state; }
+    } } : get(id);
+    const pane = h.document.createElement('div'); h.document.body.append(pane);
+    h.cyberdeck._renderAvatarPane(pane, { isSelf: true, profile: { avatarModel: model } });
+    const input = pane.querySelector('[aria-label="VRM orbit origin height"]');
+    assert.equal(input.disabled, false);
+    const capture = pane.querySelectorAll('button').find(button => button.textContent === 'Use current camera height');
+    capture.click();
+    assert.equal(calls[0].value, 1.6);
+    assert.equal(input.value, '1.6');
+    owner = 'replacement';
+    input.value = '1.75'; input.dispatch('change');
+    assert.deepEqual(calls[1], { value: 1.75, options: { avatarKey: `vrm:${model.hash}` }, owner: 'replacement' });
+    input.value = ''; input.dispatch('change');
+    assert.equal(calls.length, 2, 'blank input cannot reset the origin');
+    const disk = h.document.createElement('div'); h.document.body.append(disk);
+    h.cyberdeck._renderAvatarPane(disk, { isSelf: true, profile: {} });
+    assert.equal(disk.querySelector('[aria-label="VRM orbit origin height"]').disabled, true);
+});
+
+
+test('avatar dropdown has red delete actions only for VRMs and deletes through the live inventory API', async (t) => {
+    const h = createHarness(t);
+    const a = { cid: 'a', name: 'A.vrm', hash: 'a'.repeat(64), size: 100 };
+    const b = { cid: 'b', name: 'B.vrm', hash: 'b'.repeat(64), size: 100 };
+    const get = h.grid.modules.get;
+    const calls = [];
+    let owner = 'original'; let confirmed = false;
+    h.grid.modules.get = id => id === 'core.inventory' ? { api: {
+        getItems: () => [a, { cid: 'folder', isDirectory: true, children: [b] }],
+        async deleteAvatar(record) { calls.push({ ...record, owner }); return confirmed; }
+    } } : get(id);
+    const pane = h.document.createElement('div'); h.document.body.append(pane);
+    h.cyberdeck._renderAvatarPane(pane, { isSelf: true, profile: { avatarModel: { ...a, kind: 'vrm', height: 1.7 } } });
+    const menu = pane.querySelector('[role="menu"]');
+    assert.equal(menu.hidden, true);
+    assert.equal(menu.children[0].querySelectorAll('button').length, 1, 'Identity Disk has no delete action');
+    const trigger = pane.querySelector('[aria-label="Avatar from inventory"]');
+    trigger.click(); assert.equal(menu.hidden, false);
+    assert.equal(trigger.getAttribute('aria-expanded'), 'true');
+    let remove = pane.querySelector('[aria-label="Delete B.vrm"]');
+    assert.match(remove.style.cssText, /color:#f87171/);
+    h.document.activeElement = h.document.body;
+    menu.parentNode.dispatch('focusout', { relatedTarget: remove });
+    await flush();
+    assert.equal(menu.hidden, false, 'moving focus from the trigger to a menu action must not close it before the click');
+    owner = 'replacement'; remove.click(); await flush();
+    assert.deepEqual(calls[0], { cid: 'b', path: ['folder'], hash: b.hash, owner: 'replacement' });
+    assert.ok(pane.querySelector('[aria-label="Delete B.vrm"]'), 'cancel keeps the entry');
+    confirmed = true; remove.click(); await flush();
+    assert.equal(pane.querySelector('[aria-label="Delete B.vrm"]'), null);
+    assert.match(trigger.textContent, /A.vrm/, 'deleting another avatar preserves the selection');
+    pane.querySelector('[aria-label="Delete A.vrm"]').click(); await flush();
+    assert.match(trigger.textContent, /Identity Disk/);
+    assert.equal(pane.querySelectorAll('.cyb-avatar-delete').length, 0);
+    trigger.dispatch('keydown', { key: 'ArrowDown', preventDefault() {} });
+    assert.equal(menu.hidden, false);
+    menu.dispatch('keydown', { key: 'Escape', preventDefault() {} });
+    assert.equal(menu.hidden, true);
+});
+
+test('inventory avatar deletion confirms exact VRM records, switches an active avatar to disk, and rejects stale or non-avatar targets', async () => {
+    const record = { cid: 'avatar', name: 'A.vrm', hash: 'a'.repeat(64), size: 100 };
+    const other = { cid: 'text', name: 'notes.txt', hash: 'b'.repeat(64) };
+    const folder = { children: [record, other] };
+    let confirmed = false; let removed = 0; let updated = null;
+    let current = { kind: 'vrm', hash: record.hash, size: 100, height: 1.7 };
+    const manager = { resolveFolder: () => folder, async removeItems(cids, path) {
+        assert.deepEqual(cids, [record.cid]); assert.deepEqual(path, ['nested']);
+        removed++; folder.children = folder.children.filter(item => item.cid !== record.cid); return [{ meta: record }];
+    } };
+    const module = { manager, grid: { modules: { get(id) {
+        if (id === 'core.files') return { api: { async confirmFileDeletion(files, options) { assert.deepEqual(files, [record]); assert.deepEqual(options, { scope: 'inventory' }); return { confirmed }; } } };
+        if (id === 'core.users') return { api: { getCurrentUser: () => ({ avatarModel: current }), updateProfile(fields) { updated = fields; current = fields.avatarModel; } } };
+        return null;
+    } } } };
+    const remove = args => InventoryModule.api.deleteAvatar.call(module, args);
+    const target = { cid: record.cid, path: ['nested'], hash: record.hash };
+    assert.equal(await remove(target), false); assert.equal(removed, 0); assert.equal(updated, null);
+    assert.equal(await remove({ cid: 'text', hash: other.hash }), false);
+    assert.equal(await remove({ cid: record.cid, hash: other.hash }), false);
+    confirmed = true;
+    assert.equal(await remove(target), true); assert.equal(removed, 1);
+    assert.equal(updated.avatarModel.kind, 'disc');
+    assert.equal(await remove(target), false, 'already removed record cannot delete another item');
+    assert.deepEqual(folder.children, [other]);
+});
+
+
+test('avatar deletion abandons confirmation when inventory reloads and never removes the identity disk', async () => {
+    const record = { cid: 'a', name: 'A.vrm', hash: 'a'.repeat(64) };
+    let removed = false;
+    const manager = { resolveFolder: () => ({ children: [record] }), removeItems() { removed = true; return []; } };
+    const module = { manager, grid: { modules: { get(id) {
+        if (id === 'core.files') return { api: { async confirmFileDeletion() { module.manager = {}; return { confirmed: true }; } } };
+        if (id === 'core.users') return { api: { getCurrentUser: () => ({ avatarModel: { kind: 'disc', hash: record.hash } }) } };
+        return null;
+    } } } };
+    assert.equal(await InventoryModule.api.deleteAvatar.call(module, { cid: 'a', hash: record.hash }), false);
+    assert.equal(removed, false);
+    assert.equal(await InventoryModule.api.deleteAvatar.call(module, { hash: record.hash }), false);
 });

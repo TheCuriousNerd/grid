@@ -17,6 +17,9 @@ export class FlatlandDepthManager {
         this.materials = new Map();
         this.ranks = new Map();
         this._anchor = new THREE.Vector3();
+        this._bounds = new THREE.Box3();
+        this._center = new THREE.Vector3();
+        this._size = new THREE.Vector3();
     }
 
     apply(entities, camera) {
@@ -38,6 +41,23 @@ export class FlatlandDepthManager {
             const far = camera?.far ?? 25000;
             const width = (200 / (far - near)) / Math.max(1, ordered.length);
             const center = -1 + 2 * (105 - near) / (far - near) - (rank + 0.5) * width;
+            // Center the bounded mapping on THIS model, rather than on the
+            // camera's far plane. atan(eyeDepth * .01) at eyeDepth=250 loses
+            // almost all of a narrow band's precision to empty camera space.
+            // Use cached mesh bounds (including SkinnedMesh bounds) only to
+            // choose a useful scale; the mapping stays monotonic and bounded
+            // even when animation/morphs move outside those bounds.
+            entity.mesh.updateWorldMatrix(true, true);
+            this._bounds.setFromObject(entity.mesh);
+            if (camera?.matrixWorldInverse && !this._bounds.isEmpty()) {
+                this._bounds.applyMatrix4(camera.matrixWorldInverse);
+            }
+            this._bounds.getCenter(this._center);
+            this._bounds.getSize(this._size);
+            const eyeCenter = camera?.matrixWorldInverse ? -this._center.z : 250;
+            const eyeRadius = Math.max(0.001, this._size.z * 0.5);
+            const clipCenter = -1 + 2 * (eyeCenter - near) / (far - near);
+            const clipRadius = 2 * eyeRadius / (far - near);
             const visit = node => {
                 if (node !== entity.mesh && roots.has(node)) return;
                 const record = { node, renderOrder: node.renderOrder, material: node.material };
@@ -45,7 +65,11 @@ export class FlatlandDepthManager {
                 // Neutralize groupOrder: Three compares it before renderOrder.
                 // Ranking Groups would put ordinary world editor overlays
                 // behind later entity groups even with a high renderOrder.
-                node.renderOrder = node.isGroup ? 0 : rank / Math.max(1, ordered.length);
+                // Keep authored intra-model queues (MToon outlines / alpha
+                // parts) inside a disjoint per-entity render-order interval.
+                node.renderOrder = node.isGroup ? 0
+                    : (rank + 0.5 + 0.45 * (2 / Math.PI)
+                        * Math.atan(record.renderOrder)) / Math.max(1, ordered.length);
                 if (node.material) {
                     const adapt = source => {
                         const key = `${id}:${source.uuid}`;
@@ -59,7 +83,7 @@ export class FlatlandDepthManager {
                         material.copy(source);
                         material.depthTest = true;
                         if (!material.transparent) material.depthWrite = true;
-                        cached.band.value.set(center, width * 0.45, near, far);
+                        cached.band.value.set(center, width * 0.45, clipCenter, clipRadius);
                         if (source.isShaderMaterial) {
                             // Keep live custom-uniform values shared with the source,
                             // but give the presentation its own uniform dictionary.
@@ -76,16 +100,34 @@ export class FlatlandDepthManager {
                                 'void gridFlatlandOriginalMain()'
                             ) + `
                                 uniform vec4 gridFlatlandBand;
+                                varying float gridFlatlandRelativeDepth;
                                 void main() {
                                     gridFlatlandOriginalMain();
-                                    float originalDepth = (gl_Position.z / gl_Position.w + 1.0) * 0.5;
-                                    float eyeDepth = mix(gridFlatlandBand.z, gridFlatlandBand.w, originalDepth);
+                                    float relativeDepth = (gl_Position.z / gl_Position.w
+                                        - gridFlatlandBand.z) / gridFlatlandBand.w;
+                                    gridFlatlandRelativeDepth = relativeDepth;
                                     gl_Position.z = (gridFlatlandBand.x + gridFlatlandBand.y
-                                        * (2.0 / 3.141592653589793) * atan(eyeDepth * 0.01)) * gl_Position.w;
+                                        * (2.0 / 3.141592653589793) * atan(relativeDepth)) * gl_Position.w;
+                                }
+                            `;
+                            // Apply the nonlinear mapping after interpolation too:
+                            // mapping only vertices can invert occlusion where a
+                            // sloped outer triangle covers a separate inner mesh.
+                            shader.fragmentShader = shader.fragmentShader.replace(
+                                /void\s+main\s*\(\s*(?:void\s*)?\)/,
+                                'void gridFlatlandOriginalFragmentMain()'
+                            ) + `
+                                uniform vec4 gridFlatlandBand;
+                                varying float gridFlatlandRelativeDepth;
+                                void main() {
+                                    gridFlatlandOriginalFragmentMain();
+                                    gl_FragDepth = 0.5 + 0.5 * (gridFlatlandBand.x
+                                        + gridFlatlandBand.y * (2.0 / 3.141592653589793)
+                                        * atan(gridFlatlandRelativeDepth));
                                 }
                             `;
                         };
-                        material.customProgramCacheKey = () => `${source.customProgramCacheKey()}:grid-flatland-depth-v1`;
+                        material.customProgramCacheKey = () => `${source.customProgramCacheKey()}:grid-flatland-depth-v2`;
                         // Recompile when the source's shader configuration changes.
                         if (cached.version !== source.version) {
                             material.needsUpdate = true;

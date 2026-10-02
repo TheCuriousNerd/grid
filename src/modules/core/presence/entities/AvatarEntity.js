@@ -1,4 +1,6 @@
 import * as THREE from 'three';
+import { normalizeAvatarModel, normalizeAvatarMotion } from '../../../../../shared/avatar-model.js';
+import { acquireAvatarModel } from '../AvatarModel.js';
 import {
     AVATAR_DISC_CENTER_HEIGHT,
     applyAvatarDiscMotionStyle,
@@ -115,6 +117,8 @@ export class AvatarEntity extends Entity {
 
         // Apply initial position
         this.mesh.position.copy(this.position);
+        this._avatarMotion = normalizeAvatarMotion(this.data.motion);
+        this.setAvatarModel(this.data.avatarModel);
     }
 
     createNameLabel(name) {
@@ -521,6 +525,7 @@ export class AvatarEntity extends Entity {
         this._disposeDiscVisuals();
         this._discVisuals = new THREE.Group();
         this._discVisuals.name = 'avatar-disc-visuals';
+        this._discVisuals.visible = !this._avatarLease;
         this.discGroup.add(this._discVisuals);
 
         // The patterned face is cloned onto the underside after construction.
@@ -914,13 +919,65 @@ export class AvatarEntity extends Entity {
         this.nameLabel.visible = label.placement !== 'hidden';
         // Clear the disc surface and the label's half-height, then add the gap.
         const offset = 0.04 + 0.0625 + label.distance;
-        this.nameLabel.position.y = AVATAR_DISC_CENTER_HEIGHT
+        this.nameLabel.position.y = (this._avatarLease ? (label.placement === 'below' ? 0 : this.data.avatarModel.height) : AVATAR_DISC_CENTER_HEIGHT)
             + (label.placement === 'below' ? -offset : offset);
+    }
+
+    setLocalAvatarOpacity(value) {
+        if (this.data.localUser !== true || !Number.isFinite(value)) return;
+        this._localAvatarOpacity = THREE.MathUtils.clamp(value, 0, 1);
+        this.mesh.visible = this._localAvatarOpacity > 0;
+        this._avatarLease?.setOpacity?.(this._localAvatarOpacity);
+    }
+
+    pauseAvatarModel(paused) {
+        this._avatarPaused = paused;
+        this._avatarModelKey = null;
+        this._avatarGeneration = (this._avatarGeneration || 0) + 1;
+        this._avatarLease?.release(); this._avatarLease = null;
+        this._avatarLoading = false;
+        if (!paused) this.setAvatarModel(this.data.avatarModel);
+    }
+
+    setAvatarModel(value, { retry = false } = {}) {
+        const selection = normalizeAvatarModel(value);
+        const key = JSON.stringify(selection);
+        if (!retry && key === this._avatarModelKey) return;
+        this._avatarModelKey = key;
+        this.data.avatarModel = selection;
+        const generation = this._avatarGeneration = (this._avatarGeneration || 0) + 1;
+        this._avatarLease?.release(); this._avatarLease = null;
+        this.discGroup.visible = true;
+        if (this._discVisuals) this._discVisuals.visible = true;
+        this.setNameLabel(this.data.avatarNameLabel);
+        if (selection.kind !== 'vrm' || this._avatarDestroyed || this._avatarPaused) return;
+        this._avatarLoading = true;
+        acquireAvatarModel(this.grid, selection).then(lease => {
+            if (this._avatarDestroyed || generation !== this._avatarGeneration) { lease.release(); return; }
+            this._avatarLease = lease;
+            lease.setOpacity(this._localAvatarOpacity ?? 1);
+            this.mesh.add(lease.group);
+            lease.group.traverse(object => {
+                if (this._raycastEnabled) object.userData.entityId = this.id;
+                else delete object.userData.entityId;
+            });
+            // The shared group also owns speaking rings and the gaze ray.
+            // Only the procedural disc is replaced by the VRM.
+            if (this._discVisuals) this._discVisuals.visible = false;
+            this.setNameLabel(this.data.avatarNameLabel);
+            this._avatarError = null;
+        }).catch(error => {
+            if (generation === this._avatarGeneration) this._avatarError = error.message;
+        }).finally(() => {
+            if (generation === this._avatarGeneration) this._avatarLoading = false;
+        });
     }
 
     setPresence(presence, { immediate = false } = {}) {
         // Presence broadcasts carry name/color on every tick; apply live
         // profile edits (both no-ops when unchanged).
+        if (Object.hasOwn(presence, 'avatarModel')) this.setAvatarModel(presence.avatarModel);
+        if (Object.hasOwn(presence, 'motion')) this._avatarMotion = normalizeAvatarMotion(presence.motion);
         if (presence.name) this.setName(presence.name);
         if (presence.color) this.setColor(presence.color);
         if (presence.avatarDisc) this.setAvatarDisc(presence.avatarDisc);
@@ -1032,6 +1089,12 @@ export class AvatarEntity extends Entity {
     }
 
     onUpdate(deltaTime) {
+        if (!this._avatarLease && this.data.avatarModel?.kind === 'vrm' && !this._avatarPaused && !this._avatarLoading && this.mesh.visible) {
+            // Retry missing bytes after existing file sharing completes. One
+            // attempt per ten seconds, rather than parsing on each frame.
+            this._avatarRetryTime = (this._avatarRetryTime || 0) + deltaTime;
+            if (this._avatarRetryTime >= 10) { this._avatarRetryTime = 0; this.setAvatarModel(this.data.avatarModel, { retry: true }); }
+        }
         // Smooth exponential interpolation (frame-rate independent)
         // Using 1 - e^(-speed * dt) for smooth deceleration as we approach target
         const positionLerpFactor = 1 - Math.exp(-this.interpolationSpeed * deltaTime);
@@ -1050,6 +1113,10 @@ export class AvatarEntity extends Entity {
 
         // Apply position to mesh
         this.mesh.position.copy(this.position);
+        if (this._avatarLease) {
+            this._avatarLease.group.rotation.y = this.discGroup.rotation.y + Math.PI;
+            this._avatarLease.update(deltaTime, this._avatarMotion);
+        }
 
         // Hover bob, scaled by the authored amount. At 0 the disc sits exactly
         // on the shared camera-orbit height instead of breathing around it.
@@ -1119,6 +1186,9 @@ export class AvatarEntity extends Entity {
     }
 
     onDestroy() {
+        this._avatarDestroyed = true;
+        this._avatarGeneration = (this._avatarGeneration || 0) + 1;
+        this._avatarLease?.release(); this._avatarLease = null;
         // Clean up video
         this.disableVideo();
         this._disposeDiscVisuals();
