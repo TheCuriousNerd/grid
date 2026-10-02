@@ -1,7 +1,7 @@
 import { normalizeAvatarModel } from '../../../../shared/avatar-model.js';
 import { acquireAvatarModel } from '../presence/AvatarModel.js';
 
-export function renderAvatarModelSettings(pane, grid, profile, commit) {
+export function renderAvatarModelSettings(pane, grid, profile, commit, { controlsPane = null } = {}) {
     let selection = normalizeAvatarModel(profile?.avatarModel);
     let operation = 0;
     const section = document.createElement('section');
@@ -89,6 +89,11 @@ export function renderAvatarModelSettings(pane, grid, profile, commit) {
     animation.addEventListener('change', () => { ++operation; save({ ...selection, animate: animation.checked }); });
     const animationText = document.createElement('span'); animationText.textContent = ' Animate walking, running and jumping';
     animationLabel.append(animation, animationText);
-    section.append(title, hint, picker, importButton, input, heightLabel, animationLabel, status);
+    section.append(title, hint, picker, importButton, input, status);
+    const controls = document.createElement('section');
+    controls.className = 'cyb-section';
+    controls.style.cssText = 'display:flex;flex-direction:column;gap:10px';
+    controls.append(heightLabel, animationLabel);
+    (controlsPane || section).append(controls);
     pane.append(section);
 }

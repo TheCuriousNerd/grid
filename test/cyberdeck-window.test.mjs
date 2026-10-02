@@ -6737,3 +6737,28 @@ test('UI General auto-hide buttons defaults off and persists when toggled', asyn
     assert.equal(reopened.querySelector('[data-setting-key="autoHideButtons"]').checked, true);
     pane._dispose(); reopened._dispose();
 });
+
+test('Avatar keeps selection above General, Identity Disk and VRM tabs and switches without changing settings', (t) => {
+    const h = createHarness(t);
+    const root = h.document.createElement('div'); root.className = 'cyb-root';
+    root._cyb = { avatarTab: 'general' }; root._paramsRef = { avatarTab: 'general' };
+    const pane = h.document.createElement('div'); root.append(pane); h.document.body.append(root);
+    const profile = { name: 'Alex', avatarModel: { kind: 'vrm', name: 'Chosen.vrm', hash: 'a'.repeat(64), size: 100, height: 1.8, animate: false }, avatarDisc: { style: 'relay' } };
+    h.cyberdeck._renderAvatarPane(pane, { isSelf: true, name: 'Alex', profile });
+    const tabs = pane.querySelectorAll('button').filter(button => button.getAttribute('role') === 'tab');
+    assert.deepEqual(tabs.map(tab => tab.textContent), ['General', 'Identity Disk', 'VRM']);
+    assert.ok(pane.children[0].querySelector('select'), 'avatar selection stays before the tabs');
+    const panels = pane.querySelectorAll('.cyb-avatar-tab-pane');
+    const [general, disk, vrm] = panels;
+    assert.equal(general.hidden, false); assert.equal(disk.hidden, true); assert.equal(vrm.hidden, true);
+    assert.ok(general.querySelector('.cyb-cam-buttons')); assert.equal(disk.querySelector('.cyb-cam-buttons'), null);
+    assert.ok(disk.querySelector('.cyb-avatar-stage')); assert.equal(general.querySelector('.cyb-avatar-stage'), null);
+    assert.equal(vrm.querySelectorAll('input').find(input => input.type === 'number').value, '1.8');
+    assert.equal(vrm.querySelectorAll('input').find(input => input.type === 'checkbox').checked, false);
+    tabs[2].click(); assert.equal(vrm.hidden, false); assert.equal(general.hidden, true);
+    assert.equal(root._paramsRef.avatarTab, 'vrm');
+    tabs[1].click(); assert.equal(disk.hidden, false); assert.equal(vrm.hidden, true);
+    tabs[1].dispatch('keydown', { key: 'Home', preventDefault() {} });
+    assert.equal(general.hidden, false); assert.equal(root._paramsRef.avatarTab, 'general');
+    assert.equal(profile.avatarModel.height, 1.8); assert.equal(profile.avatarModel.animate, false);
+});

@@ -530,6 +530,16 @@ const CoreUI = {
             return this.worldInteractions?.pointerTools?.isAssigned(button) === true;
         },
 
+        isLeftDragCameraEnabled() {
+            return this.worldInteractions?.pointerTools?.isLeftDragCameraEnabled() === true;
+        },
+
+        canBeginPointerCamera() {
+            const wi = this.worldInteractions;
+            return !!wi && !wi.moveState && !wi.dragState && !wi.rotateState
+                && !wi.boxState && !wi.entityPick && !wi._gizmoBusy();
+        },
+
         isRightDragCameraEnabled() {
             return this.worldInteractions?.pointerTools?.isRightDragCameraEnabled() !== false;
         },

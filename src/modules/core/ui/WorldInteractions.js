@@ -454,6 +454,12 @@ export class WorldInteractions {
         this.grid.modules.on('world:rightclicked', (data) => this._onWorldRightClick(data));
         this.grid.modules.on('entity:rightclicked', (data) => this._onEntityRightClick(data));
         this.grid.modules.on('entity:dblclicked', (data) => this._onEntityDoubleClick(data));
+        this.grid.modules.on('entity:clicked', (data) => {
+            if (data.cameraSelection) this._onCameraSelectionClick(data);
+        });
+        this.grid.modules.on('world:clicked', (data) => {
+            if (data.cameraSelection && !data.shift) this._clearSelection();
+        });
         this.grid.modules.on('entity:mousedown', (data) => this._onEntityMouseDown(data));
         this.grid.modules.on('world:mousedown', (data) => this._onWorldMouseDown(data));
         this.grid.modules.on('entity:removed', ({ id }) => {
@@ -8358,6 +8364,26 @@ export class WorldInteractions {
             this.grid.modules.get('core.ui')?.api?.showNotification?.(
                 `${this.selection.size} selected — drag one to move all`, 2500);
         }
+    }
+
+    _onCameraSelectionClick({ entityId, object, point, shift = false }) {
+        const entity = this.grid.modules.get('core.entities')?.api?.get?.(entityId);
+        if (!entity || entity.type === 'core:avatar') return;
+        const mediaAction = object?.userData?.mediaAction;
+        if (mediaAction) {
+            const requiredAction = mediaAction.startsWith('volume') ? 'entity:modify'
+                : entity.mediaPlaybackRuntime?.()?.usesSharedPlayback?.() ? 'entity:media-control' : null;
+            if (requiredAction && !this._canLocally(requiredAction, entity.data?.owner, entity.data?.mutationAccess)) return;
+            if (entity.mediaControls?.handleMouseDown?.(object, point)) return;
+        }
+        if (entity.type === 'core:file' && entity.isMediaFile?.()) entity.toggleMediaControls?.();
+        if (!this._canLocally('entity:modify', entity.data?.owner, entity.data?.mutationAccess)) return;
+        if (shift && this.selection.has(entityId)) { this._deselect(entityId); return; }
+        if (!shift) this._clearSelection();
+        if (this.selection.has(entityId) || !entity.mesh) return;
+        const helper = new SelectionBoxHelper(entity.mesh, this._selectionHighlightNumber(), { entityId });
+        this.grid.modules.get('core.scene')?.scene?.add(helper);
+        this.selection.set(entityId, { entity, helper });
     }
 
     _deselect(id) {

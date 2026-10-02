@@ -1837,6 +1837,10 @@ export default {
         const spatialYaw = spatialQuaternion
             ? new THREE.Euler().setFromQuaternion(spatialQuaternion, 'YXZ').y
             : 0;
+        // The third-person quaternion owns camera orbit, not body facing.
+        // Facing follows planar travel and survives stationary view changes.
+        this.spatialPlayerYaw = Number.isFinite(previousState?.spatialPlayerYaw)
+            ? previousState.spatialPlayerYaw : spatialYaw;
         this.flatlandPlayerYaw = Number.isFinite(previousState?.flatlandPlayerYaw)
             ? previousState.flatlandPlayerYaw
             : spatialYaw;
@@ -1890,7 +1894,12 @@ export default {
 
         // Right-click menus open on button release, and only when the mouse
         // didn't drag in between (right-drag is camera look).
-        this.rightDown = null; // { x, y, moved }
+        this.rightDown = null; // { travel, moved }
+        this.leftCameraDown = null;
+        this.leftCameraDelta = { x: 0, y: 0 };
+        this._leftCameraClick = false;
+        this._suppressLeftCameraClick = false;
+        ctx.addDOMListener(window, 'blur', () => this._cancelLeftCameraDrag());
 
         // Free look: double-click on empty space locks the pointer and the
         // mouse steers the camera until the lock ends (Esc / dblclick).
@@ -1960,6 +1969,8 @@ export default {
         ctx.addDOMListener(document, 'pointerlockchange', () => {
             const locked = document.pointerLockElement === this.renderer.domElement;
             this.freeLookActive = locked && this._freeLookRequested;
+            if (locked && this.leftCameraDown) this.leftCameraDown.locked = true;
+            if (!locked && this.leftCameraDown?.locked) this._cancelLeftCameraDrag();
             if (!locked) this._freeLookRequested = false;
             this._updateTargetingReticleVisibility();
         });
@@ -1995,10 +2006,11 @@ export default {
             { passive: false }
         );
         ctx.addDOMListener(window, 'mousemove', this.onWindowMouseMove.bind(this));
-        ctx.addDOMListener(window, 'mouseup', this.onWindowMouseUp.bind(this));
+        ctx.addDOMListener(window, 'mouseup', this.onWindowMouseUp.bind(this), true);
     },
 
     onUnload(grid, { reloading } = {}) {
+        this._cancelLeftCameraDrag();
         this._gaussianSplatRendererGeneration =
             (this._gaussianSplatRendererGeneration || 0) + 1;
         this._gaussianSplatRendererPromise = null;
@@ -2139,6 +2151,7 @@ export default {
                 flatlandViewHeight: this.flatlandViewHeight,
                 flatlandPlayerPosition: this.flatlandPlayerPosition?.clone?.() || null,
                 flatlandPlayerYaw: this.flatlandPlayerYaw,
+                spatialPlayerYaw: this.spatialPlayerYaw,
                 thirdPersonPositionOffset: { ...this.thirdPersonPositionOffset },
                 thirdPersonRotationOffset: { ...this.thirdPersonRotationOffset },
                 thirdPersonPlayerPosition: this.thirdPersonPlayerPosition?.clone?.() || null,
@@ -3148,7 +3161,7 @@ export default {
                 const position = this.thirdPersonPlayerPosition;
                 return {
                     position: { x: position.x, y: position.y, z: position.z },
-                    rotation: { x: orientation.x, y: orientation.y, z: orientation.z }
+                    rotation: { x: orientation.x, y: this.spatialPlayerYaw ??= orientation.y, z: orientation.z }
                 };
             }
 
@@ -3156,7 +3169,7 @@ export default {
                 this.camera.quaternion,
                 'YXZ'
             );
-            const rotation = { x: orientation.x, y: orientation.y, z: orientation.z };
+            const rotation = { x: orientation.x, y: this.spatialPlayerYaw ??= orientation.y, z: orientation.z };
             const position = this.camera.position.clone();
             // Both locomotion modes place the camera at the disc center.
             // Presence publishes the body root so a first/third-person
@@ -3256,6 +3269,7 @@ export default {
             this.camera.position.y += getFirstPersonCameraHeight(this.walkMode);
             this.camera.updateMatrixWorld?.(true);
         }
+        this.spatialPlayerYaw = this.flatlandPlayerYaw;
         this.viewMode = 'spatial';
         syncSceneBackgroundPresentation(this);
         this._setNavigationCamera(this.camera, 'flatland-exit');
@@ -4141,6 +4155,7 @@ export default {
             // navigation rig parked so releasing the camera restores the exact
             // user pose instead of revealing motion accumulated off-screen.
             input?.getMouseDelta?.();
+            if (this.leftCameraDelta) this.leftCameraDelta.x = this.leftCameraDelta.y = 0;
             this.velocity?.set?.(0, 0, 0);
             this.freeLookDelta.x = 0;
             this.freeLookDelta.y = 0;
@@ -4158,6 +4173,7 @@ export default {
         }
 
         if (this.viewMode === 'flatland') {
+            if (this.leftCameraDelta) this.leftCameraDelta.x = this.leftCameraDelta.y = 0;
             this._handleFlatlandInput(input, deltaTime);
             return;
         }
@@ -4211,6 +4227,9 @@ export default {
 
         const movementPosition = this._getMovementPosition?.() || this.camera.position;
         if (!movementPosition) return;
+        const previousX = movementPosition.x, previousZ = movementPosition.z;
+        this.spatialPlayerYaw ??= new THREE.Euler().setFromQuaternion(
+            this.thirdPersonPlayerQuaternion || this.camera.quaternion, 'YXZ').y;
         if (this.walkMode) {
             const usedPhysics = this._moveWalkWithPhysics(deltaTime, this.velocity);
             if (!usedPhysics) {
@@ -4231,6 +4250,12 @@ export default {
             }
         } else {
             movementPosition.addScaledVector(this.velocity, deltaTime);
+        }
+
+        const movedX = movementPosition.x - previousX;
+        const movedZ = movementPosition.z - previousZ;
+        if (movedX * movedX + movedZ * movedZ > 1e-12) {
+            this.spatialPlayerYaw = flatlandYawFromMotion(movedX, movedZ, this.spatialPlayerYaw);
         }
 
         if (rotateLeft) {
@@ -4260,6 +4285,11 @@ export default {
 
         // Mouse Look
         const mouseDelta = input.getMouseDelta();
+        if (this.leftCameraDelta) {
+            mouseDelta.x += this.leftCameraDelta.x;
+            mouseDelta.y += this.leftCameraDelta.y;
+            this.leftCameraDelta.x = this.leftCameraDelta.y = 0;
+        }
         if (mouseDelta.x !== 0 || mouseDelta.y !== 0) {
             const yaw = -mouseDelta.x * this.lookSpeed;
             const pitch = -mouseDelta.y * this.lookSpeed;
@@ -4424,13 +4454,41 @@ export default {
         return this.renderCamera || this.navigationCamera || this.camera || null;
     },
 
+    _cancelLeftCameraDrag() {
+        const active = this.leftCameraDown;
+        this.leftCameraDown = null;
+        if (this.leftCameraDelta) this.leftCameraDelta.x = this.leftCameraDelta.y = 0;
+        this._leftCameraClick = false;
+        this._suppressLeftCameraClick = !!active?.moved;
+        if (active && !this.freeLookActive && document.pointerLockElement === this.renderer.domElement) {
+            document.exitPointerLock?.();
+        }
+    },
+
     onCanvasMouseDown(event) {
         if (event.target !== this.renderer.domElement) return;
+        if (event.button === 0) {
+            this._leftCameraClick = false;
+            this._suppressLeftCameraClick = false;
+        } else if (this.leftCameraDown) {
+            this._cancelLeftCameraDrag();
+        }
+        const ui = this.grid.modules.get?.('core.ui')?.api;
+        const cameraLeft = event.button === 0 && ui?.isLeftDragCameraEnabled?.() === true;
+        if (cameraLeft && event.isTrusted !== false && event.sourceCapabilities?.firesTouchEvents !== true
+            && ui?.canBeginPointerCamera?.() !== false && !this.freeLookActive) {
+            document.activeElement?.blur?.();
+            event.preventDefault();
+            this.leftCameraDown = { travel: 0, moved: false };
+            this._leftCameraClick = false;
+            this._suppressLeftCameraClick = false;
+            return;
+        }
         // TouchControls synthesizes mouse events for its existing edit route;
         // mouse-button assignments must leave that route intact.
         if (event.isTrusted !== false && event.sourceCapabilities?.firesTouchEvents !== true
             && this.grid.modules.get?.('core.ui')?.api?.isPointerToolAssigned?.(event.button)
-            && !(event.button === 2 && this.grid.modules.get?.('core.ui')?.api?.isRightDragCameraEnabled?.() === true)) {
+            && !cameraLeft && !(event.button === 2 && this.grid.modules.get?.('core.ui')?.api?.isRightDragCameraEnabled?.() === true)) {
             event.preventDefault();
             event.stopPropagation();
             return;
@@ -4501,8 +4559,16 @@ export default {
     },
 
     onCanvasClick(event) {
+        if (this._suppressLeftCameraClick) {
+            this._suppressLeftCameraClick = false;
+            event.preventDefault?.();
+            event.stopPropagation?.();
+            return;
+        }
+        const cameraSelection = this._leftCameraClick === true;
+        this._leftCameraClick = false;
         if (event.isTrusted !== false && event.sourceCapabilities?.firesTouchEvents !== true
-            && this.grid.modules.get?.('core.ui')?.api?.isPointerToolAssigned?.(event.button ?? 0)) return;
+            && !cameraSelection && this.grid.modules.get?.('core.ui')?.api?.isPointerToolAssigned?.(event.button ?? 0)) return;
         // Ignore if clicking on UI elements
         if (event.target !== this.renderer.domElement) return;
 
@@ -4539,12 +4605,15 @@ export default {
 
             // Emit click event for other modules to handle
             this.grid.modules.emit('entity:clicked', {
+                cameraSelection, shift: event.shiftKey === true,
                 entityId,
                 object: clickedObject,
                 point: intersects[0].point,
                 screenX: this.freeLookActive ? window.innerWidth / 2 : event.clientX,
                 screenY: this.freeLookActive ? window.innerHeight / 2 : event.clientY
             });
+        } else if (cameraSelection) {
+            this.grid.modules.emit('world:clicked', { cameraSelection: true, shift: event.shiftKey === true });
         }
     },
 
@@ -4628,6 +4697,26 @@ export default {
             this.freeLookDelta.y += event.movementY || 0;
         }
 
+        const ld = this.leftCameraDown;
+        if (ld) {
+            if (this.grid.modules.get?.('core.ui')?.api?.isLeftDragCameraEnabled?.() !== true) {
+                this._cancelLeftCameraDrag();
+                return;
+            }
+            const dx = event.movementX || 0, dy = event.movementY || 0;
+            ld.travel += Math.hypot(dx, dy);
+            if (!ld.moved && ld.travel > 5) {
+                ld.moved = true;
+                if (this.viewMode !== 'flatland') {
+                    try { this.renderer.domElement.requestPointerLock?.()?.catch?.(() => {}); } catch { /* unlocked look still works */ }
+                }
+            }
+            if (ld.moved && this.viewMode !== 'flatland' && !this.freeLookActive) {
+                this.leftCameraDelta ||= { x: 0, y: 0 };
+                this.leftCameraDelta.x += dx; this.leftCameraDelta.y += dy;
+            }
+        }
+
         const rd = this.rightDown;
         if (!rd || rd.moved) return;
 
@@ -4647,6 +4736,14 @@ export default {
     },
 
     onWindowMouseUp(event) {
+        if (event.button === 0 && this.leftCameraDown) {
+            const { moved } = this.leftCameraDown;
+            this.leftCameraDown = null;
+            this._suppressLeftCameraClick = moved;
+            this._leftCameraClick = !moved && event.target === this.renderer.domElement;
+            if (!this.freeLookActive && document.pointerLockElement === this.renderer.domElement) document.exitPointerLock?.();
+            return;
+        }
         if (event.button !== 2 || !this.rightDown) return;
 
         const { moved } = this.rightDown;

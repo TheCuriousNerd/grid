@@ -516,7 +516,10 @@ test('Flatland live state survives the core.scene reload boundary', (t) => {
         walkable: true
     });
 
+    scene._cancelLeftCameraDrag = SceneModule._cancelLeftCameraDrag.bind(scene);
+    scene.spatialPlayerYaw = -0.4;
     const state = SceneModule.onUnload.call(scene, scene.grid, { reloading: true });
+    assert.equal(state.spatialPlayerYaw, -0.4);
     assert.equal(state.viewMode, 'flatland');
     assert.equal(state.flatlandViewHeight, 37);
     assert.deepEqual(state.flatlandPlayerPosition.toArray(), [11, 2, -6]);

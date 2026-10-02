@@ -1029,3 +1029,31 @@ test('legacy direct camera teleports become player teleports in third person', (
         34
     ]);
 });
+
+
+test('stationary camera yaw/pitch and free look leave avatar facing unchanged, movement faces travel and mode handoffs retain it', () => {
+    const input = createLookInput();
+    let keys = { ...IDLE_KEYS };
+    input.getKeys = () => keys;
+    const { scene } = createHarness({ input });
+    const originalYaw = scene.api.getPlayerPose().rotation.y;
+    scene.api.setCameraMode('third');
+    const before = scene.camera.quaternion.clone();
+    input.look(45, 12); scene.handleInput(0.016);
+    assert.ok(before.angleTo(scene.camera.quaternion) > 0.1);
+    assert.equal(scene.api.getPlayerPose().rotation.y, originalYaw);
+    scene.leftCameraDelta = { x: 30, y: 0 }; scene.handleInput(0.016);
+    assert.equal(scene.api.getPlayerPose().rotation.y, originalYaw);
+    assert.deepEqual(scene.leftCameraDelta, { x: 0, y: 0 });
+    scene.freeLookDelta = { x: 25, y: 4 }; scene.handleInput(0.016);
+    assert.equal(scene.api.getPlayerPose().rotation.y, originalYaw);
+    const previous = scene.thirdPersonPlayerPosition.clone();
+    keys = { ...IDLE_KEYS, forward: true }; scene.handleInput(0.1);
+    const motion = scene.thirdPersonPlayerPosition.clone().sub(previous);
+    const facing = scene.api.getPlayerPose().rotation.y;
+    assert.ok(Math.abs(facing - Math.atan2(-motion.x, -motion.z)) < 1e-8);
+    scene.velocity.set(0, 0, 0); keys = { ...IDLE_KEYS };
+    scene.api.setCameraMode('first'); input.look(20, 0); scene.handleInput(0.016);
+    assert.equal(scene.api.getPlayerPose().rotation.y, facing);
+    scene.api.setCameraMode('third'); assert.equal(scene.api.getPlayerPose().rotation.y, facing);
+});
