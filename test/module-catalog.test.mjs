@@ -1,10 +1,37 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { BUNDLED_MODULES, catalogURL, parseModuleCatalog, discoverGitHubModules, loadModuleCatalog } from '../src/modules/core/ui/ModuleCatalog.js';
+import { BUNDLED_MODULES, catalogURL, parseModuleCatalog, discoverGitHubModules, loadModuleCatalog, moduleCatalogIcon } from '../src/modules/core/ui/ModuleCatalog.js';
 import { ModuleHubView } from '../src/modules/core/ui/ModuleHubView.js';
 
 const index = modules => ({ format: 'grid-module-registry', version: 1, modules });
 const entry = { id: 'ext.demo', name: 'Demo', repository: 'https://github.com/owner/demo' };
+
+test('catalog artwork accepts only known Grid tokens and falls back without losing the module', () => {
+    assert.deepEqual(BUNDLED_MODULES.map(item => item.icon), ['grid:sparkles', 'grid:code', 'grid:cube']);
+    assert.equal(moduleCatalogIcon('grid:keyboard'), 'grid:keyboard');
+    for (const icon of [undefined, null, {}, ['grid:code'], 1, 'code', 'grid:missing', 'grid:constructor', 'grid:toString', 'grid:hasOwnProperty', 'grid:code ', 'javascript:alert(1)', '<svg onload=alert(1)>', 'https://example.com/icon.svg']) {
+        const parsed = parseModuleCatalog(index([{ ...entry, icon }]), 'fixture')[0];
+        assert.equal(parsed.icon, 'grid:puzzle');
+        assert.equal(parsed.id, entry.id);
+    }
+    assert.equal(parseModuleCatalog(index([{ ...entry, icon: 'grid:code' }]), 'fixture')[0].icon, 'grid:code');
+});
+
+test('GitHub addon discovery retains validated artwork without evaluating source', async t => {
+    const previous = globalThis.fetch;
+    t.after(() => { globalThis.fetch = previous; });
+    for (const [icon, expected] of [['grid:sparkles', 'grid:sparkles'], ['<img src=x onerror=alert(1)>', 'grid:puzzle']]) {
+        const calls = [];
+        globalThis.fetch = async url => {
+            calls.push(url);
+            return new Response(JSON.stringify(url.includes('/commits/') ? { sha: 'f'.repeat(40) }
+                : { id: 'ext.demo', name: 'Demo', icon, client: { entry: 'index.js' } }));
+        };
+        const found = await discoverGitHubModules('https://github.com/owner/demo/blob/main/addon.json');
+        assert.equal(found[0].icon, expected);
+        assert.ok(!calls.some(url => url.endsWith('/index.js')));
+    }
+});
 
 test('catalog validates external ids, duplicate ids, addresses, and metadata', () => {
     assert.equal(parseModuleCatalog(index([entry]), 'fixture')[0].id, 'ext.demo');

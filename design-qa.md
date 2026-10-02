@@ -1,3 +1,61 @@
+# Module Hub Browse — Design QA (2026-10-02)
+
+final result: passed
+
+## Comparison target and evidence
+
+- Selected source: `/Users/alex/Documents/Codex/2026-10-02/task/grid-module-hub-browse-reimagined.png` (Library `libfile_0ae1b6e2f8f481918113208d108f3e16`).
+- Final implementation: `/Users/alex/Documents/Codex/2026-10-02/task/browse-implemented-final.jpg`.
+- Reviewable repository screenshot: [`output/visual-qa/module-hub-browse.jpg`](output/visual-qa/module-hub-browse.jpg).
+- Full comparison, source left / implementation right: `/Users/alex/Documents/Codex/2026-10-02/task/browse-design-comparison-final.jpg`.
+- Focused row/icon/copy comparison: `/Users/alex/Documents/Codex/2026-10-02/task/browse-design-comparison-rows.jpg`.
+- Source 1672×941 normalized to 1280×720; implementation 1280×720, CSS viewport 1280×720, browser density 1. Approximate 785×658 Cyberdeck window selected for the wide comparison; default 560×560 and compact ~360×560 also checked.
+- Dark theme, Modules selected, Browse selected second, Installed / Runtime first and inactive, sources collapsed, empty search, three bundled entries, actual default-registry 404 warning.
+- First comparison used the pre-install screenshot `browse-implemented.jpg`, with all three review buttons as in the concept. Final capture reflects the successful Hello Grid installation: its button reads Installed and its launcher is visible. These are expected live state differences, not substituted mock content.
+
+## Findings and comparison history
+
+- First wide comparison: no actionable P0/P1/P2 differences after the explicitly requested icon and existing-shell adaptations. Actual Cyberdeck chrome/navigation stays at Grid's existing compact sizes rather than enlarging every app control to the generated image's scale. Browse implements the same hierarchy, search, source disclosure, warning, grouped catalog rows, descriptions and aligned review actions. Icons deliberately use `grid:sparkles`, `grid:code`, `grid:cube`, not decorative AI artwork.
+- [P1, fixed] Compact/default views clipped the lower catalog because the parent Modules pane hides overflow. Evidence: `browse-implemented-compact.jpg`; DOM height 462 / scrollHeight 776 with overflow hidden. Fix: Browse is now a flex child with min-height 0 and its own overflow-y auto; its sections do not shrink. Rebuilt and fully reloaded, then verified actual scrolling to Hello Grid with module tabs fixed. Post-fix evidence: `browse-implemented-compact-fixed.jpg`, Browse scrollHeight 737 / clientHeight 423 / scrollTop 314. Final wide capture has all three complete rows.
+
+## Required fidelity surfaces
+
+- Typography: existing Grid system sans; 24px bold heading, 15px module names, 13px body/search, 11px source metadata. Clear hierarchy, readable wrapping, no clipped row text. Existing Cyberdeck shell remains intentionally compact.
+- Spacing/layout: one catalog list with thin separators, 44px icon tiles and aligned actions; compact container query moves actions under the information column. Browse scrolls independently of its tab strip.
+- Colors/tokens: Grid charcoal surfaces, indigo selected tab and icon tone, slate secondary text, amber real registry warning; existing theme text token retained. No new brand palette.
+- Assets: existing generated Grid semantic SVGs, decorative/aria-hidden beside textual names; sharp at both sizes. No new raster artwork or handcrafted icon paths.
+- Copy/content: three real bundled module descriptions and origins; source-review-before-install wording retained. Search empty state, registry failure, and Installed state reflect runtime behavior.
+
+## Functional verification
+
+- Installed / Runtime is still the first/default Module view on opening and after full restart; Browse is second. Tab clicks and switching work.
+- Search for Code IDE yields only that row; unmatched query yields existing helpful empty state; clearing restores all rows.
+- Registry/GitHub disclosure exposes Add registry, Refresh, and Find modules. A javascript: registry address is rejected with the existing HTTPS validation message and no registry added.
+- Actual default GitHub registry returns 404 in this environment. Failure is presented inline while bundled entries remain available. Live successful remote discovery was not exercised; pinned, data-only GitHub discovery and malformed payload behavior pass automated tests.
+- Hello Grid Review & install opens the exact source, id, SHA-256, scan note, and explicit install action. No module executes merely by preparing review. Explicit installation succeeds and the row becomes disabled Installed; it persists after restart.
+- Rendered row SVG data-icon values are sparkles/code/cube and aria-hidden=true.
+- Two core.ui reloads and core.network/core.scene/core.entities reloads succeed through the isolated Console. Hello Grid reload twice, disable, enable, and real unload succeed; its launcher disappears on unload and returns from its persisted pin after full restart.
+- Browser console error capture is empty on the final rebuilt client. No duplicated Browse rows or icon nodes were observed.
+
+## Checks and isolation
+
+- Current origin/main base: `da6310778f33034a33424e608760b11124e81e36`; fetched before branching.
+- Isolated checkout: `/Users/alex/Documents/Codex/2026-10-02/task/grid-browse-implementation`; branch `codex/module-hub-browse`.
+- Backend `http://127.0.0.1:43129`; explicit frontend serverHost/serverPort/serverProtocol overrides; actual Console transport log confirms `ws://127.0.0.1:43129`.
+- Disposable data root `/Users/alex/Documents/Codex/2026-10-02/task/browse-qa-data`; startup logs confirm this root. Peer networking disabled, Guest discovery off, mobile access off. User's live app/profile and port 312 untouched.
+- test:modules: 106 passed; test:windows: 132 passed; test:icons: 6 passed. npm run build succeeds with the existing large-chunk warning; git diff --check passes.
+- Icon validation also rejects inherited prototype names (constructor/toString/hasOwnProperty), URLs, markup, unknown tokens, whitespace suffixes, arrays and other malformed values; unusable artwork falls back to grid:puzzle without dropping the module.
+
+## Follow-up polish / limits
+
+- Pixel-perfect enlargement of the existing global Cyberdeck shell was intentionally excluded. The selected concept's icon artwork was explicitly superseded by built-in icons.
+- Native Electron QA was not performed; browser Grid was tested. No live production activation, push, PR, merge, or deployment was requested or performed.
+- Final result: passed. No actionable P0/P1/P2 findings remain.
+
+---
+
+## Previous icon-system QA
+
 # Grid Icon System — Design QA
 
 **Final result: passed**

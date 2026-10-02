@@ -27,6 +27,7 @@ const OVERSIZED_IMPORT_MESSAGE = 'Files over 25 MB cannot be imported into the w
 export const manifest = {
     id: 'ext.code-ide',
     name: 'Code IDE',
+    icon: 'grid:code',
     version: '0.1.0',
     description: 'Embedded code-server IDE with explicit inventory import/export',
     dependencies: [

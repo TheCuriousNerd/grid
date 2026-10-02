@@ -1,6 +1,7 @@
 {
   "id": "ext.code-ide",
   "name": "Code IDE",
+  "icon": "grid:code",
   "version": "0.1.0",
   "description": "Embedded code-server IDE over a private per-profile workspace with inventory import/export",
   "client": {
