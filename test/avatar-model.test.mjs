@@ -172,7 +172,14 @@ test('local fade preserves authored materials, remote leases and hidden VRM upda
     const authored = materials(local).map(m => ({ m, opacity: m.opacity, transparent: m.transparent, depthWrite: m.depthWrite }));
     assert.ok(authored.length);
     local.setOpacity(0.5);
-    for (const { m, opacity } of authored) { assert.equal(m.opacity, opacity * 0.5); assert.equal(m.transparent, true); assert.equal(m.depthWrite, false); }
+    for (const { m, opacity, transparent, depthWrite } of authored) {
+        assert.equal(m.opacity, opacity); assert.equal(m.transparent, transparent); assert.equal(m.depthWrite, depthWrite);
+        const shader = { uniforms: {}, fragmentShader: 'void main() { gl_FragColor = vec4(1.0); }' };
+        m.onBeforeCompile(shader);
+        assert.equal(shader.uniforms.gridAvatarOpacity.value, 0.5);
+        assert.match(shader.fragmentShader, /gl_FragCoord.xy/);
+        assert.match(shader.fragmentShader, /discard/);
+    }
     assert.ok(materials(remote).every(m => m.opacity === 1 && m.transparent === false));
     local.setOpacity(0);
     assert.equal(local.group.visible, false);
