@@ -6,6 +6,7 @@ final result: passed
 
 - Selected source: `/Users/alex/Documents/Codex/2026-10-02/task/grid-module-hub-browse-reimagined.png` (Library `libfile_0ae1b6e2f8f481918113208d108f3e16`).
 - Final implementation: `/Users/alex/Documents/Codex/2026-10-02/task/browse-implemented-final.jpg`.
+- Reviewable repository screenshot: [`output/visual-qa/module-hub-browse.jpg`](output/visual-qa/module-hub-browse.jpg).
 - Full comparison, source left / implementation right: `/Users/alex/Documents/Codex/2026-10-02/task/browse-design-comparison-final.jpg`.
 - Focused row/icon/copy comparison: `/Users/alex/Documents/Codex/2026-10-02/task/browse-design-comparison-rows.jpg`.
 - Source 1672×941 normalized to 1280×720; implementation 1280×720, CSS viewport 1280×720, browser density 1. Approximate 785×658 Cyberdeck window selected for the wide comparison; default 560×560 and compact ~360×560 also checked.
