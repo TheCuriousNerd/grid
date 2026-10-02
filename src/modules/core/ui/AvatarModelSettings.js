@@ -1,4 +1,5 @@
 import { normalizeAvatarModel } from '../../../../shared/avatar-model.js';
+import { setGridIcon } from './icons/GridIcon.js';
 import { acquireAvatarModel } from '../presence/AvatarModel.js';
 
 export function renderAvatarModelSettings(pane, grid, profile, commit, { controlsPane = null } = {}) {
@@ -11,8 +12,15 @@ export function renderAvatarModelSettings(pane, grid, profile, commit, { control
     const hint = document.createElement('p'); hint.className = 'cyb-hint'; hint.style.margin = '0';
     hint.textContent = 'Use the identity disc or a VRM 0.x / 1.0 avatar (self-contained, at most 32 MiB). Share the VRM file in your space so peers can download it. Missing or unsupported files use the disc.';
     const status = document.createElement('p'); status.className = 'cyb-hint'; status.style.margin = '0'; status.setAttribute('role', 'status');
-    const picker = document.createElement('select'); picker.className = 'cyb-input'; picker.setAttribute('aria-label', 'Avatar from inventory');
-    const disc = document.createElement('option'); disc.value = ''; disc.textContent = 'Identity disc'; picker.append(disc);
+    const picker = document.createElement('div'); picker.className = 'cyb-avatar-picker';
+    picker.style.cssText = 'display:flex;flex-direction:column;gap:4px';
+    const trigger = document.createElement('button'); trigger.type = 'button'; trigger.className = 'cyb-input';
+    trigger.style.cssText = 'display:flex;align-items:center;justify-content:space-between;text-align:left;cursor:pointer;width:100%';
+    trigger.setAttribute('aria-label', 'Avatar from inventory'); trigger.setAttribute('aria-haspopup', 'menu'); trigger.setAttribute('aria-expanded', 'false');
+    const menu = document.createElement('div'); menu.className = 'cyb-avatar-picker-menu'; menu.hidden = true;
+    menu.setAttribute('role', 'menu'); menu.setAttribute('aria-label', 'Available avatars');
+    menu.style.cssText = 'max-height:240px;overflow:auto;border:1px solid #454552;border-radius:8px;padding:4px;background:#181820';
+    picker.append(trigger, menu);
     const records = [];
     const visit = (items, path = []) => {
         for (const meta of items || []) {
@@ -21,16 +29,58 @@ export function renderAvatarModelSettings(pane, grid, profile, commit, { control
         }
     };
     visit(grid.modules.get('core.inventory')?.api?.getItems?.());
-    records.forEach(({ meta }, index) => {
-        const option = document.createElement('option'); option.value = String(index + 1); option.textContent = meta.name;
-        picker.append(option);
-        if (meta.hash === selection.hash) picker.value = option.value;
+    const closeMenu = () => { menu.hidden = true; trigger.setAttribute('aria-expanded', 'false'); };
+    const save = next => { selection = normalizeAvatarModel(next); commit({ avatarModel: selection }); syncOrigin(); rebuildPicker(); };
+    const rebuildPicker = () => {
+        trigger.textContent = `${selection.kind === 'vrm' ? selection.name : 'Identity Disk'} ▾`;
+        menu.innerHTML = '';
+        const entries = [{ disc: true }, ...records];
+        if (selection.kind === 'vrm' && !records.some(record => record.meta.hash === selection.hash)) entries.push({ meta: selection, path: [] });
+        for (const entry of entries) {
+            const row = document.createElement('div'); row.style.cssText = 'display:flex;align-items:center;gap:4px';
+            const choice = document.createElement('button'); choice.type = 'button'; choice.className = 'cyb-btn';
+            choice.style.cssText = 'flex:1;min-width:0;text-align:left;overflow:hidden;text-overflow:ellipsis;white-space:nowrap';
+            choice.textContent = entry.disc ? 'Identity Disk' : entry.meta.name;
+            choice.setAttribute('role', 'menuitemradio'); choice.setAttribute('aria-checked', String(entry.disc ? selection.kind !== 'vrm' : selection.hash === entry.meta.hash));
+            choice.addEventListener('click', () => { closeMenu(); trigger.focus(); void chooseAvatar(entry); });
+            row.append(choice);
+            if (!entry.disc) {
+                const remove = document.createElement('button'); remove.type = 'button'; remove.className = 'cyb-btn cyb-avatar-delete';
+                remove.style.cssText = 'flex:none;width:32px;height:32px;padding:6px;color:#f87171';
+                remove.setAttribute('role', 'menuitem'); remove.setAttribute('aria-label', `Delete ${entry.meta.name}`); remove.title = `Delete ${entry.meta.name}`;
+                setGridIcon(remove, 'close', { size: 16 });
+                remove.addEventListener('click', async () => {
+                    ++operation; remove.disabled = true;
+                    try {
+                        const deleted = await grid.modules.get('core.inventory')?.api?.deleteAvatar?.({ cid: entry.meta.cid, path: entry.path, hash: entry.meta.hash });
+                        if (!section.isConnected) return;
+                        if (!deleted) { remove.disabled = false; return; }
+                        const index = records.indexOf(entry); if (index >= 0) records.splice(index, 1);
+                        if (selection.hash === entry.meta.hash) selection = normalizeAvatarModel({ ...selection, kind: 'disc' });
+                        syncOrigin(); rebuildPicker(); trigger.focus();
+                        status.textContent = `Deleted ${entry.meta.name}`;
+                    } catch (error) { if (section.isConnected) { status.textContent = error.message; remove.disabled = false; } }
+                });
+                row.append(remove);
+            }
+            menu.append(row);
+        }
+    };
+    trigger.addEventListener('click', () => { menu.hidden = !menu.hidden; trigger.setAttribute('aria-expanded', String(!menu.hidden)); });
+    trigger.addEventListener('keydown', event => {
+        if (!['ArrowDown', 'ArrowUp'].includes(event.key)) return;
+        event.preventDefault(); menu.hidden = false; trigger.setAttribute('aria-expanded', 'true');
+        const items = menu.querySelectorAll('button'); items[event.key === 'ArrowDown' ? 0 : items.length - 1]?.focus();
     });
-    if (selection.kind === 'vrm' && picker.value === '') {
-        const option = document.createElement('option'); option.value = 'current'; option.textContent = selection.name + ' (selected)';
-        picker.append(option); picker.value = 'current';
-    }
-    const save = next => { selection = normalizeAvatarModel(next); commit({ avatarModel: selection }); syncOrigin(); };
+    menu.addEventListener('keydown', event => {
+        if (event.key === 'Escape') { event.preventDefault(); closeMenu(); trigger.focus(); return; }
+        if (!['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(event.key)) return;
+        event.preventDefault(); const items = [...menu.querySelectorAll('button')].filter(item => !item.disabled);
+        const index = items.indexOf(document.activeElement);
+        const next = event.key === 'Home' ? 0 : event.key === 'End' ? items.length - 1 : (index + (event.key === 'ArrowDown' ? 1 : items.length - 1)) % items.length;
+        items[next]?.focus();
+    });
+    picker.addEventListener('focusout', () => queueMicrotask(() => { if (!picker.contains(document.activeElement)) closeMenu(); }));
     const use = async (meta, blob, importing = false) => {
         const token = ++operation;
         status.textContent = 'Validating avatar…';
@@ -49,26 +99,24 @@ export function renderAvatarModelSettings(pane, grid, profile, commit, { control
             if (token !== operation || !section.isConnected) return;
             save({ ...next, hash: meta.hash, name: meta.name });
             status.textContent = `Selected ${selection.name}`;
-            if (importing) {
-                const option = document.createElement('option'); option.value = 'current'; option.textContent = selection.name;
-                picker.querySelector('option[value="current"]')?.remove(); picker.append(option); picker.value = 'current';
-            }
+            if (importing) { records.push({ meta, path: [] }); rebuildPicker(); }
+
         } catch (error) {
             if (token === operation && section.isConnected) status.textContent = error.message;
         } finally { lease?.release(); }
     };
-    picker.addEventListener('change', async () => {
-        if (!picker.value) { ++operation; save({ ...selection, kind: 'disc' }); status.textContent = 'Identity disc selected'; return; }
-        const record = records[Number(picker.value) - 1];
-        if (!record) return;
+    const chooseAvatar = async record => {
+        if (record.disc) { ++operation; save({ ...selection, kind: 'disc' }); status.textContent = 'Identity Disk selected'; return; }
+        if (!record.meta.cid) return;
         const token = ++operation;
         try {
             const [file] = await grid.modules.get('core.inventory')?.api?.readFiles?.([{ cid: record.meta.cid, path: record.path }]) || [];
             if (token !== operation || !section.isConnected) return;
             if (!file) throw new Error('Inventory avatar bytes unavailable');
             await use(file.meta, file.blob);
-        } catch (error) { status.textContent = error.message; }
-    });
+        } catch (error) { if (token === operation && section.isConnected) status.textContent = error.message; }
+    };
+    rebuildPicker();
     const input = document.createElement('input'); input.type = 'file'; input.accept = '.vrm';
     input.setAttribute('aria-label', 'Import VRM avatar');
     input.style.display = 'none';
