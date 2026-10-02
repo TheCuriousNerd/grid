@@ -325,9 +325,16 @@ async function fillGeneralPane(grid, pane, { notify, use, uiOnly }) {
         const controls = makeSection('Controls');
         toggleRow(
             controls,
-            'disableRightDragCharacterTurning',
-            'Disable character turning on right-drag',
-            'Orbit the camera without turning your VRM avatar or identity disk. Off by default: right-drag turns your character with the camera.',
+            'disableRightDragVrmTurning',
+            'Disable VRM turning on right-drag',
+            'Orbit the camera without turning your VRM avatar. On by default.',
+            { defaultValue: true }
+        );
+        toggleRow(
+            controls,
+            'disableRightDragDiscTurning',
+            'Disable identity disk turning on right-drag',
+            'Orbit the camera without turning your identity disk. Off by default: right-drag turns the disk with the camera.',
             { defaultValue: false }
         );
         toggleRow(

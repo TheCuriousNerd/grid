@@ -1953,13 +1953,15 @@ export default {
         this._freeLookRequested = false;
         this.freeLookDelta = { x: 0, y: 0 };
         this.doubleClickMouseLook = initialUserSettings?.doubleClickMouseLook !== false;
-        this.disableRightDragCharacterTurning = initialUserSettings?.disableRightDragCharacterTurning === true;
+        this.disableRightDragVrmTurning = initialUserSettings?.disableRightDragVrmTurning !== false;
+        this.disableRightDragDiscTurning = initialUserSettings?.disableRightDragDiscTurning === true;
         this.showTargetingReticle = initialUserSettings?.showTargetingReticle !== false;
         this.showThirdPersonTargetingReticle =
             initialUserSettings?.showThirdPersonTargetingReticle !== false;
         grid.modules.on('settings:changed', ({ key, value }) => {
             if (key === 'doubleClickMouseLook') this.doubleClickMouseLook = value !== false;
-            if (key === 'disableRightDragCharacterTurning') this.disableRightDragCharacterTurning = value === true;
+            if (key === 'disableRightDragVrmTurning') this.disableRightDragVrmTurning = value !== false;
+            if (key === 'disableRightDragDiscTurning') this.disableRightDragDiscTurning = value === true;
             if (key === 'showTargetingReticle') {
                 this.showTargetingReticle = value !== false;
                 this._updateTargetingReticleVisibility();
@@ -4381,7 +4383,9 @@ export default {
 
         // Mouse Look
         const mouseDelta = input.getMouseDelta();
-        const turnCharacter = this.rightDown?.moved === true && !this.disableRightDragCharacterTurning
+        const turningDisabled = this.avatarCameraKey?.startsWith('vrm:')
+            ? this.disableRightDragVrmTurning !== false : this.disableRightDragDiscTurning === true;
+        const turnCharacter = this.rightDown?.moved === true && !turningDisabled
             && (mouseDelta.x !== 0 || mouseDelta.y !== 0)
             && this.grid.modules.get?.('core.ui')?.api?.isRightDragCameraEnabled?.() !== false;
         if (this.leftCameraDelta) {
