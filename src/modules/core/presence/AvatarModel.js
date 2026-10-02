@@ -126,33 +126,41 @@ export async function acquireAvatarModel(grid, value, blob = null) {
             const clip = model.animations.find(item => item.name === name);
             return [key, clip ? mixer.clipAction(clip) : null];
         }));
-        // Materials belong to this lease. Keep authored alpha/blending intact
-        // when the viewer-local fade returns to full opacity.
-        const materials = new Map();
+        // A shared screen-space coverage fade discards the same pixels on
+        // every layer, preserving authored depth/alpha and self-occlusion.
+        // Alpha blending the whole rig exposes clothing/body interiors.
+        const materials = new Set();
         model.traverse(object => {
             for (const material of Array.isArray(object.material) ? object.material : [object.material]) {
-                if (material && !materials.has(material)) materials.set(material, {
-                    opacity: material.opacity, transparent: material.transparent, depthWrite: material.depthWrite
-                });
+                if (material) materials.add(material);
             }
         });
-        let active = null, released = false, opacity = 1;
+        const fade = { value: 1 };
+        const fadeHooks = new Map();
+        let active = null, released = false;
         return {
             group,
             setOpacity(value) {
                 if (released || !Number.isFinite(value)) return;
-                const next = THREE.MathUtils.clamp(value, 0, 1);
-                if (next === opacity) return;
-                opacity = next;
-                group.visible = opacity > 0;
-                for (const [material, authored] of materials) {
-                    const transparent = opacity < 1 || authored.transparent;
-                    if (material.transparent !== transparent) {
-                        material.transparent = transparent;
-                        material.needsUpdate = true;
-                    }
-                    material.opacity = authored.opacity * opacity;
-                    material.depthWrite = opacity < 1 ? false : authored.depthWrite;
+                fade.value = THREE.MathUtils.clamp(value, 0, 1);
+                group.visible = fade.value > 0;
+                if (fade.value === 1 || fadeHooks.size) return;
+                for (const material of materials) {
+                    const compile = material.onBeforeCompile;
+                    const cacheKey = material.customProgramCacheKey;
+                    const key = cacheKey.call(material);
+                    fadeHooks.set(material, { compile, cacheKey });
+                    material.onBeforeCompile = function(shader, renderer) {
+                        compile.call(this, shader, renderer);
+                        shader.uniforms.gridAvatarOpacity = fade;
+                        shader.fragmentShader = 'uniform float gridAvatarOpacity;\n' + shader.fragmentShader.replace(
+                            /void\s+main\s*\(\s*\)\s*\{/, `$&
+    float gridAvatarCoverage = fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715))));
+    if (gridAvatarOpacity < 1.0 && gridAvatarCoverage >= gridAvatarOpacity) discard;`
+                        );
+                    };
+                    material.customProgramCacheKey = () => key + ':grid-avatar-coverage-v1';
+                    material.needsUpdate = true;
                 }
             },
             update(delta, motion) {
@@ -171,6 +179,11 @@ export async function acquireAvatarModel(grid, value, blob = null) {
             release() {
                 if (released) return;
                 released = true; mixer.stopAllAction(); mixer.uncacheRoot(model);
+                for (const [material, hooks] of fadeHooks) {
+                    material.onBeforeCompile = hooks.compile;
+                    material.customProgramCacheKey = hooks.cacheKey;
+                }
+                fadeHooks.clear();
                 group.removeFromParent(); lease.release();
             }
         };
