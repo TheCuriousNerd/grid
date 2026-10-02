@@ -1033,6 +1033,27 @@ test('legacy direct camera teleports become player teleports in third person', (
     ]);
 });
 
+test('direct camera teleports in third-person Walk Mode use the active avatar eye height', () => {
+    for (const vrm of [false, true]) {
+        const { scene } = createHarness({ walkMode: true });
+        if (vrm) {
+            scene.avatarCameraKey = 'vrm:' + 'a'.repeat(64);
+            scene.avatarOrbitOrigins = { [scene.avatarCameraKey]: 1.5 };
+            scene.thirdPersonPositionOffset.y = 0.2;
+            scene.camera.position.y = getFirstPersonCameraHeight(true, scene);
+        }
+        scene.api.setCameraMode('third', { persist: false });
+        scene.camera.position.set(10, 20, 30);
+        scene.api.resetMovement();
+
+        const eyeHeight = getFirstPersonCameraHeight(true, scene);
+        assert.deepEqual(scene.api.getPlayerPose().position,
+            { x: 10, y: 20 - eyeHeight, z: 30 });
+        assert.ok(Math.abs(scene.camera.position.y - 20) < 1e-9,
+            'reapplying the orbit offset preserves the authored eye height');
+    }
+});
+
 
 test('stationary camera yaw/pitch and free look leave avatar facing unchanged, movement faces travel and mode handoffs retain it', () => {
     const input = createLookInput();

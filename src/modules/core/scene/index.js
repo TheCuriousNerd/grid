@@ -3821,7 +3821,7 @@ export default {
         if (positionChanged) {
             this.thirdPersonPlayerPosition.copy(this.camera.position);
             if (this.walkMode) {
-                this.thirdPersonPlayerPosition.y -= getFirstPersonCameraHeight(true);
+                this.thirdPersonPlayerPosition.y -= getFirstPersonCameraHeight(true, this);
             }
         }
         if (rotationChanged) this._captureThirdPersonViewRotation();
