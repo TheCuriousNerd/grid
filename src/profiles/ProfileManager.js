@@ -1,5 +1,6 @@
 import { argon2id } from 'hash-wasm';
 
+import { normalizeAvatarModel } from '../../shared/avatar-model.js';
 import { normalizeAvatarDisc } from '../core/avatarDisc.js';
 import { normalizeAvatarNameLabel } from '../../shared/avatar-name-label.js';
 import { resolveStorageApiBase } from '../core/serverEndpoint.js';
@@ -89,6 +90,7 @@ function profileFromDescriptor(descriptor) {
         name: descriptor.name,
         color: descriptor.color,
         ...(descriptor.avatarDisc ? { avatarDisc: clone(descriptor.avatarDisc) } : {}),
+        avatarModel: normalizeAvatarModel(descriptor.avatarModel),
         avatarNameLabel: normalizeAvatarNameLabel(descriptor.avatarNameLabel),
         bio: descriptor.bio || '',
         created: descriptor.created
@@ -123,6 +125,7 @@ function normalizeDescriptor(raw) {
         publicKey,
         name,
         color,
+        avatarModel: normalizeAvatarModel(raw.avatarModel),
         avatarNameLabel: normalizeAvatarNameLabel(raw.avatarNameLabel),
         ...(raw.avatarDisc && typeof raw.avatarDisc === 'object'
             ? { avatarDisc: normalizeAvatarDisc(raw.avatarDisc, color) }
@@ -820,6 +823,7 @@ export class ProfileManager {
                 allowed.color || this.session.profile.color
             );
         }
+        if (Object.hasOwn(fields, 'avatarModel')) allowed.avatarModel = normalizeAvatarModel(fields.avatarModel);
         if (Object.hasOwn(fields, 'avatarNameLabel')) {
             allowed.avatarNameLabel = normalizeAvatarNameLabel(fields.avatarNameLabel);
         }
