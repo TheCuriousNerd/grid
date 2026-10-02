@@ -120,6 +120,7 @@ export default {
             if (!this.manager.avatarEntities.has(presence.publicKey)) this.manager._spawnAvatar(presence);
         }
         this.manager._refreshAvatarVisibility();
+        this.manager._syncSelfAvatarVisibility();
     },
 
     onUnload(grid) {

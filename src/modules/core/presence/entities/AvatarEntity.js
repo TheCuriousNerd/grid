@@ -922,6 +922,13 @@ export class AvatarEntity extends Entity {
             + (label.placement === 'below' ? -offset : offset);
     }
 
+    setLocalAvatarOpacity(value) {
+        if (this.data.localUser !== true || !Number.isFinite(value)) return;
+        this._localAvatarOpacity = THREE.MathUtils.clamp(value, 0, 1);
+        this.mesh.visible = this._localAvatarOpacity > 0;
+        this._avatarLease?.setOpacity?.(this._localAvatarOpacity);
+    }
+
     pauseAvatarModel(paused) {
         this._avatarPaused = paused;
         this._avatarModelKey = null;
@@ -946,6 +953,7 @@ export class AvatarEntity extends Entity {
         acquireAvatarModel(this.grid, selection).then(lease => {
             if (this._avatarDestroyed || generation !== this._avatarGeneration) { lease.release(); return; }
             this._avatarLease = lease;
+            lease.setOpacity(this._localAvatarOpacity ?? 1);
             this.mesh.add(lease.group);
             lease.group.traverse(object => {
                 if (this._raycastEnabled) object.userData.entityId = this.id;
@@ -1077,10 +1085,7 @@ export class AvatarEntity extends Entity {
     }
 
     onUpdate(deltaTime) {
-        if (this._avatarLease) {
-            this._avatarLease.group.rotation.y = this.discGroup.rotation.y + Math.PI;
-            this._avatarLease.update(deltaTime, this._avatarMotion);
-        } else if (this.data.avatarModel?.kind === 'vrm' && !this._avatarPaused && !this._avatarLoading && this.mesh.visible) {
+        if (!this._avatarLease && this.data.avatarModel?.kind === 'vrm' && !this._avatarPaused && !this._avatarLoading && this.mesh.visible) {
             // Retry missing bytes after existing file sharing completes. One
             // attempt per ten seconds, rather than parsing on each frame.
             this._avatarRetryTime = (this._avatarRetryTime || 0) + deltaTime;
@@ -1104,6 +1109,10 @@ export class AvatarEntity extends Entity {
 
         // Apply position to mesh
         this.mesh.position.copy(this.position);
+        if (this._avatarLease) {
+            this._avatarLease.group.rotation.y = this.discGroup.rotation.y + Math.PI;
+            this._avatarLease.update(deltaTime, this._avatarMotion);
+        }
 
         // Hover bob, scaled by the authored amount. At 0 the disc sits exactly
         // on the shared camera-orbit height instead of breathing around it.
