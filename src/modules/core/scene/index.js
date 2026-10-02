@@ -269,11 +269,25 @@ export function normalizeAvatarCameraHeightOffsets(value) {
     return result;
 }
 
+export function normalizeAvatarOrbitOrigins(value) {
+    const result = {};
+    for (const [key, height] of Object.entries(value && typeof value === 'object' ? value : {})) {
+        if (/^vrm:[a-f0-9]{64}$/.test(key) && typeof height === 'number' && Number.isFinite(height)) {
+            result[key] = THREE.MathUtils.clamp(height, 0, MAX_THIRD_PERSON_POSITION_OFFSET);
+        }
+    }
+    return result;
+}
+
+export function getAvatarOrbitOriginHeight(scene) {
+    return scene?.avatarOrbitOrigins?.[scene.avatarCameraKey] ?? AVATAR_DISC_CENTER_HEIGHT;
+}
+
 export function getFirstPersonCameraHeight(_walkMode = false, scene = null) {
     // VRM handoffs keep the orbit-center height as the eye origin. The
     // Identity Disk retains its disc-center origin. Neither camera offset
     // changes the player root or Walk Mode collision capsule.
-    return AVATAR_DISC_CENTER_HEIGHT + (scene?.avatarCameraKey?.startsWith('vrm:')
+    return getAvatarOrbitOriginHeight(scene) + (scene?.avatarCameraKey?.startsWith('vrm:')
         ? Number(scene.thirdPersonPositionOffset?.y) || 0 : 0);
 }
 
@@ -1738,6 +1752,8 @@ export default {
         const avatarProfile = grid.modules.get('core.users')?.api?.getCurrentUser?.()
             || grid.profileManager?.getSession?.()?.profile;
         this.avatarCameraKey = avatarCameraHeightKey(avatarProfile?.avatarModel);
+        this.avatarOrbitOrigins = normalizeAvatarOrbitOrigins(
+            previousState?.avatarOrbitOrigins || initialUserSettings?.avatarOrbitOrigins);
         this.avatarCameraHeightOffsets = normalizeAvatarCameraHeightOffsets(
             previousState?.avatarCameraHeightOffsets || initialUserSettings?.avatarCameraHeightOffsets);
         this.thirdPersonPositionOffset = this.avatarCameraKey === 'disc'
@@ -2202,6 +2218,7 @@ export default {
                 flatlandPlayerYaw: this.flatlandPlayerYaw,
                 spatialPlayerYaw: this.spatialPlayerYaw,
                 avatarCameraKey: this.avatarCameraKey,
+                avatarOrbitOrigins: { ...this.avatarOrbitOrigins },
                 avatarCameraHeightOffsets: { ...this.avatarCameraHeightOffsets,
                     [this.avatarCameraKey || 'disc']: this.thirdPersonPositionOffset.y },
                 thirdPersonPositionOffset: { ...this.thirdPersonPositionOffset },
@@ -2609,6 +2626,46 @@ export default {
 
         toggleCameraMode() {
             return this.api.setCameraMode(this.cameraMode === 'first' ? 'third' : 'first');
+        },
+
+        getAvatarOrbitOrigin() {
+            return {
+                avatarKey: this.avatarCameraKey,
+                height: getAvatarOrbitOriginHeight(this),
+                currentHeight: getAvatarOrbitOriginHeight(this) + (this.thirdPersonPositionOffset?.y || 0),
+                custom: Object.hasOwn(this.avatarOrbitOrigins || {}, this.avatarCameraKey)
+            };
+        },
+
+        setAvatarOrbitOriginHeight(value, { avatarKey = this.avatarCameraKey, persist = true } = {}) {
+            if (!avatarKey?.startsWith('vrm:') || avatarKey !== this.avatarCameraKey
+                || typeof value !== 'number' || !Number.isFinite(value)) return null;
+            const oldHeight = getFirstPersonCameraHeight(this.walkMode, this);
+            const height = THREE.MathUtils.clamp(value, 0, MAX_THIRD_PERSON_POSITION_OFFSET);
+            this.avatarOrbitOrigins ||= {};
+            this.avatarOrbitOrigins[avatarKey] = height;
+            // The saved origin becomes the zero point for subsequent Y offsets.
+            this.thirdPersonPositionOffset = { ...this.thirdPersonPositionOffset, y: 0 };
+            if (this.cameraMode === 'first' && this.camera) {
+                this.camera.position.y += getFirstPersonCameraHeight(this.walkMode, this) - oldHeight;
+                this.camera.updateMatrixWorld?.(true);
+            }
+            if (this.cameraMode === 'third') this._syncThirdPersonCamera();
+            this._updateTargetingReticleVisibility();
+            if (persist) {
+                const storage = this.grid.modules.get('core.storage')?.api;
+                storage?.setUserSetting?.('avatarOrbitOrigins', { ...this.avatarOrbitOrigins });
+                this._persistAvatarCameraHeight?.();
+                storage?.setUserSetting?.('thirdPersonPositionOffset', { ...this.thirdPersonPositionOffset });
+            }
+            this._emitThirdPersonOffsetsChanged();
+            return this.api.getAvatarOrbitOrigin();
+        },
+
+        captureAvatarOrbitOrigin({ avatarKey = this.avatarCameraKey } = {}) {
+            const height = this.api.getAvatarOrbitOrigin().currentHeight;
+            if (height < 0 || height > MAX_THIRD_PERSON_POSITION_OFFSET) return null;
+            return this.api.setAvatarOrbitOriginHeight(height, { avatarKey });
         },
 
         getThirdPersonOffsets() {
@@ -3504,7 +3561,7 @@ export default {
         // world-up and carries the camera with it. Walk Mode may change the
         // first-person eye height, but it must not move the avatar root or
         // detach a third-person orbit from the visible body.
-        const cameraOriginHeight = AVATAR_DISC_CENTER_HEIGHT;
+        const cameraOriginHeight = getAvatarOrbitOriginHeight(this);
         const firstPersonOriginHeight = getFirstPersonCameraHeight(this.walkMode, this);
         const cameraOffset = (this._thirdPersonCameraOffset || new THREE.Vector3())
             .set(offset.x, 0, offset.z)

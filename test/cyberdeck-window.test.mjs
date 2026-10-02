@@ -2924,7 +2924,7 @@ test('Cyberdeck exposes live XYZ third-person position and rotation offsets', (t
     const cameraHint = pane.querySelectorAll('.cyb-hint').find((element) =>
         element.textContent.includes('Position X and Y are measured'));
     assert.match(cameraHint?.textContent || '',
-        /Position X and Y are measured from the avatar disc center in both Fly and Walk Mode; their reset value is 0/);
+        /for VRMs, Y is relative to the saved orbit origin. Their reset value is 0/);
 
     positionX.value = '2.5';
     positionX.dispatch('input');
@@ -6801,4 +6801,36 @@ test('Avatar keeps selection above General, Identity Disk and VRM tabs and switc
     tabs[1].dispatch('keydown', { key: 'Home', preventDefault() {} });
     assert.equal(general.hidden, false); assert.equal(root._paramsRef.avatarTab, 'general');
     assert.equal(profile.avatarModel.height, 1.8); assert.equal(profile.avatarModel.animate, false);
+});
+
+
+test('VRM orbit origin supports manual height and current-height capture using the live scene API', (t) => {
+    const h = createHarness(t);
+    const model = { kind: 'vrm', hash: 'a'.repeat(64), name: 'A.vrm', size: 100, height: 1.7 };
+    const get = h.grid.modules.get;
+    const calls = [];
+    let state = { avatarKey: `vrm:${model.hash}`, height: 0.3, currentHeight: 1.6, custom: false };
+    let owner = 'original';
+    h.grid.modules.get = id => id === 'core.scene' ? { api: {
+        ...get(id).api,
+        getAvatarOrbitOrigin: () => state,
+        captureAvatarOrbitOrigin(options) { return this.setAvatarOrbitOriginHeight(state.currentHeight, options); },
+        setAvatarOrbitOriginHeight(value, options) { calls.push({ value, options, owner }); state = { ...state, height: value, currentHeight: value, custom: true }; return state; }
+    } } : get(id);
+    const pane = h.document.createElement('div'); h.document.body.append(pane);
+    h.cyberdeck._renderAvatarPane(pane, { isSelf: true, profile: { avatarModel: model } });
+    const input = pane.querySelector('[aria-label="VRM orbit origin height"]');
+    assert.equal(input.disabled, false);
+    const capture = pane.querySelectorAll('button').find(button => button.textContent === 'Use current camera height');
+    capture.click();
+    assert.equal(calls[0].value, 1.6);
+    assert.equal(input.value, '1.6');
+    owner = 'replacement';
+    input.value = '1.75'; input.dispatch('change');
+    assert.deepEqual(calls[1], { value: 1.75, options: { avatarKey: `vrm:${model.hash}` }, owner: 'replacement' });
+    input.value = ''; input.dispatch('change');
+    assert.equal(calls.length, 2, 'blank input cannot reset the origin');
+    const disk = h.document.createElement('div'); h.document.body.append(disk);
+    h.cyberdeck._renderAvatarPane(disk, { isSelf: true, profile: {} });
+    assert.equal(disk.querySelector('[aria-label="VRM orbit origin height"]').disabled, true);
 });
