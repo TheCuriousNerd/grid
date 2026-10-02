@@ -80,7 +80,12 @@ export function renderAvatarModelSettings(pane, grid, profile, commit, { control
         const next = event.key === 'Home' ? 0 : event.key === 'End' ? items.length - 1 : (index + (event.key === 'ArrowDown' ? 1 : items.length - 1)) % items.length;
         items[next]?.focus();
     });
-    picker.addEventListener('focusout', () => queueMicrotask(() => { if (!picker.contains(document.activeElement)) closeMenu(); }));
+    picker.addEventListener('focusout', event => {
+        // During a focus transition activeElement can briefly be the body.
+        // Trust the destination so the menu does not vanish before its click.
+        if (event.relatedTarget && picker.contains(event.relatedTarget)) return;
+        queueMicrotask(() => { if (!picker.contains(document.activeElement)) closeMenu(); });
+    });
     const use = async (meta, blob, importing = false) => {
         const token = ++operation;
         status.textContent = 'Validating avatar…';
