@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import * as THREE from 'three';
+import InventoryModule from '../src/modules/core/inventory/index.js';
 
 import {
     GRID_AUTHOR,
@@ -682,6 +683,8 @@ class FakeElement {
     remove() {
         this.parentNode?.removeChild(this);
     }
+
+    get isConnected() { return this.ownerDocument?.body?.contains(this) || false; }
 
     contains(node) {
         return this === node || this.children.some((child) => child.contains(node));
@@ -6787,7 +6790,7 @@ test('Avatar keeps selection above General, Identity Disk and VRM tabs and switc
     h.cyberdeck._renderAvatarPane(pane, { isSelf: true, name: 'Alex', profile });
     const tabs = pane.querySelectorAll('button').filter(button => button.getAttribute('role') === 'tab');
     assert.deepEqual(tabs.map(tab => tab.textContent), ['General', 'Identity Disk', 'VRM']);
-    assert.ok(pane.children[0].querySelector('select'), 'avatar selection stays before the tabs');
+    assert.ok(pane.children[0].querySelector('[aria-label="Avatar from inventory"]'), 'avatar selection stays before the tabs');
     const panels = pane.querySelectorAll('.cyb-avatar-tab-pane');
     const [general, disk, vrm] = panels;
     assert.equal(general.hidden, false); assert.equal(disk.hidden, true); assert.equal(vrm.hidden, true);
@@ -6833,4 +6836,83 @@ test('VRM orbit origin supports manual height and current-height capture using t
     const disk = h.document.createElement('div'); h.document.body.append(disk);
     h.cyberdeck._renderAvatarPane(disk, { isSelf: true, profile: {} });
     assert.equal(disk.querySelector('[aria-label="VRM orbit origin height"]').disabled, true);
+});
+
+
+test('avatar dropdown has red delete actions only for VRMs and deletes through the live inventory API', async (t) => {
+    const h = createHarness(t);
+    const a = { cid: 'a', name: 'A.vrm', hash: 'a'.repeat(64), size: 100 };
+    const b = { cid: 'b', name: 'B.vrm', hash: 'b'.repeat(64), size: 100 };
+    const get = h.grid.modules.get;
+    const calls = [];
+    let owner = 'original'; let confirmed = false;
+    h.grid.modules.get = id => id === 'core.inventory' ? { api: {
+        getItems: () => [a, { cid: 'folder', isDirectory: true, children: [b] }],
+        async deleteAvatar(record) { calls.push({ ...record, owner }); return confirmed; }
+    } } : get(id);
+    const pane = h.document.createElement('div'); h.document.body.append(pane);
+    h.cyberdeck._renderAvatarPane(pane, { isSelf: true, profile: { avatarModel: { ...a, kind: 'vrm', height: 1.7 } } });
+    const menu = pane.querySelector('[role="menu"]');
+    assert.equal(menu.hidden, true);
+    assert.equal(menu.children[0].querySelectorAll('button').length, 1, 'Identity Disk has no delete action');
+    const trigger = pane.querySelector('[aria-label="Avatar from inventory"]');
+    trigger.click(); assert.equal(menu.hidden, false);
+    assert.equal(trigger.getAttribute('aria-expanded'), 'true');
+    let remove = pane.querySelector('[aria-label="Delete B.vrm"]');
+    assert.match(remove.style.cssText, /color:#f87171/);
+    owner = 'replacement'; remove.click(); await flush();
+    assert.deepEqual(calls[0], { cid: 'b', path: ['folder'], hash: b.hash, owner: 'replacement' });
+    assert.ok(pane.querySelector('[aria-label="Delete B.vrm"]'), 'cancel keeps the entry');
+    confirmed = true; remove.click(); await flush();
+    assert.equal(pane.querySelector('[aria-label="Delete B.vrm"]'), null);
+    assert.match(trigger.textContent, /A.vrm/, 'deleting another avatar preserves the selection');
+    pane.querySelector('[aria-label="Delete A.vrm"]').click(); await flush();
+    assert.match(trigger.textContent, /Identity Disk/);
+    assert.equal(pane.querySelectorAll('.cyb-avatar-delete').length, 0);
+    trigger.dispatch('keydown', { key: 'ArrowDown', preventDefault() {} });
+    assert.equal(menu.hidden, false);
+    menu.dispatch('keydown', { key: 'Escape', preventDefault() {} });
+    assert.equal(menu.hidden, true);
+});
+
+test('inventory avatar deletion confirms exact VRM records, switches an active avatar to disk, and rejects stale or non-avatar targets', async () => {
+    const record = { cid: 'avatar', name: 'A.vrm', hash: 'a'.repeat(64), size: 100 };
+    const other = { cid: 'text', name: 'notes.txt', hash: 'b'.repeat(64) };
+    const folder = { children: [record, other] };
+    let confirmed = false; let removed = 0; let updated = null;
+    let current = { kind: 'vrm', hash: record.hash, size: 100, height: 1.7 };
+    const manager = { resolveFolder: () => folder, async removeItems(cids, path) {
+        assert.deepEqual(cids, [record.cid]); assert.deepEqual(path, ['nested']);
+        removed++; folder.children = folder.children.filter(item => item.cid !== record.cid); return [{ meta: record }];
+    } };
+    const module = { manager, grid: { modules: { get(id) {
+        if (id === 'core.files') return { api: { async confirmFileDeletion(files, options) { assert.deepEqual(files, [record]); assert.deepEqual(options, { scope: 'inventory' }); return { confirmed }; } } };
+        if (id === 'core.users') return { api: { getCurrentUser: () => ({ avatarModel: current }), updateProfile(fields) { updated = fields; current = fields.avatarModel; } } };
+        return null;
+    } } } };
+    const remove = args => InventoryModule.api.deleteAvatar.call(module, args);
+    const target = { cid: record.cid, path: ['nested'], hash: record.hash };
+    assert.equal(await remove(target), false); assert.equal(removed, 0); assert.equal(updated, null);
+    assert.equal(await remove({ cid: 'text', hash: other.hash }), false);
+    assert.equal(await remove({ cid: record.cid, hash: other.hash }), false);
+    confirmed = true;
+    assert.equal(await remove(target), true); assert.equal(removed, 1);
+    assert.equal(updated.avatarModel.kind, 'disc');
+    assert.equal(await remove(target), false, 'already removed record cannot delete another item');
+    assert.deepEqual(folder.children, [other]);
+});
+
+
+test('avatar deletion abandons confirmation when inventory reloads and never removes the identity disk', async () => {
+    const record = { cid: 'a', name: 'A.vrm', hash: 'a'.repeat(64) };
+    let removed = false;
+    const manager = { resolveFolder: () => ({ children: [record] }), removeItems() { removed = true; return []; } };
+    const module = { manager, grid: { modules: { get(id) {
+        if (id === 'core.files') return { api: { async confirmFileDeletion() { module.manager = {}; return { confirmed: true }; } } };
+        if (id === 'core.users') return { api: { getCurrentUser: () => ({ avatarModel: { kind: 'disc', hash: record.hash } }) } };
+        return null;
+    } } } };
+    assert.equal(await InventoryModule.api.deleteAvatar.call(module, { cid: 'a', hash: record.hash }), false);
+    assert.equal(removed, false);
+    assert.equal(await InventoryModule.api.deleteAvatar.call(module, { hash: record.hash }), false);
 });

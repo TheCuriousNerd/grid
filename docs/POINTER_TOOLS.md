@@ -63,3 +63,10 @@ and restores the corresponding relative Y offset without moving the view. The or
 renames, switches, restarts and reloads; each VRM has its own value. Subsequent
 Y offsets are relative to that origin, and first-person handoffs use the same
 eye height. Setting an origin never moves the avatar or collision body.
+
+
+The Avatar picker lists the Identity Disk and VRMs from inventory. Each VRM has
+its own red X action; the Identity Disk has none. Deletion uses the existing
+file-removal confirmation and removes only that inventory entry. Deleting the
+active VRM switches to the Identity Disk. A selected VRM whose inventory entry
+is already missing can also be removed from the avatar selection.
