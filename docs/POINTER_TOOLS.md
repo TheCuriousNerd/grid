@@ -6,6 +6,21 @@ and drag-box (left), and context menu/camera look (right). Assigning Draw
 replaces the assigned button's world action. Restore default mouse actions
 returns both buttons to their original behavior.
 
+Each button has a **Drag selection** checkbox. Left drag selection defaults on;
+right drag selection defaults off. Enabling it turns off that button's camera
+drag and Draw assignment. Right selection drags select a box without opening a
+context menu; stationary right clicks still open the menu. Shift-drag toggles
+the objects inside the box. Camera drag and Draw disable drag selection for
+their button, and the preferences survive reloads.
+
+Right camera drag turns the identity disk with the camera by default and leaves
+VRM body facing unchanged. **Cyberdeck → Settings → General → Controls** has
+separate **Disable VRM turning on right-drag** (defaults on) and **Disable
+identity disk turning on right-drag** (defaults off) toggles. Each preference
+persists independently and applies when that avatar type is selected. Left
+camera drag always leaves body facing unchanged; these controls do not move
+the player's position.
+
 Draw properties apply to new strokes: brush width and ink color, plus distance
 in front of the navigation camera. Regular view draws on a camera-facing plane
 fixed at press time. The default distance is **3 world units**, an implementation
@@ -37,3 +52,27 @@ The single-object active-world spawn API now accepts cancellation `signal` /
 `isCurrent` options and `placement: false` for geometry already sampled in world
 coordinates. Cancellation and permission are checked again after asynchronous
 creation; cancelled placement removes the object without an undo entry.
+
+
+For a VRM, **Cyberdeck → Avatar → VRM → Camera orbit origin** saves a baseline
+height above that avatar’s feet. Adjust camera Position Y (or Ctrl-scroll) to
+place the pivot at the head, then choose **Use current camera height**. Capture
+preserves the view and resets relative Position Y to zero. **Origin height (m)**
+sets the baseline manually. **Clear saved origin** removes the saved baseline
+and restores the corresponding relative Y offset without moving the view. The origin follows the VRM’s content hash across
+renames, switches, restarts and reloads; each VRM has its own value. Subsequent
+Y offsets are relative to that origin, and first-person handoffs use the same
+eye height. Setting an origin never moves the avatar or collision body.
+
+
+The Avatar picker lists the Identity Disk and VRMs from inventory. Each VRM has
+its own red X action; the Identity Disk has none. Deletion uses the existing
+file-removal confirmation and removes only that inventory entry. Deleting the
+active VRM switches to the Identity Disk. A selected VRM whose inventory entry
+is already missing can also be removed from the avatar selection.
+
+Your own VRM stays fully opaque in third person and fades only during the
+actual camera handoff into first person. Pulling back reverses the fade. Zoom keeps the same avatar and
+spring simulation alive through first person, so pulling back does not reload
+the model or restart its physics. This is viewer-local: peers see your normal
+avatar, and zoom does not move the player body or Walk Mode capsule.

@@ -1,11 +1,19 @@
 
+import { gridIconName, iconToken } from './icons/GridIcon.js';
+
+// Catalogs are untrusted data: only existing semantic SVG tokens reach the UI.
+// Missing/unknown artwork must not hide an otherwise usable module.
+export function moduleCatalogIcon(value) {
+    return gridIconName(value) ? value : iconToken('puzzle');
+}
+
 export const DEFAULT_MODULE_REGISTRY = import.meta.env?.VITE_GRID_MODULE_REGISTRY_URL ||
     'https://github.com/TheCuriousNerd/grid-module-registry';
 export const MODULE_REGISTRIES_KEY = 'core.ui:module-registries:v1';
 export const BUNDLED_MODULES = Object.freeze([
-    { id: 'ext.ai-dev', name: 'AI Dev', description: 'Private Codex conversation and embodied Grid development', url: '/modules/ai-dev/index.js', server: true },
-    { id: 'ext.code-ide', name: 'Code IDE', description: 'Embedded IDE over a private per-profile workspace', url: '/modules/code-ide/index.js', server: true },
-    { id: 'ext.hello-grid', name: 'Hello Grid', description: 'Example module with a launcher, settings, Help, and world editing', url: '/modules/hello-grid.js' }
+    { id: 'ext.ai-dev', name: 'AI Dev', icon: 'grid:sparkles', description: 'Private Codex conversation and embodied Grid development', url: '/modules/ai-dev/index.js', server: true },
+    { id: 'ext.code-ide', name: 'Code IDE', icon: 'grid:code', description: 'Embedded IDE over a private per-profile workspace', url: '/modules/code-ide/index.js', server: true },
+    { id: 'ext.hello-grid', name: 'Hello Grid', icon: 'grid:cube', description: 'Example module with a launcher, settings, Help, and world editing', url: '/modules/hello-grid.js' }
 ]);
 
 export function catalogURL(value) {
@@ -107,7 +115,7 @@ export function parseModuleCatalog(value, origin) {
         if (entry.path !== undefined && (typeof entry.path !== 'string' || (entry.path && !entry.repository))) throw new Error('Paths require a repository');
         if (entry.path) safePath(entry.path);
         if (entry.integrity !== undefined && (typeof entry.integrity !== 'string' || !/^sha256-[a-f0-9]{64}$/.test(entry.integrity))) throw new Error('Invalid integrity pin');
-        return { id, name: entry.name.trim(), description: entry.description || '',
+        return { id, name: entry.name.trim(), description: entry.description || '', icon: moduleCatalogIcon(entry.icon),
             ...(entry.url ? { url: catalogURL(entry.url) } : { repository: catalogURL(entry.repository), path: entry.path || '' }),
             integrity: entry.integrity || null, origin };
     });
@@ -130,7 +138,7 @@ async function addonEntry(repo, path, signal) {
     if (!/\.m?js$/.test(entry)) throw new Error('addon.json client.entry must be a JavaScript file');
     const directory = path.slice(0, path.lastIndexOf('/') + 1);
     return { id, name: typeof addon.name === 'string' ? addon.name.slice(0, 128) : id,
-        description: typeof addon.description === 'string' ? addon.description.slice(0, 1000) : '',
+        description: typeof addon.description === 'string' ? addon.description.slice(0, 1000) : '', icon: moduleCatalogIcon(addon.icon),
         url: raw(repo, directory + entry), server: !!addon.server,
         origin: `https://github.com/${repo.owner}/${repo.repo}/tree/${repo.sha}/${directory}` };
 }

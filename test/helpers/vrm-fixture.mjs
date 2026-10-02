@@ -1,0 +1,111 @@
+const REQUIRED_VRM_HUMAN_BONES = [
+    'hips', 'spine', 'head',
+    'leftUpperLeg', 'leftLowerLeg', 'leftFoot',
+    'rightUpperLeg', 'rightLowerLeg', 'rightFoot',
+    'leftUpperArm', 'leftLowerArm', 'leftHand',
+    'rightUpperArm', 'rightLowerArm', 'rightHand'
+];
+
+/**
+ * A complete, tiny VRM 1.0 fixture: one triangle, the required humanoid bones,
+ * and one MToon material with a visible time-dependent UV scroll. Keeping this
+ * synthetic avoids checking a large third-party avatar into the repository.
+ */
+export function makeMinimalVRMBlob() {
+    const binary = new ArrayBuffer(80);
+    new Float32Array(binary, 0, 9).set([
+        0, 0, 0,
+        1, 0, 0,
+        0, 1, 0
+    ]);
+    new Uint16Array(binary, 36, 3).set([0, 1, 2]);
+    new Float32Array(binary, 44, 9).set([0, 0.1, 0, 0, 0.1, 0, 0, 0.1, 0]);
+
+    const nodes = REQUIRED_VRM_HUMAN_BONES.map((name, index) => ({
+        name,
+        translation: [0, index * 0.01, 0]
+    }));
+    nodes[2].mesh = 0;
+
+    const json = {
+        asset: { version: '2.0' },
+        extensionsUsed: ['VRMC_vrm', 'VRMC_materials_mtoon'],
+        extensions: {
+            VRMC_vrm: {
+                specVersion: '1.0',
+                meta: {
+                    name: 'Grid Test Avatar',
+                    authors: ['Grid'],
+                    licenseUrl: 'https://vrm.dev/licenses/1.0/'
+                },
+                humanoid: {
+                    humanBones: Object.fromEntries(
+                        REQUIRED_VRM_HUMAN_BONES.map((name, node) => [name, { node }])
+                    )
+                },
+                expressions: { preset: {
+                    blink: { morphTargetBinds: [{ node: 2, index: 0, weight: 1 }] },
+                    happy: { morphTargetBinds: [{ node: 2, index: 0, weight: 0.5 }] }
+                } }
+            }
+        },
+        scene: 0,
+        scenes: [{ nodes: REQUIRED_VRM_HUMAN_BONES.map((_name, index) => index) }],
+        nodes,
+        buffers: [{ byteLength: binary.byteLength }],
+        bufferViews: [
+            { buffer: 0, byteOffset: 0, byteLength: 36, target: 34962 },
+            { buffer: 0, byteOffset: 36, byteLength: 6, target: 34963 },
+            { buffer: 0, byteOffset: 44, byteLength: 36, target: 34962 }
+        ],
+        accessors: [
+            {
+                bufferView: 0,
+                componentType: 5126,
+                count: 3,
+                type: 'VEC3',
+                min: [0, 0, 0],
+                max: [1, 1, 0]
+            },
+            { bufferView: 1, componentType: 5123, count: 3, type: 'SCALAR' },
+            { bufferView: 2, componentType: 5126, count: 3, type: 'VEC3' }
+        ],
+        meshes: [{ primitives: [{ attributes: { POSITION: 0 }, indices: 1, material: 0, targets: [{ POSITION: 2 }] }] }],
+        materials: [{
+            name: 'Avatar MToon',
+            pbrMetallicRoughness: {
+                baseColorFactor: [0.2, 0.4, 0.8, 1],
+                metallicFactor: 0,
+                roughnessFactor: 1
+            },
+            extensions: {
+                VRMC_materials_mtoon: {
+                    specVersion: '1.0',
+                    uvAnimationScrollXSpeedFactor: 0.5
+                }
+            }
+        }]
+    };
+
+    const jsonBytes = new TextEncoder().encode(JSON.stringify(json));
+    const jsonLength = (jsonBytes.length + 3) & ~3;
+    const binaryLength = (binary.byteLength + 3) & ~3;
+    const buffer = new ArrayBuffer(12 + 8 + jsonLength + 8 + binaryLength);
+    const view = new DataView(buffer);
+    view.setUint32(0, 0x46546C67, true); // magic: 'glTF'
+    view.setUint32(4, 2, true);
+    view.setUint32(8, buffer.byteLength, true);
+    view.setUint32(12, jsonLength, true);
+    view.setUint32(16, 0x4E4F534A, true); // chunk type: 'JSON'
+
+    const jsonChunk = new Uint8Array(buffer, 20, jsonLength);
+    jsonChunk.set(jsonBytes);
+    jsonChunk.fill(0x20, jsonBytes.length);
+
+    const binaryHeader = 20 + jsonLength;
+    view.setUint32(binaryHeader, binaryLength, true);
+    view.setUint32(binaryHeader + 4, 0x004E4942, true); // chunk type: 'BIN\0'
+    new Uint8Array(buffer, binaryHeader + 8, binary.byteLength).set(new Uint8Array(binary));
+    return new Blob([buffer], { type: 'model/gltf-binary' });
+}
+

@@ -516,7 +516,10 @@ test('Flatland live state survives the core.scene reload boundary', (t) => {
         walkable: true
     });
 
+    scene._cancelLeftCameraDrag = SceneModule._cancelLeftCameraDrag.bind(scene);
+    scene.spatialPlayerYaw = -0.4;
     const state = SceneModule.onUnload.call(scene, scene.grid, { reloading: true });
+    assert.equal(state.spatialPlayerYaw, -0.4);
     assert.equal(state.viewMode, 'flatland');
     assert.equal(state.flatlandViewHeight, 37);
     assert.deepEqual(state.flatlandPlayerPosition.toArray(), [11, 2, -6]);
@@ -621,9 +624,9 @@ test('Flatland depth bands order world anchors independently of height, type, ro
     const manager = new FlatlandPresentationManager({ getEntities: () => entities, getPolicy: () => 'canonical', isActive: () => active });
     manager.applyAll();
     const compile = mesh => {
-        const shader = { uniforms: {}, vertexShader: THREE.ShaderLib.basic.vertexShader };
+        const shader = { uniforms: {}, vertexShader: THREE.ShaderLib.basic.vertexShader, fragmentShader: THREE.ShaderLib.basic.fragmentShader };
         mesh.material.onBeforeCompile(shader, {});
-        assert.match(shader.vertexShader, /atan\(eyeDepth/);
+        assert.match(shader.vertexShader, /atan\(relativeDepth/);
         return shader.uniforms.gridFlatlandBand.value;
     };
     const nb = compile(north.mesh), sb = compile(south.mesh);
@@ -660,7 +663,7 @@ test('Flatland depth wraps custom shader main and retains live uniforms without 
     const manager = new FlatlandPresentationManager({getEntities:()=>[entity],getPolicy:()=>'canonical',isActive:()=>true});
     manager.applyAll();
     const clone = entity.mesh.material;
-    const shader={uniforms:clone.uniforms,vertexShader:clone.vertexShader};
+    const shader={uniforms:clone.uniforms,vertexShader:clone.vertexShader,fragmentShader:clone.fragmentShader};
     clone.onBeforeCompile(shader,{});
     assert.equal(inheritedCompiles,1);
     assert.match(shader.vertexShader,/void gridFlatlandOriginalMain\(\)/);
@@ -704,4 +707,77 @@ test('3D auto-facing image yaw stays visible in Flatland and survives serialized
         assertMatrixClose(entity.mesh.matrix, canonical);
         assert.deepEqual(JSON.parse(JSON.stringify(saved)).rotation, rotation);
     }
+});
+
+test('model-relative depth retains centimetre self-occlusion precision in crowded Flatland', () => {
+    const camera = new THREE.OrthographicCamera(-1, 1, 1, -1, 0.1, 25000);
+    camera.position.set(0, 250, 0);
+    camera.up.set(0, 0, -1);
+    camera.lookAt(0, 0, 0);
+    camera.updateMatrixWorld();
+    const root = new THREE.Group();
+    for (const height of [0.01, 0]) {
+        const mesh = new THREE.Mesh(new THREE.PlaneGeometry(), new THREE.MeshBasicMaterial());
+        mesh.rotation.x = -Math.PI / 2;
+        mesh.position.y = height;
+        root.add(mesh);
+    }
+    const entities = [{ id: 'model', mesh: root }, ...Array.from({ length: 199 }, (_, i) => {
+        const mesh = new THREE.Object3D(); mesh.position.z = -10 - i;
+        return { id: `offscreen-${i}`, mesh };
+    })];
+    const manager = new FlatlandPresentationManager({ getEntities: () => entities,
+        getPolicy: () => 'canonical', isActive: () => true, getCamera: () => camera });
+    manager.applyAll();
+    const shader = { uniforms: {}, vertexShader: THREE.ShaderLib.basic.vertexShader, fragmentShader: THREE.ShaderLib.basic.fragmentShader };
+    root.children[0].material.onBeforeCompile(shader, {});
+    const band = shader.uniforms.gridFlatlandBand.value;
+    const ndc = eye => -1 + 2 * (eye - camera.near) / (camera.far - camera.near);
+    // Approximate actual float shader math and 24-bit depth-buffer storage.
+    const stored = eye => Math.round((Math.fround(band.x) + Math.fround(band.y)
+        * (2 / Math.PI) * Math.atan((Math.fround(ndc(eye)) - Math.fround(band.z))
+            / Math.fround(band.w)) + 1) * 0.5 * (2 ** 24 - 1));
+    assert.ok(stored(249.99) < stored(250), 'front and internal mesh must not quantize to equal depths');
+    manager.destroy();
+    for (const mesh of root.children) { mesh.geometry.dispose(); mesh.material.dispose(); }
+});
+
+test('depth presentation preserves skinned material arrays, alpha flags and intra-model queues across reloads', () => {
+    const camera = new THREE.OrthographicCamera(-1, 1, 1, -1, .1, 25000);
+    camera.position.z = 250; camera.updateMatrixWorld();
+    const opaque = new THREE.MeshBasicMaterial();
+    const cutout = new THREE.MeshBasicMaterial({ alphaTest: .5 });
+    const blend = new THREE.MeshBasicMaterial({ transparent: true, depthWrite: false, opacity: .5 });
+    const root = new THREE.Group();
+    const skin = new THREE.SkinnedMesh(new THREE.BoxGeometry(), [opaque, cutout]);
+    const bone = new THREE.Bone();skin.add(bone);
+    const count = skin.geometry.attributes.position.count;
+    skin.geometry.setAttribute('skinIndex', new THREE.Uint16BufferAttribute(new Uint16Array(count * 4), 4));
+    const weights = new Float32Array(count * 4);for(let i=0;i<count;i++) weights[i*4]=1;
+    skin.geometry.setAttribute('skinWeight', new THREE.Float32BufferAttribute(weights,4));
+    skin.bind(new THREE.Skeleton([bone]));
+    skin.renderOrder = -10;
+    const alpha = new THREE.Mesh(new THREE.BoxGeometry(), blend);alpha.renderOrder = 10;
+    root.add(skin, alpha);
+    const original = skin.material;
+    const entity = { id: 'skin', mesh: root };
+    for (let reload = 0; reload < 3; reload++) {
+        const manager = new FlatlandPresentationManager({ getEntities: () => [entity],
+            getPolicy: () => 'canonical', isActive: () => true, getCamera: () => camera });
+        manager.applyAll();
+        assert.ok(skin.renderOrder < alpha.renderOrder);
+        assert.equal(skin.material[1].alphaTest, .5);
+        assert.equal(alpha.material.transparent, true);
+        assert.equal(alpha.material.depthWrite, false);
+        const clones = [ ...skin.material, alpha.material ];let disposed = 0;
+        for(const material of clones) material.addEventListener('dispose',()=>disposed++);
+        manager.restoreAll();
+        assert.equal(skin.material, original);assert.equal(alpha.material, blend);
+        assert.equal(skin.renderOrder,-10);assert.equal(alpha.renderOrder,10);
+        manager.applyAll();assert.equal(manager.depth.materials.size,3);
+        manager.destroy();assert.equal(disposed,3);assert.equal(manager.depth.materials.size,0);
+        assert.equal(skin.material,original);
+    }
+    skin.skeleton.dispose();skin.geometry.dispose();alpha.geometry.dispose();
+    opaque.dispose();cutout.dispose();blend.dispose();
 });

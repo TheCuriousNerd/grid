@@ -12,6 +12,7 @@
 export const manifest = {
     id: 'ext.ai-dev',
     name: 'AI Dev',
+    icon: 'grid:sparkles',
     version: '0.16.0',
     description: 'Private Codex presence, workspace review, and development inside Grid',
     dataLifecycle: true,

@@ -1342,3 +1342,208 @@ test('reset clears layout overrides held by pending reload descriptors', (t) => 
     assert.equal(widget.groupLeadId, null);
     assert.deepEqual(widget.params, { note: 'keep' });
 });
+
+test('auto-hide is reversible presentation for buttons, with edge, focus and drag protection', (t) => {
+    const previousWindow = globalThis.window;
+    globalThis.window = { innerWidth: 800, innerHeight: 600 };
+    t.after(() => { globalThis.window = previousWindow; });
+    const harness = createHarness(t);
+    const manager = initManager(harness);
+    const circle = manager.create({ id: 'auto-circle', chrome: 'bare', cornerSnapping: true, width: 48 });
+    const panel = manager.create({ id: 'auto-panel', title: 'Panel' });
+    circle.el.getBoundingClientRect = () => ({ left: 700, right: 748, top: 250, bottom: 298, width: 48, height: 48 });
+    const before = manager.captureState();
+    const writes = harness.storageWrites.length;
+    const auto = manager.buttonAutoHide;
+    assert.equal(auto.enabled, false);
+    auto.setEnabled(true);
+    auto.revealed.clear();
+    auto.refresh(false);
+    assert.equal(circle.el.dataset.autoHideEdge, 'right');
+    assert.equal(circle.el.classList.contains('grid-button-tucked'), true);
+    assert.equal(panel.el.classList.contains('grid-button-auto-hide'), false);
+    assert.deepEqual(manager.captureState(), before);
+    assert.equal(harness.storageWrites.length, writes);
+    auto.pressed = true;
+    auto.pointer = { x: 799, y: 275 };
+    auto.refresh(false);
+    assert.equal(circle.el.classList.contains('grid-button-tucked'), true, 'unrelated pressed drags do not reveal');
+    auto.pressed = false;
+    auto.pointer = { x: 799, y: 275 };
+    auto.refresh(false);
+    assert.equal(circle.el.classList.contains('grid-button-tucked'), false);
+    auto.pointer = { x: 725, y: 275 };
+    auto.refresh(false);
+    assert.equal(circle.el.classList.contains('grid-button-tucked'), false, 'journey from edge to button stays usable');
+    auto.pointer = null;
+    harness.document.activeElement = circle.el;
+    auto.refresh(false);
+    assert.equal(circle.el.classList.contains('grid-button-tucked'), false);
+    harness.document.activeElement = null;
+    manager._dragState = { widget: circle };
+    auto.refresh(false);
+    assert.equal(circle.el.classList.contains('grid-button-tucked'), false);
+    manager._dragState = null;
+    auto.revealed.clear();
+    auto.refresh(false);
+    assert.equal(circle.el.classList.contains('grid-button-tucked'), true);
+    auto.coarse = { matches: true };
+    auto.refresh(false);
+    assert.equal(circle.el.classList.contains('grid-button-tucked'), false, 'touch fallback remains visible');
+    auto.coarse = null;
+    auto.setEnabled(false);
+    assert.equal(circle.el.classList.contains('grid-button-tucked'), false);
+    assert.equal(circle.el.classList.contains('grid-button-auto-hide'), false);
+});
+
+test('auto-hide toggles immediately and reveals from the tucked button footprint', (t) => {
+    const previousWindow = globalThis.window;
+    globalThis.window = { innerWidth: 800, innerHeight: 600 };
+    t.after(() => { globalThis.window = previousWindow; });
+    const harness = createHarness(t);
+    const manager = initManager(harness);
+    const circle = manager.create({ id: 'slot-circle', chrome: 'bare', cornerSnapping: true, width: 48 });
+    circle.el.getBoundingClientRect = () => ({ left: 700, right: 748, top: 250, bottom: 298, width: 48, height: 48 });
+    const auto = manager.buttonAutoHide;
+    for (let cycle = 0; cycle < 3; cycle++) {
+        auto.pointer = { x: 400, y: 300 };
+        auto.setEnabled(true);
+        assert.equal(circle.el.classList.contains('grid-button-tucked'), true);
+        auto.pointer = { x: 725, y: 275 };
+        auto.refresh();
+        assert.equal(circle.el.classList.contains('grid-button-tucked'), false, 'the original footprint reveals without touching the screen edge');
+        auto.setEnabled(false);
+        assert.equal(circle.el.classList.contains('grid-button-auto-hide'), false);
+        assert.equal(circle.el.classList.contains('grid-button-tucked'), false);
+        assert.equal(auto.timers.size, 0);
+    }
+});
+
+test('auto-hide writes CSS custom properties for each edge and refreshes them on resize', (t) => {
+    const previousWindow = globalThis.window;
+    globalThis.window = { innerWidth: 800, innerHeight: 600 };
+    t.after(() => { globalThis.window = previousWindow; });
+    const manager = initManager(createHarness(t));
+    const cases = [
+        ['left', 16, 250, '-76px', '0px'],
+        ['right', 736, 250, '76px', '0px'],
+        ['top', 375, 16, '0px', '-76px'],
+        ['bottom', 375, 536, '0px', '76px']
+    ];
+    const widgets = cases.map(([edge, left, top]) => {
+        const widget = manager.create({ id: `css-${edge}`, chrome: 'bare', cornerSnapping: true, width: 48 });
+        widget.el.getBoundingClientRect = () => ({ left, right: left + 48, top, bottom: top + 48, width: 48, height: 48 });
+        // Browser custom properties live in the CSS declaration, independently
+        // of JavaScript expando properties on the style object.
+        const declarations = new Map();
+        widget.el.style.setProperty = (key, value) => declarations.set(key, value);
+        widget.el.style.getPropertyValue = key => declarations.get(key) || '';
+        return widget;
+    });
+    manager.buttonAutoHide.setEnabled(true);
+    widgets.forEach((widget, index) => {
+        assert.equal(widget.el.style.getPropertyValue('--button-hide-x'), cases[index][3]);
+        assert.equal(widget.el.style.getPropertyValue('--button-hide-y'), cases[index][4]);
+    });
+    globalThis.window.innerWidth = 900;
+    manager.buttonAutoHide.refresh(false);
+    assert.equal(widgets[1].el.style.getPropertyValue('--button-hide-x'), '176px');
+});
+
+test('auto-hide delay starts on leaving each edge and unrelated mouse motion cannot postpone it', (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const previousWindow = globalThis.window;
+    globalThis.window = { innerWidth: 800, innerHeight: 600 };
+    t.after(() => { globalThis.window = previousWindow; });
+    const harness = createHarness(t);
+    const manager = initManager(harness);
+    const right = manager.create({ id: 'right-circle', chrome: 'bare', cornerSnapping: true, width: 48 });
+    const left = manager.create({ id: 'left-circle', chrome: 'bare', cornerSnapping: true, width: 48 });
+    right.el.getBoundingClientRect = () => ({ left: 700, right: 748, top: 250, bottom: 298, width: 48, height: 48 });
+    left.el.getBoundingClientRect = () => ({ left: 20, right: 68, top: 250, bottom: 298, width: 48, height: 48 });
+    const auto = manager.buttonAutoHide;
+    auto.pointer = { x: 725, y: 275 };
+    auto.setEnabled(true);
+    t.mock.timers.tick(1500);
+    assert.equal(right.el.classList.contains('grid-button-tucked'), false, 'hover stays revealed');
+    auto.pointer = { x: 400, y: 300 }; auto.refresh();
+    t.mock.timers.tick(500);
+    auto.pointer = { x: 410, y: 310 }; auto.refresh();
+    t.mock.timers.tick(300);
+    auto.pointer = { x: 40, y: 275 }; auto.refresh();
+    t.mock.timers.tick(100);
+    assert.equal(right.el.classList.contains('grid-button-tucked'), true, 'right edge hides on time even while left is hovered');
+    assert.equal(left.el.classList.contains('grid-button-tucked'), false);
+    auto.pointer = { x: 785, y: 275 }; auto.refresh();
+    assert.equal(right.el.classList.contains('grid-button-tucked'), false, 'corridor between button and edge reveals');
+    auto.pointer = { x: 400, y: 300 }; auto.refresh();
+    t.mock.timers.tick(800);
+    auto.pointer = { x: 725, y: 275 }; auto.refresh();
+    t.mock.timers.tick(200);
+    assert.equal(right.el.classList.contains('grid-button-tucked'), false, 'returning cancels the pending hide');
+    manager.destroy();
+    assert.equal(auto.timers.size, 0);
+});
+
+test('auto-hide loads preferences, respects a newer toggle and removes pending resources on unload', async (t) => {
+    const harness = createHarness(t);
+    let resolveSettings;
+    const get = harness.grid.modules.get;
+    harness.grid.modules.get = (id) => id === 'core.storage'
+        ? { api: { ...get(id).api, getUserSettings: () => new Promise((resolve) => { resolveSettings = resolve; }) } }
+        : get(id);
+    const manager = initManager(harness);
+    const auto = manager.buttonAutoHide;
+    harness.grid.modules.emit('settings:changed', { key: 'autoHideButtons', value: true });
+    resolveSettings({ autoHideButtons: false });
+    await Promise.resolve();
+    assert.equal(auto.enabled, true, 'late storage read cannot override the toggle');
+    const layer = auto.layer;
+    manager.destroy();
+    assert.equal(layer.parentNode, null);
+    assert.equal(auto.destroyed, true);
+    assert.equal(auto.disposers.length, 0);
+    const replacement = initManager(harness);
+    resolveSettings({ autoHideButtons: true });
+    await Promise.resolve();
+    assert.equal(replacement.buttonAutoHide.enabled, true);
+    assert.equal(harness.document.body.children.filter((el) => el.className === 'grid-button-edges').length, 1);
+});
+
+
+test('auto-hide corner controls reveal from either adjoining edge without exposing other rails', (t) => {
+    const previousWindow = globalThis.window;
+    globalThis.window = { innerWidth: 800, innerHeight: 600 };
+    t.after(() => { globalThis.window = previousWindow; });
+    const harness = createHarness(t);
+    const manager = initManager(harness);
+    const make = (id, left, top) => {
+        const widget = manager.create({ id, chrome: 'bare', cornerSnapping: true, width: 48 });
+        widget.el.getBoundingClientRect = () => ({ left, top, right: left + 48, bottom: top + 48, width: 48, height: 48 });
+        return widget;
+    };
+    const corners = [make('tl', 20, 20), make('tr', 732, 20), make('bl', 20, 532), make('br', 732, 532)];
+    const rails = [make('left', 20, 250), make('right', 732, 250), make('top', 376, 20), make('bottom', 376, 532)];
+    const auto = manager.buttonAutoHide;
+    const cases = [
+        [{ x: 400, y: 599 }, [2, 3], 3],
+        [{ x: 400, y: 1 }, [0, 1], 2],
+        [{ x: 1, y: 300 }, [0, 2], 0],
+        [{ x: 799, y: 300 }, [1, 3], 1]
+    ];
+    for (const [pointer, visibleCorners, visibleRail] of cases) {
+        auto.pointer = null;
+        auto.setEnabled(true);
+        auto.pointer = pointer;
+        auto.refresh(false);
+        corners.forEach((widget, index) => assert.equal(widget.el.classList.contains('grid-button-tucked'), !visibleCorners.includes(index), widget.id));
+        rails.forEach((widget, index) => assert.equal(widget.el.classList.contains('grid-button-tucked'), index !== visibleRail, widget.id));
+    }
+    auto.pointer = null;
+    auto.setEnabled(true);
+    harness.document.activeElement = auto.targets.get('bottom');
+    auto.refresh(false);
+    assert.equal(corners[2].el.classList.contains('grid-button-tucked'), false);
+    assert.equal(corners[3].el.classList.contains('grid-button-tucked'), false);
+    manager.destroy();
+});

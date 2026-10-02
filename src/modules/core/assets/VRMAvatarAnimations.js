@@ -2,6 +2,9 @@ import * as THREE from 'three';
 
 export const VRM_AVATAR_CLIPS = Object.freeze({
     idle: 'Grid Avatar / Idle',
+    walk: 'Grid Avatar / Walk',
+    run: 'Grid Avatar / Run',
+    jump: 'Grid Avatar / Jump',
     thinking: 'Grid Avatar / Thinking',
     wave: 'Grid Avatar / Wave'
 });
@@ -61,15 +64,23 @@ export function createVRMAvatarAnimations(vrm) {
     const autoUpdate = humanoid.autoUpdateHumanBones;
     const quaternion = new THREE.Quaternion();
     const euler = new THREE.Euler();
-    const rotation = (x, y, z) => quaternion.setFromEuler(euler.set(x, y, z)).toArray();
+    // rotateVRM0 turns the scene, but normalized bone coordinates retain
+    // VRM 0's opposite X/Z basis. Conjugate authored VRM 1 rotations by Y=pi
+    // before transferring them to raw bones (including arm lowering/stride).
+    const legacy = vrm.meta?.metaVersion === '0';
+    const rotation = (x, y, z) => {
+        quaternion.setFromEuler(euler.set(x, y, z));
+        if (legacy) { quaternion.x *= -1; quaternion.z *= -1; }
+        return quaternion.toArray();
+    };
     const nodes = BONES.map(name => [name, humanoid.getRawBoneNode(name)]).filter(([, node]) => node);
     const clips = [];
     try {
         humanoid.autoUpdateHumanBones = true;
-        for (const [mode, duration] of [['idle', 8], ['thinking', 6], ['wave', 3]]) {
+        for (const [mode, duration] of [['idle', 8], ['thinking', 6], ['wave', 3], ['walk', 1], ['run', 0.65], ['jump', 1]]) {
             const times = [];
             const values = new Map(nodes.map(([name]) => [name, []]));
-            const steps = duration * 8;
+            const steps = Math.ceil(duration * 8);
             for (let i = 0; i <= steps; i++) {
                 const t = i / steps;
                 const breath = Math.sin(t * Math.PI * 4);
@@ -102,6 +113,22 @@ export function createVRMAvatarAnimations(vrm) {
                     rightLowerLeg: { rotation: rotation(0.11, 0, 0) },
                     rightFoot: { rotation: rotation(-0.055, 0.015, 0) }
                 });
+                if (mode === 'walk' || mode === 'run' || mode === 'jump') {
+                    const jumping = mode === 'jump';
+                    const stride = jumping ? 0 : Math.sin(t * Math.PI * 2);
+                    const amplitude = mode === 'run' ? 0.85 : 0.45;
+                    humanoid.setNormalizedPose({
+                        hips: { rotation: rotation(jumping ? -0.12 : mode === 'run' ? 0.12 : 0, 0, 0) },
+                        leftUpperLeg: { rotation: rotation(jumping ? -0.45 : stride * amplitude, 0, 0) },
+                        rightUpperLeg: { rotation: rotation(jumping ? -0.35 : -stride * amplitude, 0, 0) },
+                        leftLowerLeg: { rotation: rotation(jumping ? 0.8 : Math.max(0, -stride) * amplitude * 1.5, 0, 0) },
+                        rightLowerLeg: { rotation: rotation(jumping ? 0.7 : Math.max(0, stride) * amplitude * 1.5, 0, 0) },
+                        leftFoot: { rotation: rotation(0, 0, 0) },
+                        rightFoot: { rotation: rotation(0, 0, 0) },
+                        leftUpperArm: { rotation: rotation(jumping ? -0.4 : -stride * amplitude * 0.6, 0, -1.34) },
+                        rightUpperArm: { rotation: rotation(jumping ? -0.4 : stride * amplitude * 0.6, 0, 1.34) }
+                    });
+                }
                 if (thinking) poseThinkingArm(humanoid, t * Math.PI * 2);
                 humanoid.update();
                 times.push(t * duration);
@@ -111,9 +138,12 @@ export function createVRMAvatarAnimations(vrm) {
                 `${node.uuid}.quaternion`, times, values.get(name)
             ));
             const blink = vrm.expressionManager?.getExpressionTrackName('blink');
+            // Short locomotion loops must close the second blink before
+            // their final key, keeping expression times ordered and in range.
+            const blinkDuration = Math.min(0.2, duration * 0.24);
             if (blink) tracks.push(new THREE.NumberKeyframeTrack(blink,
-                [0, duration * 0.28, duration * 0.28 + 0.08, duration * 0.28 + 0.2,
-                    duration * 0.74, duration * 0.74 + 0.08, duration * 0.74 + 0.2, duration],
+                [0, duration * 0.28, duration * 0.28 + blinkDuration * 0.4, duration * 0.28 + blinkDuration,
+                    duration * 0.74, duration * 0.74 + blinkDuration * 0.4, duration * 0.74 + blinkDuration, duration],
                 [0, 0, 1, 0, 0, 1, 0, 0]));
             const happy = vrm.expressionManager?.getExpressionTrackName('happy');
             if (happy) tracks.push(new THREE.NumberKeyframeTrack(happy,

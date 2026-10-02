@@ -1,0 +1,351 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import * as THREE from 'three';
+import { normalizeAvatarModel, playerAvatarMotion } from '../shared/avatar-model.js';
+import { validateAvatarBlob, acquireAvatarModel } from '../src/modules/core/presence/AvatarModel.js';
+import { AssetManager } from '../src/modules/core/assets/AssetManager.js';
+import { AvatarEntity } from '../src/modules/core/presence/entities/AvatarEntity.js';
+import { makeMinimalVRMBlob } from './helpers/vrm-fixture.mjs';
+
+async function selection(blob) {
+    const bytes = new Uint8Array(await crypto.subtle.digest('SHA-256', await blob.arrayBuffer()));
+    return { kind: 'vrm', hash: [...bytes].map(v => v.toString(16).padStart(2, '0')).join(''), size: blob.size, height: 1.8 };
+}
+async function mutateBlob(mutator) {
+    const source = await makeMinimalVRMBlob().arrayBuffer();
+    const sourceView = new DataView(source);
+    const doc = JSON.parse(new TextDecoder().decode(new Uint8Array(source, 20, sourceView.getUint32(12, true))));
+    const bin = source.slice(20 + sourceView.getUint32(12, true));
+    mutator(doc, new DataView(bin, 8));
+    const json = new TextEncoder().encode(JSON.stringify(doc));
+    const length = (json.length + 3) & ~3;
+    const bytes = new ArrayBuffer(20 + length + bin.byteLength), view = new DataView(bytes);
+    view.setUint32(0, 0x46546c67, true); view.setUint32(4, 2, true); view.setUint32(8, bytes.byteLength, true);
+    view.setUint32(12, length, true); view.setUint32(16, 0x4e4f534a, true);
+    new Uint8Array(bytes, 20, length).fill(32); new Uint8Array(bytes, 20, json.length).set(json);
+    new Uint8Array(bytes, 20 + length).set(new Uint8Array(bin));
+    return new Blob([bytes]);
+}
+
+test('metadata is bounded and disc reset clears the selected hash', () => {
+    assert.equal(normalizeAvatarModel({ kind: 'vrm', hash: 'https://evil' }).kind, 'disc');
+    assert.equal(normalizeAvatarModel({ kind: 'vrm', hash: 'a'.repeat(64), size: 40e6 }).kind, 'disc');
+    assert.deepEqual(normalizeAvatarModel({ kind: 'disc', hash: 'a'.repeat(64), height: 90 }), { kind: 'disc', height: 2.4, animate: true });
+});
+test('motion reflects actual grounded movement, sprint speed, airborne and flight state', () => {
+    const scene = { walkMode: true, walkGrounded: true, moveSpeed: 6, velocity: new THREE.Vector3() };
+    assert.equal(playerAvatarMotion(scene), 'idle');
+    scene.velocity.x = 6; assert.equal(playerAvatarMotion(scene), 'walk');
+    scene.velocity.x = 15; assert.equal(playerAvatarMotion(scene), 'run');
+    scene.walkGrounded = false; assert.equal(playerAvatarMotion(scene), 'jump');
+    scene.walkMode = false; assert.equal(playerAvatarMotion(scene), 'fly');
+    scene.viewMode = 'flatland'; assert.equal(playerAvatarMotion(scene), 'run');
+});
+test('avatar validator rejects external fetches, compressed expansion, excessive geometry and cyclic rigs before loading', async () => {
+    await validateAvatarBlob(makeMinimalVRMBlob());
+    for (const mutate of [d => { d.buffers[0].uri = 'https://example.com/private'; },
+        d => { d.extensionsUsed.push('KHR_draco_mesh_compression'); },
+        d => { d.accessors[0].count = 3_000_000; },
+        d => { d.nodes[0].children = [0]; },
+        d => { d.images = [{ uri: 'file:///secret' }]; }]) {
+        await assert.rejects(validateAvatarBlob(await mutateBlob(mutate)));
+    }
+    await assert.rejects(validateAvatarBlob(new Blob(['bad'])));
+});
+test('real VRM controller blends movement clips and leases release independently and idempotently', async () => {
+    globalThis.ProgressEvent ||= class { constructor(type, options) { this.type = type; Object.assign(this, options); } };
+    globalThis.window ||= { innerWidth: 1000, innerHeight: 700 };
+    const assets = new AssetManager({ modules: { get: () => null } });
+    const blob = makeMinimalVRMBlob(), meta = await selection(blob);
+    const grid = { modules: { get: id => id === 'core.assets' ? { api: { acquireModelAsset: (...args) => assets.acquireModelAsset(...args) } } : { api: { ensureBlob: async () => blob } } } };
+    for (let i = 0; i < 3; i++) {
+        const lease = await acquireAvatarModel(grid, meta);
+        for (const state of ['idle', 'walk', 'run', 'jump', 'idle']) for (let frame = 0; frame < 20; frame++) lease.update(0.016, state);
+        assert.ok(lease.group.children[0].animations.some(clip => clip.name === 'Grid Avatar / Run'));
+        lease.release(); lease.release();
+        assert.equal(lease.group.parent, null);
+    }
+    await assert.rejects(acquireAvatarModel(grid, { ...meta, hash: 'b'.repeat(64) }), /hash mismatch/);
+    assets.destroy();
+});
+test('avatar unload and selection races discard stale async model resources', async () => {
+    let resolveLoad, releases = 0;
+    const blob = makeMinimalVRMBlob(), meta = await selection(blob);
+    const model = new THREE.Group(); model.add(new THREE.Mesh(new THREE.BoxGeometry(1, 1, 1), new THREE.MeshBasicMaterial()));
+    // Runtime-less result must release rather than silently replacing the disc.
+    const entity = Object.create(AvatarEntity.prototype);
+    Object.assign(entity, { data: {}, mesh: new THREE.Group(), discGroup: new THREE.Group(), setNameLabel() {},
+        grid: { modules: { get: id => id === 'core.files' ? { api: { ensureBlob: () => new Promise(resolve => { resolveLoad = resolve; }) } } : { api: { acquireModelAsset: async () => ({ model, release() { releases++; } }) } } } } });
+    entity.setAvatarModel(meta);
+    entity.setAvatarModel({ kind: 'disc' });
+    resolveLoad(blob);
+    await new Promise(resolve => setTimeout(resolve, 30));
+    assert.equal(releases, 1); assert.equal(entity._avatarLease, null); assert.equal(entity.discGroup.visible, true);
+});
+
+test('legacy VRM 0.x imports use the same independent controller path', async () => {
+    const blob = await mutateBlob(doc => {
+        const modern = doc.extensions.VRMC_vrm;
+        delete doc.extensions.VRMC_vrm;
+        doc.extensionsUsed = doc.extensionsUsed.map(name => name === 'VRMC_vrm' ? 'VRM' : name);
+        doc.extensions.VRM = { specVersion: '0.0', exporterVersion: 'Grid QA',
+            meta: { title: 'Legacy test avatar', author: 'Grid', allowedUserName: 'Everyone', violentUssageName: 'Disallow', sexualUssageName: 'Disallow', commercialUssageName: 'Disallow', licenseName: 'CC0' },
+            humanoid: { humanBones: Object.entries(modern.humanoid.humanBones).map(([bone, info]) => ({ bone, node: info.node, useDefaultValues: true })) } };
+    });
+    const assets = new AssetManager({ modules: { get: () => null } });
+    const grid = { modules: { get: () => ({ api: { acquireModelAsset: (...args) => assets.acquireModelAsset(...args) } }) } };
+    const lease = await acquireAvatarModel(grid, await selection(blob), blob);
+    lease.update(0.1, 'walk'); lease.release(); assets.destroy();
+});
+
+test('presence adopts replacement avatars by stable id after entity reconciliation', async () => {
+    const { PresenceManager } = await import('../src/modules/core/presence/PresenceManager.js');
+    let updates = 0;
+    const replacement = { id: 'avatar-local-self', setPresence() { updates++; } };
+    const registry = new Map([[replacement.id, replacement]]);
+    const manager = new PresenceManager({ modules: { get: id => id === 'core.entities' ? { api: { get: id => registry.get(id) } } : null } });
+    manager.localPresence = { publicKey: 'local' };
+    manager.selfAvatar = { id: replacement.id, _avatarDestroyed: true };
+    manager.update();
+    assert.equal(manager.selfAvatar, replacement);
+    assert.equal(updates, 2); // appearance adoption plus current motion
+});
+
+
+test('texture budgets accept detailed avatars with headroom and reject count, dimensions and decoded expansion', async () => {
+    async function textured(count, width, height) {
+        return mutateBlob((doc, data) => {
+            data.setUint32(0, 0x89504e47); data.setUint32(12, 0x49484452);
+            data.setUint32(16, width); data.setUint32(20, height);
+            const bufferView = doc.bufferViews.length;
+            doc.bufferViews.push({ buffer: 0, byteOffset: 0, byteLength: 24 });
+            doc.images = Array.from({ length: count }, () => ({ bufferView, mimeType: 'image/png' }));
+            doc.textures = Array.from({ length: count }, (_, source) => ({ source }));
+        });
+    }
+    await validateAvatarBlob(await textured(35, 1024, 1280)); // comparable to Aster decoded footprint
+    await validateAvatarBlob(await textured(64, 1024, 1024)); // upper boundary
+    await assert.rejects(validateAvatarBlob(await textured(65, 8, 8)), /textures budget/);
+    await assert.rejects(validateAvatarBlob(await textured(17, 2048, 2048)), /texture budget/);
+    await assert.rejects(validateAvatarBlob(await textured(1, 8192, 8)), /texture budget/);
+});
+
+
+test('VRM 0 and 1 locomotion lower both arms in their opposite normalized bases', async () => {
+    const { createVRMAvatarAnimations, VRM_AVATAR_CLIPS } = await import('../src/modules/core/assets/VRMAvatarAnimations.js');
+    const clipsFor = legacy => {
+        const bones = new Map(['leftUpperArm', 'leftLowerArm', 'leftHand', 'rightUpperArm'].map(name => [name, new THREE.Object3D()]));
+        const humanoid = {
+            getNormalizedPose: () => ({}), getRawPose: () => ({}), setRawPose() {}, update() {},
+            getRawBoneNode: name => bones.get(name),
+            getNormalizedBoneNode: name => bones.get(name),
+            setNormalizedPose(pose) { for (const [name, value] of Object.entries(pose)) bones.get(name)?.quaternion.fromArray(value.rotation); }
+        };
+        return { bones, clips: createVRMAvatarAnimations({ humanoid, scene: new THREE.Group(), meta: { metaVersion: legacy ? '0' : '1' } }) };
+    };
+    for (const legacy of [false, true]) {
+        const { bones, clips } = clipsFor(legacy);
+        for (const mode of ['idle', 'walk', 'run', 'jump']) {
+            const clip = clips.find(clip => clip.name === VRM_AVATAR_CLIPS[mode]);
+            for (const side of ['left', 'right']) {
+                const track = clip.tracks.find(track => track.name === bones.get(side + 'UpperArm').uuid + '.quaternion');
+                const q = new THREE.Quaternion().fromArray(track.values);
+                const restDirection = (side === 'left' ? 1 : -1) * (legacy ? -1 : 1);
+                const arm = new THREE.Vector3(restDirection, 0, 0).applyQuaternion(q);
+                assert.ok(arm.y < -0.85, `${legacy ? 'VRM0' : 'VRM1'} ${mode} ${side} arm points down`);
+            }
+        }
+    }
+});
+
+test('local fade preserves authored materials, remote leases and hidden VRM updates', async () => {
+    const assets = new AssetManager({ modules: { get: () => null } });
+    const blob = makeMinimalVRMBlob(), meta = await selection(blob);
+    const grid = { modules: { get: () => ({ api: { acquireModelAsset: (...args) => assets.acquireModelAsset(...args) } }) } };
+    const local = await acquireAvatarModel(grid, meta, blob);
+    const remote = await acquireAvatarModel(grid, meta, blob);
+    const materials = lease => {
+        const result = new Set();
+        lease.group.traverse(object => { for (const m of Array.isArray(object.material) ? object.material : [object.material]) if (m) result.add(m); });
+        return [...result];
+    };
+    const authored = materials(local).map(m => ({ m, opacity: m.opacity, transparent: m.transparent, depthWrite: m.depthWrite }));
+    assert.ok(authored.length);
+    local.setOpacity(0.5);
+    for (const { m, opacity, transparent, depthWrite } of authored) {
+        assert.equal(m.opacity, opacity); assert.equal(m.transparent, transparent); assert.equal(m.depthWrite, depthWrite);
+        const shader = { uniforms: {}, fragmentShader: 'void main() { gl_FragColor = vec4(1.0); }' };
+        m.onBeforeCompile(shader);
+        assert.equal(shader.uniforms.gridAvatarOpacity.value, 0.5);
+        assert.match(shader.fragmentShader, /gl_FragCoord.xy/);
+        assert.match(shader.fragmentShader, /discard/);
+    }
+    assert.ok(materials(remote).every(m => m.opacity === 1 && m.transparent === false));
+    local.setOpacity(0);
+    assert.equal(local.group.visible, false);
+    const runtime = local.group.children[0][Symbol.for('grid.modelAsset.runtime')];
+    const update = runtime.update;
+    let ticks = 0;
+    const rig = new THREE.Group(); rig.add(local.group); rig.position.set(7, 3, 9);
+    runtime.update = delta => {
+        ticks++;
+        assert.deepEqual(local.group.getWorldPosition(new THREE.Vector3()).toArray(), [7, 3, 9], 'runtime sees the current body rig world transform');
+        return update.call(runtime, delta);
+    };
+    local.update(0.016, 'walk');
+    assert.equal(ticks, 1, 'hidden avatars continue their existing VRM simulation');
+    runtime.update = update;
+    assert.equal(local.group.visible, false);
+    local.setOpacity(1);
+    assert.equal(local.group.visible, true);
+    for (const { m, opacity, transparent, depthWrite } of authored) {
+        assert.equal(m.opacity, opacity); assert.equal(m.transparent, transparent); assert.equal(m.depthWrite, depthWrite);
+    }
+    local.release(); remote.release(); assets.destroy();
+});
+
+test('first-person VRM handoffs keep one local entity and model lease until a real selection change', async () => {
+    const { PresenceManager } = await import('../src/modules/core/presence/PresenceManager.js');
+    let mode = 'third', opacity = 1, spawned = 0, removed = 0;
+    const entity = { id: 'avatar-local-self', mesh: new THREE.Group(), setPresence() {}, setLocalAvatarOpacity(value) { this.opacity = value; } };
+    const entities = { api: { spawn: async () => { spawned++; return entity; }, get: () => entity, remove: () => { removed++; } } };
+    const scene = { api: { getCameraMode: () => mode, getLocalAvatarOpacity: () => opacity, getPlayerPose: () => ({ position: { x: 0, y: 0, z: 0 }, rotation: { y: 0 } }) } };
+    const manager = new PresenceManager({ modules: { get: id => id === 'core.scene' ? scene : id === 'core.entities' ? entities : null } });
+    manager.localPresence = { publicKey: 'local', avatarModel: { kind: 'vrm' } };
+    await manager._ensureSelfAvatar();
+    for (let cycle = 0; cycle < 3; cycle++) {
+        for (const alpha of [1, 0.5, 0]) { opacity = alpha; manager.update(); assert.equal(entity.opacity, alpha); }
+        mode = 'first'; manager._syncSelfAvatarVisibility(); manager.update();
+        assert.equal(manager.selfAvatar, entity);
+        mode = 'third'; opacity = 0.5; manager._syncSelfAvatarVisibility(); manager.update();
+        assert.equal(manager.selfAvatar, entity);
+    }
+    assert.equal(spawned, 1); assert.equal(removed, 0);
+    mode = 'first'; manager.localPresence.avatarModel = { kind: 'disc' }; manager._syncSelfAvatarVisibility();
+    assert.equal(manager.selfAvatar, null); assert.equal(removed, 1);
+});
+
+test('viewer-local opacity cannot hide a remote avatar', () => {
+    const local = Object.create(AvatarEntity.prototype), remote = Object.create(AvatarEntity.prototype);
+    for (const [entity, localUser] of [[local, true], [remote, false]]) {
+        Object.assign(entity, { data: { localUser }, mesh: new THREE.Group(), _avatarLease: { setOpacity(value) { this.opacity = value; } } });
+        entity.setLocalAvatarOpacity(0);
+    }
+    assert.equal(local.mesh.visible, false); assert.equal(local._avatarLease.opacity, 0);
+    assert.equal(remote.mesh.visible, true); assert.equal(remote._avatarLease.opacity, undefined);
+});
+
+test('remote presence ticks and layer refreshes cannot reveal paused avatars', async () => {
+    const { PresenceManager } = await import('../src/modules/core/presence/PresenceManager.js');
+    const manager = new PresenceManager({ modules: { get: () => null } });
+    const entity = { mesh: new THREE.Group(), setPresence(value) { this.latest = value; } };
+    manager.avatarEntities.set('peer', entity);
+    manager.remotePresences.set('peer', { publicKey: 'peer' });
+    manager._isColocated = () => true;
+    manager._paused = true; entity.mesh.visible = false;
+    manager._updateAvatar('peer', { publicKey: 'peer', name: 'Updated while paused' });
+    assert.equal(entity.mesh.visible, false, 'a network tick must not undo disable');
+    assert.equal(entity.latest.name, 'Updated while paused', 'presence metadata still stays current');
+    manager._refreshAvatarVisibility();
+    assert.equal(entity.mesh.visible, false, 'a layer event must not undo disable');
+    manager._paused = false; manager._refreshAvatarVisibility();
+    assert.equal(entity.mesh.visible, true, 'enable can restore colocated avatars');
+});
+
+for (const local of [true, false]) test(`pending ${local ? 'local' : 'remote'} avatar spawn stays hidden and releases its model when presence is disabled`, async () => {
+    const { PresenceManager } = await import('../src/modules/core/presence/PresenceManager.js');
+    let complete;
+    const entity = { id: local ? 'avatar-local-self' : 'avatar-peer', mesh: new THREE.Group(), pauseAvatarModel(value) { this.paused = value; } };
+    const entities = { api: { spawn: () => new Promise(resolve => { complete = resolve; }) } };
+    const scene = { api: { getCameraMode: () => 'third' } };
+    const manager = new PresenceManager({ modules: { get: id => id === 'core.entities' ? entities : id === 'core.scene' ? scene : null } });
+    manager.localPresence = { publicKey: 'local', avatarModel: { kind: 'vrm' } };
+    manager._isColocated = () => true;
+    const pending = local ? manager._ensureSelfAvatar() : manager._spawnAvatar({ publicKey: 'peer' });
+    manager._paused = true;
+    complete(entity); await pending;
+    assert.equal(entity.mesh.visible, false, 'a spawn finishing after disable must not become visible');
+    assert.equal(entity.paused, true, 'VRM resources must be paused too');
+    assert.equal(local ? manager.selfAvatar : manager.avatarEntities.get('peer'), entity, 'enable retains a tracked instance to resume');
+});
+
+test('remote spawn completing after unload is removed instead of leaving a ghost avatar', async () => {
+    const { PresenceManager } = await import('../src/modules/core/presence/PresenceManager.js');
+    let complete, removed;
+    const entity = { id: 'avatar-peer', mesh: new THREE.Group() };
+    const entities = { api: { spawn: () => new Promise(resolve => { complete = resolve; }), get: () => entity, remove: id => { removed = id; } } };
+    const manager = new PresenceManager({ modules: { get: id => id === 'core.entities' ? entities : null } });
+    manager._isColocated = () => true;
+    const pending = manager._spawnAvatar({ publicKey: 'peer' });
+    manager.destroy(); complete(entity); await pending;
+    assert.equal(removed, entity.id);
+    assert.equal(manager.avatarEntities.size, 0);
+});
+
+test('run animation completes its cycle with matching boundary bone poses', async () => {
+    const assets = new AssetManager({ modules: { get: () => null } });
+    const blob = makeMinimalVRMBlob();
+    const grid = { modules: { get: () => ({ api: { acquireModelAsset: (...args) => assets.acquireModelAsset(...args) } }) } };
+    const lease = await acquireAvatarModel(grid, await selection(blob), blob);
+    try {
+        const run = lease.group.children[0].animations.find(clip => clip.name === 'Grid Avatar / Run');
+        for (const track of run.tracks.filter(track => track.name.endsWith('.quaternion'))) {
+            assert.ok(Math.abs(track.times.at(-1) - run.duration) < 1e-7, 'last bone sample reaches the end of the clip');
+            const first = new THREE.Quaternion().fromArray(track.values);
+            const last = new THREE.Quaternion().fromArray(track.values, track.values.length - 4);
+            assert.ok(1 - Math.abs(first.dot(last)) < 1e-7, 'loop boundary preserves the same bone pose');
+        }
+    } finally { lease.release(); assets.destroy(); }
+});
+
+test('short locomotion clips keep expression keys sorted and inside their duration', async () => {
+    const assets = new AssetManager({ modules: { get: () => null } });
+    const blob = makeMinimalVRMBlob();
+    const grid = { modules: { get: () => ({ api: { acquireModelAsset: (...args) => assets.acquireModelAsset(...args) } }) } };
+    const lease = await acquireAvatarModel(grid, await selection(blob), blob);
+    try {
+        for (const clip of lease.group.children[0].animations.filter(clip => clip.name.startsWith('Grid Avatar / '))) {
+            for (const track of clip.tracks) {
+                for (let i = 1; i < track.times.length; i++) {
+                    assert.ok(track.times[i] >= track.times[i - 1], `${clip.name}: expression/bone keys are in time order`);
+                    assert.ok(track.times[i] <= clip.duration + 1e-7, `${clip.name}: no key extends beyond the loop`);
+                }
+            }
+        }
+    } finally { lease.release(); assets.destroy(); }
+});
+
+test('VRM selection hides only disc visuals and retains speaking/gaze through appearance rebuild and fallback', async () => {
+    const assets = new AssetManager({ modules: { get: () => null } });
+    const blob = makeMinimalVRMBlob(), meta = await selection(blob);
+    const grid = { modules: { get: id => id === 'core.assets'
+        ? { api: { acquireModelAsset: (...args) => assets.acquireModelAsset(...args) } }
+        : id === 'core.files' ? { api: { ensureBlob: async () => blob } } : null } };
+    const avatar = new AvatarEntity('vrm-indicators', 'core:avatar', { avatarModel: meta }, grid);
+    avatar.createNameLabel = () => new THREE.Sprite(new THREE.SpriteMaterial());
+    const visibleObjects = () => {
+        const objects = new Set();
+        avatar.mesh.traverseVisible(object => objects.add(object));
+        return objects;
+    };
+    try {
+        await avatar.onCreate();
+        const deadline = performance.now() + 1000;
+        while (avatar._avatarLoading && performance.now() < deadline) await new Promise(resolve => setImmediate(resolve));
+        assert.ok(avatar._avatarLease, avatar._avatarError || 'VRM loads');
+        avatar.setPresence({ speaking: true, audioLevel: 0.7, gaze: { target: { x: 1, y: 0, z: 1 } } });
+        avatar.onUpdate(0.016);
+        for (const rebuild of [false, true]) {
+            if (rebuild) avatar._buildDiscVisuals(new THREE.Color('#6366f1'));
+            const visible = visibleObjects();
+            assert.equal(visible.has(avatar.gazeRay), true, 'gaze has a visible ancestry');
+            assert.ok(avatar.speakingRings.children.some(ring => visible.has(ring) && ring.material.opacity > 0), 'speaking rings render');
+            assert.equal(visible.has(avatar._discVisuals), false, 'procedural disc stays hidden even after appearance rebuild');
+        }
+        avatar.setAvatarModel({ kind: 'disc' });
+        const visible = visibleObjects();
+        assert.equal(visible.has(avatar._discVisuals), true, 'returning to the disc restores its visuals');
+        assert.equal(visible.has(avatar.gazeRay), true);
+        assert.equal(visible.has(avatar.speakingRings.children[0]), true);
+    } finally { avatar.onDestroy(); assets.destroy(); }
+});
