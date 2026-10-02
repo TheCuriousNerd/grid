@@ -2816,7 +2816,8 @@ test('Cyberdeck Walk Mode uses the live scene API and synchronizes every open co
         assert.equal(button.disabled, false);
     }
 
-    const hint = panes[0].querySelector('.cyb-hint');
+    const hint = panes[0].querySelectorAll('.cyb-hint')
+        .find((node) => /Walk Mode adds gravity/i.test(node.textContent));
     assert.ok(panes[0].querySelectorAll('.cyb-label')
         .some((label) => label.textContent === 'Camera & movement'));
     assert.match(hint.textContent, /Walk Mode adds gravity/i);
@@ -2882,8 +2883,8 @@ test('Cyberdeck exposes Flatland beside the spatial camera choices', (t) => {
     assert.deepEqual(labels, ['First Person', 'Third Person', 'Flatland']);
     const flatland = buttons[2];
     assert.equal(flatland.disabled, false);
-    assert.match(pane.querySelector('.cyb-hint').textContent,
-        /Flatland is a north-up orthographic canvas/);
+    assert.ok(pane.querySelectorAll('.cyb-hint').some((node) =>
+        /Flatland is a north-up orthographic canvas/.test(node.textContent)));
     flatland.click();
     assert.deepEqual(harness.getCameraSelectionCalls(), ['flatland']);
 });
