@@ -314,3 +314,38 @@ test('short locomotion clips keep expression keys sorted and inside their durati
         }
     } finally { lease.release(); assets.destroy(); }
 });
+
+test('VRM selection hides only disc visuals and retains speaking/gaze through appearance rebuild and fallback', async () => {
+    const assets = new AssetManager({ modules: { get: () => null } });
+    const blob = makeMinimalVRMBlob(), meta = await selection(blob);
+    const grid = { modules: { get: id => id === 'core.assets'
+        ? { api: { acquireModelAsset: (...args) => assets.acquireModelAsset(...args) } }
+        : id === 'core.files' ? { api: { ensureBlob: async () => blob } } : null } };
+    const avatar = new AvatarEntity('vrm-indicators', 'core:avatar', { avatarModel: meta }, grid);
+    avatar.createNameLabel = () => new THREE.Sprite(new THREE.SpriteMaterial());
+    const visibleObjects = () => {
+        const objects = new Set();
+        avatar.mesh.traverseVisible(object => objects.add(object));
+        return objects;
+    };
+    try {
+        await avatar.onCreate();
+        const deadline = performance.now() + 1000;
+        while (avatar._avatarLoading && performance.now() < deadline) await new Promise(resolve => setImmediate(resolve));
+        assert.ok(avatar._avatarLease, avatar._avatarError || 'VRM loads');
+        avatar.setPresence({ speaking: true, audioLevel: 0.7, gaze: { target: { x: 1, y: 0, z: 1 } } });
+        avatar.onUpdate(0.016);
+        for (const rebuild of [false, true]) {
+            if (rebuild) avatar._buildDiscVisuals(new THREE.Color('#6366f1'));
+            const visible = visibleObjects();
+            assert.equal(visible.has(avatar.gazeRay), true, 'gaze has a visible ancestry');
+            assert.ok(avatar.speakingRings.children.some(ring => visible.has(ring) && ring.material.opacity > 0), 'speaking rings render');
+            assert.equal(visible.has(avatar._discVisuals), false, 'procedural disc stays hidden even after appearance rebuild');
+        }
+        avatar.setAvatarModel({ kind: 'disc' });
+        const visible = visibleObjects();
+        assert.equal(visible.has(avatar._discVisuals), true, 'returning to the disc restores its visuals');
+        assert.equal(visible.has(avatar.gazeRay), true);
+        assert.equal(visible.has(avatar.speakingRings.children[0]), true);
+    } finally { avatar.onDestroy(); assets.destroy(); }
+});

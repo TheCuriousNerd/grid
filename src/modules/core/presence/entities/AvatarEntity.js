@@ -525,6 +525,7 @@ export class AvatarEntity extends Entity {
         this._disposeDiscVisuals();
         this._discVisuals = new THREE.Group();
         this._discVisuals.name = 'avatar-disc-visuals';
+        this._discVisuals.visible = !this._avatarLease;
         this.discGroup.add(this._discVisuals);
 
         // The patterned face is cloned onto the underside after construction.
@@ -947,6 +948,7 @@ export class AvatarEntity extends Entity {
         const generation = this._avatarGeneration = (this._avatarGeneration || 0) + 1;
         this._avatarLease?.release(); this._avatarLease = null;
         this.discGroup.visible = true;
+        if (this._discVisuals) this._discVisuals.visible = true;
         this.setNameLabel(this.data.avatarNameLabel);
         if (selection.kind !== 'vrm' || this._avatarDestroyed || this._avatarPaused) return;
         this._avatarLoading = true;
@@ -959,7 +961,9 @@ export class AvatarEntity extends Entity {
                 if (this._raycastEnabled) object.userData.entityId = this.id;
                 else delete object.userData.entityId;
             });
-            this.discGroup.visible = false;
+            // The shared group also owns speaking rings and the gaze ray.
+            // Only the procedural disc is replaced by the VRM.
+            if (this._discVisuals) this._discVisuals.visible = false;
             this.setNameLabel(this.data.avatarNameLabel);
             this._avatarError = null;
         }).catch(error => {
