@@ -1,3 +1,4 @@
+import { normalizeAvatarModel } from '../../../../shared/avatar-model.js';
 import { PROCEDURAL_SKY_GLSL } from './ProceduralSkyShader.js';
 import * as THREE from 'three';
 import { composeMovementInput } from '../../../core/movementInput.js';
@@ -252,11 +253,28 @@ export function resolveScenePlacementPose(sceneModule, {
     };
 }
 
-export function getFirstPersonCameraHeight(_walkMode = false) {
-    // Camera-mode handoffs share the avatar disc center in both locomotion
-    // modes. Walk Mode's taller capsule is a collision boundary, not an
-    // additional rendered-camera offset.
-    return AVATAR_DISC_CENTER_HEIGHT;
+export function avatarCameraHeightKey(avatarModel) {
+    const model = normalizeAvatarModel(avatarModel);
+    return model.kind === 'vrm' ? `vrm:${model.hash}` : 'disc';
+}
+
+export function normalizeAvatarCameraHeightOffsets(value) {
+    const result = {};
+    for (const [key, height] of Object.entries(value && typeof value === 'object' ? value : {})) {
+        if ((key === 'disc' || /^vrm:[a-f0-9]{64}$/.test(key))
+            && typeof height === 'number' && Number.isFinite(height)) {
+            result[key] = normalizeThirdPersonPositionOffset({ y: height }).y;
+        }
+    }
+    return result;
+}
+
+export function getFirstPersonCameraHeight(_walkMode = false, scene = null) {
+    // VRM handoffs keep the orbit-center height as the eye origin. The
+    // Identity Disk retains its disc-center origin. Neither camera offset
+    // changes the player root or Walk Mode collision capsule.
+    return AVATAR_DISC_CENTER_HEIGHT + (scene?.avatarCameraKey?.startsWith('vrm:')
+        ? Number(scene.thirdPersonPositionOffset?.y) || 0 : 0);
 }
 
 /**
@@ -1717,9 +1735,23 @@ export default {
         const normalizedThirdPersonPosition = normalizeThirdPersonPositionOffset(
             thirdPersonPositionSource
         );
-        this.thirdPersonPositionOffset = normalizeProfileThirdPersonPositionOffset(
-            thirdPersonPositionSource
-        );
+        const avatarProfile = grid.modules.get('core.users')?.api?.getCurrentUser?.()
+            || grid.profileManager?.getSession?.()?.profile;
+        this.avatarCameraKey = avatarCameraHeightKey(avatarProfile?.avatarModel);
+        this.avatarCameraHeightOffsets = normalizeAvatarCameraHeightOffsets(
+            previousState?.avatarCameraHeightOffsets || initialUserSettings?.avatarCameraHeightOffsets);
+        this.thirdPersonPositionOffset = this.avatarCameraKey === 'disc'
+            ? normalizeProfileThirdPersonPositionOffset(thirdPersonPositionSource)
+            : normalizedThirdPersonPosition;
+        if (Object.hasOwn(this.avatarCameraHeightOffsets, this.avatarCameraKey)) {
+            this.thirdPersonPositionOffset.y = this.avatarCameraHeightOffsets[this.avatarCameraKey];
+        } else if (Object.keys(this.avatarCameraHeightOffsets).length) {
+            this.thirdPersonPositionOffset.y = 0;
+        }
+        this.avatarCameraHeightOffsets[this.avatarCameraKey] = this.thirdPersonPositionOffset.y;
+        if (!prevCamera && this.cameraMode === 'first') {
+            this.camera.position.y += getFirstPersonCameraHeight(false, this) - AVATAR_DISC_CENTER_HEIGHT;
+        }
         if (normalizedThirdPersonPosition.y !== this.thirdPersonPositionOffset.y) {
             try {
                 await storageApi?.setUserSetting?.(
@@ -1738,7 +1770,9 @@ export default {
                 ...previousState,
                 walkMode: initialUserSettings?.walkMode === true
             };
-        const restoredWalk = resolveWalkRuntimeState(walkStateSource, this.camera.position.y);
+        const firstPersonExtraHeight = this.cameraMode === 'first'
+            ? getFirstPersonCameraHeight(true, this) - AVATAR_DISC_CENTER_HEIGHT : 0;
+        const restoredWalk = resolveWalkRuntimeState(walkStateSource, this.camera.position.y - firstPersonExtraHeight);
         const { hasPreviousWalkMode } = restoredWalk;
         this.walkMode = restoredWalk.walkMode;
         this.walkVerticalVelocity = restoredWalk.walkVerticalVelocity;
@@ -1771,7 +1805,7 @@ export default {
         this.rotateSpeed = 1.5; // rad/s
         this.lookSpeed = 0.005; // rad/px — full turn in ~1250px of mouse travel
         this.velocity = new THREE.Vector3();
-        this.camera.position.y = restoredWalk.cameraY;
+        this.camera.position.y = restoredWalk.cameraY + firstPersonExtraHeight;
         this.thirdPersonPlayerPosition = null;
         this.thirdPersonPlayerQuaternion = null;
         this._thirdPersonSyncedCameraPosition = null;
@@ -1826,7 +1860,7 @@ export default {
         const spatialPosition = this.cameraMode === 'third' && this.thirdPersonPlayerPosition
             ? this.thirdPersonPlayerPosition
             : this.camera.position.clone().add(
-                new THREE.Vector3(0, -getFirstPersonCameraHeight(this.walkMode), 0)
+                new THREE.Vector3(0, -getFirstPersonCameraHeight(this.walkMode, this), 0)
             );
         this.flatlandPlayerPosition = retainedFlatlandPosition
             ? new THREE.Vector3().copy(retainedFlatlandPosition)
@@ -1868,6 +1902,15 @@ export default {
             if (action === 'up') this._resetWalkTapGesture();
         };
         this._walkInputApi = null;
+        this._avatarProfileUpdatedHandler = profile => this._restoreAvatarCameraHeight(profile);
+        this._avatarCameraUsersApi = null;
+        this._bindAvatarCameraProfile();
+        grid.modules.on('module:before-unload', ({ id } = {}) => {
+            if (id === 'core.users') this._unbindAvatarCameraProfile();
+        });
+        grid.modules.on('module:loaded', ({ id } = {}) => {
+            if (id === 'core.users') this._bindAvatarCameraProfile();
+        });
         this._bindWalkInput();
         grid.modules.on('module:before-unload', ({ id }) => {
             if (id === 'core.input') this._unbindWalkInput();
@@ -2011,6 +2054,7 @@ export default {
 
     onUnload(grid, { reloading } = {}) {
         this._cancelLeftCameraDrag();
+        this._unbindAvatarCameraProfile?.();
         this._gaussianSplatRendererGeneration =
             (this._gaussianSplatRendererGeneration || 0) + 1;
         this._gaussianSplatRendererPromise = null;
@@ -2152,6 +2196,9 @@ export default {
                 flatlandPlayerPosition: this.flatlandPlayerPosition?.clone?.() || null,
                 flatlandPlayerYaw: this.flatlandPlayerYaw,
                 spatialPlayerYaw: this.spatialPlayerYaw,
+                avatarCameraKey: this.avatarCameraKey,
+                avatarCameraHeightOffsets: { ...this.avatarCameraHeightOffsets,
+                    [this.avatarCameraKey || 'disc']: this.thirdPersonPositionOffset.y },
                 thirdPersonPositionOffset: { ...this.thirdPersonPositionOffset },
                 thirdPersonRotationOffset: { ...this.thirdPersonRotationOffset },
                 thirdPersonPlayerPosition: this.thirdPersonPlayerPosition?.clone?.() || null,
@@ -2574,10 +2621,16 @@ export default {
             const changed = ['x', 'y', 'z'].some(
                 (axis) => next[axis] !== this.thirdPersonPositionOffset?.[axis]
             );
+            const previousHeight = getFirstPersonCameraHeight(this.walkMode, this);
             this.thirdPersonPositionOffset = next;
+            if (this.cameraMode === 'first' && this.camera) {
+                this.camera.position.y += getFirstPersonCameraHeight(this.walkMode, this) - previousHeight;
+                this.camera.updateMatrixWorld?.(true);
+            }
             if (this.cameraMode === 'third') this._syncThirdPersonCamera();
             this._updateTargetingReticleVisibility();
             if (persist) {
+                this._persistAvatarCameraHeight?.();
                 this.grid.modules.get('core.storage')?.api?.setUserSetting?.(
                     'thirdPersonPositionOffset',
                     { ...next }
@@ -2646,7 +2699,7 @@ export default {
             const movementPosition = this._getMovementPosition?.() || this.camera?.position;
             if (next && movementPosition) {
                 const isThirdPerson = this.cameraMode === 'third';
-                const cameraHeight = getFirstPersonCameraHeight(true);
+                const cameraHeight = getFirstPersonCameraHeight(true, this);
                 const feetY = isThirdPerson
                     ? movementPosition.y
                     : movementPosition.y - cameraHeight;
@@ -2715,7 +2768,7 @@ export default {
             const movementPosition = this._getMovementPosition?.() || this.camera?.position;
             if (this.walkMode && movementPosition) {
                 const isThirdPerson = this.cameraMode === 'third';
-                const cameraHeight = getFirstPersonCameraHeight(true);
+                const cameraHeight = getFirstPersonCameraHeight(true, this);
                 const feetY = isThirdPerson
                     ? movementPosition.y
                     : movementPosition.y - cameraHeight;
@@ -3171,10 +3224,10 @@ export default {
             );
             const rotation = { x: orientation.x, y: this.spatialPlayerYaw ??= orientation.y, z: orientation.z };
             const position = this.camera.position.clone();
-            // Both locomotion modes place the camera at the disc center.
+            // Decode the camera eye origin back into the stable player root.
             // Presence publishes the body root so a first/third-person
             // handoff cannot move peers to the name label.
-            position.y -= getFirstPersonCameraHeight(this.walkMode);
+            position.y -= getFirstPersonCameraHeight(this.walkMode, this);
             return {
                 position: { x: position.x, y: position.y, z: position.z },
                 rotation
@@ -3266,7 +3319,7 @@ export default {
             this.thirdPersonPlayerPosition.copy(position);
         } else {
             this.camera.position.copy(position);
-            this.camera.position.y += getFirstPersonCameraHeight(this.walkMode);
+            this.camera.position.y += getFirstPersonCameraHeight(this.walkMode, this);
             this.camera.updateMatrixWorld?.(true);
         }
         this.spatialPlayerYaw = this.flatlandPlayerYaw;
@@ -3391,7 +3444,7 @@ export default {
             }, { persist: persistDistance });
         }
         const playerPosition = this.camera.position.clone();
-        playerPosition.y -= getFirstPersonCameraHeight(this.walkMode);
+        playerPosition.y -= getFirstPersonCameraHeight(this.walkMode, this);
 
         const inverseOffset = this._thirdPersonOffsetQuaternion().invert();
         this.thirdPersonPlayerPosition = playerPosition;
@@ -3411,7 +3464,7 @@ export default {
             : null;
         if (this.thirdPersonPlayerPosition) {
             this.camera.position.copy(this.thirdPersonPlayerPosition);
-            this.camera.position.y += getFirstPersonCameraHeight(this.walkMode);
+            this.camera.position.y += getFirstPersonCameraHeight(this.walkMode, this);
         }
         if (handoffRotation) {
             this.camera.quaternion.copy(handoffRotation);
@@ -3447,7 +3500,7 @@ export default {
         // first-person eye height, but it must not move the avatar root or
         // detach a third-person orbit from the visible body.
         const cameraOriginHeight = AVATAR_DISC_CENTER_HEIGHT;
-        const firstPersonOriginHeight = getFirstPersonCameraHeight(this.walkMode);
+        const firstPersonOriginHeight = getFirstPersonCameraHeight(this.walkMode, this);
         const cameraOffset = (this._thirdPersonCameraOffset || new THREE.Vector3())
             .set(offset.x, 0, offset.z)
             .applyQuaternion(this.thirdPersonPlayerQuaternion);
@@ -3701,6 +3754,45 @@ export default {
         });
     },
 
+    _persistAvatarCameraHeight() {
+        this.avatarCameraHeightOffsets ||= {};
+        const key = this.avatarCameraKey || 'disc';
+        this.avatarCameraHeightOffsets[key] = this.thirdPersonPositionOffset.y;
+        const snapshot = { ...this.avatarCameraHeightOffsets };
+        const saved = this.grid.modules.get('core.storage')?.api?.setUserSetting?.('avatarCameraHeightOffsets', snapshot);
+        Promise.resolve(saved).catch(() => console.warn('[Camera] Avatar camera height could not be saved'));
+    },
+
+    _restoreAvatarCameraHeight(profile) {
+        const key = avatarCameraHeightKey(profile?.avatarModel);
+        if (key === this.avatarCameraKey) return false;
+        const oldHeight = getFirstPersonCameraHeight(this.walkMode, this);
+        this._persistAvatarCameraHeight();
+        this.avatarCameraKey = key;
+        this.thirdPersonPositionOffset.y = this.avatarCameraHeightOffsets[key] ?? 0;
+        if (this.cameraMode === 'first' && this.camera) {
+            this.camera.position.y += getFirstPersonCameraHeight(this.walkMode, this) - oldHeight;
+            this.camera.updateMatrixWorld?.(true);
+        }
+        if (this.cameraMode === 'third') this._syncThirdPersonCamera();
+        this._emitThirdPersonOffsetsChanged();
+        return true;
+    },
+
+    _bindAvatarCameraProfile() {
+        const api = this.grid.modules.get('core.users')?.api;
+        if (!api?.on || api === this._avatarCameraUsersApi) return;
+        this._unbindAvatarCameraProfile();
+        this._avatarCameraUsersApi = api;
+        api.on('profile-updated', this._avatarProfileUpdatedHandler);
+        this._restoreAvatarCameraHeight(api.getCurrentUser?.());
+    },
+
+    _unbindAvatarCameraProfile() {
+        this._avatarCameraUsersApi?.off?.('profile-updated', this._avatarProfileUpdatedHandler);
+        this._avatarCameraUsersApi = null;
+    },
+
     _scheduleThirdPersonPositionOffsetPersist() {
         const ctx = this.grid?.ctx;
         if (this._thirdPersonOffsetPersistTimer) {
@@ -3709,6 +3801,7 @@ export default {
         }
         const persist = () => {
             this._thirdPersonOffsetPersistTimer = null;
+            this._persistAvatarCameraHeight?.();
             this.grid.modules.get('core.storage')?.api?.setUserSetting?.(
                 'thirdPersonPositionOffset',
                 { ...this.thirdPersonPositionOffset }
@@ -3971,7 +4064,7 @@ export default {
     },
 
     _walkPhysicsCenter(position) {
-        const cameraHeight = getFirstPersonCameraHeight(true);
+        const cameraHeight = getFirstPersonCameraHeight(true, this);
         const feetY = Number(position?.y) - (this.cameraMode === 'third'
             ? 0
             : cameraHeight);
@@ -4126,7 +4219,7 @@ export default {
             - WALK_PLAYER_HALF_HEIGHT - WALK_PLAYER_RADIUS;
         position.y = feetY + (this.cameraMode === 'third'
             ? 0
-            : getFirstPersonCameraHeight(true));
+            : getFirstPersonCameraHeight(true, this));
         const movement = result.movement || {};
         if (Math.abs(desired.x) > WALK_COLLISION_EPSILON
             && Math.abs(Number(movement.x) || 0) + WALK_COLLISION_EPSILON < Math.abs(desired.x)) {
@@ -4240,7 +4333,7 @@ export default {
                     desired: movementPosition,
                     feetY: this.cameraMode === 'third'
                         ? previousPosition.y
-                        : previousPosition.y - getFirstPersonCameraHeight(true)
+                        : previousPosition.y - getFirstPersonCameraHeight(true, this)
                 }, this.walkColliders?.values?.() || []);
                 movementPosition.x = resolved.x;
                 movementPosition.z = resolved.z;
@@ -4391,7 +4484,7 @@ export default {
         if (!this.walkMode || !position) return;
         if (usePhysics && this._moveWalkWithPhysics?.(deltaTime, { x: 0, z: 0 })) return;
         const isThirdPerson = this.cameraMode === 'third';
-        const cameraHeight = getFirstPersonCameraHeight(true);
+        const cameraHeight = getFirstPersonCameraHeight(true, this);
         const feetY = position.y - (isThirdPerson ? 0 : cameraHeight);
         const groundedCeiling = feetY + (this.walkGrounded ? WALK_STEP_HEIGHT : 0);
         const groundY = computeWalkGroundY(

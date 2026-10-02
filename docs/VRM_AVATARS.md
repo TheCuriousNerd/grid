@@ -58,3 +58,10 @@ selection, on uses drag for camera look while plain clicks still select. Selecti
 Draw turns that side’s camera drag off; manually rechecking it pauses drawing.
 The existing Select/Menu/Draw tool names are unchanged. Flatland keeps its
 north-up camera and does not apply spatial orbit input.
+
+Camera Position Y is saved separately for Identity Disk and each VRM asset hash.
+Raise the orbit center toward the model’s head (Position Y or Ctrl + scroll),
+then scroll inward: VRM first person keeps that height as its eye location.
+Switching avatars and reloading restores each saved height. This changes the
+camera offset only; the player body, world position and collision capsule stay
+fixed. Renaming the same VRM does not create a new camera-height preference.
