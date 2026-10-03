@@ -12,8 +12,8 @@ assets to the existing draft** enabled to stage the files, or disable it to
 retain them only as an Actions artifact. No release is created or published.
 
 The workflow installs locked dependencies, runs its verification/guard tests,
-and invokes `npm run build:win -- --publish never -c.win.signExecutable=false
--c.win.forceCodeSigning=false`. No signing certificate or personal GitHub token
+and invokes `npm run build:win -- --publish never "-c.win.signExecutable=false"
+"-c.win.forceCodeSigning=false"` through `cmd` to preserve the configuration flags. No signing certificate or personal GitHub token
 is needed. Only the upload job receives `contents: write`; build jobs have read
 access and checkout does not persist credentials.
 

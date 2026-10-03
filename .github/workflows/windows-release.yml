@@ -78,7 +78,8 @@ jobs:
         run: npm ci --no-audit --no-fund
       - name: Build unsigned Windows installer and portable app
         working-directory: source
-        run: npm run build:win -- --publish never -c.win.signExecutable=false -c.win.forceCodeSigning=false
+        shell: cmd
+        run: npm run build:win -- --publish never "-c.win.signExecutable=false" "-c.win.forceCodeSigning=false"
       - name: Verify and stage Windows assets
         env:
           WINDOWS_SOURCE_COMMIT: ${{ steps.source.outputs.commit }}
