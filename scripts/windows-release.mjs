@@ -158,7 +158,6 @@ export function uploadWindowsAssets(assetsDir, { commit, tag, repo, runGh = gh }
     }
     const summary = `Windows assets verified remotely: ${after.url}\nSource: ${commit}\nUnsigned installer and portable app include x64 and ia32. Release remains a draft.\n`;
     console.log(summary);
-    if (process.env.GITHUB_STEP_SUMMARY) fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, summary);
     return after;
 }
 
@@ -167,7 +166,10 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
         const [mode, first, second] = process.argv.slice(2);
         const commit = process.env.WINDOWS_SOURCE_COMMIT;
         if (mode === 'verify') verifyWindowsBuild(first, second, commit);
-        else if (mode === 'upload') uploadWindowsAssets(first, { commit, tag: process.env.WINDOWS_RELEASE_TAG, repo: process.env.GITHUB_REPOSITORY });
+        else if (mode === 'upload') {
+            const release = uploadWindowsAssets(first, { commit, tag: process.env.WINDOWS_RELEASE_TAG, repo: process.env.GITHUB_REPOSITORY });
+            if (process.env.GITHUB_STEP_SUMMARY) fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, `Verified unsigned Windows assets from ${commit}: ${release.url}\nRelease remains a draft.\n`);
+        }
         else throw new Error('Usage: windows-release.mjs verify <source> <assets> | upload <assets>');
     } catch (error) {
         console.error(error.message);
