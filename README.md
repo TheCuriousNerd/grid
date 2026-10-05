@@ -410,6 +410,7 @@ specifications and intentionally describe more than the current runtime.
 | [Model Graph](./docs/MODEL_GRAPH.md) | Partly implemented | Component-native 3D model import: node addressing, unpack planning, export |
 | [WebXR](./docs/WEBXR.md) | Initial runtime slice | Vision Pro gaze-and-pinch, Quest hands/controllers, session lifecycle, object grabbing, current limits |
 | [Flatland Mode](./docs/FLATLAND.md) | Initial runtime slice | Viewer-local orthographic navigation, grounded presence, presentation policy, and staged implementation |
+| [Identity Discs](./docs/IDENTITY_DISCS.md) | Current runtime | Classic (legacy) and composed disc formats, the Identity Disk Builder, wire and compatibility rules |
 | [VFX and Shader Architecture](./docs/VFX_AND_SHADERS.md) | Current runtime | Particle, material-shader, and camera-effect contracts and safety boundaries |
 | [Widget System](./docs/WIDGET_SYSTEM.md) | Current runtime | Managed widgets, persistence, movement locking, hot reload |
 | [Shared Browser](./docs/SHARED_BROWSER.md) | Current runtime | Owner-authoritative shared web sessions, WebRTC, input and privacy boundaries |

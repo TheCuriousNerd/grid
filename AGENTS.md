@@ -130,6 +130,7 @@ npm run test:core-images # Verified core-image install, activation, boot, and ro
 npm run test:feedback   # Alpha feedback module and GitHub/relay submission service
 npm run test:addons     # Self-contained server add-on discovery and routing
 npm run test:inventory  # Inventory, module chips, Cyberdeck surfaces
+npm run test:avatars    # VRM avatars, identity disc formats, Identity Disk Builder
 npm run test:browser    # Browsed-content policy: guest URLs, sessions, panels, menus
 npm run test:desktops   # OS screen/window sharing and RustDesk launch boundary
 npm run test:code-ide   # Code IDE add-on
@@ -2057,14 +2058,85 @@ in addition to the ordinary panel empirical contracts at the top of this guide.
       and the merge alone would freeze it at the last spoken value.
     - **No revision counter on the wire.** A per-session counter resets when
       the manager is rebuilt — a module reload is enough — so a receiver
-      cannot treat it as monotonic. If appearance ever outgrows what a
-      heartbeat should carry (a user-composed disc would), the answer is a
-      content hash plus a request for the body, not a counter.
+      cannot treat it as monotonic. The part of appearance that did outgrow
+      the heartbeat, a composed disc's design, is carried by a content digest
+      plus a request for the body instead (see the composed-disc notes below).
     Motion coordinates are rounded on the wire (millimetres, milliradians);
     an unrounded double is ~19 characters of precision nothing resolves.
   - An unknown or missing `effect` / `motionStyle` resolves to the inert
     default, so profiles written before either existed keep looking and moving
     exactly the way they did.
+- Composed identity discs and the Identity Disk Builder added a second disc
+  format beside the classic one; `docs/IDENTITY_DISCS.md` is the reference.
+  A **classic** disc is the thirteen scalars and one catalog pattern. A
+  **composed** disc keeps those scalars and adds `v: 2` and a `design` (layers,
+  palette, shell, marker, stacked effects) authored in the builder. Both are
+  supported indefinitely. Preserve:
+  - **Classic discs are frozen.** `normalizeAvatarDisc` returns exactly the
+    thirteen keys for a classic disc, and the classic catalog, the classic
+    world path, and the classic preview path are untouched. One test hashes
+    the normalized disc, layer descriptors, and animated preview markup across
+    the whole catalog against a digest recorded before composed discs existed;
+    if it fails, a classic disc changed. New capability goes in composed
+    branches (`layer.shapes`, `isComposedAvatarDisc`), never into the classic
+    ones.
+  - **The classic fields ARE the compatibility layer.** They ride every
+    composed disc in every wire form, because an older build reads the fields
+    it knows and ignores the rest. Never move a shared field (colors, motion)
+    into the design, never make a composed disc valid without its classic
+    fields, and keep `syncClassicFallback` on the apply path so the fallback
+    effect follows the design.
+  - **`design` decides the format, not `v`.** A claimed version with no usable
+    design is a classic disc. Callers that spread a disc carry its design
+    along, so anything that means "switch to a classic pattern" must go
+    through `toClassicAvatarDisc` first — spreading the current disc into each
+    gallery tile once drew the custom design sixteen times.
+  - **One parameter spec drives normalization, lowering, and the builder's
+    control** (`DISC_LAYER_KINDS`, `DISC_LAYER_COMMON`, `DISC_SHELL_PARAMS`,
+    `DISC_MARKER_PARAMS`). Add a field there, not in three places. A design is
+    bounded JSON: clamped and rounded numbers, closed choice lists, text
+    stripped of control/format characters, capped layers and serialized size,
+    and normalizing is a fixed point. A field that does nothing in its
+    configuration is not written.
+  - **Layers lower into shapes, and both renderers consume the shapes.** A new
+    layer kind is one lowering function; it must not grow a drawing routine
+    per renderer. The world merges shapes that share a color and opacity into
+    one geometry, which is why a composed disc's budget is triangles
+    (`MAX_AVATAR_DISC_TRIANGLES`, trimmed deterministically so every peer
+    drops the same marks) and not the classic per-mark primitive count.
+  - **Lifted, tilted, or floating layers are not mirrored.** Face layers are
+    cloned onto the underside with the face; a layer in space is one object in
+    the room and lives in `_discSpatialVisuals`. An orbiting but flat layer is
+    still a face layer.
+  - **Authored designs do not read the owner's key.** Scatter and uneven
+    lengths are seeded by an integer in the design. The one exception is a
+    glyph ring whose `source` is `key`, which prints a fingerprint every peer
+    already holds. The key-seeded generator (`generateSignatureDesign`) runs
+    once on the owner's machine and produces ordinary authored data, so it may
+    change freely — unlike the classic `signature` pattern, which every peer
+    rebuilds and so can never change.
+  - **Glyph text is drawn on other people's screens.** It is sanitized in the
+    schema and escaped in the preview; the world draws it into a canvas, never
+    into markup.
+  - **The design rides a digest, not the heartbeat.** A complete appearance
+    broadcast carries `design` plus `dh`; a bare heartbeat carries the classic
+    fields, `v`, and `dh`. A receiver without that design broadcasts
+    `presence-design-request` and the owner answers, rate limited both ways.
+    `dh` is attached on send and stripped on receive and is never part of a
+    stored disc; the receiver keys its cache by the SENDER's digest, because
+    recomputing it would disagree whenever two builds normalize differently
+    and the receiver would ask forever. A classic disc is never wrapped.
+  - **The builder edits a draft.** Nothing reaches the profile until Apply,
+    which is the only path from the builder to `updateProfile`. A control
+    mid-gesture `preview`s (no history) and commits on release, so a drag is
+    one undo step; the panel is rebuilt on commit only — rebuilding it under a
+    slider ends the drag — and restores scroll and the focused control by
+    `data-dsk-key`. The stage holds a real, unregistered `AvatarEntity` in a
+    private scene; on close it must dispose the entity, the renderer, and the
+    WebGL context.
+  - **Replacing a custom design from the Cyberdeck stashes it** under Saved
+    discs. A classic pattern is one click in a gallery and must never be the
+    click that loses the design.
 - PR #155 added the in-Grid browser panel: a real `<webview>` guest in a managed
   window that composites and hit-tests through the CSS3D underlay. The follow-up
   work moved it to `core.browser`, took Electron to 43, and added full screen

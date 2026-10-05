@@ -1,6 +1,14 @@
 import * as THREE from 'three';
 import { normalizeAvatarModel, normalizeAvatarMotion, playerAvatarMotion } from '../../../../shared/avatar-model.js';
-import { normalizeAvatarDisc } from '../../../core/avatarDisc.js';
+import {
+    isComposedAvatarDisc,
+    normalizeAvatarDisc,
+    toClassicAvatarDisc
+} from '../../../core/avatarDisc.js';
+import {
+    AVATAR_DISC_DESIGN_VERSION,
+    avatarDiscDesignDigest
+} from '../../../core/avatarDiscDesign.js';
 import { normalizeAvatarNameLabel } from '../../../../shared/avatar-name-label.js';
 
 // Wire rounding. Non-finite values pass through untouched so a caller that
@@ -37,6 +45,13 @@ export class PresenceManager {
         this._appearanceDirty = true;
         this._lastAppearanceAt = 0;
         this._wasConnected = false;
+
+        // Composed discs: the design each peer last sent in full, keyed by
+        // their public key, and when we last asked a peer for one.
+        this._discDesigns = new Map();
+        this._designRequests = new Map();
+        this._designRequested = false;
+        this._lastFullAppearanceAt = 0;
 
         this.eventListeners = new Map();
     }
@@ -233,6 +248,8 @@ export class PresenceManager {
             'broadcast': (msg) => {
                 if (msg.data?.type === 'presence') {
                     this._handlePresenceUpdate(msg.data.payload, msg.from);
+                } else if (msg.data?.type === 'presence-design-request') {
+                    this._handleDesignRequest(msg.data.payload);
                 }
             },
             'peer-joined': (peer) => {
@@ -434,10 +451,21 @@ export class PresenceManager {
         this._updateLocalPositionFromCamera();
 
         const now = Date.now();
+        // A peer asked for our design body. Answer with a complete broadcast,
+        // but no more often than the resend floor: one room joining at once
+        // asks many times and needs one answer.
+        if (this._designRequested
+            && now - (this._lastFullAppearanceAt || 0) >= PresenceManager.DESIGN_RESEND_MIN_MS) {
+            this._designRequested = false;
+            this._appearanceDirty = true;
+        }
         const dueForHeartbeat = now - (this._lastAppearanceAt || 0)
             >= PresenceManager.APPEARANCE_HEARTBEAT_MS;
         if (this._appearanceDirty || dueForHeartbeat) {
-            this._broadcastAppearance(network, now);
+            // Something changed, or somebody new needs introducing: send the
+            // design itself. A bare heartbeat only has to prove nothing
+            // changed, and the digest does that.
+            this._broadcastAppearance(network, now, { full: this._appearanceDirty });
             return;
         }
 
@@ -492,17 +520,122 @@ export class PresenceManager {
      * avatar. Sent on change, when a peer joins, and on a slow heartbeat —
      * never on the 10 Hz tick, which is what keeps appearance free to grow.
      */
-    _broadcastAppearance(network = this.grid.modules.get('core.network'), now = Date.now()) {
+    _broadcastAppearance(
+        network = this.grid.modules.get('core.network'), now = Date.now(), { full = true } = {}
+    ) {
         if (!network || network.api.getConnectionStatus() !== 'connected') return;
         // Layer discovery belongs to Spaces' signed, per-recipient catalog.
         // Clear legacy state too: hot reload can restore an old presence object.
         delete this.localPresence.layers;
         this._appearanceDirty = false;
         this._lastAppearanceAt = now;
+        const payload = { ...this.localPresence, timestamp: now };
+        if (isComposedAvatarDisc(payload.avatarDisc)) {
+            payload.avatarDisc = this._wireDisc(payload.avatarDisc, full);
+            if (full) this._lastFullAppearanceAt = now;
+        }
+        network.api.broadcast({ type: 'presence', payload });
+    }
+
+    // --- Composed discs on the wire ---
+    //
+    // A composed disc's design is a kilobyte or two, which is fine to send
+    // when it changes and wasteful to repeat every heartbeat. So a complete
+    // broadcast carries the design plus its digest (`dh`), and a heartbeat
+    // carries the digest alone beside the classic fields. A receiver that
+    // already holds that design reattaches it; one that does not asks, and
+    // the owner answers with a complete broadcast.
+    //
+    // The classic fields ride every form, which is the whole compatibility
+    // story: a build that predates composed discs reads the fields it knows
+    // and draws the fallback, whichever form it was sent.
+
+    // How often an owner will resend its design on request.
+    static DESIGN_RESEND_MIN_MS = 1000;
+
+    // How often a receiver will ask the same peer again while still waiting.
+    static DESIGN_REQUEST_MIN_MS = 2500;
+
+    _localDesignDigest(disc) {
+        // Keyed on the design object: `normalizeAvatarDisc` builds a new one
+        // whenever the profile changes, so identity is exactly "unchanged".
+        if (this._localDigestDesign !== disc.design) {
+            this._localDigestDesign = disc.design;
+            this._localDigest = avatarDiscDesignDigest(disc.design);
+        }
+        return this._localDigest;
+    }
+
+    _wireDisc(disc, full) {
+        const dh = this._localDesignDigest(disc);
+        return full
+            ? { ...disc, dh }
+            : { ...toClassicAvatarDisc(disc), v: AVATAR_DISC_DESIGN_VERSION, dh };
+    }
+
+    _handleDesignRequest(request) {
+        const disc = this.localPresence?.avatarDisc;
+        if (!request || !isComposedAvatarDisc(disc)) return;
+        if (request.k !== PresenceManager.shortPresenceKey(this.localPresence.publicKey)) return;
+        // A request for a design we no longer wear is already answered: the
+        // change that replaced it went out in full.
+        if (request.dh !== this._localDesignDigest(disc)) return;
+        this._designRequested = true;
+    }
+
+    _requestDesign(publicKey, dh) {
+        const now = Date.now();
+        if (now - (this._designRequests.get(publicKey) || 0)
+            < PresenceManager.DESIGN_REQUEST_MIN_MS) return;
+        this._designRequests.set(publicKey, now);
+        const network = this.grid.modules.get('core.network');
+        if (!network || network.api.getConnectionStatus?.() !== 'connected') return;
         network.api.broadcast({
-            type: 'presence',
-            payload: { ...this.localPresence, timestamp: now }
+            type: 'presence-design-request',
+            payload: { k: PresenceManager.shortPresenceKey(publicKey), dh }
         });
+    }
+
+    /**
+     * Turn the disc a peer sent into the disc we store and render. `dh` never
+     * leaves this function: it is a wire detail, not part of anyone's disc.
+     */
+    _resolveIncomingDisc(publicKey, raw, color, previous) {
+        const { dh, ...body } = raw;
+        const claimed = typeof dh === 'string' && /^[0-9a-f]{16}$/.test(dh) ? dh : null;
+
+        if (body.design && typeof body.design === 'object') {
+            const disc = normalizeAvatarDisc(body, color);
+            if (isComposedAvatarDisc(disc)) {
+                // Stored under the SENDER's digest. Recomputing it here would
+                // disagree whenever the two builds normalize differently, and
+                // the mismatch would have us asking for this design forever.
+                this._discDesigns.set(publicKey, {
+                    dh: claimed || avatarDiscDesignDigest(disc.design),
+                    design: disc.design
+                });
+            } else {
+                this._discDesigns.delete(publicKey);
+            }
+            return disc;
+        }
+
+        if (claimed) {
+            const held = this._discDesigns.get(publicKey);
+            if (held?.dh === claimed) {
+                return normalizeAvatarDisc({ ...body, design: held.design }, color);
+            }
+            this._requestDesign(publicKey, claimed);
+            // Until the body arrives, keep whatever composed disc this peer
+            // already had rather than flashing through the classic fallback;
+            // a peer we have never seen composed gets the fallback.
+            return isComposedAvatarDisc(previous?.avatarDisc)
+                ? previous.avatarDisc
+                : normalizeAvatarDisc(body, color);
+        }
+
+        this._discDesigns.delete(publicKey);
+        return normalizeAvatarDisc(body, color);
     }
 
     // Anything a peer renders rather than interpolates. Marking it dirty makes
@@ -511,9 +644,9 @@ export class PresenceManager {
     // There is deliberately no revision number on the wire. A per-session
     // counter resets whenever this manager is rebuilt — a module reload is
     // enough — so a receiver cannot treat it as monotonic, and nothing reads
-    // it today. If appearance ever grows past what a heartbeat should carry
-    // (a user-composed disc would), the answer is a content hash plus a
-    // request for the body, not a counter.
+    // one. The part of appearance that did outgrow the heartbeat, a composed
+    // disc's design, is carried the other way: a content digest on every
+    // appearance packet and a request for the body (see `_wireDisc`).
     _markAppearanceChanged() {
         this._appearanceDirty = true;
     }
@@ -619,9 +752,11 @@ export class PresenceManager {
             // supplies defaults for older or partially authored peers.
             presence = {
                 ...presence,
-                avatarDisc: normalizeAvatarDisc(
+                avatarDisc: this._resolveIncomingDisc(
+                    publicKey,
                     presence.avatarDisc,
-                    presence.color || previous?.color || '#6366f1'
+                    presence.color || previous?.color || '#6366f1',
+                    previous
                 )
             };
         }
@@ -739,6 +874,9 @@ export class PresenceManager {
         // re-introduces itself (reconnect marks appearance dirty), and a map
         // that only ever grows would leak a room's worth of departed peers.
         this._peerByShortKey?.delete(PresenceManager.shortPresenceKey(publicKey));
+        // The same goes for their design: a returning peer sends it again.
+        this._discDesigns.delete(publicKey);
+        this._designRequests.delete(publicKey);
 
         // Remove avatar entity
         this._despawnAvatar(publicKey);

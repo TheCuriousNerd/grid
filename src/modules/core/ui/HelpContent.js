@@ -657,7 +657,9 @@ const BUILT_IN_HELP_PAGES = [
         icon: 'grid:desktop',
         title: 'Cyberdeck',
         blurb: 'Your profile, avatar, camera, settings, keybinds, live modules, and local data.',
-        keywords: ['cyberdeck', 'profile', 'avatar', 'disc', 'pattern', 'signature', 'effect', 'glow',
+        keywords: ['cyberdeck', 'profile', 'avatar', 'disc', 'disk', 'identity disk', 'disc builder',
+            'disk builder', 'layers', 'custom design', 'classic disc', 'legacy', 'pattern',
+            'signature', 'effect', 'glow',
             'bloom', 'camera', 'fov', 'field of view', 'first person',
             'third person', 'walk mode', 'fly mode', 'module manager', 'install', 'reload',
             'module actions', 'launch', 'data',
@@ -671,8 +673,21 @@ const BUILT_IN_HELP_PAGES = [
             <ul>
                 <li><strong>Profile</strong> — edit your display name and bio, inspect your public identity,
                     upgrade a passwordless guest, change your password, or export an encrypted profile backup.</li>
-                <li><strong>Avatar</strong> — shape your identity disc from a gallery of patterns, each
-                    previewed in your own colors. <strong>Signature</strong> is generated from your public
+                <li><strong>Avatar</strong> — shape your identity disc. Open the
+                    <strong>Identity Disk Builder</strong> to compose your own from layers: rings,
+                    segments, spokes, stars, waves, spirals, lattices, and text around the rim, each with
+                    its own color, motion, and place in space — a layer can float above the face, tilt,
+                    and swing around the disc like a gyroscope ring. The builder also reshapes the shell
+                    and the facing marker, gives you a six-color palette, and stacks up to three ambient
+                    effects. It works on a draft with a live 3D preview and its own undo, and nothing
+                    changes for anyone else until you choose <strong>Apply to my avatar</strong>. Start
+                    from a design generated from your key, an authored template, or a blank disc; save
+                    discs you like, and share one as a disc code.
+                    The original <strong>classic discs</strong> are kept exactly as they were and are
+                    drawn the same by every version of Grid — pick one from a gallery of patterns, each
+                    previewed in your own colors, and use <strong>Open as layers</strong> in the builder
+                    to turn it into a design you can edit. Older versions of Grid show a classic pattern
+                    in place of a custom design. <strong>Signature</strong> is generated from your public
                     key, so no other identity can produce it. Your key first picks a structure — Telemetry,
                     Bold, Weave, Strata, Burst, Constellation, Orbital, Sector, Nested, or Split — and then
                     fills in its details, so two people usually differ in kind rather than only in degree.
