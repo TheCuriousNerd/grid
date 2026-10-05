@@ -21,7 +21,9 @@ const BOX_EDGES = Object.freeze([
 export class SelectionBoxHelper extends LineSegments2 {
     constructor(object, color = 0x44aaff, {
         lineWidth = SELECTION_BOX_LINE_WIDTH,
-        entityId = null
+        entityId = null,
+        dragInterior = false,
+        getBounds = null
     } = {}) {
         const geometry = new LineSegmentsGeometry();
         geometry.setPositions(new Float32Array(BOX_EDGES.length * 6));
@@ -39,6 +41,8 @@ export class SelectionBoxHelper extends LineSegments2 {
 
         this.type = 'SelectionBoxHelper';
         this.object = object;
+        this.dragInterior = dragInterior;
+        this.getBounds = getBounds;
         this.box = new THREE.Box3();
         this.corners = Array.from({ length: 8 }, () => new THREE.Vector3());
         this.matrixAutoUpdate = false;
@@ -66,7 +70,8 @@ export class SelectionBoxHelper extends LineSegments2 {
         }
 
         this.object.updateWorldMatrix?.(true, true);
-        this.box.setFromObject(this.object);
+        if (this.getBounds) this.getBounds(this.box);
+        else this.box.setFromObject(this.object);
         if (this.box.isEmpty()) {
             this.visible = false;
             return;
@@ -109,6 +114,16 @@ export class SelectionBoxHelper extends LineSegments2 {
     // behavior because they have no selectionEntityId marker.
     raycast(raycaster, intersects) {
         if (!this.userData.selectionEntityId) return;
+        if (this.dragInterior && !this.box.isEmpty()) {
+            const point = raycaster.ray.intersectBox(this.box, new THREE.Vector3());
+            if (point) {
+                const distance = raycaster.ray.origin.distanceTo(point);
+                if (distance >= raycaster.near && distance <= raycaster.far) {
+                    intersects.push({ distance, point, object: this });
+                }
+            }
+            return;
+        }
         super.raycast(raycaster, intersects);
     }
 

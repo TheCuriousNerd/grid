@@ -1,5 +1,5 @@
 // Presence and persisted profiles carry metadata only, never URLs or bytes.
-export const MAX_AVATAR_BYTES = 32 * 1024 * 1024;
+export const MAX_AVATAR_BYTES = 1024 * 1024 * 1024;
 export function normalizeAvatarModel(value) {
     const n = Number(value?.height);
     const height = Number.isFinite(n) ? Math.min(2.4, Math.max(0.8, n)) : 1.7;

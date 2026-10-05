@@ -6741,6 +6741,22 @@ test('player name controls save placement and bounded gap and preview hidden lab
 });
 
 
+test('General settings persist the alternate directional movement toggle', async (t) => {
+    const harness = settingsHarness(t);
+    const pane = createGeneralPane(harness.grid);
+    await pane._ready;
+    const toggle = pane.querySelector('[data-setting-key="directionalMovement"]');
+    assert.equal(toggle.checked, false, 'MMO movement is the default');
+    toggle.checked = true;
+    toggle.dispatch('change');
+    await flush();
+    assert.deepEqual(harness.writes, [{ key: 'directionalMovement', value: true }]);
+    const reopened = createGeneralPane(harness.grid);
+    await reopened._ready;
+    assert.equal(reopened.querySelector('[data-setting-key="directionalMovement"]').checked, true);
+    pane._dispose(); reopened._dispose();
+});
+
 test('General settings keep independent right-drag turning preferences with avatar-specific defaults', async (t) => {
     const harness = settingsHarness(t);
     const pane = createGeneralPane(harness.grid);

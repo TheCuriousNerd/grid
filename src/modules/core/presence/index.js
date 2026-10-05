@@ -1,3 +1,4 @@
+import { AVATAR_LIMITS_SETTING } from '../../../../shared/avatar-limits.js';
 import { PresenceManager } from './PresenceManager.js';
 import { AvatarEntity } from './entities/AvatarEntity.js';
 import { collectUserRecords, formatUserRecord } from '../console/CommandUtils.js';
@@ -23,6 +24,13 @@ export default {
         });
         this.manager = new PresenceManager(grid);
         await this.manager.init();
+        grid.modules.on('settings:changed', ({ key } = {}) => {
+            if (key !== AVATAR_LIMITS_SETTING) return;
+            const manager = grid.modules.get('core.presence')?.manager;
+            for (const entity of [manager?.selfAvatar, ...(manager?.avatarEntities?.values?.() || [])]) {
+                entity?.setAvatarModel?.(entity.data.avatarModel, { retry: true });
+            }
+        });
 
         // Bind API methods
         this.api.getLocalPresence = this.api.getLocalPresence.bind(this);
