@@ -952,7 +952,7 @@ export class AvatarEntity extends Entity {
         this.setNameLabel(this.data.avatarNameLabel);
         if (selection.kind !== 'vrm' || this._avatarDestroyed || this._avatarPaused) return;
         this._avatarLoading = true;
-        acquireAvatarModel(this.grid, selection).then(lease => {
+        acquireAvatarModel(this.grid, selection, null, { own: this.data.localUser === true }).then(lease => {
             if (this._avatarDestroyed || generation !== this._avatarGeneration) { lease.release(); return; }
             this._avatarLease = lease;
             lease.setOpacity(this._localAvatarOpacity ?? 1);

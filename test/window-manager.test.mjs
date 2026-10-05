@@ -3812,8 +3812,10 @@ test('Previews settings edit every preview budget and save them in one policy wr
     };
     collect(view);
     const [modelLimit, modelVertices, imageLimit, imageDimension, animatedDimension] = inputs;
-    assert.equal(inputs.length, 5, 'models and images each carry their own budgets');
-    assert.deepEqual(inputs.map((input) => input.value),
+    assert.equal(inputs.length, 15, 'models, images, own avatars and peer avatars carry separate budgets');
+    assert.deepEqual(inputs.slice(5, 10).map(input => input.value), ['512', '32000000', '8192', '256', '4']);
+    assert.deepEqual(inputs.slice(10).map(input => input.value), ['32', '2000000', '4096', '64', '1']);
+    assert.deepEqual(inputs.slice(0, 5).map((input) => input.value),
         ['50', '2000000', '128', '2048', '1024'],
         'the saved policy is shown in MiB, vertices, and pixels');
     assert.equal(modelLimit.max, '5120', 'model previews go up to 5 GiB, still entered in MiB');
@@ -3852,7 +3854,7 @@ test('Previews settings edit every preview budget and save them in one policy wr
     assert.equal(saved[1].animatedImagePreviewMaxDimension, 64);
 
     buttons.find((button) => button.textContent === 'Restore defaults').dispatch('click');
-    assert.deepEqual(inputs.map((input) => input.value),
+    assert.deepEqual(inputs.slice(0, 5).map((input) => input.value),
         ['50', '2000000', '128', '2048', '1024']);
     assert.equal(saved.length, 2, 'restoring defaults fills the fields without writing them');
 

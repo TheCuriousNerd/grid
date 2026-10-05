@@ -29,7 +29,7 @@ async function mutateBlob(mutator) {
 
 test('metadata is bounded and disc reset clears the selected hash', () => {
     assert.equal(normalizeAvatarModel({ kind: 'vrm', hash: 'https://evil' }).kind, 'disc');
-    assert.equal(normalizeAvatarModel({ kind: 'vrm', hash: 'a'.repeat(64), size: 40e6 }).kind, 'disc');
+    assert.equal(normalizeAvatarModel({ kind: 'vrm', hash: 'a'.repeat(64), size: 2e9 }).kind, 'disc');
     assert.deepEqual(normalizeAvatarModel({ kind: 'disc', hash: 'a'.repeat(64), height: 90 }), { kind: 'disc', height: 2.4, animate: true });
 });
 test('motion reflects actual grounded movement, sprint speed, airborne and flight state', () => {
@@ -78,6 +78,7 @@ test('avatar unload and selection races discard stale async model resources', as
         grid: { modules: { get: id => id === 'core.files' ? { api: { ensureBlob: () => new Promise(resolve => { resolveLoad = resolve; }) } } : { api: { acquireModelAsset: async () => ({ model, release() { releases++; } }) } } } } });
     entity.setAvatarModel(meta);
     entity.setAvatarModel({ kind: 'disc' });
+    await new Promise(resolve => setTimeout(resolve, 0));
     resolveLoad(blob);
     await new Promise(resolve => setTimeout(resolve, 30));
     assert.equal(releases, 1); assert.equal(entity._avatarLease, null); assert.equal(entity.discGroup.visible, true);
@@ -348,4 +349,21 @@ test('VRM selection hides only disc visuals and retains speaking/gaze through ap
         assert.equal(visible.has(avatar.gazeRay), true);
         assert.equal(visible.has(avatar.speakingRings.children[0]), true);
     } finally { avatar.onDestroy(); assets.destroy(); }
+});
+
+test('larger own-avatar limits accept complex rigs while peer defaults reject them', async () => {
+    const { AVATAR_LIMIT_DEFAULTS, normalizeAvatarLimits } = await import('../shared/avatar-limits.js');
+    const blob = await mutateBlob(doc => {
+        while (doc.nodes.length < 700) doc.nodes.push({ name: 'extra' });
+        doc.accessors[0].count = 3_000_000;
+    });
+    await assert.rejects(validateAvatarBlob(blob), /nodes budget/);
+    await validateAvatarBlob(blob, AVATAR_LIMIT_DEFAULTS.own);
+    assert.equal(normalizeAvatarModel({ kind: 'vrm', hash: 'a'.repeat(64), size: 100 * 1024 * 1024 }).kind, 'vrm');
+    assert.equal(normalizeAvatarLimits({ bytes: 2e9 }, true).bytes, 1024 ** 3);
+    let downloads = 0;
+    const grid = { modules: { get: id => id === 'core.files'
+        ? { api: { ensureBlob() { downloads++; } } } : null } };
+    await assert.rejects(acquireAvatarModel(grid, { kind: 'vrm', hash: 'a'.repeat(64), size: 100 * 1024 * 1024 }), /32 MiB/);
+    assert.equal(downloads, 0, 'peer file-size budget is enforced before fetching bytes');
 });

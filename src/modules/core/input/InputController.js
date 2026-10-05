@@ -212,9 +212,9 @@ export class InputController {
 
         // Keyboard-only camera control, for anyone without a mouse to drag or
         // who would rather not hold a button to look around. The arrows are a
-        // second key on the yaw actions Q/E already drive rather than a
+        // second key on the yaw actions rather than a
         // parallel pair, so one row in the keybind editor owns turning left and
-        // one owns turning right; pitch has no Q/E equivalent, so it gets its
+        // one owns turning right; pitch gets its
         // own actions. Page Up/Page Down join the vertical movement actions for
         // the same reason: they are Space and Z under a different key.
         this.bind('ArrowLeft', 'rotateLeft');
@@ -305,6 +305,18 @@ export class InputController {
             this.suppressedKeyDownListeners = new Set(state.suppressedKeyDownListeners);
         }
         if (state.rightClickListeners) this.rightClickListeners = new Set(state.rightClickListeners);
+    }
+
+    setDirectionalMovement(enabled) {
+        const defaults = enabled
+            ? { KeyA: 'left', KeyD: 'right', KeyQ: 'rotateLeft', KeyE: 'rotateRight' }
+            : { KeyA: 'rotateLeft', KeyD: 'rotateRight', KeyQ: 'left', KeyE: 'right' };
+        this._releaseKeyboardAndPointerState();
+        for (const [code, action] of Object.entries(defaults)) {
+            this.defaultBindings.set(code, action);
+            // Explicit layouts remain owned by the keybind editor.
+            if (!this.customized) this.bindings.set(code, action);
+        }
     }
 
     bind(code, action) {
