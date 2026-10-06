@@ -1908,6 +1908,27 @@ export class CyberdeckWindow {
         return this._saveDiscPreset(CyberdeckWindow.CUSTOM_DISC_STASH, disc);
     }
 
+    /**
+     * Whether `disc` may be replaced by `next` without losing a design. True
+     * when there is no design to lose, when `next` carries the same one, when
+     * the library already holds it, or when it was stashed just now. False
+     * means the stash could not be written, and the caller must not replace
+     * the disc: the note beside these controls promises the design is kept.
+     */
+    _preserveCustomDisc(disc, next = null) {
+        if (!isComposedAvatarDisc(disc)) return true;
+        const design = JSON.stringify(disc.design);
+        if (isComposedAvatarDisc(next) && JSON.stringify(next.design) === design) return true;
+        if (this._discPresets().some((entry) =>
+            isComposedAvatarDisc(entry.disc) && JSON.stringify(entry.disc.design) === design)) {
+            return true;
+        }
+        if (this._stashCustomDisc(disc)) return true;
+        this._notify('Could not keep your custom design in Saved discs, so it was not ' +
+            'replaced. Save it from the Identity Disk Builder first.', 5000);
+        return false;
+    }
+
     // Percent slider shared by detail, motion, and effect intensity. `set()`
     // exists because those values are also written by pattern and effect
     // picks, and a slider that lies about the committed value is worse than
@@ -2200,7 +2221,7 @@ export class CyberdeckWindow {
             button.onclick = () => {
                 // A classic disc is its scalars and nothing else, so the
                 // design goes — into the library, not away.
-                this._stashCustomDisc(currentDisc);
+                if (!this._preserveCustomDisc(currentDisc)) return;
                 commitDisc({
                     ...toClassicAvatarDisc(currentDisc),
                     style: style.id,
@@ -2399,7 +2420,7 @@ export class CyberdeckWindow {
         resetDisc.title = 'Restore Relay, graphite shell, identity-derived secondary glow, ' +
             'an Identity-glow forward marker, 76% detail, and 34% motion';
         resetDisc.onclick = () => {
-            this._stashCustomDisc(currentDisc);
+            if (!this._preserveCustomDisc(currentDisc)) return;
             commitDisc(null);
         };
 
@@ -2490,7 +2511,12 @@ export class CyberdeckWindow {
                 const label = document.createElement('span');
                 label.textContent = preset.name;
                 apply.append(thumb, label);
-                apply.onclick = () => commitDisc(preset.disc);
+                apply.onclick = () => {
+                    // A saved disc replaces the one being worn like any
+                    // other pick, so an unsaved design is kept first.
+                    if (!this._preserveCustomDisc(currentDisc, preset.disc)) return;
+                    commitDisc(preset.disc);
+                };
                 const remove = document.createElement('button');
                 remove.type = 'button';
                 remove.className = 'cyb-btn cyb-btn-icon cyb-disc-preset-remove';

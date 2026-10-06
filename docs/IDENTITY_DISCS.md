@@ -154,7 +154,10 @@ renderer.
   layers that are lifted, tilted, or floating are objects in the room and are
   not. Glyph rings are drawn once into a texture.
 - **Preview** (`src/core/avatarDiscSvg.js`). A layer is drawn flat and placed
-  with one affine matrix, so spin is animated inside the projection. A design
+  with one affine matrix, so spin is animated inside the projection. Orbit
+  cannot be a nested rotation — a tilted plane changes shape as it swings — so
+  the animated preview samples the layer's matrix round one cycle into CSS
+  keyframes. A design
   that reaches past the frame is shrunk to fit rather than cropped.
 
 `setAvatarDisc()` still classifies a change before acting: motion fields are

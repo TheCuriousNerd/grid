@@ -2136,7 +2136,10 @@ in addition to the ordinary panel empirical contracts at the top of this guide.
     WebGL context.
   - **Replacing a custom design from the Cyberdeck stashes it** under Saved
     discs. A classic pattern is one click in a gallery and must never be the
-    click that loses the design.
+    click that loses the design. Every replacing control — pattern tiles,
+    reset, and applying a saved disc — goes through `_preserveCustomDisc`,
+    which refuses the replacement when the design is not already in the
+    library and the stash cannot be written.
 - PR #155 added the in-Grid browser panel: a real `<webview>` guest in a managed
   window that composites and hit-tests through the CSS3D underlay. The follow-up
   work moved it to `core.browser`, took Electron to 43, and added full screen
