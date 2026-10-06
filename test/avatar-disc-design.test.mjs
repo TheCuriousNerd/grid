@@ -812,6 +812,56 @@ test('the preview draws a composed disc safely and fits it in the frame', () => 
     assert.ok(!avatarDiscSvgMarkup(flat, '#336699', {}).startsWith('<g transform="translate(60 60)'));
 });
 
+test('the animated preview precesses orbiting layers the way the world does', () => {
+    const disc = (layer, extra = {}) => normalizeAvatarDisc(
+        { motion: 50, ...extra, design: { layers: [layer] } }, '#336699');
+    const frames = (markup) => [...markup.matchAll(
+        /(\d+(?:\.\d+)?)%\{transform:matrix\(([^)]+)\)\}/g)]
+        .map((match) => [Number(match[1]), match[2].split(',').map(Number)]);
+    const at = (list, percent) => list.find(([p]) => p === percent)[1];
+
+    // A flat, off-centre layer swings round the disc centre: half a cycle
+    // later it sits diametrically opposite, and it ends where it began.
+    const moon = disc({ kind: 'core', outer: 0.1, cx: 0.5, orbit: 1 });
+    const animated = avatarDiscSvgMarkup(moon, '#336699', { animated: true });
+    assert.match(animated, /@keyframes dsk-orbit-/);
+    assert.match(animated, /style="animation:dsk-orbit-\w+ [\d.]+s linear infinite"/);
+    const steps = frames(animated);
+    const [, , , , startX, startY] = at(steps, 0);
+    const [, , , , halfX, halfY] = at(steps, 50);
+    assert.ok(Math.abs((startX + halfX) / 2 - 60) < 0.05 && Math.abs((startY + halfY) / 2 - 66) < 0.05,
+        'half a turn puts it opposite, through the disc centre');
+    assert.deepEqual(at(steps, 100), at(steps, 0));
+    // The resting transform is the first keyframe, so a paused or
+    // unsupported animation still shows the layer where it starts.
+    assert.ok(animated.includes(`transform="matrix(${at(steps, 0).slice(0, 4).join(' ')} `));
+    assert.ok(!/@keyframes|animation:/.test(avatarDiscSvgMarkup(moon, '#336699', {})),
+        'a static thumbnail schedules nothing');
+    assert.ok(!/@keyframes/.test(avatarDiscSvgMarkup(
+        disc({ kind: 'core', cx: 0.5, orbit: 1 }, { motion: 0 }), '#336699', { animated: true })),
+        'and a frozen disc does not precess');
+
+    // A tilted ring is the case no SVG rotate can draw: its projection
+    // changes shape as it swings, not just orientation.
+    const ring = frames(avatarDiscSvgMarkup(
+        disc({ kind: 'ring', tilt: 60, orbit: 1 }), '#336699', { animated: true }));
+    assert.notDeepEqual(at(ring, 25).slice(0, 4).map(Math.abs), at(ring, 0).slice(0, 4).map(Math.abs));
+
+    // Direction and manner follow the same rules as spin.
+    const quarterX = (extra, layer = {}) => at(frames(avatarDiscSvgMarkup(
+        disc({ kind: 'core', cx: 0.5, orbit: 1, ...layer }, extra), '#336699', { animated: true })), 25)[5];
+    assert.ok(quarterX({}) < 66, 'a positive orbit turns counter-clockwise seen from above');
+    assert.ok(quarterX({ reverse: true }) > 66);
+    assert.ok(quarterX({}, { orbit: -1 }) > 66);
+    assert.match(avatarDiscSvgMarkup(disc({ kind: 'core', cx: 0.5, orbit: 1, manner: 'tick' }),
+        '#336699', { animated: true }), /step-end infinite/);
+    // Identical keyframes share one rule name; different ones never collide.
+    const name = (markup) => markup.match(/@keyframes (dsk-orbit-\w+)/)[1];
+    assert.equal(name(animated), name(avatarDiscSvgMarkup(moon, '#336699', { animated: true })));
+    assert.notEqual(name(animated), name(avatarDiscSvgMarkup(
+        disc({ kind: 'core', outer: 0.1, cx: 0.4, orbit: 1 }), '#336699', { animated: true })));
+});
+
 test('a converted classic disc previews with the classic body and marker', () => {
     const classic = normalizeAvatarDisc({ style: 'halo' }, '#336699');
     const composed = composeAvatarDisc(classic, discDesignFromClassic(classic), '#336699');

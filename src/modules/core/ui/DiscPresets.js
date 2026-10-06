@@ -31,8 +31,11 @@ export function saveDiscPreset(storage, name, disc) {
     const presets = readDiscPresets(storage)
         .filter((entry) => entry.name.toLowerCase() !== trimmed.toLowerCase());
     presets.unshift({ name: trimmed, disc: { ...disc } });
+    // No storage is a failed save, not a successful one: callers decide
+    // whether something may be replaced by whether this returned true.
+    if (typeof storage?.set !== 'function') return false;
     try {
-        storage?.set?.(STORAGE_KEY, presets.slice(0, MAX_DISC_PRESETS));
+        storage.set(STORAGE_KEY, presets.slice(0, MAX_DISC_PRESETS));
         return true;
     } catch {
         return false;

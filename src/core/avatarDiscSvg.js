@@ -266,7 +266,7 @@ function classicMarkup(appearance, safe, options) {
 // rather than rotated on the screen, which is what a tilted view of a turning
 // disc actually looks like.
 
-function layerMatrix(layer) {
+function layerMatrix(layer, turn = 0) {
     const lift = layer.lift || 0;
     const tilt = layer.tilt || 0;
     const heading = layer.heading || 0;
@@ -276,13 +276,16 @@ function layerMatrix(layer) {
     const az = -Math.sin(heading);
     const c = Math.cos(tilt);
     const s = Math.sin(tilt);
+    // Precession turns the leaning, offset plane about the disc axis, so it
+    // is applied after the tilt — the same nesting the world disc uses.
+    const oc = Math.cos(turn);
+    const os = Math.sin(turn);
     const rotate = ([x, y, z]) => {
         const dot = ax * x + az * z;
-        return [
-            x * c + (-az * y) * s + ax * dot * (1 - c),
-            y * c + (az * x - ax * z) * s,
-            z * c + (ax * y) * s + az * dot * (1 - c)
-        ];
+        const tx = x * c + (-az * y) * s + ax * dot * (1 - c);
+        const ty = y * c + (az * x - ax * z) * s;
+        const tz = z * c + (ax * y) * s + az * dot * (1 - c);
+        return [tx * oc + tz * os, ty, -tx * os + tz * oc];
     };
     const project = ([x, y, z]) => [x * RX, z * RY - y * RISE];
     const u = project(rotate([1, 0, 0]));
@@ -292,6 +295,57 @@ function layerMatrix(layer) {
         // Local y is -w, hence the negated second column.
         a: u[0], b: u[1], c: -w[0], d: -w[1],
         e: CX + origin[0], f: CY + origin[1] - lift * RISE
+    };
+}
+
+/**
+ * Precession as CSS keyframes. A tilted plane swinging about the disc axis is
+ * not a rotation of its projection — the part of it that stands up moves
+ * differently from the part that lies flat — so no nested SVG rotate can draw
+ * it. Instead the layer's whole projection matrix is sampled round one cycle
+ * and the browser interpolates between samples. The angle at each sample
+ * comes from the same manner functions the world disc turns by.
+ */
+function orbitAnimation(layer, appearance) {
+    if (!(appearance.motion > 0) || !layer.orbit) return null;
+    const manner = layer.manner || appearance.motionStyle;
+    const curve = sampleAvatarDiscMotionCurve(manner);
+    const duration = Math.min(90, Math.abs(28 / (layer.orbit * appearance.motion / 100)))
+        / (curve?.meanRate || 1);
+    const direction = (layer.orbit > 0 ? 1 : -1) * (appearance.reverse ? -1 : 1);
+    const ticking = manner === 'tick';
+    const samples = ticking ? Math.round(TAU / AVATAR_DISC_TICK_STEP) : 36;
+    const angleAt = (u) => {
+        if (manner === 'sway') return Math.sin(u * TAU) * AVATAR_DISC_SWAY_AMPLITUDE;
+        if (curve) {
+            const at = u * (curve.values.length - 1);
+            const index = Math.min(curve.values.length - 2, Math.floor(at));
+            const blend = at - index;
+            return TAU * (curve.values[index] * (1 - blend) + curve.values[index + 1] * blend);
+        }
+        return TAU * u;
+    };
+    const matrices = [];
+    let frames = '';
+    for (let i = 0; i <= samples; i++) {
+        const matrix = layerMatrix(layer, direction * angleAt(i / samples));
+        matrices.push(matrix);
+        frames += `${round(i / samples * 100)}%{transform:matrix(${fine(matrix.a)},` +
+            `${fine(matrix.b)},${fine(matrix.c)},${fine(matrix.d)},` +
+            `${round(matrix.e)},${round(matrix.f)})}`;
+    }
+    // Named by content: identical keyframes share a rule, and two previews on
+    // one page can never overwrite each other's.
+    let hash = 0x811c9dc5;
+    for (let i = 0; i < frames.length; i++) {
+        hash = Math.imul(hash ^ frames.charCodeAt(i), 0x01000193);
+    }
+    const name = `dsk-orbit-${(hash >>> 0).toString(36)}`;
+    return {
+        matrices,
+        rule: `<style>@keyframes ${name}{${frames}}</style>`,
+        style: `animation:${name} ${round(duration)}s ` +
+            `${ticking ? 'step-end' : 'linear'} infinite`
     };
 }
 
@@ -410,10 +464,17 @@ function composedLayerMarkup(layer, appearance, colors, animated) {
             `dur="${round(duration)}s" repeatCount="indefinite"/>${body}</g>`;
     }
     const matrix = layerMatrix(layer);
+    const orbit = animated ? orbitAnimation(layer, appearance) : null;
+    const styles = [
+        ...(layer.blend === 'add' ? ['mix-blend-mode:screen'] : []),
+        ...(orbit ? [orbit.style] : [])
+    ];
     return {
-        matrix,
-        markup: `<g transform="${matrixAttribute(matrix)}"` +
-            (layer.blend === 'add' ? ' style="mix-blend-mode:screen"' : '') +
+        // Every place the layer passes through, so the frame can hold them all.
+        matrices: orbit ? orbit.matrices : [matrix],
+        markup: (orbit ? orbit.rule : '') +
+            `<g transform="${matrixAttribute(matrix)}"` +
+            (styles.length ? ` style="${styles.join(';')}"` : '') +
             `>${body}</g>`
     };
 }
@@ -463,7 +524,9 @@ function composedMarkup(appearance, safe, options) {
     const above = [];
     for (const layer of layers) {
         const drawn = composedLayerMarkup(layer, appearance, colors, animated);
-        grow(drawn.matrix, layer.reach + (layer.glow > 0 ? DISC_GLOW_SPREAD * 2 : 0));
+        for (const matrix of drawn.matrices) {
+            grow(matrix, layer.reach + (layer.glow > 0 ? DISC_GLOW_SPREAD * 2 : 0));
+        }
         if (!isSpatialDiscLayer(layer)) face += drawn.markup;
         else if (layer.lift < 0) below += drawn.markup;
         else above.push({ lift: layer.lift, markup: drawn.markup });

@@ -3875,6 +3875,82 @@ test('a custom design keeps the classic tab honest and one click from the builde
     assert.equal(store.get('discPresets').length, 1);
 });
 
+test('no Cyberdeck control replaces a custom design it could not keep', (t) => {
+    const harness = createHarness(t);
+    const commits = [];
+    harness.cyberdeck._commit = (value) => commits.push(value);
+    const notices = [];
+    harness.cyberdeck._notify = (text) => notices.push(text);
+    const store = new Map();
+    let failing = false;
+    harness.cyberdeck.grid.storage = {
+        get: (key, fallback) => store.has(key) ? store.get(key) : fallback,
+        set: (key, value) => {
+            if (failing) throw new Error('quota exceeded');
+            store.set(key, value);
+        },
+        remove: (key) => store.delete(key)
+    };
+    const classicPreset = normalizeAvatarDisc({ style: 'halo' }, '#336699');
+    const otherDesign = normalizeAvatarDisc({ design: DISC_DESIGN_TEMPLATES[1].design }, '#336699');
+    harness.cyberdeck._saveDiscPreset('Plain', classicPreset);
+    harness.cyberdeck._saveDiscPreset('Other', otherDesign);
+    const custom = normalizeAvatarDisc({ design: DISC_DESIGN_TEMPLATES[0].design }, '#336699');
+    const render = () => {
+        const pane = harness.document.createElement('div');
+        harness.cyberdeck._renderAvatarPane(pane, {
+            isSelf: true, name: 'Local User', key: '04abc123',
+            profile: { name: 'Local User', publicKey: '04abc123', color: '#336699', avatarDisc: custom }
+        });
+        return pane;
+    };
+    const preset = (pane, name) => pane.querySelectorAll('.cyb-disc-preset-apply')
+        .find((button) => button.title.includes(name));
+    const stashed = () => store.get('discPresets')
+        .find((entry) => entry.name === CyberdeckWindow.CUSTOM_DISC_STASH);
+
+    // The write fails: every path that would drop the design refuses, says
+    // so, and leaves the worn disc alone.
+    failing = true;
+    let pane = render();
+    preset(pane, 'Plain').onclick();
+    preset(pane, 'Other').onclick();
+    pane.querySelectorAll('.cyb-disc-pattern')
+        .find((button) => button.dataset.discStyle === 'halo').onclick();
+    pane.querySelector('.cyb-disc-reset').onclick();
+    assert.deepEqual(commits, [], 'nothing was replaced');
+    assert.equal(notices.length, 4);
+    assert.match(notices[0], /not\s+replaced/);
+    assert.equal(pane.querySelector('.cyb-avatar').dataset.discFormat, 'composed');
+    // No storage at all is the same failure, not a silent success.
+    harness.cyberdeck.grid.storage = null;
+    assert.equal(harness.cyberdeck._stashCustomDisc(custom), false);
+    assert.equal(harness.cyberdeck._preserveCustomDisc(custom), false);
+    harness.cyberdeck.grid.storage = {
+        get: (key, fallback) => store.has(key) ? store.get(key) : fallback,
+        set: (key, value) => store.set(key, value),
+        remove: (key) => store.delete(key)
+    };
+
+    // Applying a saved disc stashes an unsaved design first, whether the
+    // saved disc is classic or another design.
+    failing = false;
+    pane = render();
+    preset(pane, 'Other').onclick();
+    assert.deepEqual(commits.at(-1).avatarDisc.design, otherDesign.design);
+    assert.deepEqual(stashed().disc.design, custom.design);
+
+    // A design the library already holds is not stashed again: re-applying
+    // "Other" over itself, or over a disc saved under its own name, writes
+    // nothing — and so cannot fail.
+    failing = true;
+    notices.length = 0;
+    const before = commits.length;
+    preset(pane, 'Plain').onclick();
+    assert.equal(commits.length, before + 1, 'the worn design is in the library as "Other"');
+    assert.deepEqual(notices, []);
+});
+
 test('a classic disc is never stashed and never marked composed', (t) => {
     const harness = createHarness(t);
     const store = new Map();
