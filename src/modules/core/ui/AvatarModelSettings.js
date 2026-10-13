@@ -10,7 +10,7 @@ export function renderAvatarModelSettings(pane, grid, profile, commit, { control
     section.style.cssText = 'display:flex;flex-direction:column;gap:10px;margin-bottom:18px';
     const title = document.createElement('h3'); title.textContent = 'Player avatar'; title.style.margin = '0';
     const hint = document.createElement('p'); hint.className = 'cyb-hint'; hint.style.margin = '0';
-    hint.textContent = 'Use the identity disc or a VRM 0.x / 1.0 avatar (self-contained, at most 32 MiB). Share the VRM file in your space so peers can download it. Missing or unsupported files use the disc.';
+    hint.textContent = 'Use the identity disc or a VRM 0.x / 1.0 avatar (self-contained). Share the VRM file in your space so peers can download it. Set your avatar and peer resource limits in Data → Previews. Missing or unsupported files use the disc.';
     const status = document.createElement('p'); status.className = 'cyb-hint'; status.style.margin = '0'; status.setAttribute('role', 'status');
     const picker = document.createElement('div'); picker.className = 'cyb-avatar-picker';
     picker.style.cssText = 'display:flex;flex-direction:column;gap:4px';
@@ -91,11 +91,10 @@ export function renderAvatarModelSettings(pane, grid, profile, commit, { control
         status.textContent = 'Validating avatar…';
         let lease;
         try {
-            if (blob.size > 32 * 1024 * 1024) throw new Error('VRM must be at most 32 MiB');
             const digest = await crypto.subtle.digest('SHA-256', await blob.arrayBuffer());
             const hash = [...new Uint8Array(digest)].map(byte => byte.toString(16).padStart(2, '0')).join('');
             const next = normalizeAvatarModel({ ...selection, ...meta, kind: 'vrm', hash: meta.hash || hash, size: blob.size });
-            lease = await acquireAvatarModel(grid, next, blob);
+            lease = await acquireAvatarModel(grid, next, blob, { own: true });
             if (token !== operation || !section.isConnected) return;
             if (importing) {
                 meta = await grid.modules.get('core.inventory')?.api?.addFile?.(blob);

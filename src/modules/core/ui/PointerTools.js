@@ -267,7 +267,7 @@ export class PointerTools {
                 camera.dataset.preference = cameraKey;
                 camera.title = key === 'left'
                     ? 'When enabled, left-drag moves the camera instead of box selection or drawing. Clicks still select. Draw and Select turn this off; you can override it afterward.'
-                    : 'When enabled, right-drag moves the camera instead of drawing. Draw turns this off; Menu turns it on. You can override it afterward.';
+                    : 'When enabled, right-drag moves the camera. Movement style is set in Cyberdeck Settings → General. Draw turns this off; Menu turns it on. You can override it afterward.';
                 camera.addEventListener('change', () => this.setPreferences({ [cameraKey]: camera.checked }));
                 cameraRow.append(camera, createGridIcon('camera', { size:15 }), make('span', `${key === 'left' ? 'Left' : 'Right'}-drag moves camera`));
                 section.append(cameraRow);
