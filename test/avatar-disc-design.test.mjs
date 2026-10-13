@@ -777,6 +777,42 @@ test('a classic disc opened as layers is the same body with the same face', asyn
 
 // --- The preview --------------------------------------------------------------------
 
+test('composed previews apply identity alpha to every luminous layer and effect role', () => {
+    for (const role of DISC_COLOR_ROLES) {
+        const disc = normalizeAvatarDisc({
+            body: '#252936', marker: '#ffffff', markerAlpha: 37,
+            accent: '#abcdef',
+            design: {
+                palette: ['#123456', '#234567', '#345678', '#456789'],
+                layers: [
+                    { kind: 'ring', role, glow: 0.5, opacity: 0.6 },
+                    { kind: 'glyphs', role, text: 'ALPHA' }
+                ],
+                shell: { edge: role },
+                effects: [{ id: 'echo', role }, { id: 'motes', role }]
+            }
+        }, '#336699');
+        const colors = resolveAvatarDiscColors(disc, '#336699');
+        for (const animated of [false, true]) {
+            const opaque = avatarDiscSvgMarkup(disc, '#336699', { animated });
+            // Check all paint attributes, including glow, shell edges, glyphs,
+            // and effect tones, while preserving their authored opacity.
+            assert.ok(opaque.includes(`fill="${colors[role]}"`), `${role} is drawn`);
+            for (const suffix of ['00', '80', 'ff']) {
+                const expected = opaque.replace(/(fill|stroke)="(#[0-9a-f]{6})"/g,
+                    (attribute, paint, rgb) => Object.values(colors).includes(rgb)
+                        ? `${paint}="${rgb}${suffix === 'ff' ? '' : suffix}"`
+                        : attribute);
+                const actual = avatarDiscSvgMarkup(disc, `#336699${suffix}`, { animated });
+                assert.equal(actual, expected, `${role}, alpha ${suffix}, animated ${animated}`);
+                assert.ok(actual.includes('fill="#252936"'), 'body keeps its opacity');
+                assert.ok(actual.includes('fill="#ffffff" opacity="0.37"'),
+                    'marker keeps its separate alpha');
+            }
+        }
+    }
+});
+
 test('the preview draws a composed disc safely and fits it in the frame', () => {
     const disc = normalizeAvatarDisc({
         motion: 60, motionStyle: 'drift',
