@@ -21,11 +21,13 @@ import {
     sampleAvatarDiscMotionCurve
 } from './avatarDisc.js';
 import {
+    DISC_COLOR_ROLES,
     DISC_GLOW_SPREAD,
     isSpatialDiscLayer,
     resolveDiscMarker,
     resolveDiscShell
 } from './avatarDiscDesign.js';
+import { serializeColor, splitSerializedColor } from './color.js';
 
 // Projection of the horizontal disc: a radius fraction of 1 is the rim.
 export const AVATAR_DISC_SVG = Object.freeze({ CX: 60, CY: 66, RX: 49, RY: 20 });
@@ -500,9 +502,12 @@ function composedMarkup(appearance, safe, options) {
     const design = appearance.design;
     const animated = options.animated === true;
     const colors = resolveAvatarDiscColors(appearance, safe);
-    // The identity colour may carry alpha; SVG takes it as written, the way
-    // the classic preview always has.
-    colors.primary = safe;
+    // Every luminous role takes the identity alpha, just like the world
+    // renderer. Keep it in the colour so layer/effect opacity still multiplies it.
+    const { alpha } = splitSerializedColor(safe, '#6366f1');
+    for (const role of DISC_COLOR_ROLES) {
+        colors[role] = serializeColor(colors[role], alpha);
+    }
     const shell = resolveDiscShell(design);
     const marker = resolveDiscMarker(design);
     const layers = buildAvatarDiscLayers(appearance, { seed: options.seed || '' });
