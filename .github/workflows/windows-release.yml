@@ -1,0 +1,121 @@
+name: Windows draft release
+
+on:
+  workflow_dispatch:
+    inputs:
+      source_commit:
+        description: Full 40-character source commit (must match the draft target)
+        required: true
+        type: string
+      release_tag:
+        description: Existing draft release tag, for example v0.0.9
+        required: true
+        type: string
+      upload_to_draft:
+        description: Upload verified unsigned Windows assets to the existing draft
+        type: boolean
+        default: true
+  pull_request:
+    paths:
+      - .github/workflows/windows-release.yml
+      - scripts/windows-release.mjs
+      - test/windows-release.test.mjs
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-release-${{ inputs.release_tag || github.event.pull_request.number }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: windows-2022
+    timeout-minutes: 45
+    outputs:
+      source_commit: ${{ steps.source.outputs.commit }}
+    env:
+      CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+    steps:
+      - name: Check out workflow tools
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          path: release-tools
+          persist-credentials: false
+      - name: Select immutable source
+        id: source
+        shell: pwsh
+        env:
+          REQUESTED_COMMIT: ${{ inputs.source_commit }}
+          PR_BASE_COMMIT: ${{ github.event.pull_request.base.sha }}
+        run: |
+          # PR validation builds the unchanged base application with the new tools.
+          $commit = if ($env:GITHUB_EVENT_NAME -eq 'pull_request') { $env:PR_BASE_COMMIT } else { $env:REQUESTED_COMMIT }
+          if ($commit -cnotmatch '^[0-9a-f]{40}$') { throw 'A full lowercase source SHA is required.' }
+          "commit=$commit" >> $env:GITHUB_OUTPUT
+      - name: Check out pinned application source
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ steps.source.outputs.commit }}
+          path: source
+          persist-credentials: false
+      - name: Set up Node
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '22.22.3'
+          cache: npm
+          cache-dependency-path: |
+            source/package-lock.json
+            release-tools/package-lock.json
+      - name: Install workflow test dependencies
+        working-directory: release-tools
+        run: npm ci --ignore-scripts --no-audit --no-fund
+      - name: Test release verification and upload guards
+        working-directory: release-tools
+        run: node --test test/windows-release.test.mjs
+      - name: Install locked application dependencies
+        working-directory: source
+        run: npm ci --no-audit --no-fund
+      - name: Build unsigned Windows installer and portable app
+        working-directory: source
+        shell: cmd
+        run: npm run build:win -- --publish never "-c.win.signExecutable=false" "-c.win.forceCodeSigning=false"
+      - name: Verify and stage Windows assets
+        env:
+          WINDOWS_SOURCE_COMMIT: ${{ steps.source.outputs.commit }}
+        run: node release-tools/scripts/windows-release.mjs verify source windows-assets
+      - name: Retain verified build assets
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: windows-release-${{ steps.source.outputs.commit }}
+          path: windows-assets/*
+          if-no-files-found: error
+          retention-days: 14
+
+  upload:
+    if: github.event_name == 'workflow_dispatch' && inputs.upload_to_draft
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - name: Check out upload tools
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Set up Node
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '22.22.3'
+      - name: Download this run's verified assets
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: windows-release-${{ needs.build.outputs.source_commit }}
+          path: windows-assets
+      - name: Upload to matching unpublished draft and audit remotely
+        env:
+          GH_TOKEN: ${{ github.token }}
+          WINDOWS_SOURCE_COMMIT: ${{ needs.build.outputs.source_commit }}
+          WINDOWS_RELEASE_TAG: ${{ inputs.release_tag }}
+        run: node scripts/windows-release.mjs upload windows-assets
