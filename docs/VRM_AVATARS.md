@@ -1,8 +1,9 @@
 # VRM player avatars
 
 Open Cyberdeck → Avatar. Avatar selection stays above three settings tabs:
-**General** (shared name/camera/movement/FOV), **Identity Disk** (existing disc
-customization), and **VRM** (height and locomotion animation). Switching tabs
+**General** (shared name/camera/movement/FOV), **Identity Disk** (classic disc
+customization and the Identity Disk Builder; see
+[Identity Discs](./IDENTITY_DISCS.md)), and **VRM** (height and locomotion animation). Switching tabs
 keeps the selected avatar and settings. Choose a `.vrm` file already in inventory or use
 **Import VRM avatar…**. Import validates the humanoid before adding the file to
 inventory or changing the selection. Height (0.8–2.4 m), locomotion animation,

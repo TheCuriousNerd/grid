@@ -20,6 +20,7 @@ import { HelpRegistry } from './HelpRegistry.js';
 import { SettingsRegistry } from './SettingsRegistry.js';
 import { ModuleActionsRegistry } from './ModuleActionsRegistry.js';
 import { CyberdeckWindow } from './CyberdeckWindow.js';
+import { DiscBuilderWindow } from './DiscBuilderWindow.js';
 import { FriendsWindow } from './FriendsWindow.js';
 import { PartyHUD } from './PartyHUD.js';
 import {
@@ -200,6 +201,9 @@ const CoreUI = {
 
         this.cyberdeck = new CyberdeckWindow(grid, this.windowManager);
         this.cyberdeck.init();
+
+        this.discBuilder = new DiscBuilderWindow(grid, this.windowManager);
+        this.discBuilder.init();
 
         this.friendsWindow = new FriendsWindow(grid);
         this.friendsWindow.init(this.windowManager);
@@ -392,7 +396,7 @@ const CoreUI = {
         // Reverse creation order; each destroy is isolated so one broken
         // component can't leave the rest of the UI half-alive.
         const components = [
-            this.partyHUD, this.friendsWindow, this.cyberdeck, this.helpMenu,
+            this.partyHUD, this.friendsWindow, this.discBuilder, this.cyberdeck, this.helpMenu,
             this.welcomeTour,
             this.moduleActionsRegistry,
             this.settingsRegistry, this.helpRegistry, this.objectsMenu,
@@ -412,6 +416,7 @@ const CoreUI = {
             }
         }
         this.partyHUD = this.friendsWindow = this.cyberdeck = this.helpMenu = this.welcomeTour = null;
+        this.discBuilder = null;
         this.helpRegistry = this.objectsMenu = null;
         this.settingsRegistry = this.moduleActionsRegistry = null;
         this.worldInteractions = this.chatPanel = this.contextMenu = null;
@@ -470,6 +475,12 @@ const CoreUI = {
         // ('profile'|'avatar'|'settings'|'modules'|'data').
         openCyberdeck(tab = null) {
             return this.cyberdeck?.open?.(null, tab) || null;
+        },
+
+        // Open the Identity Disk Builder, optionally on a section
+        // ('start'|'layers'|'body'|'colors'|'effects'|'motion'|'library').
+        openDiscBuilder(tab = null) {
+            return this.discBuilder?.open?.({ tab }) || null;
         },
 
         // Teleport near an entity and face it. Entity lookup happens inside
