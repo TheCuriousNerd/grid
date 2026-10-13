@@ -64,6 +64,35 @@ function target(tagName, options = {}) {
     };
 }
 
+test('movement styles swap default turn/strafe keys, release held keys, and preserve explicit layouts', (t) => {
+    const previousWindow = globalThis.window;
+    globalThis.window = new FakeWindow();
+    const controller = new InputController();
+    t.after(() => {
+        controller.dispose();
+        if (previousWindow === undefined) delete globalThis.window;
+        else globalThis.window = previousWindow;
+    });
+    controller.setDirectionalMovement(false);
+    assert.equal(controller.bindings.get('KeyA'), 'rotateLeft');
+    assert.equal(controller.bindings.get('KeyD'), 'rotateRight');
+    assert.equal(controller.bindings.get('KeyQ'), 'left');
+    assert.equal(controller.bindings.get('KeyE'), 'right');
+    assert.equal(controller.bindings.get('ArrowLeft'), 'rotateLeft');
+    controller.onKeyDown({ code: 'KeyA' });
+    assert.equal(controller.keys.rotateLeft, true);
+    controller.setDirectionalMovement(true);
+    assert.equal(controller.keys.rotateLeft, false);
+    assert.equal(controller.bindings.get('KeyA'), 'left');
+    assert.equal(controller.bindings.get('KeyQ'), 'rotateLeft');
+    controller.applySavedBindings({ KeyJ: 'left', KeyL: 'right', KeyA: 'rotateLeft' });
+    const custom = [...controller.bindings];
+    controller.setDirectionalMovement(false);
+    assert.deepEqual([...controller.bindings], custom);
+    controller.resetToDefaults();
+    assert.equal(controller.bindings.get('KeyQ'), 'left');
+});
+
 test('movement defaults reserve Control for shortcuts while saved custom down bindings survive', (t) => {
     const previousWindow = globalThis.window;
     const previousDocument = globalThis.document;
@@ -558,6 +587,34 @@ test('an action can be run without a key, and reports whether anything answered'
         { code: 'KeyH', target: target('BODY'), repeat: false }));
     assert.equal(reached, 2, 'the listener after the thrower still ran');
     assert.equal(errors.length, 1);
+});
+
+test('core.input awaits persisted movement style and keeps it through reload', async (t) => {
+    const previousWindow = globalThis.window;
+    const previousDocument = globalThis.document;
+    globalThis.window = new FakeWindow();
+    globalThis.document = { activeElement: target('BODY'), addEventListener() {}, removeEventListener() {} };
+    const grid = { modules: {
+        get: id => id === 'core.storage' ? { api: {
+            get: () => null,
+            getUserSettings: async () => ({ directionalMovement: true })
+        } } : null,
+        on() {}, off() {}, emit() {}
+    } };
+    t.after(() => {
+        inputModule.onUnload(grid, {});
+        if (previousWindow === undefined) delete globalThis.window;
+        else globalThis.window = previousWindow;
+        if (previousDocument === undefined) delete globalThis.document;
+        else globalThis.document = previousDocument;
+    });
+    await inputModule.onLoad(grid, {});
+    assert.equal(inputModule.controller.bindings.get('KeyA'), 'left');
+    assert.equal(inputModule.controller.bindings.get('KeyQ'), 'rotateLeft');
+    const previousState = inputModule.onUnload(grid, { reloading: true });
+    await inputModule.onLoad(grid, { previousState });
+    assert.equal(inputModule.controller.bindings.get('KeyA'), 'left');
+    assert.equal(inputModule.controller.bindings.get('KeyQ'), 'rotateLeft');
 });
 
 test('every core.input api method survives being called off the api object', async (t) => {

@@ -325,6 +325,13 @@ async function fillGeneralPane(grid, pane, { notify, use, uiOnly }) {
         const controls = makeSection('Controls');
         toggleRow(
             controls,
+            'directionalMovement',
+            'Directional movement',
+            'Off: MMO controls — A/D turn, Q/E strafe, S backs up. On: A/D move sideways, Q/E turn, and the avatar faces its travel direction, including when pressing S. Left/right arrows turn in both modes. Custom keybindings take priority.',
+            { defaultValue: false }
+        );
+        toggleRow(
+            controls,
             'disableRightDragVrmTurning',
             'Disable VRM turning on right-drag',
             'Orbit the camera without turning your VRM avatar. On by default.',
@@ -446,6 +453,9 @@ async function fillGeneralPane(grid, pane, { notify, use, uiOnly }) {
         );
 
         const selectionAppearance = makeSection('Selection Appearance');
+        toggleRow(selectionAppearance, 'selectionBoxDragInterior', 'Drag selection box interiors',
+            'Grab anywhere inside a selected object’s bounding box to move the selection. Hold Shift to add objects. Actual object surfaces keep priority.',
+            { defaultValue: false });
         colorRow(
             selectionAppearance,
             SELECTION_DRAG_COLOR_SETTING,

@@ -1,3 +1,4 @@
+import { createAvatarLimitSettings } from './AvatarLimitSettings.js';
 import { DEFAULT_FILE_DATA_POLICY } from '../files/FileManager.js';
 import { enableTabStripWheelScroll } from './TabStripScroll.js';
 import { createSystemSectionPane, ensureSettingsStyles } from './SettingsView.js';
@@ -354,7 +355,10 @@ function createPreviewSettingsPane(grid, notify) {
             status.classList.remove('error');
         });
     actions.append(save, restore);
-    pane.append(models, images, actions, status);
+    const avatars = createAvatarLimitSettings(grid);
+    pane.append(models, images, actions, status, avatars);
+    const dispose = pane._dispose;
+    pane._dispose = () => { dispose?.(); avatars._dispose?.(); };
 
     for (const input of inputs) {
         for (const event of ['input', 'change']) {
