@@ -748,7 +748,9 @@ const BUILT_IN_HELP_PAGES = [
             <p>Reset disc signature restores Relay with a graphite shell, secondary glow and forward
             marker derived from Identity glow, 76% detail, and 34% motion.</p>
             <h3>VRM files and resource limits</h3>
-            <p>Import a self-contained VRM file or select one from your
+            <p>Drag a VRM file from the space into <strong>Drop a VRM here</strong>, beside
+            Import VRM avatar. Grid validates and copies it into your inventory; the world file stays
+            in place. You can also drop a local file or import a self-contained VRM from your
             <a href="#help/inventory">inventory</a>. Share the VRM file in your space so peers can
             <a href="#help/files">download it</a>. Missing or unsupported files use the identity disc.</p>
             <p>Under Avatar → VRM, choose a <strong>Fallback VRM avatar</strong> from your inventory.
@@ -1351,6 +1353,17 @@ const BUILT_IN_HELP_PAGES = [
             someone new at a name you trusted.</p>
             <p>Reaching a verified server does not give it or its owner access to your private layers, files,
             or inventory. Layer permissions and file sharing still decide those exactly as they did before.</p>
+            <h3>Local server administration</h3>
+            <p>Open Cyberdeck → System → <strong>This Grid server</strong> for Mobile access
+            and local profiles. Claim an unowned server with a full profile first. The owner can
+            appoint administrators; admins can change Mobile access and enable, disable, or delete
+            regular local profiles. Only the owner can change admin roles or manage other admins.
+            The owner and your active administrator profile are protected from disable/delete actions.</p>
+            <p>Mobile access applies to every profile and can only be changed from this machine with
+            a signed administrator request. Disabling a profile ends its sessions until re-enabled.
+            Deleting it requires its exact name and removes its vault and scoped documents; shared
+            blobs, shared legacy data, and other devices' downloaded copies remain. See
+            <a href="#help/profiles-security">Profiles, Passwords &amp; Recovery</a> for identity backups.</p>
             <p>To let others reach <em>your</em> Grid, open Cyberdeck → System → <strong>This Grid server</strong>,
             claim it with your profile, and turn on <strong>Accept public Grid connections</strong>. You also
             need the port reachable from outside — global IPv6, a forwarded router port, or a proxy that

@@ -1,3 +1,4 @@
+import { signedRequest } from './helpers/server-owner.mjs';
 import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import fsSync from 'node:fs';
@@ -374,7 +375,8 @@ test('destructive recovery replaces the identity and keeps no chain to the old o
     const shortFingerprint = before.fingerprint.slice(0, 20)
         .toUpperCase().match(/.{4}/g).join('-');
     const reset = await post(serverA.port, '/api/server-identity/reset', {
-        confirm: `RESET ${shortFingerprint}`
+        confirm: `RESET ${shortFingerprint}`,
+        requestProof: await signedRequest(serverA.port, profile, 'reset', { confirm: `RESET ${shortFingerprint}` })
     });
     assert.equal(reset.status, 200);
     const after = (await get(serverA.port, '/api/server-identity')).body;

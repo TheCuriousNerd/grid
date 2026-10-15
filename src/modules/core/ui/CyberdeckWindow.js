@@ -5330,6 +5330,10 @@ export class CyberdeckWindow {
                 align-items: center;
                 margin-bottom: 12px;
             }
+            .cyb-avatar-drop.grid-entity-drop-hover {
+                background: rgba(99,102,241,.2);
+                border-color: #a5b4fc;
+            }
             .cyb-avatar-stage {
                 display: flex;
                 flex-direction: column;

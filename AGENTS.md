@@ -1509,12 +1509,22 @@ requests need the allowlisted browser `Origin`, even if a proxy rewrites `Host`.
 
 #### Mobile access
 
-The profile picker's **Mobile access** switch (above Discoverable) is the
+**Cyberdeck → System → This Grid server → Server administration → Allow mobile access** is the
 counterpart of `GRID_TRUSTED_ORIGINS` for the common case: "let my own phone
 open the Grid running on this machine, over my LAN or my tailnet". It is
 machine-wide app state, shared by every profile, persisted by the server in
 `app_settings.json` under the data directory, served through `GET/PUT
 /api/app-settings`, and consulted live — flipping it needs no restart.
+Only the owner or an appointed administrator may change it, using a host-local,
+single-use signed request. It is absent from the profile picker and General settings.
+`server/profile-administration.js` stores admin grants and profile disable/delete
+state in the reserved `profile_administration.json` catalog. Only the owner can
+appoint/revoke admins or manage another admin; neither may disable/delete the owner
+or their own active admin profile. Disable blocks profile entry, scoped documents,
+and connected renderer sessions. Delete tombstones first, then removes that
+profile's vault/scoped records while preserving shared blobs and shared legacy data.
+Admin grants are bound to the current server identity, owner, and claim generation.
+
 Packaged/static launches keep the existing localhost HTTP listener and add a
 companion HTTPS listener (normally the next port). The HTTP insecure-context
 screen exposes the exact secure address and the per-install CA certificate the
@@ -1671,10 +1681,11 @@ separate trust model; see `docs/PUBLIC_PEERS.md`. The invariants:
   verified, with the request proof's body hash covering the durable record.
   Durable records are signed *without* the challenge because remote peers
   verify them without seeing it.
-- **Verified ownership is reachability, not permission.** It grants no access
-  to layers, files, inventory, or administrative APIs; `core.permissions`,
-  `core.spaces`, and signed space-bound file capabilities remain authoritative.
-  Do not let a future change read the trust state as an authorization input.
+- **Remote-server trust grants reachability, not content permission.** Local
+  server ownership authorizes local account/mobile administration, but a remote
+  ownership claim or trust decision grants no access to private layers, files,
+  or inventory. `core.permissions`, `core.spaces`, and signed space-bound file
+  capabilities remain authoritative for shared world content.
 - **Ownership changes hard-stop.** A pinned server that changes owner, drops
   its owner, or presents a lower generation is refused outright and its held
   socket is closed — not offered with a confirmation. Rotation is the only

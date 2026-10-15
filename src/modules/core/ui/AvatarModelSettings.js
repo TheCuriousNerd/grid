@@ -97,7 +97,10 @@ export function renderAvatarModelSettings(pane, grid, profile, commit, { control
             lease = await acquireAvatarModel(grid, next, blob, { own: true });
             if (token !== operation || !section.isConnected) return;
             if (importing) {
-                meta = await grid.modules.get('core.inventory')?.api?.addFile?.(blob);
+                const file = blob.name === meta.name ? blob : new File([blob], meta.name || 'Avatar.vrm', {
+                    type: blob.type || meta.mimeType || 'model/vrm', lastModified: meta.lastModified || Date.now()
+                });
+                meta = await grid.modules.get('core.inventory')?.api?.addFile?.(file);
                 if (!meta?.hash) throw new Error('Could not save avatar to inventory');
             }
             if (token !== operation || !section.isConnected) return;
@@ -140,7 +143,75 @@ export function renderAvatarModelSettings(pane, grid, profile, commit, { control
     animation.addEventListener('change', () => { ++operation; save({ ...selection, animate: animation.checked }); });
     const animationText = document.createElement('span'); animationText.textContent = ' Animate walking, running and jumping';
     animationLabel.append(animation, animationText);
-    section.append(title, picker, importButton, input, status);
+    const importRow = document.createElement('div');
+    importRow.className = 'cyb-avatar-import-row';
+    importRow.style.cssText = 'display:flex;align-items:stretch;gap:10px';
+    const dropZone = document.createElement('div');
+    dropZone.className = 'cyb-avatar-drop';
+    dropZone.dataset.gridEntityDrop = 'core:file';
+    dropZone.setAttribute('aria-label', 'Drop a VRM avatar');
+    dropZone.style.cssText = 'flex:1;min-width:0;padding:12px;border:1px dashed #6366f1;border-radius:8px;text-align:center';
+    dropZone.textContent = 'Drop a VRM here';
+    const hover = active => { dropZone.style.background = active ? 'rgba(99,102,241,.2)' : ''; };
+    const importDropped = async (read, importing = true) => {
+        const token = ++operation;
+        try {
+            const { meta, blob } = await read();
+            if (token !== operation || !section.isConnected) return;
+            if (!/\.vrm$/i.test(meta?.name || '')) throw new Error('Drop one VRM avatar file');
+            if (!blob) throw new Error('Avatar bytes unavailable');
+            // World/native drops are copied into inventory. Existing inventory files are reused.
+            await use(meta, blob, importing);
+        } catch (error) { if (token === operation && section.isConnected) status.textContent = error.message; }
+    };
+    dropZone.addEventListener('grid:entity-drop', event => {
+        const entities = grid.modules.get('core.entities')?.api;
+        const ids = Array.from(event.detail?.entityIds || []);
+        const entity = ids.length === 1 ? entities?.get?.(ids[0]) : null;
+        if (entity?.type !== 'core:file' || !/\.vrm$/i.test(entity.data?.name || '')) return;
+        event.preventDefault(); event.stopPropagation(); hover(false);
+        event.detail.preserveEntities?.(ids);
+        const meta = structuredClone(entity.data);
+        event.detail.respondWith?.(importDropped(async () => ({ meta,
+            blob: await grid.modules.get('core.files')?.api?.ensureBlob?.(entity.id, meta) })));
+    });
+    const inventoryMime = 'application/x-grid-inventory', localMime = 'application/x-grid-local-file';
+    const accepts = event => Array.from(event.dataTransfer?.types || []).some(type =>
+        ['Files', inventoryMime, localMime].includes(type));
+    for (const type of ['dragenter', 'dragover']) dropZone.addEventListener(type, event => {
+        if (!accepts(event)) return;
+        event.preventDefault(); event.stopPropagation(); event.dataTransfer.dropEffect = 'copy'; hover(true);
+    });
+    dropZone.addEventListener('dragleave', event => {
+        if (!dropZone.contains(event.relatedTarget)) hover(false);
+    });
+    dropZone.addEventListener('drop', event => {
+        if (!accepts(event)) return;
+        event.preventDefault(); event.stopPropagation(); hover(false);
+        try {
+            const transfer = event.dataTransfer;
+            const types = Array.from(transfer.types || []);
+            if (types.includes(inventoryMime)) {
+                const records = structuredClone(JSON.parse(transfer.getData(inventoryMime)).records);
+                if (!Array.isArray(records) || records.length !== 1) throw new Error('Drop one VRM avatar file');
+                void importDropped(async () => {
+                    const [file] = await grid.modules.get('core.inventory')?.api?.readFiles?.(records) || [];
+                    if (!file) throw new Error('Inventory avatar bytes unavailable');
+                    return file;
+                }, false);
+            } else if (types.includes(localMime)) {
+                const meta = structuredClone(JSON.parse(transfer.getData(localMime)).file);
+                void importDropped(async () => ({ meta, blob: await grid.modules.get('core.files')?.api?.ensureBlob?.(null, meta) }));
+            } else {
+                const files = Array.from(transfer.files || []);
+                if (files.length !== 1) throw new Error('Drop one VRM avatar file');
+                const file = files[0];
+                void importDropped(async () => ({ meta: { name: file.name }, blob: file }));
+            }
+        } catch (error) { status.textContent = error.message; }
+    });
+    importRow.append(dropZone, importButton);
+    section.append(title, picker, importRow, input, status);
     const controls = document.createElement('section');
     controls.className = 'cyb-section';
     controls.style.cssText = 'display:flex;flex-direction:column;gap:10px';
