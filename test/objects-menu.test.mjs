@@ -557,7 +557,7 @@ class FakeElement {
         this.ownerDocument = document;
         this.parentNode = null;
         this.children = [];
-        this.style = {};
+        this.style = { setProperty(name, value) { this[name] = value; } };
         this.dataset = {};
         this.attributes = new Map();
         this.listeners = new Map();
@@ -4663,6 +4663,10 @@ test('parent rows collapse and restore their full descendant subtree per Objects
         .find((row) => row.dataset.entityId === parent.id);
     const parentExpander = firstParent.querySelector('.objects-menu-row-expander');
     assert.ok(parentExpander, 'a row with children gets a disclosure triangle');
+    assert.equal(firstParent.children[0], parentExpander, 'disclosure leads the row beside the nesting guide');
+    const nestedRows = first.querySelectorAll('.objects-menu-row').slice(0, 3);
+    assert.deepEqual(nestedRows.map(row => row.style.paddingLeft), ['7px', '19px', '31px'],
+        'each hierarchy level uses a compact 12px inset');
     assert.equal(firstParent.getAttribute('aria-expanded'), 'true');
     assert.equal(parentExpander.getAttribute('aria-expanded'), 'true');
     assert.equal(
@@ -5420,14 +5424,14 @@ test('object rows expose a leading movement padlock that uses the shared commit 
     const secondLock = second.querySelector('.objects-menu-row-lock');
 
     assert.equal(
-        firstRow.children[0].classList.contains('objects-menu-row-visibility'), true,
+        firstRow.children[1].classList.contains('objects-menu-row-visibility'), true,
         'the eye sits left of the padlock');
-    assert.equal(firstRow.children[1], firstLock,
+    assert.equal(firstRow.children[2], firstLock,
         'the padlock follows the eye');
-    assert.equal(firstRow.children[2].className, 'objects-menu-row-expander-spacer',
-        'a disclosure slot follows the padlock for stable row alignment');
+    assert.equal(firstRow.children[0].className, 'objects-menu-row-expander-spacer',
+        'a leading disclosure slot keeps leaf rows aligned with parents');
     assert.equal(firstRow.children[3].classList.contains('objects-menu-row-icon'), true,
-        'the type icon follows the disclosure slot');
+        'the type icon follows the visibility and lock controls');
     assert.equal(firstLock.dataset.locked, 'false');
     assert.equal(firstLock.getAttribute('aria-pressed'), 'false');
     assert.equal(firstLock.getAttribute('aria-label'),
@@ -5520,15 +5524,15 @@ test('object rows hide and show through an eye left of the padlock', async (t) =
 
     assert.match(
         harness.document.getElementById('objects-menu-styles').textContent,
-        /grid-template-columns:\s*20px 20px 16px 22px minmax\(0, 1fr\) auto 22px/,
-        'the new leading eye has its own grid track'
+        /grid-template-columns:\s*16px 20px 20px 22px minmax\(0, 1fr\) auto 22px/,
+        'disclosure, eye and lock each have their own leading grid track'
     );
-    assert.equal(objectRow.children[0], firstEye,
-        'the eye is the first row control');
-    assert.equal(objectRow.children[1].classList.contains('objects-menu-row-lock'), true,
+    assert.equal(objectRow.children[1], firstEye,
+        'the eye follows the disclosure slot');
+    assert.equal(objectRow.children[2].classList.contains('objects-menu-row-lock'), true,
         'the padlock sits immediately right of the eye');
     assert.equal(
-        rowFor(first, meshless.id).children[0].className,
+        rowFor(first, meshless.id).children[1].className,
         'objects-menu-row-visibility-spacer',
         'rows with nothing in the scene keep the slot without a control'
     );
