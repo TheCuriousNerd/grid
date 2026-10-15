@@ -2070,7 +2070,10 @@ export class CyberdeckWindow {
         const previewMeta = document.createElement('div');
         previewMeta.className = 'cyb-avatar-stage-meta';
         preview.append(previewName, previewMeta);
-        diskPane.appendChild(preview);
+        const overview = document.createElement('div');
+        overview.className = 'cyb-disc-overview';
+        overview.appendChild(preview);
+        diskPane.appendChild(overview);
 
         // Match the builder/world with a real AvatarEntity. Only this large
         // preview owns a WebGL context; small gallery tiles stay static SVGs.
@@ -2135,13 +2138,11 @@ export class CyberdeckWindow {
         openBuilder.onclick = () =>
             this.grid.modules.get('core.ui')?.api?.openDiscBuilder?.();
         builderCard.append(builderCopy, openBuilder);
-        diskPane.appendChild(builderCard);
+        overview.appendChild(builderCard);
         refreshers.push(() => {
             builderCopy.textContent = isComposedAvatarDisc(currentDisc)
-                ? 'You are wearing a custom design. Edit its layers, shell, and effects ' +
-                    'in the builder; the colors, motion, and saved discs below apply to it too.'
-                : 'Compose your own disc from layers: new shapes, a six-color palette, ' +
-                    'rings that float and tilt in space, custom shells, and stacked effects.';
+                ? 'Edit your custom design’s layers, colors, and motion in the builder.'
+                : 'Compose your own disc with layers, colors, and motion.';
         });
 
         const repaint = (value) => {
@@ -5331,13 +5332,21 @@ export class CyberdeckWindow {
                 .cyb-timed-unlock-fields { grid-template-columns: 1fr; }
             }
 
+            .cyb-disc-overview {
+                display: grid;
+                grid-template-columns: minmax(110px, 0.8fr) minmax(0, 1.2fr);
+                gap: 12px;
+                align-items: center;
+                margin-bottom: 12px;
+            }
             .cyb-avatar-stage {
                 display: flex;
                 flex-direction: column;
                 align-items: center;
                 gap: 4px;
-                padding: 10px 0 14px 0;
-                margin-bottom: 12px;
+                min-width: 0;
+                padding: 6px 0 8px;
+                margin: 0;
                 background: rgba(255,255,255,0.03);
                 border: 1px solid rgba(255,255,255,0.08);
                 border-radius: 10px;
@@ -5345,7 +5354,7 @@ export class CyberdeckWindow {
             .cyb-avatar-stage-viewport {
                 position: relative;
                 width: 100%;
-                height: 190px;
+                height: 120px;
                 display: flex;
                 align-items: center;
                 justify-content: center;
@@ -5361,17 +5370,18 @@ export class CyberdeckWindow {
             }
             .cyb-disc-builder-card {
                 display: flex;
-                flex-wrap: wrap;
+                flex-direction: column;
                 gap: 10px;
-                align-items: center;
-                margin-bottom: 14px;
+                align-items: stretch;
+                min-width: 0;
+                margin: 0;
                 padding: 10px 12px;
                 border: 1px solid rgba(99,102,241,0.34);
                 border-radius: 10px;
                 background: rgba(99,102,241,0.09);
             }
-            .cyb-disc-builder-copy { flex: 1 1 200px; color: rgba(224,231,255,0.82); }
-            .cyb-disc-open-builder { flex-shrink: 0; font-weight: 600; }
+            .cyb-disc-builder-copy { color: rgba(224,231,255,0.82); }
+            .cyb-disc-open-builder { flex-shrink: 0; font-weight: 600; white-space: normal; }
             .cyb-disc-classic-note { color: #fde68a; }
             .cyb-disc-classic-note[hidden] { display: none; }
             .cyb-disc-detail input[type="range"]:disabled { opacity: 0.35; }
