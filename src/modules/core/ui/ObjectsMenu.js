@@ -1582,14 +1582,20 @@ export class ObjectsMenu {
             if (event.target?.closest?.('.objects-menu-row')) return;
             const entityIds = this._readDraggedEntityIds(event.dataTransfer);
             if (!entityIds.length) return;
+            this._clearDropTargets();
+            list.classList.remove('drag-root-target');
+            const insertion = this._listInsertionAtY(list, event.clientY);
+            if (insertion && !this._canInsertEntityIds(entityIds, insertion.targetId)) return;
             event.preventDefault();
             event.stopPropagation();
             if (event.dataTransfer) event.dataTransfer.dropEffect = 'move';
-            list.classList.add('drag-root-target');
+            if (insertion) insertion.row.classList.add(`drag-target-${insertion.after ? 'after' : 'before'}`);
+            else list.classList.add('drag-root-target');
         });
         list.addEventListener('dragleave', (event) => {
             if (event.relatedTarget && list.contains(event.relatedTarget)) return;
             list.classList.remove('drag-root-target');
+            this._clearDropTargets();
         });
         list.addEventListener('drop', (event) => {
             if (event.target?.closest?.('.objects-menu-row')) return;
@@ -1598,7 +1604,10 @@ export class ObjectsMenu {
             event.preventDefault();
             event.stopPropagation();
             list.classList.remove('drag-root-target');
-            this._queueHierarchyDrop(entityIds, null);
+            const insertion = this._listInsertionAtY(list, event.clientY);
+            const parentId = insertion
+                ? getEntityHierarchyParentId(this._getEntity(insertion.targetId)) || null : null;
+            this._queueHierarchyDrop(entityIds, parentId, insertion);
         });
         list.addEventListener('pointerdown', (event) => {
             // A completed box drag may produce a click; only the next press
@@ -2840,7 +2849,7 @@ export class ObjectsMenu {
             row.draggable = true;
             row.title = 'Click to select; double-click to open Properties. '
                 + 'Drag from an unselected row to box-select. '
-                + 'Drag selected rows: drop near a row edge to reorder; drop in its center to parent; '
+                + 'Drag selected rows: drop near a row edge to insert beside it at the same level; drop in its center to parent; '
                 + 'drop on empty space to unparent.';
             row.addEventListener('dragstart', (event) => {
                 if (this._listMarquee?.active) {
@@ -2872,20 +2881,17 @@ export class ObjectsMenu {
         if (canHostChildren) {
             row.addEventListener('dragover', (event) => {
                 const entityIds = this._readDraggedEntityIds(event.dataTransfer);
+                this._clearDropTargets();
+                row.closest?.('.objects-menu-list')?.classList.remove('drag-root-target');
                 if (!entityIds.length || entityIds.includes(String(entity.id))) return;
-                const rect = row.getBoundingClientRect();
-                const relativeY = (event.clientY - rect.top) / Math.max(1, rect.height);
-                const reorderPosition = relativeY <= 0.28
-                    ? 'before'
-                    : relativeY >= 0.72 ? 'after' : null;
+                const reorderPosition = this._rowInsertionPosition(row, event.clientY);
                 const canReorder = reorderPosition
-                    && this._canReorderEntityIds(entityIds, entity.id);
+                    && this._canInsertEntityIds(entityIds, entity.id);
+                if (reorderPosition && !canReorder) return;
                 if (!canReorder && !this._canHostHierarchyChildren(entity)) return;
                 event.preventDefault();
                 event.stopPropagation();
                 if (event.dataTransfer) event.dataTransfer.dropEffect = 'move';
-                row.closest?.('.objects-menu-list')?.classList.remove('drag-root-target');
-                this._clearDropTargets();
                 if (canReorder) {
                     row.dataset.dropPosition = reorderPosition;
                     row.classList.add(`drag-target-${reorderPosition}`);
@@ -2903,11 +2909,12 @@ export class ObjectsMenu {
                 if (!entityIds.length) return;
                 event.preventDefault();
                 event.stopPropagation();
-                const dropPosition = row.dataset.dropPosition;
+                const dropPosition = this._rowInsertionPosition(row, event.clientY);
                 row.classList.remove('drag-target', 'drag-target-before', 'drag-target-after');
                 delete row.dataset.dropPosition;
                 if (dropPosition === 'before' || dropPosition === 'after') {
-                    this._reorderEntityIds(entityIds, entity.id, dropPosition === 'after');
+                    this._queueHierarchyDrop(entityIds, getEntityHierarchyParentId(entity) || null,
+                        { targetId: entity.id, after: dropPosition === 'after' });
                 } else {
                     this._queueHierarchyDrop(entityIds, entity.id);
                 }
@@ -3362,6 +3369,42 @@ export class ObjectsMenu {
             (getEntityHierarchyParentId(this._getEntity(id)) || null) === targetParentId);
     }
 
+    _canInsertEntityIds(rawEntityIds, rawTargetId) {
+        const targetId = String(rawTargetId);
+        const target = this._getEntity(targetId);
+        const currentIds = new Set(this._getCurrentEntities().map(entity => String(entity.id)));
+        if (!currentIds.has(targetId) || !this._canHostHierarchyChildren(target)
+            || rawEntityIds.map(String).includes(targetId)) return false;
+        const parentId = getEntityHierarchyParentId(target) || null;
+        if (parentId && (!currentIds.has(parentId)
+            || !this._canHostHierarchyChildren(this._getEntity(parentId)))) return false;
+        const roots = this._selectedHierarchyRoots([...new Set(rawEntityIds.map(String))]);
+        return roots.length > 0 && roots.every(id => currentIds.has(id)
+            && this._isParentableEntity(this._getEntity(id))
+            && (!parentId || !this._wouldCreateParentCycle(id, parentId)));
+    }
+
+    _listInsertionAtY(list, clientY) {
+        let nearest = null;
+        let distance = 6;
+        for (const row of list.querySelectorAll('.objects-menu-row')) {
+            const rect = row.getBoundingClientRect();
+            for (const after of [false, true]) {
+                const delta = Math.abs(clientY - (after ? rect.bottom : rect.top));
+                if (delta >= distance) continue;
+                distance = delta;
+                nearest = { row, targetId: row.dataset.entityId, after };
+            }
+        }
+        return nearest;
+    }
+
+    _rowInsertionPosition(row, clientY) {
+        const rect = row.getBoundingClientRect();
+        const relativeY = (clientY - rect.top) / Math.max(1, rect.height);
+        return relativeY <= 0.28 ? 'before' : relativeY >= 0.72 ? 'after' : null;
+    }
+
     _reorderEntityIds(rawEntityIds, rawTargetId, after = false) {
         const targetId = String(rawTargetId);
         if (!this._canReorderEntityIds(rawEntityIds, targetId)) {
@@ -3447,8 +3490,8 @@ export class ObjectsMenu {
         });
     }
 
-    _queueHierarchyDrop(entityIds, parentId) {
-        void this._handleHierarchyDrop(entityIds, parentId).catch((error) => {
+    _queueHierarchyDrop(entityIds, parentId, insertion = null) {
+        void this._handleHierarchyDrop(entityIds, parentId, insertion).catch((error) => {
             console.warn('[ObjectsMenu] Hierarchy drop failed:', error);
             this._notify(error?.message || 'Unable to change object parenting');
             this._clearDragClasses();
@@ -3675,7 +3718,7 @@ export class ObjectsMenu {
         return true;
     }
 
-    async _handleHierarchyDrop(rawEntityIds, rawParentId) {
+    async _handleHierarchyDrop(rawEntityIds, rawParentId, insertion = null) {
         this._clearDragClasses();
         this._draggedEntityIds = [];
         const currentIds = new Set(this._getCurrentEntities().map((entity) => String(entity.id)));
@@ -3687,6 +3730,11 @@ export class ObjectsMenu {
             ? null
             : String(rawParentId);
         const parent = parentId ? this._getEntity(parentId) : null;
+        if (insertion && (!this._canInsertEntityIds(rawEntityIds, insertion.targetId)
+            || (getEntityHierarchyParentId(this._getEntity(String(insertion.targetId))) || null) !== parentId)) {
+            this._notify('That insertion position is unavailable');
+            return false;
+        }
         if (parentId && (!currentIds.has(parentId) || !this._canHostHierarchyChildren(parent))) {
             this._notify('That parent object is unavailable');
             return false;
@@ -3699,14 +3747,16 @@ export class ObjectsMenu {
         // Moving a hierarchy selection behaves like an outliner in a 3D
         // editor: selected descendants travel with their selected ancestor
         // instead of being flattened into siblings.
-        let entityIds = this._selectedHierarchyRoots(requestedIds);
-        entityIds = entityIds.filter((id) => {
+        const roots = this._selectedHierarchyRoots(requestedIds);
+        const entityIds = roots.filter((id) => {
             const entity = this._getEntity(id);
             const currentParentId = getEntityHierarchyParentId(entity);
             if (parentId) return currentParentId !== parentId;
             return !!findParentAttachment(entity);
         });
-        if (!entityIds.length) return false;
+        if (!entityIds.length && !insertion) return false;
+
+        const orderBefore = insertion ? { manualOrder: [...this.manualOrder], sortBy: this.preferences.sortBy } : null;
 
         if (parentId) {
             for (const childId of entityIds) {
@@ -3753,16 +3803,32 @@ export class ObjectsMenu {
         const committedAfter = entityIds.map(
             (id) => this._captureParentingSnapshot(this._getEntity(id))
         );
+        if (insertion && !this._reorderEntityIds(roots, insertion.targetId, insertion.after)) {
+            await this._applyParentingSnapshots(before);
+            return false;
+        }
+        const orderAfter = insertion ? { manualOrder: [...this.manualOrder], sortBy: this.preferences.sortBy } : null;
+        const restore = async (snapshots, order) => {
+            if (!await this._applyParentingSnapshots(snapshots)) return false;
+            if (order) {
+                this.manualOrder = [...order.manualOrder];
+                this.preferences = normalizeViewPreferences({ ...this.preferences, sortBy: order.sortBy });
+                this._saveManualOrder();
+                this._savePreferences();
+                this._refreshAll();
+            }
+            return true;
+        };
         const interactions = this._worldInteractions();
         interactions?.history?.push?.({
-            label: parentId
+            label: insertion ? 'insert objects' : parentId
                 ? `parent ${entityIds.length === 1 ? 'object' : 'objects'}`
                 : `unparent ${entityIds.length === 1 ? 'object' : 'objects'}`,
-            undo: () => this._applyParentingSnapshots(before),
-            redo: () => this._applyParentingSnapshots(committedAfter)
+            undo: () => restore(before, orderBefore),
+            redo: () => restore(committedAfter, orderAfter)
         });
         this._refreshAll();
-        this._notify(parentId
+        this._notify(insertion ? `Inserted ${roots.length} object${roots.length === 1 ? '' : 's'}` : parentId
             ? `Parented ${entityIds.length} object${entityIds.length === 1 ? '' : 's'} to ${getEntityLabel(parent)}`
             : `Moved ${entityIds.length} object${entityIds.length === 1 ? '' : 's'} to the hierarchy root`);
         return true;

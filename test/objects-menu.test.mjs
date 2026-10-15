@@ -4818,7 +4818,7 @@ test('reparent snapshots preserve world pose under a sheared nested parent', (t)
     ));
 });
 
-test('batch hierarchy drops preserve world transforms and are undoable', async (t) => {
+test('batch hierarchy drops and cross-parent insertions preserve world transforms and undo order with parenting', async (t) => {
     const makeObject = (id, name, x) => {
         const entity = makeEntity(id, 'core:cube', { name });
         entity.position = new THREE.Vector3(x, 0, 0);
@@ -4942,6 +4942,109 @@ test('batch hierarchy drops preserve world transforms and are undoable', async (
     ], attachmentIds);
     await history[1].redo();
     assert.ok(commits.length >= 6, 'component changes commit persistence/sync boundaries');
+
+    await harness.menu._handleHierarchyDrop([first.id, second.id], parent.id);
+    const previousOrder = [...harness.menu.manualOrder];
+    const previousSort = harness.menu.preferences.sortBy;
+    const rowIds = () => root.querySelectorAll('.objects-menu-row').map(row => row.dataset.entityId);
+    assert.equal(harness.menu._canReorderEntityIds([first.id], parent.id), false);
+    assert.equal(harness.menu._canInsertEntityIds([first.id], parent.id), true);
+    assert.equal(await harness.menu._handleHierarchyDrop([first.id], null,
+        { targetId: parent.id, after: false }), true);
+    assert.deepEqual(rowIds(), ['first', 'parent', 'second']);
+    assert.equal(first.data.components.length, 0, 'inserting beside a root detaches the child');
+    assert.ok(Math.abs(first.position.x - 22) < 1e-9, 'detaching keeps the world pose');
+    assert.equal(history.length, 4, 'insertion adds one undo entry');
+    await history[3].undo();
+    assert.equal(first.data.components[0].properties.parentObjectId, parent.id);
+    assert.deepEqual(harness.menu.manualOrder, previousOrder);
+    assert.equal(harness.menu.preferences.sortBy, previousSort);
+    await history[3].redo();
+    assert.deepEqual(rowIds(), ['first', 'parent', 'second']);
+
+    assert.equal(await harness.menu._handleHierarchyDrop([first.id], parent.id,
+        { targetId: second.id, after: true }), true);
+    assert.deepEqual(rowIds(), ['parent', 'second', 'first']);
+    assert.equal(first.data.components[0].properties.parentObjectId, parent.id,
+        'inserting beside a child adopts that child’s parent');
+    await history[4].undo();
+    assert.deepEqual(rowIds(), ['first', 'parent', 'second']);
+    assert.equal(first.data.components.length, 0);
+    await history[4].redo();
+    const componentId = first.data.components[0].id;
+    await harness.menu._handleHierarchyDrop([first.id], parent.id, { targetId: second.id, after: false });
+    assert.deepEqual(rowIds(), ['parent', 'first', 'second']);
+    assert.equal(first.data.components[0].id, componentId, 'same-parent insertion retains its attachment');
+    await history[5].undo();
+    assert.deepEqual(rowIds(), ['parent', 'second', 'first']);
+
+    const orderBeforeFailure = [...harness.menu.manualOrder];
+    harness.modulesById.get('core.components').api.removeComponent = () => false;
+    assert.equal(await harness.menu._handleHierarchyDrop([first.id], null,
+        { targetId: parent.id, after: true }), false);
+    assert.deepEqual(harness.menu.manualOrder, orderBeforeFailure, 'a failed detach cannot reorder the list');
+    assert.equal(first.data.components[0].properties.parentObjectId, parent.id);
+    assert.equal(history.length, 6);
+
+    harness.modulesById.get('core.components').api.removeComponent = (target, componentId) => {
+        const object = byId.get(target.id);
+        object.data.components = object.data.components.filter(item => item.id !== componentId);
+        return true;
+    };
+    await harness.menu._handleHierarchyDrop([first.id], null);
+    assert.equal(await harness.menu._handleHierarchyDrop([first.id, second.id], null,
+        { targetId: parent.id, after: false }), true);
+    assert.deepEqual(rowIds(), ['second', 'first', 'parent'], 'a mixed-parent selection inserts as one ordered group');
+    assert.equal(first.data.components.length, 0);
+    assert.equal(second.data.components.length, 0);
+    await history.at(-1).undo();
+    assert.equal(first.data.components.length, 0);
+    assert.equal(second.data.components[0].properties.parentObjectId, parent.id);
+});
+
+test('row edges and inter-row gaps insert across parents while the center still parents', (t) => {
+    const parent = makeEntity('parent', 'core:cube', { name: 'Parent' });
+    const child = makeEntity('child', 'core:cube', { name: 'Child' });
+    child.data.components = [{
+        id: 'attachment', type: 'parent-attachment', enabled: true, properties: { parentObjectId: parent.id }
+    }];
+    const target = makeEntity('target', 'core:cube', { name: 'Target' });
+    const entities = [parent, child, target];
+    const h = createHarness(t, { entities, activeIds: entities.map(entity => entity.id) });
+    const root = h.menu._buildOptions().content; h.document.body.append(root);
+    const row = root.querySelectorAll('.objects-menu-row').find(row => row.dataset.entityId === target.id);
+    const list = root.querySelector('.objects-menu-list');
+    const drops = [];
+    h.menu._queueHierarchyDrop = (...args) => drops.push(args);
+    h.menu._draggedEntityIds = [child.id];
+    row.dispatch('dragover', { clientY: 21 });
+    assert.equal(row.classList.contains('drag-target-before'), true);
+    assert.equal(row.classList.contains('drag-target'), false, 'edge drops cannot silently become parenting');
+    row.dispatch('drop', { clientY: 21 });
+    assert.deepEqual(drops.pop(), [[child.id], null, { targetId: target.id, after: false }]);
+    row.dispatch('dragover', { clientY: 51 });
+    assert.equal(row.classList.contains('drag-target-after'), true);
+    row.dispatch('drop', { clientY: 51 });
+    assert.deepEqual(drops.pop(), [[child.id], null, { targetId: target.id, after: true }]);
+    row.dispatch('dragover', { clientY: 36 });
+    assert.equal(row.classList.contains('drag-target'), true);
+    row.dispatch('drop', { clientY: 36 });
+    assert.deepEqual(drops.pop(), [[child.id], target.id]);
+    row.getBoundingClientRect = () => ({ top: 70, bottom: 102, height: 32 });
+    list.dispatch('dragover', { clientY: 69 });
+    assert.equal(row.classList.contains('drag-target-before'), true);
+    list.dispatch('drop', { clientY: 69 });
+    const [ids, parentId, insertion] = drops.pop();
+    assert.deepEqual(ids, [child.id]); assert.equal(parentId, null);
+    assert.equal(insertion.targetId, target.id); assert.equal(insertion.after, false);
+    h.menu._draggedEntityIds = [parent.id];
+    const childRow = root.querySelectorAll('.objects-menu-row').find(row => row.dataset.entityId === child.id);
+    childRow.dispatch('dragover', { clientY: 21 });
+    assert.equal(childRow.classList.contains('drag-target-before'), false, 'insertion cannot create a parent cycle');
+    assert.equal(childRow.classList.contains('drag-target'), false);
+    h.modulesById.get('core.ui').worldInteractions = { _canLocally: () => false };
+    assert.equal(h.menu._canInsertEntityIds([child.id], target.id), false, 'insertion checks modification permission');
+    assert.equal(h.menu._canInsertEntityIds([child.id], 'removed'), false, 'removed targets cannot accept insertions');
 });
 
 test('group parenting preserves selected subtrees and rejects descendant cycles', async (t) => {
