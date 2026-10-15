@@ -657,7 +657,7 @@ const BUILT_IN_HELP_PAGES = [
         icon: 'grid:desktop',
         title: 'Cyberdeck',
         blurb: 'Your profile, avatar, camera, settings, keybinds, live modules, and local data.',
-        keywords: ['cyberdeck', 'profile', 'avatar', 'disc', 'disk', 'identity disk', 'disc builder',
+        keywords: ['cyberdeck', 'profile', 'avatar', 'vrm', 'avatar limits', 'disc', 'disk', 'identity disk', 'disc builder',
             'disk builder', 'layers', 'custom design', 'classic disc', 'legacy', 'pattern',
             'signature', 'effect', 'glow',
             'bloom', 'camera', 'fov', 'field of view', 'first person',
@@ -739,6 +739,11 @@ const BUILT_IN_HELP_PAGES = [
                     updates (git commits or GitHub releases, including the stored read-only GitHub
                     token a private repository needs), and detect or migrate legacy data formats.</li>
             </ul>
+            <h3>Player avatars</h3>
+            <p>Use the identity disc or a VRM 0.x / 1.0 avatar (self-contained).
+            Share the VRM file in your space so peers can download it. Set your
+            avatar and peer resource limits in Data → Previews. Missing or
+            unsupported files use the disc.</p>
             <p class="help-note">Import backups from the profile picker. Profile switching, locking, and
             creating another profile live in the <kbd>ESC</kbd> menu. Your private Cyberdeck tabs are local-only;
             other people can see only your read-only public profile.</p>

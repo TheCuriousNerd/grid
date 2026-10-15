@@ -9,8 +9,6 @@ export function renderAvatarModelSettings(pane, grid, profile, commit, { control
     section.className = 'cyb-section';
     section.style.cssText = 'display:flex;flex-direction:column;gap:10px;margin-bottom:18px';
     const title = document.createElement('h3'); title.textContent = 'Player avatar'; title.style.margin = '0';
-    const hint = document.createElement('p'); hint.className = 'cyb-hint'; hint.style.margin = '0';
-    hint.textContent = 'Use the identity disc or a VRM 0.x / 1.0 avatar (self-contained). Share the VRM file in your space so peers can download it. Set your avatar and peer resource limits in Data → Previews. Missing or unsupported files use the disc.';
     const status = document.createElement('p'); status.className = 'cyb-hint'; status.style.margin = '0'; status.setAttribute('role', 'status');
     const picker = document.createElement('div'); picker.className = 'cyb-avatar-picker';
     picker.style.cssText = 'display:flex;flex-direction:column;gap:4px';
@@ -141,7 +139,7 @@ export function renderAvatarModelSettings(pane, grid, profile, commit, { control
     animation.addEventListener('change', () => { ++operation; save({ ...selection, animate: animation.checked }); });
     const animationText = document.createElement('span'); animationText.textContent = ' Animate walking, running and jumping';
     animationLabel.append(animation, animationText);
-    section.append(title, hint, picker, importButton, input, status);
+    section.append(title, picker, importButton, input, status);
     const controls = document.createElement('section');
     controls.className = 'cyb-section';
     controls.style.cssText = 'display:flex;flex-direction:column;gap:10px';
