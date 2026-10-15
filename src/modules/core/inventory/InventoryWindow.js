@@ -1461,6 +1461,10 @@ export class InventoryWindow {
                 action: () => this._openLocalFileInSpace(file)
             });
         }
+        if (/\.vrm$/i.test(file.name || '')) actions.push({
+            label: 'Import VRM avatar', icon: 'grid:model', disabled: unavailable,
+            action: () => this.grid.modules.get('core.ui')?.api?.importVrmAvatar?.({ kind: 'local', file: structuredClone(file) })
+        });
         actions.push(
             {
                 label: 'Open External',
@@ -2160,6 +2164,12 @@ export class InventoryWindow {
                     action: () => this._openStoredFile(meta)
                 });
             }
+            if (/\.vrm$/i.test(meta.name || '')) items.push({
+                label: 'Import VRM avatar', icon: 'grid:model',
+                action: () => this.grid.modules.get('core.ui')?.api?.importVrmAvatar?.({
+                    kind: 'inventory', record: { cid: meta.cid, path: [...itemPath] }
+                })
+            });
             items.push(
                 {
                     label: 'Open External',

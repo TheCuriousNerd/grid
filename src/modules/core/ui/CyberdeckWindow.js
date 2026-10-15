@@ -1,3 +1,4 @@
+import { importVrmAvatarFile } from './AvatarImport.js';
 import { renderAvatarModelSettings } from './AvatarModelSettings.js';
 import { DiscPreview3D } from './DiscPreview3D.js';
 import { ModuleHubView } from './ModuleHubView.js';
@@ -1001,6 +1002,25 @@ export class CyberdeckWindow {
     // Open the deck: own (all tabs) by default, or any user's read-only
     // profile by public key (falls back to user id for peers without one).
     // tab is one of 'profile'|'avatar'|'settings'|'modules'|'data'|'system'.
+    async importVrmAvatar(source) {
+        if (this._avatarImportBusy || this._destroyed) return null;
+        const key = this.grid.modules.get('core.users')?.api?.getCurrentUser?.()?.publicKey;
+        if (!key) return null;
+        const isCurrent = () => !this._destroyed
+            && this.grid.modules.get('core.users')?.api?.getCurrentUser?.()?.publicKey === key;
+        this._avatarImportBusy = true;
+        try {
+            const result = await importVrmAvatarFile(this.grid, source, { isCurrent });
+            if (!result || !isCurrent()) return null;
+            this.open(null, 'avatar');
+            this._notify(`Added ${result.meta.name} to your avatar list`);
+            return result.meta;
+        } catch (error) {
+            if (isCurrent()) this._notify(`Avatar import failed: ${error.message}`, 5000);
+            return null;
+        } finally { this._avatarImportBusy = false; }
+    }
+
     open(userKey = null, tab = null) {
         const me = this.grid.modules.get('core.users')?.api?.getCurrentUser?.();
         const key = userKey || me?.publicKey || me?.id || null;

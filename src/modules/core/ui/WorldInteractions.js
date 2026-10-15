@@ -2440,6 +2440,10 @@ export class WorldInteractions {
         if (entity.type === 'core:file') {
             // data.state is upgraded asynchronously when bytes exist in the
             // persistent store, so it survives restarts (memory blobs don't).
+            if (/\.vrm$/i.test(entity.data?.name || '')) items.push({
+                label: 'Import VRM avatar', icon: 'grid:model',
+                action: () => this.grid.modules.get('core.ui')?.api?.importVrmAvatar?.({ kind: 'world', entityId: entity.id })
+            });
             const isLocal = entity.data?.state === 'local';
             const canPreview = getFileDoubleClickActions(entity).includes('viewer');
             if (isLocal && entity.isMediaFile?.()) {

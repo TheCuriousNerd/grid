@@ -9010,3 +9010,21 @@ test('Flatland rotation ring follows the dragged angle despite near-parallel cam
     controls.pointerUp({button:0});
     controls.getHelper().removeFromParent();
 });
+
+test('a world VRM context menu imports to Cyberdeck through the current UI module', async t => {
+    const file = makeEntity('avatar-file', 'core:file', { name: 'Avatar.vrm' });
+    Object.assign(file.data, { name: 'Avatar.vrm', mimeType: 'model/vrm', hash: 'a'.repeat(64), state: 'local' });
+    const h = createHarness(t, { entities: [file], activeIds: [file.id] });
+    h.modulesById.get('core.entities').api.get = id => id === file.id ? file : null;
+    const interactions = new WorldInteractions(h.grid, h.windowManager);
+    interactions._onEntityRightClick({ entityId: file.id, screenX: 1, screenY: 2, source: 'world' });
+    const action = h.contextMenus.at(-1).items.find(item => item.label === 'Import VRM avatar');
+    assert.ok(action);
+    const calls = [];
+    h.modulesById.get('core.ui').api.importVrmAvatar = source => calls.push(source);
+    await action.action();
+    assert.deepEqual(calls, [{ kind: 'world', entityId: file.id }]);
+    file.data.name = 'model.glb';
+    interactions._onEntityRightClick({ entityId: file.id, screenX: 1, screenY: 2, source: 'world' });
+    assert.equal(h.contextMenus.at(-1).items.some(item => item.label === 'Import VRM avatar'), false);
+});

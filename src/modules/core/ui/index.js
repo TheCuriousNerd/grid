@@ -477,6 +477,10 @@ const CoreUI = {
             return this.cyberdeck?.open?.(null, tab) || null;
         },
 
+        async importVrmAvatar(source) {
+            return this.cyberdeck?.importVrmAvatar?.(source) ?? null;
+        },
+
         // Open the Identity Disk Builder, optionally on a section
         // ('start'|'layers'|'body'|'colors'|'effects'|'motion'|'library').
         openDiscBuilder(tab = null) {

@@ -753,6 +753,10 @@ const BUILT_IN_HELP_PAGES = [
             in place. You can also drop a local file or import a self-contained VRM from your
             <a href="#help/inventory">inventory</a>. Share the VRM file in your space so peers can
             <a href="#help/files">download it</a>. Missing or unsupported files use the identity disc.</p>
+            <p>Right-click a VRM in Inventory, Local Files, or the space and choose
+            <strong>Import VRM avatar</strong> to validate it and add it to your Cyberdeck avatar list.
+            Existing inventory entries are reused. This opens Avatar settings; select the avatar
+            when you want to switch.</p>
             <p>Under Avatar → VRM, choose a <strong>Fallback VRM avatar</strong> from your inventory.
             Pick a model with fewer polygons and smaller textures for viewers with lower resource limits.
             Grid tries it when the primary VRM exceeds a viewer's limits or fails to load, then uses
