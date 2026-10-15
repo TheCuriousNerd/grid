@@ -3793,6 +3793,68 @@ test('the signature variant control only appears for the identity pattern', (t) 
         'returning to variant 0 restores the arrangement the key produces alone');
 });
 
+test('the Cyberdeck disc stage uses the builder renderer and releases hidden or stale previews', async (t) => {
+    const harness = createHarness(t);
+    const stages = [];
+    harness.cyberdeck._commit = () => {};
+    harness.cyberdeck._createAvatarDiscStage = host => {
+        let ready;
+        const stage = {
+            host, colors: [], discs: [], disposed: false,
+            start(profile) { this.profile = profile; return new Promise(resolve => { ready = resolve; }); },
+            setColor(color) { this.colors.push(color); },
+            setDisc(disc) { this.discs.push(disc); },
+            setLabelVisible(value) { this.labelVisible = value; },
+            setFloorVisible(value) { this.floorVisible = value; },
+            dispose() { this.disposed = true; },
+            finish(started = true) { ready(started); }
+        };
+        stages.push(stage);
+        return stage;
+    };
+    const root = harness.document.createElement('div');
+    root.className = 'cyb-root';
+    root._cyb = { avatarTab: 'general' };
+    const pane = harness.document.createElement('div');
+    root.appendChild(pane);
+    const disc = normalizeAvatarDisc({ design: DISC_DESIGN_TEMPLATES[0].design }, '#33669980');
+    harness.cyberdeck._renderAvatarPane(pane, {
+        isSelf: true, name: 'Local User', key: '04abc123',
+        profile: { publicKey: '04abc123', color: '#33669980', avatarDisc: disc }
+    });
+    const tabs = pane.querySelectorAll('.cyb-subtab');
+    const fallback = pane.querySelector('.cyb-avatar');
+    assert.equal(stages.length, 0, 'General does not allocate a renderer');
+    tabs[1].dispatch('click');
+    assert.equal(stages.length, 1);
+    assert.equal(stages[0].profile.publicKey, '04abc123');
+    assert.equal(stages[0].profile.color, '#33669980');
+    assert.deepEqual(stages[0].profile.disc, disc, 'the full authored design reaches the real renderer');
+    stages[0].finish();
+    await flush();
+    assert.equal(fallback.hidden, true);
+    assert.equal(stages[0].labelVisible, false, 'the deck already labels the preview');
+    assert.equal(stages[0].floorVisible, false);
+    const accent = pane.querySelector('.cyb-disc-accent');
+    accent.value = '#ff8800'; accent.dispatch('change');
+    assert.equal(stages[0].discs.at(-1).accent, '#ff8800');
+    assert.equal(stages[0].colors.at(-1), '#33669980');
+    tabs[0].dispatch('click');
+    assert.equal(stages[0].disposed, true, 'leaving the disc tab releases its WebGL context');
+    tabs[1].dispatch('click');
+    stages[1].finish(false);
+    await flush();
+    assert.equal(stages[1].disposed, true, 'a failed WebGL startup releases its resources');
+    assert.equal(fallback.hidden, false);
+    tabs[0].dispatch('click');
+    tabs[1].dispatch('click');
+    pane._disposeAvatarView();
+    stages[2].finish();
+    await flush();
+    assert.equal(stages[2].disposed, true, 'closing during startup releases the pending renderer');
+    assert.equal(fallback.hidden, false, 'a stale startup cannot hide the fallback');
+});
+
 test('a custom design keeps the classic tab honest and one click from the builder', (t) => {
     const harness = createHarness(t);
     const commits = [];

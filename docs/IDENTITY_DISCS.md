@@ -21,6 +21,12 @@ pattern gallery, effects, materials, saved-disc controls, animation, and identit
 glow controls inside a collapsed **Legacy disc settings** disclosure. The builder
 provides the corresponding editing controls for composed designs.
 
+The Cyberdeck's main disc preview shares the builder's `DiscPreview3D` renderer
+and real `AvatarEntity`, so materials, depth, and motion agree. It allocates a
+renderer only while the Identity Disk tab is selected and disposes it on tab
+changes or window teardown. SVG remains the fallback without WebGL and the
+lightweight renderer for gallery thumbnails and rosters.
+
 | | Classic (legacy) | Composed |
 | --- | --- | --- |
 | What it is | One of sixteen catalog patterns plus a few dials | A stack of layers the user authored |

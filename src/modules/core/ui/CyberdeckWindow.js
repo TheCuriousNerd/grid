@@ -1,4 +1,5 @@
 import { renderAvatarModelSettings } from './AvatarModelSettings.js';
+import { DiscPreview3D } from './DiscPreview3D.js';
 import { ModuleHubView } from './ModuleHubView.js';
 import { fetchCatalogSource } from './ModuleCatalog.js';
 import { normalizeAvatarNameLabel } from '../../../../shared/avatar-name-label.js';
@@ -953,6 +954,9 @@ export class CyberdeckWindow {
         for (const view of document.querySelectorAll('.cyb-system')) {
             view._disposeSystemView?.();
         }
+        for (const view of document.querySelectorAll('.cyb-avatar-view')) {
+            view._disposeAvatarView?.();
+        }
         this._keyCapture = false;
         document.getElementById('cyberdeck-styles')?.remove();
         removeFileDataStyles();
@@ -1080,6 +1084,7 @@ export class CyberdeckWindow {
                 root.querySelector('.file-data-manager')?._disposeFileDataView?.();
                 root.querySelector('.cyb-settings')?._disposeSettingsView?.();
                 root.querySelector('.cyb-system')?._disposeSystemView?.();
+                root.querySelector('.cyb-avatar-view')?._disposeAvatarView?.();
             },
             // The default gives content-heavy panes useful working room while
             // the minimum still lets a user keep a compact deck.
@@ -1209,6 +1214,7 @@ export class CyberdeckWindow {
         root.querySelector('.file-data-manager')?._disposeFileDataView?.();
         root.querySelector('.cyb-settings')?._disposeSettingsView?.();
         root.querySelector('.cyb-system')?._disposeSystemView?.();
+        root.querySelector('.cyb-avatar-view')?._disposeAvatarView?.();
         // Six tabs outgrow a narrow deck, and the strip is rebuilt here like
         // everything else; keep where the user scrolled it to, unless this
         // render switched tabs — a tab opened from outside the strip (a param,
@@ -1482,6 +1488,12 @@ export class CyberdeckWindow {
     // Builder, the roster, and this window all show one likeness.
     _avatarPreviewMarkup(appearance, safe, options = {}) {
         return avatarDiscSvgMarkup(appearance, safe, options);
+    }
+
+    _createAvatarDiscStage(host) {
+        if (typeof globalThis.WebGLRenderingContext !== 'function'
+            && typeof globalThis.WebGL2RenderingContext !== 'function') return null;
+        return new DiscPreview3D(host);
     }
 
     _buildNameField(info) {
@@ -1976,6 +1988,7 @@ export class CyberdeckWindow {
         const panels = new Map();
         const buttons = [];
         const definitions = [['general', 'General'], ['disc', 'Identity Disk'], ['vrm', 'VRM']];
+        let syncDiscStage = () => {};
         const select = id => {
             state.avatarTab = id;
             if (root?._paramsRef) root._paramsRef.avatarTab = id;
@@ -1987,6 +2000,7 @@ export class CyberdeckWindow {
                 panels.get(key).hidden = !active;
                 panels.get(key).style.display = active ? '' : 'none';
             }
+            syncDiscStage();
         };
         for (const [id, label] of definitions) {
             const button = document.createElement('button');
@@ -2044,9 +2058,12 @@ export class CyberdeckWindow {
         // real frame time to say something a static shape already says.
         const preview = document.createElement('div');
         preview.className = 'cyb-avatar-stage';
+        const previewViewport = document.createElement('div');
+        previewViewport.className = 'cyb-avatar-stage-viewport';
         const previewAvatar = this._avatarPreview(color.serialized, 112, currentDisc,
             { seed, animated: true });
-        preview.appendChild(previewAvatar);
+        previewViewport.appendChild(previewAvatar);
+        preview.appendChild(previewViewport);
         const previewName = document.createElement('div');
         previewName.className = 'cyb-avatar-stage-name';
         previewName.textContent = info.name;
@@ -2054,6 +2071,40 @@ export class CyberdeckWindow {
         previewMeta.className = 'cyb-avatar-stage-meta';
         preview.append(previewName, previewMeta);
         diskPane.appendChild(preview);
+
+        // Match the builder/world with a real AvatarEntity. Only this large
+        // preview owns a WebGL context; small gallery tiles stay static SVGs.
+        let discStage = null;
+        let stageDisposed = false;
+        const stopDiscStage = () => {
+            discStage?.dispose();
+            discStage = null;
+            previewAvatar.hidden = false;
+        };
+        pane.classList.add('cyb-avatar-view');
+        pane._disposeAvatarView = () => {
+            stageDisposed = true;
+            stopDiscStage();
+        };
+        syncDiscStage = () => {
+            if (stageDisposed || state.avatarTab !== 'disc') { stopDiscStage(); return; }
+            if (discStage) return;
+            const stage = this._createAvatarDiscStage(previewViewport);
+            if (!stage) return;
+            discStage = stage;
+            void stage.start({ name: info.name, color: serializeColor(currentRgb, currentAlpha),
+                publicKey: seed, disc: currentDisc }).then(started => {
+                if (stageDisposed || discStage !== stage) { stage.dispose(); return; }
+                if (!started) { stopDiscStage(); return; }
+                stage.setLabelVisible(false);
+                stage.setFloorVisible(false);
+                previewAvatar.hidden = true;
+            }).catch(error => {
+                if (discStage === stage) stopDiscStage();
+                console.warn('[Cyberdeck] 3D disc preview unavailable:', error?.message || error);
+            });
+        };
+        syncDiscStage();
 
         const updateStageMeta = () => {
             if (isComposedAvatarDisc(currentDisc)) {
@@ -2103,6 +2154,8 @@ export class CyberdeckWindow {
             previewAvatar.dataset.discStyle = refreshed.dataset.discStyle;
             previewAvatar.dataset.discEffect = refreshed.dataset.discEffect;
             previewAvatar.dataset.discFormat = refreshed.dataset.discFormat;
+            discStage?.setColor(resolved.serialized);
+            discStage?.setDisc(currentDisc);
             updateDefaultCopy();
             updateStageMeta();
         };
@@ -5288,6 +5341,23 @@ export class CyberdeckWindow {
                 background: rgba(255,255,255,0.03);
                 border: 1px solid rgba(255,255,255,0.08);
                 border-radius: 10px;
+            }
+            .cyb-avatar-stage-viewport {
+                position: relative;
+                width: 100%;
+                height: 190px;
+                display: flex;
+                align-items: center;
+                justify-content: center;
+                overflow: hidden;
+            }
+            .cyb-avatar-stage-viewport > canvas {
+                position: absolute;
+                inset: 0;
+                display: block;
+                width: 100%;
+                height: 100%;
+                touch-action: none;
             }
             .cyb-disc-builder-card {
                 display: flex;

@@ -25,7 +25,7 @@ const MAX_DISTANCE = 3.2;
 const MAX_ELEVATION = 1.52;
 
 /**
- * The Identity Disk Builder's stage: a real avatar disc in a private scene.
+ * The builder and Cyberdeck stage: a real avatar disc in a private scene.
  *
  * It is not a likeness. The stage holds an actual `AvatarEntity` — the same
  * class every peer's renderer builds — so what the author turns in the stage
