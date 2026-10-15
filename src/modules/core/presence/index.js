@@ -18,8 +18,10 @@ export default {
         });
 
         grid.hooks?.register?.('files:gc-keep', keep => {
-            const hash = grid.modules.get('core.users')?.api?.getCurrentUser?.()?.avatarModel?.hash;
-            if (/^[a-f0-9]{64}$/.test(hash || '')) keep.add(hash);
+            const model = grid.modules.get('core.users')?.api?.getCurrentUser?.()?.avatarModel;
+            for (const hash of [model?.hash, model?.fallback?.hash]) {
+                if (/^[a-f0-9]{64}$/.test(hash || '')) keep.add(hash);
+            }
             return keep;
         });
         this.manager = new PresenceManager(grid);

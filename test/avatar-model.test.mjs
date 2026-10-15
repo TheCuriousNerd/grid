@@ -367,3 +367,59 @@ test('larger own-avatar limits accept complex rigs while peer defaults reject th
     await assert.rejects(acquireAvatarModel(grid, { kind: 'vrm', hash: 'a'.repeat(64), size: 100 * 1024 * 1024 }), /32 MiB/);
     assert.equal(downloads, 0, 'peer file-size budget is enforced before fetching bytes');
 });
+
+test('fallback metadata is bounded, nonrecursive, and rejects the primary hash', () => {
+    const primary = { kind: 'vrm', hash: 'a'.repeat(64), size: 100 };
+    const alternate = { kind: 'vrm', hash: 'b'.repeat(64), size: 80, name: 'Light.vrm' };
+    const normalized = normalizeAvatarModel({ ...primary, fallback: { ...alternate, fallback: primary, url: 'https://example.com' } });
+    assert.deepEqual(normalized.fallback, { ...alternate, height: 1.7, animate: true });
+    assert.equal(normalizeAvatarModel({ ...primary, fallback: primary }).fallback, undefined);
+    assert.equal(normalizeAvatarModel({ ...primary, fallback: { ...alternate, size: 2e9 } }).fallback, undefined);
+});
+
+test('over-budget primary falls back before download; both models obey the viewer limits', async () => {
+    const { acquireAvatarModelWithFallback } = await import('../src/modules/core/presence/AvatarModel.js');
+    const assets = new AssetManager({ modules: { get: () => null } });
+    const blob = makeMinimalVRMBlob(), light = await selection(blob);
+    const primary = { ...light, hash: 'a'.repeat(64), size: 100 * 1024 * 1024, fallback: light, animate: false };
+    const requested = [];
+    const grid = { modules: { get: id => id === 'core.assets'
+        ? { api: { acquireModelAsset: (...args) => assets.acquireModelAsset(...args) } }
+        : id === 'core.files' ? { api: { ensureBlob: async (_, meta) => { requested.push(meta.hash); return blob; } } } : null } };
+    try {
+        const lease = await acquireAvatarModelWithFallback(grid, primary);
+        assert.deepEqual(requested, [light.hash], 'never fetch the oversized primary');
+        lease.release();
+        requested.length = 0;
+        await assert.rejects(acquireAvatarModelWithFallback(grid, {
+            ...primary, fallback: { ...light, size: 90 * 1024 * 1024 }
+        }), /32 MiB/);
+        assert.deepEqual(requested, [], 'an oversized fallback is also rejected before transfer');
+        const direct = await acquireAvatarModelWithFallback(grid, { ...light, fallback: primary });
+        assert.deepEqual(requested, [light.hash], 'successful primary never loads the alternate');
+        direct.release();
+    } finally { assets.destroy(); }
+});
+
+test('invalid primary uses a valid fallback and invalid alternate leaves disc visuals intact', async () => {
+    const assets = new AssetManager({ modules: { get: () => null } });
+    const lightBlob = makeMinimalVRMBlob(), light = await selection(lightBlob);
+    const badBlob = await mutateBlob(doc => { doc.accessors[0].count = 3_000_000; });
+    const primary = { ...await selection(badBlob), fallback: light };
+    const grid = { modules: { get: id => id === 'core.assets'
+        ? { api: { acquireModelAsset: (...args) => assets.acquireModelAsset(...args) } }
+        : id === 'core.files' ? { api: { ensureBlob: async (_, meta) => meta.hash === light.hash ? lightBlob : badBlob } } : null } };
+    const entity = Object.create(AvatarEntity.prototype);
+    Object.assign(entity, { data: {}, mesh: new THREE.Group(), discGroup: new THREE.Group(),
+        _discVisuals: new THREE.Group(), setNameLabel() {}, grid });
+    const settle = async () => { for (let i = 0; entity._avatarLoading && i < 100; i++) await new Promise(resolve => setTimeout(resolve, 5)); };
+    try {
+        entity.setAvatarModel(primary); await settle();
+        assert.ok(entity._avatarLease, entity._avatarError);
+        assert.equal(entity._discVisuals.visible, false);
+        entity.setAvatarModel({ ...primary, fallback: { ...light, hash: 'b'.repeat(64) } }); await settle();
+        assert.equal(entity._avatarLease, null);
+        assert.equal(entity._discVisuals.visible, true);
+        assert.match(entity._avatarError, /mismatch/);
+    } finally { entity.pauseAvatarModel(true); assets.destroy(); }
+});

@@ -193,3 +193,16 @@ export async function acquireAvatarModel(grid, value, blob = null, { own = false
         };
     } catch (error) { lease.release(); throw error; }
 }
+
+// Keep import validation strict; only presence rendering tries the alternate.
+export async function acquireAvatarModelWithFallback(grid, value, options = {}) {
+    const selection = normalizeAvatarModel(value);
+    try {
+        return await acquireAvatarModel(grid, selection, null, options);
+    } catch (error) {
+        if (selection.kind !== 'vrm' || !selection.fallback) throw error;
+        return acquireAvatarModel(grid, {
+            ...selection.fallback, height: selection.height, animate: selection.animate
+        }, null, options);
+    }
+}
