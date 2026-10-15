@@ -4,7 +4,7 @@ import { AUTO_HIDE_BUTTONS_SETTING } from './ButtonAutoHide.js';
  *
  * Six sub-tabs behind one serializable id, mirroring the Data tab's shell in
  * FileDataView:
- *   general  — core preferences plus the machine-wide Mobile access switch
+ *   general  — core preferences
  *              (controls, visual effects, selection colors, placement,
  *              inventory, deletion, startup space)
  *   keybinds — the key layout, one row per action
@@ -315,14 +315,16 @@ async function fillGeneralPane(grid, pane, { notify, use, uiOnly }) {
     // Start the server-backed read without holding the rest of General behind
     // it. _ready still waits below so tests and callers can observe the final
     // supported/unsupported state.
-    const mobileAccessReady = uiOnly ? Promise.resolve() : appendMobileAccessSection(
-        grid,
-        makeSection('Mobile Access'),
-        { notify, use }
-    );
 
     if (!uiOnly) {
         const controls = makeSection('Controls');
+        toggleRow(
+            controls,
+            'directionalMovement',
+            'Directional movement',
+            'Off: MMO controls — A/D turn, Q/E strafe, S backs up. On: A/D move sideways, Q/E turn, and the avatar faces its travel direction, including when pressing S. Left/right arrows turn in both modes. Custom keybindings take priority.',
+            { defaultValue: false }
+        );
         toggleRow(
             controls,
             'disableRightDragVrmTurning',
@@ -446,6 +448,9 @@ async function fillGeneralPane(grid, pane, { notify, use, uiOnly }) {
         );
 
         const selectionAppearance = makeSection('Selection Appearance');
+        toggleRow(selectionAppearance, 'selectionBoxDragInterior', 'Drag selection box interiors',
+            'Grab anywhere inside a selected object’s bounding box to move the selection. Hold Shift to add objects. Actual object surfaces keep priority.',
+            { defaultValue: false });
         colorRow(
             selectionAppearance,
             SELECTION_DRAG_COLOR_SETTING,
@@ -560,108 +565,6 @@ async function fillGeneralPane(grid, pane, { notify, use, uiOnly }) {
 
         appendStartupSpaceSection(grid, makeSection('Startup Space'));
     }
-    await mobileAccessReady;
-}
-
-// The profile gate exposes this setting before a profile is unlocked, but it
-// configures the server rather than the selected profile. Keep the same
-// machine-wide control reachable after entry from the Cyberdeck too. The
-// backend remains authoritative: remote renderers may read the state, while a
-// refused write repaints the last confirmed value.
-async function appendMobileAccessSection(grid, section, { notify, use }) {
-    const manager = grid.profileManager;
-    if (!manager?.readMobileAccess || !manager?.setMobileAccess) {
-        section.remove();
-        return;
-    }
-
-    const row = settingRow(
-        'Allow mobile access',
-        'Let phones and other devices on your local network or tailnet open this Grid while it runs. This setting is shared by every profile; enable it only on networks you trust.'
-    );
-    const box = document.createElement('input');
-    box.type = 'checkbox';
-    box.className = 'cyb-settings-toggle cyb-mobile-access-toggle';
-    box.title = 'Allow mobile access';
-    box.setAttribute('aria-label', 'Allow mobile access');
-    box.disabled = true;
-    row.appendChild(box);
-
-    const port = document.createElement('div');
-    port.className = 'cyb-mobile-access-port';
-    port.style.display = 'none';
-
-    const status = document.createElement('div');
-    status.className = 'cyb-settings-description cyb-mobile-access-status';
-    section.append(port, row, status);
-
-    let confirmed;
-    let httpsPort = null;
-    try {
-        const info = await manager.readMobileAccessInfo?.();
-        if (info) {
-            confirmed = info.mobileAccess === true;
-            httpsPort = Number.isInteger(info.localHttps?.port)
-                ? info.localHttps.port
-                : null;
-        } else {
-            confirmed = await manager.readMobileAccess();
-        }
-    } catch {
-        confirmed = null;
-    }
-    if (confirmed === null || confirmed === undefined) {
-        section.remove();
-        return;
-    }
-
-    const paint = (value) => {
-        confirmed = value === true;
-        box.checked = confirmed;
-        box.setAttribute('aria-checked', String(confirmed));
-        port.textContent = confirmed && httpsPort
-            ? `HTTPS port ${httpsPort}`
-            : '';
-        port.style.display = port.textContent ? '' : 'none';
-        status.textContent = confirmed
-            ? 'Mobile access is on for this machine while Grid runs.'
-            : 'Mobile access is off; only this machine can open Grid.';
-    };
-    paint(confirmed);
-    box.disabled = false;
-
-    // A desktop Cyberdeck and one or more placed copies can all show General
-    // at once. Mobile access is machine-wide, so a confirmed write from any
-    // copy must repaint every mounted copy before another click can derive a
-    // request from stale UI. The pane owns this listener and releases it when
-    // its tab or window is replaced.
-    const syncMobileAccess = ({ enabled, port: nextPort } = {}) => {
-        if (Number.isInteger(nextPort)) httpsPort = nextPort;
-        paint(enabled === true);
-    };
-    grid.modules.on('mobile-access:changed', syncMobileAccess);
-    use(() => grid.modules.off('mobile-access:changed', syncMobileAccess));
-
-    box.addEventListener('change', async () => {
-        const requested = box.checked;
-        box.disabled = true;
-        status.textContent = 'Saving…';
-        try {
-            const saved = await manager.setMobileAccess(requested);
-            grid.modules.emit('mobile-access:changed', {
-                enabled: saved,
-                port: httpsPort
-            });
-            notify?.(`Mobile access: ${saved ? 'on' : 'off'}`);
-        } catch (error) {
-            paint(confirmed);
-            const message = error?.message || 'Mobile access could not be changed';
-            status.textContent = message;
-            notify?.(message, 4000);
-        } finally {
-            box.disabled = false;
-        }
-    });
 }
 
 /** Label + description + control, the shape every settings row shares. */

@@ -2,6 +2,11 @@ import { argon2id } from 'hash-wasm';
 
 import { normalizeAvatarModel } from '../../shared/avatar-model.js';
 import { normalizeAvatarDisc } from '../core/avatarDisc.js';
+import {
+    composeAvatarDisc,
+    generateSignatureDesign,
+    generateSignatureMotion
+} from '../core/avatarDiscTemplates.js';
 import { normalizeAvatarNameLabel } from '../../shared/avatar-name-label.js';
 import { resolveStorageApiBase } from '../core/serverEndpoint.js';
 import { parseLaunchOptions, stripLaunchParams } from '../core/launchOptions.js';
@@ -97,6 +102,14 @@ function profileFromDescriptor(descriptor) {
     };
 }
 
+// Creation only: loading, importing, and upgrading an existing identity must
+// preserve its saved disc (or the classic fallback when none was saved).
+function initialAvatarDisc(publicKey, color) {
+    return composeAvatarDisc(null, generateSignatureDesign(publicKey),
+        normalizeColor(color, colorFromPublicKey(publicKey)),
+        { motion: generateSignatureMotion(publicKey) });
+}
+
 function normalizeLegacyNamespace(value) {
     if (value === 'grid') return value;
     return typeof value === 'string' && /^grid-[a-zA-Z0-9._~-]{1,128}$/.test(value)
@@ -164,8 +177,17 @@ export class HttpProfileTransport {
 
     async loadAppSettings() {
         const response = await fetch(this.appSettingsUrl);
+        if (response.status === 404) return null;
         if (!response.ok) throw new Error(`App settings returned ${response.status}`);
         return await response.json();
+    }
+
+    async checkProfileAccess(id) {
+        const base = this.apiBase.replace(/\/api\/storage$/, '');
+        const response = await fetch(`${base}/api/profile-administration/access/${encodeURIComponent(id)}`, { cache: 'no-store' });
+        if (response.status === 404) return; // older servers have no administration surface
+        const result = await response.json();
+        if (!response.ok || result.allowed !== true) throw new Error(result.error || 'This profile is disabled by the server administrator');
     }
 
     async saveAppSettings(settings) {
@@ -251,11 +273,13 @@ export class ProfileManager {
         // can never change another one's.
         this._pendingDiscoverable = null;
         this._discoverableAppliedTo = null;
+        this.guestProfilesAllowed = true;
         this.gate = new ProfileGate(this, documentRef);
     }
 
     async start() {
         await this._loadIndex();
+        await this.readGuestProfilesAllowed().catch(() => {});
         this._legacy = this._readLegacyProfile();
         const params = new URLSearchParams(this.location?.search || '');
         const action = params.get('profileAction');
@@ -355,6 +379,17 @@ export class ProfileManager {
     }
 
     // --- Machine-wide app settings ---
+
+    async readGuestProfilesAllowed() {
+        if (typeof this.transport?.loadAppSettings !== 'function') return this.guestProfilesAllowed;
+        const settings = await this.transport.loadAppSettings();
+        this.guestProfilesAllowed = settings?.guestProfilesAllowed !== false;
+        return this.guestProfilesAllowed;
+    }
+
+    async _requireGuestAccess() {
+        if (!await this.readGuestProfilesAllowed()) throw new Error('Guest profiles are disabled by the server administrator');
+    }
     //
     // Mobile access configures the running server itself — whether phones on
     // the user's own network or tailnet may connect while Grid runs — so it is
@@ -408,15 +443,11 @@ export class ProfileManager {
         }
     }
 
-    // Throws when the backend refuses — a remote client may read the switch
-    // but only the host machine's own renderer may flip it.
+    // Compatibility entry point: host-local administrator signing happens in core.network.
     async setMobileAccess(enabled) {
-        if (typeof this.transport?.saveAppSettings !== 'function') {
-            throw new Error('App settings are unavailable');
-        }
-        const result = await this.transport.saveAppSettings({
-            mobileAccess: enabled === true
-        });
+        const network = globalThis.window?.grid?.modules?.get?.('core.network')?.api;
+        if (!network?.setServerMobileAccess) throw new Error('Open System → This Grid server with an administrator profile');
+        const result = await network.setServerMobileAccess(enabled);
         return result?.mobileAccess === true;
     }
 
@@ -634,7 +665,8 @@ export class ProfileManager {
             created: now,
             lastUsed: now,
             legacyFiles: false,
-            guest: false
+            guest: false,
+            avatarDisc: initialAvatarDisc(identity.publicKeyHex, color)
         });
         // Before anything is committed. A refusal here must not leave an
         // identity in the index that the first-run form has no way back to.
@@ -659,6 +691,7 @@ export class ProfileManager {
     }
 
     async createGuestProfile({ name = 'Guest', color = null } = {}) {
+        await this._requireGuestAccess();
         const existing = this.index.profiles.find((profile) => profile.guest);
         if (existing) return await this.unlockGuestProfile(existing.id);
 
@@ -674,7 +707,8 @@ export class ProfileManager {
             created: now,
             lastUsed: now,
             legacyFiles: false,
-            guest: true
+            guest: true,
+            avatarDisc: initialAvatarDisc(identity.publicKeyHex, color)
         });
         await this._applyPendingDiscoverable(descriptor);
         const payload = { profile: profileFromDescriptor(descriptor), identity };
@@ -739,6 +773,7 @@ export class ProfileManager {
         const descriptor = this.index.profiles.find((profile) => profile.id === id);
         if (!descriptor) throw new Error('Profile not found');
         if (descriptor.guest) return await this.unlockGuestProfile(id);
+        await this.transport.checkProfileAccess?.(id);
         const vault = await this.transport.load(profileFile(id));
         if (!validateVault(vault)) throw new Error('Profile vault is missing or damaged');
         if (vault.protection === 'guest') throw new Error('This guest profile does not require a password');
@@ -767,8 +802,10 @@ export class ProfileManager {
     }
 
     async unlockGuestProfile(id) {
+        await this._requireGuestAccess();
         const descriptor = this.index.profiles.find((profile) => profile.id === id);
         if (!descriptor?.guest) throw new Error('Guest profile not found');
+        await this.transport.checkProfileAccess?.(id);
         const vault = await this.transport.load(profileFile(id));
         if (!validateVault(vault)) throw new Error('Guest profile vault is missing or damaged');
         if (vault.protection !== 'guest') {
@@ -1341,6 +1378,7 @@ export class ProfileManager {
     }
 
     async _activate(descriptor, payload, key, runtimeIdentity = null) {
+        await this.transport.checkProfileAccess?.(descriptor.id);
         // Before the session exists, so core.network's first identify frame
         // already carries the discoverability the user asked for.
         await this._applyPendingDiscoverable(descriptor);

@@ -32,6 +32,72 @@ async function fixture(t) {
     return { root, host, session, socket, status, bridge: host.delegations.get(session.id), file: status.connectionFile };
 }
 
+function replacementSocket(host, session) {
+    const socket = new EventEmitter();
+    socket.readyState = 1;
+    socket.send = () => {};
+    socket.close = () => { socket.readyState = 3; socket.emit('close'); };
+    host.attachSocket(socket);
+    socket.aiSession = session;
+    session.sockets.add(socket);
+    return socket;
+}
+
+test('a deliberate core reload resumes the same endpoint and grants exactly once', async (t) => {
+    const { host, session, socket, bridge, file } = await fixture(t);
+    bridge.coreImagesEnabled = true;
+    const connection = fs.readFileSync(file, 'utf8');
+    const handoff = bridge.prepareReload();
+    const pending = bridge.invoke('core_image', { action: 'status' });
+    const rejected = assert.rejects(pending, /disconnected/);
+    socket.close();
+    await rejected;
+    assert.equal(bridge.closed, false);
+    assert.equal(bridge.publicStatus().enabled, false);
+    await assert.rejects(callGrid(file, 'context', {}), /disconnected/);
+    const next = replacementSocket(host, session);
+    await host._handleMessage(next, { type: 'delegation/reload-resume', payload: { token: handoff.token } });
+    assert.equal(bridge.controllerSocket, next);
+    assert.equal(bridge.publicStatus().coreImagesEnabled, true);
+    assert.equal(fs.readFileSync(file, 'utf8'), connection, 'MCP keeps the same endpoint and credential');
+    assert.throws(() => bridge.resumeReload(next, handoff.token), /invalid or expired/);
+    next.close();
+    assert.equal(bridge.closed, true, 'an ordinary disconnect still revokes');
+    assert.equal(fs.existsSync(file), false);
+});
+
+test('reload handoffs reject another session, wrong tokens, expiry, and explicit revocation', async (t) => {
+    const { host, session, socket, bridge } = await fixture(t);
+    const handoff = bridge.prepareReload();
+    assert.throws(() => bridge.resumeReload(socket, handoff.token), /invalid or expired/,
+        'the old controller must disconnect first');
+    socket.close();
+    const foreign = replacementSocket(host, { ...session, id: 'foreign', sockets: new Set() });
+    assert.throws(() => bridge.resumeReload(foreign, handoff.token), /invalid or expired/);
+    const next = replacementSocket(host, session);
+    assert.throws(() => bridge.resumeReload(next, '0'.repeat(64)), /invalid or expired/);
+    bridge.reloadHandoff.expiresAt = Date.now() - 1;
+    assert.throws(() => bridge.resumeReload(next, handoff.token), /invalid or expired/);
+    host._revokeDelegation(session);
+    assert.throws(() => bridge.resumeReload(next, handoff.token), /invalid or expired/);
+});
+
+test('abandoned reload handoffs expire and a resumed connection cannot gain core-image opt-in', async (t) => {
+    const { host, session, socket, bridge, file } = await fixture(t);
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const handoff = bridge.prepareReload();
+    socket.close();
+    const next = replacementSocket(host, session);
+    bridge.resumeReload(next, handoff.token);
+    assert.equal(bridge.publicStatus().coreImagesEnabled, false);
+    bridge.prepareReload();
+    next.close();
+    t.mock.timers.tick(120_001);
+    assert.equal(bridge.closed, true);
+    assert.equal(host.delegations.has(session.id), false);
+    assert.equal(fs.existsSync(file), false);
+});
+
 function mcpClient(t, file, capabilities = { elicitation: {} }) {
     const input = new PassThrough();
     const output = new PassThrough();

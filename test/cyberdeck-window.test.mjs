@@ -22,8 +22,10 @@ import {
     avatarDiscSignatureArchetypeLabel,
     buildAvatarDiscLayers,
     countAvatarDiscPrimitives,
+    isComposedAvatarDisc,
     normalizeAvatarDisc
 } from '../src/core/avatarDisc.js';
+import { DISC_DESIGN_TEMPLATES } from '../src/core/avatarDiscTemplates.js';
 import {
     CyberdeckWindow,
     INVENTORY_FILE_MIME,
@@ -3791,6 +3793,258 @@ test('the signature variant control only appears for the identity pattern', (t) 
         'returning to variant 0 restores the arrangement the key produces alone');
 });
 
+test('the Cyberdeck disc stage uses the builder renderer and releases hidden or stale previews', async (t) => {
+    const harness = createHarness(t);
+    const stages = [];
+    harness.cyberdeck._commit = () => {};
+    harness.cyberdeck._createAvatarDiscStage = host => {
+        let ready;
+        const stage = {
+            host, colors: [], discs: [], disposed: false,
+            start(profile) { this.profile = profile; return new Promise(resolve => { ready = resolve; }); },
+            setColor(color) { this.colors.push(color); },
+            setDisc(disc) { this.discs.push(disc); },
+            setLabelVisible(value) { this.labelVisible = value; },
+            setFloorVisible(value) { this.floorVisible = value; },
+            dispose() { this.disposed = true; },
+            finish(started = true) { ready(started); }
+        };
+        stages.push(stage);
+        return stage;
+    };
+    const root = harness.document.createElement('div');
+    root.className = 'cyb-root';
+    root._cyb = { avatarTab: 'general' };
+    const pane = harness.document.createElement('div');
+    root.appendChild(pane);
+    const disc = normalizeAvatarDisc({ design: DISC_DESIGN_TEMPLATES[0].design }, '#33669980');
+    harness.cyberdeck._renderAvatarPane(pane, {
+        isSelf: true, name: 'Local User', key: '04abc123',
+        profile: { publicKey: '04abc123', color: '#33669980', avatarDisc: disc }
+    });
+    const tabs = pane.querySelectorAll('.cyb-subtab');
+    const fallback = pane.querySelector('.cyb-avatar');
+    assert.equal(stages.length, 0, 'General does not allocate a renderer');
+    tabs[1].dispatch('click');
+    assert.equal(stages.length, 1);
+    assert.equal(stages[0].profile.publicKey, '04abc123');
+    assert.equal(stages[0].profile.color, '#33669980');
+    assert.deepEqual(stages[0].profile.disc, disc, 'the full authored design reaches the real renderer');
+    stages[0].finish();
+    await flush();
+    assert.equal(fallback.hidden, true);
+    assert.equal(stages[0].labelVisible, false, 'the deck already labels the preview');
+    assert.equal(stages[0].floorVisible, false);
+    const accent = pane.querySelector('.cyb-disc-accent');
+    accent.value = '#ff8800'; accent.dispatch('change');
+    assert.equal(stages[0].discs.at(-1).accent, '#ff8800');
+    assert.equal(stages[0].colors.at(-1), '#33669980');
+    tabs[0].dispatch('click');
+    assert.equal(stages[0].disposed, true, 'leaving the disc tab releases its WebGL context');
+    tabs[1].dispatch('click');
+    stages[1].finish(false);
+    await flush();
+    assert.equal(stages[1].disposed, true, 'a failed WebGL startup releases its resources');
+    assert.equal(fallback.hidden, false);
+    tabs[0].dispatch('click');
+    tabs[1].dispatch('click');
+    pane._disposeAvatarView();
+    stages[2].finish();
+    await flush();
+    assert.equal(stages[2].disposed, true, 'closing during startup releases the pending renderer');
+    assert.equal(fallback.hidden, false, 'a stale startup cannot hide the fallback');
+});
+
+test('a custom design keeps the classic tab honest and one click from the builder', (t) => {
+    const harness = createHarness(t);
+    const commits = [];
+    harness.cyberdeck._commit = (value) => commits.push(value);
+    const store = new Map();
+    harness.cyberdeck.grid.storage = {
+        get: (key, fallback) => store.has(key) ? store.get(key) : fallback,
+        set: (key, value) => store.set(key, value),
+        remove: (key) => store.delete(key)
+    };
+    let opened = 0;
+    const lookup = harness.grid.modules.get;
+    harness.grid.modules.get = function get(id) {
+        return id === 'core.ui'
+            ? { api: { openDiscBuilder: () => { opened++; } } }
+            : lookup.call(this, id);
+    };
+
+    const custom = normalizeAvatarDisc({
+        style: 'orbit', body: '#112233', design: DISC_DESIGN_TEMPLATES[0].design
+    }, '#336699');
+    const pane = harness.document.createElement('div');
+    harness.cyberdeck._renderAvatarPane(pane, {
+        isSelf: true, name: 'Local User', key: '04abc123',
+        profile: { name: 'Local User', publicKey: '04abc123', color: '#336699', avatarDisc: custom }
+    });
+
+    assert.equal(pane.querySelector('.cyb-avatar').dataset.discFormat, 'composed');
+    assert.match(pane.querySelector('.cyb-avatar-stage-meta').textContent,
+        /^Custom design · \d+ layers$/);
+    pane.querySelector('.cyb-disc-open-builder').onclick();
+    assert.equal(opened, 1, 'the builder is one click away');
+    assert.equal(pane.querySelector('.cyb-disc-builder-copy'), null, 'builder guidance lives in Help');
+    const legacy = pane.querySelector('.cyb-disc-legacy');
+    assert.equal(legacy.querySelector('summary').textContent, 'Legacy disc settings');
+    for (const selector of ['.cyb-disc-patterns', '.cyb-disc-effect', '.cyb-disc-accent',
+        '.cyb-disc-presets', '.cyb-disc-variant-reset', '.cyb-disc-reset', '.cyb-color-alpha']) {
+        let parent = pane.querySelector(selector);
+        while (parent && parent !== legacy) parent = parent.parentNode;
+        assert.equal(parent, legacy, `${selector} belongs inside the legacy disclosure`);
+    }
+
+    // No classic pattern is "the current one" while a design is worn: its
+    // style is only what an older build falls back to.
+    assert.deepEqual(pane.querySelectorAll('.cyb-disc-pattern')
+        .filter((button) => button.className.includes('active')), []);
+    // The gallery still shows sixteen different patterns. Spreading the
+    // current disc into each tile would have drawn the design sixteen times.
+    const thumbs = new Set(pane.querySelectorAll('.cyb-disc-thumb').map((thumb) => thumb.innerHTML));
+    assert.equal(thumbs.size, AVATAR_DISC_STYLES.length);
+    // Controls that only shape a classic pattern say so instead of pretending.
+    assert.ok(pane.querySelectorAll('.cyb-disc-effect').every((chip) => chip.disabled));
+    assert.equal(pane.querySelector('.cyb-disc-glow').querySelector('input').disabled, true);
+    assert.equal(pane.querySelector('.cyb-disc-detail').querySelector('input').disabled, true);
+    assert.equal(pane.querySelector('.cyb-disc-signature').parentNode.hidden, true);
+    assert.equal(pane.querySelector('.cyb-disc-classic-note').hidden, false);
+
+    // Colours and motion are shared, and editing them keeps the design.
+    const accent = pane.querySelector('.cyb-disc-accent');
+    accent.value = '#ff8800';
+    accent.dispatch('change');
+    assert.equal(commits.at(-1).avatarDisc.accent, '#ff8800');
+    assert.deepEqual(commits.at(-1).avatarDisc.design, custom.design);
+    assert.equal(store.has('discPresets'), false, 'nothing is stashed by an edit that keeps it');
+
+    // Picking a classic pattern replaces the design — into the library.
+    pane.querySelectorAll('.cyb-disc-pattern')
+        .find((button) => button.dataset.discStyle === 'halo').onclick();
+    const classic = commits.at(-1).avatarDisc;
+    assert.equal(isComposedAvatarDisc(classic), false);
+    assert.equal(Object.keys(classic).length, 13, 'a classic disc is its scalars and nothing else');
+    assert.equal(classic.style, 'halo');
+    assert.equal(classic.accent, '#ff8800', 'the colours came along');
+    const [stash] = store.get('discPresets');
+    assert.equal(stash.name, CyberdeckWindow.CUSTOM_DISC_STASH);
+    assert.deepEqual(stash.disc.design, custom.design, 'the design is kept, not lost');
+    assert.equal(pane.querySelector('.cyb-avatar').dataset.discFormat, 'classic');
+    assert.equal(pane.querySelector('.cyb-disc-classic-note').hidden, true);
+    assert.ok(pane.querySelectorAll('.cyb-disc-effect').every((chip) => !chip.disabled));
+    assert.equal(pane.querySelector('.cyb-disc-detail').querySelector('input').disabled, false);
+
+    // The stash is an ordinary saved disc: one click wears the design again.
+    pane.querySelector('.cyb-disc-preset-apply').onclick();
+    assert.deepEqual(commits.at(-1).avatarDisc.design, custom.design);
+    // ...and a reset stashes too, replacing the previous stash by name.
+    pane.querySelector('.cyb-disc-reset').onclick();
+    assert.equal(isComposedAvatarDisc(commits.at(-1).avatarDisc), false);
+    assert.equal(store.get('discPresets').length, 1);
+});
+
+test('no Cyberdeck control replaces a custom design it could not keep', (t) => {
+    const harness = createHarness(t);
+    const commits = [];
+    harness.cyberdeck._commit = (value) => commits.push(value);
+    const notices = [];
+    harness.cyberdeck._notify = (text) => notices.push(text);
+    const store = new Map();
+    let failing = false;
+    harness.cyberdeck.grid.storage = {
+        get: (key, fallback) => store.has(key) ? store.get(key) : fallback,
+        set: (key, value) => {
+            if (failing) throw new Error('quota exceeded');
+            store.set(key, value);
+        },
+        remove: (key) => store.delete(key)
+    };
+    const classicPreset = normalizeAvatarDisc({ style: 'halo' }, '#336699');
+    const otherDesign = normalizeAvatarDisc({ design: DISC_DESIGN_TEMPLATES[1].design }, '#336699');
+    harness.cyberdeck._saveDiscPreset('Plain', classicPreset);
+    harness.cyberdeck._saveDiscPreset('Other', otherDesign);
+    const custom = normalizeAvatarDisc({ design: DISC_DESIGN_TEMPLATES[0].design }, '#336699');
+    const render = () => {
+        const pane = harness.document.createElement('div');
+        harness.cyberdeck._renderAvatarPane(pane, {
+            isSelf: true, name: 'Local User', key: '04abc123',
+            profile: { name: 'Local User', publicKey: '04abc123', color: '#336699', avatarDisc: custom }
+        });
+        return pane;
+    };
+    const preset = (pane, name) => pane.querySelectorAll('.cyb-disc-preset-apply')
+        .find((button) => button.title.includes(name));
+    const stashed = () => store.get('discPresets')
+        .find((entry) => entry.name === CyberdeckWindow.CUSTOM_DISC_STASH);
+
+    // The write fails: every path that would drop the design refuses, says
+    // so, and leaves the worn disc alone.
+    failing = true;
+    let pane = render();
+    preset(pane, 'Plain').onclick();
+    preset(pane, 'Other').onclick();
+    pane.querySelectorAll('.cyb-disc-pattern')
+        .find((button) => button.dataset.discStyle === 'halo').onclick();
+    pane.querySelector('.cyb-disc-reset').onclick();
+    assert.deepEqual(commits, [], 'nothing was replaced');
+    assert.equal(notices.length, 4);
+    assert.match(notices[0], /not\s+replaced/);
+    assert.equal(pane.querySelector('.cyb-avatar').dataset.discFormat, 'composed');
+    // No storage at all is the same failure, not a silent success.
+    harness.cyberdeck.grid.storage = null;
+    assert.equal(harness.cyberdeck._stashCustomDisc(custom), false);
+    assert.equal(harness.cyberdeck._preserveCustomDisc(custom), false);
+    harness.cyberdeck.grid.storage = {
+        get: (key, fallback) => store.has(key) ? store.get(key) : fallback,
+        set: (key, value) => store.set(key, value),
+        remove: (key) => store.delete(key)
+    };
+
+    // Applying a saved disc stashes an unsaved design first, whether the
+    // saved disc is classic or another design.
+    failing = false;
+    pane = render();
+    preset(pane, 'Other').onclick();
+    assert.deepEqual(commits.at(-1).avatarDisc.design, otherDesign.design);
+    assert.deepEqual(stashed().disc.design, custom.design);
+
+    // A design the library already holds is not stashed again: re-applying
+    // "Other" over itself, or over a disc saved under its own name, writes
+    // nothing — and so cannot fail.
+    failing = true;
+    notices.length = 0;
+    const before = commits.length;
+    preset(pane, 'Plain').onclick();
+    assert.equal(commits.length, before + 1, 'the worn design is in the library as "Other"');
+    assert.deepEqual(notices, []);
+});
+
+test('a classic disc is never stashed and never marked composed', (t) => {
+    const harness = createHarness(t);
+    const store = new Map();
+    harness.cyberdeck.grid.storage = {
+        get: (key, fallback) => store.has(key) ? store.get(key) : fallback,
+        set: (key, value) => store.set(key, value),
+        remove: (key) => store.delete(key)
+    };
+    harness.cyberdeck._commit = () => {};
+    const pane = harness.document.createElement('div');
+    harness.cyberdeck._renderAvatarPane(pane, {
+        isSelf: true, name: 'Local User', key: '04abc123',
+        profile: { name: 'Local User', publicKey: '04abc123', color: '#336699' }
+    });
+    assert.equal(pane.querySelector('.cyb-avatar').dataset.discFormat, 'classic');
+    assert.equal(pane.querySelector('.cyb-disc-builder-copy'), null, 'builder guidance lives in Help');
+    assert.equal(pane.querySelector('.cyb-disc-classic-note').hidden, true);
+    pane.querySelectorAll('.cyb-disc-pattern')
+        .find((button) => button.dataset.discStyle === 'orbit').onclick();
+    pane.querySelector('.cyb-disc-reset').onclick();
+    assert.equal(store.has('discPresets'), false);
+    assert.equal(harness.cyberdeck._stashCustomDisc(normalizeAvatarDisc(null, '#336699')), false);
+});
+
 test('avatar disc schema normalizes untrusted profile and presence values', () => {
     assert.deepEqual(normalizeAvatarDisc({
         style: 'unknown',
@@ -4664,106 +4918,12 @@ test('Cyberdeck General exposes the persisted touch-control mode', async (t) => 
     assert.equal(harness.notifications.at(-1), 'Touch controls: on');
 });
 
-test('Cyberdeck General exposes the machine-wide Mobile access switch', async (t) => {
-    const harness = settingsHarness(t, { mobileAccess: false, mobileAccessPort: 314 });
-    const pane = createGeneralPane(harness.grid, {
-        notify: (message) => harness.notifications.push(message)
-    });
+test('Mobile access is absent from General settings', async (t) => {
+    const harness = settingsHarness(t, { mobileAccess: true });
+    const pane = createGeneralPane(harness.grid);
     await pane._ready;
-
-    const box = pane.querySelector('.cyb-mobile-access-toggle');
-    assert.ok(box);
-    assert.equal(box.checked, false);
-    assert.equal(box.disabled, false);
-    assert.equal(pane.querySelector('.cyb-mobile-access-port').style.display, 'none');
-    assert.match(
-        pane.querySelector('.cyb-mobile-access-status').textContent,
-        /only this machine/i
-    );
-
-    box.checked = true;
-    box.dispatch('change');
-    await flush();
-
-    assert.deepEqual(harness.mobileAccessCalls, [true]);
-    assert.equal(box.checked, true);
-    assert.equal(box.getAttribute('aria-checked'), 'true');
-    assert.equal(
-        pane.querySelector('.cyb-mobile-access-port').textContent,
-        'HTTPS port 314'
-    );
-    assert.match(
-        pane.querySelector('.cyb-mobile-access-status').textContent,
-        /Mobile access is on/i
-    );
-    assert.equal(harness.notifications.at(-1), 'Mobile access: on');
-});
-
-test('Cyberdeck Mobile access stays synchronized across every open General pane', async (t) => {
-    const harness = settingsHarness(t, { mobileAccess: false });
-    const firstPane = createGeneralPane(harness.grid);
-    const secondPane = createGeneralPane(harness.grid);
-    await Promise.all([firstPane._ready, secondPane._ready]);
-
-    const firstBox = firstPane.querySelector('.cyb-mobile-access-toggle');
-    const secondBox = secondPane.querySelector('.cyb-mobile-access-toggle');
-    firstBox.checked = true;
-    firstBox.dispatch('change');
-    await flush();
-
-    assert.equal(firstBox.checked, true);
-    assert.equal(secondBox.checked, true,
-        'a placed or second desktop copy follows the confirmed machine-wide state');
-
-    secondBox.checked = false;
-    secondBox.dispatch('change');
-    await flush();
-
-    assert.deepEqual(harness.mobileAccessCalls, [true, false]);
-    assert.equal(firstBox.checked, false,
-        'the first copy follows a later change made in the second copy');
-    assert.equal(secondBox.checked, false);
-
-    firstPane._dispose();
-    secondBox.checked = true;
-    secondBox.dispatch('change');
-    await flush();
-    assert.equal(firstBox.checked, false,
-        'a pane releases its synchronization listener when it leaves');
-    assert.equal(secondBox.checked, true);
-});
-
-test('Cyberdeck Mobile access hides when unsupported and reverts refused writes', async (t) => {
-    const unsupported = settingsHarness(t);
-    const unsupportedPane = createGeneralPane(unsupported.grid);
-    await unsupportedPane._ready;
-    assert.equal(unsupportedPane.querySelector('.cyb-mobile-access-toggle'), null);
-
-    const refused = settingsHarness(t, {
-        mobileAccess: false,
-        mobileAccessError: 'App settings can only be changed on this machine'
-    });
-    const refusedPane = createGeneralPane(refused.grid, {
-        notify: (message) => refused.notifications.push(message)
-    });
-    await refusedPane._ready;
-
-    const box = refusedPane.querySelector('.cyb-mobile-access-toggle');
-    box.checked = true;
-    box.dispatch('change');
-    await flush();
-
-    assert.deepEqual(refused.mobileAccessCalls, [true]);
-    assert.equal(box.checked, false);
-    assert.equal(box.disabled, false);
-    assert.equal(
-        refusedPane.querySelector('.cyb-mobile-access-status').textContent,
-        'App settings can only be changed on this machine'
-    );
-    assert.equal(
-        refused.notifications.at(-1),
-        'App settings can only be changed on this machine'
-    );
+    assert.equal(pane.querySelector('.cyb-mobile-access-toggle'), null);
+    assert.deepEqual(harness.mobileAccessCalls, []);
 });
 
 test('Cyberdeck Settings owns the startup space that used to live in Spaces & Layers', async (t) => {
@@ -6741,6 +6901,22 @@ test('player name controls save placement and bounded gap and preview hidden lab
 });
 
 
+test('General settings persist the alternate directional movement toggle', async (t) => {
+    const harness = settingsHarness(t);
+    const pane = createGeneralPane(harness.grid);
+    await pane._ready;
+    const toggle = pane.querySelector('[data-setting-key="directionalMovement"]');
+    assert.equal(toggle.checked, false, 'MMO movement is the default');
+    toggle.checked = true;
+    toggle.dispatch('change');
+    await flush();
+    assert.deepEqual(harness.writes, [{ key: 'directionalMovement', value: true }]);
+    const reopened = createGeneralPane(harness.grid);
+    await reopened._ready;
+    assert.equal(reopened.querySelector('[data-setting-key="directionalMovement"]').checked, true);
+    pane._dispose(); reopened._dispose();
+});
+
 test('General settings keep independent right-drag turning preferences with avatar-specific defaults', async (t) => {
     const harness = settingsHarness(t);
     const pane = createGeneralPane(harness.grid);
@@ -6839,6 +7015,26 @@ test('VRM orbit origin supports manual height and current-height capture using t
 });
 
 
+test('avatar dropdown shows a disc icon in its selection and menu', (t) => {
+    const h = createHarness(t);
+    const pane = h.document.createElement('div'); h.document.body.append(pane);
+    h.cyberdeck._renderAvatarPane(pane, { isSelf: true, profile: {} });
+    const trigger = pane.querySelector('[aria-label="Avatar from inventory"]');
+    const menu = pane.querySelector('[role="menu"]');
+    const disc = menu.querySelector('[role="menuitemradio"]');
+    assert.equal(trigger.children[0].children[0].dataset.icon, 'identityDisc');
+    assert.equal(trigger.children[0].children[1].textContent, 'Identity Disk');
+    assert.equal(disc.children[0].dataset.icon, 'identityDisc');
+    assert.equal(disc.children[1].textContent, 'Identity Disk');
+    let focused = false;
+    disc.focus = () => { focused = true; };
+    trigger.dispatch('keydown', { key: 'ArrowDown', preventDefault() {} });
+    assert.equal(focused, true, 'keyboard navigation focuses the disc entry');
+    disc.click();
+    assert.equal(menu.hidden, true);
+    assert.equal(trigger.children[0].children[0].dataset.icon, 'identityDisc');
+});
+
 test('avatar dropdown has red delete actions only for VRMs and deletes through the live inventory API', async (t) => {
     const h = createHarness(t);
     const a = { cid: 'a', name: 'A.vrm', hash: 'a'.repeat(64), size: 100 };
@@ -6856,6 +7052,7 @@ test('avatar dropdown has red delete actions only for VRMs and deletes through t
     assert.equal(menu.hidden, true);
     assert.equal(menu.children[0].querySelectorAll('button').length, 1, 'Identity Disk has no delete action');
     const trigger = pane.querySelector('[aria-label="Avatar from inventory"]');
+    assert.equal(trigger.querySelector('[data-icon="identityDisc"]'), null, 'a VRM selection keeps its own label');
     trigger.click(); assert.equal(menu.hidden, false);
     assert.equal(trigger.getAttribute('aria-expanded'), 'true');
     let remove = pane.querySelector('[aria-label="Delete B.vrm"]');
@@ -6869,9 +7066,10 @@ test('avatar dropdown has red delete actions only for VRMs and deletes through t
     assert.ok(pane.querySelector('[aria-label="Delete B.vrm"]'), 'cancel keeps the entry');
     confirmed = true; remove.click(); await flush();
     assert.equal(pane.querySelector('[aria-label="Delete B.vrm"]'), null);
-    assert.match(trigger.textContent, /A.vrm/, 'deleting another avatar preserves the selection');
+    assert.equal(trigger.children[0].textContent, 'A.vrm', 'deleting another avatar preserves the selection');
     pane.querySelector('[aria-label="Delete A.vrm"]').click(); await flush();
-    assert.match(trigger.textContent, /Identity Disk/);
+    assert.equal(trigger.children[0].children[1].textContent, 'Identity Disk');
+    assert.equal(trigger.children[0].children[0].dataset.icon, 'identityDisc', 'returning to the disc restores its icon');
     assert.equal(pane.querySelectorAll('.cyb-avatar-delete').length, 0);
     trigger.dispatch('keydown', { key: 'ArrowDown', preventDefault() {} });
     assert.equal(menu.hidden, false);
@@ -6919,4 +7117,125 @@ test('avatar deletion abandons confirmation when inventory reloads and never rem
     assert.equal(await InventoryModule.api.deleteAvatar.call(module, { cid: 'a', hash: record.hash }), false);
     assert.equal(removed, false);
     assert.equal(await InventoryModule.api.deleteAvatar.call(module, { hash: record.hash }), false);
+});
+
+test('VRM fallback picker lists inventory alternates, clears independently, and cancels stale reads', async (t) => {
+    const h = createHarness(t);
+    const primary = { kind: 'vrm', hash: 'a'.repeat(64), size: 100, name: 'Primary.vrm' };
+    const light = { kind: 'vrm', cid: 'light', hash: 'b'.repeat(64), size: 80, name: 'Light.vrm' };
+    const get = h.grid.modules.get;
+    const commits = []; const reads = [];
+    let completeRead;
+    h.cyberdeck._commit = fields => commits.push(fields);
+    h.grid.modules.get = id => id === 'core.inventory' ? { api: {
+        getItems: () => [primary, { cid: 'folder', isDirectory: true, children: [light] }],
+        readFiles(records) { reads.push(records); return new Promise(resolve => { completeRead = resolve; }); }
+    } } : get(id);
+    const pane = h.document.createElement('div'); h.document.body.append(pane);
+    h.cyberdeck._renderAvatarPane(pane, { isSelf: true, profile: { avatarModel: { ...primary, fallback: light } } });
+    const picker = pane.querySelector('[aria-label="Fallback VRM avatar"]');
+    assert.ok(picker, 'fallback control is in VRM settings');
+    assert.equal(picker.children.length, 2, 'primary is excluded and fallback is deduplicated');
+    assert.equal(picker.value, light.hash);
+    picker.value = ''; picker.dispatch('change');
+    assert.equal(commits.at(-1).avatarModel.hash, primary.hash);
+    assert.equal(commits.at(-1).avatarModel.fallback, undefined);
+    picker.value = light.hash; picker.dispatch('change');
+    assert.deepEqual(reads, [[{ cid: 'light', path: ['folder'] }]]);
+    picker.value = ''; picker.dispatch('change');
+    const count = commits.length;
+    completeRead([{ meta: light, blob: new Blob(['bad']) }]); await flush();
+    assert.equal(commits.length, count, 'late work cannot restore an alternate that was cleared');
+    picker.value = light.hash; picker.dispatch('change');
+    completeRead([{ meta: light, blob: new Blob(['bad']) }]); await flush();
+    assert.equal(commits.length, count, 'invalid VRMs cannot become the fallback');
+});
+
+test('deleting a fallback VRM clears only the alternate', async () => {
+    const light = { cid: 'light', name: 'Light.vrm', hash: 'b'.repeat(64), size: 80 };
+    let current = { kind: 'vrm', hash: 'a'.repeat(64), size: 100, fallback: light };
+    const manager = { resolveFolder: () => ({ children: [light] }), removeItems: async () => [{ meta: light }] };
+    const module = { manager, grid: { modules: { get(id) {
+        if (id === 'core.files') return { api: { confirmFileDeletion: async () => ({ confirmed: true }) } };
+        if (id === 'core.users') return { api: { getCurrentUser: () => ({ avatarModel: current }), updateProfile: fields => { current = fields.avatarModel; } } };
+        return null;
+    } } } };
+    assert.equal(await InventoryModule.api.deleteAvatar.call(module, { cid: light.cid, hash: light.hash }), true);
+    assert.equal(current.hash, 'a'.repeat(64));
+    assert.equal(current.fallback, null);
+});
+
+test('VRM world drop copies and validates one avatar without changing the world source', async t => {
+    const h = createHarness(t);
+    const previousNavigator = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
+    Object.defineProperty(globalThis, 'navigator', { configurable: true, value: { userAgent: 'Node test' } });
+    t.after(() => Object.defineProperty(globalThis, 'navigator', previousNavigator));
+    const { makeMinimalVRMBlob } = await import('./helpers/vrm-fixture.mjs');
+    const { AssetManager } = await import('../src/modules/core/assets/AssetManager.js');
+    globalThis.ProgressEvent ||= class { constructor(type, options) { this.type = type; Object.assign(this, options); } };
+    const assets = new AssetManager({ modules: { get: () => null } }); t.after(() => assets.destroy());
+    const blob = makeMinimalVRMBlob();
+    const hash = Buffer.from(await crypto.subtle.digest('SHA-256', await blob.arrayBuffer())).toString('hex');
+    const entity = { id: 'world-avatar', type: 'core:file', data: { hash, name: 'Drop.vrm', size: blob.size } };
+    const get = h.grid.modules.get; const preserved = [], writes = [], commits = [];
+    h.cyberdeck._commit = fields => commits.push(fields);
+    h.grid.modules.get = id => id === 'core.entities' ? { api: { get: key => key === entity.id ? entity : null } }
+        : id === 'core.files' ? { api: { ensureBlob: async key => { assert.equal(key, entity.id); return blob; } } }
+        : id === 'core.assets' ? { api: { acquireModelAsset: (...args) => assets.acquireModelAsset(...args) } }
+        : id === 'core.inventory' ? { api: { getItems: () => [], addFile: async file => { writes.push(file); return { ...entity.data, cid: 'copied' }; } } } : get(id);
+    const pane = h.document.createElement('div'); h.document.body.append(pane);
+    h.cyberdeck._renderAvatarPane(pane, { isSelf: true, profile: {} });
+    const target = pane.querySelector('.cyb-avatar-drop');
+    assert.equal(target.dataset.gridEntityDrop, 'core:file');
+    let response, consumed = false;
+    target.dispatch('grid:entity-drop', { detail: { entityIds: [entity.id],
+        preserveEntities: ids => preserved.push(...ids), respondWith: promise => { response = promise; } },
+        preventDefault() { consumed = true; }, stopPropagation() {} });
+    await response;
+    assert.equal(consumed, true); assert.deepEqual(preserved, [entity.id]);
+    assert.equal(writes.length, 1, pane.querySelector('[role="status"]').textContent);
+    assert.equal(writes[0].name, 'Drop.vrm', 'a world Blob must keep its VRM filename in inventory');
+    assert.deepEqual(await writes[0].arrayBuffer(), await blob.arrayBuffer());
+    assert.equal(commits.at(-1).avatarModel.hash, hash);
+    assert.deepEqual(entity.data, { hash, name: 'Drop.vrm', size: blob.size }, 'source metadata stays unchanged');
+    response = null;
+    target.dispatch('grid:entity-drop', { detail: { entityIds: ['not-a-file'] }, preventDefault() { throw new Error('must stay in world'); } });
+    assert.equal(response, null);
+});
+
+test('server settings show administrative controls only for the owner or appointed admins', async t => {
+    const h = createHarness(t);
+    const { ServerIdentitySettings } = await import('../src/modules/core/ui/ServerIdentitySettings.js');
+    let myKey = 'regular'; let reads = 0;
+    const state = { claim: { claim: { ownerPublicKey: 'owner', generation: 1 } }, administration: { mobileAccess: false, guestProfilesAllowed: true, admins: ['admin'], canManage: true } };
+    const guestChanges = [];
+    const grid = { modules: { get: id => id === 'core.crypto' ? { api: { getPublicKey: () => myKey } } : id === 'core.network' ? { api: {
+        getServerIdentity: async () => state,
+        setServerGuestProfilesAllowed: async allowed => { guestChanges.push(allowed); state.administration.guestProfilesAllowed = allowed; },
+        listServerProfiles: async () => { reads++; return { profiles: [
+            { id: 'owner-profile', name: 'Owner', publicKey: 'owner', role: 'owner', status: 'enabled' },
+            { id: 'user-profile', name: 'User', publicKey: 'user', role: 'user', status: 'enabled' }
+        ] }; }
+    } } : null } };
+    const pane = h.document.createElement('div'); h.document.body.append(pane);
+    const view = new ServerIdentitySettings(grid); view.render(pane); await flush();
+    assert.equal(pane.querySelector('[aria-label="Allow mobile access"]').disabled, true);
+    assert.equal(pane.querySelector('[aria-label="Allow guest profiles"]').disabled, true);
+    assert.equal(reads, 0);
+    myKey = 'admin'; await view.refresh(); await flush();
+    assert.equal(pane.querySelector('[aria-label="Allow mobile access"]').disabled, false);
+    const guests = pane.querySelector('[aria-label="Allow guest profiles"]');
+    assert.equal(guests.disabled, false); assert.equal(guests.checked, true);
+    guests.checked = false; await guests.onchange();
+    assert.deepEqual(guestChanges, [false]);
+    assert.equal(pane.querySelector('[aria-label="Allow guest profiles"]').checked, false);
+    assert.equal(pane.querySelectorAll('button').some(b => b.textContent === 'Make administrator'), false);
+    myKey = 'owner'; await view.refresh(); await flush();
+    assert.equal(pane.querySelectorAll('button').some(b => b.textContent === 'Make administrator'), true);
+    assert.equal(pane.querySelectorAll('button').filter(b => b.textContent === 'Delete profile and data…').length, 1, 'owner has no delete action');
+    state.administration.canManage = false; await view.refresh(); await flush();
+    assert.equal(pane.querySelector('[aria-label="Allow guest profiles"]').disabled, true, 'remote renderers cannot change guest policy');
+    state.administration.canManage = true; delete state.administration.guestProfilesAllowed;
+    await view.refresh(); await flush();
+    assert.equal(pane.querySelector('[aria-label="Allow guest profiles"]').disabled, true, 'older backends cannot gain policy support from a core image');
 });

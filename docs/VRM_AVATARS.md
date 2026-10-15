@@ -1,8 +1,9 @@
 # VRM player avatars
 
 Open Cyberdeck → Avatar. Avatar selection stays above three settings tabs:
-**General** (shared name/camera/movement/FOV), **Identity Disk** (existing disc
-customization), and **VRM** (height and locomotion animation). Switching tabs
+**General** (shared name/camera/movement/FOV), **Identity Disk** (classic disc
+customization and the Identity Disk Builder; see
+[Identity Discs](./IDENTITY_DISCS.md)), and **VRM** (height and locomotion animation). Switching tabs
 keeps the selected avatar and settings. Choose a `.vrm` file already in inventory or use
 **Import VRM avatar…**. Import validates the humanoid before adding the file to
 inventory or changing the selection. Height (0.8–2.4 m), locomotion animation,
@@ -31,10 +32,19 @@ profile backup contains selection metadata rather than the VRM itself.
 
 Player loading intentionally accepts a narrower subset than world models:
 self-contained uncompressed binary GLB; one embedded buffer; embedded PNG/JPEG
-images; at most 32 MiB source and 2 MiB JSON; 512 nodes, 128 meshes/primitives,
+images. Cyberdeck → Data → Previews exposes separate avatar budgets for your
+avatar and other people's avatars: source bytes, accessor elements (including
+morph targets), maximum texture edge, total decoded texture pixels, and rig
+complexity. Your defaults are 512 MiB, 32 million elements, 8192 px, 256 Mi
+pixels, and 4× rig complexity. Peer defaults retain 32 MiB, 2 million elements,
+4096 px, 64 Mi pixels, and 1× rig complexity. File size 0 disables that category.
+User-configurable ceilings are 1 GiB, 64 million elements, 16384 px, 1024 Mi
+pixels, and 16× rig complexity. GPU hardware limits still apply.
+
+At 1× rig complexity the validator permits 512 nodes, 128 meshes/primitives,
 64 materials/textures/images, 32 skins, 256 joints per skin, 512 morph targets,
-2 million accessor elements, and 64 Mi decoded texture pixels (256 MiB RGBA
-before mipmaps). Images are at most 4096×4096. External URIs, compressed extensions, sparse accessors,
+2048 accessors/buffer views, 16 animations, and 2 MiB JSON. The rig multiplier
+scales these bounds; hierarchy depth remains bounded at 64. External URIs, compressed extensions, sparse accessors,
 cyclic/shared-parent hierarchies and unknown extensions fail before model parse.
 SHA-256 and byte size are verified before loading. A missing/invalid avatar
 keeps the disc. Selection replacement, disable, unload and stale async results
@@ -65,3 +75,9 @@ then scroll inward: VRM first person keeps that height as its eye location.
 Switching avatars and reloading restores each saved height. This changes the
 camera offset only; the player body, world position and collision capsule stay
 fixed. Renaming the same VRM does not create a new camera-height preference.
+
+Avatar file-size policy is checked before peer download and all resource budgets
+are checked before model parsing. Saving avatar limits refreshes live avatars.
+The profile/recovery shell also normalizes avatar metadata: installations that
+still have the original 32 MiB metadata ceiling require an application rebuild
+for larger avatar selections, even when a new core image is running.

@@ -597,8 +597,9 @@ export class HelpMenu {
 
         const meta = document.createElement('div');
         meta.className = 'help-page-meta';
-        meta.textContent = pageDef.owner && pageDef.owner !== 'core.ui'
-            ? `${pageDef.section} · Provided by ${pageDef.owner}`
+        const moduleLabel = (pageDef.moduleIds || []).join(', ');
+        meta.textContent = moduleLabel
+            ? `${pageDef.section} · ${moduleLabel}`
             : pageDef.section;
         article.appendChild(meta);
 
@@ -777,10 +778,10 @@ export class HelpMenu {
                 blurb.textContent = pageDef.blurb;
 
                 card.append(icon, name, blurb);
-                if (pageDef.owner && pageDef.owner !== 'core.ui') {
+                if (pageDef.moduleIds?.length) {
                     const owner = document.createElement('span');
                     owner.className = 'help-topic-owner';
-                    owner.textContent = pageDef.owner;
+                    owner.textContent = pageDef.moduleIds.join(', ');
                     card.appendChild(owner);
                 }
                 card.onclick = () => this._navigate(root, pageDef.id);

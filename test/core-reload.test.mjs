@@ -29,9 +29,11 @@ test('core reload retains a window handoff without invoking native relaunch', as
         Object.defineProperty(globalThis, key, { value, configurable: true, writable: true });
     }
     t.after(() => { for (const [key, descriptor] of Object.entries(saved)) { if (descriptor) Object.defineProperty(globalThis, key, descriptor); else delete globalThis[key]; } });
-    const grid = { profileManager: { session: { profileId: 'alice' } }, modules: { get: id => id === 'core.ui' ? { windowManager: { captureDesktopSession: () => record.windows } } : null } };
+    const hooks = [];
+    const grid = { hooks: { run: async name => { hooks.push(name); assert.equal(reloaded, 0); } }, profileManager: { session: { profileId: 'alice' } }, modules: { get: id => id === 'core.ui' ? { windowManager: { captureDesktopSession: () => record.windows } } : null } };
     assert.equal(await reloadCoreRenderer(grid), true);
     assert.equal(reloaded, 1);
+    assert.deepEqual(hooks, ['core:before-reload']);
     assert.deepEqual(takeCoreReloadSession('alice'), record.windows);
     let checks = 0;
     assert.equal(await reloadCoreRenderer(grid, { canReload: () => ++checks === 1 }), false);

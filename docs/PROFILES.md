@@ -53,20 +53,45 @@ state it last left. Two places set it:
 A launch flag overrides the stored value for the profile it opens and is saved
 there, so the next launch without flags keeps that state.
 
-Above the Discoverable switch sits **Mobile access**, which is a different kind
-of setting: machine-wide rather than per profile. It tells the running server
-whether phones and other devices on this machine's own network or tailnet may
-connect as Grid renderers. Packaged/static launches provide direct HTTPS on a
-companion port: the phone's plain-HTTP warning screen downloads the
-installation's local CA and links to the exact secure address. Installing and
-trusting that CA is a one-time action for this Grid data directory; Tailscale
-Serve remains the alternative that uses a publicly trusted certificate. The
-setting is stored in `app_settings.json` beside the profile documents, shared
-by every profile, applied live without a restart, and only ever writable from
-the machine itself: a remotely connected picker can see the switch but the
-server refuses its writes in both directions. The switch appears only when the
-backend supports the setting. The trust model and exact guard behavior are
-documented in `AGENTS.md` → Remote access → Mobile access.
+**Mobile access** lives in **Cyberdeck → System → This Grid server → Server administration**.
+It is machine-wide rather than per profile: it lets phones and other devices on
+this machine's network or tailnet connect as Grid renderers. The server owner
+and appointed administrators can change it from the host machine, using a
+challenge-bound signed request. The profile picker and General settings do not
+expose this switch. An unclaimed server must be claimed before it can be changed.
+Existing saved access state is preserved.
+
+**Allow guest profiles**, in the same Server administration section, defaults
+to on for existing and new installations. The owner or an appointed administrator
+can turn it off through a host-local, challenge-bound signed request. Turning it
+off immediately disconnects local guest sessions, hides guest entry in the picker,
+and blocks guest creation, guest launch flags, and existing guest vault/scoped
+document access. Full profiles still work. Guest vaults, documents, and referenced
+blobs are retained; turning the setting back on restores guest access, subject to
+any separate per-profile disable. The policy persists across server restarts.
+
+Packaged/static launches provide direct HTTPS on a companion port. The phone's
+plain-HTTP warning screen downloads the installation's local CA and links to the
+secure address. Trusting that CA is a one-time action for this data directory;
+Tailscale Serve remains an alternative. The setting persists in `app_settings.json`
+and applies without restarting. Remote renderers cannot change it.
+
+The owner can grant or revoke **Admin** for other full local profiles. Admins can
+manage Mobile access and enable, disable, or delete regular local profiles. Only
+the owner can change admin roles or manage another admin; neither role can disable
+or delete its own active admin profile or the owner. Admin grants are bound to the
+current server identity, owner, and ownership generation, so an ownership transfer
+or identity reset does not silently carry them forward.
+
+Disabling a profile disconnects its sessions, denies profile entry, and blocks
+its vault and scoped documents. Re-enabling restores access. Deletion requires
+typing the profile name and removes the picker entry, encrypted vault, scoped
+documents, and identifiable legacy inventory/template/save records. A server-owned
+tombstone blocks stale clients from recreating deleted documents. Shared blobs,
+shared legacy documents, and browser preferences on other devices are retained;
+this operation does not remotely erase copies someone already downloaded. The
+owner must transfer ownership before that profile can be managed as a regular user.
+This is local server administration, separate from remote-server trust and space permissions.
 
 Hidden fails closed at every step. When the hidden setting cannot be written,
 Grid refuses to enter the profile rather than connecting more visibly than
@@ -114,6 +139,7 @@ The important entries are:
 | `profile_<id>_<file>` | Profile-scoped spaces, settings, inventory manifests, signed message history, and other server documents | No |
 | `blobs/` | Content-addressed file bytes shared for machine-wide deduplication | No |
 | `plaza_state.json` | Machine-wide public Plaza state | No |
+| `profile_administration.json` | Server-owned admin roles, disabled profiles, and deletion tombstones | No |
 | `app_settings.json` | Machine-wide app settings (the Mobile access switch) | No |
 | `.grid-local-https/` | Host-only local CA/server keys and generated certificates for direct mobile HTTPS | No; private keys are protected by filesystem permissions |
 

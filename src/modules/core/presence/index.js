@@ -1,3 +1,4 @@
+import { AVATAR_LIMITS_SETTING } from '../../../../shared/avatar-limits.js';
 import { PresenceManager } from './PresenceManager.js';
 import { AvatarEntity } from './entities/AvatarEntity.js';
 import { collectUserRecords, formatUserRecord } from '../console/CommandUtils.js';
@@ -17,12 +18,21 @@ export default {
         });
 
         grid.hooks?.register?.('files:gc-keep', keep => {
-            const hash = grid.modules.get('core.users')?.api?.getCurrentUser?.()?.avatarModel?.hash;
-            if (/^[a-f0-9]{64}$/.test(hash || '')) keep.add(hash);
+            const model = grid.modules.get('core.users')?.api?.getCurrentUser?.()?.avatarModel;
+            for (const hash of [model?.hash, model?.fallback?.hash]) {
+                if (/^[a-f0-9]{64}$/.test(hash || '')) keep.add(hash);
+            }
             return keep;
         });
         this.manager = new PresenceManager(grid);
         await this.manager.init();
+        grid.modules.on('settings:changed', ({ key } = {}) => {
+            if (key !== AVATAR_LIMITS_SETTING) return;
+            const manager = grid.modules.get('core.presence')?.manager;
+            for (const entity of [manager?.selfAvatar, ...(manager?.avatarEntities?.values?.() || [])]) {
+                entity?.setAvatarModel?.(entity.data.avatarModel, { retry: true });
+            }
+        });
 
         // Bind API methods
         this.api.getLocalPresence = this.api.getLocalPresence.bind(this);

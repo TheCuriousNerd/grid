@@ -1083,6 +1083,122 @@ test('stationary camera yaw/pitch and free look leave avatar facing unchanged, m
 });
 
 
+test('MMO movement retains disk and VRM facing; directional movement restores facing travel', () => {
+    for (const mode of ['first', 'third']) for (const avatar of ['disc', 'vrm:' + 'a'.repeat(64)]) {
+        const input = createLookInput();
+        let keys = { ...IDLE_KEYS };
+        input.getKeys = () => keys;
+        const { scene } = createHarness({ input });
+        let enabled = true;
+        const get = scene.grid.modules.get;
+        scene.grid.modules.get = id => id === 'core.ui'
+            ? { api: { isRightDragCameraEnabled: () => enabled } } : get(id);
+        scene.avatarCameraKey = avatar;
+        scene.directionalMovement = false;
+        scene.api.setCameraMode(mode);
+        scene.spatialPlayerYaw = 0.35;
+        for (const key of ['left', 'right', 'backward', 'forward']) {
+            scene.velocity.set(0, 0, 0);
+            keys = { ...IDLE_KEYS, [key]: true };
+            const before = { ...scene.api.getPlayerPose().position };
+            scene.handleInput(0.1);
+            assert.notDeepEqual(scene.api.getPlayerPose().position, before);
+            assert.equal(scene.api.getPlayerPose().rotation.y, 0.35, `${avatar} ${mode} ${key} keeps facing`);
+        }
+        enabled = false;
+        scene.directionalMovement = true;
+        scene.velocity.set(0, 0, 0);
+        keys = { ...IDLE_KEYS, right: true };
+        scene.handleInput(0.1);
+        assert.ok(Math.abs(scene.api.getPlayerPose().rotation.y + Math.PI / 2) < 1e-8,
+            'directional movement faces along travel independently of camera drag');
+    }
+});
+
+test('MMO keyboard turns the body and forward/back movement follows its heading; directional S turns around', () => {
+    for (const mode of ['first', 'third']) {
+        const input = createLookInput();
+        let keys = { ...IDLE_KEYS };
+        input.getKeys = () => keys;
+        const { scene } = createHarness({ input });
+        scene.api.setCameraMode(mode);
+        scene.directionalMovement = false;
+        scene.spatialPlayerYaw = 0;
+        keys = { ...IDLE_KEYS, rotateLeft: true };
+        scene.handleInput(0.2);
+        assert.ok(Math.abs(scene.spatialPlayerYaw - 0.3) < 1e-8);
+        keys = { ...IDLE_KEYS, backward: true };
+        scene.velocity.set(0, 0, 0);
+        const before = scene.api.getPlayerPose().position;
+        scene.handleInput(0.1);
+        const after = scene.api.getPlayerPose();
+        assert.ok(after.position.x > before.x && after.position.z > before.z);
+        assert.ok(Math.abs(after.rotation.y - 0.3) < 1e-8, 'S backs up without turning');
+        scene.directionalMovement = true;
+        scene.velocity.set(0, 0, 0);
+        scene.handleInput(0.1);
+        assert.ok(Math.abs(Math.abs(scene.spatialPlayerYaw - 0.3) - Math.PI) < 1e-8,
+            'directional S faces the opposite camera direction');
+    }
+});
+
+test('right camera steering owns facing between mouse samples in both movement modes', () => {
+    for (const mode of ['first', 'third']) for (const directional of [false, true]) {
+        for (const avatar of ['disc', 'vrm:' + 'a'.repeat(64)]) {
+            const input = createLookInput();
+            let keys = { ...IDLE_KEYS };
+            input.getKeys = () => keys;
+            const { scene } = createHarness({ input });
+            scene.api.setCameraMode(mode);
+            scene.directionalMovement = directional;
+            scene.avatarCameraKey = avatar;
+            scene.disableRightDragVrmTurning = false;
+            scene.rightDown = { moved: true };
+            for (const key of ['left', 'right', 'forward', 'backward', 'rotateLeft', 'rotateRight']) {
+                keys = { ...IDLE_KEYS, [key]: true };
+                for (const delta of [30, 0, 0, -10, 0, 0]) {
+                    input.look(delta, 0);
+                    scene.handleInput(0.016);
+                    const orbit = mode === 'third' ? scene.thirdPersonPlayerQuaternion : scene.camera.quaternion;
+                    const yaw = new THREE.Euler().setFromQuaternion(orbit, 'YXZ').y;
+                    assert.ok(Math.abs(scene.api.getPlayerPose().rotation.y - yaw) < 1e-8,
+                        `${avatar} ${mode} directional=${directional} ${key} delta=${delta}`);
+                }
+            }
+            scene.rightDown = null;
+            scene.velocity.set(0, 0, 0);
+            keys = { ...IDLE_KEYS, backward: true };
+            const retained = scene.spatialPlayerYaw;
+            scene.handleInput(0.1);
+            if (directional) assert.ok(Math.abs(scene.spatialPlayerYaw - retained) > 1,
+                'directional travel regains facing after the drag ends');
+            else assert.equal(scene.spatialPlayerYaw, retained, 'MMO backing up retains facing');
+        }
+    }
+});
+
+test('right camera steering uses the new heading for movement in the same frame and honors avatar turning opt-out', () => {
+    for (const mode of ['first', 'third']) for (const directional of [false, true]) {
+        const input = createLookInput();
+        input.getKeys = () => ({ ...IDLE_KEYS, forward: true });
+        const { scene } = createHarness({ input });
+        scene.api.setCameraMode(mode);
+        scene.directionalMovement = directional;
+        scene.rightDown = { moved: true };
+        const before = scene.api.getPlayerPose().position;
+        input.look(100, 0);
+        scene.handleInput(0.1);
+        const after = scene.api.getPlayerPose();
+        const travelYaw = Math.atan2(-(after.position.x - before.x), -(after.position.z - before.z));
+        assert.ok(Math.abs(travelYaw - after.rotation.y) < 1e-8, 'no prior-heading movement frame');
+        scene.disableRightDragDiscTurning = true;
+        scene.directionalMovement = false;
+        const retained = scene.spatialPlayerYaw;
+        input.look(30, 0); scene.handleInput(0.1);
+        assert.equal(scene.spatialPlayerYaw, retained, 'orbit-only preference still keeps independent body facing');
+    }
+});
+
 test('right camera drag turns the identity disk by default and can be disabled', () => {
     for (const mode of ['first', 'third']) {
         const input = createLookInput();

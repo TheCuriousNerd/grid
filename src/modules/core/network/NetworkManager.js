@@ -782,6 +782,9 @@ export class NetworkManager {
         const ui = this.ui?.api;
 
         switch (msg.type) {
+            case 'profile-access-denied':
+                await this.grid.profileManager?.exitSession?.('lock');
+                break;
             case 'identify-challenge': {
                 const challenge = normalizeIdentifyChallenge(msg.payload?.challenge);
                 if (!challenge) break;
@@ -1507,6 +1510,31 @@ export class NetworkManager {
         });
     }
 
+    async setServerMobileAccess(enabled) {
+        const body = { mobileAccess: enabled === true };
+        const requestProof = await this._signOwnershipRequest('mobile-access', body);
+        const manager = this.grid.profileManager;
+        if (!manager?.transport?.saveAppSettings) throw new Error('Server settings are unavailable');
+        return manager.transport.saveAppSettings({ ...body, requestProof });
+    }
+
+    async listServerProfiles() {
+        const requestProof = await this._signOwnershipRequest('profiles-list');
+        return this._postLocalApi('/api/profile-administration/list', { requestProof }, { failure: 'Could not list local profiles' });
+    }
+
+    async setServerGuestProfilesAllowed(allowed) {
+        const body = { guestProfilesAllowed: allowed === true };
+        const requestProof = await this._signOwnershipRequest('guest-access', body);
+        return this._postLocalApi('/api/profile-administration/guest-access', { ...body, requestProof },
+            { failure: 'Could not change guest profile access' });
+    }
+
+    async administerServerProfile(operation) {
+        const requestProof = await this._signOwnershipRequest('profiles-update', operation);
+        return this._postLocalApi('/api/profile-administration/update', { operation, requestProof }, { failure: 'Could not update the local profile' });
+    }
+
     async recoverServerIdentity(confirm) {
         return await this._postLocalApi('/api/server-identity/recover', { confirm }, {
             failure: 'Could not recover this server identity'
@@ -1694,7 +1722,7 @@ export class NetworkManager {
 
     async resetServerIdentity(confirm) {
         return await this._postLocalApi('/api/server-identity/reset', {
-            confirm
+            confirm, requestProof: await this._signOwnershipRequest('reset', { confirm })
         }, { failure: 'Could not reset this server\'s identity' });
     }
 

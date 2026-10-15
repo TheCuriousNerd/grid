@@ -533,6 +533,10 @@ export class ServerIdentityService {
         return proof.signer;
     }
 
+    async verifyProfileRequest(proof, action, body, signer) {
+        return this._verifyRequestProof(proof, action, { expectedSigner: signer, body });
+    }
+
     // ----- claim / refresh -------------------------------------------------
 
     get activeClaim() {

@@ -69,6 +69,41 @@ async function settle() {
     }
 }
 
+test('durable profile updates publish only after legacy storage accepts the write', async () => {
+    const { manager, modules } = await createManager();
+    const original = manager.get();
+    const events = [];
+    manager.on('profile-updated', profile => events.push(profile));
+    const storage = modules.get('core.storage').api;
+    storage.set = () => false;
+    await assert.rejects(manager.updatePersisted({ name: 'New name' }), /Could not save/);
+    assert.equal(manager.get(), original);
+    assert.deepEqual(events, []);
+    storage.set = () => true;
+    const saved = await manager.updatePersisted({ name: 'New name' });
+    assert.equal(saved.name, 'New name');
+    assert.equal(manager.get(), saved);
+    assert.deepEqual(events, [saved]);
+    manager.destroy();
+});
+
+test('durable updates reject an unavailable profile and do not publish after teardown', async () => {
+    const { manager, grid } = await createManager();
+    const original = manager.get();
+    const events = [];
+    manager.on('profile-updated', value => events.push(value));
+    grid.profileManager = { getSession: () => ({}), updateProfile: async () => null };
+    await assert.rejects(manager.updatePersisted({ name: 'Unavailable' }), /no longer unlocked/);
+    let finish;
+    grid.profileManager.updateProfile = () => new Promise(resolve => { finish = resolve; });
+    const saving = manager.updatePersisted({ name: 'Saved' });
+    manager.destroy();
+    finish({ ...original, name: 'Saved' });
+    assert.equal((await saving).name, 'Saved');
+    assert.equal(manager.get(), original);
+    assert.deepEqual(events, []);
+});
+
 test('a remembered name survives disconnect and restart', async () => {
     const first = await createManager();
     first.manager.rememberPeer({ publicKey: 'friend-key', name: 'Taylor', color: '#ff8800' });

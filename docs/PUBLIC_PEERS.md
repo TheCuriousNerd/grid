@@ -21,9 +21,10 @@ connect to `grid.example.com:4312`, the two servers exchange nonces and sign a
 transcript that binds both nonces, both identity keys, the negotiated protocol
 version, and the TLS certificate — then Grid checks whether the claim's owner
 key is in *your* friends list. A verified server is a server you can reach. It
-is not a permission: private layers, inventory, files, and administrative
-operations are still decided by space permissions and signed, space-bound file
-capabilities.
+does not gain content permissions from that trust decision: space permissions
+and signed, space-bound file capabilities still protect private layers, inventory,
+and files. Local server ownership separately authorizes host-local profile and
+mobile-access administration; it does not grant those powers over a remote server.
 
 ## Trust model
 
