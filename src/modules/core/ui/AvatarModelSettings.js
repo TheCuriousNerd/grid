@@ -1,3 +1,4 @@
+import { prepareVrmAvatar } from './AvatarImport.js';
 import { normalizeAvatarModel } from '../../../../shared/avatar-model.js';
 import { setGridIcon } from './icons/GridIcon.js';
 import { acquireAvatarModel } from '../presence/AvatarModel.js';
@@ -89,28 +90,19 @@ export function renderAvatarModelSettings(pane, grid, profile, commit, { control
     const use = async (meta, blob, importing = false) => {
         const token = ++operation;
         status.textContent = 'Validating avatar…';
-        let lease;
         try {
-            const digest = await crypto.subtle.digest('SHA-256', await blob.arrayBuffer());
-            const hash = [...new Uint8Array(digest)].map(byte => byte.toString(16).padStart(2, '0')).join('');
-            const next = normalizeAvatarModel({ ...selection, ...meta, kind: 'vrm', hash: meta.hash || hash, size: blob.size });
-            lease = await acquireAvatarModel(grid, next, blob, { own: true });
-            if (token !== operation || !section.isConnected) return;
-            if (importing) {
-                const file = blob.name === meta.name ? blob : new File([blob], meta.name || 'Avatar.vrm', {
-                    type: blob.type || meta.mimeType || 'model/vrm', lastModified: meta.lastModified || Date.now()
-                });
-                meta = await grid.modules.get('core.inventory')?.api?.addFile?.(file);
-                if (!meta?.hash) throw new Error('Could not save avatar to inventory');
-            }
-            if (token !== operation || !section.isConnected) return;
-            save({ ...next, hash: meta.hash, name: meta.name });
+            const prepared = await prepareVrmAvatar(grid, meta, blob, {
+                model: selection, store: importing, isCurrent: () => token === operation && section.isConnected
+            });
+            if (!prepared) return;
+            meta = prepared.meta;
+            save(prepared.model);
             status.textContent = `Selected ${selection.name}`;
             if (importing) { records.push({ meta, path: [] }); rebuildPicker(); }
 
         } catch (error) {
             if (token === operation && section.isConnected) status.textContent = error.message;
-        } finally { lease?.release(); }
+        }
     };
     const chooseAvatar = async record => {
         if (record.disc) { ++operation; save({ ...selection, kind: 'disc' }); status.textContent = 'Identity Disk selected'; return; }

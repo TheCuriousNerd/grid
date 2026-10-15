@@ -423,3 +423,37 @@ test('invalid primary uses a valid fallback and invalid alternate leaves disc vi
         assert.match(entity._avatarError, /mismatch/);
     } finally { entity.pauseAvatarModel(true); assets.destroy(); }
 });
+
+test('context import validates VRMs, deduplicates the avatar list, and never equips or removes the source', async () => {
+    const { importVrmAvatarFile } = await import('../src/modules/core/ui/AvatarImport.js');
+    const assets = new AssetManager({ modules: { get: () => null } });
+    const blob = makeMinimalVRMBlob(), meta = { ...await selection(blob), name: 'Menu.vrm', cid: 'existing' };
+    const source = { id: 'world-file', type: 'core:file', data: { ...meta } };
+    const inventory = [], writes = [], reads = [];
+    const profile = { avatarModel: { kind: 'disc' } };
+    const grid = { modules: { get: id => id === 'core.assets' ? { api: { acquireModelAsset: (...args) => assets.acquireModelAsset(...args) } }
+        : id === 'core.entities' ? { api: { get: key => key === source.id ? source : null } }
+        : id === 'core.files' ? { api: { ensureBlob: async key => { reads.push(key); return blob; } } }
+        : id === 'core.users' ? { api: { getCurrentUser: () => profile, updateProfile: () => assert.fail('import must not equip') } }
+        : id === 'core.inventory' ? { api: {
+            getItems: () => inventory,
+            readFiles: async () => [{ meta, blob }],
+            addFile: async file => { writes.push(file); inventory.push(meta); return meta; }
+        } } : null } };
+    try {
+        await importVrmAvatarFile(grid, { kind: 'world', entityId: source.id });
+        assert.equal(writes.length, 1); assert.equal(writes[0].name, 'Menu.vrm');
+        assert.deepEqual(reads, [source.id]);
+        await importVrmAvatarFile(grid, { kind: 'world', entityId: source.id });
+        await importVrmAvatarFile(grid, { kind: 'inventory', record: { cid: meta.cid, path: [] } });
+        await importVrmAvatarFile(grid, { kind: 'local', file: meta });
+        assert.equal(writes.length, 1, 'existing inventory entries are reused');
+        assert.equal(profile.avatarModel.kind, 'disc');
+        assert.deepEqual(source.data, meta);
+        const stopped = await importVrmAvatarFile(grid, { kind: 'world', entityId: source.id }, { isCurrent: () => false });
+        assert.equal(stopped, null);
+        source.data.hash = 'b'.repeat(64);
+        await assert.rejects(importVrmAvatarFile(grid, { kind: 'world', entityId: source.id }), /hash mismatch/);
+        assert.equal(writes.length, 1, 'invalid bytes never reach inventory');
+    } finally { assets.destroy(); }
+});
