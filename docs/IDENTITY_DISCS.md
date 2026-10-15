@@ -8,6 +8,14 @@ Cyberdeck and rosters.
 A disc comes in one of two formats. They are not versions of each other in the
 sense of one replacing the other: both are supported indefinitely.
 
+New full and guest profiles start with a composed design generated from their
+public key (the builder's first **From your key** design, with its generated
+motion speed). The design is saved in the profile at creation and stays editable
+in the builder. Existing profiles, imported backups, and guest upgrades retain
+their saved disc; an existing profile without one keeps the classic Relay
+fallback. This default lives in the profile gate, so updating it in a packaged
+app requires an application rebuild rather than only a core-image update.
+
 | | Classic (legacy) | Composed |
 | --- | --- | --- |
 | What it is | One of sixteen catalog patterns plus a few dials | A stack of layers the user authored |

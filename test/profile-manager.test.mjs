@@ -2,6 +2,12 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 
 import { ProfileManager, ProfileFiles } from '../src/profiles/ProfileManager.js';
+import { normalizeAvatarDisc } from '../src/core/avatarDisc.js';
+import {
+    composeAvatarDisc,
+    generateSignatureDesign,
+    generateSignatureMotion
+} from '../src/core/avatarDiscTemplates.js';
 import { ProfileReloadSessionStore } from '../electron/profile-reload-session.js';
 import {
     profileFileId,
@@ -152,6 +158,71 @@ async function generateLegacyIdentity() {
         privateKeyJwk: await crypto.subtle.exportKey('jwk', keyPair.privateKey)
     };
 }
+
+test('new full and guest profiles persist a composed disc generated from their public key', async () => {
+    for (const guest of [false, true]) {
+        const transport = new MemoryTransport();
+        const manager = makeManager(transport);
+        await manager._loadIndex();
+        const session = guest
+            ? await manager.createGuestProfile({ color: '#123456' })
+            : await manager.createProfile({ name: 'New', password: 'new profile password' });
+        const { publicKey, color, avatarDisc } = session.profile;
+        assert.deepEqual(avatarDisc, composeAvatarDisc(null,
+            generateSignatureDesign(publicKey), color,
+            { motion: generateSignatureMotion(publicKey) }));
+        assert.equal(avatarDisc.v, 2);
+        assert.ok(avatarDisc.design.layers.length > 0);
+        assert.deepEqual(manager.getProfiles()[0].avatarDisc, avatarDisc);
+
+        const restarted = makeManager(transport);
+        await restarted._loadIndex();
+        const reopened = guest
+            ? await restarted.enterGuestProfile()
+            : await restarted.unlockProfile(session.profileId, 'new profile password');
+        assert.deepEqual(reopened.profile.avatarDisc, avatarDisc, 'unlock keeps the saved design');
+        if (guest) {
+            const upgraded = await restarted.upgradeGuestProfile('upgraded profile password');
+            assert.deepEqual(upgraded.profile.avatarDisc, avatarDisc, 'upgrade keeps the saved design');
+        }
+    }
+});
+
+test('opening and importing existing profiles preserves absent, classic, and composed discs', async () => {
+    const discs = [undefined, normalizeAvatarDisc({ style: 'orbit', body: '#123456' }),
+        composeAvatarDisc(null, { layers: [{ kind: 'ring', role: 'c2' }] }, '#336699')];
+    for (const avatarDisc of discs) {
+        const transport = new MemoryTransport();
+        const source = makeManager(transport);
+        await source._loadIndex();
+        const session = await source.createProfile({ name: 'Existing', password: 'existing profile password' });
+        // Model a stored profile from before this default, including one that
+        // has never saved a disc. Both the public descriptor and vault agree.
+        const descriptor = source.index.profiles[0];
+        const filename = ProfileFiles.profileFile(descriptor.id);
+        const { payload } = await source._decryptVault(await transport.load(filename), 'existing profile password');
+        if (avatarDisc === undefined) {
+            delete descriptor.avatarDisc;
+            delete payload.profile.avatarDisc;
+        } else {
+            descriptor.avatarDisc = structuredClone(avatarDisc);
+            payload.profile.avatarDisc = structuredClone(avatarDisc);
+        }
+        await transport.save(filename, (await source._encryptPayload(payload, 'existing profile password')).vault);
+        await source._saveIndex();
+
+        const reopened = makeManager(transport);
+        await reopened._loadIndex();
+        assert.deepEqual((await reopened.unlockProfile(session.profileId, 'existing profile password')).profile.avatarDisc,
+            avatarDisc);
+        assert.deepEqual(reopened.getProfiles()[0].avatarDisc, avatarDisc);
+        const destination = makeManager(new MemoryTransport());
+        await destination._loadIndex();
+        const imported = await destination.importProfile(await reopened.exportCurrentProfile());
+        assert.deepEqual((await destination.unlockProfile(imported.id, 'existing profile password')).profile.avatarDisc,
+            avatarDisc);
+    }
+});
 
 test('profile vault encrypts identity, rejects a wrong password, and rotates passwords', async () => {
     const transport = new MemoryTransport();
