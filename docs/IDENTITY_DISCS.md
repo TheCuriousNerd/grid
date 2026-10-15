@@ -190,7 +190,9 @@ Identity Disk. It is a managed window (`disc-builder`) with private placement.
 
 - **A draft, then Apply.** The builder edits a draft and publishes nothing
   until Apply, so peers do not watch a disc flicker through every slider
-  position. The draft has its own undo history (a whole drag is one step),
+  position. Apply waits for the profile vault and index to finish saving;
+  a failed save reports the error and keeps the draft available to retry.
+  The draft has its own undo history (a whole drag is one step),
   survives closing the window and reloading, and follows profile edits made
   elsewhere while it is clean.
 - **The stage is a real disc.** The preview holds an actual `AvatarEntity` in a
