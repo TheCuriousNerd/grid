@@ -3887,7 +3887,7 @@ test('a custom design keeps the classic tab honest and one click from the builde
         /^Custom design · \d+ layers$/);
     pane.querySelector('.cyb-disc-open-builder').onclick();
     assert.equal(opened, 1, 'the builder is one click away');
-    assert.match(pane.querySelector('.cyb-disc-builder-copy').textContent, /custom design/);
+    assert.equal(pane.querySelector('.cyb-disc-builder-copy'), null, 'builder guidance lives in Help');
     const legacy = pane.querySelector('.cyb-disc-legacy');
     assert.equal(legacy.querySelector('summary').textContent, 'Legacy disc settings');
     for (const selector of ['.cyb-disc-patterns', '.cyb-disc-effect', '.cyb-disc-accent',
@@ -4036,7 +4036,7 @@ test('a classic disc is never stashed and never marked composed', (t) => {
         profile: { name: 'Local User', publicKey: '04abc123', color: '#336699' }
     });
     assert.equal(pane.querySelector('.cyb-avatar').dataset.discFormat, 'classic');
-    assert.match(pane.querySelector('.cyb-disc-builder-copy').textContent, /Compose your own disc/);
+    assert.equal(pane.querySelector('.cyb-disc-builder-copy'), null, 'builder guidance lives in Help');
     assert.equal(pane.querySelector('.cyb-disc-classic-note').hidden, true);
     pane.querySelectorAll('.cyb-disc-pattern')
         .find((button) => button.dataset.discStyle === 'orbit').onclick();

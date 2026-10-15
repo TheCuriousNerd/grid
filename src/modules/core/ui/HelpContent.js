@@ -740,6 +740,9 @@ const BUILT_IN_HELP_PAGES = [
                     token a private repository needs), and detect or migrate legacy data formats.</li>
             </ul>
             <h3>Player avatars</h3>
+            <p>Compose your own disc with layers, colors, and motion. In
+            Cyberdeck → Avatar → Identity Disk, choose <strong>Open Identity Disk Builder</strong>
+            to create or edit your custom design.</p>
             <p>Use the identity disc or a VRM 0.x / 1.0 avatar (self-contained).
             Share the VRM file in your space so peers can download it. Set your
             avatar and peer resource limits in Data → Previews. Missing or
