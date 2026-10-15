@@ -2137,7 +2137,7 @@ export class CyberdeckWindow {
         // Live lookup: this window outlives a core.ui reload's builder.
         openBuilder.onclick = () =>
             this.grid.modules.get('core.ui')?.api?.openDiscBuilder?.();
-        builderCard.append(builderCopy, openBuilder);
+        builderCard.append(builderCopy, openBuilder, this._buildNameField(info));
         overview.appendChild(builderCard);
         refreshers.push(() => {
             builderCopy.textContent = isComposedAvatarDisc(currentDisc)
@@ -2184,8 +2184,6 @@ export class CyberdeckWindow {
 
         const form = document.createElement('div');
         form.className = 'cyb-fields';
-
-        form.appendChild(this._buildNameField(info));
 
         let currentNameLabel = normalizeAvatarNameLabel(info.profile?.avatarNameLabel);
         const nameLabelRow = this._fieldRow('Name label');
