@@ -2178,7 +2178,13 @@ export class CyberdeckWindow {
         // Pattern gallery. Every tile renders the real layer descriptors in
         // the user's own colors, so choosing is a matter of looking rather
         // than reading four adjectives.
-        const patternRow = this._fieldRow('Classic disc pattern');
+        const legacyPatterns = document.createElement('details');
+        legacyPatterns.className = 'cyb-disc-legacy';
+        const legacySummary = document.createElement('summary');
+        legacySummary.textContent = 'Legacy disc patterns';
+        legacyPatterns.appendChild(legacySummary);
+        const patternRow = document.createElement('div');
+        patternRow.className = 'cyb-field';
         const patternHelp = document.createElement('div');
         patternHelp.className = 'cyb-disc-explainer';
         patternHelp.textContent = 'Each pattern is a starting point — colors, detail, ' +
@@ -2255,7 +2261,8 @@ export class CyberdeckWindow {
             }
         });
         patternRow.appendChild(patterns);
-        form.appendChild(patternRow);
+        legacyPatterns.appendChild(patternRow);
+        form.appendChild(legacyPatterns);
 
         // Identity pattern: the only control that changes the layout itself,
         // and it is deliberately a reroll rather than a free editor — the disc
@@ -2299,7 +2306,7 @@ export class CyberdeckWindow {
                 `Variant ${currentDisc.variant} · ${archetype}`;
             resetVariant.disabled = currentDisc.variant === 0;
         });
-        form.appendChild(signatureRow);
+        legacyPatterns.appendChild(signatureRow);
 
         // Ambient effects sit on top of whatever pattern is selected.
         const effectRow = this._fieldRow('Ambient effect');
@@ -5311,6 +5318,20 @@ export class CyberdeckWindow {
                 color: rgba(165,243,252,0.55);
             }
 
+            .cyb-disc-legacy > summary {
+                cursor: pointer;
+                padding: 8px 0;
+                font-size: 11px;
+                font-weight: 600;
+                color: rgba(255,255,255,0.65);
+            }
+            .cyb-disc-legacy > summary::marker { color: #a5b4fc; }
+            .cyb-disc-legacy > summary:focus-visible {
+                outline: 2px solid #6366f1;
+                outline-offset: 2px;
+                border-radius: 4px;
+            }
+            .cyb-disc-legacy > .cyb-field { margin-top: 8px; }
             .cyb-disc-patterns {
                 display: grid;
                 grid-template-columns: repeat(4, minmax(0, 1fr));
