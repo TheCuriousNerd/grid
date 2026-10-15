@@ -16,6 +16,11 @@ their saved disc; an existing profile without one keeps the classic Relay
 fallback. This default lives in the profile gate, so updating it in a packaged
 app requires an application rebuild rather than only a core-image update.
 
+Cyberdeck's Identity Disk tab keeps the builder entry visible and puts the older
+pattern gallery, effects, materials, saved-disc controls, animation, and identity
+glow controls inside a collapsed **Legacy disc settings** disclosure. The builder
+provides the corresponding editing controls for composed designs.
+
 | | Classic (legacy) | Composed |
 | --- | --- | --- |
 | What it is | One of sixteen catalog patterns plus a few dials | A stack of layers the user authored |

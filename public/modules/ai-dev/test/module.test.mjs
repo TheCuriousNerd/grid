@@ -2100,6 +2100,50 @@ test('chat retention reports its bound and does not merge different turns or act
     assert.equal(projectTranscriptEvents(interleaved.events)[0].text, 'OneTwo');
 });
 
+test('testing connection handoff is tab-local, owner-bound, expiring, and consumed once', async (t) => {
+    const saved = Object.fromEntries(['sessionStorage', 'location'].map(key => [key, Object.getOwnPropertyDescriptor(globalThis, key)]));
+    const records = new Map();
+    const storage = { getItem: key => records.get(key), setItem: (key, value) => records.set(key, value), removeItem: key => records.delete(key) };
+    for (const [key, value] of Object.entries({ sessionStorage: storage, location: { href: 'http://localhost:312/' } })) {
+        Object.defineProperty(globalThis, key, { configurable: true, value });
+    }
+    t.after(() => { for (const [key, descriptor] of Object.entries(saved)) {
+        if (descriptor) Object.defineProperty(globalThis, key, descriptor); else delete globalThis[key];
+    } });
+    const { instance } = inspectionHarness();
+    instance.socketReady = true;
+    instance.delegation.coreImagesEnabled = true;
+    instance._renderAll = () => {};
+    const calls = [];
+    instance._request = async (method, args) => {
+        calls.push(method);
+        if (method === 'delegation/reload-prepare') return { token: 'a'.repeat(64), expiresAt: Date.now() + 120_000 };
+        assert.equal(args.token, 'a'.repeat(64));
+        return { enabled: true, coreImagesEnabled: true, connectionId: 'current' };
+    };
+    await instance._prepareDelegationReload();
+    const [key, raw] = [...records][0];
+    const record = JSON.parse(raw);
+    for (const changes of [{ owner: 'someone-else' }, { href: 'http://localhost:999/' },
+        { expiresAt: Date.now() - 1 }, { expiresAt: Date.now() + 240_000 }, { token: 'bad' }]) {
+        records.set(key, JSON.stringify({ ...record, ...changes }));
+        await instance._resumeDelegationReload();
+        assert.equal(records.size, 0);
+        assert.deepEqual(calls, ['delegation/reload-prepare']);
+    }
+    records.set(key, raw);
+    instance._setDelegationState({ enabled: false });
+    await instance._resumeDelegationReload();
+    assert.equal(instance.delegation.enabled, true);
+    assert.equal(instance.delegation.coreImagesEnabled, true);
+    await instance._resumeDelegationReload();
+    assert.deepEqual(calls, ['delegation/reload-prepare', 'delegation/reload-resume']);
+    assert.equal(records.size, 0);
+    instance._setDelegationState({ enabled: false });
+    await instance._prepareDelegationReload();
+    assert.equal(records.size, 0, 'an ungranted connection never prepares a handoff');
+});
+
 test('core image testing uses the live verifier and selection manager with revocable reload', async (t) => {
     const { instance, modules, scene } = inspectionHarness();
     const calls = [];

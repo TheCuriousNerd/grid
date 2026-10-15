@@ -50,6 +50,13 @@ export async function reloadCoreRenderer(grid, { canReload = () => true } = {}) 
     } catch (error) {
         console.warn('[CoreImages] Could not retain desktop windows for reload:', error);
     }
+    // Extensions can retain a bounded, separately authenticated connection
+    // handoff. Credentials never enter the desktop presentation record above.
+    await grid.hooks?.run?.('core:before-reload');
+    if (!canReload()) {
+        if (curtain) { curtain.hidden = true; delete curtain.dataset.reloading; }
+        return false;
+    }
     globalThis.location?.reload?.();
     return true;
 }

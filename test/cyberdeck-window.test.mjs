@@ -3826,6 +3826,14 @@ test('a custom design keeps the classic tab honest and one click from the builde
     pane.querySelector('.cyb-disc-open-builder').onclick();
     assert.equal(opened, 1, 'the builder is one click away');
     assert.match(pane.querySelector('.cyb-disc-builder-copy').textContent, /custom design/);
+    const legacy = pane.querySelector('.cyb-disc-legacy');
+    assert.equal(legacy.querySelector('summary').textContent, 'Legacy disc settings');
+    for (const selector of ['.cyb-disc-patterns', '.cyb-disc-effect', '.cyb-disc-accent',
+        '.cyb-disc-presets', '.cyb-disc-variant-reset', '.cyb-disc-reset', '.cyb-color-alpha']) {
+        let parent = pane.querySelector(selector);
+        while (parent && parent !== legacy) parent = parent.parentNode;
+        assert.equal(parent, legacy, `${selector} belongs inside the legacy disclosure`);
+    }
 
     // No classic pattern is "the current one" while a design is worn: its
     // style is only what an older build falls back to.

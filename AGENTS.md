@@ -444,6 +444,9 @@ Disables persist (storage key `disabledModules`): a disabled external is skipped
 
 Core hook points currently include:
 
+- `core:before-reload` — awaited notification immediately before deliberate
+  renderer reload; AI Dev can prepare its separate, bounded same-profile testing
+  connection handoff. It is not part of the desktop presentation record.
 - `module:load` — filter a proposed module load; return `null` to veto.
 - `entity:spawn` — transform serializable spawn data or return `null` to veto.
 - `files:gc-keep` — add live module-owned blob hashes to the supplied keep set,

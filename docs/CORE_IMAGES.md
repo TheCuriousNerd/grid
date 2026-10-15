@@ -173,6 +173,12 @@ Arbitrary DOM state, unsaved forms, running media, and live browser guests canno
 survive a clean core boot. Module authors must explicitly capture additional
 presentation state they want to carry; it must not include credentials or grants.
 
+Immediately before navigation, `core:before-reload` runs as an awaited,
+owner-scoped hook. AI Dev uses it for a separate, two-minute, one-use connection
+handoff authenticated by its server; this is not part of the window presentation
+record and never bypasses profile unlock. It retains an already enabled testing
+connection across a deliberate core reload, not across app/server shutdown.
+
 For developer edits that truly need to update while Grid remains open, the Vite
 development runtime still uses the existing module-aware HMR path. Core images
 v1 intentionally switch only at a clean boot. A future live image transaction
