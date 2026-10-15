@@ -1456,3 +1456,14 @@ test('the discoverability parameter is spent once, so an in-session reload canno
     assert.equal(url.searchParams.get('serverPort'), '312');
     assert.equal(url.searchParams.get('discoverable'), null);
 });
+
+
+test('server-disabled profiles cannot activate even with valid vault credentials', async () => {
+    const transport = new MemoryTransport();
+    const manager = makeManager(transport); await manager._loadIndex();
+    const original = await manager.createProfile({ name: 'Blocked', password: 'blocked profile password' });
+    manager._clearSession();
+    transport.checkProfileAccess = async () => { throw new Error('This profile is disabled by the server administrator'); };
+    await assert.rejects(manager.unlockProfile(original.profileId, 'blocked profile password'), /disabled by the server/);
+    assert.equal(manager.getSession(), null);
+});

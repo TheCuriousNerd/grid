@@ -4918,106 +4918,12 @@ test('Cyberdeck General exposes the persisted touch-control mode', async (t) => 
     assert.equal(harness.notifications.at(-1), 'Touch controls: on');
 });
 
-test('Cyberdeck General exposes the machine-wide Mobile access switch', async (t) => {
-    const harness = settingsHarness(t, { mobileAccess: false, mobileAccessPort: 314 });
-    const pane = createGeneralPane(harness.grid, {
-        notify: (message) => harness.notifications.push(message)
-    });
+test('Mobile access is absent from General settings', async (t) => {
+    const harness = settingsHarness(t, { mobileAccess: true });
+    const pane = createGeneralPane(harness.grid);
     await pane._ready;
-
-    const box = pane.querySelector('.cyb-mobile-access-toggle');
-    assert.ok(box);
-    assert.equal(box.checked, false);
-    assert.equal(box.disabled, false);
-    assert.equal(pane.querySelector('.cyb-mobile-access-port').style.display, 'none');
-    assert.match(
-        pane.querySelector('.cyb-mobile-access-status').textContent,
-        /only this machine/i
-    );
-
-    box.checked = true;
-    box.dispatch('change');
-    await flush();
-
-    assert.deepEqual(harness.mobileAccessCalls, [true]);
-    assert.equal(box.checked, true);
-    assert.equal(box.getAttribute('aria-checked'), 'true');
-    assert.equal(
-        pane.querySelector('.cyb-mobile-access-port').textContent,
-        'HTTPS port 314'
-    );
-    assert.match(
-        pane.querySelector('.cyb-mobile-access-status').textContent,
-        /Mobile access is on/i
-    );
-    assert.equal(harness.notifications.at(-1), 'Mobile access: on');
-});
-
-test('Cyberdeck Mobile access stays synchronized across every open General pane', async (t) => {
-    const harness = settingsHarness(t, { mobileAccess: false });
-    const firstPane = createGeneralPane(harness.grid);
-    const secondPane = createGeneralPane(harness.grid);
-    await Promise.all([firstPane._ready, secondPane._ready]);
-
-    const firstBox = firstPane.querySelector('.cyb-mobile-access-toggle');
-    const secondBox = secondPane.querySelector('.cyb-mobile-access-toggle');
-    firstBox.checked = true;
-    firstBox.dispatch('change');
-    await flush();
-
-    assert.equal(firstBox.checked, true);
-    assert.equal(secondBox.checked, true,
-        'a placed or second desktop copy follows the confirmed machine-wide state');
-
-    secondBox.checked = false;
-    secondBox.dispatch('change');
-    await flush();
-
-    assert.deepEqual(harness.mobileAccessCalls, [true, false]);
-    assert.equal(firstBox.checked, false,
-        'the first copy follows a later change made in the second copy');
-    assert.equal(secondBox.checked, false);
-
-    firstPane._dispose();
-    secondBox.checked = true;
-    secondBox.dispatch('change');
-    await flush();
-    assert.equal(firstBox.checked, false,
-        'a pane releases its synchronization listener when it leaves');
-    assert.equal(secondBox.checked, true);
-});
-
-test('Cyberdeck Mobile access hides when unsupported and reverts refused writes', async (t) => {
-    const unsupported = settingsHarness(t);
-    const unsupportedPane = createGeneralPane(unsupported.grid);
-    await unsupportedPane._ready;
-    assert.equal(unsupportedPane.querySelector('.cyb-mobile-access-toggle'), null);
-
-    const refused = settingsHarness(t, {
-        mobileAccess: false,
-        mobileAccessError: 'App settings can only be changed on this machine'
-    });
-    const refusedPane = createGeneralPane(refused.grid, {
-        notify: (message) => refused.notifications.push(message)
-    });
-    await refusedPane._ready;
-
-    const box = refusedPane.querySelector('.cyb-mobile-access-toggle');
-    box.checked = true;
-    box.dispatch('change');
-    await flush();
-
-    assert.deepEqual(refused.mobileAccessCalls, [true]);
-    assert.equal(box.checked, false);
-    assert.equal(box.disabled, false);
-    assert.equal(
-        refusedPane.querySelector('.cyb-mobile-access-status').textContent,
-        'App settings can only be changed on this machine'
-    );
-    assert.equal(
-        refused.notifications.at(-1),
-        'App settings can only be changed on this machine'
-    );
+    assert.equal(pane.querySelector('.cyb-mobile-access-toggle'), null);
+    assert.deepEqual(harness.mobileAccessCalls, []);
 });
 
 test('Cyberdeck Settings owns the startup space that used to live in Spaces & Layers', async (t) => {
@@ -7235,4 +7141,65 @@ test('deleting a fallback VRM clears only the alternate', async () => {
     assert.equal(await InventoryModule.api.deleteAvatar.call(module, { cid: light.cid, hash: light.hash }), true);
     assert.equal(current.hash, 'a'.repeat(64));
     assert.equal(current.fallback, null);
+});
+
+test('VRM world drop copies and validates one avatar without changing the world source', async t => {
+    const h = createHarness(t);
+    const previousNavigator = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
+    Object.defineProperty(globalThis, 'navigator', { configurable: true, value: { userAgent: 'Node test' } });
+    t.after(() => Object.defineProperty(globalThis, 'navigator', previousNavigator));
+    const { makeMinimalVRMBlob } = await import('./helpers/vrm-fixture.mjs');
+    const { AssetManager } = await import('../src/modules/core/assets/AssetManager.js');
+    globalThis.ProgressEvent ||= class { constructor(type, options) { this.type = type; Object.assign(this, options); } };
+    const assets = new AssetManager({ modules: { get: () => null } }); t.after(() => assets.destroy());
+    const blob = makeMinimalVRMBlob();
+    const hash = Buffer.from(await crypto.subtle.digest('SHA-256', await blob.arrayBuffer())).toString('hex');
+    const entity = { id: 'world-avatar', type: 'core:file', data: { hash, name: 'Drop.vrm', size: blob.size } };
+    const get = h.grid.modules.get; const preserved = [], writes = [], commits = [];
+    h.cyberdeck._commit = fields => commits.push(fields);
+    h.grid.modules.get = id => id === 'core.entities' ? { api: { get: key => key === entity.id ? entity : null } }
+        : id === 'core.files' ? { api: { ensureBlob: async key => { assert.equal(key, entity.id); return blob; } } }
+        : id === 'core.assets' ? { api: { acquireModelAsset: (...args) => assets.acquireModelAsset(...args) } }
+        : id === 'core.inventory' ? { api: { getItems: () => [], addFile: async file => { writes.push(file); return { ...entity.data, cid: 'copied' }; } } } : get(id);
+    const pane = h.document.createElement('div'); h.document.body.append(pane);
+    h.cyberdeck._renderAvatarPane(pane, { isSelf: true, profile: {} });
+    const target = pane.querySelector('.cyb-avatar-drop');
+    assert.equal(target.dataset.gridEntityDrop, 'core:file');
+    let response, consumed = false;
+    target.dispatch('grid:entity-drop', { detail: { entityIds: [entity.id],
+        preserveEntities: ids => preserved.push(...ids), respondWith: promise => { response = promise; } },
+        preventDefault() { consumed = true; }, stopPropagation() {} });
+    await response;
+    assert.equal(consumed, true); assert.deepEqual(preserved, [entity.id]);
+    assert.equal(writes.length, 1, pane.querySelector('[role="status"]').textContent);
+    assert.equal(writes[0].name, 'Drop.vrm', 'a world Blob must keep its VRM filename in inventory');
+    assert.deepEqual(await writes[0].arrayBuffer(), await blob.arrayBuffer());
+    assert.equal(commits.at(-1).avatarModel.hash, hash);
+    assert.deepEqual(entity.data, { hash, name: 'Drop.vrm', size: blob.size }, 'source metadata stays unchanged');
+    response = null;
+    target.dispatch('grid:entity-drop', { detail: { entityIds: ['not-a-file'] }, preventDefault() { throw new Error('must stay in world'); } });
+    assert.equal(response, null);
+});
+
+test('server settings show administrative controls only for the owner or appointed admins', async t => {
+    const h = createHarness(t);
+    const { ServerIdentitySettings } = await import('../src/modules/core/ui/ServerIdentitySettings.js');
+    let myKey = 'regular'; let reads = 0;
+    const state = { claim: { claim: { ownerPublicKey: 'owner', generation: 1 } }, administration: { mobileAccess: false, admins: ['admin'], canManage: true } };
+    const grid = { modules: { get: id => id === 'core.crypto' ? { api: { getPublicKey: () => myKey } } : id === 'core.network' ? { api: {
+        getServerIdentity: async () => state, listServerProfiles: async () => { reads++; return { profiles: [
+            { id: 'owner-profile', name: 'Owner', publicKey: 'owner', role: 'owner', status: 'enabled' },
+            { id: 'user-profile', name: 'User', publicKey: 'user', role: 'user', status: 'enabled' }
+        ] }; }
+    } } : null } };
+    const pane = h.document.createElement('div'); h.document.body.append(pane);
+    const view = new ServerIdentitySettings(grid); view.render(pane); await flush();
+    assert.equal(pane.querySelector('[aria-label="Allow mobile access"]').disabled, true);
+    assert.equal(reads, 0);
+    myKey = 'admin'; await view.refresh(); await flush();
+    assert.equal(pane.querySelector('[aria-label="Allow mobile access"]').disabled, false);
+    assert.equal(pane.querySelectorAll('button').some(b => b.textContent === 'Make administrator'), false);
+    myKey = 'owner'; await view.refresh(); await flush();
+    assert.equal(pane.querySelectorAll('button').some(b => b.textContent === 'Make administrator'), true);
+    assert.equal(pane.querySelectorAll('button').filter(b => b.textContent === 'Delete profile and data…').length, 1, 'owner has no delete action');
 });

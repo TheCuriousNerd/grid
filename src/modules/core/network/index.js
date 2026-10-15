@@ -575,6 +575,10 @@ export default {
             return await this.manager.getServerIdentity();
         },
 
+        async setServerMobileAccess(enabled) { return this.manager.setServerMobileAccess(enabled); },
+        async listServerProfiles() { return this.manager.listServerProfiles(); },
+        async administerServerProfile(operation) { return this.manager.administerServerProfile(operation); },
+
         async recoverServerIdentity(confirm) {
             return await this.manager.recoverServerIdentity(confirm);
         },
