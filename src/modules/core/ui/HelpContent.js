@@ -491,7 +491,7 @@ const BUILT_IN_HELP_PAGES = [
             <p><strong>Fly Mode</strong> lets you move freely in every direction. Double-tap your
             Jump/Fly Up key (<kbd>SPACE</kbd> by default) to switch to <strong>Walk Mode</strong>,
             which keeps you on the floor, adds gravity, and lets you jump. You can also switch modes
-            from the Camera &amp; movement controls in the Cyberdeck's Avatar tab.</p>
+            from the <a href="#help/avatars">camera and movement controls</a> in the Cyberdeck's Avatar tab.</p>
             <ul>
                 <li><kbd>W</kbd> / <kbd>S</kbd> — forward / backward</li>
                 <li><kbd>A</kbd> / <kbd>D</kbd> — strafe left / right</li>
@@ -657,10 +657,7 @@ const BUILT_IN_HELP_PAGES = [
         icon: 'grid:desktop',
         title: 'Cyberdeck',
         blurb: 'Your profile, avatar, camera, settings, keybinds, live modules, and local data.',
-        keywords: ['cyberdeck', 'profile', 'avatar', 'vrm', 'avatar limits', 'disc', 'disk', 'identity disk', 'disc builder',
-            'disk builder', 'layers', 'custom design', 'classic disc', 'legacy', 'pattern',
-            'signature', 'effect', 'glow',
-            'bloom', 'camera', 'fov', 'field of view', 'first person',
+        keywords: ['cyberdeck', 'profile', 'avatar', 'camera', 'fov', 'field of view', 'first person',
             'third person', 'walk mode', 'fly mode', 'module manager', 'install', 'reload',
             'module actions', 'launch', 'data',
             'storage', 'transfer', 'settings', 'preferences', 'keybinds', 'rebind', 'widgets',
@@ -671,53 +668,15 @@ const BUILT_IN_HELP_PAGES = [
             <p>Press <kbd>C</kbd> to open your <strong>Cyberdeck</strong>. It collects the controls and
             information tied to your identity and this device.</p>
             <ul>
-                <li><strong>Profile</strong> — edit your display name and bio, inspect your public identity,
+                <li><a href="#help/profiles-security"><strong>Profile</strong></a> — edit your display name and bio, inspect your public identity,
                     upgrade a passwordless guest, change your password, or export an encrypted profile backup.</li>
-                <li><strong>Avatar</strong> — shape your identity disc. Open the
-                    <strong>Identity Disk Builder</strong> to compose your own from layers: rings,
-                    segments, spokes, stars, waves, spirals, lattices, and text around the rim, each with
-                    its own color, motion, and place in space — a layer can float above the face, tilt,
-                    and swing around the disc like a gyroscope ring. The builder also reshapes the shell
-                    and the facing marker, gives you a six-color palette, and stacks up to three ambient
-                    effects. It works on a draft with a live 3D preview and its own undo, and nothing
-                    changes for anyone else until you choose <strong>Apply to my avatar</strong>. Start
-                    from a design generated from your key, an authored template, or a blank disc; save
-                    discs you like, and share one as a disc code.
-                    The original <strong>classic discs</strong> are kept exactly as they were and are
-                    drawn the same by every version of Grid — pick one from a gallery of patterns, each
-                    previewed in your own colors, and use <strong>Open as layers</strong> in the builder
-                    to turn it into a design you can edit. Older versions of Grid show a classic pattern
-                    in place of a custom design. <strong>Signature</strong> is generated from your public
-                    key, so no other identity can produce it. Your key first picks a structure — Telemetry,
-                    Bold, Weave, Strata, Burst, Constellation, Orbital, Sector, Nested, or Split — and then
-                    fills in its details, so two people usually differ in kind rather than only in degree.
-                    The variant readout names the structure you landed on; rerolling walks to a different
-                    arrangement of the same key, and peers rebuild it locally rather than receiving the
-                    layout. Layer an
-                    <strong>ambient effect</strong> over any pattern — Bloom, Pulse, Scan, Echo, Flicker,
-                    Column, or Satellites — and scale them all with Intensity. Effects run on their own
-                    clock, so a frozen pattern with a live effect is a valid combination.
-                    <strong>Animation</strong> sets how the tracks move: Motion is the speed, and Steady,
-                    Sway, Tick, Drift, or Surge is the manner. Direction flips every track at once, and
-                    Hover is how far the disc breathes up and down — take it to zero to sit perfectly
-                    still. Then tune shell, secondary glow, forward marker and its opacity, detail,
-                    and Identity glow. <strong>Saved discs</strong> keeps a configuration you like on
-                    this device — a saved Signature keeps its variant, so it rebuilds exactly, and
-                    nothing is published until you apply one.
-                    Identity glow colors the primary tracks and public profile color; Shell colors the physical
-                    rim; Secondary glow colors supporting data tracks; Forward marker colors the facing dot.
-                    Reset disc signature restores Relay with a graphite shell, an Identity-glow-derived secondary
-                    and forward marker, 76% detail, and 34% motion. Switch first-
-                    or third-person camera;
-                    tune third-person position/rotation offsets; toggle Walk/Fly Mode; and adjust the camera
-                    field of view. Third-person X/Y position offsets are measured from the avatar disc center
-                    in both Fly and Walk Mode and reset to 0. Disc changes are
-                    part of your public presence, so other people in the space
-                    see the same design.</li>
+                <li><a href="#help/avatars"><strong>Avatar</strong></a> — choose an identity disc or VRM,
+                    open the Identity Disk Builder, and adjust camera and movement controls.
+                    See <a href="#help/avatars">Avatars &amp; Identity Discs</a> for design and sharing details.</li>
                 <li><strong>Settings</strong> — everything the <kbd>ESC</kbd> menu used to hold, in five
                     sub-tabs. <strong>General</strong> covers mouse and touch controls, rendering and shadow quality,
                     visual effects, selection colors, placement, inventory, object deletion, and which space Grid starts in.
-                    <strong>Keybinds</strong> is the keyboard layout. <strong>Hardware</strong> maps
+                    <a href="#help/keybindings"><strong>Keybinds</strong></a> is the keyboard layout. <strong>Hardware</strong> maps
                     every connected controller or adapter-backed peripheral, has a Sound section for
                     output levels, microphone, speakers, voice activation and push to talk, and has a
                     Camera section for choosing and locally testing a camera.
@@ -725,7 +684,7 @@ const BUILT_IN_HELP_PAGES = [
                     screen, and right-clicking it switches modes or hides it.
                     <strong>UI</strong> groups General, Buttons, and Panels. General’s Reset All restores UI preferences and widget placement, grouping, and visibility to defaults.
                     <strong>Module Settings</strong> collects the settings installed modules contribute.</li>
-                <li><strong>Modules</strong> — inspect live module state; enable, disable, reload, install, or
+                <li><a href="#help/extensions"><strong>Modules</strong></a> — inspect live module state; enable, disable, reload, install, or
                     uninstall external modules. A module can hook its own entry points onto its row: the
                     leading row button opens its main surface (the IDE window, for example) and
                     right-clicking the row lists every command it registered, alongside its manual pages
@@ -739,17 +698,68 @@ const BUILT_IN_HELP_PAGES = [
                     updates (git commits or GitHub releases, including the stored read-only GitHub
                     token a private repository needs), and detect or migrate legacy data formats.</li>
             </ul>
-            <h3>Player avatars</h3>
-            <p>Compose your own disc with layers, colors, and motion. In
-            Cyberdeck → Avatar → Identity Disk, choose <strong>Open Identity Disk Builder</strong>
-            to create or edit your custom design.</p>
-            <p>Use the identity disc or a VRM 0.x / 1.0 avatar (self-contained).
-            Share the VRM file in your space so peers can download it. Set your
-            avatar and peer resource limits in Data → Previews. Missing or
-            unsupported files use the disc.</p>
             <p class="help-note">Import backups from the profile picker. Profile switching, locking, and
             creating another profile live in the <kbd>ESC</kbd> menu. Your private Cyberdeck tabs are local-only;
             other people can see only your read-only public profile.</p>
+        `
+    },
+    {
+        id: 'avatars',
+        icon: 'grid:desktop',
+        title: 'Avatars & Identity Discs',
+        blurb: 'Build a custom identity disc, use a VRM avatar, and tune your camera.',
+        keywords: ['avatar', 'vrm', 'disc', 'disk', 'identity disk', 'builder', 'layers', 'colors',
+            'motion', 'legacy', 'classic', 'signature', 'glow', 'palette', 'camera', 'resource limits',
+            'avatar limits', 'pattern', 'effect', 'bloom', 'custom design', 'disc builder', 'disk builder'],
+        html: `
+            <p>Open <a href="#help/cyberdeck">Cyberdeck</a> (<kbd>C</kbd>) → Avatar to choose
+            an identity disc or a self-contained VRM 0.x / 1.0 avatar. Your avatar is part of your
+            public presence: other people in the space see the design you apply.</p>
+            <h3>Compose an identity disc</h3>
+            <p>Compose your own disc with layers, colors, and motion. Under Identity Disk, choose
+            <strong>Open Identity Disk Builder</strong>. New profiles start with a composed disc generated
+            from their public key; existing profiles keep their disc.</p>
+            <p>Start from a design generated from your key, an authored template, or a blank disc.
+            Add rings, segments, spokes, stars, waves, spirals, lattices, and text around the rim.
+            Each layer has its own color, motion, and position: float it above the face, tilt it,
+            or swing it around the disc like a gyroscope ring. Shape the shell and facing marker,
+            choose a six-color palette, and stack up to three ambient effects.</p>
+            <p>The builder works on a draft with a live 3D preview and its own undo. Choose
+            <strong>Apply to my avatar</strong> to publish your changes. Save designs you like and
+            share them as disc codes. Older Grid versions show a classic fallback for a custom design.</p>
+            <h3>Legacy disc settings</h3>
+            <p>Expand <strong>Legacy disc settings</strong> beneath the preview to use the original
+            classic patterns, materials, effects, and animation controls. In the builder,
+            <strong>Open as layers</strong> converts a classic disc into an editable composition.</p>
+            <p><strong>Signature</strong> is generated from your public key. It picks a structure —
+            Telemetry, Bold, Weave, Strata, Burst, Constellation, Orbital, Sector, Nested, or Split —
+            then fills in the details. The variant readout names the structure; rerolling chooses
+            another arrangement of the same key. Peers rebuild the layout locally.</p>
+            <p><strong>Ambient effects</strong> include Bloom, Pulse, Scan, Echo, Flicker, Column,
+            and Satellites. Intensity scales them together. Effects have their own clock, so a
+            frozen pattern can still have a moving effect.</p>
+            <p><strong>Animation</strong> controls track speed with Motion and its manner with Steady,
+            Sway, Tick, Drift, or Surge. Direction flips all tracks. Hover controls vertical movement;
+            set it to zero to keep the disc still.</p>
+            <p><strong>Identity glow</strong> colors the primary tracks and public profile color.
+            Shell colors the physical rim; Secondary glow colors supporting tracks; Forward marker
+            colors the facing dot. You can also tune marker opacity and detail. Saved discs retain
+            their configuration on this device, including a Signature variant, until you apply one.</p>
+            <p>Reset disc signature restores Relay with a graphite shell, secondary glow and forward
+            marker derived from Identity glow, 76% detail, and 34% motion.</p>
+            <h3>VRM files and resource limits</h3>
+            <p>Import a self-contained VRM file or select one from your
+            <a href="#help/inventory">inventory</a>. Share the VRM file in your space so peers can
+            <a href="#help/files">download it</a>. Missing or unsupported files use the identity disc.</p>
+            <p>Set your own avatar and peer resource limits separately in
+            <a href="#help/cyberdeck">Cyberdeck → Data → Previews</a>. These local limits control
+            which avatars your device loads; they do not change another person's chosen avatar.</p>
+            <h3>Camera and movement</h3>
+            <p>In Avatar → General, switch first- or third-person camera, tune third-person position
+            and rotation offsets, adjust field of view, and toggle Walk/Fly Mode. Third-person X/Y
+            offsets are measured from the avatar disc center in both modes and reset to 0.</p>
+            <p>See <a href="#help/movement">Movement &amp; Camera</a> for navigation controls and
+            <a href="#help/keybindings">Keybindings</a> to change their keys.</p>
         `
     },
     {
@@ -1659,7 +1669,11 @@ const HELP_PAGE_METADATA = {
     },
     cyberdeck: {
         section: 'Customize & Build', order: 300,
-        related: ['profiles-security', 'movement', 'extensions']
+        related: ['avatars', 'profiles-security', 'movement', 'extensions']
+    },
+    avatars: {
+        section: 'Customize & Build', order: 305,
+        related: ['cyberdeck', 'movement', 'files', 'inventory']
     },
     keybindings: {
         section: 'Customize & Build', order: 310,
