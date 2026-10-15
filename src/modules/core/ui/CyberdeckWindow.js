@@ -2128,8 +2128,6 @@ export class CyberdeckWindow {
         // formats share.
         const builderCard = document.createElement('div');
         builderCard.className = 'cyb-disc-builder-card';
-        const builderCopy = document.createElement('div');
-        builderCopy.className = 'cyb-disc-explainer cyb-disc-builder-copy';
         const openBuilder = document.createElement('button');
         openBuilder.type = 'button';
         openBuilder.className = 'cyb-btn cyb-btn-primary cyb-disc-open-builder';
@@ -2137,13 +2135,8 @@ export class CyberdeckWindow {
         // Live lookup: this window outlives a core.ui reload's builder.
         openBuilder.onclick = () =>
             this.grid.modules.get('core.ui')?.api?.openDiscBuilder?.();
-        builderCard.append(builderCopy, openBuilder, this._buildNameField(info));
+        builderCard.append(openBuilder, this._buildNameField(info));
         overview.appendChild(builderCard);
-        refreshers.push(() => {
-            builderCopy.textContent = isComposedAvatarDisc(currentDisc)
-                ? 'Edit your custom design’s layers, colors, and motion in the builder.'
-                : 'Compose your own disc with layers, colors, and motion.';
-        });
 
         const repaint = (value) => {
             const resolved = splitSerializedColor(value, '#6366f1');
@@ -5378,7 +5371,6 @@ export class CyberdeckWindow {
                 border-radius: 10px;
                 background: rgba(99,102,241,0.09);
             }
-            .cyb-disc-builder-copy { color: rgba(224,231,255,0.82); }
             .cyb-disc-open-builder { flex-shrink: 0; font-weight: 600; white-space: normal; }
             .cyb-disc-classic-note { color: #fde68a; }
             .cyb-disc-classic-note[hidden] { display: none; }
