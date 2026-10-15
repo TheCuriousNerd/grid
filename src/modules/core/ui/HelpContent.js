@@ -751,6 +751,11 @@ const BUILT_IN_HELP_PAGES = [
             <p>Import a self-contained VRM file or select one from your
             <a href="#help/inventory">inventory</a>. Share the VRM file in your space so peers can
             <a href="#help/files">download it</a>. Missing or unsupported files use the identity disc.</p>
+            <p>Under Avatar → VRM, choose a <strong>Fallback VRM avatar</strong> from your inventory.
+            Pick a model with fewer polygons and smaller textures for viewers with lower resource limits.
+            Grid tries it when the primary VRM exceeds a viewer's limits or fails to load, then uses
+            the identity disc if neither model loads. Both VRMs obey that viewer's limits. Share both
+            files in the space so peers can download them. Choose Identity disc to clear the alternate.</p>
             <p>Set your own avatar and peer resource limits separately in
             <a href="#help/cyberdeck">Cyberdeck → Data → Previews</a>. These local limits control
             which avatars your device loads; they do not change another person's chosen avatar.</p>

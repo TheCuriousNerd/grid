@@ -7190,3 +7190,49 @@ test('avatar deletion abandons confirmation when inventory reloads and never rem
     assert.equal(removed, false);
     assert.equal(await InventoryModule.api.deleteAvatar.call(module, { hash: record.hash }), false);
 });
+
+test('VRM fallback picker lists inventory alternates, clears independently, and cancels stale reads', async (t) => {
+    const h = createHarness(t);
+    const primary = { kind: 'vrm', hash: 'a'.repeat(64), size: 100, name: 'Primary.vrm' };
+    const light = { kind: 'vrm', cid: 'light', hash: 'b'.repeat(64), size: 80, name: 'Light.vrm' };
+    const get = h.grid.modules.get;
+    const commits = []; const reads = [];
+    let completeRead;
+    h.cyberdeck._commit = fields => commits.push(fields);
+    h.grid.modules.get = id => id === 'core.inventory' ? { api: {
+        getItems: () => [primary, { cid: 'folder', isDirectory: true, children: [light] }],
+        readFiles(records) { reads.push(records); return new Promise(resolve => { completeRead = resolve; }); }
+    } } : get(id);
+    const pane = h.document.createElement('div'); h.document.body.append(pane);
+    h.cyberdeck._renderAvatarPane(pane, { isSelf: true, profile: { avatarModel: { ...primary, fallback: light } } });
+    const picker = pane.querySelector('[aria-label="Fallback VRM avatar"]');
+    assert.ok(picker, 'fallback control is in VRM settings');
+    assert.equal(picker.children.length, 2, 'primary is excluded and fallback is deduplicated');
+    assert.equal(picker.value, light.hash);
+    picker.value = ''; picker.dispatch('change');
+    assert.equal(commits.at(-1).avatarModel.hash, primary.hash);
+    assert.equal(commits.at(-1).avatarModel.fallback, undefined);
+    picker.value = light.hash; picker.dispatch('change');
+    assert.deepEqual(reads, [[{ cid: 'light', path: ['folder'] }]]);
+    picker.value = ''; picker.dispatch('change');
+    const count = commits.length;
+    completeRead([{ meta: light, blob: new Blob(['bad']) }]); await flush();
+    assert.equal(commits.length, count, 'late work cannot restore an alternate that was cleared');
+    picker.value = light.hash; picker.dispatch('change');
+    completeRead([{ meta: light, blob: new Blob(['bad']) }]); await flush();
+    assert.equal(commits.length, count, 'invalid VRMs cannot become the fallback');
+});
+
+test('deleting a fallback VRM clears only the alternate', async () => {
+    const light = { cid: 'light', name: 'Light.vrm', hash: 'b'.repeat(64), size: 80 };
+    let current = { kind: 'vrm', hash: 'a'.repeat(64), size: 100, fallback: light };
+    const manager = { resolveFolder: () => ({ children: [light] }), removeItems: async () => [{ meta: light }] };
+    const module = { manager, grid: { modules: { get(id) {
+        if (id === 'core.files') return { api: { confirmFileDeletion: async () => ({ confirmed: true }) } };
+        if (id === 'core.users') return { api: { getCurrentUser: () => ({ avatarModel: current }), updateProfile: fields => { current = fields.avatarModel; } } };
+        return null;
+    } } } };
+    assert.equal(await InventoryModule.api.deleteAvatar.call(module, { cid: light.cid, hash: light.hash }), true);
+    assert.equal(current.hash, 'a'.repeat(64));
+    assert.equal(current.fallback, null);
+});
