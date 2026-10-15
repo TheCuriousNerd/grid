@@ -1,6 +1,6 @@
 import { prepareVrmAvatar } from './AvatarImport.js';
 import { normalizeAvatarModel } from '../../../../shared/avatar-model.js';
-import { setGridIcon } from './icons/GridIcon.js';
+import { appendIconLabel, setGridIcon } from './icons/GridIcon.js';
 import { acquireAvatarModel } from '../presence/AvatarModel.js';
 
 export function renderAvatarModelSettings(pane, grid, profile, commit, { controlsPane = null } = {}) {
@@ -32,15 +32,21 @@ export function renderAvatarModelSettings(pane, grid, profile, commit, { control
     const save = next => { selection = normalizeAvatarModel(next); commit({ avatarModel: selection }); syncOrigin(); rebuildPicker(); };
     const rebuildPicker = () => {
         rebuildFallback();
-        trigger.textContent = `${selection.kind === 'vrm' ? selection.name : 'Identity Disk'} ▾`;
+        trigger.innerHTML = '';
+        const label = document.createElement('span');
+        if (selection.kind === 'vrm') label.textContent = selection.name;
+        else appendIconLabel(label, 'identityDisc', 'Identity Disk', { size: 16 });
+        const arrow = document.createElement('span'); arrow.textContent = ' ▾'; arrow.setAttribute('aria-hidden', 'true');
+        trigger.append(label, arrow);
         menu.innerHTML = '';
         const entries = [{ disc: true }, ...records];
         if (selection.kind === 'vrm' && !records.some(record => record.meta.hash === selection.hash)) entries.push({ meta: selection, path: [] });
         for (const entry of entries) {
             const row = document.createElement('div'); row.style.cssText = 'display:flex;align-items:center;gap:4px';
             const choice = document.createElement('button'); choice.type = 'button'; choice.className = 'cyb-btn';
-            choice.style.cssText = 'flex:1;min-width:0;text-align:left;overflow:hidden;text-overflow:ellipsis;white-space:nowrap';
-            choice.textContent = entry.disc ? 'Identity Disk' : entry.meta.name;
+            choice.style.cssText = 'flex:1;min-width:0;text-align:left;justify-content:flex-start;overflow:hidden;text-overflow:ellipsis;white-space:nowrap';
+            if (entry.disc) appendIconLabel(choice, 'identityDisc', 'Identity Disk', { size: 16 });
+            else choice.textContent = entry.meta.name;
             choice.setAttribute('role', 'menuitemradio'); choice.setAttribute('aria-checked', String(entry.disc ? selection.kind !== 'vrm' : selection.hash === entry.meta.hash));
             choice.addEventListener('click', () => { closeMenu(); trigger.focus(); void chooseAvatar(entry); });
             row.append(choice);

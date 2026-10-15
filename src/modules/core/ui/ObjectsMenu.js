@@ -1031,7 +1031,7 @@ export class ObjectsMenu {
             }
             .objects-menu-row {
                 display: grid;
-                grid-template-columns: 20px 20px 16px 22px minmax(0, 1fr) auto 22px;
+                grid-template-columns: 16px 20px 20px 22px minmax(0, 1fr) auto 22px;
                 align-items: center;
                 gap: 5px;
                 min-height: 43px;
@@ -1132,10 +1132,10 @@ export class ObjectsMenu {
             .objects-menu-row[data-depth]:not([data-depth="0"])::before {
                 content: '';
                 position: absolute;
-                width: 8px;
+                left: calc(var(--objects-tree-indent) - 4px);
+                top: calc(50% - 14px);
+                width: 4px;
                 height: 14px;
-                margin-left: -13px;
-                margin-top: -9px;
                 border-left: 1px solid rgba(148,163,184,0.3);
                 border-bottom: 1px solid rgba(148,163,184,0.3);
                 border-radius: 0 0 0 3px;
@@ -2574,7 +2574,9 @@ export class ObjectsMenu {
         row.dataset.entityId = String(entity.id);
         row.dataset.depth = String(depth);
         if (parentId) row.dataset.parentId = String(parentId);
-        row.style.paddingLeft = `${7 + Math.max(0, depth) * 18}px`;
+        const indent = `${7 + Math.max(0, depth) * 12}px`;
+        row.style.paddingLeft = indent;
+        row.style.setProperty('--objects-tree-indent', indent);
         row.tabIndex = 0;
         row.setAttribute('role', 'treeitem');
         row.setAttribute('aria-level', String(depth + 1));
@@ -2912,7 +2914,7 @@ export class ObjectsMenu {
             });
         }
 
-        row.append(visibility, movementLock, expander, icon, main, pos, action);
+        row.append(expander, visibility, movementLock, icon, main, pos, action);
         this._applyMediaIndicator(row, entity, media);
         return row;
     }

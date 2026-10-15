@@ -7015,6 +7015,26 @@ test('VRM orbit origin supports manual height and current-height capture using t
 });
 
 
+test('avatar dropdown shows a disc icon in its selection and menu', (t) => {
+    const h = createHarness(t);
+    const pane = h.document.createElement('div'); h.document.body.append(pane);
+    h.cyberdeck._renderAvatarPane(pane, { isSelf: true, profile: {} });
+    const trigger = pane.querySelector('[aria-label="Avatar from inventory"]');
+    const menu = pane.querySelector('[role="menu"]');
+    const disc = menu.querySelector('[role="menuitemradio"]');
+    assert.equal(trigger.children[0].children[0].dataset.icon, 'identityDisc');
+    assert.equal(trigger.children[0].children[1].textContent, 'Identity Disk');
+    assert.equal(disc.children[0].dataset.icon, 'identityDisc');
+    assert.equal(disc.children[1].textContent, 'Identity Disk');
+    let focused = false;
+    disc.focus = () => { focused = true; };
+    trigger.dispatch('keydown', { key: 'ArrowDown', preventDefault() {} });
+    assert.equal(focused, true, 'keyboard navigation focuses the disc entry');
+    disc.click();
+    assert.equal(menu.hidden, true);
+    assert.equal(trigger.children[0].children[0].dataset.icon, 'identityDisc');
+});
+
 test('avatar dropdown has red delete actions only for VRMs and deletes through the live inventory API', async (t) => {
     const h = createHarness(t);
     const a = { cid: 'a', name: 'A.vrm', hash: 'a'.repeat(64), size: 100 };
@@ -7032,6 +7052,7 @@ test('avatar dropdown has red delete actions only for VRMs and deletes through t
     assert.equal(menu.hidden, true);
     assert.equal(menu.children[0].querySelectorAll('button').length, 1, 'Identity Disk has no delete action');
     const trigger = pane.querySelector('[aria-label="Avatar from inventory"]');
+    assert.equal(trigger.querySelector('[data-icon="identityDisc"]'), null, 'a VRM selection keeps its own label');
     trigger.click(); assert.equal(menu.hidden, false);
     assert.equal(trigger.getAttribute('aria-expanded'), 'true');
     let remove = pane.querySelector('[aria-label="Delete B.vrm"]');
@@ -7045,9 +7066,10 @@ test('avatar dropdown has red delete actions only for VRMs and deletes through t
     assert.ok(pane.querySelector('[aria-label="Delete B.vrm"]'), 'cancel keeps the entry');
     confirmed = true; remove.click(); await flush();
     assert.equal(pane.querySelector('[aria-label="Delete B.vrm"]'), null);
-    assert.match(trigger.textContent, /A.vrm/, 'deleting another avatar preserves the selection');
+    assert.equal(trigger.children[0].textContent, 'A.vrm', 'deleting another avatar preserves the selection');
     pane.querySelector('[aria-label="Delete A.vrm"]').click(); await flush();
-    assert.match(trigger.textContent, /Identity Disk/);
+    assert.equal(trigger.children[0].children[1].textContent, 'Identity Disk');
+    assert.equal(trigger.children[0].children[0].dataset.icon, 'identityDisc', 'returning to the disc restores its icon');
     assert.equal(pane.querySelectorAll('.cyb-avatar-delete').length, 0);
     trigger.dispatch('keydown', { key: 'ArrowDown', preventDefault() {} });
     assert.equal(menu.hidden, false);
