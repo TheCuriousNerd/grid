@@ -2181,7 +2181,7 @@ export class CyberdeckWindow {
         const legacyPatterns = document.createElement('details');
         legacyPatterns.className = 'cyb-disc-legacy';
         const legacySummary = document.createElement('summary');
-        legacySummary.textContent = 'Legacy disc patterns';
+        legacySummary.textContent = 'Legacy disc settings';
         legacyPatterns.appendChild(legacySummary);
         const patternRow = document.createElement('div');
         patternRow.className = 'cyb-field';
@@ -2358,7 +2358,7 @@ export class CyberdeckWindow {
                 : 'Effects run on their own clock, so a frozen pattern ' +
                     'with a live effect is a valid combination. Intensity scales all of them.';
         });
-        form.appendChild(effectRow);
+        legacyPatterns.appendChild(effectRow);
 
         const designRow = this._fieldRow('Disc materials & signal');
         const designHelp = document.createElement('div');
@@ -2445,7 +2445,7 @@ export class CyberdeckWindow {
         defaultCopy.className = 'cyb-disc-default-copy';
         updateDefaultCopy();
         designRow.appendChild(defaultCopy);
-        form.appendChild(designRow);
+        legacyPatterns.appendChild(designRow);
 
         // A pattern pick rewrites detail and motion, so the sliders have to
         // follow the gallery rather than only drive it.
@@ -2537,7 +2537,7 @@ export class CyberdeckWindow {
                 presetList.appendChild(entry);
             }
         });
-        form.appendChild(presetRow);
+        legacyPatterns.appendChild(presetRow);
 
         // Motion: how fast is the slider above; this is in what manner.
         const motionRow = this._fieldRow('Animation');
@@ -2591,7 +2591,7 @@ export class CyberdeckWindow {
             reverseButton.disabled = currentDisc.motion === 0;
             bobControl.set(currentDisc.bob);
         });
-        form.appendChild(motionRow);
+        legacyPatterns.appendChild(motionRow);
 
         refreshControls();
         updateStageMeta();
@@ -2697,7 +2697,7 @@ export class CyberdeckWindow {
 
         pickerLine.append(picker, alphaRange, alphaNumber, alphaUnit, reset);
         colorRow.appendChild(pickerLine);
-        form.appendChild(colorRow);
+        legacyPatterns.appendChild(colorRow);
 
         // Camera: first/third-person spatial views or Flatland, Walk/Fly
         // movement, plus a live FOV preview that only writes settings when the

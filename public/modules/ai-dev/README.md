@@ -594,8 +594,15 @@ for distinct highlights. Unlit materials receive only the body color.
 ### Testing custom core images from MCP
 
 Enable Codex delegation, then **Enable core image testing** in AI Dev → Options.
-This opt-in lasts for the current connection only and allows machine-wide core
-selection plus reload of the connected client. Enable Developer Mode separately
+This opt-in lasts for the current testing connection and allows machine-wide core
+selection plus reload of the connected client. Deliberate core reloads retain
+delegation and its current core-image opt-in through a one-use handoff, bound to
+the same authenticated AI Dev session, profile, and tab URL, expiring after two
+minutes. No tools can run while the renderer is disconnected; outstanding work
+is cancelled. The native endpoint and its credential remain unchanged after
+resume. Explicit disconnect, ordinary socket loss, profile changes, module
+unload, expiry, or application/server shutdown still revoke access. No grant is
+saved as a persistent profile preference. Enable Developer Mode separately
 in Cyberdeck → System → Updates → Core runtime when testing unsigned images.
 
 1. Build your checkout with `npm run build:core-image`.
@@ -605,8 +612,8 @@ in Cyberdeck → System → Updates → Core runtime when testing unsigned image
    select or run the image.
 3. Use `action: "activate"` with the returned `imageId` to select it for next boot.
 4. Save your work, then use `action: "reload"`. This reloads the connected page,
-   disconnects delegation, and may require unlocking the profile again.
-5. Re-enable delegation and core image testing, then use `action: "status"` to
+   temporarily disconnects the renderer, and may require unlocking the profile again.
+5. Let the same-profile testing connection resume, then use `action: "status"` to
    compare `running` with the configured/pending image and check boot success.
    A scheduled reload alone is not proof that the image booted successfully.
 
