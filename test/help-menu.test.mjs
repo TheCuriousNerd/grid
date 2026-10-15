@@ -972,3 +972,19 @@ test('every built-in inline Help link resolves to a registered page', () => {
         assert.ok(getHelpPage(to), `${from} -> ${to}`);
     }
 });
+
+test('built-in topic module labels do not change lifecycle ownership', () => {
+    const harness = createHarness();
+    const registry = harness.init();
+    assert.deepEqual(registry.getPage('avatars').moduleIds, ['core.presence']);
+    assert.deepEqual(registry.getPage('inventory').moduleIds, ['core.inventory']);
+    assert.equal(registry.getPage('avatars').owner, 'core.ui');
+    assert.deepEqual(registry.getPage('about').moduleIds, []);
+    registry.registerPage(page('core.browser:manual', 'Browser'), { owner: 'core.browser' });
+    assert.deepEqual(registry.getPage('core.browser:manual').moduleIds, ['core.browser']);
+    assert.deepEqual(registry.listSummaries().find((entry) => entry.id === 'avatars').moduleIds, ['core.presence']);
+    harness.grid.modules.emit('module:unloaded', { id: 'core.presence' });
+    assert.ok(registry.getPage('avatars'), 'built-in guidance remains available when its subject unloads');
+    harness.grid.modules.emit('module:unloaded', { id: 'core.browser' });
+    assert.equal(registry.getPage('core.browser:manual'), null, 'module pages retain owner cleanup');
+});

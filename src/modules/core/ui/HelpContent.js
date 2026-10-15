@@ -1612,74 +1612,92 @@ const HELP_PAGE_METADATA = {
         related: ['controls', 'spaces', 'objects', 'files']
     },
     controls: {
+        moduleIds: ['core.input'],
         section: 'Start Here', order: 20,
         related: ['movement', 'keybindings', 'windows']
     },
     movement: {
+        moduleIds: ['core.input', 'core.scene'],
         section: 'Start Here', order: 30,
         related: ['controls', 'cyberdeck']
     },
     windows: {
+        moduleIds: ['core.ui'],
         section: 'Create & Organize', order: 100,
         related: ['widgets', 'objects']
     },
     widgets: {
+        moduleIds: ['core.ui'],
         section: 'Create & Organize', order: 110,
         related: ['windows', 'network', 'spaces']
     },
     spaces: {
+        moduleIds: ['core.spaces'],
         section: 'Create & Organize', order: 120,
         related: ['sharing-privacy', 'objects', 'components']
     },
     objects: {
+        moduleIds: ['core.entities', 'core.ui'],
         section: 'Create & Organize', order: 130,
         related: ['components', 'sharing-privacy', 'inventory']
     },
     components: {
+        moduleIds: ['core.components'],
         section: 'Create & Organize', order: 140,
         related: ['objects', 'extensions', 'spaces']
     },
     files: {
+        moduleIds: ['core.files'],
         section: 'Create & Organize', order: 150,
         related: ['inventory', 'sharing-privacy']
     },
     inventory: {
+        moduleIds: ['core.inventory'],
         section: 'Create & Organize', order: 160,
         related: ['files', 'spaces']
     },
     'profiles-security': {
+        moduleIds: ['core.users', 'core.crypto'],
         section: 'Connect & Protect', order: 200,
         related: ['cyberdeck', 'network', 'about', 'social']
     },
     'sharing-privacy': {
+        moduleIds: ['core.permissions'],
         section: 'Connect & Protect', order: 210,
         related: ['spaces', 'objects', 'files']
     },
     network: {
+        moduleIds: ['core.network'],
         section: 'Connect & Protect', order: 220,
         related: ['social', 'voice', 'widgets', 'profiles-security']
     },
     social: {
+        moduleIds: ['core.chat', 'core.users', 'core.presence'],
         section: 'Connect & Protect', order: 230,
         related: ['network', 'voice', 'profiles-security']
     },
     voice: {
+        moduleIds: ['core.voice'],
         section: 'Connect & Protect', order: 240,
         related: ['network', 'social']
     },
     cyberdeck: {
+        moduleIds: ['core.ui'],
         section: 'Customize & Build', order: 300,
         related: ['avatars', 'profiles-security', 'movement', 'extensions']
     },
     avatars: {
+        moduleIds: ['core.presence'],
         section: 'Customize & Build', order: 305,
         related: ['cyberdeck', 'movement', 'files', 'inventory']
     },
     keybindings: {
+        moduleIds: ['core.input'],
         section: 'Customize & Build', order: 310,
         related: ['controls', 'cyberdeck']
     },
     console: {
+        moduleIds: ['core.console'],
         section: 'Customize & Build', order: 320,
         related: ['extensions', 'network']
     },
@@ -1688,6 +1706,7 @@ const HELP_PAGE_METADATA = {
         related: ['console', 'widgets', 'components', 'icons']
     },
     icons: {
+        moduleIds: ['core.ui'],
         section: 'Customize & Build', order: 340,
         related: ['extensions', 'widgets', 'windows']
     },
