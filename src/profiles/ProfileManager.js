@@ -2,6 +2,11 @@ import { argon2id } from 'hash-wasm';
 
 import { normalizeAvatarModel } from '../../shared/avatar-model.js';
 import { normalizeAvatarDisc } from '../core/avatarDisc.js';
+import {
+    composeAvatarDisc,
+    generateSignatureDesign,
+    generateSignatureMotion
+} from '../core/avatarDiscTemplates.js';
 import { normalizeAvatarNameLabel } from '../../shared/avatar-name-label.js';
 import { resolveStorageApiBase } from '../core/serverEndpoint.js';
 import { parseLaunchOptions, stripLaunchParams } from '../core/launchOptions.js';
@@ -95,6 +100,14 @@ function profileFromDescriptor(descriptor) {
         bio: descriptor.bio || '',
         created: descriptor.created
     };
+}
+
+// Creation only: loading, importing, and upgrading an existing identity must
+// preserve its saved disc (or the classic fallback when none was saved).
+function initialAvatarDisc(publicKey, color) {
+    return composeAvatarDisc(null, generateSignatureDesign(publicKey),
+        normalizeColor(color, colorFromPublicKey(publicKey)),
+        { motion: generateSignatureMotion(publicKey) });
 }
 
 function normalizeLegacyNamespace(value) {
@@ -634,7 +647,8 @@ export class ProfileManager {
             created: now,
             lastUsed: now,
             legacyFiles: false,
-            guest: false
+            guest: false,
+            avatarDisc: initialAvatarDisc(identity.publicKeyHex, color)
         });
         // Before anything is committed. A refusal here must not leave an
         // identity in the index that the first-run form has no way back to.
@@ -674,7 +688,8 @@ export class ProfileManager {
             created: now,
             lastUsed: now,
             legacyFiles: false,
-            guest: true
+            guest: true,
+            avatarDisc: initialAvatarDisc(identity.publicKeyHex, color)
         });
         await this._applyPendingDiscoverable(descriptor);
         const payload = { profile: profileFromDescriptor(descriptor), identity };
