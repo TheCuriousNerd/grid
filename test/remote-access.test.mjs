@@ -903,6 +903,7 @@ test('the mobile access switch relaxes the guards at runtime and persists', {
         assert.deepEqual(persisted, {
             mobileAccess: true,
             githubToken: null,
+            guestProfilesAllowed: true,
             // Written alongside, and still off: enabling Mobile access must
             // never enable the Internet-facing listener as a side effect.
             publicMesh: { enabled: false, port: 4312, certPath: null, keyPath: null }

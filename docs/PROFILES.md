@@ -61,6 +61,15 @@ challenge-bound signed request. The profile picker and General settings do not
 expose this switch. An unclaimed server must be claimed before it can be changed.
 Existing saved access state is preserved.
 
+**Allow guest profiles**, in the same Server administration section, defaults
+to on for existing and new installations. The owner or an appointed administrator
+can turn it off through a host-local, challenge-bound signed request. Turning it
+off immediately disconnects local guest sessions, hides guest entry in the picker,
+and blocks guest creation, guest launch flags, and existing guest vault/scoped
+document access. Full profiles still work. Guest vaults, documents, and referenced
+blobs are retained; turning the setting back on restores guest access, subject to
+any separate per-profile disable. The policy persists across server restarts.
+
 Packaged/static launches provide direct HTTPS on a companion port. The phone's
 plain-HTTP warning screen downloads the installation's local CA and links to the
 secure address. Trusting that CA is a one-time action for this data directory;

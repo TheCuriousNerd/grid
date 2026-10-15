@@ -22,6 +22,30 @@ const TEST_KDF = {
     hashLength: 32
 };
 
+test('guest policy blocks creation and existing guest entry before writing, while full profiles still work', async () => {
+    const transport = new MemoryTransport();
+    let allowed = false;
+    transport.loadAppSettings = async () => ({ guestProfilesAllowed: allowed });
+    const manager = makeManager(transport); await manager._loadIndex();
+    await assert.rejects(manager.createGuestProfile(), /Guest profiles are disabled/);
+    assert.equal(transport.files.size, 0);
+    const full = await manager.createProfile({ name: 'Full', password: 'full profile password' });
+    assert.equal(full.isGuest, false);
+    allowed = true;
+    const guest = await manager.createGuestProfile();
+    const saved = structuredClone([...transport.files]);
+    allowed = false;
+    await assert.rejects(manager.unlockGuestProfile(guest.profileId), /Guest profiles are disabled/);
+    await assert.rejects(manager.enterGuestProfile(), /Guest profiles are disabled/);
+    assert.deepEqual([...transport.files], saved, 'refused entry cannot modify the stored guest');
+    const restarted = makeManager(transport, new MemoryStorage(), { search: '?guest=1' });
+    let notice = ''; restarted.gate = { setNotice: value => { notice = value; }, open: async () => 'picker' };
+    assert.equal(await restarted.start(), 'picker');
+    assert.match(notice, /Guest profiles are disabled/);
+    allowed = true;
+    assert.equal((await manager.unlockGuestProfile(guest.profileId)).profileId, guest.profileId);
+});
+
 test('an unlocked desktop profile resumes across reload with timed unlock disabled; explicit lock revokes it', async (t) => {
     const priorWindow = globalThis.window;
     const store = new ProfileReloadSessionStore();

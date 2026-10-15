@@ -301,12 +301,15 @@ export class ProfileGate {
 
     _renderPicker(message = '') {
         this._resetPanel();
-        this._heading('Choose a profile', 'Unlock a local identity, or enter as a guest without a password.');
+        const guestsAllowed = this.manager.guestProfilesAllowed !== false;
+        this._heading('Choose a profile', guestsAllowed
+            ? 'Unlock a local identity, or enter as a guest without a password.'
+            : 'Unlock a local identity. Guest profiles are disabled by the server administrator.');
         this._renderNotice();
         this._syncDiscoverTarget({ profileId: this.manager?.getLastUsedProfileId?.() || null });
         const status = this._status(message, message ? 'success' : 'error');
 
-        const profiles = [...this.manager.getProfiles()].sort((a, b) =>
+        const profiles = [...this.manager.getProfiles()].filter(profile => guestsAllowed || !profile.guest).sort((a, b) =>
             (b.lastUsed || 0) - (a.lastUsed || 0));
         const list = this.document.createElement('div');
         list.className = 'profile-list';
@@ -373,7 +376,7 @@ export class ProfileGate {
         actions.className = 'profile-actions';
         const create = this._button('Make New Profile', 'primary');
         create.onclick = () => this._renderCreate();
-        const guest = profiles.some((profile) => profile.guest)
+        const guest = !guestsAllowed || profiles.some((profile) => profile.guest)
             ? null
             : this._button('Continue as Guest', 'secondary');
         if (guest) {
@@ -478,10 +481,12 @@ export class ProfileGate {
             this._finish(session);
         });
         guestAction.append(separator, guest);
-        this.panel.append(guestStatus, guestAction);
+        if (this.manager.guestProfilesAllowed !== false) this.panel.append(guestStatus, guestAction);
         const note = this.document.createElement('p');
         note.className = 'profile-note';
-        note.textContent = 'Guests reopen without a password and can be upgraded later from the Cyberdeck. Grid cannot reset a forgotten profile password.';
+        note.textContent = this.manager.guestProfilesAllowed === false
+            ? 'Guest profiles are disabled by the server administrator. Grid cannot reset a forgotten profile password.'
+            : 'Guests reopen without a password and can be upgraded later from the Cyberdeck. Grid cannot reset a forgotten profile password.';
         this.panel.appendChild(note);
         queueMicrotask(() => name.input.focus());
     }

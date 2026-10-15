@@ -177,6 +177,7 @@ export class HttpProfileTransport {
 
     async loadAppSettings() {
         const response = await fetch(this.appSettingsUrl);
+        if (response.status === 404) return null;
         if (!response.ok) throw new Error(`App settings returned ${response.status}`);
         return await response.json();
     }
@@ -272,11 +273,13 @@ export class ProfileManager {
         // can never change another one's.
         this._pendingDiscoverable = null;
         this._discoverableAppliedTo = null;
+        this.guestProfilesAllowed = true;
         this.gate = new ProfileGate(this, documentRef);
     }
 
     async start() {
         await this._loadIndex();
+        await this.readGuestProfilesAllowed().catch(() => {});
         this._legacy = this._readLegacyProfile();
         const params = new URLSearchParams(this.location?.search || '');
         const action = params.get('profileAction');
@@ -376,6 +379,17 @@ export class ProfileManager {
     }
 
     // --- Machine-wide app settings ---
+
+    async readGuestProfilesAllowed() {
+        if (typeof this.transport?.loadAppSettings !== 'function') return this.guestProfilesAllowed;
+        const settings = await this.transport.loadAppSettings();
+        this.guestProfilesAllowed = settings?.guestProfilesAllowed !== false;
+        return this.guestProfilesAllowed;
+    }
+
+    async _requireGuestAccess() {
+        if (!await this.readGuestProfilesAllowed()) throw new Error('Guest profiles are disabled by the server administrator');
+    }
     //
     // Mobile access configures the running server itself — whether phones on
     // the user's own network or tailnet may connect while Grid runs — so it is
@@ -677,6 +691,7 @@ export class ProfileManager {
     }
 
     async createGuestProfile({ name = 'Guest', color = null } = {}) {
+        await this._requireGuestAccess();
         const existing = this.index.profiles.find((profile) => profile.guest);
         if (existing) return await this.unlockGuestProfile(existing.id);
 
@@ -787,6 +802,7 @@ export class ProfileManager {
     }
 
     async unlockGuestProfile(id) {
+        await this._requireGuestAccess();
         const descriptor = this.index.profiles.find((profile) => profile.id === id);
         if (!descriptor?.guest) throw new Error('Guest profile not found');
         await this.transport.checkProfileAccess?.(id);

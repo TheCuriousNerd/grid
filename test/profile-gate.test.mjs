@@ -12,6 +12,23 @@ function makeGate() {
     return new ProfileGate(null, {});
 }
 
+test('disabled guest policy hides saved guests and guest entry on picker and creation screens', () => {
+    const document = new FakeDocument();
+    const guest = { ...makeProfile('guest1234', 'Guest'), guest: true };
+    const manager = makeManagerStub({ profiles: [makeProfile('full12345', 'Full'), guest] });
+    manager.guestProfilesAllowed = false;
+    const gate = new ProfileGate(manager, document);
+    gate.open();
+    assert.equal(findNode(document, node => node.getAttribute('aria-label') === 'Enter Guest without a password'), null);
+    assert.ok(findNode(document, node => node.getAttribute('aria-label') === 'Unlock Full'));
+    assert.equal(findNode(document, node => node.textContent === 'Continue as Guest'), null);
+    gate._renderCreate();
+    assert.equal(findNode(document, node => node.textContent === 'Continue as Guest'), null);
+    assert.ok(findNode(document, node => node.textContent.includes('Guest profiles are disabled')));
+    manager.guestProfilesAllowed = true; gate._renderPicker();
+    assert.ok(findNode(document, node => node.getAttribute('aria-label') === 'Enter Guest without a password'));
+});
+
 // Just enough DOM for the gate: it builds elements, nests them, and swaps the
 // panel's children. Nothing here needs layout or real events.
 class FakeElement {
