@@ -121,6 +121,26 @@ export class UserManager {
         return this.profile;
     }
 
+    /** Publish only after the profile vault and index have both been saved. */
+    async updatePersisted(data) {
+        let profile;
+        if (this.grid.profileManager?.getSession?.()) {
+            profile = await this.grid.profileManager.updateProfile(data);
+            if (!profile) throw new Error('The profile is no longer unlocked.');
+        } else {
+            profile = { ...this.profile, ...data };
+            const storage = this.grid.modules.get('core.storage');
+            if (!storage?.api?.set || await storage.api.set('userProfile', profile) === false) {
+                throw new Error('Could not save the profile.');
+            }
+        }
+        if (!this._destroyed) {
+            this.profile = profile;
+            this._emit('profile-updated', profile);
+        }
+        return profile;
+    }
+
     // --- Known-peer directory ---
     //
     // The remote-user roster is a LIVE view: removeRemoteUser drops a peer the

@@ -21,6 +21,7 @@ import {
     DiscBuilderModel
 } from '../src/modules/core/ui/DiscBuilderModel.js';
 import { DiscBuilderWindow, layerDropIndex } from '../src/modules/core/ui/DiscBuilderWindow.js';
+import { WindowManager } from '../src/modules/core/ui/WindowManager.js';
 import {
     MAX_DISC_PRESETS,
     deleteDiscPreset,
@@ -370,6 +371,10 @@ function makeController({ profile, storage = memoryStorage() } = {}) {
                 updates.push(structuredClone(fields));
                 Object.assign(current, fields);
                 listeners.get('profile-updated')?.(current);
+                return current;
+            },
+            async updateProfilePersisted(fields) {
+                return this.updateProfile(fields);
             }
         }
     };
@@ -384,7 +389,7 @@ function makeController({ profile, storage = memoryStorage() } = {}) {
     return { controller, updates, storage, current, users };
 }
 
-test('applying publishes the draft once, with its classic fallback up to date', () => {
+test('applying publishes the draft once, with its classic fallback up to date', async () => {
     const { controller, updates, storage } = makeController();
     const model = controller._ensureModel();
     assert.equal(controller._ensureModel(), model, 'every builder window shares one draft');
@@ -395,7 +400,7 @@ test('applying publishes the draft once, with its classic fallback up to date', 
     controller._flushDraft();
     assert.ok(storage.store.has('discBuilderDraft'), 'the draft is kept in case the window goes away');
 
-    assert.equal(controller.apply(), true);
+    assert.equal(await controller.apply(), true);
     assert.equal(updates.length, 1);
     const [published] = updates;
     assert.equal(isComposedAvatarDisc(published.avatarDisc), true);
@@ -408,9 +413,106 @@ test('applying publishes the draft once, with its classic fallback up to date', 
     assert.equal(storage.store.has('discBuilderDraft'), false, 'an applied draft is not kept');
 
     model.setColor('#aa2244cc');
-    controller.apply();
+    await controller.apply();
     assert.equal(updates[1].color, '#aa2244cc', 'a changed identity colour is published with it');
     assert.equal(model.dirty, false);
+});
+
+test('apply keeps the draft until persistence succeeds and retains edits made during the save', async () => {
+    const { controller, users, storage } = makeController();
+    const model = controller._ensureModel();
+    model.updateClassic({ body: '#112233' });
+    let finish;
+    let writes = 0;
+    users.api.updateProfilePersisted = () => {
+        writes++;
+        return new Promise(resolve => { finish = resolve; });
+    };
+    const applying = controller.apply();
+    assert.equal(controller.applying, true);
+    assert.equal(model.dirty, true);
+    assert.equal(storage.get('discBuilderDraft').disc.body, '#112233');
+    assert.equal(await controller.apply(), false, 'duplicate applies are refused while saving');
+    assert.equal(writes, 1);
+    model.updateClassic({ body: '#445566' });
+    finish({ avatarDisc: model.publishable });
+    assert.equal(await applying, true);
+    assert.equal(controller.applying, false);
+    assert.equal(model.applied.disc.body, '#112233');
+    assert.equal(model.dirty, true, 'the later edit has not been saved');
+    assert.equal(storage.get('discBuilderDraft').disc.body, '#445566');
+});
+
+test('failed or unavailable profile persistence reports failure and keeps a recoverable draft', async () => {
+    for (const persist of [
+        async () => { throw new Error('disk full'); },
+        async () => null,
+        undefined
+    ]) {
+        const { controller, users, storage } = makeController();
+        const model = controller._ensureModel();
+        model.updateClassic({ body: '#112233' });
+        controller._flushDraft();
+        users.api.updateProfilePersisted = persist;
+        assert.equal(await controller.apply(), false);
+        assert.match(controller.applyError, /draft is still here/);
+        assert.equal(model.dirty, true);
+        assert.equal(model.applied.disc.body, '#252936');
+        const reopened = makeController({ storage }).controller._ensureModel();
+        assert.equal(reopened.disc.body, '#112233');
+        assert.equal(reopened.dirty, true);
+    }
+});
+
+test('a builder destroyed during an apply leaves its draft for the next controller', async (t) => {
+    const previous = globalThis.document;
+    globalThis.document = { getElementById: () => null };
+    t.after(() => { globalThis.document = previous; });
+    const { controller, users, storage } = makeController();
+    controller._ensureModel().updateClassic({ body: '#112233' });
+    let finish;
+    users.api.updateProfilePersisted = () => new Promise(resolve => { finish = resolve; });
+    const applying = controller.apply();
+    controller.destroy();
+    finish({});
+    assert.equal(await applying, false);
+    assert.equal(storage.get('discBuilderDraft').disc.body, '#112233');
+});
+
+test('builder teardown unregisters its kind, closes desktops, and detaches placed views', (t) => {
+    const previous = globalThis.document;
+    globalThis.document = { getElementById: () => null };
+    t.after(() => { globalThis.document = previous; });
+    const grid = { modules: { get: () => null, on() {} } };
+    const manager = new WindowManager(grid);
+    const discarded = [], detached = [];
+    manager._discard = win => { discarded.push(win); manager.windows.delete(win); };
+    manager._detach = win => { detached.push(win); manager.windows.delete(win); };
+    const first = new DiscBuilderWindow(grid, manager);
+    first._injectStyles = () => {};
+    first.init();
+    const desktop = { kind: 'disc-builder' };
+    const placed = { kind: 'disc-builder', entityId: 'placed-disc-builder' };
+    const other = { kind: 'other' };
+    manager.windows = new Set([desktop, placed, other]);
+    first.destroy();
+    first.destroy();
+    assert.equal(manager.kinds.has('disc-builder'), false);
+    assert.deepEqual(discarded, [desktop]);
+    assert.deepEqual(detached, [placed]);
+    assert.deepEqual([...manager.windows], [other]);
+
+    const old = new DiscBuilderWindow(grid, manager);
+    old._injectStyles = () => {};
+    old.init();
+    const replacement = new DiscBuilderWindow(grid, manager);
+    replacement._injectStyles = () => {};
+    replacement.init();
+    const currentBuilder = manager.kinds.get('disc-builder');
+    old.destroy();
+    assert.equal(manager.kinds.get('disc-builder'), currentBuilder, 'stale disposal leaves the replacement registered');
+    replacement.destroy();
+    assert.equal(manager.kinds.has('disc-builder'), false);
 });
 
 test('an unapplied draft is picked up again by the next builder', () => {

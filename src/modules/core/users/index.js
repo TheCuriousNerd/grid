@@ -25,6 +25,7 @@ export default {
         // Bind API methods
         this.api.getCurrentUser = this.api.getCurrentUser.bind(this);
         this.api.updateProfile = this.api.updateProfile.bind(this);
+        this.api.updateProfilePersisted = this.api.updateProfilePersisted.bind(this);
         this.api.getPublicKey = this.api.getPublicKey.bind(this);
         this.api.getRemoteUsers = this.api.getRemoteUsers.bind(this);
         this.api.getRemoteUser = this.api.getRemoteUser.bind(this);
@@ -74,6 +75,10 @@ export default {
 
         updateProfile(data) {
             return this.manager.update(data);
+        },
+
+        updateProfilePersisted(data) {
+            return this.manager.updatePersisted(data);
         },
 
         getPublicKey() {

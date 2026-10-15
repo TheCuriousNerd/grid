@@ -2,6 +2,9 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 
 import { ProfileManager, ProfileFiles } from '../src/profiles/ProfileManager.js';
+import { UserManager } from '../src/modules/core/users/UserManager.js';
+import usersModule from '../src/modules/core/users/index.js';
+import { DiscBuilderWindow } from '../src/modules/core/ui/DiscBuilderWindow.js';
 import { normalizeAvatarDisc } from '../src/core/avatarDisc.js';
 import {
     composeAvatarDisc,
@@ -153,6 +156,59 @@ function makeManager(transport, storage = new MemoryStorage(), { search = '' } =
         historyRef: null
     });
 }
+
+test('builder retains its draft when either the encrypted vault or profile index fails, then retries durably', async () => {
+    for (const failedFile of ['vault', 'index']) {
+        const transport = new MemoryTransport();
+        const profileManager = makeManager(transport);
+        await profileManager._loadIndex();
+        const session = await profileManager.createProfile({ name: 'Builder', password: 'builder profile password' });
+        const original = structuredClone(session.profile);
+        const drafts = new Map();
+        const storage = {
+            get: (key, fallback = null) => drafts.has(key) ? structuredClone(drafts.get(key)) : fallback,
+            set: (key, value) => drafts.set(key, structuredClone(value)),
+            remove: key => drafts.delete(key)
+        };
+        const modules = new Map();
+        const grid = { profileManager, storage, modules: { get: id => modules.get(id) } };
+        const manager = new UserManager(grid);
+        await manager.init();
+        const api = Object.fromEntries(Object.entries(usersModule.api).map(([key, fn]) => [key, fn.bind({ manager })]));
+        modules.set('core.users', { api });
+        const builder = new DiscBuilderWindow(grid, null);
+        builder._profileHandler = value => builder._onProfileUpdated(value);
+        builder._bindUsers();
+        const model = builder._ensureModel();
+        model.updateClassic({ body: '#112233' });
+        const draft = structuredClone(model.publishable);
+        const events = [];
+        manager.on('profile-updated', profile => events.push(profile));
+        transport.failNextSave(failedFile === 'vault' ? ProfileFiles.profileFile(session.profileId) : ProfileFiles.INDEX_FILE);
+
+        assert.equal(await builder.apply(), false);
+        assert.match(builder.applyError, /Injected save failure/);
+        assert.equal(model.dirty, true);
+        assert.deepEqual(manager.get(), original, 'failed writes do not announce an applied in-memory profile');
+        assert.deepEqual(events, []);
+        assert.deepEqual(storage.get('discBuilderDraft').disc, draft);
+
+        const reopened = new DiscBuilderWindow(grid, null)._ensureModel();
+        assert.deepEqual(reopened.disc, draft);
+        assert.equal(reopened.dirty, true);
+        assert.equal(await builder.apply(), true);
+        assert.equal(model.dirty, false);
+        assert.equal(storage.get('discBuilderDraft', null), null);
+        assert.equal(events.length, 1);
+
+        const restarted = makeManager(transport);
+        await restarted._loadIndex();
+        const unlocked = await restarted.unlockProfile(session.profileId, 'builder profile password');
+        assert.deepEqual(unlocked.profile.avatarDisc, draft, 'success means the design survives a fresh unlock');
+        builder._unbindUsers();
+        manager.destroy();
+    }
+});
 
 // start() must never reach the picker on a guest launch, so the gate is
 // replaced with one that fails the test if it is opened.

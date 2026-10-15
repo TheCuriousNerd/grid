@@ -157,11 +157,13 @@ export class DiscBuilderWindow {
         this.views = new Set();
         this._draftTimer = null;
         this._destroyed = false;
+        this.applying = false;
+        this.applyError = null;
     }
 
     init() {
         this._injectStyles();
-        this.windowManager?.registerKind?.(DISC_BUILDER_WINDOW_KIND,
+        this._unregisterKind = this.windowManager?.registerKind?.(DISC_BUILDER_WINDOW_KIND,
             (params, context) => this._buildOptions(params, context));
 
         // Foreign private emitter: kept so destroy() and a core.users reload
@@ -180,6 +182,8 @@ export class DiscBuilderWindow {
         this._destroyed = true;
         this._flushDraft();
         this._unbindUsers();
+        this._unregisterKind?.();
+        this._unregisterKind = null;
         for (const view of [...this.views]) view.dispose();
         this.views.clear();
         this._modelOff?.();
@@ -268,21 +272,42 @@ export class DiscBuilderWindow {
     }
 
     /** Publish the draft: this is the only path from the builder to the profile. */
-    apply() {
+    async apply() {
         const model = this.model;
         const users = this._users();
-        if (!model || !users?.updateProfile) return false;
+        if (this._destroyed || this.applying || !model) return false;
+        this.applyError = null;
+        this._flushDraft();
+        if (!users?.updateProfilePersisted) {
+            this.applyError = 'Profile saving is unavailable. Your draft is still here.';
+            return false;
+        }
         const disc = model.settleForPublish();
         const color = model.color;
         const fields = { avatarDisc: disc };
         if (color !== model.applied.color) fields.color = color;
-        users.updateProfile(fields);
-        // The profile now holds exactly this. `profile-updated` normally says
-        // so first, but a users module without that event must not leave the
-        // builder claiming unapplied changes forever.
-        model.markApplied(disc, color);
+        // Keep a recoverable draft throughout the write, including a close or
+        // reload while the vault/index is still being saved.
         this._flushDraft();
-        return true;
+        this.applying = true;
+        for (const view of this.views) view._renderStatus();
+        try {
+            const saved = await users.updateProfilePersisted(fields);
+            if (!saved) throw new Error('Could not save the profile.');
+            if (this._destroyed || this.model !== model) return false;
+            // Edits made during the save remain dirty relative to this snapshot.
+            model.markApplied(disc, color);
+            return true;
+        } catch (error) {
+            this.applyError = `Could not apply the disc: ${error?.message || error}. Your draft is still here.`;
+            return false;
+        } finally {
+            this.applying = false;
+            if (!this._destroyed) {
+                this._flushDraft();
+                for (const view of this.views) view._renderStatus();
+            }
+        }
     }
 
     open({ tab = null } = {}) {
@@ -411,8 +436,11 @@ class DiscBuilderView {
         this.applyButton = el('button', 'cyb-btn cyb-btn-primary dsk-apply');
         this.applyButton.type = 'button';
         appendIconLabel(this.applyButton, 'check', 'Apply to my avatar', { size: 15 });
-        this.applyButton.onclick = () => {
-            if (this.controller.apply()) this._say('Applied. Everyone in your space sees the new disc.');
+        this.applyButton.onclick = async () => {
+            const applied = await this.controller.apply();
+            if (this._disposed) return;
+            if (applied) this._say('Applied. Everyone in your space sees the new disc.');
+            else if (this.controller.applyError) this._say(this.controller.applyError, 'error');
         };
         const spacer = el('span', 'dsk-actions-spacer');
         actions.append(this.undoButton, this.redoButton, spacer, this.revertButton, this.applyButton);
@@ -630,7 +658,7 @@ class DiscBuilderView {
         this.undoButton.disabled = !model.canUndo;
         this.redoButton.disabled = !model.canRedo;
         this.revertButton.disabled = !model.dirty;
-        this.applyButton.disabled = !model.dirty;
+        this.applyButton.disabled = !model.dirty || this.controller.applying;
     }
 
     _onModel(reason) {
