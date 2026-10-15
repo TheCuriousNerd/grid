@@ -24,6 +24,9 @@ export default {
         this.grid = grid;
         console.log('core.input loading...');
         this.controller = new InputController();
+        const settings = await grid.modules.get('core.storage')?.api?.getUserSettings?.();
+        const directionalMovement = settings?.directionalMovement === true;
+        this.controller.setDirectionalMovement(directionalMovement);
 
         // Apply a user-customized layout saved from the Cyberdeck keybind editor.
         const layout = readSavedLayout(grid.modules.get('core.storage')?.api?.get?.('keybindings', null));
@@ -39,6 +42,10 @@ export default {
         if (previous) {
             this.controller.restoreState(previous);
         }
+        this.controller.setDirectionalMovement(directionalMovement);
+        grid.modules.on('settings:changed', ({ key, value }) => {
+            if (key === 'directionalMovement') this.controller.setDirectionalMovement(value === true);
+        });
 
         // Browser gamepads and module-provided hardware adapters meet here.
         // Mappings are profile-local; live registrations and their listeners

@@ -1,20 +1,22 @@
+import { normalizeAvatarLimits, readAvatarLimits } from '../../../../shared/avatar-limits.js';
 import * as THREE from 'three';
-import { MAX_AVATAR_BYTES, normalizeAvatarModel } from '../../../../shared/avatar-model.js';
+import { normalizeAvatarModel } from '../../../../shared/avatar-model.js';
 import { hasModelAssetRuntime, updateModelAssetRuntime } from '../assets/ModelAssetLoader.js';
 import { VRM_AVATAR_CLIPS } from '../assets/VRMAvatarAnimations.js';
 
 // Player avatars are deliberately narrower than arbitrary world models. A
 // self-contained, uncompressed GLB prevents external requests and bounds the
 // expensive decode work before the loader creates CPU/GPU resources.
-export async function validateAvatarBlob(blob) {
+export async function validateAvatarBlob(blob, limits = null) {
+    limits = normalizeAvatarLimits(limits);
     if (!blob || blob.size < 20) throw new Error('Expected a binary VRM file');
-    if (blob.size > MAX_AVATAR_BYTES) throw new Error('VRM must be at most 32 MiB');
+    if (blob.size > limits.bytes) throw new Error(`VRM exceeds your ${limits.bytes / (1024 * 1024)} MiB avatar limit`);
     const bytes = await blob.arrayBuffer();
     const view = new DataView(bytes);
     if (view.getUint32(0, true) !== 0x46546c67 || view.getUint32(4, true) !== 2
         || view.getUint32(8, true) !== bytes.byteLength) throw new Error('Expected a binary VRM file');
     const jsonLength = view.getUint32(12, true);
-    if (view.getUint32(16, true) !== 0x4e4f534a || jsonLength > 2 * 1024 * 1024
+    if (view.getUint32(16, true) !== 0x4e4f534a || jsonLength > 2 * 1024 * 1024 * Math.max(1, limits.rigScale)
         || 20 + jsonLength + 8 > bytes.byteLength) throw new Error('Invalid VRM manifest');
     const doc = JSON.parse(new TextDecoder().decode(new Uint8Array(bytes, 20, jsonLength)));
     const binStart = 20 + jsonLength;
@@ -29,7 +31,7 @@ export async function validateAvatarBlob(blob) {
     if (!Array.isArray(doc.buffers) || doc.buffers.length !== 1 || doc.buffers[0].uri
         || doc.buffers[0].byteLength > binLength) throw new Error('Avatar buffers must be embedded');
     for (const [key, cap] of [['nodes', 512], ['meshes', 128], ['materials', 64], ['textures', 64], ['images', 64], ['accessors', 2048], ['bufferViews', 2048], ['animations', 16]]) {
-        if (doc[key] && (!Array.isArray(doc[key]) || doc[key].length > cap)) throw new Error(`Avatar exceeds ${key} budget`);
+        if (doc[key] && (!Array.isArray(doc[key]) || doc[key].length > cap * limits.rigScale)) throw new Error(`Avatar exceeds ${key} budget`);
     }
     let primitives = 0, targets = 0;
     const inspect = value => {
@@ -43,8 +45,8 @@ export async function validateAvatarBlob(blob) {
         primitives += mesh.primitives?.length || 0;
         for (const primitive of mesh.primitives || []) targets += primitive.targets?.length || 0;
     }
-    if (primitives > 128 || targets > 512 || (doc.skins?.length || 0) > 32) throw new Error('Avatar exceeds rig budget');
-    for (const skin of doc.skins || []) if ((skin.joints?.length || 0) > 256) throw new Error('Avatar exceeds joint budget');
+    if (primitives > 128 * limits.rigScale || targets > 512 * limits.rigScale || (doc.skins?.length || 0) > 32 * limits.rigScale) throw new Error('Avatar exceeds rig budget');
+    for (const skin of doc.skins || []) if ((skin.joints?.length || 0) > 256 * limits.rigScale) throw new Error('Avatar exceeds joint budget');
     const parents = new Set();
     const walk = (index, ancestors = new Set()) => {
         if (!Number.isInteger(index) || !doc.nodes?.[index] || ancestors.has(index) || ancestors.size > 64) throw new Error('Invalid avatar hierarchy');
@@ -63,7 +65,7 @@ export async function validateAvatarBlob(blob) {
         if (!Number.isSafeInteger(accessor.count) || accessor.count < 0 || accessor.sparse) throw new Error('Unsupported avatar accessor');
         elements += accessor.count;
     }
-    if (elements > 2_000_000) throw new Error('Avatar exceeds geometry budget');
+    if (elements > limits.elements) throw new Error('Avatar exceeds geometry budget');
     for (const buffer of doc.bufferViews || []) {
         if (buffer.buffer !== 0 || !Number.isSafeInteger(buffer.byteLength) || buffer.byteLength < 0
             || !Number.isSafeInteger(buffer.byteOffset || 0) || (buffer.byteOffset || 0) < 0
@@ -90,21 +92,23 @@ export async function validateAvatarBlob(blob) {
             }
         }
         pixels += width * height;
-        if (!width || !height || width > 4096 || height > 4096 || pixels > 64 * 1024 * 1024) throw new Error('Avatar exceeds texture budget');
+        if (!width || !height || width > limits.textureDimension || height > limits.textureDimension || pixels > limits.texturePixels) throw new Error('Avatar exceeds texture budget');
     }
     return doc;
 }
 
-export async function acquireAvatarModel(grid, value, blob = null) {
+export async function acquireAvatarModel(grid, value, blob = null, { own = false } = {}) {
     const selection = normalizeAvatarModel(value);
     if (selection.kind !== 'vrm') throw new Error('Select a VRM avatar');
+    const limits = await readAvatarLimits(grid, own);
+    if (selection.size > limits.bytes) throw new Error(`VRM exceeds your ${limits.bytes / (1024 * 1024)} MiB avatar limit`);
     blob ||= await grid.modules.get('core.files')?.api?.ensureBlob?.(null, selection);
     if (!blob) throw new Error('Avatar bytes unavailable; import it or share the file in this space');
     if (blob.size !== selection.size) throw new Error('Avatar size mismatch');
     const digest = await crypto.subtle.digest('SHA-256', await blob.arrayBuffer());
     const hash = [...new Uint8Array(digest)].map(byte => byte.toString(16).padStart(2, '0')).join('');
     if (hash !== selection.hash) throw new Error('Avatar hash mismatch');
-    await validateAvatarBlob(blob);
+    await validateAvatarBlob(blob, limits);
     const lease = await grid.modules.get('core.assets')?.api?.acquireModelAsset?.(
         `avatar:${selection.hash}`, blob, { name: 'avatar.vrm', mimeType: 'model/vrm' });
     if (!lease?.model || !hasModelAssetRuntime(lease.model)) {
@@ -188,4 +192,17 @@ export async function acquireAvatarModel(grid, value, blob = null) {
             }
         };
     } catch (error) { lease.release(); throw error; }
+}
+
+// Keep import validation strict; only presence rendering tries the alternate.
+export async function acquireAvatarModelWithFallback(grid, value, options = {}) {
+    const selection = normalizeAvatarModel(value);
+    try {
+        return await acquireAvatarModel(grid, selection, null, options);
+    } catch (error) {
+        if (selection.kind !== 'vrm' || !selection.fallback) throw error;
+        return acquireAvatarModel(grid, {
+            ...selection.fallback, height: selection.height, animate: selection.animate
+        }, null, options);
+    }
 }

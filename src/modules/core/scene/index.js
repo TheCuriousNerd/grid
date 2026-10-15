@@ -295,7 +295,7 @@ export function getFirstPersonCameraHeight(_walkMode = false, scene = null) {
  * Find the nearest ordinary entity surface, falling back to interactive
  * selection chrome only when the cursor did not hit an entity itself.
  */
-export function intersectEntityPickupTarget(raycaster, scene, sort = hits => hits) {
+export function intersectEntityPickupTarget(raycaster, scene, sort = hits => hits, { selection = true } = {}) {
     const clickableObjects = [];
     const selectionOutlines = [];
     scene?.traverseVisible?.((object) => {
@@ -309,7 +309,7 @@ export function intersectEntityPickupTarget(raycaster, scene, sort = hits => hit
 
     const entityHit = sort(raycaster.intersectObjects(clickableObjects, false))[0];
     if (entityHit) return entityHit;
-    return sort(raycaster.intersectObjects(selectionOutlines, false))[0] || null;
+    return selection ? sort(raycaster.intersectObjects(selectionOutlines, false))[0] || null : null;
 }
 
 export const DEFAULT_SCENE_BACKGROUND_COLOR = '#111111';
@@ -1888,7 +1888,8 @@ export default {
             ? new THREE.Euler().setFromQuaternion(spatialQuaternion, 'YXZ').y
             : 0;
         // The third-person quaternion owns camera orbit, not body facing.
-        // Facing follows planar travel and, by default, right camera drags.
+        // Directional movement faces travel; MMO movement retains body facing
+        // for strafing. Right camera drags turn it when avatar turning is on.
         // Other stationary orbit changes retain the body's facing.
         this.spatialPlayerYaw = Number.isFinite(previousState?.spatialPlayerYaw)
             ? previousState.spatialPlayerYaw : spatialYaw;
@@ -1969,6 +1970,7 @@ export default {
         this._freeLookRequested = false;
         this.freeLookDelta = { x: 0, y: 0 };
         this.doubleClickMouseLook = initialUserSettings?.doubleClickMouseLook !== false;
+        this.directionalMovement = initialUserSettings?.directionalMovement === true;
         this.disableRightDragVrmTurning = initialUserSettings?.disableRightDragVrmTurning !== false;
         this.disableRightDragDiscTurning = initialUserSettings?.disableRightDragDiscTurning === true;
         this.showTargetingReticle = initialUserSettings?.showTargetingReticle !== false;
@@ -1976,6 +1978,7 @@ export default {
             initialUserSettings?.showThirdPersonTargetingReticle !== false;
         grid.modules.on('settings:changed', ({ key, value }) => {
             if (key === 'doubleClickMouseLook') this.doubleClickMouseLook = value !== false;
+            if (key === 'directionalMovement') this.directionalMovement = value === true;
             if (key === 'disableRightDragVrmTurning') this.disableRightDragVrmTurning = value !== false;
             if (key === 'disableRightDragDiscTurning') this.disableRightDragDiscTurning = value === true;
             if (key === 'showTargetingReticle') {
@@ -4363,9 +4366,42 @@ export default {
         const keys = input.getKeys();
         const { sprint, rotateLeft, rotateRight, lookUp, lookDown } = keys;
 
+        // Resolve camera steering before movement so this frame uses its
+        // current heading. The whole right-drag gesture owns facing, including
+        // frames with no mouse delta; movement must not take it back between samples.
+        const mouseDelta = input.getMouseDelta();
+        const turningDisabled = this.avatarCameraKey?.startsWith('vrm:')
+            ? this.disableRightDragVrmTurning !== false : this.disableRightDragDiscTurning === true;
+        const rightCameraSteering = this.rightDown?.moved === true && !turningDisabled
+            && this.grid.modules.get?.('core.ui')?.api?.isRightDragCameraEnabled?.() !== false;
+        if (this.leftCameraDelta) {
+            mouseDelta.x += this.leftCameraDelta.x;
+            mouseDelta.y += this.leftCameraDelta.y;
+            this.leftCameraDelta.x = this.leftCameraDelta.y = 0;
+        }
+        if (mouseDelta.x !== 0 || mouseDelta.y !== 0) {
+            const yaw = -mouseDelta.x * this.lookSpeed;
+            const pitch = -mouseDelta.y * this.lookSpeed;
+            if (!this._rotateThirdPersonOrbitOnWorldY?.(yaw)) {
+                this.camera.rotateOnWorldAxis(new THREE.Vector3(0, 1, 0), yaw);
+            }
+            if (!this._rotateThirdPersonOrbitOnLocalX?.(pitch)) {
+                this._rotateFirstPersonPitch(pitch);
+            }
+        }
+
+        if (rightCameraSteering) {
+            const facing = this.cameraMode === 'third' ? this.thirdPersonPlayerQuaternion : this.camera.quaternion;
+            this.spatialPlayerYaw = new THREE.Euler().setFromQuaternion(facing, 'YXZ').y;
+        }
+
         // Get camera directions
         const direction = new THREE.Vector3();
         this.camera.getWorldDirection(direction);
+        if (this.directionalMovement === false || rightCameraSteering) {
+            const yaw = this.spatialPlayerYaw ?? 0;
+            direction.set(-Math.sin(yaw), 0, -Math.cos(yaw));
+        }
         direction.y = 0;
         direction.normalize();
 
@@ -4436,18 +4472,20 @@ export default {
 
         const movedX = movementPosition.x - previousX;
         const movedZ = movementPosition.z - previousZ;
-        if (movedX * movedX + movedZ * movedZ > 1e-12) {
+        if (!rightCameraSteering && this.directionalMovement !== false && movedX * movedX + movedZ * movedZ > 1e-12) {
             this.spatialPlayerYaw = flatlandYawFromMotion(movedX, movedZ, this.spatialPlayerYaw);
         }
 
-        if (rotateLeft) {
+        if (rotateLeft && !rightCameraSteering) {
             const angle = this.rotateSpeed * deltaTime;
+            this.spatialPlayerYaw += angle;
             if (!this._rotateThirdPersonOrbitOnWorldY?.(angle)) {
                 this.camera.rotateOnWorldAxis(new THREE.Vector3(0, 1, 0), angle);
             }
         }
-        if (rotateRight) {
+        if (rotateRight && !rightCameraSteering) {
             const angle = -this.rotateSpeed * deltaTime;
+            this.spatialPlayerYaw += angle;
             if (!this._rotateThirdPersonOrbitOnWorldY?.(angle)) {
                 this.camera.rotateOnWorldAxis(new THREE.Vector3(0, 1, 0), angle);
             }
@@ -4462,33 +4500,6 @@ export default {
             const angle = pitchInput * this.rotateSpeed * deltaTime;
             if (!this._rotateThirdPersonOrbitOnLocalX?.(angle)) {
                 this._rotateFirstPersonPitch(angle);
-            }
-        }
-
-        // Mouse Look
-        const mouseDelta = input.getMouseDelta();
-        const turningDisabled = this.avatarCameraKey?.startsWith('vrm:')
-            ? this.disableRightDragVrmTurning !== false : this.disableRightDragDiscTurning === true;
-        const turnCharacter = this.rightDown?.moved === true && !turningDisabled
-            && (mouseDelta.x !== 0 || mouseDelta.y !== 0)
-            && this.grid.modules.get?.('core.ui')?.api?.isRightDragCameraEnabled?.() !== false;
-        if (this.leftCameraDelta) {
-            mouseDelta.x += this.leftCameraDelta.x;
-            mouseDelta.y += this.leftCameraDelta.y;
-            this.leftCameraDelta.x = this.leftCameraDelta.y = 0;
-        }
-        if (mouseDelta.x !== 0 || mouseDelta.y !== 0) {
-            const yaw = -mouseDelta.x * this.lookSpeed;
-            const pitch = -mouseDelta.y * this.lookSpeed;
-            if (!this._rotateThirdPersonOrbitOnWorldY?.(yaw)) {
-                this.camera.rotateOnWorldAxis(new THREE.Vector3(0, 1, 0), yaw);
-            }
-            if (!this._rotateThirdPersonOrbitOnLocalX?.(pitch)) {
-                this._rotateFirstPersonPitch(pitch);
-            }
-            if (turnCharacter) {
-                const facing = this.cameraMode === 'third' ? this.thirdPersonPlayerQuaternion : this.camera.quaternion;
-                this.spatialPlayerYaw = new THREE.Euler().setFromQuaternion(facing, 'YXZ').y;
             }
         }
 
@@ -4733,7 +4744,7 @@ export default {
         const screenY = this.freeLookActive ? window.innerHeight / 2 : event.clientY;
 
         const hit = intersectEntityPickupTarget(this.raycaster, this.scene,
-            hits => this._sortFlatlandIntersections(hits));
+            hits => this._sortFlatlandIntersections(hits), { selection: !event.shiftKey });
         if (hit) {
             this.grid.modules.emit('entity:mousedown', {
                 entityId: hit.object.userData.entityId
@@ -4973,27 +4984,17 @@ export default {
             this._getInteractionCamera()
         );
 
-        // Get all clickable objects in the scene (skip hidden layers)
-        const clickableObjects = [];
-        this.scene.traverseVisible((object) => {
-            // Only check meshes that have an entity reference
-            if (object.isMesh && object.userData.entityId) {
-                clickableObjects.push(object);
-            }
-        });
-
-        // Find intersections
-        const intersects = this._sortFlatlandIntersections(this.raycaster.intersectObjects(clickableObjects, false));
-
-        if (intersects.length > 0) {
-            const clickedObject = intersects[0].object;
-            const entityId = clickedObject.userData.entityId;
+        const hit = intersectEntityPickupTarget(this.raycaster, this.scene,
+            hits => this._sortFlatlandIntersections(hits));
+        if (hit) {
+            const clickedObject = hit.object;
+            const entityId = clickedObject.userData.entityId || clickedObject.userData.selectionEntityId;
 
             // Emit right-click event for other modules to handle
             this.grid.modules.emit('entity:rightclicked', {
                 entityId,
                 object: clickedObject,
-                point: intersects[0].point,
+                point: hit.point,
                 screenX: event.clientX,
                 screenY: event.clientY
             });

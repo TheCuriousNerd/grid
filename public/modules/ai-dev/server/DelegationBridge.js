@@ -5,6 +5,7 @@ import crypto from 'node:crypto';
 import { EventEmitter } from 'node:events';
 
 const MAX_BYTES = 256 * 1024;
+const RELOAD_TTL = 120_000;
 const text = (value, max = 4000) => typeof value === 'string' ? value.slice(0, max) : null;
 
 // Native, local capability endpoint. Only the stdio MCP companion reads its
@@ -32,11 +33,46 @@ export class DelegationBridge extends EventEmitter {
     }
 
     assertActive() {
-        if (this.closed || this.host.closed || this.controllerSocket.readyState !== 1 ||
+        if (this.closed || this.host.closed || this.controllerSocket?.readyState !== 1 ||
             this.controllerSocket.aiSession !== this.session ||
             !this.session.sockets.has(this.controllerSocket)) {
             throw new Error('Grid delegation is disconnected. Enable it again in the owning AI Dev window.');
         }
+    }
+
+    prepareReload() {
+        this.assertActive();
+        clearTimeout(this.reloadTimer);
+        this.reloadHandoff = { token: crypto.randomBytes(32).toString('hex'), expiresAt: Date.now() + RELOAD_TTL };
+        this.reloadTimer = setTimeout(() => {
+            this.reloadHandoff = null;
+            if (!this.controllerSocket) this.host._revokeDelegation(this.session);
+        }, RELOAD_TTL);
+        this.reloadTimer.unref?.();
+        return { ...this.reloadHandoff };
+    }
+
+    detachForReload(ws) {
+        if (this.closed || this.controllerSocket !== ws || !this.reloadHandoff
+            || this.reloadHandoff.expiresAt <= Date.now()) return false;
+        this.controllerSocket = null;
+        this._cancelWork();
+        return true;
+    }
+
+    resumeReload(ws, token) {
+        const expected = this.reloadHandoff;
+        if (this.closed || this.host.closed || !expected || expected.expiresAt <= Date.now()
+            || this.controllerSocket || ws.readyState !== 1 || ws.aiSession !== this.session
+            || !this.session.sockets.has(ws) || typeof token !== 'string' || !/^[a-f0-9]{64}$/.test(token)
+            || token.length !== expected.token.length
+            || !crypto.timingSafeEqual(Buffer.from(token), Buffer.from(expected.token))) {
+            throw new Error('Grid reload connection handoff is invalid or expired');
+        }
+        clearTimeout(this.reloadTimer);
+        this.reloadHandoff = null; // One use; the native MCP endpoint stays the same.
+        this.controllerSocket = ws;
+        return this.publicStatus();
     }
 
     async start() {
@@ -81,8 +117,8 @@ export class DelegationBridge extends EventEmitter {
             ? (value) => `'${value.replaceAll("'", "''")}'` : quote;
         return {
             setupShell: platform === 'win32' ? 'PowerShell' : 'a POSIX shell',
-            enabled: !this.closed,
-            coreImagesEnabled: !this.closed && this.coreImagesEnabled,
+            enabled: !this.closed && !!this.controllerSocket,
+            coreImagesEnabled: !this.closed && !!this.controllerSocket && this.coreImagesEnabled,
             connectionId: this.connectionId,
             connectionFile: this.closed ? null : this.file,
             setupCommand: this.closed ? null :
@@ -387,12 +423,9 @@ export class DelegationBridge extends EventEmitter {
         return { resolved: true };
     }
 
-    close() {
-        if (this.closed) return;
-        this.closed = true; // Revoke synchronously before any asynchronous stop.
+    _cancelWork() {
         for (const pending of this.inspections.values()) pending.finish(new Error('Grid delegation disconnected'));
         this.emit('progress');
-        try { fs.unlinkSync(this.file); } catch { /* already removed */ }
         for (const id of this.session.threads) {
             const thread = this.host.threads.get(id);
             if (thread?.delegation !== this) continue;
@@ -400,6 +433,15 @@ export class DelegationBridge extends EventEmitter {
             this.host._clearThreadSpaceTools(id, 'Codex delegation was disconnected');
             if (thread.activeTurnId) void this.host._interruptTurn(this.session, { threadId: id }).catch(() => {});
         }
+    }
+
+    close() {
+        if (this.closed) return;
+        this.closed = true; // Revoke synchronously before any asynchronous stop.
+        clearTimeout(this.reloadTimer);
+        this.reloadHandoff = null;
+        this._cancelWork();
+        try { fs.unlinkSync(this.file); } catch { /* already removed */ }
         this.server.close();
         this.server.closeAllConnections();
     }

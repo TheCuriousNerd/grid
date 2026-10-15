@@ -50,7 +50,7 @@ export class ProfileGate {
         // stops following the selected profile's saved preference.
         const launched = this.manager?.getPendingDiscoverable?.() ?? null;
         if (launched !== null) this._setDiscoverable(launched, { touched: true });
-        this._syncMobileAccess();
+
         if (action === 'create') this._renderCreate();
         else if (!this.manager.getProfiles().length && this.manager.getLegacyProfile()) this._renderLegacy();
         else if (!this.manager.getProfiles().length) this._renderCreate({ firstRun: true });
@@ -102,7 +102,7 @@ export class ProfileGate {
         const note = this.document.createElement('div');
         note.className = 'profile-switch-note';
         this.switchNote = note;
-        switches.append(this._buildMobileSwitch(), this._buildDiscoverSwitch(), note);
+        switches.append(this._buildDiscoverSwitch(), note);
         header.append(brand, switches);
         shell.appendChild(header);
         this.panel = this.document.createElement('div');
@@ -115,113 +115,6 @@ export class ProfileGate {
         this.root.appendChild(shell);
         this.document.body.appendChild(this.root);
         this._injectStyles();
-    }
-
-    // Machine-wide Mobile access: while Grid runs, phones and other devices on
-    // the user's own network or tailnet may open it. Shared by every profile,
-    // stored with the backend, and enforced by the server's own guards — the
-    // switch here only reads and writes that one setting.
-    _buildMobileSwitch() {
-        const row = this.document.createElement('div');
-        row.className = 'profile-discover profile-mobile';
-        row.title = 'Let phones and other devices on your own network or tailnet open '
-            + 'this Grid while it runs — over HTTPS, for example through Tailscale Serve. '
-            + 'One setting for this whole machine, shared by every profile. '
-            + 'Turn it on only on networks you trust.';
-        // Hidden until the backend confirms it supports the setting.
-        row.style.display = 'none';
-
-        const label = this.document.createElement('span');
-        label.className = 'profile-discover-label';
-        label.textContent = 'Mobile access';
-
-        const port = this.document.createElement('span');
-        port.className = 'profile-mobile-port';
-        port.style.display = 'none';
-
-        const button = this.document.createElement('button');
-        button.type = 'button';
-        button.setAttribute('role', 'switch');
-        const knob = this.document.createElement('span');
-        knob.className = 'profile-discover-knob';
-        button.appendChild(knob);
-        button.onclick = () => this._setMobileAccess(this._mobileAccess !== true);
-
-        row.append(label, port, button);
-        this.mobileRow = row;
-        this.mobileSwitch = button;
-        this.mobilePort = port;
-        this._paintMobileSwitch();
-        return row;
-    }
-
-    _syncMobileAccess() {
-        const read = this.manager?.readMobileAccessInfo
-            ? Promise.resolve(this.manager.readMobileAccessInfo())
-            : Promise.resolve(this.manager?.readMobileAccess?.());
-        return read
-            .catch(() => null)
-            .then((state) => {
-                if (state === null || state === undefined || !this.mobileRow) return;
-                if (typeof state === 'object') {
-                    this._mobileAccess = state.mobileAccess === true;
-                    this._mobileAccessPort = Number.isInteger(state.localHttps?.port)
-                        ? state.localHttps.port
-                        : null;
-                } else {
-                    this._mobileAccess = state === true;
-                    this._mobileAccessPort = null;
-                }
-                this.mobileRow.style.display = '';
-                this._paintMobileSwitch();
-            });
-    }
-
-    async _setMobileAccess(value) {
-        if (this._mobileBusy || !this.mobileSwitch) return;
-        this._mobileBusy = true;
-        this.mobileSwitch.disabled = true;
-        this._setSwitchNote('');
-        try {
-            this._mobileAccess = await this.manager.setMobileAccess(value === true);
-            this._setSwitchNote(this._mobileAccess
-                ? 'Mobile access is on for this machine while Grid runs.'
-                : '');
-        } catch (error) {
-            // The server refuses remote writers; only the host machine's own
-            // renderer may flip its switch.
-            this._setSwitchNote(error?.message || 'Mobile access could not be changed');
-        } finally {
-            this._mobileBusy = false;
-            if (this.mobileSwitch) {
-                this.mobileSwitch.disabled = false;
-                this._paintMobileSwitch();
-            }
-        }
-    }
-
-    _paintMobileSwitch() {
-        const button = this.mobileSwitch;
-        if (!button) return;
-        const on = this._mobileAccess === true;
-        const httpsPort = Number.isInteger(this._mobileAccessPort)
-            ? this._mobileAccessPort
-            : null;
-        button.className = `profile-discover-switch${on ? ' on' : ''}`;
-        button.setAttribute('aria-checked', on ? 'true' : 'false');
-        button.setAttribute('aria-label', on
-            ? `Mobile access is on${httpsPort ? ` at HTTPS port ${httpsPort}` : ''}: devices on your network or tailnet can open this Grid. Turn off to make it loopback-only.`
-            : 'Mobile access off: only this machine can open Grid. Turn on to allow your own devices.');
-        if (this.mobilePort) {
-            this.mobilePort.textContent = on && httpsPort
-                ? `HTTPS ${httpsPort}`
-                : '';
-            this.mobilePort.style.display = this.mobilePort.textContent ? '' : 'none';
-        }
-    }
-
-    _setSwitchNote(message) {
-        if (this.switchNote) this.switchNote.textContent = String(message || '');
     }
 
     // A remote page reached over plain HTTP: the whole profile system is
@@ -408,12 +301,15 @@ export class ProfileGate {
 
     _renderPicker(message = '') {
         this._resetPanel();
-        this._heading('Choose a profile', 'Unlock a local identity, or enter as a guest without a password.');
+        const guestsAllowed = this.manager.guestProfilesAllowed !== false;
+        this._heading('Choose a profile', guestsAllowed
+            ? 'Unlock a local identity, or enter as a guest without a password.'
+            : 'Unlock a local identity. Guest profiles are disabled by the server administrator.');
         this._renderNotice();
         this._syncDiscoverTarget({ profileId: this.manager?.getLastUsedProfileId?.() || null });
         const status = this._status(message, message ? 'success' : 'error');
 
-        const profiles = [...this.manager.getProfiles()].sort((a, b) =>
+        const profiles = [...this.manager.getProfiles()].filter(profile => guestsAllowed || !profile.guest).sort((a, b) =>
             (b.lastUsed || 0) - (a.lastUsed || 0));
         const list = this.document.createElement('div');
         list.className = 'profile-list';
@@ -480,7 +376,7 @@ export class ProfileGate {
         actions.className = 'profile-actions';
         const create = this._button('Make New Profile', 'primary');
         create.onclick = () => this._renderCreate();
-        const guest = profiles.some((profile) => profile.guest)
+        const guest = !guestsAllowed || profiles.some((profile) => profile.guest)
             ? null
             : this._button('Continue as Guest', 'secondary');
         if (guest) {
@@ -585,10 +481,12 @@ export class ProfileGate {
             this._finish(session);
         });
         guestAction.append(separator, guest);
-        this.panel.append(guestStatus, guestAction);
+        if (this.manager.guestProfilesAllowed !== false) this.panel.append(guestStatus, guestAction);
         const note = this.document.createElement('p');
         note.className = 'profile-note';
-        note.textContent = 'Guests reopen without a password and can be upgraded later from the Cyberdeck. Grid cannot reset a forgotten profile password.';
+        note.textContent = this.manager.guestProfilesAllowed === false
+            ? 'Guest profiles are disabled by the server administrator. Grid cannot reset a forgotten profile password.'
+            : 'Guests reopen without a password and can be upgraded later from the Cyberdeck. Grid cannot reset a forgotten profile password.';
         this.panel.appendChild(note);
         queueMicrotask(() => name.input.focus());
     }

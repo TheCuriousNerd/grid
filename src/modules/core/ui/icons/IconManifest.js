@@ -14,6 +14,7 @@ export const GRID_ICON_SOURCES = Object.freeze({
     arrowRight: 'arrow-right',
     arrowUp: 'arrow-up',
     avatar: 'user-circle',
+    identityDisc: 'disc',
     backpack: 'backpack',
     ban: 'ban',
     book: 'book-2',
@@ -206,7 +207,7 @@ export const GRID_ICON_GROUPS = Object.freeze([
         title: 'People & access',
         description: 'Identity, presence, and who is allowed to do what.',
         names: [
-            'profile', 'avatar', 'users', 'userAdd', 'userRemove', 'messages',
+            'profile', 'avatar', 'identityDisc', 'users', 'userAdd', 'userRemove', 'messages',
             'admin', 'permission', 'permissionOwner', 'permissionViewer', 'shieldCheck',
             'key', 'lock', 'lockOpen', 'ban', 'visibility', 'visibilityOff'
         ]

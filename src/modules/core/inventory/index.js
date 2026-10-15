@@ -175,6 +175,8 @@ export default {
             const current = users()?.getCurrentUser?.()?.avatarModel;
             if (current?.kind === 'vrm' && current.hash === hash) {
                 await users()?.updateProfile?.({ avatarModel: { ...current, kind: 'disc' } });
+            } else if (current?.fallback?.hash === hash) {
+                await users()?.updateProfile?.({ avatarModel: { ...current, fallback: null } });
             }
             return true;
         },

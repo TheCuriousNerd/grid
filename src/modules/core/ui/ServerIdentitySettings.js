@@ -33,8 +33,13 @@ export class ServerIdentitySettings {
         container.appendChild(root);
         this._root = root;
         this._renderLoading();
+        const changed = ({ source } = {}) => { if (source !== this) void this.refresh(); };
+        this.grid.modules.on?.('server-administration:changed', changed);
         void this.refresh();
-        return () => { this.container = null; this._root = null; };
+        return () => {
+            this.grid.modules.off?.('server-administration:changed', changed);
+            this.container = null; this._root = null;
+        };
     }
 
     _renderLoading() {
@@ -109,6 +114,7 @@ export class ServerIdentitySettings {
             if (!preserveStatus) {
                 this._setStatus('', null);
                 await this.refresh();
+                this.grid.modules.emit?.('server-administration:changed', { source: this });
             }
         } catch (error) {
             const message = error?.message || 'That did not work.';
@@ -192,7 +198,75 @@ export class ServerIdentitySettings {
         this._root.appendChild(status);
 
         this._root.appendChild(this._renderOwnershipActions({ owner, myKey, ownedByMe, isGuest }));
+        this._root.appendChild(this._renderAdministration({ owner, myKey, ownedByMe, isGuest }));
         this._root.appendChild(this._renderPublicMesh());
+    }
+
+    _renderAdministration({ owner, myKey, ownedByMe, isGuest }) {
+        const section = document.createElement('section'); section.className = 'gsi-section';
+        const heading = document.createElement('h3'); heading.textContent = 'Server administration'; section.append(heading);
+        const state = this.state.administration;
+        const isAdmin = ownedByMe || state?.admins?.includes(myKey);
+        const canManage = !!isAdmin && !isGuest && state?.canManage !== false;
+        const note = document.createElement('p'); note.className = 'gsi-note';
+        note.textContent = !owner ? 'Claim this server with a full profile to manage guest profiles, mobile access, and local accounts.'
+            : !canManage ? 'Only the server owner and appointed administrators on this machine can manage these settings.'
+            : ownedByMe ? 'You are the server owner. You can appoint administrators and manage local profiles.'
+            : 'You are an administrator. You can manage guest profiles, mobile access, and regular local profiles. Only the owner can change administrator roles.';
+        section.append(note);
+        const label = document.createElement('label'); label.className = 'gsi-toggle';
+        const toggle = document.createElement('input'); toggle.type = 'checkbox';
+        toggle.setAttribute('aria-label', 'Allow mobile access'); toggle.checked = state?.mobileAccess === true;
+        toggle.disabled = !canManage || !state;
+        const text = document.createElement('span'); text.textContent = 'Allow mobile access'; label.append(toggle, text); section.append(label);
+        const mobileNote = document.createElement('p'); mobileNote.className = 'gsi-note';
+        mobileNote.textContent = 'Let phones and other devices on your local network or tailnet open this Grid. Shared by every profile.'
+            + (state?.mobileAccess && state?.localHttpsPort ? ` HTTPS port ${state.localHttpsPort}.` : '');
+        section.append(mobileNote);
+        toggle.onchange = () => this._run(toggle, () => this.network.setServerMobileAccess(toggle.checked));
+        const guestLabel = document.createElement('label'); guestLabel.className = 'gsi-toggle';
+        const guests = document.createElement('input'); guests.type = 'checkbox';
+        guests.setAttribute('aria-label', 'Allow guest profiles'); guests.checked = state?.guestProfilesAllowed !== false;
+        guests.disabled = !canManage || typeof state?.guestProfilesAllowed !== 'boolean';
+        const guestText = document.createElement('span'); guestText.textContent = 'Allow guest profiles';
+        guestLabel.append(guests, guestText); section.append(guestLabel);
+        const guestNote = document.createElement('p'); guestNote.className = 'gsi-note';
+        guestNote.textContent = 'Allow passwordless guest profiles on this server. Turning this off ends active guest sessions and blocks guest entry and creation. Existing guest data is retained.';
+        section.append(guestNote);
+        guests.onchange = () => this._run(guests, () => this.network.setServerGuestProfilesAllowed(guests.checked));
+        if (!canManage) return section;
+        const profiles = document.createElement('div'); section.append(profiles);
+        profiles.textContent = 'Reading local profiles…';
+        void this.network.listServerProfiles().then(result => {
+            if (!this._root?.contains(section)) return;
+            profiles.innerHTML = '';
+            for (const profile of result.profiles || []) {
+                const row = document.createElement('div'); row.className = 'gsi-section';
+                row.append(this._row(profile.name, `${profile.role} · ${profile.status} · ${profile.id}`));
+                const protectedProfile = profile.role === 'owner' || profile.publicKey === myKey
+                    || (!ownedByMe && profile.role === 'admin');
+                if (!protectedProfile) {
+                    const actions = document.createElement('div'); actions.className = 'gsi-actions';
+                    const run = async (action, confirmName = null) => {
+                        const result = await this.network.administerServerProfile({ profileId: profile.id,
+                            publicKey: profile.publicKey, action, confirmName });
+                        if (result.cleanupFailures) throw new Error('Profile deleted; some orphaned files could not be removed.');
+                    };
+                    actions.append(this._button(profile.status === 'disabled' ? 'Enable profile' : 'Disable profile', {
+                        onClick: () => run(profile.status === 'disabled' ? 'enable' : 'disable') }));
+                    if (ownedByMe && !profile.guest) actions.append(this._button(profile.role === 'admin' ? 'Remove admin role' : 'Make administrator', {
+                        onClick: () => run(profile.role === 'admin' ? 'revoke-admin' : 'grant-admin') }));
+                    actions.append(this._button('Delete profile and data…', { danger: true, onClick: async () => {
+                        const typed = globalThis.prompt?.(`Permanently delete ${profile.name} (${profile.id}) and its profile documents? Shared blobs and shared legacy documents are retained. Type the profile name exactly to confirm:`);
+                        if (typed !== profile.name) return;
+                        await run('delete', typed);
+                    } }));
+                    row.append(actions);
+                }
+                profiles.append(row);
+            }
+        }).catch(error => { if (this._root?.contains(section)) profiles.textContent = error.message; });
+        return section;
     }
 
     _renderOwnershipActions({ owner, myKey, ownedByMe, isGuest }) {
@@ -318,7 +392,7 @@ export class ServerIdentitySettings {
             }
         }));
 
-        actions.appendChild(this._button('Reset server identity…', {
+        if (!owner || ownedByMe) actions.appendChild(this._button('Reset server identity…', {
             danger: true,
             onClick: async () => {
                 const fingerprint = formatFingerprint(this.state.fingerprint);
@@ -336,8 +410,8 @@ export class ServerIdentitySettings {
         const boundary = document.createElement('p');
         boundary.className = 'gsi-note gsi-note-muted';
         boundary.textContent = 'Verified ownership lets friends confirm which server they reached. '
-            + 'It does not grant access to private layers, inventory, files, or administrative '
-            + 'operations — space permissions and signed file capabilities still decide those.';
+            + 'The owner can appoint administrators and manage this server’s local profiles and mobile access. '
+            + 'Space permissions and signed file capabilities still control access to shared world content.';
         section.appendChild(boundary);
         return section;
     }

@@ -28,6 +28,7 @@ import {
     ensureLocalHttpsIdentity
 } from './local-https.js';
 import { ServerIdentityService } from './server-identity.js';
+import { ProfileAdministration, PROFILE_ADMIN_FILE } from './profile-administration.js';
 import { PublicMeshManager } from './public-mesh.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -652,6 +653,7 @@ async function startServerLocked(
     const APP_SETTINGS_FILE = path.join(DATA_DIR, 'app_settings.json');
     const appSettings = {
         mobileAccess: false,
+        guestProfilesAllowed: true,
         githubToken: null,
         // The explicit opt-in for the public mesh listener. Disabled by
         // default; GRID_PUBLIC_P2P* environment variables override it for
@@ -694,11 +696,14 @@ async function startServerLocked(
             restrictAppSettingsFile();
             const raw = JSON.parse(fs.readFileSync(APP_SETTINGS_FILE, 'utf-8'));
             appSettings.mobileAccess = raw?.mobileAccess === true;
+            appSettings.guestProfilesAllowed = raw?.guestProfilesAllowed === undefined
+                ? true : raw.guestProfilesAllowed === true;
             appSettings.githubToken = normalizeGithubToken(raw?.githubToken);
             const publicMeshSettings = normalizePublicMeshSettings(raw?.publicMesh);
             if (publicMeshSettings) appSettings.publicMesh = publicMeshSettings;
         }
     } catch (error) {
+        appSettings.guestProfilesAllowed = false;
         console.warn(`[Grid] Ignoring unreadable app settings: ${error.message}`);
     }
     const mobileAccessEnabled = () => appSettings.mobileAccess === true;
@@ -1040,6 +1045,8 @@ async function startServerLocked(
     let p2pManager = null;
     let serverIdentity = null;
     let serverIdentityError = null;
+    const profileAdministration = new ProfileAdministration(DATA_DIR, () => serverIdentity,
+        { guestProfilesAllowed: () => appSettings.guestProfilesAllowed });
     let publicMesh = null;
     const ensurePublicMesh = async () => {
         if (publicMesh || !serverIdentity || !p2pManager) return publicMesh;
@@ -1297,6 +1304,11 @@ async function startServerLocked(
         }
         return res.json({
             ...serverIdentity.describe(),
+            administration: { mobileAccess: mobileAccessEnabled(),
+                guestProfilesAllowed: appSettings.guestProfilesAllowed,
+                localHttpsPort: localHttpsState.port || null,
+                admins: Object.keys(profileAdministration.state.admins).filter(key => profileAdministration.role(key) === 'admin'),
+                canManage: canManage },
             publicMesh: publicMesh ? publicMesh.status() : null,
             publicMeshSettings,
             publicMeshEnvForced: process.env.GRID_PUBLIC_P2P === 'true',
@@ -1347,18 +1359,59 @@ async function startServerLocked(
         challenge: serverIdentity.issueChallenge(),
         serverPublicKey: serverIdentity.publicKeyHex
     })));
-    app.post('/api/server-identity/claim', identityMutation('Could not claim this server', async (req) => ({
-        record: await serverIdentity.applyClaim(req.body || {})
-    })));
+    app.get('/api/profile-administration/access/:id', (req, res) => {
+        if (!isAuthorizedRendererHttpRequest(req)) return res.status(403).json({ error: 'Local Grid access only' });
+        res.set('Cache-Control', 'no-store');
+        try { res.json(profileAdministration.access(req.params.id)); }
+        catch (error) { res.status(error.status || 500).json({ error: error.message }); }
+    });
+    app.post('/api/profile-administration/list', identityMutation('Could not list profiles', async req => {
+        await profileAdministration.authorize('profiles-list', null, req.body?.requestProof);
+        return { profiles: profileAdministration.list() };
+    }));
+    app.post('/api/profile-administration/guest-access', identityMutation('Could not change guest access', async req => {
+        const body = { guestProfilesAllowed: req.body?.guestProfilesAllowed };
+        if (typeof body.guestProfilesAllowed !== 'boolean') throw Object.assign(new Error('guestProfilesAllowed must be a boolean'), { status: 400 });
+        await profileAdministration.authorize('guest-access', body, req.body?.requestProof);
+        persistAppSettings({ ...appSettings, ...body });
+        if (!body.guestProfilesAllowed) {
+            for (const [socket, client] of clients) {
+                if (!profileAdministration.denied(client.user?.publicKey)) continue;
+                socket.send(JSON.stringify({ type: 'profile-access-denied' }));
+                socket.close(1008, 'Guest profiles disabled by the server administrator');
+            }
+        }
+        return body;
+    }));
+    app.post('/api/profile-administration/update', identityMutation('Could not update the profile', async req => {
+        const body = req.body?.operation;
+        if (!body || typeof body !== 'object') throw Object.assign(new Error('Missing profile operation'), { status: 400 });
+        const actor = await profileAdministration.authorize('profiles-update', body, req.body?.requestProof,
+            { ownerOnly: ['grant-admin', 'revoke-admin'].includes(body.action) });
+        const result = profileAdministration.update(actor, body);
+        if (['disable', 'delete'].includes(body.action)) {
+            for (const [socket, client] of clients) {
+                if (client.user?.publicKey !== body.publicKey) continue;
+                socket.send(JSON.stringify({ type: 'profile-access-denied' }));
+                socket.close(1008, 'Profile disabled by the server administrator');
+            }
+        }
+        return result;
+    }));
+    app.post('/api/server-identity/claim', identityMutation('Could not claim this server', async (req) => {
+        if (profileAdministration.denied(req.body?.claim?.ownerPublicKey)) throw Object.assign(new Error('Enable this profile before claiming the server'), { status: 403 });
+        return { record: await serverIdentity.applyClaim(req.body || {}) };
+    }));
     app.post('/api/server-identity/refresh', identityMutation('Could not refresh the claim', async (req) => ({
         record: await serverIdentity.applyClaim(req.body || {}, { action: 'refresh' })
     })));
     app.post('/api/server-identity/transfer', identityMutation('Could not start the transfer', async (req) => ({
         pendingTransfer: await serverIdentity.beginTransfer(req.body || {})
     })));
-    app.post('/api/server-identity/transfer-accept', identityMutation('Could not accept the transfer', async (req) => ({
-        record: await serverIdentity.acceptTransfer(req.body || {})
-    })));
+    app.post('/api/server-identity/transfer-accept', identityMutation('Could not accept the transfer', async (req) => {
+        if (profileAdministration.denied(req.body?.claim?.ownerPublicKey)) throw Object.assign(new Error('Enable this profile before accepting ownership'), { status: 403 });
+        return { record: await serverIdentity.acceptTransfer(req.body || {}) };
+    }));
     app.post('/api/server-identity/transfer-cancel', identityMutation(
         'Could not cancel the transfer', async (req) => {
             await serverIdentity.cancelTransfer(req.body || {});
@@ -1386,6 +1439,7 @@ async function startServerLocked(
             error.status = 400;
             throw error;
         }
+        if (serverIdentity.ownerPublicKey) await profileAdministration.authorize('reset', { confirm: req.body.confirm }, req.body.requestProof, { ownerOnly: true });
         const result = await serverIdentity.reset();
         publicMesh?.dropAuthenticatedPeers();
         challengeLocalProfiles();
@@ -1575,11 +1629,9 @@ async function startServerLocked(
         }
     });
 
-    // Machine-wide application settings, shared across every profile — today
-    // just the Mobile access switch the profile picker shows. Reading follows
-    // the ordinary renderer rules so a connected phone can display the state;
-    // writing uses the strict host-machine guard above — a remote client must
-    // not be able to widen, or slam shut, its own door.
+    // Machine-wide application settings. Reads follow ordinary renderer guards;
+    // writes remain host-local. Mobile access additionally requires a fresh
+    // signed request from the owner or an appointed administrator.
     app.get('/api/app-settings', (req, res) => {
         if (!isAuthorizedRendererHttpRequest(req)) {
             return res.status(403).json({ error: 'Local Grid access only' });
@@ -1594,6 +1646,7 @@ async function startServerLocked(
             : null;
         return res.json({
             mobileAccess: mobileAccessEnabled(),
+            guestProfilesAllowed: appSettings.guestProfilesAllowed,
             // Presence only — the token itself is never readable over HTTP.
             githubTokenConfigured: githubTokenConfigured(),
             localHttps,
@@ -1633,6 +1686,11 @@ async function startServerLocked(
         const hasPublicMesh = Object.prototype.hasOwnProperty.call(req.body || {}, 'publicMesh');
         if (!hasMobileAccess && !hasGithubToken && !hasPublicMesh) {
             return res.status(400).json({ error: 'Provide mobileAccess, githubToken, and/or publicMesh' });
+        }
+        if (hasMobileAccess) {
+            if (typeof req.body.mobileAccess !== 'boolean') return res.status(400).json({ error: 'mobileAccess must be a boolean' });
+            try { await profileAdministration.authorize('mobile-access', { mobileAccess: req.body.mobileAccess }, req.body.requestProof); }
+            catch (error) { return res.status(error.status || 500).json({ error: error.message }); }
         }
         let nextPublicMesh = null;
         const previousPublicMesh = { ...appSettings.publicMesh };
@@ -1683,7 +1741,7 @@ async function startServerLocked(
             return res.status(500).json({ error: `Could not persist app settings: ${error.message}` });
         }
         if (hasMobileAccess) {
-            console.log(`[Grid] Mobile access ${mobileAccessEnabled() ? 'enabled' : 'disabled'} from the profile picker/API`);
+            console.log(`[Grid] Mobile access ${mobileAccessEnabled() ? 'enabled' : 'disabled'} by a server administrator`);
         }
         if (hasGithubToken) {
             // The value never reaches the log; only the transition does.
@@ -1715,9 +1773,10 @@ async function startServerLocked(
     const RESERVED_STORAGE_FILES = new Set([
         'blob_metadata.json',
         'blob_references.json',
-        'app_settings.json'
+        'app_settings.json',
+        PROFILE_ADMIN_FILE
     ]);
-    const publicStorageName = (value) => {
+    const publicStorageName = (value, { includeBlocked = false } = {}) => {
         if (typeof value !== 'string' || value.length === 0 || value.length > 255) return null;
         const safeName = path.basename(value);
         if (safeName !== value || safeName.startsWith('.')) return null;
@@ -1725,6 +1784,7 @@ async function startServerLocked(
         for (const reserved of RESERVED_STORAGE_FILES) {
             if (normalized === reserved || normalized.startsWith(`${reserved}.`)) return null;
         }
+        if (!includeBlocked && profileAdministration.blockedFile(safeName)) return null;
         return safeName;
     };
 
@@ -1741,6 +1801,7 @@ async function startServerLocked(
         const tempPath = path.join(DATA_DIR, `.${safeName}.${crypto.randomUUID()}.tmp`);
 
         try {
+            profileAdministration.validateGuestWrite(safeName, content);
             const serialized = typeof content === 'object' ? JSON.stringify(content, null, 2) : content;
             fs.writeFileSync(tempPath, serialized, { mode: 0o600 });
             fs.renameSync(tempPath, filePath);
@@ -1749,7 +1810,7 @@ async function startServerLocked(
         } catch (err) {
             try { fs.unlinkSync(tempPath); } catch { /* best effort after failed atomic save */ }
             console.error('Save error:', err);
-            res.status(500).json({ error: err.message });
+            res.status(err.status || 500).json({ error: err.message });
         }
     });
 
@@ -1782,6 +1843,7 @@ async function startServerLocked(
         const filePath = path.join(DATA_DIR, safeName);
 
         try {
+            profileAdministration.validateGuestDelete(safeName);
             const stat = fs.lstatSync(filePath);
             if (!stat.isFile()) return res.status(404).json({ error: 'File not found' });
             fs.unlinkSync(filePath);
@@ -1792,7 +1854,7 @@ async function startServerLocked(
                 return res.status(404).json({ error: 'File not found' });
             }
             console.error('Delete error:', err);
-            return res.status(500).json({ error: err.message });
+            return res.status(err.status || 500).json({ error: err.message });
         }
     });
 
@@ -1984,7 +2046,8 @@ async function startServerLocked(
 
         for (const entry of fs.readdirSync(DATA_DIR, { withFileTypes: true })) {
             if (!entry.isFile()) continue;
-            const safeName = publicStorageName(entry.name);
+            // Disabled accounts retain their data, including blob references.
+            const safeName = publicStorageName(entry.name, { includeBlocked: true });
             if (!safeName || path.extname(safeName).toLowerCase() !== '.json') continue;
             try {
                 collect(JSON.parse(fs.readFileSync(path.join(DATA_DIR, safeName), 'utf8')), safeName);
@@ -5372,6 +5435,7 @@ async function startServerLocked(
         const handleClientMessage = async (data, serverReceivedAt) => {
             try {
                 const msg = JSON.parse(data);
+                if (profileAdministration.denied(clients.get(ws)?.user?.publicKey)) { ws.close(1008, 'Profile disabled'); return; }
 
                 if (!clients.has(ws) && msg.type !== 'identify') {
                     console.warn(`[WebSocket] Client ${clientId} sent '${msg.type}' before identifying`);
@@ -5392,6 +5456,11 @@ async function startServerLocked(
                     );
                     const user = { ...msg.payload };
                     delete user.publicKeyVerified;
+                    if (profileAdministration.denied(user.publicKey)) {
+                        ws.send(JSON.stringify({ type: 'profile-access-denied' }));
+                        ws.close(1008, 'Profile disabled by the server administrator');
+                        return;
+                    }
 
                     // A client that is already identified is re-proving, not
                     // joining. Mesh announcements carry the stored proof, and a

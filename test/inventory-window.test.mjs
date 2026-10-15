@@ -1955,3 +1955,25 @@ test('a prefab selection drops definitions the search hides', (t) => {
     assert.equal(pane._templateState.anchorId, null,
         'a range anchor the search hid cannot define the next Shift click');
 });
+
+test('VRM file menus import through the live Cyberdeck API and leave other file menus alone', async t => {
+    const h = createHarness(t, { items: [makeItem('vrm', 'Avatar.VRM'), makeItem('text', 'notes.txt')] });
+    const calls = [];
+    const ui = h.grid.modules.get('core.ui').api;
+    let owner = 'first';
+    ui.importVrmAvatar = source => calls.push({ source, owner });
+    const vrm = tiles(h.root).find(tile => tile.dataset.cid === 'vrm');
+    vrm.dispatch('contextmenu', { clientX: 1, clientY: 2 });
+    const action = h.contextMenus.at(-1).entries.find(item => item.label === 'Import VRM avatar');
+    assert.ok(action);
+    owner = 'replacement'; await action.action();
+    assert.deepEqual(calls, [{ source: { kind: 'inventory', record: { cid: 'vrm', path: [] } }, owner: 'replacement' }]);
+    tiles(h.root).find(tile => tile.dataset.cid === 'text').dispatch('contextmenu', { clientX: 1, clientY: 2 });
+    assert.equal(h.contextMenus.at(-1).entries.some(item => item.label === 'Import VRM avatar'), false);
+    const local = makeLocalFile('a', 'Local.vrm');
+    h.window._showLocalFileMenu({ clientX: 1, clientY: 2 }, local);
+    await h.contextMenus.at(-1).entries.find(item => item.label === 'Import VRM avatar').action();
+    assert.deepEqual(calls.at(-1).source, { kind: 'local', file: local });
+    h.window._showLocalFileMenu({ clientX: 1, clientY: 2 }, { ...local, available: false });
+    assert.equal(h.contextMenus.at(-1).entries.find(item => item.label === 'Import VRM avatar').disabled, true);
+});

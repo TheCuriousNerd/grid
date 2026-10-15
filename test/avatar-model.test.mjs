@@ -29,7 +29,7 @@ async function mutateBlob(mutator) {
 
 test('metadata is bounded and disc reset clears the selected hash', () => {
     assert.equal(normalizeAvatarModel({ kind: 'vrm', hash: 'https://evil' }).kind, 'disc');
-    assert.equal(normalizeAvatarModel({ kind: 'vrm', hash: 'a'.repeat(64), size: 40e6 }).kind, 'disc');
+    assert.equal(normalizeAvatarModel({ kind: 'vrm', hash: 'a'.repeat(64), size: 2e9 }).kind, 'disc');
     assert.deepEqual(normalizeAvatarModel({ kind: 'disc', hash: 'a'.repeat(64), height: 90 }), { kind: 'disc', height: 2.4, animate: true });
 });
 test('motion reflects actual grounded movement, sprint speed, airborne and flight state', () => {
@@ -78,6 +78,7 @@ test('avatar unload and selection races discard stale async model resources', as
         grid: { modules: { get: id => id === 'core.files' ? { api: { ensureBlob: () => new Promise(resolve => { resolveLoad = resolve; }) } } : { api: { acquireModelAsset: async () => ({ model, release() { releases++; } }) } } } } });
     entity.setAvatarModel(meta);
     entity.setAvatarModel({ kind: 'disc' });
+    await new Promise(resolve => setTimeout(resolve, 0));
     resolveLoad(blob);
     await new Promise(resolve => setTimeout(resolve, 30));
     assert.equal(releases, 1); assert.equal(entity._avatarLease, null); assert.equal(entity.discGroup.visible, true);
@@ -348,4 +349,111 @@ test('VRM selection hides only disc visuals and retains speaking/gaze through ap
         assert.equal(visible.has(avatar.gazeRay), true);
         assert.equal(visible.has(avatar.speakingRings.children[0]), true);
     } finally { avatar.onDestroy(); assets.destroy(); }
+});
+
+test('larger own-avatar limits accept complex rigs while peer defaults reject them', async () => {
+    const { AVATAR_LIMIT_DEFAULTS, normalizeAvatarLimits } = await import('../shared/avatar-limits.js');
+    const blob = await mutateBlob(doc => {
+        while (doc.nodes.length < 700) doc.nodes.push({ name: 'extra' });
+        doc.accessors[0].count = 3_000_000;
+    });
+    await assert.rejects(validateAvatarBlob(blob), /nodes budget/);
+    await validateAvatarBlob(blob, AVATAR_LIMIT_DEFAULTS.own);
+    assert.equal(normalizeAvatarModel({ kind: 'vrm', hash: 'a'.repeat(64), size: 100 * 1024 * 1024 }).kind, 'vrm');
+    assert.equal(normalizeAvatarLimits({ bytes: 2e9 }, true).bytes, 1024 ** 3);
+    let downloads = 0;
+    const grid = { modules: { get: id => id === 'core.files'
+        ? { api: { ensureBlob() { downloads++; } } } : null } };
+    await assert.rejects(acquireAvatarModel(grid, { kind: 'vrm', hash: 'a'.repeat(64), size: 100 * 1024 * 1024 }), /32 MiB/);
+    assert.equal(downloads, 0, 'peer file-size budget is enforced before fetching bytes');
+});
+
+test('fallback metadata is bounded, nonrecursive, and rejects the primary hash', () => {
+    const primary = { kind: 'vrm', hash: 'a'.repeat(64), size: 100 };
+    const alternate = { kind: 'vrm', hash: 'b'.repeat(64), size: 80, name: 'Light.vrm' };
+    const normalized = normalizeAvatarModel({ ...primary, fallback: { ...alternate, fallback: primary, url: 'https://example.com' } });
+    assert.deepEqual(normalized.fallback, { ...alternate, height: 1.7, animate: true });
+    assert.equal(normalizeAvatarModel({ ...primary, fallback: primary }).fallback, undefined);
+    assert.equal(normalizeAvatarModel({ ...primary, fallback: { ...alternate, size: 2e9 } }).fallback, undefined);
+});
+
+test('over-budget primary falls back before download; both models obey the viewer limits', async () => {
+    const { acquireAvatarModelWithFallback } = await import('../src/modules/core/presence/AvatarModel.js');
+    const assets = new AssetManager({ modules: { get: () => null } });
+    const blob = makeMinimalVRMBlob(), light = await selection(blob);
+    const primary = { ...light, hash: 'a'.repeat(64), size: 100 * 1024 * 1024, fallback: light, animate: false };
+    const requested = [];
+    const grid = { modules: { get: id => id === 'core.assets'
+        ? { api: { acquireModelAsset: (...args) => assets.acquireModelAsset(...args) } }
+        : id === 'core.files' ? { api: { ensureBlob: async (_, meta) => { requested.push(meta.hash); return blob; } } } : null } };
+    try {
+        const lease = await acquireAvatarModelWithFallback(grid, primary);
+        assert.deepEqual(requested, [light.hash], 'never fetch the oversized primary');
+        lease.release();
+        requested.length = 0;
+        await assert.rejects(acquireAvatarModelWithFallback(grid, {
+            ...primary, fallback: { ...light, size: 90 * 1024 * 1024 }
+        }), /32 MiB/);
+        assert.deepEqual(requested, [], 'an oversized fallback is also rejected before transfer');
+        const direct = await acquireAvatarModelWithFallback(grid, { ...light, fallback: primary });
+        assert.deepEqual(requested, [light.hash], 'successful primary never loads the alternate');
+        direct.release();
+    } finally { assets.destroy(); }
+});
+
+test('invalid primary uses a valid fallback and invalid alternate leaves disc visuals intact', async () => {
+    const assets = new AssetManager({ modules: { get: () => null } });
+    const lightBlob = makeMinimalVRMBlob(), light = await selection(lightBlob);
+    const badBlob = await mutateBlob(doc => { doc.accessors[0].count = 3_000_000; });
+    const primary = { ...await selection(badBlob), fallback: light };
+    const grid = { modules: { get: id => id === 'core.assets'
+        ? { api: { acquireModelAsset: (...args) => assets.acquireModelAsset(...args) } }
+        : id === 'core.files' ? { api: { ensureBlob: async (_, meta) => meta.hash === light.hash ? lightBlob : badBlob } } : null } };
+    const entity = Object.create(AvatarEntity.prototype);
+    Object.assign(entity, { data: {}, mesh: new THREE.Group(), discGroup: new THREE.Group(),
+        _discVisuals: new THREE.Group(), setNameLabel() {}, grid });
+    const settle = async () => { for (let i = 0; entity._avatarLoading && i < 100; i++) await new Promise(resolve => setTimeout(resolve, 5)); };
+    try {
+        entity.setAvatarModel(primary); await settle();
+        assert.ok(entity._avatarLease, entity._avatarError);
+        assert.equal(entity._discVisuals.visible, false);
+        entity.setAvatarModel({ ...primary, fallback: { ...light, hash: 'b'.repeat(64) } }); await settle();
+        assert.equal(entity._avatarLease, null);
+        assert.equal(entity._discVisuals.visible, true);
+        assert.match(entity._avatarError, /mismatch/);
+    } finally { entity.pauseAvatarModel(true); assets.destroy(); }
+});
+
+test('context import validates VRMs, deduplicates the avatar list, and never equips or removes the source', async () => {
+    const { importVrmAvatarFile } = await import('../src/modules/core/ui/AvatarImport.js');
+    const assets = new AssetManager({ modules: { get: () => null } });
+    const blob = makeMinimalVRMBlob(), meta = { ...await selection(blob), name: 'Menu.vrm', cid: 'existing' };
+    const source = { id: 'world-file', type: 'core:file', data: { ...meta } };
+    const inventory = [], writes = [], reads = [];
+    const profile = { avatarModel: { kind: 'disc' } };
+    const grid = { modules: { get: id => id === 'core.assets' ? { api: { acquireModelAsset: (...args) => assets.acquireModelAsset(...args) } }
+        : id === 'core.entities' ? { api: { get: key => key === source.id ? source : null } }
+        : id === 'core.files' ? { api: { ensureBlob: async key => { reads.push(key); return blob; } } }
+        : id === 'core.users' ? { api: { getCurrentUser: () => profile, updateProfile: () => assert.fail('import must not equip') } }
+        : id === 'core.inventory' ? { api: {
+            getItems: () => inventory,
+            readFiles: async () => [{ meta, blob }],
+            addFile: async file => { writes.push(file); inventory.push(meta); return meta; }
+        } } : null } };
+    try {
+        await importVrmAvatarFile(grid, { kind: 'world', entityId: source.id });
+        assert.equal(writes.length, 1); assert.equal(writes[0].name, 'Menu.vrm');
+        assert.deepEqual(reads, [source.id]);
+        await importVrmAvatarFile(grid, { kind: 'world', entityId: source.id });
+        await importVrmAvatarFile(grid, { kind: 'inventory', record: { cid: meta.cid, path: [] } });
+        await importVrmAvatarFile(grid, { kind: 'local', file: meta });
+        assert.equal(writes.length, 1, 'existing inventory entries are reused');
+        assert.equal(profile.avatarModel.kind, 'disc');
+        assert.deepEqual(source.data, meta);
+        const stopped = await importVrmAvatarFile(grid, { kind: 'world', entityId: source.id }, { isCurrent: () => false });
+        assert.equal(stopped, null);
+        source.data.hash = 'b'.repeat(64);
+        await assert.rejects(importVrmAvatarFile(grid, { kind: 'world', entityId: source.id }), /hash mismatch/);
+        assert.equal(writes.length, 1, 'invalid bytes never reach inventory');
+    } finally { assets.destroy(); }
 });

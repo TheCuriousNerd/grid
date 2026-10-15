@@ -6,6 +6,7 @@ import { TransformControls } from 'three/examples/jsm/controls/TransformControls
 import { UndoHistory } from './UndoHistory.js';
 import { createFileDataView } from './FileDataView.js';
 import { ComponentEditor } from './ComponentEditor.js';
+import { GroupTransformAdapter } from './GroupTransformAdapter.js';
 import { SelectionBoxHelper } from './SelectionBoxHelper.js';
 import {
     DEFAULT_SELECTION_DRAG_COLOR,
@@ -412,6 +413,7 @@ export class WorldInteractions {
         this.selectionDragColor = DEFAULT_SELECTION_DRAG_COLOR;
         this.selectionHighlightColor = DEFAULT_SELECTION_HIGHLIGHT_COLOR;
         this._selectionSettingsRevision = 0;
+        this.selectionBoxDragInterior = false;
         this._destroyed = false;
         this._deleteConfirmationPending = false;
         this._confirmationLifetime = new AbortController();
@@ -464,7 +466,7 @@ export class WorldInteractions {
         this.grid.modules.on('world:mousedown', (data) => this._onWorldMouseDown(data));
         this.grid.modules.on('entity:removed', ({ id }) => {
             this._deselect(id);
-            if (this.freeTransform?.entity?.id === id) this._endFreeTransform();
+            if (this.freeTransform?.entity?.id === id || this.freeTransform?.targets?.some(entity => entity.id === id)) this._endFreeTransform({ cancelActive: true });
             this._refreshPropertiesWindows(id);
             this._refreshMultiPropertiesWindows(id);
         });
@@ -476,6 +478,7 @@ export class WorldInteractions {
         });
         this.grid.modules.on('entity:implementation-replaced', ({ id, entity }) => {
             if (!id || !entity) return;
+            this._selectionGroupKey = null;
             const selected = this.selection.get(id);
             if (selected) {
                 selected.helper?.removeFromParent?.();
@@ -493,7 +496,7 @@ export class WorldInteractions {
                     this.selection.delete(id);
                 }
             }
-            if (this.freeTransform?.entity?.id === id) this._endFreeTransform();
+            if (this.freeTransform?.entity?.id === id || this.freeTransform?.targets?.some(entity => entity.id === id)) this._endFreeTransform({ cancelActive: true });
             this._refreshPropertiesWindows(id);
             this._refreshMultiPropertiesWindows(id);
         });
@@ -547,7 +550,7 @@ export class WorldInteractions {
         this.grid.modules.on('world:before-replace', () => this._prepareForWorldReplacement());
         this.grid.modules.on('settings:changed', ({ key, value } = {}) => {
             if (key === SELECTION_DRAG_COLOR_SETTING ||
-                key === SELECTION_HIGHLIGHT_COLOR_SETTING) {
+                key === SELECTION_HIGHLIGHT_COLOR_SETTING || key === 'selectionBoxDragInterior') {
                 this._selectionSettingsRevision++;
                 this._applySelectionAppearance({ [key]: value });
             }
@@ -658,12 +661,54 @@ export class WorldInteractions {
             }
             if (this.moveState?.entity?.id) transformPreviewIds.add(String(this.moveState.entity.id));
             if (this.rotateState?.entity?.id) transformPreviewIds.add(String(this.rotateState.entity.id));
-            if (this.freeTransform?.entity?.id) {
-                transformPreviewIds.add(String(this.freeTransform.entity.id));
+            for (const target of this.freeTransform?.targets || [this.freeTransform?.entity]) {
+                if (target?.id) transformPreviewIds.add(String(target.id));
             }
             this._syncPropertiesTransformFields(transformPreviewIds);
         }
-        for (const { helper } of this.selection.values()) helper.update();
+        for (const { helper } of this.selection.values()) {
+            helper.dragInterior = this.selectionBoxDragInterior;
+            helper.update();
+        }
+        this._updateSelectionGroupHelper();
+    }
+
+    _updateSelectionGroupHelper() {
+        if (!this.selectionBoxDragInterior || this.selection.size < 2) {
+            this._selectionGroupHelper?.removeFromParent();
+            this._selectionGroupHelper?.dispose();
+            this._selectionGroupHelper = null;
+            return;
+        }
+        const entries = [...this.selection.values()];
+        const key = entries.map(({ entity }) => `${entity.id}:${entity.data?.movementLocked === true}`).join('|');
+        if (key !== this._selectionGroupKey) {
+            this._selectionGroupKey = key;
+            this._selectionGroupAnchor = entries.find(({ entity }) => entity.data?.movementLocked !== true
+                && this._canLocally('entity:modify', entity.data?.owner, entity.data?.mutationAccess))?.entity;
+        }
+        // Permission is checked again at pickup; checking it every render frame
+        // is expensive and can flood diagnostics in a populated selection.
+        const anchor = this._selectionGroupAnchor;
+        if (!anchor) {
+            this._selectionGroupHelper?.removeFromParent();
+            this._selectionGroupHelper?.dispose();
+            this._selectionGroupHelper = null;
+            return;
+        }
+        if (!this._selectionGroupHelper) {
+            this._selectionGroupHelper = new SelectionBoxHelper(anchor.mesh, this._selectionHighlightNumber(), {
+                entityId: anchor.id, dragInterior: true,
+                getBounds: box => {
+                    box.makeEmpty();
+                    for (const { helper } of this.selection.values()) if (helper.visible) box.union(helper.box);
+                }
+            });
+            this.grid.modules.get('core.scene')?.scene?.add(this._selectionGroupHelper);
+        }
+        this._selectionGroupHelper.userData.selectionEntityId = anchor.id;
+        this._selectionGroupHelper.material.color.set(this.selectionHighlightColor);
+        this._selectionGroupHelper.update();
     }
 
     async _loadSelectionAppearance() {
@@ -682,6 +727,10 @@ export class WorldInteractions {
 
     _applySelectionAppearance(settings = {}) {
         if (this._destroyed) return;
+        if (Object.hasOwn(settings, 'selectionBoxDragInterior')) {
+            this.selectionBoxDragInterior = settings.selectionBoxDragInterior === true;
+            this._selectionGroupKey = null;
+        }
         if (Object.prototype.hasOwnProperty.call(settings, SELECTION_DRAG_COLOR_SETTING)) {
             this.selectionDragColor = normalizeSelectionColor(
                 settings[SELECTION_DRAG_COLOR_SETTING],
@@ -702,6 +751,7 @@ export class WorldInteractions {
         if (this.boxState?.el) this._styleBoxSelectionElement(this.boxState.el);
         for (const { helper } of this.selection.values()) {
             helper.material?.color?.set?.(this.selectionHighlightColor);
+            helper.dragInterior = this.selectionBoxDragInterior;
         }
     }
 
@@ -1311,6 +1361,17 @@ export class WorldInteractions {
     }
 
     _onGlobalKeyDown(event) {
+        // Selection owns the first Escape. Gesture handlers keep their own
+        // cancellation path, and focused controls keep their native Escape.
+        if (event.key === 'Escape' && !keyboardEventTargetsInteractiveUI(event)
+            && !this.moveState && !this.dragState && !this.rotateState
+            && !this.boxState && !this.freeTransform && !this.entityPick
+            && (this.selection.size > 0 || event.repeat)) {
+            event.preventDefault();
+            event.stopImmediatePropagation();
+            this._clearSelection();
+            return;
+        }
         if (!(event.ctrlKey || event.metaKey)) return;
         // Not while mid-gesture — the gesture owns its own undo entry.
         if (this.moveState || this.dragState || this.rotateState || this.boxState) return;
@@ -2379,6 +2440,10 @@ export class WorldInteractions {
         if (entity.type === 'core:file') {
             // data.state is upgraded asynchronously when bytes exist in the
             // persistent store, so it survives restarts (memory blobs don't).
+            if (/\.vrm$/i.test(entity.data?.name || '')) items.push({
+                label: 'Import VRM avatar', icon: 'grid:model',
+                action: () => this.grid.modules.get('core.ui')?.api?.importVrmAvatar?.({ kind: 'world', entityId: entity.id })
+            });
             const isLocal = entity.data?.state === 'local';
             const canPreview = getFileDoubleClickActions(entity).includes('viewer');
             if (isLocal && entity.isMediaFile?.()) {
@@ -3263,6 +3328,13 @@ export class WorldInteractions {
 
         const items = [
             { header: `${n} objects selected` },
+            ...[['Move All', 'translate', 'grid:move'], ['Rotate All', 'rotate', 'grid:rotate'],
+                ['Transform All', 'scale', 'grid:ruler']].map(([label, mode, icon]) => ({
+                label, icon,
+                disabled: !targets.some(target => this._canLocally(
+                    'entity:modify', target.data?.owner, target.data?.mutationAccess)),
+                action: () => this._beginGroupTransform(targets, mode)
+            })),
             {
                 label: 'Clone All',
                 icon: 'grid:copy',
@@ -3530,6 +3602,72 @@ export class WorldInteractions {
         }
     }
 
+    _beginGroupTransform(targets, mode = 'translate') {
+        this._endFreeTransform();
+        this._cancelMove();
+        this._cancelRotate();
+        targets = targets.filter(entity => entity?.mesh && this._canLocally(
+            'entity:modify', entity.data?.owner, entity.data?.mutationAccess));
+        const scene = this.grid.modules.get('core.scene');
+        const camera = interactionCamera(scene);
+        if (!targets.length || !camera || !scene?.renderer || !scene.scene) return false;
+        this._beginTransformEdit(targets);
+        const flatland = scene.api?.isFlatlandPresentationActive?.() === true;
+        for (const entity of targets) {
+            entity._suspendAmbientMotion = true;
+            this._syncPreviewMesh(entity, this._plainTransform(entity));
+            scene.api?.refreshFlatlandPresentation?.(entity);
+        }
+        let adapter;
+        const rebase = () => {
+            adapter = new GroupTransformAdapter(targets, entity => flatland
+                ? scene.api?.getFlatlandPresentationMatrix?.(entity,
+                    this._matrixFromTransform(this._plainTransform(entity)), new THREE.Matrix4())
+                : null);
+            if (this.freeTransform?.transformObject) {
+                adapter.proxy = this.freeTransform.transformObject;
+                adapter.proxy.position.copy(adapter.center);
+                adapter.proxy.quaternion.identity();
+                adapter.proxy.scale.setScalar(1);
+            }
+        };
+        rebase();
+        const proxy = adapter.proxy;
+        scene.scene.add(proxy);
+        const controls = new TransformControls(camera, scene.renderer.domElement);
+        if (flatland) this._configureFlatlandRotationMath(controls);
+        controls.setMode(mode);
+        const configure = () => this._configureFreeTransformControls(controls, { flatland });
+        configure();
+        controls.attach(proxy);
+        const helper = controls.getHelper();
+        helper.traverse(node => { node.renderOrder = 1_000_000; });
+        scene.scene.add(helper);
+        controls.addEventListener('dragging-changed', event => {
+            if (event.value) {
+                this._gizmoUndoBefore = this._beginTransformEdit(targets, { live: true });
+            } else if (this._gizmoUndoBefore) {
+                this._pushTransformUndo('group transform', this._gizmoUndoBefore, { keepSuspended: true });
+                this._gizmoUndoBefore = null;
+                rebase();
+            }
+        });
+        controls.addEventListener('objectChange', () => {
+            adapter.apply();
+            for (const entity of targets) {
+                this._syncPreviewMesh(entity, this._plainTransform(entity));
+                scene.api?.refreshFlatlandPresentation?.(entity);
+            }
+            this._previewTransformEdit(this._gizmoUndoBefore);
+        });
+        this.freeTransform = { entity: targets[0], targets, controls, transformObject: proxy,
+            groupProxy: proxy, flatlandAdapter: flatland ? adapter : null,
+            hud: this._buildGizmoHud(controls, { flatland, onModeChange: configure }) };
+        window.addEventListener('keydown', this._onFreeTransformKeyDown, true);
+        window.addEventListener('keyup', this._onFreeTransformKeyUp, true);
+        return true;
+    }
+
     _beginFreeTransform(entity, { resizeOnly = false, resizePolicy = null } = {}) {
         this._endFreeTransform();
 
@@ -3773,7 +3911,9 @@ export class WorldInteractions {
             controls,
             hud,
             resizeOnly,
-            flatlandAdapter
+            flatlandAdapter,
+            targets = [entity],
+            groupProxy
         } = this.freeTransform;
         this.freeTransform = null;
 
@@ -3788,16 +3928,18 @@ export class WorldInteractions {
             this._gizmoUndoBefore = null;
         }
         this._gizmoResizeStart = null;
-        this._releaseTransformEdit(entity);
-
-        entity._suspendAmbientMotion = false;
+        for (const target of targets) {
+            this._releaseTransformEdit(target);
+            target._suspendAmbientMotion = false;
+        }
         hud?.el?.remove();
         controls.detach();
         controls.getHelper().removeFromParent();
         controls.dispose();
         flatlandAdapter?.proxy?.removeFromParent?.();
+        groupProxy?.removeFromParent();
         const scene = this.grid.modules.get('core.scene');
-        if (flatlandAdapter) {
+        if (flatlandAdapter && !groupProxy) {
             this._syncPreviewMesh(entity, this._visibleTransform(entity));
             scene?.api?.refreshFlatlandPresentation?.(entity);
         }
@@ -8302,8 +8444,10 @@ export class WorldInteractions {
 
     _onBoxKeyDown(event) {
         if (!this.boxState || event.key !== 'Escape') return;
-        event.stopPropagation();
+        event.preventDefault();
+        event.stopImmediatePropagation();
         this._endBoxSelect();
+        this._clearSelection();
     }
 
     _endBoxSelect() {
@@ -8397,6 +8541,10 @@ export class WorldInteractions {
     }
 
     _clearSelection() {
+        this._selectionGroupKey = null;
+        this._selectionGroupHelper?.removeFromParent();
+        this._selectionGroupHelper?.dispose();
+        this._selectionGroupHelper = null;
         for (const id of [...this.selection.keys()]) this._deselect(id);
     }
 

@@ -1023,7 +1023,8 @@ export class AgentHost {
             ws.aiPairingConfirmation = null;
             const session = ws.aiSession;
             if (!session) return;
-            if (this.delegations.get(session.id)?.controllerSocket === ws) this._revokeDelegation(session);
+            const delegation = this.delegations.get(session.id);
+            if (delegation?.controllerSocket === ws && !delegation.detachForReload(ws)) this._revokeDelegation(session);
             this._failSpaceToolsForSocket(ws, 'The Grid window handling this action disconnected');
             session.sockets.delete(ws);
             for (const threadId of session.threads) {
@@ -1239,6 +1240,18 @@ export class AgentHost {
             ? message.payload
             : {};
         switch (message?.type) {
+            case 'delegation/reload-prepare': {
+                const bridge = this.delegations.get(session.id);
+                if (!bridge || bridge.controllerSocket !== ws) throw new Error('Enable delegation in this window first');
+                this._result(ws, message.requestId, true, bridge.prepareReload());
+                break;
+            }
+            case 'delegation/reload-resume': {
+                const bridge = this.delegations.get(session.id);
+                if (!bridge) throw new Error('Grid reload connection handoff is unavailable');
+                this._result(ws, message.requestId, true, bridge.resumeReload(ws, payload.token));
+                break;
+            }
             case 'inspection/respond': {
                 const bridge = this.delegations.get(session.id);
                 if (!bridge) throw new Error('Grid delegation is disconnected');

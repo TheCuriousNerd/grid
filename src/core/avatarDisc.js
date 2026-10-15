@@ -1,4 +1,10 @@
 import { splitSerializedColor } from './color.js';
+import {
+    AVATAR_DISC_DESIGN_VERSION,
+    lowerAvatarDiscDesign,
+    normalizeAvatarDiscDesign,
+    resolveDiscPalette
+} from './avatarDiscDesign.js';
 
 // Avatar positions are body roots shared by presence, physics, and movement.
 // The disc itself rests above that root and adds a small visual-only hover bob.
@@ -53,7 +59,7 @@ export function hashAvatarSeed(value) {
 
 // mulberry32: small, fast, and stable across engines, which matters because
 // two peers must derive the identical pattern from the same public key.
-function seededRandom(seed) {
+export function seededRandom(seed) {
     let state = seed >>> 0;
     return () => {
         state = (state + 0x6d2b79f5) >>> 0;
@@ -866,10 +872,19 @@ export function deriveAvatarDiscAccent(primaryColor = '#6366f1') {
 }
 
 /**
- * Public/network-safe avatar-disc schema. Keeping it tiny and normalized
- * makes it suitable for encrypted profiles and the 10 Hz presence payload:
- * the pattern itself is never transmitted, only the handful of scalars a peer
- * needs to rebuild it locally.
+ * Public/network-safe avatar-disc schema.
+ *
+ * A CLASSIC disc is the thirteen scalars below and nothing else: the pattern
+ * itself is never transmitted, only what a peer needs to rebuild it locally.
+ * That shape is frozen — a classic disc normalizes to exactly these keys, so
+ * profiles, saved discs, and presence written before composed discs existed
+ * keep the look they had.
+ *
+ * A COMPOSED disc carries the same thirteen scalars plus `v` and a `design`
+ * (see avatarDiscDesign.js). The scalars stay meaningful: colours and motion
+ * are shared, and `style`/`detail`/`variant`/`effect`/`glow` are the look a
+ * build that predates composed discs falls back to, because it reads the
+ * fields it knows and ignores the rest.
  */
 export function normalizeAvatarDisc(value, primaryColor = '#6366f1') {
     const raw = value && typeof value === 'object' && !Array.isArray(value)
@@ -888,7 +903,7 @@ export function normalizeAvatarDisc(value, primaryColor = '#6366f1') {
         : splitSerializedColor(primaryColor, '#6366f1').rgb;
     const effect = EFFECT_BY_ID.has(raw.effect) ? raw.effect : DEFAULT_AVATAR_DISC.effect;
     const variantNumber = Number(raw.variant);
-    return {
+    const classic = {
         style,
         body,
         accent,
@@ -910,6 +925,54 @@ export function normalizeAvatarDisc(value, primaryColor = '#6366f1') {
             ? Math.min(MAX_AVATAR_DISC_VARIANT, Math.max(0, Math.round(variantNumber)))
             : DEFAULT_AVATAR_DISC.variant
     };
+    // The version marker follows the design rather than the other way round:
+    // a claimed `v` with no usable design is a classic disc.
+    const design = normalizeAvatarDiscDesign(raw.design);
+    return design
+        ? { ...classic, v: AVATAR_DISC_DESIGN_VERSION, design }
+        : classic;
+}
+
+/** True when a disc carries an authored design rather than a catalog pattern. */
+export function isComposedAvatarDisc(disc) {
+    return !!(disc && disc.design && typeof disc.design === 'object'
+        && Array.isArray(disc.design.layers));
+}
+
+/**
+ * The classic disc underneath a composed one: the thirteen scalars with the
+ * design removed. It is what an older build renders for the same profile.
+ */
+export function toClassicAvatarDisc(disc) {
+    if (!disc || typeof disc !== 'object') return disc;
+    const { v: _version, design: _design, ...classic } = disc;
+    return classic;
+}
+
+/**
+ * Every colour a disc's luminous layers can take, as `#rrggbb`. Both
+ * renderers and the builder resolve roles through this, so a palette slot the
+ * author left unset means the same colour everywhere.
+ */
+export function resolveAvatarDiscColors(disc, primaryColor = '#6366f1') {
+    const primary = splitSerializedColor(primaryColor, '#6366f1').rgb;
+    const accent = typeof disc?.accent === 'string' && /^#[0-9a-f]{6}$/i.test(disc.accent)
+        ? disc.accent.toLowerCase()
+        : deriveAvatarDiscAccent(primary);
+    return { primary, accent, ...resolveDiscPalette(disc?.design, primary) };
+}
+
+/**
+ * The ambient effects a disc runs. A classic disc has at most one; a composed
+ * disc lists its own and its classic `effect` field is only the fallback.
+ */
+export function resolveAvatarDiscEffects(disc) {
+    if (isComposedAvatarDisc(disc)) {
+        return (disc.design.effects || []).filter((entry) => entry.glow > 0);
+    }
+    return disc && disc.effect && disc.effect !== 'none' && disc.glow > 0
+        ? [{ id: disc.effect, glow: disc.glow }]
+        : [];
 }
 
 export function getAvatarDiscStyle(id) {
@@ -1060,11 +1123,20 @@ function sanitizeLayer(layer, budget) {
  *
  * `seed` is the owner's public key: identity patterns hash it locally so the
  * layout never has to ride the presence payload.
+ *
+ * Classic patterns return the four classic kinds with explicit `marks`.
+ * Composed discs return layers that carry `shapes` instead (see
+ * `lowerAvatarDiscDesign`); a renderer tells the two apart by that field.
  */
 export function buildAvatarDiscLayers(appearance, { seed = '' } = {}) {
     const resolved = appearance && typeof appearance.style === 'string'
         ? appearance
         : normalizeAvatarDisc(appearance);
+    // A composed disc is its design. The classic style beside it is only what
+    // an older build falls back to, and must not leak into this one.
+    if (isComposedAvatarDisc(resolved)) {
+        return lowerAvatarDiscDesign(resolved.design, { seed });
+    }
     const style = getAvatarDiscStyle(resolved.style);
     const random = style.identity
         ? seededRandom(hashAvatarSeed(`${seed}#${resolved.variant || 0}`))

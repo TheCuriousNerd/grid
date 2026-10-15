@@ -13,7 +13,7 @@ export const manifest = {
     id: 'ext.ai-dev',
     name: 'AI Dev',
     icon: 'grid:sparkles',
-    version: '0.16.0',
+    version: '0.16.1',
     description: 'Private Codex presence, workspace review, and development inside Grid',
     dataLifecycle: true,
     dependencies: [
@@ -24,6 +24,7 @@ export const manifest = {
 };
 
 const WINDOW_KIND = 'ai-dev-agent';
+const RELOAD_CONNECTION_KEY = 'grid-ai-dev-reload-v1';
 const LAUNCHER_WIDGET = 'ext.ai-dev:launcher';
 export const AI_DEV_LAUNCHER_COMPONENT_TYPE = 'ext.ai-dev:launcher';
 const AI_DEV_LAUNCHER_ACTION = 'open-window';
@@ -1277,6 +1278,7 @@ const aiDev = {
             });
         }
 
+        ctx.hooks?.register('core:before-reload', () => this._prepareDelegationReload());
         ctx.use(() => this._closeSocket());
         void this._connect().catch(() => {});
         ui?.showNotification?.('AI Dev loaded — open it from Cyberdeck → Modules', 4200);
@@ -1741,7 +1743,7 @@ const aiDev = {
         const delegationToggle = button('Enable Codex delegation', 'Let Codex inspect this Grid scene and delegate tasks to DEV');
         const coreImagesToggle = button('Enable core image testing', 'Allow Codex to install and select core images and reload this client');
         const coreImagesHelp = makeElement('div', '', 'color:#9fa8bf;font-size:11px;line-height:1.4;');
-        coreImagesHelp.textContent = 'Session only. Allows installing local .gridcore files, selecting the machine-wide core, and reloading this client. Save work first. Unsigned images also require Developer Mode in Core runtime settings.';
+        coreImagesHelp.textContent = 'Session only; retained across deliberate core reloads in this profile. Allows installing local .gridcore files, selecting the machine-wide core, and reloading this client. Save work first. Unsigned images also require Developer Mode in Core runtime settings.';
         const delegationCopy = button('Copy Codex setup', 'Copy the one-time command that connects the Codex app to this Grid profile');
         const delegationHelp = makeElement('div', '', 'color:#9fa8bf;font-size:11px;line-height:1.4;');
         const delegationSetup = makeElement('textarea', '', 'width:100%;box-sizing:border-box;min-height:64px;background:#0d1018;color:#dce5f5;border:1px solid #34394b;border-radius:5px;font:10px/1.4 monospace;');
@@ -2520,6 +2522,9 @@ const aiDev = {
                 if (!this.currentThreadId && !summary.parentThreadId) this.currentThreadId = summary.threadId;
             }
             this.status = { ...this.status, connected: true, message: 'Connected' };
+            // Do not await inside session/ready: the response is delivered by
+            // this same socket's request/result handler.
+            void this._resumeDelegationReload();
             this.connectResolve?.(true);
             this.connectPromise = null;
             this.connectResolve = this.connectReject = null;
@@ -2646,6 +2651,40 @@ const aiDev = {
                 ...reply, success: false, error: error?.message || 'Grid inspection failed'
             }).catch(() => {});
         } finally { requests.delete(payload.requestId); }
+    },
+
+    async _prepareDelegationReload() {
+        if (!this.socketReady || !this.delegation?.enabled || this.disposed) return;
+        const grant = this.delegation;
+        try {
+            const handoff = await this._request('delegation/reload-prepare');
+            if (this.delegation !== grant || !grant.enabled || this.disposed || this.ctx.signal?.aborted) return;
+            globalThis.sessionStorage.setItem(RELOAD_CONNECTION_KEY, JSON.stringify({
+                ...handoff, owner: this.sessionOwnerKey, href: globalThis.location.href
+            }));
+        } catch (error) {
+            console.warn('[AI Dev] Could not retain the testing connection for reload:', error?.message);
+        }
+    },
+
+    async _resumeDelegationReload() {
+        try {
+            const raw = globalThis.sessionStorage?.getItem(RELOAD_CONNECTION_KEY);
+            globalThis.sessionStorage?.removeItem(RELOAD_CONNECTION_KEY);
+            if (!raw || raw.length > 2000) return;
+            const handoff = JSON.parse(raw);
+            if (handoff.owner !== this.sessionOwnerKey || handoff.href !== globalThis.location.href
+                || !Number.isFinite(handoff.expiresAt) || handoff.expiresAt <= Date.now()
+                || handoff.expiresAt > Date.now() + 120_000 || !/^[a-f0-9]{64}$/.test(handoff.token)) return;
+            const previous = this.delegation;
+            const state = await this._request('delegation/reload-resume', { token: handoff.token });
+            if (this.disposed || this.ctx.signal?.aborted || handoff.owner !== this.sessionOwnerKey
+                || this.delegation !== previous) return;
+            this._setDelegationState(state);
+            this._renderAll();
+        } catch (error) {
+            console.warn('[AI Dev] Testing connection was not resumed:', error?.message);
+        }
     },
 
     _setDelegationState(next) {
