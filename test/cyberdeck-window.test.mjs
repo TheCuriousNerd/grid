@@ -7207,9 +7207,12 @@ test('server settings show administrative controls only for the owner or appoint
     const h = createHarness(t);
     const { ServerIdentitySettings } = await import('../src/modules/core/ui/ServerIdentitySettings.js');
     let myKey = 'regular'; let reads = 0;
-    const state = { claim: { claim: { ownerPublicKey: 'owner', generation: 1 } }, administration: { mobileAccess: false, admins: ['admin'], canManage: true } };
+    const state = { claim: { claim: { ownerPublicKey: 'owner', generation: 1 } }, administration: { mobileAccess: false, guestProfilesAllowed: true, admins: ['admin'], canManage: true } };
+    const guestChanges = [];
     const grid = { modules: { get: id => id === 'core.crypto' ? { api: { getPublicKey: () => myKey } } : id === 'core.network' ? { api: {
-        getServerIdentity: async () => state, listServerProfiles: async () => { reads++; return { profiles: [
+        getServerIdentity: async () => state,
+        setServerGuestProfilesAllowed: async allowed => { guestChanges.push(allowed); state.administration.guestProfilesAllowed = allowed; },
+        listServerProfiles: async () => { reads++; return { profiles: [
             { id: 'owner-profile', name: 'Owner', publicKey: 'owner', role: 'owner', status: 'enabled' },
             { id: 'user-profile', name: 'User', publicKey: 'user', role: 'user', status: 'enabled' }
         ] }; }
@@ -7217,11 +7220,22 @@ test('server settings show administrative controls only for the owner or appoint
     const pane = h.document.createElement('div'); h.document.body.append(pane);
     const view = new ServerIdentitySettings(grid); view.render(pane); await flush();
     assert.equal(pane.querySelector('[aria-label="Allow mobile access"]').disabled, true);
+    assert.equal(pane.querySelector('[aria-label="Allow guest profiles"]').disabled, true);
     assert.equal(reads, 0);
     myKey = 'admin'; await view.refresh(); await flush();
     assert.equal(pane.querySelector('[aria-label="Allow mobile access"]').disabled, false);
+    const guests = pane.querySelector('[aria-label="Allow guest profiles"]');
+    assert.equal(guests.disabled, false); assert.equal(guests.checked, true);
+    guests.checked = false; await guests.onchange();
+    assert.deepEqual(guestChanges, [false]);
+    assert.equal(pane.querySelector('[aria-label="Allow guest profiles"]').checked, false);
     assert.equal(pane.querySelectorAll('button').some(b => b.textContent === 'Make administrator'), false);
     myKey = 'owner'; await view.refresh(); await flush();
     assert.equal(pane.querySelectorAll('button').some(b => b.textContent === 'Make administrator'), true);
     assert.equal(pane.querySelectorAll('button').filter(b => b.textContent === 'Delete profile and data…').length, 1, 'owner has no delete action');
+    state.administration.canManage = false; await view.refresh(); await flush();
+    assert.equal(pane.querySelector('[aria-label="Allow guest profiles"]').disabled, true, 'remote renderers cannot change guest policy');
+    state.administration.canManage = true; delete state.administration.guestProfilesAllowed;
+    await view.refresh(); await flush();
+    assert.equal(pane.querySelector('[aria-label="Allow guest profiles"]').disabled, true, 'older backends cannot gain policy support from a core image');
 });

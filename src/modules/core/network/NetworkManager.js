@@ -1523,6 +1523,13 @@ export class NetworkManager {
         return this._postLocalApi('/api/profile-administration/list', { requestProof }, { failure: 'Could not list local profiles' });
     }
 
+    async setServerGuestProfilesAllowed(allowed) {
+        const body = { guestProfilesAllowed: allowed === true };
+        const requestProof = await this._signOwnershipRequest('guest-access', body);
+        return this._postLocalApi('/api/profile-administration/guest-access', { ...body, requestProof },
+            { failure: 'Could not change guest profile access' });
+    }
+
     async administerServerProfile(operation) {
         const requestProof = await this._signOwnershipRequest('profiles-update', operation);
         return this._postLocalApi('/api/profile-administration/update', { operation, requestProof }, { failure: 'Could not update the local profile' });

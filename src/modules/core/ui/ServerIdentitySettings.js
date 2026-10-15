@@ -209,10 +209,10 @@ export class ServerIdentitySettings {
         const isAdmin = ownedByMe || state?.admins?.includes(myKey);
         const canManage = !!isAdmin && !isGuest && state?.canManage !== false;
         const note = document.createElement('p'); note.className = 'gsi-note';
-        note.textContent = !owner ? 'Claim this server with a full profile to manage mobile access and local accounts.'
+        note.textContent = !owner ? 'Claim this server with a full profile to manage guest profiles, mobile access, and local accounts.'
             : !canManage ? 'Only the server owner and appointed administrators on this machine can manage these settings.'
             : ownedByMe ? 'You are the server owner. You can appoint administrators and manage local profiles.'
-            : 'You are an administrator. You can manage mobile access and regular local profiles. Only the owner can change administrator roles.';
+            : 'You are an administrator. You can manage guest profiles, mobile access, and regular local profiles. Only the owner can change administrator roles.';
         section.append(note);
         const label = document.createElement('label'); label.className = 'gsi-toggle';
         const toggle = document.createElement('input'); toggle.type = 'checkbox';
@@ -224,6 +224,16 @@ export class ServerIdentitySettings {
             + (state?.mobileAccess && state?.localHttpsPort ? ` HTTPS port ${state.localHttpsPort}.` : '');
         section.append(mobileNote);
         toggle.onchange = () => this._run(toggle, () => this.network.setServerMobileAccess(toggle.checked));
+        const guestLabel = document.createElement('label'); guestLabel.className = 'gsi-toggle';
+        const guests = document.createElement('input'); guests.type = 'checkbox';
+        guests.setAttribute('aria-label', 'Allow guest profiles'); guests.checked = state?.guestProfilesAllowed !== false;
+        guests.disabled = !canManage || typeof state?.guestProfilesAllowed !== 'boolean';
+        const guestText = document.createElement('span'); guestText.textContent = 'Allow guest profiles';
+        guestLabel.append(guests, guestText); section.append(guestLabel);
+        const guestNote = document.createElement('p'); guestNote.className = 'gsi-note';
+        guestNote.textContent = 'Allow passwordless guest profiles on this server. Turning this off ends active guest sessions and blocks guest entry and creation. Existing guest data is retained.';
+        section.append(guestNote);
+        guests.onchange = () => this._run(guests, () => this.network.setServerGuestProfilesAllowed(guests.checked));
         if (!canManage) return section;
         const profiles = document.createElement('div'); section.append(profiles);
         profiles.textContent = 'Reading local profiles…';

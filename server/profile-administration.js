@@ -9,9 +9,10 @@ const keyValid = key => typeof key === 'string' && /^04[0-9a-f]{128}$/.test(key)
 const fail = (message, status = 403) => { throw Object.assign(new Error(message), { status }); };
 
 export class ProfileAdministration {
-    constructor(dataDir, identity) {
+    constructor(dataDir, identity, { guestProfilesAllowed = () => true } = {}) {
         this.dir = dataDir;
         this.identity = identity;
+        this.guestProfilesAllowed = guestProfilesAllowed;
         this.file = path.join(dataDir, PROFILE_ADMIN_FILE);
         this.state = { version: 1, admins: {}, profiles: {} };
         if (fs.existsSync(this.file)) {
@@ -40,7 +41,10 @@ export class ProfileAdministration {
         if (key && this.identity()?.ownerPublicKey === key) return 'owner';
         return this.state.admins[key] === this._scope() ? 'admin' : 'user';
     }
-    denied(key) { return ['disabled', 'deleted'].includes(this.state.profiles[key]?.status); }
+    denied(key) {
+        return ['disabled', 'deleted'].includes(this.state.profiles[key]?.status)
+            || (!!key && !this.guestProfilesAllowed() && this.descriptors().some(p => p.publicKey === key && p.guest === true));
+    }
     async authorize(action, body, proof, { ownerOnly = false } = {}) {
         const identity = this.identity();
         if (!identity?.ownerPublicKey) fail('Claim this Grid server with a full profile before administering it');
@@ -70,16 +74,59 @@ export class ProfileAdministration {
         const descriptor = this.descriptors().find(p => p.id === id);
         const entry = descriptor ? this.state.profiles[descriptor.publicKey]
             : Object.values(this.state.profiles).find(p => p.id === id);
+        if (descriptor?.guest && !this.guestProfilesAllowed()) return { allowed: false, status: 'guests-disabled',
+            error: 'Guest profiles are disabled by the server administrator' };
         return { allowed: !['disabled', 'deleted'].includes(entry?.status), status: entry?.status || 'enabled' };
     }
     blockedFile(name) {
+        name = name.toLowerCase();
+        if (!this.guestProfilesAllowed()) {
+            for (const profile of this.descriptors().filter(p => p.guest === true)) {
+                const id = fileId(profile.id).toLowerCase();
+                if (name === `profile_vault_${id}.json` || name.startsWith(`profile_${id}_`)
+                    || new RegExp(`^(inventory|object_templates|world_saves)_${profile.publicKey.slice(0, 16)}\\.json$`).test(name)) return true;
+            }
+        }
         for (const [key, entry] of Object.entries(this.state.profiles)) {
             if (!safeId(entry.id) || !['disabled', 'deleted'].includes(entry.status)) continue;
-            const id = fileId(entry.id);
+            const id = fileId(entry.id).toLowerCase();
             if (name === `profile_vault_${id}.json` || name.startsWith(`profile_${id}_`)
                 || new RegExp(`^(inventory|object_templates|world_saves)_${key.slice(0, 16)}\\.json$`).test(name)) return true;
         }
         return false;
+    }
+    validateGuestWrite(name, content) {
+        name = name.toLowerCase();
+        if (this.guestProfilesAllowed() || (name !== 'profiles_index.json' && !/^profile_vault_.*\.json$/.test(name))) return;
+        let value = content;
+        if (typeof value === 'string') {
+            try { value = JSON.parse(value); } catch { fail('Invalid profile document', 400); }
+        }
+        if (name !== 'profiles_index.json') {
+            if (value?.protection === 'guest') fail('Guest profiles are disabled by the server administrator');
+            return;
+        }
+        const existing = this.descriptors();
+        if (!Array.isArray(value?.profiles)) fail('Invalid profile index', 400);
+        // Full-profile creation still updates this shared index. Retain guest
+        // identities and guest markers while disabled, without admitting new guests
+        // or letting an old client turn a guest into a full profile on paper.
+        for (const p of value.profiles) {
+            const old = existing.find(entry => entry.id === p?.id || entry.publicKey === p?.publicKey);
+            if ((p?.guest === true && (!old?.guest || old.id !== p.id || old.publicKey !== p.publicKey))
+                || (old?.guest && (p.guest !== true || old.id !== p.id || old.publicKey !== p.publicKey))) {
+                fail('Guest profiles are disabled by the server administrator');
+            }
+        }
+        if (existing.some(old => old.guest && !value.profiles.some(p => p.id === old.id && p.publicKey === old.publicKey))) {
+            fail('Disabled guest profiles must be managed through server administration');
+        }
+    }
+    validateGuestDelete(name) {
+        if (!this.guestProfilesAllowed() && name.toLowerCase() === 'profiles_index.json'
+            && this.descriptors().some(p => p.guest === true)) {
+            fail('Disabled guest profiles must be managed through server administration');
+        }
     }
     update(actor, body) {
         const { profileId, publicKey, action, confirmName } = body;
