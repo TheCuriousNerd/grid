@@ -857,7 +857,7 @@ export class CyberdeckWindow {
 
         // Modules tab live refresh + error capture (bus, auto-cleaned).
         for (const event of ['module:loaded', 'module:unloaded', 'module:reloaded',
-            'module:enabled', 'module:disabled', 'modules:ready',
+            'module:enabled', 'module:disabled', 'module:space-usage-changed', 'modules:ready',
             'modules:order-changed', 'modules:safe-mode', 'module:data-cleared']) {
             this.grid.modules.on(event, this._refreshHandler);
         }
@@ -4301,6 +4301,12 @@ export class CyberdeckWindow {
         dot.className = 'cyb-mod-dot';
         dot.style.background = meta.color;
         dot.title = meta.label;
+        const spaceUsage = this.grid.modules.getSpaceModuleUsage?.(row.id);
+        if (spaceUsage) {
+            dot.classList.add('cyb-mod-dot-space-required');
+            dot.title = `${meta.label} — required by the current space`;
+            dot.setAttribute('aria-label', dot.title);
+        }
 
         const main = document.createElement('div');
         main.className = 'cyb-mod-main';
@@ -4309,6 +4315,13 @@ export class CyberdeckWindow {
         nameLine.className = 'cyb-mod-name';
         nameLine.textContent = row.id;
         nameLine.title = row.source ? `${row.id} — ${row.source}` : row.id;
+        if (spaceUsage) {
+            const badge = document.createElement('span');
+            badge.className = 'cyb-mod-badge cyb-mod-badge-warn cyb-mod-badge-space-required';
+            badge.textContent = 'space required';
+            badge.title = 'Required by the current space. Disabling this module may break space features.';
+            nameLine.appendChild(badge);
+        }
 
         if (row.isCore) {
             const badge = document.createElement('span');
@@ -4414,189 +4427,111 @@ export class CyberdeckWindow {
         const actions = document.createElement('div');
         actions.className = 'cyb-mod-actions';
 
-        const actionBtn = (label, title, handler) => {
-            const btn = document.createElement('button');
-            btn.className = 'cyb-btn cyb-btn-icon';
-            renderIconValue(btn, label, { size: 17 });
-            btn.title = title;
-            btn.onclick = (e) => {
-                e.stopPropagation();
-                handler(btn);
-            };
-            return btn;
+        // Both entry points use this one inventory of actions. Keep runtime
+        // and persistence operations here so the compact row loses nothing.
+        const items = [];
+        const add = (label, icon, action) => items.push({ label, icon, action });
+        const section = () => {
+            if (items.length && !items.at(-1).separator) items.push({ separator: true });
         };
-
-        // The module's own entry points, registered through
-        // core.ui.api.registerModuleAction. A paused or unloaded module keeps
-        // its registrations but must not run them, so only an ACTIVE row
-        // offers actions; the top one (primary first) doubles as a launch
-        // button on the row — same affordance rule as the 📖 manual button.
         const rowActions = row.state === 'active' ? (options.moduleActions || []) : [];
-        if (rowActions.length) {
-            const top = rowActions[0];
-            const launch = actionBtn(top.icon,
-                top.description ? `${top.label} — ${top.description}` : top.label,
-                () => this._runModuleAction(top));
-            launch.setAttribute('aria-label', top.description ? `${top.label} — ${top.description}` : top.label);
-            actions.appendChild(launch);
+        for (const action of rowActions) {
+            add(action.label, action.icon, () => this._runModuleAction(action));
         }
-
-        // A module that documents itself in the manual is reachable from the
-        // row that manages it, not only from Help's own index and search.
         const helpPages = options.helpPages || [];
         if (helpPages.length) {
-            actions.appendChild(actionBtn('grid:book',
-                helpPages.length === 1
-                    ? `Open the manual page “${helpPages[0].title}”`
-                    : `Open one of this module's ${helpPages.length} manual pages`,
-                (btn) => this._openModuleManual(helpPages, btn)));
+            section();
+            for (const page of helpPages) {
+                add(`Help page: ${page.title}`, page.icon || 'grid:book',
+                    () => this._openModuleManual([page], el));
+            }
         }
-
+        section();
         const isEssential = ESSENTIAL_MODULES.includes(row.id);
-        // Right-click: everything the module hooks onto its row — launcher
-        // actions, then manual pages, then row maintenance. A row with
-        // nothing to offer keeps the browser's own menu.
-        el.addEventListener('contextmenu', (event) => {
-            const items = [];
-            // No render-side trim: the registry bounds registrations per
-            // owner, so every action that exists is reachable from here.
-            for (const action of rowActions) {
-                items.push({
-                    label: action.label,
-                    icon: action.icon,
-                    action: () => this._runModuleAction(action)
-                });
-            }
-            if (helpPages.length) {
-                if (items.length) items.push({ separator: true });
-                for (const page of helpPages.slice(0, 12)) {
-                    items.push({
-                        label: `Help page: ${page.title}`,
-                        icon: page.icon || 'grid:book',
-                        action: () => this._openModuleManual([page], el)
-                    });
-                }
-            }
-            if (!row.isCore) {
-                if (items.length) items.push({ separator: true });
-                if (row.installed) {
-                    items.push({
-                        label: 'Rescan source',
-                        icon: 'grid:search',
-                        action: () => void this._rescanModule(row)
-                    });
-                }
-                if (row.installed &&
-                    (row.state === 'active' || row.state === 'disabled')) {
-                    items.push({
-                        label: 'Stop now (keep installed)',
-                        icon: 'grid:stop',
-                        action: () => void this._moduleOp(() =>
-                            this.grid.modules.unloadModule(row.id))
-                    });
-                }
-                items.push({
-                    label: `Clear related data for ${row.id}…`,
-                    icon: 'grid:clean',
-                    action: () => void this._clearModuleData(row)
-                });
-            }
-            if (!items.length) return;
-            event.preventDefault();
-            event.stopPropagation();
-            this.grid.modules.get('core.ui')?.api?.showContextMenu?.(
-                event.clientX, event.clientY, [{ header: row.id }, ...items]);
-        });
         if (row.state === 'active' || row.state === 'disabled') {
             if (row.state === 'active') {
                 if (row.disabledPersistent) {
-                    // The 'off at launch' badge says "enable to clear the
-                    // flag" — give the row the affordance to do exactly that.
-                    actions.appendChild(actionBtn('grid:play', 'Keep at launch (clear the disable flag)',
-                        () => this._moduleOp(() =>
-                            this.grid.modules.setEnabled(row.id, true, { persist: true }))));
+                    add(spaceUsage ? 'Keep enabled outside this space' : 'Keep at launch (clear the disable flag)',
+                        'grid:play', () => this._moduleOp(() =>
+                            this.grid.modules.setEnabled(row.id, true, { persist: true })));
                 }
-                actions.appendChild(actionBtn('grid:pause',
-                    isEssential
-                        ? 'Pause until restart (essential — cannot be disabled persistently)'
-                        : row.isCore
-                            ? 'Disable (loads paused at the next launch)'
-                            : 'Disable (skipped at the next launch)',
-                    () => this._moduleOp(() => isEssential
-                        ? this.grid.modules.setEnabled(row.id, false)
-                        : this.grid.modules.setEnabled(row.id, false, { persist: true }))));
+                add(isEssential
+                    ? 'Pause until restart (essential — cannot be disabled persistently)'
+                    : row.isCore ? 'Disable (loads paused at the next launch)'
+                        : 'Disable (skipped at the next launch)',
+                'grid:pause', () => this._moduleOp(() => isEssential
+                    ? this.grid.modules.setEnabled(row.id, false)
+                    : this.grid.modules.setEnabled(row.id, false, { persist: true })));
             } else {
-                actions.appendChild(actionBtn('grid:play', 'Enable',
-                    () => this._moduleOp(() => this.grid.modules.enableInstalled(row.id))));
+                add('Enable', 'grid:play', () => this._moduleOp(() => this.grid.modules.enableInstalled(row.id)));
             }
-            actions.appendChild(actionBtn('grid:refresh', 'Reload (hot swap)', (btn) => {
-                btn.disabled = true;
-                this._moduleOp(async () => {
-                    if (row.installKind === 'code' && row.code) {
-                        await this.grid.modules.reloadFromCode(row.code, {
-                            id: row.id,
-                            integrity: row.integrity,
-                            externalOnly: true
-                        });
-                    } else {
-                        await this.grid.modules.reloadModule(row.id);
-                    }
-                    // A reload lands the module ACTIVE; clear a disable flag
-                    // so the row cannot claim one thing and boot another.
-                    if (row.disabledPersistent) {
-                        await this.grid.modules.setEnabled(row.id, true, { persist: true });
-                    }
-                });
+            add('Reload (hot swap)', 'grid:refresh', () => this._moduleOp(async () => {
+                if (row.installKind === 'code' && row.code) {
+                    await this.grid.modules.reloadFromCode(row.code, {
+                        id: row.id, integrity: row.integrity, externalOnly: true
+                    });
+                } else {
+                    await this.grid.modules.reloadModule(row.id);
+                }
+                // Reloading a temporary space module is not a personal keep
+                // choice. Preserve its disabled-at-launch flag.
+                if (row.disabledPersistent && !spaceUsage) {
+                    await this.grid.modules.setEnabled(row.id, true, { persist: true });
+                }
             }));
         } else if (!row.state && row.installed && (
-            (row.installKind === 'code' && row.code) ||
-            (row.installKind !== 'code' && row.source)
+            (row.installKind === 'code' && row.code) || (row.installKind !== 'code' && row.source)
         )) {
-            // Route through enableInstalled for every installed record: it
-            // clears a disable flag, keeps the stamp fresh, and — unlike a
-            // direct loadOrReloadFromCode — always verifies the sha256 pin
-            // via _loadInstalledEntry (a record missing its pin must fail
-            // closed, not get a fresh pin computed).
-            actions.appendChild(actionBtn('grid:play',
-                row.disabledPersistent ? 'Enable and load now' : 'Load now',
-                () => this._moduleOp(() => this.grid.modules.enableInstalled(row.id))));
+            add(row.disabledPersistent ? 'Enable and load now' : 'Load now', 'grid:play',
+                () => this._moduleOp(() => this.grid.modules.enableInstalled(row.id)));
         }
-
         if (!row.isCore) {
-            if (row.installed &&
-                (row.state === 'active' || row.state === 'disabled')) {
-                actions.appendChild(actionBtn(
-                    'grid:stop',
-                    'Stop now — fully unload this session, keep installed, and leave the next-launch setting unchanged',
-                    () => this._moduleOp(() => this.grid.modules.unloadModule(row.id))
-                ));
+            if (row.installed && (row.state === 'active' || row.state === 'disabled')) {
+                add('Stop now (keep installed)', 'grid:stop',
+                    () => this._moduleOp(() => this.grid.modules.unloadModule(row.id)));
             }
-            // Uninstall drops the persisted entry too; a loaded-but-not-
-            // installed external is just unloaded.
-            actions.appendChild(actionBtn('grid:delete', row.installed ? 'Uninstall' : 'Unload', (btn) => {
-                const rect = btn.getBoundingClientRect();
-                this.grid.modules.get('core.ui')?.api?.showContextMenu?.(rect.left, rect.bottom + 4, [
-                    {
-                        label: row.installed ? `Uninstall ${row.id}` : `Unload ${row.id}`,
-                        icon: 'grid:warning',
-                        action: () => this._moduleOp(() => row.installed
-                            ? this.grid.modules.uninstall(row.id)
-                            : this.grid.modules.unloadModule(row.id))
-                    }
-                ]);
-            }));
+            section();
+            if (row.installed) add('Rescan source', 'grid:search', () => void this._rescanModule(row));
             if (this._canExportModuleRow(row)) {
-                const exact = row.installKind === 'code' ||
-                    /^[a-f0-9]{64}$/.test(row.artifact?.hash || '');
-                actions.appendChild(actionBtn(
-                    'grid:download',
-                    exact
-                        ? 'Export exact pinned module source'
-                        : 'Fetch and export the module URL’s current source',
-                    (btn) => this._showModuleExportMenu(row, btn)
-                ));
+                const exact = row.installKind === 'code' || /^[a-f0-9]{64}$/.test(row.artifact?.hash || '');
+                add(exact ? 'Download exact pinned JavaScript' : 'Fetch and download current JavaScript',
+                    'grid:download', () => this._downloadModuleRow(row, { descriptor: false }));
+                add(exact ? 'Download portable pinned descriptor' : 'Fetch current source into a portable descriptor',
+                    'grid:download', () => this._downloadModuleRow(row, { descriptor: true }));
             }
+            section();
+            add(`Clear related data for ${row.id}…`, 'grid:clean', () => void this._clearModuleData(row));
+            add(row.installed ? `Uninstall ${row.id}…` : `Unload ${row.id}…`, 'grid:delete', () => {
+                // Retain the existing second-step confirmation for removal.
+                const rect = menuButton.getBoundingClientRect();
+                this.grid.modules.get('core.ui')?.api?.showContextMenu?.(rect.left, rect.bottom + 4, [{
+                    label: row.installed ? `Uninstall ${row.id}` : `Unload ${row.id}`,
+                    icon: 'grid:warning',
+                    action: () => this._moduleOp(() => row.installed
+                        ? this.grid.modules.uninstall(row.id) : this.grid.modules.unloadModule(row.id))
+                }]);
+            });
         }
+        const showMenu = (x, y) => this.grid.modules.get('core.ui')?.api?.showContextMenu?.(
+            x, y, [{ header: row.id }, ...items]);
+        const menuButton = document.createElement('button');
+        menuButton.type = 'button';
+        menuButton.className = 'cyb-btn cyb-btn-icon cyb-mod-menu';
+        setGridIcon(menuButton, 'more', { size: 17 });
+        menuButton.title = `Module actions for ${row.id}`;
+        menuButton.setAttribute('aria-label', menuButton.title);
+        menuButton.setAttribute('aria-haspopup', 'menu');
+        menuButton.onclick = (event) => {
+            event.stopPropagation();
+            const rect = menuButton.getBoundingClientRect();
+            showMenu(rect.left, rect.bottom + 4);
+        };
+        actions.appendChild(menuButton);
+        el.addEventListener('contextmenu', (event) => {
+            event.preventDefault();
+            event.stopPropagation();
+            showMenu(event.clientX, event.clientY);
+        });
 
         if (options.orderable) {
             // Focusable handle: the keyboard path for reordering (also the
@@ -6175,6 +6110,10 @@ export class CyberdeckWindow {
                 border-radius: 50%;
                 flex-shrink: 0;
                 box-shadow: 0 0 6px currentColor;
+            }
+            .cyb-mod-dot-space-required {
+                outline: 2px solid #fbbf24;
+                outline-offset: 2px;
             }
             .cyb-mod-main { flex: 1; min-width: 0; }
             .cyb-mod-name {

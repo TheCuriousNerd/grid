@@ -41,7 +41,10 @@ export class ContextMenu {
             zIndex: '100000',
             fontFamily: "'Inter', sans-serif",
             fontSize: '13px',
-            overflow: 'hidden'
+            maxHeight: 'calc(100vh - 20px)',
+            boxSizing: 'border-box',
+            overflowX: 'hidden',
+            overflowY: 'auto'
         });
 
         document.body.appendChild(this.container);

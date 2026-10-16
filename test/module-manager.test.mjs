@@ -1400,3 +1400,262 @@ test('the scoped module facade exposes scan management used by the Cyberdeck', a
         { id: 'ext.seen', origin: 'rescan', findings: [] });
     context.dispose();
 });
+
+function spaceModuleFixture() {
+    const fixture = managerWithStorage();
+    const { manager } = fixture;
+    const events = [];
+    const id = 'ext.space-game';
+    let context = { type: 'visiting', owner: 'host', targetLayer: 7 };
+    let components = [{ id: 'game', type: 'space-required-module', enabled: true,
+        properties: { moduleId: id, forceEnable: true } }];
+    manager.modules.set('core.spaces', { api: {
+        getContext: () => ({ ...context }), getActiveLayer: () => -2,
+        getSpaceComponents: () => components
+    } });
+    const definition = {
+        onLoad() { events.push(['load', manager.getDisabledIds().includes(id)]); },
+        onEnable() { events.push(['enable']); }, onDisable() { events.push(['disable']); }
+    };
+    manager._prepareCode = async (code) => ({ id, def: definition,
+        integrity: await computeCodeIntegrity(code), manifest: { id, type: 'user' } });
+    manager._loadInstalledEntry = async () => manager.loadModule(id, definition, { id, type: 'user' });
+    const options = { id, space: { owner: 'host', layerId: 7 }, componentId: 'game', code: 'reviewed-source' };
+    const leave = async () => {
+        context = { type: 'personal', owner: 'me', targetLayer: 0 };
+        components = [];
+        manager.emit('context:changed', context);
+        await manager.spaceModuleUsage.queue;
+    };
+    return { ...fixture, events, id, definition, options, leave,
+        setComponents: (next) => { components = next; } };
+}
+
+test('space downloads are retained disabled at launch, activated temporarily, and disabled on departure', async () => {
+    const f = spaceModuleFixture();
+    assert.equal(await f.manager.acquireSpaceModule(f.options), true);
+    assert.equal(f.manager.getState(f.id), 'active');
+    assert.deepEqual(f.events[0], ['load', true], 'off-at-launch is persisted before any module onLoad code runs');
+    assert.equal(f.getStored()[0].code, 'reviewed-source');
+    assert.ok(f.manager.getDisabledIds().includes(f.id));
+    assert.equal(f.manager.getSpaceModuleUsage(f.id).count, 1);
+    await f.leave();
+    assert.equal(f.manager.has(f.id), false);
+    assert.equal(f.getStored()[0].code, 'reviewed-source', 'leaving does not uninstall the received source');
+    const restart = managerWithStorage(f.getStored(), f.manager.getDisabledIds()).manager;
+    restart._loadInstalledEntry = () => assert.fail('received modules must not evaluate on the next boot');
+    await restart.loadInstalled();
+    assert.equal(restart.has(f.id), false);
+});
+
+test('force-enable off retains the reviewed module without activating it for the space', async () => {
+    const f = spaceModuleFixture();
+    assert.equal(await f.manager.acquireSpaceModule({ ...f.options, forceEnable: false }), true);
+    assert.equal(f.manager.has(f.id), false);
+    assert.deepEqual(f.events, [], 'force-enable off never imports or initializes the source');
+    assert.ok(f.manager.getDisabledIds().includes(f.id));
+    assert.equal(f.manager.getSpaceModuleUsage(f.id), null);
+    assert.equal(f.getStored()[0].code, 'reviewed-source');
+});
+
+test('space use preserves an already personally enabled module', async () => {
+    const f = spaceModuleFixture();
+    await f.manager.loadModule(f.id, f.definition);
+    await f.manager.acquireSpaceModule({ ...f.options, code: undefined });
+    await f.leave();
+    assert.equal(f.manager.getState(f.id), 'active');
+    assert.equal(f.events.some(([event]) => event === 'disable'), false);
+});
+
+test('disabling a required space module warns, can be cancelled, and an explicit re-enable makes it personal', async () => {
+    const f = spaceModuleFixture();
+    let accept = false;
+    const prompts = [];
+    f.manager.modules.set('core.ui', { api: { confirm: async (options) => {
+        prompts.push(options); return accept;
+    } } });
+    await f.manager.acquireSpaceModule(f.options);
+    assert.equal(await f.manager.setEnabled(f.id, false, { persist: true }), false);
+    assert.equal(f.manager.getState(f.id), 'active');
+    assert.match(prompts[0].message, /may break its game mode/);
+    accept = true;
+    await f.manager.setEnabled(f.id, false, { persist: true });
+    assert.equal(f.manager.has(f.id), false);
+    await f.manager.acquireSpaceModule(f.options);
+    assert.equal(f.manager.has(f.id), false, 'a confirmed manual override survives component reconciliation');
+    await f.manager.enableInstalled(f.id);
+    assert.equal(f.manager.getDisabledIds().includes(f.id), false);
+    await f.leave();
+    assert.equal(f.manager.getState(f.id), 'active', 'explicit off/on keeps the module enabled elsewhere');
+});
+
+test('keeping an already space-enabled module enabled does not require toggling it off first', async () => {
+    const f = spaceModuleFixture();
+    await f.manager.acquireSpaceModule(f.options);
+    await f.manager.setEnabled(f.id, true, { persist: true });
+    await f.leave();
+    assert.equal(f.manager.getState(f.id), 'active');
+    assert.equal(f.manager.getDisabledIds().includes(f.id), false);
+});
+
+test('failed joins release pending activation while retaining source disabled; a later join can reuse it', async () => {
+    const f = spaceModuleFixture();
+    await f.manager.acquireSpaceModule({ ...f.options, pending: true });
+    assert.equal(f.manager.getSpaceModuleUsage(f.id), null, 'preflight is not yet a current-space requirement');
+    await f.manager.finalizeSpaceModuleJoin(f.options.space, false);
+    assert.equal(f.manager.has(f.id), false);
+    await f.manager.acquireSpaceModule({ ...f.options, code: undefined, pending: true });
+    await f.manager.finalizeSpaceModuleJoin(f.options.space, true);
+    assert.equal(f.manager.getState(f.id), 'active');
+    assert.equal(f.manager.getSpaceModuleUsage(f.id).count, 1);
+    assert.equal(f.events.filter(([event]) => event === 'load').length, 2, 'retry initializes the retained reviewed source again');
+    await f.leave();
+    assert.equal(f.manager.has(f.id), false);
+});
+
+test('shared requirements and component reloads do not double-own or prematurely disable a module', async () => {
+    const f = spaceModuleFixture();
+    const second = { ...f.options, componentId: 'second' };
+    f.setComponents(['game', 'second'].map((id) => ({ id, type: 'space-required-module',
+        properties: { moduleId: f.id, forceEnable: true } })));
+    await f.manager.acquireSpaceModule(f.options);
+    await f.manager.acquireSpaceModule(f.options);
+    await f.manager.acquireSpaceModule(second);
+    assert.equal(f.manager.getSpaceModuleUsage(f.id).count, 2);
+    f.setComponents([{ id: 'second', type: 'space-required-module', properties: { moduleId: f.id } }]);
+    await f.manager.spaceModuleUsage.sync();
+    assert.equal(f.manager.getState(f.id), 'active');
+    assert.equal(f.manager.getSpaceModuleUsage(f.id).count, 1);
+    await f.leave();
+    assert.equal(f.events.filter(([event]) => event === 'disable').length, 1);
+});
+
+test('a cancelled in-flight receive cannot leave an enabled module or an activation claim behind', async () => {
+    const f = spaceModuleFixture();
+    let current = true;
+    let resume;
+    f.definition.onLoad = () => new Promise((resolve) => { resume = resolve; });
+    const receive = f.manager.acquireSpaceModule({ ...f.options, isCurrent: () => current });
+    while (!resume) await new Promise((resolve) => setImmediate(resolve));
+    current = false;
+    resume();
+    assert.equal(await receive, false);
+    assert.equal(f.manager.has(f.id), false);
+    assert.equal(f.manager.getSpaceModuleUsage(f.id), null);
+    assert.ok(f.manager.getDisabledIds().includes(f.id));
+});
+
+test('a failed receive restores profile install/disable records before reporting failure', async () => {
+    const f = spaceModuleFixture();
+    f.definition.onLoad = () => { throw new Error('bad game module'); };
+    await assert.rejects(f.manager.acquireSpaceModule(f.options), /bad game module/);
+    assert.deepEqual(f.getStored(), []);
+    assert.deepEqual(f.manager.getDisabledIds(), []);
+    assert.equal(f.manager.spaceModuleUsage.records.size, 0);
+    assert.equal(f.manager.spaceModuleUsage.claims.size, 0);
+});
+
+test('hot reload is not a personal enable choice for a borrowed space module', async () => {
+    const f = spaceModuleFixture();
+    await f.manager.acquireSpaceModule(f.options);
+    await f.manager.reloadModule(f.id, f.definition, { id: f.id, type: 'user' });
+    assert.ok(f.manager.getDisabledIds().includes(f.id));
+    await f.leave();
+    assert.equal(f.manager.has(f.id), false);
+});
+
+test('space cleanup unloads modules even when they implement no disable hook', async () => {
+    const f = spaceModuleFixture();
+    delete f.definition.onDisable;
+    let cleaned = 0;
+    f.definition.onLoad = (_grid, ctx) => ctx.use(() => { cleaned++; });
+    await f.manager.acquireSpaceModule(f.options);
+    await f.leave();
+    assert.equal(cleaned, 1);
+    assert.equal(f.manager.has(f.id), false);
+});
+
+test('safe mode during an inactive receive cannot persist newly enabled source afterward', async () => {
+    const f = spaceModuleFixture();
+    const retain = f.manager._retainSpaceModuleSource.bind(f.manager);
+    let resume;
+    f.manager._retainSpaceModuleSource = async (...args) => {
+        await new Promise((resolve) => { resume = resolve; });
+        return retain(...args);
+    };
+    const receive = f.manager.acquireSpaceModule({ ...f.options, forceEnable: false });
+    while (!resume) await new Promise((resolve) => setImmediate(resolve));
+    await f.manager.enterSafeMode();
+    resume();
+    await assert.rejects(receive, /blocked/);
+    assert.equal(f.manager.has(f.id), false);
+    assert.deepEqual(f.getStored(), []);
+});
+
+test('a cached space load completing after safe mode cannot reactivate an external module', async () => {
+    const f = spaceModuleFixture();
+    await f.manager.acquireSpaceModule({ ...f.options, forceEnable: false });
+    let resume;
+    f.definition.onLoad = () => new Promise((resolve) => { resume = resolve; });
+    const enable = f.manager.acquireSpaceModule({ ...f.options, code: undefined });
+    while (!resume) await new Promise((resolve) => setImmediate(resolve));
+    await f.manager.enterSafeMode();
+    resume();
+    assert.equal(await enable, false);
+    assert.equal(f.manager.has(f.id), false);
+    assert.ok(f.manager.getDisabledIds().includes(f.id));
+});
+
+test('failed joins clean up prepared dependent modules before their dependencies', async () => {
+    const f = spaceModuleFixture();
+    const dependentId = 'ext.space-mode';
+    const unloaded = [];
+    f.manager._prepareCode = async (code, options) => ({ id: options.id,
+        def: { onUnload() { unloaded.push(options.id); } },
+        integrity: await computeCodeIntegrity(code),
+        manifest: { id: options.id, type: 'user',
+            ...(options.id === dependentId ? { dependencies: [f.id] } : {}) }
+    });
+    await f.manager.acquireSpaceModule({ ...f.options, pending: true });
+    await f.manager.acquireSpaceModule({ ...f.options, id: dependentId, componentId: 'mode', pending: true, code: 'mode-source' });
+    await f.manager.finalizeSpaceModuleJoin(f.options.space, false);
+    assert.deepEqual(unloaded, [dependentId, f.id]);
+    assert.equal(f.manager.has(f.id), false);
+    assert.equal(f.manager.has(dependentId), false);
+    assert.equal(f.manager.spaceModuleUsage.claims.size, 0);
+    assert.equal(f.manager.spaceModuleUsage.records.size, 0);
+    assert.ok(f.manager.getDisabledIds().includes(f.id));
+    assert.ok(f.manager.getDisabledIds().includes(dependentId));
+});
+
+test('one component can claim several modules and release a removed list entry independently', async () => {
+    const f = spaceModuleFixture();
+    const secondId = 'ext.second-game';
+    f.setComponents([{ id: 'game', type: 'space-required-module', properties: {
+        modules: [{ moduleId: f.id }, { moduleId: secondId }], forceEnable: true
+    } }]);
+    await f.manager.acquireSpaceModule(f.options);
+    f.manager._prepareCode = async () => ({ id: secondId, def: f.definition,
+        integrity: await computeCodeIntegrity('second'), manifest: { id: secondId, type: 'user' } });
+    await f.manager.acquireSpaceModule({ ...f.options, id: secondId, code: 'second' });
+    assert.equal(f.manager.getSpaceModuleUsage(f.id).count, 1);
+    assert.equal(f.manager.getSpaceModuleUsage(secondId).count, 1);
+    f.setComponents([{ id: 'game', type: 'space-required-module', properties: {
+        modules: [{ moduleId: secondId }], forceEnable: true
+    } }]);
+    await f.manager.spaceModuleUsage.sync();
+    assert.equal(f.manager.has(f.id), false);
+    assert.equal(f.manager.getState(secondId), 'active');
+    await f.leave();
+    assert.equal(f.manager.has(secondId), false);
+});
+
+test('a force-off requirement cannot disable a module still required by another card', async () => {
+    const f = spaceModuleFixture();
+    await f.manager.acquireSpaceModule(f.options);
+    await f.manager.acquireSpaceModule({ ...f.options, componentId: 'optional', forceEnable: false });
+    assert.equal(f.manager.getState(f.id), 'active');
+    assert.equal(f.manager.getSpaceModuleUsage(f.id).count, 1);
+    await f.leave();
+    assert.equal(f.manager.has(f.id), false);
+});

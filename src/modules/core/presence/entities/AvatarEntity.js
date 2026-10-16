@@ -1,6 +1,7 @@
 import * as THREE from 'three';
 import { normalizeAvatarModel, normalizeAvatarMotion } from '../../../../../shared/avatar-model.js';
 import { acquireAvatarModel, acquireAvatarModelWithFallback } from '../AvatarModel.js';
+import { spaceRequiresIdentityDiscs } from '../SpaceAvatarPolicy.js';
 import {
     AVATAR_DISC_CENTER_HEIGHT,
     applyAvatarDiscMotionStyle,
@@ -1482,8 +1483,10 @@ export class AvatarEntity extends Entity {
 
     setAvatarModel(value, { retry = false } = {}) {
         const selection = normalizeAvatarModel(value);
-        const key = JSON.stringify(selection);
-        if (retry && this._avatarLoading) return;
+        const discsRequired = spaceRequiresIdentityDiscs(this.grid, this.data.localUser ? undefined : this.data.publicKey || null);
+        this._identityDiscPolicyRequired = discsRequired;
+        const key = JSON.stringify([selection, discsRequired]);
+        if (retry && this._avatarLoading && key === this._avatarModelKey) return;
         if (!retry && key === this._avatarModelKey) return;
         const retainedLease = retry && key === this._avatarModelKey ? this._avatarLease : null;
         this._avatarModelKey = key;
@@ -1492,11 +1495,12 @@ export class AvatarEntity extends Entity {
         const generation = this._avatarGeneration = (this._avatarGeneration || 0) + 1;
         if (!retainedLease) {
             this._avatarLease?.release(); this._avatarLease = null;
+            this._avatarLoading = false;
             this.discGroup.visible = true;
             if (this._discVisuals) this._discVisuals.visible = true;
             this.setNameLabel(this.data.avatarNameLabel);
         }
-        if (selection.kind !== 'vrm' || this._avatarDestroyed || this._avatarPaused) return;
+        if (discsRequired || selection.kind !== 'vrm' || this._avatarDestroyed || this._avatarPaused) return;
         this._avatarLoading = true;
         const options = { own: this.data.localUser === true };
         // Keep the alternate mounted while probing only the missing primary.
@@ -1644,7 +1648,8 @@ export class AvatarEntity extends Entity {
     }
 
     onUpdate(deltaTime) {
-        if ((!this._avatarLease || this._avatarLease.retryPrimary) && this.data.avatarModel?.kind === 'vrm' && !this._avatarPaused && !this._avatarLoading && this.mesh.visible) {
+        if ((!this._avatarLease || this._avatarLease.retryPrimary) && this.data.avatarModel?.kind === 'vrm' && !this._avatarPaused && !this._avatarLoading && this.mesh.visible
+            && !this._identityDiscPolicyRequired) {
             // Retry missing bytes after existing file sharing completes. One
             // attempt per ten seconds, rather than parsing on each frame.
             this._avatarRetryTime = (this._avatarRetryTime || 0) + deltaTime;

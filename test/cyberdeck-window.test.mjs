@@ -1084,9 +1084,12 @@ test('Cyberdeck reloads pinned source through the integrity-aware code path', as
         source: `pinned:${integrity}`,
         installed: true
     });
-    const actions = row.children[2];
-
-    actions.children[1].onclick({ stopPropagation() {} });
+    let menu;
+    const originalGet = grid.modules.get.bind(grid.modules);
+    grid.modules.get = (id) => id === 'core.ui'
+        ? { api: { showContextMenu(_x, _y, items) { menu = items; } } } : originalGet(id);
+    row.dispatch('contextmenu', { clientX: 1, clientY: 2 });
+    menu.find((item) => item.label === 'Reload (hot swap)').action();
 
     assert.deepEqual(await called, {
         source: code,
@@ -1146,7 +1149,7 @@ test('right-clicking an external module exposes a confirmed related-data reset',
     assert.ok(notifications.some((text) => /related data cleared/.test(text)));
 });
 
-test('module rows surface registered actions as a launch button and right-click entries', (t) => {
+test('module rows expose registered actions through one menu button and the same right-click menu', (t) => {
     const { cyberdeck, grid } = createHarness(t);
     let menu = null;
     const ran = [];
@@ -1192,25 +1195,25 @@ test('module rows surface registered actions as a launch button and right-click 
     };
     const row = cyberdeck._buildModuleRow(rowData, { moduleActions });
 
-    // Rows without a reorder handle are [dot, main, actions]; the launch
-    // button for the top (primary) action leads the action strip.
-    const launch = row.children[2].children[0];
-    assert.equal(launch.textContent, '🚀');
-    assert.equal(launch.title, 'Open Tool — The main window');
-    assert.equal(launch.getAttribute('aria-label'), launch.title);
+    const more = row.children[2].children[0];
+    assert.equal(row.children[2].children.length, 1);
+    assert.equal(more.children[0].dataset.icon, 'more');
+    assert.equal(more.getAttribute('aria-label'), 'Module actions for ext.tool');
+    assert.equal(more.getAttribute('aria-haspopup'), 'menu');
     assert.match(row.dataset.searchText, /open tool/);
-    launch.onclick({ stopPropagation() {} });
-    assert.deepEqual(ran, ['ext.tool:open']);
-
+    more.onclick({ stopPropagation() {} });
+    const buttonMenu = menu;
     const event = row.dispatch('contextmenu', { clientX: 5, clientY: 6 });
     assert.equal(event.defaultPrevented, true);
+    assert.deepEqual(menu, buttonMenu, 'both entry points share every menu item and callback');
     assert.equal(menu[0].header, 'ext.tool');
     assert.equal(menu[1].label, 'Open Tool');
     assert.equal(menu[2].label, 'Old Action');
-    assert.equal(menu[3].separator, true);
-    assert.equal(menu[4].label, 'Rescan source');
-    assert.equal(menu[5].label, 'Stop now (keep installed)');
-    assert.match(menu[6].label, /Clear related data for ext\.tool/);
+    assert.ok(menu.some((item) => item.label === 'Rescan source'));
+    assert.ok(menu.some((item) => item.label === 'Stop now (keep installed)'));
+    assert.ok(menu.some((item) => /Clear related data for ext\.tool/.test(item.label || '')));
+    menu[1].action();
+    assert.deepEqual(ran, ['ext.tool:open']);
 
     // A stale entry reports instead of silently doing nothing.
     menu[2].action();
@@ -1232,23 +1235,22 @@ test('module rows surface registered actions as a launch button and right-click 
     // them: no launch button, and the menu falls back to maintenance only.
     const paused = cyberdeck._buildModuleRow(
         { ...rowData, state: 'disabled' }, { moduleActions });
-    assert.equal(paused.children[2].children[0].children[0].dataset.icon, 'play');
+    assert.equal(paused.children[2].children[0].children[0].dataset.icon, 'more');
     paused.dispatch('contextmenu', { clientX: 5, clientY: 6 });
     assert.equal(menu[0].header, 'ext.tool');
-    assert.equal(menu[1].label, 'Rescan source');
-    assert.equal(menu[2].label, 'Stop now (keep installed)');
-    assert.match(menu[3].label, /Clear related data/);
+    assert.ok(menu.some((item) => item.label === 'Enable'));
+    assert.ok(menu.some((item) => item.label === 'Rescan source'));
+    assert.ok(menu.some((item) => item.label === 'Stop now (keep installed)'));
+    assert.equal(menu.some((item) => item.label === 'Open Tool'), false);
 
-    // A core row with nothing registered keeps the browser's own menu.
     const bare = cyberdeck._buildModuleRow({
-        id: 'core.scene',
-        state: 'active',
-        manifest: {},
-        isCore: true,
-        installed: false
+        id: 'core.scene', state: 'active', manifest: {}, isCore: true, installed: false
     }, {});
     const bareEvent = bare.dispatch('contextmenu', { clientX: 5, clientY: 6 });
-    assert.equal(bareEvent.defaultPrevented, false);
+    assert.equal(bareEvent.defaultPrevented, true);
+    assert.ok(menu.some((item) => /Pause until restart/.test(item.label || '')));
+    assert.ok(menu.some((item) => item.label === 'Reload (hot swap)'));
+
 });
 
 test('installed external rows can rescan source and stop without uninstalling', async (t) => {
@@ -1335,12 +1337,8 @@ test('installed external rows can rescan source and stop without uninstalling', 
     assert.equal(sourceViewer.dataset.activeLine, '2');
     assert.ok(sourceViewer.scrollTop > 0);
 
-    const stopButton = row.querySelectorAll('.cyb-btn-icon')
-        .find((button) => button.children[0]?.dataset?.icon === 'stop');
-    assert.ok(stopButton, 'the row has a visible stop button');
-    assert.match(stopButton.title, /fully unload this session/i);
-    assert.match(stopButton.title, /keep installed/i);
-    stopButton.onclick({ stopPropagation() {} });
+    assert.equal(row.querySelectorAll('.cyb-mod-menu').length, 1);
+    stop.action();
     await new Promise((resolve) => setImmediate(resolve));
     assert.deepEqual(unloaded, ['ext.utility']);
 });
@@ -2236,6 +2234,27 @@ test('Cyberdeck modules pane splits rows into Core, External load-order, and Dis
         'the enabled-externals section is wired as a drop target');
 });
 
+test('module rows mark current space requirements without replacing their runtime status', (t) => {
+    const harness = createHarness(t);
+    harness.grid.modules.list = () => [
+        { id: 'ext.game', state: 'active', manifest: { id: 'ext.game', type: 'user' } }
+    ];
+    harness.grid.modules.getInstalled = () => [{ id: 'ext.game', url: '/game.js' }];
+    let required = true;
+    harness.grid.modules.getSpaceModuleUsage = () => required ? { count: 1, keepEnabled: true } : null;
+    let row = moduleRowByName(renderModulesPane(harness), 'ext.game');
+    const dot = row.querySelector('.cyb-mod-dot');
+    assert.ok(dot.classList.contains('cyb-mod-dot-space-required'));
+    assert.match(dot.title, /required by the current space/);
+    assert.equal(row.querySelector('.cyb-mod-badge-space-required').textContent, 'space required');
+    const activeColor = dot.style.background;
+    required = false;
+    row = moduleRowByName(renderModulesPane(harness), 'ext.game');
+    assert.equal(row.querySelector('.cyb-mod-dot').style.background, activeColor);
+    assert.equal(row.querySelector('.cyb-mod-badge-space-required'), null);
+    assert.equal(row.querySelector('.cyb-mod-dot').classList.contains('cyb-mod-dot-space-required'), false);
+});
+
 test('module rows badge risky scan results but stay quiet for info-only scans', (t) => {
     const harness = createHarness(t);
     harness.grid.modules.list = () => [
@@ -2764,28 +2783,21 @@ test('Cyberdeck module rows open the manual pages their module registered', (t) 
     ];
 
     const pane = renderModulesPane(harness);
-    const manualBtn = (id) => moduleRowByName(pane, id)
-        .querySelectorAll('.cyb-btn-icon')
-        .find((btn) => btn.children[0]?.dataset?.icon === 'book') || null;
-
-    assert.equal(manualBtn('ext.quiet'), null, 'a module with no pages gets no button');
-    assert.equal(manualBtn('core.ui'), null,
-        'the built-in manual is the whole Help window, not a module row button');
-    assert.match(manualBtn('ext.solo').title, /Solo/);
-
-    manualBtn('ext.solo').click();
-    assert.deepEqual(opened, ['ext.solo:manual'], 'a single page opens straight into Help');
-    assert.deepEqual(menus, [], 'and needs no menu');
-
-    manualBtn('ext.multi').click();
-    assert.deepEqual(menus.at(-1).items.map((item) => item.label),
-        ['Help page: Multi', 'Help page: Tuning'],
-        'several pages are offered; an unlisted subpage is not an entry point');
-
-    menus.at(-1).items[1].action();
+    const manualItems = (id) => {
+        moduleRowByName(pane, id).dispatch('contextmenu', { clientX: 1, clientY: 2 });
+        return menus.at(-1).items.filter((item) => item.label?.startsWith('Help page:'));
+    };
+    assert.deepEqual(manualItems('ext.quiet'), []);
+    assert.deepEqual(manualItems('core.ui'), [], 'the built-in manual is the whole Help window');
+    const solo = manualItems('ext.solo');
+    assert.equal(solo[0].label, 'Help page: Solo');
+    solo[0].action();
+    assert.deepEqual(opened, ['ext.solo:manual']);
+    const multi = manualItems('ext.multi');
+    assert.deepEqual(multi.map((item) => item.label), ['Help page: Multi', 'Help page: Tuning']);
+    multi[1].action();
     assert.deepEqual(opened, ['ext.solo:manual', 'ext.multi:tuning']);
-    assert.ok(notifications.some((text) => /“Tuning” is no longer registered/.test(text)),
-        'a page that vanished between the render and the click is reported');
+    assert.ok(notifications.some((text) => /“Tuning” is no longer registered/.test(text)));
 
     moduleRowByName(pane, 'ext.solo')
         .dispatch('contextmenu', { clientX: 9, clientY: 10 });
@@ -7238,4 +7250,48 @@ test('server settings show administrative controls only for the owner or appoint
     state.administration.canManage = true; delete state.administration.guestProfilesAllowed;
     await view.refresh(); await flush();
     assert.equal(pane.querySelector('[aria-label="Allow guest profiles"]').disabled, true, 'older backends cannot gain policy support from a core image');
+});
+
+test('compact module menus retain all lifecycle, export, help, and removal options', async (t) => {
+    const { cyberdeck, grid } = createHarness(t);
+    let menu;
+    const calls = [];
+    const originalGet = grid.modules.get.bind(grid.modules);
+    grid.modules.get = (id) => id === 'core.ui'
+        ? { api: { showContextMenu(_x, _y, items) { menu = items; } } } : originalGet(id);
+    grid.modules.getSpaceModuleUsage = () => ({ count: 1 });
+    grid.modules.setEnabled = async (...args) => calls.push(['enabled', ...args]);
+    grid.modules.reloadFromCode = async (...args) => calls.push(['reload', ...args]);
+    grid.modules.enableInstalled = async (id) => calls.push(['load', id]);
+    grid.modules.uninstall = async (id) => calls.push(['uninstall', id]);
+    cyberdeck._moduleOp = async (fn) => fn();
+    const data = { id: 'ext.game', state: 'active', isCore: false, installed: true,
+        installKind: 'code', code: 'export default {};', integrity: 'sha256-' + 'a'.repeat(64),
+        disabledPersistent: true, manifest: { type: 'user' } };
+    const helpPages = Array.from({ length: 14 }, (_, index) => ({ id: `ext.game:p${index}`, title: `Page ${index}` }));
+    const row = cyberdeck._buildModuleRow(data, { helpPages });
+    row.querySelector('.cyb-mod-menu').onclick({ stopPropagation() {} });
+    const labels = menu.filter((item) => item.label).map((item) => item.label);
+    for (const label of ['Keep enabled outside this space', 'Disable (skipped at the next launch)',
+        'Reload (hot swap)', 'Stop now (keep installed)', 'Rescan source',
+        'Download exact pinned JavaScript', 'Download portable pinned descriptor',
+        'Clear related data for ext.game…', 'Uninstall ext.game…', 'Help page: Page 13']) {
+        assert.ok(labels.includes(label), `${label} stays reachable`);
+    }
+    assert.equal(row.querySelector('.cyb-mod-actions').children.length, 1);
+    await menu.find((item) => item.label === 'Reload (hot swap)').action();
+    assert.deepEqual(calls.map(([name]) => name), ['reload'], 'reloading does not personally enable a space module');
+    await menu.find((item) => item.label === 'Keep enabled outside this space').action();
+    assert.deepEqual(calls.at(-1), ['enabled', 'ext.game', true, { persist: true }]);
+    menu.find((item) => item.label === 'Uninstall ext.game…').action();
+    assert.equal(calls.some(([name]) => name === 'uninstall'), false);
+    await menu.find((item) => item.label === 'Uninstall ext.game').action();
+    assert.deepEqual(calls.at(-1), ['uninstall', 'ext.game']);
+
+    const unloaded = cyberdeck._buildModuleRow({ ...data, state: undefined });
+    unloaded.dispatch('contextmenu', { clientX: 1, clientY: 2 });
+    assert.ok(menu.some((item) => item.label === 'Enable and load now'));
+    assert.equal(menu.some((item) => item.label === 'Stop now (keep installed)'), false);
+    await menu.find((item) => item.label === 'Enable and load now').action();
+    assert.deepEqual(calls.at(-1), ['load', 'ext.game']);
 });

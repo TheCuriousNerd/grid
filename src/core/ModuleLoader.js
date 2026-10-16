@@ -24,8 +24,8 @@ export async function importFromCode(code) {
 
 // Fetch a module's source text without evaluating it, so callers can
 // inspect/scan the exact bytes before anything runs.
-export async function fetchModuleText(url, { maxBytes = Infinity } = {}) {
-    const response = await fetch(url, { cache: 'no-store' });
+export async function fetchModuleText(url, { maxBytes = Infinity, signal } = {}) {
+    const response = await fetch(url, { cache: 'no-store', ...(signal ? { signal } : {}) });
     if (!response.ok) {
         throw new Error(`Failed to fetch module from ${url}: ${response.status}`);
     }
