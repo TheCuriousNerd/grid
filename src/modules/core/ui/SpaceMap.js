@@ -15,6 +15,7 @@
  * rebuilt after reload or adopted by peers.
  */
 import { MINIMAP_WIDGET_ID } from './Minimap.js';
+import { allowSpaceTeleport, getSpaceTeleportRestriction } from '../spaces/SpaceTeleportPolicy.js';
 import { ComponentEditor } from './ComponentEditor.js';
 import {
     WORLD_SAVE_DRAG_MIME,
@@ -442,11 +443,14 @@ export class SpaceMap {
         spawnBtn.disabled = spawnPoint
             ? !components?.api?.invokeComponentAction
             : !this.grid.modules.get('core.ui')?.api?.teleportTo;
-        spawnBtn.title = spawnPoint
+        const spawnRestriction = getSpaceTeleportRestriction(this.grid, 'spawn');
+        spawnBtn.disabled ||= !!spawnRestriction;
+        spawnBtn.title = spawnRestriction || (spawnPoint
             ? 'Jump to the active layer’s spawn point'
-            : 'Jump to the world origin (0, 0, 0)';
+            : 'Jump to the world origin (0, 0, 0)');
         spawnBtn.onclick = async () => {
             if (spawnBtn.disabled) return;
+            if (!allowSpaceTeleport(this.grid, 'spawn')) return;
             spawnBtn.disabled = true;
             try {
                 // Resolve both modules and the component again so this button
@@ -457,7 +461,9 @@ export class SpaceMap {
                     .get('core.components')?.api?.invokeComponentAction?.(
                         liveSpawnPoint.id,
                         'go-to-spawn'
-                    ) : this.grid.modules.get('core.ui')?.api?.teleportTo?.({ x: 0, y: 0, z: 0 });
+                    ) : this.grid.modules.get('core.ui')?.api?.teleportTo?.(
+                        { x: 0, y: 0, z: 0 }, { kind: 'spawn' }
+                    );
                 if (!moved) throw new Error('The layer spawn destination is unavailable');
                 this.grid.modules.get('core.ui')?.api?.showNotification?.(
                     liveSpawnPoint ? 'Moved to layer spawn' : 'Moved to world origin',
@@ -474,6 +480,7 @@ export class SpaceMap {
                 spawnBtn.disabled = getLayerSpawnPoint(liveSpaces)
                     ? !this.grid.modules.get('core.components')?.api?.invokeComponentAction
                     : !this.grid.modules.get('core.ui')?.api?.teleportTo;
+                spawnBtn.disabled ||= !!getSpaceTeleportRestriction(this.grid, 'spawn');
             }
         };
         nav.appendChild(spawnBtn);

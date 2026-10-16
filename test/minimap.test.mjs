@@ -784,6 +784,28 @@ test('Space Map can jump to the active layer spawn component', async (t) => {
     assert.deepEqual(notifications, [
         'Moved to layer spawn', 'Moved to world origin', 'Moved to world origin'
     ]);
+
+    const users = { type: 'space-users', properties: { disableTeleportToSpawn: true } };
+    spaces.api.getSpaceComponents = () => [users];
+    const restrictedRoot = document.createElement('div');
+    new SpaceMap(grid, { registerKind() {} })._renderMapTab(restrictedRoot, spaces);
+    const [restrictedButton] = findAllByClass(restrictedRoot, 'sm-spawn-btn');
+    assert.equal(restrictedButton.disabled, true);
+    assert.match(restrictedButton.title, /except for admins/);
+    // The open map also checks policy at activation, before any teleport.
+    await originButton.onclick();
+    assert.equal(teleports.length, 2);
+    users.properties = { disableTeleportation: true };
+    await originButton.onclick();
+    assert.equal(teleports.length, 2);
+    modules.set('core.users', { api: { getCurrentUser: () => ({ publicKey: 'admin' }) } });
+    modules.set('core.permissions', { api: { getLevel: () => 3 } });
+    const adminRoot = document.createElement('div');
+    new SpaceMap(grid, { registerKind() {} })._renderMapTab(adminRoot, spaces);
+    const [adminButton] = findAllByClass(adminRoot, 'sm-spawn-btn');
+    assert.equal(adminButton.disabled, false);
+    await adminButton.onclick();
+    assert.equal(teleports.length, 3);
 });
 
 test('Space Map separates loaded composition from layer loading controls', async (t) => {

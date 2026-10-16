@@ -199,11 +199,11 @@ test('new spawns default upright and face the user without replacing authored ro
         }
         async onCreate() {}
     }
-    const receiver = {
+    const receiver = Object.assign(Object.create(entitiesModule), {
         grid,
         types: new Map([['test:panel', { classRef: FacingEntity, owner: 'test' }]]),
         entities: new Map()
-    };
+    });
 
     const position = { x: -1, y: 1, z: -4 };
     const expected = getSpawnFacingRotation(camera, position);
@@ -311,4 +311,56 @@ test('public spawn action checks permissions and records undo only after success
     assert.equal(spawnCount, 1);
     assert.equal(interactions.history.undoStack.length, 1);
     assert.equal(interactions.history.undoStack[0].label, 'spawn');
+});
+
+test('active Users policy blocks navigation live and scopes visiting admin grants to the owner', async () => {
+    const harness = commandHarness('core.ui');
+    const camera = new THREE.PerspectiveCamera();
+    camera.position.set(8, 9, 10);
+    const policy = { type: 'space-users', enabled: true, properties: { disableTeleportToSpawn: true } };
+    let activeLayer = -2;
+    let role = 2;
+    const roleChecks = [];
+    const notifications = [];
+    harness.modules.set('core.scene', { camera });
+    harness.modules.set('core.spaces', { api: {
+        getActiveLayer: () => activeLayer,
+        getSpaceComponents: (layer) => layer === -2 ? [policy] : [],
+        getContext: () => ({ type: 'visiting', owner: 'remote-owner', targetLayer: 7 })
+    } });
+    harness.modules.set('core.users', { api: { getCurrentUser: () => ({ publicKey: 'visitor' }) } });
+    harness.modules.set('core.permissions', { api: { getLevel: (...args) => { roleChecks.push(args); return role; } } });
+    const interactions = new WorldInteractions(harness.grid);
+    harness.modules.set('core.ui', { api: {
+        teleportTo: (...args) => interactions.teleportTo(...args),
+        goToEntity: () => { throw new Error('Blocked commands must not resolve or navigate targets'); },
+        showNotification: (message) => notifications.push(message)
+    } });
+    const destination = { x: 1, y: 2, z: 3 };
+    assert.equal(interactions.teleportTo(destination, { kind: 'spawn' }), false);
+    assert.deepEqual(camera.position.toArray(), [8, 9, 10]);
+    assert.equal(interactions.teleportTo(destination), true, 'spawn-only restriction allows general navigation');
+    policy.properties.disableTeleportation = true;
+    camera.position.set(8, 9, 10);
+    assert.equal(interactions.teleportTo(destination), false);
+    assert.deepEqual(camera.position.toArray(), [8, 9, 10]);
+    uiModule._registerConsoleCommands(harness.grid, harness.ctx);
+    for (const args of [['1', '2', '3'], ['board'], ['user', 'Alex']]) {
+        await harness.commands.get('goto').callback(args);
+    }
+    await harness.commands.get('tp').callback(['1', '2', '3']);
+    assert.equal(harness.logs.filter(({ message }) => /Teleportation is disabled/.test(message)).length, 4);
+    assert.deepEqual(camera.position.toArray(), [8, 9, 10]);
+    assert.deepEqual(roleChecks.at(-1), ['visitor', 7, { ownerPublicKey: 'remote-owner' }]);
+    role = 3;
+    assert.equal(interactions.teleportTo(destination, { kind: 'spawn' }), true, 'admins bypass both settings');
+    role = 4;
+    assert.equal(interactions.teleportTo(destination), true, 'owners bypass both settings');
+    role = 1;
+    policy.enabled = false;
+    assert.equal(interactions.teleportTo(destination), true, 'disabled Users component has no effect');
+    policy.enabled = true;
+    activeLayer = 0;
+    assert.equal(interactions.teleportTo(destination), true, 'overlay Users component has no effect');
+    assert.ok(notifications.some((message) => /Teleporting to spawn is disabled/.test(message)));
 });

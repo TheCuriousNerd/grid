@@ -5,6 +5,7 @@ import { SpaceMap } from './SpaceMap.js';
 import { ContextMenu } from './ContextMenu.js';
 import { ChatPanel } from './ChatPanel.js';
 import { WorldInteractions } from './WorldInteractions.js';
+import { getSpaceTeleportRestriction } from '../spaces/SpaceTeleportPolicy.js';
 import { WindowManager } from './WindowManager.js';
 import { WidgetManager } from './WidgetManager.js';
 import { Minimap } from './Minimap.js';
@@ -251,6 +252,11 @@ const CoreUI = {
         const finiteCoordinates = (values) => values.length === 3
             && values.every((value) => cleanCoordinate(value) !== null);
         const teleportCoordinates = (values) => {
+            const restriction = getSpaceTeleportRestriction(grid);
+            if (restriction) {
+                say(restriction, '#ff7272', 'error');
+                return;
+            }
             const [x, y, z] = values.map(cleanCoordinate);
             const ui = grid.modules.get('core.ui')?.api;
             if (!ui?.teleportTo?.({ x, y, z })) {
@@ -261,6 +267,11 @@ const CoreUI = {
         };
 
         register('goto', (args) => {
+            const restriction = getSpaceTeleportRestriction(grid);
+            if (restriction) {
+                say(restriction, '#ff7272', 'error');
+                return;
+            }
             if (finiteCoordinates(args)) {
                 teleportCoordinates(args);
                 return;

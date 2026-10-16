@@ -382,3 +382,20 @@ test('interactive portal supplies its own affordance and component actions', () 
     assert.equal(legacy.component.properties.targetOwner, '');
     assert.deepEqual(Object.keys(definition.actions), ['activate', 'set-spawn', 'return-to-spawn']);
 });
+
+test('Users teleport restrictions block portal travel and saved spawn return for visitors', async () => {
+    const h = createHarness({ x: 7, y: 8, z: 9 }, {
+        worldContext: { type: 'visiting', owner: 'other-owner', targetLayer: 5 }
+    });
+    const policy = { type: 'space-users', properties: { disableTeleportation: true } };
+    h.spaces.api.getSpaceComponents = () => [policy];
+    h.camera.position.set(1, 2, 3);
+    assert.equal(await h.runtime.activate(), false);
+    assert.deepEqual(h.camera.position.toArray(), [1, 2, 3]);
+    assert.deepEqual(h.switches, []);
+    assert.deepEqual(h.remoteEntries, []);
+    policy.properties = { disableTeleportToSpawn: true };
+    assert.equal(await h.runtime.returnToSpawn(), false);
+    assert.deepEqual(h.camera.position.toArray(), [1, 2, 3]);
+    assert.equal(await h.runtime.activate(), true, 'spawn-only restriction allows portal travel');
+});
