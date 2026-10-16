@@ -70,7 +70,11 @@ export class SpaceModuleUsage {
             let record = this.records.get(id);
             const entry = this.installed(id);
             if (!record) {
-                record = { keepEnabled: manager.getState(id) === 'active' && !manager.getDisabledIds().includes(id) };
+                // Stop now, a session pause, or a failed load does not change an
+                // installed module's saved personal enabled preference. Newly
+                // received source still starts disabled outside the space.
+                record = { keepEnabled: !manager.getDisabledIds().includes(id)
+                    && (!!entry || manager.getState(id) === 'active') };
                 this.records.set(id, record);
             }
             if (!manager.has(id) && !entry) {
