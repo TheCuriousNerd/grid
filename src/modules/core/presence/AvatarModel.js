@@ -103,7 +103,9 @@ export async function acquireAvatarModel(grid, value, blob = null, { own = false
     const limits = await readAvatarLimits(grid, own);
     if (selection.size > limits.bytes) throw new Error(`VRM exceeds your ${limits.bytes / (1024 * 1024)} MiB avatar limit`);
     blob ||= await grid.modules.get('core.files')?.api?.ensureBlob?.(null, selection);
-    if (!blob) throw new Error('Avatar bytes unavailable; import it or share the file in this space');
+    if (!blob) throw Object.assign(new Error('Avatar bytes unavailable; import it or share the file in this space'), {
+        code: 'AVATAR_BYTES_UNAVAILABLE'
+    });
     if (blob.size !== selection.size) throw new Error('Avatar size mismatch');
     const digest = await crypto.subtle.digest('SHA-256', await blob.arrayBuffer());
     const hash = [...new Uint8Array(digest)].map(byte => byte.toString(16).padStart(2, '0')).join('');
@@ -201,8 +203,10 @@ export async function acquireAvatarModelWithFallback(grid, value, options = {}) 
         return await acquireAvatarModel(grid, selection, null, options);
     } catch (error) {
         if (selection.kind !== 'vrm' || !selection.fallback) throw error;
-        return acquireAvatarModel(grid, {
+        const lease = await acquireAvatarModel(grid, {
             ...selection.fallback, height: selection.height, animate: selection.animate
         }, null, options);
+        lease.retryPrimary = error.code === 'AVATAR_BYTES_UNAVAILABLE';
+        return lease;
     }
 }

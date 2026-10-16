@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 
 import { ProfileManager, ProfileFiles } from '../src/profiles/ProfileManager.js';
+import { NetworkManager } from '../src/modules/core/network/NetworkManager.js';
 import { UserManager } from '../src/modules/core/users/UserManager.js';
 import usersModule from '../src/modules/core/users/index.js';
 import { DiscBuilderWindow } from '../src/modules/core/ui/DiscBuilderWindow.js';
@@ -156,6 +157,51 @@ function makeManager(transport, storage = new MemoryStorage(), { search = '' } =
         historyRef: null
     });
 }
+
+test('queued profile denial drains networking, clears the session, and reaches the picker', { timeout: 2000 }, async (t) => {
+    const previousWindow = globalThis.window;
+    t.after(() => { globalThis.window = previousWindow; });
+    for (const guest of [false, true]) {
+        const profileManager = makeManager(new MemoryTransport());
+        await profileManager._loadIndex();
+        if (guest) await profileManager.createGuestProfile();
+        else await profileManager.createProfile({ name: 'Denied', password: 'denied profile password' });
+        assert.ok(profileManager.session);
+        const net = new NetworkManager({ profileManager, modules: { get: () => null } });
+        t.after(() => net.destroy());
+        let navigations = 0;
+        let resolvePicker;
+        const picker = new Promise((resolve, reject) => {
+            const timeout = setTimeout(() => reject(new Error('Profile denial did not reach the picker')), 1000);
+            t.after(() => clearTimeout(timeout));
+            resolvePicker = () => { clearTimeout(timeout); resolve(); };
+        });
+        profileManager._navigateToPicker = action => {
+            assert.equal(action, 'lock');
+            assert.equal(profileManager.session, null);
+            navigations++;
+            resolvePicker();
+        };
+        const order = [];
+        globalThis.window = { grid: { shutdown: async () => {
+            order.push('shutdown');
+            await net.quiesce();
+            order.push('drained');
+            net.destroy();
+        } } };
+        // Match the promise chain used by ws.onmessage, including a second
+        // denial already queued before the first one stops incoming messages.
+        net._messageQueue = net._messageQueue
+            .then(() => net._handleMessage({ type: 'profile-access-denied' }))
+            .then(() => { order.push('queued'); return net._handleMessage({ type: 'profile-access-denied' }); });
+        await picker;
+        assert.ok(order.indexOf('queued') < order.indexOf('drained'));
+        assert.equal(navigations, 1);
+        assert.equal(net._acceptingMessages, false);
+        net._scheduleReconnect('close');
+        assert.equal(net.reconnectTimer, null);
+    }
+});
 
 test('builder retains its draft when either the encrypted vault or profile index fails, then retries durably', async () => {
     for (const failedFile of ['vault', 'index']) {
