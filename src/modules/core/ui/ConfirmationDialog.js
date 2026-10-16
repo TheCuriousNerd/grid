@@ -1,9 +1,16 @@
 /** Shared, asynchronous in-world confirmation. Cancellation always returns false. */
 export class ConfirmationDialog {
     constructor(windowManager) { this.windowManager = windowManager; }
-    open({ title = 'Are you sure?', message = '', blocks = null, confirmLabel = 'Confirm', signal } = {}) {
+    open({ title = 'Are you sure?', message = '', blocks = null, choices = null, confirmLabel = 'Confirm', cancelLabel = 'Cancel', signal } = {}) {
         this.destroy();
         if (signal?.aborted || !this.windowManager) return Promise.resolve(false);
+        if (choices !== null && (!Array.isArray(choices) || choices.length < 1 || choices.length > 32 ||
+            new Set(choices.map(choice => choice?.id)).size !== choices.length ||
+            Array.from(choices).some(choice => !choice || typeof choice !== 'object' || Array.isArray(choice) ||
+                typeof choice.id !== 'string' || !/^[a-z][a-z0-9._-]{0,63}$/.test(choice.id) ||
+                typeof choice.label !== 'string' || !choice.label || choice.label.length > 160 ||
+                /[\u0000-\u001f\u007f]/.test(choice.label) ||
+                typeof choice.checked !== 'boolean'))) return Promise.resolve(false);
         return new Promise((resolve) => {
             const previousFocus = document.activeElement;
             const content = document.createElement('div');
@@ -29,10 +36,34 @@ export class ConfirmationDialog {
                 block.append(text);
                 body.append(block);
             }
+            const choiceInputs = [];
+            if (choices) {
+                const group = document.createElement('fieldset');
+                group.style.cssText = 'border:1px solid #46566c;border-radius:6px;padding:8px 12px;margin:0 0 14px;display:flex;flex-direction:column;gap:8px;';
+                const legend = document.createElement('legend');
+                legend.textContent = 'Allow these permissions';
+                legend.style.cssText = 'font-weight:600;padding:0 4px;';
+                group.append(legend);
+                for (const choice of choices) {
+                    const row = document.createElement('label');
+                    row.style.cssText = 'display:flex;align-items:start;gap:9px;cursor:pointer;white-space:normal;';
+                    const input = document.createElement('input');
+                    input.type = 'checkbox';
+                    input.checked = choice.checked;
+                    input.value = choice.id;
+                    input.style.cssText = 'flex:none;margin-top:4px;';
+                    const label = document.createElement('span');
+                    label.textContent = choice.label;
+                    row.append(input, label);
+                    group.append(row);
+                    choiceInputs.push(input);
+                }
+                body.append(group);
+            }
             body.tabIndex = 0;
             body.style.cssText = 'white-space:pre-wrap;overflow-wrap:anywhere;line-height:1.5;max-height:55vh;overflow:auto';
             const cancel = document.createElement('button');
-            cancel.textContent = 'Cancel';
+            cancel.textContent = cancelLabel;
             const accept = document.createElement('button');
             accept.textContent = confirmLabel;
             for (const button of [cancel, accept]) {
@@ -54,7 +85,8 @@ export class ConfirmationDialog {
             const abort = () => finish(false);
             this.close = abort;
             cancel.addEventListener('click', abort);
-            accept.addEventListener('click', () => finish(true));
+            accept.addEventListener('click', () => finish(choices
+                ? choiceInputs.filter(input => input.checked).map(input => input.value) : true));
             signal?.addEventListener('abort', abort, { once: true });
             const actions = document.createElement('div');
             actions.className = 'grid-confirmation-actions';
@@ -82,7 +114,7 @@ export class ConfirmationDialog {
                 });
                 win.el.addEventListener('keyup', (event) => event.stopPropagation());
                 win.activate();
-                cancel.focus();
+                (choiceInputs[0] || cancel).focus();
             } catch {
                 finish(false);
             }

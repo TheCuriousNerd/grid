@@ -55,6 +55,35 @@ test('shared dialog resolves cancellation, approval, replacement, and unload saf
     assert.equal(await replaced, false);
     windows.at(-1).options.content.children.at(-1).children.at(-1).dispatchEvent(new Event('click'));
     assert.equal(await accepted, true);
+    const picked = dialog.open({
+        title: 'Sandbox permissions',
+        choices: [
+            { id: 'storage', label: 'Module storage', checked: true },
+            { id: 'network', label: 'HTTPS network', checked: true }
+        ],
+        confirmLabel: 'Allow selected'
+    });
+    const content = windows.at(-1).options.content;
+    const group = content.children[0].children.at(-1);
+    const networkInput = group.children[2].children[0];
+    networkInput.checked = false;
+    content.children.at(-1).children.at(-1).dispatchEvent(new Event('click'));
+    assert.deepEqual(await picked, ['storage']);
+    const cancelledChoices = dialog.open({
+        choices: [{ id: 'storage', label: 'Module storage', checked: true }]
+    });
+    windows.at(-1).close();
+    assert.equal(await cancelledChoices, false);
+    const countBeforeInvalid = windows.length;
+    assert.equal(await dialog.open({
+        choices: [
+            { id: 'storage', label: 'Storage', checked: true },
+            { id: 'storage', label: 'Duplicate', checked: false }
+        ]
+    }), false);
+    assert.equal(windows.length, countBeforeInvalid);
+    assert.equal(await dialog.open({ choices: new Array(1) }), false);
+    assert.equal(windows.length, countBeforeInvalid);
     const controller = new AbortController();
     const aborted = dialog.open({ signal: controller.signal });
     controller.abort();
@@ -205,4 +234,79 @@ test('AI Dev cannot install review bytes changed during confirmation', async () 
     review.source = 'replacement';
     pending.resolve(true);
     assert.equal(await result, null);
+});
+
+
+test('Cyberdeck saves selected sandbox scopes and rejects a stale review', async () => {
+    const id = 'ext.selective';
+    let grant = {
+        permissions: ['storage', 'network', 'files.read'],
+        grantedPermissions: ['storage', 'network'],
+        networkOrigins: ['https://example.com'],
+        granted: true, fingerprint: 'source-key', revision: 'revision-1',
+        status: 'running', reason: null
+    };
+    let resolveReview;
+    const reviews = [];
+    const changes = [];
+    const notifications = [];
+    const ui = { confirm: (options) => {
+        reviews.push(options);
+        return new Promise(resolve => { resolveReview = resolve; });
+    } };
+    const modules = {
+        get: () => ({ api: ui }),
+        getSandboxPermissions: () => grant,
+        setSandboxPermissions: (...args) => changes.push(args)
+    };
+    const deck = Object.assign(Object.create(CyberdeckWindow.prototype), {
+        grid: { modules }, _confirmationLifetime: new AbortController(),
+        _moduleOp: async operation => operation(),
+        _notify: text => notifications.push(text)
+    });
+
+    const save = deck._reviewSandboxPermissions({ id });
+    assert.equal(reviews[0].choices.length, 3);
+    assert.deepEqual(reviews[0].choices.map(choice => choice.checked), [true, true, false]);
+    assert.match(reviews[0].message, /send selected file text/);
+    resolveReview(['storage']);
+    await save;
+    assert.deepEqual(changes, [[id, ['storage'], {
+        expectedKey: 'source-key', expectedRevision: 'revision-1'
+    }]]);
+
+    const stale = deck._reviewSandboxPermissions({ id });
+    grant = { ...grant, revision: 'revision-2' };
+    resolveReview(['storage', 'network']);
+    await stale;
+    assert.equal(changes.length, 1);
+    assert.match(notifications.at(-1), /changed/);
+});
+
+test('Cyberdeck full revocation stays a separate confirmed action', async () => {
+    const id = 'ext.selective';
+    const grant = {
+        permissions: ['storage'], grantedPermissions: ['storage'],
+        networkOrigins: [], granted: true, fingerprint: 'source-key',
+        revision: 'revision-1', status: 'running'
+    };
+    let resolveReview;
+    const revoked = [];
+    const modules = {
+        get: () => ({ api: { confirm: () => new Promise(resolve => { resolveReview = resolve; }) } }),
+        getSandboxPermissions: () => grant,
+        revokeSandboxPermissions: value => revoked.push(value)
+    };
+    const deck = Object.assign(Object.create(CyberdeckWindow.prototype), {
+        grid: { modules }, _confirmationLifetime: new AbortController(),
+        _moduleOp: async operation => operation(), _notify() {}
+    });
+    const cancel = deck._revokeSandboxPermissions({ id });
+    resolveReview(false);
+    await cancel;
+    assert.deepEqual(revoked, []);
+    const allow = deck._revokeSandboxPermissions({ id });
+    resolveReview(true);
+    await allow;
+    assert.deepEqual(revoked, [id]);
 });
