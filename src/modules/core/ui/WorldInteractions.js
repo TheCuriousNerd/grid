@@ -3729,11 +3729,10 @@ export class WorldInteractions {
                 transformObject.scale.set(constrained.x, constrained.y, constrained.z);
             }
             if (flatlandAdapter) {
-                flatlandAdapter.apply({ minY: 0 });
+                flatlandAdapter.apply({ minY: -Infinity });
                 this._syncPreviewMesh(entity, this._plainTransform(entity));
                 scene.api?.refreshFlatlandPresentation?.(entity);
             } else {
-                if (entity.mesh.position.y < 0) entity.mesh.position.y = 0;
                 entity.position.copy(entity.mesh.position);
                 entity.rotation.copy(entity.mesh.rotation);
                 entity.scale.copy(entity.mesh.scale);
@@ -7360,7 +7359,7 @@ export class WorldInteractions {
         } else {
             const point = this._raycastHeightPlane(lastX, lastY, entity.position);
             if (!point) return;
-            entity.position.y = Math.max(0, grid(point.y));
+            entity.position.y = grid(point.y);
         }
         this._previewTransformEdit(this.moveState.undoBefore);
     }
@@ -7676,7 +7675,6 @@ export class WorldInteractions {
                     Math.round(member.entity.position.z / SNAP_POSITION) * SNAP_POSITION
                 );
             }
-            if (member.entity.position.y < 0) member.entity.position.y = 0;
         }
 
         this._previewTransformEdit(drag.undoBefore);

@@ -9135,3 +9135,54 @@ test('a world VRM context menu imports to Cyberdeck through the current UI modul
     interactions._onEntityRightClick({ entityId: file.id, screenX: 1, screenY: 2, source: 'world' });
     assert.equal(h.contextMenus.at(-1).items.some(item => item.label === 'Import VRM avatar'), false);
 });
+
+test('Free Transform and Move preserve negative object heights through release and snap', t => {
+    createHarness(t);
+    const camera = new THREE.PerspectiveCamera();
+    const scene = { camera, scene: new THREE.Scene(), renderer: { domElement: {
+        style: {}, addEventListener() {}, removeEventListener() {},
+        ownerDocument: { addEventListener() {}, removeEventListener() {} }
+    } }, api: {} };
+    const entity = { id: 'below-grid', mesh: new THREE.Object3D(),
+        position: new THREE.Vector3(1, 2, 3), rotation: new THREE.Euler(),
+        scale: new THREE.Vector3(1, 1, 1), data: {} };
+    const interactions = Object.create(WorldInteractions.prototype);
+    interactions.grid = { modules: { get: id => id === 'core.scene' ? scene : null } };
+    interactions._endFreeTransform = () => {};
+    interactions._beginTransformEdit = () => [];
+    interactions._buildGizmoHud = () => null;
+    interactions._snapshotTransforms = () => [{ position: entity.position.clone() }];
+    let committed = null;
+    interactions._pushTransformUndo = (_label, before) => { committed = before; };
+    assert.equal(interactions._beginFreeTransform(entity), true);
+    const controls = interactions.freeTransform.controls;
+    controls.dispatchEvent({ type: 'dragging-changed', value: true });
+    entity.mesh.position.y = -2.25;
+    controls.dispatchEvent({ type: 'objectChange' });
+    assert.equal(entity.position.y, -2.25);
+    controls.dispatchEvent({ type: 'dragging-changed', value: false });
+    assert.equal(committed[0].position.y, 2, 'the undo snapshot retains the starting height');
+    controls.dispose();
+    controls.getHelper().removeFromParent();
+
+    scene.api.isFlatlandPresentationActive = () => true;
+    scene.api.getFlatlandPresentationMatrix = (_entity, matrix) => matrix;
+    interactions._syncPreviewMesh = () => {};
+    assert.equal(interactions._beginFreeTransform(entity), true);
+    const flatland = interactions.freeTransform;
+    flatland.transformObject.position.y -= 1;
+    flatland.controls.dispatchEvent({ type: 'objectChange' });
+    assert.equal(entity.position.y, -3.25, 'Flatland edits preserve an authored negative height');
+    flatland.controls.dispose();
+    flatland.controls.getHelper().removeFromParent();
+    flatland.flatlandAdapter.proxy.removeFromParent();
+
+    interactions._previewTransformEdit = () => {};
+    interactions._raycastHeightPlane = () => new THREE.Vector3(1, -2.26, 3);
+    interactions.moveState = { entity, stage: 'vertical', snap: false, undoBefore: [] };
+    interactions._applyMovePosition();
+    assert.equal(entity.position.y, -2.26);
+    interactions.moveState.snap = true;
+    interactions._applyMovePosition();
+    assert.equal(entity.position.y, -2.5);
+});

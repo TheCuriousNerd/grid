@@ -909,6 +909,14 @@ or hide the ground presentation entirely. When all three are enabled, the
 underlay remains visible through transparent parts of the image and the grid
 stays above both layers.
 
+The footprint also bounds Walk Mode and physics collision and the ground shadow
+catcher. Walking beyond a square edge or the circular rim starts a fall; authored
+platforms below zero can catch the player. Shadows stop at the same edge as the
+floor layers. Hiding grid lines or media does not remove collision, and floor
+shaders do not deform the collider. Without a Grid component, the default floor
+is a 100-unit square. Object Move, dragging, and Free Transform allow negative
+heights, with the usual snap and undo behavior.
+
 The floor accepts still images, animated GIF/APNG, and video, all tiled by the
 same repeat control. Video floors carry the shared media transport used by
 Media Screen and Space Skybox: autoplay, loop, mute, volume and speed are
