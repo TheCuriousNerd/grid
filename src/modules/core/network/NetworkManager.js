@@ -312,6 +312,7 @@ export class NetworkManager {
 
 
     _connect() {
+        if (this._profileAccessDenied || this._destroyed) return;
         this.connectionEndpoint = this._resolveServerEndpoint();
         this._setStatus(this.reconnectAttempts > 0 ? 'reconnecting' : 'connecting');
         this.ws = new WebSocket(this.connectionEndpoint.url);
@@ -783,7 +784,14 @@ export class NetworkManager {
 
         switch (msg.type) {
             case 'profile-access-denied':
-                await this.grid.profileManager?.exitSession?.('lock');
+                if (this._profileAccessDenied || this._destroyed) break;
+                this._profileAccessDenied = true;
+                this._acceptingMessages = false;
+                // Session shutdown quiesces this same message queue. Let the
+                // handler finish so teardown can drain it before clearing keys.
+                void Promise.resolve().then(() => {
+                    if (!this._destroyed) return this.grid.profileManager?.exitSession?.('lock');
+                }).catch(error => console.error('[Network] Could not lock rejected profile:', error));
                 break;
             case 'identify-challenge': {
                 const challenge = normalizeIdentifyChallenge(msg.payload?.challenge);
@@ -1219,6 +1227,7 @@ export class NetworkManager {
     }
 
     _scheduleReconnect(reason = 'unknown') {
+        if (this._profileAccessDenied || this._destroyed) return;
         if (isStandaloneRuntime()) {
             this._setStatus('standalone', { skipHealth: true });
             return;
