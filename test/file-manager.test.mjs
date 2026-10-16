@@ -8155,3 +8155,18 @@ test('two drains share one concurrency count across queued and parked downloads'
     assert.equal(manager.autoDownloadQueue.size, 1);
     assert.equal(manager._providerWaits.size, 1);
 });
+
+test('component asset transfers use their granted space before entry and in background layers', (t) => {
+    const manager = new FileManager(makeGrid({ userKey: 'visitor', storage: makeStorage(), network: {},
+        context: { type: 'personal', owner: 'visitor', targetLayer: 0 } }));
+    t.after(() => manager.destroy());
+    const destination = { type: 'personal', ownerPublicKey: 'host', layerId: 7 };
+    const hash = 'a'.repeat(64);
+    manager.registerAssetReference('review-source', { hash, size: 10, owner: 'host',
+        shareCapability: { data: { type: 'grid-file-share-v1', hash, owner: 'host', space: destination } } });
+    assert.deepEqual(manager._transferSpaceBindingForFile('review-source'), destination);
+    assert.equal(manager._spaceKeyForFile('review-source'), manager._spaceKeyForTransferBinding(destination));
+    manager.unregisterAssetReference('review-source');
+    assert.deepEqual(manager._transferSpaceBindingForFile('review-source'),
+        { type: 'personal', ownerPublicKey: 'visitor', layerId: 0 });
+});

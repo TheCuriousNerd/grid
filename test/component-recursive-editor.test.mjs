@@ -977,3 +977,41 @@ test('sky gradient stop insertion preserves linear radiance and alpha', async (t
         }
     }
 });
+
+test('specific user picker adds known identities or pasted keys, deduplicates, removes, and honors read-only mode', (t) => {
+    installDOM(t);
+    const key = `04${'a'.repeat(128)}`;
+    const offlineKey = `04${'b'.repeat(128)}`;
+    const editor = createEditor();
+    const get = editor.grid.modules.get;
+    editor.grid.modules.get = (id) => id === 'core.users' ? { api: {
+        getKnownPeers: () => [{ publicKey: key, name: '<Alex>' }]
+    } } : get(id);
+    const writes = [];
+    editor._setProperty = (_component, _key, value) => writes.push(value);
+    const component = { id: 'users', type: 'space-users' };
+    let control = editor._buildUserListControl(component, 'identityDiscExemptUsers', []);
+    const select = control.querySelector('select');
+    assert.ok(select.children.some((option) => option.value === key && option.textContent.includes('<Alex>')));
+    select.value = key;
+    select.dispatch('change');
+    buttonWithText(control, 'Add user exemption').dispatch('click');
+    assert.deepEqual(writes, [[key]]);
+    control = editor._buildUserListControl(component, 'identityDiscExemptUsers', [key]);
+    control.querySelector('input').value = key;
+    buttonWithText(control, 'Add user exemption').dispatch('click');
+    assert.equal(writes.length, 1, 'duplicate entries are ignored');
+    control.querySelector('input').value = 'a display name';
+    buttonWithText(control, 'Add user exemption').dispatch('click');
+    assert.equal(writes.length, 1, 'partial names cannot exempt the wrong identity');
+    control.querySelector('input').value = offlineKey;
+    buttonWithText(control, 'Add user exemption').dispatch('click');
+    assert.deepEqual(writes.at(-1), [key, offlineKey]);
+    buttonWithText(control, 'Remove').dispatch('click');
+    assert.deepEqual(writes.at(-1), []);
+    editor.readOnly = true;
+    control = editor._buildUserListControl(component, 'identityDiscExemptUsers', [offlineKey]);
+    assert.ok(control.querySelectorAll('button').every((button) => button.disabled));
+    assert.equal(control.querySelector('select').disabled, true);
+    assert.equal(control.querySelector('input').disabled, true);
+});
