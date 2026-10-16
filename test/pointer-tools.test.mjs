@@ -711,3 +711,91 @@ test('camera click selection toggles a real highlight without moving the entity 
     assert.equal(changed, 0);
     entity.mesh.geometry.dispose(); entity.mesh.material.dispose();
 });
+
+test('double-click over inert objects toggles mouse look while real object actions retain it', (t) => {
+    const priorWindow = globalThis.window;
+    const priorDocument = globalThis.document;
+    globalThis.window = { innerWidth: 800, innerHeight: 600 };
+    let locks = 0;
+    let exits = 0;
+    let actions = 0;
+    let touchToggles = 0;
+    globalThis.document = { exitPointerLock: () => { exits++; } };
+    t.after(() => { globalThis.window = priorWindow; globalThis.document = priorDocument; });
+    const canvas = { requestPointerLock: () => { locks++; } };
+    const mesh = new THREE.Mesh(new THREE.BoxGeometry(), new THREE.MeshBasicMaterial());
+    mesh.userData.entityId = 'target';
+    const world = new THREE.Scene();
+    world.add(mesh);
+    t.after(() => { mesh.geometry.dispose(); mesh.material.dispose(); });
+    let entity = { id: 'target', type: 'core:cube', data: { locked: true } };
+    let authored = null;
+    let touch = false;
+    let tool = false;
+    const grid = { modules: {
+        get: (id) => ({
+            'core.entities': { api: { get: () => entity } },
+            'core.components': { api: { getInteraction: () => authored,
+                dispatchObjectEvent: () => { actions++; } } },
+            'core.input': { api: { getTouchControls: () => ({ active: touch }),
+                toggleTouchInteractMode: () => { touchToggles++; } } },
+            'core.ui': { api: { isPointerToolAssigned: () => tool } }
+        })[id],
+        emit: (event, data) => {
+            if (event === 'entity:dblclicked') interactions._onEntityDoubleClick(data);
+        }
+    } };
+    const interactions = new WorldInteractions(grid);
+    const raycaster = new THREE.Raycaster();
+    raycaster.intersectObjects = () => [{ object: mesh, point: new THREE.Vector3() }];
+    const camera = new THREE.PerspectiveCamera();
+    const scene = { grid, scene: world, renderer: { domElement: canvas },
+        mouse: new THREE.Vector2(), raycaster, _getInteractionCamera: () => camera,
+        _sortFlatlandIntersections: (hits) => hits, doubleClickMouseLook: true, freeLookActive: false };
+    const click = () => SceneModule.onCanvasDoubleClick.call(scene,
+        { target: canvas, clientX: 100, clientY: 100, button: 0 });
+    click();
+    assert.equal(locks, 1, 'locked ordinary geometry does not consume double-click');
+    scene.freeLookActive = true;
+    click();
+    assert.equal(exits, 1, 'inert geometry also allows leaving mouse look');
+    assert.deepEqual(scene.mouse.toArray(), [0, 0], 'locked look aims through the crosshair');
+    scene.freeLookActive = false;
+    authored = { label: 'Activate' };
+    click();
+    assert.equal(actions, 1);
+    assert.equal(locks, 1, 'authored interactions own the double-click');
+    authored = null;
+    entity = { id: 'target', type: 'core:directory', onInteract: () => { actions++; } };
+    click();
+    assert.equal(actions, 2);
+    assert.equal(locks, 1, 'folder opening retains the pointer mode');
+    entity = { id: 'target', type: 'core:file', data: { mimeType: 'model/gltf-binary', name: 'model.glb' },
+        onInteract: () => { throw new Error('stale model default'); } };
+    click();
+    assert.equal(locks, 2, 'a file configured for no action allows mouse look');
+    entity.data.dblClickAction = 'viewer';
+    click();
+    assert.equal(locks, 2, 'configured file actions still own the gesture');
+    entity = { id: 'target', type: 'core:cube' };
+    mesh.userData.mediaAction = 'play';
+    click();
+    assert.equal(locks, 2, 'media control button presses never toggle mouse look');
+    delete mesh.userData.mediaAction;
+    scene.doubleClickMouseLook = false;
+    click();
+    assert.equal(locks, 2, 'disabled preference is respected');
+    scene.doubleClickMouseLook = true;
+    scene.viewMode = 'flatland';
+    click();
+    assert.equal(locks, 2, 'Flatland keeps its pointer');
+    scene.viewMode = 'spatial';
+    tool = true;
+    click();
+    assert.equal(locks, 2, 'assigned pointer tools retain the gesture');
+    tool = false;
+    touch = true;
+    click();
+    assert.equal(touchToggles, 1, 'touch uses the existing interact-mode toggle');
+    assert.equal(locks, 2);
+});

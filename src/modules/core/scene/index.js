@@ -4862,23 +4862,25 @@ export default {
 
         const intersects = this._sortFlatlandIntersections(this.raycaster.intersectObjects(clickableObjects, false));
         if (intersects.length > 0) {
-            // Triggering an object keeps the lock; the cursor only comes
-            // back when a double-click lands on nothing.
-            this.grid.modules.emit('entity:dblclicked', {
+            // Object handlers claim only actual actions. Ordinary geometry,
+            // including locked objects, leaves the mouse-mode gesture available.
+            const interaction = {
                 entityId: intersects[0].object.userData.entityId,
                 object: intersects[0].object,
                 point: intersects[0].point,
                 screenX: this.freeLookActive ? window.innerWidth / 2 : event.clientX,
-                screenY: this.freeLookActive ? window.innerHeight / 2 : event.clientY
-            });
-            return;
+                screenY: this.freeLookActive ? window.innerHeight / 2 : event.clientY,
+                handled: false
+            };
+            this.grid.modules.emit('entity:dblclicked', interaction);
+            if (interaction.handled) return;
         }
 
         // Flatland keeps the pointer available for canvas selection and
         // marquee gestures; empty-space double-click must not enter mouse look.
         if (this.viewMode === 'flatland') return;
 
-        // Double-click on empty space toggles free look (if enabled). On an
+        // An unclaimed double-click toggles free look (if enabled). On an
         // active touch layer the same gesture swaps between driving and
         // interact mode instead: pointer lock is meaningless without a hover
         // pointer, and this is its mobile counterpart.
