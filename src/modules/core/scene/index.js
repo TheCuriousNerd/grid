@@ -908,7 +908,7 @@ export function resolveWalkHorizontalMovement({
     return { x, z, blockedX, blockedZ };
 }
 
-export function resolveWalkRuntimeState(previousState, cameraY) {
+export function resolveWalkRuntimeState(previousState, cameraY, { restoring = false } = {}) {
     const hasPreviousWalkMode = typeof previousState?.walkMode === 'boolean';
     const walkMode = hasPreviousWalkMode ? previousState.walkMode : false;
     let walkVerticalVelocity = Number.isFinite(previousState?.walkVerticalVelocity)
@@ -919,6 +919,11 @@ export function resolveWalkRuntimeState(previousState, cameraY) {
     let walkGrounded = false;
     if (!walkMode) {
         walkVerticalVelocity = 0;
+    } else if (restoring && Number.isFinite(cameraY)) {
+        // A retained runtime pose may be falling beyond the finite grid or
+        // standing on an authored platform below zero. Only initial spawn and
+        // invalid camera recovery use the legacy floor clamp.
+        walkGrounded = previousState?.walkGrounded === true && walkVerticalVelocity === 0;
     } else if (resolvedCameraY < cameraHeight
         || (resolvedCameraY <= cameraHeight && walkVerticalVelocity <= 0)) {
         resolvedCameraY = cameraHeight;
@@ -1780,7 +1785,10 @@ export default {
             };
         const firstPersonExtraHeight = this.cameraMode === 'first'
             ? getFirstPersonCameraHeight(true, this) - AVATAR_DISC_CENTER_HEIGHT : 0;
-        const restoredWalk = resolveWalkRuntimeState(walkStateSource, this.camera.position.y - firstPersonExtraHeight);
+        const restoredWalk = resolveWalkRuntimeState(
+            walkStateSource, this.camera.position.y - firstPersonExtraHeight,
+            { restoring: !!prevCamera }
+        );
         const { hasPreviousWalkMode } = restoredWalk;
         this.walkMode = restoredWalk.walkMode;
         this.walkVerticalVelocity = restoredWalk.walkVerticalVelocity;
@@ -2222,6 +2230,7 @@ export default {
                 thirdPersonHandoffQuaternion:
                     this._thirdPersonHandoffQuaternion?.clone?.() || null,
                 walkMode: this.walkMode === true,
+                walkGrounded: this.walkGrounded === true,
                 preferredWalkMode: this._preferredWalkMode === true,
                 walkVerticalVelocity: Number.isFinite(this.walkVerticalVelocity)
                     ? this.walkVerticalVelocity

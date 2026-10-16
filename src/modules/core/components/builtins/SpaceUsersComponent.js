@@ -1,3 +1,6 @@
+import { spawnPointDestination } from './SpaceSpawnPointComponent.js';
+import { teleportSceneCamera } from './PortalSpawnComponent.js';
+
 export class SpaceUsersComponentRuntime {
     constructor(context) {
         this.context = context;
@@ -45,8 +48,9 @@ export class SpaceUsersComponentRuntime {
 
     _syncEnforcement() {
         const enforcedMode = this._getEnforcedMode();
-        this.needsUpdate = enforcedMode !== 'none';
-        if (!this.needsUpdate) return this._restoreDisplacedMode();
+        this.needsUpdate = enforcedMode !== 'none'
+            || this.context.getComponent()?.properties?.fallResetEnabled === true;
+        if (enforcedMode === 'none') return this._restoreDisplacedMode();
 
         const scene = this.context.grid.modules.get('core.scene');
         if (!scene?.api?.getWalkMode) {
@@ -67,6 +71,30 @@ export class SpaceUsersComponentRuntime {
         return this._applyMode(enforcedMode, { enforced: true });
     }
 
+    _recoverFromFall() {
+        if (this.destroyed) return false;
+        const properties = this.context.getComponent()?.properties || {};
+        if (properties.fallResetEnabled !== true) return false;
+        const grid = this.context.grid;
+        const spaces = grid.modules.get('core.spaces')?.api;
+        const layer = spaces?.getActiveLayer?.();
+        // An overlay's Users component must never relocate the active player.
+        if (layer == null || String(layer) !== String(this.context.target.id)) return false;
+        const scene = grid.modules.get('core.scene');
+        if (scene?.api?.getWalkMode?.() !== true
+            || scene.api.getViewMode?.() === 'flatland'
+            || scene.walkGrounded === true || !(scene.walkVerticalVelocity < 0)) return false;
+        const depth = Number.isFinite(properties.fallResetDistance)
+            ? Math.max(1, Math.min(1000000, properties.fallResetDistance)) : 100;
+        const y = scene.api.getPlayerPose?.()?.position?.y;
+        if (!Number.isFinite(y) || y >= -depth) return false;
+        const spawn = (spaces.getSpaceComponents?.(layer) || []).find((component) =>
+            component.type === 'space-spawn-point' && component.enabled !== false);
+        // Like entry placement, automatic fall recovery is a space rule rather
+        // than a voluntary teleport, so teleport restrictions do not strand users.
+        return teleportSceneCamera(scene, spawnPointDestination(spawn?.properties));
+    }
+
     start() {
         if (this.context.target?.kind !== 'space') {
             throw new Error('Users requires a space host');
@@ -76,13 +104,14 @@ export class SpaceUsersComponentRuntime {
 
     update() {
         // Starting mode changes wait for the next entry. Enforce mode changes
-        // take effect immediately and opt this runtime into per-frame checks.
+        // and fall recovery changes take effect immediately.
         this._syncEnforcement();
     }
 
     updateFrame() {
         if (!this.needsUpdate || this.destroyed) return;
         this._syncEnforcement();
+        this._recoverFromFall();
     }
 
     handleEvent(eventName) {
@@ -101,15 +130,17 @@ export class SpaceUsersComponentRuntime {
 export function createSpaceUsersComponentDefinition() {
     return {
         type: 'space-users',
-        version: 7,
+        version: 8,
         displayName: 'Users',
-        description: 'Sets movement modes, teleport permissions, and identity disc requirements in this space.',
+        description: 'Sets movement modes, fall recovery, teleport permissions, and identity disc requirements in this space.',
         category: 'Space',
         targets: ['space'],
         allowMultiple: false,
         defaultProperties: {
             startingMode: 'fly',
             enforceMode: 'none',
+            fallResetEnabled: false,
+            fallResetDistance: 100,
             disableTeleportToSpawn: false,
             disableTeleportation: false,
             forceIdentityDiscs: false,
@@ -118,6 +149,14 @@ export function createSpaceUsersComponentDefinition() {
             identityDiscExemptUsers: []
         },
         propertySchema: {
+            fallResetEnabled: {
+                type: 'boolean', label: 'Reset after falling',
+                description: 'Return falling Walk Mode users to the space spawn below the fall reset distance, even when voluntary teleportation is disabled.'
+            },
+            fallResetDistance: {
+                type: 'number', label: 'Fall reset distance', min: 1, max: 1000000, step: 1,
+                description: 'Distance below world ground (Y=0), in world units, before a falling user returns to spawn. Used only when Reset after falling is enabled.'
+            },
             disableTeleportToSpawn: {
                 type: 'boolean', label: 'Disable teleport to spawn',
                 description: 'Block return-to-spawn actions, including the map’s world-origin fallback, for everyone except admins and the owner. Entry spawn placement still works.'
@@ -164,6 +203,11 @@ export function createSpaceUsersComponentDefinition() {
             }
         },
         migrations: {
+            7(component) {
+                return { ...component, version: 8,
+                    properties: { ...(component.properties || {}),
+                        fallResetEnabled: false, fallResetDistance: 100 } };
+            },
             6(component) {
                 return { ...component, version: 7,
                     properties: { ...(component.properties || {}),
