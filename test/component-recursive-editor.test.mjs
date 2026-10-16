@@ -1015,3 +1015,37 @@ test('specific user picker adds known identities or pasted keys, deduplicates, r
     assert.equal(control.querySelector('select').disabled, true);
     assert.equal(control.querySelector('input').disabled, true);
 });
+
+
+test('required module purposes are editable per entry and survive editor reconstruction', (t) => {
+    installDOM(t);
+    const editor = createEditor();
+    editor.grid.modules.getInstalled = () => [];
+    const entries = [
+        { moduleId: 'ext.dependency', purpose: 'Migrated purpose', url: 'https://example.com/dep.js', integrity: 'pin' },
+        { moduleId: 'ext.game', purpose: '', artifact: { hash: 'source-hash', shareCapability: { signed: true } }, custom: 42 }
+    ];
+    const component = { id: 'requirement', properties: { modules: entries } };
+    const writes = [];
+    editor._setProperty = (target, key, value) => {
+        assert.equal(target, component);
+        assert.equal(key, 'modules');
+        writes.push(value);
+    };
+    let control = editor._buildModuleListControl(component, 'modules', entries);
+    let fields = control.querySelectorAll('textarea');
+    assert.equal(fields.length, 2);
+    assert.equal(fields[0].value, 'Migrated purpose');
+    assert.equal(fields[1].getAttribute('aria-label'), 'Purpose for ext.game');
+    fields[1].value = 'Runs the puzzle <rules> & score display';
+    fields[1].dispatch('change');
+    assert.deepEqual(writes.at(-1), [entries[0], { ...entries[1], purpose: fields[1].value }]);
+    assert.equal(entries[1].purpose, '', 'editing does not mutate the saved snapshot');
+    control = editor._buildModuleListControl(component, 'modules', JSON.parse(JSON.stringify(writes.at(-1))));
+    fields = control.querySelectorAll('textarea');
+    assert.equal(fields[0].value, 'Migrated purpose');
+    assert.equal(fields[1].value, 'Runs the puzzle <rules> & score display');
+    editor.readOnly = true;
+    control = editor._buildModuleListControl(component, 'modules', writes.at(-1));
+    assert.ok(control.querySelectorAll('textarea').every((field) => field.disabled));
+});

@@ -294,3 +294,22 @@ test('shared source transfers before review without evaluating it, validates spa
     await assert.rejects(readSpaceModuleSource(grid, { ...artifact, hash: 'a'.repeat(64) }), /integrity mismatch/);
     assert.equal(released, 2);
 });
+
+
+test('migrated and edited per-module purposes reach the visitor review as plain text', async (t) => {
+    mockFetch(t);
+    const def = createSpaceRequiredModuleComponentDefinition();
+    const migrated = def.migrations[2]({ version: 2, properties: {
+        moduleId: 'ext.example', url: 'https://example.com/module.js', purpose: 'Original author purpose'
+    } });
+    assert.equal(migrated.properties.modules[0].purpose, 'Original author purpose');
+    for (const purpose of ['Original author purpose', 'Puzzle <rules> & scoring', '']) {
+        const f = fixture();
+        f.component.properties = JSON.parse(JSON.stringify({ ...migrated.properties, modules: [
+            { ...migrated.properties.modules[0], purpose }
+        ] }));
+        assert.equal(await f.runtime.request(), true);
+        assert.equal(f.calls.reviews[0].blocks.find((block) =>
+            block.label === 'Purpose supplied by the space author').text, purpose || 'No purpose provided.');
+    }
+});

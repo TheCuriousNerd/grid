@@ -2586,6 +2586,25 @@ export class ComponentEditor {
                 selected.filter((item) => item.moduleId !== entry.moduleId)));
             row.append(label, remove);
             container.appendChild(row);
+            const purposeLabel = document.createElement('label');
+            purposeLabel.className = 'ce-field-label';
+            const purposeText = document.createElement('span');
+            purposeText.textContent = 'Purpose shown to visitors';
+            const purpose = document.createElement('textarea');
+            purpose.className = 'ce-textarea';
+            purpose.rows = 3;
+            purpose.value = entry.purpose || '';
+            purpose.placeholder = 'Explain why this space needs the module and what it does.';
+            purpose.setAttribute('aria-label', `Purpose for ${entry.moduleId}`);
+            purpose.disabled = this.readOnly;
+            purpose.addEventListener('keydown', (event) => event.stopPropagation());
+            purpose.addEventListener('change', () => {
+                if (this.readOnly || this._destroyed) return;
+                this._setProperty(component, key, selected.map((item) => item.moduleId === entry.moduleId
+                    ? { ...item, purpose: purpose.value } : item));
+            });
+            purposeLabel.append(purposeText, purpose);
+            container.appendChild(purposeLabel);
         }
         const picker = document.createElement('select');
         picker.className = 'ce-select';
