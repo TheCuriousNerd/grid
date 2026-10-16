@@ -101,21 +101,31 @@ export class SpaceUsersComponentRuntime {
 export function createSpaceUsersComponentDefinition() {
     return {
         type: 'space-users',
-        version: 6,
+        version: 7,
         displayName: 'Users',
-        description: 'Sets starting and enforced movement modes and can require identity discs in this space.',
+        description: 'Sets movement modes, teleport permissions, and identity disc requirements in this space.',
         category: 'Space',
         targets: ['space'],
         allowMultiple: false,
         defaultProperties: {
             startingMode: 'fly',
             enforceMode: 'none',
+            disableTeleportToSpawn: false,
+            disableTeleportation: false,
             forceIdentityDiscs: false,
             exemptIdentityDiscAdmins: false,
             exemptIdentityDiscEditors: false,
             identityDiscExemptUsers: []
         },
         propertySchema: {
+            disableTeleportToSpawn: {
+                type: 'boolean', label: 'Disable teleport to spawn',
+                description: 'Block return-to-spawn actions, including the map’s world-origin fallback, for everyone except admins and the owner. Entry spawn placement still works.'
+            },
+            disableTeleportation: {
+                type: 'boolean', label: 'Disable teleportation',
+                description: 'Block Go To, console teleports, portals, and return-to-spawn actions for everyone except admins and the owner. Entry spawn placement still works.'
+            },
             forceIdentityDiscs: {
                 type: 'boolean',
                 label: 'Force identity discs',
@@ -154,6 +164,11 @@ export function createSpaceUsersComponentDefinition() {
             }
         },
         migrations: {
+            6(component) {
+                return { ...component, version: 7,
+                    properties: { ...(component.properties || {}),
+                        disableTeleportToSpawn: false, disableTeleportation: false } };
+            },
             5(component) {
                 return { ...component, version: 6,
                     properties: { ...(component.properties || {}), identityDiscExemptUsers: [] } };
