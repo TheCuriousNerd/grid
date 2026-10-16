@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import { createGridFloorShape, gridFloorKey, normalizeGridFloor } from '../scene/GridFloor.js';
 import {
     SPATIAL_QUERY_LIMITS,
     SpatialQueryService,
@@ -1398,25 +1399,8 @@ export function createCorePhysicsModule() {
             // Register cleanup before anything that can throw so a rejected
             // module load cannot strand a query proxy or a physics body.
             ctx.use(() => this._destroyServices());
-            this.world.createBody(this.systemOwnerToken, {
-                id: SYSTEM_GROUND_ID,
-                type: 'static',
-                position: { x: 0, y: -0.05, z: 0 },
-                colliders: [{
-                    id: 'ground',
-                    shape: {
-                        type: 'box',
-                        halfExtents: { x: 5000, y: 0.05, z: 5000 }
-                    },
-                    layers: MAX_LAYER_MASK,
-                    mask: MAX_LAYER_MASK,
-                    metadata: {
-                        system: true,
-                        walkable: true,
-                        spatialKind: 'implicit-ground'
-                    }
-                }]
-            });
+            this._systemGroundKey = null;
+            this._syncSystemGround();
             this.lastStep = this.world.step(0);
 
             for (const key of Object.keys(this.api)) {
@@ -1424,14 +1408,42 @@ export function createCorePhysicsModule() {
             }
 
             this._installComponentIntegration(true);
+            grid.modules.on('scene:grid-changed', () => this._syncSystemGround());
             grid.modules.on('module:before-unload', ({ id } = {}) => {
                 if (id === 'core.components') this._disposeComponentIntegration();
             });
             grid.modules.on('module:loaded', ({ id } = {}) => {
+                if (id === 'core.scene' && !this._destroyed) this._syncSystemGround();
                 if (id === 'core.components' && !this._destroyed) {
                     this._installComponentIntegration(true);
                 }
             });
+        },
+
+        _syncSystemGround() {
+            if (this._destroyed || !this.world) return false;
+            const floor = normalizeGridFloor(
+                this.grid?.modules?.get?.('core.scene')?.api?.getGridFloorBounds?.());
+            const key = gridFloorKey(floor);
+            if (key === this._systemGroundKey) return false;
+            this.world.createBody(this.systemOwnerToken, {
+                id: SYSTEM_GROUND_ID,
+                type: 'static',
+                position: { x: 0, y: -0.05, z: 0 },
+                colliders: [{
+                    id: 'ground',
+                    shape: createGridFloorShape(floor),
+                    layers: MAX_LAYER_MASK,
+                    mask: MAX_LAYER_MASK,
+                    metadata: { system: true, walkable: true, spatialKind: 'implicit-ground' }
+                }]
+            });
+            this._systemGroundKey = key;
+            // A resized floor may no longer support a sleeping object.
+            for (const body of this.world.bodies.values()) {
+                if (body.type === 'dynamic') this.world.wakeBody(body.id);
+            }
+            return true;
         },
 
         _disposeComponentIntegration() {
