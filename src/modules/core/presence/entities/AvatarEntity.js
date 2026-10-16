@@ -1,6 +1,6 @@
 import * as THREE from 'three';
 import { normalizeAvatarModel, normalizeAvatarMotion } from '../../../../../shared/avatar-model.js';
-import { acquireAvatarModelWithFallback } from '../AvatarModel.js';
+import { acquireAvatarModel, acquireAvatarModelWithFallback } from '../AvatarModel.js';
 import {
     AVATAR_DISC_CENTER_HEIGHT,
     applyAvatarDiscMotionStyle,
@@ -1476,24 +1476,36 @@ export class AvatarEntity extends Entity {
         this._avatarGeneration = (this._avatarGeneration || 0) + 1;
         this._avatarLease?.release(); this._avatarLease = null;
         this._avatarLoading = false;
+        this._avatarRetryTime = 0;
         if (!paused) this.setAvatarModel(this.data.avatarModel);
     }
 
     setAvatarModel(value, { retry = false } = {}) {
         const selection = normalizeAvatarModel(value);
         const key = JSON.stringify(selection);
+        if (retry && this._avatarLoading) return;
         if (!retry && key === this._avatarModelKey) return;
+        const retainedLease = retry && key === this._avatarModelKey ? this._avatarLease : null;
         this._avatarModelKey = key;
         this.data.avatarModel = selection;
+        this._avatarRetryTime = 0;
         const generation = this._avatarGeneration = (this._avatarGeneration || 0) + 1;
-        this._avatarLease?.release(); this._avatarLease = null;
-        this.discGroup.visible = true;
-        if (this._discVisuals) this._discVisuals.visible = true;
-        this.setNameLabel(this.data.avatarNameLabel);
+        if (!retainedLease) {
+            this._avatarLease?.release(); this._avatarLease = null;
+            this.discGroup.visible = true;
+            if (this._discVisuals) this._discVisuals.visible = true;
+            this.setNameLabel(this.data.avatarNameLabel);
+        }
         if (selection.kind !== 'vrm' || this._avatarDestroyed || this._avatarPaused) return;
         this._avatarLoading = true;
-        acquireAvatarModelWithFallback(this.grid, selection, { own: this.data.localUser === true }).then(lease => {
+        const options = { own: this.data.localUser === true };
+        // Keep the alternate mounted while probing only the missing primary.
+        const load = retainedLease
+            ? acquireAvatarModel(this.grid, selection, null, options)
+            : acquireAvatarModelWithFallback(this.grid, selection, options);
+        load.then(lease => {
             if (this._avatarDestroyed || generation !== this._avatarGeneration) { lease.release(); return; }
+            retainedLease?.release();
             this._avatarLease = lease;
             lease.setOpacity(this._localAvatarOpacity ?? 1);
             this.mesh.add(lease.group);
@@ -1507,7 +1519,10 @@ export class AvatarEntity extends Entity {
             this.setNameLabel(this.data.avatarNameLabel);
             this._avatarError = null;
         }).catch(error => {
-            if (generation === this._avatarGeneration) this._avatarError = error.message;
+            if (generation === this._avatarGeneration) {
+                this._avatarError = error.message;
+                if (retainedLease) retainedLease.retryPrimary = error.code === 'AVATAR_BYTES_UNAVAILABLE';
+            }
         }).finally(() => {
             if (generation === this._avatarGeneration) this._avatarLoading = false;
         });
@@ -1629,7 +1644,7 @@ export class AvatarEntity extends Entity {
     }
 
     onUpdate(deltaTime) {
-        if (!this._avatarLease && this.data.avatarModel?.kind === 'vrm' && !this._avatarPaused && !this._avatarLoading && this.mesh.visible) {
+        if ((!this._avatarLease || this._avatarLease.retryPrimary) && this.data.avatarModel?.kind === 'vrm' && !this._avatarPaused && !this._avatarLoading && this.mesh.visible) {
             // Retry missing bytes after existing file sharing completes. One
             // attempt per ten seconds, rather than parsing on each frame.
             this._avatarRetryTime = (this._avatarRetryTime || 0) + deltaTime;

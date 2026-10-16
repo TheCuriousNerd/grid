@@ -424,6 +424,105 @@ test('invalid primary uses a valid fallback and invalid alternate leaves disc vi
     } finally { entity.pauseAvatarModel(true); assets.destroy(); }
 });
 
+async function fallbackAvatar(t, primaryValue = null) {
+    globalThis.ProgressEvent ||= class { constructor(type, options) { this.type = type; Object.assign(this, options); } };
+    globalThis.window ||= { innerWidth: 1000, innerHeight: 700 };
+    const assets = new AssetManager({ modules: { get: () => null } });
+    const lightBlob = makeMinimalVRMBlob(), light = await selection(lightBlob);
+    const primaryBlob = await mutateBlob(doc => { doc.asset.generator = 'Retry primary'; });
+    const primary = { ...await selection(primaryBlob), ...primaryValue, fallback: light };
+    const state = { available: false, reads: [], released: [], pending: null };
+    const grid = { modules: { get: id => id === 'core.assets'
+        ? { api: { acquireModelAsset: async (...args) => {
+            const lease = await assets.acquireModelAsset(...args);
+            return { ...lease, release() { state.released.push(args[0]); lease.release(); } };
+        } } }
+        : id === 'core.files' ? { api: { ensureBlob: async (_, meta) => {
+            state.reads.push(meta.hash);
+            if (meta.hash === light.hash) return lightBlob;
+            if (state.pending) return state.pending;
+            return state.available ? primaryBlob : null;
+        } } } : null } };
+    const avatar = new AvatarEntity('retry-primary', 'core:avatar', { avatarModel: primary }, grid);
+    avatar.createNameLabel = () => new THREE.Sprite(new THREE.SpriteMaterial());
+    t.after(() => { avatar.onDestroy(); assets.destroy(); });
+    const settle = async () => {
+        const deadline = performance.now() + 1500;
+        while (avatar._avatarLoading && performance.now() < deadline) await new Promise(resolve => setImmediate(resolve));
+        assert.equal(avatar._avatarLoading, false, avatar._avatarError);
+    };
+    await avatar.onCreate(); await settle();
+    return { avatar, state, primary, primaryBlob, light, settle };
+}
+
+test('fallback stays visible during bounded primary retries and is replaced after bytes arrive', async t => {
+    const { avatar, state, primary, primaryBlob, light, settle } = await fallbackAvatar(t);
+    const fallback = avatar._avatarLease;
+    assert.ok(fallback, avatar._avatarError);
+    avatar.onUpdate(9); await settle();
+    avatar.setPresence({ avatarModel: primary });
+    assert.deepEqual(state.reads, [primary.hash, light.hash], 'unchanged presence does not restart loading');
+    avatar.onUpdate(1); await settle();
+    assert.equal(avatar._avatarLease, fallback);
+    assert.equal(fallback.group.parent, avatar.mesh, 'failed retry leaves fallback mounted');
+    assert.equal(avatar._discVisuals.visible, false);
+    assert.deepEqual(state.reads, [primary.hash, light.hash, primary.hash], 'retry does not reload fallback');
+    assert.equal(fallback.retryPrimary, true);
+
+    let finishTransfer;
+    state.pending = new Promise(resolve => { finishTransfer = resolve; });
+    avatar.onUpdate(10);
+    avatar.onUpdate(20);
+    assert.equal(avatar._avatarLease, fallback, 'pending transfer keeps the visible fallback');
+    assert.equal(avatar._avatarLoading, true);
+    finishTransfer(primaryBlob);
+    await settle();
+    assert.notEqual(avatar._avatarLease, fallback);
+    assert.equal(fallback.group.parent, null, 'successful replacement releases fallback');
+    assert.equal(avatar._avatarLease.retryPrimary, undefined);
+    const reads = state.reads.length;
+    avatar.onUpdate(30); await settle();
+    assert.equal(state.reads.length, reads, 'successful primary stops retries');
+});
+
+test('fallback does not retry permanent budget or integrity failures', async t => {
+    for (const primaryValue of [{ size: 100 * 1024 * 1024 }, { hash: 'a'.repeat(64) }]) {
+        const { avatar, state, settle } = await fallbackAvatar(t, primaryValue);
+        if (!primaryValue.size) {
+            state.available = true;
+            avatar.onUpdate(10); await settle();
+        }
+        assert.ok(avatar._avatarLease);
+        assert.equal(avatar._avatarLease.retryPrimary, false);
+        const reads = state.reads.length;
+        avatar.onUpdate(30); await settle();
+        assert.equal(state.reads.length, reads);
+    }
+});
+
+test('pause during a primary retry releases fallback and discards the late primary', async t => {
+    const { avatar, state, primary, primaryBlob, settle } = await fallbackAvatar(t);
+    const fallback = avatar._avatarLease;
+    let finishTransfer;
+    state.pending = new Promise(resolve => { finishTransfer = resolve; });
+    avatar.onUpdate(10);
+    avatar.pauseAvatarModel(true);
+    const children = [...avatar.mesh.children];
+    finishTransfer(primaryBlob);
+    const deadline = performance.now() + 1500;
+    while (!state.released.includes(`avatar:${primary.hash}`) && performance.now() < deadline) {
+        await new Promise(resolve => setImmediate(resolve));
+    }
+    await settle();
+    assert.equal(avatar._avatarLease, null);
+    assert.equal(fallback.group.parent, null);
+    assert.ok(state.released.includes(`avatar:${primary.hash}`), 'late primary lease was released');
+    assert.deepEqual(avatar.mesh.children, children, 'late primary never mounts');
+    const reads = state.reads.length;
+    avatar.onUpdate(30);
+    assert.equal(state.reads.length, reads, 'paused avatar never retries');
+});
+
 test('context import validates VRMs, deduplicates the avatar list, and never equips or removes the source', async () => {
     const { importVrmAvatarFile } = await import('../src/modules/core/ui/AvatarImport.js');
     const assets = new AssetManager({ modules: { get: () => null } });
