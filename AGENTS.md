@@ -106,6 +106,7 @@ npm run test:objects    # Objects menu/world editing paths
 npm run test:files      # File manager
 npm run test:storage    # Large files, Electron references, blob GC
 npm run test:spaces     # World saves, space persistence, layer access policies
+npm run test:live-movement # Real transport for drawing and transform previews
 npm run test:components # Component/logic/visual/VFX/model suites
 npm run test:replication # Component authority, transport, reconnect, prediction
 npm run test:cinematics # Camera director, animation clips/bindings, timelines
@@ -117,7 +118,7 @@ npm run test:input      # Keyboard/touch/gamepad/adapters and mobile viewport
 npm run test:remote     # Remote-origin and loopback access guards
 npm run test:public-peers # Endpoint parsing/DNS, server identity, public mesh handshake
 npm run test:standalone # In-browser (IndexedDB) storage backends and server detection
-npm run test:camera     # Camera FOV and third-person behavior
+npm run test:camera     # Camera FOV, third-person behavior, and Flatland
 npm run test:voice      # Voice transmission modes, devices, and levels
 npm run test:profiles   # Profile vault and signed chat
 npm run test:users      # Known peers, user settings, and friends UI
@@ -156,6 +157,18 @@ mvp` invokes `electron:dev`, which starts Vite but launches Electron with
 `npm run build` first. Use `DEV_LOCAL_DATA=true npm run electron` for repository
 data with live renderer HMR. For local macOS packaging, default to
 `npm run build:mac:unsigned`; signed or release builds need explicit intent.
+
+The **Windows draft release** workflow is a separate, unsigned Windows 2022
+packaging path. A manual run requires an existing unpublished draft tag and the
+exact full 40-character source commit that draft targets; it never creates or
+publishes a release. The build job has read-only contents access, checks out the
+pinned source without persisted credentials, builds the combined x64/ia32 NSIS
+installer plus portable app with signing disabled, and retains verified assets
+for 14 days. Upload rechecks the draft target/version, preserves unrelated
+assets, accepts identical reruns, and refuses same-name byte changes. PR runs
+build the base application with the proposed workflow tools and never upload.
+Run `node --test test/windows-release.test.mjs` for its local guards and see
+`docs/WINDOWS_RELEASE.md`; that test does not prove GUI install/update behavior.
 
 For runtime triage, the console supports `uptime`, `status`/`sysinfo`,
 `memory`/`mem`, `errors [1-100|summary]`, `perf
@@ -421,7 +434,11 @@ current load-order snapshot is not mutated underneath the loop. Those deferred
 operations run one at a time; this is not a blanket queue for every lifecycle
 call. Calls made outside those paths run immediately under the manager's
 loading/unloading re-entrancy guards. The manager also rolls back failed reloads
-and validates manifest dependencies.
+and validates manifest dependencies. Reload also preserves the module's exact
+update slot: both the replacement and a rollback restoration are inserted at
+the old `loadOrder` index before `onLoad` or any observer can see them. Appending
+and sorting later can put `core.scene` behind presence for one frame and make
+the local avatar follow the previous camera pose.
 Lifecycle events are `module:loaded`, `module:before-unload`,
 `module:unloaded`, `module:reloaded`, `module:enabled`, `module:disabled`,
 `module:error`, `module:scan`, `module:source-scan`, `modules:ready`,
@@ -439,6 +456,17 @@ anything. `module:source-scan` is separate: it reports the bytes selected for an
 external module's next URL load without replacing the last executed scan result;
 the pending source scan clears after reload. Core modules ship in the bundle and
 are not scanned.
+
+Module Hub registries are discovery data, not trusted packages. External
+registry, GitHub API/tree, manifest, and source reads are anonymous, bounded
+HTTPS requests with credentials omitted and redirects refused; bundled modules
+are the same-origin exception. GitHub refs are resolved to a 40-character
+commit before raw paths are shown; discovery parses JSON/tree metadata only and
+never evaluates JavaScript. Installation must scan and integrity-check the
+exact reviewed bytes before loading them. An
+`addon.json` with a server entry can advertise that requirement, but Module Hub
+installs only its client entry; it does not provision or activate a backend
+add-on. Preserve these boundaries in `ModuleCatalog.js` and the Module Hub UI.
 
 Disables persist (storage key `disabledModules`): a disabled external is skipped at boot without being evaluated, a disabled core module loads then pauses, and essential modules (`core.storage`, `core.crypto`, `core.console`, `core.users`, `core.input`, `core.scene`, `core.ui`) can only be paused for the session. External load order is user-controllable (Cyberdeck drag/keyboard reorder, `setInstalledOrder`) and auto-sorted against manifest `dependencies`/`loadAfter`, and safe mode — the Cyberdeck button, `mod safemode`, or the session-only `?safeMode=1` boot parameter — recovers a core-only state. See `docs/HOT_RELOAD.md`.
 
@@ -473,6 +501,25 @@ UI). Reload the changed module twice and reload `core.network`, `core.ui`,
 `core.scene`, and `core.entities`. Look for duplicated DOM, handlers, commands,
 entities, and stale references. Then confirm disable/enable and a real unload
 clean up correctly.
+
+### Space-required external modules
+
+A space's **Required Module** component may carry up to 16 external modules,
+including dependencies, as signed content-addressed source assets (1 MiB each)
+or legacy HTTP(S) URLs. New bytes are hash-checked, scanned, and shown for
+explicit review before evaluation; acceptance retains the exact source in the
+visitor's library disabled at launch. The scan is advisory and the accepted
+JavaScript keeps normal external-module authority.
+
+With **Force enable in this space**, Grid leases the reviewed module and its
+dependencies only while that space requires them. Leaving, disabling/removing
+the component, switching the option off, a failed/cancelled join, safe mode, or
+dependency cleanup must release borrowed activation in reverse load order;
+modules the user personally kept enabled survive. Disabling a live requirement
+must confirm against the current claim and may not loop it back on. **Kick
+visitors who decline** performs review before the source layer, entities,
+camera, or composition are replaced, so refusal preserves the prior space.
+This is client-side join/activation policy, not server module attestation.
 
 ## WebXR Frame and Edit Ownership
 
@@ -580,6 +627,61 @@ Important entity rules:
   dispose the pane's subscription on close, refresh, tab switch, or `core.ui`
   reload. The displayed value is not a second persistence path; final commit and
   undo still belong to the transform gesture.
+- Selection-outline interior dragging is an explicit setting. A multi-selection
+  gets one permission-filtered helper spanning the group, and move/rotate/scale
+  runs through a temporary shared-center proxy. Apply deltas back to each member
+  without reparenting its live object (moving a DOM-backed entity can reload its
+  guest), preserve Flatland canonical transforms, and settle the gesture as one
+  preview/commit/undo boundary.
+- Objects hierarchy drag targets have distinct semantics: the row center parents
+  into that object, while row edges and inter-row gaps insert before/after at the
+  target's parent level. Cross-parent insertion must preserve world poses,
+  selected-group order, component identity where the parent is unchanged, and
+  one undo entry. Validate permissions/cycles first and do not change manual
+  order when a required detach/attach fails.
+
+### Flatland presentation and editing
+
+Flatland is a viewer-local `core.scene` view over the same canonical 3D space,
+not a space type or a second serialization. Its orthographic navigation rig
+keeps a grounded player anchor separate from camera altitude and restores the
+retained first/third-person pose and Walk/Fly preference on exit. Authored
+cameras and WebXR suspend its lens and presentation rather than mixing camera
+types. Presence, physics, audio, navigation, persistence, Prefabs, and
+replication continue to use canonical state and the public grounded player
+pose.
+
+`FlatlandPresentationManager` applies viewer-only matrices after ordinary
+module updates and shares them with WebGL rendering, raycasts, selection,
+CSS3D windows/punch meshes, world DOM input, and local capture. Entity
+registrations choose `upright`, `ground`, `camera-facing`, or `canonical`
+presentation; external types default to `upright`. Bounded per-entity depth
+bands and the matching picking order sort by world-anchor Z then entity ID,
+without writing render depth or presentation matrices into durable state.
+TransformControls edits a local proxy and converts move/rotate/scale back to
+canonical transforms so the camera-facing correction is never absorbed into
+undo, replication, or saves. Dispose presentation materials/proxies on exit or
+unload and rebind after scene/input/physics/presence/UI reloads. See
+`docs/FLATLAND.md` for the implemented slice versus explicitly future work.
+
+### Pointer drawing, erasing, and live previews
+
+Pointer Tools owns left/right drawing assignment without competing with the
+existing selection, menu, camera, or gizmo routes. A completed brush gesture
+creates one bounded `core:stroke` object through the permission-aware active
+world API and therefore one persistence/replication/undo commit. Section and
+whole-stroke erasing preview locally while held, batch all affected strokes
+into one release transaction, cap the pending sample queue, and rebuild preview
+geometry at most once per frame. Ink never triangle-raycasts other ink; hidden
+roots, hidden ancestors, and hidden descendants are excluded before model
+raycasts so invisible meshes cannot occlude the eraser.
+
+Move/rotate/scale gestures use `TransformPreview` for bounded, throttled,
+permission-checked display poses. A preview pins the authored persistence pose,
+does not advance world revisions or enter undo, restores on cancellation,
+expiry, permission loss, disconnect, or module teardown, and becomes durable
+only through the ordinary final transform commit. Keep both sender and receiver
+snapshots authored until that boundary.
 
 ### Creator and component runtime
 
@@ -627,6 +729,14 @@ Component `runtimeScope` follows layer lifecycle:
   Map overlay. That overlay is not editable, pickable, or part of active
   physics/navigation queries.
 - `background` continues while a retained layer runtime is hidden.
+
+Parent-attachment structural transforms are the only tasks granted the private
+`REQUIRED_COMPONENT_CPU` scheduler capability. They must still run when shared
+CPU budgets are exhausted so children never render a frame behind their parent.
+Their measured CPU remains in profiler timing and the instance charge, but it
+does not consume the deferable type/space/global CPU pools or receive CPU
+runaway strikes. GPU, event, and queue budgets remain ordinary. Do not expose
+this private symbol as an authorable component option.
 
 Environment, interaction, physics, and navigation components stay active-only.
 The public physics and navigation services likewise require stable caller-owned
@@ -846,6 +956,15 @@ away from the lane ungroups the member, while the anchored lead remains the
 closed group's face. Do not remove a launcher merely because its window opened:
 the same control must close, restore, or retract that window and keep its group
 stable.
+
+The optional **Auto-hide buttons** setting is presentation only and applies to
+small circular controls on fine-pointer desktops. It must not rewrite widget
+visibility, placement, order, grouping, corner slots, or saved layout. Tucked
+controls reveal from their original footprint, the nearest edge corridor, and
+either adjoining edge near a corner; focus, active drag/reorder, pressed
+pointers, and an open context menu keep shown controls stable. Coarse pointers
+disable the behavior, CSS honors reduced motion, and `ButtonAutoHide.destroy()`
+removes its edge layer, timers, listeners, and classes.
 
 Component-editor property rows are inert `div[role="group"]` containers, not
 wrapping labels. Clicking a heading, description, or blank row space must not
@@ -1143,6 +1262,35 @@ splats. Model parsing is asynchronous, so keep the placeholder and failure
 fallback valid. Media elements are lazy, and spatial audio uses the listener
 exposed by `core.audio`.
 
+Player VRM avatars use a narrower contract than ordinary model files. Import
+accepts only a self-contained, uncompressed `.vrm` GLB with no external URIs.
+Each viewer applies separate configurable source/accessor/texture/rig budgets:
+the default source ceilings are 512 MiB for its own avatar and 32 MiB for remote
+avatars, with validation before download where metadata permits. The profile
+stores bounded content metadata and camera-orbit origin by content hash; the
+bytes remain an Inventory/file blob and can reach peers only through the
+ordinary authorized file-transfer path. Never place avatar bytes or transfer
+authority in presence. Presence separates infrequent appearance from motion
+ticks.
+
+A primary VRM may name one lighter fallback VRM, with the identity disc as the
+final fallback. Missing primary bytes keep the fallback mounted and trigger
+bounded retries so a later authorized transfer can replace it; size, integrity,
+format, or budget failures are permanent for that selection and must not retry.
+Pause, forced-disc policy, replacement, profile change, module reload, and
+entity teardown release active and late-arriving leases. First-person fading
+and the orbit origin are viewer-local presentation and never mutate the shared
+avatar rig. See `docs/VRM_AVATARS.md`.
+
+The space **Users** component's **Force identity discs** option is likewise
+presentation policy for the active layer, not a profile edit. It suppresses
+VRM acquisition, releases live VRM leases, and restores each user's latest
+selection when the policy, component runtime, or space ends. Owner-signed role
+hints may exempt admins/editors and a bounded public-key list may exempt named
+users, but those hints grant no access, edit, or administration authority;
+unknown roles remain forced to discs and every exempt VRM still obeys the
+viewer's resource limits. Overlay layers do not impose this policy.
+
 Gaussian splats are continuous renderer-backed sources, not cloneable mesh
 templates. Every live lease owns an independent source and releases it without
 invalidating other leases; node-path extraction/description must refuse rather
@@ -1221,6 +1369,18 @@ or corruption require a password. Explicit guest/picker actions still win.
 Switch Profile can authorize reuse within the same process; Lock revokes all
 session credentials, and profile deletion revokes its credential. Preserve the
 distinction in `ProfileManager` and `electron/timed-profile-unlock.js`.
+
+Deliberate renderer reload has a separate Electron-process-only continuity
+handoff. A full profile arms its already-derived vault key for the exact native
+window and exact `http://localhost/...` address; the next main-frame navigation
+may consume it once within 60 seconds, then `ProfileManager` decrypts the vault
+again and revalidates the identity before activation. Nothing is written to
+disk, URL, localStorage, or sessionStorage, guests/action URLs cannot arm it,
+and app restart cannot retain it. Lock, switch, delete, close, navigation away,
+redirect, failed load, repeated navigation, renderer crash, address/window
+mismatch, expiry, or failed vault validation revokes and zeroes the key. Keep
+this boundary distinct from the longer timed-reopen credential and the
+presentation-only core-reload handoff.
 
 Escape → Delete Profile is intentionally destructive and two-step: the user
 must type the active display name with exact case and separately choose **Yes,
@@ -1472,6 +1632,22 @@ prove a file was written or publish/upload the scene. Saved Codex threads keep
 their original tool definitions; after updating the add-on, restart the server
 and start a new conversation for new tools. Reconnect delegation after reload.
 
+Model, reasoning effort, and Fast/standard service tier are owner-scoped,
+persisted per root thread, validated against the provider's current model
+capabilities, and passed explicitly on each new turn. A failed durable settings
+write restores the prior in-memory values; switching the visible thread while
+a save is pending must not apply its response to another thread.
+
+AI Dev tracks native provider-reported sub-agents only when their parent is
+already an owned thread; a browser request cannot attach an arbitrary Codex
+thread. Each root is bounded to 24 descendants. Children inherit the root's
+workspace mode/roots, controller socket, delegation authority, and model
+defaults, and share the root's per-turn world-action budget. Stop/delete walks
+descendants before the parent and cancels their turns, tool calls, and approval
+requests. Session/delegation disconnect, profile change, clear-data, or server
+shutdown must revoke the same authority for every descendant. The Sub-agents
+view is observational: it does not create a second ownership path.
+
 `grid_dev_core_image` additionally requires **Enable core image testing**, scoped
 to the current connection. It allows machine-wide selection and connected-page
 reload; unsigned images separately require host Developer Mode. Install reads
@@ -1524,6 +1700,11 @@ or their own active admin profile. Disable blocks profile entry, scoped document
 and connected renderer sessions. Delete tombstones first, then removes that
 profile's vault/scoped records while preserving shared blobs and shared legacy data.
 Admin grants are bound to the current server identity, owner, and claim generation.
+When a connected client receives `profile-access-denied`, stop accepting queued
+network messages and reconnects, await engine shutdown so module writes drain,
+clear the unlocked session, and reach the picker once. Repeated denials already
+queued on the socket must be harmless; navigating first would leave live modules
+or a reconnecting transport behind the denied profile.
 
 Packaged/static launches keep the existing localhost HTTP listener and add a
 companion HTTPS listener (normally the next port). The HTTP insecure-context
@@ -1734,8 +1915,16 @@ Two client-side requirements come with it, both already handled:
 
 Bindings are user-rebindable; register actions through `core.input` rather than raw keydown handlers.
 
-- W/A/S/D: move; Space or Page Up: up; Z or Page Down: down; Left Shift: sprint
-- Q/E or Left/Right arrow: rotate; Up/Down arrow: tilt; right-drag: look.
+- Movement defaults to MMO mode: W/S move along the avatar heading, A/D rotate,
+  and Q/E strafe. **Directional movement** swaps A/D to strafe and Q/E to rotate;
+  travel faces the avatar along movement, including S. Saved custom keybindings
+  take priority over either default layout. Space or Page Up moves up/jumps, Z
+  or Page Down moves down, and Left Shift sprints.
+- Left/Right arrows rotate and Up/Down arrows tilt in both movement modes;
+  right-drag looks. When avatar turning is enabled for the selected avatar type,
+  the whole right-drag gesture owns facing and movement uses its new heading in
+  the same frame. After release, directional travel owns facing again; MMO
+  strafing/backing preserves it.
   Keyboard yaw and pitch both turn at `rotateSpeed`, are clamped to the same
   pole as mouse look, and are suppressed in Flatland along with mouse look.
 - Escape: profile menu/cancel active interaction; profile switch, create, lock,
@@ -1855,42 +2044,44 @@ Choose tests based on the changed surface, and report what was not exercised.
 | Server/network transport | `npm run test:network` and `npm run smoke:test`; signed identify, exact-id/key-fallback routing, relayed-proof rejection, mesh heartbeat/redial, and targeted WebSocket behavior |
 | Storage/reference/recovery | `npm run test:storage` and `npm run smoke:test`; passive status versus explicit revalidation, known-location then chosen-folder recovery, consumer-named local deletion, cross-profile protection, thumbnail reads that do not touch `lastAccessAt`, document/blob/partial APIs, native authority, and cancellation |
 | Self-contained server add-on | `npm run test:addons`; exact-route/trusted-origin activation, bounded waiters, failure closure, socket separation, and awaited shutdown |
-| AI Dev/delegation | `GRID_DISABLE_P2P=true node --test public/modules/ai-dev/test/*.test.mjs`, `npm run test:addons`, `npm run test:modules`, `npm run test:windows`, `npm run test:objects`, `npm run test:spaces`, `npm run smoke:test`, and `npm run build`; two-profile privacy, actual native/Grid approval routing, exact-window inspection, cancellation/revocation, reload dependencies, observe/edit/undo/save/capture; for core-image tools add core-image checks, session opt-in, abort-capability refusal, and reconnect/running-image confirmation |
+| AI Dev/delegation | `GRID_DISABLE_P2P=true node --test public/modules/ai-dev/test/*.test.mjs`, `npm run test:addons`, `npm run test:modules`, `npm run test:windows`, `npm run test:objects`, `npm run test:spaces`, `npm run smoke:test`, and `npm run build`; two-profile privacy, per-thread model/reasoning/Fast persistence and rollback, provider-owned bounded sub-agent trees, shared world-action budgets, descendant stop/delete/approval cancellation, actual native/Grid approval routing, exact-window inspection, cancellation/revocation, reload dependencies, observe/edit/undo/save/capture; for core-image tools add core-image checks, session opt-in, abort-capability refusal, and reconnect/running-image confirmation |
 | Standalone/static-host storage | `npm run test:standalone`; document/blob/partial parity against the server shapes, profile vault round-trip on the local transport, standalone preference/probe decisions, and the server-only surfaces standing down |
 | Public peer connections | `npm run test:public-peers`, plus `npm run test:network` and `npm run test:remote` for the LAN/origin regressions; verify endpoint parsing and DNS rebinding rejection, the claim lifecycle (claim, refresh, transfer, revoke, rotate, destructive recovery), a forged `x-grid-p2p` header and a replayed transcript both failing admission, the public listener 404ing every renderer/storage/admin route, invite single-use and expiry, and an ownership change hard-stopping instead of connecting |
 | Remote access/origin guards | `npm run test:remote`; confirm a LAN client is still refused the bundle, storage API, CA download, and WebSocket upgrade — including one forging an allowlisted `Host` — with Mobile access off; with it on, verify a trusted direct TLS handshake, HTTPS storage, `wss://`, stable CA across restart, and that a remote client still cannot write `/api/app-settings` |
 | Touch/input | `npm run test:input`; keyboard, touch, gamepad mapping/disconnect/reload, bounded owner adapters, and preserved browser zoom with 16px iOS editable controls; on a coarse viewport drive joystick/look/altitude, long-press both context menus, enter interact mode, drag/box-select, and swap modes mid-drag |
-| Module lifecycle/registry | `npm run test:modules`; reload self plus `core.network`, `core.ui`, `core.scene`, `core.entities`; unload and disable/enable; distinguish pending `module:source-scan` from the last executed scan |
+| Module lifecycle/registry | `npm run test:modules` and `npm run test:live-movement`; preserve the replacement/rollback update slot before callbacks; reload self plus `core.network`, `core.ui`, `core.scene`, `core.entities`; unload and disable/enable; verify bounded anonymous commit-pinned Module Hub discovery and exact reviewed-source integrity; distinguish pending `module:source-scan` from the last executed scan |
 | Core images | `npm run test:core-images`, `npm run test:modules`, `npm run test:update`, `npm run build:core-image`, and `npm run build`; real served entry/chunks/workers, install versus activation, full-startup confirmation, import/init/process-exit rollback, host-only unsigned Developer Mode, token/redirect policy, deletion guards and older-backend capability detection |
-| Core renderer reload | Core-image checks plus `npm run test:windows` and `npm run test:browser`; retain desktop geometry/order/scroll and ordinary tabs, skip placed/incognito/sign-in records, reuse boot-opened windows once, consume handoff once, enforce profile/URL/expiry/safe-boot gates, reject XR and cancelled reload, retain rollback; verify in Electron that its native window stays alive |
+| Core renderer reload | Core-image checks plus `npm run test:windows`, `npm run test:browser`, and `npm run test:profiles`; retain desktop geometry/order/scroll and ordinary tabs, skip placed/incognito/sign-in records, reuse boot-opened windows once, consume presentation and full-profile credentials once at their separate boundaries, enforce exact window/address/profile/expiry/safe-boot gates, reject XR and cancelled reload, retain rollback; verify in Electron that its native window stays alive |
 | Legacy migrations | `npm run test:legacy`; re-detect before each write, sequential bulk results and report-only retention, manual model up-axis review, foreign identity isolation, and refusal while `legacyFiles` is pending |
 | Self-update service/routes | `npm run test:update` and `npm run test:remote`; confirm a foreign origin is refused, apply refuses a dirty tree and diverged history, install/build steps run only when their inputs changed, and an invalid channel is a 400 |
 | Packaged release updates | `npm run test:update`; support detection must name why a build cannot self-replace, packaged feed metadata comes from `app-update.yml`, every private check rebuilds the provider with the current token, downloads stay explicit, and unsigned/missing-feed errors surface with a hint |
 | Alpha feedback widget/service | `npm run test:feedback`, `npm run test:widgets`, and `npm run build`; confirm the launcher opens the hosted access URL through `core.browser`, drag does not open it, hide/restore works, direct-call local compatibility routes stay guarded, and routine QA creates no real issue |
-| Entity/world interaction | `npm run test:objects`, `npm run test:spaces`, and focused entity tests; filtered/cursored inspection, presentation validation/undo, framing restrictions, cancelled graph rollback, spawn/persist/reload/select/transform/delete/restore, live Properties preview without overwriting active input, one commit/undo, unavailable-provider same-ID round-trip |
+| Entity/world interaction | `npm run test:objects`, `npm run test:spaces`, `npm run test:live-movement`, `node --test test/group-transform.test.mjs`, and focused entity tests; filtered/cursored inspection, presentation validation/undo, framing restrictions, cancelled graph rollback, interior selection dragging, shared-center multi-transform without reparenting, cross-parent before/after hierarchy insertion and failure rollback, spawn/persist/reload/select/transform/delete/restore, bounded drawing and one-transaction erase, hidden-root raycast exclusion, transient permission-checked transform previews that stay out of snapshots/revisions/undo until final commit, live Properties preview without overwriting active input, one commit/undo, unavailable-provider same-ID round-trip |
 | Managed window/confirmation | `npm run test:windows`; desktop/placed drag/resize/scroll/maximize including flush frames/exterior grips/guest clearance, privacy/replicated resizing, retract/persistence/owner unload/UI reload; confirmation must await, abort with lifecycle, fail closed, and recheck changed targets after approval |
 | Settings | `npm run test:inventory` and `npm run test:build-mac`; six-tab navigation and saved-ID compatibility, System/Data routing, section survival on UI reload, pane/key-capture teardown, fixed-id OS permission bridge and unknown-status fallback |
 | Console diagnostics | `npm run test:console`, `npm run test:windows`, `npm run test:voice`, and `npm run test:storage`; read-only bounded output, unavailable metrics, live dependency lookup, owner unload and console reload |
 | Browsed web content | `npm run test:browser`; the panel reload matrix below; right-click, full screen, zoom, and Ctrl/Cmd+Shift shortcuts in both a desktop and a placed panel |
 | Shared browser | `npm run test:browser`, `npm run build`, and the two-client matrix below; verify the narrow anchor, temporary partition, live/pause/control/revoke/reconnect lifecycle, and full teardown |
 | Screen Share / RustDesk | `npm run test:desktops`, `npm run test:browser`, `npm run test:windows`, and `npm run build`; explicit default-Cancel source/audio consent, view-only second client picture/sound and mute/volume, source end/reload/denial cleanup, one-shot Wayland portal re-selection, redacted RustDesk launch, private source metadata; repeat native audio/portal checks on supported platforms |
-| Managed widget | `npm run test:widgets`; stable-id restore, six-region/four-corner docking, circular groups/reorder, resting split layers and temporary pointer/focus raising without stealing drags/overlays, free drag, movement lock, hide/re-enable, owner unload, persistence, and UI reload |
+| Managed widget | `npm run test:widgets`; stable-id restore, six-region/four-corner docking, circular groups/reorder, resting split layers and temporary pointer/focus raising without stealing drags/overlays, fine-pointer auto-hide with edge/corner/original-footprint reveal and no persisted layout mutation, reduced motion/coarse-pointer behavior, free drag, movement lock, hide/re-enable, owner unload, persistence, and UI reload |
 | Help/manual page | `npm run test:help`; links/history/search, cross-module and outbound links, owner unload, UI reload, placed-window restore |
 | Semantic icons | `npm run generate:icons` then `npm run test:icons`; manifest groups, generated asset parity, accessible SVG, and unknown-token text fallback |
-| Files/models/media | `npm run test:files`, `npm run test:components`, and `npm run test:storage`; fresh/persisted/remote bytes, background-layer custody, passive/lazy previews, Gaussian-splat formats, budgets, independent leases, depth order, iOS LOD, Safari shader compilation, and cleanup |
-| Components/creator runtime/VFX | `npm run test:components`; transaction rollback, Worker/grant/quota/cancellation boundaries, replicated disable checkpoint invalidation, constructor-time sleeping GIF schedule/wake, inert accessible property rows, edit, persist/reload, duplicate, sync, and cleanup |
+| Files/models/media | `npm run test:files`, `npm run test:components`, `npm run test:storage`, and `npm run test:avatars`; fresh/persisted/remote bytes, background-layer custody, passive/lazy previews, self-contained VRM validation and own/remote budgets, fallback/missing-byte retry/lease cleanup, authorized avatar sharing and disc fallback, Gaussian-splat formats, independent leases, depth order, iOS LOD, Safari shader compilation, and cleanup |
+| Components/creator runtime/VFX | `npm run test:components`; transaction rollback, Worker/grant/quota/cancellation boundaries, replicated disable checkpoint invalidation, private required structural CPU versus ordinary shared/GPU/event/queue budgets, constructor-time sleeping GIF schedule/wake, inert accessible property rows, edit, persist/reload, duplicate, sync, and cleanup |
+| Space-required modules/avatar policy | `npm run test:components`, `npm run test:spaces`, `npm run test:modules`, and `npm run test:avatars`; exact reviewed source/hash, dependency ordering, temporary versus personal enable state, disable confirmation, cancelled/declined pre-join rollback, safe-mode cleanup, active-layer forced discs, live role/user exemptions without authority changes, and selected-avatar restoration |
 | Procedural sky/materials | `npm run test:components`, `npm run test:replication`, `node --test test/scene-environment.test.mjs`, and `npm run build`; skybox precedence, GPU/XR state restoration, texture cleanup, clock join/reconnect, cloud optical-depth/evolution CPU/GPU parity, moon/eclipse/horizon continuity, uniform-only material edits and gradient/seam filtering; visually check day/night, clouds, shadows and material scale/orientation in the target build |
 | Runtime replication | `npm run test:replication`; two profiles, reconnect/late join, authority transfer, rejection and budget diagnostics |
 | Prefabs | `npm run test:prefabs`; detached/linked/nested/variant placement, explicit references, limits, atomic rollback/reconciliation, undo, legacy projection, and recursive asset retention |
 | Portable world saves/layers | `npm run test:spaces`; `.grid-save` validation, independent import, owner-only atomic restore, active/visible/background runtimes, requester-filtered owner-signed catalogs, rejection of unsigned/mismatched responses, presence privacy and health-dip retention |
-| Cameras/animation/timelines | `npm run test:cinematics`; activate/consent, blend, scrub/restore, reverse/loop/seek, missing-target fallback |
+| Cameras/Flatland/animation/timelines | `npm run test:camera`, `npm run test:input`, and `npm run test:cinematics`; MMO/directional default mapping and custom-binding precedence, right-drag facing ownership with same-frame travel and per-avatar opt-out, Flatland enter/exit/zoom/resize/grounded pose, viewer-only presentation/depth/picking/transform proxies and dependency reload, authored-camera/WebXR suspension, plus cinematic activate/consent, blend, scrub/restore, reverse/loop/seek, and missing-target fallback |
 | Navigation/AI | `npm run test:navigation` and `npm run test:physics`; rebuild/cancel, path invalidation, agent budgets, authority fail-closed |
 | Audio/rendering/World UI | `npm run test:rendering`; viewer-local adaptive quality/hysteresis, renderer plus post-process resize, desired-versus-applied WebXR state, Performance monitor counters, accessibility fallbacks, budgets, focus/navigation, dependency reload and cleanup |
 | WebXR | `npm run test:webxr`; session/frame-driver ownership, hand/controller input, selection versus grab threshold, permission-aware local preview, one final commit/undo, cancellation, dependency teardown, and camera restoration; repeat core interactions on real hardware |
 | PDF or Electron loading | `npm run build`; packaged/static HTTP path; real image-bearing PDF and fallback |
 | macOS packaging paths | `npm run test:build-mac`; use `npm run build:mac:unsigned` for an unsigned local packaging smoke build, `build:mac:local` only with a signing identity, and release `build:mac` only with complete notarization credentials |
+| Windows draft-release packaging | `node --test test/windows-release.test.mjs`; exact source/draft/tag/version guards, unsigned x64/ia32 PE checks, installer/blockmap/updater/checksum parity, immutable same-name upload behavior and preservation of existing assets; run the Windows workflow for real packages and exercise install/update separately |
 | Multiplayer/permissions | At least two isolated profiles; owner and visitor behavior; reconnect/reload |
-| Profiles/identity/chat signing | `npm run test:profiles`; create/full/guest upgrade, wrong-password rejection, unlock/switch/lock/delete, local/shared cleanup, password change, backup/import, migration, signed-message reload; timed unlock secure-storage refusal, clean-quit timing, consume/re-arm, switch authorization, Lock revocation, crash/expiry/clock/corruption; absolute `GRID_USER_DATA_DIR` isolation |
+| Profiles/identity/chat signing | `npm run test:profiles`; create/full/guest upgrade, wrong-password rejection, unlock/switch/lock/delete, local/shared cleanup, password change, backup/import, migration, signed-message reload; timed unlock secure-storage refusal, clean-quit timing, consume/re-arm, switch authorization, Lock revocation, crash/expiry/clock/corruption; separate exact-window/address one-shot renderer-reload credentials and revocation; queued server denial drains networking/shutdown before one picker transition; absolute `GRID_USER_DATA_DIR` isolation |
 | Profile launch flags/discoverability | `npm run test:profiles`; `--guest` with and without `--discoverable=off`, the picker switch across views, and a relaunch that keeps the state |
 
 The automated smoke suite covers server boot, peer discovery, room broadcast, direct-message routing, and voice signaling. It is not a UI or Electron end-to-end suite.
@@ -2141,13 +2332,19 @@ in addition to the ordinary panel empirical contracts at the top of this guide.
     recomputing it would disagree whenever two builds normalize differently
     and the receiver would ask forever. A classic disc is never wrapped.
   - **The builder edits a draft.** Nothing reaches the profile until Apply,
-    which is the only path from the builder to `updateProfile`. A control
-    mid-gesture `preview`s (no history) and commits on release, so a drag is
-    one undo step; the panel is rebuilt on commit only — rebuilding it under a
-    slider ends the drag — and restores scroll and the focused control by
-    `data-dsk-key`. The stage holds a real, unregistered `AvatarEntity` in a
-    private scene; on close it must dispose the entity, the renderer, and the
-    WebGL context.
+    which is the only path from the builder to `updateProfilePersisted`. Keep
+    the recoverable draft until both the encrypted vault and profile index have
+    been durably written; a rejection, unavailable save API, close/reload during
+    the write, or a false/empty result leaves the draft dirty and the applied
+    profile unchanged for retry. Edits made while a save is pending remain
+    dirty relative to the successfully saved snapshot. A control mid-gesture
+    `preview`s (no history) and commits on release, so a drag is one undo step;
+    the panel is rebuilt on commit only — rebuilding it under a slider ends the
+    drag — and restores scroll and the focused control by `data-dsk-key`. The
+    stage holds a real, unregistered `AvatarEntity` in a private scene; on close
+    it must dispose the entity, renderer, and WebGL context. Builder teardown
+    must also call its `registerKind()` disposer so desktop builders close and
+    placed views detach without removing a newer registration.
   - **Replacing a custom design from the Cyberdeck stashes it** under Saved
     discs. A classic pattern is one click in a gallery and must never be the
     click that loses the design. Every replacing control — pattern tiles,
