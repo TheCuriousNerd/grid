@@ -1,3 +1,4 @@
+import { normalizeAvatarRoleLevels } from '../../../../shared/avatar-role-levels.js';
 import { TransformPreview, normalizeTransformPreview } from './TransformPreview.js';
 import { normalizeAnimationSpeed } from '../files/FileTypeSupport.js';
 import { normalizeStrokeData } from '../entities/default/StrokeEntity.js';
@@ -349,6 +350,7 @@ export class SpaceManager {
             'layer:deleted',
             'layer:renamed',
             'permissions:changed',
+            'space:components-changed',
             'friends:changed'
         ]) {
             this.grid.modules.on?.(event, this._publishNetworkLayerCatalogs);
@@ -402,6 +404,7 @@ export class SpaceManager {
         // already mutating the shared entity/layer registries finish before a
         // hot-reload successor adopts those registries.
         this._acceptingWorldSaveOperations = false;
+        this._requiredModuleReview?.abort();
         for (const pending of this.pendingLayerRequests.values()) {
             clearTimeout(pending.timer);
             pending.reject(new Error('spaces module quiescing'));
@@ -466,6 +469,7 @@ export class SpaceManager {
             'layer:deleted',
             'layer:renamed',
             'permissions:changed',
+            'space:components-changed',
             'friends:changed'
         ]) {
             this.grid.modules.off?.(event, this._publishNetworkLayerCatalogs);
@@ -2489,67 +2493,75 @@ export class SpaceManager {
 
         const targetContext = this.getLayerContext(targetLayer);
         if (!targetContext || targetContext.type === 'plaza') return false;
+        if (targetContext.type === 'visiting'
+            && !await this._reviewRequiredModulesForEntry(this.layerComponents.get(targetLayer), { owner: targetContext.owner, layerId: targetContext.targetLayer })) return false;
 
-        const previousLayer = this.activeLayer;
-        const previousContext = { ...this.context };
-        const targetIndex = this._reconcileOverlayOrder().indexOf(targetLayer);
-        await this._notifySpaceLeave(previousLayer, previousContext);
+        let entered = false;
+        try {
+            const previousLayer = this.activeLayer;
+            const previousContext = { ...this.context };
+            const targetIndex = this._reconcileOverlayOrder().indexOf(targetLayer);
+            await this._notifySpaceLeave(previousLayer, previousContext);
 
-        // Switching the primary layer is a role swap. The old primary remains
-        // visible at the promoted layer's former place in the stack.
-        if (previousLayer >= 0) {
-            this.backgroundLoadedLayers.add(previousLayer);
-            this._sessionBackgroundLayers.add(previousLayer);
-            this._stagePersistedLayerSnapshot(previousLayer);
-        }
-        const keepPrevious = previousLayer !== PLAZA_LAYER
-            && this.layerEntities.has(previousLayer);
-        if (keepPrevious) this.overlayLayers.add(previousLayer);
+            // Switching the primary layer is a role swap. The old primary remains
+            // visible at the promoted layer's former place in the stack.
+            if (previousLayer >= 0) {
+                this.backgroundLoadedLayers.add(previousLayer);
+                this._sessionBackgroundLayers.add(previousLayer);
+                this._stagePersistedLayerSnapshot(previousLayer);
+            }
+            const keepPrevious = previousLayer !== PLAZA_LAYER
+                && this.layerEntities.has(previousLayer);
+            if (keepPrevious) this.overlayLayers.add(previousLayer);
 
-        this.overlayLayers.delete(targetLayer);
-        this.overlayOrder = this.overlayOrder.filter((id) =>
-            id !== targetLayer && id !== previousLayer);
-        if (keepPrevious) {
-            const insertionIndex = targetIndex < 0
-                ? this.overlayOrder.length
-                : Math.min(targetIndex, this.overlayOrder.length);
-            this.overlayOrder.splice(insertionIndex, 0, previousLayer);
-        }
+            this.overlayLayers.delete(targetLayer);
+            this.overlayOrder = this.overlayOrder.filter((id) =>
+                id !== targetLayer && id !== previousLayer);
+            if (keepPrevious) {
+                const insertionIndex = targetIndex < 0
+                    ? this.overlayOrder.length
+                    : Math.min(targetIndex, this.overlayOrder.length);
+                this.overlayOrder.splice(insertionIndex, 0, previousLayer);
+            }
 
-        this.activeLayer = targetLayer;
-        this.context = targetContext;
-        if (targetContext.type === 'visiting') {
-            this.remoteEntityIdMap = this._remoteIdMapForRuntime(targetLayer);
-        }
+            this.activeLayer = targetLayer;
+            this.context = targetContext;
+            if (targetContext.type === 'visiting') {
+                this.remoteEntityIdMap = this._remoteIdMapForRuntime(targetLayer);
+            }
 
-        if (previousLayer === PLAZA_LAYER) {
-            await this.unloadLayer(PLAZA_LAYER);
-        }
-        this._refreshAllLayerVisibility();
-        this._refreshPendingEntityVisibility();
-        this._applyAllLayerRenderOrder();
-        this.grid.modules.emit('context:changed', this.context);
-        this.grid.modules.emit('layer:changed', {
-            from: previousLayer,
-            to: targetLayer,
-            spaceId: this.layers.get(targetLayer)
-        });
-        this.grid.modules.emit('layer:overlay-changed', {
-            layerId: targetLayer,
-            overlay: false,
-            promoted: true
-        });
-        if (keepPrevious) {
-            this.grid.modules.emit('layer:overlay-changed', {
-                layerId: previousLayer,
-                overlay: true,
-                demoted: true
+            if (previousLayer === PLAZA_LAYER) {
+                await this.unloadLayer(PLAZA_LAYER);
+            }
+            this._refreshAllLayerVisibility();
+            this._refreshPendingEntityVisibility();
+            this._applyAllLayerRenderOrder();
+            this.grid.modules.emit('context:changed', this.context);
+            this.grid.modules.emit('layer:changed', {
+                from: previousLayer,
+                to: targetLayer,
+                spaceId: this.layers.get(targetLayer)
             });
+            this.grid.modules.emit('layer:overlay-changed', {
+                layerId: targetLayer,
+                overlay: false,
+                promoted: true
+            });
+            if (keepPrevious) {
+                this.grid.modules.emit('layer:overlay-changed', {
+                    layerId: previousLayer,
+                    overlay: true,
+                    demoted: true
+                });
+            }
+            this._reassertHiddenLayerVisibility();
+            await this._notifySpaceEnter(targetLayer, this.context);
+            this._schedulePersist();
+            entered = true;
+            return true;
+        } finally {
+            await this.grid.modules.finalizeSpaceModuleJoin?.({ owner: targetContext.owner, layerId: targetContext.targetLayer }, entered);
         }
-        this._reassertHiddenLayerVisibility();
-        await this._notifySpaceEnter(targetLayer, this.context);
-        this._schedulePersist();
-        return true;
     }
 
     async restoreBackgroundLayers({ enabled = true } = {}) {
@@ -2755,6 +2767,68 @@ export class SpaceManager {
         });
     }
 
+    _avatarRolesForLayer(layerId) {
+        const enabled = this.getSpaceComponents(layerId).some((component) =>
+            component?.type === 'space-users' && component.enabled !== false
+            && component.properties?.forceIdentityDiscs === true
+            && (component.properties.exemptIdentityDiscAdmins === true
+                || component.properties.exemptIdentityDiscEditors === true));
+        if (!enabled) return null;
+        const permissions = this.grid.modules.get('core.permissions')?.api?.getLayerPermissions?.(layerId);
+        return normalizeAvatarRoleLevels(permissions?.users || {});
+    }
+
+    // Display policy only: remote role hints cannot authorize mutations.
+    getAvatarPermissionLevel(publicKey, runtimeLayerId = this.activeLayer) {
+        const context = this.getLayerContext(runtimeLayerId);
+        if (!context || !publicKey) return null;
+        if (publicKey === context.owner) return 4;
+        const permissions = this.grid.modules.get('core.permissions')?.api;
+        if (context.type === 'personal') {
+            const grants = permissions?.getLayerPermissions?.(runtimeLayerId)?.users;
+            return grants && Object.hasOwn(grants, publicKey) ? grants[publicKey] : 0;
+        }
+        if (context.type !== 'visiting') return 0;
+        const localKey = this.grid.modules.get('core.users')?.api?.getCurrentUser?.()?.publicKey;
+        if (publicKey === localKey) {
+            return permissions?.getLevel?.(publicKey, context.targetLayer, { ownerPublicKey: context.owner }) ?? 0;
+        }
+        const remote = this.remoteLayerRuntimes.get(runtimeLayerId);
+        const catalog = this.networkLayerCatalogs.get(context.owner)?.layers?.find((layer) =>
+            layer.id === context.targetLayer);
+        const roles = (catalog?.avatarRoleUpdatedAt || 0) >= (remote?.avatarRoleUpdatedAt || 0)
+            ? catalog?.avatarRoles ?? remote?.avatarRoles
+            : remote?.avatarRoles;
+        return roles && Object.hasOwn(roles, publicKey) ? roles[publicKey] : 0;
+    }
+
+    async _reviewRequiredModulesForEntry(components = [], space = null) {
+        if (!Array.isArray(components) || !components.some((component) => component?.type === 'space-required-module'
+            && component.enabled !== false && component.properties?.kickOnDecline === true)) return true;
+        if (this._requiredModuleReview) return false;
+        const controller = new AbortController();
+        this._requiredModuleReview = controller;
+        const sourceLayer = this.activeLayer;
+        const sourceContext = JSON.stringify(this.context);
+        const isCurrent = () => !controller.signal.aborted
+            && this._acceptingWorldSaveOperations
+            && this.activeLayer === sourceLayer && JSON.stringify(this.context) === sourceContext;
+        try {
+            const review = this.grid.modules.get('core.components')?.api?.reviewSpaceRequirements;
+            if (!review || await review(components, { signal: controller.signal, isCurrent, space }) !== true || !isCurrent()) {
+                await this.grid.modules.finalizeSpaceModuleJoin?.(space, false);
+                this.grid.modules.get('core.ui')?.api?.showNotification?.('Join cancelled: required modules were not accepted. You can try joining again to review and accept them.', 6000);
+                return false;
+            }
+            return isCurrent();
+        } catch (error) {
+            await this.grid.modules.finalizeSpaceModuleJoin?.(space, false);
+            throw error;
+        } finally {
+            this._requiredModuleReview = null;
+        }
+    }
+
     async _enterRemoteLayer(publicKey, layerId = 0, {
         asOverlay = false,
         runtimeLayerId = null
@@ -2853,8 +2927,14 @@ export class SpaceManager {
             return false;
         }
 
+        let entered = false;
         try {
-            return await this._queueRemoteLayerWork(() => this._queueWorldRestore(async () => {
+            if (!asOverlay && !await this._reviewRequiredModulesForEntry(response.snapshot?.components, { owner: publicKey, layerId })) {
+                // A declined join must not be retried by a queued resync.
+                entry.needsResync = false;
+                return false;
+            }
+            const joined = await this._queueRemoteLayerWork(() => this._queueWorldRestore(async () => {
                 if (!this._acceptingWorldSaveOperations) return false;
                 if (!Number.isSafeInteger(response.worldRevision) || response.worldRevision < 0) {
                     console.warn('[Spaces] Ignoring layer snapshot with an invalid revision');
@@ -3003,7 +3083,9 @@ export class SpaceManager {
                     ownerName: catalogLayer?.ownerName || null,
                     layerId: Number(layerId),
                     name: catalogLayer?.name || `Remote Layer ${layerId}`,
-                    accessLevel
+                    accessLevel,
+                    avatarRoles: normalizeAvatarRoleLevels(response.avatarRoles),
+                    avatarRoleUpdatedAt: response.timestamp || 0
                 };
                 this.remoteLayerRuntimes.set(targetRuntimeLayer, remoteDescriptor);
                 this.remoteEntityIdMaps.set(targetRuntimeLayer, remapped.idMap);
@@ -3106,13 +3188,19 @@ export class SpaceManager {
 
                 return true;
             }));
+            entered = joined === true;
+            return joined;
         } finally {
-            const needsResync = entry.needsResync;
-            finishEntry();
-            // Start the mandatory follow-up before completion waiters resume,
-            // so Save cannot slip between a stale baseline and its resync.
-            if (needsResync) {
-                this._resyncRemoteLayer(publicKey, Number(layerId));
+            try {
+                await this.grid.modules.finalizeSpaceModuleJoin?.({ owner: publicKey, layerId }, entered);
+            } finally {
+                const needsResync = entry.needsResync;
+                finishEntry();
+                // Start the mandatory follow-up before completion waiters resume,
+                // so Save cannot slip between a stale baseline and its resync.
+                if (needsResync) {
+                    this._resyncRemoteLayer(publicKey, Number(layerId));
+                }
             }
         }
     }
@@ -5673,6 +5761,8 @@ export class SpaceManager {
                 name: String(layer.name || `Layer ${layer.id}`)
                     .trim()
                     .slice(0, NETWORK_LAYER_CATALOG_MAX_NAME_LENGTH),
+                ...(this._avatarRolesForLayer(layer.id) !== null
+                    ? { avatarRoles: this._avatarRolesForLayer(layer.id) } : {}),
                 accessLevel: Math.max(1, Math.min(
                     4,
                     permissions?.api?.getLevel?.(requesterPublicKey, layer.id) ?? 1
@@ -5745,7 +5835,16 @@ export class SpaceManager {
                 continue;
             }
             seen.add(id);
-            layers.push({ id, name, accessLevel });
+            const previous = this.networkLayerCatalogs.get(message.signer)?.layers?.find((layer) => layer.id === id);
+            const signedAt = Number(message.timestamp);
+            const roleDataIsFresh = Number.isFinite(signedAt)
+                && Math.abs(Date.now() - signedAt) <= 5 * 60 * 1000
+                && signedAt >= (previous?.avatarRoleUpdatedAt || 0);
+            const avatarRoles = roleDataIsFresh ? normalizeAvatarRoleLevels(raw.avatarRoles) : null;
+            layers.push({ id, name, accessLevel,
+                ...(avatarRoles !== null ? { avatarRoles, avatarRoleUpdatedAt: signedAt }
+                    : previous?.avatarRoles ? { avatarRoles: previous.avatarRoles, avatarRoleUpdatedAt: previous.avatarRoleUpdatedAt } : {})
+            });
         }
 
         this.networkLayerCatalogs.set(message.signer, {
@@ -6195,6 +6294,8 @@ export class SpaceManager {
             layerId,
             denied: false,
             accessLevel,
+            ...(this._avatarRolesForLayer(layerId) !== null
+                ? { avatarRoles: this._avatarRolesForLayer(layerId) } : {}),
             worldRevision: this._getWorldRevision(currentUser?.publicKey, layerId),
             snapshot
         });

@@ -1,3 +1,4 @@
+import { SpaceModuleUsage } from './SpaceModuleUsage.js';
 import { HookRegistry } from './HookRegistry.js';
 import { ModuleContext, createScopedGrid } from './ModuleContext.js';
 import { fetchModuleText, importFromCode, deriveIdFromURL } from './ModuleLoader.js';
@@ -82,6 +83,14 @@ export class ModuleManager {
         this.manifests = new Map(); // id -> manifest
         this.loadOrder = [];
         this.listeners = new Map(); // event -> Set<handler>
+        this.spaceModuleUsage = new SpaceModuleUsage(this);
+        for (const event of ['context:changed', 'space:components-changed', 'component:changed', 'module:disabled', 'module:enabled', 'module:unloaded']) {
+            this.on(event, (payload = {}) => {
+                if (event === 'module:unloaded' && payload.reloading) return;
+                this.spaceModuleUsage.sync().catch((error) =>
+                    console.warn('[Modules] Space activation cleanup failed:', error.message));
+            });
+        }
 
         this.hooks = new HookRegistry();
         this.contexts = new Map(); // id -> ModuleContext
@@ -203,6 +212,12 @@ export class ModuleManager {
     async unloadModule(id, options = {}) {
         if (!this.modules.has(id)) {
             throw new Error(`Module '${id}' is not loaded`);
+        }
+
+        if (!options.spaceAutomatic && !options.reloading && !options.force && this.spaceModuleUsage.usage(id)) {
+            const current = this.modules.get(id);
+            if (!await this.spaceModuleUsage.confirmDisable(id) || this.modules.get(id) !== current) return false;
+            this.spaceModuleUsage.noteChoice(id, false);
         }
 
         // Unloading mid-frame would mutate loadOrder under the update
@@ -340,8 +355,9 @@ export class ModuleManager {
         }
     }
 
-    // Pause/resume a module without unloading it. Disabled modules keep
-    // their registrations but stop receiving onUpdate.
+    // Ordinary disabled modules keep their registrations but stop receiving
+    // onUpdate. Borrowed space modules unload after a confirmed manual disable
+    // so their listeners/UI cannot remain active outside their activation.
     //
     // With { persist: true } the choice also survives restarts via the
     // disabledModules key: a disabled external is skipped (never evaluated)
@@ -352,6 +368,13 @@ export class ModuleManager {
     // across restarts.
     async setEnabled(id, enabled, options = {}) {
         const module = this.modules.get(id);
+        if (!options.spaceAutomatic && !enabled && this.getState(id) === ACTIVE && this.spaceModuleUsage.usage(id)) {
+            if (!await this.spaceModuleUsage.confirmDisable(id)
+                || this.modules.get(id) !== module || this.getState(id) !== ACTIVE) return false;
+        }
+        if (!options.spaceAutomatic && enabled && this.spaceModuleUsage.usage(id)) {
+            options = { ...options, persist: !!this._installedEntries().find((entry) => entry.id === id) || options.persist };
+        }
         let flagChanged = false;
         if (options.persist) {
             if (!enabled && ESSENTIAL_MODULES.includes(id)) {
@@ -375,6 +398,7 @@ export class ModuleManager {
             this.emit(enabled ? 'module:enabled' : 'module:disabled', { id, persisted: true });
             return;
         }
+        if (!options.spaceAutomatic) this.spaceModuleUsage.noteChoice(id, enabled);
         const state = this.states.get(id);
         const scopedGrid = this.scopedGrids.get(id);
 
@@ -405,8 +429,36 @@ export class ModuleManager {
                 console.error(`[Modules] Error in ${id}.onDisable:`, e);
             }
             this.emit('module:disabled', { id });
+            if (!options.spaceAutomatic && this.spaceModuleUsage.usage(id) && !id.startsWith('core.')
+                && this._installedEntries().some((entry) => entry.id === id)) {
+                await this.unloadModule(id, { spaceAutomatic: true, force: true });
+            }
         }
     }
+
+    async _retainSpaceModuleSource(code, { id, integrity, artifact, isCurrent = () => true } = {}) {
+        if (typeof code !== 'string' || new TextEncoder().encode(code).byteLength > MAX_PERSISTED_CODE_BYTES
+            || typeof id !== 'string' || !/^ext\.[a-zA-Z0-9][a-zA-Z0-9._-]*$/.test(id)) {
+            throw new Error('A retained space module needs an external ID and at most 1 MiB of reviewed source');
+        }
+        const pin = integrity ? await verifyCodeIntegrity(code, integrity) : await computeCodeIntegrity(code);
+        if (!isCurrent()) return false;
+        const storage = this.get('core.storage')?.api;
+        if (!storage?.get || !storage?.set) throw new Error('Module storage is unavailable');
+        const installed = this._installedEntries();
+        if (installed.some((entry) => entry.id === id)) return true;
+        const entry = { id, kind: 'code', code, integrity: pin,
+            ...(artifact ? { artifact: JSON.parse(JSON.stringify(artifact)) } : {}) };
+        const { entries } = this._sortEntries([...installed, entry]);
+        if (storage.set(INSTALLED_KEY, entries) === false) throw new Error('Could not retain the reviewed module');
+        this._recordScan(id, scanModuleSource(code), 'space-review');
+        this.emit('module:disabled', { id, persisted: true });
+        return true;
+    }
+
+    acquireSpaceModule(options) { return this.spaceModuleUsage.acquire(options); }
+    finalizeSpaceModuleJoin(space, success) { return this.spaceModuleUsage.finalize(space, success); }
+    getSpaceModuleUsage(id) { return this.spaceModuleUsage.usage(id); }
 
     // --- Persistent disable and safe mode ---
 
@@ -490,6 +542,7 @@ export class ModuleManager {
             try { this._persistDisabled(id, true); } catch (_) { /* best effort */ }
             throw new Error(`Safe mode was activated while enabling '${id}'; it stays disabled`);
         }
+        this.spaceModuleUsage.noteChoice(id, true);
         this._refreshInstalledStamp(id);
         return module;
     }
@@ -527,6 +580,7 @@ export class ModuleManager {
         // fetch) — they check the epoch when they resume and neutralize
         // themselves instead of escaping the reset.
         this._safeModeEpoch++;
+        this.spaceModuleUsage.clear();
         // Installs reject core.* ids today, but a legacy or hand-edited
         // record could still carry one — flagging it would pause the REAL
         // core module at every future boot, the opposite of a core-only
@@ -703,7 +757,7 @@ export class ModuleManager {
                     this.emit('module:error', { id, error: e, phase: 'update' });
                     // Route through the canonical disable path (so the
                     // module's onDisable hook runs) at the frame boundary.
-                    this._afterUpdate(() => this.setEnabled(id, false)).catch((err) =>
+                    this._afterUpdate(() => this.setEnabled(id, false, { spaceAutomatic: true })).catch((err) =>
                         console.error(`[Modules] Failed to auto-disable '${id}':`, err));
                 }
             }
@@ -744,7 +798,7 @@ export class ModuleManager {
                 );
                 this.emit('module:error', { id, error, phase: 'post-update' });
                 Promise.resolve().then(() => {
-                    if (this.states.get(id) === ACTIVE) return this.setEnabled(id, false);
+                    if (this.states.get(id) === ACTIVE) return this.setEnabled(id, false, { spaceAutomatic: true });
                     return undefined;
                 }).catch((disableError) => console.error(
                     `[Modules] Failed to auto-disable '${id}' after post-update errors:`,
@@ -1091,7 +1145,7 @@ export class ModuleManager {
         }
         // An explicit install is an explicit enable.
         const disabled = this.getDisabledIds();
-        if (disabled.includes(prepared.id) &&
+        if (!options.keepDisabled && disabled.includes(prepared.id) &&
             storage.api.set(DISABLED_KEY,
                 disabled.filter((other) => other !== prepared.id)) === false) {
             console.warn(`[Modules] Could not clear the disable flag for '${prepared.id}'`);

@@ -290,6 +290,7 @@ export default {
         this.api.moveEntityToLayer = this.api.moveEntityToLayer.bind(this);
         this.api.getLayerContext = this.api.getLayerContext.bind(this);
         this.api.getRemoteWireEntityId = this.api.getRemoteWireEntityId.bind(this);
+        this.api.getAvatarPermissionLevel = this.api.getAvatarPermissionLevel.bind(this);
         this.api.getSpaceComponents = this.api.getSpaceComponents.bind(this);
         this.api.commitSpaceComponents = this.api.commitSpaceComponents.bind(this);
         this.api.refreshEntityVisibility = this.api.refreshEntityVisibility.bind(this);
@@ -377,6 +378,9 @@ export default {
     },
 
     api: {
+        getAvatarPermissionLevel(publicKey, layerId) {
+            return this.manager.getAvatarPermissionLevel(publicKey, layerId);
+        },
         async load(id, layer = 0) {
             return await this.manager.load(id, layer);
         },

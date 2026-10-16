@@ -9,13 +9,17 @@ import {
 test('Users is a single space component with starting and enforced movement controls', () => {
     const definition = createSpaceUsersComponentDefinition();
     assert.equal(definition.type, 'space-users');
-    assert.equal(definition.version, 3);
+    assert.equal(definition.version, 6);
     assert.equal(definition.displayName, 'Users');
     assert.deepEqual(definition.targets, ['space']);
     assert.equal(definition.allowMultiple, false);
     assert.deepEqual(definition.defaultProperties, {
         startingMode: 'fly',
-        enforceMode: 'none'
+        enforceMode: 'none',
+        forceIdentityDiscs: false,
+        exemptIdentityDiscAdmins: false,
+        exemptIdentityDiscEditors: false,
+        identityDiscExemptUsers: []
     });
     assert.equal(definition.propertySchema.blockFlying, undefined);
     assert.equal(definition.propertySchema.forceWalking, undefined);
@@ -272,4 +276,38 @@ test('Users runtime rejects object hosts', () => {
         grid: { modules: { get: () => null } }
     });
     assert.throws(() => runtime.start(), /requires a space host/);
+});
+
+
+test('Users v3 migration preserves movement and leaves forced identity discs off', () => {
+    const definition = createSpaceUsersComponentDefinition();
+    const migrated = definition.migrations[3]({ id: 'users', type: 'space-users', version: 3,
+        enabled: false, properties: { startingMode: 'walk', enforceMode: 'fly' } });
+    assert.equal(migrated.version, 4);
+    assert.equal(migrated.enabled, false);
+    assert.deepEqual(migrated.properties, { startingMode: 'walk', enforceMode: 'fly', forceIdentityDiscs: false });
+    assert.equal(definition.propertySchema.forceIdentityDiscs.type, 'boolean');
+});
+
+
+test('Users v4 migration preserves forced discs and defaults both exemptions off', () => {
+    const definition = createSpaceUsersComponentDefinition();
+    const upgraded = definition.migrations[4]({ type: 'space-users', version: 4, enabled: false,
+        properties: { forceIdentityDiscs: true, enforceMode: 'walk' } });
+    assert.equal(upgraded.version, 5);
+    assert.equal(upgraded.enabled, false);
+    assert.deepEqual(upgraded.properties, { forceIdentityDiscs: true, enforceMode: 'walk',
+        exemptIdentityDiscAdmins: false, exemptIdentityDiscEditors: false });
+});
+
+
+test('Users v5 migration preserves role exemptions and starts with no individual exemptions', () => {
+    const definition = createSpaceUsersComponentDefinition();
+    const migrated = definition.migrations[5]({ version: 5, enabled: false,
+        properties: { forceIdentityDiscs: true, exemptIdentityDiscAdmins: true, exemptIdentityDiscEditors: false } });
+    assert.equal(migrated.version, 6);
+    assert.equal(migrated.enabled, false);
+    assert.deepEqual(migrated.properties, { forceIdentityDiscs: true, exemptIdentityDiscAdmins: true,
+        exemptIdentityDiscEditors: false, identityDiscExemptUsers: [] });
+    assert.equal(definition.propertySchema.identityDiscExemptUsers.editor, 'user-list');
 });

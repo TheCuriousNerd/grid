@@ -101,17 +101,38 @@ export class SpaceUsersComponentRuntime {
 export function createSpaceUsersComponentDefinition() {
     return {
         type: 'space-users',
-        version: 3,
+        version: 6,
         displayName: 'Users',
-        description: 'Selects how users begin moving and can enforce a movement mode in this space.',
+        description: 'Sets starting and enforced movement modes and can require identity discs in this space.',
         category: 'Space',
         targets: ['space'],
         allowMultiple: false,
         defaultProperties: {
             startingMode: 'fly',
-            enforceMode: 'none'
+            enforceMode: 'none',
+            forceIdentityDiscs: false,
+            exemptIdentityDiscAdmins: false,
+            exemptIdentityDiscEditors: false,
+            identityDiscExemptUsers: []
         },
         propertySchema: {
+            forceIdentityDiscs: {
+                type: 'boolean',
+                label: 'Force identity discs',
+                description: 'Show everyone as their identity disc while this space is active. VRM avatars resume when leaving or disabling this setting; saved avatar choices are preserved.'
+            },
+            exemptIdentityDiscAdmins: {
+                type: 'boolean', label: 'Exempt admins',
+                description: 'Allow space admins and the owner to use their selected avatars when identity discs are forced.'
+            },
+            exemptIdentityDiscEditors: {
+                type: 'boolean', label: 'Exempt editors',
+                description: 'Allow space editors to use their selected avatars when identity discs are forced. Does not exempt admins.'
+            },
+            identityDiscExemptUsers: {
+                type: 'array', editor: 'user-list', label: 'Exempt specific users',
+                description: 'These users may use their selected avatars when identity discs are forced, regardless of their role. Stored by public key.'
+            },
             startingMode: {
                 type: 'enum',
                 label: 'Starting mode',
@@ -133,6 +154,23 @@ export function createSpaceUsersComponentDefinition() {
             }
         },
         migrations: {
+            5(component) {
+                return { ...component, version: 6,
+                    properties: { ...(component.properties || {}), identityDiscExemptUsers: [] } };
+            },
+            4(component) {
+                return {
+                    ...component, version: 5,
+                    properties: { ...(component.properties || {}),
+                        exemptIdentityDiscAdmins: false, exemptIdentityDiscEditors: false }
+                };
+            },
+            3(component) {
+                return {
+                    ...component, version: 4,
+                    properties: { ...(component.properties || {}), forceIdentityDiscs: false }
+                };
+            },
             1(component) {
                 const properties = { ...(component.properties || {}) };
                 properties.startingMode = properties.forceWalking === true ? 'walk' : 'fly';

@@ -4549,6 +4549,13 @@ export class FileManager {
         const context = this._entityLayerContext(fileId);
         if (context) return this._spaceBindingForContext(context);
         const file = this.files.get(fileId);
+        // Component assets can be reviewed before entry or used by a loaded
+        // background layer. Providers still verify this signed space binding
+        // and the requester's access; the camera's current space is irrelevant.
+        if (file?.assetReference === true) {
+            const binding = this._normalizeTransferSpaceBinding(file.shareCapability?.data?.space);
+            if (binding) return binding;
+        }
         const recorded = file?.requiredCustody === true
             ? this._normalizeTransferSpaceBinding(file.sourceSpace)
             : null;
@@ -4560,6 +4567,10 @@ export class FileManager {
         const context = this._entityLayerContext(fileId);
         if (context) return this._spaceKeyForContext(context);
         const file = this.files.get(fileId);
+        if (file?.assetReference === true) {
+            const binding = this._normalizeTransferSpaceBinding(file.shareCapability?.data?.space);
+            if (binding) return this._spaceKeyForTransferBinding(binding);
+        }
         const recorded = file?.requiredCustody === true
             ? this._normalizeTransferSpaceBinding(file.sourceSpace)
             : null;

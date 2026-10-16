@@ -14,6 +14,7 @@ import { NetworkManager } from '../src/modules/core/network/NetworkManager.js';
 import { RenderFeatureManager } from '../src/modules/core/scene/RenderFeatureManager.js';
 import spacesModuleDefinition from '../src/modules/core/spaces/index.js';
 import { SpaceManager } from '../src/modules/core/spaces/SpaceManager.js';
+import { reviewRequiredSpaceModules } from '../src/modules/core/components/builtins/SpaceRequiredModuleComponent.js';
 import { createWorldSavePreview } from '../src/modules/core/ui/WorldSavePreview.js';
 import {
     WORLD_SAVE_FILE_FORMAT,
@@ -4498,4 +4499,169 @@ test('world saves reject cancelled authoring contexts at snapshot time', async (
     const controller = new AbortController(); controller.abort();
     await assert.rejects(harness.manager.createWorldSave('Cancelled', null, { signal: controller.signal }), /cancelled/);
     assert.equal(harness.manager.listWorldSaves().length, 0);
+});
+
+test('declined required modules fail a remote join without leaving the source space', async () => {
+    const requirement = { id: 'required-tool', type: 'space-required-module', enabled: true,
+        properties: { moduleId: 'ext.tool', url: 'https://example.com/tool.js', kickOnDecline: true } };
+    for (const source of [
+        { activeLayer: PLAZA_LAYER, context: { type: 'plaza', owner: null, targetLayer: PLAZA_LAYER } },
+        { activeLayer: PERSONAL_LAYER, context: { type: 'personal', owner: VISITOR_KEY, targetLayer: PERSONAL_LAYER } },
+        { activeLayer: VISITING_LAYER, context: { type: 'visiting', owner: 'previous-host', targetLayer: 9 } }
+    ]) {
+        const h = createHarness({ ...source, currentUserKey: VISITOR_KEY });
+        const original = h.addEntity(makeEntity('source-object'));
+        let resolveReview;
+        h.modulesById.set('core.components', { api: {
+            reviewSpaceRequirements: async (components) => {
+                assert.deepEqual(components, [requirement]);
+                return new Promise((resolve) => { resolveReview = resolve; });
+            }
+        } });
+        h.networkApi.sendSignedToPublicKey = async (_publicKey, _type, payload) => {
+            queueMicrotask(() => h.manager._onLayerResponse({
+                type: 'space-layer-response', verified: true, signer: OWNER_KEY,
+                fromPeerId: 'owner-peer', timestamp: Date.now(),
+                payload: { requestId: payload.requestId, ownerPublicKey: OWNER_KEY,
+                    layerId: 7, worldRevision: 6, denied: false,
+                    snapshot: { entities: [makeSavedEntity('destination-object')], components: [requirement] } }
+            }));
+            return true;
+        };
+        h.manager._notifySpaceLeave = () => assert.fail('must not leave source before accepting requirements');
+        h.manager._replaceLayerTransaction = () => assert.fail('must not construct destination on decline');
+        h.manager._resyncRemoteLayer = () => assert.fail('declined joins must not retry through resync');
+        const join = h.manager.enterUserLayer(OWNER_KEY, 7);
+        while (!resolveReview) await new Promise((resolve) => setImmediate(resolve));
+        assert.equal(h.manager.activeLayer, source.activeLayer);
+        assert.deepEqual(h.manager.context, source.context);
+        h.manager._pendingLayerEntry.needsResync = true;
+        resolveReview(false);
+        assert.equal(await join, false);
+        assert.equal(h.manager.activeLayer, source.activeLayer);
+        assert.deepEqual(h.manager.context, source.context);
+        assert.equal(h.entities.get('source-object'), original);
+        assert.equal(h.entities.has('destination-object'), false);
+        assert.equal(h.manager._pendingLayerEntry, null);
+        assert.equal(h.events.some(({ event }) => ['layer:visiting', 'context:changed'].includes(event)), false);
+    }
+});
+
+test('declining requirements during remote overlay promotion preserves the composition', async () => {
+    const h = createHarness({ currentUserKey: VISITOR_KEY });
+    const targetLayer = -3;
+    h.manager.remoteLayerRuntimes.set(targetLayer, { ownerPublicKey: OWNER_KEY, layerId: 7 });
+    h.manager.layerEntities.set(targetLayer, new Set());
+    h.manager.overlayLayers.add(targetLayer);
+    h.manager.overlayOrder.push(targetLayer);
+    h.manager.layerComponents.set(targetLayer, [{ type: 'space-required-module', properties: { kickOnDecline: true } }]);
+    h.modulesById.set('core.components', { api: { reviewSpaceRequirements: async () => false } });
+    h.manager._notifySpaceLeave = () => assert.fail('declining must not leave the primary layer');
+    const order = [...h.manager.overlayOrder];
+    assert.equal(await h.manager.activateLayerComposition(targetLayer), false);
+    assert.equal(h.manager.activeLayer, PERSONAL_LAYER);
+    assert.deepEqual(h.manager.overlayOrder, order);
+    assert.equal(h.manager.overlayLayers.has(targetLayer), true);
+});
+
+
+test('a visitor can decline a join, retry the same space, and accept its required module', async (t) => {
+    const h = createHarness({ currentUserKey: VISITOR_KEY });
+    h.addEntity(makeEntity('source-object'));
+    const requirement = { id: 'required-tool', type: 'space-required-module', enabled: true,
+        properties: { moduleId: 'ext.tool', url: 'https://example.com/tool.js', kickOnDecline: true } };
+    const loaded = new Set();
+    let reviews = 0;
+    let fetches = 0;
+    let loads = 0;
+    const requestIds = [];
+    t.mock.method(globalThis, 'fetch', async () => {
+        fetches++;
+        return new Response('export default { onLoad() {} };');
+    });
+    Object.assign(h.grid.modules, {
+        has: (id) => loaded.has(id),
+        getState: (id) => loaded.has(id) ? 'active' : null,
+        getInstalled: () => [],
+        acquireSpaceModule: async ({ id }) => { loads++; loaded.add(id); return true; }
+    });
+    h.modulesById.get('core.ui').api.confirm = async () => ++reviews > 1;
+    h.modulesById.set('core.components', { api: {
+        reviewSpaceRequirements: (components, options) => reviewRequiredSpaceModules(h.grid, components, options)
+    } });
+    h.networkApi.sendSignedToPublicKey = async (_publicKey, _type, payload) => {
+        requestIds.push(payload.requestId);
+        queueMicrotask(() => h.manager._onLayerResponse({
+            type: 'space-layer-response', verified: true, signer: OWNER_KEY,
+            fromPeerId: 'owner-peer', timestamp: Date.now(),
+            payload: { requestId: payload.requestId, ownerPublicKey: OWNER_KEY,
+                layerId: 7, worldRevision: 6, denied: false,
+                snapshot: { spaceId: 'destination-space', entities: [makeSavedEntity('destination-object')], components: [requirement] } }
+        }));
+        return true;
+    };
+
+    assert.equal(await h.manager.enterUserLayer(OWNER_KEY, 7), false);
+    assert.equal(reviews, 1);
+    assert.equal(loads, 0);
+    assert.equal(h.manager.activeLayer, PERSONAL_LAYER);
+    assert.equal(h.manager._pendingLayerEntry, null);
+    assert.equal(h.manager._requiredModuleReview, null);
+
+    assert.equal(await h.manager.enterUserLayer(OWNER_KEY, 7), true);
+    assert.equal(reviews, 2, 'retry presents a new review instead of remembering rejection');
+    assert.equal(fetches, 2, 'retry reviews freshly fetched source');
+    assert.equal(loads, 1, 'only the accepted attempt loads code');
+    assert.notEqual(requestIds[0], requestIds[1]);
+    assert.deepEqual(h.manager.context, { type: 'visiting', owner: OWNER_KEY, targetLayer: 7 });
+    assert.equal(h.manager.layers.get(h.manager.activeLayer), 'destination-space');
+    assert.equal(h.entities.has('destination-object'), true);
+});
+
+test('avatar exemption roles use the correct owner and only owner-authenticated remote role hints', () => {
+    const h = createHarness({ currentUserKey: VISITOR_KEY, activeLayer: VISITING_LAYER,
+        context: { type: 'visiting', owner: OWNER_KEY, targetLayer: 7 } });
+    const now = Date.now();
+    h.manager.remoteLayerRuntimes.set(VISITING_LAYER, { ownerPublicKey: OWNER_KEY, layerId: 7,
+        avatarRoles: { editor: 2, admin: 3 }, avatarRoleUpdatedAt: now - 1000 });
+    h.modulesById.get('core.permissions').api.getLevel = (key, layer, options) => {
+        assert.equal(key, VISITOR_KEY);
+        assert.equal(layer, 7);
+        assert.deepEqual(options, { ownerPublicKey: OWNER_KEY });
+        return 2;
+    };
+    assert.equal(h.manager.getAvatarPermissionLevel(OWNER_KEY), 4);
+    assert.equal(h.manager.getAvatarPermissionLevel(VISITOR_KEY), 2);
+    assert.equal(h.manager.getAvatarPermissionLevel('editor'), 2);
+    assert.equal(h.manager.getAvatarPermissionLevel('unknown'), 0);
+    const catalog = (signer, timestamp, avatarRoles) => ({
+        verified: true, signer, fromPeerId: 'owner-peer', timestamp,
+        payload: { ownerPublicKey: signer, layers: [{ id: 7, name: 'Gallery', accessLevel: 2, avatarRoles }] }
+    });
+    h.manager._onNetworkLayerCatalogResponse(catalog('impostor', now, { unknown: 3 }));
+    assert.equal(h.manager.getAvatarPermissionLevel('unknown'), 0);
+    h.manager._onNetworkLayerCatalogResponse(catalog(OWNER_KEY, now, { editor: 1, admin: 3, unknown: 4 }));
+    assert.equal(h.manager.getAvatarPermissionLevel('editor'), 0, 'revocation replaces snapshot role hints');
+    assert.equal(h.manager.getAvatarPermissionLevel('admin'), 3);
+    assert.equal(h.manager.getAvatarPermissionLevel('unknown'), 0, 'remote hints cannot forge owner level');
+    h.manager._onNetworkLayerCatalogResponse(catalog(OWNER_KEY, now - 500, { editor: 2 }));
+    assert.equal(h.manager.getAvatarPermissionLevel('editor'), 0, 'an older catalog cannot undo a revocation');
+    h.manager._onNetworkLayerCatalogResponse(catalog(OWNER_KEY, now - 10 * 60 * 1000, { editor: 2 }));
+    assert.equal(h.manager.getAvatarPermissionLevel('editor'), 0);
+});
+
+test('owner advertises only bounded editor/admin presentation roles when disc exemptions are enabled', () => {
+    const h = createHarness();
+    const properties = { forceIdentityDiscs: true, exemptIdentityDiscAdmins: true, exemptIdentityDiscEditors: false };
+    h.manager.layerComponents.set(PERSONAL_LAYER, [{ type: 'space-users', properties }]);
+    h.modulesById.get('core.permissions').api.getLayerPermissions = () => ({
+        users: { editor: 2, admin: 3, viewer: 1, invalidOwner: 4 }
+    });
+    assert.deepEqual(h.manager._avatarRolesForLayer(PERSONAL_LAYER), { editor: 2, admin: 3 });
+    assert.equal(h.manager.getAvatarPermissionLevel(OWNER_KEY), 4);
+    assert.equal(h.manager.getAvatarPermissionLevel('admin'), 3);
+    const catalog = h.manager._networkLayerCatalogFor(VISITOR_KEY);
+    assert.deepEqual(catalog.find((layer) => layer.id === PERSONAL_LAYER).avatarRoles, { editor: 2, admin: 3 });
+    properties.exemptIdentityDiscAdmins = false;
+    assert.equal(h.manager._avatarRolesForLayer(PERSONAL_LAYER), null);
 });
