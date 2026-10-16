@@ -1216,6 +1216,13 @@ next entry rather than changing the mode of users already in the space.
 take effect immediately and keep every local user in that mode while they
 remain in the space; None leaves movement switching unrestricted.
 
+**Disable teleport to spawn** blocks manual return-to-spawn actions, including
+the map's world-origin fallback. **Disable teleportation** also blocks Go To,
+`goto` / `go` / `teleport` / `tp` commands, and portal actions. Admins and the
+space owner bypass both settings. Automatic spawn placement on space entry
+still works. Both settings default to off and apply only from the active
+layer's enabled Users component, with role and policy checked on each action.
+
 ### Parent / Attachment
 
 `parent-attachment` visually composes one object's mesh from another object's

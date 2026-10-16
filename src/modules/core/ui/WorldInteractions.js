@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import { allowSpaceTeleport } from '../spaces/SpaceTeleportPolicy.js';
 import { PointerTools } from './PointerTools.js';
 import { serializeColor, splitSerializedColor } from '../../../core/color.js';
 import { FlatlandTransformAdapter } from '../../../core/FlatlandPresentation.js';
@@ -2879,7 +2880,8 @@ export class WorldInteractions {
     // Move the local camera to an exact finite position. Coordinate
     // teleports preserve the current view direction unless an explicit,
     // distinct lookAt target is supplied (Go To supplies the entity center).
-    teleportTo(position, { lookAt = null } = {}) {
+    teleportTo(position, { lookAt = null, kind = 'general' } = {}) {
+        if (!allowSpaceTeleport(this.grid, kind)) return false;
         const scene = this.grid.modules.get('core.scene');
         const camera = scene?.camera;
         const coordinates = [position?.x, position?.y, position?.z];
