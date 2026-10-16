@@ -42,6 +42,22 @@ test('walk collider normalization and ground queries preserve the y=0 fallback',
         'a surface above the falling player is not treated as ground');
 });
 
+test('ground queries respect the grid footprint and allow supporting surfaces below zero', () => {
+    assert.equal(computeWalkGroundY([], 51, 0), -Infinity);
+    assert.equal(computeWalkGroundY([], 0, 0, -1), -Infinity);
+    const floor = { size: 10, circular: true, tileCount: 24 };
+    assert.equal(computeWalkGroundY([], 4, 4, Infinity, floor), -Infinity);
+    assert.equal(computeWalkGroundY([], 4, 0, Infinity, floor), 0);
+    const betweenVertices = Math.PI / 48;
+    assert.equal(computeWalkGroundY([], 4.999 * Math.cos(betweenVertices),
+        -4.999 * Math.sin(betweenVertices), Infinity, floor), -Infinity,
+    'support stops at the rendered polygon edge rather than the ideal arc');
+    assert.equal(computeWalkGroundY([{
+        shape: 'box', center: { x: 4, y: -3.5, z: 4 },
+        halfSize: { x: 1, y: 0.5, z: 1 }
+    }], 4, 4, 0, floor), -3);
+});
+
 test('legacy walk colliders adapt to bounded shared-query descriptors', () => {
     const solid = walkColliderPhysicsDescriptor({
         shape: 'box',

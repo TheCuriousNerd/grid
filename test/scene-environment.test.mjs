@@ -57,6 +57,7 @@ function createHarness() {
     const floorMaterials = createSceneGridFloorMaterials();
     const gridFloorBackground = new THREE.Mesh(floorGeometry, floorMaterials.background);
     const gridFloorTexture = new THREE.Mesh(floorGeometry, floorMaterials.texture);
+    const shadowCatcher = new THREE.Mesh(floorGeometry, new THREE.ShadowMaterial());
     gridFloorBackground.visible = false;
     gridFloorTexture.visible = false;
     const liveEquirectangularBackground = createLiveEquirectangularBackground();
@@ -80,6 +81,8 @@ function createHarness() {
         gridFloorGeometry: floorGeometry,
         gridFloorBackground,
         gridFloorTexture,
+        shadowCatcher,
+        _cancelLeftCameraDrag() {},
         liveEquirectangularBackground,
         flatlandBackgroundSurface,
         viewMode: 'spatial',
@@ -633,6 +636,11 @@ test('grid ownership composes lines, underlay, and a borrowed texture and reject
     assert.equal(scene.gridFloorGeometry.type, 'CircleGeometry');
     assert.equal(scene.gridFloorGeometry.parameters.radius, 25,
         'circle diameter matches the authored square side length');
+    assert.equal(scene.shadowCatcher.geometry, scene.gridFloorGeometry,
+        'shadows stop at exactly the same edge as the visible floor');
+    assert.deepEqual(SceneModule.api.getGridFloorBounds.call(scene), {
+        size: 50, tileCount: 10, circular: true
+    });
     assert.equal(scene.gridFloorTexture.visible, true);
     assert.equal(scene.gridFloorTexture.material.map, texture);
     assert.equal(gridVertexColor(scene.gridHelper, 0), '#abcdef');
@@ -726,6 +734,7 @@ test('circular floor geometry rebuilds when tile count changes segment density',
     assert.equal(scene.gridFloorGeometry.parameters.segments, 80);
     assert.equal(scene.gridFloorBackground.geometry, scene.gridFloorGeometry);
     assert.equal(scene.gridFloorTexture.geometry, scene.gridFloorGeometry);
+    assert.equal(scene.shadowCatcher.geometry, scene.gridFloorGeometry);
     assert.equal(firstDisposals, 1);
 });
 
@@ -748,6 +757,7 @@ test('scene teardown disposes owned environment surfaces but not borrowed textur
     gridHelper.geometry.addEventListener('dispose', () => disposed.push('grid-geometry'));
     gridHelper.material.addEventListener('dispose', () => disposed.push('grid-material'));
     floorGeometry.addEventListener('dispose', () => disposed.push('floor-geometry'));
+    scene.shadowCatcher.material.addEventListener('dispose', () => disposed.push('shadow-material'));
     backgroundMaterial.addEventListener('dispose', () => disposed.push('background-material'));
     textureMaterial.addEventListener('dispose', () => disposed.push('texture-material'));
     liveGeometry.addEventListener('dispose', () => disposed.push('live-background-geometry'));
@@ -771,6 +781,7 @@ test('scene teardown disposes owned environment surfaces but not borrowed textur
     scene.camera = new THREE.PerspectiveCamera();
     scene.camera.position.y = WALK_CAMERA_HEIGHT;
     scene.cameraMode = 'first';
+    scene.thirdPersonPositionOffset = { x: 0, y: 0, z: 0 };
     scene.walkMode = true;
     scene.walkVerticalVelocity = WALK_JUMP_SPEED;
 
@@ -789,6 +800,7 @@ test('scene teardown disposes owned environment surfaces but not borrowed textur
         'grid-material',
         'live-background-geometry',
         'live-background-material',
+        'shadow-material',
         'texture-material'
     ]);
     assert.equal(textureMaterial.map, null);
@@ -806,7 +818,7 @@ test('scene teardown disposes owned environment surfaces but not borrowed textur
     assert.equal(reloadState.camera.position.y, WALK_CAMERA_HEIGHT);
 });
 
-test('Walk Mode persists, falls naturally, ignores flight axes, and clamps below ground', () => {
+test('Walk Mode persists, falls naturally, and preserves a position beneath the floor', () => {
     const harness = createWalkHarness({ y: 6 });
     const { scene, keys, storageWrites, emitted } = harness;
     scene.velocity.set(1, 4, 1);
@@ -847,8 +859,10 @@ test('Walk Mode persists, falls naturally, ignores flight axes, and clamps below
 
     const belowGround = createWalkHarness({ y: -4 });
     belowGround.scene.api.setWalkMode(true, { persist: false });
-    assert.equal(belowGround.scene.camera.position.y, WALK_CAMERA_HEIGHT);
-    assert.equal(belowGround.scene.walkGrounded, true);
+    assert.equal(belowGround.scene.camera.position.y, -4);
+    assert.equal(belowGround.scene.walkGrounded, false);
+    belowGround.scene._updateWalkVertical(0.05);
+    assert.ok(belowGround.scene.camera.position.y < -4);
     assert.deepEqual(belowGround.storageWrites, []);
 });
 
@@ -989,8 +1003,8 @@ test('resetMovement clears walk physics, tap state, and recomputes the ground co
 
     scene.camera.position.y = -2;
     scene.api.resetMovement();
-    assert.equal(scene.camera.position.y, WALK_CAMERA_HEIGHT);
-    assert.equal(scene.walkGrounded, true);
+    assert.equal(scene.camera.position.y, -2);
+    assert.equal(scene.walkGrounded, false);
 });
 
 test('Walk Up action binding is single-owner and cleans up across input reloads', () => {
@@ -1089,4 +1103,31 @@ test('moon shadows follow the moon and turn off when eclipsed or disabled', asyn
     applyMoonLight(light,{intensity:0,direction:[0,1,0]});
     assert.equal(light.castShadow,false);
     applyMoonLight(light,null);assert.equal(light.castShadow,false);
+});
+
+test('fallback Walk Mode falls at grid edges and lands on authored platforms below zero', () => {
+    for (const circular of [false, true]) {
+        const { scene } = createWalkHarness({ walkMode: true });
+        scene._gridFloorBounds = { size: 10, tileCount: 24, circular };
+        scene.camera.position.set(0, WALK_CAMERA_HEIGHT, 0);
+        scene._updateWalkVertical(0.05);
+        assert.equal(scene.walkGrounded, true);
+        scene.camera.position.x = circular ? 4 : 6;
+        scene.camera.position.z = circular ? 4 : 0;
+        scene._updateWalkVertical(0.05);
+        assert.equal(scene.walkGrounded, false);
+        scene.walkColliders = new Map([['platform', {
+            shape: 'box', center: { x: scene.camera.position.x, y: -5.1, z: scene.camera.position.z },
+            halfSize: { x: 2, y: 0.1, z: 2 }, walkable: true
+        }]]);
+        for (let index = 0; index < 15; index++) scene._updateWalkVertical(0.05);
+        assert.ok(scene.camera.position.y < -1);
+        for (let index = 0; index < 40 && !scene.walkGrounded; index++) scene._updateWalkVertical(0.05);
+        assert.equal(scene.walkGrounded, true);
+        assert.ok(Math.abs(scene.camera.position.y - (-5 + WALK_CAMERA_HEIGHT)) < 1e-8);
+        scene.camera.position.set(0, -2, 0);
+        scene.api.resetMovement();
+        scene._updateWalkVertical(0.05);
+        assert.ok(scene.camera.position.y < -2, 'moving back under the grid does not teleport upward');
+    }
 });
