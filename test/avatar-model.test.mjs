@@ -556,3 +556,196 @@ test('context import validates VRMs, deduplicates the avatar list, and never equ
         assert.equal(writes.length, 1, 'invalid bytes never reach inventory');
     } finally { assets.destroy(); }
 });
+
+test('space Users policy suppresses local and remote VRM downloads and restores the latest selection', async () => {
+    const { PresenceManager } = await import('../src/modules/core/presence/PresenceManager.js');
+    const { spaceRequiresIdentityDiscs } = await import('../src/modules/core/presence/SpaceAvatarPolicy.js');
+    let activeLayer = 2;
+    let componentState = 'active';
+    const users = { type: 'space-users', enabled: true, properties: { forceIdentityDiscs: true } };
+    const layers = new Map([[2, [users]], [3, []]]);
+    let downloads = 0;
+    const broadcasts = [];
+    const sceneApi = { getCameraMode: () => 'third' };
+    const grid = { modules: {
+        getState: () => componentState,
+        get: (id) => ({ api: {
+            'core.spaces': { getActiveLayer: () => activeLayer, getSpaceComponents: (layer) => layers.get(layer) },
+            'core.scene': sceneApi,
+            'core.files': { ensureBlob: async () => { downloads++; return null; } },
+            'core.network': { getConnectionStatus: () => 'connected', broadcast: (message) => broadcasts.push(message) }
+        }[id] || {} })
+    } };
+    const primary = { kind: 'vrm', hash: 'a'.repeat(64), size: 1024, height: 1.7 };
+    const latest = { ...primary, hash: 'b'.repeat(64) };
+    const makeAvatar = (localUser) => {
+        const avatar = Object.create(AvatarEntity.prototype);
+        Object.assign(avatar, { grid, data: { localUser }, mesh: new THREE.Group(),
+            discGroup: new THREE.Group(), _discVisuals: new THREE.Group(), setNameLabel() {} });
+        avatar.setAvatarModel(primary);
+        return avatar;
+    };
+    const local = makeAvatar(true);
+    const remote = makeAvatar(false);
+    const manager = new PresenceManager(grid);
+    manager.localPresence = { avatarModel: normalizeAvatarModel(primary), avatarDisc: { style: 'classic' } };
+    manager.selfAvatar = local;
+    manager.avatarEntities.set('peer', remote);
+    manager._syncSpaceAvatarPolicy();
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(downloads, 0, 'both initial local and remote VRMs are blocked before fetching bytes');
+    assert.equal(local.discGroup.visible, true);
+    assert.equal(remote.discGroup.visible, true);
+    assert.equal(manager.getLocalPresence().avatarModel.kind, 'disc');
+    manager._broadcastAppearance(grid.modules.get('core.network'), 1, { full: true });
+    assert.equal(broadcasts[0].payload.avatarModel.kind, 'disc');
+    assert.equal(manager.localPresence.avatarModel.hash, primary.hash, 'saved selection is retained locally');
+
+    local.setAvatarModel(latest);
+    remote.setAvatarModel(latest);
+    manager.localPresence.avatarModel = normalizeAvatarModel(latest);
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(downloads, 0, 'profile and presence changes cannot bypass the space policy');
+
+    activeLayer = 3;
+    manager._syncSpaceAvatarPolicy();
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(downloads, 2, 'leaving retries the latest avatar for local and remote users');
+    assert.equal(local.data.avatarModel.hash, latest.hash);
+    assert.equal(remote.data.avatarModel.hash, latest.hash);
+    assert.equal(manager.getLocalPresence().avatarModel.hash, latest.hash);
+    assert.equal(manager._appearanceDirty, true);
+
+    activeLayer = 2;
+    let released = 0;
+    local._avatarLease = { release() { released++; } };
+    manager._syncSpaceAvatarPolicy();
+    assert.equal(released, 1, 'entering releases an existing VRM lease');
+    assert.equal(local._discVisuals.visible, true);
+    users.enabled = false;
+    assert.equal(spaceRequiresIdentityDiscs(grid), false);
+    users.enabled = true;
+    componentState = 'disabled';
+    assert.equal(spaceRequiresIdentityDiscs(grid), false);
+    componentState = 'active';
+    layers.set(2, []);
+    assert.equal(spaceRequiresIdentityDiscs(grid), false, 'removing Users removes the policy');
+    local.pauseAvatarModel(true);
+    remote.pauseAvatarModel(true);
+});
+
+
+test('identity disc exemptions are per avatar, independent by role, and update live', async () => {
+    const { spaceRequiresIdentityDiscs } = await import('../src/modules/core/presence/SpaceAvatarPolicy.js');
+    const { PresenceManager } = await import('../src/modules/core/presence/PresenceManager.js');
+    const properties = { forceIdentityDiscs: true, exemptIdentityDiscAdmins: false, exemptIdentityDiscEditors: false };
+    const roles = new Map([['owner', 4], ['admin', 3], ['editor', 2], ['viewer', 1]]);
+    let localKey = 'viewer';
+    const grid = { modules: { get: (id) => ({ api: {
+        'core.users': { getCurrentUser: () => ({ publicKey: localKey }) },
+        'core.spaces': { getActiveLayer: () => 7,
+            getSpaceComponents: () => [{ type: 'space-users', properties }],
+            getAvatarPermissionLevel: (publicKey, layer) => { assert.equal(layer, 7); return roles.get(publicKey); } }
+    }[id] || {} }) } };
+    for (const admins of [false, true]) for (const editors of [false, true]) {
+        properties.exemptIdentityDiscAdmins = admins;
+        properties.exemptIdentityDiscEditors = editors;
+        assert.equal(spaceRequiresIdentityDiscs(grid, 'owner'), !admins);
+        assert.equal(spaceRequiresIdentityDiscs(grid, 'admin'), !admins);
+        assert.equal(spaceRequiresIdentityDiscs(grid, 'editor'), !editors);
+        assert.equal(spaceRequiresIdentityDiscs(grid, 'viewer'), true);
+        assert.equal(spaceRequiresIdentityDiscs(grid, 'unknown'), true);
+        assert.equal(spaceRequiresIdentityDiscs(grid), true, 'the local viewer does not inherit a remote exemption');
+    }
+    localKey = 'owner';
+    assert.equal(spaceRequiresIdentityDiscs(grid), false);
+    assert.equal(spaceRequiresIdentityDiscs(grid, null), true, 'an unknown remote avatar cannot inherit the local owner exemption');
+    localKey = 'viewer';
+    const manager = new PresenceManager(grid);
+    manager.localPresence = { avatarModel: { kind: 'disc' } };
+    const changes = [];
+    const remote = { data: { publicKey: 'editor', avatarModel: { kind: 'vrm' } },
+        setAvatarModel() {
+            this._identityDiscPolicyRequired = spaceRequiresIdentityDiscs(grid, this.data.publicKey);
+            changes.push(this._identityDiscPolicyRequired);
+        } };
+    manager.avatarEntities.set('editor', remote);
+    manager._syncSpaceAvatarPolicy();
+    assert.deepEqual(changes, [false]);
+    roles.set('editor', 1);
+    manager._syncSpaceAvatarPolicy();
+    assert.deepEqual(changes, [false, true], 'a demotion reapplies policy even when the viewer policy stays the same');
+    roles.set('editor', 2);
+    manager._syncSpaceAvatarPolicy();
+    assert.deepEqual(changes, [false, true, false]);
+});
+
+test('specific identity-disc exemptions use complete identities and apply live without role privileges', async () => {
+    const { normalizeAvatarExemptUsers, MAX_AVATAR_EXEMPT_USERS } = await import('../shared/avatar-role-levels.js');
+    const { spaceRequiresIdentityDiscs } = await import('../src/modules/core/presence/SpaceAvatarPolicy.js');
+    const { PresenceManager } = await import('../src/modules/core/presence/PresenceManager.js');
+    const key = `04${'a'.repeat(128)}`;
+    const other = `04${'b'.repeat(128)}`;
+    assert.deepEqual(normalizeAvatarExemptUsers([key, key.toUpperCase(), 'Alex', key.slice(0, 20), null]), [key]);
+    assert.deepEqual(normalizeAvatarExemptUsers(key), []);
+    assert.ok(normalizeAvatarExemptUsers(Array.from({ length: 300 }, (_, index) =>
+        `04${index.toString(16).padStart(128, '0')}`)).length <= MAX_AVATAR_EXEMPT_USERS);
+    let active = 1;
+    const properties = { forceIdentityDiscs: true, identityDiscExemptUsers: [] };
+    const grid = { modules: { get: (id) => ({ api: {
+        'core.users': { getCurrentUser: () => ({ publicKey: key }) },
+        'core.spaces': { getActiveLayer: () => active,
+            getSpaceComponents: () => [{ type: 'space-users', properties: active === 1 ? properties : { forceIdentityDiscs: true } }],
+            getAvatarPermissionLevel: () => 1 }
+    }[id] || {} }) } };
+    const manager = new PresenceManager(grid);
+    manager.localPresence = { avatarModel: { kind: 'disc' } };
+    const changes = [];
+    const remote = { data: { publicKey: key, avatarModel: { kind: 'vrm' } }, setAvatarModel() {
+        this._identityDiscPolicyRequired = spaceRequiresIdentityDiscs(grid, key);
+        changes.push(this._identityDiscPolicyRequired);
+    } };
+    manager.avatarEntities.set(key, remote);
+    manager._syncSpaceAvatarPolicy();
+    properties.identityDiscExemptUsers = [key];
+    manager._syncSpaceAvatarPolicy();
+    assert.deepEqual(changes, [true, false]);
+    assert.equal(spaceRequiresIdentityDiscs(grid), false, 'the named local user is also exempt');
+    assert.equal(spaceRequiresIdentityDiscs(grid, other), true);
+    assert.equal(spaceRequiresIdentityDiscs(grid, null), true);
+    active = 2;
+    assert.equal(spaceRequiresIdentityDiscs(grid, key), true, 'the exception cannot leak into another space');
+    active = 1;
+    properties.identityDiscExemptUsers = [];
+    manager._syncSpaceAvatarPolicy();
+    assert.deepEqual(changes, [true, false, true], 'removing the individual exception reapplies the disc rule');
+});
+
+test('forcing identity discs during a primary retry releases fallback and rejects the late primary', async t => {
+    const { avatar, state, primary, primaryBlob, settle } = await fallbackAvatar(t);
+    const fallback = avatar._avatarLease;
+    const originalGet = avatar.grid.modules.get;
+    let forced = false;
+    avatar.grid.modules.get = (id) => id === 'core.spaces' ? { api: {
+        getActiveLayer: () => 7,
+        getSpaceComponents: () => [{ type: 'space-users', properties: { forceIdentityDiscs: forced } }]
+    } } : originalGet(id);
+    let finishTransfer;
+    state.pending = new Promise(resolve => { finishTransfer = resolve; });
+    avatar.onUpdate(10);
+    forced = true;
+    avatar.setAvatarModel(primary);
+    finishTransfer(primaryBlob);
+    const deadline = performance.now() + 1500;
+    while (!state.released.includes(`avatar:${primary.hash}`) && performance.now() < deadline) {
+        await new Promise(resolve => setImmediate(resolve));
+    }
+    await settle();
+    assert.equal(avatar._avatarLease, null);
+    assert.equal(fallback.group.parent, null);
+    assert.equal(avatar._discVisuals.visible, true);
+    assert.ok(state.released.includes(`avatar:${primary.hash}`));
+    const reads = state.reads.length;
+    avatar.onUpdate(30);
+    assert.equal(state.reads.length, reads, 'forced-disc policy stops primary retries');
+});

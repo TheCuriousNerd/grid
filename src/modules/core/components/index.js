@@ -46,6 +46,7 @@ import { createTransformAnimatorComponentDefinition } from './builtins/Transform
 import { createColliderWalkableComponentDefinition } from './builtins/ColliderWalkableComponent.js';
 import { createPortalSpawnComponentDefinition } from './builtins/PortalSpawnComponent.js';
 import { createSpaceSpawnPointComponentDefinition } from './builtins/SpaceSpawnPointComponent.js';
+import { createSpaceRequiredModuleComponentDefinition, reviewRequiredSpaceModules } from './builtins/SpaceRequiredModuleComponent.js';
 import { createSpaceUsersComponentDefinition } from './builtins/SpaceUsersComponent.js';
 import { createSpaceCameraEffectsComponentDefinition } from './builtins/SpaceCameraEffectsComponent.js';
 import { createParentAttachmentComponentDefinition } from './builtins/ParentAttachmentComponent.js';
@@ -107,6 +108,7 @@ const BUILTIN_DEFINITIONS = [
     createColliderWalkableComponentDefinition,
     createPortalSpawnComponentDefinition,
     createSpaceSpawnPointComponentDefinition,
+    createSpaceRequiredModuleComponentDefinition,
     createSpaceUsersComponentDefinition,
     createSpaceCameraEffectsComponentDefinition,
     createParentAttachmentComponentDefinition,
@@ -1552,6 +1554,9 @@ export default {
     },
 
     api: {
+        reviewSpaceRequirements(components, options) {
+            return reviewRequiredSpaceModules(this.grid, components, options);
+        },
         /**
          * Authority-anchored phase for stateless visual presentation. Visitors
          * on another LAN server receive the owner's phase over signed

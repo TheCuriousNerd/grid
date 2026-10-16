@@ -571,6 +571,12 @@ backstop for disable, removal, reload, and object deletion; it does not discard
 references before an in-place `update()`, so lightweight visibility or settings
 changes can keep parsed models and media alive.
 
+Shared component assets use the space named in their signed file grant when
+requesting peer-to-peer transfers, including before entry and for background
+layers. The provider still checks that grant and the visitor's access to the
+space. Shared files and component configuration do not require public URLs;
+external JavaScript requires the separate module review described below.
+
 ## Built-in vertical slice
 
 ### Model
@@ -2005,3 +2011,85 @@ Some existing source filenames, class names, event names, permission strings,
 and wire fields still use the historical term `Entity`. They remain for storage
 and network compatibility. New user-facing UI, documentation, component APIs,
 and product concepts should say **Object**.
+
+## Required space modules
+
+Add **Required Module** to a space in its component editor (category **Modules**).
+Use **Required modules** to select installed external modules (`ext.*`). One card
+holds up to 16 modules, including their external dependencies. The editor stores
+the selected source as signed, content-addressed file assets shared peer-to-peer
+with authorized visitors; no hosted module URL is needed. Source is capped at
+1 MiB per module. Existing single-module URL cards migrate into the list and
+retain their source URLs and settings. Legacy cross-origin URLs still need CORS.
+
+New source is shown for review before evaluation: ID, shared file or URL, author-supplied
+purpose, SHA-256 fingerprint, and advisory scan findings. Accepting keeps the
+exact reviewed source in the visitor's module library, disabled at launch by
+default. **Force enable in this space** defaults to on. It temporarily activates
+accepted modules while that space is active. Leaving, removing/disabling the
+requirement, or switching the setting off disables borrowed modules while
+retaining their source. Their space-only runtime is unloaded to clean up
+listeners and UI as well as updates. Modules already personally enabled remain enabled.
+With force-enable off, new source is retained without importing or initializing
+it. Known installed modules reuse their previously reviewed source.
+
+Cyberdeck marks current space requirements with a yellow ring around the runtime
+status dot and a **space required** label. Routine activation and reconciliation
+do not add progress or success toasts. Modules may still display their own notices.
+Each module row has one three-dot actions button. It opens the same complete
+menu as right-click, including module actions, help, lifecycle controls, source
+scanning and downloads, and data/removal operations. Long menus scroll.
+
+In Cyberdeck, **Keep enabled outside this space** explicitly makes temporary
+activation a personal enable choice. Disabling and then explicitly enabling
+also keeps it enabled elsewhere and at future launches. Disabling a current
+space requirement first warns that its game mode or other features may break.
+Cancel leaves it running; confirming leaves it off without a re-enable loop.
+A later join may activate it temporarily again. This does not install arbitrary
+unlisted dependencies; the editor includes installed external dependencies in
+load order when sharing a module.
+
+**Kick visitors who decline** defaults to off. When enabled, review happens
+before joining. Declining or failing to prepare a mandatory module fails the
+join, preserving the source space, camera, and composition. This also applies
+to promoting remote overlays. Failed joins release any modules prepared during
+that attempt. Visitors can retry and accept later; no rejection or ban is saved.
+The component's **Review / retry loading** action retries a failed request.
+
+Peer-shared source is always checked against its content hash. An optional `sha256-` pin followed by 64 lowercase hexadecimal characters rejects
+changed freshly downloaded source before review. Previously installed modules
+with the requested ID are reused. Sources are limited to 1 MiB; leaving or
+changing a requirement invalidates pending consent. Scanning is advisory and
+modules retain their ordinary JavaScript authority. This is a client-side join
+and activation policy, not server-enforced module attestation.
+
+## Space Users: identity discs
+
+Enable **Force identity discs** in the space's **Users** component to show local
+and remote users as their configured identity discs while that layer is active.
+The setting defaults to off. It suppresses VRM acquisition before downloading,
+releases existing VRM visuals, and advertises your effective disc appearance to
+peers. It also applies to avatars that join later and to incoming profile changes.
+Turning it off, disabling/removing Users, disabling Components, or leaving the
+space restores the latest selected avatar. Profile avatar choices and customized
+disc designs are preserved. Users components in overlay layers do not impose
+this setting on the active space.
+
+
+**Exempt admins** and **Exempt editors** are independent Users toggles, both off
+by default. Admins includes the space owner; exempting editors does not exempt
+admins. They affect only forced identity discs. Exempt users keep their selected
+avatars, subject to each viewer's avatar limits. Role changes take effect while
+in the space. Remote avatars use presentation-only role hints sent by the space
+owner in authenticated layer snapshots and catalogs; these do not grant editing
+or administration rights. Unknown roles remain subject to the disc rule.
+
+
+**Exempt specific users** adds individual exceptions independently of role.
+Choose a known/connected user or paste their full public key, then select
+**Add user exemption**. Use **Remove** on a row to revoke that exception.
+The list starts empty, stores up to 256 distinct identities, and follows users
+across display-name changes. It grants no space access or editing rights.
+Adding/removing someone applies while they are in the space; their selected
+avatar remains subject to each viewer's resource limits. The list travels with
+the space's Users component and affects only the active layer.

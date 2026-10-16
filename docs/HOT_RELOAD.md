@@ -63,7 +63,8 @@ mod safemode
 
 The manager emits on the module event bus: `module:loaded`,
 `module:before-unload`, `module:unloaded`, `module:reloaded`,
-`module:enabled`, `module:disabled`, `module:error`, `module:scan`
+`module:enabled`, `module:disabled`, `module:space-usage-changed`
+(temporary space activation or its personal enable choice changed), `module:error`, `module:scan`
 (an external module's source was risk-scanned; carries the id, the scan
 origin, and the advisory findings), `modules:ready`,
 `modules:order-changed` (the persisted external load order changed), and

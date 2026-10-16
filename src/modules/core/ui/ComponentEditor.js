@@ -1,3 +1,5 @@
+import { normalizeAvatarExemptUsers, MAX_AVATAR_EXEMPT_USERS } from '../../../../shared/avatar-role-levels.js';
+import { prepareSpaceModuleSources, MAX_SPACE_MODULES } from '../components/SpaceModuleSources.js';
 import {
     serializeColor,
     serializedColorToCSS,
@@ -260,6 +262,8 @@ function fieldType(schema = {}, value) {
     if (schema.editor === 'shader-uniforms') return 'shader-uniforms';
     if (schema.editor === 'behavior-properties') return 'behavior-properties';
     if (schema.editor === 'state-machine') return 'state-machine';
+    if (schema.editor === 'user-list') return 'user-list';
+    if (schema.editor === 'module-list') return 'module-list';
     if (schema.editor === 'waypoints') return 'waypoints';
     if (schema.type === 'actions' || schema.editor === 'actions' || schema.control === 'actions') return 'actions';
     if (schema.type === 'asset' || schema.format === 'asset' || schema.editor === 'asset' || schema.control === 'asset') return 'asset';
@@ -1726,7 +1730,13 @@ export class ComponentEditor {
         field.appendChild(heading);
 
         let control;
-        if (type === 'asset') {
+        if (type === 'module-list') {
+            field.classList.add('ce-structured-field');
+            control = this._buildModuleListControl(component, key, value);
+        } else if (type === 'user-list') {
+            field.classList.add('ce-structured-field');
+            control = this._buildUserListControl(component, key, value);
+        } else if (type === 'asset') {
             control = this._buildAssetControl(component, key, schema, value);
         } else if (type === 'actions') {
             field.classList.add('ce-actions-field');
@@ -2555,6 +2565,145 @@ export class ComponentEditor {
         control.addEventListener('keydown', (event) => event.stopPropagation());
         control.addEventListener('change', () => emit(control.value));
         return control;
+    }
+
+    _buildModuleListControl(component, key, value) {
+        const container = document.createElement('div');
+        container.className = 'ce-structured-editor ce-module-list';
+        const selected = Array.isArray(value) ? value : [];
+        for (const entry of selected) {
+            const row = document.createElement('div');
+            row.className = 'ce-structured-head';
+            const label = document.createElement('span');
+            label.textContent = `${entry.moduleId} · ${entry.artifact?.hash ? 'shared peer-to-peer' : 'URL source'}`;
+            const remove = document.createElement('button');
+            remove.type = 'button';
+            remove.className = 'ce-btn';
+            remove.textContent = 'Remove';
+            remove.setAttribute('aria-label', `Remove required module ${entry.moduleId}`);
+            remove.disabled = this.readOnly;
+            remove.addEventListener('click', () => this._setProperty(component, key,
+                selected.filter((item) => item.moduleId !== entry.moduleId)));
+            row.append(label, remove);
+            container.appendChild(row);
+        }
+        const picker = document.createElement('select');
+        picker.className = 'ce-select';
+        picker.setAttribute('aria-label', 'Choose installed module to require');
+        const placeholder = document.createElement('option');
+        placeholder.value = '';
+        placeholder.textContent = 'Choose an installed module…';
+        picker.appendChild(placeholder);
+        for (const entry of this.grid.modules.getInstalled?.() || []) {
+            if (!entry.id?.startsWith('ext.') || selected.some((item) => item.moduleId === entry.id)) continue;
+            const option = document.createElement('option');
+            option.value = entry.id;
+            option.textContent = entry.id;
+            picker.appendChild(option);
+        }
+        picker.disabled = this.readOnly || selected.length >= MAX_SPACE_MODULES;
+        const add = document.createElement('button');
+        add.type = 'button';
+        add.className = 'ce-btn';
+        add.textContent = 'Add module';
+        add.disabled = picker.disabled;
+        const status = document.createElement('div');
+        status.setAttribute('role', 'status');
+        add.addEventListener('click', async () => {
+            if (this.readOnly || !picker.value || add.disabled) return;
+            add.disabled = true;
+            picker.disabled = true;
+            status.textContent = 'Preparing shared module source…';
+            const context = () => this.grid.modules.get('core.spaces')?.api?.getContext?.();
+            const initialContext = JSON.stringify(context());
+            const initialValue = JSON.stringify(value);
+            const isCurrent = () => !this._destroyed && initialContext === JSON.stringify(context())
+                && initialValue === JSON.stringify(this._api()?.getComponents?.(this.target)
+                    ?.find((item) => item.id === component.id)?.properties?.[key]);
+            try {
+                const entries = await prepareSpaceModuleSources(this.grid, picker.value, { isCurrent });
+                const next = [...selected, ...entries.filter((entry) => !selected.some((item) => item.moduleId === entry.moduleId))];
+                if (next.length > MAX_SPACE_MODULES) throw new Error('A space module list supports up to 16 modules');
+                if (isCurrent()) await this._setProperty(component, key, next);
+            } catch (error) {
+                status.textContent = error.message;
+            } finally {
+                if (!this._destroyed) { add.disabled = this.readOnly; picker.disabled = this.readOnly; }
+            }
+        });
+        container.append(picker, add, status);
+        return container;
+    }
+
+    _buildUserListControl(component, key, value) {
+        const container = document.createElement('div');
+        container.className = 'ce-structured-editor ce-user-list';
+        const selected = normalizeAvatarExemptUsers(value);
+        const users = this.grid.modules.get('core.users')?.api;
+        const identities = new Map();
+        const records = [users?.getCurrentUser?.(), ...(users?.getKnownPeers?.() || []),
+            ...(this.grid.modules.get('core.network')?.api?.getPeers?.() || []),
+            ...(this.grid.modules.get('core.presence')?.api?.getRemotePresences?.() || [])];
+        for (const record of records) {
+            const publicKey = normalizeAvatarExemptUsers([record?.publicKey])[0];
+            if (publicKey) identities.set(publicKey, record.name || identities.get(publicKey) || publicKey.slice(0, 14));
+        }
+        const labelFor = (publicKey) => `${identities.get(publicKey) || 'Unknown user'} · ${publicKey.slice(0, 14)}…`;
+        const update = (next) => this._setProperty(component, key, next);
+        if (!selected.length) container.appendChild(this._message('info', 'No specific users exempted.'));
+        for (const publicKey of selected) {
+            const row = document.createElement('div');
+            row.className = 'ce-structured-head';
+            const label = document.createElement('span');
+            label.textContent = labelFor(publicKey);
+            label.title = publicKey;
+            const remove = document.createElement('button');
+            remove.type = 'button';
+            remove.className = 'ce-btn';
+            remove.textContent = 'Remove';
+            remove.setAttribute('aria-label', `Remove exemption for ${labelFor(publicKey)}`);
+            remove.disabled = this.readOnly;
+            remove.addEventListener('click', () => update(selected.filter((entry) => entry !== publicKey)));
+            row.append(label, remove);
+            container.appendChild(row);
+        }
+        const known = document.createElement('select');
+        known.className = 'ce-select';
+        known.setAttribute('aria-label', 'Choose user to exempt');
+        const placeholder = document.createElement('option');
+        placeholder.value = '';
+        placeholder.textContent = 'Choose a known or connected user…';
+        known.appendChild(placeholder);
+        for (const [publicKey] of identities) {
+            if (selected.includes(publicKey)) continue;
+            const option = document.createElement('option');
+            option.value = publicKey;
+            option.textContent = labelFor(publicKey);
+            known.appendChild(option);
+        }
+        const input = document.createElement('input');
+        input.type = 'text';
+        input.className = 'ce-input';
+        input.placeholder = 'Or paste a public key';
+        input.maxLength = 132;
+        input.setAttribute('aria-label', 'Exempt user public key');
+        input.addEventListener('keydown', (event) => event.stopPropagation());
+        known.addEventListener('change', () => { input.value = known.value; });
+        const add = document.createElement('button');
+        add.type = 'button';
+        add.className = 'ce-btn';
+        add.textContent = 'Add user exemption';
+        known.disabled = input.disabled = add.disabled = this.readOnly || selected.length >= MAX_AVATAR_EXEMPT_USERS;
+        add.addEventListener('click', () => {
+            const publicKey = normalizeAvatarExemptUsers([input.value])[0];
+            if (!publicKey) {
+                this.grid.modules.get('core.ui')?.api?.showNotification?.('Choose a user or paste their complete public key.');
+                return;
+            }
+            if (!selected.includes(publicKey)) update([...selected, publicKey]);
+        });
+        container.append(known, input, add);
+        return container;
     }
 
     _buildWaypointsControl(component, key, value) {

@@ -289,6 +289,9 @@ export class ScopedModules {
     reloadFromCode(code, options) { return this._manager.reloadFromCode(code, options); }
     list() { return this._manager.list(); }
     getState(id) { return this._manager.getState(id); }
+    acquireSpaceModule(options) { return this._manager.acquireSpaceModule(options); }
+    finalizeSpaceModuleJoin(space, success) { return this._manager.finalizeSpaceModuleJoin(space, success); }
+    getSpaceModuleUsage(id) { return this._manager.getSpaceModuleUsage(id); }
 
     // Introspection kept for backward compatibility
     // (e.g. ConsoleManager lists this.grid.modules.modules.keys()).

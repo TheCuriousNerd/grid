@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import { spaceRequiresIdentityDiscs, getSpaceIdentityDiscPolicy } from './SpaceAvatarPolicy.js';
 import { normalizeAvatarModel, normalizeAvatarMotion, playerAvatarMotion } from '../../../../shared/avatar-model.js';
 import {
     isComposedAvatarDisc,
@@ -127,6 +128,26 @@ export class PresenceManager {
         console.log('[Presence] Initialized');
     }
 
+    _syncSpaceAvatarPolicy() {
+        const policy = getSpaceIdentityDiscPolicy(this.grid);
+        const required = spaceRequiresIdentityDiscs(this.grid, undefined, policy);
+        if (this._identityDiscsRequired !== required) {
+            this._identityDiscsRequired = required;
+            this._markAppearanceChanged();
+        }
+        for (const entity of [this.selfAvatar, ...this.avatarEntities.values()]) {
+            if (!entity) continue;
+            const forced = spaceRequiresIdentityDiscs(this.grid, entity.data?.localUser ? undefined : entity.data?.publicKey || null, policy);
+            if (entity._identityDiscPolicyRequired !== forced) entity.setAvatarModel?.(entity.data?.avatarModel);
+        }
+    }
+
+    _effectiveLocalAvatarModel() {
+        return spaceRequiresIdentityDiscs(this.grid)
+            ? normalizeAvatarModel({ kind: 'disc' })
+            : this.localPresence?.avatarModel;
+    }
+
     _onProfileUpdated(profile) {
         if (!profile || !this.localPresence) return;
         if (profile.name) this.localPresence.name = profile.name;
@@ -160,7 +181,7 @@ export class PresenceManager {
         const sceneApi = this.grid.modules.get('core.scene')?.api;
         // Keep the local VRM and its spring simulation alive while hidden in
         // first person. Recreating it on every zoom restarts spring settling.
-        return this.localPresence?.avatarModel?.kind === 'vrm'
+        return this._effectiveLocalAvatarModel()?.kind === 'vrm'
             || sceneApi?.getViewMode?.() === 'flatland'
             || sceneApi?.getCameraMode?.() === 'third';
     }
@@ -290,6 +311,7 @@ export class PresenceManager {
     _setupContextListeners() {
         if (this.grid.modules?.on) {
             this.grid.modules.on('context:changed', () => {
+                this._syncSpaceAvatarPolicy();
                 this._updateActivityFromContext();
                 // We moved to a different space/layer — re-evaluate which
                 // remote avatars should be visible from here.
@@ -369,6 +391,7 @@ export class PresenceManager {
     // which keeps ticking while the window is hidden (worker-backed).
     update() {
         if (!this.localPresence) return;
+        this._syncSpaceAvatarPolicy();
         // Entity-type reconciliation can rebuild instances during a producer
         // or core.entities reload. Adopt by stable ID instead of retaining a
         // destroyed avatar (and its released VRM lease).
@@ -529,7 +552,7 @@ export class PresenceManager {
         delete this.localPresence.layers;
         this._appearanceDirty = false;
         this._lastAppearanceAt = now;
-        const payload = { ...this.localPresence, timestamp: now };
+        const payload = { ...this.localPresence, avatarModel: this._effectiveLocalAvatarModel(), timestamp: now };
         if (isComposedAvatarDisc(payload.avatarDisc)) {
             payload.avatarDisc = this._wireDisc(payload.avatarDisc, full);
             if (full) this._lastFullAppearanceAt = now;
@@ -978,7 +1001,7 @@ export class PresenceManager {
     // Public API
 
     getLocalPresence() {
-        return { ...this.localPresence };
+        return { ...this.localPresence, avatarModel: this._effectiveLocalAvatarModel() };
     }
 
     setStatus(status) {
