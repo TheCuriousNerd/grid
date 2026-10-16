@@ -9,13 +9,15 @@ import {
 test('Users is a single space component with starting and enforced movement controls', () => {
     const definition = createSpaceUsersComponentDefinition();
     assert.equal(definition.type, 'space-users');
-    assert.equal(definition.version, 6);
+    assert.equal(definition.version, 7);
     assert.equal(definition.displayName, 'Users');
     assert.deepEqual(definition.targets, ['space']);
     assert.equal(definition.allowMultiple, false);
     assert.deepEqual(definition.defaultProperties, {
         startingMode: 'fly',
         enforceMode: 'none',
+        disableTeleportToSpawn: false,
+        disableTeleportation: false,
         forceIdentityDiscs: false,
         exemptIdentityDiscAdmins: false,
         exemptIdentityDiscEditors: false,
@@ -310,4 +312,17 @@ test('Users v5 migration preserves role exemptions and starts with no individual
     assert.deepEqual(migrated.properties, { forceIdentityDiscs: true, exemptIdentityDiscAdmins: true,
         exemptIdentityDiscEditors: false, identityDiscExemptUsers: [] });
     assert.equal(definition.propertySchema.identityDiscExemptUsers.editor, 'user-list');
+});
+
+test('Users v7 migration preserves authored settings and defaults teleport restrictions off', () => {
+    const definition = createSpaceUsersComponentDefinition();
+    const component = { type: 'space-users', version: 6, enabled: false,
+        properties: { enforceMode: 'walk', forceIdentityDiscs: true, identityDiscExemptUsers: ['alex'] } };
+    const migrated = definition.migrations[6](component);
+    assert.equal(migrated.version, 7);
+    assert.equal(migrated.enabled, false);
+    assert.deepEqual(migrated.properties, { ...component.properties,
+        disableTeleportToSpawn: false, disableTeleportation: false });
+    assert.equal(definition.propertySchema.disableTeleportToSpawn.type, 'boolean');
+    assert.equal(definition.propertySchema.disableTeleportation.type, 'boolean');
 });
