@@ -1467,6 +1467,31 @@ test('space use preserves an already personally enabled module', async () => {
     assert.equal(f.events.some(([event]) => event === 'disable'), false);
 });
 
+for (const stopped of ['unloaded', 'paused']) {
+    test(`space use preserves the saved enabled preference of a personally ${stopped} install`, async () => {
+        const f = spaceModuleFixture();
+        await f.manager.installFromCode(f.options.code, { id: f.id });
+        if (stopped === 'unloaded') await f.manager.unloadModule(f.id); // Cyberdeck Stop now
+        else await f.manager.setEnabled(f.id, false); // Session-only pause
+        assert.equal(f.manager.getDisabledIds().includes(f.id), false);
+        await f.manager.acquireSpaceModule({ ...f.options, code: undefined });
+        assert.equal(f.manager.getSpaceModuleUsage(f.id).keepEnabled, true);
+        assert.equal(f.manager.getDisabledIds().includes(f.id), false);
+        await f.leave();
+        assert.equal(f.manager.getState(f.id), 'active');
+        assert.equal(f.manager.getDisabledIds().includes(f.id), false);
+        const restart = managerWithStorage(f.getStored(), f.manager.getDisabledIds()).manager;
+        let bootLoads = 0;
+        restart._loadInstalledEntry = async (entry) => {
+            bootLoads++;
+            return restart.loadModule(entry.id, f.definition);
+        };
+        await restart.loadInstalled();
+        assert.equal(bootLoads, 1, 'personally enabled install is still loaded on next boot');
+        assert.equal(restart.getState(f.id), 'active');
+    });
+}
+
 test('disabling a required space module warns, can be cancelled, and an explicit re-enable makes it personal', async () => {
     const f = spaceModuleFixture();
     let accept = false;
