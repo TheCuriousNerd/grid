@@ -439,10 +439,12 @@ export class SpaceMap {
         spawnBtn.className = 'sm-btn sm-spawn-btn';
         appendIconLabel(spawnBtn, 'pin', 'Go to Layer Spawn', { size: 16 });
         spawnBtn.dataset.focusKey = 'go-to-layer-spawn';
-        spawnBtn.disabled = !spawnPoint || !components?.api?.invokeComponentAction;
+        spawnBtn.disabled = spawnPoint
+            ? !components?.api?.invokeComponentAction
+            : !this.grid.modules.get('core.ui')?.api?.teleportTo;
         spawnBtn.title = spawnPoint
             ? 'Jump to the active layer’s spawn point'
-            : 'Add an enabled Spawn Point component to this layer first';
+            : 'Jump to the world origin (0, 0, 0)';
         spawnBtn.onclick = async () => {
             if (spawnBtn.disabled) return;
             spawnBtn.disabled = true;
@@ -451,14 +453,14 @@ export class SpaceMap {
                 // survives a hot reload or component edit while the map is open.
                 const liveSpaces = this.grid.modules.get('core.spaces');
                 const liveSpawnPoint = getLayerSpawnPoint(liveSpaces);
-                const moved = liveSpawnPoint && await this.grid.modules
+                const moved = liveSpawnPoint ? await this.grid.modules
                     .get('core.components')?.api?.invokeComponentAction?.(
                         liveSpawnPoint.id,
                         'go-to-spawn'
-                    );
-                if (!moved) throw new Error('The active layer has no available spawn point');
+                    ) : this.grid.modules.get('core.ui')?.api?.teleportTo?.({ x: 0, y: 0, z: 0 });
+                if (!moved) throw new Error('The layer spawn destination is unavailable');
                 this.grid.modules.get('core.ui')?.api?.showNotification?.(
-                    'Moved to layer spawn',
+                    liveSpawnPoint ? 'Moved to layer spawn' : 'Moved to world origin',
                     1800
                 );
             } catch (error) {
@@ -469,8 +471,9 @@ export class SpaceMap {
                 );
             } finally {
                 const liveSpaces = this.grid.modules.get('core.spaces');
-                spawnBtn.disabled = !getLayerSpawnPoint(liveSpaces)
-                    || !this.grid.modules.get('core.components')?.api?.invokeComponentAction;
+                spawnBtn.disabled = getLayerSpawnPoint(liveSpaces)
+                    ? !this.grid.modules.get('core.components')?.api?.invokeComponentAction
+                    : !this.grid.modules.get('core.ui')?.api?.teleportTo;
             }
         };
         nav.appendChild(spawnBtn);
