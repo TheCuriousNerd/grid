@@ -3,6 +3,8 @@ import { HookRegistry } from './HookRegistry.js';
 import { ModuleContext, createScopedGrid } from './ModuleContext.js';
 import { fetchModuleText, importFromCode, deriveIdFromURL } from './ModuleLoader.js';
 import { scanModuleSource, summarizeScanFindings } from './ModuleScanner.js';
+import { selectRuntime, sandboxDefinition, executionMode, executionStatus, sandboxDetails } from './ModuleSandbox.js';
+import { readSandboxGrant, revokeSandboxGrant, setSandboxPermissions } from './sandbox/Permissions.js';
 import { satisfies } from './semver.js';
 
 // Module states
@@ -302,7 +304,7 @@ export class ModuleManager {
         const source = oldManifest?.source;
         if (!newDef && source && source !== 'inline') {
             try {
-                const fetched = await this._scannedImportFromURL(source);
+                const fetched = await this._scannedImportFromURL(source, { id, runtime: executionMode(oldDef) === 'sandbox-v1' ? 'sandbox-v1' : undefined });
                 newDef = fetched.def;
                 newManifest = { ...fetched.manifest, source };
                 this._recordScan(id, fetched.findings, 'reload');
@@ -716,8 +718,34 @@ export class ModuleManager {
             id,
             state: this.states.get(id),
             manifest: this.manifests.get(id),
+            executionMode: this.getExecutionMode(id),
+            executionStatus: this.getExecutionStatus(id),
         }));
     }
+
+    getExecutionMode(id) {
+        const def = this.modules.get(id);
+        return def ? executionMode(def) : null;
+    }
+
+    getExecutionStatus(id) {
+        return executionStatus(this.modules.get(id));
+    }
+
+    getSandboxPermissions(id) {
+        const def = this.modules.get(id);
+        const info = sandboxDetails(def);
+        const grant = readSandboxGrant(this, id);
+        if (!info && !grant) return null;
+        return { ...(info || {}), permissions: [...(info?.permissions || grant?.permissions || [])],
+            grantedPermissions: [...(grant?.grantedPermissions ?? (info?.permissions?.every(permission => permission === 'ui.text') ? info.permissions : []))],
+            networkOrigins: [...(info?.networkOrigins || grant?.networkOrigins || [])],
+            granted: !!grant, fingerprint: grant?.key || null, revision: grant?.revision || null,
+            status: this.getExecutionStatus(id) };
+    }
+
+    setSandboxPermissions(id, permissions, options) { return setSandboxPermissions(this, id, permissions, options); }
+    revokeSandboxPermissions(id) { return revokeSandboxGrant(this, id); }
 
     _forget(id) {
         this.modules.delete(id);
@@ -814,11 +842,60 @@ export class ModuleManager {
     // Fetch, scan, then import: the advisory risk scan must see the exact
     // bytes BEFORE anything evaluates, and URL modules are refetched at
     // every boot, so their content can change under an unchanged address.
-    async _scannedImportFromURL(url) {
+    async _scannedImportFromURL(url, options = {}, { reinstall = false } = {}) {
+        const runtime = this._externalRuntime(options, { url, reinstall });
         const code = await fetchModuleText(url);
         const findings = scanModuleSource(code);
-        const { def, manifest } = await importFromCode(code);
+        const { def, manifest } = await this._importExternal(code, { ...options, runtime });
+        if (executionMode(def) === 'sandbox-v1') this._persistSandboxRuntimePin(manifest.id, { url });
         return { def, manifest, findings };
+    }
+
+    _persistSandboxRuntimePin(id, { url } = {}) {
+        const storage = this.get('core.storage')?.api;
+        const stored = storage?.get?.(INSTALLED_KEY, []);
+        if (!Array.isArray(stored)) return;
+        const target = entry => entry?.id === id && (!url || entry.url === url);
+        if (!stored.some(entry => target(entry) && entry.runtime !== 'sandbox-v1')) return;
+        // Pin before the sandbox's onLoad executes. A failed metadata write
+        // cannot leave a successful opt-in that disappears on the next boot.
+        const pinned = stored.map(entry => target(entry) ? { ...entry, runtime: 'sandbox-v1' } : entry);
+        if (!storage?.set || storage.set(INSTALLED_KEY, pinned) === false) {
+            throw new Error('Could not persist sandbox runtime pin; new source was not executed');
+        }
+    }
+
+    _externalRuntime(options, { url, reinstall = false } = {}) {
+        const pinned = this.getExecutionMode(options.id) === 'sandbox-v1' ||
+            this._installedEntries().some(entry => entry.runtime === 'sandbox-v1' &&
+                ((options.id && entry.id === options.id) || (url && entry.url === url))) ||
+            (url && [...this.manifests].some(([id, manifest]) => manifest?.source === url && this.getExecutionMode(id) === 'sandbox-v1'));
+        if (pinned && options.runtime === 'unrestricted' && !reinstall) {
+            throw new Error('Changing a sandbox module to unrestricted requires an explicit reinstall');
+        }
+        return options.runtime ?? (pinned ? 'sandbox-v1' : undefined);
+    }
+
+    _sourceReloadOptions(code, options) {
+        if (options.id) return options;
+        const declaration = selectRuntime(code, options.runtime);
+        if (declaration) return { ...options, id: declaration.id };
+        // A JavaScript-exported id is unavailable until after evaluation. Do
+        // not evaluate replacement source first and discover only afterward
+        // that it replaced a sandbox. Ordinary legacy-only reloads retain
+        // their existing manifest-id convenience.
+        if ([...this.modules.values()].some(def => executionMode(def) === 'sandbox-v1') ||
+            this._installedEntries().some(entry => entry.runtime === 'sandbox-v1')) {
+            throw new Error('Source reload requires an explicit target id while sandbox modules are present');
+        }
+        return options;
+    }
+
+    async _importExternal(code, options = {}) {
+        const declaration = selectRuntime(code, options.runtime);
+        if (!declaration) return importFromCode(code);
+        if (options.id && options.id !== declaration.id) throw new Error('Sandbox declaration id differs from selected id');
+        return { def: sandboxDefinition(code, declaration), manifest: declaration };
     }
 
     // Remember the latest scan per module id, tell listeners, and put a
@@ -922,7 +999,7 @@ export class ModuleManager {
     // module definition and may export a `manifest`.
     async loadFromURL(url, options = {}) {
         const epoch = this._safeModeEpoch;
-        const { def, manifest, findings } = await this._scannedImportFromURL(url);
+        const { def, manifest, findings } = await this._scannedImportFromURL(url, options);
         const id = options.id || manifest.id || deriveIdFromURL(url);
         this._assertExternalManifest(id, manifest);
         this._recordScan(id, findings, options.scanOrigin || 'load');
@@ -947,6 +1024,7 @@ export class ModuleManager {
     // route it through reloadModule's state carry-over and rollback path.
     // This is the safe primitive for iterative module editors.
     async loadOrReloadFromCode(code, options = {}) {
+        options = this._sourceReloadOptions(code, options);
         const prepared = await this._prepareCode(code, options);
         if (this.modules.has(prepared.id)) {
             return this.reloadModule(prepared.id, prepared.def, prepared.manifest);
@@ -955,6 +1033,7 @@ export class ModuleManager {
     }
 
     async reloadFromCode(code, options = {}) {
+        options = this._sourceReloadOptions(code, options);
         const prepared = await this._prepareCode(code, options);
         if (!this.modules.has(prepared.id)) {
             throw new Error(`Module '${prepared.id}' is not loaded`);
@@ -962,7 +1041,7 @@ export class ModuleManager {
         return this.reloadModule(prepared.id, prepared.def, prepared.manifest);
     }
 
-    async _prepareCode(code, options = {}) {
+    async _prepareCode(code, options = {}, { reinstall = false } = {}) {
         if (typeof code !== 'string') {
             throw new TypeError('Module source must be a string');
         }
@@ -983,7 +1062,8 @@ export class ModuleManager {
         // longer matches its pin is never evaluated (even transiently), and
         // the advisory risk scan reads the bytes before they run.
         const findings = scanModuleSource(code);
-        const { def, manifest } = await importFromCode(code);
+        const runtime = this._externalRuntime(options, { reinstall });
+        const { def, manifest } = await this._importExternal(code, { ...options, runtime });
         const id = options.id || manifest.id;
         if (!id) {
             throw new Error('loadFromCode: module must have a manifest.id or an explicit id option');
@@ -998,6 +1078,7 @@ export class ModuleManager {
                 throw new Error('Source installs cannot replace or masquerade as core modules');
             }
         }
+        if (!reinstall && executionMode(def) === 'sandbox-v1') this._persistSandboxRuntimePin(id);
         this._recordScan(id, findings, options.scanOrigin || 'load');
         return {
             id,
@@ -1019,9 +1100,9 @@ export class ModuleManager {
     // The record is stamped with the manifest's ordering metadata and the
     // whole list is auto-sorted (stable) so a module lands after anything
     // it declares it must follow.
-    async install(url) {
+    async install(url, options = {}) {
         const epoch = this._safeModeEpoch;
-        const { def, manifest, findings } = await this._scannedImportFromURL(url);
+        const { def, manifest, findings } = await this._scannedImportFromURL(url, options, { reinstall: true });
         const id = manifest.id || deriveIdFromURL(url);
         this._assertExternalManifest(id, manifest);
         this._recordScan(id, findings, 'install');
@@ -1033,7 +1114,7 @@ export class ModuleManager {
             await this.unloadModule(id, { force: true }).catch(() => {});
             throw new Error(`Safe mode was activated while installing '${id}'; the install was cancelled`);
         }
-        this._recordInstall(id, { url }, manifest);
+        this._recordInstall(id, { url, ...(executionMode(def) === 'sandbox-v1' ? { runtime: 'sandbox-v1' } : {}) }, manifest);
         return module;
     }
 
@@ -1077,7 +1158,7 @@ export class ModuleManager {
         const epoch = this._safeModeEpoch;
         const prepared = await this._prepareCode(code, {
             ...options, externalOnly: true, scanOrigin: 'install'
-        });
+        }, { reinstall: true });
         const currentManifest = this.manifests.get(prepared.id);
         if (prepared.id.startsWith('core.') || prepared.manifest.type === 'core' ||
             currentManifest?.type === 'core') {
@@ -1096,11 +1177,12 @@ export class ModuleManager {
             kind: 'code',
             code,
             integrity: prepared.integrity,
+            ...(executionMode(prepared.def) === 'sandbox-v1' ? { runtime: 'sandbox-v1' } : {}),
         };
         if (options.artifact && typeof options.artifact === 'object') {
             entry.artifact = JSON.parse(JSON.stringify(options.artifact));
         }
-        this._stampEntry(entry, prepared.manifest);
+        this._stampEntry(entry, prepared.manifest, executionMode(prepared.def));
         const existing = installed.findIndex((item) => item?.id === prepared.id);
         if (existing === -1) installed.push(entry);
         else installed.splice(existing, 1, entry);
@@ -1347,6 +1429,10 @@ export class ModuleManager {
                     else delete entry.loadAfter;
                     if (stamped.dataLifecycle === true) entry.dataLifecycle = true;
                     else delete entry.dataLifecycle;
+                    // Only merge a runtime pin into the same source record;
+                    // an explicit reinstall during boot may replace that id.
+                    if (stamped.runtime === 'sandbox-v1' && entry.url === stamped.url &&
+                        entry.code === stamped.code && entry.integrity === stamped.integrity) entry.runtime = 'sandbox-v1';
                 }
                 if (storage.api.set(INSTALLED_KEY, current) === false) {
                     console.warn('[Modules] Could not refresh installed module metadata (storage write failed)');
@@ -1367,6 +1453,7 @@ export class ModuleManager {
             return this.loadOrReloadFromCode(entry.code, {
                 id: entry.id,
                 integrity: entry.integrity,
+                ...(entry.runtime ? { runtime: entry.runtime } : {}),
                 externalOnly: true,
                 scanOrigin,
             });
@@ -1374,7 +1461,7 @@ export class ModuleManager {
         if (typeof entry?.url !== 'string' || !entry.url) {
             throw new Error('Invalid persisted URL module record');
         }
-        return this.loadFromURL(entry.url, { id: entry.id, scanOrigin });
+        return this.loadFromURL(entry.url, { id: entry.id, ...(entry.runtime ? { runtime: entry.runtime } : {}), scanOrigin });
     }
 
     // --- Load order: stamps, warnings, and auto-sort ---
@@ -1385,7 +1472,7 @@ export class ModuleManager {
     // soft manifest hint (array of module ids) — unlike `dependencies` it
     // is never enforced at load time; it only steers ordering.
     // Returns true when the entry changed.
-    _stampEntry(entry, manifest) {
+    _stampEntry(entry, manifest, runtime = this.getExecutionMode(entry.id)) {
         const rawDeps = manifest?.dependencies;
         let deps = null;
         if (Array.isArray(rawDeps)) {
@@ -1398,7 +1485,8 @@ export class ModuleManager {
             ? manifest.loadAfter.filter((dep) => typeof dep === 'string')
             : [];
         const dataLifecycle = manifest?.dataLifecycle === true;
-        const changed =
+        const pinRuntime = runtime === 'sandbox-v1' && entry.runtime !== 'sandbox-v1';
+        const changed = pinRuntime ||
             JSON.stringify(deps) !== JSON.stringify(entry.dependencies ?? null) ||
             JSON.stringify(loadAfter.length ? loadAfter : null) !==
                 JSON.stringify(entry.loadAfter ?? null) ||
@@ -1410,6 +1498,7 @@ export class ModuleManager {
         else delete entry.loadAfter;
         if (dataLifecycle) entry.dataLifecycle = true;
         else delete entry.dataLifecycle;
+        if (pinRuntime) entry.runtime = 'sandbox-v1';
         return true;
     }
 

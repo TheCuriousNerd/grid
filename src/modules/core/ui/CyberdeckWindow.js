@@ -1,3 +1,4 @@
+import { SANDBOX_PERMISSION_LABELS } from '../../../core/sandbox/Permissions.js';
 import { importVrmAvatarFile } from './AvatarImport.js';
 import { renderAvatarModelSettings } from './AvatarModelSettings.js';
 import { DiscPreview3D } from './DiscPreview3D.js';
@@ -848,6 +849,12 @@ export class CyberdeckWindow {
         // Modules tab: launcher buttons and right-click entries follow the
         // module-action registry the same way.
         this.grid.modules.on('module-actions:changed', this._refreshHandler);
+        // UI settings list live instances, so a module may create/remove a
+        // widget after its own load event. Refresh only on widget lifecycle;
+        // content updates keep the current controls, focus and scroll intact.
+        for (const event of ['widget:created', 'widget:removed']) {
+            this.grid.modules.on(event, this._refreshHandler);
+        }
         this.grid.modules.on('widget:visibility-changed', ({ id, visible } = {}) =>
             this._syncWidgetVisibility(id, visible));
         // A reset moves every widget, regroups them, and flips visibility, so
@@ -858,7 +865,7 @@ export class CyberdeckWindow {
         // Modules tab live refresh + error capture (bus, auto-cleaned).
         for (const event of ['module:loaded', 'module:unloaded', 'module:reloaded',
             'module:enabled', 'module:disabled', 'module:space-usage-changed', 'modules:ready',
-            'modules:order-changed', 'modules:safe-mode', 'module:data-cleared']) {
+            'modules:order-changed', 'modules:safe-mode', 'module:data-cleared', 'module:sandbox-status', 'module:sandbox-permissions']) {
             this.grid.modules.on(event, this._refreshHandler);
         }
         this.grid.modules.on('module:error', ({ id, error, phase }) => {
@@ -4181,6 +4188,59 @@ export class CyberdeckWindow {
         });
     }
 
+    async _reviewSandboxPermissions(row) {
+        const before = this.grid.modules.getSandboxPermissions?.(row.id);
+        if (!before) return;
+        if (!before.granted) {
+            this._notify('No saved grant for this source. Reload the module to review permissions.', 4000);
+            return;
+        }
+        const granted = new Set(before.grantedPermissions || []);
+        const choices = before.permissions.map((permission) => ({
+            id: permission,
+            label: `${permission} — ${SANDBOX_PERMISSION_LABELS[permission] || permission}`,
+            checked: granted.has(permission)
+        }));
+        const warning = before.permissions.includes('files.read') && before.permissions.includes('network')
+            ? '\nIf both files.read and network are allowed, the module can send selected file text to an approved HTTPS destination.' : '';
+        const resourceBoundary = before.limits?.processIsolated === true
+            ? `Electron runs this module in a verified separate renderer process. It stops a runner after a sampled working set over ${Math.round(before.limits.sampledWorkingSetKiB / 1024)} MiB or sustained CPU over ${before.limits.sampledCpuCorePercent}% of one core. Sampling is not a hard resource cap.`
+            : 'This runtime has a Worker heartbeat but no per-module CPU or memory cap.';
+        const selected = await this.grid.modules.get('core.ui')?.api?.confirm?.({
+            title: `Sandbox permissions: ${row.id}`,
+            message: `Choose the permissions to allow for this exact module source.\nHTTPS destinations (when network is allowed): ${before.networkOrigins.join(', ') || 'none'}${warning}\nStatus: ${before.status || 'not running'}${before.reason ? '\n' + before.reason : ''}\n\nSaving a change stops the module. Reload it to use the new selection. ${resourceBoundary}`,
+            choices,
+            confirmLabel: 'Save permissions', cancelLabel: 'Cancel',
+            signal: this._confirmationLifetime.signal
+        });
+        if (!Array.isArray(selected)) return;
+        const current = this.grid.modules.getSandboxPermissions?.(row.id);
+        if (!current || current.fingerprint !== before.fingerprint ||
+            current.revision !== before.revision) {
+            this._notify('Sandbox grant changed. Reopen permissions.', 4000);
+            return;
+        }
+        await this._moduleOp(() => this.grid.modules.setSandboxPermissions(row.id, selected, {
+            expectedKey: before.fingerprint, expectedRevision: before.revision
+        }));
+    }
+
+    async _revokeSandboxPermissions(row) {
+        const before = this.grid.modules.getSandboxPermissions?.(row.id);
+        if (!before?.granted) return;
+        const approved = await this.grid.modules.get('core.ui')?.api?.confirm?.({
+            title: `Revoke sandbox access: ${row.id}`,
+            message: 'Revoke this exact-source grant and stop the module now? Reloading will require a new permission review.',
+            confirmLabel: 'Revoke access', cancelLabel: 'Keep access',
+            signal: this._confirmationLifetime.signal
+        });
+        if (!approved) return;
+        const current = this.grid.modules.getSandboxPermissions?.(row.id);
+        if (!current || current.fingerprint !== before.fingerprint ||
+            current.revision !== before.revision) return;
+        await this._moduleOp(() => this.grid.modules.revokeSandboxPermissions(row.id));
+    }
+
     _confirmSafeMode(btn) {
         const externals = this._moduleRows().filter((row) => !row.isCore);
         const rect = btn.getBoundingClientRect();
@@ -4336,6 +4396,13 @@ export class CyberdeckWindow {
             badge.title = row.source || 'External module';
             nameLine.appendChild(badge);
         }
+        const modeBadge = document.createElement('span');
+        modeBadge.className = 'cyb-mod-badge';
+        const actualMode = this.grid.modules.getExecutionMode?.(row.id);
+        const runtimeStatus = this.grid.modules.getExecutionStatus?.(row.id);
+        modeBadge.textContent = actualMode ? actualMode + (runtimeStatus ? ` · ${runtimeStatus}` : '') : 'not running';
+        modeBadge.title = 'Execution runtime of the loaded instance; risk scan labels are advisory.';
+        nameLine.appendChild(modeBadge);
         if (row.manifest?.version) {
             const version = document.createElement('span');
             version.className = 'cyb-mod-version';
@@ -4434,6 +4501,13 @@ export class CyberdeckWindow {
         const section = () => {
             if (items.length && !items.at(-1).separator) items.push({ separator: true });
         };
+        const sandboxPermissions = this.grid.modules.getSandboxPermissions?.(row.id);
+        if (actualMode === 'sandbox-v1' || sandboxPermissions) {
+            add('Sandbox permissions…', 'grid:settings', () => this._reviewSandboxPermissions(row));
+            if (sandboxPermissions?.granted) {
+                add('Revoke all sandbox access…', 'grid:warning', () => this._revokeSandboxPermissions(row));
+            }
+        }
         const rowActions = row.state === 'active' ? (options.moduleActions || []) : [];
         for (const action of rowActions) {
             add(action.label, action.icon, () => this._runModuleAction(action));

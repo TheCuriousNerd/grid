@@ -49,7 +49,7 @@
         "test:users": "node --test test/known-peers.test.mjs test/user-settings.test.mjs test/friends-window.test.mjs",
         "test:prefabs": "node --test test/object-templates.test.mjs",
         "test:templates": "node --test test/object-templates.test.mjs",
-        "test:modules": "node --test test/module-catalog.test.mjs test/module-manager.test.mjs test/module-scanner.test.mjs test/module-scanner-hardening.test.mjs test/hello-grid-module.test.mjs",
+        "test:modules": "node --test test/module-catalog.test.mjs test/module-manager.test.mjs test/module-scanner.test.mjs test/module-scanner-hardening.test.mjs test/hello-grid-module.test.mjs test/module-sandbox.test.mjs test/sandbox-permissions.test.mjs test/sandbox-ui-capability.test.mjs test/sandbox-world-capability.test.mjs test/sandbox-data-capabilities.test.mjs test/sandbox-network.test.mjs test/sandbox-network-ipc.test.mjs test/sandbox-worker-runtime.test.mjs test/sandbox-widget-capability.test.mjs test/sandbox-file-capability.test.mjs test/sandbox-media-capability.test.mjs test/sandbox-resource-supervisor.test.mjs",
         "test:update": "GRID_DISABLE_P2P=true node --test test/update-service.test.mjs test/release-updater.test.mjs",
         "test:core-images": "GRID_DISABLE_P2P=true node --test test/core-reload.test.mjs test/core-image-service.test.mjs test/core-image-loader.test.mjs test/core-image-routes.test.mjs test/core-image-build.test.mjs",
         "test:feedback": "GRID_DISABLE_P2P=true node --test test/feedback-service.test.mjs test/feedback-module.test.mjs",
