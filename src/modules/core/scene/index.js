@@ -1,6 +1,17 @@
 import { normalizeAvatarModel } from '../../../../shared/avatar-model.js';
 import { PROCEDURAL_SKY_GLSL } from './ProceduralSkyShader.js';
 import * as THREE from 'three';
+import {
+    createGridFloorGeometry,
+    DEFAULT_GRID_FLOOR,
+    gridFloorContains,
+    gridFloorKey,
+    normalizeGridFloor
+} from './GridFloor.js';
+export {
+    MIN_SCENE_GRID_SIZE, MAX_SCENE_GRID_SIZE,
+    MIN_SCENE_GRID_TILES, MAX_SCENE_GRID_TILES
+} from './GridFloor.js';
 import { composeMovementInput } from '../../../core/movementInput.js';
 import { AVATAR_DISC_CENTER_HEIGHT } from '../../../core/avatarDisc.js';
 import { splitSerializedColor } from '../../../core/color.js';
@@ -330,9 +341,7 @@ export const DEFAULT_SCENE_GRID = Object.freeze({
     showGrid: true,
     centerLineColor: '#444444',
     gridLineColor: '#222222',
-    size: 100,
-    tileCount: 100,
-    circular: false,
+    ...DEFAULT_GRID_FLOOR,
     showBackground: false,
     backgroundColor: '#111111'
 });
@@ -373,11 +382,6 @@ export function fitKeyLightShadowCamera(light) {
     camera.far = Math.max(KEY_LIGHT_SHADOW.cameraFar, reach + KEY_LIGHT_SHADOW.cameraExtent * 2);
     camera.updateProjectionMatrix();
 }
-
-export const MIN_SCENE_GRID_SIZE = 1;
-export const MAX_SCENE_GRID_SIZE = 10000;
-export const MIN_SCENE_GRID_TILES = 1;
-export const MAX_SCENE_GRID_TILES = 500;
 
 /**
  * Keep the live spatial skybox world-axis aligned while making its finite
@@ -639,7 +643,6 @@ const MIN_SCENE_EXPOSURE = 0.01;
 const MAX_SCENE_EXPOSURE = 10;
 const MAX_SCENE_FOG_DISTANCE = 100000;
 const MIN_SCENE_FOG_SPAN = 0.01;
-const SHADOW_CATCHER_SIZE = 400;
 const SHADOW_CATCHER_OPACITY = 0.35;
 // Slightly above the coplanar polygon-offset floor stack at y=0 so the
 // transparent shadow surface can never depth-fight the grid layers.
@@ -745,11 +748,12 @@ function colliderSurfaceY(collider, x, z) {
     return collider.center.y + collider.halfSize.y;
 }
 
-/** Highest authored walkable surface below maxY, with the legacy y=0 floor. */
-export function computeWalkGroundY(colliders, x, z, maxY = Infinity) {
+/** Highest supporting surface below maxY; -Infinity means there is no floor. */
+export function computeWalkGroundY(colliders, x, z, maxY = Infinity, floor = DEFAULT_GRID_FLOOR) {
     const numericMax = Number(maxY);
     const ceiling = Number.isFinite(numericMax) ? numericMax : Infinity;
-    let ground = 0;
+    let ground = ceiling >= -WALK_COLLISION_EPSILON && gridFloorContains(floor, x, z)
+        ? 0 : -Infinity;
     for (const raw of colliders || []) {
         const collider = normalizeWalkCollider(raw);
         const surface = colliderSurfaceY(collider, x, z);
@@ -1109,19 +1113,7 @@ export function normalizeSceneGrid(value = {}) {
             grid.centerLineColor, DEFAULT_SCENE_GRID.centerLineColor),
         gridLineColor: normalizeSceneColor(
             grid.gridLineColor, DEFAULT_SCENE_GRID.gridLineColor),
-        size: normalizeFiniteNumber(
-            grid.size,
-            DEFAULT_SCENE_GRID.size,
-            MIN_SCENE_GRID_SIZE,
-            MAX_SCENE_GRID_SIZE
-        ),
-        tileCount: Math.round(normalizeFiniteNumber(
-            grid.tileCount,
-            DEFAULT_SCENE_GRID.tileCount,
-            MIN_SCENE_GRID_TILES,
-            MAX_SCENE_GRID_TILES
-        )),
-        circular: grid.circular === true,
+        ...normalizeGridFloor(grid),
         showBackground: typeof grid.showBackground === 'boolean'
             ? grid.showBackground
             : DEFAULT_SCENE_GRID.showBackground,
@@ -1267,17 +1259,14 @@ function ensureSceneGridGeometry(sceneModule, appearance) {
     }
     // Circle segment count tracks tile density, while square floor geometry
     // depends only on side length.
-    const floorKey = appearance.circular
-        ? `${appearance.size}:true:${appearance.tileCount}`
-        : `${appearance.size}:false`;
+    const floorKey = gridFloorKey(appearance);
     if (sceneModule._gridFloorGeometryKey !== floorKey) {
         const previous = sceneModule.gridFloorGeometry;
-        const geometry = appearance.circular
-            ? new THREE.CircleGeometry(appearance.size / 2, Math.max(48, Math.min(256, appearance.tileCount * 2)))
-            : new THREE.PlaneGeometry(appearance.size, appearance.size);
+        const geometry = createGridFloorGeometry(appearance);
         sceneModule.gridFloorGeometry = geometry;
         sceneModule.gridFloorBackground.geometry = geometry;
         sceneModule.gridFloorTexture.geometry = geometry;
+        if (sceneModule.shadowCatcher) sceneModule.shadowCatcher.geometry = geometry;
         sceneModule._gridFloorGeometryKey = floorKey;
         previous?.dispose?.();
     }
@@ -1313,6 +1302,11 @@ function applySceneGridResources(sceneModule, value = {}) {
     // rendered even when no image is assigned. Without the request the mesh
     // would stay hidden and an image-less shader would have nothing to shade.
     sceneModule.gridFloorTexture.visible = !!texture || value?.surface === true;
+    const previousFloor = sceneModule._gridFloorBounds;
+    sceneModule._gridFloorBounds = normalizeGridFloor(appearance);
+    if (gridFloorKey(previousFloor) !== gridFloorKey(appearance)) {
+        sceneModule.grid?.modules?.emit?.('scene:grid-changed', { ...sceneModule._gridFloorBounds });
+    }
     return appearance;
 }
 
@@ -1591,6 +1585,7 @@ export default {
             DEFAULT_SCENE_BACKGROUND_COLOR
         );
         this._gridOwner = null;
+        this._gridFloorBounds = normalizeGridFloor();
         this.walkColliders = ctx?.previousState?.walkColliders instanceof Map
             ? new Map(ctx.previousState.walkColliders)
             : new Map();
@@ -1673,10 +1668,7 @@ export default {
         // closest, the texture uses polygon offset 1, and the solid underlay
         // uses offset 2. This remains stable when depth precision is low at
         // shallow or distant camera angles.
-        this.gridFloorGeometry = new THREE.PlaneGeometry(
-            DEFAULT_SCENE_GRID.size,
-            DEFAULT_SCENE_GRID.size
-        );
+        this.gridFloorGeometry = createGridFloorGeometry(DEFAULT_SCENE_GRID);
         this._gridFloorGeometryKey = `${DEFAULT_SCENE_GRID.size}:false`;
         const gridFloorMaterials = createSceneGridFloorMaterials();
         this.gridFloorBackground = new THREE.Mesh(
@@ -1704,11 +1696,11 @@ export default {
         this.scene.add(this.gridFloorTexture);
 
         // Shadow catcher: the grid floor is unlit MeshBasicMaterial and can't
-        // receive shadows, so a large ShadowMaterial plane renders them. It
-        // only draws where a shadow-casting light darkens it, so an empty
-        // scene stays untouched.
+        // receive shadows, so a ShadowMaterial on the same footprint renders
+        // them. It only draws where a shadow-casting light darkens it, so an
+        // empty scene stays untouched.
         this.shadowCatcher = new THREE.Mesh(
-            new THREE.PlaneGeometry(SHADOW_CATCHER_SIZE, SHADOW_CATCHER_SIZE),
+            this.gridFloorGeometry,
             new THREE.ShadowMaterial({
                 opacity: SHADOW_CATCHER_OPACITY,
                 depthWrite: false
@@ -2153,7 +2145,6 @@ export default {
         this.liveEquirectangularBackground = null;
         this.flatlandBackgroundSurface = null;
         this.shadowCatcher?.removeFromParent?.();
-        this.shadowCatcher?.geometry?.dispose?.();
         this.shadowCatcher?.material?.dispose?.();
         this.shadowCatcher = null;
         this.directionalLight?.shadow?.map?.dispose?.();
@@ -2790,7 +2781,8 @@ export default {
                     this.walkColliders?.values?.() || [],
                     movementPosition.x,
                     movementPosition.z,
-                    feetY + WALK_STEP_HEIGHT
+                    feetY + WALK_STEP_HEIGHT,
+                    this._gridFloorBounds
                 );
                 const groundedY = groundY + (isThirdPerson ? 0 : cameraHeight);
                 if (movementPosition.y <= groundedY) {
@@ -2859,7 +2851,8 @@ export default {
                     this.walkColliders?.values?.() || [],
                     movementPosition.x,
                     movementPosition.z,
-                    feetY + WALK_STEP_HEIGHT
+                    feetY + WALK_STEP_HEIGHT,
+                    this._gridFloorBounds
                 );
                 const groundedY = groundY + (isThirdPerson ? 0 : cameraHeight);
                 if (movementPosition.y <= groundedY) {
@@ -3248,6 +3241,10 @@ export default {
         // lend one texture, but the scene only assigns it to its material and
         // never disposes it. Independent visibility toggles support a hidden
         // floor, texture-only, texture-plus-lines, and solid-under-lines.
+        getGridFloorBounds() {
+            return { ...normalizeGridFloor(this._gridFloorBounds) };
+        },
+
         applyGridAppearance(ownerToken, value = {}) {
             if (ownerToken === null || ownerToken === undefined
                 || !this.gridHelper || !this.gridFloorBackground
@@ -3353,12 +3350,14 @@ export default {
     _groundFlatlandPlayer() {
         const position = this.flatlandPlayerPosition;
         if (!position) return false;
-        position.y = computeWalkGroundY(
+        const groundY = computeWalkGroundY(
             this.walkColliders?.values?.() || [],
             position.x,
             position.z,
-            position.y + WALK_STEP_HEIGHT
+            position.y + WALK_STEP_HEIGHT,
+            this._gridFloorBounds
         );
+        if (Number.isFinite(groundY)) position.y = groundY;
         return true;
     },
 
@@ -4600,7 +4599,8 @@ export default {
             this.walkColliders?.values?.() || [],
             position.x,
             position.z,
-            groundedCeiling
+            groundedCeiling,
+            this._gridFloorBounds
         );
         const groundedPositionY = groundY + (isThirdPerson ? 0 : cameraHeight);
         if (this.walkGrounded && Math.abs(groundY - feetY) <= WALK_STEP_HEIGHT) {
@@ -4649,7 +4649,7 @@ export default {
     },
 
     _getWalkGroundY(x, z, maxY = Infinity) {
-        return computeWalkGroundY(this.walkColliders?.values?.() || [], x, z, maxY);
+        return computeWalkGroundY(this.walkColliders?.values?.() || [], x, z, maxY, this._gridFloorBounds);
     },
 
     _getInteractionCamera() {

@@ -43,10 +43,11 @@ function createComponentsStub() {
     };
 }
 
-async function createHarness() {
+async function createHarness({ floor } = {}) {
     let components = createComponentsStub();
     const handlers = new Map();
     const modules = new Map();
+    if (floor) modules.set('core.scene', { api: { getGridFloorBounds: () => floor } });
     const grid = {
         moduleId: 'core.physics',
         modules: {
@@ -1704,4 +1705,78 @@ test('physics exposes cloneable navigation inputs from explicit live collider re
     runtime.destroy();
     physics.onUnload();
     harness.disposeContext();
+});
+
+test('system ground follows the active grid footprint, edits, and scene replacement', async () => {
+    const floor = { size: 10, tileCount: 25, circular: false };
+    const h = await createHarness({ floor });
+    const ray = (x, z, y = 2) => h.physics.api.raycast({
+        origin: { x, y, z }, direction: { x: 0, y: -1, z: 0 }, distance: 5
+    });
+    assert.ok(Math.abs(ray(4, 4)[0]?.point.y) < 1e-8);
+    assert.equal(ray(5.1, 0).length, 0, 'square ground ends at half the side length');
+    floor.circular = true;
+    h.emit('scene:grid-changed');
+    assert.ok(Math.abs(ray(0, 0)[0]?.point.y) < 1e-8);
+    assert.equal(ray(4, 4).length, 0, 'square corners are outside the circular floor');
+    assert.ok(Math.abs(ray(4.9, 0)[0]?.point.y) < 1e-8);
+    assert.equal(ray(0, 0, -0.2).length, 0, 'space beneath the slab is empty');
+    const firstGround = h.physics.world.bodies.get('core.physics:ground');
+    h.emit('scene:grid-changed');
+    assert.equal(h.physics.world.bodies.get('core.physics:ground'), firstGround,
+        'presentation-only edits do not rebuild the collider');
+    for (let index = 0; index < 2; index++) {
+        h.setModule('core.scene', { api: { getGridFloorBounds: () => ({ size: 4, circular: true }) } });
+        h.emit('module:loaded', { id: 'core.scene' });
+        assert.equal(ray(3, 0).length, 0);
+        assert.equal(h.physics.api.getStats().queries.proxyCount, 1);
+    }
+    h.disposeContext();
+    for (let index = 0; index < 2; index++) {
+        const reloaded = await createHarness({ floor });
+        assert.equal(reloaded.physics.api.raycast({ origin: { x: 4, y: 2, z: 4 },
+            direction: { x: 0, y: -1, z: 0 }, distance: 5 }).length, 0);
+        assert.equal(reloaded.physics.api.getStats().queries.proxyCount, 1);
+        reloaded.disposeContext();
+    }
+});
+
+test('capsules walk off square and circular grids and can land below zero', async () => {
+    for (const circular of [false, true]) {
+        const h = await createHarness({ floor: { size: 10, circular, tileCount: 24 } });
+        const { api } = h.physics;
+        const owner = Symbol('walker');
+        api.createBody(owner, { id: 'lower-platform', type: 'static',
+            position: { x: 7, y: -3.1, z: 0 },
+            colliders: [{ shape: { type: 'box', halfExtents: { x: 2, y: 0.1, z: 2 } } }] });
+        api.createController(owner, { id: 'walker', position: { x: 0, y: 0.92, z: 0 },
+            radius: 0.3, halfHeight: 0.6, groundSnap: 0.2 });
+        let result = api.moveController(owner, 'walker', { x: 0, y: -0.1, z: 0 }, 1 / 60);
+        assert.equal(result.grounded, true);
+        for (let index = 0; index < 70; index++) {
+            result = api.moveController(owner, 'walker', { x: 0.1, y: -0.04, z: 0 }, 1 / 60);
+        }
+        assert.ok(result.position.x > 6.5, 'the edge does not act as a wall');
+        assert.equal(result.grounded, false, 'the old infinite floor no longer supports the player');
+        for (let index = 0; index < 80; index++) {
+            result = api.moveController(owner, 'walker', { x: 0, y: -0.1, z: 0 }, 1 / 60);
+        }
+        assert.equal(result.grounded, true);
+        assert.ok(Math.abs(result.position.y - (-3 + 0.9)) < 0.06,
+            'the capsule lands on the lower authored platform');
+        h.disposeContext();
+    }
+});
+
+test('shrinking a grid wakes unsupported sleeping bodies and lets them fall', async () => {
+    const floor = { size: 30, circular: true };
+    const h = await createHarness({ floor });
+    const owner = Symbol('body');
+    h.physics.api.createBody(owner, { id: 'resting-body', type: 'dynamic', startSleeping: true,
+        position: { x: 8, y: 0.5, z: 0 }, colliders: [{ shape: { type: 'sphere', radius: 0.5 } }] });
+    floor.size = 10;
+    h.emit('scene:grid-changed');
+    for (let index = 0; index < 60; index++) h.physics.world.step(1 / 60);
+    assert.ok(h.physics.api.getBodyState(owner, 'resting-body').position.y < -1);
+    h.disposeContext();
 });
