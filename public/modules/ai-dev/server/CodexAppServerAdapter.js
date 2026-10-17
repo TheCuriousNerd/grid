@@ -24,10 +24,14 @@ const AI_DEV_PERMISSION_CONFIG =
 const AI_DEV_DEFAULT_PERMISSION_CONFIG =
     `default_permissions="${AI_DEV_PERMISSION_PROFILE}"`;
 
-function codexAppServerArgs() {
+function codexAppServerArgs({ platform = process.platform } = {}) {
     return [
         '-c', AI_DEV_PERMISSION_CONFIG,
         '-c', AI_DEV_DEFAULT_PERMISSION_CONFIG,
+        // Legacy elevated Windows sandboxing requires root-wide reads, which
+        // this profile intentionally withholds. Prefer MXC where supported;
+        // unsupported hosts still fail closed rather than widening the profile.
+        ...(platform === 'win32' ? ['-c', 'features.prefer_mxc=true'] : []),
         '-c', 'features.multi_agent=true',
         '-c', 'agents.max_threads=6',
         // A disabled entry still needs a valid transport when no grid-dev
@@ -282,7 +286,11 @@ const GRID_SPACE_DYNAMIC_TOOLS = [
 function minimalChildEnvironment(source = process.env) {
     const allowed = [
         'HOME', 'CODEX_HOME', 'PATH', 'LANG', 'LC_ALL', 'LC_CTYPE',
-        'TMPDIR', 'TEMP', 'TMP', 'SystemRoot', 'WINDIR', 'USERPROFILE'
+        'TMPDIR', 'TEMP', 'TMP', 'SystemRoot', 'WINDIR', 'USERPROFILE',
+        // MXC prepares its host sandbox beneath the user's local app-data
+        // directory. Keep this runtime path while still excluding secrets and
+        // unrelated application variables from the Codex process.
+        'LOCALAPPDATA'
     ];
     const env = {};
     for (const key of allowed) {
@@ -519,6 +527,14 @@ export class CodexAppServerAdapter extends EventEmitter {
             clearTimeout(pending.timer);
             if (message.error) {
                 const error = new Error(message.error.message || 'Codex request failed');
+                if (/windows sandbox requires effective :root read access/i.test(error.message)) {
+                    error.message = 'AI Dev cannot start this conversation because the selected Windows ' +
+                        'sandbox requires filesystem-wide read access. AI Dev keeps reads restricted to ' +
+                        'its workspace and minimal runtime files. Use a current Codex CLI on an ' +
+                        'MXC-compatible Windows device with MXC permitted by policy, or run Grid and ' +
+                        'Codex together in WSL/Linux. AI Dev has not expanded filesystem permissions. ' +
+                        `Codex reported: ${error.message}`;
+                }
                 error.code = message.error.code;
                 error.data = message.error.data;
                 pending.reject(error);
