@@ -49,6 +49,7 @@
         "test:users": "node --test test/known-peers.test.mjs test/user-settings.test.mjs test/friends-window.test.mjs",
         "test:prefabs": "node --test test/object-templates.test.mjs",
         "test:templates": "node --test test/object-templates.test.mjs",
+        "test:player-stats": "GRID_DISABLE_P2P=true node --test public/modules/player-stats/test/*.test.mjs",
         "test:modules": "node --test test/module-catalog.test.mjs test/module-manager.test.mjs test/module-scanner.test.mjs test/module-scanner-hardening.test.mjs test/hello-grid-module.test.mjs",
         "test:update": "GRID_DISABLE_P2P=true node --test test/update-service.test.mjs test/release-updater.test.mjs",
         "test:core-images": "GRID_DISABLE_P2P=true node --test test/core-reload.test.mjs test/core-image-service.test.mjs test/core-image-loader.test.mjs test/core-image-routes.test.mjs test/core-image-build.test.mjs",

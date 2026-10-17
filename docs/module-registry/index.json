@@ -17,6 +17,13 @@
       "path": "public/modules/code-ide"
     },
     {
+      "id": "ext.player-stats",
+      "name": "Player Stats",
+      "description": "Player stats, customizable panels, and party sharing with owner/admin controls",
+      "repository": "https://github.com/TheCuriousNerd/grid",
+      "path": "public/modules/player-stats"
+    },
+    {
       "id": "ext.hello-grid",
       "name": "Hello Grid",
       "description": "Example module with a launcher, settings, Help, and world editing",
