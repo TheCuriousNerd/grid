@@ -386,13 +386,19 @@ in an exported `manifest`;
 numeric versions and SemVer prereleases are compared in order, while equal
 versions and build-label changes do not count as updates. A missing version,
 unavailable source, or failed registry is reported in the check status.
+Constant bindings may use JavaScript's semicolonless syntax. Saved absolute
+URLs on the current Grid origin are supported alongside root-relative sources;
+URLs on other origins must use HTTPS.
 
 **Update to v…** opens the source review with the installed and available
 versions. Approval installs the exact checked, scanned, integrity-pinned bytes.
 Grid retains the originating registry or repository/ref separately from a
-commit-pinned source URL so the next check can discover later versions. Checks
-against a changed installation are discarded. A failed update restores the
-previous runtime and install record, preserving module data. Paused modules
+commit-pinned source URL so the next check can discover later versions. Update
+checks stay within that recorded registry, URL, or repository; another catalog
+with the same module ID cannot replace the update channel, even if its version
+is higher. Pending updates against a changed installation are discarded. A
+failed update restores the previous runtime and install record, preserving
+module data. Paused modules
 remain paused; stopped or boot-disabled modules store the update without
 evaluating it until enabled. Server add-on files still need host provisioning;
 core images and application updates remain under System.

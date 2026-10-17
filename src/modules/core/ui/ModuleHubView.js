@@ -1,7 +1,7 @@
 import {
     BUNDLED_MODULES, DEFAULT_MODULE_REGISTRY, MODULE_REGISTRIES_KEY,
     catalogURL, discoverGitHubModules, loadModuleCatalog, moduleCatalogIcon,
-    fetchCatalogSource, moduleUpdateSource
+    fetchCatalogSource, moduleSourceURL, moduleUpdateSource
 } from './ModuleCatalog.js';
 import { computeCodeIntegrity } from '../../../core/ModuleManager.js';
 import { compareModuleVersions, inspectModuleMetadata, isNewerModuleVersion } from '../../../core/ModuleVersion.js';
@@ -167,14 +167,24 @@ export class ModuleHubView {
                 const currentVersion = this.installedVersion(record);
                 if (compareModuleVersions(currentVersion, currentVersion) === null) { unknown++; continue; }
                 const saved = record.updateSource;
-                const candidates = rows.filter(entry => entry.id === record.id);
+                let candidates = rows.filter(entry => entry.id === record.id);
                 if (saved?.registry) {
-                    if (!candidates.some(entry => entry.origin === saved.registry)) { failed++; continue; }
+                    candidates = candidates.filter(entry => entry.origin === saved.registry);
+                    if (!candidates.length) { failed++; continue; }
                 } else if (saved?.url || saved?.repository) {
-                    candidates.unshift({ id: record.id, name: record.id, ...saved });
+                    candidates = [{ ...saved, id: record.id, name: record.id }];
                 } else {
                     const url = record.url || record.artifact?.origin;
-                    if (url && /^(https:\/\/|\/(?!\/))/.test(url)) candidates.unshift({ id: record.id, name: record.id, url });
+                    if (url) {
+                        try {
+                            moduleSourceURL(url);
+                            candidates = [{ id: record.id, name: record.id, url }];
+                        } catch {
+                            // A recorded URL must not silently change channels.
+                            // Native file origins, however, may be only a name.
+                            if (record.url) candidates = [];
+                        }
+                    }
                 }
                 if (!candidates.length) { unknown++; continue; }
                 const seen = new Set();

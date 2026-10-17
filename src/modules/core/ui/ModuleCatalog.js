@@ -185,15 +185,25 @@ export async function resolveCatalogEntry(entry, signal) {
     return { ...found, ...entry, url: found.url, server: found.server };
 }
 
+export function moduleSourceURL(value) {
+    if (typeof value !== 'string' || !value || value.length > 2048) throw new Error('Use a URL of at most 2048 characters');
+    const origin = globalThis.location?.origin || 'http://localhost';
+    const relative = /^\/(?!\/)/.test(value);
+    const url = relative ? new URL(value, origin) : new URL(value);
+    if (relative && url.origin !== origin) throw new Error('Local module URLs must stay on this Grid origin');
+    if (url.origin !== origin) return catalogURL(value);
+    // Both root-relative bundled sources and absolute local URL installs can
+    // use this Grid origin's HTTP transport. Other origins still require HTTPS.
+    if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password) {
+        throw new Error('Use an HTTP(S) module URL without embedded credentials');
+    }
+    url.hash = '';
+    return url.href;
+}
+
 export async function fetchCatalogSource(entry, signal) {
     const resolved = await resolveCatalogEntry(entry, signal);
-    const url = resolved.url;
-    // Saved update sources have the same URL boundary as catalog discovery.
-    const local = typeof url === 'string' && /^\/(?!\/)/.test(url);
-    const origin = globalThis.location?.origin || 'http://localhost';
-    const address = local ? new URL(url, origin).href : catalogURL(url);
-    if (local && new URL(address).origin !== origin) throw new Error('Local module URLs must stay on this Grid origin');
-    const source = await read(address, 1024 * 1024, signal);
+    const source = await read(moduleSourceURL(resolved.url), 1024 * 1024, signal);
     return { ...resolved, source };
 }
 

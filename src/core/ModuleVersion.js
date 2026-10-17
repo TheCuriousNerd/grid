@@ -1,5 +1,13 @@
 import { inspectModuleTokens } from './ModuleScanner.js';
 
+function endsConstantBinding(source, literal, next) {
+    if (!next || [';', ','].includes(next.value)) return true;
+    // A line break permits ASI when the next token cannot continue the string
+    // expression. Calls, indexing, templates and operators must stay excluded.
+    return /[\r\n\u2028\u2029]/.test(source.slice(literal.end, next.start)) &&
+        next.type === 'identifier' && !['in', 'instanceof'].includes(next.value);
+}
+
 // Discovery reads literal metadata only. It must never import module code.
 export function inspectModuleMetadata(source) {
     const tokens = inspectModuleTokens(source);
@@ -9,7 +17,7 @@ export function inspectModuleMetadata(source) {
         const token = tokens[i];
         if (scopeDepth === 0 && token.value === 'const' && tokens[i + 1]?.type === 'identifier' &&
             tokens[i + 2]?.value === '=' && tokens[i + 3]?.type === 'string' &&
-            [';', ','].includes(tokens[i + 4]?.value)) {
+            endsConstantBinding(source, tokens[i + 3], tokens[i + 4])) {
             constants.set(tokens[i + 1].value, tokens[i + 3].value);
         }
         if (token.type === 'punctuation' && ['{', '[', '('].includes(token.value)) scopeDepth++;
