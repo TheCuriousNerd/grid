@@ -8,10 +8,48 @@ function endsConstantBinding(source, literal, next) {
         next.type === 'identifier' && !['in', 'instanceof'].includes(next.value);
 }
 
+function literalString(token, constants) {
+    return token?.type === 'string' ? token.value
+        : token?.type === 'identifier' ? constants.get(token.value) : undefined;
+}
+
+function literalConstraints(tokens, start, constants, allowMap) {
+    if (tokens[start]?.type === 'identifier' && tokens[start].value === 'null') return { value: null, end: start + 1 };
+    const opener = tokens[start];
+    if (opener?.type !== 'punctuation' ||
+        !(opener.value === '[' || (allowMap && opener.value === '{'))) return null;
+    const array = opener.value === '[';
+    const close = array ? ']' : '}';
+    const value = array ? [] : Object.create(null);
+    let cursor = start + 1;
+    while (cursor < tokens.length) {
+        if (tokens[cursor]?.type === 'punctuation' && tokens[cursor].value === close) {
+            return { value, end: cursor + 1 };
+        }
+        if (array) {
+            const item = literalString(tokens[cursor++], constants);
+            if (item === undefined) return null;
+            value.push(item);
+        } else {
+            const key = tokens[cursor++];
+            if (!['string', 'identifier'].includes(key?.type) || Object.hasOwn(value, key.value) ||
+                tokens[cursor++]?.value !== ':') return null;
+            const range = literalString(tokens[cursor++], constants);
+            if (range === undefined) return null;
+            value[key.value] = range;
+        }
+        if (tokens[cursor]?.type !== 'punctuation') return null;
+        if (tokens[cursor].value === ',') cursor++;
+        else if (tokens[cursor].value !== close) return null;
+    }
+    return null;
+}
+
 // Discovery reads literal metadata only. It must never import module code.
-export function inspectModuleMetadata(source) {
+export function inspectModuleMetadata(source, { install = false } = {}) {
     const tokens = inspectModuleTokens(source);
     const constants = new Map();
+    const fields = install ? ['id', 'version', 'type', 'dependencies', 'loadAfter', 'dataLifecycle'] : ['id', 'version'];
     let scopeDepth = 0;
     for (let i = 0; i < tokens.length - 4; i++) {
         const token = tokens[i];
@@ -32,12 +70,21 @@ export function inspectModuleMetadata(source) {
         for (let j = i + 5; j < tokens.length && depth; j++) {
             const token = tokens[j];
             if (depth === 1 && boundary && token.type === 'punctuation' && ['.', '['].includes(token.value)) return {};
-            if (depth === 1 && boundary && ['id', 'version'].includes(token.value)) {
-                const value = tokens[j + 2];
-                const literal = value?.type === 'string' ? value.value
-                    : value?.type === 'identifier' ? constants.get(value.value) : undefined;
+            if (depth === 1 && boundary && fields.includes(token.value)) {
+                let literal, end = j + 3;
+                if (['dependencies', 'loadAfter'].includes(token.value)) {
+                    const parsed = literalConstraints(tokens, j + 2, constants, token.value === 'dependencies');
+                    if (!parsed) return {};
+                    ({ value: literal, end } = parsed);
+                } else if (token.value === 'dataLifecycle') {
+                    const value = tokens[j + 2];
+                    if (value?.type !== 'identifier' || !['true', 'false', 'null'].includes(value.value)) return {};
+                    literal = value.value === 'true';
+                } else {
+                    literal = literalString(tokens[j + 2], constants);
+                }
                 if (Object.hasOwn(metadata, token.value) || tokens[j + 1]?.value !== ':' ||
-                    literal === undefined || ![',', '}'].includes(tokens[j + 3]?.value)) return {};
+                    literal === undefined || ![',', '}'].includes(tokens[end]?.value)) return {};
                 metadata[token.value] = literal;
             }
             if (token.type === 'punctuation' && ['{', '[', '('].includes(token.value)) depth++;

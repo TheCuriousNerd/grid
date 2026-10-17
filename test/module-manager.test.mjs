@@ -81,7 +81,8 @@ test('reviewed updates preserve paused state, disable flags, saved data and the 
 test('stopped and boot-disabled updates persist new bytes without evaluating or starting the module', async () => {
     const code = updateCode('2.0.0');
     for (const disabled of [false, true]) {
-        const previous = { id: 'ext.updatable', url: '/modules/module.js', version: '1.0.0', loadAfter: ['ext.base'] };
+        const previous = { id: 'ext.updatable', url: '/modules/module.js', version: '1.0.0',
+            dependencies: ['ext.base'], loadAfter: ['ext.base'], dataLifecycle: true };
         const { manager, getStored } = managerWithStorage([previous], disabled ? ['ext.updatable'] : []);
         manager._prepareCode = () => assert.fail('a stopped update must not import the code');
         await manager.installFromCode(code, { id: 'ext.updatable', integrity: await computeCodeIntegrity(code),
@@ -89,8 +90,150 @@ test('stopped and boot-disabled updates persist new bytes without evaluating or 
         assert.equal(manager.has('ext.updatable'), false);
         assert.equal(getStored()[0].version, '2.0.0');
         assert.equal(getStored()[0].code, code);
-        assert.deepEqual(getStored()[0].loadAfter, ['ext.base']);
+        assert.equal(getStored()[0].loadAfter, undefined, 'removed ordering hints must not carry over from the old source');
+        assert.equal(getStored()[0].dependencies, undefined);
+        assert.equal(getStored()[0].dataLifecycle, undefined);
         assert.deepEqual(manager.getDisabledIds(), disabled ? ['ext.updatable'] : []);
+    }
+});
+
+test('staged updates read literal dependency arrays and constant string values without importing source', async () => {
+    const previous = { id: 'ext.updatable', version: '1.0.0', url: '/old.js' };
+    const { manager, getStored } = managerWithStorage([previous,
+        { id: 'ext.base', version: '1.0.0', url: '/base.js' }]);
+    const code = `const BASE='ext.base'\nexport const manifest={id:'ext.updatable',version:'2.0.0',
+        dependencies:[BASE,],loadAfter:[BASE,],dataLifecycle:true};export default {};`;
+    await manager.installFromCode(code, { id: previous.id, update: true,
+        integrity: await computeCodeIntegrity(code), expectedInstall: JSON.stringify(previous) });
+    assert.deepEqual(getStored().map(entry => entry.id), ['ext.base', 'ext.updatable']);
+    const staged = getStored()[1];
+    assert.deepEqual(staged.dependencies, ['ext.base']);
+    assert.deepEqual(staged.loadAfter, ['ext.base']);
+    assert.equal(staged.dataLifecycle, true);
+    assert.equal(manager.has(previous.id), false);
+});
+
+test('staged updates replace dependency metadata and sort the new source before its next boot', async () => {
+    const code = `export const manifest={id:'ext.updatable',version:'2.0.0',
+        dependencies:{'ext.new-base':'^1.0.0'},loadAfter:['ext.after'],dataLifecycle:false};export default {};`;
+    const integrity = await computeCodeIntegrity(code);
+    for (const disabled of [false, true]) {
+        const previous = { id: 'ext.updatable', version: '1.0.0', url: '/old.js',
+            dependencies: ['ext.old-base'], loadAfter: ['ext.old-base'], dataLifecycle: true };
+        const { manager, getStored } = managerWithStorage([previous,
+            { id: 'ext.new-base', version: '1.0.0', url: '/new.js' },
+            { id: 'ext.after', version: '1.0.0', url: '/after.js' },
+            { id: 'ext.old-base', version: '1.0.0', url: '/old-base.js' }
+        ], disabled ? ['ext.updatable'] : []);
+        manager._prepareCode = () => assert.fail('staging must not import source');
+        await manager.installFromCode(code, { id: previous.id, integrity, update: true,
+            expectedInstall: JSON.stringify(previous) });
+        const installed = getStored();
+        const staged = installed.find(entry => entry.id === previous.id);
+        assert.deepEqual(staged.dependencies, { 'ext.new-base': '^1.0.0' });
+        assert.deepEqual(staged.loadAfter, ['ext.after']);
+        assert.equal(staged.dataLifecycle, undefined);
+        const order = installed.map(entry => entry.id);
+        for (const dependency of ['ext.new-base', 'ext.after']) {
+            assert.ok(order.indexOf(dependency) < order.indexOf(previous.id));
+        }
+        const reboot = managerWithStorage(installed, disabled ? ['ext.updatable'] : []).manager;
+        reboot._loadInstalledEntry = async entry => reboot.loadModule(entry.id, {}, {
+            version: entry.version, dependencies: entry.dependencies, loadAfter: entry.loadAfter
+        });
+        await reboot.loadInstalled();
+        assert.equal(reboot.getState(previous.id), disabled ? undefined : 'active');
+    }
+});
+
+test('unreadable staged constraints leave the existing install intact until it can be updated while loaded', async () => {
+    for (const field of ["dependencies:dependencies()", "dependencies:'null'", 'loadAfter:ORDER', 'dataLifecycle:customData']) {
+        const previous = { id: 'ext.updatable', version: '1.0.0', url: '/old.js' };
+        const { manager, getStored, writes } = managerWithStorage([previous]);
+        const code = `export const manifest={id:'ext.updatable',version:'2.0.0',${field}};export default {};`;
+        await assert.rejects(manager.installFromCode(code, { id: previous.id, update: true,
+            integrity: await computeCodeIntegrity(code), expectedInstall: JSON.stringify(previous) }), /load the module before updating/);
+        assert.deepEqual(getStored(), [previous]);
+        assert.equal(writes.length, 0);
+    }
+});
+
+function sourceImportHarness(t, code) {
+    const create = URL.createObjectURL, revoke = URL.revokeObjectURL;
+    let imports = 0;
+    // Node cannot import blob URLs. Preserve the production prepare/import
+    // path, using fresh data URLs for this fixture's real module evaluation.
+    URL.createObjectURL = () => `data:text/javascript;base64,${Buffer.from(code).toString('base64')}#${++imports}`;
+    URL.revokeObjectURL = () => {};
+    t.after(() => { URL.createObjectURL = create; URL.revokeObjectURL = revoke; });
+    return { imports: () => imports };
+}
+
+test('candidate scans become live only after an update succeeds', async t => {
+    const code = `export const manifest={id:'ext.updatable',version:'2.0.0'};
+        export default {onLoad(){if(globalThis.__rejectScanUpdate)throw new Error('broken update');},
+        onUpdate(){eval('1+1');}};`;
+    const integrity = await computeCodeIntegrity(code);
+    sourceImportHarness(t, code);
+    t.after(() => { delete globalThis.__rejectScanUpdate; });
+    for (const outcome of ['persist-failure', 'reload-failure', 'success']) {
+        const previous = { id: 'ext.updatable', version: '1.0.0', url: '/old.js' };
+        const { manager, getStored, failWrites } = managerWithStorage([previous]);
+        await manager.loadModule(previous.id, {}, { version: '1.0.0' });
+        manager._recordScan(previous.id, [], 'load');
+        const oldScan = manager.getScanResult(previous.id);
+        const events = [];
+        manager.on('module:scan', scan => events.push(scan));
+        if (outcome === 'persist-failure') failWrites.add('installedModules');
+        globalThis.__rejectScanUpdate = outcome === 'reload-failure';
+        const operation = manager.installFromCode(code, { id: previous.id, integrity, update: true,
+            expectedInstall: JSON.stringify(previous) });
+        if (outcome === 'success') {
+            await operation;
+            assert.equal(manager.getScanResult(previous.id).origin, 'update');
+            assert.ok(manager.getScanResult(previous.id).findings.some(item => item.severity === 'high'));
+            assert.equal(events.length, 1);
+        } else {
+            await assert.rejects(operation, outcome === 'persist-failure' ? /Could not persist/ : /broken update/);
+            assert.deepEqual(manager.getScanResult(previous.id), oldScan);
+            assert.deepEqual(getStored(), [previous]);
+            assert.equal(events.length, 0, 'rejected source must not change live scan badges or console results');
+        }
+    }
+});
+
+test('an install changed during the awaited update digest is rejected before any source is imported', async t => {
+    const code = `globalThis.__staleUpdateExecuted = true;
+        export const manifest={id:'ext.updatable',version:'2.0.0'};export default {};`;
+    const integrity = await computeCodeIntegrity(code);
+    const imports = sourceImportHarness(t, code);
+    const subtle = globalThis.crypto.subtle, digest = subtle.digest;
+    t.after(() => { subtle.digest = digest; delete globalThis.__staleUpdateExecuted; });
+    for (const change of ['uninstall', 'replace-record', 'replace-runtime', 'safe-mode']) {
+        let releaseDigest, digestStarted;
+        const started = new Promise(resolve => { digestStarted = resolve; });
+        const resume = new Promise(resolve => { releaseDigest = resolve; });
+        subtle.digest = async (...args) => {
+            const result = await digest.apply(subtle, args);
+            digestStarted();
+            await resume;
+            return result;
+        };
+        const previous = { id: 'ext.updatable', version: '1.0.0', url: '/old.js' };
+        const { manager } = managerWithStorage([previous]);
+        await manager.loadModule(previous.id, {}, { version: '1.0.0' });
+        manager._recordScan(previous.id, [], 'load');
+        const operation = manager.installFromCode(code, { id: previous.id, integrity, update: true,
+            expectedInstall: JSON.stringify(previous) });
+        await started;
+        if (change === 'uninstall') await manager.uninstall(previous.id);
+        if (change === 'replace-record') manager.get('core.storage').api.set('installedModules', [{ ...previous, url: '/replacement.js' }]);
+        if (change === 'replace-runtime') await manager.reloadModule(previous.id, {}, { version: '1.0.0' });
+        if (change === 'safe-mode') await manager.enterSafeMode();
+        releaseDigest();
+        await assert.rejects(operation, /changed since|no longer available/);
+        assert.equal(imports.imports(), 0);
+        assert.equal(globalThis.__staleUpdateExecuted, undefined);
     }
 });
 
