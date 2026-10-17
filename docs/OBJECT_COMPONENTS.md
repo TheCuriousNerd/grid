@@ -1180,7 +1180,11 @@ top, or do both.
 Walking slides along blocked axes, steps onto low surfaces, lands on authored
 platforms, and retains the legacy y=0 floor when no collider is underneath.
 Collider records are numeric transient scene data, follow live object
-transforms, and never enter raycasting or serialized snapshots.
+transforms, and never enter raycasting or serialized snapshots. Box dimensions
+are measured in the object's rotated frame; ground, ceiling, physics queries,
+and optional helpers follow that orientation, including sloped surfaces.
+Nonuniform scale and local offsets are applied before rotation. Sheared parent
+transforms use a conservative enclosure in the rotated frame.
 
 ### Portal / Spawn Point
 
@@ -1732,7 +1736,7 @@ component, and action IDs; remaps internal object/component references; and then
 spawns the parent-first graph. Component runtimes are deferred until every object
 exists. A failed child spawn removes everything already created. Placement and
 its whole-graph removal/restore use one undo/redo entry. Definitions and placement
-are bounded to 256 objects. Recorded paths provide the fallback for references
+are bounded to 4,096 objects. Recorded paths provide the fallback for references
 whose component definition is temporarily unavailable; ordinary strings are never
 treated as references merely because they equal a definition-local node ID.
 
@@ -1772,7 +1776,7 @@ ordinary owner-authoritative entity changes. Other profiles receive the reconcil
 world revision; they do not gain authority to mutate the owner's local definition.
 Each definition-driven pass emits `prefab:reconciled` with the affected object
 total, instance count, elapsed time, successes, and failures; per-instance graphs
-remain capped at 256 objects. An individual failure also emits
+remain capped at 4,096 objects. An individual failure also emits
 `prefab:reconcile-error` without stopping unrelated instances.
 
 A definition may contain linked child Prefabs at stable mount IDs. Each mount has
@@ -1782,7 +1786,7 @@ validated patches; current base revisions flow into the variant while historical
 instances can still resolve their recorded base revision. Expansion preserves
 per-node definition, revision, base, and mount-path provenance instead of flattening
 it back into storage. Direct/indirect cycles, more than eight nested levels, more
-than 256 expanded objects, missing definitions, invalid mounts, and unavailable
+than 4,096 expanded objects, missing definitions, invalid mounts, and unavailable
 revisions fail before spawning and report the dependency path. Deletion is blocked
 while definitions depend on the source; `rebasePrefabDependency()` validates and
 reconciles a replacement first.

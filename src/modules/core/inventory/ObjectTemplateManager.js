@@ -475,13 +475,7 @@ export function normalizePrefabDefinition(raw) {
         if (node.parentNodeId === null) rootCount++;
         else if (!ids.has(node.parentNodeId) || node.parentNodeId === node.id
             || !orderedIds.has(node.parentNodeId)) return null;
-        let cursor = node;
-        const chain = new Set();
-        while (cursor?.parentNodeId) {
-            if (chain.has(cursor.id)) return null;
-            chain.add(cursor.id);
-            cursor = nodes.find((candidate) => candidate.id === cursor.parentNodeId);
-        }
+        // Requiring every parent to precede its child also rules out cycles.
         orderedIds.add(node.id);
     }
     if (rootCount !== 1 || nodes.find((node) => node.id === raw.rootNodeId)?.parentNodeId !== null) {
@@ -980,14 +974,16 @@ export class ObjectTemplateManager {
         }
         const included = [];
         const seen = new Set();
-        const walk = (entity) => {
+        const pending = [rootEntity];
+        while (pending.length && included.length < PREFAB_MAX_OBJECTS) {
+            const entity = pending.pop();
             const id = String(entity?.id ?? '');
-            if (!entity || seen.has(id) || included.length >= PREFAB_MAX_OBJECTS) return;
+            if (!entity || seen.has(id)) continue;
             seen.add(id);
             included.push(entity);
-            for (const child of childrenByParent.get(id) || []) walk(child);
-        };
-        walk(rootEntity);
+            const children = childrenByParent.get(id) || [];
+            for (let index = children.length - 1; index >= 0; index--) pending.push(children[index]);
+        }
         return included;
     }
 
@@ -1207,48 +1203,57 @@ export class ObjectTemplateManager {
         const excludedObjects = [];
         const excludedIds = new Set();
         const excludeBranch = (entity, reason) => {
-            const id = String(entity.id);
-            if (excludedIds.has(id)) return;
-            excludedIds.add(id);
-            excludedObjects.push({ objectId: id, reason });
-            for (const child of childrenByParent.get(id) || []) {
-                excludeBranch(child, `Ancestor '${id}' was excluded from the Prefab`);
+            const pending = [{ entity, reason }];
+            while (pending.length) {
+                const { entity: candidate, reason: why } = pending.pop();
+                const id = String(candidate.id);
+                if (excludedIds.has(id)) continue;
+                excludedIds.add(id);
+                excludedObjects.push({ objectId: id, reason: why });
+                const children = childrenByParent.get(id) || [];
+                for (let index = children.length - 1; index >= 0; index--) {
+                    pending.push({
+                        entity: children[index],
+                        reason: `Ancestor '${id}' was excluded from the Prefab`
+                    });
+                }
             }
         };
         const visiting = new Set();
         const visited = new Set();
-        const walk = (entity) => {
+        const pending = [{ entity: rootEntity }];
+        while (pending.length) {
+            const { entity, parentId = null, leaving = false } = pending.pop();
             const id = String(entity.id);
+            if (leaving) {
+                visiting.delete(id);
+                continue;
+            }
             if (visiting.has(id)) throw new Error(`Cannot save a Prefab from attachment cycle '${id}'`);
-            if (visited.has(id)) return;
+            if (visited.has(id)) continue;
+            if (parentId !== null) {
+                if (activeIds instanceof Set && !activeIds.has(id)) {
+                    excludeBranch(entity, 'Attached object is outside the active layer');
+                    continue;
+                }
+                if (!canCreateObjectTemplate(entity)) {
+                    excludeBranch(entity, `Attached ${entity.type || 'object'} cannot be stored in a Prefab`);
+                    continue;
+                }
+                parentByObjectId.set(id, parentId);
+            }
             visiting.add(id);
             visited.add(id);
             included.push(entity);
-            if (included.length > 256) {
-                throw new Error('A Prefab can contain at most 256 objects');
+            if (included.length > PREFAB_MAX_OBJECTS) {
+                throw new Error(`A Prefab can contain at most ${PREFAB_MAX_OBJECTS} objects`);
             }
-            for (const child of childrenByParent.get(id) || []) {
-                const childId = String(child.id);
-                if (visiting.has(childId)) {
-                    throw new Error(`Cannot save a Prefab from attachment cycle '${childId}'`);
-                }
-                if (activeIds instanceof Set && !activeIds.has(childId)) {
-                    excludeBranch(child, 'Attached object is outside the active layer');
-                    continue;
-                }
-                if (!canCreateObjectTemplate(child)) {
-                    excludeBranch(
-                        child,
-                        `Attached ${child.type || 'object'} cannot be stored in a Prefab`
-                    );
-                    continue;
-                }
-                parentByObjectId.set(childId, id);
-                walk(child);
+            pending.push({ entity, leaving: true });
+            const children = childrenByParent.get(id) || [];
+            for (let index = children.length - 1; index >= 0; index--) {
+                pending.push({ entity: children[index], parentId: id });
             }
-            visiting.delete(id);
-        };
-        walk(rootEntity);
+        }
         if (Array.isArray(includedOut)) includedOut.push(...included);
 
         const rootAttachment = getParentAttachmentComponent(rootEntity);
@@ -1278,7 +1283,9 @@ export class ObjectTemplateManager {
         for (const entity of included) {
             const objectId = String(entity.id);
             const parentObjectId = parentByObjectId.get(objectId);
-            const worldResult = resolveAttachmentWorldMatrix(entity, entitiesApi, {});
+            const worldResult = resolveAttachmentWorldMatrix(entity, entitiesApi, {
+                worldMatrixCache: worldMatrixByObjectId
+            });
             if (worldResult.error && parentObjectId) {
                 throw new Error(`Cannot capture '${entity.data?.name || objectId}': ${worldResult.error}`);
             }
