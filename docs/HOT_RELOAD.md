@@ -400,7 +400,12 @@ is higher. Pending updates against a changed installation are discarded. A
 failed update restores the previous runtime and install record, preserving
 module data. Paused modules
 remain paused; stopped or boot-disabled modules store the update without
-evaluating it until enabled. Server add-on files still need host provisioning;
+evaluating it until enabled. Staged updates replace their dependency and load-order
+stamps from the new source before sorting the next boot. If those fields cannot
+be read as literals, load the existing module before updating it. An installation
+changed during the integrity digest is rejected before importing update code;
+the live scan changes only after the replacement succeeds. Server add-on files
+still need host provisioning;
 core images and application updates remain under System.
 
 ## Hooks — extending without conflicts

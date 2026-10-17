@@ -966,7 +966,7 @@ export class ModuleManager {
         return this.reloadModule(prepared.id, prepared.def, prepared.manifest);
     }
 
-    async _prepareCode(code, options = {}) {
+    async _prepareCode(code, options = {}, preparation = {}) {
         if (typeof code !== 'string') {
             throw new TypeError('Module source must be a string');
         }
@@ -987,6 +987,9 @@ export class ModuleManager {
         // longer matches its pin is never evaluated (even transiently), and
         // the advisory risk scan reads the bytes before they run.
         const findings = scanModuleSource(code);
+        // Update checks must run after the awaited digest and immediately
+        // before import, since importing executes top-level module code.
+        preparation.beforeImport?.();
         const { def, manifest } = await importFromCode(code);
         const id = options.id || manifest.id;
         if (!id) {
@@ -1002,11 +1005,12 @@ export class ModuleManager {
                 throw new Error('Source installs cannot replace or masquerade as core modules');
             }
         }
-        this._recordScan(id, findings, options.scanOrigin || 'load');
+        if (preparation.recordScan !== false) this._recordScan(id, findings, options.scanOrigin || 'load');
         return {
             id,
             def,
             integrity,
+            findings,
             manifest: {
                 ...manifest,
                 source: 'inline',
@@ -1097,15 +1101,23 @@ export class ModuleManager {
             return entry;
         };
         const previousEntry = options.update ? checkUpdate() : null;
+        const checkBeforeImport = () => {
+            checkUpdate();
+            if (epoch !== this._safeModeEpoch) throw new Error('Module update is no longer available');
+        };
         // A stopped or boot-disabled module stays unevaluated until enabled.
         const stageOnly = options.update && !this.modules.has(options.id);
+        const stagedMetadata = stageOnly ? inspectModuleMetadata(code, { install: true }) : null;
+        if (stageOnly && stagedMetadata.id !== options.id) {
+            throw new Error('Stopped update has non-literal manifest constraints; load the module before updating');
+        }
         const prepared = stageOnly ? {
             id: options.id,
             integrity: await verifyCodeIntegrity(code, options.integrity),
-            manifest: { ...previousEntry, ...updateMetadata }
+            manifest: stagedMetadata
         } : await this._prepareCode(code, {
             ...options, externalOnly: true, scanOrigin: options.update ? 'update' : 'install'
-        });
+        }, options.update ? { beforeImport: checkBeforeImport, recordScan: false } : {});
         if (options.update) checkUpdate();
         if (options.update && (prepared.manifest.version !== updateMetadata.version ||
             epoch !== this._safeModeEpoch)) {
@@ -1186,6 +1198,9 @@ export class ModuleManager {
             storage.api.set(INSTALLED_KEY, previousInstalled);
             throw new Error(`Safe mode was activated while installing '${prepared.id}'; the install was cancelled`);
         }
+        // Promote the scan only after both persistence and runtime replacement
+        // succeed. Rejected updates must not describe the still-running bytes.
+        if (options.update) this._recordScan(prepared.id, prepared.findings || scanModuleSource(code), 'update');
         // An explicit install is an explicit enable.
         const disabled = this.getDisabledIds();
         if (!options.keepDisabled && !options.update && disabled.includes(prepared.id) &&
