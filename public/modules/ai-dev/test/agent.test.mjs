@@ -22,7 +22,8 @@ import {
     CodexAppServerAdapter,
     GRID_SPACE_DYNAMIC_TOOLS,
     codexAppServerArgs,
-    codexBinaryCandidates
+    codexBinaryCandidates,
+    minimalChildEnvironment
 } from '../server/CodexAppServerAdapter.js';
 import { startServer } from '../../../../server/server.js';
 
@@ -209,14 +210,22 @@ test('Codex adapter uses a process-local restricted-read permission profile', as
         AI_DEV_DEFAULT_PERMISSION_CONFIG,
         `default_permissions="${AI_DEV_PERMISSION_PROFILE}"`
     );
-    assert.deepEqual(codexAppServerArgs(), [
+    const commonArgs = [
         '-c', AI_DEV_PERMISSION_CONFIG,
         '-c', AI_DEV_DEFAULT_PERMISSION_CONFIG,
         '-c', 'features.multi_agent=true',
         '-c', 'agents.max_threads=6',
         '-c', 'mcp_servers.grid-dev={command="node",enabled=false}',
         'app-server', '--stdio'
-    ]);
+    ];
+    for (const platform of ['linux', 'darwin']) {
+        assert.deepEqual(codexAppServerArgs({ platform }), commonArgs);
+    }
+    const windowsArgs = [...commonArgs];
+    windowsArgs.splice(4, 0, '-c', 'features.prefer_mxc=true');
+    assert.deepEqual(codexAppServerArgs({ platform: 'win32' }), windowsArgs);
+    assert.deepEqual(codexAppServerArgs(), process.platform === 'win32' ? windowsArgs : commonArgs);
+    assert.doesNotMatch(AI_DEV_PERMISSION_CONFIG, /":root"/);
 
     const adapter = new CodexAppServerAdapter();
     adapter.permissionProfileId = AI_DEV_PERMISSION_PROFILE;
@@ -319,6 +328,48 @@ test('Codex adapter uses a process-local restricted-read permission profile', as
     assert.doesNotMatch(threadStart.developerInstructions, /DEV window is open/i);
     assert.ok(requests.some((entry) => entry.method === 'thread/backgroundTerminals/clean'));
     assert.ok(requests.some((entry) => entry.method === 'thread/unsubscribe'));
+});
+
+test('Codex child environment preserves the Unicode MXC host path without inheriting secrets', () => {
+    const localAppData = 'C:\\Users\\Renée\\AppData\\Local';
+    const env = minimalChildEnvironment({
+        LOCALAPPDATA: localAppData,
+        USERPROFILE: 'C:\\Users\\Renée',
+        PATH: 'C:\\Windows\\System32',
+        OPENAI_API_KEY: 'must-not-inherit',
+        GITHUB_TOKEN: 'must-not-inherit',
+        UNRELATED_APP_SETTING: 'must-not-inherit'
+    });
+    assert.deepEqual(env, {
+        PATH: 'C:\\Windows\\System32',
+        USERPROFILE: 'C:\\Users\\Renée',
+        LOCALAPPDATA: localAppData,
+        NO_COLOR: '1',
+        GRID_AI_DEV_CHILD: '1'
+    });
+    assert.equal(minimalChildEnvironment({ LOCALAPPDATA: '' }).LOCALAPPDATA, undefined);
+});
+
+test('Codex adapter explains incompatible Windows sandboxes without granting root reads', async () => {
+    const adapter = new CodexAppServerAdapter();
+    const failure = new Promise((resolve) => {
+        adapter.pending.set('windows-error', {
+            timer: null,
+            reject: resolve
+        });
+    });
+    const original = 'error creating thread: failed to load AGENTS.md instructions for environment local: ' +
+        'fs sandbox helper failed with status exit code: 1: windows sandbox failed: ' +
+        'elevated Windows sandbox requires effective :root read access';
+    adapter._onMessage({ id: 'windows-error', error: { message: original, code: -32603, data: { test: true } } });
+    const error = await failure;
+    assert.match(error.message, /MXC-compatible Windows/);
+    assert.match(error.message, /WSL\/Linux/);
+    assert.ok(error.message.endsWith(original));
+    assert.equal(error.code, -32603);
+    assert.deepEqual(error.data, { test: true });
+    assert.equal(adapter.pending.size, 0);
+    assert.equal(adapter.permissionProfileId, null);
 });
 
 test('packaged Electron syntax checks run the child executable in Node mode', () => {

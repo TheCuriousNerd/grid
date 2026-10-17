@@ -364,6 +364,20 @@ directory as a read/write workspace, plus Codex's minimal runtime files, with
 network access disabled. It does not alter the user's global Codex config. If
 the installed Codex cannot enforce this profile, AI Dev fails closed.
 
+On native Windows, AI Dev passes the process-local `features.prefer_mxc=true`
+setting so current Codex uses MXC when the device and managed policy support it.
+The legacy elevated sandbox requires effective `:root` read access and cannot
+run this restricted-read profile. If thread creation fails while loading
+`AGENTS.md` with that error, use a current Codex CLI on an MXC-compatible host,
+or run both Grid and Codex in WSL/Linux. AI Dev does not add root-wide reads or
+disable sandboxing as a fallback. See the
+[Windows sandbox documentation](https://learn.chatgpt.com/docs/windows/windows-sandbox)
+for device requirements and the MXC compatibility check. This preference does
+not change the user's saved Codex configuration.
+The Codex child environment includes `LOCALAPPDATA`, which MXC requires for
+host sandbox preparation; unrelated environment variables and secrets remain
+excluded by the adapter's allowlist.
+
 Repository mode is available only when `GRID_AI_DEV_REPO` identifies a real
 Grid checkout. Each repository thread requires a fresh profile-signed
 confirmation and still runs with network disabled:
