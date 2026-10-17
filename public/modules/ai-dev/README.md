@@ -180,7 +180,9 @@ less-frequent controls:
 - **Model** and **Reasoning** choose supported Codex settings.
 - **Safety limits** controls approval wait time, optional turn time, world
   actions per turn, files per turn, and per-file size. Values are profile-local
-  preferences and remain bounded by server hard ceilings.
+  preferences and remain bounded by server hard ceilings. World actions default
+  to 40 per turn and can be set from 1 to 10,000; click **Save limits** to apply
+  the value and retain it across reconnects and module reloads.
 - **Close current thread** deletes that saved AI Dev Codex thread.
 
 Approval requests now open a blocking card over the DEV conversation and also
