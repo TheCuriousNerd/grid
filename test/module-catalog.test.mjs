@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { readFileSync } from 'node:fs';
 import { manifest as playerStatsManifest } from '../public/modules/player-stats/index.js';
-import { BUNDLED_MODULES, catalogURL, parseModuleCatalog, discoverGitHubModules, loadModuleCatalog, moduleCatalogIcon } from '../src/modules/core/ui/ModuleCatalog.js';
+import { BUNDLED_MODULES, catalogURL, parseModuleCatalog, discoverGitHubModules, loadModuleCatalog, moduleCatalogIcon, moduleSourceURL } from '../src/modules/core/ui/ModuleCatalog.js';
 import { ModuleHubView } from '../src/modules/core/ui/ModuleHubView.js';
 import { compareModuleVersions, inspectModuleMetadata } from '../src/core/ModuleVersion.js';
 
@@ -37,6 +37,102 @@ test('version discovery reads only literal manifest fields without executing sou
         "id:'ext.demo',version:'1.0.0',['version']:'3.0.0'"]) {
         assert.deepEqual(inspectModuleMetadata(`export const manifest = {${fields}};`), {});
     }
+});
+
+test('constant metadata supports ASI while rejecting multiline expression continuations', () => {
+    for (const separator of ['\n', '\r\n', ' /* comment\n */ ', '\n// comment\n', '\u2028', '\u2029']) {
+        const source = `const MODULE_ID = 'ext.demo'${separator}const VERSION = '2.0.0'${separator}
+            export const manifest = { id: MODULE_ID, version: VERSION }`;
+        assert.deepEqual(inspectModuleMetadata(source), { id: 'ext.demo', version: '2.0.0' });
+    }
+    for (const continuation of ["+ '-rc.1'", '.trim()', '[0]', '(argument)', '`template`', 'in object', 'instanceof String']) {
+        assert.deepEqual(inspectModuleMetadata(`const VERSION = '2.0.0'\n${continuation};
+            export const manifest = { id: 'ext.demo', version: VERSION };`), {});
+    }
+    assert.deepEqual(inspectModuleMetadata(`const VERSION = '2.0.0' export const manifest = {id:'ext.demo',version:VERSION};`), {});
+});
+
+test('recorded update channels exclude unrelated catalogs, including when the recorded source fails', async t => {
+    const previousFetch = globalThis.fetch;
+    t.after(() => { globalThis.fetch = previousFetch; });
+    const registry = 'https://trusted.example/catalog.json';
+    const foreignRegistry = 'https://unrelated.example/catalog.json';
+    const url = 'https://trusted.example/demo.js';
+    const foreignURL = 'https://unrelated.example/demo.js';
+    const repository = { repository: 'https://github.com/owner/demo', path: 'module.js' };
+    for (const saved of [{ registry }, { url }, repository, null]) {
+        const record = { id: 'ext.demo', version: '1.0.0', ...(saved ? { updateSource: saved } : { url }) };
+        const hub = new ModuleHubView({ modules: { getInstalled: () => [record] } }, () => {});
+        t.after(() => hub.destroy());
+        hub.registries = () => [registry, foreignRegistry];
+        for (const [origin, sourceURL] of [[registry, url], [foreignRegistry, foreignURL]]) {
+            hub.catalogs.set(origin, { modules: [{ id: record.id, name: 'Demo', url: sourceURL, origin,
+                updateSource: { registry: origin } }] });
+        }
+        for (const unavailable of [false, true]) {
+            const calls = [];
+            globalThis.fetch = async address => {
+                calls.push(address);
+                if (address.includes('/commits/')) return new Response(JSON.stringify({ sha: 'a'.repeat(40) }));
+                if (unavailable && address !== foreignURL) return new Response('', { status: 503 });
+                const version = address === foreignURL ? '99.0.0' : '2.0.0';
+                return new Response(`export const manifest={id:'ext.demo',version:'${version}'};export default {};`);
+            };
+            await hub.checkUpdates();
+            assert.ok(!calls.includes(foreignURL), 'another registry sharing the id must never provide update bytes');
+            if (unavailable) {
+                assert.equal(hub.updateFor(record.id), null);
+                assert.match(hub.updateMessage, /could not be checked/);
+            } else {
+                assert.equal(hub.updateFor(record.id).version, '2.0.0');
+                assert.deepEqual(hub.updateFor(record.id).updateSource, saved || { url });
+            }
+        }
+        if (saved?.registry) {
+            hub.catalogs.get(registry).modules = [];
+            globalThis.fetch = () => assert.fail('a missing recorded registry row must not switch catalogs');
+            await hub.checkUpdates();
+            assert.equal(hub.updateFor(record.id), null);
+        }
+    }
+});
+
+test('update checks recognize absolute same-origin HTTP installs and keep external HTTP blocked', async t => {
+    const previousFetch = globalThis.fetch, previousLocation = globalThis.location;
+    t.after(() => {
+        globalThis.fetch = previousFetch;
+        if (previousLocation === undefined) delete globalThis.location;
+        else globalThis.location = previousLocation;
+    });
+    const origin = 'http://localhost:5173';
+    globalThis.location = { origin };
+    assert.equal(moduleSourceURL('/modules/demo.js'), `${origin}/modules/demo.js`);
+    assert.equal(moduleSourceURL(`${origin}/modules/demo.js#review`), `${origin}/modules/demo.js`);
+    assert.equal(moduleSourceURL('https://remote.example/demo.js'), 'https://remote.example/demo.js');
+    for (const value of ['http://remote.example/demo.js', 'http://localhost:5174/modules/demo.js',
+        'http://user:password@localhost:5173/modules/demo.js', '/\\remote.example/demo.js', '//remote.example/demo.js', 'javascript:alert(1)']) {
+        assert.throws(() => moduleSourceURL(value));
+    }
+    const records = [
+        { id: 'ext.demo', version: '1.0.0', url: `${origin}/modules/demo.js` },
+        { id: 'ext.pinned', version: '1.0.0', updateSource: { url: `${origin}/modules/pinned.js` } },
+        { id: 'ext.portable', version: '1.0.0', kind: 'code', artifact: { origin: `${origin}/modules/portable.js` } }
+    ];
+    const hub = new ModuleHubView({ modules: { getInstalled: () => records } }, () => {});
+    t.after(() => hub.destroy());
+    hub.registries = () => [];
+    const calls = [];
+    globalThis.fetch = async (address, options) => {
+        calls.push(address);
+        assert.equal(options.credentials, 'omit');
+        assert.equal(options.redirect, 'error');
+        const id = `ext.${new URL(address).pathname.split('/').pop().slice(0, -3)}`;
+        return new Response(`const VERSION = '2.0.0'\nexport const manifest={id:'${id}',version:VERSION};export default {};`);
+    };
+    await hub.checkUpdates();
+    assert.equal(calls.length, records.length);
+    for (const record of records) assert.equal(hub.updateFor(record.id).version, '2.0.0');
+    assert.match(hub.updateMessage, /3 module updates available$/);
 });
 
 test('update checks find bundled, registry and direct URL versions without executing any source', async t => {
