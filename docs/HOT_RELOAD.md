@@ -376,6 +376,27 @@ Run these from the in-game console (backquote):
 | Errors from timers after unload | Callback dereferencing nulled fields | Rule 7 |
 | Behavior stacks up each reload (N log lines, N wrappers) | Irreversible global patch | Rule 8 |
 
+## Updating installed external modules
+
+Cyberdeck → Modules checks for newer versions when first opened and exposes
+**Check for updates** in Installed / Runtime and Browse. It reads the bundled
+modules, configured registries, and saved URL/GitHub sources without importing
+JavaScript. Module versions must be literal strings (or constant string bindings)
+in an exported `manifest`;
+numeric versions and SemVer prereleases are compared in order, while equal
+versions and build-label changes do not count as updates. A missing version,
+unavailable source, or failed registry is reported in the check status.
+
+**Update to v…** opens the source review with the installed and available
+versions. Approval installs the exact checked, scanned, integrity-pinned bytes.
+Grid retains the originating registry or repository/ref separately from a
+commit-pinned source URL so the next check can discover later versions. Checks
+against a changed installation are discarded. A failed update restores the
+previous runtime and install record, preserving module data. Paused modules
+remain paused; stopped or boot-disabled modules store the update without
+evaluating it until enabled. Server add-on files still need host provisioning;
+core images and application updates remain under System.
+
 ## Hooks — extending without conflicts
 
 Bus events are notifications; hooks are interception points with

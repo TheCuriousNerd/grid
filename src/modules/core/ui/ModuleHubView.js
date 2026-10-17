@@ -1,7 +1,10 @@
 import {
     BUNDLED_MODULES, DEFAULT_MODULE_REGISTRY, MODULE_REGISTRIES_KEY,
-    catalogURL, discoverGitHubModules, loadModuleCatalog, moduleCatalogIcon
+    catalogURL, discoverGitHubModules, loadModuleCatalog, moduleCatalogIcon,
+    fetchCatalogSource, moduleUpdateSource
 } from './ModuleCatalog.js';
+import { computeCodeIntegrity } from '../../../core/ModuleManager.js';
+import { compareModuleVersions, inspectModuleMetadata, isNewerModuleVersion } from '../../../core/ModuleVersion.js';
 import { createGridIcon, gridIconName } from './icons/GridIcon.js';
 
 const element = (tag, className, text = '') => {
@@ -29,6 +32,7 @@ export class ModuleHubView {
         this.grid = grid;
         this.review = review;
         this.catalogs = new Map();
+        this.catalogLoads = new Map();
         this.pending = new Set();
         this.abort = new AbortController();
         this.discovered = [];
@@ -38,6 +42,10 @@ export class ModuleHubView {
         this.sourcesExpanded = false;
         this.registryDraft = '';
         this.githubDraft = '';
+        this.updates = new Map();
+        this.checkingUpdates = false;
+        this.updatesChecked = false;
+        this.updateMessage = '';
     }
     destroy() { this.abort.abort(); this.listeners.clear(); }
     storage() { return this.grid.modules.get('core.storage')?.api; }
@@ -48,10 +56,23 @@ export class ModuleHubView {
             try { return typeof url === 'string' && catalogURL(url) === url; } catch { return false; }
         }))].slice(0, 11);
     }
-    notify() { for (const paint of this.listeners) paint(); }
+    notify() {
+        if (!this.checkingUpdates) {
+            for (const id of this.updates.keys()) if (!this.updateFor(id)) this.updates.delete(id);
+            this.updateMessage = this.updateMessage.replace(/^\d+ module updates? available/,
+                `${this.updates.size} module update${this.updates.size === 1 ? '' : 's'} available`);
+        }
+        for (const paint of this.listeners) paint();
+    }
     signal() { return AbortSignal.any([this.abort.signal, AbortSignal.timeout(20000)]); }
-    async load(url) {
-        if (this.pending.has(url) || this.abort.signal.aborted) return;
+    load(url) {
+        if (this.abort.signal.aborted) return Promise.resolve();
+        if (this.catalogLoads.has(url)) return this.catalogLoads.get(url);
+        const promise = this._load(url);
+        this.catalogLoads.set(url, promise);
+        return promise;
+    }
+    async _load(url) {
         this.pending.add(url);
         this.catalogs.set(url, { status: 'Loading…', modules: [] });
         this.notify();
@@ -60,7 +81,10 @@ export class ModuleHubView {
             this.catalogs.set(url, { status: `${modules.length} modules`, modules });
         } catch (error) {
             this.catalogs.set(url, { status: error.message, modules: [], error: true });
-        } finally { this.pending.delete(url); if (!this.abort.signal.aborted) this.notify(); }
+        } finally {
+            this.pending.delete(url); this.catalogLoads.delete(url);
+            if (!this.abort.signal.aborted) this.notify();
+        }
     }
     async discover(value) {
         if (this.pending.has('github') || this.abort.signal.aborted) return;
@@ -106,11 +130,97 @@ export class ModuleHubView {
             ...this.discovered
         ];
     }
+    installedVersion(entry) {
+        const live = this.grid.modules.list?.().find(item => item.id === entry.id)?.manifest;
+        // A staged update may be newer than the still-paused runtime.
+        const saved = entry.version || (typeof entry.code === 'string' ? inspectModuleMetadata(entry.code).version : null);
+        return isNewerModuleVersion(saved, live?.version) ? saved : live?.version || saved;
+    }
+    updateFor(id, source = null) {
+        const update = this.updates.get(id);
+        if (source && update && JSON.stringify(moduleUpdateSource(source)) !== JSON.stringify(update.updateSource)) return null;
+        const installed = this.grid.modules.getInstalled?.().find(entry => entry.id === id);
+        return installed && update && JSON.stringify(installed) === update.expectedInstall &&
+            isNewerModuleVersion(update.version, this.installedVersion(installed)) ? update : null;
+    }
+    async reviewUpdate(id) {
+        const update = this.updateFor(id);
+        if (!update || this.abort.signal.aborted) return;
+        await this.review(update.entry, this.signal(), update);
+    }
+    async checkUpdates({ refresh = false } = {}) {
+        if (this.checkingUpdates || this.abort.signal.aborted) return;
+        this.checkingUpdates = true;
+        this.updatesChecked = true;
+        this.updateMessage = 'Checking module updates…';
+        this.notify();
+        const installed = this.grid.modules.getInstalled?.() || [];
+        let failed = 0, unknown = 0;
+        const updates = new Map();
+        try {
+            if (installed.length) await Promise.all(this.registries().map(url =>
+                !this.catalogs.has(url) || this.catalogLoads.has(url) || refresh ? this.load(url) : null));
+            const rows = this.rows();
+            // Check one module at a time to keep source reads and memory bounded.
+            for (const record of installed) {
+                if (this.abort.signal.aborted) return;
+                const currentVersion = this.installedVersion(record);
+                if (compareModuleVersions(currentVersion, currentVersion) === null) { unknown++; continue; }
+                const saved = record.updateSource;
+                const candidates = rows.filter(entry => entry.id === record.id);
+                if (saved?.registry) {
+                    if (!candidates.some(entry => entry.origin === saved.registry)) { failed++; continue; }
+                } else if (saved?.url || saved?.repository) {
+                    candidates.unshift({ id: record.id, name: record.id, ...saved });
+                } else {
+                    const url = record.url || record.artifact?.origin;
+                    if (url && /^(https:\/\/|\/(?!\/))/.test(url)) candidates.unshift({ id: record.id, name: record.id, url });
+                }
+                if (!candidates.length) { unknown++; continue; }
+                const seen = new Set();
+                let readable = false;
+                for (const entry of candidates) {
+                    if (this.abort.signal.aborted) return;
+                    const key = entry.url || `${entry.repository}:${entry.path || ''}`;
+                    if (seen.has(key)) continue;
+                    seen.add(key);
+                    try {
+                        const resolved = await fetchCatalogSource(entry, this.signal());
+                        const metadata = inspectModuleMetadata(resolved.source);
+                        if (metadata.id !== record.id) throw new Error('Update source has a different module id');
+                        const integrity = await computeCodeIntegrity(resolved.source);
+                        if (entry.integrity && entry.integrity !== integrity) throw new Error('Update integrity pin does not match');
+                        if (compareModuleVersions(metadata.version, currentVersion) === null) throw new Error('Update source has no comparable literal version');
+                        readable = true;
+                        if (!isNewerModuleVersion(metadata.version, currentVersion) ||
+                            (updates.has(record.id) && !isNewerModuleVersion(metadata.version, updates.get(record.id).version))) continue;
+                        updates.set(record.id, { entry, resolved: { ...resolved, integrity }, version: metadata.version,
+                            currentVersion, expectedInstall: JSON.stringify(record), updateSource: moduleUpdateSource(entry) });
+                    } catch { /* Other sources for this module can still succeed. */ }
+                }
+                if (!readable) failed++;
+            }
+            if (this.abort.signal.aborted) return;
+            this.updates = updates;
+            const unavailable = this.registries().filter(url => this.catalogs.get(url)?.error).length;
+            this.updateMessage = `${updates.size} module update${updates.size === 1 ? '' : 's'} available` +
+                (failed ? ` · ${failed} could not be checked` : '') +
+                (unknown ? ` · ${unknown} need a version or update source` : '') +
+                (unavailable ? ` · ${unavailable} registr${unavailable === 1 ? 'y' : 'ies'} unavailable` : '');
+        } finally {
+            this.checkingUpdates = false;
+            if (!this.abort.signal.aborted) this.notify();
+        }
+    }
     render(pane) {
         const root = element('section', 'cyb-hub');
         const intro = element('header', 'cyb-hub-intro');
         intro.append(element('h3', '', 'Module Hub'), element('p', 'cyb-mod-hint',
             'Browse modules from Grid and your registries. Review source before installing.'));
+        const check = button('Check for updates', () => void this.checkUpdates({ refresh: true }));
+        const updateStatus = element('p', 'cyb-mod-hint');
+        updateStatus.setAttribute('role', 'status');
+        intro.append(check, updateStatus);
         root.append(intro);
         const search = input('Search name, description, id, or registry…', 'Search Module Hub');
         search.type = 'search'; search.value = this.query;
@@ -165,15 +275,16 @@ export class ModuleHubView {
                 info.append(element('strong', '', entry.name), element('p', '', entry.description || entry.id || ''),
                     element('small', '', `${entry.origin}${entry.server ? ' · Server add-on' : ''}`));
                 const isInstalled = entry.id && installed.has(entry.id);
-                const action = button(isInstalled ? 'Installed' : this.pending.has(entry.url || entry.repository) ? 'Reading…' : 'Review & install', async () => {
+                const update = isInstalled && this.updateFor(entry.id, entry);
+                const action = button(update ? `Review & update to v${update.version}` : isInstalled ? 'Installed' : this.pending.has(entry.url || entry.repository) ? 'Reading…' : 'Review & install', async () => {
                     const key = entry.url || entry.repository;
-                    if (this.abort.signal.aborted || this.pending.has(key) || (entry.id && (this.grid.modules.getInstalled?.() || []).some(item => item.id === entry.id))) return;
+                    if (this.abort.signal.aborted || this.pending.has(key) || (isInstalled && !this.updateFor(entry.id, entry))) return;
                     this.pending.add(key); this.message = ''; paint();
-                    try { await this.review(entry, this.signal()); }
+                    try { if (isInstalled) await this.reviewUpdate(entry.id); else await this.review(entry, this.signal()); }
                     catch (error) { this.message = `Review failed: ${error.message}`; }
                     finally { this.pending.delete(key); if (!this.abort.signal.aborted) this.notify(); }
                 });
-                action.disabled = !!isInstalled || this.pending.has(entry.url || entry.repository);
+                action.disabled = (!!isInstalled && !update) || this.pending.has(entry.url || entry.repository);
                 row.append(moduleIcon, info, action); list.append(row);
             }
             if (!rows.length) list.append(element('p', 'cyb-mod-hint', 'No modules match your search. Try another name or registry.'));
@@ -183,6 +294,8 @@ export class ModuleHubView {
             if (wasConnected && !root.isConnected) { this.listeners.delete(paint); return; }
             wasConnected ||= root.isConnected;
             discover.disabled = this.pending.has('github');
+            check.disabled = this.checkingUpdates;
+            updateStatus.textContent = this.updateMessage;
             const unavailable = this.registries().filter(url => this.catalogs.get(url)?.error).length;
             messageText.textContent = this.message || (unavailable ? `${unavailable} registry unavailable. Open Registries and GitHub for details or retry.` : '');
             message.hidden = !messageText.textContent;
@@ -204,6 +317,7 @@ export class ModuleHubView {
         };
         this.listeners.add(paint);
         paint();
+        if (!this.updatesChecked) void this.checkUpdates();
         for (const url of this.registries()) if (!this.catalogs.has(url)) void this.load(url);
     }
 }
