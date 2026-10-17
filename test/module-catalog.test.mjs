@@ -4,9 +4,100 @@ import { readFileSync } from 'node:fs';
 import { manifest as playerStatsManifest } from '../public/modules/player-stats/index.js';
 import { BUNDLED_MODULES, catalogURL, parseModuleCatalog, discoverGitHubModules, loadModuleCatalog, moduleCatalogIcon } from '../src/modules/core/ui/ModuleCatalog.js';
 import { ModuleHubView } from '../src/modules/core/ui/ModuleHubView.js';
+import { compareModuleVersions, inspectModuleMetadata } from '../src/core/ModuleVersion.js';
 
 const index = modules => ({ format: 'grid-module-registry', version: 1, modules });
 const entry = { id: 'ext.demo', name: 'Demo', repository: 'https://github.com/owner/demo' };
+
+test('module versions compare numerically with prerelease precedence and ignore build labels', () => {
+    for (const [newer, older] of [['1.10.0', '1.9.0'], ['2.0.0', '1.99.99'], ['1.0.0', '1.0.0-rc.2'],
+        ['1.0.0-rc.10', '1.0.0-rc.9'], ['1.0.0-beta', '1.0.0-alpha'], ['v2.1', '2.0.9']]) {
+        assert.equal(compareModuleVersions(newer, older), 1);
+        assert.equal(compareModuleVersions(older, newer), -1);
+    }
+    assert.equal(compareModuleVersions('1.2.3+new', '1.2.3+old'), 0);
+    for (const value of [undefined, 'latest', '1.0.0-rc.01', '1.0.0-', '1.0.0+x..y']) {
+        assert.equal(compareModuleVersions(value, '1.0.0'), null);
+    }
+});
+
+test('version discovery reads only literal manifest fields without executing source', () => {
+    const source = `globalThis.__metadataMustNotRun = true;
+        // export const manifest = {id:'ext.fake',version:'99.0.0'};
+        const text = "version: '99.0.0'";
+        export const manifest = { name: '}', nested: {version:'99.0.0'}, 'id':'ext.demo', version:'1.10.0', dependencies:['core.ui'] };`;
+    assert.deepEqual(inspectModuleMetadata(source), { id: 'ext.demo', version: '1.10.0' });
+    assert.deepEqual(inspectModuleMetadata(`const MODULE_ID='ext.demo'; const VERSION='2.0.0';
+        export const manifest={id:MODULE_ID,version:VERSION};`), { id: 'ext.demo', version: '2.0.0' });
+    assert.deepEqual(inspectModuleMetadata(`function misleading(){const VERSION='99.0.0';}
+        export const manifest={id:'ext.demo',version:VERSION};`), {});
+    assert.equal(globalThis.__metadataMustNotRun, undefined);
+    for (const fields of ["id:'ext.demo', version:compute()", "id:'ext.demo', version:'1.0.0' + '.1'",
+        "id:'ext.demo',version:'1.0.0',...overrides", "id:'ext.demo',version:'1.0.0',version:'2.0.0'",
+        "id:'ext.demo',version:'1.0.0',['version']:'3.0.0'"]) {
+        assert.deepEqual(inspectModuleMetadata(`export const manifest = {${fields}};`), {});
+    }
+});
+
+test('update checks find bundled, registry and direct URL versions without executing any source', async t => {
+    const previousFetch = globalThis.fetch;
+    t.after(() => { globalThis.fetch = previousFetch; });
+    const registry = 'https://example.com/catalog.json';
+    const records = [
+        { id: 'ext.hello-grid', version: '1.0.0', kind: 'code', code: 'old bundled source' },
+        { id: 'ext.demo', version: '1.9.0', updateSource: { registry } },
+        { id: 'ext.direct', version: '1.0.0', url: 'https://example.com/direct.js' },
+        { id: 'ext.current', version: '2.0.0', url: 'https://example.com/current.js' },
+        { id: 'ext.offline', version: '1.0.0', url: 'https://example.com/offline.js' }
+    ];
+    const hub = new ModuleHubView({ modules: {
+        get: () => ({ api: { get: () => [registry] } }), getInstalled: () => records
+    } }, (_entry, _signal, update) => { reviewed = update; });
+    let reviewed;
+    t.after(() => hub.destroy());
+    for (const url of hub.registries()) hub.catalogs.set(url, { modules: url === registry ? [{
+        id: 'ext.demo', name: 'Demo', url: 'https://example.com/demo.js', origin: registry, updateSource: { registry }
+    }] : [] });
+    globalThis.fetch = async (url, options) => {
+        assert.equal(options.credentials, 'omit');
+        assert.equal(options.redirect, 'error');
+        if (url.endsWith('offline.js')) return new Response('', { status: 503 });
+        const id = url.endsWith('hello-grid.js') ? 'ext.hello-grid' : `ext.${url.split('/').pop().slice(0, -3)}`;
+        const version = id === 'ext.demo' ? '1.10.0' : id === 'ext.current' ? '1.0.0' : '2.0.0';
+        return new Response(`globalThis.__updateMustNotRun = true; export const manifest={id:'${id}',version:'${version}'};export default {};`);
+    };
+    await hub.checkUpdates();
+    assert.equal(globalThis.__updateMustNotRun, undefined);
+    assert.equal(hub.updateFor('ext.hello-grid').version, '2.0.0');
+    assert.equal(hub.updateFor('ext.demo').version, '1.10.0');
+    assert.equal(hub.updateFor('ext.direct').version, '2.0.0');
+    assert.equal(hub.updateFor('ext.current'), null, 'older releases are not updates');
+    assert.equal(hub.updateFor('ext.offline'), null);
+    assert.match(hub.updateMessage, /3 module updates available.*1 could not be checked/);
+    await hub.reviewUpdate('ext.demo');
+    assert.equal(reviewed.resolved.source.includes("version:'1.10.0'"), true);
+    assert.deepEqual(reviewed.updateSource, { registry });
+    records[1] = { ...records[1], version: '2.0.0' };
+    assert.equal(hub.updateFor('ext.demo'), null, 'a changed installation invalidates a pending update');
+});
+
+test('update discovery rejects changed ids and integrity mismatches', async t => {
+    const previousFetch = globalThis.fetch;
+    t.after(() => { globalThis.fetch = previousFetch; });
+    const hub = new ModuleHubView({ modules: {
+        get: () => null, getInstalled: () => [{ id: 'ext.demo', version: '1.0.0' }]
+    } }, () => assert.fail('discovery must not open review'));
+    t.after(() => hub.destroy());
+    for (const url of hub.registries()) hub.catalogs.set(url, { modules: [{
+        id: 'ext.demo', name: 'Demo', url: 'https://example.com/demo.js', integrity: `sha256-${'0'.repeat(64)}`
+    }] });
+    for (const id of ['ext.other', 'ext.demo']) {
+        globalThis.fetch = async () => new Response(`export const manifest={id:'${id}',version:'2.0.0'};export default {};`);
+        await hub.checkUpdates();
+        assert.equal(hub.updateFor('ext.demo'), null);
+        assert.match(hub.updateMessage, /could not be checked/);
+    }
+});
 
 test('catalog artwork accepts only known Grid tokens and falls back without losing the module', () => {
     assert.deepEqual(BUNDLED_MODULES.map(item => item.icon), ['grid:sparkles', 'grid:code', 'grid:activity', 'grid:cube']);
@@ -70,6 +161,7 @@ test('GitHub repo discovery pins commit, reads manifests, and does not fetch or 
     };
     const rows = await discoverGitHubModules('https://github.com/owner/demo');
     assert.equal(rows[0].url, `https://raw.githubusercontent.com/owner/demo/${sha}/modules/demo/index.js`);
+    assert.deepEqual(rows[0].updateSource, { repository: 'https://github.com/owner/demo', path: 'modules/demo' });
     assert.equal(calls.length, 3);
     assert.ok(!calls.some(url => url.endsWith('/index.js')));
 });

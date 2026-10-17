@@ -4,6 +4,7 @@ import { ModuleContext, createScopedGrid } from './ModuleContext.js';
 import { fetchModuleText, importFromCode, deriveIdFromURL } from './ModuleLoader.js';
 import { scanModuleSource, summarizeScanFindings } from './ModuleScanner.js';
 import { satisfies } from './semver.js';
+import { inspectModuleMetadata, isNewerModuleVersion } from './ModuleVersion.js';
 
 // Module states
 const LOADING = 'loading';
@@ -283,15 +284,16 @@ export class ModuleManager {
     // modules / the existing definition for built-ins — passing the
     // captured state through ctx.previousState. If the new definition
     // fails to load, the old one is restored.
-    async reloadModule(id, newDef, newManifest) {
+    async reloadModule(id, newDef, newManifest, options = {}) {
         const oldDef = this.modules.get(id);
         if (!oldDef) {
             throw new Error(`Module '${id}' is not loaded`);
         }
         const oldManifest = this.manifests.get(id);
+        const wasDisabled = options.preserveDisabled && this.states.get(id) === DISABLED;
 
         if (this._updating) {
-            return this._afterUpdate(() => this.reloadModule(id, newDef, newManifest));
+            return this._afterUpdate(() => this.reloadModule(id, newDef, newManifest, options));
         }
 
         // A URL-backed module (installed/loaded via loadFromURL) is
@@ -334,6 +336,7 @@ export class ModuleManager {
             if (module === null) {
                 throw new Error(`Reload of '${id}' vetoed by a module:load hook`);
             }
+            if (wasDisabled) await this.setEnabled(id, false, { spaceAutomatic: true });
             this.emit('module:reloaded', { id });
             // The fresh definition is now live, so a separately scanned
             // next-load URL candidate is no longer distinct.
@@ -346,6 +349,7 @@ export class ModuleManager {
             console.error(`[Modules] Reload of '${id}' failed, restoring previous version:`, e);
             try {
                 await this.loadModule(id, oldDef, oldManifest, { previousState: state, loadOrderIndex });
+                if (wasDisabled) await this.setEnabled(id, false, { spaceAutomatic: true });
                 this.emit('module:reloaded', { id });
             } catch (rollbackError) {
                 this.emit('module:error', { id, error: rollbackError, phase: 'rollback' });
@@ -1075,9 +1079,38 @@ export class ModuleManager {
             throw new Error('Module source is too large to install (maximum 1 MiB)');
         }
         const epoch = this._safeModeEpoch;
-        const prepared = await this._prepareCode(code, {
-            ...options, externalOnly: true, scanOrigin: 'install'
+        const updateMetadata = options.update ? inspectModuleMetadata(code) : null;
+        const updateRuntime = options.update ? this.modules.get(options.id) : null;
+        const checkUpdate = () => {
+            if (typeof options.id !== 'string' || options.id.startsWith('core.') || updateMetadata.id !== options.id) {
+                throw new Error('Updates require a matching external module id');
+            }
+            const entry = this._installedEntries().find(item => item.id === options.id);
+            if (!entry || JSON.stringify(entry) !== options.expectedInstall || this.modules.get(options.id) !== updateRuntime) {
+                throw new Error('Installed module changed since the update was reviewed; check for updates again');
+            }
+            const version = this.manifests.get(options.id)?.version || entry.version ||
+                (typeof entry.code === 'string' ? inspectModuleMetadata(entry.code).version : null);
+            if (!isNewerModuleVersion(updateMetadata.version, version)) {
+                throw new Error('Reviewed source is not a newer module version');
+            }
+            return entry;
+        };
+        const previousEntry = options.update ? checkUpdate() : null;
+        // A stopped or boot-disabled module stays unevaluated until enabled.
+        const stageOnly = options.update && !this.modules.has(options.id);
+        const prepared = stageOnly ? {
+            id: options.id,
+            integrity: await verifyCodeIntegrity(code, options.integrity),
+            manifest: { ...previousEntry, ...updateMetadata }
+        } : await this._prepareCode(code, {
+            ...options, externalOnly: true, scanOrigin: options.update ? 'update' : 'install'
         });
+        if (options.update) checkUpdate();
+        if (options.update && (prepared.manifest.version !== updateMetadata.version ||
+            epoch !== this._safeModeEpoch)) {
+            throw new Error('Module update is no longer available');
+        }
         const currentManifest = this.manifests.get(prepared.id);
         if (prepared.id.startsWith('core.') || prepared.manifest.type === 'core' ||
             currentManifest?.type === 'core') {
@@ -1097,6 +1130,8 @@ export class ModuleManager {
             code,
             integrity: prepared.integrity,
         };
+        const updateSource = options.updateSource || previousEntry?.updateSource;
+        if (updateSource) entry.updateSource = JSON.parse(JSON.stringify(updateSource));
         if (options.artifact && typeof options.artifact === 'object') {
             entry.artifact = JSON.parse(JSON.stringify(options.artifact));
         }
@@ -1112,14 +1147,22 @@ export class ModuleManager {
         // Persist before changing the live runtime. A failed localStorage
         // write must not leave an unrecorded module running while reporting
         // that installation succeeded.
+        const stagedFindings = stageOnly ? scanModuleSource(code) : null;
         if (storage.api.set(INSTALLED_KEY, sorted) === false) {
             throw new Error('Could not persist the reviewed source module');
+        }
+
+        if (stageOnly) {
+            const findings = stagedFindings;
+            this.installedSourceScanResults.set(prepared.id, { origin: 'update', findings });
+            this.emit('module:source-scan', { id: prepared.id, origin: 'update', findings });
+            return entry;
         }
 
         let module;
         try {
             module = this.modules.has(prepared.id)
-                ? await this.reloadModule(prepared.id, prepared.def, prepared.manifest)
+                ? await this.reloadModule(prepared.id, prepared.def, prepared.manifest, { preserveDisabled: !!options.update })
                 : await this.loadModule(prepared.id, prepared.def, prepared.manifest);
         } catch (error) {
             if (storage.api.set(INSTALLED_KEY, previousInstalled) === false) {
@@ -1145,7 +1188,7 @@ export class ModuleManager {
         }
         // An explicit install is an explicit enable.
         const disabled = this.getDisabledIds();
-        if (!options.keepDisabled && disabled.includes(prepared.id) &&
+        if (!options.keepDisabled && !options.update && disabled.includes(prepared.id) &&
             storage.api.set(DISABLED_KEY,
                 disabled.filter((other) => other !== prepared.id)) === false) {
             console.warn(`[Modules] Could not clear the disable flag for '${prepared.id}'`);
@@ -1269,6 +1312,7 @@ export class ModuleManager {
                 copy.dependencies = JSON.parse(JSON.stringify(entry.dependencies));
             }
             if (entry.loadAfter) copy.loadAfter = [...entry.loadAfter];
+            if (entry.updateSource) copy.updateSource = JSON.parse(JSON.stringify(entry.updateSource));
             return copy;
         });
     }
@@ -1347,6 +1391,8 @@ export class ModuleManager {
                     else delete entry.loadAfter;
                     if (stamped.dataLifecycle === true) entry.dataLifecycle = true;
                     else delete entry.dataLifecycle;
+                    if (stamped.version) entry.version = stamped.version;
+                    else delete entry.version;
                 }
                 if (storage.api.set(INSTALLED_KEY, current) === false) {
                     console.warn('[Modules] Could not refresh installed module metadata (storage write failed)');
@@ -1398,12 +1444,16 @@ export class ModuleManager {
             ? manifest.loadAfter.filter((dep) => typeof dep === 'string')
             : [];
         const dataLifecycle = manifest?.dataLifecycle === true;
+        const version = typeof manifest?.version === 'string' ? manifest.version : null;
         const changed =
+            version !== (entry.version ?? null) ||
             JSON.stringify(deps) !== JSON.stringify(entry.dependencies ?? null) ||
             JSON.stringify(loadAfter.length ? loadAfter : null) !==
                 JSON.stringify(entry.loadAfter ?? null) ||
             dataLifecycle !== (entry.dataLifecycle === true);
         if (!changed) return false;
+        if (version) entry.version = version;
+        else delete entry.version;
         if (deps) entry.dependencies = deps;
         else delete entry.dependencies;
         if (loadAfter.length) entry.loadAfter = loadAfter;

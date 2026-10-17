@@ -48,6 +48,101 @@ function installedWrites(writes) {
     return writes.filter((write) => write.key === 'installedModules');
 }
 
+const updateCode = version => `export const manifest={id:'ext.updatable',version:'${version}'};export default {};`;
+
+test('reviewed updates preserve paused state, disable flags, saved data and the runtime slot', async () => {
+    const oldCode = updateCode('1.0.0');
+    const code = updateCode('1.10.0');
+    const integrity = await computeCodeIntegrity(code);
+    const oldEntry = { id: 'ext.updatable', kind: 'code', code: oldCode, version: '1.0.0',
+        integrity: await computeCodeIntegrity(oldCode), updateSource: { url: 'https://example.com/module.js' } };
+    for (const paused of [false, true]) {
+        const { manager, getStored } = managerWithStorage([oldEntry], paused ? ['ext.updatable'] : []);
+        await manager.loadModule('ext.before', {});
+        await manager.loadModule('ext.updatable', { generation: 1 }, { version: '1.0.0' });
+        await manager.loadModule('ext.after', {});
+        if (paused) await manager.setEnabled('ext.updatable', false);
+        manager.get('core.storage').api.set('ext.updatable:settings', { keep: true });
+        manager._prepareCode = async () => ({ id: 'ext.updatable', def: { generation: 2 }, integrity,
+            manifest: { id: 'ext.updatable', version: '1.10.0', source: 'inline', integrity } });
+        await manager.installFromCode(code, { id: 'ext.updatable', integrity, update: true,
+            expectedInstall: JSON.stringify(manager.getInstalled()[0]), updateSource: oldEntry.updateSource });
+        assert.equal(manager.get('ext.updatable').generation, 2);
+        assert.equal(manager.getState('ext.updatable'), paused ? 'disabled' : 'active');
+        assert.deepEqual(manager.getDisabledIds(), paused ? ['ext.updatable'] : []);
+        assert.deepEqual(manager.loadOrder, ['ext.before', 'ext.updatable', 'ext.after']);
+        assert.equal(getStored()[0].version, '1.10.0');
+        assert.equal(getStored()[0].code, code);
+        assert.deepEqual(getStored()[0].updateSource, oldEntry.updateSource);
+        assert.deepEqual(manager.get('core.storage').api.get('ext.updatable:settings'), { keep: true });
+    }
+});
+
+test('stopped and boot-disabled updates persist new bytes without evaluating or starting the module', async () => {
+    const code = updateCode('2.0.0');
+    for (const disabled of [false, true]) {
+        const previous = { id: 'ext.updatable', url: '/modules/module.js', version: '1.0.0', loadAfter: ['ext.base'] };
+        const { manager, getStored } = managerWithStorage([previous], disabled ? ['ext.updatable'] : []);
+        manager._prepareCode = () => assert.fail('a stopped update must not import the code');
+        await manager.installFromCode(code, { id: 'ext.updatable', integrity: await computeCodeIntegrity(code),
+            update: true, expectedInstall: JSON.stringify(previous), updateSource: { url: previous.url } });
+        assert.equal(manager.has('ext.updatable'), false);
+        assert.equal(getStored()[0].version, '2.0.0');
+        assert.equal(getStored()[0].code, code);
+        assert.deepEqual(getStored()[0].loadAfter, ['ext.base']);
+        assert.deepEqual(manager.getDisabledIds(), disabled ? ['ext.updatable'] : []);
+    }
+});
+
+test('failed updates restore both the installed source and the previous paused runtime', async () => {
+    const previous = { id: 'ext.updatable', version: '1.0.0', url: '/old.js' };
+    const { manager, getStored } = managerWithStorage([previous], ['ext.updatable']);
+    const original = { generation: 1 };
+    await manager.loadModule('ext.updatable', original, { version: '1.0.0' });
+    await manager.setEnabled('ext.updatable', false);
+    const code = updateCode('2.0.0');
+    const integrity = await computeCodeIntegrity(code);
+    manager._prepareCode = async () => ({ id: 'ext.updatable', integrity,
+        manifest: { id: 'ext.updatable', version: '2.0.0' },
+        def: { onLoad() { throw new Error('broken update'); } } });
+    await assert.rejects(manager.installFromCode(code, { id: 'ext.updatable', integrity, update: true,
+        expectedInstall: JSON.stringify(previous) }), /broken update/);
+    assert.equal(manager.get('ext.updatable'), original);
+    assert.equal(manager.getState('ext.updatable'), 'disabled');
+    assert.deepEqual(manager.getDisabledIds(), ['ext.updatable']);
+    assert.deepEqual(getStored(), [previous]);
+});
+
+test('stale, same-version and downgraded updates cannot replace an installed module', async () => {
+    const previous = { id: 'ext.updatable', version: '2.0.0', url: '/old.js' };
+    const { manager, getStored, writes } = managerWithStorage([previous]);
+    manager._prepareCode = () => assert.fail('invalid updates must be rejected before import');
+    for (const version of ['1.0.0', '2.0.0', '2.0.0+build']) {
+        await assert.rejects(manager.installFromCode(updateCode(version), { id: 'ext.updatable', update: true,
+            expectedInstall: JSON.stringify(previous) }), /not a newer/);
+    }
+    await assert.rejects(manager.installFromCode(updateCode('3.0.0'), { id: 'ext.updatable', update: true,
+        expectedInstall: JSON.stringify({ ...previous, url: '/different.js' }) }), /changed since/);
+    assert.deepEqual(getStored(), [previous]);
+    assert.equal(writes.length, 0);
+});
+
+test('update persistence failure keeps the current runtime and install record intact', async () => {
+    const previous = { id: 'ext.updatable', version: '1.0.0', url: '/old.js' };
+    const { manager, getStored, failWrites } = managerWithStorage([previous]);
+    const original = {};
+    await manager.loadModule('ext.updatable', original, { version: '1.0.0' });
+    const code = updateCode('2.0.0');
+    const integrity = await computeCodeIntegrity(code);
+    manager._prepareCode = async () => ({ id: 'ext.updatable', def: {}, integrity,
+        manifest: { id: 'ext.updatable', version: '2.0.0' } });
+    failWrites.add('installedModules');
+    await assert.rejects(manager.installFromCode(code, { id: 'ext.updatable', integrity, update: true,
+        expectedInstall: JSON.stringify(previous) }), /Could not persist/);
+    assert.equal(manager.get('ext.updatable'), original);
+    assert.deepEqual(getStored(), [previous]);
+});
+
 test('source module integrity uses deterministic SHA-256 pins', async () => {
     assert.equal(
         await computeCodeIntegrity('hello'),
