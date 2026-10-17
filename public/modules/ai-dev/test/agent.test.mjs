@@ -402,6 +402,9 @@ test('AI Dev limits are adjustable only inside server hard ceilings', () => {
         maxAttachmentSizeMb: 12
     });
     assert.deepEqual(normalizeAiDevLimits({}), DEFAULT_AI_DEV_LIMITS);
+    assert.equal(normalizeAiDevLimits({ maxSpaceActionsPerTurn: 4000 }).maxSpaceActionsPerTurn, 4000);
+    assert.equal(normalizeAiDevLimits({ maxSpaceActionsPerTurn: 10000 }).maxSpaceActionsPerTurn, 10000);
+    assert.equal(normalizeAiDevLimits({ maxSpaceActionsPerTurn: 10001 }).maxSpaceActionsPerTurn, 10000);
 });
 
 test('dropped files use the canonical workspace root and ignore replaceable imports links', async (t) => {
@@ -1897,6 +1900,30 @@ test('scene capture uses native image content only for the screenshot tool', asy
     assert.deepEqual(replies[1].contentItems.map(i => i.type), ['inputText']);
     host._respondSpaceToolUpstream('bad', true, { ...screenshot, data: 'not-an-image' }, 'grid_capture_scene');
     assert.equal(replies[2].success, false);
+});
+
+test('world-action enforcement honors a saved 4,000-action budget', (t) => {
+    const host = Object.create(AgentHost.prototype);
+    const responses = [], sent = [];
+    const session = { id: 's', limits: normalizeAiDevLimits({ maxSpaceActionsPerTurn: 4000 }), sockets: new Set() };
+    const socket = { readyState: 1, aiSession: session, send: raw => sent.push(JSON.parse(raw)) };
+    session.sockets.add(socket);
+    const thread = { id: 't', sessionId: 's', controllerSocket: socket, spaceToolCallsByTurn: new Map([['turn', 3999]]) };
+    Object.assign(host, {
+        threads: new Map([['t', thread]]), sessions: new Map([['s', session]]),
+        pendingSpaceTools: new Map(), adapter: { respond: (id, response) => responses.push(response) }
+    });
+    t.after(() => {
+        for (const pending of host.pendingSpaceTools.values()) clearTimeout(pending.timer);
+    });
+    const params = { threadId: 't', turnId: 'turn', tool: 'grid_observe_space', arguments: {} };
+    host._queueSpaceToolRequest({ id: 1, params });
+    assert.equal(sent.length, 1, 'the 4,000th action reaches the owning window');
+    assert.equal(thread.spaceToolCallsByTurn.get('turn'), 4000);
+    host._queueSpaceToolRequest({ id: 2, params });
+    assert.equal(sent.length, 1, 'the 4,001st action is blocked');
+    assert.equal(responses[0].success, false);
+    assert.match(responses[0].contentItems[0].text, /4000 world actions/);
 });
 
 test('batch objects consume individual world-action allowances', async () => {
