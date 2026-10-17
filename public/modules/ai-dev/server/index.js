@@ -64,7 +64,7 @@ export const DEFAULT_AI_DEV_LIMITS = Object.freeze({
 export const AI_DEV_LIMIT_RANGES = Object.freeze({
     approvalTimeoutSeconds: Object.freeze({ min: 30, max: 600 }),
     turnTimeoutMinutes: Object.freeze({ min: 0, max: 120 }),
-    maxSpaceActionsPerTurn: Object.freeze({ min: 1, max: 100 }),
+    maxSpaceActionsPerTurn: Object.freeze({ min: 1, max: 10000 }),
     maxAttachmentsPerTurn: Object.freeze({ min: 1, max: 10 }),
     maxAttachmentSizeMb: Object.freeze({ min: 1, max: 25 })
 });
