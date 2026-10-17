@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { readFileSync } from 'node:fs';
+import { manifest as playerStatsManifest } from '../public/modules/player-stats/index.js';
 import { BUNDLED_MODULES, catalogURL, parseModuleCatalog, discoverGitHubModules, loadModuleCatalog, moduleCatalogIcon } from '../src/modules/core/ui/ModuleCatalog.js';
 import { ModuleHubView } from '../src/modules/core/ui/ModuleHubView.js';
 
@@ -7,7 +9,7 @@ const index = modules => ({ format: 'grid-module-registry', version: 1, modules 
 const entry = { id: 'ext.demo', name: 'Demo', repository: 'https://github.com/owner/demo' };
 
 test('catalog artwork accepts only known Grid tokens and falls back without losing the module', () => {
-    assert.deepEqual(BUNDLED_MODULES.map(item => item.icon), ['grid:sparkles', 'grid:code', 'grid:cube']);
+    assert.deepEqual(BUNDLED_MODULES.map(item => item.icon), ['grid:sparkles', 'grid:code', 'grid:activity', 'grid:cube']);
     assert.equal(moduleCatalogIcon('grid:keyboard'), 'grid:keyboard');
     for (const icon of [undefined, null, {}, ['grid:code'], 1, 'code', 'grid:missing', 'grid:constructor', 'grid:toString', 'grid:hasOwnProperty', 'grid:code ', 'javascript:alert(1)', '<svg onload=alert(1)>', 'https://example.com/icon.svg']) {
         const parsed = parseModuleCatalog(index([{ ...entry, icon }]), 'fixture')[0];
@@ -225,4 +227,20 @@ test('source fetch rejects oversized and malformed UTF-8 module bytes', async t 
     await assert.rejects(fetchCatalogSource({ url: 'https://example.com/large.js' }), /size limit/);
     globalThis.fetch = async () => new Response(new Uint8Array([0xc3, 0x28]));
     await assert.rejects(fetchCatalogSource({ url: 'https://example.com/invalid.js' }), /encoded data|encoding/i);
+});
+
+test('Player Stats is a bundled client module with matching package and registry discovery metadata', () => {
+    const bundled = BUNDLED_MODULES.find(entry => entry.id === playerStatsManifest.id);
+    assert.ok(bundled);
+    assert.equal(bundled.url, '/modules/player-stats/index.js');
+    assert.equal(bundled.server, undefined);
+    const addon = JSON.parse(readFileSync(new URL('../public/modules/player-stats/addon.json', import.meta.url), 'utf8'));
+    const registry = JSON.parse(readFileSync(new URL('../docs/module-registry/index.json', import.meta.url), 'utf8'));
+    assert.equal(addon.id, playerStatsManifest.id);
+    assert.equal(addon.version, playerStatsManifest.version);
+    assert.equal(addon.icon, bundled.icon);
+    assert.equal(addon.client.entry, 'index.js');
+    assert.equal(addon.server, undefined);
+    assert.equal(registry.modules.find(entry => entry.id === addon.id)?.path, 'public/modules/player-stats');
+    assert.ok(readFileSync(new URL('../public/modules/player-stats/' + addon.client.entry, import.meta.url), 'utf8').includes('export default'));
 });

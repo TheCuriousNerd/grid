@@ -1,0 +1,10 @@
+{
+  "id": "ext.player-stats",
+  "name": "Player Stats",
+  "icon": "grid:activity",
+  "version": "0.3.0",
+  "description": "Player stats, customizable panels, and party sharing with owner/admin controls",
+  "client": {
+    "entry": "index.js"
+  }
+}
