@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import * as THREE from 'three';
 
+import { MODEL_UNPACK_MAX_OBJECTS } from '../src/modules/core/assets/ModelUnpackPlan.js';
 import { describeModelGraph } from '../src/modules/core/assets/ModelGraph.js';
 import {
     resolveUnpackRootTransform,
@@ -236,11 +237,8 @@ test('unpack refuses an object with no model, and a model with no local bytes', 
 test('a model over the object limit is refused before anything is built', async () => {
     const model = new THREE.Group();
     model.name = 'Crowd';
-    for (let index = 0; index < 300; index += 1) {
-        const mesh = new THREE.Mesh(
-            new THREE.BoxGeometry(1, 1, 1),
-            new THREE.MeshStandardMaterial()
-        );
+    for (let index = 0; index < MODEL_UNPACK_MAX_OBJECTS; index += 1) {
+        const mesh = new THREE.Group();
         mesh.name = `Part${index}`;
         model.add(mesh);
     }

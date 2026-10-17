@@ -2,7 +2,7 @@ import { mergeSpawnDefaults } from './SpawnDefaults.js';
 
 export const PREFAB_LINK_VERSION = 1;
 export const PREFAB_MAX_NESTING_DEPTH = 8;
-export const PREFAB_MAX_OBJECTS = 256;
+export const PREFAB_MAX_OBJECTS = 4096;
 export const PREFAB_REVISION_HISTORY_LIMIT = 20;
 
 const FORBIDDEN_PATH_KEYS = new Set(['__proto__', 'prototype', 'constructor']);
