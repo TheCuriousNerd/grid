@@ -1216,6 +1216,15 @@ next entry rather than changing the mode of users already in the space.
 take effect immediately and keep every local user in that mode while they
 remain in the space; None leaves movement switching unrestricted.
 
+**Reset after falling** is off by default. When enabled, a falling Walk Mode
+user whose feet pass below **Fall reset distance** beneath world ground (Y=0)
+returns to the active space’s enabled Spawn Point, or the default entry position
+(0, 5, 10) if none exists. The distance defaults to 100 world units and can be
+edited from 1 to 1,000,000. Grounded users on below-floor platforms, Fly Mode,
+Flatland, and overlay spaces do not trigger recovery. Recovery clears movement
+and keeps the current movement mode; like entry placement, it still works when
+voluntary teleportation is disabled. Disabling the toggle stops recovery checks.
+
 **Disable teleport to spawn** blocks manual return-to-spawn actions, including
 the map's world-origin fallback. **Disable teleportation** also blocks Go To,
 `goto` / `go` / `teleport` / `tp` commands, and portal actions. Admins and the

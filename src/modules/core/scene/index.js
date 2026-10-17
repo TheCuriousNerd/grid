@@ -908,7 +908,7 @@ export function resolveWalkHorizontalMovement({
     return { x, z, blockedX, blockedZ };
 }
 
-export function resolveWalkRuntimeState(previousState, cameraY) {
+export function resolveWalkRuntimeState(previousState, cameraY, { restoring = false } = {}) {
     const hasPreviousWalkMode = typeof previousState?.walkMode === 'boolean';
     const walkMode = hasPreviousWalkMode ? previousState.walkMode : false;
     let walkVerticalVelocity = Number.isFinite(previousState?.walkVerticalVelocity)
@@ -919,6 +919,11 @@ export function resolveWalkRuntimeState(previousState, cameraY) {
     let walkGrounded = false;
     if (!walkMode) {
         walkVerticalVelocity = 0;
+    } else if (restoring && Number.isFinite(cameraY)) {
+        // A retained runtime pose may be falling beyond the finite grid or
+        // standing on an authored platform below zero. Only initial spawn and
+        // invalid camera recovery use the legacy floor clamp.
+        walkGrounded = previousState?.walkGrounded === true && walkVerticalVelocity === 0;
     } else if (resolvedCameraY < cameraHeight
         || (resolvedCameraY <= cameraHeight && walkVerticalVelocity <= 0)) {
         resolvedCameraY = cameraHeight;
@@ -1780,7 +1785,10 @@ export default {
             };
         const firstPersonExtraHeight = this.cameraMode === 'first'
             ? getFirstPersonCameraHeight(true, this) - AVATAR_DISC_CENTER_HEIGHT : 0;
-        const restoredWalk = resolveWalkRuntimeState(walkStateSource, this.camera.position.y - firstPersonExtraHeight);
+        const restoredWalk = resolveWalkRuntimeState(
+            walkStateSource, this.camera.position.y - firstPersonExtraHeight,
+            { restoring: !!prevCamera }
+        );
         const { hasPreviousWalkMode } = restoredWalk;
         this.walkMode = restoredWalk.walkMode;
         this.walkVerticalVelocity = restoredWalk.walkVerticalVelocity;
@@ -2222,6 +2230,7 @@ export default {
                 thirdPersonHandoffQuaternion:
                     this._thirdPersonHandoffQuaternion?.clone?.() || null,
                 walkMode: this.walkMode === true,
+                walkGrounded: this.walkGrounded === true,
                 preferredWalkMode: this._preferredWalkMode === true,
                 walkVerticalVelocity: Number.isFinite(this.walkVerticalVelocity)
                     ? this.walkVerticalVelocity
@@ -4853,23 +4862,25 @@ export default {
 
         const intersects = this._sortFlatlandIntersections(this.raycaster.intersectObjects(clickableObjects, false));
         if (intersects.length > 0) {
-            // Triggering an object keeps the lock; the cursor only comes
-            // back when a double-click lands on nothing.
-            this.grid.modules.emit('entity:dblclicked', {
+            // Object handlers claim only actual actions. Ordinary geometry,
+            // including locked objects, leaves the mouse-mode gesture available.
+            const interaction = {
                 entityId: intersects[0].object.userData.entityId,
                 object: intersects[0].object,
                 point: intersects[0].point,
                 screenX: this.freeLookActive ? window.innerWidth / 2 : event.clientX,
-                screenY: this.freeLookActive ? window.innerHeight / 2 : event.clientY
-            });
-            return;
+                screenY: this.freeLookActive ? window.innerHeight / 2 : event.clientY,
+                handled: false
+            };
+            this.grid.modules.emit('entity:dblclicked', interaction);
+            if (interaction.handled) return;
         }
 
         // Flatland keeps the pointer available for canvas selection and
         // marquee gestures; empty-space double-click must not enter mouse look.
         if (this.viewMode === 'flatland') return;
 
-        // Double-click on empty space toggles free look (if enabled). On an
+        // An unclaimed double-click toggles free look (if enabled). On an
         // active touch layer the same gesture swaps between driving and
         // interact mode instead: pointer lock is meaningless without a hover
         // pointer, and this is its mobile counterpart.
