@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import { PREFAB_MAX_OBJECTS } from '../inventory/PrefabLinks.js';
 import { allowSpaceTeleport } from '../spaces/SpaceTeleportPolicy.js';
 import { PointerTools } from './PointerTools.js';
 import { serializeColor, splitSerializedColor } from '../../../core/color.js';
@@ -2988,8 +2989,8 @@ export class WorldInteractions {
      * object reuse its ID in the replacement graph.
      */
     _validateGraphRecords(records, { ignoreExistingId = null } = {}) {
-        if (!Array.isArray(records) || !records.length || records.length > 256) {
-            throw new Error('Prefab graphs must contain between 1 and 256 objects');
+        if (!Array.isArray(records) || !records.length || records.length > PREFAB_MAX_OBJECTS) {
+            throw new Error(`Prefab graphs must contain between 1 and ${PREFAB_MAX_OBJECTS} objects`);
         }
         const entities = this.grid.modules.get('core.entities');
         const types = new Set(entities?.api?.getTypes?.() || []);

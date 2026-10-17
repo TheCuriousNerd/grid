@@ -267,15 +267,22 @@ test('a depth limit keeps the remainder inside the deepest promoted object', () 
 test('a model over the object limit is refused with a count, not a partial graph', () => {
     const model = new THREE.Group();
     model.name = 'Crowd';
-    for (let index = 0; index < 300; index += 1) {
-        model.add(boxMesh(`Part${index}`));
+    for (let index = 0; index < MODEL_UNPACK_MAX_OBJECTS; index += 1) {
+        const part = new THREE.Group();
+        part.name = `Part${index}`;
+        model.add(part);
     }
 
     const { plan } = planFor(model);
     assert.equal(plan.definition, null);
-    assert.equal(plan.objectCount, 301);
-    assert.match(plan.blocked, /301 objects/);
+    assert.equal(plan.objectCount, MODEL_UNPACK_MAX_OBJECTS + 1);
+    assert.match(plan.blocked, new RegExp(`${MODEL_UNPACK_MAX_OBJECTS + 1} objects`));
     assert.match(plan.blocked, new RegExp(String(MODEL_UNPACK_MAX_OBJECTS)));
+
+    model.remove(model.children.at(-1));
+    const accepted = planFor(model).plan;
+    assert.equal(accepted.blocked, null);
+    assert.equal(accepted.definition.nodes.length, MODEL_UNPACK_MAX_OBJECTS);
 
     // The same model unpacks one level at a time.
     const shallow = planModelUnpack(describeModelGraph(model), {
