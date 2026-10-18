@@ -20,7 +20,7 @@ export function executionMode(def) { return definitions.has(def) ? SANDBOX_MODE 
 // export manifests remain unrestricted; neither scanner findings nor a runtime
 // export can change the execution boundary after top-level code has run.
 export function selectRuntime(code, selection) {
-    const first = code.split(/\r?\n/, 1)[0];
+    const first = code.replace(/^\uFEFF/, '').split(/\r?\n/, 1)[0];
     let declaration;
     if (first.startsWith('// grid-runtime:')) {
         declaration = JSON.parse(first.slice('// grid-runtime:'.length));

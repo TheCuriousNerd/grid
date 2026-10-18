@@ -15,6 +15,14 @@ test('sandbox selection is data before evaluation, rejects unknown modes and cap
     assert.throws(() => selectRuntime(declaration.replace('ui.text', 'engine')), /permission/);
     assert.throws(() => selectRuntime(declaration, 'future'), /Unsupported/);
 });
+test('BOM-prefixed sandbox declarations select isolation before top-level code', async () => {
+    const code = '\uFEFF' + declaration + 'globalThis.__sandboxEscaped = true; export default {onLoad(){}}';
+    assert.equal(selectRuntime(code).id, 'ext.test');
+    const manager = new ModuleManager({});
+    await assert.rejects(manager.loadFromCode(code), /unavailable/);
+    assert.equal(globalThis.__sandboxEscaped, undefined);
+    assert.equal(manager.has('ext.test'), false);
+});
 test('unsupported sandbox fails before module top-level execution and never falls back', async () => {
     const manager = new ModuleManager({});
     const code = declaration + 'globalThis.__sandboxEscaped = true; export default {onLoad(){}}';
