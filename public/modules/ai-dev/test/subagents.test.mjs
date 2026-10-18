@@ -60,7 +60,7 @@ test('legacy collaboration events register children and stopping/deleting a pare
 test('children share their parent world-action budget and current delegation revocation', async t => {
     const {host,root,calls} = await harness(t);
     host._onAdapterNotification(activity('child'));
-    const request = id => ({id, method:'item/tool/call',params:{threadId:'child',turnId:'child-turn',tool:'grid_observe_space',arguments:{}}});
+    const request = id => ({id, method:'item/tool/call',params:{threadId:'child',turnId:'child-turn',tool:'grid_spawn_primitive',arguments:{primitive:'cube'}}});
     host._queueSpaceToolRequest(request('first'));
     host._queueSpaceToolRequest(request('second'));
     assert.equal(host.pendingSpaceTools.size,1);

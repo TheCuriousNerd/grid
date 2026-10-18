@@ -6,6 +6,9 @@ import { spawn } from 'child_process';
 import {
     CodexAppServerAdapter,
     GRID_SPACE_DYNAMIC_TOOLS,
+    GRID_TOOLSET_VERSION,
+    spaceToolIsReadOnly,
+    spaceToolEditCost,
     boundedText,
     minimalChildEnvironment
 } from './CodexAppServerAdapter.js';
@@ -39,6 +42,7 @@ const SPACE_TOOL_TIMEOUT_MS = 30_000;
 const MAX_SPACE_TOOL_ARGUMENT_BYTES = 16 * 1024;
 const MAX_SPACE_TOOL_RESULT_BYTES = 64 * 1024;
 const MAX_SPACE_TOOL_CALLS_PER_TURN = 40;
+const MAX_SPACE_READ_CALLS_PER_TURN = 1000;
 const BOOTSTRAP_PURPOSE = 'grid-ai-dev-bootstrap-v1';
 const REPO_AUTH_PURPOSE = 'grid-ai-dev-repo-v1';
 const BOOTSTRAP_TTL_MS = 30_000;
@@ -762,6 +766,7 @@ export class AgentHost {
             ...subagentFields(value),
             delegated: value.delegated === true,
             mode,
+            toolsetVersion: Number.isSafeInteger(value.toolsetVersion) ? value.toolsetVersion : 1,
             model: typeof value.model === 'string' ? value.model.slice(0, 160) : null,
             effort: typeof value.effort === 'string' ? value.effort.slice(0, 40) : null,
             serviceTier: value.serviceTier === 'priority' ? 'priority' : 'default',
@@ -777,6 +782,7 @@ export class AgentHost {
             ...subagentFields(thread),
             delegated: thread.delegated === true,
             mode: thread.mode,
+            toolsetVersion: thread.toolsetVersion || 1,
             model: thread.model || null,
             effort: thread.effort || null,
             serviceTier: thread.serviceTier || 'default',
@@ -862,6 +868,7 @@ export class AgentHost {
                     id: resumed.threadId || saved.id,
                     ...subagentFields(saved),
                     delegated: saved.delegated === true,
+                    toolsetVersion: saved.toolsetVersion || 1,
                     sessionId: session.id,
                     mode,
                     cwd,
@@ -1630,6 +1637,7 @@ export class AgentHost {
             if (!started?.threadId) throw new Error('Codex did not return a thread id');
             const thread = {
                 id: started.threadId,
+                toolsetVersion: GRID_TOOLSET_VERSION,
                 sessionId: session.id,
                 mode,
                 cwd,
@@ -1662,6 +1670,7 @@ export class AgentHost {
             return {
                 threadId: thread.id,
                 mode,
+                toolsetVersion: thread.toolsetVersion,
                 model: thread.model,
                 effort: thread.effort,
                 serviceTier: thread.serviceTier
@@ -2015,7 +2024,9 @@ export class AgentHost {
                     4_000
                 )
             };
-        this._respondSpaceToolUpstream(pending.upstreamId, success, safeResult, pending.tool);
+        this._respondSpaceToolUpstream(pending.upstreamId, success, { ...safeResult, budget: this._spaceToolBudget(
+            this._rootThread(this.threads.get(pending.threadId)), session, pending.budgetTurnId
+        ) }, pending.tool);
         if (success) {
             this._appendEvent(this.threads.get(pending.threadId), {
                 kind: 'space-action',
@@ -2410,7 +2421,10 @@ export class AgentHost {
             thread.activeTurnId = null;
             this._clearThreadApprovals(thread.id, 'cancel');
             this._clearThreadSpaceTools(thread.id, 'The Codex turn ended before Grid completed the action');
-            if (event.turnId) thread.spaceToolCallsByTurn?.delete(event.turnId);
+            if (event.turnId) {
+                thread.spaceToolCallsByTurn?.delete(event.turnId);
+                thread.spaceReadCallsByTurn?.delete(event.turnId);
+            }
         }
         if (event.kind === 'turn-completed') {
             if (event.turnId) {
@@ -2583,15 +2597,27 @@ export class AgentHost {
         const budgetTurnId = authority.activeTurnId || authority.lastTurnId || turnId;
         const used = authority.spaceToolCallsByTurn?.get(budgetTurnId) || 0;
         const maxActions = normalizeAiDevLimits(session.limits).maxSpaceActionsPerTurn;
-        const cost = tool === 'grid_create_batch' && Array.isArray(args.objects) ? Math.max(1, args.objects.length) : 1;
+        const cost = spaceToolEditCost(tool, args);
+        const readOnly = spaceToolIsReadOnly(tool, args);
+        const reads = authority.spaceReadCallsByTurn?.get(budgetTurnId) || 0;
+        if (readOnly && reads >= MAX_SPACE_READ_CALLS_PER_TURN) {
+            this._respondSpaceToolUpstream(request.id, false, { error: 'Grid reached the bounded inspection allowance for this turn',
+                budget: this._spaceToolBudget(authority, session, budgetTurnId) });
+            return;
+        }
         if (used + cost > maxActions) {
             this._respondSpaceToolUpstream(request.id, false, {
-                error: `Grid stopped this turn after ${maxActions} world actions`
+                error: `Grid stopped this turn after ${maxActions} world actions. Inspection and dry-run validation remain available.`,
+                budget: this._spaceToolBudget(authority, session, budgetTurnId)
             });
             return;
         }
         if (!authority.spaceToolCallsByTurn) authority.spaceToolCallsByTurn = new Map();
         authority.spaceToolCallsByTurn.set(budgetTurnId, used + cost);
+        if (readOnly) {
+            authority.spaceReadCallsByTurn ||= new Map();
+            authority.spaceReadCallsByTurn.set(budgetTurnId, reads + 1);
+        }
 
         const publicId = crypto.randomUUID();
         const pending = {
@@ -2600,6 +2626,7 @@ export class AgentHost {
             sessionId: session.id,
             threadId: thread.id,
             turnId,
+            budgetTurnId,
             tool,
             controllerSocket,
             timer: null
@@ -2608,7 +2635,8 @@ export class AgentHost {
             if (!this.pendingSpaceTools.has(publicId)) return;
             this.pendingSpaceTools.delete(publicId);
             this._respondSpaceToolUpstream(request.id, false, {
-                error: 'Grid timed out while completing the space action'
+                error: 'Grid timed out while completing the space action',
+                budget: this._spaceToolBudget(authority, session, budgetTurnId)
             });
         }, SPACE_TOOL_TIMEOUT_MS);
         pending.timer.unref?.();
@@ -2623,6 +2651,15 @@ export class AgentHost {
                 arguments: args
             }
         });
+    }
+
+    _spaceToolBudget(thread, session, turnId) {
+        const maxEdits = normalizeAiDevLimits(session?.limits).maxSpaceActionsPerTurn;
+        return {
+            remainingEdits: Math.max(0, maxEdits - (thread?.spaceToolCallsByTurn?.get(turnId) || 0)),
+            remainingReads: Math.max(0, MAX_SPACE_READ_CALLS_PER_TURN - (thread?.spaceReadCallsByTurn?.get(turnId) || 0)),
+            maxEdits, maxReads: MAX_SPACE_READ_CALLS_PER_TURN
+        };
     }
 
     _respondSpaceToolUpstream(upstreamId, success, value, tool = null) {

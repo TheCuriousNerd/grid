@@ -2,7 +2,7 @@
   "id": "ext.ai-dev",
   "name": "AI Dev",
   "icon": "grid:sparkles",
-  "version": "0.16.1",
+  "version": "0.17.0",
   "description": "Private Codex conversation, workspace review, and embodied Grid development",
   "client": {
     "entry": "index.js"

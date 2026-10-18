@@ -7512,8 +7512,6 @@ export class WorldInteractions {
             }
         }
 
-        const undoBefore = this._beginTransformEdit(group, { live: true });
-
         // Anchor the drag to the point actually grabbed (raycast hit), not
         // the object's center, so the object doesn't jump under the cursor.
         // Without a hit point (e.g. a window title-bar drag, where the DOM
@@ -7525,23 +7523,23 @@ export class WorldInteractions {
             grabPoint = new THREE.Vector3(point.x, point.y, point.z);
         } else {
             const ray = this._mouseRay(screenX, screenY);
-            const depth = ray ? entity.position.clone().sub(ray.origin).dot(ray.direction) : 0;
+            const position = this._visibleTransform(entity).position;
+            const worldPosition = new THREE.Vector3(position.x, position.y, position.z);
+            const depth = ray ? worldPosition.clone().sub(ray.origin).dot(ray.direction) : 0;
             grabPoint = (ray && depth > 0)
                 ? ray.origin.clone().addScaledVector(ray.direction, depth)
-                : entity.position.clone();
+                : worldPosition;
         }
 
         this.dragState = {
             entity,
             members: group.map(member => ({
                 entity: member,
-                sourceEntityId: duplicateSourceByCopyId.get(member.id) || member.id,
-                offset: member.position.clone().sub(grabPoint),
-                original: member.position.clone(),
-                originalRotation: member.rotation.clone()
+                sourceEntityId: duplicateSourceByCopyId.get(member.id) || member.id
             })),
             duplicated,
-            undoBefore,
+            grabPoint,
+            undoBefore: null,
             rotating: false,
             distance: activeCamera.position.distanceTo(grabPoint),
             camYaw: this._cameraYaw(activeCamera),
@@ -7559,6 +7557,24 @@ export class WorldInteractions {
         window.addEventListener('mouseup', this._onDragMouseUp, true);
         window.addEventListener('wheel', this._onDragWheel, { passive: false });
         window.addEventListener('keydown', this._onDragKeyDown, true);
+    }
+
+    _activateDrag() {
+        const drag = this.dragState;
+        if (!drag || drag.active) return;
+        // A pending pickup is still just a click. Materializing attachment
+        // transforms or restoring a snapshot on release would flash an open
+        // door back to its authored pose and interrupt ongoing animation.
+        // Start the edit and its network preview only once a drag is intended.
+        drag.undoBefore = this._beginTransformEdit(
+            drag.members.map(({ entity }) => entity), { live: true }
+        );
+        for (const member of drag.members) {
+            member.offset = member.entity.position.clone().sub(drag.grabPoint);
+            member.original = member.entity.position.clone();
+            member.originalRotation = member.entity.rotation.clone();
+        }
+        drag.active = true;
     }
 
     // Fires the media-controls toggle on mouseup if the press stayed put
@@ -7586,8 +7602,8 @@ export class WorldInteractions {
         if (event.button !== 1 || !this.dragState) return;
         event.preventDefault(); // no middle-click autoscroll
         event.stopPropagation();
+        this._activateDrag(); // rotation alone still counts as a drag
         this.dragState.rotating = true;
-        this.dragState.active = true; // rotation alone still counts as a drag
 
         // Lock the pointer so the cursor doesn't travel during rotation —
         // otherwise the object would jump to the new cursor ray on release.
@@ -7616,7 +7632,7 @@ export class WorldInteractions {
             if (!drag.active) {
                 drag.travel = (drag.travel || 0) + Math.hypot(event.movementX || 0, event.movementY || 0);
                 if (drag.travel < 4) return;
-                drag.active = true;
+                this._activateDrag();
             }
             drag.lastX = window.innerWidth / 2;
             drag.lastY = window.innerHeight / 2;
@@ -7630,7 +7646,7 @@ export class WorldInteractions {
 
         if (!drag.active) {
             if (Math.hypot(event.clientX - drag.startX, event.clientY - drag.startY) < 4) return;
-            drag.active = true;
+            this._activateDrag();
         }
 
         this._updateDragPosition();
@@ -7641,7 +7657,7 @@ export class WorldInteractions {
         if (!drag) return;
         event.preventDefault();
 
-        drag.active = true;
+        this._activateDrag();
         // Scroll up pushes the object away, scroll down pulls it closer.
         drag.distance = Math.min(60, Math.max(1, drag.distance * Math.exp(-event.deltaY * 0.001)));
         this._updateDragPosition();
@@ -7719,7 +7735,6 @@ export class WorldInteractions {
         this._endDragMode();
 
         if (!active) {
-            this._cancelTransformEdit(undoBefore);
             // Plain click. If Alt+click spawned copies that never got
             // dragged anywhere, take them back.
             if (duplicated) {
@@ -7781,12 +7796,12 @@ export class WorldInteractions {
 
     _cancelDrag() {
         if (!this.dragState) return;
-        if (this.dragState.duplicated) {
+        if (this.dragState.undoBefore) {
             this._cancelTransformEdit(this.dragState.undoBefore);
+        }
+        if (this.dragState.duplicated) {
             // Cancelling an Alt+drag removes the copies entirely.
             this._removeByIds(this.dragState.members.map(m => m.entity.id));
-        } else {
-            this._cancelTransformEdit(this.dragState.undoBefore);
         }
         this._exitPointerLock();
         this._endDragMode();
