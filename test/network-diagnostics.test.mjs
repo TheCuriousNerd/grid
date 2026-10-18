@@ -33,6 +33,42 @@ function manager() {
     return instance;
 }
 
+test('LAN diagnostics refresh uses the selected server and ignores completion after unload', async (t) => {
+    const net = manager();
+    net.connectionEndpoint = { url: 'ws://localhost:54321/?profile=test', protocol: 'ws' };
+    let finish;
+    t.mock.method(globalThis, 'fetch', (url, options) => {
+        assert.equal(url.href, 'http://localhost:54321/api/network/discovery');
+        assert.ok(options.signal);
+        return new Promise(resolve => { finish = resolve; });
+    });
+    const checking = net._refreshLanDiscovery();
+    await net._refreshLanDiscovery(); // overlapping checks are coalesced
+    net._destroyed = true;
+    net._lanCheckController.abort();
+    finish({ ok: true, json: async () => ({ state: 'access-failed', platform: 'darwin' }) });
+    await checking;
+    assert.equal(net.lanDiscovery, null);
+    assert.equal(net._lanCheckController, null);
+});
+
+test('LAN checks refresh empty-state guidance without rebuilding a populated roster', async (t) => {
+    const net = manager();
+    net.connectionEndpoint = { url: 'ws://localhost:54321', protocol: 'ws' };
+    let renders = 0;
+    net._renderPeerList = () => renders++;
+    let status = { state: 'access-failed', platform: 'darwin' };
+    t.mock.method(globalThis, 'fetch', async () => ({ ok: true, json: async () => status }));
+    await net._refreshLanDiscovery();
+    assert.equal(net.lanDiscovery.state, 'access-failed');
+    assert.equal(renders, 1);
+    status = { state: 'connected', platform: 'darwin' };
+    net.peers = [{ id: 'friend' }];
+    await net._refreshLanDiscovery();
+    assert.equal(net.lanDiscovery.state, 'connected');
+    assert.equal(renders, 1, 'a diagnostic poll must leave peer buttons and their focus intact');
+});
+
 test('payload sizes count UTF-8 bytes and short-circuit above the scan limit', () => {
     assert.equal(measurePayloadBytes('abc'), 3);
     assert.equal(measurePayloadBytes('é'), 2); // two-byte code point
