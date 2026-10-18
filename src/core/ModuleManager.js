@@ -1109,7 +1109,7 @@ export class ModuleManager {
         const stageOnly = options.update && !this.modules.has(options.id);
         const stagedMetadata = stageOnly ? inspectModuleMetadata(code, { install: true }) : null;
         if (stageOnly && stagedMetadata.id !== options.id) {
-            throw new Error('Stopped update has non-literal manifest constraints; load the module before updating');
+            throw new Error('Stopped update has non-literal or mutable manifest metadata; load the module before updating');
         }
         const prepared = stageOnly ? {
             id: options.id,
