@@ -915,12 +915,15 @@ test('Space Map separates loaded composition from layer loading controls', async
     assert.ok(layerButtons.some(({ textContent }) => textContent === 'Load'));
     assert.equal(layerButtons.some(({ textContent }) => textContent === 'Clear'), false);
     const enterButtons = layerButtons.filter(({ dataset }) => dataset.layerEnterId);
-    assert.deepEqual(enterButtons.map(({ dataset }) => Number(dataset.layerEnterId)), [2, 3],
-        'inactive loaded layers are enterable even when their runtimes are not running');
+    assert.deepEqual(enterButtons.map(({ dataset }) => Number(dataset.layerEnterId)), [2, 3, 4],
+        'every inactive layer is enterable, including unloaded layers');
     assert.equal(enterButtons[0].title, 'Enter Studio');
     assert.equal(enterButtons[0].getAttribute('aria-label'), 'Enter Studio, Layer 2');
     await enterButtons[0].onclick();
     assert.deepEqual(layerEntries, [{ context: 'personal', layerId: 2 }]);
+    await enterButtons[2].onclick();
+    assert.deepEqual(layerEntries.at(-1), { context: 'personal', layerId: 4 },
+        'entering an unloaded layer uses the navigation path that restores its content');
 
     contextType = 'plaza';
     const plazaLayerRoot = document.createElement('div');
@@ -930,6 +933,7 @@ test('Space Map separates loaded composition from layer loading controls', async
     await plazaEnter.onclick();
     assert.deepEqual(layerEntries, [
         { context: 'personal', layerId: 2 },
+        { context: 'personal', layerId: 4 },
         { context: 'plaza', layerId: 2 }
     ], 'entering a loaded layer from Plaza returns to that personal layer');
     contextType = 'personal';
@@ -961,8 +965,8 @@ test('Space Map separates loaded composition from layer loading controls', async
 
     spaceMap._injectStyles();
     const styles = document.getElementById('space-map-styles')?.textContent || '';
-    assert.match(styles, /\.sm-layer-enter:hover \.sm-layer-enter-number[^}]*opacity: 0/s);
-    assert.match(styles, /\.sm-layer-enter:hover \.sm-layer-enter-icon[^}]*opacity: 1/s);
+    assert.match(styles, /\.sm-layer-item:hover \.sm-layer-enter-number[^}]*opacity: 0/s);
+    assert.match(styles, /\.sm-layer-item:hover \.sm-layer-enter-icon[^}]*opacity: 1/s);
 });
 
 test('Space Map Map tab separates local layers from accessible network layers', async (t) => {
