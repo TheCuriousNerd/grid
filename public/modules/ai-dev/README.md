@@ -64,6 +64,13 @@ message as their title and show a working indicator for active turns. Use
 after confirmation. Active threads must be stopped before deletion. Left/Right
 and Home/End navigate the tabs from the keyboard. Mouse wheels and trackpads
 scroll across overflowing tabs.
+Right-click a conversation tab (or press Shift+F10 while it is focused) to
+**Copy conversation**, **Download Markdown**, or **Download JSON**. Exports
+include all retained messages and Activity, even messages hidden behind
+**Load earlier messages**. Attachment names are included; attached file contents
+are not. Exports mark trimmed history and responses still in progress. JSON
+contains the structured transcript, not raw provider events. These actions also
+work on background tabs and on retained conversations while disconnected.
 The composer starts at one line and grows with your message up to six lines.
 
 The header shows the current thread's **model**, **reasoning**, and **Fast**
