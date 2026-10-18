@@ -8,12 +8,16 @@ function endsConstantBinding(source, literal, next) {
         next.type === 'identifier' && !['in', 'instanceof'].includes(next.value);
 }
 
-function literalString(token, constants) {
-    return token?.type === 'string' ? token.value
-        : token?.type === 'identifier' ? constants.get(token.value) : undefined;
+function literalString(source, token, constants) {
+    // Scanner values are lexical, not fully decoded JavaScript strings. Do not
+    // stage escaped values that could mean something different when evaluated.
+    if (token?.type === 'string') {
+        return source.slice(token.start, token.end).includes('\\') ? undefined : token.value;
+    }
+    return token?.type === 'identifier' ? constants.get(token.value) : undefined;
 }
 
-function literalConstraints(tokens, start, constants, allowMap) {
+function literalConstraints(source, tokens, start, constants, allowMap) {
     if (tokens[start]?.type === 'identifier' && tokens[start].value === 'null') return { value: null, end: start + 1 };
     const opener = tokens[start];
     if (opener?.type !== 'punctuation' ||
@@ -27,16 +31,18 @@ function literalConstraints(tokens, start, constants, allowMap) {
             return { value, end: cursor + 1 };
         }
         if (array) {
-            const item = literalString(tokens[cursor++], constants);
+            const item = literalString(source, tokens[cursor++], constants);
             if (item === undefined) return null;
             value.push(item);
         } else {
             const key = tokens[cursor++];
-            if (!['string', 'identifier'].includes(key?.type) || Object.hasOwn(value, key.value) ||
+            const name = key?.type === 'string' ? literalString(source, key, constants)
+                : key?.type === 'identifier' ? key.value : undefined;
+            if (name === undefined || Object.hasOwn(value, name) ||
                 tokens[cursor++]?.value !== ':') return null;
-            const range = literalString(tokens[cursor++], constants);
+            const range = literalString(source, tokens[cursor++], constants);
             if (range === undefined) return null;
-            value[key.value] = range;
+            value[name] = range;
         }
         if (tokens[cursor]?.type !== 'punctuation') return null;
         if (tokens[cursor].value === ',') cursor++;
@@ -56,7 +62,8 @@ export function inspectModuleMetadata(source, { install = false } = {}) {
         if (scopeDepth === 0 && token.value === 'const' && tokens[i + 1]?.type === 'identifier' &&
             tokens[i + 2]?.value === '=' && tokens[i + 3]?.type === 'string' &&
             endsConstantBinding(source, tokens[i + 3], tokens[i + 4])) {
-            constants.set(tokens[i + 1].value, tokens[i + 3].value);
+            const value = literalString(source, tokens[i + 3], constants);
+            if (value !== undefined) constants.set(tokens[i + 1].value, value);
         }
         if (token.type === 'punctuation' && ['{', '[', '('].includes(token.value)) scopeDepth++;
         if (token.type === 'punctuation' && ['}', ']', ')'].includes(token.value)) scopeDepth--;
@@ -70,6 +77,8 @@ export function inspectModuleMetadata(source, { install = false } = {}) {
         for (let j = i + 5; j < tokens.length && depth; j++) {
             const token = tokens[j];
             if (depth === 1 && boundary && !(token.type === 'punctuation' && token.value === '}')) {
+                // Escaped keys can conceal known fields or prototype setters.
+                if (token.type === 'string' && literalString(source, token, constants) === undefined) return {};
                 const next = tokens[j + 1];
                 const plainProperty = ['identifier', 'string'].includes(token.type) &&
                     token.value !== '__proto__' && next?.type === 'punctuation' && next.value === ':';
@@ -84,7 +93,7 @@ export function inspectModuleMetadata(source, { install = false } = {}) {
             if (depth === 1 && boundary && fields.includes(token.value)) {
                 let literal, end = j + 3;
                 if (['dependencies', 'loadAfter'].includes(token.value)) {
-                    const parsed = literalConstraints(tokens, j + 2, constants, token.value === 'dependencies');
+                    const parsed = literalConstraints(source, tokens, j + 2, constants, token.value === 'dependencies');
                     if (!parsed) return {};
                     ({ value: literal, end } = parsed);
                 } else if (token.value === 'dataLifecycle') {
@@ -92,7 +101,7 @@ export function inspectModuleMetadata(source, { install = false } = {}) {
                     if (value?.type !== 'identifier' || !['true', 'false', 'null'].includes(value.value)) return {};
                     literal = value.value === 'true';
                 } else {
-                    literal = literalString(tokens[j + 2], constants);
+                    literal = literalString(source, tokens[j + 2], constants);
                 }
                 if (Object.hasOwn(metadata, token.value) || tokens[j + 1]?.value !== ':' ||
                     literal === undefined || ![',', '}'].includes(tokens[end]?.value)) return {};

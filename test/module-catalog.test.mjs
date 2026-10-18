@@ -69,6 +69,35 @@ test('metadata inspection rejects accessor and method overrides while accepting 
     assert.deepEqual(inspectModuleMetadata(source, { install: true }), { id: 'ext.demo', version: '2.0.0' });
 });
 
+test('staged metadata rejects escaped strings in fields, constraint keys and constant bindings', () => {
+    const fixtures = [
+        ['', String.raw`type:'\x63ore'`],
+        ['', String.raw`type:'\u0063ore'`],
+        ['', String.raw`type:'\u{63}ore'`],
+        ['', String.raw`'t\x79pe':'core'`],
+        ['', String.raw`'i\u0064':'ext.other'`],
+        ['', String.raw`'vers\u0069on':'3.0.0'`],
+        ['', String.raw`'\u005f_proto__':{type:'core'}`],
+        ['', String.raw`dependencies:['ext.\x62ase']`],
+        ['', String.raw`dependencies:{'ext.\u0062ase':'^1.0.0'}`],
+        ['', String.raw`dependencies:{'ext.base':'\x5e1.0.0'}`],
+        ['', String.raw`loadAfter:['ext.\u{62}ase']`],
+        [String.raw`const TYPE='\x63ore';`, 'type:TYPE'],
+        [String.raw`const BASE='ext.\u0062ase';`, 'dependencies:[BASE]'],
+        [String.raw`const RANGE='\x5e1.0.0';`, "dependencies:{'ext.base':RANGE}"]
+    ];
+    for (const [prefix, fields] of fixtures) {
+        assert.deepEqual(inspectModuleMetadata(`${prefix}export const manifest={id:'ext.demo',version:'2.0.0',${fields}};`,
+            { install: true }), {}, fields);
+    }
+    for (const source of [String.raw`export const manifest={id:'ext.\u0064emo',version:'2.0.0'};`,
+        String.raw`const VERSION='2.\x30.0';export const manifest={id:'ext.demo',version:VERSION};`]) {
+        assert.deepEqual(inspectModuleMetadata(source), {});
+    }
+    const ordinary = String.raw`const NOTE='line\nnotes';export const manifest={id:'ext.demo',version:'2.0.0',description:NOTE};`;
+    assert.deepEqual(inspectModuleMetadata(ordinary, { install: true }), { id: 'ext.demo', version: '2.0.0' });
+});
+
 test('recorded update channels exclude unrelated catalogs, including when the recorded source fails', async t => {
     const previousFetch = globalThis.fetch;
     t.after(() => { globalThis.fetch = previousFetch; });

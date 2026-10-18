@@ -403,8 +403,9 @@ remain paused; stopped or boot-disabled modules store the update without
 evaluating it until enabled. Staged updates replace their dependency and load-order
 stamps from the new source before sorting the next boot. If those fields cannot
 be read as literals, load the existing module before updating it. Metadata
-inspection rejects accessor, method, or prototype overrides without replacing
-the previous source. An installation changed during the integrity digest is
+inspection rejects escaped metadata strings and accessor, method, or prototype
+overrides without replacing the previous source. An installation changed during
+the integrity digest is
 rejected before importing update code;
 the live scan changes only after the replacement succeeds. Server add-on files
 still need host provisioning;
