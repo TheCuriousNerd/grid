@@ -973,6 +973,10 @@ test('AI Dev shares one durable capability session across same-profile connectio
         assert.deepEqual(secondReady.payload.threads.map((thread) => thread.threadId), [
             firstThread.value.threadId
         ]);
+        const emptySnapshot = await second.waitFor(message => message.type === 'thread/snapshot'
+            && message.payload.threadId === firstThread.value.threadId);
+        assert.deepEqual(emptySnapshot.payload.events, []);
+        assert.equal(emptySnapshot.payload.historyTruncated, false);
 
         const secondThread = await second.request('thread/start', { mode: 'module' });
         assert.equal(secondThread.ok, true);
@@ -992,6 +996,11 @@ test('AI Dev shares one durable capability session across same-profile connectio
             restored.payload.threads.map((thread) => thread.threadId).sort(),
             [firstThread.value.threadId, secondThread.value.threadId].sort()
         );
+        for (const threadId of [firstThread.value.threadId, secondThread.value.threadId]) {
+            const snapshot = await third.waitFor(message => message.type === 'thread/snapshot'
+                && message.payload.threadId === threadId);
+            assert.deepEqual(snapshot.payload.events, [], 'persisted empty threads receive snapshots after restart');
+        }
 
         const cleared = await third.request('data/clear');
         assert.equal(cleared.ok, true);
