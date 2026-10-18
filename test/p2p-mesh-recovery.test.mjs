@@ -46,9 +46,10 @@ test('LAN discovery reports access failures, recovery, and an empty LAN without 
     const manager = new P2PManager('local', 312);
     manager.udpSocket.close();
     let sendError = { code: 'EHOSTUNREACH' };
+    let boundPort = 31200;
     manager.udpSocket = Object.assign(new EventEmitter(), {
         send(...args) { args.at(-1)(sendError); }, close() {}, bind() {}, setBroadcast() {},
-        address: () => ({ address: '0.0.0.0', port: 31200 })
+        address: () => ({ address: '0.0.0.0', port: boundPort })
     });
     t.after(() => manager.stop());
     manager.discoveryStartedAt = Date.now();
@@ -64,6 +65,14 @@ test('LAN discovery reports access failures, recovery, and an empty LAN without 
     manager.udpSocket.emit('error', { code: 'EADDRINUSE' });
     t.mock.timers.tick(2000);
     assert.equal(manager.getDiscoveryStatus().state, 'error', 'successful sends cannot hide a failed listener');
+    // After a failed explicit bind, send() can implicitly bind an ephemeral
+    // port and emit listening. It can send, but cannot receive LAN beacons.
+    boundPort = 49152;
+    manager.udpSocket.emit('listening');
+    t.mock.timers.tick(2000);
+    assert.equal(manager.getDiscoveryStatus().state, 'error', 'an implicit bind must not clear the discovery failure');
+    assert.equal(manager.getDiscoveryStatus().errorCode, 'EADDRINUSE');
+    boundPort = 31200;
     manager.udpSocket.emit('listening');
     assert.equal(manager.getDiscoveryStatus().state, 'no-peers');
     manager.peers.set('remote', { ws: { readyState: 1, terminate() {} }, address: '192.168.1.50' });

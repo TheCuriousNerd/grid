@@ -236,14 +236,17 @@ export class P2PManager extends EventEmitter {
         });
 
         this.udpSocket.on('listening', () => {
-            this.discoverySocketErrorCode = null;
+            const address = this.udpSocket.address();
+            // send() can implicitly bind an ephemeral port after the explicit
+            // discovery bind fails. Sending works there, receiving beacons does not.
+            if (address.port === BROADCAST_PORT) this.discoverySocketErrorCode = null;
             this.udpSocket.setBroadcast(true);
             try {
                 // Try adding to multicast group for better local discovery if needed, 
                 // but broadcast 255.255.255.255 is usually enough for simple LAN.
             } catch (e) { }
-            const address = this.udpSocket.address();
-            console.log(`[P2P] Discovery listening on ${address.address}:${address.port}`);
+            const label = address.port === BROADCAST_PORT ? 'Discovery' : 'Broadcast socket';
+            console.log(`[P2P] ${label} listening on ${address.address}:${address.port}`);
         });
 
         this.udpSocket.on('error', (err) => {
