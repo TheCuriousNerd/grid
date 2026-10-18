@@ -52,6 +52,23 @@ test('constant metadata supports ASI while rejecting multiline expression contin
     assert.deepEqual(inspectModuleMetadata(`const VERSION = '2.0.0' export const manifest = {id:'ext.demo',version:VERSION};`), {});
 });
 
+test('metadata inspection rejects accessor and method overrides while accepting ordinary get/set keys', () => {
+    for (const property of ["get id(){return 'ext.other'}", 'set id(value){}',
+        "get 'version'(){return '9.0.0'}", "get type(){return 'core'}",
+        "get dependencies(){return ['ext.other']}", 'set loadAfter(value){}',
+        'get dataLifecycle(){return true}', "id(){return 'ext.other'}",
+        "async id(){return 'ext.other'}", "*id(){yield 'ext.other'}",
+        "get ['id'](){return 'ext.other'}", "__proto__:{get type(){return 'core'}}"]) {
+        const source = `export const manifest={id:'ext.demo',version:'2.0.0',${property}};export default {};`;
+        assert.deepEqual(inspectModuleMetadata(source), {});
+        assert.deepEqual(inspectModuleMetadata(source, { install: true }), {});
+    }
+    const source = `const helper='unrelated'; export const manifest={id:'ext.demo',version:'2.0.0',
+        get:'ordinary property',set:'ordinary property',async:'ordinary property',helper};export default {};`;
+    assert.deepEqual(inspectModuleMetadata(source), { id: 'ext.demo', version: '2.0.0' });
+    assert.deepEqual(inspectModuleMetadata(source, { install: true }), { id: 'ext.demo', version: '2.0.0' });
+});
+
 test('recorded update channels exclude unrelated catalogs, including when the recorded source fails', async t => {
     const previousFetch = globalThis.fetch;
     t.after(() => { globalThis.fetch = previousFetch; });
