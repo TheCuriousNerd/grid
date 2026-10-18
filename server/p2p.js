@@ -73,6 +73,9 @@ export class P2PManager extends EventEmitter {
         this._exitHandler = null;
         this._started = false;
         this._stopped = false;
+        this.discoveryStartedAt = null;
+        this.discoverySocketErrorCode = null;
+        this.discoverySendErrorCode = null;
 
         // UDP Socket for Discovery
         try {
@@ -90,6 +93,7 @@ export class P2PManager extends EventEmitter {
         if (this._started) return;
         if (this._stopped) throw new Error('P2P manager has already been stopped');
         this._started = true;
+        this.discoveryStartedAt = Date.now();
         // File-based discovery still works with UDP off; used by local
         // multi-server testing to keep test meshes off the real LAN.
         if (process.env.GRID_P2P_NO_UDP === 'true') {
@@ -232,16 +236,21 @@ export class P2PManager extends EventEmitter {
         });
 
         this.udpSocket.on('listening', () => {
+            const address = this.udpSocket.address();
+            // send() can implicitly bind an ephemeral port after the explicit
+            // discovery bind fails. Sending works there, receiving beacons does not.
+            if (address.port === BROADCAST_PORT) this.discoverySocketErrorCode = null;
             this.udpSocket.setBroadcast(true);
             try {
                 // Try adding to multicast group for better local discovery if needed, 
                 // but broadcast 255.255.255.255 is usually enough for simple LAN.
             } catch (e) { }
-            const address = this.udpSocket.address();
-            console.log(`[P2P] Discovery listening on ${address.address}:${address.port}`);
+            const label = address.port === BROADCAST_PORT ? 'Discovery' : 'Broadcast socket';
+            console.log(`[P2P] ${label} listening on ${address.address}:${address.port}`);
         });
 
         this.udpSocket.on('error', (err) => {
+            this.discoverySocketErrorCode = err?.code || 'UNKNOWN';
             console.error(`[P2P] UDP Socket blocked or error:`, err);
             // If EADDRINUSE, we might need to fallback or just warn
         });
@@ -257,8 +266,27 @@ export class P2PManager extends EventEmitter {
                 timestamp: Date.now()
             });
 
-            this.udpSocket.send(message, 0, message.length, BROADCAST_PORT, '255.255.255.255');
+            this.udpSocket.send(message, 0, message.length, BROADCAST_PORT, '255.255.255.255', (error) => {
+                if (this._stopped) return;
+                this.discoverySendErrorCode = error?.code || null;
+            });
         }, BROADCAST_INTERVAL);
+    }
+
+    getDiscoveryStatus(now = Date.now()) {
+        const disabled = process.env.GRID_P2P_NO_UDP === 'true';
+        const errorCode = this.discoverySocketErrorCode || this.discoverySendErrorCode;
+        const accessFailure = ['EPERM', 'EACCES', 'EHOSTUNREACH', 'ENETUNREACH'].includes(errorCode);
+        const connected = [...this.peers.values()].some(peer => peer.ws.readyState === WebSocket.OPEN);
+        return {
+            platform: process.platform,
+            state: disabled ? 'disabled' : accessFailure ? 'access-failed'
+                : errorCode ? 'error' : connected ? 'connected'
+                    : now - (this.discoveryStartedAt ?? now) >= 15000 ? 'no-peers' : 'searching',
+            errorCode,
+            // Counts only: no peer addresses or identities in diagnostics.
+            discoveredServers: this.knownServers.size
+        };
     }
 
     _startPruning() {
