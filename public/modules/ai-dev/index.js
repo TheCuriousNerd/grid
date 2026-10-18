@@ -974,6 +974,64 @@ export function pendingApprovalEvents(eventMap = new Map()) {
     return pending.sort((a, b) => (a.sequence || 0) - (b.sequence || 0));
 }
 
+function exportTextBlock(text) {
+    // Treat message Markdown/HTML as literal text. Even an unfinished fence or
+    // HTML block must not consume the next speaker heading.
+    let fence = '```';
+    for (const match of String(text).matchAll(/`+/g)) {
+        if (match[0].length >= fence.length) fence = match[0] + '`';
+    }
+    return `${fence}text\n${text}\n${fence}`;
+}
+
+function exportHeading(text) {
+    return String(text).replace(/[\r\n]+/g, ' ').replace(/[\\`*_{}\[\]()#+.!<>|~&-]/g, '\\$&');
+}
+
+// Export the full retained projection, independently of transcript pagination.
+// Deliberately omit raw events, provider payloads, and attachment contents.
+export function conversationExport({ threadId, title, assistantName = 'AI Dev', events = [],
+    historyTruncated = false, inProgress = false }, format = 'markdown') {
+    const transcript = projectTranscriptEvents(events).map(item => {
+        if (item.type === 'message') return {
+            type: item.type, role: item.role, text: item.text,
+            ...(item.attachments?.length ? { attachments: item.attachments.map(file => ({
+                name: file.name, size: file.size, mimeType: file.mimeType
+            })) } : {})
+        };
+        if (item.type === 'activity') return {
+            type: item.type, entries: item.entries.map(entry => ({ label: entry.label, text: entry.text }))
+        };
+        return { type: item.type, text: item.text || eventText(item.event) };
+    });
+    const data = { version: 1, threadId, title, assistantName, historyTruncated, inProgress, transcript };
+    const stem = String(title || 'conversation').normalize('NFKC')
+        .replace(/[\x00-\x1f\x7f<>:"/\\|?*]/g, '-').replace(/\s+/g, ' ')
+        .replace(/^[. ]+|[. ]+$/g, '').slice(0, 80) || 'conversation';
+    if (format === 'json') return {
+        name: `${stem}.json`, mimeType: 'application/json', text: JSON.stringify(data, null, 2) + '\n'
+    };
+    const parts = [`# ${exportHeading(title || 'Conversation')}`];
+    if (historyTruncated) parts.push('Earlier history exceeded the local storage limit. This is the retained conversation.');
+    if (inProgress) parts.push('Snapshot taken while a response was in progress.');
+    for (const item of transcript) {
+        if (item.type === 'message') {
+            parts.push(`## ${exportHeading(item.role === 'user' ? 'You' : assistantName)}`, exportTextBlock(item.text));
+            if (item.attachments?.length) parts.push(exportTextBlock('Attachments: ' + item.attachments.map(file => file.name).join(', ')));
+        } else if (item.type === 'activity') {
+            parts.push('## Activity');
+            for (const entry of item.entries) {
+                parts.push(`### ${exportHeading(entry.label)}`, exportTextBlock(entry.text));
+            }
+        } else {
+            const label = { error: 'Error', approval: 'Approval needed', question: 'Question' }[item.type];
+            parts.push(`## ${exportHeading(label || item.type)}`, exportTextBlock(item.text));
+        }
+    }
+    if (!transcript.length) parts.push('No messages yet.');
+    return { name: `${stem}.md`, mimeType: 'text/markdown;charset=utf-8', text: parts.join('\n\n') + '\n' };
+}
+
 export function parseMessageBlocks(value = '') {
     const lines = String(value).replace(/\r\n?/g, '\n').split('\n');
     const blocks = [];
@@ -3428,6 +3486,56 @@ const aiDev = {
             .replace(/\s+/g, ' ').trim().slice(0, 80);
     },
 
+    _showThreadMenu(view, threadId, x, y) {
+        if (!threadId || !this.threads.has(threadId)) return false;
+        const ui = this.grid.modules.get('core.ui')?.api;
+        if (typeof ui?.showContextMenu !== 'function') return false;
+        const ctx = this.ctx;
+        const available = () => !this.disposed && !view.disposed && this.ctx === ctx
+            && !ctx?.signal?.aborted && this.threads.has(threadId);
+        const run = (format, copy = false) => {
+            if (available()) return this._exportConversation(threadId, format, copy);
+        };
+        const disabled = !this.events.has(threadId);
+        ui.showContextMenu(x, y, [
+            { header: this._threadTitle(threadId) },
+            { label: 'Copy conversation', icon: '⧉', disabled, action: () => void run('markdown', true) },
+            { label: 'Download Markdown', icon: '⇩', disabled, action: () => void run('markdown') },
+            { label: 'Download JSON', icon: '⇩', disabled, action: () => void run('json') }
+        ], { source: 'ai-dev-conversation', threadId });
+        return true;
+    },
+
+    async _exportConversation(threadId, format, copy = false) {
+        const thread = this.threads.get(threadId);
+        if (!thread || !this.events.has(threadId)) return false;
+        const ctx = this.ctx;
+        try {
+            const exported = conversationExport({
+                threadId, title: this._threadTitle(threadId),
+                assistantName: thread.agentName || this._agentDisplayName(),
+                events: this.events.get(threadId),
+                historyTruncated: this.chatHistories?.get(threadId)?.truncated === true,
+                inProgress: !!(thread.activeTurnId || thread.turnStarting)
+            }, format);
+            if (copy) {
+                if (typeof globalThis.navigator?.clipboard?.writeText !== 'function') {
+                    throw new Error('Clipboard access is unavailable. Use Download Markdown instead.');
+                }
+                await globalThis.navigator.clipboard.writeText(exported.text);
+            } else if (!downloadBrowserFile(new File([exported.text], exported.name, { type: exported.mimeType }))) {
+                throw new Error('Could not start the conversation download');
+            }
+            if (!this.disposed && this.ctx === ctx && !ctx?.signal?.aborted) {
+                this._notify(copy ? 'Conversation copied' : `Download started: ${exported.name}`);
+            }
+            return true;
+        } catch (error) {
+            if (!this.disposed && this.ctx === ctx && !ctx?.signal?.aborted) this._notify(error.message);
+            return false;
+        }
+    },
+
     _renderThreadTabs(view, connected) {
         if (!view.threadTabs) return;
         const ids = [...this.threads.keys()].filter(id => !this.threads.get(id)?.parentThreadId);
@@ -3452,6 +3560,12 @@ const aiDev = {
                     this._renderAll();
                 };
                 tab.onkeydown = (event) => {
+                    if (event.key === 'ContextMenu' || (event.shiftKey && event.key === 'F10')) {
+                        event.preventDefault(); event.stopPropagation();
+                        const rect = tab.getBoundingClientRect();
+                        this._showThreadMenu(view, id, rect.left, rect.bottom + 2);
+                        return;
+                    }
                     const tabs = [...view.threadTabNodes.values()].map(item => item.tab);
                     const position = tabs.indexOf(tab);
                     let target;
@@ -3462,6 +3576,11 @@ const aiDev = {
                     if (!target) return;
                     event.preventDefault(); event.stopPropagation();
                     target.click(); target.focus(); target.scrollIntoView?.({ block: 'nearest', inline: 'nearest' });
+                };
+                root.oncontextmenu = (event) => {
+                    if (!id) return;
+                    event.preventDefault(); event.stopPropagation();
+                    this._showThreadMenu(view, id, event.clientX, event.clientY);
                 };
                 remove.onclick = () => void this._closeCurrentThread(id);
                 root.append(tab, remove);
@@ -3475,6 +3594,7 @@ const aiDev = {
             const working = !!(thread?.activeTurnId || thread?.turnStarting);
             node.tab.textContent = `${working ? '● ' : ''}${title}`;
             node.tab.title = title;
+            if (id) node.tab.setAttribute('aria-haspopup', 'menu');
             node.tab.setAttribute('aria-selected', String(selected));
             node.tab.tabIndex = selected ? 0 : -1;
             node.root.style.background = selected ? '#263149' : 'transparent';
