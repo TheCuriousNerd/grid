@@ -683,6 +683,7 @@ export class ObjectTemplateManager {
         const saving = this._saving.then(async () => {
             if (this._currentPublicKey() !== owner || this.grid.modules.get('core.storage')?.api !== storage ||
                 options.isCurrent?.() === false) throw new Error('Prefab save was cancelled because its context changed');
+            if (typeof storage?.saveFile !== 'function') throw new Error('Prefab storage is unavailable');
             options.beforeSnapshot?.();
             if (options.isCurrent?.() === false) throw new Error('Prefab save was cancelled because its context changed');
             // Snapshot when this write reaches the queue, after any cancelled
@@ -701,8 +702,10 @@ export class ObjectTemplateManager {
                 payload.prefabsVersion = PREFAB_DEFINITION_VERSION;
                 payload.prefabs = snapshot;
             }
-            const saved = await storage?.saveFile?.(filename, payload);
-            if (saved === false) throw new Error('The destination rejected the Prefab save');
+            const saved = await storage.saveFile(filename, payload);
+            if (saved == null || saved === false || saved.error || saved.success === false) {
+                throw new Error('The destination rejected the Prefab save');
+            }
         });
         // Keep the queue usable after a rejected capture. Ordinary library
         // edits retain their existing warning-only behavior; capture awaits

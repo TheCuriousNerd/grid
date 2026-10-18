@@ -298,6 +298,40 @@ test('a later queued library edit never persists a cancelled capture', async () 
     assert.deepEqual(calls.saved.at(-1).value.templates.map(item => item.name), ['Keep renamed']);
 });
 
+test('Prefab capture rejects storage failures, removes only its insertion, and permits a later retry', async t => {
+    for (const failure of ['error', 'false', 'unsuccessful', 'empty', 'missing-api', 'missing-method', 'throw']) {
+        await t.test(failure, async () => {
+            const { grid, calls, modules } = managerHarness();
+            const manager = new PrefabManager(grid);
+            await manager.init();
+            manager._captureThumbnail = async () => null;
+            const storage = modules.get('core.storage');
+            const save = storage.api.saveFile;
+            const existing = await manager.createFromEntity(entity(), 'Keep this Prefab');
+            if (failure === 'missing-api') modules.delete('core.storage');
+            else if (failure === 'missing-method') delete storage.api.saveFile;
+            else storage.api.saveFile = async () => {
+                if (failure === 'throw') throw new Error('Backend unavailable');
+                return failure === 'error' ? { error: 'Disk full' }
+                    : failure === 'false' ? false
+                    : failure === 'unsuccessful' ? { success: false } : undefined;
+            };
+            await assert.rejects(manager.createFromEntity(entity(), 'Failed capture'),
+                /storage is unavailable|rejected the Prefab save|Backend unavailable/);
+            assert.deepEqual(manager.list().map(item => item.id), [existing.id]);
+            assert.equal(calls.saved.length, 1);
+            modules.set('core.storage', storage);
+            storage.api.saveFile = async (...args) => { await save(...args); return { success: true }; };
+            const retry = await manager.createFromEntity(entity(), 'Retry');
+            assert.deepEqual(manager.list().map(item => item.id), [retry.id, existing.id]);
+            const reloaded = new PrefabManager(grid);
+            storage.api.readFile = async () => calls.saved.at(-1).value;
+            await reloaded.init();
+            assert.deepEqual(reloaded.list().map(item => item.name).sort(), ['Keep this Prefab', 'Retry']);
+        });
+    }
+});
+
 test('legacy and graph Prefab placement cancel after manifest preparation changes the world', async () => {
     for (const kind of ['legacy', 'graph']) {
         const { grid, calls, modules } = managerHarness();
