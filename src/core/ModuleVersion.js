@@ -69,7 +69,18 @@ export function inspectModuleMetadata(source, { install = false } = {}) {
         let depth = 1, boundary = true;
         for (let j = i + 5; j < tokens.length && depth; j++) {
             const token = tokens[j];
-            if (depth === 1 && boundary && token.type === 'punctuation' && ['.', '['].includes(token.value)) return {};
+            if (depth === 1 && boundary && !(token.type === 'punctuation' && token.value === '}')) {
+                const next = tokens[j + 1];
+                const plainProperty = ['identifier', 'string'].includes(token.type) &&
+                    token.value !== '__proto__' && next?.type === 'punctuation' && next.value === ':';
+                const unrelatedShorthand = token.type === 'identifier' && !fields.includes(token.value) &&
+                    next?.type === 'punctuation' && [',', '}'].includes(next.value);
+                // Accessors and methods can override an earlier inspected
+                // field without spelling that field at a property boundary.
+                // Prototype setters can also hide metadata on inheritance.
+                // Only plain properties and unrelated shorthand are readable.
+                if (!plainProperty && !unrelatedShorthand) return {};
+            }
             if (depth === 1 && boundary && fields.includes(token.value)) {
                 let literal, end = j + 3;
                 if (['dependencies', 'loadAfter'].includes(token.value)) {

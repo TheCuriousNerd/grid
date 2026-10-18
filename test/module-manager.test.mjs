@@ -158,6 +158,36 @@ test('unreadable staged constraints leave the existing install intact until it c
     }
 });
 
+test('stopped and boot-disabled updates reject accessor overrides without discarding the working source', async t => {
+    t.after(() => { delete globalThis.__stagedAccessorEvaluated; });
+    const oldCode = updateCode('1.0.0');
+    const previous = { id: 'ext.updatable', version: '1.0.0', kind: 'code', code: oldCode,
+        integrity: await computeCodeIntegrity(oldCode), updateSource: { url: '/modules/updatable.js' } };
+    const imports = sourceImportHarness(t, oldCode);
+    for (const disabled of [false, true]) {
+        for (const override of ["get id(){globalThis.__stagedAccessorEvaluated=true;return 'ext.other'}",
+            "get version(){return '9.0.0'}", 'get dependencies(){return missingDependency}',
+            'get loadAfter(){return missingOrder}', 'get dataLifecycle(){return true}',
+            "id(){return 'ext.other'}"]) {
+            const { manager, getStored, writes } = managerWithStorage([previous], disabled ? [previous.id] : []);
+            const beforeImports = imports.imports();
+            const code = `export const manifest={id:'ext.updatable',version:'2.0.0',${override}};export default {};`;
+            await assert.rejects(manager.installFromCode(code, { id: previous.id, update: true,
+                integrity: await computeCodeIntegrity(code), expectedInstall: JSON.stringify(previous) }),
+            /matching external module id|non-literal manifest constraints/);
+            assert.deepEqual(getStored(), [previous]);
+            assert.equal(writes.length, 0);
+            assert.equal(manager.has(previous.id), false);
+            assert.deepEqual(manager.getDisabledIds(), disabled ? [previous.id] : []);
+            assert.equal(globalThis.__stagedAccessorEvaluated, undefined);
+            assert.equal(imports.imports(), beforeImports);
+            await manager.enableInstalled(previous.id);
+            assert.equal(manager.getState(previous.id), 'active');
+            assert.equal(manager.manifests.get(previous.id).version, '1.0.0', 'the working source can still be enabled');
+        }
+    }
+});
+
 function sourceImportHarness(t, code) {
     const create = URL.createObjectURL, revoke = URL.revokeObjectURL;
     let imports = 0;
