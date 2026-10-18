@@ -1,5 +1,6 @@
 import * as THREE from 'three';
 import { MODEL_NODE_PATH_MAX_LENGTH } from './ModelGraph.js';
+import { PREFAB_MAX_OBJECTS } from '../inventory/PrefabLinks.js';
 
 /**
  * Turn a model graph into a prefab definition that places the model as ordinary
@@ -19,9 +20,8 @@ import { MODEL_NODE_PATH_MAX_LENGTH } from './ModelGraph.js';
  * node.
  */
 
-// The prefab path enforces this in four separate places; planning refuses
-// early so a user sees a count instead of a placement failure.
-export const MODEL_UNPACK_MAX_OBJECTS = 256;
+// Refuse oversized plans before placement using the same graph budget.
+export const MODEL_UNPACK_MAX_OBJECTS = PREFAB_MAX_OBJECTS;
 
 // The transform-only object type a glTF empty, armature root, or collection
 // becomes. A primitive would allocate a geometry and a material per node.

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { ModuleManager } from '../src/core/ModuleManager.js';
+import { ModuleManager, computeCodeIntegrity } from '../src/core/ModuleManager.js';
 import { selectRuntime, SandboxBroker, sandboxDefinition, executionMode } from '../src/core/ModuleSandbox.js';
 const declaration = '// grid-runtime: {"mode":"sandbox-v1","id":"ext.test","permissions":["ui.text"]}\n';
 test('legacy source and exported runtime claims default to unrestricted for everyone', () => {
@@ -154,6 +154,25 @@ test('explicit source reinstall can select unrestricted without preserving a sta
     manager.reloadModule = async (id, def, manifest) => { manager.modules.set(id, def); manager.manifests.set(id, manifest); return def; };
     assert.equal(await manager.installFromCode('export default {}', { id: 'ext.test', runtime: 'unrestricted' }), unrestricted);
     assert.equal(installed()[0].runtime, undefined);
+});
+
+test('stopped sandbox updates retain their runtime pin and reject a missing declaration before evaluation', async () => {
+    const previous = { id: 'ext.test', kind: 'code', code: declaration +
+        "export const manifest={id:'ext.test',version:'1.0.0'};export default {};",
+        version: '1.0.0', runtime: 'sandbox-v1' };
+    const { manager, installed } = pinnedManager([previous]);
+    const options = { id: 'ext.test', update: true, expectedInstall: JSON.stringify(previous) };
+    const escaped = "globalThis.__sandboxEscaped=true;export const manifest={id:'ext.test',version:'2.0.0'};export default {};";
+    await assert.rejects(manager.installFromCode(escaped, { ...options,
+        integrity: await computeCodeIntegrity(escaped) }), /requires a first-line/);
+    assert.equal(globalThis.__sandboxEscaped, undefined);
+    assert.deepEqual(installed(), [previous]);
+    const updated = declaration + "export const manifest={id:'ext.test',version:'2.0.0'};export default {};";
+    await manager.installFromCode(updated, { ...options,
+        integrity: await computeCodeIntegrity(updated) });
+    assert.equal(installed()[0].runtime, 'sandbox-v1');
+    assert.equal(installed()[0].version, '2.0.0');
+    assert.equal(manager.has('ext.test'), false);
 });
 
 test('live sandbox upgrade stamps the installed runtime using the actual definition, never a legacy manifest claim', () => {

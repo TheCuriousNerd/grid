@@ -768,9 +768,40 @@ export class NetworkPanel {
         if (!count) {
             const empty = document.createElement('div');
             empty.className = 'gn-empty-state';
-            empty.textContent = this.net.discoverable
-                ? 'Scanning for nearby peers…'
-                : 'Turn on Discoverable to appear to nearby peers.';
+            empty.setAttribute('role', 'status');
+            const discovery = this.net.lanDiscovery;
+            const mac = discovery?.platform === 'darwin'
+                || /Mac/.test(globalThis.navigator?.platform || '');
+            const state = discovery?.state || (this.net.connectedAt
+                && Date.now() - this.net.connectedAt >= 15000 ? 'no-peers' : 'searching');
+            empty.textContent = !this.net.discoverable
+                ? 'Turn on Discoverable to appear to nearby peers.'
+                : state === 'disabled' ? 'LAN discovery is disabled on this Grid server.'
+                    : state === 'access-failed' ? 'Grid could not access the local network.'
+                        : state === 'error' ? 'LAN discovery encountered a network error.'
+                            : ['no-peers', 'connected'].includes(state) ? 'No discoverable peers found. Make sure the other Grid client is open, unlocked, and Discoverable.'
+                                : 'Scanning for nearby peers…';
+            if (this.net.discoverable && mac && ['access-failed', 'error', 'no-peers'].includes(state)) {
+                const message = document.createElement('div');
+                message.textContent = empty.textContent;
+                empty.textContent = '';
+                empty.appendChild(message);
+                const help = document.createElement('div');
+                help.textContent = 'If another Grid client is running on your LAN, open System Settings → Privacy & Security → Local Network. Switch Grid Zero off and back on, even if access already shows enabled. Reopen Grid if macOS asks you to.';
+                empty.appendChild(help);
+                const permissions = globalThis.window?.gridDesktop?.systemPermissions;
+                if (permissions?.open) {
+                    const open = document.createElement('button');
+                    open.type = 'button';
+                    open.className = 'gn-action-button';
+                    open.textContent = 'Open Local Network Settings';
+                    open.onclick = async () => {
+                        try { await globalThis.window?.gridDesktop?.systemPermissions?.open('local-network'); }
+                        catch { help.textContent = 'Open System Settings → Privacy & Security → Local Network, then switch Grid Zero off and back on.'; }
+                    };
+                    empty.appendChild(open);
+                }
+            }
             listEl.appendChild(empty);
             return;
         }

@@ -212,7 +212,7 @@ one `model` component, and that stays the default.
 
 Decomposition is an explicit action — **Unpack model into objects** — for three reasons:
 
-1. Placement is hard-capped at **256 objects** in four separate places (prefab capture,
+1. Placement is hard-capped at **4,096 objects** in four separate places (prefab capture,
    normalize, nested expansion, and `spawnEntityGraphFromData`). Real Blender exports
    routinely exceed that. Unpack must therefore be scoped and bounded, not automatic.
 2. Every promoted node becomes a persisted, replicated world object with its own
@@ -239,7 +239,7 @@ These are limits of the approach, not bugs to fix later:
 - **The prefab format discards unknown fields.** `normalizePrefabDefinition` is a
   whitelist, so per-node model provenance has to ride inside node `data` (opaque JSON)
   rather than as a new definition field.
-- **256 objects is a hard ceiling.** It is enforced in four separate places. Unpacking a
+- **4,096 objects is a hard ceiling.** It is enforced in four separate places. Unpacking a
   large scene means unpacking part of it, or limiting depth.
 
 ## Phases

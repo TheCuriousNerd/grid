@@ -687,6 +687,15 @@ export function normalizeWalkCollider(value = {}) {
             z: finiteWalkNumber(
                 input.halfSize?.z, 0.5, WALK_COLLISION_EPSILON, MAX_WALK_COLLIDER_SIZE)
         };
+        if (input.rotation && typeof input.rotation === 'object') {
+            const rotation = new THREE.Quaternion(
+                finiteWalkNumber(input.rotation.x, 0, -1, 1),
+                finiteWalkNumber(input.rotation.y, 0, -1, 1),
+                finiteWalkNumber(input.rotation.z, 0, -1, 1),
+                finiteWalkNumber(input.rotation.w, 1, -1, 1)
+            ).normalize();
+            normalized.rotation = { x: rotation.x, y: rotation.y, z: rotation.z, w: rotation.w };
+        }
     }
     return normalized;
 }
@@ -706,6 +715,7 @@ export function walkColliderPhysicsDescriptor(value, id) {
             ? { type: 'sphere', radius: collider.radius }
             : { type: 'box', halfExtents: { ...collider.halfSize } },
         position: { ...collider.center },
+        ...(collider.rotation ? { rotation: { ...collider.rotation } } : {}),
         enabled: true,
         trigger: false,
         layers: 1,
@@ -721,17 +731,36 @@ export function walkColliderPhysicsDescriptor(value, id) {
     };
 }
 
-function colliderVerticalRange(collider) {
-    if (collider.shape === 'sphere') {
-        return {
-            min: collider.center.y - collider.radius,
-            max: collider.center.y + collider.radius
-        };
+function walkBoxAxes(collider) {
+    const rotation = new THREE.Quaternion().copy(collider.rotation || new THREE.Quaternion());
+    return [new THREE.Vector3(1, 0, 0), new THREE.Vector3(0, 1, 0), new THREE.Vector3(0, 0, 1)]
+        .map((axis) => axis.applyQuaternion(rotation));
+}
+
+// Clip a vertical line against the rotated box's face planes. A horizontal
+// radius expands the planes for head/body clearance without flattening slopes.
+function walkBoxVerticalInterval(collider, x, z, radius = 0) {
+    const axes = walkBoxAxes(collider);
+    const half = [collider.halfSize.x, collider.halfSize.y, collider.halfSize.z];
+    const dx = x - collider.center.x;
+    const dz = z - collider.center.z;
+    let min = -Infinity;
+    let max = Infinity;
+    for (let index = 0; index < 3; index++) {
+        const axis = axes[index];
+        const offset = axis.x * dx + axis.z * dz;
+        const extent = half[index] + radius * Math.hypot(axis.x, axis.z);
+        if (Math.abs(axis.y) < WALK_COLLISION_EPSILON) {
+            if (Math.abs(offset) > extent + WALK_COLLISION_EPSILON) return null;
+            continue;
+        }
+        const a = (-extent - offset) / axis.y;
+        const b = (extent - offset) / axis.y;
+        min = Math.max(min, Math.min(a, b));
+        max = Math.min(max, Math.max(a, b));
+        if (min > max + WALK_COLLISION_EPSILON) return null;
     }
-    return {
-        min: collider.center.y - collider.halfSize.y,
-        max: collider.center.y + collider.halfSize.y
-    };
+    return { min: min + collider.center.y, max: max + collider.center.y };
 }
 
 function colliderSurfaceY(collider, x, z) {
@@ -744,8 +773,7 @@ function colliderSurfaceY(collider, x, z) {
         if (horizontalSq > radiusSq) return null;
         return collider.center.y + Math.sqrt(Math.max(0, radiusSq - horizontalSq));
     }
-    if (Math.abs(dx) > collider.halfSize.x || Math.abs(dz) > collider.halfSize.z) return null;
-    return collider.center.y + collider.halfSize.y;
+    return walkBoxVerticalInterval(collider, x, z)?.max ?? null;
 }
 
 /** Highest supporting surface below maxY; -Infinity means there is no floor. */
@@ -768,9 +796,7 @@ function colliderCeilingY(collider, x, z, radius) {
     const dx = x - collider.center.x;
     const dz = z - collider.center.z;
     if (collider.shape === 'box') {
-        if (Math.abs(dx) > collider.halfSize.x + radius
-            || Math.abs(dz) > collider.halfSize.z + radius) return null;
-        return collider.center.y - collider.halfSize.y;
+        return walkBoxVerticalInterval(collider, x, z, radius)?.min ?? null;
     }
 
     // The walking user is a vertical cylinder. Find the nearest point in the
@@ -813,13 +839,15 @@ export function computeWalkCeilingY(
 
 function colliderBlocksAt(collider, x, z, feetY, headY, radius, stepHeight) {
     if (!collider.solid) return false;
-    const range = colliderVerticalRange(collider);
+    const range = collider.shape === 'box'
+        ? walkBoxVerticalInterval(collider, x, z, radius)
+        : { min: collider.center.y - collider.radius, max: collider.center.y + collider.radius };
+    if (!range) return false;
     if (headY <= range.min + WALK_COLLISION_EPSILON
         || feetY >= range.max - WALK_COLLISION_EPSILON) return false;
 
-    const surface = collider.shape === 'box'
-        ? (collider.walkable ? range.max : null)
-        : colliderSurfaceY(collider, x, z);
+    const surface = colliderSurfaceY(collider, x, z)
+        ?? (collider.shape === 'box' && collider.walkable ? range.max : null);
     if (surface !== null && surface <= feetY + stepHeight + WALK_COLLISION_EPSILON) {
         return false;
     }
@@ -827,8 +855,7 @@ function colliderBlocksAt(collider, x, z, feetY, headY, radius, stepHeight) {
         return Math.hypot(x - collider.center.x, z - collider.center.z)
             < collider.radius + radius - WALK_COLLISION_EPSILON;
     }
-    return Math.abs(x - collider.center.x) < collider.halfSize.x + radius - WALK_COLLISION_EPSILON
-        && Math.abs(z - collider.center.z) < collider.halfSize.z + radius - WALK_COLLISION_EPSILON;
+    return true;
 }
 
 function colliderHorizontalPenetration(collider, x, z, feetY, headY, radius, stepHeight) {
@@ -837,11 +864,21 @@ function colliderHorizontalPenetration(collider, x, z, feetY, headY, radius, ste
         return Math.max(0, collider.radius + radius
             - Math.hypot(x - collider.center.x, z - collider.center.z));
     }
-    const penetrationX = collider.halfSize.x + radius - Math.abs(x - collider.center.x);
-    const penetrationZ = collider.halfSize.z + radius - Math.abs(z - collider.center.z);
-    // Sum both horizontal overlaps so movement toward any exit face reduces
-    // the score, including when the nearest face lies on the other axis.
-    return Math.max(0, penetrationX) + Math.max(0, penetrationZ);
+    const axes = walkBoxAxes(collider);
+    const half = [collider.halfSize.x, collider.halfSize.y, collider.halfSize.z];
+    const dy = (feetY + headY) / 2 - collider.center.y;
+    let penetration = 0;
+    for (let index = 0; index < 3; index++) {
+        const axis = axes[index];
+        const horizontal = Math.hypot(axis.x, axis.z);
+        if (horizontal < WALK_COLLISION_EPSILON) continue;
+        const offset = axis.x * (x - collider.center.x) + axis.y * dy
+            + axis.z * (z - collider.center.z);
+        const extent = half[index] + radius * horizontal
+            + Math.abs(axis.y) * (headY - feetY) / 2;
+        penetration += Math.max(0, extent - Math.abs(offset)) / horizontal;
+    }
+    return penetration;
 }
 
 /**
@@ -908,7 +945,7 @@ export function resolveWalkHorizontalMovement({
     return { x, z, blockedX, blockedZ };
 }
 
-export function resolveWalkRuntimeState(previousState, cameraY) {
+export function resolveWalkRuntimeState(previousState, cameraY, { restoring = false } = {}) {
     const hasPreviousWalkMode = typeof previousState?.walkMode === 'boolean';
     const walkMode = hasPreviousWalkMode ? previousState.walkMode : false;
     let walkVerticalVelocity = Number.isFinite(previousState?.walkVerticalVelocity)
@@ -919,6 +956,11 @@ export function resolveWalkRuntimeState(previousState, cameraY) {
     let walkGrounded = false;
     if (!walkMode) {
         walkVerticalVelocity = 0;
+    } else if (restoring && Number.isFinite(cameraY)) {
+        // A retained runtime pose may be falling beyond the finite grid or
+        // standing on an authored platform below zero. Only initial spawn and
+        // invalid camera recovery use the legacy floor clamp.
+        walkGrounded = previousState?.walkGrounded === true && walkVerticalVelocity === 0;
     } else if (resolvedCameraY < cameraHeight
         || (resolvedCameraY <= cameraHeight && walkVerticalVelocity <= 0)) {
         resolvedCameraY = cameraHeight;
@@ -1780,7 +1822,10 @@ export default {
             };
         const firstPersonExtraHeight = this.cameraMode === 'first'
             ? getFirstPersonCameraHeight(true, this) - AVATAR_DISC_CENTER_HEIGHT : 0;
-        const restoredWalk = resolveWalkRuntimeState(walkStateSource, this.camera.position.y - firstPersonExtraHeight);
+        const restoredWalk = resolveWalkRuntimeState(
+            walkStateSource, this.camera.position.y - firstPersonExtraHeight,
+            { restoring: !!prevCamera }
+        );
         const { hasPreviousWalkMode } = restoredWalk;
         this.walkMode = restoredWalk.walkMode;
         this.walkVerticalVelocity = restoredWalk.walkVerticalVelocity;
@@ -2222,6 +2267,7 @@ export default {
                 thirdPersonHandoffQuaternion:
                     this._thirdPersonHandoffQuaternion?.clone?.() || null,
                 walkMode: this.walkMode === true,
+                walkGrounded: this.walkGrounded === true,
                 preferredWalkMode: this._preferredWalkMode === true,
                 walkVerticalVelocity: Number.isFinite(this.walkVerticalVelocity)
                     ? this.walkVerticalVelocity
@@ -4853,23 +4899,25 @@ export default {
 
         const intersects = this._sortFlatlandIntersections(this.raycaster.intersectObjects(clickableObjects, false));
         if (intersects.length > 0) {
-            // Triggering an object keeps the lock; the cursor only comes
-            // back when a double-click lands on nothing.
-            this.grid.modules.emit('entity:dblclicked', {
+            // Object handlers claim only actual actions. Ordinary geometry,
+            // including locked objects, leaves the mouse-mode gesture available.
+            const interaction = {
                 entityId: intersects[0].object.userData.entityId,
                 object: intersects[0].object,
                 point: intersects[0].point,
                 screenX: this.freeLookActive ? window.innerWidth / 2 : event.clientX,
-                screenY: this.freeLookActive ? window.innerHeight / 2 : event.clientY
-            });
-            return;
+                screenY: this.freeLookActive ? window.innerHeight / 2 : event.clientY,
+                handled: false
+            };
+            this.grid.modules.emit('entity:dblclicked', interaction);
+            if (interaction.handled) return;
         }
 
         // Flatland keeps the pointer available for canvas selection and
         // marquee gestures; empty-space double-click must not enter mouse look.
         if (this.viewMode === 'flatland') return;
 
-        // Double-click on empty space toggles free look (if enabled). On an
+        // An unclaimed double-click toggles free look (if enabled). On an
         // active touch layer the same gesture swaps between driving and
         // interact mode instead: pointer lock is meaningless without a hover
         // pointer, and this is its mobile counterpart.

@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import { PREFAB_MAX_OBJECTS } from '../inventory/PrefabLinks.js';
 import { allowSpaceTeleport } from '../spaces/SpaceTeleportPolicy.js';
 import { PointerTools } from './PointerTools.js';
 import { serializeColor, splitSerializedColor } from '../../../core/color.js';
@@ -2786,11 +2787,18 @@ export class WorldInteractions {
         }
     }
 
-    _onEntityDoubleClick({ entityId, object }) {
-        if (this.moveState || this.dragState || this.rotateState) return;
+    _onEntityDoubleClick(data) {
+        const { entityId, object } = data;
+        if (this.moveState || this.dragState || this.rotateState) {
+            data.handled = true;
+            return;
+        }
         // Double-clicking a media control is two button presses, already
         // handled at mousedown — don't also fire the default interaction.
-        if (object?.userData?.mediaAction) return;
+        if (object?.userData?.mediaAction) {
+            data.handled = true;
+            return;
+        }
 
         const entity = this.grid.modules.get('core.entities')?.api?.get?.(entityId);
         if (!entity || entity.type === 'core:avatar') return;
@@ -2798,6 +2806,7 @@ export class WorldInteractions {
         // double-click before any legacy object/file default, so no-code
         // actions behave consistently without a separate input layer.
         if (this._getInteraction(entity.id)) {
+            data.handled = true;
             this._dispatchObjectInteraction(entity.id, 'double-click');
             return;
         }
@@ -2805,10 +2814,14 @@ export class WorldInteractions {
         // live file instances survive core.files reloads and may retain the old
         // defaults that played media or opened generic files automatically.
         if (entity.type === 'core:file') {
+            if (getFileDoubleClickAction(entity) !== 'none') data.handled = true;
             this._onFileDoubleClick(entity);
             return;
         }
-        entity.onInteract?.({ type: 'dblclick' });
+        if (typeof entity.onInteract === 'function') {
+            data.handled = true;
+            entity.onInteract({ type: 'dblclick' });
+        }
     }
 
     _onFileDoubleClick(entity) {
@@ -2976,8 +2989,8 @@ export class WorldInteractions {
      * object reuse its ID in the replacement graph.
      */
     _validateGraphRecords(records, { ignoreExistingId = null } = {}) {
-        if (!Array.isArray(records) || !records.length || records.length > 256) {
-            throw new Error('Prefab graphs must contain between 1 and 256 objects');
+        if (!Array.isArray(records) || !records.length || records.length > PREFAB_MAX_OBJECTS) {
+            throw new Error(`Prefab graphs must contain between 1 and ${PREFAB_MAX_OBJECTS} objects`);
         }
         const entities = this.grid.modules.get('core.entities');
         const types = new Set(entities?.api?.getTypes?.() || []);
