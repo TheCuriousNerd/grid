@@ -1155,7 +1155,12 @@ scale from its authored base through an optional ordered waypoint path. Each
 waypoint has position, rotation, scale, duration, and easing; an empty path
 retains the compatible single relative/absolute target. It supports
 linear/ease-in/ease-out/ease-in-out timing, looping, ping-pong, autoplay, and
-`play`, `pause`, `reverse`, `reset`, and `finish` actions. Per-frame animation
+`play`, `pause`, `reverse`, `toggle`, `reset`, and `finish` actions. `toggle`
+starts toward the target from the authored base on first use, returns toward
+the base from the target, and reverses smoothly from the current pose while
+moving. This is suitable for native door/window triggers without a custom
+module. Use a Parent / Attachment hierarchy rooted at the hinge to move the
+leaf, handle and trim together. Per-frame animation
 does not create persistence or network churn. Deliberate reset and finish
 actions commit once through the existing transform path; automatic endpoints
 stay local so a relative autoplay animation cannot accumulate its offset after
@@ -1168,7 +1173,7 @@ sends the chainable `transform-animation-complete` component message.
 
 **Synchronize playback** is enabled by default. The layer owner sends sparse
 play state, phase, direction, cycle, and transport revision rather than per-frame
-transforms. Followers predict play, pause, and reverse for presentation and
+transforms. Followers predict play, pause, reverse, and toggle for presentation and
 reconcile to authority samples; reset, finish, and completion action lists remain
 authority-owned. Turning synchronization off keeps the animator local.
 

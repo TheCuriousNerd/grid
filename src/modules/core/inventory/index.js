@@ -205,10 +205,14 @@ export default {
             return this.manager?.canCaptureEntity(entity, opts) ?? false;
         },
 
-        async createPrefab(entityId, name = null) {
+        supportsGuardedPrefabCapture: true,
+        supportsAuthorizedPrefabCapture: true,
+        supportsGuardedPrefabPlacement: true,
+
+        async createPrefab(entityId, name = null, options = {}) {
             const entity = this.grid.modules.get('core.entities')?.api?.get?.(entityId);
             if (!entity) throw new Error('That object is no longer available');
-            return await this.templateManager?.createFromEntity(entity, name);
+            return await this.templateManager?.createFromEntity(entity, name, options);
         },
 
         // Placeable records for a definition built on the fly rather than

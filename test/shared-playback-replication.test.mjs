@@ -386,11 +386,12 @@ test('playback component definitions opt into sparse layer-owner replication', (
     assert.equal(transform.replication.runtime.mode, ReplicationMode.PREDICTED_PRESENTATION);
     assert.equal(transform.replication.runtime.prediction, true);
     assert.deepEqual(Object.keys(transform.replication.commands), [
-        'play', 'pause', 'reverse', 'reset', 'finish'
+        'play', 'pause', 'reverse', 'toggle', 'reset', 'finish'
     ]);
     assert.equal(transform.replication.commands.play.predict, true);
     assert.equal(transform.replication.commands.pause.predict, true);
     assert.equal(transform.replication.commands.reverse.predict, true);
+    assert.equal(transform.replication.commands.toggle.predict, true);
     assert.equal(transform.replication.commands.reset.predict, undefined);
 
     for (const definition of [model, audio, timeline]) {

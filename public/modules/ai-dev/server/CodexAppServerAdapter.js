@@ -43,6 +43,12 @@ function codexAppServerArgs({ platform = process.platform } = {}) {
 
 const MODULE_HANDOFF_INSTRUCTIONS =
     ' Work only in this dedicated Grid coding sandbox. Read AGENTS.md and the relevant existing files first.' +
+    ' For space creation and editing, use built-in Grid objects, components, actions, attachments and Prefabs.' +
+    ' Create an external module only when the user explicitly requests an external module.' +
+    ' A request for a building, interaction, animation or reusable object is not a request for a module.' +
+    ' Start native authoring with grid_component_catalog and references/NATIVE_AUTHORING.md.' +
+    ' If a capability is unavailable through your tools, describe that specific tool limitation;' +
+    ' do not claim Grid lacks the feature or substitute a diagnostic module or a fake light trigger.' +
     ' For module API questions, start with references/API_QUICK_REFERENCE.md; read other references selectively.' +
     ' Keep code self-contained and hot-reload safe.' +
     ' When handing off generated module code, direct the user to Workspace -> Review -> Syntax test' +
@@ -50,9 +56,10 @@ const MODULE_HANDOFF_INSTRUCTIONS =
     ' exact reviewed module. Review and syntax testing do not run the module; Grid runs or persists' +
     ' it only after the user clicks the final action. Never claim that a module is loaded, reloaded,' +
     ' or installed until Grid reports that result after the explicit click. Never invent invisible' +
-    ' controls or direct the user to a DEV window; if the Workspace tab or an action is unavailable,' +
-    ' tell the user this Grid build needs to be updated or restarted.';
+    ' controls or direct the user to a DEV window. For an unavailable action, inspect the reported' +
+    ' prerequisite before recommending an update or restart.';
 const EMBODIED_DEV_INSTRUCTIONS =
+    ' Built-in Grid components and Prefabs are the default for space content; create external modules only when explicitly requested.' +
     ' You can act in the user\'s active Grid space through the grid_* tools. A world avatar is optional;' +
     ' a missing selfEntityId is normal. Do not create a substitute or repeat movement calls when it is absent.' +
     ' Use the grid_* tools naturally' +
@@ -71,6 +78,12 @@ const EMBODIED_DEV_INSTRUCTIONS =
     ' Prefer grid_create_batch for layouts and specify rotation at creation. Use grid_frame_entities' +
     ' and grid_capture_scene to visually verify composition; object visible=true is not proof of framing.' +
     ' Use bounded presentation/component tools for materials, lights, motion and toggle interactions.' +
+    ' Inspect native component schemas and exact configurations before editing. Use revision-checked' +
+    ' grid_edit_components, dryRun before a complex batch, and native triggers for right-click actions.' +
+    ' A switch should target the actual light, not emit light itself. Use a group at the hinge pivot,' +
+    ' Parent / Attachment and Transform Animator for doors, with State Machine when state is needed.' +
+    ' Keep assemblies rooted and their links internal so Prefab copies remap references.' +
+    ' Check returned budgets and leave time for verification; observation remains available after edits run out.' +
     ' For asset-free surfaces use material-surface mode surface-shader and a built-in preset.' +
     ' Marble, contours, energy-grid and plasma accept shaderColorA/B, shaderScale and shaderSpeed;' +
     ' prefer a white tint to keep their palette clear, and shaderSpeed 0 for stationary stone.' +
@@ -95,6 +108,10 @@ const VECTOR_SCHEMA = {
     },
     required: ['x', 'y', 'z']
 };
+const boundedVector = (minimum, maximum) => ({
+    ...VECTOR_SCHEMA,
+    properties: Object.fromEntries(['x', 'y', 'z'].map(key => [key, { type: 'number', minimum, maximum }]))
+});
 
 // These functions are callbacks into the owning Grid renderer. They do not
 // widen Codex's filesystem or network sandbox. The renderer applies the same
@@ -102,9 +119,9 @@ const VECTOR_SCHEMA = {
 const AUTHORING_PRIMITIVE_SCHEMA = {
     type: 'object', additionalProperties: false,
     properties: {
-        primitive: { type: 'string', enum: ['cube', 'sphere', 'pyramid', 'cylinder', 'plane', 'capsule', 'torus'] },
+        primitive: { type: 'string', enum: ['cube', 'sphere', 'pyramid', 'cylinder', 'plane', 'capsule', 'torus', 'group'] },
         name: { type: 'string', maxLength: 120 }, color: { type: 'string', pattern: '^#[0-9a-fA-F]{6}$' },
-        position: VECTOR_SCHEMA, rotation: VECTOR_SCHEMA, scale: VECTOR_SCHEMA,
+        position: boundedVector(-10000, 10000), rotation: boundedVector(-1000, 1000), scale: boundedVector(0.001, 50),
         torusRadius: { type: 'number', minimum: 0.05, maximum: 10 },
         torusTube: { type: 'number', minimum: 0.01, maximum: 5 }
     }, required: ['primitive', 'position']
@@ -114,7 +131,39 @@ const authoringTool = (name, description, properties, required = []) => ({
     inputSchema: { type: 'object', additionalProperties: false, properties, required }
 });
 const AUTHORING_TOOLS = [
-    authoringTool('grid_create_batch', 'Atomically create 1–32 primitives with explicit positions/rotations, colors and optional torus radius/tube dimensions. One undo entry; each object consumes one world-action allowance. Rotation defaults to zero, not camera-facing. Inspect first to avoid duplicates.', {
+    authoringTool('grid_component_catalog', 'Discover the running Grid native component types and authoring capabilities. With type, returns its exact editable properties, defaults and registered actions. Other types are listed as unavailable to these authoring tools, not absent from Grid. No code executes.', {
+        type: { type: 'string', maxLength: 80 }
+    }),
+    authoringTool('grid_inspect_components', 'Read native component configuration, revision, status and unresolved-link diagnostics on one active entityId. Alternatively pass entityIds (1–16) for compact IDs/types and revisions in one call before a batch edit. Other components expose metadata only. Use returned revisions for edits; follow nextCursor for a single object. Never reads scripts or private windows.', {
+        entityId: { type: 'string', minLength: 1, maxLength: 160 },
+        entityIds: { type: 'array', minItems: 1, maxItems: 16, uniqueItems: true, items: { type: 'string', minLength: 1, maxLength: 160 } },
+        after: { type: 'string', maxLength: 160 }, limit: { type: 'integer', minimum: 1, maximum: 16 }
+    }),
+    authoringTool('grid_edit_components', 'Validate or apply 1–16 native object-component edits, with revisions, rollback and one undo entry. Inspect schemas first. Each upsert merges properties into a stable componentId: generate a globally unique UUID for each new component, then reuse its ID for updates. IDs are global, not per-object. Remove/enable target existing IDs. Supply dryRun true to validate the complete graph without changing it. Native links may target editable active objects; external code/assets are not accepted. Inspect the result and exercise the interaction afterward.', {
+        dryRun: { type: 'boolean' },
+        edits: { type: 'array', minItems: 1, maxItems: 16, items: {
+            type: 'object', additionalProperties: false,
+            properties: {
+                entityId: { type: 'string', minLength: 1, maxLength: 160 },
+                expectedRevision: { type: 'string', minLength: 1, maxLength: 160 },
+                operations: { type: 'array', minItems: 1, maxItems: 32, items: {
+                    type: 'object', additionalProperties: false,
+                    properties: {
+                        op: { type: 'string', enum: ['upsert', 'remove', 'enable'] },
+                        componentId: { type: 'string', minLength: 1, maxLength: 160 },
+                        type: { type: 'string', maxLength: 80 },
+                        enabled: { type: 'boolean' }, properties: { type: 'object' }
+                    }, required: ['op', 'componentId']
+                } }
+            }, required: ['entityId', 'expectedRevision', 'operations']
+        } }
+    }, ['edits']),
+    authoringTool('grid_prefabs', 'List, capture or place native Prefabs. Capture an editable assembly root with its attached descendants; internal object/component links remap independently for each placed copy. Returns metadata and placed IDs only. Use only when the user requests reusable content or a test copy; does not create external modules.', {
+        action: { type: 'string', enum: ['list', 'capture', 'place'] },
+        entityId: { type: 'string', maxLength: 160 }, prefabId: { type: 'string', maxLength: 160 },
+        name: { type: 'string', minLength: 1, maxLength: 80 }, position: boundedVector(-10000, 10000)
+    }, ['action']),
+    authoringTool('grid_create_batch', 'Atomically create 1–32 primitives or group roots with explicit positions/rotations, colors and optional torus radius/tube dimensions. Returns each new entityId and componentRevision for direct native edits without separate inspection calls. One undo entry; each object consumes one world-action allowance. Rotation defaults to zero, not camera-facing. Inspect first to avoid duplicates.', {
         objects: { type: 'array', minItems: 1, maxItems: 32, items: AUTHORING_PRIMITIVE_SCHEMA }
     }, ['objects']),
     authoringTool('grid_set_presentation', 'Edit color, opacity, wireframe and simple continuous rotation/bobbing on one active object. Undoable. Rotation speed is degrees per second; use false to stop an axis. Inspect to verify.', {
@@ -220,15 +269,15 @@ const GRID_SPACE_DYNAMIC_TOOLS = [
             properties: {
                 primitive: {
                     type: 'string',
-                    enum: ['cube', 'sphere', 'pyramid', 'cylinder', 'plane', 'capsule', 'torus']
+                    enum: ['cube', 'sphere', 'pyramid', 'cylinder', 'plane', 'capsule', 'torus', 'group']
                 },
-                rotation: VECTOR_SCHEMA,
+                rotation: boundedVector(-1000, 1000),
                 torusRadius: { type: 'number', minimum: 0.05, maximum: 10 },
                 torusTube: { type: 'number', minimum: 0.01, maximum: 5 },
                 name: { type: 'string', maxLength: 120 },
                 color: { type: 'string', pattern: '^#[0-9a-fA-F]{6}$' },
-                position: VECTOR_SCHEMA,
-                scale: VECTOR_SCHEMA
+                position: boundedVector(-10000, 10000),
+                scale: boundedVector(0.001, 50)
             },
             required: ['primitive']
         }
@@ -242,9 +291,9 @@ const GRID_SPACE_DYNAMIC_TOOLS = [
             additionalProperties: false,
             properties: {
                 entityId: { type: 'string', minLength: 1, maxLength: 160 },
-                position: VECTOR_SCHEMA,
-                rotation: VECTOR_SCHEMA,
-                scale: VECTOR_SCHEMA
+                position: boundedVector(-10000, 10000),
+                rotation: boundedVector(-1000, 1000),
+                scale: boundedVector(0.001, 50)
             },
             required: ['entityId'],
             anyOf: [
@@ -282,6 +331,22 @@ const GRID_SPACE_DYNAMIC_TOOLS = [
         }
     }
 ];
+const GRID_TOOLSET_VERSION = 2;
+const READ_ONLY_SPACE_TOOLS = new Set([
+    'grid_observe_space', 'grid_inspect_modules', 'grid_component_catalog',
+    'grid_inspect_components', 'grid_capture_scene'
+]);
+function spaceToolIsReadOnly(tool, args = {}) {
+    return READ_ONLY_SPACE_TOOLS.has(tool) || tool === 'grid_edit_components' && args.dryRun === true ||
+        tool === 'grid_prefabs' && args.action === 'list';
+}
+function spaceToolEditCost(tool, args = {}) {
+    if (spaceToolIsReadOnly(tool, args)) return 0;
+    if (tool === 'grid_create_batch' && Array.isArray(args.objects)) return Math.max(1, args.objects.length);
+    if (tool === 'grid_edit_components' && Array.isArray(args.edits)) return Math.max(1,
+        args.edits.reduce((sum, edit) => sum + (Array.isArray(edit?.operations) ? edit.operations.length : 1), 0));
+    return 1;
+}
 
 function minimalChildEnvironment(source = process.env) {
     const allowed = [
@@ -839,6 +904,9 @@ export {
     AI_DEV_PERMISSION_CONFIG,
     AI_DEV_PERMISSION_PROFILE,
     GRID_SPACE_DYNAMIC_TOOLS,
+    GRID_TOOLSET_VERSION,
+    spaceToolIsReadOnly,
+    spaceToolEditCost,
     boundedText,
     codexAppServerArgs,
     codexBinaryCandidates,

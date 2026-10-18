@@ -1625,8 +1625,15 @@ Direct context/diagnostic tools return bounded sanitized observations. Scene
 screenshots exclude DOM panels, browser guests, and desktop UI and refuse XR.
 World tools use permission-aware `core.ui` actions and revision-checked component
 transactions. Batch authoring caps at 32 primitives with rollback and one undo;
-component edits allow only bounded built-in light/material fields, not arbitrary
-scripts/asset URLs. Observe, edit, frame/capture, and re-inspect IDs to verify.
+native component tools discover live schemas and inspect bounded configuration,
+status and links. Revision-checked edits cover Interaction, Trigger / Actions,
+State Machine, Transform Animator, Parent / Attachment, Timer / Sequence,
+Light and Material / Surface, excluding scripts/asset URLs/custom shaders.
+Native content is the default; create external modules only when explicitly
+requested. Component batches preflight revisions/references, roll back earlier
+commits after a failure, and register one undo entry. Reads/dry runs have a
+separate bounded turn allowance and replies include remaining budgets.
+Observe, edit, frame/capture, and re-inspect IDs to verify.
 Saving creates a named snapshot; export starts a local download, which does not
 prove a file was written or publish/upload the scene. Saved Codex threads keep
 their original tool definitions; after updating the add-on, restart the server
