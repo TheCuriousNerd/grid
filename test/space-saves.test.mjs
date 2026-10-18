@@ -2,6 +2,7 @@ import { BUNDLED_CORE_MODULES } from '../src/core/coreImageDefinitions.js';
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import * as THREE from 'three';
+import aiDev from '../public/modules/ai-dev/index.js';
 
 import { Engine } from '../src/core/Engine.js';
 import {
@@ -361,6 +362,82 @@ function createHarness({
 function storedSave(manager, id) {
     return manager.worldSaves.find((save) => save.id === id) || null;
 }
+
+test('AI Dev capsules and VRMs retain independent placements across layer unload, return, and module reload', async () => {
+    const h = createHarness();
+    h.knownTypes.add('core:capsule');
+    const spaces = h.manager;
+    h.modulesById.set('core.spaces', { api: {
+        getActiveEntityIds: () => spaces.getActiveEntityIds(),
+        commitEntityTransform: (...args) => spaces.commitEntityTransform(...args)
+    } });
+    let spawns = 0;
+    h.modulesById.get('core.ui').api.spawnEntityFromData = async (type, data) => {
+        const entity = await h.entityModule.api.spawn(type, { ...data, id: `dev-${++spawns}` });
+        spaces._onEntitySpawned({ entity });
+        return entity;
+    };
+    h.modulesById.set('core.scene', { camera: {
+        position: new THREE.Vector3(0, 2, 0), getWorldDirection: v => v.set(0, 0, -1)
+    } });
+    const instance = () => Object.assign({}, aiDev, {
+        grid: h.grid, ctx: { signal: new AbortController().signal },
+        embodimentOwner: OWNER_KEY, embodimentId: null, embodimentGeneration: 0,
+        spawnAvatar: true, disposed: false, avatarDisabled: false, busy: false,
+        _renderAll() {}, _notify() {}, _restoreAvatar: async () => {}
+    });
+    let dev = instance();
+    h.grid.engine = { modules: {
+        notifySpaceLeave: space => dev.onSpaceLeave(space),
+        notifySpaceEnter: space => dev.onSpaceEnter(space)
+    } };
+    const previousWindow = globalThis.window;
+    globalThis.window = { THREE };
+    try {
+        await dev.onSpaceEnter();
+        const capsule = dev._ownedEmbodiment();
+        capsule.position.set(12, 3, -8);
+        capsule.rotation.set(0.1, 1.2, -0.2);
+        capsule.scale.set(0.8, 0.9, 0.7);
+        spaces.commitEntityTransform(capsule.id);
+        const capsuleRecord = spaces._serializeEntity(capsule);
+
+        const otherLayer = PERSONAL_LAYER + 1;
+        spaces.layerInfo.set(otherLayer, { id: otherLayer, name: 'Other space', owner: OWNER_KEY, spaceId: 'home' });
+        spaces.persistedState = { version: 1, layers: { [otherLayer]: { spaceId: 'home', entities: [], components: [] } } };
+        await spaces.switchLayer(otherLayer);
+        assert.equal(h.entities.has(capsule.id), false, 'the previous layer runtime was unloaded');
+        assert.deepEqual(spaces._getPersistedLayerSnapshot(PERSONAL_LAYER).entities, [capsuleRecord]);
+
+        const vrm = dev._ownedEmbodiment();
+        vrm.position.set(-4, 1.5, 9);
+        vrm.rotation.set(0, -0.7, 0);
+        vrm.scale.set(0.6, 0.6, 0.6);
+        vrm.data.components.push({
+            id: `ai-dev-avatar-${vrm.id}`, type: 'model', version: 1, enabled: true,
+            properties: { asset: { hash: 'a'.repeat(64), name: 'agent.vrm' } }
+        });
+        dev._setEmbodimentBusy(false);
+        spaces.commitEntityTransform(vrm.id, { components: true });
+        const vrmRecord = spaces._serializeEntity(vrm);
+
+        await spaces.switchLayer(PERSONAL_LAYER);
+        assert.equal(dev.embodimentId, capsule.id);
+        assert.deepEqual(spaces._serializeEntity(dev._ownedEmbodiment()), capsuleRecord);
+        await spaces.switchLayer(otherLayer);
+        assert.equal(dev.embodimentId, vrm.id);
+        assert.deepEqual(spaces._serializeEntity(dev._ownedEmbodiment()), vrmRecord);
+        for (let reload = 0; reload < 2; reload++) {
+            dev = instance();
+            await dev.onSpaceEnter();
+            assert.equal(dev.embodimentId, vrm.id);
+            assert.deepEqual(spaces._serializeEntity(dev._ownedEmbodiment()), vrmRecord);
+        }
+        assert.equal(spawns, 2, 'each layer spawns once and then restores its saved agent');
+    } finally {
+        globalThis.window = previousWindow;
+    }
+});
 
 function replacementPayload(snapshot, {
     revision = Date.now(),

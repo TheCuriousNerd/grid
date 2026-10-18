@@ -97,6 +97,69 @@ test('two users can spawn in a shared visiting layer and never rename, animate, 
     assert.deepEqual(b, before);
 }));
 
+test('agents stay in a shared space when either owner leaves or returns', async () => withThree(async () => {
+    const { client, entities, spawns } = world();
+    const alice = client('alice', 'Aster').instance;
+    const bob = client('bob', 'Beacon').instance;
+    await alice._setSpawnAvatar(true);
+    await bob._setSpawnAvatar(true);
+    const a = entities.get(alice.embodimentId), b = entities.get(bob.embodimentId);
+    a.data.position = { x: 11, y: 3, z: -4 };
+    b.data.position = { x: -7, y: 2, z: 8 };
+    const before = structuredClone([...entities.values()]);
+
+    await alice.onSpaceLeave();
+    alice._setEmbodimentBusy(true);
+    assert.equal(await alice._ensureEmbodiment(), null, 'work cannot respawn an avatar during travel');
+    assert.equal(alice._ownedEmbodiment(), null);
+    assert.equal(bob._ownedEmbodiment(), b);
+    assert.deepEqual([...entities.values()], before);
+
+    await alice.onSpaceEnter();
+    assert.equal(alice.embodimentId, a.id);
+    assert.deepEqual(a.data.position, before[0].data.position);
+    assert.deepEqual(b, before[1]);
+    await bob.onSpaceLeave();
+    await bob.onSpaceEnter();
+    assert.equal(bob.embodimentId, b.id);
+    assert.deepEqual(b.data.position, before[1].data.position);
+    assert.equal(spawns.length, 2, 'returning owners reuse their existing agents');
+}));
+
+test('space leave cancels an in-flight spawn without removing a peer agent', async () => withThree(async () => {
+    let finish;
+    const defer = new Promise(resolve => { finish = resolve; });
+    const { client, entities, spawns } = world();
+    const bob = client('bob', 'Beacon').instance;
+    await bob._setSpawnAvatar(true);
+    const peer = entities.get(bob.embodimentId);
+    const alice = client('alice', 'Aster', { defer }).instance;
+    const enable = alice._setSpawnAvatar(true);
+    const leave = alice.onSpaceLeave();
+    finish();
+    await Promise.all([enable, leave]);
+    assert.deepEqual([...entities.values()], [peer]);
+    assert.equal(alice.embodimentId, null);
+    assert.equal(spawns.length, 2);
+    await alice.onSpaceEnter();
+    assert.ok(alice._ownedEmbodiment());
+    assert.equal(entities.size, 2);
+}));
+
+test('the installation fallback cannot re-enter a space while travel is pending', async () => {
+    const { instance } = world().client('alice', 'Aster');
+    let fallback;
+    instance.ctx.setTimeout = run => { fallback = run; };
+    let enters = 0;
+    const enter = instance.onSpaceEnter.bind(instance);
+    instance.onSpaceEnter = async () => { enters++; await enter(); };
+    await instance.onReady();
+    await instance.onSpaceLeave();
+    fallback();
+    assert.equal(enters, 0);
+    assert.equal(instance.embodimentSpaceChanging, true);
+});
+
 test('world permission denial never falls back to raw spawning', async () => withThree(async () => {
     const { client, entities, spawns } = world();
     const { instance } = client('visitor', 'Visitor bot', { allowed: false });
