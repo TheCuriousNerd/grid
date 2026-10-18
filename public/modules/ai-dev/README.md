@@ -180,7 +180,9 @@ less-frequent controls:
 - **Model** and **Reasoning** choose supported Codex settings.
 - **Safety limits** controls approval wait time, optional turn time, world
   actions per turn, files per turn, and per-file size. Values are profile-local
-  preferences and remain bounded by server hard ceilings.
+  preferences and remain bounded by server hard ceilings. World actions default
+  to 40 per turn and can be set from 1 to 10,000; click **Save limits** to apply
+  the value and retain it across reconnects and module reloads.
 - **Close current thread** deletes that saved AI Dev Codex thread.
 
 Approval requests now open a blocking card over the DEV conversation and also
@@ -363,6 +365,20 @@ The injected `grid_ai_dev_restricted` permission profile exposes only that
 directory as a read/write workspace, plus Codex's minimal runtime files, with
 network access disabled. It does not alter the user's global Codex config. If
 the installed Codex cannot enforce this profile, AI Dev fails closed.
+
+On native Windows, AI Dev passes the process-local `features.prefer_mxc=true`
+setting so current Codex uses MXC when the device and managed policy support it.
+The legacy elevated sandbox requires effective `:root` read access and cannot
+run this restricted-read profile. If thread creation fails while loading
+`AGENTS.md` with that error, use a current Codex CLI on an MXC-compatible host,
+or run both Grid and Codex in WSL/Linux. AI Dev does not add root-wide reads or
+disable sandboxing as a fallback. See the
+[Windows sandbox documentation](https://learn.chatgpt.com/docs/windows/windows-sandbox)
+for device requirements and the MXC compatibility check. This preference does
+not change the user's saved Codex configuration.
+The Codex child environment includes `LOCALAPPDATA`, which MXC requires for
+host sandbox preparation; unrelated environment variables and secrets remain
+excluded by the adapter's allowlist.
 
 Repository mode is available only when `GRID_AI_DEV_REPO` identifies a real
 Grid checkout. Each repository thread requires a fresh profile-signed

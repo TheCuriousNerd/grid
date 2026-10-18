@@ -37,6 +37,54 @@ import aiDev, {
     workspaceFileType,
     workspaceReadBytes
 } from '../index.js';
+import { AgentHost, AI_DEV_LIMIT_RANGES, DEFAULT_AI_DEV_LIMITS } from '../server/index.js';
+
+test('AI Dev saves 4,000 world actions through the server and restores them on reconnect', async () => {
+    const stored = new Map();
+    const session = { limits: { ...DEFAULT_AI_DEV_LIMITS } };
+    const host = Object.create(AgentHost.prototype);
+    const replies = [];
+    const socket = { aiSession: session, readyState: 1, send: raw => replies.push(JSON.parse(raw)) };
+    const instance = Object.assign({}, aiDev, {
+        grid: { storage: {
+            get: (key, fallback) => stored.get(key) ?? fallback,
+            set: (key, value) => stored.set(key, structuredClone(value))
+        } },
+        limits: { ...DEFAULT_AI_DEV_LIMITS }, limitsRevision: 0,
+        threads: new Map(), status: {},
+        _renderAll() {}, _notify() {}, _setDelegationState() {},
+        _resumeDelegationReload() {}, _syncThreadBusy() {},
+        async _request(type, payload) {
+            await host._handleMessage(socket, { type, payload, requestId: 'limits' });
+            const reply = replies.pop();
+            assert.equal(reply.ok, true);
+            return reply.value;
+        }
+    });
+    const view = {
+        approvalTimeout: { value: '180' }, turnTimeout: { value: '20' },
+        maxSpaceActions: { value: '4000' }, maxAttachments: { value: '8' },
+        maxAttachmentSize: { value: '20' }
+    };
+
+    await instance._saveLimits(view);
+    const expected = {
+        approvalTimeoutSeconds: 180, turnTimeoutMinutes: 20,
+        maxSpaceActionsPerTurn: 4000, maxAttachmentsPerTurn: 8, maxAttachmentSizeMb: 20
+    };
+    assert.deepEqual(session.limits, expected);
+    assert.deepEqual(stored.get('limits'), expected);
+
+    // A new server session starts with defaults; the profile preference must win.
+    session.limits = { ...DEFAULT_AI_DEV_LIMITS };
+    await instance._onSocketMessage(JSON.stringify({ type: 'session/ready', payload: {
+        limits: session.limits, limitRanges: AI_DEV_LIMIT_RANGES, threads: []
+    } }));
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(instance.limits, expected);
+    assert.deepEqual(session.limits, expected);
+    assert.deepEqual(stored.get('limits'), expected);
+});
 
 test('AI Dev package declares runtime on-demand server activation', async () => {
     const addon = JSON.parse(await readFile(new URL('../addon.json', import.meta.url), 'utf8'));

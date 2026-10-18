@@ -376,6 +376,41 @@ Run these from the in-game console (backquote):
 | Errors from timers after unload | Callback dereferencing nulled fields | Rule 7 |
 | Behavior stacks up each reload (N log lines, N wrappers) | Irreversible global patch | Rule 8 |
 
+## Updating installed external modules
+
+Cyberdeck → Modules checks for newer versions when first opened and exposes
+**Check for updates** in Installed / Runtime and Browse. It reads the bundled
+modules, configured registries, and saved URL/GitHub sources without importing
+JavaScript. Module versions must be literal strings (or constant string bindings)
+in an exported `manifest`;
+numeric versions and SemVer prereleases are compared in order, while equal
+versions and build-label changes do not count as updates. A missing version,
+unavailable source, or failed registry is reported in the check status.
+Constant bindings may use JavaScript's semicolonless syntax. Saved absolute
+URLs on the current Grid origin are supported alongside root-relative sources;
+URLs on other origins must use HTTPS.
+
+**Update to v…** opens the source review with the installed and available
+versions. Approval installs the exact checked, scanned, integrity-pinned bytes.
+Grid retains the originating registry or repository/ref separately from a
+commit-pinned source URL so the next check can discover later versions. Update
+checks stay within that recorded registry, URL, or repository; another catalog
+with the same module ID cannot replace the update channel, even if its version
+is higher. Pending updates against a changed installation are discarded. A
+failed update restores the previous runtime and install record, preserving
+module data. Paused modules
+remain paused; stopped or boot-disabled modules store the update without
+evaluating it until enabled. Staged updates replace their dependency and load-order
+stamps from the new source before sorting the next boot. If those fields cannot
+be read as literals, load the existing module before updating it. Metadata
+inspection rejects escaped metadata strings and accessor, method, or prototype
+overrides without replacing the previous source. An installation changed during
+the integrity digest is
+rejected before importing update code;
+the live scan changes only after the replacement succeeds. Server add-on files
+still need host provisioning;
+core images and application updates remain under System.
+
 ## Hooks — extending without conflicts
 
 Bus events are notifications; hooks are interception points with

@@ -987,6 +987,69 @@ test('Walk reload state preserves a jump launched at the camera origin', () => {
     assert.equal(belowFloor.walkVerticalVelocity, 0);
 });
 
+test('Walk reload retains below-floor falling and grounded state through two reloads', () => {
+    for (const grounded of [false, true]) {
+        const { scene } = createWalkHarness({ walkMode: true, y: -4 });
+        scene.camera.position.x = 80;
+        scene.walkGrounded = grounded;
+        scene.walkVerticalVelocity = grounded ? 0 : -3;
+        scene.thirdPersonPositionOffset = { x: 0, y: 0, z: 0 };
+        scene._cancelLeftCameraDrag = () => {};
+        scene.walkColliders = new Map(grounded ? [['platform', {
+            center: { x: 80, y: -5 - WALK_CAMERA_HEIGHT, z: 0 },
+            halfSize: { x: 2, y: 1, z: 2 }, walkable: true
+        }]] : []);
+        for (let reload = 0; reload < 2; reload++) {
+            const before = scene.camera.position.clone();
+            const velocity = scene.walkVerticalVelocity;
+            const state = SceneModule.onUnload.call(scene, scene.grid, { reloading: true });
+            const restored = resolveWalkRuntimeState(state, state.camera.position.y, { restoring: true });
+            Object.assign(scene, restored, { walkColliders: state.walkColliders });
+            scene.camera.position.y = restored.cameraY;
+            assert.deepEqual(scene.camera.position, before);
+            assert.equal(scene.walkVerticalVelocity, velocity);
+            assert.equal(scene.walkGrounded, grounded);
+            assert.equal(state.walkGrounded, grounded);
+            scene._updateWalkVertical(0.05);
+            if (grounded) {
+                assert.equal(scene.camera.position.y, before.y);
+            } else {
+                assert.ok(scene.camera.position.y < before.y);
+                assert.ok(scene.walkVerticalVelocity < velocity);
+            }
+        }
+    }
+});
+
+test('Walk reload preserves falling at zero-height crossing and recovers invalid heights', () => {
+    const state = { walkMode: true, walkGrounded: false, walkVerticalVelocity: -3 };
+    const grounded = resolveWalkRuntimeState({ ...state, walkGrounded: true, walkVerticalVelocity: 0 }, WALK_CAMERA_HEIGHT, { restoring: true });
+    assert.equal(grounded.cameraY, WALK_CAMERA_HEIGHT);
+    assert.equal(grounded.walkGrounded, true);
+    const jumping = resolveWalkRuntimeState({ ...state, walkVerticalVelocity: WALK_JUMP_SPEED }, WALK_CAMERA_HEIGHT, { restoring: true });
+    assert.equal(jumping.walkGrounded, false);
+    assert.equal(jumping.walkVerticalVelocity, WALK_JUMP_SPEED);
+    const crossing = resolveWalkRuntimeState(state, WALK_CAMERA_HEIGHT, { restoring: true });
+    assert.equal(crossing.walkGrounded, false);
+    assert.equal(crossing.walkVerticalVelocity, -3);
+    for (const cameraY of [NaN, Infinity, -Infinity, undefined]) {
+        const recovered = resolveWalkRuntimeState(state, cameraY, { restoring: true });
+        assert.equal(recovered.cameraY, WALK_CAMERA_HEIGHT);
+        assert.equal(recovered.walkVerticalVelocity, 0);
+        assert.equal(recovered.walkGrounded, true);
+    }
+    const invalidVelocity = resolveWalkRuntimeState({ ...state, walkVerticalVelocity: NaN }, -4, { restoring: true });
+    assert.equal(invalidVelocity.walkVerticalVelocity, 0);
+    assert.equal(invalidVelocity.cameraY, -4);
+    const fly = resolveWalkRuntimeState({ ...state, walkMode: false }, -4, { restoring: true });
+    assert.equal(fly.cameraY, -4);
+    assert.equal(fly.walkVerticalVelocity, 0);
+    assert.equal(fly.walkGrounded, false);
+    const spawn = resolveWalkRuntimeState({ walkMode: true }, -4);
+    assert.equal(spawn.cameraY, WALK_CAMERA_HEIGHT);
+    assert.equal(spawn.walkGrounded, true);
+});
+
 test('resetMovement clears walk physics, tap state, and recomputes the ground constraint', () => {
     const harness = createWalkHarness({ walkMode: true, y: 4 });
     const { scene } = harness;

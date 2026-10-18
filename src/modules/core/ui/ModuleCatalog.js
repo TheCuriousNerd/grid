@@ -13,6 +13,7 @@ export const MODULE_REGISTRIES_KEY = 'core.ui:module-registries:v1';
 export const BUNDLED_MODULES = Object.freeze([
     { id: 'ext.ai-dev', name: 'AI Dev', icon: 'grid:sparkles', description: 'Private Codex conversation and embodied Grid development', url: '/modules/ai-dev/index.js', server: true },
     { id: 'ext.code-ide', name: 'Code IDE', icon: 'grid:code', description: 'Embedded IDE over a private per-profile workspace', url: '/modules/code-ide/index.js', server: true },
+    { id: 'ext.player-stats', name: 'Player Stats', icon: 'grid:activity', description: 'Player stats, customizable panels, and party sharing with owner/admin controls', url: '/modules/player-stats/index.js' },
     { id: 'ext.hello-grid', name: 'Hello Grid', icon: 'grid:cube', description: 'Example module with a launcher, settings, Help, and world editing', url: '/modules/hello-grid.js' }
 ]);
 
@@ -115,9 +116,11 @@ export function parseModuleCatalog(value, origin) {
         if (entry.path !== undefined && (typeof entry.path !== 'string' || (entry.path && !entry.repository))) throw new Error('Paths require a repository');
         if (entry.path) safePath(entry.path);
         if (entry.integrity !== undefined && (typeof entry.integrity !== 'string' || !/^sha256-[a-f0-9]{64}$/.test(entry.integrity))) throw new Error('Invalid integrity pin');
+        if (entry.version !== undefined && (typeof entry.version !== 'string' || entry.version.length > 128)) throw new Error('Invalid module version');
         return { id, name: entry.name.trim(), description: entry.description || '', icon: moduleCatalogIcon(entry.icon),
             ...(entry.url ? { url: catalogURL(entry.url) } : { repository: catalogURL(entry.repository), path: entry.path || '' }),
-            integrity: entry.integrity || null, origin };
+            integrity: entry.integrity || null, version: entry.version || null, origin,
+            updateSource: { registry: origin } };
     });
 }
 
@@ -146,9 +149,12 @@ async function addonEntry(repo, path, signal) {
 export async function discoverGitHubModules(value, signal) {
     const repo = await pinnedRepository(githubLocation(value), signal);
     if (repo.kind === 'blob' && /\.m?js$/.test(repo.path)) {
-        return [{ name: repo.path.split('/').pop(), url: raw(repo, repo.path), origin: value }];
+        return [{ name: repo.path.split('/').pop(), url: raw(repo, repo.path), origin: value,
+            updateSource: { repository: value, path: repo.path } }];
     }
-    if (repo.kind === 'blob' && repo.path.endsWith('addon.json')) return [await addonEntry(repo, repo.path, signal)];
+    const discoverAddon = async path => ({ ...await addonEntry(repo, path, signal),
+        updateSource: { repository: value, path: path.slice(0, -'addon.json'.length).replace(/\/$/, '') } });
+    if (repo.kind === 'blob' && repo.path.endsWith('addon.json')) return [await discoverAddon(repo.path)];
     const tree = await json(`${repo.base}/git/trees/${repo.sha}?recursive=1`, 2 * 1024 * 1024, signal);
     if (!tree || tree.truncated || !Array.isArray(tree.tree)) throw new Error('Repository tree is incomplete; paste a specific addon.json or module file URL');
     if (tree.tree.some(item => !item || typeof item !== 'object' || typeof item.path !== 'string')) throw new Error('GitHub returned malformed tree entries');
@@ -157,12 +163,13 @@ export async function discoverGitHubModules(value, signal) {
         (item.path === prefix + 'addon.json' || item.path.endsWith('/addon.json'))).map(item => item.path);
     if (paths.length > 20) throw new Error('Too many module manifests; paste a specific folder URL');
     const entries = [];
-    for (const path of paths) entries.push(await addonEntry(repo, path, signal));
+    for (const path of paths) entries.push(await discoverAddon(path));
     // Without an addon manifest, accept only unambiguous conventional root entries.
     if (!entries.length) {
         const roots = tree.tree.filter(item => item.type === 'blob' &&
             ['module.js', 'module.mjs', 'index.js', 'index.mjs'].some(name => item.path === prefix + name));
-        if (roots.length === 1) entries.push({ name: roots[0].path, url: raw(repo, roots[0].path), origin: value });
+        if (roots.length === 1) entries.push({ name: roots[0].path, url: raw(repo, roots[0].path), origin: value,
+            updateSource: { repository: value, path: roots[0].path } });
     }
     if (!entries.length) throw new Error('No addon.json or unambiguous module.js/index.js entry found. Paste a specific JavaScript file URL.');
     return entries;
@@ -178,8 +185,29 @@ export async function resolveCatalogEntry(entry, signal) {
     return { ...found, ...entry, url: found.url, server: found.server };
 }
 
+export function moduleSourceURL(value) {
+    if (typeof value !== 'string' || !value || value.length > 2048) throw new Error('Use a URL of at most 2048 characters');
+    const origin = globalThis.location?.origin || 'http://localhost';
+    const relative = /^\/(?!\/)/.test(value);
+    const url = relative ? new URL(value, origin) : new URL(value);
+    if (relative && url.origin !== origin) throw new Error('Local module URLs must stay on this Grid origin');
+    if (url.origin !== origin) return catalogURL(value);
+    // Both root-relative bundled sources and absolute local URL installs can
+    // use this Grid origin's HTTP transport. Other origins still require HTTPS.
+    if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password) {
+        throw new Error('Use an HTTP(S) module URL without embedded credentials');
+    }
+    url.hash = '';
+    return url.href;
+}
+
 export async function fetchCatalogSource(entry, signal) {
     const resolved = await resolveCatalogEntry(entry, signal);
-    const source = await read(new URL(resolved.url, globalThis.location?.origin || 'http://localhost').href, 1024 * 1024, signal);
+    const source = await read(moduleSourceURL(resolved.url), 1024 * 1024, signal);
     return { ...resolved, source };
+}
+
+export function moduleUpdateSource(entry) {
+    if (entry.updateSource) return entry.updateSource;
+    return entry.repository ? { repository: entry.repository, path: entry.path || '' } : { url: entry.url };
 }

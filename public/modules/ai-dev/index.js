@@ -104,7 +104,7 @@ const DEFAULT_LIMITS = Object.freeze({
 const DEFAULT_LIMIT_RANGES = Object.freeze({
     approvalTimeoutSeconds: { min: 30, max: 600 },
     turnTimeoutMinutes: { min: 0, max: 120 },
-    maxSpaceActionsPerTurn: { min: 1, max: 100 },
+    maxSpaceActionsPerTurn: { min: 1, max: 10000 },
     maxAttachmentsPerTurn: { min: 1, max: 10 },
     maxAttachmentSizeMb: { min: 1, max: 25 }
 });

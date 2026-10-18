@@ -6,6 +6,7 @@ import { cloneComponentInstances } from '../src/modules/core/components/Componen
 import {
     PREFAB_STORE_VERSION,
     PREFAB_DEFINITION_VERSION,
+    PREFAB_MAX_OBJECTS,
     PREFAB_THUMBNAIL_HEIGHT,
     PREFAB_THUMBNAIL_MAX_BYTES,
     PREFAB_THUMBNAIL_WIDTH,
@@ -27,6 +28,7 @@ import {
 } from '../src/modules/core/inventory/ObjectTemplatePane.js';
 import { snapshotPrefabRevision } from '../src/modules/core/inventory/PrefabLinks.js';
 import CoreInventory from '../src/modules/core/inventory/index.js';
+import { WorldInteractions } from '../src/modules/core/ui/WorldInteractions.js';
 import {
     Entity,
     normalizeObjectRotationSpeed
@@ -1709,4 +1711,68 @@ test('Update Preview renders a live instance, or a stand-in of the same type', a
     assert.deepEqual(rendered, [['linked-1']],
         'the Prefab’s own instance outranks a selected stand-in');
     await assert.rejects(manager.captureThumbnail('missing-prefab'), /no longer available/);
+});
+
+
+test('large deep Prefabs capture, reload, expand, and place at the shared object limit', async () => {
+    const harness = managerHarness();
+    const objects = Array.from({ length: PREFAB_MAX_OBJECTS }, (_, index) =>
+        hierarchyEntity(`part-${index}`, `Part ${index}`, {
+            components: index === 0 ? [] : [{
+                id: `attach-${index}`, type: 'parent-attachment', version: 1, enabled: true,
+                properties: { parentObjectId: `part-${index - 1}`, localX: 0.01 }
+            }]
+        }));
+    const live = new Map(objects.map((object) => [object.id, object]));
+    const api = {
+        getTypes: () => ['core:cube'],
+        get: (id) => live.get(id) || null,
+        getAll: () => [...live.values()]
+    };
+    harness.modules.set('core.entities', { api });
+    for (const object of objects) harness.activeIds.add(object.id);
+    const manager = new PrefabManager(harness.grid);
+    await manager.init();
+    manager._captureThumbnail = async () => null;
+    const definition = await manager.createFromEntity(objects[0]);
+    assert.equal(definition.nodes.length, PREFAB_MAX_OBJECTS);
+    assert.equal(definition.nodes.at(-1).parentNodeId, `node-${PREFAB_MAX_OBJECTS - 1}`);
+    assert.equal(manager._attachedSubtree(objects[0]).length, PREFAB_MAX_OBJECTS);
+    const stored = structuredClone(harness.calls.saved.at(-1).value);
+    const loadedHarness = managerHarness(stored);
+    const loaded = new PrefabManager(loadedHarness.grid);
+    await loaded.init();
+    assert.equal(loaded.get(definition.id).nodes.length, PREFAB_MAX_OBJECTS);
+    await loaded.instantiateLinked(definition.id, { x: 1, y: 2, z: 3 });
+    const records = loadedHarness.calls.graphs[0].records;
+    assert.equal(records.length, PREFAB_MAX_OBJECTS);
+    assert.equal(new Set(records.map((record) => record.data.id)).size, PREFAB_MAX_OBJECTS);
+    assert.equal(records.at(-1).data.components[0].properties.parentObjectId,
+        records.at(-2).data.id);
+    WorldInteractions.prototype._validateGraphRecords.call({ grid: loadedHarness.grid }, records);
+
+    const extra = hierarchyEntity('extra', 'Extra', {
+        components: [{ id: 'attach-extra', type: 'parent-attachment', enabled: true,
+            properties: { parentObjectId: objects.at(-1).id } }]
+    });
+    live.set(extra.id, extra);
+    harness.activeIds.add(extra.id);
+    await assert.rejects(manager.createFromEntity(objects[0]),
+        new RegExp(`at most ${PREFAB_MAX_OBJECTS} objects`));
+    assert.equal(harness.calls.saved.length, 1, 'oversized captures never persist a partial graph');
+    assert.throws(() => WorldInteractions.prototype._validateGraphRecords.call(
+        { grid: loadedHarness.grid }, [...records, records[0]]
+    ), new RegExp(`between 1 and ${PREFAB_MAX_OBJECTS}`));
+
+    const oversized = structuredClone(definition);
+    oversized.nodes.push({ ...structuredClone(definition.nodes.at(-1)), id: 'extra-node' });
+    assert.equal(normalizePrefabDefinition(oversized), null);
+    const parent = prefabDefinition('large-parent', 'Parent', {
+        nestedPrefabs: [{ id: 'large-mount', definitionId: definition.id,
+            definitionRevision: 1, mountNodeId: 'root' }]
+    });
+    loaded.templates.push(parent);
+    await assert.rejects(loaded.instantiate(parent.id),
+        new RegExp(`exceeds ${PREFAB_MAX_OBJECTS} objects`));
+    assert.equal(loadedHarness.calls.graphs.length, 1, 'expansion fails before spawning');
 });

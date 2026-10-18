@@ -2,6 +2,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import * as THREE from 'three';
 
+import { SpatialQueryService } from '../src/modules/core/physics/SpatialQueryService.js';
+
 import sceneModule, {
     DEFAULT_WALK_EYE_HEIGHT,
     computeWalkCeilingY,
@@ -309,8 +311,10 @@ test('collider runtime follows transforms and keeps optional visualization non-p
     const computed = computeObjectWalkCollider(object, component);
     assert.equal(computed.objectId, 'platform');
     assert.ok(Math.abs(computed.center.y - 2.5) < 1e-9);
-    assert.ok(computed.halfSize.x > 5.9 && computed.halfSize.x < 6.1);
-    assert.ok(computed.halfSize.z > 1.9 && computed.halfSize.z < 2.1);
+    assert.ok(Math.abs(computed.halfSize.x - 2) < 1e-9);
+    assert.ok(Math.abs(computed.halfSize.z - 6) < 1e-9);
+
+    assert.ok(new THREE.Quaternion().copy(computed.rotation).angleTo(object.mesh.quaternion) < 1e-7);
 
     const colliders = new Map();
     const sceneApi = {
@@ -345,7 +349,7 @@ test('collider runtime follows transforms and keeps optional visualization non-p
     assert.equal(gizmo.userData.walkColliderShape, 'box');
     assert.ok(gizmo.getWorldPosition(new THREE.Vector3()).distanceTo(
         new THREE.Vector3(computed.center.x, computed.center.y, computed.center.z)
-    ) < 1e-9, 'the helper follows the actual conservative world-space collider');
+    ) < 1e-9, 'the helper follows the actual world-space collider');
     assert.ok(gizmo.getWorldScale(new THREE.Vector3()).distanceTo(
         new THREE.Vector3(1, 1, 1)
     ) < 1e-9, 'the helper dimensions stay in world units under host scaling');
@@ -353,6 +357,9 @@ test('collider runtime follows transforms and keeps optional visualization non-p
         gizmo.children.map((child) => child.userData.walkColliderGizmoRole),
         ['solid-bounds', 'walkable-surface']
     );
+    assert.ok(gizmo.getWorldQuaternion(new THREE.Quaternion()).angleTo(
+        new THREE.Quaternion().copy(computed.rotation)
+    ) < 1e-7, 'the helper retains collider rotation under host scaling');
     const solidPositions = gizmo.children[0].geometry.attributes.position.array;
     const maxSolidX = Math.max(...solidPositions.map((value, index) =>
         index % 3 === 0 ? Math.abs(value) : 0));
@@ -394,4 +401,74 @@ test('collider runtime follows transforms and keeps optional visualization non-p
     assert.equal(sphereGeometryDisposals, 1);
     runtime.destroy();
     assert.equal(colliders.size, 0);
+});
+
+
+test('rotated slabs use sloped surfaces and reject the empty corners of their enclosing bounds', () => {
+    const mesh = new THREE.Object3D();
+    mesh.position.y = 3;
+    mesh.rotation.z = Math.PI / 6;
+    const collider = computeObjectWalkCollider({ id: 'ramp', mesh }, {
+        properties: { sizeX: 6, sizeY: 0.2, sizeZ: 2 }
+    });
+    const slope = Math.tan(Math.PI / 6);
+    const thickness = 0.1 / Math.cos(Math.PI / 6);
+    for (const x of [-1, 0, 1]) {
+        assert.ok(Math.abs(computeWalkGroundY([collider], x, 0)
+            - (3 + x * slope + thickness)) < 1e-9);
+        assert.ok(Math.abs(computeWalkCeilingY([collider], x, 0, 0, 6, 0.01)
+            - (3 + x * slope - thickness - 0.01 * slope)) < 1e-9);
+    }
+    assert.equal(computeWalkGroundY([collider], 3, 0), 0,
+        'there is no floating support beyond the tilted slab');
+    const belowHighEnd = resolveWalkHorizontalMovement({
+        previous: { x: 1.5, z: -2 }, desired: { x: 1.5, z: 2 }, feetY: 0
+    }, [collider]);
+    assert.equal(belowHighEnd.blockedZ, false, 'the empty space below a ramp stays traversable');
+
+    const service = new SpatialQueryService();
+    service.registerProxy('test', walkColliderPhysicsDescriptor(collider, 'ramp'));
+    const [hit] = service.raycast({ origin: { x: 1, y: 6, z: 0 }, direction: { x: 0, y: -1, z: 0 } });
+    assert.ok(Math.abs(hit.point.y - computeWalkGroundY([collider], 1, 0)) < 1e-9,
+        'shared physics and fallback walking agree on the rotated surface');
+    assert.ok(Math.abs(hit.normal.x + 0.5) < 1e-9);
+    assert.equal(service.overlapSphere({ center: { x: -2, y: 4, z: 0 }, radius: 0.1 }).length, 0);
+});
+
+test('yaw rotation preserves thin walls without blocking their enclosing empty corners', () => {
+    const mesh = new THREE.Object3D();
+    mesh.position.y = 1;
+    mesh.rotation.y = Math.PI / 4;
+    const collider = computeObjectWalkCollider({ mesh }, {
+        properties: { sizeX: 0.2, sizeY: 2, sizeZ: 8, walkable: false }
+    });
+    assert.equal(resolveWalkHorizontalMovement({
+        previous: { x: -2, z: 0 }, desired: { x: 2, z: 0 }, feetY: 0
+    }, [collider]).blockedX, true);
+    const around = resolveWalkHorizontalMovement({
+        previous: { x: 2, z: -3 }, desired: { x: 2, z: -1 }, feetY: 0
+    }, [collider]);
+    assert.equal(around.blockedZ, false);
+    assert.equal(around.z, -1);
+});
+
+test('colliders include parent rotation, reflected scale, and rotated local offsets', () => {
+    const parent = new THREE.Object3D();
+    parent.rotation.y = 0.7;
+    parent.position.set(4, 5, 6);
+    const mesh = new THREE.Object3D();
+    mesh.rotation.z = 0.4;
+    mesh.scale.set(-2, 3, 4);
+    parent.add(mesh);
+    const component = { properties: { sizeX: 2, sizeY: 4, sizeZ: 6, offsetX: 1, offsetY: 2 } };
+    const collider = computeObjectWalkCollider({ mesh }, component);
+    const expectedCenter = new THREE.Vector3(1, 2, 0).applyMatrix4(mesh.matrixWorld);
+    assert.ok(new THREE.Vector3().copy(collider.center).distanceTo(expectedCenter) < 1e-9);
+    assert.ok(new THREE.Vector3().copy(collider.halfSize).distanceTo(new THREE.Vector3(2, 6, 12)) < 1e-9);
+    assert.ok(new THREE.Quaternion().copy(collider.rotation)
+        .angleTo(mesh.getWorldQuaternion(new THREE.Quaternion())) < 1e-7);
+    const fallback = computeObjectWalkCollider({
+        position: mesh.position, rotation: mesh.rotation, scale: mesh.scale
+    }, component);
+    assert.ok(new THREE.Quaternion().copy(fallback.rotation).angleTo(mesh.quaternion) < 1e-7);
 });

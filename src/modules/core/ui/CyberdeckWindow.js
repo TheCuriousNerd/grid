@@ -3,7 +3,8 @@ import { importVrmAvatarFile } from './AvatarImport.js';
 import { renderAvatarModelSettings } from './AvatarModelSettings.js';
 import { DiscPreview3D } from './DiscPreview3D.js';
 import { ModuleHubView } from './ModuleHubView.js';
-import { fetchCatalogSource } from './ModuleCatalog.js';
+import { fetchCatalogSource, moduleUpdateSource } from './ModuleCatalog.js';
+import { inspectModuleMetadata } from '../../../core/ModuleVersion.js';
 import { normalizeAvatarNameLabel } from '../../../../shared/avatar-name-label.js';
 import { ModuleEntity } from './ModuleEntity.js';
 import {
@@ -762,7 +763,8 @@ export class CyberdeckWindow {
         this.grid = grid;
         this._confirmationLifetime = new AbortController();
         this.windowManager = windowManager;
-        this._moduleHub = new ModuleHubView(grid, (entry, signal) => this._reviewCatalogModule(entry, signal));
+        this._moduleHub = new ModuleHubView(grid, (entry, signal, update) => this._reviewCatalogModule(entry, signal, update));
+        this._moduleHub.listeners.add(() => this._refreshAll());
         this._moduleErrors = new Map(); // moduleId -> last error message
         // Live module-row drag (dataTransfer is unreadable during dragover,
         // so validity checks ride instance state instead).
@@ -3112,7 +3114,7 @@ export class CyberdeckWindow {
         for (const entry of installed) {
             if (loadedIds.has(entry.id)) continue;
             rows.push({
-                id: entry.id, state: null, manifest: null,
+                id: entry.id, state: null, manifest: entry.version ? { version: entry.version } : null,
                 isCore: false, ...describeInstalled(entry), installed: true,
                 orderIndex: orderIndex.get(entry.id),
                 disabledPersistent: disabledIds.has(entry.id)
@@ -3121,14 +3123,17 @@ export class CyberdeckWindow {
         return rows;
     }
 
-    async _reviewCatalogModule(entry, signal) {
+    async _reviewCatalogModule(entry, signal, update = null) {
         if (this._moduleImportBusy || this._moduleReview) {
             throw new Error('Finish or cancel the current module review first');
         }
         this._moduleImportBusy = true;
         try {
-            const resolved = await fetchCatalogSource(entry, signal);
-            const id = resolved.id || extractExternalManifestId(resolved.source);
+            if (update && this._moduleHub.updateFor(entry.id) !== update) {
+                throw new Error('Module update changed; check for updates again');
+            }
+            const resolved = update?.resolved || await fetchCatalogSource(entry, signal);
+            const id = resolved.id || inspectModuleMetadata(resolved.source).id || extractExternalManifestId(resolved.source);
             const integrity = await computeCodeIntegrity(resolved.source);
             if (resolved.integrity && resolved.integrity !== integrity) {
                 throw new Error('Module source does not match the catalog integrity pin');
@@ -3142,6 +3147,11 @@ export class CyberdeckWindow {
                 name: `${id}.grid-module.json`, size: sourceBytes(text), text: async () => text
             }] });
             candidate.origin = resolved.url;
+            candidate.updateSource = update?.updateSource || moduleUpdateSource(entry);
+            candidate.update = update ? {
+                version: update.version, currentVersion: update.currentVersion,
+                expectedInstall: update.expectedInstall
+            } : null;
             candidate.note = [candidate.note, resolved.server
                 ? 'Only the client entry is installed. Server add-on files must already be available on this Grid host.'
                 : null].filter(Boolean).join(' ');
@@ -3569,7 +3579,7 @@ export class CyberdeckWindow {
         const heading = document.createElement('div');
         heading.className = 'cyb-mod-review-heading';
         heading.textContent = installable
-            ? 'Review module before install'
+            ? candidate.update ? 'Review module update' : 'Review module before install'
             : 'Installed source scan';
 
         const metadata = document.createElement('dl');
@@ -3582,6 +3592,7 @@ export class CyberdeckWindow {
             metadata.append(term, detail);
         };
         addMetadata('External id', candidate.moduleId);
+        if (candidate.update) addMetadata('Version', `v${candidate.update.currentVersion} → v${candidate.update.version}`);
         addMetadata('Source', candidate.origin);
         addMetadata('SHA-256', candidate.integrity);
 
@@ -3605,7 +3616,7 @@ export class CyberdeckWindow {
         review.appendChild(this._buildModuleScanSection(candidate.scan, {
             jumpToLine: sourcePreview.jumpToLine,
             reviewAction: installable
-                ? 'installing'
+                ? candidate.update ? 'updating' : 'installing'
                 : 'reloading or enabling the module'
         }));
         review.appendChild(sourcePreview.viewer);
@@ -3636,7 +3647,9 @@ export class CyberdeckWindow {
         const install = document.createElement('button');
         install.type = 'button';
         install.className = 'cyb-btn cyb-mod-review-install';
-        install.textContent = `Install ${candidate.moduleId}`;
+        install.textContent = candidate.update
+            ? `Update ${candidate.moduleId} to v${candidate.update.version}`
+            : `Install ${candidate.moduleId}`;
         install.title = 'Evaluate and persist the exact reviewed source';
         install.onclick = async () => {
             if (this._moduleImportBusy || this._moduleReview !== candidate) return;
@@ -3649,21 +3662,28 @@ export class CyberdeckWindow {
                     throw new Error('Reviewed module bytes changed before installation');
                 }
                 const artifact = await this._storeImportedModuleArtifact(candidate);
+                if (this._destroyed || this._moduleReview !== candidate) {
+                    throw new Error('Module review was closed before installation');
+                }
                 const module = await this.grid.modules.installFromCode(
                     candidate.source,
                     {
                         id: candidate.moduleId,
                         integrity: candidate.integrity,
-                        artifact
+                        artifact,
+                        ...(candidate.updateSource ? { updateSource: candidate.updateSource } : {}),
+                        ...(candidate.update ? { update: true, expectedInstall: candidate.update.expectedInstall } : {})
                     }
                 );
                 if (module === null) {
                     throw new Error('Module load was vetoed');
                 }
-                this._notify(`${candidate.moduleId} installed from reviewed source`, 3500);
+                this._notify(candidate.update
+                    ? `${candidate.moduleId} updated to v${candidate.update.version}`
+                    : `${candidate.moduleId} installed from reviewed source`, 3500);
                 close();
             } catch (error) {
-                this._notify(`Install failed: ${error.message}`, 5000);
+                this._notify(`${candidate.update ? 'Update' : 'Install'} failed: ${error.message}`, 5000);
             } finally {
                 this._moduleImportBusy = false;
                 install.disabled = false;
@@ -3692,7 +3712,7 @@ export class CyberdeckWindow {
         const viewportWidth = globalThis.window?.innerWidth || 1024;
         const viewportHeight = globalThis.window?.innerHeight || 768;
         win = this.windowManager.create({
-            title: `Review module — ${candidate.moduleId}`,
+            title: `Review module${candidate.update ? ' update' : ''} — ${candidate.moduleId}`,
             content: prompt.review,
             width: Math.min(700, Math.max(360, viewportWidth - 48)),
             height: Math.min(620, Math.max(420, viewportHeight - 96)),
@@ -3781,6 +3801,7 @@ export class CyberdeckWindow {
         this._renderModuleImportControls(pane);
 
         const rows = this._moduleRows();
+        if (root?._cyb && this._moduleHub && !this._moduleHub.updatesChecked) void this._moduleHub.checkUpdates();
         const helpPagesByOwner = this._helpPagesByOwner();
         const actionsByOwner = this._moduleActionsByOwner();
         const violations = this.grid.modules.checkInstalledOrder?.() || [];
@@ -3826,8 +3847,21 @@ export class CyberdeckWindow {
             }
         });
 
-        toolbar.append(filterInput, sortBtn, safeBtn);
+        const updateBtn = document.createElement('button');
+        updateBtn.type = 'button';
+        updateBtn.className = 'cyb-btn cyb-mod-check-updates';
+        appendIconLabel(updateBtn, 'refresh', this._moduleHub?.checkingUpdates ? 'Checking…' : 'Check for updates', { size: 16 });
+        updateBtn.disabled = !!this._moduleHub?.checkingUpdates;
+        updateBtn.onclick = () => void this._moduleHub?.checkUpdates({ refresh: true });
+        toolbar.append(filterInput, updateBtn, sortBtn, safeBtn);
         pane.appendChild(toolbar);
+        if (this._moduleHub?.updateMessage) {
+            const status = document.createElement('p');
+            status.className = 'cyb-mod-hint cyb-mod-update-status';
+            status.setAttribute('role', 'status');
+            status.textContent = this._moduleHub.updateMessage;
+            pane.appendChild(status);
+        }
 
         if (violations.length) {
             const warnbar = document.createElement('div');
@@ -4493,11 +4527,26 @@ export class CyberdeckWindow {
 
         const actions = document.createElement('div');
         actions.className = 'cyb-mod-actions';
+        const update = row.installed && this._moduleHub?.updateFor(row.id);
+        const reviewUpdate = async () => {
+            try { await this._moduleHub.reviewUpdate(row.id); }
+            catch (error) { this._notify(`Update review failed: ${error.message}`, 5000); }
+        };
+        if (update) {
+            const button = document.createElement('button');
+            button.type = 'button';
+            button.className = 'cyb-btn cyb-mod-update';
+            button.textContent = `Update to v${update.version}`;
+            button.title = `Review update from ${update.resolved.url}`;
+            button.onclick = () => void reviewUpdate();
+            actions.appendChild(button);
+        }
 
         // Both entry points use this one inventory of actions. Keep runtime
         // and persistence operations here so the compact row loses nothing.
         const items = [];
         const add = (label, icon, action) => items.push({ label, icon, action });
+        if (update) add(`Review update to v${update.version}`, 'grid:refresh', () => void reviewUpdate());
         const section = () => {
             if (items.length && !items.at(-1).separator) items.push({ separator: true });
         };

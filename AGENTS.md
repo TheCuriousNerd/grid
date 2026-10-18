@@ -809,7 +809,7 @@ nested, and variant Prefabs:
 - Nested mounts and variants retain layered definition/revision/base/mount-path
   provenance instead of flattening it into storage. Expansion rejects cycles,
   missing revisions, invalid mounts, more than 8 nested levels, or more than
-  256 expanded objects. A definition keeps the latest 20 source revisions.
+  4,096 expanded objects. A definition keeps the latest 20 source revisions.
 - Blob GC retention recursively includes every node, retained revision, nested
   dependency, and variant override. A `files:gc-keep` contributor must veto GC
   with `null` if its library is not ready to provide a complete keep set.

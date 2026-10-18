@@ -22,7 +22,8 @@ import {
     CodexAppServerAdapter,
     GRID_SPACE_DYNAMIC_TOOLS,
     codexAppServerArgs,
-    codexBinaryCandidates
+    codexBinaryCandidates,
+    minimalChildEnvironment
 } from '../server/CodexAppServerAdapter.js';
 import { startServer } from '../../../../server/server.js';
 
@@ -209,14 +210,22 @@ test('Codex adapter uses a process-local restricted-read permission profile', as
         AI_DEV_DEFAULT_PERMISSION_CONFIG,
         `default_permissions="${AI_DEV_PERMISSION_PROFILE}"`
     );
-    assert.deepEqual(codexAppServerArgs(), [
+    const commonArgs = [
         '-c', AI_DEV_PERMISSION_CONFIG,
         '-c', AI_DEV_DEFAULT_PERMISSION_CONFIG,
         '-c', 'features.multi_agent=true',
         '-c', 'agents.max_threads=6',
         '-c', 'mcp_servers.grid-dev={command="node",enabled=false}',
         'app-server', '--stdio'
-    ]);
+    ];
+    for (const platform of ['linux', 'darwin']) {
+        assert.deepEqual(codexAppServerArgs({ platform }), commonArgs);
+    }
+    const windowsArgs = [...commonArgs];
+    windowsArgs.splice(4, 0, '-c', 'features.prefer_mxc=true');
+    assert.deepEqual(codexAppServerArgs({ platform: 'win32' }), windowsArgs);
+    assert.deepEqual(codexAppServerArgs(), process.platform === 'win32' ? windowsArgs : commonArgs);
+    assert.doesNotMatch(AI_DEV_PERMISSION_CONFIG, /":root"/);
 
     const adapter = new CodexAppServerAdapter();
     adapter.permissionProfileId = AI_DEV_PERMISSION_PROFILE;
@@ -321,6 +330,48 @@ test('Codex adapter uses a process-local restricted-read permission profile', as
     assert.ok(requests.some((entry) => entry.method === 'thread/unsubscribe'));
 });
 
+test('Codex child environment preserves the Unicode MXC host path without inheriting secrets', () => {
+    const localAppData = 'C:\\Users\\Renée\\AppData\\Local';
+    const env = minimalChildEnvironment({
+        LOCALAPPDATA: localAppData,
+        USERPROFILE: 'C:\\Users\\Renée',
+        PATH: 'C:\\Windows\\System32',
+        OPENAI_API_KEY: 'must-not-inherit',
+        GITHUB_TOKEN: 'must-not-inherit',
+        UNRELATED_APP_SETTING: 'must-not-inherit'
+    });
+    assert.deepEqual(env, {
+        PATH: 'C:\\Windows\\System32',
+        USERPROFILE: 'C:\\Users\\Renée',
+        LOCALAPPDATA: localAppData,
+        NO_COLOR: '1',
+        GRID_AI_DEV_CHILD: '1'
+    });
+    assert.equal(minimalChildEnvironment({ LOCALAPPDATA: '' }).LOCALAPPDATA, undefined);
+});
+
+test('Codex adapter explains incompatible Windows sandboxes without granting root reads', async () => {
+    const adapter = new CodexAppServerAdapter();
+    const failure = new Promise((resolve) => {
+        adapter.pending.set('windows-error', {
+            timer: null,
+            reject: resolve
+        });
+    });
+    const original = 'error creating thread: failed to load AGENTS.md instructions for environment local: ' +
+        'fs sandbox helper failed with status exit code: 1: windows sandbox failed: ' +
+        'elevated Windows sandbox requires effective :root read access';
+    adapter._onMessage({ id: 'windows-error', error: { message: original, code: -32603, data: { test: true } } });
+    const error = await failure;
+    assert.match(error.message, /MXC-compatible Windows/);
+    assert.match(error.message, /WSL\/Linux/);
+    assert.ok(error.message.endsWith(original));
+    assert.equal(error.code, -32603);
+    assert.deepEqual(error.data, { test: true });
+    assert.equal(adapter.pending.size, 0);
+    assert.equal(adapter.permissionProfileId, null);
+});
+
 test('packaged Electron syntax checks run the child executable in Node mode', () => {
     const electronEnv = moduleSyntaxEnvironment(
         { HOME: '/tmp/grid-test-home', PATH: '/usr/bin' },
@@ -351,6 +402,9 @@ test('AI Dev limits are adjustable only inside server hard ceilings', () => {
         maxAttachmentSizeMb: 12
     });
     assert.deepEqual(normalizeAiDevLimits({}), DEFAULT_AI_DEV_LIMITS);
+    assert.equal(normalizeAiDevLimits({ maxSpaceActionsPerTurn: 4000 }).maxSpaceActionsPerTurn, 4000);
+    assert.equal(normalizeAiDevLimits({ maxSpaceActionsPerTurn: 10000 }).maxSpaceActionsPerTurn, 10000);
+    assert.equal(normalizeAiDevLimits({ maxSpaceActionsPerTurn: 10001 }).maxSpaceActionsPerTurn, 10000);
 });
 
 test('dropped files use the canonical workspace root and ignore replaceable imports links', async (t) => {
@@ -1846,6 +1900,30 @@ test('scene capture uses native image content only for the screenshot tool', asy
     assert.deepEqual(replies[1].contentItems.map(i => i.type), ['inputText']);
     host._respondSpaceToolUpstream('bad', true, { ...screenshot, data: 'not-an-image' }, 'grid_capture_scene');
     assert.equal(replies[2].success, false);
+});
+
+test('world-action enforcement honors a saved 4,000-action budget', (t) => {
+    const host = Object.create(AgentHost.prototype);
+    const responses = [], sent = [];
+    const session = { id: 's', limits: normalizeAiDevLimits({ maxSpaceActionsPerTurn: 4000 }), sockets: new Set() };
+    const socket = { readyState: 1, aiSession: session, send: raw => sent.push(JSON.parse(raw)) };
+    session.sockets.add(socket);
+    const thread = { id: 't', sessionId: 's', controllerSocket: socket, spaceToolCallsByTurn: new Map([['turn', 3999]]) };
+    Object.assign(host, {
+        threads: new Map([['t', thread]]), sessions: new Map([['s', session]]),
+        pendingSpaceTools: new Map(), adapter: { respond: (id, response) => responses.push(response) }
+    });
+    t.after(() => {
+        for (const pending of host.pendingSpaceTools.values()) clearTimeout(pending.timer);
+    });
+    const params = { threadId: 't', turnId: 'turn', tool: 'grid_observe_space', arguments: {} };
+    host._queueSpaceToolRequest({ id: 1, params });
+    assert.equal(sent.length, 1, 'the 4,000th action reaches the owning window');
+    assert.equal(thread.spaceToolCallsByTurn.get('turn'), 4000);
+    host._queueSpaceToolRequest({ id: 2, params });
+    assert.equal(sent.length, 1, 'the 4,001st action is blocked');
+    assert.equal(responses[0].success, false);
+    assert.match(responses[0].contentItems[0].text, /4000 world actions/);
 });
 
 test('batch objects consume individual world-action allowances', async () => {
