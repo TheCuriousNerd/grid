@@ -340,7 +340,7 @@ export default {
         imageRow.className = 'cyb-system-field';
         const imageLabel = document.createElement('span');
         imageLabel.className = 'cyb-system-field-label';
-        imageLabel.textContent = 'Image to manage (selection does not change the running core)';
+        imageLabel.textContent = 'Image to use on next reload';
         const imageSelect = document.createElement('select');
         imageSelect.className = 'cyb-settings-select cyb-system-select';
         imageRow.append(imageLabel, imageSelect);
@@ -356,16 +356,17 @@ export default {
             return button;
         };
         const activateCoreButton = coreButton('Use on next reload', true);
-        const deleteCoreButton = coreButton('Delete selected image');
         const bundledCoreButton = coreButton('Use bundled core');
         const latestCoreButton = coreButton('Install latest GitHub core');
         const reloadCoreButton = coreButton('Reload into selection');
         reloadCoreButton.style.display = 'none';
 
-        const imageDetails = document.createElement('div');
-        imageDetails.className = 'cyb-settings-description';
-        imageDetails.style.whiteSpace = 'pre-wrap';
-        imageDetails.style.overflowWrap = 'anywhere';
+        const installedHeading = document.createElement('div');
+        installedHeading.className = 'cyb-system-card-heading';
+        installedHeading.textContent = 'Installed images';
+        const imageList = document.createElement('div');
+        imageList.className = 'cyb-core-image-list';
+        imageList.setAttribute('aria-label', 'Installed core images');
         const deleteHint = document.createElement('div');
         deleteHint.className = 'cyb-settings-description';
         deleteHint.hidden = true;
@@ -404,8 +405,9 @@ export default {
             coreStatus,
             developerRow,
             imageRow,
-            imageDetails,
             coreControls,
+            installedHeading,
+            imageList,
             deleteHint,
             artifactControls,
             coreUrlControls,
@@ -465,53 +467,45 @@ export default {
         const confirm = (options) => this.grid.modules.get('core.ui')?.api?.confirm?.({
             ...options, signal: confirmationLifetime.signal
         }) ?? Promise.resolve(false);
-        const imageName = (image) => `${image.version} · ${image.channel} · ${image.createdAt || 'Unknown build date'} · ${image.imageId.slice(0, 19)}…`;
+        const imageName = (image) => image.invalid
+            ? `Unreadable image · ${image.imageId.slice(0, 19)}…`
+            : `${image.version} · ${image.channel} · ${image.createdAt || 'Unknown build date'} · ${image.imageId.slice(0, 19)}…`;
         let coreReloadNeeded = false;
         let installedImages = [];
         let nextBootImageId = null;
         let deletionError = null;
         let deletionUnavailableReason = null;
         let deletingImage = false;
-        const updateDeleteButton = () => {
+        let imageListKey = null;
+        const imageDeleteButtons = new Map();
+        const updateImageControls = () => {
             const selected = installedImages.find((image) => image.imageId === imageSelect.value);
-            imageDetails.textContent = selected ? [
-                `Selected image: ${imageName(selected)}`,
-                `Running now: ${globalThis.gridCoreRuntime?.image?.imageId === selected.imageId ? 'Yes' : 'No'}`,
-                `Next boot: ${selected.imageId === nextBootImageId ? selected.pending ? 'Pending startup confirmation' : 'Configured' : 'Not selected'}`,
-                `Commit: ${selected.commit || 'Unknown'}`,
-                `Trust: ${selected.signed ? `Signed by ${selected.signer}` : 'Unsigned'}`,
-                `Image ID: ${selected.imageId}`
-            ].join('\n') : 'No installed core images.';
-            const reason = deletionUnavailableReason || selected?.deletionReason;
-            deleteCoreButton.disabled = deletingImage || !selected || !!reason;
             activateCoreButton.disabled = !selected || selected.invalid === true;
-            deleteCoreButton.title = reason || 'Delete this installed core image from this machine';
-            deleteHint.textContent = deletionError || reason || 'Delete removes the image selected above from this machine.';
-            deleteHint.hidden = false;
+            for (const image of installedImages) {
+                const button = imageDeleteButtons.get(image.imageId);
+                if (button) button.disabled = deletingImage || !!deletionUnavailableReason || !!image.deletionReason;
+            }
+            deleteHint.textContent = deletionError || deletionUnavailableReason || '';
+            deleteHint.hidden = !deleteHint.textContent;
         };
-        imageSelect.addEventListener('change', updateDeleteButton);
-        deleteCoreButton.addEventListener('click', async () => {
-            const imageId = imageSelect.value;
-            if (!imageId || deleteCoreButton.disabled) return;
+        imageSelect.addEventListener('change', updateImageControls);
+        const deleteImage = async (imageId) => {
+            const selected = installedImages.find((image) => image.imageId === imageId);
+            if (disposed || deletingImage || !selected || deletionUnavailableReason || selected.deletionReason) return;
             deletionError = null;
             deletingImage = true;
-            updateDeleteButton();
-            const selected = installedImages.find((image) => image.imageId === imageId);
-            if (!selected) {
-                deletingImage = false;
-                updateDeleteButton();
-                return;
-            }
+            updateImageControls();
             if (!await confirm({ title: 'Delete installed core image?',
-                message: `${imageName(selected)}\n\nImage ID: ${imageId}\n\nThis removes the image selected in the dropdown from this machine.`,
+                message: `${imageName(selected)}\n\nImage ID: ${imageId}\n\nThis removes this installed image from this machine. You can install it again from its original file or download.`,
                 confirmLabel: 'Delete image' })) {
                 deletingImage = false;
-                if (!disposed) updateDeleteButton();
+                if (!disposed) updateImageControls();
                 return;
             }
-            if (disposed) return;
-            deleteCoreButton.disabled = true;
+            if (disposed || this.manager !== manager) return;
             try {
+                // The host rechecks active/pending/served/rollback protection
+                // against the exact image ID after confirmation.
                 await manager.deleteCoreImage(imageId);
                 if (disposed) return;
                 notify('Core image deleted.');
@@ -520,9 +514,64 @@ export default {
                 if (!disposed) deletionError = `Could not delete core image: ${error?.message || error}`;
             } finally {
                 deletingImage = false;
-                if (!disposed) updateDeleteButton();
+                if (!disposed) updateImageControls();
             }
-        });
+        };
+        const renderImageList = () => {
+            const runningImageId = globalThis.gridCoreRuntime?.image?.imageId;
+            const key = JSON.stringify([installedImages, nextBootImageId, runningImageId, deletionUnavailableReason]);
+            // Preserve keyboard focus and expanded details during status polls.
+            if (key === imageListKey) return;
+            imageListKey = key;
+            imageList.replaceChildren();
+            imageDeleteButtons.clear();
+            installedHeading.textContent = `Installed images (${installedImages.length})`;
+            if (!installedImages.length) {
+                imageList.textContent = 'No installed core images.';
+                return;
+            }
+            for (const image of installedImages) {
+                const row = document.createElement('div');
+                row.className = 'cyb-core-image-row';
+                const header = document.createElement('div');
+                header.className = 'cyb-core-image-row-header';
+                const name = document.createElement('div');
+                name.className = 'cyb-core-image-name';
+                name.textContent = imageName(image);
+                const button = document.createElement('button');
+                button.type = 'button';
+                button.className = 'cyb-btn cyb-core-image-delete';
+                button.textContent = 'Delete';
+                button.setAttribute('aria-label', `Delete ${imageName(image)}`);
+                button.addEventListener('click', () => deleteImage(image.imageId));
+                imageDeleteButtons.set(image.imageId, button);
+                header.append(name, button);
+                const state = document.createElement('div');
+                state.className = 'cyb-settings-description';
+                state.textContent = [
+                    image.imageId === runningImageId ? 'Running now' : null,
+                    image.imageId === nextBootImageId ? image.pending ? 'Pending next boot' : 'Configured' : null,
+                    image.invalid ? 'Unreadable' : image.signed ? `Signed by ${image.signer}` : 'Unsigned'
+                ].filter(Boolean).join(' · ');
+                const details = document.createElement('details');
+                details.className = 'cyb-settings-description';
+                const summary = document.createElement('summary');
+                summary.textContent = 'Image details';
+                const identity = document.createElement('div');
+                identity.textContent = `Image ID: ${image.imageId}\nCommit: ${image.commit || 'Unknown'}`;
+                details.append(summary, identity);
+                row.append(header, state, details);
+                const reason = deletionUnavailableReason || image.deletionReason;
+                button.title = reason || 'Delete this installed core image from this machine';
+                if (reason) {
+                    const protection = document.createElement('div');
+                    protection.className = 'cyb-settings-description cyb-core-image-protection';
+                    protection.textContent = reason;
+                    row.appendChild(protection);
+                }
+                imageList.appendChild(row);
+            }
+        };
         const refreshCore = async (preferredImageId = null) => {
             try {
                 const snapshot = await manager.getCoreImageStatus();
@@ -554,7 +603,8 @@ export default {
                 deletionUnavailableReason = manager.coreImageDeletionUnavailableReason(snapshot);
                 nextBootImageId = snapshot.pendingImageId || snapshot.activeImageId || null;
                 imageSelect.disabled = imageSelect.options.length === 0;
-                updateDeleteButton();
+                renderImageList();
+                updateImageControls();
                 bundledCoreButton.disabled = snapshot.unsupported === true ||
                     (!snapshot.pendingImageId && !snapshot.activeImageId &&
                         globalThis.gridCoreRuntime?.source !== 'overlay');
