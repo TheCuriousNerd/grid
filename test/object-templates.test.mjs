@@ -245,6 +245,103 @@ test('Prefab manager persists per user and instantiates through the undoable UI 
         'instantiation does not mutate the stored archetype');
 });
 
+test('Prefab capture cancels after a profile change or manager reload while making its thumbnail', async () => {
+    for (const change of ['profile', 'reload', 'caller']) {
+        const { grid, calls, modules } = managerHarness();
+        const manager = new PrefabManager(grid);
+        await manager.init();
+        let current = true;
+        manager._captureThumbnail = async () => {
+            if (change === 'profile') modules.set('core.users', { api: { getCurrentUser: () => ({ publicKey: 'other-user' }) } });
+            else if (change === 'reload') manager.destroy();
+            else current = false;
+            return null;
+        };
+        await assert.rejects(manager.createFromEntity(entity(), 'Cancelled capture', { isCurrent: () => current }), /cancelled/);
+        assert.equal(calls.saved.length, 0);
+        assert.equal(manager.list().length, 0);
+    }
+});
+
+test('a queued Prefab capture cannot save into a different profile and removes only its own insertion', async () => {
+    const { grid, calls, modules } = managerHarness();
+    const manager = new PrefabManager(grid);
+    await manager.init();
+    let release;
+    manager._saving = new Promise(resolve => { release = resolve; });
+    manager._captureThumbnail = async () => null;
+    const capture = manager.createFromEntity(entity(), 'Queued capture');
+    await new Promise(resolve => setImmediate(resolve));
+    manager.templates.push({ id: 'later-edit', version: 1, name: 'Keep this edit', type: 'core:cube', data: {} });
+    modules.set('core.users', { api: { getCurrentUser: () => ({ publicKey: 'other-user' }) } });
+    release();
+    await assert.rejects(capture, /cancelled/);
+    assert.equal(calls.saved.length, 0);
+    assert.deepEqual(manager.list().map(item => item.id), ['later-edit']);
+});
+
+test('a later queued library edit never persists a cancelled capture', async () => {
+    const { grid, calls } = managerHarness();
+    const manager = new PrefabManager(grid);
+    await manager.init();
+    let release, current = true;
+    manager._saving = new Promise(resolve => { release = resolve; });
+    manager._captureThumbnail = async () => null;
+    const capture = manager.createFromEntity(entity(), 'Cancelled capture', { isCurrent: () => current });
+    await new Promise(resolve => setImmediate(resolve));
+    manager.templates.push({ id: 'later-edit', version: 1, name: 'Keep', type: 'core:cube', data: {} });
+    const rename = manager.rename('later-edit', 'Keep renamed');
+    current = false;
+    release();
+    await assert.rejects(capture, /cancelled/);
+    await rename;
+    assert.deepEqual(calls.saved.at(-1).value.templates.map(item => item.name), ['Keep renamed']);
+});
+
+test('legacy and graph Prefab placement cancel after manifest preparation changes the world', async () => {
+    for (const kind of ['legacy', 'graph']) {
+        const { grid, calls, modules } = managerHarness();
+        const manager = new PrefabManager(grid);
+        await manager.init();
+        manager._captureThumbnail = async () => null;
+        const definition = kind === 'legacy' ? await manager.createFromEntity(entity()) : prefabDefinition('graph', 'Graph');
+        manager.templates = [definition];
+        let layer = 0;
+        Object.assign(modules.get('core.spaces').api, { getContext: () => ({ type: 'personal' }), getActiveLayer: () => layer });
+        modules.get('core.files').api.prepareManifestForCurrentSpace = async data => {
+            layer = 1;
+            return data;
+        };
+        await assert.rejects(manager.instantiate(definition.id), /cancelled/);
+        assert.equal(calls.spawned.length + calls.graphs.length, 0);
+    }
+});
+
+test('legacy and graph Prefab placement forward revocation to the final spawn API', async () => {
+    for (const kind of ['legacy', 'graph']) {
+        const { grid, modules } = managerHarness();
+        const manager = new PrefabManager(grid);
+        await manager.init();
+        manager._captureThumbnail = async () => null;
+        const definition = kind === 'legacy' ? await manager.createFromEntity(entity()) : prefabDefinition('graph', 'Graph');
+        manager.templates = [definition];
+        let current = true;
+        const controller = new AbortController();
+        const spawn = async options => {
+            await Promise.resolve();
+            current = false;
+            assert.equal(options?.signal, controller.signal);
+            if (options?.isCurrent?.() === false) throw new Error('Placement was cancelled');
+            throw new Error('Spawn received no cancellation boundary');
+        };
+        modules.get('core.ui').api.spawnEntityFromData = async (_type, _data, _label, options) => spawn(options);
+        modules.get('core.ui').api.spawnEntityGraphFromData = async (_records, _label, options) => spawn(options);
+        await assert.rejects(manager.instantiate(definition.id, null, {
+            signal: controller.signal, isCurrent: () => current
+        }), /cancelled/);
+    }
+});
+
 test('Prefab placement uses the viewer-local scene placement pose', () => {
     const manager = Object.create(ObjectTemplateManager.prototype);
     manager.grid = { modules: { get: () => ({

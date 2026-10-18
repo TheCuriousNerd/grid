@@ -13,6 +13,8 @@ Use built-in objects, components, actions, attachments and Prefabs for space con
 
 Replies report `budget.remainingEdits` and `remainingReads`. Reads and dry runs have a separate bounded allowance, so verification remains possible after the edit budget runs out. Primitive scale is 0.001–50; positions are -10000–10000. Primitive/object rotations are radians; component rotation fields say degrees explicitly. `group` creates an invisible transform-only root/pivot.
 
+Catalog limits describe the authoring tool's actual supported subset, including restrictions on property writes inside actions. Component IDs must be unique across all loaded layers and space components, not just the active object set. Prefab capture/placement require `guardedPrefabCapture` / `guardedPrefabPlacement` in the catalog; update the core when the required guarded API is unavailable. These operations cancel if the profile, world or lifecycle changes during preparation.
+
 ## Wall switch controlling a separate lantern
 
 Keep the Light on the lantern, not the wall switch. Inspect the lantern's exact light component ID and the switch's revision. Upsert a `trigger` on the switch:

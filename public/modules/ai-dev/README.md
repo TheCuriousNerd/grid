@@ -415,7 +415,11 @@ from the running component registry. Inspection returns revisions, bounded
 configuration, runtime status and reference diagnostics; other components
 expose metadata only. Script bodies, asset URLs and custom shaders are excluded.
 
-Edits use stable component IDs and revision-checked transactions. Dry runs
+Edits use stable component IDs and revision-checked transactions. IDs must be
+unique across loaded object and space hosts, including inactive layers; the
+check also runs during asynchronous preparation and history restoration.
+Nested action-valued property writes use the same native target/value checks
+as direct edits, and the catalog reports AI Dev's supported bounds. Dry runs
 validate the complete proposed graph without writing. Batches accept up to 16
 objects, 32 operations per object and 128 operations total within 16 KiB. Earlier
 commits roll back if a later commit fails; newer conflicting edits are never
@@ -434,6 +438,10 @@ and mid-animation reversal. Older cores advertise only their actual actions.
 portable Prefab, and Buddhist temple acceptance recipes. Workspace refreshes
 after turns finish and load controls explain unmet review/syntax prerequisites.
 Older conversations show a notice to start a new conversation for updated tools.
+Native Prefab capture and placement require the core's advertised guarded APIs.
+They cancel on profile, world, permission or lifecycle changes, including
+thumbnail/manifest preparation and queued library writes. Older cores report
+the need for a core update instead of running an unguarded operation.
 
 The adapter registers fixed Codex dynamic tools at thread start:
 

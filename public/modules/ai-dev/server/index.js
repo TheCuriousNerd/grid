@@ -2605,7 +2605,7 @@ export class AgentHost {
                 budget: this._spaceToolBudget(authority, session, budgetTurnId) });
             return;
         }
-        if (used + cost > maxActions) {
+        if (!readOnly && used + cost > maxActions) {
             this._respondSpaceToolUpstream(request.id, false, {
                 error: `Grid stopped this turn after ${maxActions} world actions. Inspection and dry-run validation remain available.`,
                 budget: this._spaceToolBudget(authority, session, budgetTurnId)
