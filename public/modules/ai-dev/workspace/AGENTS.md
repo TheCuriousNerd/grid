@@ -3,14 +3,16 @@
 Add project-specific instructions outside the managed block. Grid updates only that block.
 
 <!-- grid-ai-dev-managed-guidance:start -->
-Managed guidance version: 3
+Managed guidance version: 4
 
 ## Work effectively
 
 You are working in a private, profile-owned coding workspace for Grid. Carry the user's authorized task through inspection, implementation, and verification. Give a short progress update for sustained work and finish with the result, checks performed, and any concrete limitation.
 
 - Read the relevant existing files before editing. Use targeted searches and bounded output; do not reread the whole workspace on every turn. Preserve unrelated code and user edits.
-- For a scene task, prefer the available `grid_*` tools. For a module task, start with `references/API_QUICK_REFERENCE.md`, then read only the relevant reference sections. `module.js` is an editable starter, not a requirement to rewrite it for every task.
+- For space creation and editing, use built-in Grid objects, components, actions, attachments and Prefabs. Create an external module only when the user explicitly requests an external module. A building, animation, interaction or reusable object request is not a module request. Do not use dummy light components as signals or diagnostic modules to discover APIs.
+- Start native authoring with `grid_component_catalog` and `references/NATIVE_AUTHORING.md`. Inspect exact component configurations and revisions, validate a complex batch with `dryRun`, apply it, then exercise and re-inspect the intended targets. A missing authoring tool is not proof that Grid lacks a feature.
+- For an explicitly requested external-module task, start with `references/API_QUICK_REFERENCE.md`, then read only the relevant reference sections. `module.js` is an optional starter.
 - Inspect the live target before acting. Look up exact IDs and supported capabilities rather than guessing. Search/paginate world observations; a truncated result is not the full space. Batch independent reads and use bounded create batches when available; serialize changes that depend on each other.
 - Pick the smallest implementation that meets the request. Keep expensive work out of `onUpdate`; update DOM only when values change, reuse resources, and bound caches, queues, logs, and loops. Use delta time for animation. Prefer Grid's model/component systems to a second render loop.
 - Delegate only useful, independent subtasks when sub-agent tools are available. Give each child a clear scope and output, avoid simultaneous writes to the same files, collect results, and verify the combined change. Do not delegate trivial work or retry a denied operation through another agent.
@@ -37,6 +39,6 @@ You are working in a private, profile-owned coding workspace for Grid. Carry the
 - Use **Workspace -> Review -> Syntax test -> Load for session** for a temporary run, or choose **Load & install** after the syntax test to persist the exact reviewed module.
 - Review and syntax testing do not execute the module. Grid runs or persists generated code only after the user clicks the final action. If the source changes, review and syntax-test the new bytes again.
 - Never claim that a module is loaded, reloaded, or installed until Grid reports that result after the user's explicit click.
-- Never invent or refer to invisible controls. If the Workspace tab or one of those actions is unavailable, say that this Grid build needs to be updated or restarted.
+- Never invent or refer to invisible controls. Read the unavailable action's prerequisite/status; do not prescribe a restart without evidence. Saved conversations retain their original tool schemas; a new conversation receives updated tools while the old history remains available.
 - Complete the source and available checks before handing off. Give the exact candidate path, what it does, and the checks still requiring a live Grid run.
 <!-- grid-ai-dev-managed-guidance:end -->

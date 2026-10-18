@@ -973,6 +973,35 @@ test('Transform Animator updates locally per frame and commits only at deliberat
     harness.runtime.destroy();
 });
 
+test('Transform Animator toggle starts at base, reverses mid-flight, and survives runtime recreation', async () => {
+    const registry = new ComponentRegistry();
+    registry.register(createTransformAnimatorComponentDefinition());
+    const harness = createHarness(registry);
+    const mesh = new THREE.Object3D();
+    const object = { id: 'temple-hinge', position: mesh.position.clone(), rotation: mesh.rotation.clone(), scale: mesh.scale.clone(), mesh,
+        data: { components: [registry.create('transform-animator', {
+            duration: 1, easing: 'linear', rotationY: 90, autoplay: false, syncPlayback: false
+        }, { id: 'temple-hinge-motion', targetKind: 'object' })] } };
+    harness.entities.set(object.id, object); harness.runtime.attachObject(object);
+    await waitForAsyncWork();
+    assert.equal(harness.runtime.invokeComponentAction('temple-hinge-motion', 'toggle'), true);
+    assert.equal(object.rotation.y, 0, 'the first use does not jump to the far endpoint');
+    harness.runtime.update(0.4); const halfway = object.rotation.y;
+    assert.ok(Math.abs(halfway - Math.PI * 0.2) < 1e-9);
+    harness.runtime.invokeComponentAction('temple-hinge-motion', 'toggle');
+    assert.equal(object.rotation.y, halfway, 'mid-flight reversal starts from the same pose');
+    harness.runtime.update(0.4); assert.ok(Math.abs(object.rotation.y) < 1e-9);
+    harness.runtime.invokeComponentAction('temple-hinge-motion', 'toggle');
+    harness.runtime.update(1); assert.ok(Math.abs(object.rotation.y - Math.PI / 2) < 1e-9);
+    harness.runtime.invokeComponentAction('temple-hinge-motion', 'toggle');
+    harness.runtime.update(1); assert.ok(Math.abs(object.rotation.y) < 1e-9);
+    harness.runtime.detachObject(object.id); harness.runtime.attachObject(object); await waitForAsyncWork();
+    harness.runtime.invokeComponentAction('temple-hinge-motion', 'toggle');
+    harness.runtime.update(1); assert.ok(Math.abs(object.rotation.y - Math.PI / 2) < 1e-9);
+    assert.deepEqual(harness.commits, [], 'toggle animation does not persist per-frame transforms');
+    harness.runtime.destroy();
+});
+
 test('Transform Animator relative scale, rotation, and position do not compound across restart snapshots', async () => {
     const registry = new ComponentRegistry();
     registry.register(createTransformAnimatorComponentDefinition());

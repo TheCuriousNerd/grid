@@ -676,35 +676,57 @@ export class ObjectTemplateManager {
         return `object_templates_${safe}.json`;
     }
 
-    async _save() {
-        const snapshot = cloneJSON(this.templates, []);
-        const hasRichDefinitions = snapshot.some((prefab) =>
-            prefab?.version === PREFAB_DEFINITION_VERSION);
-        const payload = {
-            version: OBJECT_TEMPLATE_STORE_VERSION,
-            templates: hasRichDefinitions
-                ? snapshot.map((prefab) => legacyProjection(
-                    prefab,
-                    (id) => this._expandDefinition(this.get(id))
-                )).filter(Boolean)
-                : snapshot
-        };
-        if (hasRichDefinitions) {
-            payload.prefabsVersion = PREFAB_DEFINITION_VERSION;
-            payload.prefabs = snapshot;
-        }
-        this._saving = this._saving.then(() =>
-            this.grid.modules.get('core.storage')?.api?.saveFile?.(this._storeFilename(), payload)
-        ).catch((error) => console.warn('[Prefabs] Save failed:', error));
-        await this._saving;
+    async _save(options = {}) {
+        const owner = this._currentPublicKey();
+        const storage = this.grid.modules.get('core.storage')?.api;
+        const filename = this._storeFilename();
+        const saving = this._saving.then(async () => {
+            if (this._currentPublicKey() !== owner || this.grid.modules.get('core.storage')?.api !== storage ||
+                options.isCurrent?.() === false) throw new Error('Prefab save was cancelled because its context changed');
+            if (typeof storage?.saveFile !== 'function') throw new Error('Prefab storage is unavailable');
+            options.beforeSnapshot?.();
+            if (options.isCurrent?.() === false) throw new Error('Prefab save was cancelled because its context changed');
+            // Snapshot when this write reaches the queue, after any cancelled
+            // capture has removed its insertion. A later edit must not save a
+            // previously queued copy of that cancelled definition.
+            const snapshot = cloneJSON(this.templates, []);
+            const hasRichDefinitions = snapshot.some((prefab) => prefab?.version === PREFAB_DEFINITION_VERSION);
+            const payload = {
+                version: OBJECT_TEMPLATE_STORE_VERSION,
+                templates: hasRichDefinitions
+                    ? snapshot.map((prefab) => legacyProjection(prefab,
+                        (id) => this._expandDefinition(this.get(id)))).filter(Boolean)
+                    : snapshot
+            };
+            if (hasRichDefinitions) {
+                payload.prefabsVersion = PREFAB_DEFINITION_VERSION;
+                payload.prefabs = snapshot;
+            }
+            const saved = await storage.saveFile(filename, payload);
+            if (saved == null || saved === false || saved.error || saved.success === false) {
+                throw new Error('The destination rejected the Prefab save');
+            }
+        });
+        // Keep the queue usable after a rejected capture. Ordinary library
+        // edits retain their existing warning-only behavior; capture awaits
+        // the real write so it cannot claim success after cancellation.
+        this._saving = saving.catch((error) => {
+            options.onFailure?.();
+            console.warn('[Prefabs] Save failed:', error);
+        });
+        await (options.throwOnFailure ? saving : this._saving);
     }
 
-    async _changed() {
+    _notifyChanged() {
         this.grid.modules.emit('prefabs:changed', {});
         // Compatibility event for installed modules built against the original
         // Object Template API. Emit exactly once for each mutation.
         this.grid.modules.emit('templates:changed', {});
-        await this._save();
+    }
+
+    async _changed(options = {}) {
+        this._notifyChanged();
+        await this._save(options);
     }
 
     list() {
@@ -862,13 +884,33 @@ export class ObjectTemplateManager {
         return canCreateObjectTemplate(entity);
     }
 
-    async createFromEntity(entity, name = null) {
+    _canCopyForCapture(entity) {
+        const permissions = this.grid.modules.get('core.permissions')?.api;
+        const layerId = this.grid.modules.get('core.spaces')?.api?.getActiveLayer?.() ?? 0;
+        return !permissions?.can || permissions.can('entity:duplicate', {
+            layerId, targetOwnerId: entity.data?.owner, targetAccess: entity.data?.mutationAccess
+        });
+    }
+
+    async createFromEntity(entity, name = null, options = {}) {
+        const owner = this._currentPublicKey();
         const included = [];
-        const template = this._captureDefinition(entity, name, { includedOut: included });
+        const current = () => this.loaded && this._currentPublicKey() === owner &&
+            !options.signal?.aborted && options.isCurrent?.() !== false &&
+            included.every(member => this._canCopyForCapture(member));
+        const assertCurrent = () => { if (!current()) throw new Error('Prefab capture was cancelled because its context changed'); };
+        assertCurrent();
+        const template = this._captureDefinition(entity, name, {
+            includedOut: included,
+            validateEntity: member => {
+                if (!this._canCopyForCapture(member)) throw new Error('Cannot capture Prefab: copy permission is required for every included object');
+            }
+        });
         const files = this.grid.modules.get('core.files')?.api;
         const missing = [];
         for (const hash of collectTemplateHashes(template)) {
             if (!await files?.hasBlobFor?.(hash)) missing.push(hash);
+            assertCurrent();
         }
         if (missing.length) {
             throw new Error(
@@ -880,9 +922,30 @@ export class ObjectTemplateManager {
         // insert so the library is written once, and never let a failed
         // render cost the user the Prefab itself.
         const thumbnail = await this._captureThumbnail(included);
+        assertCurrent();
         if (thumbnail) template.thumbnail = thumbnail;
-        this.templates.unshift(template);
-        await this._changed();
+        const removeCapture = () => {
+            const index = this.templates.indexOf(template);
+            if (index < 0) return;
+            this.templates.splice(index, 1);
+            if (this.loaded && this._currentPublicKey() === owner) {
+                this.grid.modules.emit('prefabs:changed', {});
+                this.grid.modules.emit('templates:changed', {});
+            }
+        };
+        try {
+            // Keep an uncommitted capture out of unrelated writes already in
+            // the queue. Insert only after its own final authority check.
+            await this._save({ isCurrent: current, throwOnFailure: true, onFailure: removeCapture,
+                beforeSnapshot: () => {
+                    this.templates.unshift(template);
+                    this._notifyChanged();
+                }
+            });
+        } catch (error) {
+            removeCapture();
+            throw error;
+        }
         return cloneJSON(template);
     }
 
@@ -904,7 +967,8 @@ export class ObjectTemplateManager {
     // own normalized copy of the library, and writing here would both save a
     // stale collection over it and leave the live UI without the preview. A
     // destroyed manager therefore declines, and the next placement recaptures.
-    async setThumbnail(id, rawThumbnail) {
+    async setThumbnail(id, rawThumbnail, options = {}) {
+        if (options.signal?.aborted || options.isCurrent?.() === false) return false;
         const template = this.loaded ? this.get(id) : null;
         if (!template) return false;
         const thumbnail = normalizePrefabThumbnail(rawThumbnail);
@@ -914,7 +978,7 @@ export class ObjectTemplateManager {
         if (!thumbnail && !template.thumbnail) return false;
         if (thumbnail) template.thumbnail = thumbnail;
         else delete template.thumbnail;
-        await this._changed();
+        await this._changed(options);
         return true;
     }
 
@@ -947,13 +1011,13 @@ export class ObjectTemplateManager {
     // to exist in the world, so it is where a library saved before previews
     // (or one whose capture failed, or a variant still showing its base's
     // borrowed picture) grows its own. Never fails a placement.
-    async _backfillThumbnail(id, entity) {
+    async _backfillThumbnail(id, entity, options = {}) {
         const template = this.get(id);
         const owned = template?.thumbnail && template.thumbnail.inherited !== true;
-        if (!template || owned || !entity?.mesh) return;
+        if (!template || owned || !entity?.mesh || options.signal?.aborted || options.isCurrent?.() === false) return;
         try {
             const thumbnail = await this._captureThumbnail(this._attachedSubtree(entity));
-            if (thumbnail) await this.setThumbnail(id, thumbnail);
+            if (thumbnail) await this.setThumbnail(id, thumbnail, options);
         } catch (error) {
             console.warn('[Prefabs] Could not backfill a preview:', error);
         }
@@ -1177,7 +1241,7 @@ export class ObjectTemplateManager {
     // `includedOut` collects the live entities the definition was captured
     // from, in capture order, so the caller can render a preview of exactly
     // what it stored (attachment children included, exclusions left out).
-    _captureDefinition(rootEntity, name = null, { includedOut = null } = {}) {
+    _captureDefinition(rootEntity, name = null, { includedOut = null, validateEntity = null } = {}) {
         if (!canCreateObjectTemplate(rootEntity)) {
             throw new Error('This object type cannot be saved as a Prefab');
         }
@@ -1242,6 +1306,7 @@ export class ObjectTemplateManager {
                 }
                 parentByObjectId.set(id, parentId);
             }
+            validateEntity?.(entity);
             visiting.add(id);
             visited.add(id);
             included.push(entity);
@@ -1453,6 +1518,8 @@ export class ObjectTemplateManager {
      * destination space.
      */
     async buildRecords(definition, position = null, options = {}) {
+        options = this._placementOptions(options);
+        this._assertPlacementCurrent(options);
         const normalized = normalizePrefabDefinition(definition);
         if (!normalized) throw new Error('That object graph is not a valid Prefab definition');
         return await this._instantiateDefinition(normalized, position, {
@@ -1461,7 +1528,22 @@ export class ObjectTemplateManager {
         });
     }
 
+    _placementOptions(options) {
+        const owner = this._currentPublicKey();
+        const spaces = this.grid.modules.get('core.spaces')?.api;
+        const world = JSON.stringify([spaces?.getContext?.(), spaces?.getActiveLayer?.()]);
+        return { ...options, isCurrent: () => this.loaded && !options.signal?.aborted && options.isCurrent?.() !== false &&
+            this._currentPublicKey() === owner && this.grid.modules.get('core.spaces')?.api === spaces &&
+            JSON.stringify([spaces?.getContext?.(), spaces?.getActiveLayer?.()]) === world };
+    }
+
+    _assertPlacementCurrent(options) {
+        if (options.signal?.aborted || options.isCurrent?.() === false) throw new Error('Prefab placement was cancelled because its context changed');
+    }
+
     async instantiate(id, position = null, options = {}) {
+        options = this._placementOptions(options);
+        this._assertPlacementCurrent(options);
         let template = this.get(id);
         if (!template) throw new Error('That Prefab is no longer available');
         if (options?.linked === true && template.version !== PREFAB_DEFINITION_VERSION) {
@@ -1469,10 +1551,11 @@ export class ObjectTemplateManager {
             this.templates[this.templates.indexOf(template)] = promoted;
             template = promoted;
             await this._changed();
+            this._assertPlacementCurrent(options);
         }
         if (template.version === PREFAB_DEFINITION_VERSION) {
             const placed = await this._instantiateDefinition(template, position, options);
-            await this._backfillThumbnail(id, placed);
+            await this._backfillThumbnail(id, placed, options);
             return placed;
         }
         const entities = this.grid.modules.get('core.entities')?.api;
@@ -1483,6 +1566,7 @@ export class ObjectTemplateManager {
         let data = applySpawnData(template.data, template.spawnDefaults);
         data = await this.grid.modules.get('core.files')?.api
             ?.prepareManifestForCurrentSpace?.(data) || data;
+        this._assertPlacementCurrent(options);
         delete data.id;
         delete data.owner;
         const transformDefaults = template.spawnDefaults?.transform || {};
@@ -1512,15 +1596,19 @@ export class ObjectTemplateManager {
 
         const ui = this.grid.modules.get('core.ui')?.api;
         if (ui?.spawnEntityFromData) {
-            const entity = await ui.spawnEntityFromData(template.type, data, 'place prefab');
+            const entity = await ui.spawnEntityFromData(template.type, data, 'place prefab', options);
             this._notifyExternalTargets(template, entity);
-            await this._backfillThumbnail(id, entity);
+            await this._backfillThumbnail(id, entity, options);
             return entity;
         }
         const entity = await entities.spawn(template.type, data, { placement: true });
+        if (options.signal?.aborted || options.isCurrent?.() === false) {
+            if (entity && entities.get?.(entity.id) === entity) entities.remove?.(entity.id, { reason: 'prefab-placement-cancelled' });
+            this._assertPlacementCurrent(options);
+        }
         if (entity) this.grid.modules.get('core.spaces')?.api?.commitEntityTransform?.(entity.id);
         this._notifyExternalTargets(template, entity);
-        await this._backfillThumbnail(id, entity);
+        await this._backfillThumbnail(id, entity, options);
         return entity;
     }
 
@@ -1529,6 +1617,7 @@ export class ObjectTemplateManager {
     }
 
     async _instantiateDefinition(definition, position = null, options = {}) {
+        this._assertPlacementCurrent(options);
         const sourceDefinition = definition;
         definition = options.expandedDefinition || this._expandDefinition(definition, {
             sourceRevisions: options.sourceRevisions || null
@@ -1548,6 +1637,7 @@ export class ObjectTemplateManager {
         const missingHashes = [];
         for (const hash of collectTemplateHashes(definition)) {
             if (!await files?.hasBlobFor?.(hash)) missingHashes.push(hash);
+            this._assertPlacementCurrent(options);
         }
         if (missingHashes.length) {
             throw new Error(
@@ -1803,6 +1893,7 @@ export class ObjectTemplateManager {
                 attachment.properties = attachmentResult.properties;
             }
             const prepared = await files?.prepareManifestForCurrentSpace?.(data) || data;
+            this._assertPlacementCurrent(options);
             records.push({ type: node.type, data: prepared, nodeId: node.id });
         }
 
@@ -1825,7 +1916,8 @@ export class ObjectTemplateManager {
         }
         const spawned = await ui.spawnEntityGraphFromData(
             records,
-            options.historyLabel || 'place prefab'
+            options.historyLabel || 'place prefab',
+            options
         );
         const rootIndex = definition.nodes.findIndex((node) => node.id === definition.rootNodeId);
         const root = spawned?.[rootIndex] || null;

@@ -303,6 +303,7 @@ test('Codex adapter uses a process-local restricted-read permission profile', as
     assert.deepEqual(
         threadStart.dynamicTools.map((tool) => tool.name),
         [
+            'grid_component_catalog', 'grid_inspect_components', 'grid_edit_components', 'grid_prefabs',
             'grid_create_batch', 'grid_set_presentation', 'grid_configure_component',
         'grid_frame_entities', 'grid_capture_scene', 'grid_save_space', 'grid_export_space',
         'grid_observe_space',
@@ -1372,13 +1373,14 @@ test('workspace delete removes one sandbox file and reset restores the default s
             'README.md',
             'module.js',
             'references/API_QUICK_REFERENCE.md',
+            'references/NATIVE_AUTHORING.md',
             'references/hello-grid.js',
             'references/MODULE_SYSTEM.md',
             'references/HOT_RELOAD.md'
         ]) {
             assert.ok(restored.files.some((file) => file.path === expected), expected);
         }
-        assert.equal(restored.files.length, 7, 'reset leaves only the default scaffold');
+        assert.equal(restored.files.length, 8, 'reset leaves only the default scaffold');
         assert.match(
             await fs.readFile(path.join(workspace, 'module.js'), 'utf8'),
             /ext\.ai-dev-workspace/,
@@ -1748,7 +1750,7 @@ test('AI Dev refreshes bounded versioned Workspace guidance without following sw
             assert.equal(await fs.stat(path.join(workspace, reference)).then(() => true), true);
         }
         const initialAgents = await fs.readFile(agentsPath, 'utf8');
-        assert.match(initialAgents, /Managed guidance version: 3/);
+        assert.match(initialAgents, /Managed guidance version: 4/);
         assert.match(initialAgents, /Workspace -> Review -> Syntax test -> Load for session/);
         assert.match(initialAgents, /Load & install/);
         assert.match(initialAgents, /Never claim[\s\S]*loaded[\s\S]*installed/i);
@@ -1794,7 +1796,7 @@ test('AI Dev refreshes bounded versioned Workspace guidance without following sw
         assert.equal(session.workspace, cachedWorkspace);
 
         const refreshedAgents = await fs.readFile(agentsPath, 'utf8');
-        assert.match(refreshedAgents, /Managed guidance version: 3/);
+        assert.match(refreshedAgents, /Managed guidance version: 4/);
         assert.match(refreshedAgents, /Workspace -> Review -> Syntax test -> Load for session/);
         assert.match(refreshedAgents, /Load & install/);
         assert.match(refreshedAgents, /User-authored AGENTS note/);
@@ -1925,7 +1927,7 @@ test('world-action enforcement honors a saved 4,000-action budget', (t) => {
     t.after(() => {
         for (const pending of host.pendingSpaceTools.values()) clearTimeout(pending.timer);
     });
-    const params = { threadId: 't', turnId: 'turn', tool: 'grid_observe_space', arguments: {} };
+    const params = { threadId: 't', turnId: 'turn', tool: 'grid_spawn_primitive', arguments: { primitive: 'cube' } };
     host._queueSpaceToolRequest({ id: 1, params });
     assert.equal(sent.length, 1, 'the 4,000th action reaches the owning window');
     assert.equal(thread.spaceToolCallsByTurn.get('turn'), 4000);

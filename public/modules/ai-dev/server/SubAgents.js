@@ -14,7 +14,8 @@ export function threadSummary(thread) {
     return {
         threadId: thread.id, delegated: thread.delegated === true, mode: thread.mode,
         model: thread.model, effort: thread.effort, serviceTier: thread.serviceTier || 'default',
-        activeTurnId: thread.activeTurnId, ...subagentFields(thread)
+        activeTurnId: thread.activeTurnId, ...subagentFields(thread),
+        toolsetVersion: thread.toolsetVersion || 1
     };
 }
 
@@ -39,6 +40,7 @@ export const subagentHostMethods = {
         if ([...session.threads].filter(key => this.threads.get(key)?.rootThreadId === root.id).length >= MAX_SUBAGENTS_PER_THREAD) return null;
         child = {
             id, sessionId: session.id, parentThreadId: parent.id, rootThreadId: root.id,
+            toolsetVersion: root.toolsetVersion || 1,
             agentName: text(info.agentNickname || info.agentName, 80) || `Agent ${[...session.threads].filter(key => this.threads.get(key)?.rootThreadId === root.id).length + 1}`,
             agentRole: text(info.agentRole, 80), agentTask: text(info.prompt, 4000), agentStatus: 'pendingInit',
             mode: root.mode, cwd: root.cwd, runtimeWorkspaceRoots: root.runtimeWorkspaceRoots,

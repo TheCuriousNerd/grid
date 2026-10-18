@@ -42,7 +42,7 @@ import CoreScene, {
 } from '../src/modules/core/scene/index.js';
 import { PresenceManager } from '../src/modules/core/presence/PresenceManager.js';
 import { SpaceManager } from '../src/modules/core/spaces/SpaceManager.js';
-import { Entity } from '../src/modules/core/entities/Entity.js';
+import { Entity, setEntityPersistenceTransform } from '../src/modules/core/entities/Entity.js';
 import { FileEntity } from '../src/modules/core/files/entities/FileEntity.js';
 import { DirectoryEntity } from '../src/modules/core/files/entities/DirectoryEntity.js';
 import {
@@ -6418,6 +6418,185 @@ test('movement lock and permissions keep ineligible selection members out of dir
     );
     interactions._cancelDrag();
     interactions._clearSelection();
+});
+
+test('clicking an animated attached shutter leaves its visible pose untouched until double-click dispatch', async (t) => {
+    const { parent, child, harness } = makeAttachedPair(t, 'animated-shutter');
+    const root = makePropertyEditObject('temple-root');
+    parent.data.components = [{
+        id: 'hinge-attachment', type: 'parent-attachment', enabled: true,
+        properties: { parentObjectId: root.id }
+    }];
+    harness.state.entities.push(root);
+    harness.state.activeIds.add(root.id);
+    harness.modulesById.get('core.entities').api.get = (id) =>
+        harness.state.entities.find((entity) => entity.id === id);
+    harness.modulesById.get('core.spaces').api.getActiveEntityIds = () =>
+        new Set(harness.state.activeIds);
+    const camera = new THREE.PerspectiveCamera(75, 1, 0.1, 1000);
+    camera.position.set(0, 2, 8);
+    camera.updateMatrixWorld(true);
+    harness.modulesById.set('core.scene', { camera, scene: new THREE.Scene() });
+    const previews = [];
+    harness.modulesById.get('core.spaces').api.beginTransformPreview = (ids) => {
+        previews.push(ids);
+        return {};
+    };
+    let reconciles = 0;
+    harness.modulesById.set('core.components', { api: {
+        reconcileObject: () => reconciles++
+    } });
+    const interactions = new WorldInteractions(harness.grid, harness.windowManager);
+    setEntityPersistenceTransform(parent, {}, interactions._plainTransform(parent));
+    parent.rotation.y = Math.PI / 2;
+    const openPose = resolveAttachmentWorldMatrix(
+        child, harness.modulesById.get('core.entities').api, { presentation: true }
+    ).matrix;
+    openPose.decompose(child.mesh.position, child.mesh.quaternion, child.mesh.scale);
+    child.mesh.updateMatrixWorld(true);
+    const before = child.mesh.matrixWorld.clone();
+    const fallback = interactions._plainTransform(child);
+    const attachment = structuredClone(child.data.components);
+    let interactionsDispatched = 0;
+    interactions._getInteraction = () => ({});
+    interactions._dispatchObjectInteraction = () => interactionsDispatched++;
+
+    for (let click = 0; click < 2; click++) {
+        await interactions._onEntityMouseDown({
+            entityId: child.id, point: child.mesh.position.clone(),
+            screenX: 50, screenY: 50, alt: false
+        });
+        assert.deepEqual(child.mesh.matrixWorld, before,
+            'mouse-down must not replace the open pose with the authored closed pose');
+        assert.equal(child._suspendParentAttachment, undefined);
+        assert.equal(child._parentAttachmentTransformEdit, undefined);
+        interactions._onDragMouseMove({ clientX: 51, clientY: 51 });
+        await interactions._onDragMouseUp({ button: 0 });
+        assert.deepEqual(child.mesh.matrixWorld, before);
+        assert.deepEqual(interactions._plainTransform(child), fallback);
+        assert.deepEqual(child.data.components, attachment);
+        assert.equal(interactionsDispatched, 0);
+    }
+    interactions._onEntityDoubleClick({ entityId: child.id });
+    assert.equal(interactionsDispatched, 1, 'only the completed double-click runs the action');
+    assert.deepEqual(previews, [], 'plain clicks never start a network transform preview');
+    assert.equal(reconciles, 0, 'plain clicks never reconcile the animation or attachment');
+    assert.equal(interactions.history.undoStack.length, 0);
+});
+
+test('a click released during animation does not restore its earlier mouse-down pose', async (t) => {
+    const entity = makePropertyEditObject('moving-click-target');
+    const harness = createHarness(t, { entities: [entity], activeIds: [entity.id] });
+    harness.modulesById.get('core.entities').api.get = () => entity;
+    const camera = new THREE.PerspectiveCamera();
+    camera.position.z = 8;
+    camera.updateMatrixWorld(true);
+    harness.modulesById.set('core.scene', { camera });
+    const interactions = new WorldInteractions(harness.grid, harness.windowManager);
+    await interactions._onEntityMouseDown({
+        entityId: entity.id, point: new THREE.Vector3(),
+        screenX: 50, screenY: 50, alt: false
+    });
+    entity.position.x = 0.5;
+    await interactions._onDragMouseUp({ button: 0 });
+    assert.equal(entity.position.x, 0.5,
+        'animation can advance between mouse-down and mouse-up without being rolled back');
+    assert.equal(interactions.history.undoStack.length, 0);
+});
+
+test('pickup activates one transform preview only after a drag, wheel, or rotation gesture and still cancels cleanly', async (t) => {
+    for (const gesture of ['move', 'free-look', 'wheel', 'rotate']) {
+        await t.test(gesture, async (t) => {
+            const { child, harness } = makeAttachedPair(t, `pickup-${gesture}`);
+            const camera = new THREE.PerspectiveCamera();
+            camera.position.z = 8;
+            camera.updateMatrixWorld(true);
+            harness.modulesById.set('core.scene', {
+                camera, freeLookActive: gesture === 'free-look'
+            });
+            const previewEvents = [];
+            harness.modulesById.get('core.spaces').api.beginTransformPreview = () => {
+                previewEvents.push('begin');
+                return {};
+            };
+            harness.modulesById.get('core.spaces').api.endTransformPreview = () => previewEvents.push('end');
+            const interactions = new WorldInteractions(harness.grid, harness.windowManager);
+            interactions._mouseRay = () => new THREE.Ray(camera.position.clone(), new THREE.Vector3(0, 0, -1));
+            interactions._updateDropTargetHighlight = () => {};
+            interactions._updateDomDropHover = () => {};
+            const original = interactions._plainTransform(child);
+            await interactions._onEntityMouseDown({
+                entityId: child.id, point: new THREE.Vector3(1, 0, 0),
+                screenX: 50, screenY: 50, alt: false
+            });
+            assert.deepEqual(previewEvents, []);
+            assert.equal(child._suspendParentAttachment, undefined);
+            if (gesture === 'wheel') {
+                interactions._onDragWheel({ deltaY: 30, preventDefault() {} });
+            } else if (gesture === 'rotate') {
+                interactions._onDragMouseDown({ button: 1, preventDefault() {}, stopPropagation() {} });
+            } else {
+                const move = (distance) => interactions._onDragMouseMove({
+                    clientX: 50 + distance, clientY: 50,
+                    movementX: distance, movementY: 0
+                });
+                move(1);
+                assert.deepEqual(previewEvents, [], 'sub-threshold movement remains a click');
+                move(5);
+                move(6);
+            }
+            assert.equal(interactions.dragState.active, true);
+            assert.equal(child._suspendParentAttachment, true);
+            assert.deepEqual(previewEvents, ['begin'], `${gesture} starts exactly one preview`);
+            interactions._cancelDrag();
+            assert.deepEqual(previewEvents, ['begin', 'end']);
+            assert.equal(interactions.dragState, null);
+            assert.equal(child._suspendParentAttachment, undefined);
+            assert.deepEqual(interactions._plainTransform(child), original);
+            assert.equal(interactions.history.undoStack.length, 0);
+        });
+    }
+});
+
+test('an activated attached-object pickup still commits once and remains undoable', async (t) => {
+    const { child, harness } = makeAttachedPair(t, 'committed-pickup');
+    const camera = new THREE.PerspectiveCamera();
+    camera.position.set(1, 0, 8);
+    camera.updateMatrixWorld(true);
+    harness.modulesById.set('core.scene', { camera });
+    const commits = [];
+    const previews = [];
+    Object.assign(harness.modulesById.get('core.spaces').api, {
+        beginTransformPreview() { previews.push('begin'); return {}; },
+        endTransformPreview() { previews.push('end'); },
+        commitEntityTransform: (id) => commits.push(id)
+    });
+    const interactions = new WorldInteractions(harness.grid, harness.windowManager);
+    interactions._mouseRay = () => new THREE.Ray(
+        new THREE.Vector3(2, 0, 8), new THREE.Vector3(0, 0, -1)
+    );
+    interactions._updateDropTargetHighlight = () => {};
+    interactions._updateDomDropHover = () => {};
+    interactions._handleDomDrop = async () => false;
+    interactions._handleFolderDrop = async () => {};
+    await interactions._onEntityMouseDown({
+        entityId: child.id, point: new THREE.Vector3(1, 0, 0),
+        screenX: 50, screenY: 50, alt: false
+    });
+    interactions._onDragMouseMove({ clientX: 55, clientY: 50 });
+    await interactions._onDragMouseUp({ button: 0 });
+    assert.deepEqual(commits, [child.id]);
+    assert.deepEqual(previews, ['begin', 'end']);
+    assert.equal(child.data.components[0].properties.localX, 2);
+    assert.equal(child._suspendParentAttachment, undefined);
+    assert.equal(interactions.history.undoStack.length, 1);
+    await interactions.history.undo();
+    assert.equal(child.data.components[0].properties.localX, 1);
+    await interactions.history.redo();
+    assert.equal(child.data.components[0].properties.localX, 2);
+    // Let the gesture's one-click suppression remove its temporary listener
+    // before the harness releases the fake window.
+    await new Promise((resolve) => setTimeout(resolve, 0));
 });
 
 test('camera-follow drag yaw stays on world Y for tilted objects', (t) => {
