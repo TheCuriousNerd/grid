@@ -1453,6 +1453,17 @@ export function ensureSettingsStyles() {
         .cyb-system-actions .cyb-btn { flex:0 0 auto; }
         .cyb-update-token-card > summary { cursor:pointer; }
         .cyb-update-token-card[open] > summary { margin-bottom:12px; }
+        .cyb-core-image-list { display:flex;flex-direction:column;gap:8px; }
+        .cyb-core-image-row {
+            display:flex;flex-direction:column;gap:6px;padding:10px;min-width:0;
+            border:1px solid rgba(255,255,255,.12);border-radius:7px;
+        }
+        .cyb-core-image-row-header { display:flex;align-items:flex-start;gap:10px; }
+        .cyb-core-image-name { flex:1;min-width:0;font-size:11px;line-height:1.5;overflow-wrap:anywhere; }
+        .cyb-core-image-delete { flex:none;color:#ffb4b4; }
+        .cyb-core-image-row details { overflow-wrap:anywhere;white-space:pre-wrap; }
+        .cyb-core-image-row summary { cursor:pointer; }
+        .cyb-core-image-protection { color:var(--text-secondary,#aaa); }
         .cyb-core-image-file { flex:1;min-width:180px;max-width:100%;padding:6px;color:var(--text-secondary,#aaa); }
         .cyb-core-image-file::file-selector-button {
             font:inherit;color:var(--text-primary,#eee);background:rgba(255,255,255,.08);

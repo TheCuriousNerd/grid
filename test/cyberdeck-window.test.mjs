@@ -2,6 +2,8 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import * as THREE from 'three';
 import InventoryModule from '../src/modules/core/inventory/index.js';
+import UpdateModule from '../src/modules/core/update/index.js';
+import { UpdateManager } from '../src/modules/core/update/UpdateManager.js';
 
 import {
     GRID_AUTHOR,
@@ -706,6 +708,14 @@ class FakeElement {
         for (const node of nodes) this.appendChild(node);
     }
 
+    replaceChildren(...nodes) {
+        for (const child of this.children) child.parentNode = null;
+        this.children = [];
+        this.append(...nodes);
+    }
+
+    get options() { return this.children.filter((child) => child.tagName === 'OPTION'); }
+
     appendChild(node) {
         if (node.parentNode) node.parentNode.removeChild(node);
         this.children.push(node);
@@ -861,6 +871,12 @@ class FakeDocument {
 
     createElement(tagName) {
         return new FakeElement(tagName, this);
+    }
+
+    createTextNode(value) {
+        const node = new FakeElement('#text', this);
+        node.textContent = value;
+        return node;
     }
 
     getElementById(id) {
@@ -7333,4 +7349,110 @@ test('compact module menus retain all lifecycle, export, help, and removal optio
     assert.equal(menu.some((item) => item.label === 'Stop now (keep installed)'), false);
     await menu.find((item) => item.label === 'Enable and load now').action();
     assert.deepEqual(calls.at(-1), ['load', 'ext.game']);
+});
+
+async function coreImagesPane(t, snapshot) {
+    const priorDocument = globalThis.document;
+    globalThis.document = new FakeDocument();
+    t.after(() => { globalThis.document = priorDocument; });
+    const deleted = [];
+    let answer;
+    let confirmation;
+    const manager = {
+        getChannel: () => 'auto',
+        isAutoCheckEnabled: () => false,
+        getStatus: async () => ({}),
+        describeStatus: () => 'Ready',
+        isGithubTokenStored: async () => false,
+        getCoreImageStatus: async () => snapshot,
+        describeCoreImageStatus: () => 'Bundled core',
+        coreImageDeletionUnavailableReason: UpdateManager.prototype.coreImageDeletionUnavailableReason,
+        deleteCoreImage: async (id) => {
+            deleted.push(id);
+            snapshot.installed = snapshot.installed.filter((image) => image.imageId !== id);
+        }
+    };
+    const module = { manager, grid: { modules: { get: () => ({ api: {
+        confirm: (options) => {
+            confirmation = options;
+            return new Promise((resolve) => {
+                answer = resolve;
+                options.signal.addEventListener('abort', () => resolve(false), { once: true });
+            });
+        },
+        showNotification() {}
+    } }) } } };
+    const pane = document.createElement('div');
+    const dispose = UpdateModule._renderSettings.call(module, pane);
+    t.after(dispose);
+    const settle = () => new Promise((resolve) => setImmediate(resolve));
+    await settle();
+    return { pane, module, deleted, dispose, settle,
+        get confirmation() { return confirmation; },
+        answer: (value) => answer(value) };
+}
+
+const installedCoreFixture = () => ({
+    capabilities: { deleteInstalledImage: true },
+    activeImageId: 'active',
+    installed: [
+        { imageId: 'active', version: '1', channel: 'stable', active: true, deletionReason: 'Active image is protected.' },
+        { imageId: 'old', version: '1', channel: 'branch', deletionReason: null },
+        { imageId: 'unreadable', invalid: true, deletionReason: null }
+    ]
+});
+
+test('Core runtime lists every image with its own delete control and protection reason', async (t) => {
+    const { pane } = await coreImagesPane(t, installedCoreFixture());
+    const rows = pane.querySelectorAll('.cyb-core-image-row');
+    assert.equal(rows.length, 3);
+    assert.equal(rows[0].querySelector('button').disabled, true);
+    assert.equal(rows[0].querySelector('.cyb-core-image-protection').textContent, 'Active image is protected.');
+    assert.equal(rows[1].querySelector('button').disabled, false);
+    assert.equal(rows[2].querySelector('button').disabled, false);
+    assert.match(rows[2].querySelector('.cyb-core-image-name').textContent, /Unreadable/);
+    assert.match(rows[2].querySelector('button').getAttribute('aria-label'), /unreadable/);
+});
+
+test('Core image deletion waits for confirmation and keeps the clicked identity when selection changes', async (t) => {
+    const harness = await coreImagesPane(t, installedCoreFixture());
+    harness.pane.querySelectorAll('.cyb-core-image-delete')[1].click();
+    assert.deepEqual(harness.deleted, []);
+    assert.match(harness.confirmation.message, /Image ID: old\n/);
+    harness.pane.querySelector('select').value = 'unreadable';
+    harness.answer(true);
+    await harness.settle();
+    assert.deepEqual(harness.deleted, ['old']);
+    assert.equal(harness.pane.querySelectorAll('.cyb-core-image-row').length, 2);
+});
+
+test('cancelled or disposed Core runtime confirmations never delete an image', async (t) => {
+    const harness = await coreImagesPane(t, installedCoreFixture());
+    harness.pane.querySelectorAll('.cyb-core-image-delete')[1].click();
+    harness.answer(false);
+    await harness.settle();
+    assert.deepEqual(harness.deleted, []);
+    harness.pane.querySelectorAll('.cyb-core-image-delete')[1].click();
+    harness.dispose();
+    harness.answer(true);
+    await harness.settle();
+    assert.deepEqual(harness.deleted, []);
+});
+
+test('Core runtime disables row deletion on older hosts', async (t) => {
+    const snapshot = installedCoreFixture();
+    snapshot.capabilities.deleteInstalledImage = false;
+    const harness = await coreImagesPane(t, snapshot);
+    for (const button of harness.pane.querySelectorAll('.cyb-core-image-delete')) assert.equal(button.disabled, true);
+    assert.match(harness.pane.querySelector('.cyb-core-image-protection').textContent, /full Grid app\/server/);
+});
+
+test('Core runtime retains a server refusal without removing the image row', async (t) => {
+    const supported = await coreImagesPane(t, installedCoreFixture());
+    supported.module.manager.deleteCoreImage = async () => { throw new Error('Image is now needed for rollback.'); };
+    supported.pane.querySelectorAll('.cyb-core-image-delete')[1].click();
+    supported.answer(true);
+    await supported.settle();
+    assert.ok(supported.pane.querySelectorAll('div').some((element) => /Could not delete core image: Image is now needed for rollback/.test(element.textContent)));
+    assert.equal(supported.pane.querySelectorAll('.cyb-core-image-row').length, 3);
 });
