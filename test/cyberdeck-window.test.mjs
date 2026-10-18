@@ -82,6 +82,44 @@ import {
 import { AvatarEntity } from '../src/modules/core/presence/entities/AvatarEntity.js';
 import { PresenceManager } from '../src/modules/core/presence/PresenceManager.js';
 
+test('installed module updates open an inert review and install the exact checked bytes on approval', async t => {
+    const harness = createHarness(t);
+    const { cyberdeck, grid } = harness;
+    const previous = { id: 'ext.demo', version: '1.0.0', url: '/modules/demo.js' };
+    grid.modules.getInstalled = () => [previous];
+    const source = `export const manifest={id:'ext.demo',version:'2.0.0'};export default {};`;
+    const integrity = await computeCodeIntegrity(source);
+    const update = { entry: { id: previous.id, name: 'Demo', url: previous.url },
+        resolved: { id: previous.id, name: 'Demo', url: previous.url, source, integrity },
+        version: '2.0.0', currentVersion: previous.version,
+        expectedInstall: JSON.stringify(previous), updateSource: { url: previous.url } };
+    cyberdeck._moduleHub.updates.set(previous.id, update);
+    const row = cyberdeck._buildModuleRow({ id: previous.id, installed: true, state: 'active',
+        manifest: { version: '1.0.0' }, isCore: false });
+    const button = row.querySelector('.cyb-mod-update');
+    assert.equal(button.textContent, 'Update to v2.0.0');
+    let calls = 0, installed;
+    grid.modules.installFromCode = async (code, options) => { calls++; installed = { code, options }; return {}; };
+    cyberdeck._storeImportedModuleArtifact = async () => ({ hash: integrity.slice(7) });
+    cyberdeck._notify = () => {};
+    await cyberdeck._moduleHub.reviewUpdate(previous.id);
+    assert.equal(calls, 0);
+    const review = harness.windowManager.lastCreated.content;
+    assert.equal(review.querySelector('.cyb-mod-review-heading').textContent, 'Review module update');
+    assert.ok(review.querySelector('.cyb-mod-review-meta').querySelectorAll('dd')
+        .some(item => item.textContent === 'v1.0.0 → v2.0.0'));
+    assert.equal(review.querySelector('.cyb-mod-review-source').textContent, source);
+    const approve = review.querySelector('.cyb-mod-review-install');
+    assert.equal(approve.textContent, 'Update ext.demo to v2.0.0');
+    await approve.onclick();
+    assert.equal(calls, 1);
+    assert.equal(installed.code, source);
+    assert.equal(installed.options.integrity, integrity);
+    assert.equal(installed.options.update, true);
+    assert.equal(installed.options.expectedInstall, JSON.stringify(previous));
+    assert.deepEqual(installed.options.updateSource, { url: previous.url });
+});
+
 test('module chip drag-outs spawn three metres in front of the camera', () => {
     const camera = new THREE.PerspectiveCamera();
     camera.position.set(3, 2, 7);
@@ -1312,8 +1350,9 @@ test('installed external rows can rescan source and stop without uninstalling', 
     // The rescan chain crosses a real crypto digest, whose completion can
     // land after any single tick; wait for the notification instead of
     // racing it.
-    for (let i = 0; i < 50 && !notifications.length; i++) {
-        await new Promise((resolve) => setImmediate(resolve));
+    const rescanDeadline = Date.now() + 2000;
+    while (!notifications.length && Date.now() < rescanDeadline) {
+        await new Promise((resolve) => setTimeout(resolve, 5));
     }
     assert.deepEqual(rescanned, ['ext.utility']);
     assert.ok(notifications.some((text) =>
