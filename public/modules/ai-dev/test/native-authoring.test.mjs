@@ -60,6 +60,7 @@ async function harness(t) {
         },
         async restoreComponentsSnapshot(target, value, options) {
             assert.equal(options.expectedRevision, revision(target));
+            if (options.isCurrent && !options.isCurrent()) throw new Error('Stale context');
             entities.get(target.id).data.components = structuredClone(value); runtime.reconcileObject(target.id); return true;
         },
         setComponentEnabled(target, id, enabled) {
@@ -102,13 +103,15 @@ async function harness(t) {
     t.after(() => runtime.destroy());
     const prefabs = new PrefabManager(grid); await prefabs.init();
     modules.set('core.inventory', { api: {
-        listPrefabs: () => prefabs.list(), createPrefab: (id, name) => prefabs.createFromEntity(entities.get(id), name),
+        supportsGuardedPrefabCapture: true,
+        supportsGuardedPrefabPlacement: true,
+        listPrefabs: () => prefabs.list(), createPrefab: (id, name, options) => prefabs.createFromEntity(entities.get(id), name, options),
         instantiatePrefab: (id, position, options) => prefabs.instantiate(id, position, options)
     } });
     const dev = Object.assign({}, aiDev, { grid, sessionOwnerKey: owner, ctx: { signal: new AbortController().signal } });
     const edit = (id, operations) => ({ entityId: id, expectedRevision: revision({ id }), operations });
     const upsert = (componentId, type, properties) => ({ op: 'upsert', componentId, type, properties });
-    return { dev, add, edit, upsert, entities, runtime, api, undo, modules,
+    return { dev, add, edit, upsert, entities, runtime, api, undo, modules, activeIds,
         failOn: id => { failedObject = id; }, owner: value => { owner = value; }, prefabs };
 }
 
@@ -117,6 +120,9 @@ test('native catalog exposes live schemas/actions and opaque components never re
     const catalog = (await h.dev._executeSpaceTool('grid_component_catalog', { type: 'transform-animator' })).result;
     assert.ok(catalog.types[0].actions.includes('toggle'));
     assert.equal(catalog.primitiveLimits.minimumScale, 0.001);
+    const lightCatalog = (await h.dev._executeSpaceTool('grid_component_catalog', { type: 'light' })).result.types[0];
+    assert.equal(lightCatalog.properties.intensity.max, 20);
+    assert.deepEqual(lightCatalog.properties.lightType.options.map(option => option.value || option), ['point', 'spot']);
     const inspected = (await h.dev._executeSpaceTool('grid_inspect_components', { entityId: 'object' })).result;
     assert.doesNotMatch(JSON.stringify(inspected), /PRIVATE CODE/);
     assert.equal(inspected.components[0].authorable, false);
@@ -156,6 +162,67 @@ test('native component batches dry-run without writes, roll back a failed commit
     await h.undo[0].redo(); assert.equal(h.entities.get('a').data.components.length, 1);
 });
 
+test('native IDs cannot collide with loaded inactive objects or space components, including undo', async t => {
+    const h = await harness(t); h.add('active'); h.add('inactive');
+    await h.dev._executeSpaceTool('grid_edit_components', { edits: [h.edit('inactive', [h.upsert('shared-id', 'light', {})])] });
+    h.activeIds.delete('inactive');
+    await assert.rejects(h.dev._executeSpaceTool('grid_edit_components', {
+        dryRun: true, edits: [h.edit('active', [h.upsert('shared-id', 'light', {})])]
+    }), /globally unique ID/);
+    Object.assign(h.modules.get('core.spaces').api, {
+        getLoadedLayerIds: () => new Set([0, 1]),
+        getSpaceComponents: id => id === 1 ? [{ id: 'space-id', type: 'space-lighting' }] : []
+    });
+    await assert.rejects(h.dev._executeSpaceTool('grid_edit_components', {
+        dryRun: true, edits: [h.edit('active', [h.upsert('space-id', 'light', {})])]
+    }), /globally unique ID/);
+    h.activeIds.add('inactive');
+    await h.dev._executeSpaceTool('grid_edit_components', { edits: [h.edit('inactive', [{ op: 'remove', componentId: 'shared-id' }])] });
+    const undoRemoval = h.undo.at(-1);
+    await h.dev._executeSpaceTool('grid_edit_components', { edits: [h.edit('active', [h.upsert('shared-id', 'light', {})])] });
+    await assert.rejects(undoRemoval.undo(), /globally unique ID/);
+    assert.equal(h.entities.get('inactive').data.components.length, 0);
+});
+
+test('native ID collisions introduced during asynchronous preparation are rejected before applying', async t => {
+    const h = await harness(t); h.add('active');
+    const apply = h.api.applyComponentTransaction;
+    h.api.applyComponentTransaction = async (...args) => {
+        h.add('inactive', { components: [{ id: 'light-id', type: 'light', version: 1, properties: {} }] });
+        h.activeIds.delete('inactive');
+        return await apply(...args);
+    };
+    await assert.rejects(h.dev._executeSpaceTool('grid_edit_components', {
+        edits: [h.edit('active', [h.upsert('light-id', 'light', {})])]
+    }), /globally unique ID/);
+    assert.equal(h.entities.get('active').data.components.length, 0);
+    assert.equal(h.undo.length, 0);
+});
+
+test('native action property writes obey the same limits and recursively validate action-valued fields', async t => {
+    const h = await harness(t); h.add('switch'); h.add('lantern');
+    await h.dev._executeSpaceTool('grid_edit_components', { edits: [h.edit('lantern', [h.upsert('light', 'light', {})])] });
+    const set = (objectId, componentId, property, value) => ({
+        type: 'set-property', target: { kind: 'component', objectId, componentId }, property, value
+    });
+    const trigger = actions => h.upsert('switch-trigger', 'trigger', { actions });
+    for (const action of [set('lantern', 'light', 'intensity', 100), set('lantern', 'light', 'lightType', 'directional')]) {
+        await assert.rejects(h.dev._executeSpaceTool('grid_edit_components', {
+            dryRun: true, edits: [h.edit('switch', [trigger([action])])]
+        }), /Invalid light\./);
+    }
+    const invalidNested = set('switch', 'switch-trigger', 'actions', [{
+        type: 'toggle-component', target: { kind: 'component', objectId: 'lantern', componentId: 'missing' }
+    }]);
+    await assert.rejects(h.dev._executeSpaceTool('grid_edit_components', {
+        dryRun: true, edits: [h.edit('switch', [trigger([invalidNested])])]
+    }), /existing supported native component/);
+    const validNested = set('switch', 'switch-trigger', 'actions', [set('lantern', 'light', 'intensity', 4)]);
+    assert.equal((await h.dev._executeSpaceTool('grid_edit_components', {
+        dryRun: true, edits: [h.edit('switch', [trigger([validNested])])]
+    })).result.valid, true);
+});
+
 test('legacy light toggle updates reuse the interaction and preserve its audience', async t => {
     const h = await harness(t); h.add('lantern');
     const first = await h.dev._executeSpaceTool('grid_configure_component', { entityId: 'lantern', type: 'light', properties: { intensity: 2 }, toggleLabel: 'Lantern' });
@@ -182,6 +249,32 @@ test('native edits refuse a dependency swap and undo never overwrites a newer ed
     await assert.rejects(h.undo[0].undo(), /conflicts with a newer edit/);
     assert.equal(h.entities.get('a').data.components[0].properties.intensity, 2);
     assert.equal(h.entities.get('b').data.components[0].properties.intensity, 8);
+});
+
+test('native undo does not write through a profile change during asynchronous restoration', async t => {
+    const h = await harness(t); h.add('a'); h.add('b');
+    await h.dev._executeSpaceTool('grid_edit_components', { edits: [
+        h.edit('a', [h.upsert('light-a', 'light', {})]), h.edit('b', [h.upsert('light-b', 'light', {})])
+    ] });
+    const restore = h.api.restoreComponentsSnapshot;
+    h.api.restoreComponentsSnapshot = async (...args) => {
+        await Promise.resolve();
+        h.owner('visitor');
+        return await restore(...args);
+    };
+    await assert.rejects(h.undo.at(-1).undo(), /Stale context/);
+    assert.equal(h.entities.get('a').data.components.length, 1);
+    assert.equal(h.entities.get('b').data.components.length, 1);
+});
+
+test('native Prefab capture cancels if its profile changes and refuses an unguarded older core', async t => {
+    const h = await harness(t); h.add('temple', {}, 'core:group');
+    h.prefabs._captureThumbnail = async () => { h.owner('visitor'); return null; };
+    await assert.rejects(h.dev._executeSpaceTool('grid_prefabs', { action: 'capture', entityId: 'temple', name: 'Temple' }), /cancelled/);
+    assert.equal(h.prefabs.list().length, 0);
+    h.owner('temple-owner');
+    delete h.modules.get('core.inventory').api.supportsGuardedPrefabCapture;
+    await assert.rejects(h.dev._executeSpaceTool('grid_prefabs', { action: 'capture', entityId: 'temple', name: 'Temple' }), /core update/);
 });
 
 test('Buddhist temple uses native shutters and a separate lantern switch, including independent Prefab copies', async t => {
@@ -239,7 +332,8 @@ test('verification and dry runs remain available after edit exhaustion and share
     const host = Object.create(AgentHost.prototype), responses = [], sent = [];
     const session = { id: 'session', limits: normalizeAiDevLimits({ maxSpaceActionsPerTurn: 1 }), sockets: new Set() };
     const socket = { readyState: 1, aiSession: session, send: value => sent.push(JSON.parse(value)) }; session.sockets.add(socket);
-    const thread = { id: 'thread', sessionId: session.id, controllerSocket: socket, spaceToolCallsByTurn: new Map([['turn', 1]]) };
+    // The user lowered the limit after this turn had already spent two edits.
+    const thread = { id: 'thread', sessionId: session.id, controllerSocket: socket, spaceToolCallsByTurn: new Map([['turn', 2]]) };
     Object.assign(host, { threads: new Map([['thread', thread]]), sessions: new Map([[session.id, session]]), pendingSpaceTools: new Map(), adapter: { respond: (id, value) => responses.push(value) } });
     t.after(() => { for (const pending of host.pendingSpaceTools.values()) clearTimeout(pending.timer); });
     for (const [id, tool, args] of [[1, 'grid_inspect_components', { entityId: 'a' }], [2, 'grid_edit_components', { dryRun: true, edits: [] }], [3, 'grid_spawn_primitive', { primitive: 'cube' }]]) {
