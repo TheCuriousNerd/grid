@@ -6,6 +6,7 @@ import { ComponentRegistry, cloneComponentInstances } from '../../../../src/modu
 import { applyComponentOperations, componentRevision } from '../../../../src/modules/core/components/ComponentTransaction.js';
 import { ComponentRuntimeManager } from '../../../../src/modules/core/components/ComponentRuntimeManager.js';
 import { Entity } from '../../../../src/modules/core/entities/Entity.js';
+import { PermissionManager, PermissionLevel } from '../../../../src/modules/core/permissions/PermissionManager.js';
 import { PrefabManager } from '../../../../src/modules/core/inventory/ObjectTemplateManager.js';
 import { createTriggerComponentDefinition } from '../../../../src/modules/core/components/builtins/TriggerComponent.js';
 import { createInteractionComponentDefinition } from '../../../../src/modules/core/components/builtins/InteractionComponent.js';
@@ -104,6 +105,7 @@ async function harness(t) {
     const prefabs = new PrefabManager(grid); await prefabs.init();
     modules.set('core.inventory', { api: {
         supportsGuardedPrefabCapture: true,
+        supportsAuthorizedPrefabCapture: true,
         supportsGuardedPrefabPlacement: true,
         listPrefabs: () => prefabs.list(), createPrefab: (id, name, options) => prefabs.createFromEntity(entities.get(id), name, options),
         instantiatePrefab: (id, position, options) => prefabs.instantiate(id, position, options)
@@ -275,6 +277,73 @@ test('native Prefab capture cancels if its profile changes and refuses an unguar
     h.owner('temple-owner');
     delete h.modules.get('core.inventory').api.supportsGuardedPrefabCapture;
     await assert.rejects(h.dev._executeSpaceTool('grid_prefabs', { action: 'capture', entityId: 'temple', name: 'Temple' }), /core update/);
+    h.modules.get('core.inventory').api.supportsGuardedPrefabCapture = true;
+    delete h.modules.get('core.inventory').api.supportsAuthorizedPrefabCapture;
+    await assert.rejects(h.dev._executeSpaceTool('grid_prefabs', { action: 'capture', entityId: 'temple', name: 'Temple' }), /core update/);
+});
+
+test('native Prefab capture checks copy authority for the entire nested assembly', async t => {
+    const h = await harness(t);
+    const permissions = new PermissionManager(h.dev.grid);
+    let level = PermissionLevel.EDITOR;
+    h.modules.set('core.permissions', { api: { can: (action, options) =>
+        permissions.canUser('temple-owner', action, { ...options, levelOverride: level }) } });
+    h.add('temple', {}, 'core:group');
+    h.add('hinge', { components: [{ id: 'hinge-parent', type: 'parent-attachment', properties: { parentObjectId: 'temple' } }] }, 'core:group');
+    const shutter = h.add('shutter', { owner: 'another-user', mutationAccess: { mode: 'owner' },
+        components: [{ id: 'shutter-parent', type: 'parent-attachment', properties: { parentObjectId: 'hinge' } }] });
+    let writes = 0, thumbnails = 0;
+    h.modules.get('core.storage').api.saveFile = async () => { writes++; return true; };
+    h.prefabs._captureThumbnail = async () => { thumbnails++; return null; };
+    const capture = () => h.dev._executeSpaceTool('grid_prefabs', { action: 'capture', entityId: 'temple', name: 'Temple' });
+    for (const policy of [{ mode: 'owner' }, { mode: 'specific', users: ['other-editor'] }]) {
+        shutter.data.mutationAccess = policy;
+        await assert.rejects(capture(), /copy permission/);
+        assert.equal(h.prefabs.list().length, 0);
+        assert.equal(writes, 0); assert.equal(thumbnails, 0);
+    }
+    // A foreign owner alone does not prohibit copying; honor Grid's actual policy.
+    shutter.data.mutationAccess = { mode: 'inherit' };
+    assert.equal((await capture()).result.objects, 3);
+    shutter.data.mutationAccess = { mode: 'specific', users: ['temple-owner'] };
+    assert.equal((await capture()).result.objects, 3);
+    // Named Viewer collaborators can modify, but cannot create independent copies.
+    level = PermissionLevel.VIEWER;
+    await assert.rejects(capture(), /copy permission/);
+    level = PermissionLevel.OWNER;
+    shutter.data.mutationAccess = { mode: 'owner' };
+    assert.equal((await capture()).result.objects, 3);
+});
+
+test('Prefab descendant copy permission is rechecked after awaits and in the save queue', async t => {
+    const h = await harness(t);
+    const permissions = new PermissionManager(h.dev.grid);
+    h.modules.set('core.permissions', { api: { can: (action, options) =>
+        permissions.canUser('temple-owner', action, { ...options, levelOverride: PermissionLevel.EDITOR }) } });
+    h.add('temple', {}, 'core:group');
+    const child = h.add('child', { owner: 'another-user', components: [
+        { id: 'child-parent', type: 'parent-attachment', properties: { parentObjectId: 'temple' } }
+    ] });
+    let writes = 0;
+    h.modules.get('core.storage').api.saveFile = async () => { writes++; return true; };
+    const revoke = () => { child.data.mutationAccess = { mode: 'owner' }; };
+    const capture = () => h.dev._executeSpaceTool('grid_prefabs', { action: 'capture', entityId: 'temple', name: 'Temple' });
+    h.prefabs._captureThumbnail = async () => { revoke(); return null; };
+    await assert.rejects(capture(), /cancelled/);
+    assert.equal(h.prefabs.list().length, 0); assert.equal(writes, 0);
+    child.data.mutationAccess = { mode: 'inherit' };
+    h.prefabs._captureThumbnail = async () => null;
+    let release;
+    h.prefabs._saving = new Promise(resolve => { release = resolve; });
+    // An earlier ordinary write must never serialize a still-pending capture.
+    const earlierWrite = h.prefabs._save();
+    const pending = capture();
+    await settle();
+    assert.equal(h.prefabs.list().length, 0, 'pending capture stays out of the shared library');
+    revoke(); release();
+    await earlierWrite;
+    await assert.rejects(pending, /cancelled/);
+    assert.equal(h.prefabs.list().length, 0); assert.equal(writes, 1);
 });
 
 test('Buddhist temple uses native shutters and a separate lantern switch, including independent Prefab copies', async t => {

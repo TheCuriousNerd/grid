@@ -206,6 +206,7 @@ export default {
         },
 
         supportsGuardedPrefabCapture: true,
+        supportsAuthorizedPrefabCapture: true,
         supportsGuardedPrefabPlacement: true,
 
         async createPrefab(entityId, name = null, options = {}) {
