@@ -4,7 +4,7 @@ import fs from 'node:fs';
 // packaged builds. Load once; workspace requests do not reread the templates.
 export const WORKSPACE_DEFAULTS = new Map([
     'AGENTS.md', 'README.md', 'module.js',
-    'references/API_QUICK_REFERENCE.md', 'references/hello-grid.js',
+    'references/API_QUICK_REFERENCE.md', 'references/NATIVE_AUTHORING.md', 'references/hello-grid.js',
     'references/MODULE_SYSTEM.md', 'references/HOT_RELOAD.md'
 ].map(name => [name, fs.readFileSync(new URL(`../workspace/${name}`, import.meta.url), 'utf8')]));
 

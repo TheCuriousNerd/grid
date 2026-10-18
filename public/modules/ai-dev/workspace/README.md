@@ -3,16 +3,18 @@
 Keep your project notes outside the managed block; they survive guidance updates.
 
 <!-- grid-ai-dev-managed-guidance:start -->
-Managed guidance version: 3
+Managed guidance version: 4
 
 ## What is here
+
+Space content uses native Grid objects, components, actions, attachments and Prefabs by default. External modules are created only when explicitly requested. Start with `references/NATIVE_AUTHORING.md` and the live `grid_component_catalog` for native work.
 
 - `module.js` is a working, self-contained example: a small counter window with profile-local storage, a Console command, and a Cyberdeck launcher. It creates no world objects and does no per-frame work. Rename its module ID and command when turning it into a separate project.
 - `AGENTS.md` gives the agent its working rules, verification steps, and recovery guidance.
 - `references/API_QUICK_REFERENCE.md` is the first stop for current public APIs and their exact call shapes.
 - `references/hello-grid.js` is a runnable module example. `HOT_RELOAD.md` covers lifecycle cleanup; `MODULE_SYSTEM.md` provides further context. Repository copies may be more extensive and include planned behavior.
 
-## Use the starter
+## Use the starter for an explicitly requested external module
 
 1. Describe the behavior you want and any constraints. Codex can inspect, edit, and check the candidate here; you can also ask it to inspect or edit the current Grid scene directly.
 2. Use **Workspace -> Review -> Syntax test -> Load for session** to try the exact reviewed candidate. Review and syntax testing do not run it.

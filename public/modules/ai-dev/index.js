@@ -13,7 +13,7 @@ export const manifest = {
     id: 'ext.ai-dev',
     name: 'AI Dev',
     icon: 'grid:sparkles',
-    version: '0.16.1',
+    version: '0.17.0',
     description: 'Private Codex presence, workspace review, and development inside Grid',
     dataLifecycle: true,
     dependencies: [
@@ -47,14 +47,15 @@ export const AI_DEV_INVENTORY_FILE_MIME = 'application/x-grid-inventory';
 export const AI_DEV_LOCAL_FILE_MIME = 'application/x-grid-local-file';
 const ALLOWED_EFFORTS = ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'];
 const SPACE_PRIMITIVES = new Set([
-    'cube', 'sphere', 'pyramid', 'cylinder', 'plane', 'capsule', 'torus'
+    'cube', 'sphere', 'pyramid', 'cylinder', 'plane', 'capsule', 'torus', 'group'
 ]);
 const SPACE_TOOLS = new Set([
     'grid_observe_space', 'grid_move_self', 'grid_spawn_primitive',
     'grid_transform_entity', 'grid_rename_entity', 'grid_interact_entity',
     'grid_inspect_modules', 'grid_remove_entity', 'grid_create_batch',
     'grid_set_presentation', 'grid_configure_component', 'grid_frame_entities',
-    'grid_capture_scene', 'grid_save_space', 'grid_export_space'
+    'grid_capture_scene', 'grid_save_space', 'grid_export_space',
+    'grid_component_catalog', 'grid_inspect_components', 'grid_edit_components', 'grid_prefabs'
 ]);
 const PRESENTATION_KEYS = ['color', 'opacity', 'wireframe', 'rotate', 'rotateX', 'rotateZ', 'rotationSpeed', 'bob'];
 const COMPONENT_FIELDS = {
@@ -67,6 +68,54 @@ const COMPONENT_FIELDS = {
     },
     light: { lightType: ['point', 'spot'], color: 'color', intensity: [0, 20], distance: [0.1, 100], angle: [1, 90], penumbra: [0, 1] }
 };
+export const NATIVE_AUTHORING_VERSION = 1;
+export const NATIVE_COMPONENT_TYPES = Object.freeze([
+    'interaction', 'trigger', 'state-machine', 'transform-animator',
+    'parent-attachment', 'timer-sequence', 'light', 'material-surface'
+]);
+const NATIVE_TYPES = new Set(NATIVE_COMPONENT_TYPES);
+function nativeJSON(value, label = 'Native configuration', maxBytes = 16 * 1024) {
+    const walk = (item, depth = 0) => {
+        if (depth > 16) throw new Error(`${label} is nested too deeply`);
+        if (item === null || typeof item === 'boolean' || typeof item === 'string') return;
+        if (typeof item === 'number' && Number.isFinite(item)) return;
+        if (!item || typeof item !== 'object') throw new Error(`${label} must contain JSON values`);
+        if (Array.isArray(item)) {
+            if (item.length > 128) throw new Error(`${label} lists are limited to 128 entries`);
+            for (const child of item) walk(child, depth + 1);
+        } else {
+            if (![Object.prototype, null].includes(Object.getPrototypeOf(item))) throw new Error(`${label} must be plain JSON`);
+            for (const [key, child] of Object.entries(item)) {
+                if (['__proto__', 'prototype', 'constructor'].includes(key)) throw new Error(`${label} contains an unsupported key`);
+                walk(child, depth + 1);
+            }
+        }
+    };
+    walk(value);
+    const text = JSON.stringify(value);
+    if (new TextEncoder().encode(text).byteLength > maxBytes) throw new Error(`${label} exceeds ${maxBytes} bytes`);
+    return JSON.parse(text);
+}
+function nativePropertySchema(definition) {
+    if (!NATIVE_TYPES.has(definition?.type)) return {};
+    const schema = definition.propertySchema || {};
+    const allowed = COMPONENT_FIELDS[definition.type];
+    return Object.fromEntries(Object.entries(schema).filter(([key]) => !allowed || key in allowed ||
+        ['overrideBaseColor', 'overrideEmissive', 'overrideRoughness', 'overrideMetalness'].includes(key)));
+}
+function nativeComponentRecord(component, definition) {
+    const record = { id: component.id, type: component.type, version: component.version, enabled: component.enabled !== false };
+    if (!NATIVE_TYPES.has(component.type)) return { ...record, authorable: false };
+    const fields = nativePropertySchema(definition);
+    try {
+        return { ...record, authorable: true,
+            properties: nativeJSON(Object.fromEntries(Object.entries(component.properties || {}).filter(([key]) => key in fields))) };
+    } catch { return { ...record, authorable: true, propertiesUnavailable: 'Configuration exceeds the bounded inspection limit' }; }
+}
+function nativeId(value, label) {
+    if (typeof value !== 'string' || !value.trim() || value.length > 160) throw new Error(`Invalid ${label}`);
+    return value;
+}
 function strictFields(args, fields) {
     if (!args || typeof args !== 'object' || Array.isArray(args) || Object.keys(args).some(key => !fields.includes(key))) {
         throw new Error('Unsupported authoring arguments');
@@ -78,7 +127,7 @@ function primitiveRecord(args, fallbackPosition) {
     const data = {
         position: args.position === undefined ? fallbackPosition : finiteVector(args.position),
         rotation: args.rotation === undefined ? { x: 0, y: 0, z: 0 } : finiteVector(args.rotation, { min: -1000, max: 1000 }),
-        scale: args.scale === undefined ? { x: 1, y: 1, z: 1 } : finiteVector(args.scale, { min: 0.05, max: 50 }),
+        scale: args.scale === undefined ? { x: 1, y: 1, z: 1 } : finiteVector(args.scale, { min: 0.001, max: 50 }),
         color: args.color ?? '#18c7ff'
     };
     if (!data.position || !data.rotation || !data.scale || typeof data.color !== 'string' || !/^#[0-9a-f]{6}$/i.test(data.color)) throw new Error('Invalid primitive transform or color');
@@ -2658,6 +2707,7 @@ const aiDev = {
             if (thread && event.kind === 'turn-started') thread.activeTurnId = event.turnId || true;
             if (thread && event.kind === 'turn-completed' &&
                 (!event.turnId || thread.activeTurnId === event.turnId)) thread.activeTurnId = null;
+            if (event.kind === 'turn-completed' && this.views?.size && this.socketReady) void this._refreshWorkspaceFiles();
             this._syncThreadBusy();
             if (event.kind === 'approval-requested') {
                 this.currentThreadId = thread?.rootThreadId || event.threadId;
@@ -2908,6 +2958,223 @@ const aiDev = {
         }
     },
 
+    _nativeTarget(entityId, { editable = false } = {}) {
+        nativeId(entityId, 'object ID');
+        const ui = this.grid.modules.get('core.ui')?.api;
+        const entity = ui?.inspectActiveWorld?.({ entityId, limit: 1 })?.entities?.find(item => item.id === entityId);
+        if (!entity || (editable && !entity.canModify)) throw new Error('Choose an editable active object');
+        const api = this.grid.modules.get('core.components')?.api;
+        const snapshot = api?.getComponentsWithRevision?.({ kind: 'object', id: entityId });
+        if (!snapshot) throw new Error('Native component inspection is unavailable in this core');
+        return { entity, api, snapshot };
+    },
+
+    _nativeDefinitions() {
+        const definitions = this.grid.modules.get('core.components')?.api?.listDefinitions?.('object');
+        if (!Array.isArray(definitions)) throw new Error('Native component discovery is unavailable in this core');
+        return new Map(definitions.map(definition => [definition.type, definition]));
+    },
+
+    _nativeLinkDiagnostics(entityId, components, candidates, definitions, { editable = false } = {}) {
+        const diagnostics = [];
+        const records = id => candidates.get(id) || this._nativeTarget(id).snapshot.components;
+        const checkTarget = (id, path) => {
+            this._nativeTarget(id, { editable });
+            return records(id);
+        };
+        const checkAction = (action, path) => {
+            if (!action || typeof action !== 'object' || action.type === 'wait') return;
+            const target = action.target || {};
+            const targetId = !target.objectId || target.objectId === 'self' ? entityId : target.objectId;
+            try {
+                const list = checkTarget(targetId, path);
+                if (action.type === 'emit-message') return;
+                const component = list.find(item => item.id === target.componentId);
+                if (!component || !NATIVE_TYPES.has(component.type)) throw new Error('Target must be an existing supported native component');
+                const definition = definitions.get(component.type);
+                if (action.type === 'invoke-component-action' && !definition?.actions?.[action.actionName]) throw new Error(`Unknown native action '${action.actionName}'`);
+                if (action.type === 'set-property') {
+                    if (!(action.property in nativePropertySchema(definition))) throw new Error(`Unsupported native property '${action.property}'`);
+                    const errors = this.grid.modules.get('core.components')?.api?.validateComponent?.({ ...component,
+                        properties: { ...component.properties, [action.property]: action.value } }, 'object') || [];
+                    if (errors.length) throw new Error(errors.map(error => error.message).join('; '));
+                }
+            } catch (error) { diagnostics.push({ path, message: error.message }); }
+        };
+        const visit = (value, path) => {
+            if (Array.isArray(value)) return value.forEach((item, index) => visit(item, `${path}.${index}`));
+            if (!value || typeof value !== 'object') return;
+            for (const [key, child] of Object.entries(value)) {
+                if (['actions', 'onEnter', 'onExit', 'onComplete'].includes(key) && Array.isArray(child)) {
+                    child.forEach((action, index) => checkAction(action, `${path}.${key}.${index}`));
+                } else if (['states', 'transitions'].includes(key)) visit(child, `${path}.${key}`);
+            }
+        };
+        for (const component of components.filter(item => NATIVE_TYPES.has(item.type))) {
+            visit(component.properties, component.id);
+            if (component.type !== 'parent-attachment' || component.enabled === false || !component.properties?.parentObjectId) continue;
+            try {
+                let parentId = component.properties.parentObjectId;
+                const visited = new Set([entityId]);
+                while (parentId) {
+                    if (visited.has(parentId)) throw new Error('Attachment would create a parent cycle');
+                    if (visited.size > 128) throw new Error('Attachment chain exceeds the authoring inspection limit');
+                    visited.add(parentId);
+                    parentId = checkTarget(parentId, component.id).find(item => item.type === 'parent-attachment' && item.enabled !== false)?.properties?.parentObjectId;
+                }
+            } catch (error) { diagnostics.push({ path: `${component.id}.parentObjectId`, message: error.message }); }
+        }
+        return diagnostics;
+    },
+
+    async _editNativeComponents(args) {
+        strictFields(args, ['edits', 'dryRun']);
+        if (args.dryRun !== undefined && typeof args.dryRun !== 'boolean') throw new Error('dryRun must be a boolean');
+        if (!Array.isArray(args.edits) || !args.edits.length || args.edits.length > 16) throw new Error('Choose 1–16 object edits');
+        nativeJSON(args.edits, 'Component edit batch', 16 * 1024);
+        const definitions = this._nativeDefinitions();
+        const owner = this.sessionOwnerKey;
+        const ctx = this.ctx;
+        const api = this.grid.modules.get('core.components')?.api;
+        const spaces = this.grid.modules.get('core.spaces')?.api;
+        const world = JSON.stringify([spaces?.getContext?.(), spaces?.getActiveLayer?.()]);
+        const prepared = [], candidates = new Map();
+        let operationCount = 0;
+        for (const [index, edit] of args.edits.entries()) {
+            strictFields(edit, ['entityId', 'expectedRevision', 'operations']);
+            nativeId(edit.expectedRevision, 'expected revision');
+            if (candidates.has(edit.entityId)) throw new Error('An object may appear only once in a batch');
+            const { snapshot } = this._nativeTarget(edit.entityId, { editable: true });
+            if (snapshot.revision !== edit.expectedRevision) throw new Error(`Revision conflict for ${edit.entityId}; inspect the object again`);
+            if (!Array.isArray(edit.operations) || !edit.operations.length || edit.operations.length > 32) throw new Error(`edits.${index}: choose 1–32 component operations`);
+            operationCount += edit.operations.length;
+            if (operationCount > 128) throw new Error('A batch is limited to 128 component operations');
+            const components = structuredClone(snapshot.components), operations = [];
+            for (const operation of edit.operations) {
+                strictFields(operation, ['op', 'componentId', 'type', 'enabled', 'properties']);
+                const id = nativeId(operation.componentId, 'component ID');
+                const found = components.findIndex(item => item.id === id);
+                const current = components[found];
+                const type = operation.type || current?.type;
+                const definition = definitions.get(type);
+                if (!NATIVE_TYPES.has(type) || !definition) throw new Error(`Component '${type || id}' is not supported for native authoring`);
+                if (current && current.type !== type) throw new Error('A stable component ID cannot change type');
+                if (operation.enabled !== undefined && typeof operation.enabled !== 'boolean') throw new Error('enabled must be a boolean');
+                if (operation.op === 'remove' || operation.op === 'enable') {
+                    if (!current) throw new Error(`Component '${id}' no longer exists`);
+                    if (operation.properties !== undefined || operation.type !== undefined) throw new Error('Remove/enable operations accept only an ID and enabled state');
+                    if (operation.op === 'remove') components.splice(found, 1);
+                    else {
+                        if (operation.enabled === undefined) throw new Error('Choose an enabled state');
+                        current.enabled = operation.enabled;
+                    }
+                    operations.push({ op: operation.op, componentId: id, ...(operation.op === 'enable' ? { enabled: operation.enabled } : {}) });
+                    continue;
+                }
+                if (operation.op !== 'upsert') throw new Error('Unsupported native component operation');
+                const updates = operation.properties || {};
+                strictFields(updates, Object.keys(nativePropertySchema(definition)));
+                if (COMPONENT_FIELDS[type]) {
+                    for (const [key, value] of Object.entries(updates)) {
+                        const rule = COMPONENT_FIELDS[type][key];
+                        const valid = !rule ? typeof value === 'boolean' : rule === 'color' ? typeof value === 'string' && /^#[0-9a-f]{6}$/i.test(value)
+                            : rule === 'boolean' ? typeof value === 'boolean' : typeof rule[0] === 'number'
+                                ? typeof value === 'number' && Number.isFinite(value) && value >= rule[0] && value <= rule[1] : rule.includes(value);
+                        if (!valid) throw new Error(`Invalid ${type}.${key}`);
+                    }
+                }
+                const component = { id, type, version: definition.version,
+                    enabled: operation.enabled ?? current?.enabled ?? true,
+                    properties: { ...structuredClone(definition.defaultProperties || {}), ...current?.properties, ...updates } };
+                const errors = api.validateComponent(component, 'object');
+                if (errors.length) throw new Error(errors.map(error => `${error.path}: ${error.message}`).join('; '));
+                if (!current && !definition.allowMultiple && components.some(item => item.type === type)) throw new Error(`${type} already exists; reuse its component ID`);
+                if (current) {
+                    components[found] = component;
+                    if (Object.keys(updates).length) operations.push({ op: 'set-properties', componentId: id, updates });
+                    if (operation.enabled !== undefined) operations.push({ op: 'enable', componentId: id, enabled: operation.enabled });
+                } else {
+                    components.push(component);
+                    operations.push({ op: 'add', id, type, properties: component.properties, enabled: component.enabled });
+                }
+            }
+            candidates.set(edit.entityId, components);
+            prepared.push({ entityId: edit.entityId, before: snapshot, components, operations });
+        }
+        const componentOwners = new Map();
+        const activeIds = spaces?.getActiveEntityIds?.() || new Set(candidates.keys());
+        for (const entityId of activeIds) {
+            const components = candidates.get(entityId) || this.grid.modules.get('core.entities')?.api?.get?.(entityId)?.data?.components || [];
+            for (const component of components) {
+                if (componentOwners.has(component.id) && (candidates.has(entityId) || candidates.has(componentOwners.get(component.id)))) {
+                    throw new Error(`Component ID '${component.id}' belongs to more than one object; use a globally unique ID`);
+                }
+                componentOwners.set(component.id, entityId);
+            }
+        }
+        const diagnostics = prepared.flatMap(edit => this._nativeLinkDiagnostics(edit.entityId, edit.components, candidates, definitions, { editable: true })
+            .map(item => ({ entityId: edit.entityId, ...item })));
+        if (diagnostics.length) throw new Error(diagnostics.slice(0, 8).map(item => `${item.path}: ${item.message}`).join('; '));
+        if (args.dryRun) return { result: { valid: true, dryRun: true, objects: prepared.length, operations: operationCount, diagnostics }, summary: 'Validated native component edits without changing the world' };
+        const current = () => this.ctx === ctx && !this.disposed && !ctx?.signal?.aborted && this.sessionOwnerKey === owner &&
+            this.grid.modules.get('core.users')?.api?.getCurrentUser?.()?.publicKey === owner &&
+            this.grid.modules.get('core.components')?.api === api && this.grid.modules.get('core.spaces')?.api === spaces &&
+            JSON.stringify([spaces?.getContext?.(), spaces?.getActiveLayer?.()]) === world &&
+            prepared.every(edit => this.grid.modules.get('core.ui')?.api?.inspectActiveWorld?.({ entityId: edit.entityId, limit: 1 })?.entities?.some(item => item.id === edit.entityId && item.canModify)) &&
+            prepared.every(edit => this._nativeLinkDiagnostics(edit.entityId, edit.components, candidates, definitions, { editable: true }).length === 0);
+        const committed = [];
+        try {
+            for (const edit of prepared) {
+                if (!current()) throw new Error('The authoring context changed');
+                // Recheck links immediately before each commit, including referenced objects outside this batch.
+                if (this._nativeLinkDiagnostics(edit.entityId, edit.components, candidates, definitions, { editable: true }).length) throw new Error('A native action target changed; inspect it again');
+                edit.after = edit.operations.length ? await api.applyComponentTransaction({ kind: 'object', id: edit.entityId }, edit.operations, {
+                    expectedRevision: edit.before.revision, signal: ctx?.signal, isCurrent: current
+                }) : edit.before;
+                committed.push(edit);
+            }
+        } catch (error) {
+            const failures = [];
+            for (const edit of [...committed].reverse()) {
+                try {
+                    const rollbackApi = this.grid.modules.get('core.components')?.api;
+                    if (!await rollbackApi?.restoreComponentsSnapshot({ kind: 'object', id: edit.entityId }, edit.before.components, { expectedRevision: edit.after.revision })) throw new Error('Rollback was rejected');
+                } catch { failures.push(edit.entityId); }
+            }
+            throw new Error(`${error.message}${failures.length ? `; rollback could not restore ${failures.join(', ')}; inspect these objects` : ''}`);
+        }
+        const revisions = new Map(prepared.map(edit => [edit.entityId, edit.after.revision]));
+        const restore = async side => {
+            const liveApi = this.grid.modules.get('core.components')?.api;
+            for (const edit of prepared) {
+                if (this.grid.modules.get('core.users')?.api?.getCurrentUser?.()?.publicKey !== owner) throw new Error('The active profile changed');
+                this._nativeTarget(edit.entityId, { editable: true });
+                if (liveApi.getComponentRevision({ kind: 'object', id: edit.entityId }) !== revisions.get(edit.entityId)) throw new Error('Component history conflicts with a newer edit');
+            }
+            const restored = [];
+            try {
+                for (const edit of prepared) {
+                    if (!await liveApi.restoreComponentsSnapshot({ kind: 'object', id: edit.entityId }, edit[side].components, { expectedRevision: revisions.get(edit.entityId) })) throw new Error('Component history was rejected');
+                    revisions.set(edit.entityId, liveApi.getComponentRevision({ kind: 'object', id: edit.entityId }));
+                    restored.push(edit);
+                }
+            } catch (error) {
+                const failures = [];
+                for (const edit of restored.reverse()) {
+                    try {
+                        if (!await liveApi.restoreComponentsSnapshot({ kind: 'object', id: edit.entityId }, edit[side === 'before' ? 'after' : 'before'].components, { expectedRevision: revisions.get(edit.entityId) })) throw new Error('History rollback was rejected');
+                        revisions.set(edit.entityId, liveApi.getComponentRevision({ kind: 'object', id: edit.entityId }));
+                    } catch { failures.push(edit.entityId); }
+                }
+                throw new Error(`${error.message}${failures.length ? `; history rollback could not restore ${failures.join(', ')}` : ''}`);
+            }
+        };
+        this.grid.modules.get('core.ui')?.api?.registerUndo?.({ label: 'DEV edit native components', undo: () => restore('before'), redo: () => restore('after') });
+        return { result: { objects: prepared.map(edit => ({ entityId: edit.entityId, revision: edit.after.revision,
+            componentIds: edit.after.components.map(component => component.id).slice(0, 128) })), diagnostics },
+            summary: `Updated native components on ${prepared.length} object(s)` };
+    },
+
     async _configureAuthoringComponent(entityId, args) {
         const owner = this.sessionOwnerKey;
         strictFields(args, ['entityId', 'type', 'componentId', 'properties', 'enabled', 'toggleLabel']);
@@ -2955,11 +3222,19 @@ const aiDev = {
         ] : [{ op: 'add', type: args.type, id: componentId, properties, enabled: args.enabled !== false }];
         let interactionId = null;
         if (args.toggleLabel !== undefined) {
-            interactionId = crypto.randomUUID();
-            operations.push({ op: 'add', type: 'trigger', id: interactionId, properties: {
+            const existing = before.components.find(component => component.type === 'trigger' &&
+                component.properties?.event === 'interact' && component.properties?.actions?.length === 1 &&
+                component.properties.actions[0].type === 'toggle-component' &&
+                component.properties.actions[0].target?.componentId === componentId &&
+                (!component.properties.actions[0].target.objectId || component.properties.actions[0].target.objectId === entityId));
+            interactionId = existing?.id || crypto.randomUUID();
+            const triggerProperties = {
                 event: 'interact', audience: 'owner', prompt: args.toggleLabel,
                 actions: [{ type: 'toggle-component', target: { kind: 'component', componentId } }]
-            } });
+            };
+            operations.push(existing
+                ? { op: 'set-properties', componentId: interactionId, updates: { prompt: args.toggleLabel } }
+                : { op: 'add', type: 'trigger', id: interactionId, properties: triggerProperties });
         }
         if (!operations.length) throw new Error('Choose properties or an enabled state to change');
         const after = await api.applyComponentTransaction(target, operations, {
@@ -2995,6 +3270,97 @@ const aiDev = {
             ?.getCurrentUser?.()?.publicKey || null;
         if (!currentOwner || !this.sessionOwnerKey || currentOwner !== this.sessionOwnerKey) {
             throw new Error('The active Grid profile no longer owns this DEV session');
+        }
+        if (tool === 'grid_component_catalog') {
+            strictFields(args, ['type']);
+            if (args.type !== undefined) nativeId(args.type, 'component type');
+            const definitions = this._nativeDefinitions();
+            if (args.type && !definitions.has(args.type)) throw new Error('That component type is not installed in this Grid core');
+            return { result: {
+                authoringVersion: NATIVE_AUTHORING_VERSION,
+                policy: 'Use built-in objects/components and Prefabs. Create external modules only when explicitly requested.',
+                primitiveLimits: { minimumScale: 0.001, maximumScale: 50, batchSize: 32, group: true },
+                editLimits: { objects: 16, operationsPerObject: 32, totalOperations: 128 },
+                prefabs: typeof this.grid.modules.get('core.inventory')?.api?.createPrefab === 'function',
+                totalTypes: args.type ? 1 : definitions.size,
+                truncated: !args.type && definitions.size > 100,
+                types: [...definitions.values()].filter(definition => !args.type || definition.type === args.type).slice(0, 100).map(definition => ({
+                    type: definition.type, name: definition.displayName, version: definition.version,
+                    authorable: NATIVE_TYPES.has(definition.type), allowMultiple: definition.allowMultiple === true,
+                    ...(args.type && NATIVE_TYPES.has(definition.type) ? {
+                        properties: JSON.parse(JSON.stringify(nativePropertySchema(definition))),
+                        defaults: Object.fromEntries(Object.entries(definition.defaultProperties || {}).filter(([key]) => key in nativePropertySchema(definition))),
+                        actions: Object.keys(definition.actions || {})
+                    } : {})
+                }))
+            }, summary: 'Inspected running native component authoring capabilities' };
+        }
+        if (tool === 'grid_inspect_components') {
+            strictFields(args, ['entityId', 'entityIds', 'after', 'limit']);
+            if (args.entityIds !== undefined) {
+                if (args.entityId !== undefined || args.after !== undefined || args.limit !== undefined || !Array.isArray(args.entityIds) ||
+                    !args.entityIds.length || args.entityIds.length > 16 || new Set(args.entityIds).size !== args.entityIds.length) throw new Error('Choose either one entityId or 1–16 distinct entityIds');
+                return { result: { objects: args.entityIds.map(entityId => {
+                    const { snapshot } = this._nativeTarget(entityId);
+                    return { entityId, revision: snapshot.revision, totalComponents: snapshot.components.length,
+                        components: snapshot.components.slice(0, 8).map(component => ({ id: String(component?.id || '').slice(0, 160), type: String(component?.type || '').slice(0, 80), enabled: component?.enabled !== false })),
+                        truncated: snapshot.components.length > 8 };
+                }) }, summary: `Inspected component revisions on ${args.entityIds.length} objects` };
+            }
+            const { api, snapshot } = this._nativeTarget(args.entityId);
+            const definitions = this._nativeDefinitions();
+            if (args.after !== undefined) nativeId(args.after, 'component cursor');
+            const limit = args.limit ?? 16;
+            if (!Number.isSafeInteger(limit) || limit < 1 || limit > 16) throw new Error('Choose 1–16 components per page');
+            const remaining = snapshot.components.filter(component => !args.after || component.id.localeCompare(args.after) > 0).sort((a, b) => a.id.localeCompare(b.id));
+            const page = remaining.slice(0, limit);
+            const components = page.map(component => {
+                const record = nativeComponentRecord(component, definitions.get(component.type));
+                if (record.authorable) {
+                    const status = api.getComponentStatus?.({ kind: 'object', id: args.entityId }, component.id);
+                    if (status) record.status = { state: String(status.state || '').slice(0, 80), message: String(status.message || '').slice(0, 512) };
+                }
+                return record;
+            });
+            while (components.length > 1 && new TextEncoder().encode(JSON.stringify(components)).byteLength > 40 * 1024) components.pop();
+            return { result: { entityId: args.entityId, revision: snapshot.revision, total: snapshot.components.length,
+                components, nextCursor: remaining.length > components.length ? components.at(-1).id : null,
+                diagnostics: this._nativeLinkDiagnostics(args.entityId, snapshot.components, new Map(), definitions).slice(0, 16) },
+                summary: `Inspected native components on ${args.entityId}` };
+        }
+        if (tool === 'grid_edit_components') return await this._editNativeComponents(args);
+        if (tool === 'grid_prefabs') {
+            strictFields(args, ['action', 'entityId', 'prefabId', 'name', 'position']);
+            const api = this.grid.modules.get('core.inventory')?.api;
+            if (!api?.listPrefabs) throw new Error('Native Prefabs are unavailable in this core');
+            const metadata = prefab => ({ id: prefab.id, name: prefab.name,
+                objects: prefab.nodes?.length || 1, externalReferences: prefab.externalReferences?.length || 0 });
+            if (args.action === 'list') return { result: { prefabs: api.listPrefabs().slice(0, 100).map(metadata) }, summary: 'Listed native Prefabs' };
+            if (args.action === 'capture') {
+                this._nativeTarget(args.entityId, { editable: true });
+                if (typeof args.name !== 'string' || !args.name.trim() || args.name.length > 80) throw new Error('Choose a Prefab name of 1–80 characters');
+                const prefab = await api.createPrefab(args.entityId, args.name);
+                if (!prefab) throw new Error('Grid could not capture this assembly');
+                return { result: metadata(prefab), summary: `Captured native Prefab: ${prefab.name}` };
+            }
+            if (args.action === 'place') {
+                nativeId(args.prefabId, 'Prefab ID');
+                const position = finiteVector(args.position);
+                if (!position) throw new Error('Choose an explicit placement position');
+                const prefab = api.listPrefabs().find(item => item.id === args.prefabId);
+                if (!prefab) throw new Error('That Prefab is unavailable');
+                const ctx = this.ctx;
+                const spaces = this.grid.modules.get('core.spaces')?.api;
+                const world = JSON.stringify([spaces?.getContext?.(), spaces?.getActiveLayer?.()]);
+                const root = await api.instantiatePrefab(args.prefabId, position, { signal: ctx?.signal,
+                    isCurrent: () => this.ctx === ctx && !this.disposed && !ctx?.signal?.aborted &&
+                        this.grid.modules.get('core.inventory')?.api === api &&
+                        this.grid.modules.get('core.users')?.api?.getCurrentUser?.()?.publicKey === currentOwner &&
+                        JSON.stringify([spaces?.getContext?.(), spaces?.getActiveLayer?.()]) === world });
+                if (!root) throw new Error('Grid could not place this Prefab');
+                return { result: { ...metadata(prefab), entityId: root.id }, summary: `Placed native Prefab: ${prefab.name}` };
+            }
+            throw new Error('Choose list, capture or place');
         }
         if (tool === 'grid_inspect_modules') {
             if (Object.keys(args).some((key) => !['moduleId', 'after'].includes(key)) ||
@@ -3132,12 +3498,16 @@ const aiDev = {
             const self = this.embodimentId && this.grid.modules.get('core.entities')?.api?.get?.(this.embodimentId);
             const base = self ? vectorFromEntity(self.position) : { x: 0, y: 1, z: 0 };
             const fallback = { x: base.x + 1.5, y: base.y, z: base.z };
+            const revisionMetadata = entity => {
+                const revision = this.grid.modules.get('core.components')?.api?.getComponentRevision?.({ kind: 'object', id: entity.id });
+                return typeof revision === 'string' ? { componentRevision: revision } : {};
+            };
             if (tool === 'grid_spawn_primitive') {
                 const record = primitiveRecord(args, fallback);
                 const entity = await ui.spawnEntityFromData?.(record.type, record.data, 'DEV create');
                 if (!entity) throw new Error('Grid did not allow that object to be created');
                 return { result: { entityId: entity.id, type: entity.type, name: record.data.name || args.primitive,
-                    position: vectorFromEntity(entity.position) }, summary: `Created ${record.data.name || args.primitive}` };
+                    position: vectorFromEntity(entity.position), ...revisionMetadata(entity) }, summary: `Created ${record.data.name || args.primitive}` };
             }
             strictFields(args, ['objects']);
             if (!Array.isArray(args.objects) || !args.objects.length || args.objects.length > 32) throw new Error('Batch must contain 1–32 primitives');
@@ -3157,7 +3527,7 @@ const aiDev = {
                     this.grid.modules.get('core.users')?.api?.getCurrentUser?.()?.publicKey === currentOwner &&
                     JSON.stringify([this.grid.modules.get('core.spaces')?.api?.getContext?.(), this.grid.modules.get('core.spaces')?.api?.getActiveLayer?.()]) === world
             });
-            return { result: { entities: entities.map(e => ({ entityId: e.id, name: e.data?.name, position: vectorFromEntity(e.position) })) },
+            return { result: { entities: entities.map(e => ({ entityId: e.id, name: e.data?.name, position: vectorFromEntity(e.position), ...revisionMetadata(e) })) },
                 summary: `Created ${entities.length} primitives as one undoable batch` };
         }
 
@@ -3195,7 +3565,7 @@ const aiDev = {
             if (args.rotation !== undefined) {
                 patch.rotation = finiteVector(args.rotation, { min: -1_000, max: 1_000 });
             }
-            if (args.scale !== undefined) patch.scale = finiteVector(args.scale, { min: 0.05, max: 50 });
+            if (args.scale !== undefined) patch.scale = finiteVector(args.scale, { min: 0.001, max: 50 });
             if (!Object.keys(patch).length || Object.values(patch).some((value) => !value)) {
                 throw new Error('Invalid object transform');
             }
@@ -5092,7 +5462,14 @@ const aiDev = {
                         ? 'syntax valid'
                         : review.testOutput || 'not tested'
             ].join(' · ')
-            : 'No module source is under review.';
+            : 'Select a JavaScript module file, then Review and Syntax test to enable loading.';
+        const loadReason = !review?.source ? 'Review a JavaScript module first'
+            : !review.moduleId ? 'The source needs a literal exported external-module manifest ID'
+                : review.checking ? 'Wait for the syntax check to finish'
+                    : !review.testOk ? 'Syntax-test the exact reviewed source before loading'
+                        : review.applying ? 'The reviewed module is being loaded' : '';
+        if (view.loadSession) view.loadSession.title = loadReason || 'Run the exact reviewed source for this session';
+        if (view.installReview) view.installReview.title = loadReason || 'Run and persist the exact reviewed source';
 
         const selectedRecord = this.workspaceFiles.find(
             (file) => file.path === this.workspaceSelectedPath
@@ -5441,6 +5818,11 @@ const aiDev = {
         view.status.style.color = this.status.unavailable
             ? '#ff8585'
             : connected && authenticated ? '#66e4aa' : '#e9b86b';
+        if (connected && authenticated && !this.busy && this.threads.get(this.currentThreadId)?.toolsetVersion === 1) {
+            view.status.textContent = '● Start a new conversation for native component tools';
+            view.status.style.color = '#e9b86b';
+            view.status.title = 'This saved conversation retains its original tools. Its history is preserved; New conversation receives the current tools.';
+        } else view.status.title = '';
         view.status.title = this.status.message || '';
         view.login.hidden = authenticated;
         view.login.style.display = authenticated ? 'none' : '';

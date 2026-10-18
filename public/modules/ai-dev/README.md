@@ -336,6 +336,7 @@ directory under:
 ├── module.js
 └── references/
     ├── API_QUICK_REFERENCE.md
+    ├── NATIVE_AUTHORING.md
     ├── hello-grid.js
     ├── MODULE_SYSTEM.md
     └── HOT_RELOAD.md
@@ -400,6 +401,39 @@ GRID_AI_DEV_REPO="/absolute/path/to/grid" npm run mvp
 ```
 
 ## In-space actions
+
+Space content uses built-in Grid objects, components, actions, attachments and
+Prefabs by default. External modules are created only when explicitly requested.
+The live catalog distinguishes installed Grid capabilities from the subset
+available to AI Dev; it does not infer that an unexposed capability is missing.
+
+Native tools include `grid_component_catalog`, `grid_inspect_components`,
+`grid_edit_components`, and `grid_prefabs`. The initial declarative editing set
+is Interaction, Trigger / Actions, State Machine, Transform Animator, Parent /
+Attachment, Timer / Sequence, Light, and Material / Surface. Discovery comes
+from the running component registry. Inspection returns revisions, bounded
+configuration, runtime status and reference diagnostics; other components
+expose metadata only. Script bodies, asset URLs and custom shaders are excluded.
+
+Edits use stable component IDs and revision-checked transactions. Dry runs
+validate the complete proposed graph without writing. Batches accept up to 16
+objects, 32 operations per object and 128 operations total within 16 KiB. Earlier
+commits roll back if a later commit fails; newer conflicting edits are never
+overwritten by rollback. One undo entry covers the batch. Configure initial
+state/timer side effects only after all linked targets exist. Built-in object
+and authority permissions still govern interactions, including public triggers.
+
+Reads and dry runs have a separate 1,000-call turn allowance shared with native
+sub-agents. Tool replies report remaining read/edit allowances, so inspection
+continues when edits are exhausted. New primitive dimensions support 0.001–50
+scale, and `group` is a transform-only root or hinge pivot. The built-in animator
+adds `toggle` for smooth movement between endpoints, including its first use
+and mid-animation reversal. Older cores advertise only their actual actions.
+
+`references/NATIVE_AUTHORING.md` includes separate light-switch, hinged-door,
+portable Prefab, and Buddhist temple acceptance recipes. Workspace refreshes
+after turns finish and load controls explain unmet review/syntax prerequisites.
+Older conversations show a notice to start a new conversation for updated tools.
 
 The adapter registers fixed Codex dynamic tools at thread start:
 
