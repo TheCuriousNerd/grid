@@ -137,6 +137,15 @@ Cyberdeck → System → Updates shows the shell and running core separately, th
 configured pending/active image, trust state, installed images, file/URL install
 controls, and the bundled recovery choice.
 
+The **Installed images** list has a **Delete** button for each image, with build
+identity and running/configured state beside it. Deletion asks for confirmation
+of that exact image. Protected images show why deletion is disabled: active,
+pending, served in this server session, or needed for rollback. To remove the
+running image, select **Use bundled core**, then restart Grid before deleting
+it. A renderer reload alone does not release an image served by the backend.
+Deletion requires a supporting full app/server; installing a newer core image
+cannot add deletion support to an older backend.
+
 The console equivalents are:
 
 ```text
