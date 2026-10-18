@@ -974,6 +974,20 @@ export function pendingApprovalEvents(eventMap = new Map()) {
     return pending.sort((a, b) => (a.sequence || 0) - (b.sequence || 0));
 }
 
+function exportTextBlock(text) {
+    // Treat message Markdown/HTML as literal text. Even an unfinished fence or
+    // HTML block must not consume the next speaker heading.
+    let fence = '```';
+    for (const match of String(text).matchAll(/`+/g)) {
+        if (match[0].length >= fence.length) fence = match[0] + '`';
+    }
+    return `${fence}text\n${text}\n${fence}`;
+}
+
+function exportHeading(text) {
+    return String(text).replace(/[\r\n]+/g, ' ').replace(/[\\`*_{}\[\]()#+.!<>|~&-]/g, '\\$&');
+}
+
 // Export the full retained projection, independently of transcript pagination.
 // Deliberately omit raw events, provider payloads, and attachment contents.
 export function conversationExport({ threadId, title, assistantName = 'AI Dev', events = [],
@@ -997,22 +1011,21 @@ export function conversationExport({ threadId, title, assistantName = 'AI Dev', 
     if (format === 'json') return {
         name: `${stem}.json`, mimeType: 'application/json', text: JSON.stringify(data, null, 2) + '\n'
     };
-    const parts = [`# ${title || 'Conversation'}`];
+    const parts = [`# ${exportHeading(title || 'Conversation')}`];
     if (historyTruncated) parts.push('Earlier history exceeded the local storage limit. This is the retained conversation.');
     if (inProgress) parts.push('Snapshot taken while a response was in progress.');
     for (const item of transcript) {
         if (item.type === 'message') {
-            parts.push(`## ${item.role === 'user' ? 'You' : assistantName}`, item.text);
-            if (item.attachments?.length) parts.push('Attachments: ' + item.attachments.map(file => file.name).join(', '));
+            parts.push(`## ${exportHeading(item.role === 'user' ? 'You' : assistantName)}`, exportTextBlock(item.text));
+            if (item.attachments?.length) parts.push(exportTextBlock('Attachments: ' + item.attachments.map(file => file.name).join(', ')));
         } else if (item.type === 'activity') {
             parts.push('## Activity');
             for (const entry of item.entries) {
-                const fence = '`'.repeat(Math.max(3, ...[...entry.text.matchAll(/`+/g)].map(match => match[0].length + 1)));
-                parts.push(`### ${entry.label}`, `${fence}\n${entry.text}\n${fence}`);
+                parts.push(`### ${exportHeading(entry.label)}`, exportTextBlock(entry.text));
             }
         } else {
             const label = { error: 'Error', approval: 'Approval needed', question: 'Question' }[item.type];
-            parts.push(`## ${label || item.type}`, item.text);
+            parts.push(`## ${exportHeading(label || item.type)}`, exportTextBlock(item.text));
         }
     }
     if (!transcript.length) parts.push('No messages yet.');
