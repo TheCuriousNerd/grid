@@ -188,6 +188,43 @@ test('stopped and boot-disabled updates reject accessor overrides without discar
     }
 });
 
+test('escaped staged metadata cannot discard the working source or introduce incorrect dependency stamps', async t => {
+    const oldCode = "export const manifest={id:'ext.updatable',version:'1.0.0',dependencies:['ext.original-base']};export default {};";
+    const previous = { id: 'ext.updatable', version: '1.0.0', kind: 'code', code: oldCode,
+        integrity: await computeCodeIntegrity(oldCode), dependencies: ['ext.original-base'] };
+    const imports = sourceImportHarness(t, oldCode);
+    t.after(() => { delete globalThis.__escapedMetadataRan; });
+    const fixtures = [
+        ['', String.raw`type:'\x63ore'`],
+        ['', String.raw`'t\u0079pe':'core'`],
+        [String.raw`const TYPE='\u{63}ore';`, 'type:TYPE'],
+        ['', String.raw`dependencies:['ext.\x62ase']`],
+        ['', String.raw`dependencies:{'ext.\u0062ase':'^1.0.0'}`],
+        ['', String.raw`dependencies:{'ext.base':'\x5e1.0.0'}`],
+        [String.raw`const BASE='ext.\u0062ase';`, 'loadAfter:[BASE]']
+    ];
+    for (const disabled of [false, true]) {
+        for (const [prefix, field] of fixtures) {
+            const { manager, getStored, writes } = managerWithStorage([previous], disabled ? [previous.id] : []);
+            await manager.loadModule('ext.original-base', {}, { version: '1.0.0' });
+            const beforeImports = imports.imports();
+            const code = `${prefix}globalThis.__escapedMetadataRan=true;
+                export const manifest={id:'ext.updatable',version:'2.0.0',${field}};export default {};`;
+            await assert.rejects(manager.installFromCode(code, { id: previous.id, update: true,
+                integrity: await computeCodeIntegrity(code), expectedInstall: JSON.stringify(previous) }),
+            /matching external module id|non-literal manifest constraints/);
+            assert.deepEqual(getStored(), [previous]);
+            assert.equal(writes.length, 0);
+            assert.equal(imports.imports(), beforeImports);
+            assert.equal(globalThis.__escapedMetadataRan, undefined);
+            assert.deepEqual(manager.getDisabledIds(), disabled ? [previous.id] : []);
+            await manager.enableInstalled(previous.id);
+            assert.equal(manager.getState(previous.id), 'active');
+            assert.equal(manager.manifests.get(previous.id).version, '1.0.0');
+        }
+    }
+});
+
 function sourceImportHarness(t, code) {
     const create = URL.createObjectURL, revoke = URL.revokeObjectURL;
     let imports = 0;
