@@ -51,6 +51,18 @@ function literalConstraints(source, tokens, start, constants, allowMap) {
     return null;
 }
 
+function hasUninspectableManifestUse(tokens, declaration) {
+    // The lexer cannot prove a reference read-only: aliases, callbacks and
+    // nested dependency objects can all change the eventual manifest. Check
+    // the whole source, including earlier closures and template expressions.
+    // Direct eval and escaped identifiers can conceal the binding's name.
+    return tokens.some(token => token !== declaration && (
+        (token.type === 'identifier' && ['manifest', 'eval'].includes(token.value)) ||
+        (token.type === 'punctuation' && token.value === '\\') ||
+        token.parts?.some(part => hasUninspectableManifestUse(part, declaration))
+    ));
+}
+
 // Discovery reads literal metadata only. It must never import module code.
 export function inspectModuleMetadata(source, { install = false } = {}) {
     const tokens = inspectModuleTokens(source);
@@ -72,6 +84,10 @@ export function inspectModuleMetadata(source, { install = false } = {}) {
             !['const', 'let', 'var'].includes(tokens[i + 1]?.value) ||
             tokens[i + 2]?.value !== 'manifest' || tokens[i + 3]?.value !== '=' ||
             tokens[i + 4]?.value !== '{') continue;
+        // Loaded updates validate the evaluated manifest. Unevaluated staging
+        // must instead leave the working install intact whenever source can
+        // reference or mutate that manifest beyond its literal declaration.
+        if (install && hasUninspectableManifestUse(tokens, tokens[i + 2])) return {};
         const metadata = {};
         let depth = 1, boundary = true;
         for (let j = i + 5; j < tokens.length && depth; j++) {

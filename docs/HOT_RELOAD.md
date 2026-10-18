@@ -404,7 +404,14 @@ evaluating it until enabled. Staged updates replace their dependency and load-or
 stamps from the new source before sorting the next boot. If those fields cannot
 be read as literals, load the existing module before updating it. Metadata
 inspection rejects escaped metadata strings and accessor, method, or prototype
-overrides without replacing the previous source. An installation changed during
+overrides without replacing the previous source. Staging also requires the
+manifest binding to appear only in its declaration: other references, including
+aliases, earlier closures, and template expressions, require loading the existing
+module before updating. This conservatively includes read-only references;
+direct `eval` and escaped identifiers also require a loaded update. Discovery
+still reads initializer metadata, and loaded updates validate the evaluated
+manifest. Rejected staging leaves the saved source, settings, and disable flags
+intact. An installation changed during
 the integrity digest is
 rejected before importing update code;
 the live scan changes only after the replacement succeeds. Server add-on files
