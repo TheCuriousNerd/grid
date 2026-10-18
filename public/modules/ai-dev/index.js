@@ -1283,6 +1283,7 @@ const aiDev = {
         this.embodimentOwner = grid.modules.get('core.users')?.api?.getCurrentUser?.()?.publicKey;
         this.embodimentGeneration = 0;
         this.embodimentPending = null;
+        this.embodimentSpaceChanging = ctx.previousState?.embodimentSpaceChanging === true;
         this.presentationControls = new Set();
         this.launcherButtons = new Set();
         this.avatarLoading = false;
@@ -1619,14 +1620,26 @@ const aiDev = {
         // At boot, onReady runs just before the startup space is loaded; the
         // documented onSpaceEnter hook below is authoritative. This short
         // fallback is for installing AI Dev into an already-running world.
-        this.ctx.setTimeout(() => void this.onSpaceEnter(), 300);
+        this.ctx.setTimeout(() => {
+            if (!this.embodimentSpaceChanging) void this.onSpaceEnter();
+        }, 300);
     },
 
     async onSpaceLeave() {
-        await this._removeEmbodiment();
+        this.embodimentSpaceChanging = true;
+        this.embodimentGeneration = (this.embodimentGeneration || 0) + 1;
+        this.avatarWaveSequence = (this.avatarWaveSequence || 0) + 1;
+        this.avatarPreviewClip = null;
+        await this.embodimentPending;
+        // Embodiments are persistent layer content. Let core.spaces snapshot
+        // and unload them without broadcasting a deletion to other visitors.
+        // Entering the layer again adopts this owner's saved capsule or VRM.
+        this.embodimentId = null;
+        this._syncPresentationControls();
     },
 
     async onSpaceEnter() {
+        this.embodimentSpaceChanging = false;
         if (this.spawnAvatar) await this._ensureEmbodiment();
         else await this._removeEmbodiment();
     },
@@ -1661,6 +1674,7 @@ const aiDev = {
             return null;
         }
         return { embodimentId: this.embodimentId,
+            ...(this.embodimentSpaceChanging ? { embodimentSpaceChanging: true } : {}),
             ...(this.avatarPreviewClip ? { avatarPreviewClip: this.avatarPreviewClip } : {}) };
     },
 
@@ -5087,7 +5101,7 @@ const aiDev = {
     },
 
     _ownedEmbodiment() {
-        if (!this.spawnAvatar || this.avatarDisabled || this.disposed) return null;
+        if (!this.spawnAvatar || this.avatarDisabled || this.disposed || this.embodimentSpaceChanging) return null;
         const owner = this.grid?.modules?.get('core.users')?.api?.getCurrentUser?.()?.publicKey;
         const entity = this.embodimentId && this.grid?.modules?.get('core.entities')?.api?.get?.(this.embodimentId);
         const activeIds = this.grid?.modules?.get('core.spaces')?.api?.getActiveEntityIds?.();
@@ -5097,7 +5111,7 @@ const aiDev = {
     },
 
     async _ensureEmbodiment() {
-        if (this.disposed || this.avatarDisabled || !this.spawnAvatar) return null;
+        if (this.disposed || this.avatarDisabled || !this.spawnAvatar || this.embodimentSpaceChanging) return null;
         if (this.embodimentPending) return this.embodimentPending;
         const ctx = this.ctx;
         const generation = this.embodimentGeneration;
@@ -5106,8 +5120,10 @@ const aiDev = {
         const owner = this.grid.modules.get('core.users')?.api?.getCurrentUser?.()?.publicKey;
         if (!entities?.api || !owner || (this.embodimentOwner && this.embodimentOwner !== owner)) return null;
         const current = () => this.ctx === ctx && !ctx?.signal?.aborted && !this.disposed
-            && !this.avatarDisabled && this.spawnAvatar && this.embodimentGeneration === generation
+            && !this.avatarDisabled && this.spawnAvatar && !this.embodimentSpaceChanging
+            && this.embodimentGeneration === generation
             && this.grid.modules.get('core.entities') === entities
+            && this.grid.modules.get('core.spaces')?.api === spaces
             && this.grid.modules.get('core.users')?.api?.getCurrentUser?.()?.publicKey === owner;
         const pending = (async () => {
             const activeIds = spaces?.getActiveEntityIds?.();
@@ -5131,7 +5147,7 @@ const aiDev = {
                     bob: true, rotate: this.busy, rotationSpeed: 90, movementLocked: true,
                     mutationAccess: { mode: 'owner', users: [] },
                     aiDevAgent: true, aiDevProvider: 'codex', components
-                }, 'spawn AI Dev avatar');
+                }, 'spawn AI Dev avatar', { signal: ctx?.signal, isCurrent: current });
                 if (!current()) {
                     // Cancel only the exact object created by this operation.
                     // Lifecycle cleanup must not leave a late spawn behind.
