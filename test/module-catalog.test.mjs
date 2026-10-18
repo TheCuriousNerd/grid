@@ -98,6 +98,43 @@ test('staged metadata rejects escaped strings in fields, constraint keys and con
     assert.deepEqual(inspectModuleMetadata(ordinary, { install: true }), { id: 'ext.demo', version: '2.0.0' });
 });
 
+test('staged metadata rejects manifest references throughout the source without evaluating mutations', () => {
+    const declaration = `export const manifest={id:'ext.demo',version:'2.0.0',
+        dependencies:['ext.base'],loadAfter:['ext.base'],dataLifecycle:false};`;
+    for (const [prefix, suffix] of [
+        ['', "manifest.id='ext.other';"],
+        ['', "manifest['version']='9.0.0';"],
+        ['', "manifest.type='core';"],
+        ['', "manifest.dependencies.push('ext.missing');"],
+        ['', "manifest.loadAfter[0]='ext.missing';"],
+        ['', 'delete manifest.dataLifecycle;'],
+        ['', "Object.assign(manifest,{id:'ext.other'});"],
+        ['', "Object.defineProperty(manifest,'id',{value:'ext.other'});"],
+        ['', "const alias=manifest;alias.id='ext.other';"],
+        ['', "const {dependencies}=manifest;dependencies.push('ext.missing');"],
+        ["function mutate(){manifest.id='ext.other';}", 'mutate();'],
+        ['', "`${`${manifest.id='ext.other'}`}`;"],
+        ['', String.raw`m\u0061nifest.id='ext.other';`],
+        ['', `eval("mani"+"fest.id='ext.other'");`]
+    ]) {
+        const source = `${prefix}${declaration}${suffix}export default {};`;
+        assert.deepEqual(inspectModuleMetadata(source), { id: 'ext.demo', version: '2.0.0' }, suffix);
+        assert.deepEqual(inspectModuleMetadata(source, { install: true }), {}, suffix);
+    }
+    assert.deepEqual(inspectModuleMetadata(`export let manifest={id:'ext.demo',version:'2.0.0'};
+        manifest={id:'ext.other',version:'2.0.0'};`, { install: true }), {});
+    assert.deepEqual(inspectModuleMetadata(`export const manifest={id:'ext.demo',version:'2.0.0',
+        helper:()=>manifest};`, { install: true }), {}, 'initializer expressions can expose the manifest too');
+    assert.deepEqual(inspectModuleMetadata(`${declaration}export default {name:manifest.id};`,
+        { install: true }), {}, 'even read-only references require a loaded update rather than guessing about aliases');
+    const ordinary = `// manifest.id='ignored'; eval('ignored');
+        const note="manifest.id='ignored'";
+        ${declaration}export default {note, text:\`manifest.dependencies.push('ignored')\`};`;
+    assert.deepEqual(inspectModuleMetadata(ordinary, { install: true }), {
+        id: 'ext.demo', version: '2.0.0', dependencies: ['ext.base'], loadAfter: ['ext.base'], dataLifecycle: false
+    });
+});
+
 test('recorded update channels exclude unrelated catalogs, including when the recorded source fails', async t => {
     const previousFetch = globalThis.fetch;
     t.after(() => { globalThis.fetch = previousFetch; });
