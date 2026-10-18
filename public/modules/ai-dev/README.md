@@ -423,7 +423,9 @@ as direct edits, and the catalog reports AI Dev's supported bounds. Dry runs
 validate the complete proposed graph without writing. Batches accept up to 16
 objects, 32 operations per object and 128 operations total within 16 KiB. Earlier
 commits roll back if a later commit fails; newer conflicting edits are never
-overwritten by rollback. One undo entry covers the batch. Configure initial
+overwritten by rollback. One undo entry covers the batch; its registration must
+succeed before success is reported. A UI reload or rejected history registration
+fails the batch and rolls back committed edits. Configure initial
 state/timer side effects only after all linked targets exist. Built-in object
 and authority permissions still govern interactions, including public triggers.
 

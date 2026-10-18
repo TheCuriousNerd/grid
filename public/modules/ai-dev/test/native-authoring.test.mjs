@@ -79,7 +79,7 @@ async function harness(t) {
     modules.set('core.files', { api: { hasBlobFor: async () => true, prepareManifestForCurrentSpace: async value => structuredClone(value) } });
     const ui = {
         inspectActiveWorld: ({ entityId }) => ({ entities: activeIds.has(entityId) ? [{ id: entityId, canModify: owner === 'temple-owner' }] : [] }),
-        registerUndo: entry => undo.push(entry),
+        registerUndo: entry => { undo.push(entry); return true; },
         transformEntity(id, patch) {
             const object = entities.get(id);
             for (const key of ['position', 'rotation', 'scale']) if (patch[key]) {
@@ -251,6 +251,48 @@ test('native edits refuse a dependency swap and undo never overwrites a newer ed
     await assert.rejects(h.undo[0].undo(), /conflicts with a newer edit/);
     assert.equal(h.entities.get('a').data.components[0].properties.intensity, 2);
     assert.equal(h.entities.get('b').data.components[0].properties.intensity, 8);
+});
+
+test('native batches roll back if undo registration fails or UI changes after the final commit', async t => {
+    for (const failure of ['rejected', 'throws', 'reload', 'unavailable']) {
+        await t.test(failure, async t => {
+            const h = await harness(t); h.add('a'); h.add('b');
+            const ui = h.modules.get('core.ui').api;
+            const permissions = new PermissionManager(h.dev.grid);
+            h.modules.set('core.permissions', { api: { can: (action, options) =>
+                permissions.canUser('temple-owner', action, { ...options, levelOverride: PermissionLevel.EDITOR }) } });
+            if (failure === 'rejected') ui.registerUndo = () => false;
+            if (failure === 'throws') ui.registerUndo = () => { throw new Error('History unavailable'); };
+            const apply = h.api.applyComponentTransaction;
+            h.api.applyComponentTransaction = async (...args) => {
+                const result = await apply(...args);
+                if (args[0].id === 'b') {
+                    if (failure === 'reload') h.modules.set('core.ui', { api: { ...ui } });
+                    if (failure === 'unavailable') h.modules.delete('core.ui');
+                }
+                return result;
+            };
+            await assert.rejects(h.dev._executeSpaceTool('grid_edit_components', { edits: [
+                h.edit('a', [h.upsert('a-light', 'light', {})]), h.edit('b', [h.upsert('b-light', 'light', {})])
+            ] }), error => {
+                assert.match(error.message, /undo registration|History unavailable/);
+                assert.doesNotMatch(error.message, /rollback could not restore/);
+                return true;
+            });
+            assert.equal(h.entities.get('a').data.components.length, 0);
+            assert.equal(h.entities.get('b').data.components.length, 0);
+            assert.equal(h.undo.length, 0);
+        });
+    }
+});
+
+test('native batches require undo support before committing but still allow dry runs', async t => {
+    const h = await harness(t); h.add('a');
+    delete h.modules.get('core.ui').api.registerUndo;
+    const edits = [h.edit('a', [h.upsert('a-light', 'light', {})])];
+    assert.equal((await h.dev._executeSpaceTool('grid_edit_components', { edits, dryRun: true })).result.valid, true);
+    await assert.rejects(h.dev._executeSpaceTool('grid_edit_components', { edits }), /undo is unavailable/);
+    assert.equal(h.entities.get('a').data.components.length, 0);
 });
 
 test('native undo does not write through a profile change during asynchronous restoration', async t => {

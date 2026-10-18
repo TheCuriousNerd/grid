@@ -3149,9 +3149,13 @@ const aiDev = {
             .map(item => ({ entityId: edit.entityId, ...item })));
         if (diagnostics.length) throw new Error(diagnostics.slice(0, 8).map(item => `${item.path}: ${item.message}`).join('; '));
         if (args.dryRun) return { result: { valid: true, dryRun: true, objects: prepared.length, operations: operationCount, diagnostics }, summary: 'Validated native component edits without changing the world' };
+        const ui = this.grid.modules.get('core.ui')?.api;
+        const registerUndo = ui?.registerUndo;
+        if (typeof registerUndo !== 'function') throw new Error('Native component undo is unavailable');
         const current = () => this.ctx === ctx && !this.disposed && !ctx?.signal?.aborted && this.sessionOwnerKey === owner &&
             this.grid.modules.get('core.users')?.api?.getCurrentUser?.()?.publicKey === owner &&
             this.grid.modules.get('core.components')?.api === api && this.grid.modules.get('core.spaces')?.api === spaces &&
+            this.grid.modules.get('core.ui')?.api === ui && ui.registerUndo === registerUndo &&
             JSON.stringify([spaces?.getContext?.(), spaces?.getActiveLayer?.()]) === world &&
             this._assertNativeComponentIds(candidates) &&
             prepared.every(edit => this.grid.modules.get('core.ui')?.api?.inspectActiveWorld?.({ entityId: edit.entityId, limit: 1 })?.entities?.some(item => item.id === edit.entityId && item.canModify)) &&
@@ -3167,13 +3171,68 @@ const aiDev = {
                 }) : edit.before;
                 committed.push(edit);
             }
+            const revisions = new Map(prepared.map(edit => [edit.entityId, edit.after.revision]));
+            const restore = async side => {
+                const liveApi = this.grid.modules.get('core.components')?.api;
+                const liveSpaces = this.grid.modules.get('core.spaces')?.api;
+                const historyWorld = JSON.stringify([liveSpaces?.getContext?.(), liveSpaces?.getActiveLayer?.()]);
+                const snapshots = new Map(prepared.map(edit => [edit.entityId, edit[side].components]));
+                const historyCurrent = () => this.grid.modules.get('core.users')?.api?.getCurrentUser?.()?.publicKey === owner &&
+                    this.grid.modules.get('core.components')?.api === liveApi && this.grid.modules.get('core.spaces')?.api === liveSpaces &&
+                    JSON.stringify([liveSpaces?.getContext?.(), liveSpaces?.getActiveLayer?.()]) === historyWorld &&
+                    this._assertNativeComponentIds(snapshots) && prepared.every(edit =>
+                        this.grid.modules.get('core.ui')?.api?.inspectActiveWorld?.({ entityId: edit.entityId, limit: 1 })?.entities?.some(item => item.id === edit.entityId && item.canModify));
+                if (!historyCurrent()) throw new Error('Component history context changed');
+                for (const edit of prepared) {
+                    if (this.grid.modules.get('core.users')?.api?.getCurrentUser?.()?.publicKey !== owner) throw new Error('The active profile changed');
+                    this._nativeTarget(edit.entityId, { editable: true });
+                    if (liveApi.getComponentRevision({ kind: 'object', id: edit.entityId }) !== revisions.get(edit.entityId)) throw new Error('Component history conflicts with a newer edit');
+                }
+                const restored = [];
+                try {
+                    for (const edit of prepared) {
+                        if (!await liveApi.restoreComponentsSnapshot({ kind: 'object', id: edit.entityId }, edit[side].components, {
+                            expectedRevision: revisions.get(edit.entityId), isCurrent: historyCurrent
+                        })) throw new Error('Component history was rejected');
+                        revisions.set(edit.entityId, liveApi.getComponentRevision({ kind: 'object', id: edit.entityId }));
+                        restored.push(edit);
+                    }
+                } catch (error) {
+                    const failures = [];
+                    for (const edit of restored.reverse()) {
+                        try {
+                            if (this.grid.modules.get('core.users')?.api?.getCurrentUser?.()?.publicKey !== owner ||
+                                this.grid.modules.get('core.components')?.api !== liveApi || this.grid.modules.get('core.spaces')?.api !== liveSpaces ||
+                                JSON.stringify([liveSpaces?.getContext?.(), liveSpaces?.getActiveLayer?.()]) !== historyWorld) throw new Error('Component history context changed');
+                            this._assertNativeComponentIds(new Map([[edit.entityId, edit[side === 'before' ? 'after' : 'before'].components]]));
+                            if (!await liveApi.restoreComponentsSnapshot({ kind: 'object', id: edit.entityId }, edit[side === 'before' ? 'after' : 'before'].components, { expectedRevision: revisions.get(edit.entityId) })) throw new Error('History rollback was rejected');
+                            revisions.set(edit.entityId, liveApi.getComponentRevision({ kind: 'object', id: edit.entityId }));
+                        } catch { failures.push(edit.entityId); }
+                    }
+                    throw new Error(`${error.message}${failures.length ? `; history rollback could not restore ${failures.join(', ')}` : ''}`);
+                }
+            };
+            if (!current()) throw new Error('The authoring context changed before undo registration');
+            if (registerUndo.call(ui, { label: 'DEV edit native components', undo: () => restore('before'), redo: () => restore('after') }) !== true) {
+                throw new Error('Native component undo registration was rejected');
+            }
         } catch (error) {
             const failures = [];
             for (const edit of [...committed].reverse()) {
                 try {
                     if (this.grid.modules.get('core.users')?.api?.getCurrentUser?.()?.publicKey !== owner ||
                         JSON.stringify([this.grid.modules.get('core.spaces')?.api?.getContext?.(), this.grid.modules.get('core.spaces')?.api?.getActiveLayer?.()]) !== world) throw new Error('The authoring context changed');
-                    this._nativeTarget(edit.entityId, { editable: true });
+                    const rollbackUi = this.grid.modules.get('core.ui')?.api;
+                    if (rollbackUi?.inspectActiveWorld) this._nativeTarget(edit.entityId, { editable: true });
+                    else {
+                        const entity = this.grid.modules.get('core.entities')?.api?.get?.(edit.entityId);
+                        const liveSpaces = this.grid.modules.get('core.spaces')?.api;
+                        if (!entity || !liveSpaces?.getActiveEntityIds?.()?.has(edit.entityId) ||
+                            this.grid.modules.get('core.permissions')?.api?.can?.('entity:modify', {
+                                layerId: liveSpaces.getActiveLayer(), targetOwnerId: entity.data?.owner,
+                                targetAccess: entity.data?.mutationAccess
+                            }) !== true) throw new Error('Rollback authority is unavailable');
+                    }
                     this._assertNativeComponentIds(new Map([[edit.entityId, edit.before.components]]));
                     const rollbackApi = this.grid.modules.get('core.components')?.api;
                     if (!await rollbackApi?.restoreComponentsSnapshot({ kind: 'object', id: edit.entityId }, edit.before.components, { expectedRevision: edit.after.revision })) throw new Error('Rollback was rejected');
@@ -3181,48 +3240,7 @@ const aiDev = {
             }
             throw new Error(`${error.message}${failures.length ? `; rollback could not restore ${failures.join(', ')}; inspect these objects` : ''}`);
         }
-        const revisions = new Map(prepared.map(edit => [edit.entityId, edit.after.revision]));
-        const restore = async side => {
-            const liveApi = this.grid.modules.get('core.components')?.api;
-            const liveSpaces = this.grid.modules.get('core.spaces')?.api;
-            const historyWorld = JSON.stringify([liveSpaces?.getContext?.(), liveSpaces?.getActiveLayer?.()]);
-            const snapshots = new Map(prepared.map(edit => [edit.entityId, edit[side].components]));
-            const historyCurrent = () => this.grid.modules.get('core.users')?.api?.getCurrentUser?.()?.publicKey === owner &&
-                this.grid.modules.get('core.components')?.api === liveApi && this.grid.modules.get('core.spaces')?.api === liveSpaces &&
-                JSON.stringify([liveSpaces?.getContext?.(), liveSpaces?.getActiveLayer?.()]) === historyWorld &&
-                this._assertNativeComponentIds(snapshots) && prepared.every(edit =>
-                    this.grid.modules.get('core.ui')?.api?.inspectActiveWorld?.({ entityId: edit.entityId, limit: 1 })?.entities?.some(item => item.id === edit.entityId && item.canModify));
-            if (!historyCurrent()) throw new Error('Component history context changed');
-            for (const edit of prepared) {
-                if (this.grid.modules.get('core.users')?.api?.getCurrentUser?.()?.publicKey !== owner) throw new Error('The active profile changed');
-                this._nativeTarget(edit.entityId, { editable: true });
-                if (liveApi.getComponentRevision({ kind: 'object', id: edit.entityId }) !== revisions.get(edit.entityId)) throw new Error('Component history conflicts with a newer edit');
-            }
-            const restored = [];
-            try {
-                for (const edit of prepared) {
-                    if (!await liveApi.restoreComponentsSnapshot({ kind: 'object', id: edit.entityId }, edit[side].components, {
-                        expectedRevision: revisions.get(edit.entityId), isCurrent: historyCurrent
-                    })) throw new Error('Component history was rejected');
-                    revisions.set(edit.entityId, liveApi.getComponentRevision({ kind: 'object', id: edit.entityId }));
-                    restored.push(edit);
-                }
-            } catch (error) {
-                const failures = [];
-                for (const edit of restored.reverse()) {
-                    try {
-                        if (this.grid.modules.get('core.users')?.api?.getCurrentUser?.()?.publicKey !== owner ||
-                            this.grid.modules.get('core.components')?.api !== liveApi || this.grid.modules.get('core.spaces')?.api !== liveSpaces ||
-                            JSON.stringify([liveSpaces?.getContext?.(), liveSpaces?.getActiveLayer?.()]) !== historyWorld) throw new Error('Component history context changed');
-                        this._assertNativeComponentIds(new Map([[edit.entityId, edit[side === 'before' ? 'after' : 'before'].components]]));
-                        if (!await liveApi.restoreComponentsSnapshot({ kind: 'object', id: edit.entityId }, edit[side === 'before' ? 'after' : 'before'].components, { expectedRevision: revisions.get(edit.entityId) })) throw new Error('History rollback was rejected');
-                        revisions.set(edit.entityId, liveApi.getComponentRevision({ kind: 'object', id: edit.entityId }));
-                    } catch { failures.push(edit.entityId); }
-                }
-                throw new Error(`${error.message}${failures.length ? `; history rollback could not restore ${failures.join(', ')}` : ''}`);
-            }
-        };
-        this.grid.modules.get('core.ui')?.api?.registerUndo?.({ label: 'DEV edit native components', undo: () => restore('before'), redo: () => restore('after') });
+
         return { result: { objects: prepared.map(edit => ({ entityId: edit.entityId, revision: edit.after.revision,
             componentIds: edit.after.components.map(component => component.id).slice(0, 128) })), diagnostics },
             summary: `Updated native components on ${prepared.length} object(s)` };
