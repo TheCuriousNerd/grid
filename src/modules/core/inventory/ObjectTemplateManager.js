@@ -683,6 +683,8 @@ export class ObjectTemplateManager {
         const saving = this._saving.then(async () => {
             if (this._currentPublicKey() !== owner || this.grid.modules.get('core.storage')?.api !== storage ||
                 options.isCurrent?.() === false) throw new Error('Prefab save was cancelled because its context changed');
+            options.beforeSnapshot?.();
+            if (options.isCurrent?.() === false) throw new Error('Prefab save was cancelled because its context changed');
             // Snapshot when this write reaches the queue, after any cancelled
             // capture has removed its insertion. A later edit must not save a
             // previously queued copy of that cancelled definition.
@@ -712,11 +714,15 @@ export class ObjectTemplateManager {
         await (options.throwOnFailure ? saving : this._saving);
     }
 
-    async _changed(options = {}) {
+    _notifyChanged() {
         this.grid.modules.emit('prefabs:changed', {});
         // Compatibility event for installed modules built against the original
         // Object Template API. Emit exactly once for each mutation.
         this.grid.modules.emit('templates:changed', {});
+    }
+
+    async _changed(options = {}) {
+        this._notifyChanged();
         await this._save(options);
     }
 
@@ -875,14 +881,28 @@ export class ObjectTemplateManager {
         return canCreateObjectTemplate(entity);
     }
 
+    _canCopyForCapture(entity) {
+        const permissions = this.grid.modules.get('core.permissions')?.api;
+        const layerId = this.grid.modules.get('core.spaces')?.api?.getActiveLayer?.() ?? 0;
+        return !permissions?.can || permissions.can('entity:duplicate', {
+            layerId, targetOwnerId: entity.data?.owner, targetAccess: entity.data?.mutationAccess
+        });
+    }
+
     async createFromEntity(entity, name = null, options = {}) {
         const owner = this._currentPublicKey();
+        const included = [];
         const current = () => this.loaded && this._currentPublicKey() === owner &&
-            !options.signal?.aborted && options.isCurrent?.() !== false;
+            !options.signal?.aborted && options.isCurrent?.() !== false &&
+            included.every(member => this._canCopyForCapture(member));
         const assertCurrent = () => { if (!current()) throw new Error('Prefab capture was cancelled because its context changed'); };
         assertCurrent();
-        const included = [];
-        const template = this._captureDefinition(entity, name, { includedOut: included });
+        const template = this._captureDefinition(entity, name, {
+            includedOut: included,
+            validateEntity: member => {
+                if (!this._canCopyForCapture(member)) throw new Error('Cannot capture Prefab: copy permission is required for every included object');
+            }
+        });
         const files = this.grid.modules.get('core.files')?.api;
         const missing = [];
         for (const hash of collectTemplateHashes(template)) {
@@ -901,7 +921,6 @@ export class ObjectTemplateManager {
         const thumbnail = await this._captureThumbnail(included);
         assertCurrent();
         if (thumbnail) template.thumbnail = thumbnail;
-        this.templates.unshift(template);
         const removeCapture = () => {
             const index = this.templates.indexOf(template);
             if (index < 0) return;
@@ -912,7 +931,14 @@ export class ObjectTemplateManager {
             }
         };
         try {
-            await this._changed({ isCurrent: current, throwOnFailure: true, onFailure: removeCapture });
+            // Keep an uncommitted capture out of unrelated writes already in
+            // the queue. Insert only after its own final authority check.
+            await this._save({ isCurrent: current, throwOnFailure: true, onFailure: removeCapture,
+                beforeSnapshot: () => {
+                    this.templates.unshift(template);
+                    this._notifyChanged();
+                }
+            });
         } catch (error) {
             removeCapture();
             throw error;
@@ -1212,7 +1238,7 @@ export class ObjectTemplateManager {
     // `includedOut` collects the live entities the definition was captured
     // from, in capture order, so the caller can render a preview of exactly
     // what it stored (attachment children included, exclusions left out).
-    _captureDefinition(rootEntity, name = null, { includedOut = null } = {}) {
+    _captureDefinition(rootEntity, name = null, { includedOut = null, validateEntity = null } = {}) {
         if (!canCreateObjectTemplate(rootEntity)) {
             throw new Error('This object type cannot be saved as a Prefab');
         }
@@ -1277,6 +1303,7 @@ export class ObjectTemplateManager {
                 }
                 parentByObjectId.set(id, parentId);
             }
+            validateEntity?.(entity);
             visiting.add(id);
             visited.add(id);
             included.push(entity);

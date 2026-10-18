@@ -3336,6 +3336,7 @@ const aiDev = {
                 editLimits: { objects: 16, operationsPerObject: 32, totalOperations: 128 },
                 prefabs: typeof this.grid.modules.get('core.inventory')?.api?.createPrefab === 'function',
                 guardedPrefabCapture: this.grid.modules.get('core.inventory')?.api?.supportsGuardedPrefabCapture === true,
+                authorizedPrefabCapture: this.grid.modules.get('core.inventory')?.api?.supportsAuthorizedPrefabCapture === true,
                 guardedPrefabPlacement: this.grid.modules.get('core.inventory')?.api?.supportsGuardedPrefabPlacement === true,
                 totalTypes: args.type ? 1 : definitions.size,
                 truncated: !args.type && definitions.size > 100,
@@ -3399,7 +3400,7 @@ const aiDev = {
                 this.grid.modules.get('core.users')?.api?.getCurrentUser?.()?.publicKey === currentOwner &&
                 JSON.stringify([spaces?.getContext?.(), spaces?.getActiveLayer?.()]) === world;
             if (args.action === 'capture') {
-                if (api.supportsGuardedPrefabCapture !== true) throw new Error('Safe native Prefab capture requires a core update');
+                if (api.supportsGuardedPrefabCapture !== true || api.supportsAuthorizedPrefabCapture !== true) throw new Error('Safe native Prefab capture requires a core update');
                 this._nativeTarget(args.entityId, { editable: true });
                 if (typeof args.name !== 'string' || !args.name.trim() || args.name.length > 80) throw new Error('Choose a Prefab name of 1–80 characters');
                 const prefab = await api.createPrefab(args.entityId, args.name, { signal: ctx?.signal,

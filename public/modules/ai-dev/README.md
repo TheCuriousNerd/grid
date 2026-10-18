@@ -439,6 +439,9 @@ portable Prefab, and Buddhist temple acceptance recipes. Workspace refreshes
 after turns finish and load controls explain unmet review/syntax prerequisites.
 Older conversations show a notice to start a new conversation for updated tools.
 Native Prefab capture and placement require the core's advertised guarded APIs.
+Capture also requires the authorized-capture capability: every included object
+must permit duplication, including nested attached descendants. Authority is
+checked before serialization and again after asynchronous work and in the save queue.
 They cancel on profile, world, permission or lifecycle changes, including
 thumbnail/manifest preparation and queued library writes. Older cores report
 the need for a core update instead of running an unguarded operation.
