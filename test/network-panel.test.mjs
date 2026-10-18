@@ -643,6 +643,46 @@ test('discoverability changes refresh the empty nearby copy in every open window
     assert.match(nearbyText(second), /Scanning for nearby peers/);
 });
 
+test('LAN failures explain the macOS permission refresh and recovery restores the peer list', (t) => {
+    const { panel, net, document } = createHarness(t, {
+        peers: [], lanDiscovery: { platform: 'darwin', state: 'access-failed' }
+    });
+    const root = panel._buildNetworkOptions().content;
+    document.body.append(root);
+    const text = () => root.querySelector('.gn-nearby-list').textContent;
+    assert.match(text(), /could not access the local network/);
+    assert.match(text(), /Switch Grid Zero off and back on/);
+    net.lanDiscovery.state = 'no-peers';
+    panel.renderPeerList();
+    assert.match(text(), /No discoverable peers found/);
+    net.peers = [{ id: 'friend', name: 'Friend' }];
+    panel.renderPeerList();
+    assert.match(text(), /Friend/);
+    assert.doesNotMatch(text(), /System Settings/);
+});
+
+test('an empty LAN stops claiming it is scanning, including on older servers', (t) => {
+    const { panel } = createHarness(t, { peers: [], connectedAt: Date.now() - 16000 });
+    assert.match(panel._buildNetworkOptions().content.querySelector('.gn-nearby-list').textContent,
+        /No discoverable peers found/);
+});
+
+test('the macOS recovery action opens only Local Network settings', async (t) => {
+    const previousWindow = globalThis.window;
+    const opened = [];
+    globalThis.window = { gridDesktop: { systemPermissions: { open: async id => opened.push(id) } } };
+    t.after(() => {
+        if (previousWindow === undefined) delete globalThis.window;
+        else globalThis.window = previousWindow;
+    });
+    const { panel } = createHarness(t, { peers: [], lanDiscovery: { platform: 'darwin', state: 'no-peers' } });
+    const root = panel._buildNetworkOptions().content;
+    const button = root.querySelector('.gn-nearby-list').querySelector('button');
+    assert.equal(button.textContent, 'Open Local Network Settings');
+    await button.onclick();
+    assert.deepEqual(opened, ['local-network']);
+});
+
 test('nearby and recent peers expose keyboard-focusable More actions', (t) => {
     const { calls, panel } = createHarness(t);
     panel.showPeerContextMenu = (x, y, peer) =>
