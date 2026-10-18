@@ -71,6 +71,8 @@ include all retained messages and Activity, even messages hidden behind
 are not. Exports mark trimmed history and responses still in progress. JSON
 contains the structured transcript, not raw provider events. These actions also
 work on background tabs and on retained conversations while disconnected.
+Markdown exports keep each message's original text in a fenced block, so
+unfinished Markdown or HTML cannot swallow later speaker headings.
 The composer starts at one line and grows with your message up to six lines.
 
 The header shows the current thread's **model**, **reasoning**, and **Fast**

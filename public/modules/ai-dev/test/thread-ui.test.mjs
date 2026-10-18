@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { marked } from 'marked';
 import aiDev, { conversationExport, scrollConversationTabs } from '../index.js';
 
 test('conversation tabs scroll with vertical wheels, horizontal trackpads, and line/page deltas', () => {
@@ -97,10 +98,10 @@ test('conversation exports include all retained messages, final streamed text, a
     assert.equal(md.name, '-..-Cube- test-.md');
     assert.match(md.text, /Message 0/);
     assert.match(md.text, /Message 119/);
-    assert.match(md.text, /## Aster\n\nFinal \*\*answer\*\*/);
+    assert.match(md.text, /## Aster\n\n```text\nFinal \*\*answer\*\*/);
     assert.doesNotMatch(md.text, /Partial/);
     assert.match(md.text, /Attachments: cube.js/);
-    assert.match(md.text, /````\nOutput with ``` fences\n````/);
+    assert.match(md.text, /````text\nOutput with ``` fences\n````/);
     assert.match(md.text, /Example failure/);
     assert.match(md.text, /retained conversation/);
     assert.match(md.text, /response was in progress/);
@@ -140,4 +141,36 @@ test('background conversation menu exports its own tab and expires after reload,
     assert.equal(instance._showThreadMenu(view, '', 0, 0), false);
     instance._showThreadMenu(view, 'a', 0, 0);
     assert.equal(menu.items[1].disabled, true, 'history not received yet');
+});
+
+test('Markdown exports preserve speaker and activity boundaries around arbitrary message bodies', () => {
+    for (const text of ['```javascript\nunfinished code', '~~~html\nunfinished code',
+        '<script>\nnever closed', '<div>\nnever closed', '<!-- never closed',
+        '````\n```\n~~~\n</script>']) {
+        const exported = conversationExport({ title: 'Conversation', events: [
+            { kind: 'user-message', text, attachments: [{ name: '<script>', size: 1 }] },
+            { kind: 'assistant-delta', itemId: 'answer', delta: 'Following answer' },
+            { kind: 'command-output', itemId: 'command', delta: 'Activity output' }
+        ] });
+        const tokens = marked.lexer(exported.text);
+        assert.deepEqual(tokens.filter(token => token.type === 'heading').map(token => token.text),
+            ['Conversation', 'You', 'AI Dev', 'Activity', 'Command output'], text);
+        assert.equal(tokens.some(token => token.type === 'html'), false, text);
+        assert.ok(tokens.some(token => token.type === 'code' && token.text === text), text);
+        assert.ok(tokens.some(token => token.type === 'code' && token.text === 'Following answer'));
+    }
+});
+
+test('an empty server snapshot enables restored conversation exports', async () => {
+    const { instance } = harness();
+    instance._renderAll = () => {};
+    let items;
+    instance.grid = { modules: { get: () => ({ api: { showContextMenu(x, y, value) { items = value; } } }) } };
+    instance._showThreadMenu({}, 'a', 0, 0);
+    assert.equal(items[1].disabled, true);
+    await instance._onSocketMessage(JSON.stringify({ type: 'thread/snapshot',
+        payload: { threadId: 'a', events: [], historyTruncated: false } }));
+    instance._showThreadMenu({}, 'a', 0, 0);
+    assert.equal(items[1].disabled, false);
+    assert.match(conversationExport({ events: instance.events.get('a') }).text, /No messages yet/);
 });

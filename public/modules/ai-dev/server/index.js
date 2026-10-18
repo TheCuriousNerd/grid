@@ -1222,10 +1222,12 @@ export class AgentHost {
         });
         for (const threadId of session.threads) {
             const thread = this.threads.get(threadId);
-            if (thread?.chatHistory?.events?.length || thread?.events?.length) {
+            // An empty snapshot completes history hydration too. Without it,
+            // restored threads that never started a turn stay unavailable to exports.
+            if (thread) {
                 this._send(ws, {
                     type: 'thread/snapshot',
-                    payload: { threadId, events: thread.chatHistory?.events || thread.events,
+                    payload: { threadId, events: thread.chatHistory?.events || thread.events || [],
                         historyTruncated: thread.chatHistory?.truncated === true }
                 });
             }
