@@ -1092,6 +1092,16 @@ async function startServerLocked(
         res.set('Cache-Control', 'no-store');
         return res.json({ machineId, port: p2pManager.serverPort });
     });
+    app.get('/api/network/discovery', (req, res) => {
+        if (!isHostMachineWriteRequest(req)) {
+            return res.status(403).json({ error: 'LAN diagnostics are only available on this machine' });
+        }
+        res.set('Cache-Control', 'no-store');
+        return res.json(p2pManager?.getDiscoveryStatus() || {
+            platform: process.platform,
+            state: process.env.GRID_DISABLE_P2P === 'true' ? 'disabled' : 'searching'
+        });
+    });
 
     // Serve the built app (packaged Electron passes dist/). Loading over
     // http instead of file:// keeps the whole web platform available —
@@ -1250,7 +1260,9 @@ async function startServerLocked(
                 ? 'Timed out while contacting that Grid peer'
                 : (error?.message || 'Could not connect to that Grid peer');
             console.warn(`[P2P] Direct connection to ${requested.target} failed: ${message}`);
-            return res.status(502).json({ error: message });
+            const code = error?.cause?.code || error?.code;
+            const lanAccessFailed = ['EPERM', 'EACCES', 'EHOSTUNREACH', 'ENETUNREACH'].includes(code);
+            return res.status(502).json({ error: message, lanAccessFailed });
         }
     });
 

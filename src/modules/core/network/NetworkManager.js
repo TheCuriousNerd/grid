@@ -258,6 +258,9 @@ export class NetworkManager {
         this.connectionEndpoint = null;
         this.connectedAt = null; // Start of the CURRENT socket session, if open
         this.sessionCount = 0; // Sockets opened since this manager was created
+        this.lanDiscovery = null;
+        this._lastLanCheckAt = 0;
+        this._lanCheckController = null;
         this.latencyHistory = []; // { at, ms } — ms is null for a lost probe
         this.traffic = createTrafficCounters();
 
@@ -298,6 +301,7 @@ export class NetworkManager {
         }
         this.panelUI = new NetworkPanel(this);
         this.panelUI.init();
+        if (!isStandaloneRuntime()) void this._refreshLanDiscovery();
         this._wireVoiceQuality();
         if (this.discoverabilityUnavailable) {
             this.ui?.api?.showNotification?.(
@@ -413,6 +417,7 @@ export class NetworkManager {
         // unlock would otherwise leave the old manager finishing them while
         // the new one runs its own.
         this._destroyed = true;
+        this._lanCheckController?.abort();
         this._acceptingMessages = false;
         this.panelUI?.destroy?.();
         this.panelUI = null;
@@ -1305,6 +1310,10 @@ export class NetworkManager {
         }
 
         if (!response.ok || payload?.connected !== true) {
+            if (!this._destroyed && payload?.lanAccessFailed === true) {
+                this.lanDiscovery = { ...this.lanDiscovery, state: 'access-failed' };
+                this._renderPeerList();
+            }
             const message = payload?.error || 'Could not connect to that Grid peer';
             this._logDiagnostic('direct-connect-failed', { message, address });
             throw new Error(message);
@@ -1315,6 +1324,31 @@ export class NetworkManager {
             peerId: payload.peerId || null
         });
         return payload;
+    }
+
+    async _refreshLanDiscovery() {
+        if (this._destroyed || this._lanCheckController || !this.connectionEndpoint) return;
+        this._lastLanCheckAt = Date.now();
+        const controller = this._lanCheckController = new AbortController();
+        const timer = setTimeout(() => controller.abort(), 3000);
+        try {
+            const url = new URL(this.connectionEndpoint.url);
+            url.protocol = this.connectionEndpoint.protocol === 'wss' ? 'https:' : 'http:';
+            url.pathname = '/api/network/discovery';
+            url.search = ''; url.hash = '';
+            const response = await fetch(url, { signal: controller.signal });
+            if (!response.ok) return; // Older and remote servers need no warning.
+            const status = await response.json();
+            if (this._destroyed || controller.signal.aborted) return;
+            if (!['searching', 'connected', 'no-peers', 'access-failed', 'error', 'disabled'].includes(status?.state)) return;
+            this.lanDiscovery = status;
+        } catch { /* Diagnostics must not interrupt the connection. */ }
+        finally {
+            clearTimeout(timer);
+            if (this._lanCheckController === controller) this._lanCheckController = null;
+            // Polling must not replace a healthy roster under keyboard focus.
+            if (!this._destroyed && !this.peers.length) this._renderPeerList();
+        }
     }
 
     // Build a URL on the local Grid server's own origin. Public connections
@@ -1842,6 +1876,7 @@ export class NetworkManager {
 
     _sendLatencyPing() {
         if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return;
+        if (this.panelUI && Date.now() - this._lastLanCheckAt >= 10000) void this._refreshLanDiscovery();
 
         const id = `ping-${Date.now()}-${Math.random().toString(36).substr(2, 5)}`;
         const sentAt = Date.now();
