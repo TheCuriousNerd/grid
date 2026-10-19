@@ -377,6 +377,7 @@ export default {
         // Bind API methods
         this.api.spawnFileEntity = this.api.spawnFileEntity.bind(this);
         this.api.storeFile = this.api.storeFile.bind(this);
+        this.api.listAssetReferences = this.api.listAssetReferences.bind(this);
         this.api.spawnDirectoryEntity = this.api.spawnDirectoryEntity.bind(this);
         this.api.getFileBlob = this.api.getFileBlob.bind(this);
         this.api.ensureBlob = this.api.ensureBlob.bind(this);
@@ -601,6 +602,16 @@ export default {
 
         registerAssetReference(referenceId, manifest) {
             return this.manager.registerAssetReference(referenceId, manifest);
+        },
+
+        // Explicit module registrations only; this is not an enumeration of
+        // the machine-wide blob store or private native file references.
+        listAssetReferences() {
+            return [...(this.manager?.assetReferences?.values?.() || [])].map(asset => ({
+                hash: asset.hash, name: asset.name, mimeType: asset.mimeType, size: asset.size,
+                ...(asset.owner ? { owner: asset.owner } : {}),
+                ...(asset.shareCapability ? { shareCapability: JSON.parse(JSON.stringify(asset.shareCapability)) } : {})
+            }));
         },
 
         unregisterAssetReference(referenceId) {

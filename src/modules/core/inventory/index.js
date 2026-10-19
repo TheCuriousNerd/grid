@@ -43,6 +43,7 @@ export default {
         this.api.open = this.api.open.bind(this);
         this.api.captureEntities = this.api.captureEntities.bind(this);
         this.api.addFile = this.api.addFile.bind(this);
+        this.api.importAssetFile = this.api.importAssetFile.bind(this);
         this.api.readFiles = this.api.readFiles.bind(this);
         this.api.placeInWorld = this.api.placeInWorld.bind(this);
         this.api.getItems = this.api.getItems.bind(this);
@@ -146,6 +147,11 @@ export default {
 
         async addFile(file, path = []) {
             return await this.manager?.addFile(file, path);
+        },
+
+        supportsGuardedAssetImport: true,
+        async importAssetFile(file, path = [], options = {}) {
+            return await this.manager?.importAssetFile(file, path, options);
         },
 
         async readFiles(records = []) {

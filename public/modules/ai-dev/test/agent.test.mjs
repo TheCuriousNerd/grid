@@ -303,12 +303,13 @@ test('Codex adapter uses a process-local restricted-read permission profile', as
     assert.deepEqual(
         threadStart.dynamicTools.map((tool) => tool.name),
         [
-            'grid_component_catalog', 'grid_inspect_components', 'grid_edit_components', 'grid_prefabs',
+            'grid_component_catalog', 'grid_inspect_components', 'grid_edit_components', 'grid_component_action', 'grid_assets', 'grid_prefabs',
             'grid_create_batch', 'grid_set_presentation', 'grid_configure_component',
         'grid_frame_entities', 'grid_capture_scene', 'grid_save_space', 'grid_export_space',
         'grid_observe_space',
             'grid_inspect_modules',
             'grid_remove_entity',
+            'grid_look_self', 'grid_capture_avatar_pov',
             'grid_move_self',
             'grid_spawn_primitive',
             'grid_transform_entity',
@@ -1750,7 +1751,7 @@ test('AI Dev refreshes bounded versioned Workspace guidance without following sw
             assert.equal(await fs.stat(path.join(workspace, reference)).then(() => true), true);
         }
         const initialAgents = await fs.readFile(agentsPath, 'utf8');
-        assert.match(initialAgents, /Managed guidance version: 4/);
+        assert.match(initialAgents, /Managed guidance version: 5/);
         assert.match(initialAgents, /Workspace -> Review -> Syntax test -> Load for session/);
         assert.match(initialAgents, /Load & install/);
         assert.match(initialAgents, /Never claim[\s\S]*loaded[\s\S]*installed/i);
@@ -1796,7 +1797,7 @@ test('AI Dev refreshes bounded versioned Workspace guidance without following sw
         assert.equal(session.workspace, cachedWorkspace);
 
         const refreshedAgents = await fs.readFile(agentsPath, 'utf8');
-        assert.match(refreshedAgents, /Managed guidance version: 4/);
+        assert.match(refreshedAgents, /Managed guidance version: 5/);
         assert.match(refreshedAgents, /Workspace -> Review -> Syntax test -> Load for session/);
         assert.match(refreshedAgents, /Load & install/);
         assert.match(refreshedAgents, /User-authored AGENTS note/);
@@ -1898,7 +1899,7 @@ User-authored legacy AGENTS note.
     }
 });
 
-test('scene capture uses native image content only for the screenshot tool', async () => {
+test('scene and avatar captures use native image content only for capture tools', async () => {
     const host = Object.create(AgentHost.prototype);
     const replies = [];
     host.adapter = { respond: (id, response) => replies.push(response) };
@@ -1906,11 +1907,13 @@ test('scene capture uses native image content only for the screenshot tool', asy
     host._respondSpaceToolUpstream('image', true, screenshot, 'grid_capture_scene');
     assert.deepEqual(replies[0].contentItems.map(i => i.type), ['inputText','inputImage']);
     assert.equal(replies[0].contentItems[1].imageUrl, `data:image/jpeg;base64,${screenshot.data}`);
+    host._respondSpaceToolUpstream('pov', true, { ...screenshot, viewpoint: 'avatar' }, 'grid_capture_avatar_pov');
+    assert.equal(replies.at(-1).contentItems[1].imageUrl, `data:image/jpeg;base64,${screenshot.data}`);
     assert.doesNotMatch(replies[0].contentItems[0].text, /"data"/);
     host._respondSpaceToolUpstream('ordinary', true, screenshot, 'grid_observe_space');
-    assert.deepEqual(replies[1].contentItems.map(i => i.type), ['inputText']);
+    assert.deepEqual(replies[2].contentItems.map(i => i.type), ['inputText']);
     host._respondSpaceToolUpstream('bad', true, { ...screenshot, data: 'not-an-image' }, 'grid_capture_scene');
-    assert.equal(replies[2].success, false);
+    assert.equal(replies[3].success, false);
 });
 
 test('world-action enforcement honors a saved 4,000-action budget', (t) => {
