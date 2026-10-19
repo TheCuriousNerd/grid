@@ -46,6 +46,7 @@ class FakeElement {
         this.width = 0;
         this.height = 0;
         this.clientWidth = 216;
+        this.scrollTop = 0;
         this._context = context;
     }
 
@@ -718,6 +719,66 @@ test('Space Map preserves a live Components editor during component refreshes', 
     spaceMap._refreshAll({ skipComponentsTab: true });
 
     assert.deepEqual(rendered, [mapBody]);
+});
+
+test('Space Map preserves each copy\'s layer-list scroll position across refreshes', (t) => {
+    const { document } = installFakeDOM(t);
+    const spaces = { api: {
+        getActiveLayer: () => 0,
+        getContext: () => ({ type: 'personal' }),
+        listLayers: () => [],
+        listLayerComposition: () => [{
+            id: 1, runtimeLayerId: 1, key: 'local:1', name: 'Overlay',
+            source: 'local', overlay: true, priority: 0
+        }]
+    } };
+    const spaceMap = new SpaceMap({ modules: {
+        get: (id) => id === 'core.spaces' ? spaces : null
+    } }, null);
+    const bodies = [document.createElement('div'), document.createElement('div')];
+    for (const body of bodies) {
+        // Model DOM replacement and list lookup without layout in the fake DOM.
+        Object.defineProperty(body, 'innerHTML', {
+            set() {
+                for (const child of [...body.children]) body.removeChild(child);
+            }
+        });
+        body.querySelectorAll = (selector) => selector === '[data-layer-list]'
+            ? findAllByTag(body, 'div').filter((node) => node.dataset.layerList)
+            : [];
+    }
+    document.querySelectorAll = (selector) => selector === '.space-map-body' ? bodies : [];
+    const listOf = (body) => body.querySelectorAll('[data-layer-list]')[0];
+
+    for (const source of ['layers', 'local', 'network', 'overlays']) {
+        for (const body of bodies) {
+            body.dataset.tab = source === 'layers' ? 'layers' : 'map';
+            body.dataset.mapSource = source;
+            spaceMap._renderBody(body);
+        }
+        const oldLists = bodies.map(listOf);
+        oldLists[0].scrollTop = 120;
+        oldLists[1].scrollTop = 240;
+
+        spaceMap._refreshAll();
+
+        assert.deepEqual(bodies.map((body) => listOf(body).scrollTop), [120, 240], source);
+        bodies.forEach((body, index) => assert.notEqual(listOf(body), oldLists[index],
+            'refresh replaced the list DOM'));
+        listOf(bodies[0]).scrollTop = 0;
+        spaceMap._refreshAll();
+        assert.equal(listOf(bodies[0]).scrollTop, 0, 'scrolling back to the top is preserved');
+    }
+
+    bodies[0].dataset.mapSource = 'network';
+    spaceMap._renderBody(bodies[0]);
+    assert.equal(listOf(bodies[0]).scrollTop, 0,
+        'a different map source does not inherit the previous list\'s offset');
+    listOf(bodies[0]).scrollTop = 120;
+    bodies[0].dataset.tab = 'layers';
+    spaceMap._renderBody(bodies[0]);
+    assert.equal(listOf(bodies[0]).scrollTop, 0,
+        'a different tab starts at the top');
 });
 
 test('Space Map can jump to the active layer spawn component', async (t) => {

@@ -287,9 +287,16 @@ export class SpaceMap {
         // every layer/presence event; without the offset the strip would jump
         // back to the left while the user is still reading it. A render that
         // changed section keeps `null` so the new section is revealed instead.
-        const previousTabOffset = root._smRenderedTab === root.dataset.tab
+        const sameTab = root._smRenderedTab === root.dataset.tab;
+        const previousTabOffset = sameTab
             ? captureTabStripOffset(root.querySelector?.('.sm-tabs'))
             : null;
+        const previousLayerOffsets = new Map();
+        if (sameTab) {
+            for (const list of root.querySelectorAll?.('[data-layer-list]') || []) {
+                previousLayerOffsets.set(list.dataset.layerList, list.scrollTop);
+            }
+        }
         root._smRenderedTab = root.dataset.tab;
         root.innerHTML = '';
 
@@ -336,6 +343,11 @@ export class SpaceMap {
             this._renderSavesTab(root, spacesModule);
         } else {
             this._renderMapTab(root, spacesModule);
+        }
+        for (const list of root.querySelectorAll?.('[data-layer-list]') || []) {
+            if (previousLayerOffsets.has(list.dataset.layerList)) {
+                list.scrollTop = previousLayerOffsets.get(list.dataset.layerList);
+            }
         }
     }
 
