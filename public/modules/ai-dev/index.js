@@ -89,6 +89,12 @@ const SPACE_COMPONENT_PREFIX = '\0space:';
 const ACTION_LIST_TYPES = new Set(['interaction', 'trigger', 'timer-sequence', 'state-machine']);
 const PHYSICS_TYPES = new Set(['physics-collider', 'rigid-body', 'physics-joint']);
 const PHYSICS_VECTOR_LIMIT = 10000;
+const PRIVATE_ASSET_KEYS = new Set([
+    'blob', 'entry', 'file', 'controller', 'preparedStorage', 'spawnPromise',
+    'sourcePath', 'path', 'nativePath', 'localPath', 'referencePath',
+    'referenceGrantId', 'referenceCaptureKey', 'url', 'blobUrl', 'objectUrl',
+    'storageKind', 'storageMode', 'referenceEligible', 'referenceId', 'shareCapability'
+]);
 const PHYSICS_ACTION_ARGUMENTS = Object.freeze({
     applyForce: { value: { type: 'vector3', min: -PHYSICS_VECTOR_LIMIT, max: PHYSICS_VECTOR_LIMIT } },
     applyImpulse: { value: { type: 'vector3', min: -PHYSICS_VECTOR_LIMIT, max: PHYSICS_VECTOR_LIMIT } },
@@ -138,13 +144,22 @@ function nativePropertySchema(definition) {
     return Object.fromEntries(Object.entries(schema).map(([key, field]) =>
         [key, PHYSICS_TYPES.has(definition.type) ? nativePhysicsSchema(field) : field]));
 }
-function nativeComponentRecord(component, definition, property = null) {
+function nativePublicProperties(component, definition, property, api) {
+    const fields = nativePropertySchema(definition);
+    const properties = Object.fromEntries(Object.entries(component.properties || {})
+        .filter(([key]) => key in fields && (!property || key === property)));
+    const paths = (api?.getSchemaDiagnostics?.(component)?.assets || [])
+        .filter(entry => entry.typed && entry.pathSegments?.[0] === 'properties')
+        .map(entry => entry.pathSegments.slice(1));
+    return nativePublicJSON(properties, paths);
+}
+function nativeComponentRecord(component, definition, property = null, api = null) {
     const record = { id: component.id, type: component.type, version: component.version, enabled: component.enabled !== false };
     if (!definition) return { ...record, authorable: false, removable: true, reason: 'Component definition is not currently registered' };
     const fields = nativePropertySchema(definition);
     try {
         return { ...record, authorable: true,
-            properties: nativePublicJSON(Object.fromEntries(Object.entries(component.properties || {}).filter(([key]) => key in fields && (!property || key === property)))) };
+            properties: nativePublicProperties(component, definition, property, api) };
     } catch { return { ...record, authorable: true, propertyKeys: Object.keys(fields), propertiesUnavailable: 'Configuration exceeds the bounded inspection limit; inspect one property at a time' }; }
 }
 function validateNativeProperties(definition, updates) {
@@ -165,7 +180,7 @@ function nativeMetadata(value) {
     return nativePublicJSON(JSON.parse(JSON.stringify(value, (key, item) => typeof item === 'function' || typeof item === 'symbol' ? undefined : item)));
 }
 function nativeAssetMetadata(asset) {
-    return { hash: asset.hash, name: workspaceFileName(asset.name || 'Asset').slice(0, 256),
+    return { hash: /^[a-f0-9]{64}$/i.test(asset.hash || '') ? asset.hash : null, name: workspaceFileName(asset.name || 'Asset').slice(0, 256),
         mimeType: String(asset.mimeType || 'application/octet-stream').slice(0, 160),
         ...(Number.isSafeInteger(asset.size) && asset.size >= 0 ? { size: asset.size } : {}) };
 }
@@ -174,12 +189,17 @@ function nativeAssetManifest(asset) {
         ...(asset.shareCapability ? { shareCapability: structuredClone(asset.shareCapability) } : {}),
         ...(Number.isFinite(asset.lastModified) ? { lastModified: asset.lastModified } : {}) };
 }
-function nativePublicJSON(value) {
-    const clean = item => {
-        if (Array.isArray(item)) return item.map(clean);
+function nativePublicJSON(value, assetPaths = []) {
+    const pathKey = path => JSON.stringify(path.map(String));
+    const typedAssets = new Set(assetPaths.map(pathKey));
+    const clean = (item, path = []) => {
+        if (Array.isArray(item)) return item.map((child, index) => clean(child, [...path, index]));
         if (!item || typeof item !== 'object') return item;
-        if (/^[a-f0-9]{64}$/i.test(item.hash || '') && ('mimeType' in item || 'shareCapability' in item || 'storageKind' in item)) return nativeAssetMetadata(item);
-        return Object.fromEntries(Object.entries(item).filter(([key]) => key !== 'shareCapability').map(([key, child]) => [key, clean(child)]));
+        if (typedAssets.has(pathKey(path)) || /^[a-f0-9]{64}$/i.test(item.hash || '') &&
+            ('mimeType' in item || Object.keys(item).some(key => PRIVATE_ASSET_KEYS.has(key)))) return nativeAssetMetadata(item);
+        return Object.fromEntries(Object.entries(item).filter(([key]) => key !== 'shareCapability').map(([key, child]) =>
+            [key, item.type === 'asset' && key === 'default' && child && typeof child === 'object'
+                ? nativeAssetMetadata(child) : clean(child, [...path, key])]));
     };
     return nativeJSON(clean(value));
 }
@@ -3398,7 +3418,7 @@ const aiDev = {
                         }
                         const { snapshot } = this._nativeTarget(targetId, { editable: editable && candidates.has(entityId) });
                         const body = (candidates.get(targetId) || snapshot.components).find(component => component.id === componentId);
-                        if (!body || body.type !== 'rigid-body') throw new Error('Joint target must be an existing rigid-body component');
+                        if (!body || body.type !== 'rigid-body' || body.enabled === false) throw new Error('Joint target must be an enabled rigid-body component');
                         return body.id;
                     } catch (error) {
                         diagnostics.push({ entityId, path: `${joint.id}.${key}`, message: error.message });
@@ -3796,7 +3816,8 @@ const aiDev = {
                         if (args.property && !(args.property in schema)) throw new Error('That property is not declared by this component');
                         try {
                             Object.assign(metadata, { properties: nativeMetadata(args.property ? { [args.property]: schema[args.property] } : schema),
-                                defaults: nativePublicJSON(Object.fromEntries(Object.entries(definition.defaultProperties || {}).filter(([key]) => key in schema && (!args.property || key === args.property)))) });
+                                defaults: nativePublicProperties({ type: definition.type, version: definition.version,
+                                    properties: definition.defaultProperties || {} }, definition, args.property, this.grid.modules.get('core.components')?.api) });
                         } catch { metadata.propertyKeys = Object.keys(schema); metadata.schemaUnavailable = 'Schema exceeds the bounded reply; inspect one property at a time'; }
                         metadata.actions = Object.keys(definition.actions || {});
                         metadata.actionDetails = Object.fromEntries(Object.entries(definition.actions || {}).map(([name, action]) => [name,
@@ -3830,7 +3851,7 @@ const aiDev = {
             const remaining = snapshot.components.filter(component => (!args.componentId || component.id === args.componentId) &&
                 (!args.after || component.id.localeCompare(args.after) > 0)).sort((a, b) => a.id.localeCompare(b.id));
             const components = remaining.slice(0, limit).map(component => {
-                const record = nativeComponentRecord(component, definitions.get(component.type), args.property);
+                const record = nativeComponentRecord(component, definitions.get(component.type), args.property, api);
                 const status = api.getComponentStatus?.(target, component.id);
                 if (status) record.status = { state: String(status.state || '').slice(0, 80), message: String(status.message || '').slice(0, 512) };
                 return record;

@@ -466,10 +466,10 @@ need their own tools or native UI; this is full registry component authoring,
 not blanket access to every host service.
 
 Physics authoring includes Physics Collider, Rigid Body and Physics Joint.
-Joint targets must resolve to distinct rigid-body components on active editable
+Enabled joint targets must resolve to distinct enabled rigid-body components on active editable
 objects, including bodies created later in the same batch. Null `bodyA` uses
 the host body; enabled joints need explicit `bodyB`. Body removal/history check
-dependent active joints outside the batch. Disabled joints may be staged
+dependent active joints outside the batch, including when disabling a body. Disabled joints may be staged
 without targets. Force/impulse actions use `args: {value: {x, y, z}}`; wake uses
 empty arguments. Physics vectors and force/impulse components are bounded to
 ±10,000; collider geometry lists to 128 entries. The current solver has basic
