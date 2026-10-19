@@ -4723,13 +4723,22 @@ export default {
         }
         const ui = this.grid.modules.get?.('core.ui')?.api;
         const cameraLeft = event.button === 0 && ui?.isLeftDragCameraEnabled?.() === true;
-        if (cameraLeft && event.isTrusted !== false && event.sourceCapabilities?.firesTouchEvents !== true
+        const clickSelection = event.button === 0 && ui?.isPointerClickSelectionEnabled?.(0) === true;
+        // Click selection shares the stationary-click route with camera drag,
+        // but never collects camera movement or locks the pointer on its own.
+        if ((cameraLeft || clickSelection) && event.isTrusted !== false && event.sourceCapabilities?.firesTouchEvents !== true
             && ui?.canBeginPointerCamera?.() !== false && !this.freeLookActive) {
             document.activeElement?.blur?.();
             event.preventDefault();
-            this.leftCameraDown = { travel: 0, moved: false };
+            this.leftCameraDown = { travel: 0, moved: false, selectionOnly: !cameraLeft };
             this._leftCameraClick = false;
             this._suppressLeftCameraClick = false;
+            if (clickSelection && !cameraLeft && ui?.isPointerDragSelectionEnabled?.(0) === true) {
+                this.grid.modules.emit('world:mousedown', {
+                    screenX: event.clientX, screenY: event.clientY,
+                    shift: event.shiftKey, clickSelection: true
+                });
+            }
             return;
         }
         // TouchControls synthesizes mouse events for its existing edit route;
@@ -4746,12 +4755,6 @@ export default {
         // dragged in between (camera look).
         if (event.button === 2) {
             this.rightDown = { travel: 0, moved: false };
-            if (ui?.isPointerDragSelectionEnabled?.(2) === true && !this.freeLookActive) {
-                document.activeElement?.blur?.();
-                this.grid.modules.emit('world:mousedown', {
-                    screenX: event.clientX, screenY: event.clientY, shift: event.shiftKey, button: 2
-                });
-            }
             if (this.grid.modules.get?.('core.ui')?.api?.isRightDragCameraEnabled?.() === false) {
                 event.preventDefault();
                 event.stopPropagation(); // Do not arm InputController's camera delta collector.
@@ -4955,7 +4958,8 @@ export default {
 
         const ld = this.leftCameraDown;
         if (ld) {
-            if (this.grid.modules.get?.('core.ui')?.api?.isLeftDragCameraEnabled?.() !== true) {
+            const ui = this.grid.modules.get?.('core.ui')?.api;
+            if ((ld.selectionOnly ? ui?.isPointerClickSelectionEnabled?.(0) : ui?.isLeftDragCameraEnabled?.()) !== true) {
                 this._cancelLeftCameraDrag();
                 return;
             }
@@ -4963,11 +4967,11 @@ export default {
             ld.travel += Math.hypot(dx, dy);
             if (!ld.moved && ld.travel > 5) {
                 ld.moved = true;
-                if (this.viewMode !== 'flatland') {
+                if (!ld.selectionOnly && this.viewMode !== 'flatland') {
                     try { this.renderer.domElement.requestPointerLock?.()?.catch?.(() => {}); } catch { /* unlocked look still works */ }
                 }
             }
-            if (ld.moved && this.viewMode !== 'flatland' && !this.freeLookActive) {
+            if (ld.moved && !ld.selectionOnly && this.viewMode !== 'flatland' && !this.freeLookActive) {
                 this.leftCameraDelta ||= { x: 0, y: 0 };
                 this.leftCameraDelta.x += dx; this.leftCameraDelta.y += dy;
             }
@@ -4979,8 +4983,7 @@ export default {
         // Use movement deltas rather than client coords: they keep working
         // under pointer lock, where the cursor position freezes.
         rd.travel += Math.hypot(event.movementX || 0, event.movementY || 0);
-        const selecting = this.grid.modules.get?.('core.ui')?.api?.isPointerDragSelectionEnabled?.(2) === true;
-        if (selecting ? rd.travel >= 4 : rd.travel > 5) {
+        if (rd.travel > 5) {
             rd.moved = true;
             if (this.viewMode === 'flatland' || this.grid.modules.get?.('core.ui')?.api?.isRightDragCameraEnabled?.() === false) return;
             // Lock the pointer for the rest of the drag so the camera can
