@@ -105,6 +105,7 @@ export default {
             ? {
                 items: this.manager.items,
                 prefs: this.manager.prefs,
+                saving: this.manager._saving,
                 prefabs,
                 // Older module definitions only know this state key. Keeping
                 // it also makes a failed reload safe to roll back.

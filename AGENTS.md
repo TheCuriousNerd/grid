@@ -1727,7 +1727,11 @@ runtime grants, quotas and consent. Unknown records remain opaque and removable.
 workspace files through guarded Inventory/file storage. Strip private local
 reference fields, resolve available assets, and prepare destination sharing;
 never return paths/capabilities or accept arbitrary host-file reads. Import
-checks profile/module identity and cancellation again in the save queue.
+checks profile/module identity and cancellation again in the save queue,
+rejects storage error results, and publishes items only after persistence.
+Cancellation during a completed save compensates the original profile's
+document before releasing the queue; reloads carry that queue and cleanup
+failures must be reported.
 `grid_component_action` invokes registered runtime actions with inspected
 revisions and current permissions; native confirmations/editor-only gates
 remain authoritative. Actions need not create undo entries. Physics joint

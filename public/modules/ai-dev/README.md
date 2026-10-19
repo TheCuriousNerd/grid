@@ -439,7 +439,10 @@ module resources/defaults, resolves
 selected metadata to manifests, and lists/imports files from the private AI Dev
 workspace. Workspace imports are limited to 10 MiB and store the file through
 the ordinary Grid file pipeline into Inventory. Guarded imports recheck the
-profile, module identity, cancellation and authority in the save queue. The
+profile, module identity, cancellation and authority in the save queue. Imports
+become visible only after a successful save. A cancellation during persistence
+restores the original profile's document before later saves proceed, including
+across Inventory/storage reloads; a failed restore is reported explicitly. The
 file remains available independently of world undo. Use relative workspace
 paths; imports cannot read arbitrary host files or fetch URLs. Asset replies
 and component inspection omit private paths and share capabilities. Component
