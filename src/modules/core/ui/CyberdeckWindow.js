@@ -1085,9 +1085,9 @@ export class CyberdeckWindow {
         root.className = 'cyb-root';
         root._cyb = {
             user: params.user || null,
-            tab: params.tab || 'profile',
-            dataTab: params.dataTab || 'overview',
-            settingsTab: params.settingsTab || 'general',
+            tab: params.tab === 'data' && params.dataTab === 'previews' ? 'settings' : params.tab || 'profile',
+            dataTab: params.dataTab === 'previews' ? 'overview' : params.dataTab || 'overview',
+            settingsTab: params.tab === 'data' && params.dataTab === 'previews' ? 'graphics' : params.settingsTab || 'general',
             avatarTab: ['general', 'disc', 'vrm'].includes(params.avatarTab) ? params.avatarTab : 'general',
             systemTab: params.systemTab || 'core.update:updates',
             moduleCoreExpanded: false,
