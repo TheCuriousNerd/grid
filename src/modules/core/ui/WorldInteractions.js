@@ -8395,7 +8395,8 @@ export class WorldInteractions {
     }
 
     // --- Box selection: configured mouse drag selects entities ---
-    _onWorldMouseDown({ screenX, screenY, shift = false, button = 0 }) {
+    _onWorldMouseDown({ screenX, screenY, shift = false, button = 0, clickSelection = false }) {
+        if (button !== 0) return;
         if (this.entityPick) {
             this._finishEntityPick(null);
             return;
@@ -8411,6 +8412,7 @@ export class WorldInteractions {
             active: false,
             el: null,
             toggle: shift,
+            clickSelection,
             button
         };
 
@@ -8453,7 +8455,8 @@ export class WorldInteractions {
         if (!box.active) {
             // Plain click on empty space drops the current selection; a
             // Shift-click preserves it when a marquee never activates.
-            if (event.button === 0 && !toggle) this._clearSelection();
+            // Combined mode lets the canvas click resolve the hit first.
+            if (event.button === 0 && !toggle && !box.clickSelection) this._clearSelection();
             return;
         }
 

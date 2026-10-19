@@ -6,12 +6,21 @@ and drag-box (left), and context menu/camera look (right). Assigning Draw
 replaces the assigned button's world action. Restore default mouse actions
 returns both buttons to their original behavior.
 
-Each button has a **Drag selection** checkbox. Left drag selection defaults on;
-right drag selection defaults off. Enabling it turns off that button's camera
-drag and Draw assignment. Right selection drags select a box without opening a
-context menu; stationary right clicks still open the menu. Shift-drag toggles
-the objects inside the box. Camera drag and Draw disable drag selection for
-their button, and the preferences survive reloads.
+The left button has independent **Click selection** and **Drag selection**
+toggles, both on by default and when resetting mouse actions. Enable both to
+click an object to select it or drag a selection box. Click selection prevents
+object pickup on press; Shift-click adds or removes objects, and clicking empty
+space clears the selection (Shift-click preserves it). A drag selects the box
+without also selecting the object under the release point. With only Click
+selection enabled, moving beyond click jitter cancels the click. Explicit
+Move/Transform tools remain available for selected objects.
+
+Enabling either selection toggle turns off Draw. Drag selection also turns off
+camera drag. Shift-drag toggles the objects inside the box. Camera drag disables
+drag selection but still allows stationary clicks to select. Draw disables both
+selection toggles. Preferences survive reloads. Right mouse supports Menu, Draw,
+and camera drag; right-drag selection is no longer available, including in older
+saved preferences.
 
 Right camera drag turns the identity disk with the camera by default and leaves
 VRM body facing unchanged. **Cyberdeck → Settings → General → Controls** has

@@ -574,6 +574,10 @@ const CoreUI = {
             return this.worldInteractions?.pointerTools?.isDragSelectionEnabled(button) ?? button === 0;
         },
 
+        isPointerClickSelectionEnabled(button) {
+            return this.worldInteractions?.pointerTools?.isClickSelectionEnabled(button) === true;
+        },
+
         beginPointerTool(event) {
             return this.worldInteractions?.pointerTools?.begin(event) === true;
         },
