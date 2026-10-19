@@ -13,13 +13,13 @@ export const manifest = {
     id: 'ext.ai-dev',
     name: 'AI Dev',
     icon: 'grid:sparkles',
-    version: '0.17.0',
+    version: '0.19.0',
     description: 'Private Codex presence, workspace review, and development inside Grid',
     dataLifecycle: true,
     dependencies: [
         'core.console', 'core.ui', 'core.entities', 'core.scene',
         'core.spaces', 'core.files', 'core.storage', 'core.users', 'core.crypto',
-        'core.components', 'core.inventory', 'core.assets'
+        'core.components', 'core.inventory', 'core.assets', 'core.physics'
     ]
 };
 
@@ -35,6 +35,21 @@ const AVATAR_DATA_KEY = 'avatar';
 const AVATAR_IDLE_CLIP = 'Grid Avatar / Idle';
 const AVATAR_THINKING_CLIP = 'Grid Avatar / Thinking';
 const AVATAR_WAVE_CLIP = 'Grid Avatar / Wave';
+const AVATAR_WALK_CLIP = 'Grid Avatar / Walk';
+const AVATAR_WALK_SPEED = 2;
+const AVATAR_WALK_SECONDS = 10;
+function sceneCaptureResult(canvas, metadata = {}) {
+    if (!canvas) throw new Error('Grid camera capture is unavailable');
+    for (const quality of [0.82, 0.6, 0.4]) {
+        const url = canvas.toDataURL('image/jpeg', quality);
+        if (!url.startsWith('data:image/jpeg;base64,')) throw new Error('Grid camera capture failed');
+        const data = url.slice('data:image/jpeg;base64,'.length);
+        if (data.length <= 750_000) return { capturedAt: Date.now(), scope: '3d-scene-only',
+            excludes: ['DOM panels', 'browser guests', 'private window contents', 'desktop UI'],
+            width: canvas.width, height: canvas.height, mimeType: 'image/jpeg', data, ...metadata };
+    }
+    throw new Error('Grid camera image exceeded its size limit');
+}
 export const MAX_AVATAR_BYTES = 64 * 1024 * 1024;
 const LEGACY_SESSION_STORAGE_KEY = 'aiDevCapabilitySession:v1';
 const LEGACY_LIMITS_STORAGE_KEY = 'aiDevLimits:v1';
@@ -55,7 +70,8 @@ const SPACE_TOOLS = new Set([
     'grid_inspect_modules', 'grid_remove_entity', 'grid_create_batch',
     'grid_set_presentation', 'grid_configure_component', 'grid_frame_entities',
     'grid_capture_scene', 'grid_save_space', 'grid_export_space',
-    'grid_component_catalog', 'grid_inspect_components', 'grid_edit_components', 'grid_prefabs'
+    'grid_component_catalog', 'grid_inspect_components', 'grid_edit_components', 'grid_prefabs',
+    'grid_component_action', 'grid_assets', 'grid_look_self', 'grid_capture_avatar_pov'
 ]);
 const PRESENTATION_KEYS = ['color', 'opacity', 'wireframe', 'rotate', 'rotateX', 'rotateZ', 'rotationSpeed', 'bob'];
 const COMPONENT_FIELDS = {
@@ -68,20 +84,24 @@ const COMPONENT_FIELDS = {
     },
     light: { lightType: ['point', 'spot'], color: 'color', intensity: [0, 20], distance: [0.1, 100], angle: [1, 90], penumbra: [0, 1] }
 };
-export const NATIVE_AUTHORING_VERSION = 1;
-export const NATIVE_COMPONENT_TYPES = Object.freeze([
-    'interaction', 'trigger', 'state-machine', 'transform-animator',
-    'parent-attachment', 'timer-sequence', 'light', 'material-surface'
-]);
-const NATIVE_TYPES = new Set(NATIVE_COMPONENT_TYPES);
-function nativeJSON(value, label = 'Native configuration', maxBytes = 16 * 1024) {
+export const NATIVE_AUTHORING_VERSION = 3;
+const SPACE_COMPONENT_PREFIX = '\0space:';
+const ACTION_LIST_TYPES = new Set(['interaction', 'trigger', 'timer-sequence', 'state-machine']);
+const PHYSICS_TYPES = new Set(['physics-collider', 'rigid-body', 'physics-joint']);
+const PHYSICS_VECTOR_LIMIT = 10000;
+const PHYSICS_ACTION_ARGUMENTS = Object.freeze({
+    applyForce: { value: { type: 'vector3', min: -PHYSICS_VECTOR_LIMIT, max: PHYSICS_VECTOR_LIMIT } },
+    applyImpulse: { value: { type: 'vector3', min: -PHYSICS_VECTOR_LIMIT, max: PHYSICS_VECTOR_LIMIT } },
+    wake: {}
+});
+function nativeJSON(value, label = 'Native configuration', maxBytes = 64 * 1024) {
     const walk = (item, depth = 0) => {
-        if (depth > 16) throw new Error(`${label} is nested too deeply`);
+        if (depth > 32) throw new Error(`${label} is nested too deeply`);
         if (item === null || typeof item === 'boolean' || typeof item === 'string') return;
         if (typeof item === 'number' && Number.isFinite(item)) return;
         if (!item || typeof item !== 'object') throw new Error(`${label} must contain JSON values`);
         if (Array.isArray(item)) {
-            if (item.length > 128) throw new Error(`${label} lists are limited to 128 entries`);
+            if (item.length > 1024) throw new Error(`${label} lists are limited to 1024 entries`);
             for (const child of item) walk(child, depth + 1);
         } else {
             if (![Object.prototype, null].includes(Object.getPrototypeOf(item))) throw new Error(`${label} must be plain JSON`);
@@ -96,42 +116,85 @@ function nativeJSON(value, label = 'Native configuration', maxBytes = 16 * 1024)
     if (new TextEncoder().encode(text).byteLength > maxBytes) throw new Error(`${label} exceeds ${maxBytes} bytes`);
     return JSON.parse(text);
 }
-function nativePropertySchema(definition) {
-    if (!NATIVE_TYPES.has(definition?.type)) return {};
-    const schema = definition.propertySchema || {};
-    const allowed = COMPONENT_FIELDS[definition.type];
-    return Object.fromEntries(Object.entries(schema).filter(([key]) => !allowed || key in allowed ||
-        ['overrideBaseColor', 'overrideEmissive', 'overrideRoughness', 'overrideMetalness'].includes(key)).map(([key, field]) => {
-        const rule = allowed?.[key];
-        if (!Array.isArray(rule)) return [key, field];
-        if (typeof rule[0] === 'number') return [key, { ...field,
-            min: Math.max(field.min ?? -Infinity, rule[0]), max: Math.min(field.max ?? Infinity, rule[1]) }];
-        return [key, { ...field, options: (field.options || []).filter(option => rule.includes(option?.value ?? option)) }];
-    }));
+function nativePhysicsSchema(field) {
+    if (field.type === 'vector3') return { ...field,
+        min: Math.max(field.min ?? -PHYSICS_VECTOR_LIMIT, -PHYSICS_VECTOR_LIMIT),
+        max: Math.min(field.max ?? PHYSICS_VECTOR_LIMIT, PHYSICS_VECTOR_LIMIT) };
+    if (field.type === 'list') return { ...field, maxItems: Math.min(field.maxItems ?? 128, 128),
+        items: nativePhysicsSchema(field.items) };
+    return field;
 }
-function nativeComponentRecord(component, definition) {
+function validateNativePhysicsValue(field, value, path) {
+    if (field.type === 'vector3' && (!finiteVector(value, { min: field.min, max: field.max }) ||
+        Object.keys(value).some(axis => !['x', 'y', 'z'].includes(axis)))) throw new Error(`Invalid ${path}`);
+    if (field.type === 'list') {
+        if (!Array.isArray(value) || value.length > field.maxItems) throw new Error(`Invalid ${path}`);
+        value.forEach((item, index) => validateNativePhysicsValue(field.items, item, `${path}.${index}`));
+    }
+}
+function nativePropertySchema(definition) {
+    if (!definition) return {};
+    const schema = definition.propertySchema || {};
+    return Object.fromEntries(Object.entries(schema).map(([key, field]) =>
+        [key, PHYSICS_TYPES.has(definition.type) ? nativePhysicsSchema(field) : field]));
+}
+function nativeComponentRecord(component, definition, property = null) {
     const record = { id: component.id, type: component.type, version: component.version, enabled: component.enabled !== false };
-    if (!NATIVE_TYPES.has(component.type)) return { ...record, authorable: false };
+    if (!definition) return { ...record, authorable: false, removable: true, reason: 'Component definition is not currently registered' };
     const fields = nativePropertySchema(definition);
     try {
         return { ...record, authorable: true,
-            properties: nativeJSON(Object.fromEntries(Object.entries(component.properties || {}).filter(([key]) => key in fields))) };
-    } catch { return { ...record, authorable: true, propertiesUnavailable: 'Configuration exceeds the bounded inspection limit' }; }
+            properties: nativePublicJSON(Object.fromEntries(Object.entries(component.properties || {}).filter(([key]) => key in fields && (!property || key === property)))) };
+    } catch { return { ...record, authorable: true, propertyKeys: Object.keys(fields), propertiesUnavailable: 'Configuration exceeds the bounded inspection limit; inspect one property at a time' }; }
 }
 function validateNativeProperties(definition, updates) {
-    strictFields(updates, Object.keys(nativePropertySchema(definition)));
-    const fields = COMPONENT_FIELDS[definition.type];
-    if (!fields) return;
-    for (const [key, value] of Object.entries(updates)) {
-        const rule = fields[key];
-        const valid = !rule ? typeof value === 'boolean' : rule === 'color' ? typeof value === 'string' && /^#[0-9a-f]{6}$/i.test(value)
-            : rule === 'boolean' ? typeof value === 'boolean' : typeof rule[0] === 'number'
-                ? typeof value === 'number' && Number.isFinite(value) && value >= rule[0] && value <= rule[1] : rule.includes(value);
-        if (!valid) throw new Error(`Invalid ${definition.type}.${key}`);
+    const schema = nativePropertySchema(definition);
+    strictFields(updates, Object.keys(schema));
+    if (PHYSICS_TYPES.has(definition.type)) {
+        for (const [key, value] of Object.entries(updates)) {
+            validateNativePhysicsValue(schema[key], value, `${definition.type}.${key}`);
+            if (definition.type === 'physics-joint' && key === 'axis' && value.x === 0 && value.y === 0 && value.z === 0) {
+                throw new Error('Physics joint axis must be nonzero');
+            }
+        }
     }
 }
+function nativeHostKey(target) { return target.kind === 'space' ? `${SPACE_COMPONENT_PREFIX}${target.id}` : target.id; }
+function nativeKeyTarget(key) { return key.startsWith(SPACE_COMPONENT_PREFIX) ? { kind: 'space', id: key.slice(SPACE_COMPONENT_PREFIX.length) } : { kind: 'object', id: key }; }
+function nativeMetadata(value) {
+    return nativeJSON(JSON.parse(JSON.stringify(value, (key, item) => typeof item === 'function' || typeof item === 'symbol' ? undefined : item)));
+}
+function nativeAssetMetadata(asset) {
+    return { hash: asset.hash, name: workspaceFileName(asset.name || 'Asset').slice(0, 256),
+        mimeType: String(asset.mimeType || 'application/octet-stream').slice(0, 160),
+        ...(Number.isSafeInteger(asset.size) && asset.size >= 0 ? { size: asset.size } : {}) };
+}
+function nativeAssetManifest(asset) {
+    return { ...nativeAssetMetadata(asset), ...(typeof asset.owner === 'string' ? { owner: asset.owner } : {}),
+        ...(asset.shareCapability ? { shareCapability: structuredClone(asset.shareCapability) } : {}),
+        ...(Number.isFinite(asset.lastModified) ? { lastModified: asset.lastModified } : {}) };
+}
+function nativePublicJSON(value) {
+    const clean = item => {
+        if (Array.isArray(item)) return item.map(clean);
+        if (!item || typeof item !== 'object') return item;
+        if (/^[a-f0-9]{64}$/i.test(item.hash || '') && ('mimeType' in item || 'shareCapability' in item || 'storageKind' in item)) return nativeAssetMetadata(item);
+        return Object.fromEntries(Object.entries(item).filter(([key]) => key !== 'shareCapability').map(([key, child]) => [key, clean(child)]));
+    };
+    return nativeJSON(clean(value));
+}
+function validateNativeActionArguments(component, action) {
+    if (component.type !== 'rigid-body') return;
+    const args = action.args || {};
+    if (action.actionName === 'wake') return strictFields(args, []);
+    if (!['applyForce', 'applyImpulse'].includes(action.actionName)) throw new Error('Unsupported rigid-body action');
+    strictFields(args, ['value']);
+    const value = args.value;
+    if (!finiteVector(value, { min: -PHYSICS_VECTOR_LIMIT, max: PHYSICS_VECTOR_LIMIT }) ||
+        Object.keys(value).some(axis => !['x', 'y', 'z'].includes(axis))) throw new Error('Physics actions require a bounded value vector');
+}
 function nativeId(value, label) {
-    if (typeof value !== 'string' || !value.trim() || value.length > 160) throw new Error(`Invalid ${label}`);
+    if (typeof value !== 'string' || !value.trim() || value.length > 160 || /[\u0000-\u001f\u007f]/.test(value)) throw new Error(`Invalid ${label}`);
     return value;
 }
 function strictFields(args, fields) {
@@ -1279,6 +1342,12 @@ const aiDev = {
         this.agentName = normalizeAgentName(grid.storage?.get?.('agentName', ''));
         this.nameLabel = normalizeAiDevNameLabel(grid.storage?.get?.('nameLabel', null));
         this.spawnAvatar = grid.storage?.get?.('spawnAvatar', false) === true;
+        this.avatarWalkMode = grid.storage?.get?.('avatarWalkMode', true) !== false;
+        this.avatarLookPitch = ctx.previousState?.avatarLookPitch || 0;
+        this.avatarControllerOwner = Symbol('ext.ai-dev:avatar-controller');
+        this.avatarController = null;
+        this.avatarWalk = null;
+        this.avatarMotionError = '';
         this.showLauncher = grid.storage?.get?.('showLauncher', false) === true;
         this.embodimentOwner = grid.modules.get('core.users')?.api?.getCurrentUser?.()?.publicKey;
         this.embodimentGeneration = 0;
@@ -1293,6 +1362,7 @@ const aiDev = {
         this.avatarPreviewClip = ctx.previousState?.avatarPreviewClip || null;
         this.busy = false;
         this.disposed = false;
+        ctx.use(() => this._stopAvatarMotion('AI Dev unloaded'));
 
         grid.hooks?.register?.('files:gc-keep', (keep) => {
             if (this.avatar?.hash) keep.add(this.avatar.hash);
@@ -1367,7 +1437,15 @@ const aiDev = {
         }, { owner: grid.moduleId }));
 
         grid.modules.on('entity:removed', ({ id }) => {
-            if (id === this.embodimentId) this.embodimentId = null;
+            if (id === this.embodimentId) {
+                this._stopAvatarMotion('Avatar removed');
+                this.embodimentId = null;
+            }
+        });
+        grid.modules.on('module:before-unload', ({ id }) => {
+            if (['core.physics', 'core.scene', 'core.entities', 'core.spaces', 'core.users', 'core.components'].includes(id)) {
+                this._stopAvatarMotion('Avatar dependency reloading');
+            }
         });
         grid.modules.on('module:error', ({ id, phase, error }) => {
             this.diagnosticErrors.push({
@@ -1460,10 +1538,11 @@ const aiDev = {
         };
         const launcher = toggle('Show launcher button', 'A movable circle that opens your AI Dev window.', value => this._setLauncherVisible(value));
         const avatar = toggle('Spawn avatar in space', 'Show your bot in spaces where you can create objects. Off keeps AI Dev in its window.', value => void this._setSpawnAvatar(value));
+        const walk = toggle('Stand on ground', 'Use gravity and Walk Mode collisions. The bot can walk and turn independently of your camera. Off allows flying movement.', value => this._setAvatarWalkMode(value));
         const status = makeElement('small', '', 'color:#9fa8bf;');
         status.setAttribute('role', 'status');
         root.append(status);
-        const controls = { root, launcher, avatar, status };
+        const controls = { root, launcher, avatar, walk, status };
         this.presentationControls.add(controls);
         this._syncPresentationControls();
         return controls;
@@ -1474,9 +1553,13 @@ const aiDev = {
         for (const controls of this.presentationControls || []) {
             controls.launcher.checked = visible ?? this.showLauncher;
             controls.avatar.checked = this.spawnAvatar === true;
+            if (controls.walk) {
+                controls.walk.checked = this.avatarWalkMode === true;
+                controls.walk.disabled = !this.spawnAvatar;
+            }
             controls.status.textContent = this.spawnAvatar
                 ? this.embodimentPending ? 'Spawning avatar…'
-                    : this._ownedEmbodiment() ? 'Your avatar is in this space.' : 'No avatar here. Enter a space where you can create objects, or toggle this again to retry.'
+                    : this._ownedEmbodiment() ? this.avatarMotionError || (this.avatarWalkMode ? 'Your avatar uses grounded movement.' : 'Your avatar uses flying movement.') : 'No avatar here. Enter a space where you can create objects, or toggle this again to retry.'
                 : 'Window only · your selected appearance is kept for later.';
         }
     },
@@ -1626,6 +1709,7 @@ const aiDev = {
     },
 
     async onSpaceLeave() {
+        this._stopAvatarMotion('Left the active space');
         this.embodimentSpaceChanging = true;
         this.embodimentGeneration = (this.embodimentGeneration || 0) + 1;
         this.avatarWaveSequence = (this.avatarWaveSequence || 0) + 1;
@@ -1661,6 +1745,7 @@ const aiDev = {
     },
 
     async onUnload(grid, { reloading } = {}) {
+        this._stopAvatarMotion('AI Dev unloaded');
         this._setDelegationState({ enabled: false });
         this.disposed = true;
         this.embodimentGeneration++;
@@ -1674,6 +1759,7 @@ const aiDev = {
             return null;
         }
         return { embodimentId: this.embodimentId,
+            ...(Number.isFinite(this.avatarLookPitch) ? { avatarLookPitch: this.avatarLookPitch } : {}),
             ...(this.embodimentSpaceChanging ? { embodimentSpaceChanging: true } : {}),
             ...(this.avatarPreviewClip ? { avatarPreviewClip: this.avatarPreviewClip } : {}) };
     },
@@ -1684,6 +1770,8 @@ const aiDev = {
         this.agentName = '';
         this.nameLabel = normalizeAiDevNameLabel(null);
         this.spawnAvatar = false;
+        this.avatarWalkMode = true;
+        this.avatarLookPitch = 0;
         this._setLauncherVisible(false);
         await this._removeEmbodiment();
         for (const view of this.views) if (view.agentName) view.agentName.value = '';
@@ -2930,18 +3018,7 @@ const aiDev = {
                 width: Math.max(1, Math.round(source.width * ratio)),
                 height: Math.max(1, Math.round(source.height * ratio))
             });
-            if (!canvas) throw new Error('Grid camera capture is unavailable');
-            for (const quality of [0.82, 0.6, 0.4]) {
-                const url = canvas.toDataURL('image/jpeg', quality);
-                if (!url.startsWith('data:image/jpeg;base64,')) throw new Error('Grid camera capture failed');
-                const data = url.slice('data:image/jpeg;base64,'.length);
-                if (data.length <= 750_000) return {
-                    capturedAt: Date.now(), scope: '3d-scene-only',
-                    excludes: ['DOM panels', 'browser guests', 'private window contents', 'desktop UI'],
-                    width: canvas.width, height: canvas.height, mimeType: 'image/jpeg', data
-                };
-            }
-            throw new Error('Grid camera image exceeded its size limit');
+            return sceneCaptureResult(canvas);
         }
         const after = args.afterSequence ?? 0;
         if (!Number.isSafeInteger(after) || after < 0) throw new Error('Invalid diagnostic cursor');
@@ -2998,13 +3075,264 @@ const aiDev = {
         const api = this.grid.modules.get('core.components')?.api;
         const snapshot = api?.getComponentsWithRevision?.({ kind: 'object', id: entityId });
         if (!snapshot) throw new Error('Native component inspection is unavailable in this core');
-        return { entity, api, snapshot };
+        return { entity, api, snapshot, target: { kind: 'object', id: entityId }, key: entityId };
     },
 
-    _nativeDefinitions() {
-        const definitions = this.grid.modules.get('core.components')?.api?.listDefinitions?.('object');
+    _nativeHost(rawTarget, { editable = false } = {}) {
+        const target = typeof rawTarget === 'string' ? nativeKeyTarget(rawTarget) : rawTarget;
+        strictFields(target, ['kind', 'id']);
+        if (target.kind === 'object') return this._nativeTarget(target.id, { editable });
+        if (target.kind !== 'space') throw new Error('Choose an object or space target');
+        const spaces = this.grid.modules.get('core.spaces')?.api;
+        const layer = spaces?.getActiveLayer?.();
+        const id = target.id === undefined ? String(layer) : String(target.id);
+        if (!Number.isSafeInteger(layer) || layer < 0 || id !== String(layer)) throw new Error('Choose the active editable space; Plaza and background layers cannot be edited');
+        if (editable && this.grid.modules.get('core.permissions')?.api?.can?.('space:modify', { layerId: layer }) !== true) throw new Error('Space component editing requires space:modify permission');
+        const api = this.grid.modules.get('core.components')?.api;
+        const normalized = { kind: 'space', id };
+        const snapshot = api?.getComponentsWithRevision?.(normalized);
+        if (!snapshot) throw new Error('Space component inspection is unavailable in this core');
+        return { target: normalized, key: nativeHostKey(normalized), api, snapshot };
+    },
+
+    _nativeToolTarget(args, options) {
+        if (args.target !== undefined && args.entityId !== undefined) throw new Error('Choose target or entityId, not both');
+        return this._nativeHost(args.target || { kind: 'object', id: args.entityId }, options);
+    },
+
+    _nativeDefinitions(targetKind = null) {
+        const definitions = this.grid.modules.get('core.components')?.api?.listDefinitions?.(targetKind);
         if (!Array.isArray(definitions)) throw new Error('Native component discovery is unavailable in this core');
         return new Map(definitions.map(definition => [definition.type, definition]));
+    },
+
+    _nativeDefinitionsCurrent(definitions) {
+        const live = this._nativeDefinitions();
+        return [...definitions].every(([type, definition]) => live.get(type) === definition);
+    },
+
+    _nativeHostsEditable(prepared) {
+        try { return prepared.every(edit => !!this._nativeHost(edit.entityId, { editable: true })); }
+        catch { return false; }
+    },
+
+    _nativeOperationContext() {
+        const ctx = this.ctx, owner = this.sessionOwnerKey;
+        const api = this.grid.modules.get('core.components')?.api;
+        const spaces = this.grid.modules.get('core.spaces')?.api;
+        const world = JSON.stringify([spaces?.getContext?.(), spaces?.getActiveLayer?.()]);
+        const isCurrent = () => this.ctx === ctx && !this.disposed && !ctx?.signal?.aborted &&
+            this.sessionOwnerKey === owner &&
+            this.grid.modules.get('core.users')?.api?.getCurrentUser?.()?.publicKey === owner &&
+            this.grid.modules.get('core.components')?.api === api && this.grid.modules.get('core.spaces')?.api === spaces &&
+            JSON.stringify([spaces?.getContext?.(), spaces?.getActiveLayer?.()]) === world;
+        return { isCurrent, signal: ctx?.signal, assertCurrent: () => { if (!isCurrent()) throw new Error('The authoring context changed'); } };
+    },
+
+    _nativeAssetSources({ source = 'all', folder = [] } = {}) {
+        const sources = new Map();
+        const put = (asset, location) => {
+            if (/^[a-f0-9]{64}$/i.test(asset?.hash || '')) sources.set(`${location.source}:${asset.hash}`, { asset, ...location });
+        };
+        const api = this.grid.modules.get('core.components')?.api;
+        const entities = this.grid.modules.get('core.entities')?.api;
+        const spaces = this.grid.modules.get('core.spaces')?.api;
+        if (source === 'all' || source === 'registered') {
+            for (const asset of this.grid.modules.get('core.files')?.api?.listAssetReferences?.() || []) put(asset, { source: 'registered' });
+            for (const definition of this._nativeDefinitions().values()) {
+                for (const entry of api?.getSchemaDiagnostics?.({ type: definition.type, version: definition.version,
+                    properties: definition.defaultProperties || {} })?.assets || []) if (entry.typed) put(entry.asset, { source: 'registered' });
+            }
+        }
+        if (source === 'all' || source === 'space') {
+            const collect = (components, location) => {
+                for (const component of components || []) for (const entry of api?.getSchemaDiagnostics?.(component)?.assets || []) {
+                    if (entry.typed) put(entry.asset, { ...location, componentId: component.id });
+                }
+            };
+            for (const id of spaces?.getActiveEntityIds?.() || []) {
+                const data = entities?.get?.(id)?.data;
+                if (entities?.get?.(id)?.type === 'core:file') put(data, { source: 'space', entityId: id });
+                collect(data?.components, { source: 'space', entityId: id });
+            }
+            collect(spaces?.getSpaceComponents?.(spaces.getActiveLayer?.()), { source: 'space', spaceId: spaces.getActiveLayer?.() });
+        }
+        if (source === 'all' || source === 'inventory') {
+            const inventory = this.grid.modules.get('core.inventory')?.api;
+            const queue = [folder];
+            let visited = 0;
+            while (queue.length && visited < 10000) {
+                const path = queue.shift();
+                for (const item of inventory?.getItems?.(path) || []) {
+                    if (++visited > 10000) break;
+                    if (item.isDirectory) { if (path.length < 32) queue.push([...path, item.cid]); }
+                    else put(item, { source: 'inventory', folder: path, cid: item.cid });
+                }
+            }
+            sources.truncated = queue.length > 0 || visited > 10000;
+            const selected = this.nativeAssetSelections;
+            if (source === 'all' && selected?.owner === this.sessionOwnerKey && selected.ctx === this.ctx) {
+                for (const location of selected.locations.values()) {
+                    const item = inventory?.getItems?.(location.folder)?.find(item => item.cid === location.cid && item.hash === location.hash);
+                    if (item) put(item, { source: 'inventory', folder: location.folder, cid: item.cid });
+                }
+            }
+        }
+        return sources;
+    },
+
+    _nativeRememberAssets(entries) {
+        if (this.nativeAssetSelections?.owner !== this.sessionOwnerKey || this.nativeAssetSelections?.ctx !== this.ctx) {
+            this.nativeAssetSelections = { owner: this.sessionOwnerKey, ctx: this.ctx, locations: new Map() };
+        }
+        const locations = this.nativeAssetSelections.locations;
+        for (const entry of entries) if (entry.source === 'inventory') {
+            locations.set(entry.asset.hash, { folder: [...entry.folder], cid: entry.cid, hash: entry.asset.hash });
+            while (locations.size > 512) locations.delete(locations.keys().next().value);
+        }
+    },
+
+    _nativeAssetEntries(component) {
+        return (this.grid.modules.get('core.components')?.api?.getSchemaDiagnostics?.(component)?.assets || []).filter(entry => entry.typed);
+    },
+
+    _nativeValidateComponentAssets(component, property) {
+        const entries = this._nativeAssetEntries(component).filter(entry => !property || entry.pathSegments?.[1] === property);
+        if (!entries.length) return;
+        const available = new Map([...this._nativeAssetSources().values()].map(entry => [entry.asset.hash, entry.asset]));
+        for (const entry of entries) {
+            const known = available.get(entry.asset.hash);
+            if (!known) throw new Error(`Asset at ${entry.path} is not available in the active space or Inventory; select or import it with grid_assets`);
+            if (Object.keys(entry.asset).some(key => !['hash', 'name', 'mimeType', 'size'].includes(key))) throw new Error('Asset action values must use public grid_assets manifests');
+        }
+    },
+
+    async _prepareNativeComponentAssets(component, fields = null) {
+        const entries = this._nativeAssetEntries(component).filter(entry => !fields || fields.includes(entry.pathSegments?.[1]));
+        if (!entries.length) return;
+        const context = this._nativeOperationContext();
+        const available = new Map([...this._nativeAssetSources().values()].map(entry => [entry.asset.hash, entry.asset]));
+        const files = this.grid.modules.get('core.files')?.api;
+        for (const entry of entries) {
+            const known = available.get(entry.asset.hash);
+            if (!known) throw new Error(`Asset at ${entry.path} is not available in the active space or Inventory; select or import it with grid_assets`);
+            const safeManifest = nativeAssetManifest(known);
+            const manifest = await files?.prepareManifestForCurrentSpace?.(safeManifest) || safeManifest;
+            context.assertCurrent();
+            if (this.grid.modules.get('core.files')?.api !== files) throw new Error('The file service changed');
+            const path = entry.pathSegments || [];
+            let parent = component;
+            for (const key of path.slice(0, -1)) parent = parent?.[key];
+            if (parent && path.length) parent[path.at(-1)] = structuredClone(manifest);
+        }
+    },
+
+    async _nativeAssetsTool(args) {
+        strictFields(args, ['action', 'source', 'folder', 'query', 'after', 'limit', 'assetId', 'path']);
+        const context = this._nativeOperationContext();
+        if (args.action === 'import') {
+            const path = safeWorkspacePath(args.path);
+            if (!path) throw new Error('Choose a relative AI Dev workspace file path');
+            const inventory = this.grid.modules.get('core.inventory')?.api;
+            if (inventory?.supportsGuardedAssetImport !== true) throw new Error('Workspace asset imports require a core with guarded Inventory import');
+            const result = await this._request('workspace/read', { path });
+            context.assertCurrent();
+            const file = materializeWorkspaceFile({ path }, result);
+            const asset = await inventory.importAssetFile(file, [], {
+                signal: context.signal, isCurrent: () => context.isCurrent() && this.grid.modules.get('core.inventory')?.api === inventory
+            });
+            context.assertCurrent();
+            if (!asset?.hash) throw new Error('The workspace asset could not be imported');
+            return { result: { assetId: `inventory:${asset.hash}`, manifest: nativeAssetMetadata(asset), cid: asset.cid }, summary: `Imported workspace asset ${file.name} into Inventory` };
+        }
+        if (!['list', 'get'].includes(args.action)) throw new Error('Choose list, get or import');
+        const source = args.source || 'all';
+        if (!['all', 'space', 'inventory', 'registered', 'workspace'].includes(source)) throw new Error('Choose space, inventory, registered, workspace or all');
+        if (args.folder !== undefined && (!Array.isArray(args.folder) || args.folder.length > 32 || args.folder.some(id => typeof id !== 'string' || !id || id.length > 160))) throw new Error('Choose an Inventory folder path of stable IDs');
+        if (args.query !== undefined && (typeof args.query !== 'string' || args.query.length > 160)) throw new Error('Asset query is too long');
+        if (args.after !== undefined) {
+            if (source === 'workspace') { if (!safeWorkspacePath(args.after)) throw new Error('Invalid workspace asset cursor'); }
+            else nativeId(args.after, 'asset cursor');
+        }
+        const limit = args.limit ?? 25;
+        if (!Number.isSafeInteger(limit) || limit < 1 || limit > 50) throw new Error('Choose 1–50 assets per page');
+        if (source === 'workspace') {
+            if (args.action !== 'list') throw new Error('Import a workspace file before selecting its asset manifest');
+            const result = await this._request('workspace/list');
+            context.assertCurrent();
+            const rows = (result.files || []).map(normalizedWorkspaceFile).filter(Boolean)
+                .filter(file => !args.query || file.path.toLowerCase().includes(args.query.toLowerCase()))
+                .filter(file => !args.after || file.path.localeCompare(args.after) > 0).sort((a, b) => a.path.localeCompare(b.path));
+            return { result: { files: rows.slice(0, limit), nextCursor: rows.length > limit ? rows[limit - 1].path : null, truncated: result.truncated === true }, summary: 'Listed private workspace asset candidates' };
+        }
+        const sources = this._nativeAssetSources({ source, folder: args.folder || [] });
+        if (args.action === 'get') {
+            const selected = sources.get(args.assetId);
+            if (!selected) throw new Error('Select a currently available assetId from grid_assets');
+            this._nativeRememberAssets([selected]);
+            return { result: { assetId: args.assetId, manifest: nativeAssetMetadata(selected.asset) }, summary: 'Resolved selected asset metadata' };
+        }
+        const rows = [...sources].filter(([id, entry]) => (!args.after || id.localeCompare(args.after) > 0) &&
+            (!args.query || String(entry.asset.name || '').toLowerCase().includes(args.query.toLowerCase()))).sort(([a], [b]) => a.localeCompare(b));
+        this._nativeRememberAssets(rows.slice(0, limit).map(([, entry]) => entry));
+        return { result: { assets: rows.slice(0, limit).map(([assetId, entry]) => ({ assetId, source: entry.source,
+            manifest: nativeAssetMetadata(entry.asset), ...(entry.folder ? { folder: entry.folder, cid: entry.cid } : {}) })),
+            nextCursor: rows.length > limit ? rows[limit - 1][0] : null, truncated: sources.truncated === true }, summary: 'Listed available content-addressed assets' };
+    },
+
+    async _nativeComponentAction(args) {
+        strictFields(args, ['target', 'entityId', 'componentId', 'action', 'args', 'expectedRevision']);
+        nativeId(args.componentId, 'component ID'); nativeId(args.action, 'action name'); nativeId(args.expectedRevision, 'expected revision');
+        const { target, api, snapshot } = this._nativeToolTarget(args, { editable: true });
+        if (snapshot.revision !== args.expectedRevision) throw new Error('Revision conflict; inspect the component again');
+        const component = snapshot.components.find(item => item.id === args.componentId);
+        const definition = this._nativeDefinitions().get(component?.type);
+        const action = definition?.actions?.[args.action];
+        if (!component || component.enabled === false || !action || typeof api.invokeComponentAction !== 'function') throw new Error('That registered component action is unavailable or disabled');
+        const actionArgs = nativeJSON(args.args || {}, 'Component action arguments');
+        strictFields(actionArgs, Object.keys(actionArgs));
+        validateNativeActionArguments(component, { actionName: args.action, args: actionArgs });
+        const context = this._nativeOperationContext();
+        if (typeof action.validateArgs === 'function') {
+            const result = await action.validateArgs(actionArgs);
+            if (result === false || Array.isArray(result) && result.length) throw new Error('Component action arguments were rejected');
+        }
+        context.assertCurrent();
+        const live = this._nativeToolTarget(args, { editable: true });
+        if (live.snapshot.revision !== args.expectedRevision || this._nativeDefinitions().get(component.type) !== definition) throw new Error('The component or its definition changed');
+        this._assertNativeComponentIds(new Map([[nativeHostKey(target), snapshot.components]]));
+        const accepted = await api.invokeComponentAction(component.id, args.action, actionArgs);
+        context.assertCurrent();
+        this._nativeToolTarget(args, { editable: true });
+        if (accepted === false) throw new Error('The component declined the action; inspect its status and any native confirmation');
+        const status = api.getComponentStatus?.(target, component.id) || {};
+        return { result: { target, componentId: component.id, action: args.action, accepted: true,
+            revision: api.getComponentRevision(target), status: { state: String(status.state || '').slice(0, 80), message: String(status.message || '').slice(0, 512) } },
+            summary: `Invoked ${component.type}.${args.action}` };
+    },
+
+    _nativeSchemaDiagnostics(key, components, candidates) {
+        const api = this.grid.modules.get('core.components')?.api;
+        if (!api?.getSchemaDiagnostics) return [];
+        const resolveReference = reference => {
+            try {
+                if (reference.scope === 'external') return 'external';
+                let targetKey = key;
+                if (reference.kind === 'space') targetKey = nativeHostKey({ kind: 'space', id: reference.spaceId || nativeKeyTarget(key).id });
+                else if (reference.objectId && reference.objectId !== 'self') targetKey = reference.objectId;
+                const host = this._nativeHost(targetKey);
+                return reference.kind !== 'component' || (candidates.get(targetKey) || host.snapshot.components).some(component => component.id === reference.componentId);
+            } catch { return false; }
+        };
+        return components.flatMap(component => (api.getSchemaDiagnostics(component, { resolveReference })?.errors || [])
+            .map(error => ({ entityId: key, path: `${component.id}.${error.path}`, message: error.message })));
+    },
+
+    _nativeBatchDiagnostics(candidates, definitions, options = {}) {
+        return [...candidates].flatMap(([key, components]) => [
+            ...this._nativeLinkDiagnostics(key, components, candidates, definitions, options).map(item => ({ entityId: key, ...item })),
+            ...this._nativeSchemaDiagnostics(key, components, candidates)
+        ]).concat(this._nativePhysicsDiagnostics(candidates, options));
     },
 
     _assertNativeComponentIds(candidates) {
@@ -3013,7 +3341,8 @@ const aiDev = {
         for (const [entityId, components] of candidates) {
             for (const component of components) {
                 if (owners.has(component.id)) conflict(component.id);
-                owners.set(component.id, `object:${entityId}`);
+                const target = nativeKeyTarget(entityId);
+                owners.set(component.id, `${target.kind}:${target.id}`);
             }
         }
         const check = (host, components) => {
@@ -3031,11 +3360,64 @@ const aiDev = {
         return true;
     },
 
+    _nativePhysicsDiagnostics(candidates, { editable = false } = {}) {
+        candidates = new Map([...candidates].filter(([key]) => nativeKeyTarget(key).kind === 'object'));
+        const diagnostics = [];
+        const entities = this.grid.modules.get('core.entities')?.api;
+        const hosts = new Map(candidates);
+        const affectedBodies = new Set();
+        for (const [id, components] of candidates) {
+            for (const component of [...components, ...(entities?.get?.(id)?.data?.components || [])]) {
+                if (component.type === 'rigid-body') affectedBodies.add(component.id);
+            }
+        }
+        // A body removal must not strand a joint on an object outside the batch.
+        if (affectedBodies.size) {
+            for (const id of this.grid.modules.get('core.spaces')?.api?.getActiveEntityIds?.() || []) {
+                if (hosts.has(id)) continue;
+                const components = entities?.get?.(id)?.data?.components || [];
+                if (components.some(component => component.type === 'physics-joint' && component.enabled !== false &&
+                    [component.properties?.bodyA, component.properties?.bodyB].some(ref => affectedBodies.has(ref?.componentId)))) hosts.set(id, components);
+            }
+        }
+        for (const [entityId, components] of hosts) {
+            for (const joint of components.filter(component => component.type === 'physics-joint' && component.enabled !== false)) {
+                const resolve = (reference, key) => {
+                    try {
+                        let targetId = entityId, componentId;
+                        if (reference == null && key === 'bodyA') {
+                            componentId = components.find(component => component.type === 'rigid-body')?.id;
+                        } else {
+                            if (reference == null) throw new Error('Enabled joint needs an explicit bodyB rigid-body reference');
+                            strictFields(reference, ['kind', 'scope', 'state', 'required', 'objectId', 'componentId']);
+                            if ((reference.kind && reference.kind !== 'component') || reference.scope === 'external' ||
+                                ['missing', 'external'].includes(reference.state)) throw new Error('Use an active native rigid-body reference');
+                            targetId = !reference.objectId || reference.objectId === 'self' ? entityId : reference.objectId;
+                            componentId = nativeId(reference.componentId, 'rigid-body component ID');
+                            if (reference.scope === 'self' && targetId !== entityId) throw new Error('Self reference must target this object');
+                        }
+                        const { snapshot } = this._nativeTarget(targetId, { editable: editable && candidates.has(entityId) });
+                        const body = (candidates.get(targetId) || snapshot.components).find(component => component.id === componentId);
+                        if (!body || body.type !== 'rigid-body') throw new Error('Joint target must be an existing rigid-body component');
+                        return body.id;
+                    } catch (error) {
+                        diagnostics.push({ entityId, path: `${joint.id}.${key}`, message: error.message });
+                        return null;
+                    }
+                };
+                const a = resolve(joint.properties?.bodyA, 'bodyA');
+                const b = resolve(joint.properties?.bodyB, 'bodyB');
+                if (a && a === b) diagnostics.push({ entityId, path: joint.id, message: 'A joint must connect two distinct rigid bodies' });
+            }
+        }
+        return diagnostics;
+    },
+
     _nativeLinkDiagnostics(entityId, components, candidates, definitions, { editable = false } = {}) {
         const diagnostics = [];
-        const records = id => candidates.get(id) || this._nativeTarget(id).snapshot.components;
+        const records = id => candidates.get(id) || this._nativeHost(id).snapshot.components;
         const checkTarget = (id, path) => {
-            this._nativeTarget(id, { editable });
+            this._nativeHost(id, { editable });
             return records(id);
         };
         const checkAction = (action, path) => {
@@ -3046,13 +3428,21 @@ const aiDev = {
                 const list = checkTarget(targetId, path);
                 if (action.type === 'emit-message') return;
                 const component = list.find(item => item.id === target.componentId);
-                if (!component || !NATIVE_TYPES.has(component.type)) throw new Error('Target must be an existing supported native component');
+                if (!component || !definitions.has(component.type)) throw new Error('Target must be an existing registered component');
                 const definition = definitions.get(component.type);
                 if (action.type === 'invoke-component-action' && !definition?.actions?.[action.actionName]) throw new Error(`Unknown native action '${action.actionName}'`);
+                if (action.type === 'invoke-component-action') validateNativeActionArguments(component, action);
+                if (component.type === 'physics-joint' && ['enable-component', 'toggle-component'].includes(action.type)) {
+                    const projectedCandidates = new Map(candidates).set(targetId,
+                        list.map(item => item.id === component.id ? { ...component, enabled: true } : item));
+                    const links = this._nativePhysicsDiagnostics(projectedCandidates, { editable });
+                    if (links.length) throw new Error(links.map(link => link.message).join('; '));
+                }
                 if (action.type === 'set-property') {
                     validateNativeProperties(definition, { [action.property]: action.value });
                     const projected = { ...component, properties: { ...component.properties, [action.property]: action.value } };
-                    const errors = this.grid.modules.get('core.components')?.api?.validateComponent?.(projected, 'object') || [];
+                    this._nativeValidateComponentAssets(projected, action.property);
+                    const errors = this.grid.modules.get('core.components')?.api?.validateComponent?.(projected, nativeKeyTarget(targetId).kind) || [];
                     if (errors.length) throw new Error(errors.map(error => error.message).join('; '));
                     // Action-valued properties are future native configuration,
                     // not arbitrary JSON. Check their targets and value bounds
@@ -3062,6 +3452,12 @@ const aiDev = {
                         const projectedCandidates = new Map(candidates).set(targetId,
                             list.map(item => item.id === component.id ? projected : item));
                         const links = this._nativeLinkDiagnostics(targetId, [projected], projectedCandidates, definitions, { editable });
+                        if (links.length) throw new Error(links.map(link => link.message).join('; '));
+                    }
+                    if (PHYSICS_TYPES.has(component.type)) {
+                        const projectedCandidates = new Map(candidates).set(targetId,
+                            list.map(item => item.id === component.id ? projected : item));
+                        const links = this._nativePhysicsDiagnostics(projectedCandidates, { editable });
                         if (links.length) throw new Error(links.map(link => link.message).join('; '));
                     }
                 }
@@ -3076,8 +3472,8 @@ const aiDev = {
                 } else if (['states', 'transitions'].includes(key)) visit(child, `${path}.${key}`);
             }
         };
-        for (const component of components.filter(item => NATIVE_TYPES.has(item.type))) {
-            visit(component.properties, component.id);
+        for (const component of components.filter(item => definitions.has(item.type))) {
+            if (ACTION_LIST_TYPES.has(component.type)) visit(component.properties, component.id);
             if (component.type !== 'parent-attachment' || component.enabled === false || !component.properties?.parentObjectId) continue;
             try {
                 let parentId = component.properties.parentObjectId;
@@ -3097,7 +3493,7 @@ const aiDev = {
         strictFields(args, ['edits', 'dryRun']);
         if (args.dryRun !== undefined && typeof args.dryRun !== 'boolean') throw new Error('dryRun must be a boolean');
         if (!Array.isArray(args.edits) || !args.edits.length || args.edits.length > 16) throw new Error('Choose 1–16 object edits');
-        nativeJSON(args.edits, 'Component edit batch', 16 * 1024);
+        nativeJSON(args.edits, 'Component edit batch');
         const definitions = this._nativeDefinitions();
         const owner = this.sessionOwnerKey;
         const ctx = this.ctx;
@@ -3107,10 +3503,11 @@ const aiDev = {
         const prepared = [], candidates = new Map();
         let operationCount = 0;
         for (const [index, edit] of args.edits.entries()) {
-            strictFields(edit, ['entityId', 'expectedRevision', 'operations']);
+            strictFields(edit, ['entityId', 'target', 'expectedRevision', 'operations']);
             nativeId(edit.expectedRevision, 'expected revision');
-            if (candidates.has(edit.entityId)) throw new Error('An object may appear only once in a batch');
-            const { snapshot } = this._nativeTarget(edit.entityId, { editable: true });
+            const host = this._nativeToolTarget(edit, { editable: true });
+            if (candidates.has(host.key)) throw new Error('A target may appear only once in a batch');
+            const { snapshot, target } = host;
             if (snapshot.revision !== edit.expectedRevision) throw new Error(`Revision conflict for ${edit.entityId}; inspect the object again`);
             if (!Array.isArray(edit.operations) || !edit.operations.length || edit.operations.length > 32) throw new Error(`edits.${index}: choose 1–32 component operations`);
             operationCount += edit.operations.length;
@@ -3123,7 +3520,6 @@ const aiDev = {
                 const current = components[found];
                 const type = operation.type || current?.type;
                 const definition = definitions.get(type);
-                if (!NATIVE_TYPES.has(type) || !definition) throw new Error(`Component '${type || id}' is not supported for native authoring`);
                 if (current && current.type !== type) throw new Error('A stable component ID cannot change type');
                 if (operation.enabled !== undefined && typeof operation.enabled !== 'boolean') throw new Error('enabled must be a boolean');
                 if (operation.op === 'remove' || operation.op === 'enable') {
@@ -3131,6 +3527,7 @@ const aiDev = {
                     if (operation.properties !== undefined || operation.type !== undefined) throw new Error('Remove/enable operations accept only an ID and enabled state');
                     if (operation.op === 'remove') components.splice(found, 1);
                     else {
+                        if (!definition?.targets.includes(target.kind)) throw new Error(`Component '${type}' is not registered for this target`);
                         if (operation.enabled === undefined) throw new Error('Choose an enabled state');
                         current.enabled = operation.enabled;
                     }
@@ -3138,29 +3535,37 @@ const aiDev = {
                     continue;
                 }
                 if (operation.op !== 'upsert') throw new Error('Unsupported native component operation');
+                if (!definition?.targets.includes(target.kind)) throw new Error(`Component '${type || id}' is not registered for this target`);
                 const updates = operation.properties || {};
                 validateNativeProperties(definition, updates);
                 const component = { id, type, version: definition.version,
                     enabled: operation.enabled ?? current?.enabled ?? true,
                     properties: { ...structuredClone(definition.defaultProperties || {}), ...current?.properties, ...updates } };
-                const errors = api.validateComponent(component, 'object');
+                await this._prepareNativeComponentAssets(component, current ? Object.keys(updates) : null);
+                const errors = api.validateComponent(component, target.kind);
                 if (errors.length) throw new Error(errors.map(error => `${error.path}: ${error.message}`).join('; '));
                 if (!current && !definition.allowMultiple && components.some(item => item.type === type)) throw new Error(`${type} already exists; reuse its component ID`);
                 if (current) {
                     components[found] = component;
-                    if (Object.keys(updates).length) operations.push({ op: 'set-properties', componentId: id, updates });
+                    if (Object.keys(updates).length) operations.push({ op: 'set-properties', componentId: id,
+                        updates: Object.fromEntries(Object.keys(updates).map(key => [key, component.properties[key]])) });
                     if (operation.enabled !== undefined) operations.push({ op: 'enable', componentId: id, enabled: operation.enabled });
                 } else {
                     components.push(component);
                     operations.push({ op: 'add', id, type, properties: component.properties, enabled: component.enabled });
                 }
             }
-            candidates.set(edit.entityId, components);
-            prepared.push({ entityId: edit.entityId, before: snapshot, components, operations });
+            candidates.set(host.key, components);
+            prepared.push({ entityId: host.key, target, before: snapshot, components, operations });
         }
+        if (this.ctx !== ctx || ctx?.signal?.aborted || this.disposed || this.sessionOwnerKey !== owner ||
+            this.grid.modules.get('core.users')?.api?.getCurrentUser?.()?.publicKey !== owner ||
+            this.grid.modules.get('core.components')?.api !== api || this.grid.modules.get('core.spaces')?.api !== spaces ||
+            JSON.stringify([spaces?.getContext?.(), spaces?.getActiveLayer?.()]) !== world ||
+            !this._nativeDefinitionsCurrent(definitions) || !this._nativeHostsEditable(prepared) ||
+            prepared.some(edit => api.getComponentRevision(edit.target) !== edit.before.revision)) throw new Error('The authoring context or a target revision changed during preparation');
         this._assertNativeComponentIds(candidates);
-        const diagnostics = prepared.flatMap(edit => this._nativeLinkDiagnostics(edit.entityId, edit.components, candidates, definitions, { editable: true })
-            .map(item => ({ entityId: edit.entityId, ...item })));
+        const diagnostics = this._nativeBatchDiagnostics(candidates, definitions, { editable: true });
         if (diagnostics.length) throw new Error(diagnostics.slice(0, 8).map(item => `${item.path}: ${item.message}`).join('; '));
         if (args.dryRun) return { result: { valid: true, dryRun: true, objects: prepared.length, operations: operationCount, diagnostics }, summary: 'Validated native component edits without changing the world' };
         const ui = this.grid.modules.get('core.ui')?.api;
@@ -3172,15 +3577,15 @@ const aiDev = {
             this.grid.modules.get('core.ui')?.api === ui && ui.registerUndo === registerUndo &&
             JSON.stringify([spaces?.getContext?.(), spaces?.getActiveLayer?.()]) === world &&
             this._assertNativeComponentIds(candidates) &&
-            prepared.every(edit => this.grid.modules.get('core.ui')?.api?.inspectActiveWorld?.({ entityId: edit.entityId, limit: 1 })?.entities?.some(item => item.id === edit.entityId && item.canModify)) &&
-            prepared.every(edit => this._nativeLinkDiagnostics(edit.entityId, edit.components, candidates, definitions, { editable: true }).length === 0);
+            this._nativeDefinitionsCurrent(definitions) && this._nativeHostsEditable(prepared) &&
+            this._nativeBatchDiagnostics(candidates, definitions, { editable: true }).length === 0;
         const committed = [];
         try {
             for (const edit of prepared) {
                 if (!current()) throw new Error('The authoring context changed');
                 // Recheck links immediately before each commit, including referenced objects outside this batch.
                 if (this._nativeLinkDiagnostics(edit.entityId, edit.components, candidates, definitions, { editable: true }).length) throw new Error('A native action target changed; inspect it again');
-                edit.after = edit.operations.length ? await api.applyComponentTransaction({ kind: 'object', id: edit.entityId }, edit.operations, {
+                edit.after = edit.operations.length ? await api.applyComponentTransaction(edit.target, edit.operations, {
                     expectedRevision: edit.before.revision, signal: ctx?.signal, isCurrent: current
                 }) : edit.before;
                 committed.push(edit);
@@ -3189,26 +3594,26 @@ const aiDev = {
             const restore = async side => {
                 const liveApi = this.grid.modules.get('core.components')?.api;
                 const liveSpaces = this.grid.modules.get('core.spaces')?.api;
-                const historyWorld = JSON.stringify([liveSpaces?.getContext?.(), liveSpaces?.getActiveLayer?.()]);
+                const historyWorld = world;
                 const snapshots = new Map(prepared.map(edit => [edit.entityId, edit[side].components]));
                 const historyCurrent = () => this.grid.modules.get('core.users')?.api?.getCurrentUser?.()?.publicKey === owner &&
                     this.grid.modules.get('core.components')?.api === liveApi && this.grid.modules.get('core.spaces')?.api === liveSpaces &&
                     JSON.stringify([liveSpaces?.getContext?.(), liveSpaces?.getActiveLayer?.()]) === historyWorld &&
-                    this._assertNativeComponentIds(snapshots) && prepared.every(edit =>
-                        this.grid.modules.get('core.ui')?.api?.inspectActiveWorld?.({ entityId: edit.entityId, limit: 1 })?.entities?.some(item => item.id === edit.entityId && item.canModify));
+                    this._assertNativeComponentIds(snapshots) && this._nativeHostsEditable(prepared) &&
+                    this._nativeBatchDiagnostics(snapshots, this._nativeDefinitions(), { editable: true }).length === 0;
                 if (!historyCurrent()) throw new Error('Component history context changed');
                 for (const edit of prepared) {
                     if (this.grid.modules.get('core.users')?.api?.getCurrentUser?.()?.publicKey !== owner) throw new Error('The active profile changed');
-                    this._nativeTarget(edit.entityId, { editable: true });
-                    if (liveApi.getComponentRevision({ kind: 'object', id: edit.entityId }) !== revisions.get(edit.entityId)) throw new Error('Component history conflicts with a newer edit');
+                    this._nativeHost(edit.entityId, { editable: true });
+                    if (liveApi.getComponentRevision(edit.target) !== revisions.get(edit.entityId)) throw new Error('Component history conflicts with a newer edit');
                 }
                 const restored = [];
                 try {
                     for (const edit of prepared) {
-                        if (!await liveApi.restoreComponentsSnapshot({ kind: 'object', id: edit.entityId }, edit[side].components, {
+                        if (!await liveApi.restoreComponentsSnapshot(edit.target, edit[side].components, {
                             expectedRevision: revisions.get(edit.entityId), isCurrent: historyCurrent
                         })) throw new Error('Component history was rejected');
-                        revisions.set(edit.entityId, liveApi.getComponentRevision({ kind: 'object', id: edit.entityId }));
+                        revisions.set(edit.entityId, liveApi.getComponentRevision(edit.target));
                         restored.push(edit);
                     }
                 } catch (error) {
@@ -3219,8 +3624,8 @@ const aiDev = {
                                 this.grid.modules.get('core.components')?.api !== liveApi || this.grid.modules.get('core.spaces')?.api !== liveSpaces ||
                                 JSON.stringify([liveSpaces?.getContext?.(), liveSpaces?.getActiveLayer?.()]) !== historyWorld) throw new Error('Component history context changed');
                             this._assertNativeComponentIds(new Map([[edit.entityId, edit[side === 'before' ? 'after' : 'before'].components]]));
-                            if (!await liveApi.restoreComponentsSnapshot({ kind: 'object', id: edit.entityId }, edit[side === 'before' ? 'after' : 'before'].components, { expectedRevision: revisions.get(edit.entityId) })) throw new Error('History rollback was rejected');
-                            revisions.set(edit.entityId, liveApi.getComponentRevision({ kind: 'object', id: edit.entityId }));
+                            if (!await liveApi.restoreComponentsSnapshot(edit.target, edit[side === 'before' ? 'after' : 'before'].components, { expectedRevision: revisions.get(edit.entityId) })) throw new Error('History rollback was rejected');
+                            revisions.set(edit.entityId, liveApi.getComponentRevision(edit.target));
                         } catch { failures.push(edit.entityId); }
                     }
                     throw new Error(`${error.message}${failures.length ? `; history rollback could not restore ${failures.join(', ')}` : ''}`);
@@ -3237,7 +3642,7 @@ const aiDev = {
                     if (this.grid.modules.get('core.users')?.api?.getCurrentUser?.()?.publicKey !== owner ||
                         JSON.stringify([this.grid.modules.get('core.spaces')?.api?.getContext?.(), this.grid.modules.get('core.spaces')?.api?.getActiveLayer?.()]) !== world) throw new Error('The authoring context changed');
                     const rollbackUi = this.grid.modules.get('core.ui')?.api;
-                    if (rollbackUi?.inspectActiveWorld) this._nativeTarget(edit.entityId, { editable: true });
+                    if (edit.target.kind === 'space' || rollbackUi?.inspectActiveWorld) this._nativeHost(edit.entityId, { editable: true });
                     else {
                         const entity = this.grid.modules.get('core.entities')?.api?.get?.(edit.entityId);
                         const liveSpaces = this.grid.modules.get('core.spaces')?.api;
@@ -3249,13 +3654,14 @@ const aiDev = {
                     }
                     this._assertNativeComponentIds(new Map([[edit.entityId, edit.before.components]]));
                     const rollbackApi = this.grid.modules.get('core.components')?.api;
-                    if (!await rollbackApi?.restoreComponentsSnapshot({ kind: 'object', id: edit.entityId }, edit.before.components, { expectedRevision: edit.after.revision })) throw new Error('Rollback was rejected');
+                    if (!await rollbackApi?.restoreComponentsSnapshot(edit.target, edit.before.components, { expectedRevision: edit.after.revision })) throw new Error('Rollback was rejected');
                 } catch { failures.push(edit.entityId); }
             }
             throw new Error(`${error.message}${failures.length ? `; rollback could not restore ${failures.join(', ')}; inspect these objects` : ''}`);
         }
 
-        return { result: { objects: prepared.map(edit => ({ entityId: edit.entityId, revision: edit.after.revision,
+        return { result: { objects: prepared.map(edit => ({ target: edit.target,
+            ...(edit.target.kind === 'object' ? { entityId: edit.entityId } : {}), revision: edit.after.revision,
             componentIds: edit.after.components.map(component => component.id).slice(0, 128) })), diagnostics },
             summary: `Updated native components on ${prepared.length} object(s)` };
     },
@@ -3356,38 +3762,57 @@ const aiDev = {
         if (!currentOwner || !this.sessionOwnerKey || currentOwner !== this.sessionOwnerKey) {
             throw new Error('The active Grid profile no longer owns this DEV session');
         }
+        if (tool === 'grid_assets') return await this._nativeAssetsTool(args);
+        if (tool === 'grid_component_action') return await this._nativeComponentAction(args);
         if (tool === 'grid_component_catalog') {
-            strictFields(args, ['type']);
+            strictFields(args, ['type', 'targetKind', 'after', 'limit', 'property']);
             if (args.type !== undefined) nativeId(args.type, 'component type');
-            const definitions = this._nativeDefinitions();
-            if (args.type && !definitions.has(args.type)) throw new Error('That component type is not installed in this Grid core');
+            if (args.after !== undefined) nativeId(args.after, 'component cursor');
+            if (args.property !== undefined) nativeId(args.property, 'property name');
+            if (args.targetKind !== undefined && !['object', 'space'].includes(args.targetKind)) throw new Error('Choose object or space targetKind');
+            const definitions = this._nativeDefinitions(args.targetKind || null);
+            if (args.type && !definitions.has(args.type)) throw new Error('That component type is not registered for this target');
+            const limit = args.limit ?? 50;
+            if (!Number.isSafeInteger(limit) || limit < 1 || limit > 50) throw new Error('Choose 1–50 component types per page');
+            const rows = [...definitions.values()].filter(definition => (!args.type || definition.type === args.type) &&
+                (!args.after || definition.type.localeCompare(args.after) > 0)).sort((a, b) => a.type.localeCompare(b.type));
             return { result: {
                 authoringVersion: NATIVE_AUTHORING_VERSION,
-                policy: 'Use built-in objects/components and Prefabs. Create external modules only when explicitly requested.',
+                policy: 'Edit any registered object or space component, including external module components, through its live schema. Use assets from grid_assets. Create external modules only when explicitly requested.',
+                targetKinds: ['object', 'space'],
                 primitiveLimits: { minimumScale: 0.001, maximumScale: 50, batchSize: 32, group: true },
-                editLimits: { objects: 16, operationsPerObject: 32, totalOperations: 128 },
+                editLimits: { targets: 16, operationsPerTarget: 32, totalOperations: 128, maxBytes: 65536 },
                 prefabs: typeof this.grid.modules.get('core.inventory')?.api?.createPrefab === 'function',
                 guardedPrefabCapture: this.grid.modules.get('core.inventory')?.api?.supportsGuardedPrefabCapture === true,
                 authorizedPrefabCapture: this.grid.modules.get('core.inventory')?.api?.supportsAuthorizedPrefabCapture === true,
                 guardedPrefabPlacement: this.grid.modules.get('core.inventory')?.api?.supportsGuardedPrefabPlacement === true,
                 totalTypes: args.type ? 1 : definitions.size,
-                truncated: !args.type && definitions.size > 100,
-                types: [...definitions.values()].filter(definition => !args.type || definition.type === args.type).slice(0, 100).map(definition => ({
-                    type: definition.type, name: definition.displayName, version: definition.version,
-                    authorable: NATIVE_TYPES.has(definition.type), allowMultiple: definition.allowMultiple === true,
-                    ...(args.type && NATIVE_TYPES.has(definition.type) ? {
-                        properties: JSON.parse(JSON.stringify(nativePropertySchema(definition))),
-                        defaults: Object.fromEntries(Object.entries(definition.defaultProperties || {}).filter(([key]) => key in nativePropertySchema(definition))),
-                        actions: Object.keys(definition.actions || {})
-                    } : {})
-                }))
-            }, summary: 'Inspected running native component authoring capabilities' };
+                truncated: rows.length > limit, nextCursor: rows.length > limit ? rows[limit - 1].type : null,
+                types: rows.slice(0, limit).map(definition => {
+                    const metadata = { type: definition.type, name: definition.displayName, version: definition.version,
+                        targets: definition.targets, authorable: true, allowMultiple: definition.allowMultiple === true };
+                    if (args.type) {
+                        const schema = nativePropertySchema(definition);
+                        if (args.property && !(args.property in schema)) throw new Error('That property is not declared by this component');
+                        try {
+                            Object.assign(metadata, { properties: nativeMetadata(args.property ? { [args.property]: schema[args.property] } : schema),
+                                defaults: nativePublicJSON(Object.fromEntries(Object.entries(definition.defaultProperties || {}).filter(([key]) => key in schema && (!args.property || key === args.property)))) });
+                        } catch { metadata.propertyKeys = Object.keys(schema); metadata.schemaUnavailable = 'Schema exceeds the bounded reply; inspect one property at a time'; }
+                        metadata.actions = Object.keys(definition.actions || {});
+                        metadata.actionDetails = Object.fromEntries(Object.entries(definition.actions || {}).map(([name, action]) => [name,
+                            nativeMetadata({ name: action.displayName || name, description: action.description || '',
+                                argumentSchema: action.argumentSchema || action.inputSchema || null })]));
+                        if (definition.type === 'rigid-body') metadata.actionArguments = PHYSICS_ACTION_ARGUMENTS;
+                    }
+                    return metadata;
+                })
+            }, summary: 'Inspected registered object and space component authoring capabilities' };
         }
         if (tool === 'grid_inspect_components') {
-            strictFields(args, ['entityId', 'entityIds', 'after', 'limit']);
+            strictFields(args, ['entityId', 'entityIds', 'target', 'componentId', 'property', 'after', 'limit']);
             if (args.entityIds !== undefined) {
-                if (args.entityId !== undefined || args.after !== undefined || args.limit !== undefined || !Array.isArray(args.entityIds) ||
-                    !args.entityIds.length || args.entityIds.length > 16 || new Set(args.entityIds).size !== args.entityIds.length) throw new Error('Choose either one entityId or 1–16 distinct entityIds');
+                if (args.entityId !== undefined || args.target !== undefined || args.componentId !== undefined || args.property !== undefined || args.after !== undefined || args.limit !== undefined || !Array.isArray(args.entityIds) ||
+                    !args.entityIds.length || args.entityIds.length > 16 || new Set(args.entityIds).size !== args.entityIds.length) throw new Error('Choose either one target or 1–16 distinct entityIds');
                 return { result: { objects: args.entityIds.map(entityId => {
                     const { snapshot } = this._nativeTarget(entityId);
                     return { entityId, revision: snapshot.revision, totalComponents: snapshot.components.length,
@@ -3395,26 +3820,26 @@ const aiDev = {
                         truncated: snapshot.components.length > 8 };
                 }) }, summary: `Inspected component revisions on ${args.entityIds.length} objects` };
             }
-            const { api, snapshot } = this._nativeTarget(args.entityId);
+            const { api, snapshot, target, key } = this._nativeToolTarget(args);
             const definitions = this._nativeDefinitions();
             if (args.after !== undefined) nativeId(args.after, 'component cursor');
+            if (args.componentId !== undefined) nativeId(args.componentId, 'component ID');
+            if (args.property !== undefined) nativeId(args.property, 'property name');
             const limit = args.limit ?? 16;
             if (!Number.isSafeInteger(limit) || limit < 1 || limit > 16) throw new Error('Choose 1–16 components per page');
-            const remaining = snapshot.components.filter(component => !args.after || component.id.localeCompare(args.after) > 0).sort((a, b) => a.id.localeCompare(b.id));
-            const page = remaining.slice(0, limit);
-            const components = page.map(component => {
-                const record = nativeComponentRecord(component, definitions.get(component.type));
-                if (record.authorable) {
-                    const status = api.getComponentStatus?.({ kind: 'object', id: args.entityId }, component.id);
-                    if (status) record.status = { state: String(status.state || '').slice(0, 80), message: String(status.message || '').slice(0, 512) };
-                }
+            const remaining = snapshot.components.filter(component => (!args.componentId || component.id === args.componentId) &&
+                (!args.after || component.id.localeCompare(args.after) > 0)).sort((a, b) => a.id.localeCompare(b.id));
+            const components = remaining.slice(0, limit).map(component => {
+                const record = nativeComponentRecord(component, definitions.get(component.type), args.property);
+                const status = api.getComponentStatus?.(target, component.id);
+                if (status) record.status = { state: String(status.state || '').slice(0, 80), message: String(status.message || '').slice(0, 512) };
                 return record;
             });
-            while (components.length > 1 && new TextEncoder().encode(JSON.stringify(components)).byteLength > 40 * 1024) components.pop();
-            return { result: { entityId: args.entityId, revision: snapshot.revision, total: snapshot.components.length,
+            while (components.length > 1 && new TextEncoder().encode(JSON.stringify(components)).byteLength > 80 * 1024) components.pop();
+            return { result: { target, ...(target.kind === 'object' ? { entityId: target.id } : {}), revision: snapshot.revision, total: snapshot.components.length,
                 components, nextCursor: remaining.length > components.length ? components.at(-1).id : null,
-                diagnostics: this._nativeLinkDiagnostics(args.entityId, snapshot.components, new Map(), definitions).slice(0, 16) },
-                summary: `Inspected native components on ${args.entityId}` };
+                diagnostics: this._nativeBatchDiagnostics(new Map([[key, snapshot.components]]), definitions).slice(0, 16) },
+                summary: `Inspected components on ${target.kind} ${target.id}` };
         }
         if (tool === 'grid_edit_components') return await this._editNativeComponents(args);
         if (tool === 'grid_prefabs') {
@@ -3521,14 +3946,16 @@ const aiDev = {
                 entityId: this.embodimentId, limit: 1
             })?.entities?.find((entity) => entity.id === this.embodimentId);
             return {
-                result: { ...result, selfEntityId: self?.id || null },
+                result: { ...result, selfEntityId: self?.id || null, self: self ? this._avatarPose() : null },
                 summary: `Observed ${result.entities.length} of ${world.matchedTotal ?? world.total ?? 0} matching Grid objects (${world.total || 0} active total)`
             };
         }
 
         if (tool === 'grid_move_self') {
+            strictFields(args, ['position', 'offset', 'relativeTo', 'speed']);
             const self = await this._ensureEmbodiment();
             if (!self) throw new Error('Your avatar is not present. Enable Spawn avatar in space in AI Dev settings, in a space where you can create objects.');
+            if (this.sessionOwnerKey !== currentOwner || !this._avatarCanMove(self)) throw new Error('Your avatar is no longer editable by this session');
             const position = args.position === undefined ? null : finiteVector(args.position);
             const offset = args.offset === undefined
                 ? null
@@ -3537,18 +3964,78 @@ const aiDev = {
                 throw new Error('Choose either an absolute DEV position or a relative offset');
             }
             const current = vectorFromEntity(self.position);
+            if (args.relativeTo !== undefined && (!offset || !['world', 'avatar'].includes(args.relativeTo))) throw new Error('relativeTo applies to offsets and must be world or avatar');
+            if (args.speed !== undefined && (typeof args.speed !== 'number' || !Number.isFinite(args.speed) || args.speed < 0.1 || args.speed > 4)) throw new Error('Walking speed must be between 0.1 and 4 meters per second');
+            const yaw = self.rotation?.y || 0;
+            const local = args.relativeTo === 'avatar';
             const target = position || {
-                x: current.x + offset.x,
+                x: current.x + (local ? offset.x * Math.cos(yaw) + offset.z * Math.sin(yaw) : offset.x),
                 y: current.y + offset.y,
-                z: current.z + offset.z
+                z: current.z + (local ? -offset.x * Math.sin(yaw) + offset.z * Math.cos(yaw) : offset.z)
             };
             if (!finiteVector(target)) throw new Error('DEV cannot move outside Grid world bounds');
+            if (this.avatarWalkMode) {
+                if (offset && offset.y !== 0) throw new Error('Walking follows the ground; use an offset with y:0');
+                const result = await this._walkAvatarTo(self, target, args.speed || AVATAR_WALK_SPEED);
+                return { result, summary: result.reached ? 'Avatar reached the walk target' : 'Avatar stopped before the walk target; inspect its pose and view' };
+            }
             const result = ui.transformEntity?.(self.id, { position: target }, 'move DEV');
             if (!result) throw new Error('Grid did not allow DEV to move there');
             return {
-                result: { entity: result },
+                result: { entity: result, ...this._avatarPose(self), reached: true },
                 summary: `Moved DEV to ${target.x.toFixed(2)}, ${target.y.toFixed(2)}, ${target.z.toFixed(2)}`
             };
+        }
+
+        if (tool === 'grid_look_self') {
+            strictFields(args, ['yaw', 'pitch', 'lookAt']);
+            const self = this._ownedEmbodiment();
+            if (!self) throw new Error('Your avatar is not present. Enable Spawn avatar in space in AI Dev settings.');
+            if (this.avatarWalk) throw new Error('Wait for the current walk before turning');
+            if (args.lookAt !== undefined && (args.yaw !== undefined || args.pitch !== undefined)) throw new Error('Choose lookAt or yaw/pitch');
+            let yaw = args.yaw ?? self.rotation.y, pitch = args.pitch ?? this.avatarLookPitch ?? 0;
+            if (args.lookAt !== undefined) {
+                const target = finiteVector(args.lookAt);
+                if (!target) throw new Error('Choose a valid lookAt position');
+                const eye = this._avatarViewPose(self).position;
+                const dx = target.x - eye.x, dy = target.y - eye.y, dz = target.z - eye.z;
+                if (Math.hypot(dx, dy, dz) < 0.001) throw new Error('The look target must differ from the eye position');
+                // Turning the body moves an off-centre head too. Solve for the
+                // new eye position instead of aiming from its pre-turn location.
+                const currentYaw = self.rotation.y;
+                const ex = eye.x - self.position.x, ez = eye.z - self.position.z;
+                const side = ex * Math.cos(currentYaw) - ez * Math.sin(currentYaw);
+                const forward = ex * Math.sin(currentYaw) + ez * Math.cos(currentYaw);
+                const tx = target.x - self.position.x, tz = target.z - self.position.z;
+                const range = Math.hypot(tx, tz);
+                yaw = range > Math.abs(side) + 0.001
+                    ? Math.atan2(tx, tz) - Math.asin(side / range) : Math.atan2(dx, dz);
+                const nextEyeX = self.position.x + side * Math.cos(yaw) + forward * Math.sin(yaw);
+                const nextEyeZ = self.position.z - side * Math.sin(yaw) + forward * Math.cos(yaw);
+                pitch = Math.atan2(dy, Math.hypot(target.x - nextEyeX, target.z - nextEyeZ));
+            } else if (args.yaw === undefined && args.pitch === undefined) throw new Error('Supply yaw, pitch or lookAt');
+            if (!Number.isFinite(yaw) || Math.abs(yaw) > Math.PI * 2 || !Number.isFinite(pitch) || Math.abs(pitch) > Math.PI / 2) throw new Error('Look angles use radians: yaw ±2π, pitch ±π/2');
+            const result = ui.transformEntity?.(self.id, { rotation: { x: 0, y: yaw, z: 0 } }, 'turn AI Dev avatar');
+            if (!result) throw new Error('Grid did not allow the avatar to turn');
+            this.avatarLookPitch = Math.max(-Math.PI / 2 + 0.01, Math.min(Math.PI / 2 - 0.01, pitch));
+            this._setEmbodimentBusy(this.busy);
+            return { result: this._avatarPose(self), summary: 'Turned the avatar and its POV' };
+        }
+
+        if (tool === 'grid_capture_avatar_pov') {
+            strictFields(args, []);
+            const self = this._ownedEmbodiment();
+            if (!self) throw new Error('Your avatar is not present. Enable Spawn avatar in space in AI Dev settings.');
+            const scene = this.grid.modules.get('core.scene');
+            if (scene?.renderer?.xr?.isPresenting) throw new Error('Grid camera capture is unavailable during immersive XR');
+            if (!scene?.api?.captureViewFrame) throw new Error('Avatar POV requires an updated Grid core');
+            const view = this._avatarViewPose(self);
+            // Humanoids face local +Z; Three.js cameras look down local -Z.
+            const canvas = scene.api.captureViewFrame({ position: view.position,
+                rotation: { x: view.pitch, y: view.yaw + Math.PI, z: 0 },
+                width: 960, height: 540, fov: 75, excludeEntityId: self.id });
+            return { result: sceneCaptureResult(canvas, { viewpoint: 'avatar', self: this._avatarPose(self), eye: view }),
+                summary: 'Captured the avatar POV (3D scene only)' };
         }
 
         if (tool === 'grid_capture_scene') {
@@ -5012,7 +5499,7 @@ const aiDev = {
             properties: createAiDevAvatarModelProperties(asset) });
         if (!asset && motion) operations.push({ op: 'remove', componentId: motionId });
         if (asset && !motion && !otherMotion) operations.push({ op: 'add', type: 'model-animation', id: motionId,
-            properties: { clip: this.busy ? AVATAR_THINKING_CLIP : AVATAR_IDLE_CLIP,
+            properties: { clip: this.avatarWalk ? AVATAR_WALK_CLIP : this.busy ? AVATAR_THINKING_CLIP : AVATAR_IDLE_CLIP,
                 autoplay: true, loop: 'repeat', speed: 1, crossFade: 0.35, syncPlayback: true } });
         const sign = before.components.find((component) => component.type === 'text-sign');
         if (sign) operations.push({ op: 'set-properties', componentId: sign.id,
@@ -5052,7 +5539,7 @@ const aiDev = {
         setButtonEnabled(view.avatarAutomatic, enabled && !!this.avatarPreviewClip);
         view.avatarPreviewStatus.textContent = this.avatarPreviewClip
             ? `Previewing ${this.avatarPreviewClip.replace(/^Grid Avatar \/ /, '')} · loops until Automatic`
-            : 'Automatic · idle when ready, thinking while working';
+            : 'Automatic · walk while moving, idle when ready, thinking while working';
     },
 
     async _previewAvatar(clip) {
@@ -5061,7 +5548,7 @@ const aiDev = {
         const ctx = this.ctx;
         const entityId = this.embodimentId;
         const sequence = this.avatarWaveSequence = (this.avatarWaveSequence || 0) + 1;
-        const selected = clip || (this.busy ? AVATAR_THINKING_CLIP : AVATAR_IDLE_CLIP);
+        const selected = clip || (this.avatarWalk ? AVATAR_WALK_CLIP : this.busy ? AVATAR_THINKING_CLIP : AVATAR_IDLE_CLIP);
         const accepted = await this.grid.modules.get('core.components')?.api?.invokeComponentAction?.(
             `ai-dev-avatar-motion-${entityId}`, 'restart', { clip: selected });
         if (this.ctx !== ctx || ctx.signal.aborted || this.disposed || this.avatarDisabled
@@ -5085,7 +5572,7 @@ const aiDev = {
         await this.grid.modules.get('core.components')?.api?.invokeComponentAction?.(componentId, 'restart', { clip: AVATAR_WAVE_CLIP });
         if (!current()) return;
         ctx.setTimeout(() => {
-            if (current()) void Promise.resolve(play(this.avatarPreviewClip || (this.busy ? AVATAR_THINKING_CLIP : AVATAR_IDLE_CLIP)))
+            if (current()) void Promise.resolve(play(this.avatarPreviewClip || (this.avatarWalk ? AVATAR_WALK_CLIP : this.busy ? AVATAR_THINKING_CLIP : AVATAR_IDLE_CLIP)))
                 .catch((error) => this._notify(error.message));
         }, 3000);
     },
@@ -5098,6 +5585,233 @@ const aiDev = {
                 this._renderAll();
             }
         }
+    },
+
+    _setAvatarWalkMode(value) {
+        this._stopAvatarMotion('Avatar movement mode changed');
+        this.avatarWalkMode = value === true;
+        this.grid.storage?.set?.('avatarWalkMode', this.avatarWalkMode);
+        this.avatarMotionError = '';
+        this._setEmbodimentBusy(this.busy);
+        this._syncPresentationControls();
+    },
+
+    _avatarCanMove(entity) {
+        return this._ownedEmbodiment() === entity && !this.ctx?.signal?.aborted
+            && this.grid.modules.get('core.ui')?.api?.inspectActiveWorld?.({ entityId: entity.id, limit: 1 })
+                ?.entities?.some(item => item.id === entity.id && item.canModify) === true;
+    },
+
+    _avatarWorldKey() {
+        const spaces = this.grid.modules.get('core.spaces')?.api;
+        return JSON.stringify([this.grid.modules.get('core.users')?.api?.getCurrentUser?.()?.publicKey,
+            spaces?.getContext?.(), spaces?.getActiveLayer?.()]);
+    },
+
+    _avatarDimensions(entity) {
+        const model = entity.data.components?.find(component => component.id === `ai-dev-avatar-${entity.id}` && component.enabled !== false);
+        const scale = Math.abs(entity.scale?.y ?? entity.data.scale?.y ?? 0.72);
+        const height = Math.min(10, Math.max(0.3, (model ? model.properties.fitSize || 2.4 : 1.3) * scale));
+        const state = model && this.grid.modules.get('core.components')?.api?.getComponentRuntimeState?.(
+            { kind: 'object', id: entity.id }, model.id);
+        const bounds = state?.bounds;
+        const bottom = bounds && Number.isFinite(bounds.min?.y) ? bounds.min.y : entity.position.y - height / 2;
+        const top = bounds && Number.isFinite(bounds.max?.y) ? bounds.max.y : entity.position.y + height / 2;
+        const half = Math.min(5, Math.max(0.15, (top - bottom) / 2));
+        const radius = Math.min(0.35, half, Math.max(0.1, 0.35 * Math.abs(entity.scale?.x ?? 0.72)));
+        return { half, radius, offsetY: (bottom + top) / 2 - entity.position.y };
+    },
+
+    _ensureAvatarController(entity) {
+        if (entity.data.components?.some(component => component.enabled !== false
+            && ['rigid-body', 'character-controller', 'parent-attachment', 'transform-animator'].includes(component.type))) {
+            throw new Error('Another component controls the avatar pose; turn off Stand on ground to use that component');
+        }
+        const api = this.grid.modules.get('core.physics')?.api;
+        if (!api?.createController || !api.moveController || !api.getControllerState) throw new Error('Grounded avatar movement requires core.physics');
+        const token = api.getRegistryToken?.() || api;
+        const model = entity.data.components?.find(component => component.id === `ai-dev-avatar-${entity.id}`);
+        const key = JSON.stringify([this._avatarWorldKey(), entity.id, vectorFromEntity(entity.scale), model,
+            model && this.grid.modules.get('core.components')?.api?.getComponentStatus?.({ kind: 'object', id: entity.id }, model.id)?.state]);
+        let record = this.avatarController;
+        let previousFeet = null;
+        if (record && (record.token !== token || record.key !== key || !api.getControllerState(this.avatarControllerOwner, record.id))) {
+            if (record.world === this._avatarWorldKey() && record.entityId === entity.id
+                && Math.abs(entity.position.y - record.lastPosition.y) < 0.01) {
+                previousFeet = record.lastPosition.y + record.dimensions.offsetY - record.dimensions.half;
+            }
+            this._releaseAvatarController();
+            record = null;
+        }
+        if (!record) {
+            if (!this._avatarCanMove(entity)) throw new Error('Your avatar is no longer editable in the active space');
+            const dimensions = this._avatarDimensions(entity);
+            const position = vectorFromEntity(entity.position);
+            position.y += dimensions.offsetY;
+            if (previousFeet !== null) position.y = previousFeet + dimensions.half;
+            // Repair a slightly embedded saved/spawned pose, as Walk Mode does
+            // on entry. Elevated avatars fall naturally instead of snapping down.
+            const ground = api.raycast?.({ origin: { ...position, y: position.y + dimensions.half },
+                direction: { x: 0, y: -1, z: 0 }, distance: dimensions.half * 2 + 0.35,
+                triggers: 'exclude', activeLayerOnly: true, maxResults: 1 })?.[0];
+            if (ground?.normal?.y > 0.65 && ground.metadata?.walkable !== false) {
+                const feet = position.y - dimensions.half;
+                if (ground.point.y >= feet && ground.point.y <= position.y + 0.3) position.y = ground.point.y + dimensions.half + 0.01;
+            }
+            const id = `ext.ai-dev:walk:${entity.id}`;
+            api.createController(this.avatarControllerOwner, { id, position,
+                radius: dimensions.radius, halfHeight: dimensions.half - dimensions.radius,
+                skinWidth: 0.01, stepHeight: 0.3, groundSnap: 0.2, maxSlopeAngle: 50,
+                objectId: entity.id, layerId: this.grid.modules.get('core.spaces')?.api?.getActiveLayer?.(),
+                metadata: { spatialKind: 'ai-dev-avatar' } });
+            const ownerToken = this.avatarControllerOwner;
+            record = this.avatarController = { id, token, key, dimensions, entityId: entity.id,
+                world: this._avatarWorldKey(), verticalVelocity: 0,
+                committedAt: 0, lastPosition: vectorFromEntity(entity.position),
+                release: () => api.removeController?.(ownerToken, id) };
+        }
+        return record;
+    },
+
+    _releaseAvatarController() {
+        const record = this.avatarController;
+        this.avatarController = null;
+        try { record?.release(); } catch { /* dependency already unloaded */ }
+    },
+
+    _stopAvatarMotion(reason) {
+        const walk = this.avatarWalk;
+        this.avatarWalk = null;
+        if (walk) {
+            this.ctx?.clearTimeout?.(walk.timer);
+            walk.reject(new Error(reason || 'Avatar movement cancelled'));
+            if (this._ownedEmbodiment()) this._setEmbodimentBusy(this.busy);
+        }
+        this._releaseAvatarController();
+    },
+
+    _avatarPose(entity = this._ownedEmbodiment()) {
+        if (!entity) return null;
+        const record = this.avatarController;
+        const state = record && this.grid.modules.get('core.physics')?.api?.getControllerState?.(this.avatarControllerOwner, record.id);
+        return { entityId: entity.id, movementMode: this.avatarWalkMode ? 'walk' : 'fly',
+            position: vectorFromEntity(entity.position), yaw: entity.rotation?.y || 0,
+            pitch: this.avatarLookPitch || 0, grounded: state ? state.grounded === true : null,
+            moving: !!this.avatarWalk, ...(this.avatarMotionError ? { unavailable: this.avatarMotionError } : {}) };
+    },
+
+    _avatarViewPose(entity) {
+        const modelId = `ai-dev-avatar-${entity.id}`;
+        const state = this.grid.modules.get('core.components')?.api?.getComponentRuntimeState?.({ kind: 'object', id: entity.id }, modelId);
+        const dimensions = this.avatarController?.dimensions || this._avatarDimensions(entity);
+        const eye = finiteVector(state?.eyePosition);
+        const position = eye || { x: entity.position.x,
+            y: entity.position.y + dimensions.offsetY + dimensions.half * 0.75, z: entity.position.z };
+        return { position, yaw: entity.rotation?.y || 0, pitch: this.avatarLookPitch || 0,
+            source: eye ? ['humanoid-eyes', 'humanoid-head'].includes(state.eyeSource) ? state.eyeSource : 'humanoid-eye-or-head' : 'estimated-eye-height' };
+    },
+
+    onUpdate(deltaTime) {
+        const entity = this._ownedEmbodiment();
+        if (!this.avatarWalkMode || !entity || this.ctx?.signal?.aborted) {
+            if (this.avatarController || this.avatarWalk) this._stopAvatarMotion('Avatar is no longer editable in the active space');
+            return;
+        }
+        if (this.avatarMotionRetryAt > Date.now()) return;
+        const dt = Math.min(0.05, Math.max(0, Number(deltaTime) || 0));
+        if (!dt) return;
+        try {
+            const record = this._ensureAvatarController(entity);
+            const api = this.grid.modules.get('core.physics').api;
+            let state = api.getControllerState(this.avatarControllerOwner, record.id);
+            const external = vectorFromEntity(entity.position);
+            if (Math.hypot(external.x - record.lastPosition.x, external.y - record.lastPosition.y, external.z - record.lastPosition.z) > 0.01) {
+                api.teleportController(this.avatarControllerOwner, record.id, { ...external, y: external.y + record.dimensions.offsetY });
+                record.verticalVelocity = 0;
+                state = api.getControllerState(this.avatarControllerOwner, record.id);
+            }
+            const walk = this.avatarWalk;
+            if (walk && (walk.world !== this._avatarWorldKey() || walk.owner !== this.sessionOwnerKey)) {
+                this._stopAvatarMotion('Avatar movement context changed');
+                return;
+            }
+            if (walk && !this._avatarCanMove(entity)) {
+                this._stopAvatarMotion('Avatar is no longer editable in the active space');
+                return;
+            }
+            const dx = walk ? walk.target.x - entity.position.x : 0;
+            const dz = walk ? walk.target.z - entity.position.z : 0;
+            const distance = Math.hypot(dx, dz);
+            const travel = walk ? Math.min(distance, walk.speed * dt) : 0;
+            record.verticalVelocity = state.grounded ? 0 : Math.max(-30, record.verticalVelocity - 20 * dt);
+            const desired = { x: distance ? dx / distance * travel : 0, y: record.verticalVelocity * dt, z: distance ? dz / distance * travel : 0 };
+            api.setControllerVelocity?.(this.avatarControllerOwner, record.id, { x: desired.x / dt, y: record.verticalVelocity, z: desired.z / dt });
+            const result = api.moveController(this.avatarControllerOwner, record.id, desired, { deltaTime: dt });
+            if (!result?.position || !finiteVector(result.position)) throw new Error('Avatar reached the movement bounds');
+            const position = { ...result.position, y: result.position.y - record.dimensions.offsetY };
+            const changed = Math.hypot(position.x - entity.position.x, position.y - entity.position.y, position.z - entity.position.z) > 0.00001;
+            // Idle avatars need no repeated world inspection. Revalidate before
+            // gravity/platform movement writes a pose, and on every walking tick.
+            if (changed && !walk && !this._avatarCanMove(entity)) {
+                this._stopAvatarMotion('Avatar is no longer editable in the active space');
+                return;
+            }
+            entity.position.set(position.x, position.y, position.z);
+            entity.mesh?.position?.copy?.(entity.position);
+            record.lastPosition = position;
+            record.verticalVelocity = result.grounded ? 0 : result.velocity.y;
+            if (walk && distance > 0.04) {
+                entity.rotation.set(0, Math.atan2(dx, dz), 0);
+                entity.mesh?.rotation?.copy?.(entity.rotation);
+            }
+            record.committedAt += dt;
+            if (changed && (record.committedAt >= 0.1 || result.grounded && !state.grounded)) {
+                this.grid.modules.get('core.spaces')?.api?.commitEntityTransform?.(entity.id);
+                record.committedAt = 0;
+            }
+            if (walk) {
+                walk.elapsed += dt;
+                const progress = Math.hypot(result.movement.x, result.movement.z);
+                walk.stalled = travel > 0.001 && progress < 0.001 ? walk.stalled + dt : 0;
+                const reached = Math.hypot(walk.target.x - position.x, walk.target.z - position.z) <= 0.04;
+                if (reached || walk.stalled >= 0.5 || walk.elapsed >= AVATAR_WALK_SECONDS) {
+                    this.avatarWalk = null;
+                    this.ctx?.clearTimeout?.(walk.timer);
+                    this.grid.modules.get('core.spaces')?.api?.commitEntityTransform?.(entity.id);
+                    walk.resolve({ ...this._avatarPose(entity), reached, blocked: !reached, requestedPosition: walk.target });
+                    this._setEmbodimentBusy(this.busy);
+                }
+            }
+            this.avatarMotionError = '';
+        } catch (error) {
+            this._stopAvatarMotion(error.message);
+            this.avatarMotionError = error.message;
+            this.avatarMotionRetryAt = Date.now() + 1000;
+            this._syncPresentationControls();
+        }
+    },
+
+    async _walkAvatarTo(entity, target, speed) {
+        if (this.avatarWalk) throw new Error('An avatar walk is already in progress');
+        if (!this._avatarCanMove(entity)) throw new Error('Your avatar cannot move in this space');
+        this._ensureAvatarController(entity);
+        if (Math.hypot(target.x - entity.position.x, target.z - entity.position.z) > speed * AVATAR_WALK_SECONDS) throw new Error('Walk target is too far; choose a shorter step (at most ten seconds)');
+        return await new Promise((resolve, reject) => {
+            const walk = { target, speed, resolve, reject, elapsed: 0, stalled: 0,
+                world: this._avatarWorldKey(), owner: this.sessionOwnerKey };
+            this.avatarWalk = walk;
+            this._setEmbodimentBusy(this.busy);
+            walk.timer = this.ctx?.setTimeout?.(() => {
+                if (this.avatarWalk !== walk) return;
+                if (walk.world !== this._avatarWorldKey() || walk.owner !== this.sessionOwnerKey || !this._avatarCanMove(entity)) {
+                    this._stopAvatarMotion('Avatar movement context changed');
+                    return;
+                }
+                this.avatarWalk = null;
+                resolve({ ...this._avatarPose(), reached: false, blocked: true, reason: 'Movement timed out', requestedPosition: target });
+                if (this._ownedEmbodiment()) this._setEmbodimentBusy(this.busy);
+            }, 12_000);
+        });
     },
 
     _ownedEmbodiment() {
@@ -5144,7 +5858,7 @@ const aiDev = {
                     position: { x: position.x, y: position.y, z: position.z },
                     scale: { x: 0.72, y: 0.72, z: 0.72 }, owner,
                     displayLabel: this._agentDisplayName(), color: '#18c7ff', opacity: 0.94,
-                    bob: true, rotate: this.busy, rotationSpeed: 90, movementLocked: true,
+                    bob: !this.avatarWalkMode, rotate: false, rotationSpeed: 90, movementLocked: true,
                     mutationAccess: { mode: 'owner', users: [] },
                     aiDevAgent: true, aiDevProvider: 'codex', components
                 }, 'spawn AI Dev avatar', { signal: ctx?.signal, isCurrent: current });
@@ -5182,6 +5896,7 @@ const aiDev = {
     },
 
     async _removeEmbodiment(grid = this.grid) {
+        this._stopAvatarMotion('Avatar removed');
         this.embodimentGeneration = (this.embodimentGeneration || 0) + 1;
         this.avatarWaveSequence = (this.avatarWaveSequence || 0) + 1;
         this.avatarPreviewClip = null;
@@ -5214,8 +5929,8 @@ const aiDev = {
             return;
         }
         const hasAvatar = entity.data.components?.some((component) => component.id === `ai-dev-avatar-${entity.id}`);
-        const rotate = !hasAvatar && this.busy;
-        const bob = !hasAvatar;
+        const rotate = false;
+        const bob = !hasAvatar && !this.avatarWalkMode;
         if (entity.data.rotate !== rotate || entity.data.bob !== bob || entity.data.displayLabel !== this._agentDisplayName()) {
             entity.data.displayLabel = this._agentDisplayName();
             entity.data.rotate = rotate;
@@ -5226,7 +5941,7 @@ const aiDev = {
         const labelChanged = ensureAiDevEmbodimentComponents(entity);
         const sign = entity.data.components?.find((component) => component.type === 'text-sign');
         const motion = entity.data.components?.find((component) => component.id === `ai-dev-avatar-motion-${entity.id}`);
-        const clip = this.busy ? AVATAR_THINKING_CLIP : AVATAR_IDLE_CLIP;
+        const clip = this.avatarWalk ? AVATAR_WALK_CLIP : this.busy ? AVATAR_THINKING_CLIP : AVATAR_IDLE_CLIP;
         let componentsChanged = labelChanged;
         if (!this.avatarPreviewClip && motion?.properties && motion.properties.clip !== clip) {
             motion.properties.clip = clip;
@@ -5914,7 +6629,7 @@ const aiDev = {
         view.status.style.color = this.status.unavailable
             ? '#ff8585'
             : connected && authenticated ? '#66e4aa' : '#e9b86b';
-        if (connected && authenticated && !this.busy && this.threads.get(this.currentThreadId)?.toolsetVersion === 1) {
+        if (connected && authenticated && !this.busy && (this.threads.get(this.currentThreadId)?.toolsetVersion || NATIVE_AUTHORING_VERSION) < NATIVE_AUTHORING_VERSION) {
             view.status.textContent = '● Start a new conversation for native component tools';
             view.status.style.color = '#e9b86b';
             view.status.title = 'This saved conversation retains its original tools. Its history is preserved; New conversation receives the current tools.';

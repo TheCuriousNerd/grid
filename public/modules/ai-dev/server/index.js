@@ -39,8 +39,8 @@ const MAX_ATTACHMENT_MESSAGE_BYTES = Math.ceil(MAX_ATTACHMENT_BYTES_HARD * 4 / 3
 const SESSION_IDLE_TTL_MS = 24 * 60 * 60 * 1000;
 const DISCONNECT_GRACE_MS = 15_000;
 const SPACE_TOOL_TIMEOUT_MS = 30_000;
-const MAX_SPACE_TOOL_ARGUMENT_BYTES = 16 * 1024;
-const MAX_SPACE_TOOL_RESULT_BYTES = 64 * 1024;
+const MAX_SPACE_TOOL_ARGUMENT_BYTES = 64 * 1024;
+const MAX_SPACE_TOOL_RESULT_BYTES = 256 * 1024;
 const MAX_SPACE_TOOL_CALLS_PER_TURN = 40;
 const MAX_SPACE_READ_CALLS_PER_TURN = 1000;
 const BOOTSTRAP_PURPOSE = 'grid-ai-dev-bootstrap-v1';
@@ -2017,7 +2017,7 @@ export class AgentHost {
         clearTimeout(pending.timer);
         const success = payload.success === true;
         const safeResult = success
-            ? boundedJson(payload.result ?? {}, pending.tool === 'grid_capture_scene' ? 800_000 : MAX_SPACE_TOOL_RESULT_BYTES)
+            ? boundedJson(payload.result ?? {}, ['grid_capture_scene', 'grid_capture_avatar_pov'].includes(pending.tool) ? 800_000 : MAX_SPACE_TOOL_RESULT_BYTES)
             : {
                 error: boundedText(
                     typeof payload.error === 'string' ? payload.error : 'Grid could not complete the action',
@@ -2663,7 +2663,7 @@ export class AgentHost {
     }
 
     _respondSpaceToolUpstream(upstreamId, success, value, tool = null) {
-        if (success && tool === 'grid_capture_scene') {
+        if (success && ['grid_capture_scene', 'grid_capture_avatar_pov'].includes(tool)) {
             const data = value?.data;
             if (value?.mimeType !== 'image/jpeg' || value?.scope !== '3d-scene-only' ||
                 typeof data !== 'string' || data.length > 750_000 || !/^[A-Za-z0-9+/]+={0,2}$/.test(data) ||

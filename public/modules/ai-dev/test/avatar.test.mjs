@@ -86,6 +86,10 @@ test('animation preview discovers authored clips, restarts, survives busy change
     assert.equal(instance.avatarPreviewClip, null);
     assert.equal(entity.data.components.find(c => c.type === 'model-animation').properties.clip, 'Grid Avatar / Thinking');
     await assert.rejects(instance._previewAvatar('Missing'), /not available/);
+    instance.avatarWalk = {};
+    api.getComponentRuntimeState = () => ({ clips: ['Grid Avatar / Idle', 'Grid Avatar / Walk', 'Dance'] });
+    await instance._previewAvatar(null);
+    assert.equal(calls.at(-1)[2].clip, 'Grid Avatar / Walk', 'Automatic resumes the current walk after previewing an animation');
 });
 
 test('a rejected or stale preview never reports itself as active', async () => {
@@ -174,7 +178,7 @@ test('avatar selection replaces only DEV visual, restores capsule, and keeps lau
     assert.equal(entity.data.components.some(c => c.type === 'model-animation'), false);
     assert.ok(Math.abs(entity.data.components[0].properties.offsetY - 0.99) < 1e-9);
     assert.equal(entity.data.bob, true);
-    assert.equal(entity.data.rotate, true);
+    assert.equal(entity.data.rotate, false, 'working state preserves the avatar facing direction');
     assert.equal(saved.get('avatar'), null);
 });
 

@@ -47,6 +47,8 @@ const MODULE_HANDOFF_INSTRUCTIONS =
     ' Create an external module only when the user explicitly requests an external module.' +
     ' A request for a building, interaction, animation or reusable object is not a request for a module.' +
     ' Start native authoring with grid_component_catalog and references/NATIVE_AUTHORING.md.' +
+    ' Any registered component, including external module components, can be placed, edited or removed through its live schema.' +
+    ' Use object and space targets, grid_assets for existing/imported assets and grid_component_action for registered runtime actions.' +
     ' If a capability is unavailable through your tools, describe that specific tool limitation;' +
     ' do not claim Grid lacks the feature or substitute a diagnostic module or a fake light trigger.' +
     ' For module API questions, start with references/API_QUICK_REFERENCE.md; read other references selectively.' +
@@ -62,6 +64,11 @@ const EMBODIED_DEV_INSTRUCTIONS =
     ' Built-in Grid components and Prefabs are the default for space content; create external modules only when explicitly requested.' +
     ' You can act in the user\'s active Grid space through the grid_* tools. A world avatar is optional;' +
     ' a missing selfEntityId is normal. Do not create a substitute or repeat movement calls when it is absent.' +
+    ' Inspect self.movementMode and grounded. With Stand on ground enabled, grid_move_self walks through the capsule controller;' +
+    ' elevation follows terrain, obstacles can stop you, and each step is at most ten seconds.' +
+    ' Use grid_look_self to turn or lookAt a world point, and grid_capture_avatar_pov to see from your own avatar without moving the user camera.' +
+    ' Avatar forward is local +Z; relativeTo:"avatar" offsets use positive z forward and positive x right.' +
+    ' Captures exclude your own avatar and all DOM/private windows. Inspect reached/blocked and re-observe after moving.' +
     ' Use the grid_* tools naturally' +
     ' when the user asks you to look around, move, create, change, name, or interact with world objects.' +
     ' Carry authorized tasks through inspection, action, and verification; do not stop at a plan' +
@@ -80,6 +87,15 @@ const EMBODIED_DEV_INSTRUCTIONS =
     ' Use bounded presentation/component tools for materials, lights, motion and toggle interactions.' +
     ' Inspect native component schemas and exact configurations before editing. Use revision-checked' +
     ' grid_edit_components, dryRun before a complex batch, and native triggers for right-click actions.' +
+    ' The catalog covers all registered built-in and external components. target:{kind:"space"} edits the active space;' +
+    ' target:{kind:"object",id} edits an object. Respect each definition\'s target kinds, schemas and permissions.' +
+    ' Use grid_assets to discover active-space/Inventory assets or import generated workspace files into Inventory.' +
+    ' Use grid_component_action to invoke registered actions with an inspected revision, then inspect the result.' +
+    ' Source/graph/shader fields may be authored when declared by a component; existing runtime grants and shader consent still apply.' +
+    ' Native physics authoring includes physics-collider, rigid-body and physics-joint; inspect their live schemas.' +
+    ' Joint bodyA/bodyB use component references with objectId and componentId; null bodyA uses the host rigid body.' +
+    ' Bodies and joints may be created in one batch. Physics force/impulse action args use {value:{x,y,z}}.' +
+    ' Verify actual simulated motion and joint status; a scripted animation is not a physics simulation.' +
     ' A switch should target the actual light, not emit light itself. Use a group at the hinge pivot,' +
     ' Parent / Attachment and Transform Animator for doors, with State Machine when state is needed.' +
     ' Keep assemblies rooted and their links internal so Prefab copies remap references.' +
@@ -130,21 +146,29 @@ const authoringTool = (name, description, properties, required = []) => ({
     type: 'function', name, description,
     inputSchema: { type: 'object', additionalProperties: false, properties, required }
 });
+const COMPONENT_TARGET_SCHEMA = {
+    type: 'object', additionalProperties: false,
+    properties: { kind: { type: 'string', enum: ['object', 'space'] }, id: { type: 'string', minLength: 1, maxLength: 160 } },
+    required: ['kind']
+};
 const AUTHORING_TOOLS = [
-    authoringTool('grid_component_catalog', 'Discover the running Grid native component types and authoring capabilities. With type, returns its exact editable properties, defaults and registered actions. Other types are listed as unavailable to these authoring tools, not absent from Grid. No code executes.', {
-        type: { type: 'string', maxLength: 80 }
+    authoringTool('grid_component_catalog', 'Discover all registered object and space component types, including those from external modules. With type, inspect live property schemas, defaults, target kinds, actions and declared action argument schemas. Filter targetKind, follow nextCursor; property narrows a large schema. No code executes.', {
+        type: { type: 'string', maxLength: 160 }, targetKind: { type: 'string', enum: ['object', 'space'] },
+        after: { type: 'string', maxLength: 160 }, limit: { type: 'integer', minimum: 1, maximum: 50 }, property: { type: 'string', maxLength: 160 }
     }),
-    authoringTool('grid_inspect_components', 'Read native component configuration, revision, status and unresolved-link diagnostics on one active entityId. Alternatively pass entityIds (1–16) for compact IDs/types and revisions in one call before a batch edit. Other components expose metadata only. Use returned revisions for edits; follow nextCursor for a single object. Never reads scripts or private windows.', {
+    authoringTool('grid_inspect_components', 'Read registered component configuration, revision, status and link diagnostics on an active object or space. Use target:{kind:"object",id} or target:{kind:"space"} for the active layer; entityId remains an object alias. Optional componentId/property narrows large configuration. entityIds (1–16) gives compact object revisions. Follow nextCursor. Reads authored configuration, never private windows or host file paths.', {
+        target: COMPONENT_TARGET_SCHEMA, componentId: { type: 'string', maxLength: 160 }, property: { type: 'string', maxLength: 160 },
         entityId: { type: 'string', minLength: 1, maxLength: 160 },
         entityIds: { type: 'array', minItems: 1, maxItems: 16, uniqueItems: true, items: { type: 'string', minLength: 1, maxLength: 160 } },
         after: { type: 'string', maxLength: 160 }, limit: { type: 'integer', minimum: 1, maximum: 16 }
     }),
-    authoringTool('grid_edit_components', 'Validate or apply 1–16 native object-component edits, with revisions, rollback and one undo entry. Inspect schemas first. Each upsert merges properties into a stable componentId: generate a globally unique UUID for each new component, then reuse its ID for updates. IDs are global, not per-object. Remove/enable target existing IDs. Supply dryRun true to validate the complete graph without changing it. Native links may target editable active objects; external code/assets are not accepted. Inspect the result and exercise the interaction afterward.', {
+    authoringTool('grid_edit_components', 'Validate or apply 1–16 mixed object/space component edits with revisions, rollback and one undo entry. Any registered built-in or external component is supported according to its live target kinds/schema. Each edit supplies target:{kind:"object",id} or target:{kind:"space"}; entityId is an object alias. Upsert merges properties into a globally unique stable componentId. Remove/enable use existing IDs; unregistered leftover components may be removed. Use grid_assets manifests for asset fields, including script/media/model assets. Inspect schemas first, dryRun complex edits, apply, then inspect and exercise. 128 operations and 64 KiB per batch.', {
         dryRun: { type: 'boolean' },
         edits: { type: 'array', minItems: 1, maxItems: 16, items: {
             type: 'object', additionalProperties: false,
             properties: {
                 entityId: { type: 'string', minLength: 1, maxLength: 160 },
+                target: COMPONENT_TARGET_SCHEMA,
                 expectedRevision: { type: 'string', minLength: 1, maxLength: 160 },
                 operations: { type: 'array', minItems: 1, maxItems: 32, items: {
                     type: 'object', additionalProperties: false,
@@ -155,9 +179,19 @@ const AUTHORING_TOOLS = [
                         enabled: { type: 'boolean' }, properties: { type: 'object' }
                     }, required: ['op', 'componentId']
                 } }
-            }, required: ['entityId', 'expectedRevision', 'operations']
+            }, required: ['expectedRevision', 'operations']
         } }
     }, ['edits']),
+    authoringTool('grid_component_action', 'Invoke one registered action on an editable active object or space component after inspection. Requires the inspected expectedRevision. Uses native runtime permissions, confirmations and lifecycle checks; does not fabricate editor-only authority. Arguments are bounded JSON; consult actionDetails and module documentation. An absent argument schema means the component validates its own arguments. Runtime effects may not create an undo entry; inspect the resulting status/state.', {
+        target: COMPONENT_TARGET_SCHEMA, entityId: { type: 'string', maxLength: 160 }, componentId: { type: 'string', maxLength: 160 },
+        action: { type: 'string', maxLength: 160 }, args: { type: 'object' }, expectedRevision: { type: 'string', maxLength: 160 }
+    }, ['componentId', 'action', 'expectedRevision']),
+    authoringTool('grid_assets', 'List or resolve content-addressed assets in the active space, your Inventory and registered module assets, or list/import files from the private AI Dev workspace. Import requires a relative workspace path and adds the file to Inventory through Grid storage. Filter query/folder and follow nextCursor; narrow to an Inventory folder if truncated. Get returns a component asset manifest. Never returns file bytes, private paths or share capabilities. Import is not world undo; the file remains available for reuse.', {
+        action: { type: 'string', enum: ['list', 'get', 'import'] }, source: { type: 'string', enum: ['all', 'space', 'inventory', 'registered', 'workspace'] },
+        folder: { type: 'array', maxItems: 32, items: { type: 'string', maxLength: 160 } },
+        query: { type: 'string', maxLength: 160 }, after: { type: 'string', maxLength: 1024 }, limit: { type: 'integer', minimum: 1, maximum: 50 },
+        assetId: { type: 'string', maxLength: 160 }, path: { type: 'string', maxLength: 1024 }
+    }, ['action']),
     authoringTool('grid_prefabs', 'List, capture or place native Prefabs. Capture an editable assembly root with its attached descendants; internal object/component links remap independently for each placed copy. Returns metadata and placed IDs only. Use only when the user requests reusable content or a test copy; does not create external modules.', {
         action: { type: 'string', enum: ['list', 'capture', 'place'] },
         entityId: { type: 'string', maxLength: 160 }, prefabId: { type: 'string', maxLength: 160 },
@@ -244,14 +278,28 @@ const GRID_SPACE_DYNAMIC_TOOLS = [
     },
     {
         type: 'function',
+        name: 'grid_look_self',
+        description: 'Turn your optional avatar and its POV independently of the user camera. Use absolute yaw/pitch in radians (yaw 0 faces world +Z, positive pitch looks up), or lookAt a world point. Does not spawn a missing avatar.',
+        inputSchema: {
+            type: 'object', additionalProperties: false,
+            properties: { yaw: { type: 'number', minimum: -Math.PI * 2, maximum: Math.PI * 2 },
+                pitch: { type: 'number', minimum: -Math.PI / 2, maximum: Math.PI / 2 }, lookAt: VECTOR_SCHEMA },
+            anyOf: [{ required: ['yaw'] }, { required: ['pitch'] }, { required: ['lookAt'] }]
+        }
+    },
+    authoringTool('grid_capture_avatar_pov', 'Return a native image from your optional avatar eyes, facing the direction set with grid_look_self. Uses humanoid eye/head position when available, otherwise an estimated eye height. Excludes your own avatar, DOM panels, browser guests and desktop UI. Leaves the user camera unchanged; unavailable in immersive XR. Does not spawn a missing avatar.', {}),
+    {
+        type: 'function',
         name: 'grid_move_self',
-        description: 'Move DEV, your visible Codex capsule, in the active Grid space. Supply either an absolute position or a relative offset.',
+        description: 'Move your avatar in the active space. Inspect self.movementMode first. Walk mode uses gravity and collisions, follows terrain (absolute position.y is advisory; offset.y must be zero), and reports reached/blocked. Each step lasts at most ten seconds. Fly mode moves directly. Supply position or offset; avatar-relative offsets use +z forward, +x right.',
         inputSchema: {
             type: 'object',
             additionalProperties: false,
             properties: {
                 position: VECTOR_SCHEMA,
-                offset: VECTOR_SCHEMA
+                offset: VECTOR_SCHEMA,
+                relativeTo: { type: 'string', enum: ['world', 'avatar'] },
+                speed: { type: 'number', minimum: 0.1, maximum: 4, description: 'Walking speed in meters per second; default 2.' }
             },
             oneOf: [
                 { required: ['position'] },
@@ -331,13 +379,14 @@ const GRID_SPACE_DYNAMIC_TOOLS = [
         }
     }
 ];
-const GRID_TOOLSET_VERSION = 2;
+const GRID_TOOLSET_VERSION = 3;
 const READ_ONLY_SPACE_TOOLS = new Set([
     'grid_observe_space', 'grid_inspect_modules', 'grid_component_catalog',
-    'grid_inspect_components', 'grid_capture_scene'
+    'grid_inspect_components', 'grid_capture_scene', 'grid_capture_avatar_pov'
 ]);
 function spaceToolIsReadOnly(tool, args = {}) {
     return READ_ONLY_SPACE_TOOLS.has(tool) || tool === 'grid_edit_components' && args.dryRun === true ||
+        tool === 'grid_assets' && ['list', 'get'].includes(args.action) ||
         tool === 'grid_prefabs' && args.action === 'list';
 }
 function spaceToolEditCost(tool, args = {}) {

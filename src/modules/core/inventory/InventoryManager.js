@@ -176,6 +176,50 @@ export class InventoryManager {
         return added ? meta : null;
     }
 
+    // Guarded import for asynchronous authoring clients. Bytes may finish
+    // storing after cancellation, but an old session cannot add them to a
+    // replacement profile's Inventory. Queue the final check with persistence.
+    async importAssetFile(file, path = [], { signal, isCurrent } = {}) {
+        const users = () => this.grid.modules.get('core.users')?.api;
+        const owner = users()?.getCurrentUser?.()?.publicKey;
+        const storage = this.grid.modules.get('core.storage')?.api;
+        const files = this.grid.modules.get('core.files')?.api;
+        const items = this.items, filename = this._storeFilename();
+        const current = () => !!owner && this.loaded && this.items === items && !signal?.aborted &&
+            users()?.getCurrentUser?.()?.publicKey === owner &&
+            this.grid.modules.get('core.storage')?.api === storage && this.grid.modules.get('core.files')?.api === files &&
+            (!isCurrent || isCurrent() === true);
+        const check = () => { if (!current()) throw new Error('Asset import context changed'); };
+        if (!Array.isArray(path) || path.length > 32 || path.some(id => typeof id !== 'string' || !id)) throw new Error('Invalid Inventory folder path');
+        check();
+        if (typeof files?.storeFile !== 'function' || typeof storage?.saveFile !== 'function') throw new Error('Asset import storage is unavailable');
+        const stored = await files.storeFile(file);
+        check();
+        if (!stored?.hash) throw new Error('Asset import did not store a file');
+        const meta = { ...stored, cid: crypto.randomUUID(), isDirectory: false, addedAt: Date.now() };
+        const operation = this._saving.catch(() => {}).then(async () => {
+            check();
+            const folder = this.resolveFolder(path);
+            if (!folder) throw new Error('The Inventory folder no longer exists');
+            folder.children.push(meta);
+            this.grid.modules.emit('inventory:changed', {});
+            try {
+                check();
+                const snapshot = JSON.parse(JSON.stringify({ version: 1, prefs: this.prefs, items: this.items }));
+                if (await storage.saveFile(filename, snapshot) === false) throw new Error('Asset import could not save Inventory');
+                check();
+                return meta;
+            } catch (error) {
+                const index = folder.children.indexOf(meta);
+                if (index >= 0) folder.children.splice(index, 1);
+                this.grid.modules.emit('inventory:changed', {});
+                throw error;
+            }
+        });
+        this._saving = operation.catch(() => {});
+        return await operation;
+    }
+
     // Resolve HTML drag payload records to local file bytes without exposing
     // the inventory's mutable metadata objects. Import targets use copy
     // semantics; reading a file never removes it from the stash.
