@@ -13,7 +13,7 @@ const drawing = () => ({
 });
 
 test('assignments are independent and recover corrupt preferences within bounds', () => {
-    assert.deepEqual(normalizePointerTools(), { left: 'default', right: 'default', drawingTool: 'brush', leftDragCamera: false, rightDragCamera: true, leftDragSelection: true, rightDragSelection: false, width: 0.04, thickness: 0.01, eraserMode: 'sections', eraserSize: 0.2, distance: 3, color: '#ffcc00' });
+    assert.deepEqual(normalizePointerTools(), { left: 'default', right: 'default', drawingTool: 'brush', leftDragCamera: false, rightDragCamera: true, leftClickSelection: true, leftDragSelection: true, width: 0.04, thickness: 0.01, eraserMode: 'sections', eraserSize: 0.2, distance: 3, color: '#ffcc00' });
     const tools = new PointerTools({ modules: {} }, {}, {});
     tools.preferences = normalizePointerTools({ right: 'draw', width: -3, distance: Infinity, color: '<bad>' });
     assert.equal(tools.isAssigned(0), false);
@@ -44,47 +44,55 @@ test('saved drawing reconstructs real mesh geometry and transforms and disposes 
     restored.onDestroy();
 });
 
-test('each mouse button has persistent drag selection that excludes camera and drawing', (t) => {
+test('left click and drag selection default on and persist independently of each other', (t) => {
     const h = harness(t);
-    for (const [key, button] of [['left', 0], ['right', 2]]) {
-        h.tools.selectTool(key, 'draw');
-        h.tools.setPreferences({ [`${key}DragSelection`]: true });
-        assert.equal(h.tools.isDragSelectionEnabled(button), true);
-        assert.equal(h.tools.isAssigned(button), false);
-        assert.equal(h.tools.preferences[`${key}DragCamera`], false);
-        assert.equal(normalizePointerTools(h.tools.preferences)[`${key}DragSelection`], true);
-        h.tools.setPreferences({ [`${key}DragCamera`]: true });
-        assert.equal(h.tools.isDragSelectionEnabled(button), false);
-        h.tools.selectTool(key, 'draw');
-        assert.equal(h.tools.isDragSelectionEnabled(button), false);
-    }
+    h.tools.setPreferences({ leftClickSelection: true });
+    assert.equal(h.tools.isClickSelectionEnabled(0), true);
+    assert.equal(h.tools.isClickSelectionEnabled(2), false);
+    assert.equal(h.tools.isAssigned(0), false);
+    assert.equal(h.tools.isDragSelectionEnabled(0), false);
+    assert.equal(normalizePointerTools(h.tools.preferences).leftClickSelection, true);
+    h.tools.setPreferences({ leftDragSelection: true });
+    assert.equal(h.tools.isClickSelectionEnabled(0), true);
+    assert.equal(h.tools.isDragSelectionEnabled(0), true);
+    assert.equal(normalizePointerTools(h.tools.preferences).leftDragSelection, true);
+    h.tools.setPreferences({ leftClickSelection:false });
+    assert.equal(h.tools.isDragSelectionEnabled(0), true);
+    h.tools.setPreferences({ leftClickSelection:true, leftDragSelection:false });
+    assert.equal(h.tools.isClickSelectionEnabled(0), true);
+    assert.equal(h.tools.preferences.leftDragCamera, false);
+    h.tools.setPreferences({ leftClickSelection: true, leftDragCamera: true });
+    assert.equal(h.tools.isClickSelectionEnabled(0), true);
+    assert.equal(h.tools.isLeftDragCameraEnabled(), true);
+    h.tools.selectTool('left', 'draw');
+    assert.equal(h.tools.isClickSelectionEnabled(0), false);
+    assert.equal(h.tools.isDragSelectionEnabled(0), false);
+    h.tools.selectTool('left', 'default');
+    assert.equal(h.tools.isDragSelectionEnabled(0), true);
 });
 
-test('right selection arms a marquee while preserving stationary context clicks', async (t) => {
+test('obsolete right drag selection never arms a marquee or disables right camera drag', (t) => {
     const h = harness(t);
     h.tools.setPreferences({ rightDragSelection: true });
-    let payload;
-    const scene = { renderer: { domElement: h.canvas }, grid: { modules: {
+    assert.equal(h.tools.isDragSelectionEnabled(2), false);
+    assert.equal(h.tools.isRightDragCameraEnabled(), true);
+    assert.equal(Object.hasOwn(normalizePointerTools({ rightDragSelection: true }), 'rightDragSelection'), false);
+    let emitted = 0, locks = 0;
+    const scene = { renderer: { domElement: { requestPointerLock() { locks++; } } }, grid: { modules: {
         get: () => ({ api: { isPointerDragSelectionEnabled: () => true,
-            isRightDragCameraEnabled: () => false, isPointerToolAssigned: () => false } }),
-        emit: (event, data) => { if (event === 'world:mousedown') payload = data; }
+            isRightDragCameraEnabled: () => true, isPointerToolAssigned: () => false } }),
+        emit: () => { emitted++; }
     } } };
-    SceneModule.onCanvasMouseDown.call(scene, h.event({ target: h.canvas, button: 2 }));
-    assert.equal(payload.button, 2);
-    assert.equal(scene.rightDown.moved, false);
-    SceneModule.onWindowMouseMove.call(scene, { movementX: 5, movementY: 0 });
-    assert.equal(scene.rightDown.moved, true, 'selection drag suppresses the context menu');
-    let cleared = 0, selected = 0;
-    const wi = { boxState: { button: 2, active: false }, _endBoxSelect() { this.boxState = null; },
-        _clearSelection() { cleared++; }, _selectInRect() { selected++; } };
-    WorldInteractions.prototype._onBoxMouseUp.call(wi, { button: 0 });
-    assert.ok(wi.boxState, 'wrong button release does not end the marquee');
-    WorldInteractions.prototype._onBoxMouseUp.call(wi, { button: 2 });
-    assert.equal(cleared, 0, 'stationary right click leaves selection intact');
-    wi.boxState = { button: 2, active: true, startX: 0, startY: 0, lastX: 20, lastY: 20 };
-    WorldInteractions.prototype._onBoxMouseUp.call(wi, { button: 2 });
-    assert.equal(selected, 1);
-    await new Promise(resolve => setTimeout(resolve, 0));
+    SceneModule.onCanvasMouseDown.call(scene, h.event({ target: scene.renderer.domElement, button: 2 }));
+    assert.equal(emitted, 0);
+    assert.equal(scene.rightDown.moved, false, 'stationary right click still arms the menu');
+    SceneModule.onWindowMouseMove.call(scene, { movementX: 7, movementY: 0 });
+    assert.equal(scene.rightDown.moved, true);
+    assert.equal(locks, 1);
+    const wi = new WorldInteractions(h.tools.grid);
+    wi.pointerTools = { isDragSelectionEnabled: () => true };
+    wi._onWorldMouseDown({ screenX: 0, screenY: 0, button: 2 });
+    assert.equal(wi.boxState, null, 'world route rejects right selection even with an outdated provider');
 });
 
 test('dots render and malformed or oversized persisted strokes are refused', () => {
@@ -383,6 +391,17 @@ test('Drawing Tools opens as a normal managed window, restores and activates wit
     const drawing=windowKinds.get(kind)().content;
     body.append(assignments,drawing);
     assert.equal(assignments.querySelectorAll('[data-brush-preference]').length,0,'brush fields are not duplicated in assignments');
+    const preference = key => assignments.querySelectorAll('[data-preference]').find(n => n.dataset.preference === key);
+    assert.equal(preference('rightDragSelection'), undefined);
+    const clickSelection = preference('leftClickSelection');
+    clickSelection.checked = true; clickSelection.listeners.change();
+    assert.equal(tools.isClickSelectionEnabled(0), true);
+    assert.equal(preference('leftDragSelection').checked, true);
+    assert.equal(saved.get('pointerTools:v1').leftClickSelection, true);
+    preference('leftDragSelection').checked = true; preference('leftDragSelection').listeners.change();
+    assert.equal(clickSelection.checked, true);
+    assert.equal(saved.get('pointerTools:v1').leftDragSelection, true);
+
     assert.equal(drawing.querySelectorAll('[data-brush-preference]').length,5);
     assert.equal(windowKinds.get(kind)().icon,undefined,'no Drawing Tools title icon');
     const flatland=drawing.querySelector('[data-flatland]');
@@ -691,6 +710,89 @@ test('left camera drag withholds marquee/pickup, keeps click jitter, suppresses 
     SceneModule.onCanvasMouseDown.call(scene, press);
     scene._cancelLeftCameraDrag();
     assert.equal(scene.leftCameraDown, null);
+});
+
+test('click selection withholds pickup and marquee, accepts click jitter and ignores drags without camera motion', (t) => {
+    const h = harness(t);
+    let emitted = 0, locks = 0;
+    const canvas = { requestPointerLock() { locks++; } };
+    const scene = { renderer: { domElement: canvas }, leftCameraDelta: { x: 0, y: 0 },
+        grid: { modules: { get: () => ({ api: {
+            isLeftDragCameraEnabled: () => false,
+            isPointerClickSelectionEnabled: () => true,
+            canBeginPointerCamera: () => true
+        } }), emit() { emitted++; } } } };
+    const press = h.event({ target: canvas, isTrusted: true });
+    SceneModule.onCanvasMouseDown.call(scene, press);
+    assert.equal(scene.leftCameraDown.selectionOnly, true);
+    assert.equal(emitted, 0, 'no pickup or marquee on press');
+    SceneModule.onWindowMouseMove.call(scene, { movementX: 2, movementY: 1 });
+    SceneModule.onWindowMouseUp.call(scene, press);
+    assert.equal(scene._leftCameraClick, true);
+    SceneModule.onCanvasMouseDown.call(scene, press);
+    SceneModule.onWindowMouseMove.call(scene, { movementX: 12, movementY: 3 });
+    SceneModule.onWindowMouseUp.call(scene, press);
+    assert.equal(scene._leftCameraClick, false);
+    assert.equal(locks, 0);
+    assert.deepEqual(scene.leftCameraDelta, { x: 0, y: 0 });
+    SceneModule.onCanvasClick.call(scene, press);
+    assert.equal(emitted, 0, 'drag release never selects');
+});
+
+test('combined click and drag selection routes clicks, Shift toggles, empty clicks and marquee completion', async (t) => {
+    const h = harness(t);
+    window.innerWidth = 800; window.innerHeight = 600;
+    document.createElement = () => ({ style:{}, remove() {} });
+    document.body = { appendChild() {} };
+    const entities = ['one', 'two'].map(id => {
+        const mesh = new THREE.Mesh(new THREE.BoxGeometry(), new THREE.MeshBasicMaterial());
+        mesh.userData.entityId = id;
+        mesh.position.set(id === 'one' ? -1 : 1, 0, -5);
+        h.scene.scene.add(mesh);
+        return { id, type: 'core:cube', data: {}, mesh };
+    });
+    t.after(() => entities.forEach(({mesh}) => { mesh.geometry.dispose(); mesh.material.dispose(); }));
+    const wi = new WorldInteractions({ modules: { get: id => id === 'core.entities'
+        ? { api: { get: id => entities.find(e => e.id === id), getAll: () => entities } } : h.scene } });
+    wi._canLocally = () => true;
+    wi.pointerTools = { isDragSelectionEnabled: () => true };
+    let target = entities[0];
+    const scene = { ...h.scene, grid: { modules: {
+        get: () => ({ api: { isPointerClickSelectionEnabled: () => true, isPointerDragSelectionEnabled: () => true,
+            isLeftDragCameraEnabled: () => false, canBeginPointerCamera: () => true } }),
+        emit: (event, data) => {
+            if (event === 'world:mousedown') wi._onWorldMouseDown(data);
+            if (event === 'entity:clicked' && data.cameraSelection) wi._onCameraSelectionClick(data);
+            if (event === 'world:clicked' && data.cameraSelection && !data.shift) wi._clearSelection();
+        }
+    } }, mouse: new THREE.Vector2(), raycaster: new THREE.Raycaster(),
+        _getInteractionCamera: () => h.scene.camera, _sortFlatlandIntersections: hits => hits };
+    scene.raycaster.intersectObjects = () => target ? [{ object: target.mesh, point: new THREE.Vector3() }] : [];
+    const click = (shiftKey = false) => {
+        const event = h.event({ target:h.canvas, isTrusted:true, shiftKey });
+        SceneModule.onCanvasMouseDown.call(scene, event);
+        assert.equal(wi.boxState.clickSelection, true);
+        wi._onBoxMouseUp(event);
+        SceneModule.onWindowMouseUp.call(scene, event);
+        SceneModule.onCanvasClick.call(scene, event);
+    };
+    click(); assert.deepEqual([...wi.selection.keys()], ['one']);
+    target = entities[1]; click(true); assert.deepEqual([...wi.selection.keys()], ['one', 'two']);
+    click(true); assert.deepEqual([...wi.selection.keys()], ['one']);
+    target = null; click(true); assert.equal(wi.selection.size, 1);
+    click(); assert.equal(wi.selection.size, 0);
+    const press = h.event({target:h.canvas, isTrusted:true, clientX:100, clientY:100});
+    SceneModule.onCanvasMouseDown.call(scene, press);
+    wi._onBoxMouseMove({clientX:700, clientY:500});
+    SceneModule.onWindowMouseMove.call(scene, {movementX:600, movementY:400});
+    assert.equal(wi.boxState.active, true);
+    wi._onBoxMouseUp(h.event({clientX:700, clientY:500}));
+    SceneModule.onWindowMouseUp.call(scene, press);
+    SceneModule.onCanvasClick.call(scene, press);
+    assert.deepEqual([...wi.selection.keys()], ['one', 'two'], 'drag selection is retained through the release click');
+    for (const entity of entities) assert.deepEqual(entity.mesh.position.toArray(), [entity.id === 'one' ? -1 : 1, 0, -5]);
+    wi._clearSelection();
+    await new Promise(resolve => setTimeout(resolve, 0));
 });
 
 test('camera click selection toggles a real highlight without moving the entity and respects permissions', () => {
