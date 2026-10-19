@@ -162,7 +162,7 @@ function validateNativeProperties(definition, updates) {
 function nativeHostKey(target) { return target.kind === 'space' ? `${SPACE_COMPONENT_PREFIX}${target.id}` : target.id; }
 function nativeKeyTarget(key) { return key.startsWith(SPACE_COMPONENT_PREFIX) ? { kind: 'space', id: key.slice(SPACE_COMPONENT_PREFIX.length) } : { kind: 'object', id: key }; }
 function nativeMetadata(value) {
-    return nativeJSON(JSON.parse(JSON.stringify(value, (key, item) => typeof item === 'function' || typeof item === 'symbol' ? undefined : item)));
+    return nativePublicJSON(JSON.parse(JSON.stringify(value, (key, item) => typeof item === 'function' || typeof item === 'symbol' ? undefined : item)));
 }
 function nativeAssetMetadata(asset) {
     return { hash: asset.hash, name: workspaceFileName(asset.name || 'Asset').slice(0, 256),

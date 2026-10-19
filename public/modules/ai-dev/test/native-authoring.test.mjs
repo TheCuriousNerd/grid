@@ -227,6 +227,23 @@ test('space authoring enforces target kinds, permissions, layer identity, revisi
     ] }), /context/);
 });
 
+test('catalog sanitizes asset defaults inside property and action schemas', async t => {
+    const h = await harness(t);
+    const asset = { hash: 'd'.repeat(64), name: '/private/catalog-fixture.png', mimeType: 'image/png',
+        size: 12, shareCapability: { grant: 'private-catalog-ticket' }, localPath: '/private/catalog-fixture.png' };
+    const definition = externalDefinition({ actions: {
+        useAsset: { inputSchema: { type: 'object', properties: { asset: { type: 'object', default: asset } } }, execute() {} }
+    } });
+    definition.defaultProperties.asset = asset;
+    definition.propertySchema.asset.default = asset;
+    h.register(definition);
+    const catalog = (await h.dev._executeSpaceTool('grid_component_catalog', { type: definition.type })).result;
+    assert.doesNotMatch(JSON.stringify(catalog), /private-catalog-ticket|\/private\/catalog-fixture|localPath|shareCapability/);
+    const expected = { hash: asset.hash, name: 'catalog-fixture.png', mimeType: asset.mimeType, size: asset.size };
+    assert.deepEqual(catalog.types[0].properties.asset.default, expected);
+    assert.deepEqual(catalog.types[0].actionDetails.useAsset.argumentSchema.properties.asset.default, expected);
+});
+
 test('registered actions work on object and space hosts and reject stale or revoked invocations', async t => {
     const h = await harness(t); h.add('object');
     const calls = [];
