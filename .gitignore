@@ -20,3 +20,15 @@ __pycache__/
 
 # Personal Claude Code permission settings
 .claude/settings.local.json
+
+# Isolated optional-module sandbox runtime QA and unsigned local app.
+/output/playwright/sandbox-*/
+/output/playwright/sandbox-runtime*
+/output/playwright/sandbox-grid*
+
+/output/playwright/sandbox-browser*
+
+/output/playwright/sandbox-native*
+/output/playwright/sandbox-resource*
+/output/playwright/sandbox-qa-*
+/output/playwright/sandbox-selective-native.log

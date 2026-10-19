@@ -217,7 +217,39 @@ function findPanelHost(hostId) {
     });
 }
 
+// Only Grid's top-level renderer gets this bridge. Main rechecks the sender,
+// owner and session on every call; a sandbox Worker receives none of it.
+const sandboxProcessListeners = new Map();
+ipcRenderer.on('grid:sandbox-process-message', (_event, payload = {}) => {
+    const listeners = sandboxProcessListeners.get(payload.sessionId);
+    if (!listeners) return;
+    for (const callback of listeners) {
+        try { callback(payload); } catch { /* A listener cannot break the bridge. */ }
+    }
+});
+
 contextBridge.exposeInMainWorld('gridDesktop', Object.freeze({
+    sandboxProcess: Object.freeze({
+        start: moduleId => ipcRenderer.invoke('grid:sandbox-process-start', { moduleId }),
+        activate: (sessionId, code, previousState, permissions) =>
+            ipcRenderer.invoke('grid:sandbox-process-activate', { sessionId, code, previousState, permissions }),
+        send: (sessionId, message) => ipcRenderer.invoke('grid:sandbox-process-send', { sessionId, message }),
+        stop: sessionId => ipcRenderer.invoke('grid:sandbox-process-stop', { sessionId }),
+        onMessage(sessionId, callback) {
+            if (typeof sessionId !== 'string' || typeof callback !== 'function') throw new Error('Invalid sandbox process listener');
+            if (!sandboxProcessListeners.has(sessionId)) sandboxProcessListeners.set(sessionId, new Set());
+            const listeners = sandboxProcessListeners.get(sessionId);
+            listeners.add(callback);
+            return () => {
+                listeners.delete(callback);
+                if (!listeners.size) sandboxProcessListeners.delete(sessionId);
+            };
+        }
+    }),
+    sandboxNetwork: Object.freeze({
+        request: (requestId, request, networkOrigins) => ipcRenderer.invoke('grid:sandbox-network-request', { requestId, request, networkOrigins }),
+        cancel: requestId => ipcRenderer.invoke('grid:sandbox-network-cancel', { requestId })
+    }),
     systemPermissions: Object.freeze({
         status: () => ipcRenderer.invoke('grid:system-permissions-status'),
         open: (id) => ipcRenderer.invoke('grid:system-permissions-open', id)

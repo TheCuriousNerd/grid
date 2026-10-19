@@ -31,6 +31,7 @@ const FILE_VISUAL_METHODS = [
     '_disposeMediaResources',
     '_disposeMedia',
     'togglePlayback',
+    'seekToFraction',
     'registerMediaPlaybackReplication',
     'unregisterMediaPlaybackReplication',
     'mediaPlaybackRuntime',

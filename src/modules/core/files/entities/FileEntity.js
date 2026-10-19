@@ -1549,7 +1549,13 @@ export class FileEntity extends Entity {
         this.grid?.modules?.get('core.spaces')?.api?.commitEntityTransform?.(this.id);
     }
 
-    async togglePlayback() {
+    async togglePlayback({ localOnly = false, assertAuthorized } = {}) {
+        // A sandbox playback command must never fall through to the normal
+        // user-initiated peer transfer when local bytes disappear mid-request.
+        if (localOnly && !(await this._ensureMedia({ localOnly: true }))) return false;
+        // A sandbox grant or world selection may be revoked while media setup
+        // awaits local storage. Recheck before starting any playback action.
+        assertAuthorized?.();
         // A deliberate Play/Pause action supersedes any pending automatic
         // attempt and clears its transient blocked/waiting state.
         this._cancelAutoplayAttempt();
@@ -1563,7 +1569,8 @@ export class FileEntity extends Entity {
             return true;
         }
 
-        if (!(await this._ensureMedia())) return false;
+        if (!(await this._ensureMedia({ localOnly }))) return false;
+        assertAuthorized?.();
 
         // Autoplay policy can leave the shared AudioContext suspended until
         // a user gesture — we're inside one right now, so resume it.
@@ -1571,6 +1578,7 @@ export class FileEntity extends Entity {
         if (context?.state === 'suspended') {
             try { await context.resume(); } catch (e) { /* keep going */ }
         }
+        assertAuthorized?.();
 
         try {
             await this._media.el.play();
@@ -1583,8 +1591,9 @@ export class FileEntity extends Entity {
         }
     }
 
-    async seekToFraction(fraction) {
-        if (!(await this._ensureMedia())) return;
+    async seekToFraction(fraction, { localOnly = false, assertAuthorized } = {}) {
+        if (!(await this._ensureMedia({ localOnly }))) return false;
+        assertAuthorized?.();
         const el = this._media.el;
 
         // Scrubbing an element that was just created: duration is unknown
@@ -1601,6 +1610,8 @@ export class FileEntity extends Entity {
             });
         }
 
+        // The metadata wait can outlive the sandbox grant or selected world.
+        assertAuthorized?.();
         if (this._media?.el === el && Number.isFinite(el.duration) && el.duration > 0) {
             const seconds = THREE.MathUtils.clamp(Number(fraction) || 0, 0, 1) * el.duration;
             this.registerMediaPlaybackReplication();
@@ -1684,9 +1695,17 @@ export class FileEntity extends Entity {
     // callers (every mousemove of a scrub drag on a not-yet-loaded file,
     // a rapid play/pause) share the one pending setup — dropping them
     // would apply only the first gesture and lose the rest.
-    async _ensureMedia({ automatic = false } = {}) {
+    async _ensureMedia({ automatic = false, localOnly = false } = {}) {
         if (this._destroyed) return false;
         if (this._media) return true;
+        // Never attach a local-only caller to a pending setup that may request
+        // a transfer. A normal user action may supersede a local-only setup.
+        if (localOnly && this._mediaPending && !this._mediaPendingLocalOnly) return false;
+        if (!localOnly && this._mediaPending && this._mediaPendingLocalOnly) {
+            this._mediaSetupId = (this._mediaSetupId || 0) + 1;
+            this._mediaPending = null;
+            this._mediaPendingLocalOnly = false;
+        }
         if (this._mediaPending && !automatic && this._mediaPendingAutomatic) {
             // A real click must not inherit a policy-limited automatic setup.
             // Retire that generation and start one user-initiated resolution;
@@ -1698,15 +1717,17 @@ export class FileEntity extends Entity {
         if (!this._mediaPending) {
             const setupId = (this._mediaSetupId || 0) + 1;
             this._mediaSetupId = setupId;
-            const pending = this._createMedia({ automatic, setupId });
+            const pending = this._createMedia({ automatic, localOnly, setupId });
             const tracked = pending.finally(() => {
                 if (this._mediaPending === tracked) {
                     this._mediaPending = null;
                     this._mediaPendingAutomatic = false;
+                    this._mediaPendingLocalOnly = false;
                 }
             });
             this._mediaPending = tracked;
             this._mediaPendingAutomatic = automatic;
+            this._mediaPendingLocalOnly = localOnly;
         }
         return this._mediaPending;
     }
@@ -1715,7 +1736,7 @@ export class FileEntity extends Entity {
     // scene: audio routes through a PositionalAudio attached to this mesh
     // (proximity falloff — walk away and it fades), video frames stream
     // onto the screen plane.
-    async _createMedia({ automatic = false, setupId = this._mediaSetupId } = {}) {
+    async _createMedia({ automatic = false, localOnly = false, setupId = this._mediaSetupId } = {}) {
         const resources = {
             el: null,
             url: null,
@@ -1757,6 +1778,7 @@ export class FileEntity extends Entity {
                 }
             }
             if (!url) {
+                if (localOnly) return false;
                 // Automatic playback participates in the normal automatic-
                 // download queue and policy. A deliberate Play remains a
                 // user-initiated transfer with its existing notification.
@@ -2617,6 +2639,7 @@ export class FileEntity extends Entity {
         this._mediaSetupId = (this._mediaSetupId || 0) + 1;
         this._mediaPending = null;
         this._mediaPendingAutomatic = false;
+        this._mediaPendingLocalOnly = false;
         clearTimeout(this._autoDownloadTimer);
         this._autoDownloadTimer = null;
         this._previewReloadPending = false;
