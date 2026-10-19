@@ -32,12 +32,19 @@ profile backup contains selection metadata rather than the VRM itself.
 
 Player loading intentionally accepts a narrower subset than world models:
 self-contained uncompressed binary GLB; one embedded buffer; embedded PNG/JPEG
-images. Cyberdeck → Data → Previews exposes separate avatar budgets for your
+images. Cyberdeck → Settings → Graphics exposes separate avatar budgets for your
 avatar and other people's avatars: source bytes, accessor elements (including
 morph targets), maximum texture edge, total decoded texture pixels, and rig
 complexity. Your defaults are 512 MiB, 32 million elements, 8192 px, 256 Mi
-pixels, and 4× rig complexity. Peer defaults retain 32 MiB, 2 million elements,
-4096 px, 64 Mi pixels, and 1× rig complexity. File size 0 disables that category.
+pixels, and 4× rig complexity. Peer defaults use Medium: 32 MiB, 2 million elements,
+4096 px, 64 Mi pixels, and 2× rig complexity. File size 0 disables that category.
+Low/Medium/High buttons apply immediately and independently for each scope;
+custom numeric budgets remain under **Advanced limits**, with an explicit save.
+Low uses 16 MiB, 1 million elements, 2048 px, 32 Mi pixels and 1× rig complexity;
+High uses the own-avatar defaults above. These are admission limits: a model
+above them uses its configured lighter fallback or identity disc, rather than
+being automatically simplified. Existing custom limits remain unchanged.
+Medium accommodates standard VRoid exports with up to 1024 morph targets.
 User-configurable ceilings are 1 GiB, 64 million elements, 16384 px, 1024 Mi
 pixels, and 16× rig complexity. GPU hardware limits still apply.
 

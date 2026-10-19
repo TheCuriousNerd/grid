@@ -1088,8 +1088,8 @@ catalog is Help → Icon Reference (a live page built from the manifest); the
 contract is in `docs/ICONS.md`.
 
 User settings live in the Cyberdeck, not the Escape menu. The deck's Settings
-tab (`ui/SettingsView.js`) holds six sub-tabs — General, Keybinds, Hardware,
-Permissions, UI, and Module Settings — and the
+tab (`ui/SettingsView.js`) holds seven sub-tabs — General, Keybinds, Hardware,
+Permissions, UI, Module Settings, and Graphics — and the
 selected sub-tab round-trips through the window's `settingsTab` param like
 `dataTab` does. Modules contribute their own section with
 `core.ui.api.registerSettingsSection(section, { owner: grid.moduleId })`, which
@@ -1103,7 +1103,9 @@ Sections with `system:true` or `data:true` route to the top-level System or Data
 page, including foreign module sections; preserve classification across
 `core.ui` reload. Dispose the old pane on tab change/close so key capture,
 polling, pending confirmations, and async device work cannot outlive it. Saved
-`sound` and `widgets` tab IDs map to `hardware` and `ui:general`. Permissions uses
+`sound` and `widgets` tab IDs map to `hardware` and `ui:general`. A saved
+Data → Previews view redirects to Settings → Graphics, which owns
+rendering/shadow quality and avatar/model/image budgets. Permissions uses
 `electron/system-permissions.js` for bounded status and fixed macOS Settings
 IDs; it accepts no arbitrary URL/pane and never treats an unknown status as a
 grant. Folder permission status and the operating system's Local Network
@@ -2160,7 +2162,7 @@ Choose tests based on the changed surface, and report what was not exercised.
 | Entity/world interaction | `npm run test:objects`, `npm run test:spaces`, `npm run test:live-movement`, `node --test test/group-transform.test.mjs`, and focused entity tests; filtered/cursored inspection, presentation validation/undo, framing restrictions, cancelled graph rollback, interior selection dragging, shared-center multi-transform without reparenting, cross-parent before/after hierarchy insertion and failure rollback, spawn/persist/reload/select/transform/delete/restore, bounded drawing and one-transaction erase, hidden-root raycast exclusion, transient permission-checked transform previews that stay out of snapshots/revisions/undo until final commit, live Properties preview without overwriting active input, one commit/undo, unavailable-provider same-ID round-trip |
 | Ground, colliders, and space movement | `npm run test:components`, `npm run test:physics`, `npm run test:spaces`, `npm run test:objects`, and `node --test test/scene-environment.test.mjs`; shared finite render/Walk/physics floor bounds, no outside fallback floor, below-floor reload preservation, rotated collider parity, active-layer owner/admin teleport policy, independent spawn/general restrictions, origin fallback, Walk-only fall recovery, and handled/Flatland/touch double-click behavior |
 | Managed window/confirmation | `npm run test:windows`; desktop/placed drag/resize/scroll/maximize including flush frames/exterior grips/guest clearance, privacy/replicated resizing, retract/persistence/owner unload/UI reload; confirmation must await, abort with lifecycle, fail closed, and recheck changed targets after approval |
-| Settings | `npm run test:inventory` and `npm run test:build-mac`; six-tab navigation and saved-ID compatibility, System/Data routing, section survival on UI reload, pane/key-capture teardown, fixed-id OS permission bridge and unknown-status fallback |
+| Settings | `npm run test:inventory` and `npm run test:build-mac`; seven-tab navigation and saved-ID compatibility, System/Data routing, section survival on UI reload, pane/key-capture teardown, fixed-id OS permission bridge and unknown-status fallback |
 | Console diagnostics | `npm run test:console`, `npm run test:windows`, `npm run test:voice`, and `npm run test:storage`; read-only bounded output, unavailable metrics, live dependency lookup, owner unload and console reload |
 | Browsed web content | `npm run test:browser`; the panel reload matrix below; right-click, full screen, zoom, and Ctrl/Cmd+Shift shortcuts in both a desktop and a placed panel |
 | Shared browser | `npm run test:browser`, `npm run build`, and the two-client matrix below; verify the narrow anchor, temporary partition, live/pause/control/revoke/reconnect lifecycle, and full teardown |

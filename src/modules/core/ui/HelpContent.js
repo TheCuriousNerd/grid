@@ -683,6 +683,7 @@ const BUILT_IN_HELP_PAGES = [
                     The round microphone button above the chat bubble does the same voice job on
                     screen, and right-clicking it switches modes or hides it.
                     <strong>UI</strong> groups General, Buttons, and Panels. General’s Reset All restores UI preferences and widget placement, grouping, and visibility to defaults.
+                    <strong>Graphics</strong> holds rendering and shadow quality, avatar Low/Medium/High presets, and model/image preview budgets.
                     <strong>Module Settings</strong> collects the settings installed modules contribute.</li>
                 <li><a href="#help/extensions"><strong>Modules</strong></a> — inspect live module state; enable, disable, reload, install, or
                     uninstall external modules. A module can hook its own entry points onto its row: the
@@ -692,7 +693,7 @@ const BUILT_IN_HELP_PAGES = [
                     before install, and export portable source from external-module rows. Drag a module row into
                     the world to make a module chip; double-click the chip to read its generated documentation
                     and exact source artifact when available, or drag the chip back onto this tab to reclaim it.</li>
-                <li><strong>Data</strong> — review transfer/storage usage, inspect previews, set automatic
+                <li><strong>Data</strong> — review transfer/storage usage, set automatic
                     download/cache rules, and configure large-file storage.</li>
                 <li><strong>System</strong> — keep this install healthy: check for and apply Grid
                     updates (git commits or GitHub releases, including the stored read-only GitHub
@@ -763,7 +764,7 @@ const BUILT_IN_HELP_PAGES = [
             the identity disc if neither model loads. Both VRMs obey that viewer's limits. Share both
             files in the space so peers can download them. Choose Identity disc to clear the alternate.</p>
             <p>Set your own avatar and peer resource limits separately in
-            <a href="#help/cyberdeck">Cyberdeck → Data → Previews</a>. These local limits control
+            <a href="#help/cyberdeck">Cyberdeck → Settings → Graphics</a>. These local limits control
             which avatars your device loads; they do not change another person's chosen avatar.</p>
             <h3>Camera and movement</h3>
             <p>In Avatar → General, switch first- or third-person camera, tune third-person position
@@ -1039,7 +1040,7 @@ const BUILT_IN_HELP_PAGES = [
             <p>Your Cyberdeck has a private <strong>Data</strong> tab for upload/download usage, automatic
             download rules, the remote-cache cap, and clearing old remote data. Other users viewing your
             Cyberdeck never see these local metrics or settings.</p>
-            <p><strong>Data → Previews</strong> controls what Grid renders automatically: the largest 3D asset
+            <p><strong>Settings → Graphics</strong> controls what Grid renders automatically: the largest 3D asset
             file it will parse in-world (up to 5 GiB) and the vertex or splat budget that asset may use, plus the largest
             image file it will decode and the texture resolution still and animated pictures are resampled to.
             Higher limits can use several times more renderer and GPU memory.</p>
