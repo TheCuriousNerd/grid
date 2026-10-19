@@ -104,6 +104,9 @@ bot instead of spawning another near the camera. Each space keeps its own
 placement, and other people's bots remain independent when anyone arrives or
 leaves. A bot left in another space is saved content; it does not run a separate
 AI Dev session there.
+Turning spawning off, disabling AI Dev, or uninstalling it also removes your
+agents from unloaded personal layers. Other profiles' agents and named world
+saves are preserved.
 **Name placement** chooses above (the default), below, or hidden; **Gap from avatar**
 adjusts spacing from 0 to 2 meters. It applies to capsules and VRMs and survives
 reloads, appearance changes, and working/idle transitions. Player avatars have

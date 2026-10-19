@@ -5188,8 +5188,11 @@ const aiDev = {
         await this.embodimentPending;
         const entities = grid?.modules?.get('core.entities');
         const owner = this.embodimentOwner || grid?.modules?.get('core.users')?.api?.getCurrentUser?.()?.publicKey;
-        // These are module-owned runtime objects. Teardown is deliberately
-        // owner-scoped, even if the user's profile changed during an await.
+        const spaces = grid?.modules?.get('core.spaces')?.api;
+        if (owner) spaces?.removeOwnedEntitiesByTag?.('aiDevAgent', owner);
+        // These objects belong to the module. Teardown is deliberately
+        // owner-scoped. The live pass also covers untracked pending objects
+        // and older cores without persisted-layer cleanup support.
         if (owner) for (const entity of entities?.api?.getAll?.() || []) {
             if (entity.data?.aiDevAgent === true && entity.data.owner === owner) entities.api.remove(entity.id);
         }
