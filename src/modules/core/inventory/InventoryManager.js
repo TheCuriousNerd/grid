@@ -59,6 +59,9 @@ export class InventoryManager {
             // Hot reload: adopt the carried store instead of re-reading disk.
             this.items = previousState.items;
             this.prefs = { ...this.prefs, ...previousState.prefs };
+            // A replacement must not overtake cleanup of a cancelled import
+            // that is still persisting through the previous manager.
+            this._saving = previousState.saving || this._saving;
             this.loaded = true;
             return;
         }
@@ -73,7 +76,8 @@ export class InventoryManager {
     }
 
     destroy() {
-        // Last mutation already awaited its save; nothing pending to flush.
+        // Revoke pending imports. Reload carries their save/cleanup queue so
+        // the replacement cannot overtake a write already in flight.
         this.loaded = false;
     }
 
@@ -183,16 +187,18 @@ export class InventoryManager {
         const users = () => this.grid.modules.get('core.users')?.api;
         const owner = users()?.getCurrentUser?.()?.publicKey;
         const storage = this.grid.modules.get('core.storage')?.api;
+        const saveFile = storage?.saveFile;
         const files = this.grid.modules.get('core.files')?.api;
         const items = this.items, filename = this._storeFilename();
         const current = () => !!owner && this.loaded && this.items === items && !signal?.aborted &&
             users()?.getCurrentUser?.()?.publicKey === owner &&
             this.grid.modules.get('core.storage')?.api === storage && this.grid.modules.get('core.files')?.api === files &&
+            storage?.saveFile === saveFile &&
             (!isCurrent || isCurrent() === true);
         const check = () => { if (!current()) throw new Error('Asset import context changed'); };
         if (!Array.isArray(path) || path.length > 32 || path.some(id => typeof id !== 'string' || !id)) throw new Error('Invalid Inventory folder path');
         check();
-        if (typeof files?.storeFile !== 'function' || typeof storage?.saveFile !== 'function') throw new Error('Asset import storage is unavailable');
+        if (typeof files?.storeFile !== 'function' || typeof saveFile !== 'function') throw new Error('Asset import storage is unavailable');
         const stored = await files.storeFile(file);
         check();
         if (!stored?.hash) throw new Error('Asset import did not store a file');
@@ -201,20 +207,39 @@ export class InventoryManager {
             check();
             const folder = this.resolveFolder(path);
             if (!folder) throw new Error('The Inventory folder no longer exists');
-            folder.children.push(meta);
-            this.grid.modules.emit('inventory:changed', {});
+            const snapshot = () => JSON.parse(JSON.stringify({ version: 1, prefs: this.prefs, items }));
+            const failed = result => result == null || result === false || result.error || result.success === false;
+            let committed = false;
             try {
+                // Keep the candidate out of live state until its write and
+                // context checks finish, including across Inventory reloads.
+                const candidate = snapshot();
+                let children = candidate.items;
+                for (const cid of path) children = children.find(item => item.cid === cid).children;
+                children.push(meta);
                 check();
-                const snapshot = JSON.parse(JSON.stringify({ version: 1, prefs: this.prefs, items: this.items }));
-                if (await storage.saveFile(filename, snapshot) === false) throw new Error('Asset import could not save Inventory');
+                const saved = await saveFile.call(storage, filename, candidate);
+                if (failed(saved)) throw new Error('Asset import could not save Inventory');
+                committed = true;
                 check();
-                return meta;
+                if (this.resolveFolder(path)?.children !== folder.children) throw new Error('The Inventory folder no longer exists');
             } catch (error) {
-                const index = folder.children.indexOf(meta);
-                if (index >= 0) folder.children.splice(index, 1);
-                this.grid.modules.emit('inventory:changed', {});
+                if (committed) {
+                    try {
+                        // The successful write may have outlived its authority.
+                        // Restore the original document before releasing the
+                        // save queue, preserving unrelated in-memory edits.
+                        const restored = await saveFile.call(storage, filename, snapshot());
+                        if (failed(restored)) throw new Error('Inventory restore was rejected');
+                    } catch (cause) {
+                        throw new Error('Asset import could not restore Inventory after cancellation', { cause });
+                    }
+                }
                 throw error;
             }
+            folder.children.push(meta);
+            this.grid.modules.emit('inventory:changed', {});
+            return meta;
         });
         this._saving = operation.catch(() => {});
         return await operation;
