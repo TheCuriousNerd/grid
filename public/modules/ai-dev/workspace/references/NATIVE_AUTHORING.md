@@ -92,17 +92,17 @@ to ±10,000; geometry lists to 128 entries within the ordinary request budget.
 Joint `bodyA`/`bodyB` are references such as
 `{kind:"component",objectId:"OBJECT_ID",componentId:"RIGID_BODY_COMPONENT_ID"}`.
 Use real IDs. Null `bodyA` uses the rigid body on the joint's host; enabled joints
-need an explicit `bodyB` and two distinct rigid bodies. Both hosts must be active
+need an explicit `bodyB` and two distinct enabled rigid bodies. Both hosts must be active
 and editable. Bodies and joints can be created in the same batch even when a
 body appears later in it. Disabled joints may be staged without targets. Remove
-or disable dependent joints in the same batch before removing their bodies.
+or disable dependent joints in the same batch before removing or disabling their bodies.
 
 Rigid Body actions `applyForce` and `applyImpulse` accept
 `args:{value:{x:0,y:5,z:0}}` (each axis ±10,000); `wake` takes `args:{}`.
 Author these through a native trigger's `invoke-component-action`, then use
 `grid_interact_entity` and inspect the affected body and joint statuses. Inspect
-`actionArguments` in the body catalog. A disabled body can leave its joint
-waiting until enabled again. Simulation transforms/velocity are transient;
+`actionArguments` in the body catalog. If another user or runtime disables a body,
+its joint waits until the body is enabled again. Simulation transforms/velocity are transient;
 configuration and the authored initial pose are what persist.
 
 Acceptance recipe: create a falling sphere and a static anchor with two dynamic

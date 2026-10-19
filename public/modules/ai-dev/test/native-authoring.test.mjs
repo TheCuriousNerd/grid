@@ -244,6 +244,29 @@ test('catalog sanitizes asset defaults inside property and action schemas', asyn
     assert.deepEqual(catalog.types[0].actionDetails.useAsset.argumentSchema.properties.asset.default, expected);
 });
 
+test('hash-only typed assets hide private fields while ordinary hash data remains inspectable', async t => {
+    const h = await harness(t);
+    const asset = { hash: 'd'.repeat(64), referencePath: '/private/hash-only-fixture' };
+    const opaqueAsset = { hash: 'e'.repeat(64), privateContext: 'private-opaque-asset-note' };
+    const provenance = { hash: 'f'.repeat(64), stage: 'keep this ordinary component data' };
+    const definition = externalDefinition({ actions: {
+        useAsset: { inputSchema: { type: 'object', properties: { asset: { type: 'object', default: asset } } }, execute() {} }
+    } });
+    definition.defaultProperties = { ...definition.defaultProperties, asset, assets: [opaqueAsset], provenance };
+    definition.propertySchema = { ...definition.propertySchema, asset: { type: 'asset', default: asset },
+        assets: { type: 'list', items: { type: 'asset' } }, provenance: { type: 'struct',
+            fields: { hash: { type: 'string' }, stage: { type: 'string' } } } };
+    h.register(definition);
+    h.add('object', { components: [{ id: 'legacy-assets', type: definition.type, version: 1,
+        enabled: true, properties: structuredClone(definition.defaultProperties) }] });
+    const catalog = (await h.dev._executeSpaceTool('grid_component_catalog', { type: definition.type })).result;
+    const inspected = (await h.dev._executeSpaceTool('grid_inspect_components', { entityId: 'object' })).result;
+    assert.doesNotMatch(JSON.stringify([catalog, inspected]), /referencePath|\/private\/hash-only|privateContext|private-opaque-asset-note/);
+    assert.deepEqual(catalog.types[0].defaults.provenance, provenance);
+    assert.deepEqual(inspected.components[0].properties.provenance, provenance);
+    assert.deepEqual(inspected.components[0].properties.assets, [{ hash: opaqueAsset.hash, name: 'Asset', mimeType: 'application/octet-stream' }]);
+});
+
 test('registered actions work on object and space hosts and reject stale or revoked invocations', async t => {
     const h = await harness(t); h.add('object');
     const calls = [];
@@ -490,6 +513,32 @@ test('native physics joints validate the complete batch, rollback, undo, persist
         usedBodies.add(joint.bodyA); usedBodies.add(joint.bodyB);
     }
     assert.equal(usedBodies.size, 6, 'each copy uses its own three rigid bodies');
+});
+
+test('enabled joints require enabled bodies in live and proposed component state', async t => {
+    const h = await harness(t, { physics: true }); h.add('a'); h.add('b');
+    const body = (id, enabled) => h.edit(id, [{ ...h.upsert(`body-${id}`, 'rigid-body', {}), enabled }]);
+    const joint = () => h.edit('a', [h.upsert('joint', 'physics-joint', { bodyB: bodyRef('b', 'body-b') })]);
+    for (const disabled of ['a', 'b']) {
+        await h.dev._executeSpaceTool('grid_edit_components', { edits: [body('a', disabled !== 'a'), body('b', disabled !== 'b')] });
+        await assert.rejects(h.dev._executeSpaceTool('grid_edit_components', { edits: [joint()] }), /enabled rigid-body/);
+        assert.equal(h.entities.get('a').data.components.some(component => component.id === 'joint'), false);
+    }
+    await h.dev._executeSpaceTool('grid_edit_components', { edits: [body('b', true)] });
+    await assert.rejects(h.dev._executeSpaceTool('grid_edit_components', { edits: [body('b', false), joint()] }), /enabled rigid-body/);
+    assert.equal(h.entities.get('b').data.components[0].enabled, true, 'invalid same-batch body state causes no partial write');
+    await h.dev._executeSpaceTool('grid_edit_components', { edits: [joint()] });
+    await assert.rejects(h.dev._executeSpaceTool('grid_edit_components', { edits: [body('b', false)] }), /enabled rigid-body/);
+    await h.dev._executeSpaceTool('grid_edit_components', { edits: [
+        h.edit('a', [{ op: 'enable', componentId: 'joint', enabled: false }]), body('b', false)
+    ] });
+    await assert.rejects(h.dev._executeSpaceTool('grid_edit_components', { edits: [
+        h.edit('a', [{ op: 'enable', componentId: 'joint', enabled: true }])
+    ] }), /enabled rigid-body/);
+    await h.dev._executeSpaceTool('grid_edit_components', { edits: [body('b', true),
+        h.edit('a', [{ op: 'enable', componentId: 'joint', enabled: true }])
+    ] });
+    await settle(); assert.equal(h.physics.world.joints.size, 1);
 });
 
 test('native physics refuses invalid links, foreign targets, unbounded properties and force arguments without writes', async t => {

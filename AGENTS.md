@@ -1731,9 +1731,9 @@ checks profile/module identity and cancellation again in the save queue.
 `grid_component_action` invokes registered runtime actions with inspected
 revisions and current permissions; native confirmations/editor-only gates
 remain authoritative. Actions need not create undo entries. Physics joint
-targets must be distinct rigid-body components on active editable objects;
+targets must be distinct enabled rigid-body components on active editable objects;
 same-batch bodies resolve before commit. Body removal/history guard dependent
-active joints, and force/impulse action arguments use bounded `{value:{x,y,z}}`.
+active joints, including body disabling, and force/impulse action arguments use bounded `{value:{x,y,z}}`.
 Native content is the default; create external modules only when explicitly
 requested. Component batches preflight revisions/references, roll back earlier
 commits after a failure, and register one undo entry. Reads/dry runs have a
