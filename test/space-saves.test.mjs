@@ -439,6 +439,115 @@ test('AI Dev capsules and VRMs retain independent placements across layer unload
     }
 });
 
+for (const action of ['spawning off', 'disable', 'unload']) {
+    test(`AI Dev ${action} purges owned agents from active, background, and unloaded layers`, async () => {
+        const h = createHarness();
+        const spaces = h.manager;
+        const coldLayer = PERSONAL_LAYER + 1;
+        const backgroundLayer = PERSONAL_LAYER + 2;
+        const owned = id => makeEntity(id, 'core:capsule', { owner: OWNER_KEY, aiDevAgent: true });
+        const peer = makeEntity('peer-agent', 'core:capsule', { owner: VISITOR_KEY, aiDevAgent: true });
+        const ordinary = makeEntity('ordinary', 'core:cube', { owner: OWNER_KEY });
+        h.addEntity(owned('active-agent'));
+        h.addEntity(peer);
+        h.addEntity(ordinary);
+        h.entities.set('background-agent', owned('background-agent'));
+        spaces.layers.set(backgroundLayer, 'home');
+        spaces.layerEntities.set(backgroundLayer, new Set(['background-agent']));
+        spaces.backgroundLoadedLayers.add(backgroundLayer);
+        for (const layer of [coldLayer, backgroundLayer]) {
+            spaces.layerInfo.set(layer, { id: layer, owner: OWNER_KEY, name: `Layer ${layer}`, spaceId: 'home' });
+        }
+        const coldRecords = [spaces._serializeEntity(owned('cold-agent')),
+            spaces._serializeEntity(peer), spaces._serializeEntity(ordinary)];
+        spaces.persistedState = { version: 1, layers: { [coldLayer]: { spaceId: 'home', entities: clone(coldRecords) } } };
+        spaces.worldSaves = [makeSave('archive', coldRecords)];
+        const archive = clone(spaces.worldSaves);
+        h.modulesById.set('core.spaces', { api: {
+            removeOwnedEntitiesByTag: (...args) => spaces.removeOwnedEntitiesByTag(...args)
+        } });
+        const dev = Object.assign({}, aiDev, {
+            grid: h.grid, embodimentOwner: OWNER_KEY, embodimentId: 'active-agent',
+            views: new Set(), viewDisposals: new Set(),
+            _renderAll() {}, _closeSocket() {}
+        });
+        if (action === 'spawning off') await dev._setSpawnAvatar(false);
+        else if (action === 'disable') await dev.onDisable();
+        else await dev.onUnload(h.grid, { reloading: false });
+
+        assert.deepEqual([...h.entities.keys()], ['peer-agent', 'ordinary']);
+        assert.deepEqual(spaces._getPersistedLayerSnapshot(coldLayer).entities,
+            coldRecords.filter(record => record.id !== 'cold-agent'));
+        assert.deepEqual(spaces._getPersistedLayerSnapshot(backgroundLayer).entities, []);
+        assert.deepEqual(spaces.worldSaves, archive, 'named saves remain unchanged');
+        assert.equal(spaces.layerEntities.has(coldLayer), false, 'cleanup never materializes the cold layer');
+        assert.equal(dev.embodimentId, null);
+        await spaces._persistState();
+        const saved = h.storageWrites.at(-1).content;
+        assert.equal(Object.values(saved.layers).flatMap(layer => layer.entities)
+            .some(record => record.data.owner === OWNER_KEY && record.data.aiDevAgent), false);
+        await spaces._authoritativeBroadcastQueue;
+        assert.deepEqual(h.signedBroadcasts.filter(entry => entry.type === 'layer-entity')
+            .map(entry => [entry.payload.layerId, entry.payload.entityId]).sort(),
+        [[PERSONAL_LAYER, 'active-agent'], [coldLayer, 'cold-agent'], [backgroundLayer, 'background-agent']]);
+        await spaces.switchLayer(coldLayer);
+        assert.equal(h.entities.has('cold-agent'), false, 'revisiting never resurrects a cleaned agent');
+    });
+}
+
+test('module entity cleanup refuses another profile and preserves peers in the saved plaza', () => {
+    const h = createHarness();
+    const own = makeSavedEntity('own', 'core:capsule', { owner: OWNER_KEY, aiDevAgent: true });
+    const peer = makeSavedEntity('peer', 'core:capsule', { owner: VISITOR_KEY, aiDevAgent: true });
+    h.manager.plazaState.entities = [own, peer];
+    assert.equal(h.manager.removeOwnedEntitiesByTag('aiDevAgent', VISITOR_KEY), 0);
+    assert.equal(h.manager.removeOwnedEntitiesByTag('__proto__', OWNER_KEY), 0);
+    assert.deepEqual(h.manager.plazaState.entities, [own, peer]);
+    assert.equal(h.manager.removeOwnedEntitiesByTag('aiDevAgent', OWNER_KEY), 1);
+    assert.deepEqual(h.manager.plazaState.entities, [peer]);
+    assert.ok(h.manager.plazaState.removed.own, 'plaza removal creates a replication tombstone');
+});
+
+test('module teardown sends visitor removals to the correct owner using wire IDs', () => {
+    const h = createHarness({ currentUserKey: VISITOR_KEY, activeLayer: VISITING_LAYER,
+        context: { type: 'visiting', owner: OWNER_KEY, targetLayer: 7 } });
+    const requests = [];
+    h.networkApi.sendToPublicKey = (owner, request) => { requests.push({ owner, request }); return true; };
+    h.manager.remoteEntityIdMap.set('wire-agent', 'local-agent');
+    h.addEntity(makeEntity('local-agent', 'core:capsule', { owner: VISITOR_KEY, aiDevAgent: true }));
+    h.addEntity(makeEntity('peer-agent', 'core:capsule', { owner: OWNER_KEY, aiDevAgent: true }));
+    assert.equal(h.manager.removeOwnedEntitiesByTag('aiDevAgent', VISITOR_KEY), 1);
+    assert.deepEqual([...h.entities.keys()], ['peer-agent']);
+    assert.deepEqual(requests, [{ owner: OWNER_KEY, request: {
+        type: 'layer-entity-request', ownerPublicKey: OWNER_KEY, layerId: 7,
+        action: 'remove', entityId: 'wire-agent'
+    } }]);
+    assert.deepEqual(h.signedBroadcasts, [], 'visitors never broadcast owner-authoritative removals');
+});
+
+test('an in-flight world write cannot resurrect a cleaned cold-layer agent', async () => {
+    const h = createHarness();
+    const coldLayer = PERSONAL_LAYER + 1;
+    h.manager.layerInfo.set(coldLayer, { id: coldLayer, owner: OWNER_KEY, name: 'Cold layer', spaceId: 'home' });
+    h.manager.persistedState = { version: 1, layers: { [coldLayer]: { spaceId: 'home', entities: [
+        makeSavedEntity('saved-agent', 'core:capsule', { owner: OWNER_KEY, aiDevAgent: true })
+    ] } } };
+    const storage = h.modulesById.get('core.storage').api;
+    const saveFile = storage.saveFile.bind(storage);
+    let release, started;
+    const gate = new Promise(resolve => { release = resolve; });
+    const writing = new Promise(resolve => { started = resolve; });
+    storage.saveFile = async (...args) => { started(); await gate; return saveFile(...args); };
+    const oldWrite = h.manager._persistState();
+    await writing;
+    assert.equal(h.manager.removeOwnedEntitiesByTag('aiDevAgent', OWNER_KEY), 1);
+    release();
+    await oldWrite;
+    assert.deepEqual(h.manager._getPersistedLayerSnapshot(coldLayer).entities, []);
+    await h.manager._persistState();
+    assert.deepEqual(h.storageWrites.at(-1).content.layers[coldLayer].entities, []);
+});
+
 function replacementPayload(snapshot, {
     revision = Date.now(),
     replacementId = `replacement-${revision}`

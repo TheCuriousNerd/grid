@@ -571,6 +571,15 @@ their owner unloads.
 - `onEnable(grid)` / `onDisable(grid)`
 - `onSpaceEnter(space)` / `onSpaceLeave(space)`
 
+For module-owned world objects that persist between visits, teardown can call
+`core.spaces.api.removeOwnedEntitiesByTag(tag, ownerPublicKey)`. It returns the
+number removed, requires the current profile's public key, and matches only
+objects whose own `data[tag]` is exactly `true`. It removes matching objects
+from loaded layers, unloaded personal-layer snapshots, and saved Plaza content
+through the usual persistence and replication paths. Named world saves remain
+unchanged. Use this for disable/unload cleanup; ordinary world edits still use
+the active-world actions above.
+
 Current hook points include `module:load` and `entity:spawn`. Return a transformed
 value or `null` to veto from a filter hook.
 
