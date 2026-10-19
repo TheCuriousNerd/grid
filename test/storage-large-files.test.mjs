@@ -530,6 +530,32 @@ test('blob reads bypass stale negative browser caches and direct URLs use the re
             `http://localhost:312/api/storage/blob/${hash}?gridBlob=3&download=sky+box.png`);
     });
 
+test('server-backed range reads reject oversized or ignored Range responses before buffering them', async (t) => {
+    const originalWindow = globalThis.window;
+    const originalFetch = globalThis.fetch;
+    t.after(() => {
+        if (originalWindow === undefined) delete globalThis.window;
+        else globalThis.window = originalWindow;
+        globalThis.fetch = originalFetch;
+    });
+    globalThis.window = { location: { search: '?serverPort=312' }, gridProfileSession: null };
+    const manager = new StorageManager('grid');
+    const hash = 'a'.repeat(64);
+    let cancelled = false;
+    globalThis.fetch = async () => new Response(new ReadableStream({
+        start(controller) { controller.enqueue(new Uint8Array([1, 2, 3, 4])); },
+        cancel() { cancelled = true; }
+    }), { status: 206 });
+    assert.equal(await manager.loadBlobRange(hash, 0, 3), null);
+    assert.equal(cancelled, true);
+
+    globalThis.fetch = async () => new Response(new Uint8Array([1, 2]), { status: 200 });
+    assert.equal(await manager.loadBlobRange(hash, 1, 3), null,
+        'a full response cannot answer a nonzero range');
+    const small = await manager.loadBlobRange(hash, 0, 3);
+    assert.equal(small.size, 2, 'a bounded full response can answer a zero-offset range');
+});
+
 test('storage catalogs are passive by default and profile-scope exact-hash deletion', async (t) => {
     const originalWindow = globalThis.window;
     const originalFetch = globalThis.fetch;

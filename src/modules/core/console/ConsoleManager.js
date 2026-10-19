@@ -1891,9 +1891,9 @@ export class ConsoleManager {
             try {
                 switch (sub) {
                     case 'list': {
-                        for (const { id, state, manifest } of modules.list()) {
+                        for (const { id, state, manifest, executionMode, executionStatus } of modules.list()) {
                             const source = manifest?.source ? ` <- ${manifest.source}` : '';
-                            say(`  ${id} [${state}]${source}`, state === 'active' ? '#5ee6a8' : '#ffbd66');
+                            say(`  ${id} [${state}] [${executionMode || 'unrestricted'}${executionStatus ? ` · ${executionStatus}` : ''}]${source}`, state === 'active' ? '#5ee6a8' : '#ffbd66');
                         }
                         break;
                     }

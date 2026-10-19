@@ -601,3 +601,28 @@ presence only.
 - A `core.storage` reload leaves any in-flight save/load fetches
   un-aborted; they complete against the server harmlessly, but a reload
   in the middle of a large save can interleave with the next one.
+
+## Optional sandbox execution
+
+Unrestricted execution remains the default for everyone; existing installs are
+unchanged, and advisory scans do not select or block either execution mode.
+[MODULE_SANDBOX.md](MODULE_SANDBOX.md) documents explicit per-module opt-in,
+source-bound selective permission review/revocation, host-rendered text/forms,
+managed widgets with stable user layout, module-scoped storage, user-selected
+Grid text files and media playback, bounded owned-primitive world/component edits,
+and the Electron-only anonymous HTTPS capability. Failure never silently falls back to
+unrestricted execution.
+
+Sandbox lifecycle supports ready/update/space hooks and bounded JSON state
+restoration. Updates coalesce at nominal 10 Hz; unload/disable revoke host access
+before a 500 ms teardown callback, returning at most 8,192 serialized characters
+for the next runtime. Handles are never restored. Reloading `core.ui`,
+`core.storage`, `core.users`, `core.crypto`, `core.files`, `core.inventory` or
+`core.entities` stops sandbox runtimes; explicitly
+reload the sandbox after those dependencies are ready. Profile/grant changes
+also revoke authority. A two-second heartbeat watchdog stops unresponsive
+Workers, and immutable guards suppress child Workers; hard CPU/process-memory
+quotas are unavailable, so memory denial of service remains possible. Electron
+verifies a separate OS renderer process for each opted-in module; browser and
+standalone builds have no such process separation. See the sandbox guide for
+API quotas, practical limits, demo instructions and verified platforms.

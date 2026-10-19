@@ -2613,6 +2613,68 @@ test('Cyberdeck reorders the installed load order by drop midpoint and keyboard 
     assert.equal(orderCalls.length, callsBefore, 'ArrowUp on the first row is a no-op');
 });
 
+test('open Panels settings follow widgets created and removed after module load without rebuilding for visibility changes', (t) => {
+    const h = createHarness(t);
+    const baseline = { id: 'core.example:status', label: 'Baseline status', configurable: true, circular: false, visible: true, placement: 'top-right' };
+    const added = { id: 'ext.sandbox-workbench:sandbox-widget:counter', label: 'Sandbox counter', configurable: true, circular: false, visible: true, placement: 'bottom-left' };
+    let widgets = [baseline];
+    const get = h.grid.modules.get;
+    h.grid.modules.get = id => id === 'core.ui' ? { api: { listWidgets: () => widgets } } : get(id);
+    const root = h.document.createElement('div');
+    root.className = 'cyb-root';
+    root._cyb = { user: 'me', tab: 'settings', settingsTab: 'ui:panels', privateTabs: true };
+    h.document.body.appendChild(root);
+    h.cyberdeck._resolveUser = () => ({ isSelf: true, key: 'me', name: 'Me', profile: {}, presence: null, online: true });
+    h.cyberdeck._renderSettingsPane = pane => pane.appendChild(createWidgetsPane(h.grid, { category: 'panels' }));
+    h.cyberdeck._render(root);
+    const rows = () => root.querySelectorAll('.cyb-widget-visibility-toggle').map(box => box.dataset.widgetId);
+    assert.deepEqual(rows(), [baseline.id]);
+    root.querySelector('.cyb-pane').scrollTop = 128;
+
+    // The module is already loaded: only its subsequent widget creation tells
+    // the open pane that a new configurable instance exists.
+    widgets = [baseline, added];
+    h.grid.modules.emit('widget:created', { id: added.id, kind: added.id });
+    assert.equal(h.scheduledRefreshes.length, 1);
+    h.scheduledRefreshes.shift()();
+    assert.deepEqual(rows(), [baseline.id, added.id]);
+    assert.equal(root.querySelector('.cyb-pane').scrollTop, 128);
+
+    const checkbox = root.querySelectorAll('.cyb-widget-visibility-toggle').find(box => box.dataset.widgetId === added.id);
+    const pane = root.querySelector('.cyb-pane');
+    h.grid.modules.emit('widget:visibility-changed', { id: added.id, visible: false });
+    assert.equal(checkbox.checked, false);
+    assert.equal(root.querySelector('.cyb-pane'), pane);
+    assert.equal(h.scheduledRefreshes.length, 0, 'visibility remains an in-place update');
+
+    widgets = [baseline];
+    h.grid.modules.emit('widget:removed', { id: added.id, kind: added.id });
+    h.scheduledRefreshes.shift()();
+    assert.deepEqual(rows(), [baseline.id]);
+    assert.equal(root.querySelector('.cyb-pane').scrollTop, 128);
+});
+
+test('widget lifecycle refreshes preserve an active text edit and refresh unfocused deck copies', (t) => {
+    const h = createHarness(t);
+    const editing = h.document.createElement('div'); editing.className = 'cyb-root';
+    const draft = h.document.createElement('input'); draft.value = 'An unfinished settings draft'; editing.appendChild(draft);
+    const other = h.document.createElement('div'); other.className = 'cyb-root';
+    h.document.body.append(editing, other);
+    h.document.activeElement = draft;
+    const rendered = [];
+    h.cyberdeck._render = root => rendered.push(root);
+    h.grid.modules.emit('widget:created', { id: 'ext.demo:status' });
+    h.scheduledRefreshes.shift()();
+    assert.deepEqual(rendered, [other]);
+    assert.equal(draft.value, 'An unfinished settings draft');
+    assert.equal(h.document.activeElement, draft);
+    assert.equal(draft.parentNode, editing);
+    h.document.activeElement = h.document.body;
+    h.grid.modules.emit('widget:removed', { id: 'ext.demo:status' });
+    h.scheduledRefreshes.shift()();
+    assert.deepEqual(rendered, [other, editing, other]);
+});
+
 test('Cyberdeck defers refreshes while a module drag is in flight and flushes on dragend', (t) => {
     const harness = createHarness(t);
     let renders = 0;

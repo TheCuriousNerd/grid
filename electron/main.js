@@ -58,6 +58,8 @@ import { resolveGridUserDataPath } from './data-paths.js';
 import { launchQueryParams, parseLaunchFlags, spendLaunchFlags } from './launch-flags.js';
 import { setupRustDeskIntegration } from './rustdesk.js';
 import { TimedProfileUnlockStore } from './timed-profile-unlock.js';
+import { registerSandboxNetworkIpc } from './sandbox-network.js';
+import { registerSandboxProcessIpc } from './sandbox-process.js';
 import { registerSystemPermissionsIpc } from './system-permissions.js';
 
 configureDesktopAudio(app);
@@ -238,6 +240,12 @@ const authorizedGridWindow = (event) => {
         return null;
     }
 };
+
+registerSandboxNetworkIpc({ ipcMain, auth: authorizedGridWindow });
+const sandboxProcesses = registerSandboxProcessIpc({
+    ipcMain, BrowserWindowClass: BrowserWindow, session, app, webContentsModule: webContents, auth: authorizedGridWindow,
+    preloadPath: path.join(__dirname, 'sandbox-runner-preload.cjs')
+});
 
 registerSystemPermissionsIpc({ ipcMain, auth: authorizedGridWindow, systemPreferences, shell });
 
@@ -645,7 +653,7 @@ app.whenReady().then(async () => {
     createWindow();
 
     app.on('activate', () => {
-        if (BrowserWindow.getAllWindows().length === 0) {
+        if (gridWindows.size === 0) {
             createWindow();
         }
     });
@@ -683,6 +691,7 @@ const createWindow = () => {
         // its profile binding, and its browser guests are all still the same.
         if (isMainFrame) profileReloadSessions.navigate(win.id, _url, isInPlace);
         if (!isMainFrame || isInPlace) return;
+        sandboxProcesses.stopForOwner(win);
         retireWindowMissingFileSearches(win);
         gridWindowBrowserProfiles.delete(win);
         releaseExternalBrowsersForWindow(win);
@@ -698,6 +707,7 @@ const createWindow = () => {
         if (isMainFrame) profileReloadSessions.revoke(win.id);
     });
     win.webContents.on('render-process-gone', (_event, details = {}) => {
+        sandboxProcesses.stopForOwner(win);
         profileReloadSessions.revoke(win.id);
         // A renderer crash is not a clean close and must never start a fresh
         // no-password window on the next launch. Do not treat Chromium's
@@ -709,6 +719,7 @@ const createWindow = () => {
         releaseBrowserPanelGeneration(win, gridWindowGeneration(win));
     });
     win.once('closed', () => {
+        sandboxProcesses.stopForOwner(win);
         profileReloadSessions.revoke(win.id);
         retireWindowMissingFileSearches(win);
         desktopSharing?.releaseOwner?.(win);
