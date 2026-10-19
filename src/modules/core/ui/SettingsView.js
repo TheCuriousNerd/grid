@@ -1,12 +1,14 @@
+import { createGraphicsResourcePane } from './FileDataView.js';
+import { createAvatarLimitSettings } from './AvatarLimitSettings.js';
 import { AUTO_HIDE_BUTTONS_SETTING } from './ButtonAutoHide.js';
 /**
  * SettingsView - the Cyberdeck's Settings tab.
  *
- * Six sub-tabs behind one serializable id, mirroring the Data tab's shell in
+ * Seven sub-tabs behind one serializable id, mirroring the Data tab's shell in
  * FileDataView:
  *   general  — core preferences
- *              (controls, visual effects, selection colors, placement,
- *              inventory, deletion, startup space)
+ *              (controls, placement, inventory, deletion, startup space)
+ *   graphics — avatar presets, rendering/shadows, model and image budgets
  *   keybinds — the key layout, one row per action
  *   hardware — controllers/peripherals, sound devices, voice, and camera testing
  *   permissions — operating-system permission status and settings shortcuts
@@ -82,7 +84,8 @@ const SETTINGS_TABS = [
     ['hardware', 'Hardware'],
     ['permissions', 'Permissions'],
     ['ui', 'UI'],
-    ['modules', 'Module Settings']
+    ['modules', 'Module Settings'],
+    ['graphics', 'Graphics']
 ];
 
 const WIDGET_PLACEMENTS = [
@@ -110,7 +113,7 @@ export function createSettingsView(grid, {
     root.className = 'cyb-settings';
     // Older placed Cyberdecks serialized `sound`; treat it as the renamed tab
     // and report the canonical id so the next persistence pass migrates it.
-    const normalizeTab = (id) => id === 'sound'
+    const normalizeTab = (id) => id === 'previews' ? 'graphics' : id === 'sound'
         ? 'hardware'
         : ['widgets', 'ui:all'].includes(id) ? 'ui:general'
             : ['ui:general', 'ui:circles', 'ui:panels'].includes(id) ? id
@@ -139,7 +142,8 @@ export function createSettingsView(grid, {
         // sub-tab the user already left.
         pane?._dispose?.();
         body.innerHTML = '';
-        pane = current === 'keybinds' ? createKeybindsPane(grid, { notify, onCaptureChange })
+        pane = current === 'graphics' ? createGraphicsPane(grid, { notify })
+            : current === 'keybinds' ? createKeybindsPane(grid, { notify, onCaptureChange })
             : current === 'hardware' ? createHardwarePane(grid, { notify })
                 : current === 'permissions' ? createPermissionsPane()
                 : (current === 'ui' || current.startsWith('ui:')) ? createUIPane(grid, {
@@ -187,6 +191,24 @@ export function createSettingsView(grid, {
     return root;
 }
 
+// Keep rendering, avatar budgets, and content previews together. Each child
+// owns its async work and teardown when the tab or core.ui is replaced.
+export function createGraphicsPane(grid, { notify = null } = {}) {
+    const pane = document.createElement('div');
+    pane.className = 'cyb-settings-pane';
+    const avatars = createAvatarLimitSettings(grid);
+    const rendering = createGeneralPane(grid, { notify, graphicsOnly: true });
+    const resources = createGraphicsResourcePane(grid, notify);
+    pane.append(avatars, rendering, resources);
+    pane._ready = Promise.all([avatars._ready, rendering._ready]);
+    pane._dispose = () => {
+        avatars._dispose?.();
+        rendering._dispose?.();
+        resources._dispose?.();
+    };
+    return pane;
+}
+
 // --- General: preferences ---
 
 /**
@@ -194,7 +216,7 @@ export function createSettingsView(grid, {
  * render; each control writes through core.storage and announces itself on the
  * shared settings:changed event.
  */
-export function createGeneralPane(grid, { notify = null, uiOnly = false } = {}) {
+export function createGeneralPane(grid, { notify = null, uiOnly = false, graphicsOnly = false } = {}) {
     const pane = document.createElement('div');
     pane.className = 'cyb-settings-pane';
     const disposers = [];
@@ -208,11 +230,11 @@ export function createGeneralPane(grid, { notify = null, uiOnly = false } = {}) 
         disposed = true;
         for (const dispose of disposers.splice(0).reverse()) dispose();
     };
-    pane._ready = fillGeneralPane(grid, pane, { notify, use, uiOnly });
+    pane._ready = fillGeneralPane(grid, pane, { notify, use, uiOnly, graphicsOnly });
     return pane;
 }
 
-async function fillGeneralPane(grid, pane, { notify, use, uiOnly }) {
+async function fillGeneralPane(grid, pane, { notify, use, uiOnly, graphicsOnly }) {
     const controller = new AbortController();
     use(() => controller.abort());
     const settings = await grid.modules.get('core.storage')?.api?.getUserSettings?.() || {};
@@ -316,7 +338,7 @@ async function fillGeneralPane(grid, pane, { notify, use, uiOnly }) {
     // it. _ready still waits below so tests and callers can observe the final
     // supported/unsupported state.
 
-    if (!uiOnly) {
+    if (!uiOnly && !graphicsOnly) {
         const controls = makeSection('Controls');
         toggleRow(
             controls,
@@ -393,6 +415,9 @@ async function fillGeneralPane(grid, pane, { notify, use, uiOnly }) {
         touchRow.append(touchSelect);
         controls.appendChild(touchRow);
 
+    }
+
+    if (graphicsOnly) {
         const visualEffects = makeSection('Visual Effects');
         selectRow(
             visualEffects,
@@ -530,7 +555,7 @@ async function fillGeneralPane(grid, pane, { notify, use, uiOnly }) {
         resetSection.appendChild(row);
     }
 
-    if (!uiOnly) {
+    if (!uiOnly && !graphicsOnly) {
         const placement = makeSection('Placement');
         toggleRow(
             placement,
