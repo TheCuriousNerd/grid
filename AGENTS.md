@@ -130,6 +130,7 @@ npm run test:update     # Self-update service, routes, and guards
 npm run test:core-images # Verified core-image install, activation, boot, and rollback
 npm run test:feedback   # Alpha feedback module and GitHub/relay submission service
 npm run test:addons     # Self-contained server add-on discovery and routing
+npm run test:player-stats # Player Stats authority, privacy, persistence, and panels
 npm run test:inventory  # Inventory, module chips, Cyberdeck surfaces
 npm run test:avatars    # VRM avatars, identity disc formats, Identity Disk Builder
 npm run test:browser    # Browsed-content policy: guest URLs, sessions, panels, menus
@@ -307,6 +308,7 @@ vite.config.js                      Build config and PDF runtime asset copying
 public/modules/hello-grid.js        Working external-module example
 public/modules/*/addon.json         Optional self-contained client/server add-on manifests
 public/modules/ai-dev/              AI Dev client, server adapter, MCP companion, tests
+public/modules/player-stats/        Renderer-only Player Stats module and tests
 scripts/smoke-test.mjs              Server/network smoke checks
 test/                               Focused Node test suites
 docs/                               Architecture and feature documentation
@@ -468,6 +470,27 @@ exact reviewed bytes before loading them. An
 installs only its client entry; it does not provision or activate a backend
 add-on. Preserve these boundaries in `ModuleCatalog.js` and the Module Hub UI.
 
+### Updating installed external modules
+
+Cyberdeck checks bundled modules, registries, and each installation's saved
+URL or GitHub source without importing candidate JavaScript. Update discovery
+requires an exported manifest version that can be inspected as a literal string
+or constant string binding; a missing or dynamic version is unavailable rather
+than guessed. Keep every check on the recorded registry, URL, or repository/ref:
+another catalog entry with the same module ID must not replace that channel.
+
+Approval installs the exact checked, scanned, integrity-pinned bytes. Discard a
+pending result if the installed record changes before approval. A failed live
+update restores the prior runtime and install record without clearing module
+data; paused modules remain paused. Stopped or boot-disabled modules store the
+new source without evaluating it, and staged dependency/load-order stamps come
+from the new source before the next boot is sorted. If `dependencies`,
+`loadAfter`, or other required manifest metadata cannot be inspected safely as
+literals, require the existing module to be loaded before updating it. Rejected
+staging leaves the saved source, settings, and disable flags unchanged. Server
+add-on provisioning, core images, and application updates remain separate host
+workflows. See `docs/HOT_RELOAD.md`.
+
 Disables persist (storage key `disabledModules`): a disabled external is skipped at boot without being evaluated, a disabled core module loads then pauses, and essential modules (`core.storage`, `core.crypto`, `core.console`, `core.users`, `core.input`, `core.scene`, `core.ui`) can only be paused for the session. External load order is user-controllable (Cyberdeck drag/keyboard reorder, `setInstalledOrder`) and auto-sorted against manifest `dependencies`/`loadAfter`, and safe mode — the Cyberdeck button, `mod safemode`, or the session-only `?safeMode=1` boot parameter — recovers a core-only state. See `docs/HOT_RELOAD.md`.
 
 Core hook points currently include:
@@ -511,6 +534,12 @@ explicit review before evaluation; acceptance retains the exact source in the
 visitor's library disabled at launch. The scan is advisory and the accepted
 JavaScript keeps normal external-module authority.
 
+Each requirement also carries an optional author-supplied purpose. Preserve it
+through serialization and legacy migration, render it as untrusted plain text
+beside the exact source, fingerprint, and scan evidence, and say explicitly
+when no purpose was provided. A purpose explains the author's intent; it is not
+permission evidence and must never become markup.
+
 With **Force enable in this space**, Grid leases the reviewed module and its
 dependencies only while that space requires them. Leaving, disabling/removing
 the component, switching the option off, a failed/cancelled join, safe mode, or
@@ -520,6 +549,25 @@ must confirm against the current claim and may not loop it back on. **Kick
 visitors who decline** performs review before the source layer, entities,
 camera, or composition are replaced, so refusal preserves the prior space.
 This is client-side join/activation policy, not server module attestation.
+
+### Player Stats external module
+
+`ext.player-stats` is a bundled optional renderer module, not a core module or
+server add-on. Its active-layer owner/admin is authoritative for definitions,
+values, and shared settings. Ordinary visitors are read-only and receive only
+their own row plus mutually authorized party-visible rows; never answer with an
+unfiltered owner snapshot. Cross-peer queries and edits use targeted signed
+messages, one-use challenges, expected revisions, bounded payloads, and current
+layer/role/party checks. The owner must be active for service, and automatic
+panel opening stays off by default and waits for an authenticated owner reply.
+
+Owner state lives under `layer:<id>` in the module's profile-local
+`grid.storage` namespace. It is not part of world saves/exports, layer backups,
+prefabs, entity/component replication, or a durable server transaction. Reload,
+disable, unload, and reinstall retain that data; only explicit **Clear related
+data** resets the namespace. Dispose network listeners, pending work, timers,
+commands, and windows through the normal module lifecycle, and resolve core
+dependencies live after reload. See `public/modules/player-stats/README.md`.
 
 ## WebXR Frame and Edit Ownership
 
@@ -744,6 +792,25 @@ tokens, owner-scoped cleanup, bounded cloneable inputs/results and diagnostics,
 and cancellation for asynchronous navigation builds. Pair registrations with
 their matching remove/owner-unregister calls through `ctx.use()`; never retain
 live Three.js, DOM, or service internals in persisted records.
+
+### Ground, colliders, and space movement policy
+
+The configured Grid floor is one normalized finite footprint shared by its
+rendered geometry, shadow receiver, Walk-mode fallback ground, and the physics
+system's implicit ground body. Outside those bounds there is no implicit `y=0`
+floor. Grid appearance changes must update every consumer through the scene
+floor API/event; do not recreate a separate infinite floor. Loading a saved
+pose below the floor preserves it rather than silently clamping it. Rotated box
+Collider components retain the object's world rotation for both Walk support
+and shared physics; do not reduce them to axis-aligned bounds.
+
+Voluntary movement checks always resolve the active source layer, ignore Space
+Map overlays, exempt the active layer's owner/admin, and treat **Allow general
+teleportation** and **Allow teleporting to spawn** independently. **Go to Layer
+Spawn** uses `(0, 0, 0)` when no spawn point is authored. Space Users fall
+recovery applies only to the active layer while in Walk mode, never Flatland;
+it deliberately uses the spawn/origin recovery position even when voluntary
+teleportation is restricted, so a user cannot be stranded below the world.
 
 ### Procedural environments and surfaces
 
@@ -1039,7 +1106,11 @@ polling, pending confirmations, and async device work cannot outlive it. Saved
 `sound` and `widgets` tab IDs map to `hardware` and `ui:general`. Permissions uses
 `electron/system-permissions.js` for bounded status and fixed macOS Settings
 IDs; it accepts no arbitrary URL/pane and never treats an unknown status as a
-grant. Local Network and folder permission status require manual OS inspection.
+grant. Folder permission status and the operating system's Local Network
+permission truth still require manual OS inspection. Nearby Peers separately
+reports bounded runtime discovery diagnostics and may offer the fixed macOS
+Local Network Settings destination; do not present those transport observations
+as a definitive OS permission grant.
 
 ### Shared browser boundary
 
@@ -1566,6 +1637,16 @@ the discovery prune loop deterministically redial the one designated side (with
 the bounded reverse-direction fallback for one-way inbound blocking).
 Renderer-side recent-connection persistence remains debounced.
 
+LAN discovery diagnostics are bounded to `disabled`, `access-failed`, `error`,
+`searching`, `connected`, and `no-peers`; after 15 seconds without a connection,
+`searching` becomes `no-peers`. Expose counts only, never peer addresses or
+identities. A failed explicit UDP discovery bind can be followed by an implicit
+ephemeral send bind, but that send capability must not clear the original
+receive/discovery error. On macOS, access failures, errors, and a persistent
+no-peer result may offer **Open Local Network Settings** with guidance to toggle
+Grid Zero and reopen it. Direct/manual connections remain usable independently
+of whether broadcast discovery found anyone.
+
 Layer discovery belongs to `SpaceManager`'s targeted, owner-signed catalogs.
 Filter every response for the requesting identity's visit permission before
 including layer IDs/names. Require a verified signer matching both the live
@@ -1610,6 +1691,14 @@ permission profile with networking disabled; unsupported enforcement fails
 closed. Repository threads require `GRID_AI_DEV_REPO` plus fresh signed consent.
 Reload/uninstall preserves private workspace and threads; explicit **Clear
 related data** resets only the active profile's AI Dev state.
+
+On native Windows, inject only the process-local `grid_ai_dev_restricted`
+profile, preserve the minimal `LOCALAPPDATA` child environment required by MXC,
+and prefer `features.prefer_mxc=true`. Never add effective `:root` read access,
+edit repository instructions to grant it, or disable the sandbox when the
+legacy elevated Windows sandbox reports that requirement. Use a current Codex
+CLI with compatible MXC policy support, or run both Grid and Codex in WSL/Linux;
+the failure occurs before repository `AGENTS.md` can safely remediate it.
 
 Delegation is a separate opt-in through `DelegationBridge.js` and the stdio MCP
 companion. It uses an ephemeral loopback port, rejects browser Origins, and
@@ -1934,6 +2023,10 @@ Bindings are user-rebindable; register actions through `core.input` rather than 
   strafing/backing preserves it.
   Keyboard yaw and pitch both turn at `rotateSpeed`, are clamped to the same
   pole as mouse look, and are suppressed in Flatland along with mouse look.
+- An unclaimed desktop double-click toggles free look. Entity interactions,
+  files, and media may mark the gesture handled first; Flatland keeps the
+  pointer available, and an active touch layout toggles drive/interact mode
+  instead of requesting pointer lock.
 - Escape: profile menu/cancel active interaction; profile switch, create, lock,
   and Delete Profile are the session actions it holds. Deletion requires the
   exact case-sensitive display name plus the separate Yes action.
@@ -2048,15 +2141,16 @@ Choose tests based on the changed surface, and report what was not exercised.
 | Change | Minimum verification |
 |---|---|
 | Any renderer/module code | `npm run build`; reload the changed module twice |
-| Server/network transport | `npm run test:network` and `npm run smoke:test`; signed identify, exact-id/key-fallback routing, relayed-proof rejection, mesh heartbeat/redial, and targeted WebSocket behavior |
+| Server/network transport | `npm run test:network` and `npm run smoke:test`; signed identify, exact-id/key-fallback routing, relayed-proof rejection, mesh heartbeat/redial, targeted WebSocket behavior, bounded LAN discovery states, 15-second no-peer transition, preserved explicit-bind errors, and macOS recovery affordance |
 | Storage/reference/recovery | `npm run test:storage` and `npm run smoke:test`; passive status versus explicit revalidation, known-location then chosen-folder recovery, consumer-named local deletion, cross-profile protection, thumbnail reads that do not touch `lastAccessAt`, document/blob/partial APIs, native authority, and cancellation |
 | Self-contained server add-on | `npm run test:addons`; exact-route/trusted-origin activation, bounded waiters, failure closure, socket separation, and awaited shutdown |
-| AI Dev/delegation | `GRID_DISABLE_P2P=true node --test public/modules/ai-dev/test/*.test.mjs`, `npm run test:addons`, `npm run test:modules`, `npm run test:windows`, `npm run test:objects`, `npm run test:spaces`, `npm run smoke:test`, and `npm run build`; two-profile privacy, per-thread model/reasoning/Fast persistence and rollback, provider-owned bounded sub-agent trees, shared world-action budgets, descendant stop/delete/approval cancellation, actual native/Grid approval routing, exact-window inspection, cancellation/revocation, reload dependencies, observe/edit/undo/save/capture; for core-image tools add core-image checks, session opt-in, abort-capability refusal, and reconnect/running-image confirmation |
+| AI Dev/delegation | `GRID_DISABLE_P2P=true node --test public/modules/ai-dev/test/*.test.mjs`, `npm run test:addons`, `npm run test:modules`, `npm run test:windows`, `npm run test:objects`, `npm run test:spaces`, `npm run smoke:test`, and `npm run build`; two-profile privacy, per-thread model/reasoning/Fast persistence and rollback, provider-owned bounded sub-agent trees, shared world-action budgets, descendant stop/delete/approval cancellation, actual native/Grid approval routing, exact-window inspection, cancellation/revocation, reload dependencies, observe/edit/undo/save/capture, and Windows MXC preference/minimal environment/root-read refusal; for core-image tools add core-image checks, session opt-in, abort-capability refusal, and reconnect/running-image confirmation |
+| Player Stats external module | `npm run test:player-stats`, plus an actual two-profile pass for UI-sensitive changes; owner/admin edits, visitor read-only behavior, self/party filtering, signed challenge/revision rejection, authenticated auto-open, layer switching, profile-local persistence, reload/disable/unload cleanup, and explicit data reset |
 | Standalone/static-host storage | `npm run test:standalone`; document/blob/partial parity against the server shapes, profile vault round-trip on the local transport, standalone preference/probe decisions, and the server-only surfaces standing down |
 | Public peer connections | `npm run test:public-peers`, plus `npm run test:network` and `npm run test:remote` for the LAN/origin regressions; verify endpoint parsing and DNS rebinding rejection, the claim lifecycle (claim, refresh, transfer, revoke, rotate, destructive recovery), a forged `x-grid-p2p` header and a replayed transcript both failing admission, the public listener 404ing every renderer/storage/admin route, invite single-use and expiry, and an ownership change hard-stopping instead of connecting |
 | Remote access/origin guards | `npm run test:remote`; confirm a LAN client is still refused the bundle, storage API, CA download, and WebSocket upgrade — including one forging an allowlisted `Host` — with Mobile access off; with it on, verify a trusted direct TLS handshake, HTTPS storage, `wss://`, stable CA across restart, and that a remote client still cannot write `/api/app-settings` |
 | Touch/input | `npm run test:input`; keyboard, touch, gamepad mapping/disconnect/reload, bounded owner adapters, and preserved browser zoom with 16px iOS editable controls; on a coarse viewport drive joystick/look/altitude, long-press both context menus, enter interact mode, drag/box-select, and swap modes mid-drag |
-| Module lifecycle/registry | `npm run test:modules` and `npm run test:live-movement`; preserve the replacement/rollback update slot before callbacks; reload self plus `core.network`, `core.ui`, `core.scene`, `core.entities`; unload and disable/enable; verify bounded anonymous commit-pinned Module Hub discovery and exact reviewed-source integrity; distinguish pending `module:source-scan` from the last executed scan |
+| Module lifecycle/registry | `npm run test:modules` and `npm run test:live-movement`; preserve the replacement/rollback update slot before callbacks; reload self plus `core.network`, `core.ui`, `core.scene`, `core.entities`; unload and disable/enable; verify bounded anonymous commit-pinned Module Hub discovery, recorded-channel update checks, exact reviewed-source integrity, changed-install rejection, live rollback, paused/stopped/boot-disabled behavior, staged manifest constraints, and separation from server add-on/core/application updates; distinguish pending `module:source-scan` from the last executed scan |
 | Core images | `npm run test:core-images`, `npm run test:modules`, `npm run test:update`, `npm run build:core-image`, and `npm run build`; real served entry/chunks/workers, install versus activation, full-startup confirmation, import/init/process-exit rollback, host-only unsigned Developer Mode, token/redirect policy, deletion guards and older-backend capability detection |
 | Core renderer reload | Core-image checks plus `npm run test:windows`, `npm run test:browser`, and `npm run test:profiles`; retain desktop geometry/order/scroll and ordinary tabs, skip placed/incognito/sign-in records, reuse boot-opened windows once, consume presentation and full-profile credentials once at their separate boundaries, enforce exact window/address/profile/expiry/safe-boot gates, reject XR and cancelled reload, retain rollback; verify in Electron that its native window stays alive |
 | Legacy migrations | `npm run test:legacy`; re-detect before each write, sequential bulk results and report-only retention, manual model up-axis review, foreign identity isolation, and refusal while `legacyFiles` is pending |
@@ -2064,6 +2158,7 @@ Choose tests based on the changed surface, and report what was not exercised.
 | Packaged release updates | `npm run test:update`; support detection must name why a build cannot self-replace, packaged feed metadata comes from `app-update.yml`, every private check rebuilds the provider with the current token, downloads stay explicit, and unsigned/missing-feed errors surface with a hint |
 | Alpha feedback widget/service | `npm run test:feedback`, `npm run test:widgets`, and `npm run build`; confirm the launcher opens the hosted access URL through `core.browser`, drag does not open it, hide/restore works, direct-call local compatibility routes stay guarded, and routine QA creates no real issue |
 | Entity/world interaction | `npm run test:objects`, `npm run test:spaces`, `npm run test:live-movement`, `node --test test/group-transform.test.mjs`, and focused entity tests; filtered/cursored inspection, presentation validation/undo, framing restrictions, cancelled graph rollback, interior selection dragging, shared-center multi-transform without reparenting, cross-parent before/after hierarchy insertion and failure rollback, spawn/persist/reload/select/transform/delete/restore, bounded drawing and one-transaction erase, hidden-root raycast exclusion, transient permission-checked transform previews that stay out of snapshots/revisions/undo until final commit, live Properties preview without overwriting active input, one commit/undo, unavailable-provider same-ID round-trip |
+| Ground, colliders, and space movement | `npm run test:components`, `npm run test:physics`, `npm run test:spaces`, `npm run test:objects`, and `node --test test/scene-environment.test.mjs`; shared finite render/Walk/physics floor bounds, no outside fallback floor, below-floor reload preservation, rotated collider parity, active-layer owner/admin teleport policy, independent spawn/general restrictions, origin fallback, Walk-only fall recovery, and handled/Flatland/touch double-click behavior |
 | Managed window/confirmation | `npm run test:windows`; desktop/placed drag/resize/scroll/maximize including flush frames/exterior grips/guest clearance, privacy/replicated resizing, retract/persistence/owner unload/UI reload; confirmation must await, abort with lifecycle, fail closed, and recheck changed targets after approval |
 | Settings | `npm run test:inventory` and `npm run test:build-mac`; six-tab navigation and saved-ID compatibility, System/Data routing, section survival on UI reload, pane/key-capture teardown, fixed-id OS permission bridge and unknown-status fallback |
 | Console diagnostics | `npm run test:console`, `npm run test:windows`, `npm run test:voice`, and `npm run test:storage`; read-only bounded output, unavailable metrics, live dependency lookup, owner unload and console reload |
@@ -2075,7 +2170,7 @@ Choose tests based on the changed surface, and report what was not exercised.
 | Semantic icons | `npm run generate:icons` then `npm run test:icons`; manifest groups, generated asset parity, accessible SVG, and unknown-token text fallback |
 | Files/models/media | `npm run test:files`, `npm run test:components`, `npm run test:storage`, and `npm run test:avatars`; fresh/persisted/remote bytes, background-layer custody, passive/lazy previews, self-contained VRM validation and own/remote budgets, fallback/missing-byte retry/lease cleanup, authorized avatar sharing and disc fallback, Gaussian-splat formats, independent leases, depth order, iOS LOD, Safari shader compilation, and cleanup |
 | Components/creator runtime/VFX | `npm run test:components`; transaction rollback, Worker/grant/quota/cancellation boundaries, replicated disable checkpoint invalidation, private required structural CPU versus ordinary shared/GPU/event/queue budgets, constructor-time sleeping GIF schedule/wake, inert accessible property rows, edit, persist/reload, duplicate, sync, and cleanup |
-| Space-required modules/avatar policy | `npm run test:components`, `npm run test:spaces`, `npm run test:modules`, and `npm run test:avatars`; exact reviewed source/hash, dependency ordering, temporary versus personal enable state, disable confirmation, cancelled/declined pre-join rollback, safe-mode cleanup, active-layer forced discs, live role/user exemptions without authority changes, and selected-avatar restoration |
+| Space-required modules/avatar policy | `npm run test:components`, `npm run test:spaces`, `npm run test:modules`, and `npm run test:avatars`; untrusted plain-text purpose beside exact reviewed source/hash/scan, dependency ordering, temporary versus personal enable state, disable confirmation, cancelled/declined pre-join rollback, safe-mode cleanup, active-layer forced discs, live role/user exemptions without authority changes, and selected-avatar restoration |
 | Procedural sky/materials | `npm run test:components`, `npm run test:replication`, `node --test test/scene-environment.test.mjs`, and `npm run build`; skybox precedence, GPU/XR state restoration, texture cleanup, clock join/reconnect, cloud optical-depth/evolution CPU/GPU parity, moon/eclipse/horizon continuity, uniform-only material edits and gradient/seam filtering; visually check day/night, clouds, shadows and material scale/orientation in the target build |
 | Runtime replication | `npm run test:replication`; two profiles, reconnect/late join, authority transfer, rejection and budget diagnostics |
 | Prefabs | `npm run test:prefabs`; detached/linked/nested/variant placement, explicit references, limits, atomic rollback/reconciliation, undo, legacy projection, and recursive asset retention |
