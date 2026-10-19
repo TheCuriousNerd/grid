@@ -288,6 +288,7 @@ export default {
         this.api.getEntityLayerId = this.api.getEntityLayerId.bind(this);
         this.api.moveEntitiesToLayer = this.api.moveEntitiesToLayer.bind(this);
         this.api.moveEntityToLayer = this.api.moveEntityToLayer.bind(this);
+        this.api.removeOwnedEntitiesByTag = this.api.removeOwnedEntitiesByTag.bind(this);
         this.api.getLayerContext = this.api.getLayerContext.bind(this);
         this.api.getRemoteWireEntityId = this.api.getRemoteWireEntityId.bind(this);
         this.api.getAvatarPermissionLevel = this.api.getAvatarPermissionLevel.bind(this);
@@ -457,6 +458,12 @@ export default {
 
         moveEntityToLayer(entityId, targetLayerId) {
             return this.manager.moveEntityToLayer(entityId, targetLayerId);
+        },
+
+        // Lifecycle cleanup across loaded worlds and unloaded personal layers.
+        // Requires an exact boolean data tag and the current profile's key.
+        removeOwnedEntitiesByTag(tag, ownerPublicKey) {
+            return this.manager.removeOwnedEntitiesByTag(tag, ownerPublicKey);
         },
 
         getLayerContext(layerId) {

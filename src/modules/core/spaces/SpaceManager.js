@@ -1172,6 +1172,62 @@ export class SpaceManager {
         return this.moveEntitiesToLayer([entityId], targetLayerId);
     }
 
+    // Module teardown is broader than an active-world edit: module-owned
+    // objects may have been parked in unloaded personal layers. Only the
+    // current profile's explicitly tagged objects are eligible. Named saves
+    // remain user-authored archives and are deliberately not rewritten.
+    removeOwnedEntitiesByTag(tag, ownerPublicKey) {
+        const owner = this.grid.modules.get('core.users')?.api?.getCurrentUser?.()?.publicKey;
+        if (!owner || ownerPublicKey !== owner || typeof tag !== 'string'
+            || !/^[a-zA-Z][a-zA-Z0-9_:-]{0,119}$/.test(tag)) return 0;
+        const matches = entity => entity?.data?.owner === owner
+            && Object.hasOwn(entity.data, tag) && entity.data[tag] === true;
+        const entities = this.grid.modules.get('core.entities')?.api;
+        const layers = new Set([
+            ...this.layerEntities.keys(),
+            ...Object.keys(this.persistedState?.layers || {}).map(Number),
+            PLAZA_LAYER
+        ]);
+        let removed = 0;
+        for (const layerId of layers) {
+            if (!Number.isSafeInteger(layerId)) continue;
+            const loaded = this.layerEntities.get(layerId);
+            const records = loaded
+                ? [...loaded].map(id => entities?.get?.(id))
+                : layerId === PLAZA_LAYER ? this.plazaState.entities
+                    : layerId >= 0 ? this._getPersistedLayerSnapshot(layerId)?.entities : [];
+            const targets = (records || []).filter(matches);
+            if (!targets.length) continue;
+            const context = this.getLayerContext(layerId);
+            for (const entity of targets) {
+                if (loaded) {
+                    this._syncSuspendDepth++;
+                    try {
+                        entities.remove(entity.id);
+                        // Entity removal normally emits this synchronously.
+                        // Keep membership correct even for an inert provider.
+                        if (loaded.has(entity.id)) this._onEntityRemoved({ id: entity.id });
+                    } finally {
+                        this._syncSuspendDepth--;
+                    }
+                } else if (layerId >= 0) {
+                    this._applyDeltaCold({ action: 'remove', entityId: entity.id }, layerId);
+                }
+                if (context?.type === 'visiting') {
+                    this._sendEntityRequest('remove', { entityId: entity.id }, context);
+                } else {
+                    this._broadcastEntityDelta('remove', { entityId: entity.id }, layerId === PLAZA_LAYER
+                        ? { context: 'plaza' }
+                        : { context: 'layer', ownerPublicKey: owner, layerId });
+                }
+                removed++;
+            }
+            if (loaded && layerId >= 0) this._stagePersistedLayerSnapshot(layerId);
+        }
+        if (removed) this._schedulePersist();
+        return removed;
+    }
+
     _cloneComponentRecords(value, fallback = []) {
         if (!Array.isArray(value)) return fallback;
         try {

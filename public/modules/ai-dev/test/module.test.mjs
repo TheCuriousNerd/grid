@@ -1736,7 +1736,7 @@ test('AI Dev space tools fail closed after the active Grid profile changes', asy
     );
 });
 
-test('AI Dev removes its embodiment on space leave', async () => {
+test('AI Dev leaves its embodiment in the space for persistence and other visitors', async () => {
     const instance = Object.assign({}, aiDev, { embodimentId: 'agent-1' });
     const removed = [];
     instance.grid = {
@@ -1763,8 +1763,9 @@ test('AI Dev removes its embodiment on space leave', async () => {
 
     await instance.onSpaceLeave();
 
-    assert.deepEqual(removed, ['agent-1']);
+    assert.deepEqual(removed, []);
     assert.equal(instance.embodimentId, null);
+    assert.equal(instance.embodimentSpaceChanging, true);
 });
 
 test('AI Dev upgrades an existing embodiment once and persists its component pair', async () => {
