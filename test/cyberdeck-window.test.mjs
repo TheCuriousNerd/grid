@@ -1,3 +1,5 @@
+import { createAvatarLimitSettings } from '../src/modules/core/ui/AvatarLimitSettings.js';
+import { AVATAR_QUALITY_PRESETS, AVATAR_LIMITS_SETTING } from '../shared/avatar-limits.js';
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import * as THREE from 'three';
@@ -46,6 +48,7 @@ import { MainMenu } from '../src/modules/core/ui/MainMenu.js';
 import { createPermissionsPane } from '../src/modules/core/ui/PermissionsSettings.js';
 import {
     createGeneralPane,
+    createGraphicsPane,
     createKeybindSection,
     createKeybindsPane,
     createModuleSettingsPane,
@@ -678,6 +681,12 @@ class FakeClassList {
 
     contains(name) {
         return this._classes().includes(name);
+    }
+
+    toggle(name, force) {
+        const enabled = force ?? !this.contains(name);
+        if (enabled) this.add(name); else this.remove(name);
+        return enabled;
     }
 }
 
@@ -4901,9 +4910,13 @@ test('Cyberdeck Settings persists custom shader consent and flat image/PDF place
     const pane = createGeneralPane(harness.grid);
     await pane._ready;
 
-    const inputs = pane.querySelectorAll('input');
+    harness.grid.ctx = { setTimeout: () => 0 };
+    const graphics = createGraphicsPane(harness.grid);
+    t.after(() => graphics._dispose());
+    await graphics._ready;
+    const inputs = [...pane.querySelectorAll('input'), ...graphics.querySelectorAll('input')];
     const toggles = inputs.filter((input) => input.type === 'checkbox');
-    const settingText = pane.querySelectorAll('div').map((element) => element.textContent);
+    const settingText = [...pane.querySelectorAll('div'), ...graphics.querySelectorAll('div')].map((element) => element.textContent);
     const toggleFor = (key) => toggles.find((input) => input.dataset.settingKey === key);
     assert.equal(inputs.filter((input) => input.type === 'color').length, 0);
     assert.ok(settingText.includes('First-person targeting reticle'));
@@ -4950,14 +4963,16 @@ test('Cyberdeck Settings persists custom shader consent and flat image/PDF place
     ]);
 });
 
-test('Cyberdeck General persists renderer and shadow quality independently', async (t) => {
+test('Cyberdeck Graphics persists renderer and shadow quality independently', async (t) => {
     const harness = settingsHarness(t, {
         settings: {
             [RENDER_QUALITY_SETTING]: 'balanced',
             [SHADOW_QUALITY_SETTING]: 'low'
         }
     });
-    const pane = createGeneralPane(harness.grid);
+    harness.grid.ctx = { setTimeout: () => 0 };
+    const pane = createGraphicsPane(harness.grid);
+    t.after(() => pane._dispose());
     await pane._ready;
 
     const selects = pane.querySelectorAll('select');
@@ -5653,7 +5668,7 @@ test('Cyberdeck Settings sub-tabs report the selection so a placed deck can rest
     });
     const tabs = view.querySelectorAll('.cyb-subtab');
     assert.deepEqual(tabs.map((tab) => tab.textContent),
-        ['General', 'Keybinds', 'Hardware', 'Permissions', 'UI', 'Module Settings']);
+        ['General', 'Keybinds', 'Hardware', 'Permissions', 'UI', 'Module Settings', 'Graphics']);
     assert.deepEqual(seen, ['general'], 'the default selection is reported once');
     assert.equal(tabs[0].getAttribute('aria-selected'), 'true');
 
@@ -7517,4 +7532,52 @@ test('Core runtime retains a server refusal without removing the image row', asy
     await supported.settle();
     assert.ok(supported.pane.querySelectorAll('div').some((element) => /Could not delete core image: Image is now needed for rollback/.test(element.textContent)));
     assert.equal(supported.pane.querySelectorAll('.cyb-core-image-row').length, 3);
+});
+
+
+test('avatar presets apply independently to both scopes, preserve custom values, and report write failures', async (t) => {
+    const custom = { ...AVATAR_QUALITY_PRESETS.medium, bytes: 27 * 1024 * 1024 };
+    const harness = settingsHarness(t, { settings: {
+        [AVATAR_LIMITS_SETTING]: { own: custom, remote: AVATAR_QUALITY_PRESETS.low }
+    } });
+    const pane = createAvatarLimitSettings(harness.grid);
+    await pane._ready;
+    const buttons = pane.querySelectorAll('button');
+    const preset = (scope, quality) => buttons.find(button =>
+        button.getAttribute('aria-label') === `${scope}: ${quality}`);
+    assert.equal(buttons.filter(button => ['Low', 'Medium', 'High'].includes(button.textContent)).length, 6);
+    assert.equal(preset('Your avatar', 'Medium').getAttribute('aria-pressed'), 'false', 'custom budget is retained');
+    assert.equal(preset('Other people’s avatars', 'Low').getAttribute('aria-pressed'), 'true');
+    preset('Other people’s avatars', 'Medium').dispatch('click');
+    await flush();
+    assert.deepEqual(harness.writes.at(-1).value, { own: custom, remote: AVATAR_QUALITY_PRESETS.medium });
+    assert.equal(preset('Other people’s avatars', 'Medium').getAttribute('aria-pressed'), 'true');
+    preset('Your avatar', 'High').dispatch('click');
+    await flush();
+    assert.deepEqual(harness.writes.at(-1).value, { own: AVATAR_QUALITY_PRESETS.high, remote: AVATAR_QUALITY_PRESETS.medium });
+    assert.equal(harness.events.at(-1).event, 'settings:changed');
+    const storage = harness.grid.modules.get('core.storage').api;
+    storage.setUserSetting = async () => false;
+    preset('Other people’s avatars', 'Low').dispatch('click');
+    await flush();
+    assert.equal(preset('Other people’s avatars', 'Medium').getAttribute('aria-pressed'), 'true', 'failed save retains current selection');
+    assert.equal(pane.querySelectorAll('p').at(-1).textContent, 'Avatar limits could not be saved');
+    pane._dispose();
+    assert.ok(buttons.every(button => button.disabled), 'disposed controls cannot write settings');
+});
+
+
+test('saved Data Previews Cyberdecks reopen under Settings Graphics', (t) => {
+    const { grid } = settingsHarness(t);
+    const deck = Object.create(CyberdeckWindow.prototype);
+    deck.grid = grid;
+    deck._render = root => { deck._syncParams(root); };
+    deck._resolveUser = () => ({ isSelf: true });
+    const params = { user: 'me', tab: 'data', dataTab: 'previews' };
+    const { content } = deck._buildOptions(params);
+    assert.equal(content._cyb.tab, 'settings');
+    assert.equal(content._cyb.settingsTab, 'graphics');
+    assert.equal(params.tab, 'settings');
+    assert.equal(params.settingsTab, 'graphics');
+    assert.equal(params.dataTab, 'overview');
 });

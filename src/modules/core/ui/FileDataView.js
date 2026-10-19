@@ -1,4 +1,3 @@
-import { createAvatarLimitSettings } from './AvatarLimitSettings.js';
 import { DEFAULT_FILE_DATA_POLICY } from '../files/FileManager.js';
 import { enableTabStripWheelScroll } from './TabStripScroll.js';
 import { createSystemSectionPane, ensureSettingsStyles } from './SettingsView.js';
@@ -264,7 +263,8 @@ function mibValue(bytes) {
     return String(Math.round((bytes / MIB) * 100) / 100);
 }
 
-function createPreviewSettingsPane(grid, notify) {
+export function createGraphicsResourcePane(grid, notify) {
+    ensureFileDataStyles();
     const pane = document.createElement('div');
     pane.className = 'file-data-manager-pane';
     pane._grid = grid;
@@ -355,10 +355,9 @@ function createPreviewSettingsPane(grid, notify) {
             status.classList.remove('error');
         });
     actions.append(save, restore);
-    const avatars = createAvatarLimitSettings(grid);
-    pane.append(models, images, actions, status, avatars);
+    pane.append(models, images, actions, status);
     const dispose = pane._dispose;
-    pane._dispose = () => { dispose?.(); avatars._dispose?.(); };
+    pane._dispose = () => { dispose?.(); pane._disposeFileDataView?.(); };
 
     for (const input of inputs) {
         for (const event of ['input', 'change']) {
@@ -1386,7 +1385,6 @@ export function createDataManagerView(grid, {
     const dataSections = (registry?.listSections?.() || []).filter((section) => section.data);
     const tabs = [
         { id: 'overview', label: 'Overview' },
-        { id: 'previews', label: 'Previews' },
         { id: 'storage-rules', label: 'Storage Rules' },
         ...dataSections.map((section) => ({ id: section.id, label: section.label, section }))
     ];
@@ -1414,8 +1412,6 @@ export function createDataManagerView(grid, {
         const selected = tabs.find((tab) => tab.id === current);
         if (selected?.section) {
             activePane = createSystemSectionPane(grid, selected.section, { notify });
-        } else if (current === 'previews') {
-            activePane = createPreviewSettingsPane(grid, notify);
         } else if (current === 'storage-rules') {
             activePane = createStorageRulesPane(grid, notify);
         } else {

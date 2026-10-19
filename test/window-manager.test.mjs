@@ -18,6 +18,7 @@ import {
 } from '../src/modules/core/inventory/LocalFileProperties.js';
 import {
     createDataManagerView,
+    createGraphicsResourcePane,
     createFileDataView
 } from '../src/modules/core/ui/FileDataView.js';
 import { PrefabPane } from '../src/modules/core/inventory/ObjectTemplatePane.js';
@@ -3779,7 +3780,7 @@ test('local file lookups distrust a stale Inventory pane before reporting a file
         'a pane that has the row still answers without the catalog');
 });
 
-test('Previews settings edit every preview budget and save them in one policy write', async (t) => {
+test('Graphics settings edit every preview budget and save them in one policy write', async (t) => {
     const { document, grid } = createHarness(t);
     grid.ctx = { setTimeout: () => 0 };
     let policy = {
@@ -3801,7 +3802,7 @@ test('Previews settings edit every preview budget and save them in one policy wr
         }
     } : null;
 
-    const view = createDataManagerView(grid, { initialTab: 'previews' });
+    const view = createGraphicsResourcePane(grid);
     document.body.appendChild(view);
     await new Promise((resolve) => setImmediate(resolve));
 
@@ -3812,10 +3813,8 @@ test('Previews settings edit every preview budget and save them in one policy wr
     };
     collect(view);
     const [modelLimit, modelVertices, imageLimit, imageDimension, animatedDimension] = inputs;
-    assert.equal(inputs.length, 15, 'models, images, own avatars and peer avatars carry separate budgets');
-    assert.deepEqual(inputs.slice(5, 10).map(input => input.value), ['512', '32000000', '8192', '256', '4']);
-    assert.deepEqual(inputs.slice(10).map(input => input.value), ['32', '2000000', '4096', '64', '1']);
-    assert.deepEqual(inputs.slice(0, 5).map((input) => input.value),
+    assert.equal(inputs.length, 5, 'model and image budgets remain separate from avatar presets');
+    assert.deepEqual(inputs.map((input) => input.value),
         ['50', '2000000', '128', '2048', '1024'],
         'the saved policy is shown in MiB, vertices, and pixels');
     assert.equal(modelLimit.max, '5120', 'model previews go up to 5 GiB, still entered in MiB');
@@ -3854,11 +3853,11 @@ test('Previews settings edit every preview budget and save them in one policy wr
     assert.equal(saved[1].animatedImagePreviewMaxDimension, 64);
 
     buttons.find((button) => button.textContent === 'Restore defaults').dispatch('click');
-    assert.deepEqual(inputs.slice(0, 5).map((input) => input.value),
+    assert.deepEqual(inputs.map((input) => input.value),
         ['50', '2000000', '128', '2048', '1024']);
     assert.equal(saved.length, 2, 'restoring defaults fills the fields without writing them');
 
-    view._disposeFileDataView?.();
+    view._dispose?.();
 });
 
 test('Cyberdeck Data omits Space Files and restores its legacy tab to Overview', (t) => {
@@ -3872,7 +3871,7 @@ test('Cyberdeck Data omits Space Files and restores its legacy tab to Overview',
     document.body.appendChild(view);
 
     const labels = view.children[0].children.map((button) => button.textContent);
-    assert.deepEqual(labels, ['Overview', 'Previews', 'Storage Rules']);
+    assert.deepEqual(labels, ['Overview', 'Storage Rules']);
     assert.equal(selected, 'overview');
     assert.equal(view.textContent.includes('Space Files'), false);
     view._disposeFileDataView?.();
@@ -3911,8 +3910,8 @@ test('Cyberdeck Data renders registered data sections as subtabs', (t) => {
         'opening Data first installs the shared settings-section styles');
     const tabs = view.children[0].children;
     assert.deepEqual(tabs.map((tab) => tab.textContent),
-        ['Overview', 'Previews', 'Storage Rules', 'Legacy Data']);
-    assert.equal(tabs[3].getAttribute('aria-selected'), 'true');
+        ['Overview', 'Storage Rules', 'Legacy Data']);
+    assert.equal(tabs[2].getAttribute('aria-selected'), 'true');
     assert.equal(view.querySelector('.cyb-settings-module-body').textContent, 'legacy controls');
     assert.deepEqual(selected, [legacySection.id]);
 

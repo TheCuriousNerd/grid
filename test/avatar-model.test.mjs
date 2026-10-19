@@ -126,7 +126,7 @@ test('texture budgets accept detailed avatars with headroom and reject count, di
     }
     await validateAvatarBlob(await textured(35, 1024, 1280)); // comparable to Aster decoded footprint
     await validateAvatarBlob(await textured(64, 1024, 1024)); // upper boundary
-    await assert.rejects(validateAvatarBlob(await textured(65, 8, 8)), /textures budget/);
+    await assert.rejects(validateAvatarBlob(await textured(129, 8, 8)), /textures budget/);
     await assert.rejects(validateAvatarBlob(await textured(17, 2048, 2048)), /texture budget/);
     await assert.rejects(validateAvatarBlob(await textured(1, 8192, 8)), /texture budget/);
 });
@@ -354,7 +354,7 @@ test('VRM selection hides only disc visuals and retains speaking/gaze through ap
 test('larger own-avatar limits accept complex rigs while peer defaults reject them', async () => {
     const { AVATAR_LIMIT_DEFAULTS, normalizeAvatarLimits } = await import('../shared/avatar-limits.js');
     const blob = await mutateBlob(doc => {
-        while (doc.nodes.length < 700) doc.nodes.push({ name: 'extra' });
+        while (doc.nodes.length < 1200) doc.nodes.push({ name: 'extra' });
         doc.accessors[0].count = 3_000_000;
     });
     await assert.rejects(validateAvatarBlob(blob), /nodes budget/);
@@ -748,4 +748,18 @@ test('forcing identity discs during a primary retry releases fallback and reject
     const reads = state.reads.length;
     avatar.onUpdate(30);
     assert.equal(state.reads.length, reads, 'forced-disc policy stops primary retries');
+});
+
+
+test('Medium peer defaults admit standard morph-heavy VRoid rigs while Low rejects them', async () => {
+    const { AVATAR_QUALITY_PRESETS, AVATAR_LIMIT_DEFAULTS, avatarQualityPreset } = await import('../shared/avatar-limits.js');
+    const blob = await mutateBlob(doc => {
+        const primitive = doc.meshes[0].primitives[0];
+        primitive.targets = Array.from({ length: 976 }, () => ({ POSITION: primitive.attributes.POSITION }));
+        doc.accessors[0].count = 1_373_951;
+    });
+    await validateAvatarBlob(blob);
+    await assert.rejects(validateAvatarBlob(blob, AVATAR_QUALITY_PRESETS.low), /rig budget/);
+    assert.equal(avatarQualityPreset(AVATAR_LIMIT_DEFAULTS.remote), 'medium');
+    assert.equal(avatarQualityPreset(AVATAR_LIMIT_DEFAULTS.own, true), 'high');
 });
