@@ -4497,7 +4497,7 @@ const aiDev = {
         }
 
         if (tool === 'grid_interact_entity') {
-            const interacted = await ui.interactEntity?.(entityId, 'ai-dev');
+            const interacted = await ui.interactEntity?.(entityId, 'ai-dev', { waitForCompletion: true });
             if (!interacted) throw new Error('That active Grid object has no available interaction');
             return { result: { entityId, interacted: true }, summary: 'Interacted with the Grid object' };
         }

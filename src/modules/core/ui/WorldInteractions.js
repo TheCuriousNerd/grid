@@ -1558,14 +1558,14 @@ export class WorldInteractions {
         return removed;
     }
 
-    interactEntity(entityId, source = 'module') {
+    interactEntity(entityId, source = 'module', { waitForCompletion = false } = {}) {
         if (this.history.busy) return false;
         const entity = this._getActiveEntity(entityId);
         if (!entity || !this._getInteraction(entity.id)) return false;
         const safeSource = typeof source === 'string'
             ? source.trim().slice(0, 80) || 'module'
             : 'module';
-        return this._dispatchObjectInteraction(entity.id, safeSource, { waitForCompletion: true });
+        return this._dispatchObjectInteraction(entity.id, safeSource, { waitForCompletion });
     }
 
     // --- Global shortcuts ---

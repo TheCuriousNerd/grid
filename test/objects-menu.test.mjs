@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { XRInteractionManager } from '../src/modules/core/webxr/XRInteractionManager.js';
 import * as THREE from 'three';
 
 import {
@@ -9174,8 +9175,22 @@ test('generic interaction dispatches only an existing interaction on an active e
         modules: { get: (id) => modules.get(id) || null }
     });
 
-    assert.equal(await interactions.interactEntity(entity.id, 'external-module'), true);
-    assert.deepEqual(calls, [[entity.id, 'interact', { source: 'external-module' }, { waitForCompletion: true }]]);
+    assert.equal(interactions.interactEntity(entity.id, 'external-module'), true);
+    assert.deepEqual(calls, [[entity.id, 'interact', { source: 'external-module' }]]);
+
+    const emitted = [];
+    const xr = {
+        _activeEntity: () => entity,
+        grid: { modules: {
+            get: () => ({ api: { interactEntity: (...args) =>
+                CoreUI.api.interactEntity.call({ worldInteractions: interactions }, ...args) } }),
+            emit: name => emitted.push(name)
+        } }
+    };
+    assert.equal(XRInteractionManager.prototype._activateEntity.call(xr, entity.id), true);
+    assert.equal(calls.length, 2, 'XR dispatches exactly one additional interaction');
+    assert.equal(emitted.includes('entity:dblclicked'), false, 'XR must not activate the fallback too');
+    calls.pop();
 
     activeIds.clear();
     assert.equal(interactions.interactEntity(entity.id, 'external-module'), false);
