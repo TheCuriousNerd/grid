@@ -253,8 +253,8 @@ input plus the standard color+alpha control; the last stop cannot be
 removed.
 
 **`objectRef`** is `null` or a non-empty stable object ID string (at most 128
-characters). The editor lists the entities in the active space by display
-name, type, and shortened ID; `(none)` commits `null`, and a saved ID that no
+characters). The editor offers a searchable dropdown of objects in the active
+space by display name, type, and shortened ID; `(none)` commits `null`, and a saved ID that no
 longer resolves stays selectable marked `(missing)`.
 
 **`componentRef`** is `null` or an object addressing a component:
@@ -266,8 +266,13 @@ longer resolves stays selectable marked `(missing)`.
 
 `componentId` is required and non-empty; `objectId` is optional and omitted
 when the reference targets the record's own object or space. The editor pairs
-an object dropdown (starting with "This object"/"This space") with a
-component dropdown populated from the chosen target's attached components.
+a searchable object/space dropdown (starting with "This object"/"This space")
+with a searchable component dropdown populated from that target's attachments.
+Object components can select **This space** to reference space attachments such
+as Navigation Mesh. Physics Joint body references, navigation mesh references,
+and Behavior Tree perception references show compatible component types.
+Type part of a name to filter, use the arrow keys and Enter to choose, or
+press Escape to cancel the search. Typing alone does not change a reference.
 
 **`behavior`** is `null` or a behavior type string (the empty string means
 "no behavior chosen"). The editor lists the registered built-in behaviors and
@@ -2031,9 +2036,23 @@ Trusted behavior types use `components.api.registerBehavior(definition,
   surface, including transparent/depth-write-free visuals such as particles.
   Exact per-pixel clipping of a DOM iframe against WebGL geometry would still
   require a compositor-level depth bridge or a noninteractive snapshot.
-- Cross-object targets use stable IDs but the editor currently emphasizes
-  components on `self`; richer object and space target pickers can be added
-  without changing the action record shape.
+- Cross-object action targets use searchable scene-object and compatible-component
+  pickers while retaining stable IDs in the action record. Choose **Another object…**
+  under Target object, then search by name. Component drops remain supported;
+  **Use ID** explicitly accepts a pasted ID for a target unavailable locally.
+  Incomplete object/component choices stay in the editor until a complete target
+  can be saved. Property and callable-action menus use the chosen component's
+  definition for both local and cross-object targets.
+- Visual Graph uses searchable literal object and component arguments. Object
+  queries store IDs; label queries store explicit display labels. Component
+  operations remain limited to sibling components on the graph's host, as
+  required by the creator runtime. Bound arguments retain their dynamic source.
+- Timeline / Sequencer exposes named target controls for clip bindings, camera
+  cuts, audio/model cues, clip events, and action cues in the main and nested
+  timelines. Target edits preserve keys, timing, payloads, and extension data;
+  the full source remains available under **Timeline data (JSON)**.
+- Navigation Mesh source lists add a selected object directly, without first
+  trying to save an empty required reference.
 - Plugin registration is available to trusted installed modules. Distribution,
   permission review, and any future safe script-asset host remain separate
   concerns.
