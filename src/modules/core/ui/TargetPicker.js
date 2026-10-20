@@ -15,7 +15,10 @@ export const TARGET_PICKER_STYLES = `
 
 let nextPickerId = 0;
 
-/** Search labels while committing stable IDs only after an explicit choice. */
+/**
+ * Search labels while committing stable IDs only after an explicit choice.
+ * allowCustom can be a predicate for IDs whose eligibility depends on live records.
+ */
 export function buildTargetPicker({
     value = '', options, onChange, label, placeholder = 'Search by name or paste an ID…',
     disabled = false, allowCustom = false, customLabel = 'Use ID'
@@ -63,6 +66,7 @@ export function buildTargetPicker({
     const selectedLabel = () => entries().find((entry) => entry.value === selected)?.label
         || (selected ? `${selected} (missing)` : '');
     const editable = () => !input.disabled && !disabled;
+    const canUseCustom = (next) => typeof allowCustom === 'function' ? allowCustom(next) : allowCustom;
     const restore = () => {
         input.value = selectedLabel();
         input.title = entries().find((entry) => entry.value === selected)?.title ?? selected;
@@ -77,6 +81,7 @@ export function buildTargetPicker({
     };
     const choose = (entry) => {
         if (!editable() || !entry) return;
+        if (entry.custom && !canUseCustom(entry.value)) { close(); return; }
         const changed = selected !== entry.value;
         selected = entry.value;
         close();
@@ -95,7 +100,7 @@ export function buildTargetPicker({
         const available = entries();
         matches = available.filter((entry) =>
             `${entry.label} ${entry.value}`.toLocaleLowerCase().includes(needle));
-        if (allowCustom && query.trim() && !available.some((entry) => entry.value === query.trim())) {
+        if (query.trim() && canUseCustom(query.trim()) && !available.some((entry) => entry.value === query.trim())) {
             matches.push({ value: query.trim(), label: `${customLabel}: ${query.trim()}`, custom: true });
         }
         list.replaceChildren();
