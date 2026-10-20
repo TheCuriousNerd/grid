@@ -774,6 +774,7 @@ export class AgentHost {
         }
         return {
             id: value.id,
+            providerResumePending: value.providerResumePending === true,
             messageBranches: normalizeMessageBranches(value.messageBranches),
             providerThreadId: typeof value.providerThreadId === 'string' ? value.providerThreadId.slice(0,160) : value.id,
             ...subagentFields(value),
@@ -793,6 +794,7 @@ export class AgentHost {
     _serializeThread(thread) {
         return {
             id: thread.id,
+            providerResumePending: thread.providerResumePending === true,
             providerThreadId: thread.providerThreadId || thread.id,
             messageBranches: thread.messageBranches || null,
             ...subagentFields(thread),
@@ -875,7 +877,7 @@ export class AgentHost {
             const attachmentRoot = this._ensureWorkspace(session);
             const runtimeWorkspaceRoots = [...new Set([cwd, attachmentRoot])];
             try {
-                const resumed = saved.parentThreadId || saved.archived ? { threadId: saved.id, model: saved.model } : await this.conversations.resumeSaved(saved,{
+                const resumed = saved.parentThreadId || saved.archived || saved.providerResumePending ? { threadId: saved.id, model: saved.model } : await this.conversations.resumeSaved(saved,{
                     threadId: saved.id,
                     providerThreadId: saved.providerThreadId || saved.id,
                     cwd,
@@ -887,7 +889,7 @@ export class AgentHost {
                 const events = Array.isArray(saved.events) ? saved.events : [];
                 const thread = {
                     id: saved.id,
-                    providerResumePending: saved.archived === true && !saved.parentThreadId,
+                    providerResumePending: !saved.parentThreadId && (saved.archived === true || saved.providerResumePending === true),
                     providerThreadId: saved.providerThreadId || saved.id,
                     messageBranches:saved.messageBranches || null,
                     ...subagentFields(saved),
@@ -1932,8 +1934,9 @@ export class AgentHost {
                 }, adapter);
                 Object.assign(thread, { providerThreadId: saved.providerThreadId || thread.id,
                     editedFrom: saved.editedFrom, editContextSequence: saved.editContextSequence });
-                this._persistThreadStateNow();
                 thread.providerResumePending = false;
+                try { this._persistThreadStateNow(); }
+                catch (error) { thread.providerResumePending = true; throw error; }
                 if (submission?.isCurrent?.() === false) throw new Error('The pending message was cancelled');
                 delegation?.assertActive();
             }

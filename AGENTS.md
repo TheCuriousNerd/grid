@@ -1733,7 +1733,10 @@ native/tool undo/redo; do not acquire it recursively inside a history callback.
 Read-only tools and camera framing do not acquire it. Archived roots load their
 saved transcript without resuming a provider. The next explicit send resumes or
 recreates a missing rollout from bounded saved context; failed recovery must never
-prune the persisted record.
+prune the persisted record. Persist the pending-recovery gate atomically with
+archive restoration and its successful explicit-send recovery. Tool interactions
+request completion-aware component dispatch; wait for all handlers and nested
+trigger messages, and refuse scheduled event queues without completion tracking.
 Guarded history requires exact top-entry IDs and object/space targets, current
 profile/layer and permissions; opaque native entries are never skipped. Each
 copy/visibility target and each history object/space target counts toward the

@@ -49,12 +49,10 @@ export class Conversations {
         if (!archived && thread.archived && [...session.threads].map(key=>this.host.threads.get(key)).filter(t=>t&&!t.parentThreadId&&!t.archived).length + (session.pendingThreadStarts || 0) >= 6) {
             throw new Error('Archive an active conversation first; at most 6 can be open');
         }
-        const before = fields(thread);
+        const before = { ...fields(thread), providerResumePending: thread.providerResumePending };
         Object.assign(thread,{archived,archivedAt:archived ? Date.now() : null});
-        try { this.host._persistThreadStateNow(); } catch (error) { Object.assign(thread,before); throw error; }
-        // A rollout can disappear while archived in this same host session.
-        // Arm recovery only after the restore is durable; sending stays explicit.
         if (before.archived && !archived) thread.providerResumePending = true;
+        try { this.host._persistThreadStateNow(); } catch (error) { Object.assign(thread,before); throw error; }
         this.publish(session,thread);
         return threadSummary(thread);
     }
