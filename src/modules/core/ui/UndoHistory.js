@@ -13,6 +13,7 @@ export class UndoHistory {
         this.grid = grid;
         this.undoStack = [];
         this.redoStack = [];
+        this.busy = false;
     }
 
     push(entry) {
@@ -22,11 +23,13 @@ export class UndoHistory {
     }
 
     async undo() {
+        if (this.busy) return false;
         const entry = this.undoStack.pop();
         if (!entry) {
             this._notify('Nothing to undo');
             return false;
         }
+        this.busy = true;
         try {
             await entry.undo();
         } catch (error) {
@@ -37,18 +40,20 @@ export class UndoHistory {
             this._notify(`Could not undo ${entry.label}: ${error?.message || error}`);
             console.warn(`[UndoHistory] Could not undo ${entry.label}:`, error);
             return false;
-        }
+        } finally { this.busy = false; }
         this.redoStack.push(entry);
         this._notify(`Undid ${entry.label}`);
         return true;
     }
 
     async redo() {
+        if (this.busy) return false;
         const entry = this.redoStack.pop();
         if (!entry) {
             this._notify('Nothing to redo');
             return false;
         }
+        this.busy = true;
         try {
             await entry.redo();
         } catch (error) {
@@ -56,7 +61,7 @@ export class UndoHistory {
             this._notify(`Could not redo ${entry.label}: ${error?.message || error}`);
             console.warn(`[UndoHistory] Could not redo ${entry.label}:`, error);
             return false;
-        }
+        } finally { this.busy = false; }
         this.undoStack.push(entry);
         this._notify(`Redid ${entry.label}`);
         return true;

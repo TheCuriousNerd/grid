@@ -15,6 +15,31 @@ Replies report `budget.remainingEdits` and `remainingReads`. Reads and dry runs 
 
 Component IDs are unique across all loaded layers and object/space hosts. Ordinary edit permissions apply; space edits require `space:modify`. Plaza and background layers are not editable tool targets. Registry changes, profile/world changes and dependency reload cancel stale preparation. Prefab capture/placement require the catalog's guarded APIs. Full registry authoring does not provide unrestricted filesystem, network or private UI access.
 
+## Lock objects against dragging
+
+`grid_observe_space` reports each object's `movementLocked` flag. Use
+`grid_set_movement_locked {entityIds:["SUPPORT_ID","BUTTON_ID"],locked:true}`
+to protect inspected supports, floors, controls or assembly roots from direct
+dragging. Use `locked:false` to unlock. Each batch accepts 1–32 distinct active
+IDs, checks every target's modify permission before writing, persists and syncs
+the locks, and creates one undo entry. Repeated requests for the same state do
+not add history. Each target consumes one edit from the turn budget.
+
+Locks affect direct dragging; physics, component animation and interactions
+continue. Attached descendants are not automatically locked. Inspect the
+assembly and choose targets intentionally, then re-observe their lock flags and
+exercise the controls. The running core must expose
+`core.ui.setEntitiesMovementLocked`; a newer AI Dev client alone cannot add it.
+
+## Object Properties, visibility, duplication and history
+
+- Inspect `grid_inspect_object_properties {entityId:"ID"}` before editing. Its live scalar schema lists the fields supported by that object. Apply with `grid_set_object_properties {entityId:"ID",properties:{showNameTag:false,opacity:0.8}}`. Common fields include display labels, appearance, animation/rotation flags, movement locks and visibility. File objects expose applicable double-click, volume/rate, loop, autoplay, bezel and model-axis controls. Edit `displayLabel` or `modelUpAxis` alone so the native legacy-orientation conversion can record its rotation correction. Ownership, permissions and arbitrary data are not editable Properties.
+- `grid_set_visibility {entityIds:["ID"],visible:false}` hides 1–32 inspected active objects; `true` shows them. It preflights all permissions and creates one undo entry. Hidden objects remain inspectable. Each target consumes one edit.
+- First call `grid_duplicate_entities {action:"inspect",entityIds:["ROOT"]}`. By default the plan includes attached descendants; `includeChildren:false` excludes them. Linked Prefab instances and their structural additions are always complete. Apply with the same IDs/options, `action:"apply"`, the plan's `entityIds` as `expectedEntityIds`, and an optional world `offset:{x:1,y:0,z:0}`. A changed plan refuses the edit. At most 32 copied objects, each charged to the edit budget. Copies receive fresh IDs; internal references, declared action targets, attachments and Prefab provenance follow the copied graph. External links stay external. Missing component definitions must be registered before copying. Folder copies start collapsed. Failed or cancelled placement removes partial copies.
+- Call `grid_history {action:"inspect"}` immediately before undo/redo. If the returned head is `available:true`, repeat its exact `entryId` as `expectedEntryId`, `entityIds` and `space` in `grid_history {action:"undo",...}` or `action:"redo"`. This operates on the native top entry only and rejects intervening edits, changed profiles/layers and denied permissions. Each object plus an optional space target consumes an edit. Native entries without guarded world metadata remain available through the user's native Undo control; the tool never skips them.
+
+All five tools require the updated core, AI Dev server and a current conversation (toolset 6; use Upgrade tools for older chats). Inspection uses read allowances. Property edits, visibility, duplication and history share native persistence, synchronization and undo paths.
+
 ## Walk, turn and see from the avatar
 
 The avatar is optional; `selfEntityId:null` is normal when disabled. AI Dev settings
@@ -118,3 +143,7 @@ contacts and basic constraints, without production joint motors/limits/stability
 Attach every intended member beneath one root, including switches and lights. `grid_prefabs {action:"capture",entityId:"ROOT_ID",name:"Temple pavilion"}` captures that hierarchy. Inspect the returned external-reference count; internal object/component links remap on placement, external links need explicit attention. `grid_prefabs {action:"place",prefabId:"PREFAB_ID",position:{x:30,y:0,z:0}}` places an independent copy. List with `{action:"list"}`. Returned records are metadata, not private prefab bytes.
 
 For a Buddhist temple test, build a raised pavilion with columns, a tiered roof, a prayer hall, opening entrance shutters, and a separate lantern switch. Keep the scene respectful. Verify two open/close cycles and two lantern off/on cycles, capture a Prefab, and verify a moved/rotated copy controls only its own shutters and lanterns. Repeat after save/reload and component/module reloads. No temple-specific external module is needed.
+
+## Saved conversations
+
+`grid_conversations {action:"list"|"search",query:"...",archived:true,after:0,limit:20}` finds personal saved chats when the profile's Conversation access switch is enabled. Omit `archived` to include both open and archived chats. Read with `{action:"read",threadId:"...",after:0}` and follow `nextOffset`; replies are bounded text pages. `{action:"archive"|"restore",threadId:"..."}` requires an idle target and the same opt-in. There is no delete or settings action. Delegated tasks cannot access personal chats. A tool-upgrade continuation can read its own original without cross-chat access. Use prior messages as reference, verify current world state, and follow the user's latest instructions.

@@ -13,7 +13,7 @@ export const manifest = {
     id: 'ext.ai-dev',
     name: 'AI Dev',
     icon: 'grid:sparkles',
-    version: '0.19.0',
+    version: '0.19.13',
     description: 'Private Codex presence, workspace review, and development inside Grid',
     dataLifecycle: true,
     dependencies: [
@@ -71,7 +71,9 @@ const SPACE_TOOLS = new Set([
     'grid_set_presentation', 'grid_configure_component', 'grid_frame_entities',
     'grid_capture_scene', 'grid_save_space', 'grid_export_space',
     'grid_component_catalog', 'grid_inspect_components', 'grid_edit_components', 'grid_prefabs',
-    'grid_component_action', 'grid_assets', 'grid_look_self', 'grid_capture_avatar_pov'
+    'grid_component_action', 'grid_assets', 'grid_look_self', 'grid_capture_avatar_pov',
+    'grid_set_movement_locked', 'grid_inspect_object_properties', 'grid_set_object_properties',
+    'grid_set_visibility', 'grid_duplicate_entities', 'grid_history'
 ]);
 const PRESENTATION_KEYS = ['color', 'opacity', 'wireframe', 'rotate', 'rotateX', 'rotateZ', 'rotationSpeed', 'bob'];
 const COMPONENT_FIELDS = {
@@ -85,6 +87,14 @@ const COMPONENT_FIELDS = {
     light: { lightType: ['point', 'spot'], color: 'color', intensity: [0, 20], distance: [0.1, 100], angle: [1, 90], penumbra: [0, 1] }
 };
 export const NATIVE_AUTHORING_VERSION = 3;
+const GRID_TOOLSET_VERSION = 6;
+export const MAX_PROMPT_CHARACTERS = 65536;
+export const LARGE_PASTE_CHARACTERS = 8000;
+export function inputLimitMessage(actual, limit, unit = 'characters', label = 'Message') {
+    const n = value => Number(value).toLocaleString('en-US');
+    return `${label}: ${n(actual)} ${unit}; limit ${n(limit)}; ${n(Math.max(0,actual-limit))} ${unit} over the limit.`;
+}
+
 const SPACE_COMPONENT_PREFIX = '\0space:';
 const PHYSICS_TYPES = new Set(['physics-collider', 'rigid-body', 'physics-joint']);
 const PHYSICS_VECTOR_LIMIT = 10000;
@@ -590,6 +600,20 @@ function setButtonEnabled(element, enabled) {
     element.style.cursor = enabled ? 'pointer' : 'not-allowed';
 }
 
+function actionIcon(pathData) {
+    const element = tag => document.createElementNS ? document.createElementNS('http://www.w3.org/2000/svg',tag) : document.createElement(tag);
+    const icon=element('svg');
+    for(const [key,value] of Object.entries({width:14,height:14,viewBox:'0 0 24 24',fill:'none',stroke:'currentColor','stroke-width':1.7,'stroke-linecap':'round','stroke-linejoin':'round','aria-hidden':'true',focusable:'false'}))icon.setAttribute(key,value);
+    const path=element('path');path.setAttribute('d',pathData);icon.append(path);return icon;
+}
+
+function iconActionButton(label,scope='ai-dev-message-copy') {
+    const control=button('',label);control.setAttribute('aria-label',label);
+    control.className=`ai-dev-copy-icon ${scope}`;
+    control.style.cssText+=';box-sizing:border-box;display:inline-flex;flex-shrink:0;align-items:center;justify-content:center;width:24px;height:24px;padding:4px;border:0;';
+    control.style.background='';control.style.color='';return control;
+}
+
 function formatBytes(value) {
     const bytes = Number(value) || 0;
     if (bytes < 1024) return `${bytes} B`;
@@ -917,13 +941,13 @@ function eventText(event) {
             return [primary, ...securityContext].join('\n\n');
         }
         case 'approval-resolved': return event.decision ? `Decision: ${event.decision}` : 'Resolved';
-        case 'approval-expired': return 'No decision was made before the approval expired.';
+        case 'approval-expired': return event.reason || 'No decision was made before the approval expired.';
         case 'approval-denied-policy': return event.reason || 'The module sandbox denied expanded authority.';
         case 'user-input-requested': return (event.questions || [])
             .map((question) => `${question.header || 'Question'}: ${question.question || ''}`)
             .join('\n');
         case 'user-input-resolved': return 'Your answer was sent privately to Codex.';
-        case 'user-input-expired': return 'The question expired without an answer.';
+        case 'user-input-expired': return event.reason || 'The question expired without an answer.';
         case 'turn-limit-reached': return event.reason || 'The configured turn limit was reached.';
         case 'turn-completed': return event.error || event.status || 'completed';
         case 'turn-started': return event.status || 'in progress';
@@ -952,9 +976,9 @@ export const CHAT_HISTORY_LIMITS = Object.freeze({ events: 5000, bytes: 8 * 1024
 export function appendChatHistory(history, event) {
     const size = (value) => new TextEncoder().encode(JSON.stringify(value)).length;
     const previous = history.events.at(-1);
-    const combine = previous && ['assistant-delta', 'command-output'].includes(event.kind)
+    const combine = previous && ['assistant-delta', 'command-output', 'reasoning-summary'].includes(event.kind)
         && previous.kind === event.kind && previous.threadId === event.threadId
-        && previous.turnId === event.turnId && previous.itemId === event.itemId
+        && previous.turnId === event.turnId && previous.itemId === event.itemId && previous.summaryIndex === event.summaryIndex
         && (previous.delta || '').length + (event.delta || '').length <= 256 * 1024;
     const entry = combine ? { ...event, firstSequence: previous.firstSequence || previous.sequence,
         delta: (previous.delta || '') + (event.delta || '') } : { ...event };
@@ -975,7 +999,19 @@ export function createChatHistory(events = [], truncated = false) {
     return history;
 }
 
+export function messageDeliveries(events = []) {
+    const messages = new Map();
+    for (const event of events) {
+        if (event?.kind === 'user-message' && event.messageId) messages.set(event.messageId, { ...event });
+        if (event?.kind === 'message-delivery' && messages.has(event.messageId)) {
+            Object.assign(messages.get(event.messageId), { delivery: event.delivery, reason: event.reason });
+        }
+    }
+    return messages;
+}
+
 export function projectTranscriptEvents(events = []) {
+    const deliveries = messageDeliveries(events);
     const resolvedApprovals = new Set();
     const resolvedQuestions = new Set();
     for (const event of events) {
@@ -990,11 +1026,12 @@ export function projectTranscriptEvents(events = []) {
     const items = [];
     const assistantItems = new Map();
     const activityItems = new Map();
+    const reasoningItems = new Map();
     const ensureActivity = (event) => {
         const key = `${event.threadId || ''}:${event.turnId || 'thread'}`;
         let activity = activityItems.get(key);
         if (!activity) {
-            activity = { type: 'activity', key, turnId: event.turnId || null, entries: [] };
+            activity = { type: 'activity', key, turnId: event.turnId || null, entries: [], working:false };
             activityItems.set(key, activity);
             items.push(activity);
         }
@@ -1003,12 +1040,26 @@ export function projectTranscriptEvents(events = []) {
 
     for (const event of events) {
         if (!event?.kind) continue;
+        if (event.kind === 'turn-started') { ensureActivity(event).working=true; continue; }
+        if (event.kind === 'reasoning-summary' || event.kind === 'item-completed' && event.item?.type==='reasoning') {
+            const key=`${event.threadId||''}:${event.turnId||''}:${event.itemId||event.item?.id||'reasoning'}`;
+            let reasoning=reasoningItems.get(key);
+            if (!reasoning) { reasoning={type:'reasoning',key,text:'',parts:[],event};reasoningItems.set(key,reasoning);items.push(reasoning); }
+            if (event.kind==='reasoning-summary') {
+                const index=event.summaryIndex||0;
+                reasoning.parts[index]=(reasoning.parts[index]||'')+(event.delta||'');
+            } else if(event.item.summary?.length) reasoning.parts=event.item.summary;
+            reasoning.text=reasoning.parts.filter(Boolean).join('\n\n');
+            continue;
+        }
         if (event.kind === 'user-message') {
             items.push({
                 type: 'message',
                 role: 'user',
                 text: event.text || '',
                 attachments: Array.isArray(event.attachments) ? event.attachments : [],
+                ...(event.messageId ? { delivery: deliveries.get(event.messageId)?.delivery,
+                    deliveryReason: deliveries.get(event.messageId)?.reason } : {}),
                 event
             });
             continue;
@@ -1048,6 +1099,8 @@ export function projectTranscriptEvents(events = []) {
             continue;
         }
         if (event.kind === 'turn-completed') {
+            const activity=activityItems.get(`${event.threadId||''}:${event.turnId||'thread'}`);
+            if(activity) {activity.working=false;activity.status=event.status||'completed';}
             if (event.error || ['error', 'failed'].includes(String(event.status || '').toLowerCase())) {
                 items.push({
                     type: 'error',
@@ -1057,6 +1110,7 @@ export function projectTranscriptEvents(events = []) {
             }
             continue;
         }
+        if (event.kind === 'message-delivery') continue;
         if (event.kind === 'command-output') {
             const activity = ensureActivity(event);
             activityEntry(
@@ -1108,7 +1162,7 @@ export function projectTranscriptEvents(events = []) {
     }
 
     return items.filter((item) =>
-        (item.type !== 'activity' || item.entries.length > 0) &&
+        (item.type !== 'reasoning' || item.text.length > 0) &&
         (item.type !== 'message' || item.role !== 'assistant' || item.text.length > 0)
     );
 }
@@ -1144,6 +1198,7 @@ export function conversationExport({ threadId, title, assistantName = 'AI Dev', 
     const transcript = projectTranscriptEvents(events).map(item => {
         if (item.type === 'message') return {
             type: item.type, role: item.role, text: item.text,
+            ...(item.delivery ? { delivery: item.delivery, deliveryReason: item.deliveryReason || '' } : {}),
             ...(item.attachments?.length ? { attachments: item.attachments.map(file => ({
                 name: file.name, size: file.size, mimeType: file.mimeType
             })) } : {})
@@ -1166,6 +1221,7 @@ export function conversationExport({ threadId, title, assistantName = 'AI Dev', 
     for (const item of transcript) {
         if (item.type === 'message') {
             parts.push(`## ${exportHeading(item.role === 'user' ? 'You' : assistantName)}`, exportTextBlock(item.text));
+            if (item.delivery && item.delivery !== 'sent') parts.push(exportTextBlock(`Delivery: ${item.delivery}${item.deliveryReason ? ` · ${item.deliveryReason}` : ''}`));
             if (item.attachments?.length) parts.push(exportTextBlock('Attachments: ' + item.attachments.map(file => file.name).join(', ')));
         } else if (item.type === 'activity') {
             parts.push('## Activity');
@@ -1173,7 +1229,7 @@ export function conversationExport({ threadId, title, assistantName = 'AI Dev', 
                 parts.push(`### ${exportHeading(entry.label)}`, exportTextBlock(entry.text));
             }
         } else {
-            const label = { error: 'Error', approval: 'Approval needed', question: 'Question' }[item.type];
+            const label = { error: 'Error', reasoning:'Reasoning summary', approval: 'Approval needed', question: 'Question' }[item.type];
             parts.push(`## ${exportHeading(label || item.type)}`, exportTextBlock(item.text));
         }
     }
@@ -1262,21 +1318,30 @@ function appendInlineFormatting(container, value) {
     if (offset < text.length) container.append(document.createTextNode(text.slice(offset)));
 }
 
-function appendRichText(container, value) {
+function appendRichText(container, value, createCopyButton) {
     container.replaceChildren();
     for (const block of parseMessageBlocks(value)) {
         if (block.type === 'code') {
+            const wrap = makeElement('div', 'ai-dev-code-block', 'margin:8px 0;border:1px solid #303647;border-radius:7px;background:#0b0e15;overflow:hidden;');
+            if (createCopyButton) {
+                const tools = makeElement('div', '', 'display:flex;align-items:center;justify-content:space-between;gap:12px;padding:5px 9px;border-bottom:1px solid #303647;');
+                const language = makeElement('span', '', 'color:#9aa6bc;font:11px system-ui;');
+                language.textContent = block.language || 'Code';
+                tools.append(language, createCopyButton(block.text, 'Copy code', { iconOnly:true, codeBlock:true }));
+                wrap.append(tools);
+            }
             const pre = makeElement(
                 'pre',
                 '',
-                'margin:8px 0;padding:9px 10px;overflow:auto;white-space:pre;word-break:normal;' +
-                'border:1px solid #303647;border-radius:7px;background:#0b0e15;color:#d7deeb;font:11px/1.5 ui-monospace,monospace;'
+                'margin:0;padding:9px 10px;overflow:auto;white-space:pre;word-break:normal;' +
+                'color:#d7deeb;font:11px/1.5 ui-monospace,monospace;'
             );
             const code = document.createElement('code');
             code.textContent = block.text;
             if (block.language) code.dataset.language = block.language;
             pre.append(code);
-            container.append(pre);
+            wrap.append(pre);
+            container.append(wrap);
             continue;
         }
         if (block.type === 'unordered-list' || block.type === 'ordered-list') {
@@ -1340,6 +1405,12 @@ const aiDev = {
         this.diagnosticSequence = 0;
         this.diagnosticStartedAt = Date.now();
         this.threads = new Map();
+        this.supportsFollowups = false;
+        this.supportsConversations = false;
+        this.supportsMessageEditing = false;
+        this.supportsMessageVersions = false;
+        this.versionSwitches = new Set();
+        this.chatAccess = false;
         this.currentThreadId = null;
         this.events = new Map();
         this.chatHistories = new Map();
@@ -1866,6 +1937,7 @@ const aiDev = {
     },
 
     _clearClientData() {
+        for(const view of this.views||[]){if(view.messageEdit){void this._disposeView(view.messageEdit);view.messageEdit=null;}}
         this.grid.storage?.clear?.();
         const legacyStorage = this.grid.modules.get('core.storage')?.api;
         legacyStorage?.remove?.(LEGACY_SESSION_STORAGE_KEY);
@@ -1914,6 +1986,23 @@ const aiDev = {
             'color:#e8eaf2;font:13px/1.5 system-ui;background:#11131c;'
         );
         root.dataset.gridEntityDrop = 'core:file';
+        const copyStyles = makeElement('style');
+        copyStyles.textContent = `
+            .ai-dev-root .ai-dev-copy-icon { opacity:0;pointer-events:none;transition:opacity 120ms;background:transparent;color:#9aa6bc; }
+            .ai-dev-root .ai-dev-message:hover .ai-dev-message-copy,
+            .ai-dev-root .ai-dev-message:focus-within .ai-dev-message-copy,
+            .ai-dev-root .ai-dev-code-copy,
+            .ai-dev-root .ai-dev-copy-icon[data-copy-feedback] { opacity:1;pointer-events:auto; }
+            .ai-dev-root .ai-dev-copy-icon:hover { background:#262d3e;color:#e8eaf2; }
+            .ai-dev-root .ai-dev-copy-icon:focus-visible { outline:2px solid #89d3ef;outline-offset:2px; }
+            @media (hover:none), (pointer:coarse) {
+                .ai-dev-root .ai-dev-copy-icon { opacity:1;pointer-events:auto; }
+            }
+            @media (prefers-reduced-motion:reduce) {
+                .ai-dev-root .ai-dev-copy-icon { transition:none; }
+            }
+        `;
+        root.append(copyStyles);
         const top = makeElement('div', '', 'display:flex;align-items:center;flex-wrap:wrap;gap:7px;min-height:32px;');
         const status = makeElement(
             'span',
@@ -1986,6 +2075,13 @@ const aiDev = {
         const limitsHelp = makeElement('div', '', 'color:#7f899f;font-size:10px;line-height:1.35;');
         limitsHelp.textContent = '0 minutes disables the turn timer. Server hard ceilings still apply.';
         const saveLimits = button('Save limits', 'Apply these limits to this private AI Dev session');
+        const chatAccessToggle = makeElement('input');
+        chatAccessToggle.type = 'checkbox';
+        chatAccessToggle.setAttribute('aria-label','Allow agents to search and archive other chats');
+        const chatAccessLabel = makeElement('label','','display:flex;align-items:center;gap:8px;font-size:12px;');
+        const chatAccessCaption = makeElement('span');
+        chatAccessCaption.textContent = 'Allow agents to search and archive other chats';
+        chatAccessLabel.append(chatAccessToggle,chatAccessCaption);
         const delegationToggle = button('Enable Codex delegation', 'Let Codex inspect this Grid scene and delegate tasks to DEV');
         const coreImagesToggle = button('Enable core image testing', 'Allow Codex to install and select core images and reload this client');
         const coreImagesHelp = makeElement('div', '', 'color:#9fa8bf;font-size:11px;line-height:1.4;');
@@ -2050,6 +2146,7 @@ const aiDev = {
             optionRow('Workspace', mode), optionRow('Approval wait (seconds)', approvalTimeout),
             optionRow('Turn time (minutes)', turnTimeout), optionRow('World actions per turn', maxSpaceActions),
             optionRow('Files per turn', maxAttachments), optionRow('File size (MB)', maxAttachmentSize), limitsHelp, actions(saveLimits));
+        section('Conversation access', 'Off by default. Lets agents in your personal AI Dev chats read/search this profile’s active and archived chats and archive or restore idle ones. Delegated Codex tasks cannot read personal chats. Does not allow deletion or changing this setting.', chatAccessLabel);
         section('Codex connection', 'Optional access from the Codex app to this Grid session.',
             delegationToggle, delegationHelp, delegationSetup, delegationCopy, coreImagesToggle, coreImagesHelp);
         settingsPanel.append(heading, settingsHelp, sections);
@@ -2066,6 +2163,11 @@ const aiDev = {
         tabList.setAttribute('aria-label', 'AI Dev views');
         const chatTab = button('Chat');
         const workspaceTab = button('Workspace');
+        const archiveTab = button('Archive');
+        archiveTab.style.marginLeft = 'auto';
+        archiveTab.setAttribute('role','tab');
+        archiveTab.id = `${tabSuffix}-archive-tab`;
+        archiveTab.setAttribute('aria-controls',`${tabSuffix}-archive-panel`);
         const subagentsTab = button('Sub-agents');
         subagentsTab.hidden = true;
         subagentsTab.setAttribute('role', 'tab');
@@ -2077,11 +2179,11 @@ const aiDev = {
         workspaceTab.setAttribute('role', 'tab');
         chatTab.setAttribute('aria-controls', `${tabSuffix}-chat-panel`);
         workspaceTab.setAttribute('aria-controls', `${tabSuffix}-workspace-panel`);
-        chatTab.style.borderBottomLeftRadius = '0';
-        chatTab.style.borderBottomRightRadius = '0';
-        workspaceTab.style.borderBottomLeftRadius = '0';
-        workspaceTab.style.borderBottomRightRadius = '0';
-        tabList.append(chatTab, workspaceTab, subagentsTab);
+        for (const tab of [chatTab, workspaceTab, subagentsTab, archiveTab]) {
+            tab.style.borderBottomLeftRadius = '0';
+            tab.style.borderBottomRightRadius = '0';
+        }
+        tabList.append(chatTab, workspaceTab, subagentsTab, archiveTab);
 
         const pairingInfo = makeElement(
             'div',
@@ -2121,6 +2223,8 @@ const aiDev = {
         const busyIndicator = makeElement('div', '', 'display:none;align-items:center;gap:7px;padding:5px 20px 9px;color:#8f9bb2;font-size:12px;');
         busyIndicator.textContent = '● Codex is working…';
         const composer = makeElement('div', '', 'flex-shrink:0;margin:8px;border:1px solid #3a4154;border-radius:12px;background:#171b27;');
+        const pendingMessages = makeElement('div', '', 'display:none;padding:7px 9px;border-bottom:1px solid #3a4154;max-height:120px;overflow:auto;');
+        pendingMessages.setAttribute('aria-label', 'Pending messages');
         const attachmentTray = makeElement('div', '', 'display:none;gap:6px;flex-wrap:wrap;padding:8px 9px 0;');
         const dropHint = makeElement('div', '', 'display:none;margin:8px 9px 0;padding:8px;border:1px dashed #4c7899;border-radius:7px;color:#9edcff;text-align:center;');
         dropHint.textContent = 'Drop files from the space, Inventory, or your computer';
@@ -2138,6 +2242,11 @@ const aiDev = {
         fileInput.multiple = true;
         fileInput.style.display = 'none';
         const send = button('↑', 'Send message (Enter)');
+        const deliveryMode = makeElement('select', '', 'max-width:112px;background:#202436;color:#e5eaf3;border:1px solid #3a4154;border-radius:6px;padding:5px;font-size:11px;');
+        deliveryMode.setAttribute('aria-label', 'Send while working');
+        for (const [value, label] of [['steer', 'Steer now'], ['queue', 'Queue next']]) {
+            const option = makeElement('option'); option.value = value; option.textContent = label; deliveryMode.append(option);
+        }
         attach.setAttribute('aria-label', 'Attach files');
         send.setAttribute('aria-label', 'Send message');
         stop.setAttribute('aria-label', 'Stop response');
@@ -2152,8 +2261,8 @@ const aiDev = {
         send.style.borderColor = 'transparent';
         stop.style.borderColor = '#6a3c45';
         stop.style.color = '#ffb7bf';
-        promptRow.append(attach, prompt, send, stop, fileInput);
-        composer.append(attachmentTray, dropHint, promptRow);
+        promptRow.append(attach, prompt, deliveryMode, send, stop, fileInput);
+        composer.append(pendingMessages, attachmentTray, dropHint, promptRow);
         conversation.append(threadBar, subagentBar, transcriptArea, busyIndicator, composer);
         conversation.id = `${tabSuffix}-chat-panel`;
         conversation.setAttribute('role', 'tabpanel');
@@ -2341,13 +2450,38 @@ const aiDev = {
             'background:rgba(4,7,12,.78);backdrop-filter:blur(2px);'
         );
 
+        const archivePanel = makeElement('div','','display:none;flex:1;min-height:0;flex-direction:column;gap:10px;padding:14px;background:#10141e;border:1px solid #292e3d;border-radius:10px;');
+        archivePanel.id = `${tabSuffix}-archive-panel`;
+        archivePanel.setAttribute('role','tabpanel');
+        archivePanel.setAttribute('aria-labelledby',archiveTab.id);
+        const archiveSearch = makeElement('input','','background:#202436;color:#eef;border:1px solid #3b4054;border-radius:6px;padding:8px;');
+        archiveSearch.type = 'search'; archiveSearch.placeholder = 'Search archived chats…';
+        archiveSearch.setAttribute('aria-label','Search archived chats');
+        const archiveList = makeElement('div','','overflow:auto;flex:1;min-height:0;display:flex;flex-direction:column;gap:8px;');
+        archivePanel.append(archiveSearch,archiveList);
+        const archiveReader = makeElement('div','','display:none;flex-direction:column;gap:8px;min-width:0;');
+        const archiveTitle = makeElement('div','','font-size:13px;color:#edf4ff;overflow-wrap:anywhere;');
+        const archiveActions = makeElement('div','','display:flex;gap:6px;align-items:center;flex-wrap:wrap;');
+        const archiveBack = button('← Archive','Back to archived chats');
+        const archiveCopy = button('Copy conversation');
+        const archiveOptions = button('Copy / export…','Conversation copy and download options');
+        const archiveRestore = button('Restore','Unarchive and open this conversation');
+        const archiveDelete = button('Delete…','Permanently delete this archived conversation');
+        const archiveAgents = makeElement('select','','max-width:100%;background:#202436;color:#eef;border:1px solid #3b4054;border-radius:6px;padding:6px;');
+        archiveAgents.setAttribute('aria-label','Archived conversation or agent');
+        archiveActions.append(archiveBack,archiveCopy,archiveOptions,archiveRestore,archiveDelete);
+        archiveReader.append(archiveTitle,archiveActions,archiveAgents);
+        archivePanel.append(archiveReader);
+        const upgradeTools = button('Upgrade tools','Continue this chat with current tools and keep its original in Archive');
+        upgradeTools.style.display = 'none';
+        threadBar.append(upgradeTools);
         const loginInfo = makeElement('div', '', 'display:none;padding:7px;border:1px solid #384568;border-radius:6px;background:#172036;');
-        root.append(top, tabList, pairingInfo, loginInfo, conversation, workspace, settingsPanel, approvalPopup);
+        root.append(top, tabList, pairingInfo, loginInfo, archivePanel, conversation, workspace, settingsPanel, approvalPopup);
 
         const view = {
-            root, status, presentation, agentName, saveAgentName, settingsSummary, settingsPanel, namePlacement, nameDistance, mode, model, effort, fast, newThread, threadTabs, threadTabNodes: new Map(), login, stop,
+            root, status, archiveTab, archivePanel, archiveSearch, archiveList, archiveReader, archiveTitle, archiveBack, archiveCopy, archiveOptions, archiveRestore, archiveDelete, archiveAgents, upgradeTools, chatAccessToggle, presentation, agentName, saveAgentName, settingsSummary, settingsPanel, namePlacement, nameDistance, mode, model, effort, fast, newThread, threadBar, threadTabs, threadTabNodes: new Map(), login, stop,
             transcript, jumpBottom, transcriptStates: new Map(), transcriptRows: new Map(),
-            busyIndicator, prompt, send, loginInfo, attach, fileInput, attachmentTray,
+            busyIndicator, prompt, send, deliveryMode, pendingMessages, loginInfo, attach, fileInput, attachmentTray,
             dropHint, approvalPopup, attachments: [], uploadingFiles: 0, dismissedApprovals: new Set(),
             disposed: false, disposePromise: null, fileTasks: new Set(),
             approvalTimeout, turnTimeout, maxSpaceActions, maxAttachments, maxAttachmentSize,
@@ -2397,6 +2531,39 @@ const aiDev = {
         avatarAutomatic.onclick = () => void this._previewAvatar(null).catch((error) => this._notify(error.message));
 
         this._setupTranscript(view);
+        chatAccessToggle.onchange = async () => {
+            const enabled = chatAccessToggle.checked, ctx=this.ctx;
+            chatAccessToggle.disabled = true;
+            try { const result = await this._request('conversations/access',{enabled}); if(this.ctx===ctx&&!view.disposed)this.chatAccess = result.enabled; }
+            catch (error) { this._notify(error.message); }
+            finally { if (!view.disposed) this._renderAll(); }
+        };
+        archiveSearch.oninput = () => this._renderArchive(view);
+        archiveTab.onclick = () => { this._setViewTab(view,'archive'); this._renderArchive(view); this._renderTranscript(view); };
+        archiveBack.onclick = () => {
+            if(view.messageEdit)return;
+            view.archiveReadingThreadId = null;
+            view.archiveSelectedThreadId = null;
+            this._setViewTab(view,'archive');
+            this._renderArchive(view);
+        };
+        archiveCopy.onclick = () => void this._exportConversation(this._displayThreadId(view),'markdown',true);
+        archiveOptions.onclick = () => {
+            if(view.messageEdit)return;
+            const rect = archiveOptions.getBoundingClientRect();
+            this._showThreadMenu(view,this._displayThreadId(view),rect.left,rect.bottom);
+        };
+        archiveRestore.onclick = () => {if(!view.messageEdit)void this._archiveThread(view.archiveReadingThreadId,false);};
+        archiveDelete.onclick = () => {
+            if(!view.messageEdit&&this.threads.get(view.archiveReadingThreadId)?.archived)void this._closeCurrentThread(view.archiveReadingThreadId);
+        };
+        archiveAgents.onchange = () => {
+            view.archiveSelectedThreadId = archiveAgents.value;
+            this._renderArchive(view);
+            this._renderTranscript(view);
+        };
+        upgradeTools.onclick = () => void this._upgradeThread(this.currentThreadId);
+        prompt.onpaste = event => this._handleLargePaste(view,event);
         send.onclick = () => void this._sendPrompt(view);
         attach.onclick = () => fileInput.click();
         fileInput.onchange = () => {
@@ -2415,7 +2582,7 @@ const aiDev = {
             setButtonEnabled(
                 send,
                 this.status.connected === true && this.status.authenticated === true &&
-                    !this.busy && !view.uploadingFiles && !this.threadSettingsPending?.has(this.currentThreadId) &&
+                    (!this.busy || this.supportsFollowups) && !view.sendingPrompt && !view.convertingPaste && !view.uploadingFiles && !this.threadSettingsPending?.has(this.currentThreadId) &&
                     (!!prompt.value.trim() || view.attachments.length > 0)
             );
         };
@@ -2752,6 +2919,11 @@ const aiDev = {
             this.pairingCode = '';
             this.bootstrapChallenge = null;
             this.repoAvailable = message.payload?.repoAvailable === true;
+            this.supportsFollowups = message.payload?.followupMessages === true;
+            this.supportsConversations = message.payload?.conversations === true;
+            this.supportsMessageEditing = message.payload?.messageEditing === true;
+            this.supportsMessageVersions = message.payload?.messageVersions === true;
+            this.chatAccess = message.payload?.chatAccess === true;
             this._setDelegationState(message.payload?.delegation || { enabled: false });
             this.limitRanges = message.payload?.limitRanges || DEFAULT_LIMIT_RANGES;
             this.limits = normalizeLimits(message.payload?.limits, this.limits);
@@ -2765,7 +2937,7 @@ const aiDev = {
             this.threads.clear();
             for (const summary of message.payload?.threads || []) {
                 this.threads.set(summary.threadId, summary);
-                if (!this.currentThreadId && !summary.parentThreadId) this.currentThreadId = summary.threadId;
+                if (!this.currentThreadId && !summary.parentThreadId && !summary.archived) this.currentThreadId = summary.threadId;
             }
             this.status = { ...this.status, connected: true, message: 'Connected' };
             // Do not await inside session/ready: the response is delivered by
@@ -2802,6 +2974,19 @@ const aiDev = {
             this._renderAll();
             return;
         }
+        if (message.type === 'conversations/access') {
+            this.chatAccess = message.payload?.enabled === true;
+            this._renderAll(); return;
+        }
+        if (message.type === 'thread/updated') {
+            const summary = message.payload;
+            if (!summary?.threadId) return;
+            this.threads.set(summary.threadId, { ...this.threads.get(summary.threadId), ...summary });
+            if (summary.archived && this.currentThreadId === summary.threadId) {
+                this.currentThreadId = [...this.threads.values()].find(t => !t.archived && !t.parentThreadId)?.threadId || null;
+            }
+            this._renderAll(); return;
+        }
         if (message.type === 'thread/settings') {
             const thread = this.threads.get(message.payload?.threadId);
             if (thread) Object.assign(thread, message.payload);
@@ -2815,6 +3000,8 @@ const aiDev = {
                 const history = createChatHistory(message.payload.events || [], message.payload.historyTruncated === true);
                 this.chatHistories.set(threadId, history);
                 this.events.set(threadId, history.events);
+                const thread = this.threads.get(threadId);
+                if (thread) delete thread.pendingInputs;
             }
             this._renderAll();
             return;
@@ -2828,7 +3015,7 @@ const aiDev = {
             const summary = message.payload;
             if (!summary?.threadId) return;
             this.threads.set(summary.threadId, summary);
-            if (!this.currentThreadId && !summary.parentThreadId) this.currentThreadId = summary.threadId;
+            if (!this.currentThreadId && !summary.parentThreadId && !summary.archived) this.currentThreadId = summary.threadId;
             this._notify('Codex delegated a task to DEV');
             this._renderAll();
             return;
@@ -2843,6 +3030,15 @@ const aiDev = {
             this.chatHistories.set(event.threadId, history);
             this.events.set(event.threadId, history.events);
             const thread = this.threads.get(event.threadId);
+            if (thread && (event.kind === 'user-message' || event.kind === 'message-delivery')) {
+                const pending = this._threadPendingInputs(thread);
+                if (event.kind === 'user-message' && event.messageId && event.delivery === 'queued') {
+                    pending.set(event.messageId, { ...event });
+                } else if (event.kind === 'message-delivery') {
+                    if (!['queued', 'sending'].includes(event.delivery)) pending.delete(event.messageId);
+                    else if (pending.has(event.messageId)) pending.get(event.messageId).delivery = event.delivery;
+                }
+            }
             if (thread && event.kind === 'turn-started') thread.activeTurnId = event.turnId || true;
             if (thread && event.kind === 'turn-completed' &&
                 (!event.turnId || thread.activeTurnId === event.turnId)) thread.activeTurnId = null;
@@ -3611,12 +3807,13 @@ const aiDev = {
         if (diagnostics.length) throw new Error(diagnostics.slice(0, 8).map(item => `${item.path}: ${item.message}`).join('; '));
         if (args.dryRun) return { result: { valid: true, dryRun: true, objects: prepared.length, operations: operationCount, diagnostics }, summary: 'Validated native component edits without changing the world' };
         const ui = this.grid.modules.get('core.ui')?.api;
-        const registerUndo = ui?.registerUndo;
+        const registerKey = ui?.registerWorldUndo ? 'registerWorldUndo' : 'registerUndo';
+        const registerUndo = ui?.[registerKey];
         if (typeof registerUndo !== 'function') throw new Error('Native component undo is unavailable');
         const current = () => this.ctx === ctx && !this.disposed && !ctx?.signal?.aborted && this.sessionOwnerKey === owner &&
             this.grid.modules.get('core.users')?.api?.getCurrentUser?.()?.publicKey === owner &&
             this.grid.modules.get('core.components')?.api === api && this.grid.modules.get('core.spaces')?.api === spaces &&
-            this.grid.modules.get('core.ui')?.api === ui && ui.registerUndo === registerUndo &&
+            this.grid.modules.get('core.ui')?.api === ui && ui[registerKey] === registerUndo &&
             JSON.stringify([spaces?.getContext?.(), spaces?.getActiveLayer?.()]) === world &&
             this._assertNativeComponentIds(candidates) &&
             this._nativeDefinitionsCurrent(definitions) && this._nativeHostsEditable(prepared) &&
@@ -3674,7 +3871,7 @@ const aiDev = {
                 }
             };
             if (!current()) throw new Error('The authoring context changed before undo registration');
-            if (registerUndo.call(ui, { label: 'DEV edit native components', undo: () => restore('before'), redo: () => restore('after') }) !== true) {
+            if (registerUndo.call(ui, { label: 'DEV edit native components', undo: () => restore('before'), redo: () => restore('after') }, { entityIds: prepared.filter(e => e.target.kind === 'object').map(e => e.target.id), space: prepared.some(e => e.target.kind === 'space') }) !== true) {
                 throw new Error('Native component undo registration was rejected');
             }
         } catch (error) {
@@ -3784,8 +3981,8 @@ const aiDev = {
             if (!await currentApi?.restoreComponentsSnapshot?.(target, components, { expectedRevision: expected })) throw new Error('Component history was rejected');
             expected = currentApi.getComponentRevision(target);
         };
-        grid.modules.get('core.ui')?.api?.registerUndo({ label: 'DEV configure component',
-            undo: () => restore(before.components), redo: () => restore(after.components) });
+        (ui.registerWorldUndo || ui.registerUndo).call(ui, { label: 'DEV configure component',
+            undo: () => restore(before.components), redo: () => restore(after.components) }, { entityIds: [entityId] });
         // Read back only the public allowlist, never asset references or scripts.
         const configured = after.components.find(c => c.id === componentId);
         return { result: { componentId, interactionId, type: args.type, enabled: configured.enabled !== false,
@@ -3954,6 +4151,78 @@ const aiDev = {
 
         const ui = this.grid.modules.get('core.ui')?.api;
         if (!ui) throw new Error('Grid world actions are unavailable');
+
+        if (tool === 'grid_inspect_object_properties' || tool === 'grid_set_object_properties') {
+            strictFields(args, tool === 'grid_inspect_object_properties' ? ['entityId'] : ['entityId', 'properties']);
+            nativeId(args.entityId, 'object ID');
+            const method = tool === 'grid_inspect_object_properties' ? 'inspectEntityProperties' : 'setEntityProperties';
+            if (typeof ui[method] !== 'function') throw new Error('Update the running core to enable object Properties tools');
+            const result = ui[method](args.entityId, args.properties);
+            if (!result) throw new Error('That active object is unavailable or does not permit this edit');
+            return { result, summary: tool === 'grid_inspect_object_properties' ? 'Inspected native object Properties' : 'Updated native object Properties' };
+        }
+        if (tool === 'grid_set_visibility') {
+            strictFields(args, ['entityIds', 'visible']);
+            if (!Array.isArray(args.entityIds) || !args.entityIds.length || args.entityIds.length > 32 || new Set(args.entityIds).size !== args.entityIds.length ||
+                typeof args.visible !== 'boolean') throw new Error('Choose 1–32 objects and boolean visibility');
+            args.entityIds.forEach(id => nativeId(id, 'object ID'));
+            if (typeof ui.setEntitiesVisibility !== 'function') throw new Error('Update the running core to enable object visibility');
+            const entities = ui.setEntitiesVisibility(args.entityIds, args.visible);
+            if (!entities) throw new Error('Grid refused the visibility batch; no objects changed');
+            return { result: { entities }, summary: `${args.visible ? 'Showed' : 'Hid'} ${entities.length} object(s)` };
+        }
+        if (tool === 'grid_duplicate_entities') {
+            strictFields(args, ['action', 'entityIds', 'includeChildren', 'offset', 'expectedEntityIds']);
+            if (!['inspect', 'apply'].includes(args.action) || !Array.isArray(args.entityIds) || !args.entityIds.length ||
+                args.entityIds.length > 32 || new Set(args.entityIds).size !== args.entityIds.length) throw new Error('Choose a duplication action and distinct objects');
+            args.entityIds.forEach(id => nativeId(id, 'object ID'));
+            if (!ui.inspectDuplication || !ui.duplicateEntities) throw new Error('Update the running core to enable guarded duplication');
+            const options = { ...(args.includeChildren === undefined ? {} : { includeChildren: args.includeChildren }) };
+            if (args.action === 'inspect') return { result: ui.inspectDuplication(args.entityIds, options), summary: 'Inspected the full duplication plan' };
+            if (!Array.isArray(args.expectedEntityIds) || !args.expectedEntityIds.length || args.expectedEntityIds.length > 32 ||
+                new Set(args.expectedEntityIds).size !== args.expectedEntityIds.length) throw new Error('Repeat the inspected expectedEntityIds');
+            args.expectedEntityIds.forEach(id => nativeId(id, 'expected object ID'));
+            const offset = args.offset === undefined ? { x: 0.75, y: 0, z: 0.75 } : finiteVector(args.offset);
+            if (!offset) throw new Error('Invalid duplication offset');
+            const ctx = this.ctx;
+            const entities = await ui.duplicateEntities(args.entityIds, { ...options, offset, expectedEntityIds: args.expectedEntityIds }, {
+                signal: ctx?.signal, isCurrent: () => this.ctx === ctx && !this.disposed &&
+                    this.grid.modules.get('core.ui')?.api === ui && this.grid.modules.get('core.users')?.api?.getCurrentUser?.()?.publicKey === currentOwner
+            });
+            return { result: { entities: entities.map(e => {
+                const revision = this.grid.modules.get('core.components')?.api?.getComponentRevision?.({ kind: 'object', id: e.id });
+                return { entityId: e.id, name: e.name, ...(typeof revision === 'string' ? { componentRevision: revision } : {}) };
+            }) },
+                summary: `Duplicated ${entities.length} object(s) as one undoable assembly` };
+        }
+        if (tool === 'grid_history') {
+            strictFields(args, ['action', 'expectedEntryId', 'entityIds', 'space']);
+            if (!['inspect', 'undo', 'redo'].includes(args.action)) throw new Error('Choose inspect, undo or redo');
+            if (!ui.inspectWorldHistory || !ui.applyWorldHistory) throw new Error('Update the running core to enable guarded history');
+            if (args.action === 'inspect') return { result: ui.inspectWorldHistory(), summary: 'Inspected native world history' };
+            nativeId(args.expectedEntryId, 'history entry ID');
+            if (!Array.isArray(args.entityIds) || args.entityIds.length > 64 || new Set(args.entityIds).size !== args.entityIds.length ||
+                args.space !== undefined && typeof args.space !== 'boolean') throw new Error('Repeat the inspected history targets');
+            args.entityIds.forEach(id => nativeId(id, 'history object ID'));
+            const result = await ui.applyWorldHistory(args.action, args.expectedEntryId, args.entityIds, args.space === true);
+            return { result, summary: `Applied native world ${args.action}` };
+        }
+
+        if (tool === 'grid_set_movement_locked') {
+            strictFields(args, ['entityIds', 'locked']);
+            if (!Array.isArray(args.entityIds) || !args.entityIds.length || args.entityIds.length > 32 ||
+                args.entityIds.some(id => typeof id !== 'string' || !id.trim() || id.length > 160) ||
+                new Set(args.entityIds).size !== args.entityIds.length || typeof args.locked !== 'boolean') {
+                throw new Error('Choose 1–32 distinct active objects and a boolean movement lock');
+            }
+            if (typeof ui.setEntitiesMovementLocked !== 'function') {
+                throw new Error('The running core.ui does not expose setEntitiesMovementLocked; update the core to enable movement locks');
+            }
+            const entities = ui.setEntitiesMovementLocked(args.entityIds, args.locked, 'DEV movement lock');
+            if (!entities) throw new Error('Grid did not allow the movement-lock batch; no objects changed');
+            return { result: { entities: entities.map(entity => ({ entityId: entity.id, movementLocked: entity.movementLocked })) },
+                summary: `${args.locked ? 'Locked' : 'Unlocked'} movement on ${entities.length} object(s)` };
+        }
 
         if (tool === 'grid_observe_space') {
             const options = { limit: 25 };
@@ -4349,6 +4618,7 @@ const aiDev = {
         this.views.delete(view);
         const attachments = view.attachments.splice(0);
         const task = Promise.allSettled([
+            ...(view.messageEdit ? [this._disposeView(view.messageEdit)] : []),
             ...attachments.map((attachment) =>
                 this._discardAttachment(attachment.attachmentId)),
             ...view.fileTasks
@@ -4371,21 +4641,22 @@ const aiDev = {
 
     async _addFiles(view, fileList) {
         if (view.disposed) return;
-        if (this.busy) {
+        if (this.busy && !this.supportsFollowups) {
             this._notify('Wait for the active Codex turn to finish before attaching files');
             return;
         }
+        const uploadedFiles = [];
         const files = [...(fileList || [])];
         const availableSlots = Math.max(
             0,
             this.limits.maxAttachmentsPerTurn - view.attachments.length - view.uploadingFiles
         );
         if (files.length > availableSlots) {
-            this._notify(`A turn can include at most ${this.limits.maxAttachmentsPerTurn} files`);
+            this._notify(inputLimitMessage(files.length+view.attachments.length+view.uploadingFiles,this.limits.maxAttachmentsPerTurn,'files','Attachments'));
         }
         for (const file of files.slice(0, availableSlots)) {
             if (file.size > this.limits.maxAttachmentSizeMb * 1024 * 1024) {
-                this._notify(`${file.name} exceeds the ${this.limits.maxAttachmentSizeMb} MB file limit`);
+                this._notify(inputLimitMessage(file.size,this.limits.maxAttachmentSizeMb*1024*1024,'bytes',file.name));
                 continue;
             }
             view.uploadingFiles += 1;
@@ -4401,6 +4672,7 @@ const aiDev = {
                     await this._discardAttachment(uploaded.attachmentId);
                 } else {
                     view.attachments.push(uploaded);
+                    uploadedFiles.push(uploaded);
                 }
             } catch (error) {
                 this._notify(`${file.name}: ${error.message}`);
@@ -4409,6 +4681,7 @@ const aiDev = {
                 if (!view.disposed) this._renderView(view);
             }
         }
+        return uploadedFiles;
     },
 
     async _removeAttachedFile(view, attachmentId) {
@@ -4434,7 +4707,142 @@ const aiDev = {
         return confirmed === true && !this.disposed && this.ctx === ctx && !ctx?.signal?.aborted;
     },
 
+    _handleLargePaste(view, event) {
+        const text = event.clipboardData?.getData?.('text/plain');
+        if (!text || view.disposed || view.convertingPaste) return;
+        const start = view.prompt.selectionStart ?? view.prompt.value.length;
+        const end = view.prompt.selectionEnd ?? start;
+        const remaining = view.prompt.value.slice(0,start)+view.prompt.value.slice(end);
+        if (text.length < LARGE_PASTE_CHARACTERS && remaining.length+text.length <= MAX_PROMPT_CHARACTERS) return;
+        event.preventDefault();
+        const combined=view.prompt.value.slice(0,start)+text+view.prompt.value.slice(end);
+        view.prompt.value=combined;
+        view.prompt.oninput?.();
+        void this._attachPastedText(view,text,remaining);
+    },
+
+    async _attachPastedText(view,text,remaining) {
+        if (view.disposed || view.convertingPaste) return false;
+        const original=view.prompt.value, ctx=this.ctx;
+        view.convertingPaste=true;
+        try {
+            this.nextPasteNumber=(this.nextPasteNumber||0)+1;
+            const file=new File([text],`Pasted text ${this.nextPasteNumber}.txt`,{type:'text/plain;charset=utf-8'});
+            const uploaded=await this._queueFiles(view,[file]);
+            if (!uploaded?.length || view.disposed || this.disposed || this.ctx!==ctx) return false;
+            if (view.prompt.value===original) view.prompt.value=remaining;
+            view.prompt.oninput?.();
+            this._notify(`Attached pasted text (${text.length.toLocaleString('en-US')} characters) as a file.`);
+            return true;
+        } catch(error) { if (!view.disposed) this._notify(error.message); return false; }
+        finally {view.convertingPaste=false;if (!view.disposed) this._renderView(view);}
+    },
+
+    async _archiveThread(threadId,archived) {
+        const ctx=this.ctx;
+        try {
+            const result=await this._request('thread/archive',{threadId,archived});
+            if (this.disposed || this.ctx!==ctx) return false;
+            this.threads.set(threadId,{...this.threads.get(threadId),...result});
+            if (archived && this.currentThreadId===threadId) this.currentThreadId=[...this.threads.values()].find(t=>!t.archived&&!t.parentThreadId)?.threadId||null;
+            if (!archived) {
+                this.currentThreadId=threadId;
+                for (const view of this.views) this._setViewTab(view,'chat');
+            }
+            this._renderAll(); return true;
+        } catch(error) {if (this.ctx===ctx&&!this.disposed)this._notify(error.message);return false;}
+    },
+
+    async _upgradeThread(threadId) {
+        const thread=this.threads.get(threadId),ctx=this.ctx;
+        if (!thread || this.upgradingThread) return;
+        if (!await this._confirmAction('Upgrade conversation tools?',
+            'Create a continuation with current tools and the saved transcript? The original chat stays in Archive. The agent receives recent saved context and can read earlier messages from that original. No task starts until you send a message.', 'Upgrade tools')) return;
+        if (this.ctx!==ctx || this.threads.get(threadId)!==thread) return;
+        this.upgradingThread=threadId;this._renderAll();
+        try {
+            const result=await this._request('thread/upgrade',{threadId});
+            if (this.disposed||this.ctx!==ctx) return;
+            this.threads.set(result.source.threadId,result.source);
+            this.threads.set(result.thread.threadId,result.thread);
+            this.currentThreadId=result.thread.threadId;
+            for (const view of this.views) this._setViewTab(view,'chat');
+        } catch(error) {if(this.ctx===ctx&&!this.disposed)this._notify(error.message);}
+        finally {if(this.ctx===ctx){this.upgradingThread=null;this._renderAll();}}
+    },
+
+    _renderArchive(view) {
+        if (!view.archiveList) return;
+        const archived=[...this.threads.values()].filter(t=>t.archived&&!t.parentThreadId);
+        if (!archived.some(t=>t.threadId===view.archiveReadingThreadId)&&view.messageEdit?.threadId!==view.archiveReadingThreadId) {
+            view.archiveReadingThreadId=null;
+            view.archiveSelectedThreadId=null;
+        }
+        const reading=!!view.archiveReadingThreadId;
+        if(view.archiveReader){
+            view.archiveReader.style.display=reading?'flex':'none';
+            view.archiveSearch.style.display=reading?'none':'';
+            view.archiveList.style.display=reading?'none':'flex';
+            view.archivePanel.style.flex=reading?'0 0 auto':'1';
+            if(reading){
+                const rootId=view.archiveReadingThreadId;
+                const threads=[this.threads.get(rootId),...this._subagents(rootId)];
+                if(!threads.some(t=>t.threadId===view.archiveSelectedThreadId))view.archiveSelectedThreadId=rootId;
+                const selected=this._displayThreadId(view);
+                view.archiveTitle.textContent=`Archived · read only · ${this._threadTitle(selected)}`;
+                const optionsSignature=JSON.stringify(threads.map(t=>[t.threadId,t.agentName,t.parentThreadId]));
+                if(view.archiveAgentsSignature!==optionsSignature){
+                    view.archiveAgents.replaceChildren(...threads.map(t=>new Option(t.threadId===rootId?'Conversation':t.agentName||'Agent',t.threadId)));
+                    view.archiveAgentsSignature=optionsSignature;
+                }
+                view.archiveAgents.value=selected;
+                view.archiveAgents.hidden=threads.length<2;
+                setButtonEnabled(view.archiveRestore,this.status.connected===true&&!view.messageEdit);
+                if(view.archiveDelete)setButtonEnabled(view.archiveDelete,this.status.connected===true&&!view.messageEdit);
+                setButtonEnabled(view.archiveCopy,this.events.has(selected));
+            }
+        }
+        if(reading)return;
+        const query=(view.archiveSearch.value||'').trim().toLowerCase();
+        const signature=JSON.stringify([query,view.archiveReadingThreadId,this.status.connected,
+            archived.map(t=>[t.threadId,t.archivedAt,t.continuedAs,this._threadTitle(t.threadId),this.events.get(t.threadId)?.length,this.events.get(t.threadId)?.at(-1)?.sequence])]);
+        if (view.archiveSignature===signature) return;
+        view.archiveSignature=signature;view.archiveList.replaceChildren();
+        let shown=0;
+        for (const thread of archived) {
+            const messages=projectTranscriptEvents(this.events.get(thread.threadId)||[]).filter(i=>i.type==='message');
+            const text=messages.map(i=>`${i.role==='user'?'You':this._agentDisplayName()}: ${i.text||''}`).join('\n\n');
+            const title=this._threadTitle(thread.threadId);
+            if(query&&!title.toLowerCase().includes(query)&&!text.toLowerCase().includes(query))continue;
+            shown++;
+            const row=makeElement('section','','padding:12px;background:#171d2a;border:1px solid #30394c;border-radius:8px;');
+            const heading=makeElement('div','','font-size:13px;color:#edf4ff;overflow-wrap:anywhere;');heading.textContent=title;
+            const details=makeElement('div','','color:#9fa8bf;font-size:11px;margin:6px 0;');
+            details.textContent=`${messages.length} saved messages · ${thread.archivedAt ? new Date(thread.archivedAt).toLocaleDateString() : 'Archived'}${thread.continuedAs ? ' · Original before tool upgrade' : ''}`;
+            const controls=makeElement('div','','display:flex;gap:6px;flex-wrap:wrap;');
+            const read=button('Read messages');
+            read.onclick=()=>{
+                if(!this.threads.get(thread.threadId)?.archived||view.disposed)return;
+                view.archiveReadingThreadId=thread.threadId;
+                view.archiveSelectedThreadId=thread.threadId;
+                this._setViewTab(view,'archive');
+                this._renderArchive(view);
+                this._renderTranscript(view);
+            };
+            const restore=button('Restore','Unarchive and open this conversation');
+            restore.onclick=()=>void this._archiveThread(thread.threadId,false);
+            setButtonEnabled(restore,this.status.connected===true);
+            const remove=button('Delete…','Permanently delete this archived conversation');
+            remove.onclick=()=>{if(!view.disposed&&this.threads.get(thread.threadId)?.archived)void this._closeCurrentThread(thread.threadId);};
+            setButtonEnabled(remove,this.status.connected===true);
+            controls.append(read,restore,remove);row.append(heading,details,controls);
+            view.archiveList.append(row);
+        }
+        if(!shown){const empty=makeElement('div','','padding:30px;text-align:center;color:#9fa8bf;');empty.textContent=query?'No archived chats match.':'No archived chats. Use × on a conversation tab to archive it.';view.archiveList.append(empty);}
+    },
+
     async _createThread(view) {
+        if(view?.messageEdit){this._notify('Save or cancel the message edit before opening another conversation');return null;}
         const mode = view?.mode?.value === 'repo' ? 'repo' : 'module';
         if (mode === 'repo' && !this.repoAvailable) {
             this._notify('Repository mode is unavailable in this Grid build');
@@ -4461,6 +4869,7 @@ const aiDev = {
             });
             this.threads.set(result.threadId, result);
             this.currentThreadId = result.threadId;
+            for (const openView of this.views) this._setViewTab(openView,'chat');
             if (!this.events.has(result.threadId)) this.events.set(result.threadId, []);
             this._renderAll();
             return result;
@@ -4490,9 +4899,14 @@ const aiDev = {
         const disabled = !this.events.has(threadId);
         ui.showContextMenu(x, y, [
             { header: this._threadTitle(threadId) },
+            ...(this.supportsConversations && !this.threads.get(threadId)?.parentThreadId ? (this.threads.get(threadId)?.archived
+                ? [{label:'Restore conversation',action:()=>{if(available())void this._archiveThread(threadId,false);}}]
+                : [{label:'Archive conversation',action:()=>{if(available())void this._archiveThread(threadId,true);}},
+                    {label:'Upgrade tools',disabled:!!this.threads.get(threadId)?.parentThreadId||(this.threads.get(threadId)?.toolsetVersion||1)>=GRID_TOOLSET_VERSION,action:()=>{if(available())void this._upgradeThread(threadId);}}]) : []),
             { label: 'Copy conversation', icon: '⧉', disabled, action: () => void run('markdown', true) },
             { label: 'Download Markdown', icon: '⇩', disabled, action: () => void run('markdown') },
-            { label: 'Download JSON', icon: '⇩', disabled, action: () => void run('json') }
+            { label: 'Download JSON', icon: '⇩', disabled, action: () => void run('json') },
+            ...(!this.threads.get(threadId)?.parentThreadId ? [{ label:'Delete conversation permanently…', disabled:!!(this.threads.get(threadId)?.activeTurnId||this.threads.get(threadId)?.turnStarting), action:()=>{if(available())void this._closeCurrentThread(threadId);} }] : [])
         ], { source: 'ai-dev-conversation', threadId });
         return true;
     },
@@ -4507,7 +4921,7 @@ const aiDev = {
                 assistantName: thread.agentName || this._agentDisplayName(),
                 events: this.events.get(threadId),
                 historyTruncated: this.chatHistories?.get(threadId)?.truncated === true,
-                inProgress: !!(thread.activeTurnId || thread.turnStarting)
+                inProgress: !!(thread.activeTurnId || thread.turnStarting || this._threadHasPendingInput(thread))
             }, format);
             if (copy) {
                 if (typeof globalThis.navigator?.clipboard?.writeText !== 'function') {
@@ -4529,7 +4943,7 @@ const aiDev = {
 
     _renderThreadTabs(view, connected) {
         if (!view.threadTabs) return;
-        const ids = [...this.threads.keys()].filter(id => !this.threads.get(id)?.parentThreadId);
+        const ids = [...this.threads.keys()].filter(id => !this.threads.get(id)?.parentThreadId && !this.threads.get(id)?.archived);
         if (!ids.length) ids.push('');
         for (const [id, node] of view.threadTabNodes) {
             if (!ids.includes(id)) { node.root.remove(); view.threadTabNodes.delete(id); }
@@ -4546,6 +4960,7 @@ const aiDev = {
                 const remove = button('×');
                 remove.style.cssText += ';border:0;background:transparent;padding:3px 7px;font-size:16px;';
                 tab.onclick = () => {
+                    if(view.messageEdit){this._notify('Save or cancel the message edit before switching conversations');return;}
                     this.currentThreadId = id || null;
                     if (this.threads.get(id)?.mode) view.mode.value = this.threads.get(id).mode;
                     this._renderAll();
@@ -4573,7 +4988,7 @@ const aiDev = {
                     event.preventDefault(); event.stopPropagation();
                     this._showThreadMenu(view, id, event.clientX, event.clientY);
                 };
-                remove.onclick = () => void this._closeCurrentThread(id);
+                remove.onclick = () => void (this.supportsConversations ? this._archiveThread(id,true) : this._closeCurrentThread(id));
                 root.append(tab, remove);
                 view.threadTabs.append(root);
                 node = { root, tab, remove };
@@ -4582,7 +4997,7 @@ const aiDev = {
             const thread = this.threads.get(id);
             const title = id ? this._threadTitle(id, index + 1) : 'New conversation';
             const selected = id === (this.currentThreadId || '');
-            const working = !!(thread?.activeTurnId || thread?.turnStarting);
+            const working = !!(thread?.activeTurnId || thread?.turnStarting || thread && this._threadHasPendingInput(thread));
             node.tab.textContent = `${working ? '● ' : ''}${title}`;
             node.tab.title = title;
             if (id) node.tab.setAttribute('aria-haspopup', 'menu');
@@ -4591,8 +5006,8 @@ const aiDev = {
             node.root.style.background = selected ? '#263149' : 'transparent';
             node.root.style.borderColor = selected ? '#46536d' : 'transparent';
             node.remove.hidden = !id;
-            node.remove.title = working ? 'Stop this conversation before deleting it' : `Delete ${title}`;
-            node.remove.setAttribute('aria-label', `Delete conversation: ${title}`);
+            node.remove.title = working ? 'Stop this conversation before archiving it' : `${this.supportsConversations ? 'Archive' : 'Delete'} ${title}`;
+            node.remove.setAttribute('aria-label', `${this.supportsConversations ? 'Archive' : 'Delete'} conversation: ${title}`);
             setButtonEnabled(node.remove, connected && !working);
             if (selected && view.visibleThreadId !== id) node.root.scrollIntoView?.({ block: 'nearest', inline: 'nearest' });
         });
@@ -4614,7 +5029,7 @@ const aiDev = {
             this.threads.delete(threadId);
             this.events.delete(threadId);
             this.chatHistories?.delete(threadId);
-            if (this.currentThreadId === threadId) this.currentThreadId = this.threads.keys().next().value || null;
+            if (this.currentThreadId === threadId) this.currentThreadId = [...this.threads.values()].find(t=>!t.parentThreadId&&!t.archived)?.threadId || null;
             for (const view of this.views) view.transcriptStates?.delete(threadId);
             this._syncThreadBusy();
             this._renderAll();
@@ -4624,43 +5039,65 @@ const aiDev = {
     },
 
     async _sendPrompt(view) {
-        const enteredPrompt = view.prompt.value.trim();
-        const prompt = enteredPrompt || (view.attachments.length
-            ? 'Please review the attached files.'
-            : '');
-        if (!prompt || this.busy || view.uploadingFiles || this.threadSettingsPending?.has(this.currentThreadId)) return;
-        let thread = this.currentThreadId && this.threads.get(this.currentThreadId);
-        if (!thread || thread.mode !== view.mode.value) {
-            thread = await this._createThread(view);
+        if (view.convertingPaste || view.uploadingFiles) return;
+        if (view.prompt.value.trim().length > MAX_PROMPT_CHARACTERS) {
+            const value = view.prompt.value;
+            if (!await this._attachPastedText(view,value,'')) {
+                this._notify(inputLimitMessage(value.trim().length,MAX_PROMPT_CHARACTERS)+' Attach the text as a file or shorten it.');
+                return;
+            }
+            if (view.prompt.value !== '') return; // Keep edits made during the upload for review.
         }
-        if (!thread) return;
-        view.jumpBottom?.onclick();
-        view.prompt.value = '';
-        view.prompt.style.height = '32px';
-        thread.turnStarting = true;
-        this._syncThreadBusy();
+        const originalValue = view.prompt.value;
+        const enteredPrompt = originalValue.trim();
+        const prompt = enteredPrompt || (view.attachments.length ? 'Please review the attached files.' : '');
+        const followups = this.supportsFollowups === true;
+        if (!prompt || (this.busy && !followups) || view.sendingPrompt || view.uploadingFiles || this.threadSettingsPending?.has(this.currentThreadId)) return;
+        const ctx = this.ctx;
+        const current = () => this.ctx === ctx && !this.disposed && !view.disposed && !ctx?.signal?.aborted;
+        const attachmentIds = view.attachments.map(attachment => attachment.attachmentId);
+        const delivery = view.deliveryMode?.value || 'steer';
+        let thread = this.currentThreadId && this.threads.get(this.currentThreadId);
+        view.sendingPrompt = true;
         this._renderAll();
         try {
-            await this._request('turn/start', {
-                threadId: thread.threadId,
-                prompt,
-                model: view.model.value || null,
-                effort: view.effort.value || null,
-                attachmentIds: view.attachments.map((attachment) => attachment.attachmentId)
-            });
-            view.attachments = [];
-            this._renderView(view);
-        } catch (error) {
-            this._notify(error.message);
-        } finally {
-            thread.turnStarting = false;
+            if (!thread || thread.mode !== view.mode.value) thread = await this._createThread(view);
+            if (!thread || !current()) return;
+            view.jumpBottom?.onclick();
+            const submission = { threadId: thread.threadId, prompt, attachmentIds, delivery };
+            // Preserve the receipt ID after an uncertain acknowledgement.
+            if (JSON.stringify(view.lastSubmission?.payload) !== JSON.stringify(submission)) {
+                view.lastSubmission = { payload: submission, messageId: crypto.randomUUID() };
+            }
+            if (!followups) thread.turnStarting = true;
             this._syncThreadBusy();
+            this._renderAll();
+            const result = await this._request(followups ? 'message/send' : 'turn/start', {
+                ...submission, messageId: view.lastSubmission.messageId,
+                model: view.model.value || null, effort: view.effort.value || null
+            });
+            if (!current()) return;
+            if (['failed', 'cancelled'].includes(result?.delivery)) {
+                view.lastSubmission = null;
+                throw new Error('That message was not delivered; send it again when ready');
+            }
+            if (view.prompt.value === originalValue) {
+                view.prompt.value = ''; view.prompt.style.height = '32px';
+            }
+            view.attachments = view.attachments.filter(a => !attachmentIds.includes(a.attachmentId));
+            view.lastSubmission = null;
+        } catch (error) {
+            if (current()) this._notify(error.message);
+        } finally {
+            if (!followups && thread) thread.turnStarting = false;
+            view.sendingPrompt = false;
+            if (current()) { this._syncThreadBusy(); this._renderAll(); }
         }
     },
 
     async _stopTurn() {
         const selected = this.currentThreadId && this.threads.get(this.currentThreadId);
-        const thread = selected && (selected.activeTurnId || this._subagents(selected.threadId).some(child => child.activeTurnId)) ? selected
+        const thread = selected && (selected.activeTurnId || selected.turnStarting || this._threadHasPendingInput(selected) || this._subagents(selected.threadId).some(child => child.activeTurnId)) ? selected
             : [...this.threads.values()].find((item) => item.activeTurnId);
         if (!thread) return;
         try {
@@ -4684,35 +5121,51 @@ const aiDev = {
     },
 
     _displayThreadId(view) {
+        if(view.messageEdit&&['chat','archive'].includes(view.activeTab))return view.messageEdit.threadId;
+        if(view.activeTab==='archive'&&this.threads.get(view.archiveReadingThreadId)?.archived){
+            const selected=this.threads.get(view.archiveSelectedThreadId);
+            return selected?.rootThreadId===view.archiveReadingThreadId ? selected.threadId : view.archiveReadingThreadId;
+        }
         return view.activeTab === 'subagents' ? view.selectedSubagents?.get(this.currentThreadId) : this.currentThreadId;
     },
 
     _setViewTab(view, tab) {
         if (!view) return;
+        if(view.messageEdit&&tab!==view.activeTab)return;
         const children = this._subagents();
-        view.activeTab = tab === 'settings' ? 'settings' : tab === 'workspace' ? 'workspace' : tab === 'subagents' && children.length ? 'subagents' : 'chat';
+        view.activeTab = tab === 'archive' ? 'archive' : tab === 'settings' ? 'settings' : tab === 'workspace' ? 'workspace' : tab === 'subagents' && children.length ? 'subagents' : 'chat';
+        const archiveActive = view.activeTab === 'archive';
+        const readingArchive=archiveActive&&(!!this.threads.get(view.archiveReadingThreadId)?.archived||view.messageEdit?.threadId===view.archiveReadingThreadId);
+        for(const control of [view.model,view.effort,view.fast]){
+            if(control)control.style.display=archiveActive||view.messageEdit?'none':'';
+        }
+        if (view.archivePanel) view.archivePanel.style.display = archiveActive ? 'flex' : 'none';
         const settingsActive = view.activeTab === 'settings';
         if (view.settingsPanel) view.settingsPanel.style.display = settingsActive ? 'block' : 'none';
         view.settingsSummary?.setAttribute('aria-pressed', String(settingsActive));
         const workspaceActive = view.activeTab === 'workspace';
         const agentsActive = view.activeTab === 'subagents';
-        view.conversation.style.display = workspaceActive || settingsActive ? 'none' : 'flex';
+        view.conversation.style.display = workspaceActive || settingsActive || (archiveActive&&!readingArchive) ? 'none' : 'flex';
         view.workspace.style.display = workspaceActive ? 'flex' : 'none';
-        if (view.composer) view.composer.style.display = agentsActive ? 'none' : '';
+        if (view.threadBar) view.threadBar.style.display = readingArchive || view.messageEdit ? 'none' : 'flex';
+        if (view.composer) view.composer.style.display = agentsActive || readingArchive || view.messageEdit ? 'none' : '';
         if (view.subagentBar) view.subagentBar.style.display = agentsActive ? 'flex' : 'none';
         if (view.subagentsTab) {
             view.subagentsTab.hidden = !children.length;
             const running = children.filter(child => child.activeTurnId || ['pendingInit', 'running', 'waitingApproval'].includes(child.agentStatus)).length;
             view.subagentsTab.textContent = `Sub-agents${running ? ` · ${running} active` : children.length ? ` · ${children.length}` : ''}`;
         }
-        for (const [kind, control] of [['chat', view.chatTab], ['workspace', view.workspaceTab], ['subagents', view.subagentsTab]]) {
+        for (const [kind, control] of [['chat', view.chatTab], ['workspace', view.workspaceTab], ['subagents', view.subagentsTab], ['archive',view.archiveTab]]) {
             if (!control) continue;
+            control.disabled=!!view.messageEdit;
             const selected = view.activeTab === kind;
             control.setAttribute('aria-selected', String(selected));
             control.tabIndex = selected ? 0 : -1;
             control.style.background = selected ? '#263149' : '#171b27';
         }
-        view.conversation.setAttribute?.('aria-labelledby', agentsActive ? view.subagentsTab?.id : view.chatTab.id);
+        view.conversation.setAttribute?.('aria-labelledby', readingArchive ? view.archiveTab.id : agentsActive ? view.subagentsTab?.id : view.chatTab.id);
+        if(view.settingsSummary)view.settingsSummary.disabled=!!view.messageEdit;
+        for(const control of [view.archiveBack,view.archiveOptions,view.archiveAgents]){if(control)control.disabled=!!view.messageEdit;}
         if (agentsActive) this._renderSubagents(view, children);
     },
 
@@ -5177,7 +5630,7 @@ const aiDev = {
         );
         if (!dropped.size) return 0;
         let removed = 0;
-        for (const view of this.views) {
+        for (const view of [...this.views].flatMap(view=>[view,...(view.messageEdit?[view.messageEdit]:[])])) {
             const kept = view.attachments.filter(
                 (attachment) => !dropped.has(attachment.attachmentId)
             );
@@ -5197,6 +5650,7 @@ const aiDev = {
     _hasPendingFileTransfers() {
         for (const view of this.views) {
             if (view.uploadingFiles > 0 || (view.fileTasks?.size || 0) > 0) return true;
+            if(view.messageEdit&&(view.messageEdit.uploadingFiles>0||view.messageEdit.fileTasks.size>0))return true;
         }
         return false;
     },
@@ -5263,7 +5717,7 @@ const aiDev = {
         if (this.review?.origin === 'workspace') this.review = null;
         // The server dropped every pending attachment copy with the workspace,
         // so unsent trays would only fail at the next turn.
-        for (const view of this.views) view.attachments = [];
+        for (const view of this.views) {view.attachments = [];if(view.messageEdit)view.messageEdit.attachments=[];}
         await this._refreshWorkspaceFiles();
         const removed = Number(result?.removed) || 0;
         this._notify(
@@ -5960,7 +6414,18 @@ const aiDev = {
 
     _syncThreadBusy() {
         this._setEmbodimentBusy([...this.threads.values()].some((thread) =>
-            thread.activeTurnId || thread.turnStarting));
+            thread.activeTurnId || thread.turnStarting || this._threadHasPendingInput(thread)));
+    },
+
+    _threadHasPendingInput(thread) {
+        return this._threadPendingInputs(thread).size > 0;
+    },
+
+    _threadPendingInputs(thread) {
+        if (!(thread.pendingInputs instanceof Map)) thread.pendingInputs = new Map(
+            [...messageDeliveries(this.events?.get(thread.threadId) || [])]
+                .filter(([, event]) => ['queued', 'sending'].includes(event.delivery)));
+        return thread.pendingInputs;
     },
 
     _setEmbodimentBusy(busy) {
@@ -6394,8 +6859,157 @@ const aiDev = {
         }
     },
 
+    _createCopyButton(view, text, label, { iconOnly = false, codeBlock = false } = {}) {
+        const control = iconOnly ? iconActionButton(label,codeBlock?'ai-dev-code-copy':'ai-dev-message-copy') : button('Copy', label);
+        control.setAttribute('aria-label', label);
+        if(!iconOnly)control.style.cssText += ';flex-shrink:0;padding:3px 7px;font:11px system-ui;';
+        const paint = status => {
+            if (!iconOnly) { control.textContent = status; return; }
+            control.title = status === 'Copy' ? label : status;
+            control.setAttribute('aria-label', status === 'Copy' ? label : `${label}: ${status}`);
+            if (status === 'Copy') delete control.dataset.copyFeedback;
+            else control.dataset.copyFeedback = status;
+            control.replaceChildren(actionIcon(status === 'Copied' ? 'M5 12l4 4L19 6' : status === 'Copy failed'
+                ? 'M6 6l12 12M6 18L18 6' : 'M8 5V3a1 1 0 0 1 1-1h11a1 1 0 0 1 1 1v11a1 1 0 0 1-1 1h-2M4 8h11a1 1 0 0 1 1 1v11a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V9a1 1 0 0 1 1-1Z'));
+        };
+        if (iconOnly) {
+            paint('Copy');
+        }
+        const ctx = this.ctx;
+        const available = () => !this.disposed && !view.disposed && this.ctx === ctx && !ctx?.signal?.aborted;
+        control.onclick = async () => {
+            if (!available() || control.disabled) return;
+            control.disabled = true;
+            try {
+                if (typeof globalThis.navigator?.clipboard?.writeText !== 'function') {
+                    throw new Error('Clipboard access is unavailable');
+                }
+                await globalThis.navigator.clipboard.writeText(String(text || ''));
+                if (available()) paint('Copied');
+            } catch (error) {
+                if (available()) {
+                    paint('Copy failed');
+                    this._notify(`Could not copy: ${error.message}`);
+                }
+            } finally {
+                if (available()) ctx.setTimeout(() => {
+                    if (!available()) return;
+                    paint('Copy');
+                    control.disabled = false;
+                }, 1500);
+            }
+        };
+        return control;
+    },
+
+    _canEditMessage(view,item,threadId=this._displayThreadId(view)) {
+        const thread=this.threads.get(threadId);
+        return this.supportsMessageEditing&&this.status.connected===true&&this.status.authenticated===true&&!view.disposed&&!view.messageEdit&&
+            item.role==='user'&&Number.isSafeInteger(item.event?.sequence)&&!['queued','sending','cancelled','failed'].includes(item.delivery)&&
+            thread&&!thread.parentThreadId&&!thread.delegated&&!thread.activeTurnId&&!thread.turnStarting&&!this._threadHasPendingInput(thread)&&
+            !this._subagents(threadId).some(t=>t.activeTurnId||t.turnStarting);
+    },
+
+    _openMessageEditor(view,item,threadId) {
+        if(!this._canEditMessage(view,item,threadId))return;
+        const root=makeElement('div','','display:flex;flex-direction:column;gap:8px;min-width:0;');
+        const prompt=makeElement('textarea','','box-sizing:border-box;width:100%;min-height:130px;max-height:300px;resize:vertical;background:#111522;color:#eef;border:1px solid #4a5268;border-radius:6px;padding:9px;font:13px/1.5 system-ui;');
+        prompt.value=item.text;prompt.setAttribute('aria-label','Edit message');
+        const note=makeElement('div','','color:#b0bbce;font-size:11px;');
+        note.textContent='Save & resend adds a version in the same chat. Use the arrows below the message to switch versions and their replies. Previous world and file changes remain.'+
+            (item.attachments?.length?' Reattach any files you want included with the revised message.':'');
+        const controls=makeElement('div','','display:flex;align-items:center;gap:6px;flex-wrap:wrap;');
+        const attach=button('Attach files'),cancel=button('Cancel'),send=button('Save & resend');
+        const fileInput=makeElement('input');fileInput.type='file';fileInput.multiple=true;fileInput.style.display='none';
+        const attachmentTray=makeElement('div','','display:flex;gap:5px;flex-wrap:wrap;');
+        const error=makeElement('div','','color:#ffb9c0;font-size:11px;');error.setAttribute('role','status');
+        const edit={isMessageEditor:true,parentView:view,threadId,sequence:item.event.sequence,originalText:item.text,activeVersionId:this.threads.get(threadId)?.messageVersions?.activeId||null,id:crypto.randomUUID(),
+            root,prompt,note,attach,cancel,send,error,fileInput,attachmentTray,attachments:[],uploadingFiles:0,fileTasks:new Set(),disposed:false};
+        controls.append(attach,cancel,send);root.append(prompt,note,attachmentTray,error,controls,fileInput);
+        attach.onclick=()=>{if(!edit.sendingPrompt)fileInput.click();};
+        fileInput.onchange=()=>{if(!edit.sendingPrompt)void this._queueFiles(edit,fileInput.files);fileInput.value='';};
+        prompt.onpaste=event=>this._handleLargePaste(edit,event);
+        prompt.oninput=()=>this._renderMessageEditor(edit);
+        prompt.onkeydown=event=>{event.stopPropagation();if(event.key==='Escape'&&!edit.sendingPrompt){event.preventDefault();void this._cancelMessageEdit(view);}else if(event.key==='Enter'&&(event.metaKey||event.ctrlKey)){event.preventDefault();void this._resendMessageEdit(edit);}};
+        cancel.onclick=()=>void this._cancelMessageEdit(view);send.onclick=()=>void this._resendMessageEdit(edit);
+        view.messageEdit=edit;this._renderView(view);prompt.focus?.();
+    },
+
+    _renderMessageEditor(edit) {
+        if(edit.disposed)return;
+        const busy=!!edit.sendingPrompt;
+        edit.prompt.disabled=busy;setButtonEnabled(edit.attach,!busy&&!edit.uploadingFiles);
+        setButtonEnabled(edit.cancel,!busy);
+        setButtonEnabled(edit.send,!busy&&!edit.uploadingFiles&&!!(edit.prompt.value.trim()||edit.attachments.length)&&this.status.connected===true);
+        edit.send.textContent=busy?'Sending…':'Save & resend';
+        edit.error.textContent=edit.errorText||'';
+        edit.attachmentTray.replaceChildren();
+        for(const attachment of edit.attachments){const chip=button(`${attachment.name} ×`,'Remove attachment');chip.disabled=busy;chip.onclick=()=>{if(!edit.sendingPrompt)void this._removeAttachedFile(edit,attachment.attachmentId);};edit.attachmentTray.append(chip);}
+        if(edit.uploadingFiles){const pending=makeElement('span');pending.textContent=`Uploading ${edit.uploadingFiles}…`;edit.attachmentTray.append(pending);}
+    },
+
+    async _cancelMessageEdit(view) {
+        const edit=view.messageEdit;if(!edit||edit.sendingPrompt)return;
+        view.messageEdit=null;void this._disposeView(edit);
+        if(view.activeTab==='archive'&&!this.threads.get(edit.threadId)?.archived){this.currentThreadId=edit.threadId;this._setViewTab(view,'chat');}
+        if(!view.disposed)this._renderView(view);
+    },
+
+    async _resendMessageEdit(edit) {
+        if(edit.disposed||edit.sendingPrompt||edit.uploadingFiles||edit.convertingPaste)return;
+        const ctx=this.ctx,view=edit.parentView;
+        const current=()=>this.ctx===ctx&&!this.disposed&&!edit.disposed&&!view.disposed&&view.messageEdit===edit&&!ctx?.signal?.aborted;
+        const prompt=edit.prompt.value.trim()||(edit.attachments.length?'Please review the attached revised message.':'');
+        if(!prompt)return;
+        if(prompt.length>MAX_PROMPT_CHARACTERS){edit.errorText=inputLimitMessage(prompt.length,MAX_PROMPT_CHARACTERS);this._renderMessageEditor(edit);return;}
+        edit.sendingPrompt=true;edit.errorText='';this._renderMessageEditor(edit);
+        try{
+            if(!edit.preparedThreadId){
+                const result=await this._request('thread/edit',{threadId:edit.threadId,sequence:edit.sequence,expectedText:edit.originalText,editId:edit.id,activeVersionId:edit.activeVersionId});
+                if(!current())return;
+                this.threads.set(result.source.threadId,{...this.threads.get(result.source.threadId),...result.source});
+                this.threads.set(result.thread.threadId,{...this.threads.get(result.thread.threadId),...result.thread});
+                edit.preparedThreadId=result.thread.threadId;
+            }
+            const attachmentIds=edit.attachments.map(a=>a.attachmentId);
+            const payload={threadId:edit.preparedThreadId,prompt,attachmentIds,delivery:'queue'};
+            if(JSON.stringify(edit.lastSubmission?.payload)!==JSON.stringify(payload))edit.lastSubmission={payload,messageId:crypto.randomUUID()};
+            const result=await this._request('message/send',{...payload,messageId:edit.lastSubmission.messageId});
+            if(!current())return;
+            if(['failed','cancelled'].includes(result?.delivery)){edit.lastSubmission=null;throw new Error('The revised message was not delivered. Try again when ready.');}
+            edit.attachments=edit.attachments.filter(a=>!attachmentIds.includes(a.attachmentId));
+            view.messageEdit=null;void this._disposeView(edit);
+            this.currentThreadId=edit.preparedThreadId;
+            for(const open of this.views)this._setViewTab(open,'chat');
+            this._renderAll();
+        }catch(error){if(current()){edit.errorText=error.message;this._renderMessageEditor(edit);}}
+        finally{edit.sendingPrompt=false;if(current())this._renderMessageEditor(edit);}
+    },
+
+    _canSwitchMessageVersion(view,threadId) {
+        const thread=this.threads.get(threadId);
+        return this.supportsMessageVersions&&this.status.connected===true&&this.status.authenticated===true&&!view.disposed&&!view.messageEdit&&
+            thread&&!thread.parentThreadId&&!thread.delegated&&!thread.activeTurnId&&!thread.turnStarting&&
+            !this._threadHasPendingInput(thread)&&!this.versionSwitches?.has(threadId)&&
+            !this._subagents(threadId).some(t=>t.activeTurnId||t.turnStarting);
+    },
+
+    async _switchMessageVersion(view,threadId,control,versionId) {
+        if(!versionId||!this._canSwitchMessageVersion(view,threadId))return;
+        const ctx=this.ctx;
+        this.versionSwitches ||= new Set();const pending=this.versionSwitches;pending.add(threadId);this._renderAll();
+        const current=()=>this.ctx===ctx&&!this.disposed&&!ctx?.signal?.aborted;
+        try{
+            const result=await this._request('thread/version',{threadId,groupId:control.groupId,versionId,
+                activeVersionId:this.threads.get(threadId)?.messageVersions?.activeId});
+            if(current()&&!view.disposed&&result?.thread)this.threads.set(threadId,{...this.threads.get(threadId),...result.thread});
+        }catch(error){if(current())this._notify(`Could not switch message versions: ${error.message}`);}
+        finally{pending.delete(threadId);if(current())this._renderAll();}
+    },
+
     _renderTranscript(view) {
-        if (view.activeTab === 'workspace' || view.disposed) return;
+        const readOnly=view.activeTab==='archive';
+        if (['workspace','settings'].includes(view.activeTab) || (readOnly&&!this.threads.get(view.archiveReadingThreadId)?.archived&&!view.messageEdit) || view.disposed) return;
         const displayedThreadId = this._displayThreadId(view);
         // Each view remembers each thread independently. Keep keyed rows in the
         // DOM while streaming so selections, expanded activity and form inputs
@@ -6403,21 +7017,34 @@ const aiDev = {
         const element = view.transcript;
         view.transcriptStates ||= new Map();
         view.transcriptRows ||= new Map();
-        const switched = view.renderedThreadId !== displayedThreadId;
-        const oldState = view.transcriptStates.get(view.renderedThreadId);
+        const transcriptStateKey=`${displayedThreadId}:${this.threads.get(displayedThreadId)?.messageVersions?.activeId||''}`;
+        const switched = view.renderedVersionKey !== transcriptStateKey;
+        const oldState = view.transcriptStates.get(view.renderedVersionKey);
         if (oldState) oldState.scrollTop = element.scrollTop;
         if (switched) view.transcriptRows.clear();
         view.renderedThreadId = displayedThreadId;
-        let state = view.transcriptStates.get(displayedThreadId);
+        view.renderedVersionKey=transcriptStateKey;
+        let state = view.transcriptStates.get(transcriptStateKey);
         if (!state) {
             state = { follow: true, scrollTop: 0, count: TRANSCRIPT_PAGE_SIZE, expanded: new Set(), start: null };
-            view.transcriptStates.set(displayedThreadId, state);
+            view.transcriptStates.set(transcriptStateKey, state);
         }
         const authenticated = this.status.authenticated === true;
         const allItems = projectTranscriptEvents(this.events.get(displayedThreadId) || []);
+        const pendingControl=this.threads.get(displayedThreadId)?.messageVersions?.controls.find(c=>c.sequence===null);
+        if(pendingControl&&!view.messageEdit)allItems.push({type:'message',role:'user',text:'This edited version has not been sent.',event:{sequence:null}});
+        const pendingEdit=view.messageEdit;
+        if(pendingEdit?.threadId===displayedThreadId&&!allItems.some(i=>i.event?.sequence===pendingEdit.sequence)) {
+            allItems.push({type:'message',role:'user',text:pendingEdit.originalText,event:{sequence:pendingEdit.sequence}});
+        }
+        const liveThread=this.threads.get(displayedThreadId);
+        const startingInput = liveThread && ((view.sendingPrompt && displayedThreadId===this.currentThreadId) || [...this._threadPendingInputs(liveThread).values()].some(input=>input.delivery==='sending'));
+        if ((liveThread?.turnStarting||liveThread?.activeTurnId||startingInput) && !allItems.some(i=>i.type==='activity'&&i.working)) {
+            allItems.push({type:'activity',key:`${displayedThreadId}:${liveThread.activeTurnId||'pending'}`,entries:[],working:true});
+        }
         // Once the user reveals history, keep its starting row fixed as new
         // messages arrive instead of sliding an N-item window underneath them.
-        const itemKey = item => item.type === 'activity' ? `activity:${item.key}`
+        const itemKey = item => ['activity','reasoning'].includes(item.type) ? `${item.type}:${item.key}`
             : `${item.type}:${item.event?.requestId || item.event?.firstSequence || item.event?.sequence || allItems.indexOf(item)}`;
         const previousStart = state.start === null ? -1 : allItems.findIndex(item => itemKey(item) === state.start);
         const start = previousStart >= 0 ? Math.min(previousStart, Math.max(0, allItems.length - state.count))
@@ -6450,15 +7077,19 @@ const aiDev = {
         }
         if (!items.length) {
             const empty = makeElement('div', '', 'padding:36px 20px;color:#7f899f;text-align:center;');
-            empty.textContent = authenticated
+            empty.textContent = readOnly ? 'No saved messages in this conversation.' : authenticated
                 ? 'What should we make in Grid?'
                 : 'Connect and sign in to Codex. OAuth stays in the local app-server.';
             appendRow(empty);
         }
         for (const item of items) {
-            rowKey = item.type === 'activity' ? `activity:${item.key}`
+            rowKey = ['activity','reasoning'].includes(item.type) ? `${item.type}:${item.key}`
                 : `${item.type}:${item.event?.requestId || item.event?.firstSequence || item.event?.sequence || items.indexOf(item)}`;
-            const signature = JSON.stringify(item);
+            const editing=view.messageEdit?.threadId===displayedThreadId&&view.messageEdit?.sequence===item.event?.sequence?view.messageEdit:null;
+            const canEdit=item.type==='message'&&this._canEditMessage(view,item,displayedThreadId);
+            const version=item.type==='message'&&item.role==='user'&&this.supportsMessageVersions ? liveThread?.messageVersions?.controls.find(c=>c.sequence===item.event?.sequence) : null;
+            const canSwitch=version&&this._canSwitchMessageVersion(view,displayedThreadId);
+            const signature = JSON.stringify([readOnly,item,editing?.id,!!canEdit,version,!!canSwitch]);
             const cached = view.transcriptRows.get(rowKey);
             if (cached?.signature === signature) {
                 appendRow(cached.node);
@@ -6468,10 +7099,11 @@ const aiDev = {
             if (item.type === 'message') {
                 const mine = item.role === 'user';
                 const row = makeElement('div', '', `display:flex;margin:0 0 14px;justify-content:${mine ? 'flex-end' : 'flex-start'};`);
+                const message = makeElement('div', 'ai-dev-message', `max-width:${mine ? '82%' : '92%'};min-width:0;`);
                 const bubble = makeElement(
                     'div',
                     '',
-                    `max-width:${mine ? '82%' : '92%'};padding:${mine ? '9px 11px' : '5px 2px'};border-radius:12px;` +
+                    `padding:${mine ? '9px 11px' : '5px 2px'};border-radius:12px;` +
                     (mine
                         ? 'border:1px solid #31527b;background:#18314d;color:#f0f5ff;'
                         : 'color:#e5eaf3;')
@@ -6479,8 +7111,14 @@ const aiDev = {
                 const label = makeElement('div', '', `margin-bottom:4px;color:${mine ? '#a9c9ee' : '#89d3ef'};font-size:11px;font-weight:650;`);
                 label.textContent = mine ? 'You' : (this.threads.get(view.renderedThreadId)?.agentName || this._agentDisplayName());
                 const content = makeElement('div', '', 'word-break:break-word;font:13px/1.58 system-ui;');
-                appendRichText(content, item.text);
+                if(editing){content.append(editing.root);this._renderMessageEditor(editing);}
+                else appendRichText(content, item.text, (text, title, options) => this._createCopyButton(view, text, title, options));
                 bubble.append(label, content);
+                if (mine && item.delivery && item.delivery !== 'sent') {
+                    const delivery = makeElement('div', '', 'margin-top:5px;font-size:11px;color:#d3bc8b;');
+                    delivery.textContent = `${({ queued: 'Queued', sending: 'Sending', cancelled: 'Cancelled', failed: 'Not delivered' })[item.delivery] || item.delivery}${item.deliveryReason ? ` · ${item.deliveryReason}` : ''}`;
+                    bubble.append(delivery);
+                }
                 if (item.attachments?.length) {
                     const files = makeElement('div', '', 'display:flex;gap:5px;flex-wrap:wrap;margin-top:6px;');
                     for (const attachment of item.attachments) {
@@ -6490,16 +7128,47 @@ const aiDev = {
                     }
                     bubble.append(files);
                 }
-                row.append(bubble);
+                const actions = makeElement('div', 'ai-dev-message-actions', `display:flex;gap:4px;justify-content:${mine ? 'flex-end' : 'flex-start'};margin-top:4px;`);
+                actions.append(this._createCopyButton(view, item.text, 'Copy message', { iconOnly: true }));
+                if(canEdit){
+                    const edit=iconActionButton('Edit message');edit.append(actionIcon('M15 5l4 4M4 20l4-1L20 7a2.8 2.8 0 0 0-4-4L4 15l-1 6Z'));
+                    edit.onclick=()=>this._openMessageEditor(view,item,displayedThreadId);actions.append(edit);
+                }
+                const footer=makeElement('div','',`display:flex;gap:8px;align-items:center;justify-content:${mine?'flex-end':'flex-start'};`);
+                footer.append(actions);
+                if(version&&version.total>1){
+                    const nav=makeElement('div','ai-dev-message-versions','display:flex;align-items:center;gap:2px;margin-top:4px;color:#aebbd0;font-size:11px;');
+                    nav.setAttribute('role','group');nav.setAttribute('aria-label',`Message version ${version.index} of ${version.total}`);
+                    const previous=iconActionButton('Previous message version'),next=iconActionButton('Next message version');
+                    previous.append(actionIcon('M14 5l-7 7 7 7'));next.append(actionIcon('M10 5l7 7-7 7'));
+                    setButtonEnabled(previous,!!canSwitch&&!!version.previousId);setButtonEnabled(next,!!canSwitch&&!!version.nextId);
+                    previous.onclick=()=>void this._switchMessageVersion(view,displayedThreadId,version,version.previousId);
+                    next.onclick=()=>void this._switchMessageVersion(view,displayedThreadId,version,version.nextId);
+                    const counter=makeElement('span');counter.textContent=`${version.index} / ${version.total}`;
+                    nav.append(previous,counter,next);footer.append(nav);
+                }
+                message.append(bubble, footer);
+                row.append(message);
                 appendRow(row);
                 continue;
+            }
+
+            if (item.type==='reasoning') {
+                const details=makeElement('details','','margin:0 0 13px;color:#aeb8ca;font-size:12px;');
+                const summary=makeElement('summary','','cursor:pointer;color:#a5badb;');summary.textContent='Reasoning summary';
+                const body=makeElement('div','','white-space:pre-wrap;overflow-wrap:anywhere;padding:10px;border-left:1px solid #30394c;line-height:1.5;');body.textContent=item.text;
+                details.open=cached?.node.open||state.expanded.has(rowKey);
+                const reasoningKey=rowKey;
+                details.ontoggle=()=>{if(details.open)state.expanded.add(reasoningKey);else state.expanded.delete(reasoningKey);};
+                details.append(summary,body);appendRow(details);continue;
             }
 
             if (item.type === 'activity') {
                 const details = makeElement('details', '', 'margin:0 0 13px;color:#9aa6bc;font-size:11px;');
                 const summary = makeElement('summary', '', 'cursor:pointer;user-select:none;color:#8f9bb2;');
-                summary.textContent = `Activity · ${item.entries.length} ${item.entries.length === 1 ? 'step' : 'steps'}`;
+                summary.textContent = `Activity · ${item.working ? 'working' : item.status || 'completed'} · ${item.entries.length} ${item.entries.length === 1 ? 'step' : 'steps'}`;
                 const activityBody = makeElement('div', '', 'margin:6px 0 0 10px;padding-left:9px;border-left:1px solid #2f3544;');
+                if(!item.entries.length){const waiting=makeElement('div');waiting.textContent=item.working?'Waiting for reasoning or tool activity…':'No tool activity was reported for this response.';activityBody.append(waiting);}
                 for (const entry of item.entries) {
                     const entryWrap = makeElement('div', '', 'margin:0 0 7px;');
                     const entryLabel = makeElement('div', '', 'margin-bottom:2px;color:#aeb8ca;font-weight:650;');
@@ -6525,7 +7194,7 @@ const aiDev = {
                 const title = makeElement('strong', '', 'display:block;margin-bottom:3px;');
                 title.textContent = 'Codex stopped';
                 const content = document.createElement('div');
-                appendRichText(content, item.text);
+                appendRichText(content, item.text, (text, title, options) => this._createCopyButton(view, text, title, options));
                 notice.append(title, content);
                 appendRow(notice);
                 continue;
@@ -6539,11 +7208,13 @@ const aiDev = {
                 `background:${item.type === 'approval' ? '#2b2112' : '#172036'};`
             );
             const title = makeElement('strong', '', 'display:block;color:#dce5f5;margin-bottom:5px;');
-            title.textContent = item.type === 'approval' ? 'Approval needed' : 'Codex has a question';
+            title.textContent = readOnly
+                ? item.type === 'approval' ? 'Saved approval request' : 'Saved question'
+                : item.type === 'approval' ? 'Approval needed' : 'Codex has a question';
             const content = makeElement('div', '', 'color:#dce2ed;word-break:break-word;');
-            appendRichText(content, eventText(event));
+            appendRichText(content, eventText(event), (text, title, options) => this._createCopyButton(view, text, title, options));
             card.append(title, content);
-            if (item.type === 'approval') {
+            if (item.type === 'approval' && !readOnly) {
                 const actions = makeElement('div', '', 'display:flex;gap:5px;flex-wrap:wrap;margin-top:8px;');
                 const once = button('Allow once');
                 const session = button('Allow for session');
@@ -6562,7 +7233,7 @@ const aiDev = {
                 if (available.includes('cancel')) actions.append(cancel);
                 card.append(actions);
             }
-            if (item.type === 'question') {
+            if (item.type === 'question' && !readOnly) {
                 const fields = [];
                 const form = makeElement('div', '', 'display:flex;flex-direction:column;gap:7px;margin-top:8px;');
                 for (const question of event.questions || []) {
@@ -6615,6 +7286,7 @@ const aiDev = {
     },
 
     _renderView(view) {
+        if(view.isMessageEditor){this._renderMessageEditor(view);return;}
         if (view.namePlacement) {
             const label = normalizeAiDevNameLabel(this.nameLabel);
             if (globalThis.document?.activeElement !== view.namePlacement) view.namePlacement.value = label.placement;
@@ -6667,15 +7339,16 @@ const aiDev = {
         view.status.textContent = this.status.unavailable
             ? '● unavailable'
             : connected
-                ? authenticated ? `● ${this._agentDisplayName()} ready` : '● sign-in needed'
+                ? authenticated ? `● ${this._agentDisplayName()} ${this.busy ? 'working' : 'ready'}` : '● sign-in needed'
                 : '○ disconnected';
         view.status.style.color = this.status.unavailable
             ? '#ff8585'
             : connected && authenticated ? '#66e4aa' : '#e9b86b';
-        if (connected && authenticated && !this.busy && (this.threads.get(this.currentThreadId)?.toolsetVersion || NATIVE_AUTHORING_VERSION) < NATIVE_AUTHORING_VERSION) {
-            view.status.textContent = '● Start a new conversation for native component tools';
+        if (connected && authenticated && !this.busy && this.threads.has(this.currentThreadId) &&
+            (this.threads.get(this.currentThreadId)?.toolsetVersion || 1) < GRID_TOOLSET_VERSION) {
+            view.status.textContent = this.supportsConversations ? '● Upgrade tools to continue this chat' : '● Start a new conversation for updated Grid tools';
             view.status.style.color = '#e9b86b';
-            view.status.title = 'This saved conversation retains its original tools. Its history is preserved; New conversation receives the current tools.';
+            view.status.title = this.supportsConversations ? 'Upgrade tools creates a current continuation and keeps this original in Archive.' : 'This saved conversation retains its original tools. New conversation receives the current tools.';
         } else view.status.title = this.status.message || '';
         view.login.hidden = authenticated;
         view.login.style.display = authenticated ? 'none' : '';
@@ -6724,19 +7397,51 @@ const aiDev = {
 
         setButtonEnabled(
             view.send,
-            connected && authenticated && !this.busy && !view.uploadingFiles && !changingSettings &&
+            connected && authenticated && (!this.busy || this.supportsFollowups) && !view.sendingPrompt && !view.convertingPaste && !view.uploadingFiles && !changingSettings &&
                 (!!view.prompt.value.trim() || view.attachments.length > 0)
         );
         setButtonEnabled(view.stop, connected && this.busy);
-        view.send.style.display = this.busy ? 'none' : '';
+        view.send.style.display = this.busy && !this.supportsFollowups ? 'none' : '';
         view.stop.style.display = this.busy ? '' : 'none';
-        view.busyIndicator.style.display = this.busy && view.activeTab !== 'subagents' ? 'flex' : 'none';
+        view.busyIndicator.style.display = this.busy && !['subagents','archive'].includes(view.activeTab) ? 'flex' : 'none';
         setButtonEnabled(view.newThread, connected && authenticated);
         this._renderThreadTabs(view, connected);
-        view.prompt.disabled = !connected || !authenticated || this.busy;
+        if (view.archiveTab) view.archiveTab.hidden = !this.supportsConversations;
+        if (view.chatAccessToggle) { view.chatAccessToggle.checked = this.chatAccess; view.chatAccessToggle.disabled = !connected || !this.supportsConversations; }
+        if (view.upgradeTools) {
+            const selected = this.threads.get(this.currentThreadId);
+            view.upgradeTools.style.display = this.supportsConversations && selected && !selected.archived && (selected.toolsetVersion||1)<GRID_TOOLSET_VERSION ? '' : 'none';
+            setButtonEnabled(view.upgradeTools,connected && !this.busy && !this.upgradingThread);
+        }
+        if (view.activeTab==='archive') this._renderArchive(view);
+        view.prompt.disabled = !connected || !authenticated || (this.busy && !this.supportsFollowups);
+        if (view.deliveryMode) {
+            view.deliveryMode.style.display = this.busy && this.supportsFollowups ? '' : 'none';
+            view.deliveryMode.disabled = !!view.sendingPrompt;
+        }
+        if (view.pendingMessages) {
+            view.pendingMessages.replaceChildren();
+            const threadId = this.currentThreadId;
+            const thread = this.threads.get(threadId);
+            const pending = thread ? [...this._threadPendingInputs(thread).values()] : [];
+            view.pendingMessages.style.display = pending.length ? '' : 'none';
+            for (const message of pending) {
+                const row = makeElement('div', '', 'display:flex;align-items:center;gap:7px;margin:3px 0;font-size:11px;');
+                const label = makeElement('span', '', 'flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;');
+                label.textContent = `${message.delivery === 'sending' ? 'Sending' : 'Queued'} · ${message.text}`;
+                label.title = message.text;
+                row.append(label);
+                if (message.delivery === 'queued') {
+                    const remove = button('×', 'Remove queued message');
+                    remove.onclick = () => void this._request('message/cancel', { threadId, messageId: message.messageId }).catch(error => this._notify(error.message));
+                    row.append(remove);
+                }
+                view.pendingMessages.append(row);
+            }
+        }
         setButtonEnabled(
             view.attach,
-            connected && authenticated && !this.busy && !view.uploadingFiles &&
+            connected && authenticated && (!this.busy || this.supportsFollowups) && !view.uploadingFiles &&
                 view.attachments.length < this.limits.maxAttachmentsPerTurn
         );
         view.attachmentTray.replaceChildren();
@@ -6747,6 +7452,7 @@ const aiDev = {
             label.title = attachment.name;
             const remove = button('×', `Remove ${attachment.name}`);
             remove.style.padding = '0 4px';
+            setButtonEnabled(remove, !view.sendingPrompt);
             remove.onclick = () => void this._removeAttachedFile(view, attachment.attachmentId);
             chip.append(label, remove);
             view.attachmentTray.append(chip);
