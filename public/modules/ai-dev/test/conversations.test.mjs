@@ -71,6 +71,51 @@ test('agent search/read/archive require opt-in, reject foreign profiles and dele
     f.host.conversations.setAccess(f.session,false);assert.throws(()=>tool({action:'list'}),/Enable agent access/);
 });
 
+test('native children and grandchildren cannot access personal chats or inherit continuation reads',async t=>{
+    const f=await fixture(t),root=f.make('root',{continuationOf:'predecessor'}),old=f.make('predecessor',{archived:true});
+    const unrelated=f.make('unrelated'),child=f.host._trackSubagent(root,{id:'child'}),grandchild=f.host._trackSubagent(child,{id:'grandchild'});
+    const original=structuredClone(old.chatHistory.events);
+    f.host.adapter={logicalThreadId:id=>id==='provider-predecessor'?'predecessor':id};
+    for(const caller of [child,grandchild]){
+        assert.ok(caller.parentThreadId);assert.equal(caller.delegated,undefined);assert.equal(caller.delegation,undefined);
+        f.session.chatAccess=true;
+        for(const args of [{action:'list'},{action:'search',query:'Completed'},
+            {action:'read',threadId:old.id},{action:'read',threadId:'provider-predecessor'},
+            {action:'archive',threadId:unrelated.id},{action:'restore',threadId:old.id}]){
+            assert.throws(()=>f.host.conversations.tool(f.session,caller,args),/subagents/);
+        }
+        f.session.chatAccess=false;
+        for(const target of [root.id,old.id,unrelated.id,'provider-predecessor']){
+            assert.throws(()=>f.host.conversations.tool(f.session,caller,{action:'read',threadId:target}),/subagents/);
+        }
+    }
+    assert.equal(old.archived,true);assert.equal(unrelated.archived,undefined);assert.deepEqual(old.chatHistory.events,original);
+    assert.match(f.host.conversations.tool(f.session,root,{action:'read',threadId:root.id}).text,/Completed root/);
+    assert.match(f.host.conversations.tool(f.session,root,{action:'read',threadId:'provider-predecessor'}).text,/Completed predecessor/);
+    f.session.chatAccess=true;
+    assert.match(f.host.conversations.tool(f.session,root,{action:'read',threadId:unrelated.id}).text,/Completed unrelated/);
+});
+
+test('routed conversation requests reject native descendants before returning private data or changing archives',async t=>{
+    const f=await fixture(t),root=f.make('root',{continuationOf:'predecessor'}),old=f.make('predecessor',{archived:true}),unrelated=f.make('unrelated');
+    const child=f.host._trackSubagent(root,{id:'child'}),grandchild=f.host._trackSubagent(child,{id:'grandchild'}),responses=[];
+    f.host.adapter={respond:(id,value)=>responses.push({id,value}),logicalThreadId:id=>id==='provider-predecessor'?old.id:id};
+    let requestId=0;
+    for(const caller of [child,grandchild])for(const chatAccess of [true,false]){
+        f.session.chatAccess=chatAccess;
+        for(const args of [{action:'list'},{action:'search',query:'Completed'},
+            {action:'read',threadId:root.id},{action:'read',threadId:'provider-predecessor'},
+            {action:'archive',threadId:unrelated.id},{action:'restore',threadId:old.id}]){
+            for(const names of [{tool:'grid_conversations'},{namespace:'grid',tool:'conversations'}]){
+                f.host._queueSpaceToolRequest({id:++requestId,method:'item/tool/call',params:{threadId:caller.id,turnId:'turn',...names,arguments:args}});
+                const result=responses.at(-1);assert.equal(result.id,requestId);assert.equal(result.value.success,false);
+                assert.match(JSON.stringify(result.value),/subagents/);assert.doesNotMatch(JSON.stringify(result.value),/Completed|Build predecessor/);
+            }
+        }
+    }
+    assert.equal(old.archived,true);assert.equal(unrelated.archived,undefined);assert.equal(f.host.pendingSpaceTools.size,0);
+});
+
 test('archive refuses active descendants and queued input; archived roots free an active-chat slot',async t=>{
     const f=await fixture(t);for(let i=0;i<6;i++)f.make('root'+i);
     const child=f.make('child',{parentThreadId:'root0',rootThreadId:'root0',activeTurnId:'running'});
