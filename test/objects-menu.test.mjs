@@ -1646,7 +1646,7 @@ test('Properties windows stay pinned per object and reuse only the same object',
     assert.equal(harness.windowManager.windows.has(secondWindow), true);
 });
 
-test('open Properties windows refresh movement lock changes from menus and peers', (t) => {
+test('open Properties windows refresh movement lock changes from menus, history, and peers', async (t) => {
     const object = makeEntity('lockable-object', 'core:cube', { name: 'Lockable' });
     object.position = new THREE.Vector3();
     object.rotation = new THREE.Euler();
@@ -1679,6 +1679,29 @@ test('open Properties windows refresh movement lock changes from menus and peers
     edit.submenu.find((item) => item.label === 'Lock Drag Movement').action();
     assert.equal(lockInput()?.checked, true);
     assert.equal(commits, 1);
+    assert.equal(interactions.history.undoStack.length, 1);
+
+    await interactions.history.undo();
+    assert.equal(Object.hasOwn(object.data, 'movementLocked'), false);
+    assert.equal(lockInput()?.checked, false);
+    assert.equal(commits, 2);
+
+    await interactions.history.redo();
+    assert.equal(object.data.movementLocked, true);
+    assert.equal(lockInput()?.checked, true);
+    assert.equal(commits, 3);
+
+    lockInput().checked = false;
+    lockInput().dispatch('change');
+    assert.equal(object.data.movementLocked, false);
+    assert.equal(interactions.history.undoStack.length, 2,
+        'unlocking from Properties is a separate history entry');
+    await interactions.history.undo();
+    assert.equal(object.data.movementLocked, true);
+    assert.equal(lockInput()?.checked, true);
+    await interactions.history.redo();
+    assert.equal(object.data.movementLocked, false);
+    assert.equal(lockInput()?.checked, false);
 
     object.data.movementLocked = false;
     harness.grid.modules.emit('entity:changed', {
@@ -6198,7 +6221,7 @@ test('Properties keeps legacy Spinner separate from per-axis authored rotation',
     assert.equal(commits, 5);
 });
 
-test('movement lock persists through transient folder metadata', (t) => {
+test('movement lock persists and undoes through transient folder metadata', async (t) => {
     const childMeta = { cid: 'child-file', name: 'notes.txt' };
     let rootCommits = 0;
     const parent = {
@@ -6236,6 +6259,105 @@ test('movement lock persists through transient folder metadata', (t) => {
         harness.emitted.filter(({ event }) => event === 'entity:changed').length,
         2
     );
+
+    await interactions.history.undo();
+    assert.equal(child.data.movementLocked, true);
+    assert.equal(childMeta.movementLocked, true);
+    await interactions.history.undo();
+    assert.equal(Object.hasOwn(child.data, 'movementLocked'), false);
+    assert.equal(Object.hasOwn(childMeta, 'movementLocked'), false);
+    await interactions.history.redo();
+    assert.equal(child.data.movementLocked, true);
+    assert.equal(childMeta.movementLocked, true);
+    await interactions.history.redo();
+    assert.equal(child.data.movementLocked, false);
+    assert.equal(childMeta.movementLocked, false);
+    assert.equal(rootCommits, 6, 'each undo and redo commits the durable folder once');
+});
+
+test('folder-child lock history survives collapse and new child IDs on re-expansion', async (t) => {
+    for (const nested of [false, true]) {
+        for (const initiallyLocked of [false, true]) {
+            await t.test(`${nested ? 'nested' : 'direct'} child, ${initiallyLocked ? 'unlock' : 'lock'}`, async (t) => {
+                const meta = {
+                    cid: 'file-record', name: 'notes.txt',
+                    ...(initiallyLocked ? { movementLocked: true } : {})
+                };
+                const children = nested
+                    ? [{ cid: 'folder-record', name: 'Nested', isDirectory: true, children: [meta] }]
+                    : [meta];
+                const harness = createHarness(t);
+                const live = new Map();
+                const commits = [];
+                let nextId = 0;
+                const makeDirectory = (id, data) => Object.assign(Object.create(DirectoryEntity.prototype), {
+                    id, type: 'core:directory', grid: harness.grid, data,
+                    position: new THREE.Vector3(), rotation: new THREE.Euler(),
+                    scale: new THREE.Vector3(1, 1, 1), mesh: new THREE.Group(),
+                    children: data.children, childEntities: [], childContainer: new THREE.Group(),
+                    _expandGeneration: 0, _destroyed: false
+                });
+                const entities = harness.modulesById.get('core.entities').api;
+                entities.get = (id) => live.get(id);
+                entities.getAll = () => [...live.values()];
+                entities.spawn = async (type, data) => {
+                    const id = `folder-view-${++nextId}`;
+                    const entity = type === 'core:directory'
+                        ? makeDirectory(id, data)
+                        : makePropertyEditObject(id, data);
+                    live.set(id, entity);
+                    return entity;
+                };
+                entities.remove = (id) => {
+                    live.get(id)?.despawnChildren?.();
+                    live.delete(id);
+                };
+                harness.modulesById.get('core.spaces').api.commitEntityTransform = (id) => {
+                    commits.push({ id, children: structuredClone(live.get(id).children) });
+                };
+                const root = makeDirectory('tracked-folder', { children, owner: 'local-user' });
+                live.set(root.id, root);
+                const expand = async () => {
+                    await root.expand();
+                    let parent = root;
+                    if (nested) {
+                        parent = live.get(root.childEntities[0]);
+                        await parent.expand();
+                    }
+                    return live.get(parent.childEntities[0]);
+                };
+                const child = await expand();
+                const interactions = new WorldInteractions(harness.grid, harness.windowManager);
+                interactions._setEntityMovementLocked(child, !initiallyLocked);
+                meta.volume = 0.25;
+                root.collapse();
+                assert.equal(live.has(child.id), false, 'collapse removes the original transient view');
+
+                await interactions.history.undo();
+                assert.equal(meta.movementLocked === true, initiallyLocked);
+                if (!initiallyLocked) assert.equal(Object.hasOwn(meta, 'movementLocked'), false);
+                assert.equal(commits.length, 2);
+                await interactions.history.redo();
+                assert.equal(meta.movementLocked, !initiallyLocked);
+                assert.equal(commits.length, 3);
+
+                const replacement = await expand();
+                assert.notEqual(replacement.id, child.id);
+                assert.equal(replacement.data.movementLocked, !initiallyLocked);
+                const win = interactions._showProperties(replacement, 20, 30);
+                await interactions.history.undo();
+                assert.equal(replacement.data.movementLocked === true, initiallyLocked);
+                assert.equal(win.content.querySelector('.entity-properties-movement-lock-toggle').checked,
+                    initiallyLocked, 'the inspector for the new child ID follows history');
+                await interactions.history.redo();
+                assert.equal(replacement.data.movementLocked, !initiallyLocked);
+                assert.equal(meta.movementLocked, !initiallyLocked);
+                assert.equal(meta.volume, 0.25, 'undo only changes the edited property');
+                assert.equal(commits.length, 5);
+                assert.ok(commits.every(({ id }) => id === root.id), 'only the tracked root is committed');
+            });
+        }
+    }
 });
 
 test('per-axis rotation round-trips through transient folder metadata', async (t) => {
@@ -7937,7 +8059,7 @@ function propertyRow(pane, label) {
     return pane.children.find((row) => row.children[0]?.textContent === label);
 }
 
-test('transform fields preview while they are edited and commit once', (t) => {
+test('transform fields preview while they are edited and commit once', async (t) => {
     const object = makePropertyEditObject('preview-cube');
     const harness = createHarness(t, { entities: [object], activeIds: [object.id] });
     harness.modulesById.get('core.entities').api.get = (id) =>
@@ -7968,6 +8090,87 @@ test('transform fields preview while they are edited and commit once', (t) => {
     assert.equal(commits.length, 1, 'the whole edit commits once');
     assert.equal(interactions.history.undoStack.length, 1,
         'a run of previews collapses into a single undo entry');
+
+    await interactions.history.undo();
+    assert.equal(object.position.x, 0);
+    assert.equal(posX.value, '0');
+    await interactions.history.redo();
+    assert.equal(object.position.x, 4);
+    assert.equal(posX.value, '4');
+    assert.equal(commits.length, 3);
+});
+
+test('locking and Properties transforms share Control-Z history in edit order', async (t) => {
+    let interactions;
+    t.after(() => interactions?.destroy());
+    const object = makePropertyEditObject('history-cube');
+    const harness = createHarness(t, { entities: [object], activeIds: [object.id] });
+    harness.modulesById.get('core.entities').api.get = (id) => id === object.id ? object : null;
+    interactions = new WorldInteractions(harness.grid, harness.windowManager);
+    interactions.init();
+    const pane = interactions._buildPropertiesPane(object);
+    const rotationY = propertyRow(pane, 'Rotation °').children[2];
+    rotationY.value = '90';
+    rotationY.dispatch('change');
+    interactions._setEntityMovementLocked(object, true);
+    const scaleZ = propertyRow(pane, 'Scale').children[3];
+    scaleZ.value = '2';
+    scaleZ.dispatch('change');
+    assert.equal(interactions.history.undoStack.length, 3);
+
+    const chord = async (shiftKey = false) => {
+        const event = harness.window.dispatch('keydown', {
+            code: 'KeyZ', key: 'z', ctrlKey: true, shiftKey,
+            target: harness.document.body
+        });
+        assert.equal(event.defaultPrevented, true);
+        await Promise.resolve();
+    };
+    await chord();
+    assert.equal(object.scale.z, 1);
+    assert.equal(object.data.movementLocked, true);
+    await chord();
+    assert.equal(Object.hasOwn(object.data, 'movementLocked'), false);
+    assert.equal(object.rotation.y, Math.PI / 2);
+    await chord();
+    assert.equal(object.rotation.y, 0);
+    await chord(true);
+    assert.equal(object.rotation.y, Math.PI / 2);
+    await chord(true);
+    assert.equal(object.data.movementLocked, true);
+    await chord(true);
+    assert.equal(object.scale.z, 2);
+});
+
+test('movement lock history restores the live object by ID and persists the implicit default', async (t) => {
+    const original = makePropertyEditObject('respawned-lock');
+    const harness = createHarness(t, { entities: [original], activeIds: [original.id] });
+    let live = original;
+    harness.modulesById.get('core.entities').api.get = (id) => id === live.id ? live : null;
+    const commits = [];
+    harness.modulesById.get('core.spaces').api.commitEntityTransform = (id, options) => {
+        commits.push({ id, options });
+    };
+    const interactions = new WorldInteractions(harness.grid, harness.windowManager);
+    interactions._setEntityMovementLocked(original, true);
+    interactions._setEntityMovementLocked(original, true);
+    assert.equal(interactions.history.undoStack.length, 1, 'setting the same lock is a no-op');
+    live = makePropertyEditObject(original.id, { movementLocked: true });
+
+    await interactions.history.undo();
+    assert.equal(Object.hasOwn(live.data, 'movementLocked'), false);
+    assert.equal(original.data.movementLocked, true, 'history does not mutate a stale instance');
+    assert.deepEqual(commits.at(-1), {
+        id: live.id, options: { propertyOverrides: { movementLocked: false } }
+    });
+    await interactions.history.redo();
+    assert.equal(live.data.movementLocked, true);
+
+    interactions._canLocally = () => false;
+    assert.equal(interactions._setEntityMovementLocked(live, false), false);
+    assert.equal(live.data.movementLocked, true);
+    assert.equal(interactions.history.undoStack.length, 1);
+    assert.equal(commits.length, 3, 'denied and unchanged locks do not persist');
 });
 
 test('open Properties transform fields follow live drag and free-transform previews', (t) => {
