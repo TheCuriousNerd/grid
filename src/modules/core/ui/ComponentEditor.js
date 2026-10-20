@@ -4322,7 +4322,11 @@ export class ComponentEditor {
             placeholder: 'Search components…',
             options: componentOptions,
             disabled: this.readOnly,
-            allowCustom: true,
+            allowCustom: (componentId) => {
+                const known = this._componentsForTarget(selectedTarget())
+                    .find((candidate) => candidate.id === componentId);
+                return !known || !componentTypes || componentTypes.includes(known.type);
+            },
             onChange: (componentId) => {
                 if (!componentId) { if (!required) onChange(null); return; }
                 const target = selectedTarget();
@@ -5453,7 +5457,12 @@ export class ComponentEditor {
                     }))
                 ],
                 disabled: this.readOnly,
-                allowCustom: scope.value === 'object',
+                allowCustom: (componentId) => {
+                    if (scope.value !== 'object') return false;
+                    const known = this._componentsForTarget({ kind: 'object', id: externalObjectId })
+                        .find((candidate) => candidate.id === componentId);
+                    return !known || compatibleComponent(known, action.type);
+                },
                 onChange: (componentId) => replaceTarget({ componentId })
             });
             const control = picker.root;

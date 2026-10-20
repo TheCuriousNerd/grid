@@ -1252,6 +1252,96 @@ test('actual parent, portal, physics and navigation fields render searchable pic
     }
 });
 
+test('typed component IDs cannot bypass actual physics and navigation type filters', async (t) => {
+    installDOM(t);
+    const definitions = await targetDefinitions();
+    const editor = actualTargetEditor(definitions);
+    const cases = [
+        ['physics-joint', 'bodyA', 'audio-target', 'Named target', 'body-target', { objectId: 'entity-2', componentId: 'body-target' }],
+        ['physics-joint', 'bodyB', 'audio-target', 'Named target', 'body-target', { objectId: 'entity-2', componentId: 'body-target' }],
+        ['navigation-agent', 'navigationMesh', 'body-target', 'This space', 'mesh-target', { componentId: 'mesh-target' }],
+        ['navigation-obstacle', 'navigationMesh', 'body-target', 'This space', 'mesh-target', { componentId: 'mesh-target' }],
+        ['behavior-tree', 'perceptionSensor', 'body-target', 'Named target', 'sensor-target', { objectId: 'entity-2', componentId: 'sensor-target' }]
+    ];
+    for (const [type, key, incompatibleId, host, compatibleId, expected] of cases) {
+        const definition = definitions.find((entry) => entry.type === type);
+        const component = { id: `owner-${type}`, type, properties: structuredClone(definition.defaultProperties) };
+        const writes = [];
+        editor._setProperty = (_component, _key, next) => writes.push(next);
+        const control = editor._buildField(component, definition, key, definition.propertySchema[key], [component]);
+        chooseTarget(control, 0, 'Named target');
+        const input = control.querySelectorAll('input')[1];
+        const componentPicker = control.querySelectorAll('.ce-target-picker')[1];
+        input.dispatch('focus');
+        input.value = incompatibleId;
+        input.dispatch('input');
+        assert.equal(componentPicker.querySelectorAll('.ce-target-picker-option').length, 0, `${type}.${key} must not offer the incompatible ID`);
+        input.dispatch('keydown', { key: 'ArrowDown' });
+        input.dispatch('keydown', { key: 'Enter' });
+        assert.deepEqual(writes, [], `${type}.${key} must not persist the incompatible ID`);
+        chooseTarget(control, 0, host);
+        chooseTarget(control, 1, compatibleId);
+        assert.deepEqual(writes, [expected], `${type}.${key} still accepts a pasted compatible ID`);
+    }
+});
+
+test('custom component IDs remain supported for unavailable hosts and are rechecked at selection', async (t) => {
+    installDOM(t);
+    const editor = actualTargetEditor(await targetDefinitions());
+    const writes = [];
+    let control = editor._buildComponentRefControl(
+        { objectId: 'unavailable-object', componentId: 'saved-body' }, (next) => writes.push(next),
+        { componentTypes: ['rigid-body'] });
+    let input = control.querySelectorAll('input')[1];
+    assert.match(input.value, /saved-body.*missing/);
+    input.dispatch('focus');
+    input.value = 'unavailable-body';
+    input.dispatch('input');
+    assert.match(control.querySelectorAll('.ce-target-picker')[1].querySelector('.ce-target-picker-option').textContent, /Use ID: unavailable-body/);
+    input.dispatch('keydown', { key: 'ArrowDown' });
+    input.dispatch('keydown', { key: 'Enter' });
+    assert.deepEqual(writes, [{ objectId: 'unavailable-object', componentId: 'unavailable-body' }]);
+
+    writes.length = 0;
+    control = editor._buildComponentRefControl(null, (next) => writes.push(next), { componentTypes: ['rigid-body'] });
+    chooseTarget(control, 0, 'Named target');
+    input = control.querySelectorAll('input')[1];
+    input.dispatch('focus');
+    input.value = 'newly-available-audio';
+    input.dispatch('input');
+    assert.match(control.querySelectorAll('.ce-target-picker')[1].querySelector('.ce-target-picker-option').textContent, /Use ID/);
+    editor._api().getComponents({ kind: 'object', id: 'entity-2' })
+        .push({ id: 'newly-available-audio', type: 'audio-source' });
+    input.dispatch('keydown', { key: 'ArrowDown' });
+    input.dispatch('keydown', { key: 'Enter' });
+    assert.deepEqual(writes, [], 'a newly known incompatible component cannot commit through a stale custom option');
+});
+
+test('cross-object audio action IDs cannot bypass compatibility filtering', async (t) => {
+    installDOM(t);
+    const editor = actualTargetEditor(await targetDefinitions());
+    const actions = [{ id: 'audio-action', type: 'play-audio', target: {
+        kind: 'component', objectId: 'entity-2', componentId: 'audio-target'
+    } }];
+    const writes = [];
+    const control = editor._buildActionsControl({ id: 'owner' }, 'actions', actions, [], (next) => writes.push(next));
+    const componentPicker = control.querySelector('.ce-component-target');
+    const input = componentPicker.querySelector('input');
+    input.dispatch('focus');
+    input.value = 'model-target';
+    input.dispatch('input');
+    assert.equal(componentPicker.querySelectorAll('.ce-target-picker-option').length, 0);
+    input.dispatch('keydown', { key: 'ArrowDown' });
+    input.dispatch('keydown', { key: 'Enter' });
+    assert.deepEqual(writes, []);
+    assert.equal(actions[0].target.componentId, 'audio-target');
+    input.value = 'unavailable-audio';
+    input.dispatch('input');
+    input.dispatch('keydown', { key: 'ArrowDown' });
+    input.dispatch('keydown', { key: 'Enter' });
+    assert.equal(writes.at(-1)[0].target.componentId, 'unavailable-audio', 'unknown external IDs remain usable');
+});
+
 test('actual Navigation Mesh source list and Look At behavior use the shared object picker', async (t) => {
     installDOM(t);
     const definitions = await targetDefinitions();
