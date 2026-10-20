@@ -1885,10 +1885,21 @@ export class ComponentRuntimeManager {
             }
         }
 
+        // Use the same authored-order audience filter for preflight and dispatch.
+        // An ineligible private Trigger must not block a public sibling.
+        const eligibleRecords = host.components.flatMap(component => {
+            const record = host.records.get(component?.id);
+            if (!record?.runtime || record.component.enabled === false) return [];
+            if (eventName === 'interact' && component.type === 'trigger'
+                && component.properties?.audience === 'owner'
+                && (!interactionOwnerId || !currentUserId
+                    || interactionOwnerId !== currentUserId)) return [];
+            return [record];
+        });
         // Scheduled event queues have no completion acknowledgement. Refuse
         // before dispatch rather than claim their work is inside the lease.
-        if (waitForCompletion && [...host.records.values()].some(record => record.runtime &&
-            record.component.enabled !== false && record.scheduledEvents && record.scheduleHandle)) {
+        if (waitForCompletion && eligibleRecords.some(record =>
+            record.scheduledEvents && record.scheduleHandle)) {
             throw new Error('This interaction uses scheduled events without completion tracking');
         }
         const event = Object.freeze({
@@ -1902,18 +1913,8 @@ export class ComponentRuntimeManager {
         const pending = [], errors = [];
         // Follow the serialized/authored component order. Reordering cards is
         // immediately deterministic and remains identical after save/reload.
-        for (const component of host.components) {
-            const record = host.records.get(component?.id);
-            if (!record) continue;
+        for (const record of eligibleRecords) {
             if (!record.runtime || record.component.enabled === false) continue;
-            // A public Trigger may share an object with an owner-only one.
-            // The aggregate interaction gate above decides whether the event
-            // exists at all; apply audience again per runtime so a public
-            // sibling cannot carry a private action across the boundary.
-            if (eventName === 'interact' && component.type === 'trigger'
-                && component.properties?.audience === 'owner'
-                && (!interactionOwnerId || !currentUserId
-                    || interactionOwnerId !== currentUserId)) continue;
             if (record.scheduledEvents && record.scheduleHandle) {
                 record.scheduleHandle.queueEvent(event, {
                     wakeReason: `event:${eventName}`
