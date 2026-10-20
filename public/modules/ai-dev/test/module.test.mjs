@@ -1427,12 +1427,12 @@ test('AI Dev projects lifecycle and tool events into a clean conversation', () =
         { kind: 'turn-completed', threadId: 't', turnId: '1', status: 'completed' }
     ]);
 
-    assert.deepEqual(items.map((item) => item.type), ['message', 'message', 'activity']);
-    assert.deepEqual(items.slice(0, 2).map((item) => [item.role, item.text]), [
+    assert.deepEqual(items.map((item) => item.type), ['activity', 'message', 'message']);
+    assert.deepEqual(items.filter(item=>item.type==='message').map((item) => [item.role, item.text]), [
         ['user', 'Build a clock'],
         ['assistant', 'I can do that.']
     ]);
-    assert.deepEqual(items[2].entries.map((entry) => [entry.label, entry.text]), [
+    assert.deepEqual(items[0].entries.map((entry) => [entry.label, entry.text]), [
         ['Command', 'node --check module.js'],
         ['Command output', 'one\ntwo\n']
     ]);
@@ -2330,4 +2330,76 @@ test('core update requests preserve both caller and core-module cancellation', a
         await assert.rejects(manager.activateCoreImage('example', { signal: caller.signal }), /abort/i);
         assert.equal(requests, 1, 'an already-revoked signal must not start another HTTP request');
     }
+});
+
+
+test('AI Dev movement locks validate batches and resolve the current permission-aware UI API', async () => {
+    const calls = [];
+    let ui = { setEntitiesMovementLocked: (ids, locked, label) => {
+        calls.push({ ids, locked, label });
+        return ids.map(id => ({ id, movementLocked: locked }));
+    } };
+    const instance = Object.assign({}, aiDev, { sessionOwnerKey: 'owner', grid: { modules: { get: id =>
+        id === 'core.users' ? { api: { getCurrentUser: () => ({ publicKey: 'owner' }) } } :
+        id === 'core.ui' ? { api: ui } : null } } });
+    const ids = ['support', 'button'];
+    const locked = await instance._executeSpaceTool('grid_set_movement_locked', { entityIds: ids, locked: true });
+    assert.deepEqual(locked.result.entities, ids.map(entityId => ({ entityId, movementLocked: true })));
+    await instance._executeSpaceTool('grid_set_movement_locked', { entityIds: ids, locked: false });
+    assert.deepEqual(calls, [
+        { ids, locked: true, label: 'DEV movement lock' },
+        { ids, locked: false, label: 'DEV movement lock' }
+    ]);
+    for (const args of [{ entityIds: [], locked: true }, { entityIds: ['a', 'a'], locked: true },
+        { entityIds: ['a'], locked: 'true' }, { entityIds: ['a'] }, { entityIds: [' '], locked: true },
+        { entityIds: ['a'], locked: true, recursive: true },
+        { entityIds: Array.from({ length: 33 }, (_, i) => String(i)), locked: true }]) {
+        await assert.rejects(instance._executeSpaceTool('grid_set_movement_locked', args));
+    }
+    assert.equal(calls.length, 2);
+    ui = {};
+    await assert.rejects(instance._executeSpaceTool('grid_set_movement_locked', { entityIds: ids, locked: true }), /running core.ui/);
+    ui = { setEntitiesMovementLocked: () => null };
+    await assert.rejects(instance._executeSpaceTool('grid_set_movement_locked', { entityIds: ids, locked: true }), /no objects changed/);
+});
+
+test('AI Dev routes object Properties, visibility, inspected duplication and guarded history through live APIs', async () => {
+    let ui, owner = 'owner';
+    const calls = [];
+    const controller = new AbortController();
+    const instance = Object.assign({}, aiDev, { ctx: { signal: controller.signal }, sessionOwnerKey: owner,
+        grid: { modules: { get: id => id === 'core.users' ? { api: { getCurrentUser: () => ({ publicKey: owner }) } } :
+            id === 'core.ui' ? { api: ui } : null } } });
+    ui = {
+        inspectEntityProperties: id => ({ entityId: id, schema: { visible: { type: 'boolean' } }, values: { visible: true } }),
+        setEntityProperties: (id, patch) => { calls.push(['properties', id, patch]); return { entityId: id, values: patch }; },
+        setEntitiesVisibility: (ids, visible) => ids.map(entityId => ({ entityId, visible })),
+        inspectDuplication: ids => ({ entityIds: [...ids, 'child'], total: 2, canDuplicate: true }),
+        duplicateEntities: async (ids, options, guard) => { assert.equal(guard.isCurrent(), true); assert.equal(guard.signal, controller.signal);
+            calls.push(['duplicate', ids, options]); return [{ id: 'copy', name: 'Copy' }]; },
+        inspectWorldHistory: () => ({ undo: { entryId: 'entry', entityIds: ['copy'], available: true, space: false } }),
+        applyWorldHistory: async (...args) => { calls.push(['history', ...args]); return { undo: null }; }
+    };
+    assert.equal((await instance._executeSpaceTool('grid_inspect_object_properties', { entityId: 'a' })).result.values.visible, true);
+    await instance._executeSpaceTool('grid_set_object_properties', { entityId: 'a', properties: { visible: false } });
+    assert.equal((await instance._executeSpaceTool('grid_set_visibility', { entityIds: ['a'], visible: false })).result.entities[0].visible, false);
+    const plan = (await instance._executeSpaceTool('grid_duplicate_entities', { action: 'inspect', entityIds: ['a'] })).result;
+    const copied = await instance._executeSpaceTool('grid_duplicate_entities', { action: 'apply', entityIds: ['a'], expectedEntityIds: plan.entityIds });
+    assert.equal(copied.result.entities[0].entityId, 'copy');
+    const history = (await instance._executeSpaceTool('grid_history', { action: 'inspect' })).result;
+    await instance._executeSpaceTool('grid_history', { action: 'undo', expectedEntryId: history.undo.entryId, entityIds: history.undo.entityIds });
+    assert.deepEqual(calls.at(-1), ['history', 'undo', 'entry', ['copy'], false]);
+    const count = calls.length;
+    for (const [tool, args] of [
+        ['grid_set_visibility', { entityIds: ['a','a'], visible: false }],
+        ['grid_set_object_properties', { entityId: 'a', properties: { opacity: .5 }, rawData: true }],
+        ['grid_duplicate_entities', { action: 'apply', entityIds: ['a'] }],
+        ['grid_duplicate_entities', { action: 'apply', entityIds: ['a'], expectedEntityIds: ['a'], offset: { x: Infinity, y: 0, z: 0 } }],
+        ['grid_history', { action: 'undo', expectedEntryId: 'entry', entityIds: ['copy','copy'] }]
+    ]) await assert.rejects(instance._executeSpaceTool(tool, args));
+    assert.equal(calls.length, count);
+    ui = {};
+    await assert.rejects(instance._executeSpaceTool('grid_history', { action: 'inspect' }), /Update the running core/);
+    await assert.rejects(instance._executeSpaceTool('grid_set_visibility', { entityIds: ['a'], visible: true }), /Update the running core/);
+    await assert.rejects(instance._executeSpaceTool('grid_inspect_object_properties', { entityId: 'a' }), /Update the running core/);
 });
