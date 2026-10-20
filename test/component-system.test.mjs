@@ -6204,3 +6204,34 @@ test('awaited interaction includes nested trigger messages and refuses unacknowl
     assert.equal(h.runtime.activeMessages.size, 0);
     h.runtime.destroy();
 });
+
+for (const currentUserId of ['peer-key', 'owner-key']) {
+    test(`awaited interaction preflight respects scheduled trigger audience for ${currentUserId}`, async t => {
+        const registry = new ComponentRegistry();
+        registry.register(createTriggerComponentDefinition());
+        const h = createRuntimeHarness(registry, { currentUserId });
+        t.after(() => h.runtime.destroy());
+        const object = { id: 'scheduled-audience', data: { owner: 'owner-key', components: [
+            registry.create('trigger', { event: 'interact', audience: 'everyone', actions: [] },
+                { id: 'public', targetKind: 'object' }),
+            registry.create('trigger', { event: 'interact', audience: 'owner', actions: [] },
+                { id: 'private', targetKind: 'object' })
+        ] } };
+        h.entities.set(object.id, object);
+        h.runtime.attachObject(object);
+        await waitForAsyncWork();
+        let publicCalls = 0, queued = 0;
+        h.runtime.componentIndex.get('public').runtime.handleEvent = () => { publicCalls++; };
+        const privateRecord = h.runtime.componentIndex.get('private');
+        privateRecord.scheduledEvents = true;
+        privateRecord.scheduleHandle = { queueEvent() { queued++; }, dispose() {} };
+        if (currentUserId === 'peer-key') {
+            assert.equal(await h.runtime.dispatchObjectEvent(object.id, 'interact', {}, { waitForCompletion: true }), true);
+            assert.equal(publicCalls, 1);
+        } else {
+            assert.throws(() => h.runtime.dispatchObjectEvent(object.id, 'interact', {}, { waitForCompletion: true }), /without completion tracking/);
+            assert.equal(publicCalls, 0, 'eligible scheduled handlers must refuse before any mutation');
+        }
+        assert.equal(queued, 0);
+    });
+}
