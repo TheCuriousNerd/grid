@@ -60,7 +60,8 @@ export function normalizeChatTab(value) {
             type,
             roomId,
             title: cleanLabel(value.title, 'Layer'),
-            draft: String(value.draft || '').slice(0, 8000)
+            draft: String(value.draft || '').slice(0, 8000),
+            ...(value.autoJoined === true ? { autoJoined: true } : {})
         };
     }
     if (type === 'party') {
@@ -114,6 +115,7 @@ export class ChatPanel {
         this._toggleDragListeners = null;
         this._suppressToggleClick = false;
         this._disposeToggleKind = null;
+        this._joinedLayerRooms = new Set();
 
         this._onRoomUpdate = (detail = {}) => this._handleRoomUpdate(detail);
         this._onDirectMessage = (detail = {}) => this._handleDirectMessage(detail);
@@ -134,7 +136,7 @@ export class ChatPanel {
         this._bindForeignSources();
 
         const refreshLayers = () => {
-            this._refreshLayerTabTitles();
+            this._syncLayerTabs();
             this._ensureDefaultTab();
             this._renderAll();
         };
@@ -156,6 +158,7 @@ export class ChatPanel {
             refreshLayers();
         });
 
+        this._syncLayerTabs();
         this._ensureDefaultTab();
         this._syncToggle();
     }
@@ -407,6 +410,7 @@ export class ChatPanel {
         this._registerWindowKind();
         if (target) this._openTab(target, { activate: true });
         this._ensureDefaultTab();
+        this._retainTab(this._activeTab());
         const existing = this._findWindow();
         if (existing?.entityId) {
             // Chat lives in the world. Make the launcher useful by retracting
@@ -590,6 +594,7 @@ export class ChatPanel {
         input.addEventListener('input', () => {
             const tab = this._activeTab();
             if (!tab) return;
+            this._retainTab(tab);
             tab.draft = input.value;
             this._persistState();
         });
@@ -606,6 +611,7 @@ export class ChatPanel {
             }
         });
         root.addEventListener('pointerdown', (event) => {
+            this._retainTab(this._activeTab());
             if (!picker.hidden && !picker.contains(event.target) && event.target !== add) picker.hidden = true;
         });
 
@@ -636,6 +642,7 @@ export class ChatPanel {
             this.tabs.push(tab);
         }
         if (activate) {
+            this._retainTab(tab);
             this.activeTabId = tab.id;
             this.unread.delete(tab.id);
         }
@@ -660,6 +667,7 @@ export class ChatPanel {
     _switchTab(tabId) {
         const next = this.tabs.find((tab) => tab.id === tabId);
         if (!next) return;
+        this._retainTab(next);
         const active = this._activeTab();
         for (const root of this.views) {
             if (active && root._els?.input) active.draft = root._els.input.value;
@@ -677,6 +685,7 @@ export class ChatPanel {
             return false;
         }
         const moved = this.tabs.find((tab) => tab.id === tabId);
+        this._retainTab(moved);
         const reordered = this.tabs.filter((tab) => tab.id !== tabId);
         const targetIndex = reordered.findIndex((tab) => tab.id === targetId);
         reordered.splice(targetIndex + (after ? 1 : 0), 0, moved);
@@ -698,11 +707,14 @@ export class ChatPanel {
 
     _ensureDefaultTab() {
         if (this.tabs.length) {
-            if (!this._activeTab()) this.activeTabId = this.tabs[0].id;
+            if (!this.tabs.some((tab) => tab.id === this.activeTabId)) this.activeTabId = this.tabs[0].id;
             return;
         }
         const descriptor = this._currentLayerDescriptor();
-        if (descriptor) this._openTab(descriptor, { activate: true });
+        if (descriptor) {
+            const tab = this._openTab({ ...descriptor, autoJoined: true }, { activate: false });
+            this.activeTabId = tab?.id || null;
+        }
     }
 
     _currentLayerDescriptor() {
@@ -756,12 +768,39 @@ export class ChatPanel {
         return channels;
     }
 
-    _refreshLayerTabTitles() {
+    _retainTab(tab) {
+        if (!tab?.autoJoined) return;
+        delete tab.autoJoined;
+        this._persistState();
+    }
+
+    _syncLayerTabs() {
+        // UI loads before spaces. A dependency being absent during boot/reload
+        // is not evidence that the user has left their layers.
+        if (!this.spaces?.api?.getContext?.()) return;
         const available = this._availableChannels().filter((channel) => channel.type === 'layer');
+        const joined = new Set(available.map((channel) => channel.roomId));
+        this.tabs = this.tabs.filter((tab) => !tab.autoJoined || joined.has(tab.roomId)
+            || tab.draft || this.unread.get(tab.id)
+            || this.roomChat?.getRoomState?.(tab.roomId)?.messages?.length);
+
+        // Put the current layer first on a fresh profile, and never activate a
+        // new tab over an existing conversation or open/focus the chat window.
+        const current = this._currentLayerDescriptor();
+        for (const channel of [current, ...available]) {
+            if (!channel || this._joinedLayerRooms.has(channel.roomId)
+                || this.tabs.some((tab) => tab.roomId === channel.roomId)
+                || this.tabs.length >= MAX_TABS) continue;
+            this.tabs.push(normalizeChatTab({ ...channel, autoJoined: true }));
+        }
+        this._joinedLayerRooms = joined;
         for (const tab of this.tabs) {
             if (tab.type !== 'layer') continue;
             const match = available.find((channel) => channel.roomId === tab.roomId);
             if (match) tab.title = match.title;
+        }
+        if (!this.tabs.some((tab) => tab.id === this.activeTabId)) {
+            this.activeTabId = this.tabs[0]?.id || null;
         }
         this._persistState();
     }
@@ -785,7 +824,12 @@ export class ChatPanel {
     }
 
     _handleRoomUpdate({ roomId, remote = false } = {}) {
-        const tab = this.tabs.find((candidate) => candidate.type === 'layer' && candidate.roomId === roomId);
+        let tab = this.tabs.find((candidate) => candidate.type === 'layer' && candidate.roomId === roomId);
+        if (!tab && remote) {
+            const channel = this._availableChannels().find((candidate) =>
+                candidate.type === 'layer' && candidate.roomId === roomId);
+            if (channel) tab = this._openTab({ ...channel, autoJoined: true }, { activate: false });
+        }
         if (tab && remote) this._markUnread(tab.id);
         this._renderAll({ follow: true });
     }
@@ -1223,6 +1267,7 @@ export class ChatPanel {
         const input = root?._els?.input;
         const text = String(input?.value || active?.draft || '').trim();
         if (!active || !text) return;
+        this._retainTab(active);
 
         let sent = null;
         if (active.type === 'layer') {
@@ -1242,6 +1287,7 @@ export class ChatPanel {
     _clearActive() {
         const active = this._activeTab();
         if (!active) return;
+        this._retainTab(active);
         if (active.type === 'layer') this.roomChat?.clearRoom?.(active.roomId);
         if (active.type === 'party') this.party?.clearPartyMessages?.(active.partyId);
         if (active.type === 'dm') this.directChat?.clearThread?.(active.publicKey);
