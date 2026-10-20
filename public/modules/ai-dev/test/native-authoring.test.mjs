@@ -95,7 +95,7 @@ async function harness(t, { physics: withPhysics = false } = {}) {
     modules.set('core.permissions', { api: { can: action => owner === 'temple-owner' && (action !== 'space:modify' || spaceAccess) } });
     modules.set('core.storage', { api: { readFile: async () => null, saveFile: async () => true } });
     modules.set('core.files', { api: { hasBlobFor: async () => true, prepareManifestForCurrentSpace: async value => structuredClone(value) } });
-    const ui = {
+    const ui = { runWorldMutation: work => work(),
         inspectActiveWorld: ({ entityId }) => ({ entities: activeIds.has(entityId) ? [{ id: entityId, canModify: owner === 'temple-owner' }] : [] }),
         registerUndo: entry => { undo.push(entry); return true; },
         transformEntity(id, patch) {

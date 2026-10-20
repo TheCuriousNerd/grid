@@ -14,6 +14,7 @@ export class UndoHistory {
         this.undoStack = [];
         this.redoStack = [];
         this.busy = false;
+        this.mutating = false;
     }
 
     push(entry) {
@@ -22,8 +23,15 @@ export class UndoHistory {
         this.redoStack.length = 0; // a new edit invalidates the redo branch
     }
 
+    async runMutation(work) {
+        if (this.busy || this.mutating) throw new Error('A world edit or history operation is already in progress; retry after it finishes');
+        this.mutating = true;
+        try { return await work(); }
+        finally { this.mutating = false; }
+    }
+
     async undo() {
-        if (this.busy) return false;
+        if (this.busy || this.mutating) return false;
         const entry = this.undoStack.pop();
         if (!entry) {
             this._notify('Nothing to undo');
@@ -47,7 +55,7 @@ export class UndoHistory {
     }
 
     async redo() {
-        if (this.busy) return false;
+        if (this.busy || this.mutating) return false;
         const entry = this.redoStack.pop();
         if (!entry) {
             this._notify('Nothing to redo');

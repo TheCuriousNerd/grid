@@ -1530,7 +1530,7 @@ test('AI Dev executes allowlisted world tools through generic core.ui actions', 
         position: { x: 1, y: 2, z: 3 },
         data: { name: 'DEV', owner: 'owner-key', aiDevAgent: true }
     };
-    const ui = {
+    const ui = { runWorldMutation: work => work(),
         inspectActiveWorld(options) {
             assert.ok(options.limit === 25 || (options.limit === 1 && options.entityId === self.id));
             return {
@@ -1999,7 +1999,7 @@ test('filtered observation summary distinguishes matching and active totals', as
 
 test('batch authoring validates before mutation and forwards authored rotation and lifecycle guard', async () => {
     const calls = [];
-    const ui = { async spawnEntityGraphFromData(records, label, options) {
+    const ui = { runWorldMutation: work => work(), async spawnEntityGraphFromData(records, label, options) {
         calls.push({ records, label, options });
         return records.map(r => ({ id: r.data.id, data: r.data, position: r.data.position }));
     } };
@@ -2041,7 +2041,7 @@ test('authoring components enforce property allowlists, keep toggle actions loca
         },
         getComponentRevision: () => revision
     };
-    const ui = { inspectActiveWorld: () => ({ entities: [{ id: 'object', canModify: true }] }), registerUndo: entry => history.push(entry) };
+    const ui = { runWorldMutation: work => work(), inspectActiveWorld: () => ({ entities: [{ id: 'object', canModify: true }] }), registerUndo: entry => history.push(entry) };
     const instance = Object.assign({}, aiDev, { sessionOwnerKey: 'owner',
         grid: { modules: { get: id => id === 'core.components' ? { api } : id === 'core.ui' ? { api: ui }
             : id === 'core.users' ? { api: { getCurrentUser: () => ({ publicKey: owner }) } } : null } } });
@@ -2070,7 +2070,7 @@ test('named save returns only metadata and captures active-world cancellation', 
     const spaces = { getActiveLayer: () => layer, getContext: () => ({ type: 'personal' }),
         async createWorldSave(name, preview, value) { options = value; return { id: 'save', name, snapshot: { secret: 'private' } }; } };
     const instance = Object.assign({}, aiDev, { sessionOwnerKey: 'owner',
-        grid: { modules: { get: id => id === 'core.spaces' ? { api: spaces } : id === 'core.ui' ? { api: {} }
+        grid: { modules: { get: id => id === 'core.spaces' ? { api: spaces } : id === 'core.ui' ? { api: { runWorldMutation: work => work() } }
             : id === 'core.users' ? { api: { getCurrentUser: () => ({ publicKey: 'owner' }) } } : null } } });
     const result = await instance._executeSpaceTool('grid_save_space', { name: 'Orbit Garden' });
     assert.deepEqual(result.result, { saveId: 'save', name: 'Orbit Garden' });
@@ -2087,7 +2087,7 @@ test('natural material authoring selects default palettes and explicit colors op
             return { revision: 'after', components: [{ ...operations[0], enabled: true }] };
         }
     };
-    const ui = { inspectActiveWorld: () => ({ entities: [{ id: 'sample', canModify: true }] }), registerUndo() {} };
+    const ui = { runWorldMutation: work => work(), inspectActiveWorld: () => ({ entities: [{ id: 'sample', canModify: true }] }), registerUndo() {} };
     const instance = Object.assign({}, aiDev, { sessionOwnerKey: 'owner',
         grid: { modules: { get: id => id === 'core.components' ? { api } : id === 'core.ui' ? { api: ui }
             : id === 'core.users' ? { api: { getCurrentUser: () => ({ publicKey: 'owner' }) } } : null } } });
@@ -2335,7 +2335,7 @@ test('core update requests preserve both caller and core-module cancellation', a
 
 test('AI Dev movement locks validate batches and resolve the current permission-aware UI API', async () => {
     const calls = [];
-    let ui = { setEntitiesMovementLocked: (ids, locked, label) => {
+    let ui = { runWorldMutation: work => work(), setEntitiesMovementLocked: (ids, locked, label) => {
         calls.push({ ids, locked, label });
         return ids.map(id => ({ id, movementLocked: locked }));
     } };
@@ -2357,9 +2357,9 @@ test('AI Dev movement locks validate batches and resolve the current permission-
         await assert.rejects(instance._executeSpaceTool('grid_set_movement_locked', args));
     }
     assert.equal(calls.length, 2);
-    ui = {};
+    ui = { runWorldMutation: work => work() };
     await assert.rejects(instance._executeSpaceTool('grid_set_movement_locked', { entityIds: ids, locked: true }), /running core.ui/);
-    ui = { setEntitiesMovementLocked: () => null };
+    ui = { runWorldMutation: work => work(), setEntitiesMovementLocked: () => null };
     await assert.rejects(instance._executeSpaceTool('grid_set_movement_locked', { entityIds: ids, locked: true }), /no objects changed/);
 });
 
@@ -2370,7 +2370,7 @@ test('AI Dev routes object Properties, visibility, inspected duplication and gua
     const instance = Object.assign({}, aiDev, { ctx: { signal: controller.signal }, sessionOwnerKey: owner,
         grid: { modules: { get: id => id === 'core.users' ? { api: { getCurrentUser: () => ({ publicKey: owner }) } } :
             id === 'core.ui' ? { api: ui } : null } } });
-    ui = {
+    ui = { runWorldMutation: work => work(),
         inspectEntityProperties: id => ({ entityId: id, schema: { visible: { type: 'boolean' } }, values: { visible: true } }),
         setEntityProperties: (id, patch) => { calls.push(['properties', id, patch]); return { entityId: id, values: patch }; },
         setEntitiesVisibility: (ids, visible) => ids.map(entityId => ({ entityId, visible })),
@@ -2398,7 +2398,7 @@ test('AI Dev routes object Properties, visibility, inspected duplication and gua
         ['grid_history', { action: 'undo', expectedEntryId: 'entry', entityIds: ['copy','copy'] }]
     ]) await assert.rejects(instance._executeSpaceTool(tool, args));
     assert.equal(calls.length, count);
-    ui = {};
+    ui = { runWorldMutation: work => work() };
     await assert.rejects(instance._executeSpaceTool('grid_history', { action: 'inspect' }), /Update the running core/);
     await assert.rejects(instance._executeSpaceTool('grid_set_visibility', { entityIds: ['a'], visible: true }), /Update the running core/);
     await assert.rejects(instance._executeSpaceTool('grid_inspect_object_properties', { entityId: 'a' }), /Update the running core/);

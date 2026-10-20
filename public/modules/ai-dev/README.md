@@ -165,6 +165,8 @@ layers, access file bytes, or call arbitrary Grid methods.
 
 **Archive** sits at the right of the Chat/Workspace tabs. A conversation tab's × now archives an idle chat; Archive lets you search its saved messages, read them, and restore it. Existing history is retained. Permanent deletion remains a separate conversation-menu action with confirmation. Archived roots do not consume the six active-chat slots; the total saved-thread bound still applies.
 
+In 0.19.15, archived transcripts load from Grid history even if the provider is offline or its rollout is missing. Restore does not start work. On the next explicit send, Grid resumes the provider or creates a replacement with bounded saved context while preserving the chat ID and full local transcript. Failed recovery keeps the history for retry. The pending-recovery state survives restarting after Restore, so a restored chat stays readable offline until the next explicit send.
+
 In 0.19.5, **Read messages** opens the same formatted transcript as Chat, with paged earlier messages, expandable activity/reasoning, native text selection, **Copy conversation**, and Markdown/JSON download options. It stays read-only until restored and does not change the active chat or its draft. If saved sub-agent conversations are present, the reader can switch between them and the root conversation. Archive uses the same square lower tab corners as the other views.
 
 In 0.19.6, each user/assistant message and fenced code block has a **Copy** button in both Chat and Archive. Message copy preserves its original Markdown; code copy includes only the code, without fences or the language label. Buttons briefly show **Copied** or **Copy failed**, with a notification on clipboard failure.
@@ -614,6 +616,8 @@ one world-action allowance. The tool requires the updated core's
 server and a current conversation (toolset 6); older conversations offer Upgrade tools.
 Large responses may return fewer objects to fit the transport budget. Pages are
 live observations; after world changes, restart the search or verify exact IDs.
+
+World edits require the updated core's `runWorldMutation` guard. Another tool edit or native undo/redo is refused while an asynchronous edit (including rollback) is in progress; tools must retry after completion and re-inspect history before undo/redo. Reads and camera framing remain available. Interaction dispatch waits for asynchronous handlers and nested trigger messages, including failure cleanup. Scheduled event handlers without a completion acknowledgement are refused before dispatch by the tool path; native pointer interactions retain their existing behavior. This guard does not pause simulation or remote replication.
 
 Module inspection reports only live IDs, names, versions, and lifecycle states
 for up to 25 modules per page. Pass `nextCursor` as `after` for more, or supply an

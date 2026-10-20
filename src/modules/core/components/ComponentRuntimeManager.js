@@ -1832,8 +1832,19 @@ export class ComponentRuntimeManager {
         }
     }
 
-    dispatchObjectEvent(objectId, eventName, payload = {}) {
-        return this._dispatchObjectEvent(objectId, eventName, payload).delivered;
+    dispatchObjectEvent(objectId, eventName, payload = {}, options = {}) {
+        const dispatch = this._dispatchObjectEvent(objectId, eventName, payload, options);
+        return options.waitForCompletion ? this._completeEventDispatch(dispatch) : dispatch.delivered;
+    }
+
+    async _completeEventDispatch(dispatch) {
+        // Do not release a caller's transaction after the first rejection while
+        // sibling handlers may still be committing or rolling back.
+        const results = await Promise.allSettled(dispatch.pending);
+        if (dispatch.errors?.length) throw dispatch.errors[0];
+        const failure = results.find(result => result.status === 'rejected');
+        if (failure) throw failure.reason || new Error('Component event failed');
+        return dispatch.delivered;
     }
 
     dispatchSpaceEvent(layerId, eventName, payload = {}) {
@@ -1844,11 +1855,11 @@ export class ComponentRuntimeManager {
         ).delivered;
     }
 
-    _dispatchObjectEvent(objectId, eventName, payload = {}) {
-        return this._dispatchTargetEvent({ kind: 'object', id: objectId }, eventName, payload);
+    _dispatchObjectEvent(objectId, eventName, payload = {}, options = {}) {
+        return this._dispatchTargetEvent({ kind: 'object', id: objectId }, eventName, payload, options);
     }
 
-    _dispatchTargetEvent(rawTarget, eventName, payload = {}) {
+    _dispatchTargetEvent(rawTarget, eventName, payload = {}, { waitForCompletion = false } = {}) {
         const target = {
             kind: rawTarget?.kind === 'space' ? 'space' : 'object',
             id: String(rawTarget?.id ?? '')
@@ -1874,28 +1885,36 @@ export class ComponentRuntimeManager {
             }
         }
 
+        // Use the same authored-order audience filter for preflight and dispatch.
+        // An ineligible private Trigger must not block a public sibling.
+        const eligibleRecords = host.components.flatMap(component => {
+            const record = host.records.get(component?.id);
+            if (!record?.runtime || record.component.enabled === false) return [];
+            if (eventName === 'interact' && component.type === 'trigger'
+                && component.properties?.audience === 'owner'
+                && (!interactionOwnerId || !currentUserId
+                    || interactionOwnerId !== currentUserId)) return [];
+            return [record];
+        });
+        // Scheduled event queues have no completion acknowledgement. Refuse
+        // before dispatch rather than claim their work is inside the lease.
+        if (waitForCompletion && eligibleRecords.some(record =>
+            record.scheduledEvents && record.scheduleHandle)) {
+            throw new Error('This interaction uses scheduled events without completion tracking');
+        }
         const event = Object.freeze({
             ...cloneJSON(payload, {}),
+            _awaitCompletion: waitForCompletion === true,
             type: eventName,
             targetKind: target.kind,
             targetId: target.id,
             ...(target.kind === 'object' ? { objectId: target.id } : {})
         });
-        const pending = [];
+        const pending = [], errors = [];
         // Follow the serialized/authored component order. Reordering cards is
         // immediately deterministic and remains identical after save/reload.
-        for (const component of host.components) {
-            const record = host.records.get(component?.id);
-            if (!record) continue;
+        for (const record of eligibleRecords) {
             if (!record.runtime || record.component.enabled === false) continue;
-            // A public Trigger may share an object with an owner-only one.
-            // The aggregate interaction gate above decides whether the event
-            // exists at all; apply audience again per runtime so a public
-            // sibling cannot carry a private action across the boundary.
-            if (eventName === 'interact' && component.type === 'trigger'
-                && component.properties?.audience === 'owner'
-                && (!interactionOwnerId || !currentUserId
-                    || interactionOwnerId !== currentUserId)) continue;
             if (record.scheduledEvents && record.scheduleHandle) {
                 record.scheduleHandle.queueEvent(event, {
                     wakeReason: `event:${eventName}`
@@ -1913,15 +1932,17 @@ export class ComponentRuntimeManager {
                         if (isCurrent()) {
                             record.status = { state: 'error', message: error?.message || String(error) };
                         }
+                        if (waitForCompletion) throw error;
                     }));
                 }
             } catch (error) {
+                if (waitForCompletion) errors.push(error);
                 if (isCurrent()) {
                     record.status = { state: 'error', message: error?.message || String(error) };
                 }
             }
         }
-        return { delivered: true, pending };
+        return { delivered: true, pending, errors };
     }
 
     executeTriggerAction(sourceHost, action, event = {}) {
@@ -2020,16 +2041,16 @@ export class ComponentRuntimeManager {
         if (action.type === 'emit-message') {
             const name = typeof action.message === 'string' ? action.message.trim() : '';
             if (!name) return false;
-            this.emitMessage(mutationTarget, name, cloneJSON(action.value, null), {
+            const result = this.emitMessage(mutationTarget, name, cloneJSON(action.value, null), {
                 objectId: sourceHost.target.id,
                 componentId: event.componentId || null
-            }, event._messageTrace);
-            return true;
+            }, event._messageTrace, { waitForCompletion: event._awaitCompletion === true });
+            return event._awaitCompletion ? result : true;
         }
         return false;
     }
 
-    emitMessage(targetOrObjectId, name, payload = null, source = null, inheritedTrace = []) {
+    emitMessage(targetOrObjectId, name, payload = null, source = null, inheritedTrace = [], options = {}) {
         const normalizedName = typeof name === 'string' ? name.trim() : '';
         if (!normalizedName) return false;
         const target = isObject(targetOrObjectId) && targetOrObjectId.kind
@@ -2053,12 +2074,18 @@ export class ComponentRuntimeManager {
             return false;
         }
         this.activeMessages.add(key);
-        const dispatch = this._dispatchTargetEvent(target, 'message', {
-            name: normalizedName,
-            payload,
-            source,
-            _messageTrace: [...trace, key]
-        });
+        let dispatch;
+        try {
+            dispatch = this._dispatchTargetEvent(target, 'message', {
+                name: normalizedName,
+                payload,
+                source,
+                _messageTrace: [...trace, key]
+            }, options);
+        } catch (error) {
+            this.activeMessages.delete(key);
+            throw error;
+        }
         const delivered = dispatch.delivered;
         if (dispatch.pending.length) {
             void Promise.allSettled(dispatch.pending).finally(() => this.activeMessages.delete(key));
@@ -2073,7 +2100,7 @@ export class ComponentRuntimeManager {
             delivered
         };
         this.grid.modules.emit('component:message', event);
-        return delivered;
+        return options.waitForCompletion ? this._completeEventDispatch(dispatch) : delivered;
     }
 
     createBehaviorAPI(record) {
