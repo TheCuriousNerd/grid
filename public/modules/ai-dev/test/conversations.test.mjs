@@ -583,3 +583,46 @@ test('provider recovery excludes an already logged queued message from context',
     assert.doesNotMatch(context, /NEW QUEUED PROMPT/);
     assert.equal(thread.chatHistory.events.filter(event => event.text === 'NEW QUEUED PROMPT').length, 1);
 });
+
+for (const missing of [false, true]) test(`same-session archive restore recovers provider on send (missing=${missing})`, async t => {
+    const f = await fixture(t), thread = f.make('same-session', { providerResumePending: false });
+    const history = structuredClone(thread.chatHistory.events);
+    const adapter = await f.host._getAdapter();
+    const resume = adapter.resumeThread.bind(adapter), start = adapter.startThread.bind(adapter);
+    let resumes = 0, starts = 0, context;
+    adapter.resumeThread = async settings => {
+        resumes++;
+        if (missing) throw Error('no rollout found for thread id');
+        return resume(settings);
+    };
+    adapter.startThread = async settings => { starts++; context = settings.conversationContext; return start(settings); };
+    f.host.conversations.archive(f.session, thread.id, true);
+    f.host.conversations.archive(f.session, thread.id, false);
+    assert.equal(thread.providerResumePending, true);
+    assert.equal(resumes, 0, 'restore must not contact the provider or start work');
+    assert.equal(starts, 0);
+    assert.deepEqual(thread.chatHistory.events, history);
+    await f.host._startTurn(f.session, { threadId: thread.id, prompt: 'Continue now' }, f.socket);
+    assert.equal(resumes, 1);
+    assert.equal(starts, missing ? 1 : 0);
+    if (missing) assert.match(context, /Completed same-session/);
+    assert.equal(thread.providerResumePending, false);
+    assert.equal(thread.id, 'same-session');
+    assert.deepEqual(thread.chatHistory.events.slice(0, history.length), history);
+});
+
+test('failed archive restore preserves archive and recovery flag; successful restore arms recovery once', async t => {
+    const f = await fixture(t), thread = f.make('restore-rollback', { providerResumePending: false });
+    f.host.conversations.archive(f.session, thread.id, true);
+    const persist = f.host._persistThreadStateNow;
+    f.host._persistThreadStateNow = () => { throw Error('disk full'); };
+    assert.throws(() => f.host.conversations.archive(f.session, thread.id, false), /disk full/);
+    assert.equal(thread.archived, true);
+    assert.equal(thread.providerResumePending, false);
+    f.host._persistThreadStateNow = persist;
+    f.host.conversations.archive(f.session, thread.id, false);
+    assert.equal(thread.providerResumePending, true);
+    thread.providerResumePending = false;
+    f.host.conversations.archive(f.session, thread.id, false);
+    assert.equal(thread.providerResumePending, false, 'idempotent restore does not re-arm an active chat');
+});
