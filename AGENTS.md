@@ -78,6 +78,7 @@ Electron bump (all were verified on 43):
   implemented APIs. The current scoped `grid.storage` module-data namespace is
   the documented exception.
 - Do not commit `grid_data/`; it contains per-install identities, spaces, permissions, and blobs.
+- When updating Grid or its modules, bump the patch version (the smallest/rightmost number) by default unless the user explicitly requests otherwise.
 
 ## Commands
 
@@ -1716,7 +1717,21 @@ Direct context/diagnostic tools return bounded sanitized observations. Scene
 screenshots exclude DOM panels, browser guests, and desktop UI and refuse XR.
 World tools use permission-aware `core.ui` actions and revision-checked component
 transactions. Batch authoring caps at 32 primitives with rollback and one undo;
-native component tools discover live schemas and inspect bounded configuration,
+`grid_set_movement_locked` locks/unlocks up to 32 inspected active objects,
+preflights every modify permission, persists/syncs and records one undo entry.
+Observations expose `movementLocked`; locks preserve component motion and
+interactions and do not implicitly include descendants. Each target counts
+toward the shared edit budget. It requires the core UI batch API and current toolset 6.
+Object Properties tools expose an applicable scalar schema, with validated edits
+through native runtime/persistence/undo. Visibility batches preflight up to 32
+objects. Duplication inspects and requires the complete target plan (descendants
+by default and entire linked Prefabs), remaps internal component/action links,
+and rolls back partial copies. Missing component definitions are refused.
+Guarded history requires exact top-entry IDs and object/space targets, current
+profile/layer and permissions; opaque native entries are never skipped. Each
+copy/visibility target and each history object/space target counts toward the
+shared edit allowance. These additions require toolset 6 and the updated core.
+Native component tools discover live schemas and inspect bounded configuration,
 status and links. Revision-checked edits support every registered built-in or
 external-module component on its declared object/space target kinds; there is
 no type allowlist. Mixed active object/space batches share revision, rollback
@@ -1749,15 +1764,47 @@ commits after a failure, and register one undo entry. Reads/dry runs have a
 separate bounded turn allowance and replies include remaining budgets.
 Observe, edit, frame/capture, and re-inspect IDs to verify.
 Saving creates a named snapshot; export starts a local download, which does not
-prove a file was written or publish/upload the scene. Saved Codex threads keep
-their original tool definitions; after updating the add-on, restart the server
-and start a new conversation for new tools. Reconnect delegation after reload.
+prove a file was written or publish/upload the scene. Saved provider threads retain their original tool definitions. AI Dev 0.19.4
+adds an explicit Upgrade tools continuation: copy the retained transcript into
+a new current-tool conversation, archive the intact original, pass bounded
+recent context and allow ancestor-only history reads without cross-chat access.
+No new turn starts automatically. Archive/restore is reversible and refuses
+busy descendants/queued input; archived roots free active-chat slots while
+remaining inside the total saved-thread bound. Conversation access defaults
+off, persists per profile, is checked on every server-side `grid_conversations`
+call, and never grants delegated tasks access to personal chat history. Agent
+tools cannot delete chats, change this setting or upgrade tools. Large pastes
+become ordinary bounded file attachments; failures preserve text. Input errors
+include actual/allowed/excess counts. Activity starts at turn start, with
+provider reasoning summaries in a separate disclosure; never expose raw or
+encrypted reasoning payloads. Reconnect delegation after reload.
 
 Model, reasoning effort, and Fast/standard service tier are owner-scoped,
 persisted per root thread, validated against the provider's current model
 capabilities, and passed explicitly on each new turn. A failed durable settings
 write restores the prior in-memory values; switching the visible thread while
 a save is pending must not apply its response to another thread.
+
+The composer supports native `turn/steer` input and a bounded eight-message
+follow-up queue. Pending input belongs to its submitting profile, thread and
+exact Grid window. Steering preserves the active turn's settings and shared
+world-action budget; queued turns read current thread settings at dispatch.
+Attachments are reserved and revalidated at dispatch. Stop, disconnect,
+revocation, failed/interrupted turns and shutdown cancel pending work. Restart
+keeps the private message/status history but never automatically replays queued
+input. Receipt IDs deduplicate exact retries; uncertain steering delivery must
+not be retried as a fresh turn. The updated client and server are both required.
+
+AI Dev 0.19.13 keeps edits and resends in one stable Grid chat. Each edit saves
+its original message/reply path; always-visible arrows and a counter select
+versions, including nested edits and later follow-ups. Inactive histories stay
+server-side and native provider IDs remain separate from the Grid chat ID.
+Version selection resumes the matching provider with the current restricted
+runtime settings; stale requests, busy descendants and pending input refuse a
+switch. Versions persist with profile history, work in Archive without restoring
+it, and are deleted with the chat. New edits stop at 32 saved paths or 32 MiB of
+snapshots rather than discarding older versions. Older overwritten messages are
+not retroactively versioned. The updated client and server are both required.
 
 AI Dev tracks native provider-reported sub-agents only when their parent is
 already an owned thread; a browser request cannot attach an arbitrary Codex

@@ -1,8 +1,16 @@
 import { createChatHistory } from '../index.js';
+import { versionSummary } from './MessageVersions.js';
 
 export const MAX_SUBAGENTS_PER_THREAD = 24;
 export const MAX_TRACKED_THREADS = 6 * (1 + MAX_SUBAGENTS_PER_THREAD);
 const text = (value, max = 160) => typeof value === 'string' ? value.slice(0, max) : null;
+export const conversationFields = value => ({ title:typeof value.title === 'string' ? value.title.slice(0,120) : null, archived: value.archived === true,
+    archivedAt: Number.isFinite(value.archivedAt) ? value.archivedAt : null,
+    continuationOf: typeof value.continuationOf === 'string' ? value.continuationOf.slice(0,160) : null,
+    continuedAs: typeof value.continuedAs === 'string' ? value.continuedAs.slice(0,160) : null,
+    editedFrom: text(value.editedFrom), editedSequence: Number.isSafeInteger(value.editedSequence) ? value.editedSequence : null,
+    editRequestId: text(value.editRequestId,80), editContextSequence: Number.isSafeInteger(value.editContextSequence) ? value.editContextSequence : null });
+
 export function subagentFields(value) {
     return {
         parentThreadId: text(value.parentThreadId), rootThreadId: text(value.rootThreadId),
@@ -14,7 +22,8 @@ export function threadSummary(thread) {
     return {
         threadId: thread.id, delegated: thread.delegated === true, mode: thread.mode,
         model: thread.model, effort: thread.effort, serviceTier: thread.serviceTier || 'default',
-        activeTurnId: thread.activeTurnId, ...subagentFields(thread),
+        activeTurnId: thread.activeTurnId, messageVersions:versionSummary(thread), ...subagentFields(thread), ...conversationFields(thread),
+        createdAt: thread.createdAt || null, title: typeof thread.title === 'string' ? thread.title.slice(0,120) : null,
         toolsetVersion: thread.toolsetVersion || 1
     };
 }
@@ -34,6 +43,7 @@ export const subagentHostMethods = {
         const id = text(info.id);
         const root = this._rootThread(parent);
         const session = this.sessions.get(parent?.sessionId);
+        if (session?.threads.size >= MAX_TRACKED_THREADS) return null;
         if (this.closed || !id || !session || !root || id === root.id || this.threads.get(parent.id) !== parent) return null;
         let child = this.threads.get(id);
         if (child) return child.sessionId === session.id && child.parentThreadId === parent.id ? child : null;

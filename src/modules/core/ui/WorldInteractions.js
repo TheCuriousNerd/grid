@@ -1001,6 +1001,176 @@ export class WorldInteractions {
         return value.trim().slice(0, 80) || fallback;
     }
 
+    inspectEntityProperties(entityId) {
+        const entity = this._getActiveEntity(entityId);
+        if (!entity) return null;
+        const boolean = { type: 'boolean' };
+        const schema = Object.fromEntries(['visible', 'movementLocked', 'animate', 'rotate', 'rotateX', 'rotateZ', 'bob']
+            .map(key => [key, { ...boolean, default: AUTHORED_PROPERTY_DEFAULTS[key] }]));
+        Object.assign(schema, {
+            displayLabel: { type: 'string', maxLength: DISPLAY_LABEL_MAX_LENGTH, default: '', separateEdit: true },
+            color: { type: 'string', pattern: '^#[0-9a-fA-F]{6}$' },
+            opacity: { type: 'number', minimum: 0, maximum: 1, default: 1 },
+            rotationSpeed: { type: 'number', minimum: 0, maximum: 1440, default: DEFAULT_OBJECT_ROTATION_SPEED }
+        });
+        if (typeof entity.applyWireframe === 'function') schema.wireframe = { ...boolean, default: false };
+        if (entity.nameTag) schema.showNameTag = { ...boolean, default: true };
+        if (entity.data?.showModel !== undefined) schema.showModel = { ...boolean, default: true };
+        if (entity.type === 'core:file') {
+            const mime = resolveMimeType(entity.data?.mimeType, entity.data?.name);
+            schema.dblClickAction = { type: 'string', enum: getFileDoubleClickActions(entity), default: getDefaultFileDoubleClickAction(entity) };
+            if (entity.isMediaFile?.() || /^(audio|video)\//.test(mime)) {
+                schema.volume = { type: 'number', minimum: 0, maximum: 5, default: 1 };
+                schema.playbackRate = { type: 'number', minimum: 0.1, maximum: 4, default: 1 };
+            }
+            if (isGifType(entity.data?.mimeType, entity.data?.name)) schema.animationSpeed = { type: 'number', minimum: 0.1, maximum: 8, default: 1 };
+            if (isLoopableAnimationType(entity.data?.mimeType, entity.data?.name)) schema.loopAnimation = { ...boolean, default: false };
+            if (mime.startsWith('video/')) schema.autoplay = { ...boolean, default: false };
+            if (/^(image|video)\//.test(mime)) schema.showBezel = { ...boolean, default: false };
+            if (is3DModelFileEntity(entity) && entity.data?.transient !== true) schema.modelUpAxis = {
+                type: 'string', enum: ['legacy', 'auto', 'y-up', 'z-up'], default: 'legacy', separateEdit: true
+            };
+        }
+        const values = {};
+        for (const [key, definition] of Object.entries(schema)) {
+            let value = entity.data?.[key] ?? definition.default;
+            if (key === 'color') {
+                const serialized = this._activeEntitySummary(entity)?.appearance?.color;
+                value = serialized ? splitSerializedColor(serialized).rgb : undefined;
+            }
+            if (key === 'opacity' && entity.data?.opacity == null && typeof entity.data?.color === 'string') {
+                value = splitSerializedColor(entity.data.color).alpha;
+            }
+            if (key === 'dblClickAction') value = getFileDoubleClickAction(entity);
+            if (key === 'loopAnimation' && entity.animationLoops) value = entity.animationLoops();
+            if (typeof value !== definition.type || definition.enum && !definition.enum.includes(value)) value = definition.default;
+            // Read only declared scalar values, never arbitrary entity data.
+            if ((typeof value === 'boolean' || typeof value === 'number' && Number.isFinite(value) ||
+                typeof value === 'string' && value.length <= (definition.maxLength || 80))) values[key] = value;
+        }
+        return { entityId: entity.id, canModify: this._canLocally('entity:modify', entity.data?.owner, entity.data?.mutationAccess),
+            schema, values };
+    }
+
+    setEntityProperties(entityId, patch) {
+        const inspected = this.inspectEntityProperties(entityId);
+        if (!inspected?.canModify || this.history.busy) return null;
+        if (!patch || typeof patch !== 'object' || Array.isArray(patch) || !Object.keys(patch).length) throw new Error('Choose object properties');
+        for (const [key, value] of Object.entries(patch)) {
+            const field = inspected.schema[key];
+            if (!field || typeof value !== field.type || field.enum && !field.enum.includes(value) ||
+                field.type === 'number' && (!Number.isFinite(value) || value < field.minimum || value > field.maximum) ||
+                field.maxLength && value.length > field.maxLength ||
+                field.pattern && !new RegExp(field.pattern).test(value)) throw new Error(`Invalid or unsupported object property: ${key}`);
+        }
+        for (const key of Object.keys(patch)) if (inspected.schema[key].separateEdit && Object.keys(patch).length !== 1) {
+            throw new Error(`Edit ${key} separately from other properties`);
+        }
+        const entity = this._getActiveEntity(entityId);
+        if ('modelUpAxis' in patch) this._setModelUpAxis(entity, patch.modelUpAxis);
+        else if ('displayLabel' in patch) this._setEntityDisplayLabel(entity, patch.displayLabel);
+        else {
+            const keys = Object.keys(patch);
+            const before = this._captureAuthoredProperties([entity], keys);
+            this._writeAuthoredProperties(entity, keys.map(key => ({ key, hasValue: true, value: patch[key] })));
+            this._pushAuthoredPropertyUndo('edit object properties', before);
+            this._refreshAuthoredPropertyInspectors([entity.id], { allTabs: 'visible' in patch });
+        }
+        return this.inspectEntityProperties(entityId);
+    }
+
+    registerWorldUndo(entry, { entityIds = [], space = false, undo = 'modify', redo = 'modify' } = {}) {
+        if (!entry || typeof entry.undo !== 'function' || typeof entry.redo !== 'function' ||
+            !Array.isArray(entityIds) || entityIds.length > 64 || !entityIds.length && !space || typeof space !== 'boolean' ||
+            entityIds.some(id => typeof id !== 'string' || !id || id.length > 160) ||
+            !['modify', 'delete', 'spawn'].includes(undo) || !['modify', 'delete', 'spawn'].includes(redo)) return false;
+        const modules = this.grid.modules;
+        const owner = modules.get('core.users')?.api?.getCurrentUser?.()?.publicKey;
+        const world = () => JSON.stringify([modules.get('core.spaces')?.api?.getContext?.(), modules.get('core.spaces')?.api?.getActiveLayer?.()]);
+        const context = world();
+        const ids = [...new Set(entityIds)];
+        entry.worldAction = { id: crypto.randomUUID(), entityIds: ids, space,
+            allowed: direction => {
+                if (this._destroyed || world() !== context || modules.get('core.users')?.api?.getCurrentUser?.()?.publicKey !== owner) return false;
+                if (space && !this._canLocally('space:modify')) return false;
+                const mode = direction === 'undo' ? undo : redo;
+                if (mode === 'spawn') return this._canLocally('entity:spawn') && ids.every(id => !modules.get('core.entities')?.api?.get?.(id));
+                return ids.every(id => {
+                    const entity = this._getActiveEntity(id);
+                    return !!entity && this._canLocally(`entity:${mode}`, entity.data?.owner, entity.data?.mutationAccess);
+                });
+            } };
+        this.history.push(entry);
+        return true;
+    }
+
+    _pushWorldUndo(entry, options) {
+        if (!this.registerWorldUndo(entry, options)) this.history.push(entry);
+    }
+
+    inspectWorldHistory() {
+        const summarize = (entry, direction) => entry?.worldAction ? {
+            entryId: entry.worldAction.id, label: this._worldActionLabel(entry.label, 'world edit'),
+            entityIds: [...entry.worldAction.entityIds], space: entry.worldAction.space,
+            available: !this.history.busy && entry.worldAction.allowed(direction)
+        } : entry ? { available: false, reason: 'This history entry is not exposed to world tools; use native undo/redo' } : null;
+        return { busy: this.history.busy === true,
+            undo: summarize(this.history.undoStack.at(-1), 'undo'), redo: summarize(this.history.redoStack.at(-1), 'redo') };
+    }
+
+    async applyWorldHistory(action, expectedEntryId, entityIds, space = false) {
+        if (!['undo', 'redo'].includes(action)) throw new Error('Choose undo or redo');
+        const entry = this.history[`${action}Stack`].at(-1);
+        const descriptor = entry?.worldAction;
+        if (!descriptor || descriptor.id !== expectedEntryId || descriptor.space !== space || this.history.busy || !descriptor.allowed(action) ||
+            !Array.isArray(entityIds) || JSON.stringify([...entityIds].sort()) !== JSON.stringify([...descriptor.entityIds].sort())) {
+            throw new Error('History or permissions changed; inspect history again');
+        }
+        if (!await this.history[action]()) throw new Error('Grid could not apply that history entry');
+        return this.inspectWorldHistory();
+    }
+
+    inspectDuplication(entityIds, { includeChildren = true } = {}) {
+        if (!Array.isArray(entityIds) || !entityIds.length || entityIds.length > 32 || new Set(entityIds).size !== entityIds.length ||
+            entityIds.some(id => typeof id !== 'string' || !id || id.length > 160) ||
+            typeof includeChildren !== 'boolean') throw new Error('Choose 1–32 active objects');
+        const targets = new Map(entityIds.map(id => [id, this._getActiveEntity(id)]));
+        if ([...targets.values()].some(e => !e)) throw new Error('Choose active objects to duplicate');
+        const active = (this.grid.modules.get('core.entities')?.api?.getAll?.() || []).filter(e => this._activeEntityIds().has(e.id));
+        {
+            let changed = true;
+            while (changed) {
+                changed = false;
+                const instances = new Set([...targets.values()].map(e => e.data?.prefabLink?.instanceId || e.data?.prefabInstance?.instanceId).filter(Boolean));
+                const structural = new Set([...targets.values()].flatMap(e => e.data?.prefabInstance?.structural?.addedObjectIds || []));
+                for (const entity of active) {
+                    const parent = getParentAttachmentComponent(entity)?.properties?.parentObjectId;
+                    const instance = entity.data?.prefabLink?.instanceId || entity.data?.prefabInstance?.instanceId;
+                    if (!targets.has(entity.id) && (includeChildren && parent && targets.has(parent) ||
+                        instance && instances.has(instance) || structural.has(entity.id))) {
+                        targets.set(entity.id, entity); changed = true;
+                        if (targets.size > 32) return { entityIds: [...targets.keys()].slice(0, 32), total: targets.size, limitExceeded: true, canDuplicate: false };
+                    }
+                }
+            }
+        }
+        return { entityIds: [...targets.keys()].sort(), total: targets.size,
+            canDuplicate: targets.size <= 32 && !this.history.busy && this._canLocally('entity:spawn') && [...targets.values()].every(e =>
+                !e.data?.private && !e.data?.generated && !e.data?.aiDevAgent && e.type !== 'core:avatar' &&
+                this._canLocally('entity:duplicate', e.data?.owner, e.data?.mutationAccess)) };
+    }
+
+    async duplicateEntities(entityIds, { offset = { x: 0.75, y: 0, z: 0.75 }, includeChildren = true, expectedEntityIds } = {}, guard = {}) {
+        if (!this._plainFiniteVector(offset) || Object.values(offset).some(v => Math.abs(v) > 10000)) throw new Error('Choose a finite duplication offset');
+        const plan = this.inspectDuplication(entityIds, { includeChildren });
+        if (!plan.canDuplicate) throw new Error('The full assembly cannot be duplicated');
+        if (expectedEntityIds && JSON.stringify([...expectedEntityIds].sort()) !== JSON.stringify(plan.entityIds)) throw new Error('The duplication plan changed; inspect again');
+        const targets = new Map(plan.entityIds.map(id => [id, this._getActiveEntity(id)]));
+        const copied = await this._duplicateEntities([...targets.values()], offset, { ...guard, atomic: true, maxEntities: 32 });
+        this._pushGraphSpawnUndo('duplicate objects', copied);
+        return copied.map(e => this._activeEntitySummary(e));
+    }
+
     setEntityPresentation(entityId, patch) {
         const entity = this._getActiveEntity(entityId);
         if (!entity || !this._canLocally('entity:modify', entity.data?.owner, entity.data?.mutationAccess)) return null;
@@ -1020,6 +1190,45 @@ export class WorldInteractions {
         this._pushAuthoredPropertyUndo('edit presentation', before);
         this._refreshAuthoredPropertyInspectors([entity.id]);
         return this._activeEntitySummary(entity);
+    }
+
+    setEntitiesMovementLocked(entityIds, locked, historyLabel = 'lock movement') {
+        if (!Array.isArray(entityIds) || !entityIds.length || entityIds.length > 32 ||
+            entityIds.some(id => typeof id !== 'string' || !id.trim() || id.length > 160) ||
+            new Set(entityIds).size !== entityIds.length || typeof locked !== 'boolean') {
+            throw new Error('Choose 1–32 distinct active objects and a boolean movement lock');
+        }
+        // Preflight every target before writing: a denied or stale ID must not
+        // silently leave only part of an assembly locked.
+        const targets = entityIds.map(id => this._getActiveEntity(id));
+        if (targets.some(entity => !entity?.data || !this._canLocally(
+            'entity:modify', entity.data.owner, entity.data.mutationAccess))) return null;
+        const changed = targets.filter(entity => (entity.data.movementLocked === true) !== locked);
+        if (changed.length) {
+            const before = this._captureAuthoredProperties(changed, ['movementLocked']);
+            for (const entity of changed) this._writeAuthoredProperties(entity, [
+                { key: 'movementLocked', hasValue: true, value: locked }
+            ], { reason: 'movement-lock' });
+            this._pushAuthoredPropertyUndo(this._worldActionLabel(historyLabel, 'lock movement'), before);
+            this._refreshAuthoredPropertyInspectors(changed.map(entity => entity.id));
+        }
+        return targets.map(entity => this._activeEntitySummary(entity));
+    }
+
+    setEntitiesVisibility(entityIds, visible) {
+        if (!Array.isArray(entityIds) || !entityIds.length || entityIds.length > 32 ||
+            entityIds.some(id => typeof id !== 'string' || !id || id.length > 160) ||
+            new Set(entityIds).size !== entityIds.length || typeof visible !== 'boolean') throw new Error('Choose 1–32 objects and boolean visibility');
+        const targets = entityIds.map(id => this._getActiveEntity(id));
+        if (this.history.busy || targets.some(e => !e || !this._canLocally('entity:modify', e.data?.owner, e.data?.mutationAccess))) return null;
+        const changed = targets.filter(e => (e.data?.visible !== false) !== visible);
+        if (changed.length) {
+            const before = this._captureAuthoredProperties(changed, ['visible']);
+            for (const entity of changed) this._writeAuthoredProperties(entity, [{ key: 'visible', hasValue: true, value: visible }]);
+            this._pushAuthoredPropertyUndo(visible ? 'show objects' : 'hide objects', before);
+            this._refreshAuthoredPropertyInspectors(changed.map(e => e.id), { allTabs: true });
+        }
+        return targets.map(e => ({ entityId: e.id, visible: e.data?.visible !== false }));
     }
 
     frameEntities(entityIds) {
@@ -1108,6 +1317,7 @@ export class WorldInteractions {
                 torusTube: Number.isFinite(entity.data?.torusTube) ? entity.data.torusTube : 0.18
             } : null,
             visible: entity.mesh?.visible !== false && entity.data?.visible !== false,
+            movementLocked: entity.data?.movementLocked === true,
             owner,
             canModify: this._canLocally('entity:modify', owner, targetAccess),
             canDelete: this._canLocally('entity:delete', owner, targetAccess),
@@ -1690,11 +1900,11 @@ export class WorldInteractions {
 
     _recordTransformUndo(label, before, after) {
         if (JSON.stringify(before) === JSON.stringify(after)) return false;
-        this.history.push({
+        this._pushWorldUndo({
             label,
             undo: () => this._applyTransformSnapshots(before),
             redo: () => this._applyTransformSnapshots(after)
-        });
+        }, { entityIds: before.map(s => s.id) });
         return true;
     }
 
@@ -1753,12 +1963,26 @@ export class WorldInteractions {
 
     async _respawnGraphSnapshots(snapshots) {
         const entities = this.grid.modules.get('core.entities');
+        const components = this.grid.modules.get('core.components');
+        const owner = this.grid.modules.get('core.users')?.api?.getCurrentUser?.()?.publicKey;
+        const context = () => JSON.stringify([this.grid.modules.get('core.spaces')?.api?.getContext?.(),
+            this.grid.modules.get('core.spaces')?.api?.getActiveLayer?.()]);
+        const initialContext = context();
+        const assertCurrent = () => {
+            if (this._destroyed || context() !== initialContext || !this._canLocally('entity:spawn') ||
+                this.grid.modules.get('core.entities') !== entities || this.grid.modules.get('core.components') !== components ||
+                this.grid.modules.get('core.users')?.api?.getCurrentUser?.()?.publicKey !== owner) {
+                throw new Error('World or permissions changed during history restoration');
+            }
+        };
+        assertCurrent();
         if (snapshots.some((snapshot) => entities?.api?.get?.(snapshot.id))) {
             throw new Error('Cannot restore the Prefab because one of its object IDs is already in use');
         }
         const spawned = [];
         try {
             for (const snapshot of snapshots) {
+                assertCurrent();
                 const entity = await entities?.api?.spawn?.(
                     snapshot.type,
                     JSON.parse(JSON.stringify(snapshot.data)),
@@ -1770,10 +1994,16 @@ export class WorldInteractions {
                     }
                 );
                 if (!entity) throw new Error(`Could not restore '${snapshot.type}'`);
+                spawned.push(entity);
+                assertCurrent();
                 if (snapshot.children && typeof entity.setChildren === 'function') {
                     entity.setChildren(JSON.parse(JSON.stringify(snapshot.children)));
                 }
-                spawned.push(entity);
+            }
+            for (const entity of spawned) {
+                if (entity.isUnavailableType) continue;
+                delete entity._deferComponentRuntime;
+                components?.api?.attachObject?.(entity);
             }
         } catch (error) {
             for (const entity of [...spawned].reverse()) {
@@ -1781,12 +2011,6 @@ export class WorldInteractions {
                 entities?.api?.remove?.(entity.id, { reason: 'prefab-redo-rollback' });
             }
             throw error;
-        }
-        const components = this.grid.modules.get('core.components')?.api;
-        for (const entity of spawned) {
-            if (entity.isUnavailableType) continue;
-            delete entity._deferComponentRuntime;
-            components?.attachObject?.(entity);
         }
         return spawned;
     }
@@ -1800,21 +2024,21 @@ export class WorldInteractions {
     _pushSpawnUndo(label, spawned) {
         const snapshots = spawned.map((e) => this._serializeEntity(e));
         const ids = snapshots.map((s) => s.id);
-        this.history.push({
+        this._pushWorldUndo({
             label,
             undo: () => this._removeByIds(ids),
-            redo: () => this._respawnSnapshots(snapshots)
-        });
+            redo: () => this._respawnGraphSnapshots(snapshots)
+        }, { entityIds: ids, undo: 'delete', redo: 'spawn' });
     }
 
     _pushGraphSpawnUndo(label, spawned) {
         const snapshots = spawned.map((entity) => this._serializeEntity(entity));
         const ids = snapshots.map((snapshot) => snapshot.id);
-        this.history.push({
+        this._pushWorldUndo({
             label,
             undo: () => this._removeByIds(ids),
             redo: () => this._respawnGraphSnapshots(snapshots)
-        });
+        }, { entityIds: ids, undo: 'delete', redo: 'spawn' });
     }
 
     // Delete entities (permission-checked) with an undo entry.
@@ -1940,17 +2164,20 @@ export class WorldInteractions {
                 parent._commitRoot?.();
             }
         };
-        this.history.push({
+        const deletionEntry = {
             label,
-            undo: () => {
-                this._respawnSnapshots(snapshots);
+            undo: async () => {
+                if (folderRemovals.length) await this._respawnSnapshots(snapshots);
+                else await this._respawnGraphSnapshots(snapshots);
                 applyFolderRemovals(true);
             },
             redo: () => {
                 this._removeByIds(ids);
                 applyFolderRemovals(false);
             }
-        });
+        };
+        if (folderRemovals.length) this.history.push(deletionEntry);
+        else this._pushWorldUndo(deletionEntry, { entityIds: ids, undo: 'spawn', redo: 'delete' });
         return true;
     }
 
@@ -2013,7 +2240,7 @@ export class WorldInteractions {
         return data;
     }
 
-    async _duplicateEntities(targets, offset, { onCopy = null } = {}) {
+    async _duplicateEntities(targets, offset, { onCopy = null, atomic = false, maxEntities = Infinity, isCurrent = () => true, signal = null } = {}) {
         const entities = this.grid.modules.get('core.entities');
         const spaces = this.grid.modules.get('core.spaces');
         const components = this.grid.modules.get('core.components');
@@ -2047,6 +2274,23 @@ export class WorldInteractions {
             }
         }
         targets = [...expandedTargets.values()];
+        if (atomic && (targets.length > maxEntities || targets.some(t => t.data?.generated || t.data?.private ||
+            t.type === 'core:avatar' || t.data?.aiDevAgent || !this._canLocally('entity:duplicate', t.data?.owner, t.data?.mutationAccess)))) {
+            throw new Error('The complete duplicate exceeds its limit or includes an object that cannot be copied');
+        }
+        const owner = this.grid.modules.get('core.users')?.api?.getCurrentUser?.()?.publicKey;
+        const context = JSON.stringify([spaces?.api?.getContext?.(), spaces?.api?.getActiveLayer?.()]);
+        const snapshots = new Map(targets.map(t => [t.id, JSON.stringify(t.data)]));
+        const assertCurrent = () => {
+            if (!atomic) return;
+            if (this._destroyed || signal?.aborted || !isCurrent() || !this._canLocally('entity:spawn') ||
+                this.grid.modules.get('core.components') !== components ||
+                owner !== this.grid.modules.get('core.users')?.api?.getCurrentUser?.()?.publicKey ||
+                context !== JSON.stringify([spaces?.api?.getContext?.(), spaces?.api?.getActiveLayer?.()]) ||
+                targets.some(t => this._getActiveEntity(t.id) !== t || JSON.stringify(t.data) !== snapshots.get(t.id) ||
+                    !this._canLocally('entity:duplicate', t.data?.owner, t.data?.mutationAccess))) throw new Error('Duplication context or permissions changed');
+        };
+        assertCurrent();
         // Generated views (module-chip info files) have memory-only bytes;
         // a copy would be a permanently unopenable husk.
         targets = targets.filter((t) => !t.data?.generated && this._canLocally(
@@ -2066,6 +2310,21 @@ export class WorldInteractions {
             source: target,
             data: this._cloneData(target, offset, plannedIdBySource)
         })).filter(({ data }) => data !== null);
+        if (atomic && plannedRecords.length !== targets.length) throw new Error('An object refused duplication');
+        if (atomic && targets.some(t => t.data?.components?.length)) {
+            if (!components?.api?.cloneComponents || !components.api.mapComponentReferences || !components.api.listDefinitions || !components.api.getSchemaDiagnostics) throw new Error('Component graph duplication is unavailable');
+            const registered = new Set(components.api.listDefinitions('object').map(definition => definition.type));
+            if (targets.some(t => t.data?.components?.some(component => !registered.has(component.type)))) {
+                throw new Error('Register missing component definitions before duplicating their links');
+            }
+            const cloned = components.api.cloneComponents(targets.flatMap(t => t.data?.components || []));
+            let index = 0;
+            for (const record of plannedRecords) {
+                const count = record.source.data?.components?.length || 0;
+                record.data.components = cloned.slice(index, index + count); index += count;
+                this._remapDirectComponentObjectIds(record.data.components, plannedIdBySource);
+            }
+        }
         const componentIdBySourceId = new Map();
         for (const { source, data } of plannedRecords) {
             const sourceComponents = source.data?.components || [];
@@ -2080,6 +2339,47 @@ export class WorldInteractions {
         }
         const copiedInstanceId = new Map();
         for (const { source, data } of plannedRecords) {
+            // Folder expansion spawns transient views asynchronously. Start a
+            // tool-created folder collapsed so placement owns only its planned
+            // authored objects and rollback cannot race an expansion loop.
+            if (atomic && source.type === 'core:directory') data.expanded = false;
+            if (atomic) data.components = (data.components || []).map(component => components?.api?.mapComponentReferences?.(component,
+                (reference, event) => {
+                    if (!reference.objectId || !plannedIdBySource.has(reference.objectId) || reference.scope === 'external' || reference.kind === 'space') return undefined;
+                    const objectId = plannedIdBySource.get(reference.objectId);
+                    if (typeof event.value === 'string') return objectId;
+                    return { ...event.value, objectId,
+                        ...(reference.componentId && componentIdBySourceId.has(reference.componentId)
+                            ? { componentId: componentIdBySourceId.get(reference.componentId) } : {}) };
+                }) || component);
+            if (atomic) for (const component of data.components || []) {
+                // Native action lists use their own target contract rather than
+                // reference fields. Walk only schema-declared action lists so
+                // unrelated user JSON with an objectId is never rewritten.
+                const diagnostics = components.api.getSchemaDiagnostics(component, { clone: false });
+                for (const { actions } of diagnostics.actionLists || []) for (const action of actions) {
+                    const target = action?.target;
+                    if (!target || target.scope === 'external' || !plannedIdBySource.has(target.objectId)) continue;
+                    target.objectId = plannedIdBySource.get(target.objectId);
+                    if (componentIdBySourceId.has(target.componentId)) target.componentId = componentIdBySourceId.get(target.componentId);
+                }
+            }
+            if (atomic && getParentAttachmentComponent(source)) {
+                const resolved = resolveAttachmentWorldMatrix(source, entities.api);
+                if (resolved.error) throw new Error(resolved.error);
+                const world = resolved.matrix.clone().premultiply(new THREE.Matrix4().makeTranslation(offset.x, offset.y, offset.z));
+                const position = new THREE.Vector3(), rotation = new THREE.Quaternion(), scale = new THREE.Vector3();
+                world.decompose(position, rotation, scale);
+                const euler = new THREE.Euler().setFromQuaternion(rotation);
+                data.position = this._plainFiniteVector(position); data.rotation = this._plainFiniteVector(euler); data.scale = this._plainFiniteVector(scale);
+                const attachment = getParentAttachmentComponent(source);
+                if (!plannedIdBySource.has(attachment.properties.parentObjectId)) {
+                    const adjusted = attachmentPropertiesForWorldMatrix(source, world, entities.api);
+                    if (adjusted.error) throw new Error(adjusted.error);
+                    const copiedAttachment = data.components.find(c => c.id === componentIdBySourceId.get(attachment.id));
+                    copiedAttachment.properties = adjusted.properties;
+                }
+            }
             const sourceInstanceId = source.data?.prefabLink?.instanceId
                 || source.data?.prefabInstance?.instanceId;
             if (!sourceInstanceId) continue;
@@ -2113,14 +2413,19 @@ export class WorldInteractions {
         }
 
         const records = [];
+        try {
         for (const { source, data } of plannedRecords) {
+            assertCurrent();
             data.id = plannedIdBySource.get(source.id);
             const copy = await entities?.api?.spawn?.(source.type, data, {
-                allowUnavailableType: source.isUnavailableType === true
+                allowUnavailableType: source.isUnavailableType === true,
+                ...(atomic ? { requiredId: data.id, deferComponentRuntime: true } : {})
             });
             if (copy) {
                 records.push({ sourceId: source.id, copy });
             }
+            if (atomic && !copy) throw new Error('An object could not be copied');
+            assertCurrent();
         }
 
         // Spawn hooks are allowed to rewrite data.id, and an individual spawn
@@ -2158,7 +2463,19 @@ export class WorldInteractions {
             spaces?.api?.commitEntityTransform?.(copy.id);
         }
         for (const { sourceId, copy } of records) onCopy?.(sourceId, copy);
+        assertCurrent();
+        if (atomic) for (const { copy } of records) {
+            delete copy._deferComponentRuntime;
+            components?.api?.attachObject?.(copy);
+        }
         return records.map(({ copy }) => copy);
+        } catch (error) {
+            if (atomic) for (const { copy } of [...records].reverse()) {
+                delete copy._deferComponentRuntime;
+                entities?.api?.remove?.(copy.id, { reason: 'duplicate-rollback' });
+            }
+            throw error;
+        }
     }
 
     async _duplicateSelection() {
@@ -3157,7 +3474,7 @@ export class WorldInteractions {
 
         const entities = this.grid.modules.get('core.entities');
         const id = entity.id;
-        this.history.push({
+        this._pushWorldUndo({
             label: historyLabel,
             undo: () => {
                 const e = entities?.api?.get?.(id);
@@ -3167,7 +3484,7 @@ export class WorldInteractions {
                 const e = entities?.api?.get?.(id);
                 if (e) this._applyRename(e, name);
             }
-        });
+        }, { entityIds: [id] });
         return true;
     }
 
@@ -3231,7 +3548,7 @@ export class WorldInteractions {
 
         const entities = this.grid.modules.get('core.entities');
         const id = entity.id;
-        this.history.push({
+        this._pushWorldUndo({
             label: historyLabel,
             undo: () => {
                 const current = entities?.api?.get?.(id);
@@ -3241,7 +3558,7 @@ export class WorldInteractions {
                 const current = entities?.api?.get?.(id);
                 if (current) this._applyDisplayLabel(current, after);
             }
-        });
+        }, { entityIds: [id] });
         return true;
     }
 
@@ -4285,11 +4602,11 @@ export class WorldInteractions {
         const after = this._captureAuthoredProperties(
             live, before[0]?.values.map(({ key }) => key) || []);
         if (JSON.stringify(before) === JSON.stringify(after)) return false;
-        this.history.push({
+        this._pushWorldUndo({
             label,
             undo: () => this._applyAuthoredProperties(before),
             redo: () => this._applyAuthoredProperties(after)
-        });
+        }, { entityIds: before.map(s => s.id) });
         return true;
     }
 
@@ -5078,11 +5395,11 @@ export class WorldInteractions {
         const after = this._captureModelOrientationState(
             this.grid.modules.get('core.entities')?.api?.get?.(entity.id) || entity);
         if (JSON.stringify(before) === JSON.stringify(after)) return;
-        this.history.push({
+        this._pushWorldUndo({
             label: 'model orientation',
             undo: () => this._applyModelOrientationState(entity.id, before),
             redo: () => this._applyModelOrientationState(entity.id, after)
-        });
+        }, { entityIds: [entity.id] });
     }
 
     _setEntityMovementLocked(entity, locked, { refresh = true } = {}) {

@@ -625,6 +625,19 @@ const CoreUI = {
             return this.worldInteractions.setEntityPresentation(entityId, patch);
         },
 
+        setEntitiesMovementLocked(entityIds, locked, historyLabel = 'lock movement') {
+            return this.worldInteractions.setEntitiesMovementLocked(entityIds, locked, historyLabel);
+        },
+
+        inspectEntityProperties(entityId) { return this.worldInteractions.inspectEntityProperties(entityId); },
+        setEntitiesVisibility(entityIds, visible) { return this.worldInteractions.setEntitiesVisibility(entityIds, visible); },
+        setEntityProperties(entityId, properties) { return this.worldInteractions.setEntityProperties(entityId, properties); },
+        inspectWorldHistory() { return this.worldInteractions.inspectWorldHistory(); },
+        applyWorldHistory(action, expectedEntryId, entityIds, space) { return this.worldInteractions.applyWorldHistory(action, expectedEntryId, entityIds, space); },
+        registerWorldUndo(entry, options) { return this.worldInteractions.registerWorldUndo(entry, options); },
+        duplicateEntities(entityIds, options, guard) { return this.worldInteractions.duplicateEntities(entityIds, options, guard); },
+        inspectDuplication(entityIds, options) { return this.worldInteractions.inspectDuplication(entityIds, options); },
+
         frameEntities(entityIds) {
             return this.worldInteractions.frameEntities(entityIds);
         },

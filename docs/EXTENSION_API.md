@@ -132,7 +132,7 @@ Use this decision order for user-visible space content:
    Grid installation, they require no external module to render or operate.
 2. **Create and change content through `core.ui` active-world actions.** Use
    `spawnEntityFromData`, `spawnEntityGraphFromData`, `transformEntity`,
-   `setEntityPresentation`, `renameEntity`, `removeEntity`, and `interactEntity`.
+   `setEntityPresentation`, `setEntitiesMovementLocked`, `renameEntity`, `removeEntity`, and `interactEntity`.
    They keep the active layer's permission, owner-authority, undo, persistence, and synchronization
    boundaries intact. Do not use the raw entity registry for ordinary
    user-visible edits.
@@ -328,6 +328,7 @@ ui.transformEntity(entityId, {
 }, 'example move');
 ui.renameEntity(entityId, 'Renamed object', 'example rename');
 ui.setEntityPresentation(entityId, { color: '#66ccff', opacity: 0.8 });
+ui.setEntitiesMovementLocked([entityId], true, 'lock support');
 ui.frameEntities([entityId]); // Local navigation camera only; not a world edit.
 ui.removeEntity(entityId, 'example delete');
 ui.interactEntity(entityId, grid.moduleId);
@@ -344,6 +345,35 @@ Inspection accepts `{ query, entityId, after, limit }` (100 records by default,
 allowlisted light/material fields are summaries, not arbitrary component data.
 Re-inspect exact IDs after changes instead of assuming a truncated page contains
 every object.
+
+`setEntitiesMovementLocked(ids, locked, label)` accepts 1–32 distinct active IDs
+and a boolean. It checks all modify permissions before writing, persists and
+syncs locks, and records one undo entry. It returns sanitized summaries (including
+`movementLocked`) or null on refusal. Locks prevent direct dragging and preserve
+physics, animation and interactions; descendants must be targeted explicitly.
+
+`inspectEntityProperties(id)` returns a per-object scalar schema and values;
+`setEntityProperties(id, patch)` validates the entire patch and uses native
+property persistence/runtime/undo. It includes applicable file/media and model
+orientation controls. Model axis changes must be separate patches.
+`setEntitiesVisibility(ids, visible)` preflights 1–32 active targets and records
+one undo entry, updating rendered visibility immediately.
+
+`inspectDuplication(ids, { includeChildren })` reports a complete assembly plan.
+`await duplicateEntities(ids, { expectedEntityIds: plan.entityIds, includeChildren,
+offset }, { signal, isCurrent })` copies up to 32 objects atomically. Internal
+typed references, native action targets, attachments and linked Prefab provenance
+are remapped; external links remain external. Missing component definitions are
+refused. Stale plans, permission/lifecycle changes and placement failures leave
+no partial copies or history entry.
+
+`inspectWorldHistory()` exposes only guarded native top entries. Repeat the
+returned ID and targets in `await applyWorldHistory(action, entryId, entityIds,
+space)`; stale/denied requests fail. Generic module undo entries remain opaque.
+`registerWorldUndo(entry, { entityIds, space })` adds metadata and current
+profile/layer/modify guards to an object/space command. Use ordinary
+`registerUndo` for other kinds of state; never label private UI or settings
+changes as world edits. Native spawn/delete paths use direction-specific guards.
 
 `setEntityPresentation()` validates color, opacity, rotation/bob flags and
 speed, and wireframe through the existing permission-aware property/undo path.

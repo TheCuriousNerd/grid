@@ -14,10 +14,13 @@ import {
 } from './CodexAppServerAdapter.js';
 import { WORKSPACE_DEFAULTS, LEGACY_DEFAULT_HASHES, WORKSPACE_GUIDANCE_START, WORKSPACE_GUIDANCE_END, managedGuidance } from './workspaceDefaults.js';
 import { MockAgentAdapter } from './MockAgentAdapter.js';
+import { Conversations } from './Conversations.js';
+import { FollowupMessages } from './FollowupMessages.js';
 import { DelegationBridge } from './DelegationBridge.js';
-import { subagentFields, threadSummary, subagentHostMethods, MAX_TRACKED_THREADS } from './SubAgents.js';
+import { normalizeMessageBranches } from './MessageVersions.js';
+import { subagentFields, threadSummary, subagentHostMethods, MAX_TRACKED_THREADS, conversationFields } from './SubAgents.js';
 // Pure reducer exported by the self-contained client entry (no DOM on import).
-import { createChatHistory, appendChatHistory } from '../index.js';
+import { createChatHistory, appendChatHistory, inputLimitMessage } from '../index.js';
 
 const AGENT_PATH = '/api/addons/ai-dev';
 const MAX_SESSIONS = 16;
@@ -253,6 +256,7 @@ function sanitizeItem(item) {
         typeof item.output === 'string' ? item.output : JSON.stringify(item.output)
     );
     if (item.text) result.text = boundedText(item.text);
+    if (item.type === 'reasoning' && Array.isArray(item.summary)) result.summary = item.summary.slice(0,100).map(text=>boundedText(String(text),16000));
     if (item.changes) {
         // Never truncate serialized JSON and then try to parse it: a large,
         // otherwise valid file-change item would turn the truncation marker
@@ -292,6 +296,10 @@ function normalizeNotification(method, params) {
                 itemId: params?.itemId || null,
                 delta: boundedText(params?.delta || '')
             };
+        case 'item/reasoning/summaryTextDelta':
+            return { ...base,kind:'reasoning-summary',itemId:params?.itemId||null,
+                summaryIndex:Number.isSafeInteger(params?.summaryIndex)&&params.summaryIndex>=0 ? Math.min(params.summaryIndex,100) : 0,
+                delta:boundedText(params?.delta||'',16000) };
         case 'item/commandExecution/outputDelta':
             return {
                 ...base,
@@ -661,6 +669,8 @@ export class AgentHost {
             : null;
         this.sessions = new Map();
         this.threads = new Map();
+        this.followups = new FollowupMessages(this);
+        this.conversations = new Conversations(this);
         this.pendingApprovals = new Map();
         this.pendingSpaceTools = new Map();
         this.delegations = new Map();
@@ -714,16 +724,17 @@ export class AgentHost {
                 const threads = profile.threads.slice(0, MAX_TRACKED_THREADS)
                     .map((thread) => this._normalizePersistedThread(thread))
                     .filter(Boolean);
-                if (!threads.length) continue;
+                if (!threads.length && !profile.chatAccess) continue;
                 this.persistedProfiles.set(ownerPublicKey, {
                     ownerPublicKey,
+                    chatAccess: profile.chatAccess === true,
                     profileId: typeof profile.profileId === 'string'
                         ? profile.profileId.slice(0, 128)
                         : null,
                     threads
                 });
                 for (const thread of threads) {
-                    for (const event of thread.events) {
+                    for (const event of [...thread.events,...(thread.chatHistory?.events||[]),...(thread.messageBranches?.branches||[]).flatMap(b=>b.history?.events||[])]) {
                         this.nextSequence = Math.max(
                             this.nextSequence,
                             Number(event.sequence || 0) + 1
@@ -763,7 +774,10 @@ export class AgentHost {
         }
         return {
             id: value.id,
+            messageBranches: normalizeMessageBranches(value.messageBranches),
+            providerThreadId: typeof value.providerThreadId === 'string' ? value.providerThreadId.slice(0,160) : value.id,
             ...subagentFields(value),
+            ...conversationFields(value),
             delegated: value.delegated === true,
             mode,
             toolsetVersion: Number.isSafeInteger(value.toolsetVersion) ? value.toolsetVersion : 1,
@@ -779,7 +793,10 @@ export class AgentHost {
     _serializeThread(thread) {
         return {
             id: thread.id,
+            providerThreadId: thread.providerThreadId || thread.id,
+            messageBranches: thread.messageBranches || null,
             ...subagentFields(thread),
+            ...conversationFields(thread),
             delegated: thread.delegated === true,
             mode: thread.mode,
             toolsetVersion: thread.toolsetVersion || 1,
@@ -800,12 +817,13 @@ export class AgentHost {
             .map((thread) => this._serializeThread(thread))
             .concat(Array.isArray(session.deferredThreads) ? session.deferredThreads : [])
             .slice(0, MAX_TRACKED_THREADS);
-        if (!threads.length) {
+        if (!threads.length && !session.chatAccess) {
             this.persistedProfiles.delete(session.ownerPublicKey);
             return;
         }
         this.persistedProfiles.set(session.ownerPublicKey, {
             ownerPublicKey: session.ownerPublicKey,
+            chatAccess: session.chatAccess === true,
             profileId: session.profileId || null,
             threads
         });
@@ -841,6 +859,7 @@ export class AgentHost {
 
     async _restoreSessionThreads(session, controllerSocket = null) {
         const profile = this.persistedProfiles.get(session.ownerPublicKey);
+        session.chatAccess = profile?.chatAccess === true;
         session.deferredThreads = [];
         if (!profile?.threads?.length) return;
 
@@ -856,17 +875,22 @@ export class AgentHost {
             const attachmentRoot = this._ensureWorkspace(session);
             const runtimeWorkspaceRoots = [...new Set([cwd, attachmentRoot])];
             try {
-                const resumed = saved.parentThreadId ? { threadId: saved.id, model: saved.model } : await adapter.resumeThread({
+                const resumed = saved.parentThreadId ? { threadId: saved.id, model: saved.model } : await this.conversations.resumeSaved(saved,{
                     threadId: saved.id,
+                    providerThreadId: saved.providerThreadId || saved.id,
                     cwd,
                     model: saved.model,
                     mode,
-                    runtimeWorkspaceRoots
-                });
+                    runtimeWorkspaceRoots,
+                    conversationContext:this.conversations.editContext(saved)
+                },adapter);
                 const events = Array.isArray(saved.events) ? saved.events : [];
                 const thread = {
-                    id: resumed.threadId || saved.id,
+                    id: saved.id,
+                    providerThreadId: saved.providerThreadId || saved.id,
+                    messageBranches:saved.messageBranches || null,
                     ...subagentFields(saved),
+                    ...conversationFields(saved),
                     delegated: saved.delegated === true,
                     toolsetVersion: saved.toolsetVersion || 1,
                     sessionId: session.id,
@@ -891,6 +915,15 @@ export class AgentHost {
                 };
                 this.threads.set(thread.id, thread);
                 session.threads.add(thread.id);
+                // Old pending input is history, never authority to resume work
+                // automatically in a new host session.
+                const pending = new Set((thread.chatHistory?.events || events)
+                    .filter(e => e.kind === 'user-message' && e.messageId && e.delivery === 'queued').map(e => e.messageId));
+                for (const e of thread.chatHistory?.events || events) {
+                    if (e.kind === 'message-delivery' && !['queued', 'sending'].includes(e.delivery)) pending.delete(e.messageId);
+                }
+                for (const messageId of pending) this._appendEvent(thread, { kind: 'message-delivery', messageId,
+                    delivery: 'cancelled', reason: 'Grid restarted; resend this message when ready' });
             } catch (error) {
                 if (isMissingCodexThreadError(error)) {
                     prunedMissingThread = true;
@@ -998,7 +1031,8 @@ export class AgentHost {
                     ? MAX_MODULE_CHECK_MESSAGE_BYTES
                     : MAX_DEFAULT_MESSAGE_BYTES;
             if (raw.length > maxMessageBytes) {
-                ws.close(1009, 'Message is too large');
+                if (ws.aiSession) this._result(ws,message?.requestId,false,null,new Error(inputLimitMessage(raw.length,maxMessageBytes,'bytes','Request')));
+                ws.close(1009,'Message too large');
                 return;
             }
             if (!ws.aiSession) {
@@ -1036,7 +1070,10 @@ export class AgentHost {
             session.sockets.delete(ws);
             for (const threadId of session.threads) {
                 const thread = this.threads.get(threadId);
-                if (thread?.controllerSocket === ws) thread.controllerSocket = null;
+                if (thread?.controllerSocket === ws) {
+                    this.followups.cancel(thread, 'The submitting Grid window disconnected');
+                    thread.controllerSocket = null;
+                }
             }
             if (session.sockets.size === 1) {
                 const replacement = session.sockets.values().next().value;
@@ -1217,6 +1254,8 @@ export class AgentHost {
                 ...(issuedSecret ? { sessionSecret: issuedSecret } : {}),
                 ownerPublicKey: session.ownerPublicKey,
                 adapter: this.adapterName,
+                followupMessages: true,
+                conversations: true, messageEditing: true, messageVersions: true, chatAccess: session.chatAccess === true,
                 repoAvailable: !!this.repoDir,
                 delegation: this.delegations.get(session.id)?.publicStatus() || { enabled: false },
                 limits: session.limits,
@@ -1363,6 +1402,21 @@ export class AgentHost {
             case 'thread/start':
                 this._result(ws, message.requestId, true, await this._startThread(session, payload, ws));
                 break;
+            case 'conversations/access':
+                this._result(ws,message.requestId,true,this.conversations.setAccess(session,payload.enabled));
+                break;
+            case 'thread/archive':
+                this._result(ws,message.requestId,true,this.conversations.archive(session,payload.threadId,payload.archived));
+                break;
+            case 'thread/upgrade':
+                this._result(ws,message.requestId,true,await this.conversations.upgrade(session,payload.threadId,ws));
+                break;
+            case 'thread/edit':
+                this._result(ws,message.requestId,true,await this.conversations.edit(session,payload,ws));
+                break;
+            case 'thread/version':
+                this._result(ws,message.requestId,true,await this.conversations.selectVersion(session,payload,ws));
+                break;
             case 'thread/settings':
                 this._result(ws, message.requestId, true, await this._updateThreadSettings(session, payload));
                 break;
@@ -1374,6 +1428,12 @@ export class AgentHost {
                 break;
             case 'turn/start':
                 this._result(ws, message.requestId, true, await this._startTurn(session, payload, ws));
+                break;
+            case 'message/send':
+                this._result(ws, message.requestId, true, await this.followups.send(session, payload, ws));
+                break;
+            case 'message/cancel':
+                this._result(ws, message.requestId, true, this.followups.remove(session, payload, ws));
                 break;
             case 'turn/interrupt':
                 this._result(ws, message.requestId, true, await this._interruptTurn(session, payload));
@@ -1434,6 +1494,10 @@ export class AgentHost {
     }
 
     _revokeDelegation(session) {
+        for (const id of session.threads) {
+            const thread = this.threads.get(id);
+            if (thread?.delegation) this.followups.cancel(thread, 'Codex delegation was revoked');
+        }
         this.delegations.get(session.id)?.close();
         this.delegations.delete(session.id);
         this._broadcastSession(session, { type: 'delegation/updated', payload: { enabled: false } });
@@ -1482,13 +1546,14 @@ export class AgentHost {
         const configuredBytes = session.limits.maxAttachmentSizeMb * 1024 * 1024;
         const allowedBytes = Math.min(configuredBytes, MAX_ATTACHMENT_BYTES_HARD);
         if (estimatedBytes > allowedBytes + 2) {
-            throw new Error(`Dropped files are limited to ${session.limits.maxAttachmentSizeMb} MB each`);
+            throw new Error(inputLimitMessage(Math.max(0,estimatedBytes-(encoded.endsWith('==')?2:encoded.endsWith('=')?1:0)),allowedBytes,'bytes','Attachment'));
         }
         const bytes = Buffer.from(encoded, 'base64');
         const declaredSize = Number(payload.size);
-        if (bytes.length > allowedBytes || bytes.toString('base64') !== encoded ||
+        if (bytes.length > allowedBytes) throw new Error(inputLimitMessage(bytes.length,allowedBytes,'bytes','Attachment'));
+        if (bytes.toString('base64') !== encoded ||
             !Number.isSafeInteger(declaredSize) || declaredSize !== bytes.length) {
-            throw new Error(`Dropped files are limited to ${session.limits.maxAttachmentSizeMb} MB each`);
+            throw new Error('Attachment bytes do not match the declared size or encoding');
         }
         const name = safeAttachmentName(payload.name);
         const mimeType = typeof payload.mimeType === 'string'
@@ -1578,13 +1643,13 @@ export class AgentHost {
         return { removed: true };
     }
 
-    _takeTurnAttachments(session, payload) {
+    _takeTurnAttachments(session, payload, { consume = true } = {}) {
         const ids = Array.isArray(payload.attachmentIds)
             ? payload.attachmentIds.filter((id) => typeof id === 'string')
             : [];
         session.limits = normalizeAiDevLimits(session.limits);
         if (ids.length > session.limits.maxAttachmentsPerTurn) {
-            throw new Error(`A turn can include at most ${session.limits.maxAttachmentsPerTurn} attachments`);
+            throw new Error(inputLimitMessage(ids.length,session.limits.maxAttachmentsPerTurn,'files','Attachments'));
         }
         if (new Set(ids).size !== ids.length) throw new Error('Duplicate AI Dev attachment');
         const attachments = ids.map((id) => session.attachments?.get(id));
@@ -1607,13 +1672,13 @@ export class AgentHost {
             }
             return { ...attachment, path: current.resolved };
         });
-        for (const attachment of verified) session.attachments.delete(attachment.id);
+        if (consume) for (const attachment of verified) session.attachments.delete(attachment.id);
         return verified;
     }
 
     async _startThread(session, payload, controllerSocket = null) {
-        if ([...session.threads].filter(id => !this.threads.get(id)?.parentThreadId).length + (session.pendingThreadStarts || 0) >= MAX_THREADS_PER_SESSION) {
-            throw new Error('Close an AI Dev thread before starting another');
+        if ([...session.threads].filter(id => !this.threads.get(id)?.parentThreadId && !this.threads.get(id)?.archived).length + (session.pendingThreadStarts || 0) >= MAX_THREADS_PER_SESSION || session.threads.size + (session.pendingThreadStarts || 0) >= MAX_TRACKED_THREADS) {
+            throw new Error('Archive an AI Dev conversation before starting another, or remove a saved chat if storage capacity is reached');
         }
         session.pendingThreadStarts = (session.pendingThreadStarts || 0) + 1;
         try {
@@ -1712,6 +1777,7 @@ export class AgentHost {
 
     async _closeThread(session, payload) {
         const thread = this._ownedThread(session, payload.threadId);
+        this.followups.cancel(thread, 'The conversation was closed');
         for (const id of [...session.threads]) {
             if (this.threads.get(id)?.parentThreadId === thread.id) await this._closeThread(session, { threadId: id });
         }
@@ -1723,7 +1789,7 @@ export class AgentHost {
         this._clearThreadApprovals(thread.id, 'cancel');
         this._clearThreadSpaceTools(thread.id, 'The Grid thread was closed');
         const adapter = await this._getAdapter();
-        if (adapter.deleteThread) await adapter.deleteThread(thread.id);
+        if (adapter.deleteThread) await this.conversations.deleteProviders(thread,adapter);
         else await adapter.closeThread?.(thread.id);
         session.threads.delete(thread.id);
         this.threads.delete(thread.id);
@@ -1747,6 +1813,7 @@ export class AgentHost {
         let deletedThreads = 0;
         for (const threadId of threadIds) {
             const thread = this.threads.get(threadId);
+            if (thread) this.followups.cancel(thread, 'AI Dev data was cleared');
             this._clearTurnTimeout(thread);
             if (thread?.activeTurnId) {
                 await adapter.interruptTurn?.(thread.id, thread.activeTurnId).catch(() => {});
@@ -1754,7 +1821,7 @@ export class AgentHost {
             this._clearThreadApprovals(threadId, 'cancel');
             this._clearThreadSpaceTools(threadId, 'AI Dev data was cleared');
             try {
-                await adapter.deleteThread(threadId);
+                await this.conversations.deleteProviders(thread || deferredById.get(threadId) || {id:threadId},adapter);
             } catch (error) {
                 if (!isMissingCodexThreadError(error)) {
                     failedThreadIds.add(threadId);
@@ -1806,6 +1873,7 @@ export class AgentHost {
         }
         session.workspace = null;
         session.limits = { ...DEFAULT_AI_DEV_LIMITS };
+        session.chatAccess = false;
         this.persistedProfiles.delete(session.ownerPublicKey);
         this.authorizedProfiles.delete(session.ownerPublicKey);
         this._persistAuthorizedProfiles();
@@ -1830,14 +1898,15 @@ export class AgentHost {
         session.sockets.clear();
     }
 
-    async _startTurn(session, payload, controllerSocket = null, delegation = null) {
+    async _startTurn(session, payload, controllerSocket = null, delegation = null, submission = null) {
         const thread = this._ownedThread(session, payload.threadId);
+        if (thread.archived || thread.maintenance) throw new Error('Restore the conversation or wait for its tool upgrade before sending');
         if (thread.activeTurnId || thread.turnStarting) {
             throw new Error('That thread already has an active turn');
         }
         const prompt = typeof payload.prompt === 'string' ? payload.prompt.trim() : '';
         if (!prompt) throw new Error('Enter a prompt for Codex');
-        if (prompt.length > MAX_PROMPT_CHARS) throw new Error('Prompt is too large');
+        if (prompt.length > MAX_PROMPT_CHARS) throw new Error(inputLimitMessage(prompt.length,MAX_PROMPT_CHARS));
         const attachments = this._takeTurnAttachments(session, payload);
         // The Grid window that starts a turn owns its world-action callbacks.
         // This safely recovers a thread after its original window disconnects,
@@ -1845,7 +1914,7 @@ export class AgentHost {
         // broadcasting a tool request across tabs.
         if (controllerSocket) thread.controllerSocket = controllerSocket;
         thread.delegation = delegation;
-        this._appendEvent(thread, {
+        if (!submission?.alreadyLogged) this._appendEvent(thread, {
             kind: 'user-message',
             text: prompt,
             attachments: attachments.map(publicAttachment)
@@ -1854,6 +1923,7 @@ export class AgentHost {
         thread.completedUnknownTurnWhileStarting = false;
         try {
             const adapter = await this._getAdapter();
+            if (submission?.isCurrent?.() === false) throw new Error('The pending message was cancelled');
             delegation?.assertActive();
             const started = await adapter.startTurn({
                 threadId: thread.id,
@@ -1867,6 +1937,10 @@ export class AgentHost {
                 runtimeWorkspaceRoots: thread.runtimeWorkspaceRoots || [thread.cwd]
             });
             if (!started?.turnId) throw new Error('Codex did not return a turn id');
+            if (submission?.isCurrent?.() === false) {
+                await adapter.interruptTurn(thread.id, started.turnId);
+                throw new Error('The pending message was cancelled');
+            }
 
             // App-server notifications can arrive before the request response.
             // A very fast turn may already have emitted turn/completed here;
@@ -1887,11 +1961,14 @@ export class AgentHost {
         } finally {
             thread.turnStarting = false;
             thread.completedUnknownTurnWhileStarting = false;
+            this.followups?.drain(thread);
         }
     }
 
     async _interruptTurn(session, payload) {
         const thread = this._ownedThread(session, payload.threadId);
+        const pending = thread.followupSending || thread.followupQueue?.length;
+        this.followups.cancel(thread, 'The user stopped the response');
         let stoppedChild = false;
         for (const id of session.threads) {
             const child = this.threads.get(id);
@@ -1902,7 +1979,7 @@ export class AgentHost {
             }
         }
         const turnId = payload.turnId || thread.activeTurnId;
-        if (!turnId && stoppedChild) return { interrupted: true };
+        if (!turnId && (stoppedChild || pending)) return { interrupted: true };
         if (!turnId) throw new Error('No active turn to stop');
         this._clearTurnTimeout(thread);
         this._clearThreadSpaceTools(thread.id, 'The user stopped the Codex turn');
@@ -2316,7 +2393,7 @@ export class AgentHost {
     _hasActiveTurn(session) {
         for (const threadId of session.threads) {
             const thread = this.threads.get(threadId);
-            if (thread?.activeTurnId || thread?.turnStarting) return true;
+            if (thread?.activeTurnId || thread?.turnStarting || thread?.followupSending || thread?.followupQueue?.length) return true;
         }
         return false;
     }
@@ -2411,6 +2488,9 @@ export class AgentHost {
         if (!event?.threadId) return;
         const thread = this.threads.get(event.threadId);
         if (!thread) return;
+        const completedCurrent = event.kind === 'turn-completed' && (!event.turnId ||
+            thread.activeTurnId === event.turnId || (!thread.activeTurnId && thread.turnStarting &&
+                !thread.completedTurnIds.has(event.turnId)));
         if (event.kind === 'turn-started' && event.turnId) {
             thread.activeTurnId = event.turnId;
             thread.lastTurnId = event.turnId;
@@ -2442,6 +2522,11 @@ export class AgentHost {
             this._publishSubagent(thread);
         }
         this._appendEvent(thread, event);
+        if (completedCurrent && !thread.activeTurnId) {
+            if (event.error || ['failed', 'error', 'interrupted', 'cancelled'].includes(String(event.status).toLowerCase())) {
+                this.followups.cancel(thread, 'The response stopped; resend pending messages when ready');
+            } else this.followups.drain(thread);
+        }
     }
 
     _onAdapterRequest(request) {
@@ -2619,6 +2704,14 @@ export class AgentHost {
             authority.spaceReadCallsByTurn.set(budgetTurnId, reads + 1);
         }
 
+        if (tool === 'grid_conversations') {
+            try {
+                const result = this.conversations.tool(session, thread, args);
+                this._respondSpaceToolUpstream(request.id, true, { ...result, budget: this._spaceToolBudget(authority, session, budgetTurnId) });
+            } catch (error) { this._respondSpaceToolUpstream(request.id, false, { error: error.message }); }
+            return;
+        }
+
         const publicId = crypto.randomUUID();
         const pending = {
             publicId,
@@ -2755,6 +2848,7 @@ export class AgentHost {
     }
 
     _onAdapterError(error) {
+        for (const thread of this.threads.values()) this.followups.cancel(thread, 'Codex stopped unexpectedly');
         for (const threadId of this.threads.keys()) {
             this._clearThreadSpaceTools(threadId, 'Codex stopped before Grid completed the action');
         }
@@ -2773,6 +2867,7 @@ export class AgentHost {
             sequence: this.nextSequence++,
             at: Date.now()
         };
+        const versionChanged=this.conversations.recordVersionMessage(thread,entry);
         thread.chatHistory ||= createChatHistory(thread.events || []);
         appendChatHistory(thread.chatHistory, entry);
         const bytes = Buffer.byteLength(JSON.stringify(entry), 'utf8');
@@ -2785,6 +2880,7 @@ export class AgentHost {
         }
         const session = this.sessions.get(thread.sessionId);
         if (session) this._broadcastSession(session, { type: 'thread/event', payload: entry });
+        if (session && versionChanged) this.conversations.publish(session,thread);
         if (session) this.delegations.get(session.id)?.emit('progress', thread.id);
         this._scheduleThreadStatePersist();
     }
@@ -2794,6 +2890,11 @@ export class AgentHost {
             if (pending.threadId !== threadId) continue;
             this.pendingApprovals.delete(pending.publicId);
             clearTimeout(pending.timer);
+            this._appendEvent(this.threads.get(threadId), {
+                kind: pending.method === USER_INPUT_METHOD ? 'user-input-expired' : 'approval-expired',
+                requestId: pending.publicId,
+                reason: 'The response ended or was stopped'
+            });
             this._denyUpstreamRequest({
                 id: pending.upstreamId,
                 method: pending.method,
@@ -2863,6 +2964,8 @@ export class AgentHost {
             console.warn(`[AI Dev] Could not persist threads before session cleanup: ${error.message}`);
         }
         for (const threadId of session.threads) {
+            const thread = this.threads.get(threadId);
+            if (thread) this.followups.cancel(thread, 'The Grid session ended');
             this._clearTurnTimeout(this.threads.get(threadId));
             this._clearThreadApprovals(threadId, 'cancel');
             this._clearThreadSpaceTools(threadId, 'The Grid session ended');
@@ -2902,6 +3005,7 @@ export class AgentHost {
     async close() {
         if (this.closed) return;
         this.closed = true;
+        for (const thread of this.threads.values()) this.followups.cancel(thread, 'Grid is shutting down');
         for (const session of this.sessions.values()) this._revokeDelegation(session);
         clearInterval(this.sweepTimer);
         for (const pending of [...this.pendingApprovals.values()]) {

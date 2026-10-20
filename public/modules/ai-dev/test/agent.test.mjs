@@ -23,7 +23,9 @@ import {
     GRID_SPACE_DYNAMIC_TOOLS,
     codexAppServerArgs,
     codexBinaryCandidates,
-    minimalChildEnvironment
+    minimalChildEnvironment,
+    spaceToolIsReadOnly,
+    spaceToolEditCost
 } from '../server/CodexAppServerAdapter.js';
 import { startServer } from '../../../../server/server.js';
 
@@ -303,6 +305,7 @@ test('Codex adapter uses a process-local restricted-read permission profile', as
     assert.deepEqual(
         threadStart.dynamicTools.map((tool) => tool.name),
         [
+            'grid_conversations', 'grid_inspect_object_properties', 'grid_set_object_properties', 'grid_set_visibility', 'grid_duplicate_entities', 'grid_history',
             'grid_component_catalog', 'grid_inspect_components', 'grid_edit_components', 'grid_component_action', 'grid_assets', 'grid_prefabs',
             'grid_create_batch', 'grid_set_presentation', 'grid_configure_component',
         'grid_frame_entities', 'grid_capture_scene', 'grid_save_space', 'grid_export_space',
@@ -314,6 +317,7 @@ test('Codex adapter uses a process-local restricted-read permission profile', as
             'grid_spawn_primitive',
             'grid_transform_entity',
             'grid_rename_entity',
+            'grid_set_movement_locked',
             'grid_interact_entity'
         ]
     );
@@ -1751,7 +1755,7 @@ test('AI Dev refreshes bounded versioned Workspace guidance without following sw
             assert.equal(await fs.stat(path.join(workspace, reference)).then(() => true), true);
         }
         const initialAgents = await fs.readFile(agentsPath, 'utf8');
-        assert.match(initialAgents, /Managed guidance version: 5/);
+        assert.match(initialAgents, /Managed guidance version: 8/);
         assert.match(initialAgents, /Workspace -> Review -> Syntax test -> Load for session/);
         assert.match(initialAgents, /Load & install/);
         assert.match(initialAgents, /Never claim[\s\S]*loaded[\s\S]*installed/i);
@@ -1797,7 +1801,7 @@ test('AI Dev refreshes bounded versioned Workspace guidance without following sw
         assert.equal(session.workspace, cachedWorkspace);
 
         const refreshedAgents = await fs.readFile(agentsPath, 'utf8');
-        assert.match(refreshedAgents, /Managed guidance version: 5/);
+        assert.match(refreshedAgents, /Managed guidance version: 8/);
         assert.match(refreshedAgents, /Workspace -> Review -> Syntax test -> Load for session/);
         assert.match(refreshedAgents, /Load & install/);
         assert.match(refreshedAgents, /User-authored AGENTS note/);
@@ -1940,18 +1944,26 @@ test('world-action enforcement honors a saved 4,000-action budget', (t) => {
     assert.match(responses[0].contentItems[0].text, /4000 world actions/);
 });
 
-test('batch objects consume individual world-action allowances', async () => {
-    const host = Object.create(AgentHost.prototype);
-    const responses = [], sent = [];
-    const session = { id: 's', limits: { maxSpaceActionsPerTurn: 2 }, sockets: new Set() };
-    const socket = { readyState: 1, aiSession: session, send: raw => sent.push(JSON.parse(raw)) };
-    session.sockets.add(socket);
-    const thread = { id: 't', sessionId: 's', controllerSocket: socket, spaceToolCallsByTurn: new Map([['turn', 1]]) };
-    Object.assign(host, { threads: new Map([['t',thread]]), sessions: new Map([['s',session]]), adapter: { respond: (id,r) => responses.push(r) } });
-    host._queueSpaceToolRequest({ id: 1, params: { threadId: 't', turnId: 'turn', tool: 'grid_create_batch', arguments: { objects: [{},{}] } } });
-    assert.equal(sent.length, 0);
-    assert.equal(responses[0].success, false);
-    assert.match(responses[0].contentItems[0].text, /world actions/);
+test('batch creation and movement locks consume individual world-action allowances', async () => {
+    for (const [tool, args] of [
+        ['grid_create_batch', { objects: [{}, {}] }],
+        ['grid_set_movement_locked', { entityIds: ['a', 'b'], locked: true }],
+        ['grid_set_visibility', { entityIds: ['a', 'b'], visible: false }],
+        ['grid_duplicate_entities', { action: 'apply', entityIds: ['a'], expectedEntityIds: ['a','child'] }],
+        ['grid_history', { action: 'undo', entityIds: ['a'], space: true, expectedEntryId: 'entry' }]
+    ]) {
+        const host = Object.create(AgentHost.prototype);
+        const responses = [], sent = [];
+        const session = { id: 's', limits: { maxSpaceActionsPerTurn: 2 }, sockets: new Set() };
+        const socket = { readyState: 1, aiSession: session, send: raw => sent.push(JSON.parse(raw)) };
+        session.sockets.add(socket);
+        const thread = { id: 't', sessionId: 's', controllerSocket: socket, spaceToolCallsByTurn: new Map([['turn', 1]]) };
+        Object.assign(host, { threads: new Map([['t',thread]]), sessions: new Map([['s',session]]), adapter: { respond: (id,r) => responses.push(r) } });
+        host._queueSpaceToolRequest({ id: 1, params: { threadId: 't', turnId: 'turn', tool, arguments: args } });
+        assert.equal(sent.length, 0);
+        assert.equal(responses[0].success, false);
+        assert.match(responses[0].contentItems[0].text, /world actions/);
+    }
 });
 
 
@@ -1965,4 +1977,21 @@ test('Codex discovery supports current and legacy macOS bundles without relying 
     assert.ok(candidates.includes('/usr/local/bin/codex'));
     assert.equal(codexBinaryCandidates('codex', { platform: 'darwin', homeDir: '/Users/test' }).filter(value => value === 'codex').length, 1);
     assert.deepEqual(codexBinaryCandidates('/custom/codex', { platform: 'linux' }), ['/custom/codex', 'codex']);
+});
+
+
+test('object inspection uses read allowances and mutations account for every inspected target', () => {
+    for (const [tool,args] of [
+        ['grid_inspect_object_properties',{entityId:'a'}],
+        ['grid_duplicate_entities',{action:'inspect',entityIds:['a']}],
+        ['grid_history',{action:'inspect'}]
+    ]) {
+        assert.equal(spaceToolIsReadOnly(tool,args),true);
+        assert.equal(spaceToolEditCost(tool,args),0);
+    }
+    assert.equal(spaceToolEditCost('grid_duplicate_entities',{action:'apply',entityIds:['root'],expectedEntityIds:['root','child']}),2);
+    assert.equal(spaceToolEditCost('grid_set_visibility',{entityIds:['a','b']}),2);
+    assert.equal(spaceToolEditCost('grid_history',{action:'undo',entityIds:['a','b'],space:true}),3);
+    assert.equal(spaceToolEditCost('grid_history',{action:'redo',entityIds:[],space:true}),1);
+    assert.equal(spaceToolEditCost('grid_set_object_properties',{entityId:'a',properties:{visible:false,opacity:.5}}),1);
 });
