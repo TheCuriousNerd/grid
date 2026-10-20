@@ -126,7 +126,10 @@ export default {
         this.api.get = this.api.get.bind(this);
         this.api.remove = this.api.remove.bind(this);
         this.api.clear = this.api.clear.bind(this);
-        this.api.saveFile = this.api.saveFile.bind(this);
+        // A pending transaction may need to compensate a completed write
+        // after reload. Its captured writer must retain this profile's
+        // manager, while new calls use the replacement manager.
+        this.api.saveFile = this.manager.saveFile.bind(this.manager);
         this.api.readFile = this.api.readFile.bind(this);
         // Backward-compatible aliases used by some modules.
         this.api.save = this.api.save.bind(this);

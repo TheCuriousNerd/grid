@@ -3,11 +3,11 @@
 Keep your project notes outside the managed block; they survive guidance updates.
 
 <!-- grid-ai-dev-managed-guidance:start -->
-Managed guidance version: 4
+Managed guidance version: 5
 
 ## What is here
 
-Space content uses native Grid objects, components, actions, attachments and Prefabs by default. External modules are created only when explicitly requested. Start with `references/NATIVE_AUTHORING.md` and the live `grid_component_catalog` for native work.
+Space content uses registered Grid object/space components, assets, actions, attachments and Prefabs. Built-in and external-module components share the live catalog and editing tools. Use `grid_assets` to select/import assets and `grid_component_action` to invoke registered actions. New external modules are created only when explicitly requested. Start with `references/NATIVE_AUTHORING.md` and `grid_component_catalog`.
 
 - `module.js` is a working, self-contained example: a small counter window with profile-local storage, a Console command, and a Cyberdeck launcher. It creates no world objects and does no per-frame work. Rename its module ID and command when turning it into a separate project.
 - `AGENTS.md` gives the agent its working rules, verification steps, and recovery guidance.

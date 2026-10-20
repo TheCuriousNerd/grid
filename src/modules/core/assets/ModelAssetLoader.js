@@ -383,6 +383,21 @@ export function prepareModelGLTF(gltf) {
         let authoredPose = null;
         const runtime = {
             type: 'vrm',
+            getEyePosition(details = null) {
+                if (disposed) return null;
+                const bone = name => vrm.humanoid?.getRawBoneNode?.(name);
+                const left = bone('leftEye'), right = bone('rightEye');
+                if (left && right) {
+                    if (details) details.source = 'humanoid-eyes';
+                    left.updateWorldMatrix(true, false); right.updateWorldMatrix(true, false);
+                    return left.getWorldPosition(new THREE.Vector3()).add(right.getWorldPosition(new THREE.Vector3())).multiplyScalar(0.5);
+                }
+                const head = bone('head');
+                if (!head) return null;
+                if (details) details.source = 'humanoid-head';
+                head.updateWorldMatrix(true, false);
+                return head.getWorldPosition(new THREE.Vector3());
+            },
             setPose(nextPose) {
                 if (disposed || !vrm.humanoid || !['authored', 'relaxed'].includes(nextPose)) return false;
                 if (nextPose === pose) return true;
@@ -457,6 +472,12 @@ export function updateModelAssetRuntime(model, deltaTime) {
 // Optional presentation for a humanoid avatar; ordinary models remain unchanged.
 export function setModelAssetPose(model, pose = 'authored') {
     return model?.[MODEL_ASSET_RUNTIME]?.setPose?.(pose) === true;
+}
+
+export function getModelAssetEyePosition(model, details = null) {
+    let eye = null;
+    model?.traverse?.(node => { if (!eye) eye = node[MODEL_ASSET_RUNTIME]?.getEyePosition?.(details) || null; });
+    return eye;
 }
 
 function disposeModelAssetRuntime(model) {

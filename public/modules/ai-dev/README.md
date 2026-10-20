@@ -417,12 +417,73 @@ The live catalog distinguishes installed Grid capabilities from the subset
 available to AI Dev; it does not infer that an unexposed capability is missing.
 
 Native tools include `grid_component_catalog`, `grid_inspect_components`,
-`grid_edit_components`, and `grid_prefabs`. The initial declarative editing set
-is Interaction, Trigger / Actions, State Machine, Transform Animator, Parent /
-Attachment, Timer / Sequence, Light, and Material / Surface. Discovery comes
-from the running component registry. Inspection returns revisions, bounded
-configuration, runtime status and reference diagnostics; other components
-expose metadata only. Script bodies, asset URLs and custom shaders are excluded.
+`grid_edit_components`, `grid_component_action`, `grid_assets`, and
+`grid_prefabs`. The live component registry is the source of truth: every
+registered built-in or external-module component is authorable on its declared
+object/space target kinds. There is no component-type allowlist. Unloaded
+component records remain opaque and removable; re-register the definition to
+edit their properties again. Catalog pages include `nextCursor`, target kinds,
+property schemas/defaults, action names/descriptions and any declared argument
+schemas. `property` narrows a large schema or inspection reply.
+
+Use `target: {kind: "object", id: "..."}` or `target: {kind: "space"}`; the
+latter addresses the active layer. `entityId` remains an object-only alias.
+Mixed object/space batches use the normal component transaction, revision,
+rollback and undo path. Space edits require `space:modify`; Plaza and background
+layers are not tool edit targets. Definitions, permissions and target revisions
+are checked again after asynchronous preparation. A module reload cannot swap
+in a different definition underneath an accepted edit.
+Nested native action lists use the core's schema action discovery, including
+Timeline/source-asset cues and external-module fields. Targets and physics
+arguments are checked before commit and in future `set-property` configuration.
+Disabling or toggling a body used by an active joint is rejected. Expanded
+authoring requires the updated core's schema action discovery support.
+
+`grid_assets` lists assets in the active space, profile Inventory and registered
+module resources/defaults, resolves
+selected metadata to manifests, and lists/imports files from the private AI Dev
+workspace. Workspace imports are limited to 10 MiB and store the file through
+the ordinary Grid file pipeline into Inventory. Guarded imports recheck the
+profile, module identity, cancellation and authority in the save queue. Imports
+become visible only after a successful save. A cancellation during persistence
+restores the original profile's document before later saves proceed, including
+across Inventory/storage reloads; a failed restore is reported explicitly. The
+file remains available independently of world undo. Use relative workspace
+paths; imports cannot read arbitrary host files or fetch URLs. Asset replies
+and component inspection omit private paths and share capabilities. Component
+asset assignments resolve a currently available source, strip local file
+reference fields and prepare sharing for the destination through `core.files`.
+Discovery is bounded; if `truncated` is true, narrow to an Inventory folder.
+Imports remember their exact Inventory location even beyond the traversal cap;
+using a remembered asset checks that its item and hash still exist.
+
+`grid_component_action` invokes a registered runtime action on an editable
+active host using its inspected revision. Argument objects are bounded JSON;
+physics actions require the catalog's value-vector contract. Optional
+`validateArgs` functions supplied by external action definitions are honored;
+when no argument schema/validator is declared, the registered runtime action
+validates its own arguments. Native consent, authority and editor-only action
+gates still apply. Arbitrary action return values are not exposed. Runtime
+actions may not create undo entries, so inspect their resulting status/state.
+
+Declared component fields may include source, graphs, shader configuration and
+asset references. Normal creator grants, quotas, shader consent and module
+lifecycle rules still apply; editing configuration does not grant additional
+host access or install code. Creating a new external module remains a separate,
+explicitly requested and reviewed workflow. File/window/browser management and
+specialized service operations that are not registered component actions still
+need their own tools or native UI; this is full registry component authoring,
+not blanket access to every host service.
+
+Physics authoring includes Physics Collider, Rigid Body and Physics Joint.
+Enabled joint targets must resolve to distinct enabled rigid-body components on active editable
+objects, including bodies created later in the same batch. Null `bodyA` uses
+the host body; enabled joints need explicit `bodyB`. Body removal/history check
+dependent active joints outside the batch, including when disabling a body. Disabled joints may be staged
+without targets. Force/impulse actions use `args: {value: {x, y, z}}`; wake uses
+empty arguments. Physics vectors and force/impulse components are bounded to
+±10,000; collider geometry lists to 128 entries. The current solver has basic
+constraints and approximate contacts; verify actual simulated motion.
 
 Edits use stable component IDs and revision-checked transactions. IDs must be
 unique across loaded object and space hosts, including inactive layers; the
@@ -430,7 +491,8 @@ check also runs during asynchronous preparation and history restoration.
 Nested action-valued property writes use the same native target/value checks
 as direct edits, and the catalog reports AI Dev's supported bounds. Dry runs
 validate the complete proposed graph without writing. Batches accept up to 16
-objects, 32 operations per object and 128 operations total within 16 KiB. Earlier
+object/space targets, 32 operations per target and 128 operations total within
+64 KiB. Earlier
 commits roll back if a later commit fails; newer conflicting edits are never
 overwritten by rollback. One undo entry covers the batch; its registration must
 succeed before success is reported. A UI reload or rejected history registration
@@ -463,6 +525,8 @@ The adapter registers fixed Codex dynamic tools at thread start:
 - `grid_inspect_modules`
 - `grid_remove_entity`
 - `grid_move_self`
+- `grid_look_self`
+- `grid_capture_avatar_pov`
 - `grid_spawn_primitive`
 - `grid_transform_entity`
 - `grid_rename_entity`
@@ -482,6 +546,32 @@ exact `moduleId` to check one module. A loaded module still needs its behavior t
 ordinary permission-aware delete action and undo history; it does not delete
 underlying file bytes. DEV can use it for requested removals or to clean up an
 object it created for the current task.
+
+**AI Dev settings → Stand on ground** defaults on for spawned avatars. Gravity,
+ground snapping, steps, slopes, platforms and obstacle sliding use Grid's capsule
+controller; turning it off allows direct flying movement. The avatar remains
+optional. Turning off **Spawn avatar in space** cancels walks and removes its
+controller. Grounded avatars do not bob or spin while working.
+
+`grid_observe_space` includes `self` with position, yaw, pitch, movement mode,
+grounded state and whether a walk is in progress. `grid_move_self` walks toward
+an absolute position or an offset at 2 m/s by default (`speed`: 0.1–4), for at
+most ten seconds per call. Absolute Y is advisory in walk mode: elevation
+follows terrain; offset Y must be zero. The result reports `reached`/`blocked`
+and the actual pose. With `relativeTo:"avatar"`, offset +Z is forward and +X is
+right. Use smaller steps and inspect the result when navigating clutter.
+Flying moves directly.
+
+`grid_look_self {yaw,pitch}` turns the avatar with absolute radians (yaw 0 faces
+world +Z; positive pitch looks up), or use `{lookAt:{x,y,z}}`. It leaves the
+user's camera alone. `grid_capture_avatar_pov {}` returns a native scene image
+from the VRM eyes/head when available, with an estimated eye height for the
+default capsule. Its metadata identifies that source. Captures hide the bot's
+own visual, exclude DOM/private panels, refuse immersive XR, and render to a
+detached target without moving or reframing the user's camera. POV and look
+tools never create a missing avatar. Walks cancel on profile, session, space,
+permission or dependency changes. After a core/physics reload the controller
+is recreated from the avatar's current pose.
 
 After updating AI Dev, restart the Grid server and select **New conversation**
 to receive the new tool definitions. Saved Codex conversations retain the tools

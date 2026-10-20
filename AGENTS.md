@@ -1717,9 +1717,32 @@ screenshots exclude DOM panels, browser guests, and desktop UI and refuse XR.
 World tools use permission-aware `core.ui` actions and revision-checked component
 transactions. Batch authoring caps at 32 primitives with rollback and one undo;
 native component tools discover live schemas and inspect bounded configuration,
-status and links. Revision-checked edits cover Interaction, Trigger / Actions,
-State Machine, Transform Animator, Parent / Attachment, Timer / Sequence,
-Light and Material / Surface, excluding scripts/asset URLs/custom shaders.
+status and links. Revision-checked edits support every registered built-in or
+external-module component on its declared object/space target kinds; there is
+no type allowlist. Mixed active object/space batches share revision, rollback
+and undo checks. Space edits require `space:modify`; Plaza and background layers
+are not tool edit targets. Registered source/graph/shader fields retain native
+runtime grants, quotas and consent. Unknown records remain opaque and removable.
+`grid_assets` discovers active-space/Inventory assets and imports private
+workspace files through guarded Inventory/file storage. Strip private local
+reference fields, resolve available assets, and prepare destination sharing;
+never return paths/capabilities or accept arbitrary host-file reads. Import
+checks profile/module identity and cancellation again in the save queue,
+rejects storage error results, and publishes items only after persistence.
+Cancellation during a completed save compensates the original profile's
+document before releasing the queue; reloads carry that queue and cleanup
+failures must be reported.
+Remember imported Inventory locations beyond the bounded discovery scan and
+revalidate their item/hash before use. Core schema diagnostics expose typed
+`actionLists`; validate their nested targets and arguments, including Timeline
+tracks, source-asset cues, external-module fields and future property writes.
+`grid_component_action` invokes registered runtime actions with inspected
+revisions and current permissions; native confirmations/editor-only gates
+remain authoritative. Actions need not create undo entries. Physics joint
+targets must be distinct enabled rigid-body components on active editable objects;
+same-batch bodies resolve before commit. Body removal/history guard dependent
+active joints, including body disabling from declarative actions, and
+force/impulse action arguments use bounded `{value:{x,y,z}}`.
 Native content is the default; create external modules only when explicitly
 requested. Component batches preflight revisions/references, roll back earlier
 commits after a failure, and register one undo entry. Reads/dry runs have a

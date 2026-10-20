@@ -645,3 +645,73 @@ test('camera capture restores the punch layer after a render failure', () => {
     assert.deepEqual(layerStates, [false, true]);
     assert.equal(camera.layers.isEnabled(PLACED_WINDOW_PUNCH_LAYER), true);
 });
+
+test('independent POV uses a detached target, flips pixels, hides only self and restores renderer state', t => {
+    const oldDocument = globalThis.document;
+    let image;
+    globalThis.document = { createElement: () => ({ width: 0, height: 0, getContext: () => ({
+        createImageData: (w, h) => ({ data: new Uint8ClampedArray(w * h * 4) }),
+        putImageData: value => { image = value; }
+    }) }) };
+    t.after(() => { if (oldDocument === undefined) delete globalThis.document; else globalThis.document = oldDocument; });
+    const scene = new THREE.Scene(), camera = new THREE.PerspectiveCamera();
+    camera.position.set(9, 8, 7);
+    const self = new THREE.Object3D(), peer = new THREE.Object3D(), alreadyHidden = new THREE.Object3D();
+    self.userData.entityId = 'bot'; peer.userData.entityId = 'peer'; alreadyHidden.userData.entityId = 'bot';
+    alreadyHidden.visible = false; scene.add(self, peer, alreadyHidden);
+    const initialTarget = { name: 'previous target' };
+    let activeTarget = initialTarget, disposed = 0, fail = false, captures = 0, outputs = 0;
+    const viewport = new THREE.Vector4(1, 2, 3, 4), scissor = new THREE.Vector4(5, 6, 7, 8);
+    const renderer = {
+        outputColorSpace: THREE.SRGBColorSpace, toneMapping: THREE.ACESFilmicToneMapping, toneMappingExposure: 1,
+        autoClear: false, scissorTest: true, viewport: viewport.clone(), scissor: scissor.clone(),
+        getRenderTarget: () => activeTarget, getActiveCubeFace: () => 2, getActiveMipmapLevel: () => 3,
+        getViewport: target => target.copy(renderer.viewport), getScissor: target => target.copy(renderer.scissor),
+        getScissorTest: () => renderer.scissorTest,
+        setRenderTarget(target, face, level) {
+            activeTarget = target;
+            if (target !== initialTarget) target.addEventListener('dispose', () => { disposed++; });
+            else assert.deepEqual([face, level], [2, 3]);
+        },
+        setViewport: (...args) => renderer.viewport.copy(args.length === 1 ? args[0] : new THREE.Vector4(...args)),
+        setScissor: value => renderer.scissor.copy(value), setScissorTest: value => { renderer.scissorTest = value; },
+        render(world, view) {
+            if (world !== scene) {
+                outputs++;
+                assert.ok(world.material.defines.SRGB_TRANSFER !== undefined);
+                assert.ok(world.material.defines.ACES_FILMIC_TONE_MAPPING !== undefined);
+                return;
+            }
+            captures++;
+            assert.equal(world, scene); assert.notEqual(view, camera);
+            assert.equal(view.layers.isEnabled(PLACED_WINDOW_PUNCH_LAYER), false);
+            assert.equal(self.visible, false); assert.equal(peer.visible, true);
+            assert.equal(alreadyHidden.visible, false);
+            assert.notEqual(activeTarget, initialTarget);
+            if (fail) throw new Error('POV render failed');
+        },
+        readRenderTargetPixels(target, x, y, w, h, output) {
+            assert.deepEqual([w, h], [1, 2]);
+            output.set([10, 11, 12, 255, 20, 21, 22, 255]);
+        }
+    };
+    const harness = { scene, camera, renderer };
+    const capture = () => CoreScene.api.captureViewFrame.call(harness, {
+        position: { x: 1, y: 2, z: 3 }, width: 1, height: 2, excludeEntityId: 'bot'
+    });
+    assert.deepEqual([capture().width, image.data.length], [1, 8]);
+    assert.deepEqual([...image.data], [20, 21, 22, 255, 10, 11, 12, 255]);
+    assert.equal(self.visible, true); assert.equal(alreadyHidden.visible, false);
+    assert.equal(activeTarget, initialTarget); assert.equal(renderer.autoClear, false);
+    assert.deepEqual(renderer.viewport, viewport); assert.deepEqual(renderer.scissor, scissor);
+    assert.equal(renderer.scissorTest, true); assert.equal(disposed, 2); assert.equal(outputs, 1);
+    assert.deepEqual(camera.position.toArray(), [9, 8, 7]);
+    fail = true;
+    assert.throws(capture, /POV render failed/);
+    assert.equal(self.visible, true); assert.equal(activeTarget, initialTarget);
+    assert.equal(renderer.autoClear, false); assert.equal(disposed, 3,
+        'the failed render disposes its bound linear target; the output target was never bound');
+    renderer.xr = { isPresenting: true };
+    assert.throws(capture, /XR/);
+    assert.equal(captures, 2, 'immersive XR never takes the renderer');
+});

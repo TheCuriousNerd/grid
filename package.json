@@ -58,7 +58,7 @@
         "test:addons": "GRID_DISABLE_P2P=true node --test test/server-addon-loader.test.mjs",
         "test:code-ide": "GRID_DISABLE_P2P=true node --test public/modules/code-ide/test/ide.test.mjs",
         "test:avatars": "node --test test/avatar-model.test.mjs test/avatar-disc-design.test.mjs test/disc-builder.test.mjs",
-        "test:inventory": "node --test test/file-type-support.test.mjs test/source-model-files.test.mjs test/cyberdeck-window.test.mjs test/inventory-window.test.mjs",
+        "test:inventory": "node --test test/file-type-support.test.mjs test/source-model-files.test.mjs test/cyberdeck-window.test.mjs test/inventory-window.test.mjs test/inventory-asset-import.test.mjs",
         "test:browser": "GRID_DISABLE_P2P=true node --test test/web-browser.test.mjs test/browser-panels.test.mjs test/browser-sharing.test.mjs test/browser-window-shell.test.mjs test/browsed-display-capture.test.mjs test/display-source-picker.test.mjs",
         "test:desktops": "GRID_DISABLE_P2P=true node --test test/desktop-sharing-policy.test.mjs test/desktop-sharing-ipc.test.mjs test/desktop-sharing.test.mjs test/rustdesk-integration.test.mjs test/display-source-picker.test.mjs",
         "build": "vite build",

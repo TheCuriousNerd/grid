@@ -3,6 +3,7 @@ import {
     applyModelAssetOpacity,
     getModelAssetBounds,
     getModelAssetComplexity,
+    getModelAssetEyePosition,
     hasModelAssetRuntime,
     resolveModelPreviewLimit,
     resolveModelVertexLimit,
@@ -273,6 +274,17 @@ export class ModelComponentRuntime {
             await this._reset();
             throw error;
         }
+    }
+
+    getEditorState() {
+        if (!this.modelGroup || !this.root?.visible) return null;
+        const bounds = getModelAssetBounds(this.modelGroup);
+        if (bounds.isEmpty()) return null;
+        const vector = value => ({ x: value.x, y: value.y, z: value.z });
+        const details = {};
+        const eye = getModelAssetEyePosition(this.modelGroup, details);
+        return { bounds: { min: vector(bounds.min), max: vector(bounds.max) },
+            ...(eye ? { eyePosition: vector(eye), eyeSource: details.source } : {}) };
     }
 
     async _reset() {
