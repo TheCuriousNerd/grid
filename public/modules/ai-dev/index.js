@@ -86,7 +86,6 @@ const COMPONENT_FIELDS = {
 };
 export const NATIVE_AUTHORING_VERSION = 3;
 const SPACE_COMPONENT_PREFIX = '\0space:';
-const ACTION_LIST_TYPES = new Set(['interaction', 'trigger', 'timer-sequence', 'state-machine']);
 const PHYSICS_TYPES = new Set(['physics-collider', 'rigid-body', 'physics-joint']);
 const PHYSICS_VECTOR_LIMIT = 10000;
 const PRIVATE_ASSET_KEYS = new Set([
@@ -3191,8 +3190,9 @@ const aiDev = {
             }
             sources.truncated = queue.length > 0 || visited > 10000;
             const selected = this.nativeAssetSelections;
-            if (source === 'all' && selected?.owner === this.sessionOwnerKey && selected.ctx === this.ctx) {
+            if (selected?.owner === this.sessionOwnerKey && selected.ctx === this.ctx) {
                 for (const location of selected.locations.values()) {
+                    if (!folder.every((cid, index) => location.folder[index] === cid)) continue;
                     const item = inventory?.getItems?.(location.folder)?.find(item => item.cid === location.cid && item.hash === location.hash);
                     if (item) put(item, { source: 'inventory', folder: location.folder, cid: item.cid });
                 }
@@ -3263,6 +3263,7 @@ const aiDev = {
             });
             context.assertCurrent();
             if (!asset?.hash) throw new Error('The workspace asset could not be imported');
+            this._nativeRememberAssets([{ asset, source: 'inventory', folder: [], cid: asset.cid }]);
             return { result: { assetId: `inventory:${asset.hash}`, manifest: nativeAssetMetadata(asset), cid: asset.cid }, summary: `Imported workspace asset ${file.name} into Inventory` };
         }
         if (!['list', 'get'].includes(args.action)) throw new Error('Choose list, get or import');
@@ -3440,10 +3441,10 @@ const aiDev = {
             this._nativeHost(id, { editable });
             return records(id);
         };
-        const checkAction = (action, path) => {
+        const checkAction = (action, path, sourceId = entityId) => {
             if (!action || typeof action !== 'object' || action.type === 'wait') return;
             const target = action.target || {};
-            const targetId = !target.objectId || target.objectId === 'self' ? entityId : target.objectId;
+            const targetId = !target.objectId || target.objectId === 'self' ? sourceId : target.objectId;
             try {
                 const list = checkTarget(targetId, path);
                 if (action.type === 'emit-message') return;
@@ -3452,9 +3453,11 @@ const aiDev = {
                 const definition = definitions.get(component.type);
                 if (action.type === 'invoke-component-action' && !definition?.actions?.[action.actionName]) throw new Error(`Unknown native action '${action.actionName}'`);
                 if (action.type === 'invoke-component-action') validateNativeActionArguments(component, action);
-                if (component.type === 'physics-joint' && ['enable-component', 'toggle-component'].includes(action.type)) {
+                const enablesJoint = component.type === 'physics-joint' && ['enable-component', 'toggle-component'].includes(action.type);
+                const disablesBody = component.type === 'rigid-body' && ['disable-component', 'toggle-component'].includes(action.type);
+                if (enablesJoint || disablesBody) {
                     const projectedCandidates = new Map(candidates).set(targetId,
-                        list.map(item => item.id === component.id ? { ...component, enabled: true } : item));
+                        list.map(item => item.id === component.id ? { ...component, enabled: enablesJoint } : item));
                     const links = this._nativePhysicsDiagnostics(projectedCandidates, { editable });
                     if (links.length) throw new Error(links.map(link => link.message).join('; '));
                 }
@@ -3467,7 +3470,7 @@ const aiDev = {
                     // Action-valued properties are future native configuration,
                     // not arbitrary JSON. Check their targets and value bounds
                     // too, without revisiting unchanged action lists or variables.
-                    visit({ [action.property]: action.value }, `${path}.value`);
+                    visitComponentActions(projected, `${path}.value`, action.property, targetId);
                     if (component.type === 'parent-attachment') {
                         const projectedCandidates = new Map(candidates).set(targetId,
                             list.map(item => item.id === component.id ? projected : item));
@@ -3483,17 +3486,36 @@ const aiDev = {
                 }
             } catch (error) { diagnostics.push({ path, message: error.message }); }
         };
-        const visit = (value, path) => {
-            if (Array.isArray(value)) return value.forEach((item, index) => visit(item, `${path}.${index}`));
+        const checkActions = (actions, path, sourceId) => {
+            actions.forEach((action, index) => checkAction(action, `${path}.${index}`, sourceId));
+        };
+        const visit = (value, path, sourceId) => {
+            if (Array.isArray(value)) return value.forEach((item, index) => visit(item, `${path}.${index}`, sourceId));
             if (!value || typeof value !== 'object') return;
             for (const [key, child] of Object.entries(value)) {
                 if (['actions', 'onEnter', 'onExit', 'onComplete'].includes(key) && Array.isArray(child)) {
-                    child.forEach((action, index) => checkAction(action, `${path}.${key}.${index}`));
-                } else if (['states', 'transitions'].includes(key)) visit(child, `${path}.${key}`);
+                    checkActions(child, `${path}.${key}`, sourceId);
+                } else if (['states', 'transitions'].includes(key)) visit(child, `${path}.${key}`, sourceId);
+            }
+        };
+        const visitComponentActions = (component, path, property = null, sourceId = entityId) => {
+            const lists = this.grid.modules.get('core.components')?.api?.getSchemaDiagnostics?.(component)?.actionLists;
+            if (!Array.isArray(lists)) {
+                diagnostics.push({ path, message: 'Native action validation requires a core with schema action discovery' });
+                return;
+            }
+            for (const entry of lists) {
+                if (property && entry.pathSegments?.[1] !== property) continue;
+                checkActions(entry.actions, `${path}${entry.path.slice('properties'.length)}`, sourceId);
+            }
+            // Older declarative state-machine records expose their structured
+            // editor data as opaque arrays. Retain their established traversal.
+            if (component.type === 'state-machine') {
+                visit(property ? { [property]: component.properties?.[property] } : component.properties, path, sourceId);
             }
         };
         for (const component of components.filter(item => definitions.has(item.type))) {
-            if (ACTION_LIST_TYPES.has(component.type)) visit(component.properties, component.id);
+            visitComponentActions(component, component.id);
             if (component.type !== 'parent-attachment' || component.enabled === false || !component.properties?.parentObjectId) continue;
             try {
                 let parentId = component.properties.parentObjectId;
