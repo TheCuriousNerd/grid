@@ -1911,8 +1911,12 @@ export class AgentHost {
             if (inputIndex < 0) throw new Error('The pending message is no longer in the saved history');
             recoveryHistory.events = recoveryHistory.events.slice(0, inputIndex);
         }
+        // Track direct inputs while recovery can still fail before provider submission.
+        const recoveryMessageId = recoveryHistory && !submission?.alreadyLogged ? crypto.randomUUID() : null;
+        let providerSubmissionStarted = false;
         if (!submission?.alreadyLogged) this._appendEvent(thread, {
             kind: 'user-message',
+            ...(recoveryMessageId ? { messageId: recoveryMessageId, delivery: 'sending' } : {}),
             text: prompt,
             attachments: attachments.map(publicAttachment)
         });
@@ -1940,6 +1944,10 @@ export class AgentHost {
                 if (submission?.isCurrent?.() === false) throw new Error('The pending message was cancelled');
                 delegation?.assertActive();
             }
+            providerSubmissionStarted = true;
+            if (recoveryMessageId) this._appendEvent(thread, {
+                kind: 'message-delivery', messageId: recoveryMessageId, delivery: 'sent'
+            });
             const started = await adapter.startTurn({
                 threadId: thread.id,
                 prompt,
@@ -1968,6 +1976,10 @@ export class AgentHost {
             }
             return { threadId: thread.id, turnId: started.turnId, status: started.status };
         } catch (error) {
+            if (recoveryMessageId && !providerSubmissionStarted) this._appendEvent(thread, {
+                kind: 'message-delivery', messageId: recoveryMessageId, delivery: 'failed',
+                reason: boundedText(error?.message || 'Provider recovery failed', 2000)
+            });
             if (!(session.attachments instanceof Map)) session.attachments = new Map();
             for (const attachment of attachments) {
                 if (fs.existsSync(attachment.path)) session.attachments.set(attachment.id, attachment);

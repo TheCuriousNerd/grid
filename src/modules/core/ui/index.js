@@ -657,8 +657,8 @@ const CoreUI = {
 
         // Dispatch only an interaction already authored for an active entity;
         // this does not create a new event/action capability.
-        interactEntity(entityId, source = 'module') {
-            return this.worldInteractions.interactEntity(entityId, source);
+        interactEntity(entityId, source = 'module', ...options) {
+            return this.worldInteractions.interactEntity(entityId, source, ...options);
         },
 
         // Create a managed floating window; see WindowManager.create.

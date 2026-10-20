@@ -501,7 +501,7 @@ test('resuming an inactive provider stages its original ID without changing the 
     assert.equal(adapter.threadBindings.get('chat'),'edited-provider');assert.equal(adapter.retiredThreads.has('chat'),true);
 });
 
-test('ordinary archived transcript survives missing rollout and provider outage across restart', async t => {
+for (const retryPrompt of ['Retry', 'Continue']) test(`ordinary archived transcript survives missing rollout and provider outage across restart: ${retryPrompt}`, async t => {
     const f = await fixture(t), source = f.make('ordinary');
     const history = structuredClone(source.chatHistory.events);
     f.host.conversations.archive(f.session, source.id, true);
@@ -523,13 +523,18 @@ test('ordinary archived transcript survives missing rollout and provider outage 
     restored.conversations.archive(session, thread.id, false);
     await assert.rejects(restored._startTurn(session, { threadId: thread.id, prompt: 'Continue' }, f.socket), /provider offline/);
     assert.deepEqual(thread.chatHistory.events.slice(0, history.length), history);
+    assert.ok(thread.chatHistory.events.some(event => event.kind === 'message-delivery' && event.delivery === 'failed'));
     let settings, replacement;
     const start = Object.getPrototypeOf(adapter).startThread.bind(adapter);
     adapter.startThread = async value => { settings = value; const result = await start(value); replacement = result.threadId; return result; };
-    await restored._startTurn(session, { threadId: thread.id, prompt: 'Retry' }, f.socket);
+    const prompts = [], startTurn = adapter.startTurn.bind(adapter);
+    adapter.startTurn = async value => { prompts.push(value.prompt); return startTurn(value); };
+    await restored._startTurn(session, { threadId: thread.id, prompt: retryPrompt }, f.socket);
+    assert.deepEqual(prompts, [retryPrompt]);
     assert.equal(thread.id, source.id);
     assert.equal(thread.providerThreadId, replacement);
     assert.match(settings.conversationContext, /Completed ordinary/);
+    assert.doesNotMatch(settings.conversationContext, /Continue|Retry/);
     assert.deepEqual(thread.chatHistory.events.slice(0, history.length), history);
 });
 
