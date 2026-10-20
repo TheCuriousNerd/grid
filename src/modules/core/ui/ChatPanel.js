@@ -389,13 +389,20 @@ export class ChatPanel {
         this.activeTabId = this.tabs.some((tab) => tab.id === saved.activeTabId)
             ? saved.activeTabId
             : this.tabs[0]?.id || null;
+        if (Array.isArray(saved.joinedLayerRooms)) {
+            this._joinedLayerRooms = new Set(saved.joinedLayerRooms.filter((roomId) =>
+                typeof roomId === 'string' && roomId.startsWith('layer-') && roomId.length <= 220));
+        }
     }
 
     _persistState() {
         this.storage?.api?.set?.(CHAT_STATE_KEY, {
             version: 1,
             tabs: this.tabs.slice(0, MAX_TABS).map((tab) => ({ ...tab })),
-            activeTabId: this.activeTabId
+            activeTabId: this.activeTabId,
+            // Remember which rooms were already joined even when their tabs
+            // were closed, so a UI reload does not act like a new layer join.
+            joinedLayerRooms: [...this._joinedLayerRooms]
         });
     }
 
@@ -636,8 +643,16 @@ export class ChatPanel {
             tab = existing;
         } else {
             if (this.tabs.length >= MAX_TABS) {
-                this.ui?.api?.showNotification?.(`Chat supports up to ${MAX_TABS} tabs`, 2500);
-                return null;
+                const activeId = this._activeTab()?.id;
+                const unusedIndex = this.tabs.findIndex((candidate) =>
+                    candidate.id !== activeId && this._isUnusedAutoTab(candidate));
+                if (unusedIndex < 0) {
+                    this.ui?.api?.showNotification?.(`Chat supports up to ${MAX_TABS} tabs`, 2500);
+                    return null;
+                }
+                // Manual opens and incoming conversations take priority over
+                // untouched background tabs. Keep the selected chat intact.
+                this.tabs.splice(unusedIndex, 1);
             }
             this.tabs.push(tab);
         }
@@ -645,6 +660,8 @@ export class ChatPanel {
             this._retainTab(tab);
             this.activeTabId = tab.id;
             this.unread.delete(tab.id);
+        } else if (!this.tabs.some((candidate) => candidate.id === this.activeTabId)) {
+            this.activeTabId = tab.id;
         }
         this._persistState();
         this._renderAll({ focus: activate, scroll: activate });
@@ -711,7 +728,7 @@ export class ChatPanel {
             return;
         }
         const descriptor = this._currentLayerDescriptor();
-        if (descriptor) {
+        if (descriptor && !this._joinedLayerRooms.has(descriptor.roomId)) {
             const tab = this._openTab({ ...descriptor, autoJoined: true }, { activate: false });
             this.activeTabId = tab?.id || null;
         }
@@ -774,15 +791,18 @@ export class ChatPanel {
         this._persistState();
     }
 
+    _isUnusedAutoTab(tab) {
+        return tab.autoJoined === true && !tab.draft && !this.unread.get(tab.id)
+            && !this.roomChat?.getRoomState?.(tab.roomId)?.messages?.length;
+    }
+
     _syncLayerTabs() {
         // UI loads before spaces. A dependency being absent during boot/reload
         // is not evidence that the user has left their layers.
         if (!this.spaces?.api?.getContext?.()) return;
         const available = this._availableChannels().filter((channel) => channel.type === 'layer');
         const joined = new Set(available.map((channel) => channel.roomId));
-        this.tabs = this.tabs.filter((tab) => !tab.autoJoined || joined.has(tab.roomId)
-            || tab.draft || this.unread.get(tab.id)
-            || this.roomChat?.getRoomState?.(tab.roomId)?.messages?.length);
+        this.tabs = this.tabs.filter((tab) => joined.has(tab.roomId) || !this._isUnusedAutoTab(tab));
 
         // Put the current layer first on a fresh profile, and never activate a
         // new tab over an existing conversation or open/focus the chat window.
