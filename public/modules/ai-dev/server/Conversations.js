@@ -52,6 +52,9 @@ export class Conversations {
         const before = fields(thread);
         Object.assign(thread,{archived,archivedAt:archived ? Date.now() : null});
         try { this.host._persistThreadStateNow(); } catch (error) { Object.assign(thread,before); throw error; }
+        // A rollout can disappear while archived in this same host session.
+        // Arm recovery only after the restore is durable; sending stays explicit.
+        if (before.archived && !archived) thread.providerResumePending = true;
         this.publish(session,thread);
         return threadSummary(thread);
     }
