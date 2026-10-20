@@ -33,9 +33,14 @@ Prefer the agent's available `grid_*` tools for a scene task. In module code use
 
 - `inspectActiveWorld({ entityId, search, limit, cursor })`: inspect bounded active-space summaries. Use the returned IDs and pagination; do not guess IDs.
 - `await spawnEntityFromData('core:cube', { position: { x: 0, y: 1, z: -3 }, color: '#32b8da' }, 'Create example')`: returns the new entity or null on refusal; it also participates in undo. Do not spawn during onLoad just to prove a module runs.
+- `setEntitiesMovementLocked(ids, locked, "Lock supports")`: 1–32 distinct active objects and a boolean. All targets must permit modification; returns summaries or null on refusal. One undo entry; preserves animation, physics and interactions. Observations report `movementLocked`.
 - `transformEntity(id, { position, rotation, scale }, 'Move example')`, `renameEntity(id, name, 'Rename example')`, `removeEntity(id, 'Remove example')`: validate returned success. These honor active-layer and object permissions. Rotations are radians, position and scale are absolute.
 - `grid.modules.get('core.entities').api.get(id)`: live object lookup. `core.spaces.api.getActiveEntityIds()` returns a Set; `getContext()` describes the current personal, plaza, or visiting context.
 
 Own every object you create with explicit IDs/markers and the current user identity. Never mutate/remove a foreign object merely because its display name matches. After asynchronous creation, recheck context/owner and clean up only your exact stale result if necessary. Do not use raw entity mutation to bypass denied world actions.
 
 Models, animation, materials, files, physics, and navigation have specialized APIs. Read the relevant source/reference and current tool schemas before using them; absence from this quick list is not permission to invent a method.
+
+Object tooling exposes `inspectEntityProperties(id)` / `setEntityProperties(id, patch)` with a per-object scalar schema, and `setEntitiesVisibility(ids, visible)` for all-or-none batches of up to 32 active objects. `inspectDuplication(ids, {includeChildren})` expands the complete assembly; `await duplicateEntities(ids, {expectedEntityIds: plan.entityIds, includeChildren, offset}, {signal,isCurrent})` copies at most 32 objects atomically, preserving internal component/action/attachment links and complete linked Prefabs. Tie the call to the module lifecycle.
+
+`inspectWorldHistory()` returns guarded top entries with IDs and explicit object/space targets. `await applyWorldHistory('undo'|'redo', entry.entryId, entry.entityIds, entry.space)` refuses stale or unauthorized entries. `registerWorldUndo({label,undo,redo}, {entityIds,space})` registers a world-only command with explicit modify targets; generic `registerUndo` entries stay opaque to AI Dev. Native spawn/delete paths use direction-specific spawn/delete guards.

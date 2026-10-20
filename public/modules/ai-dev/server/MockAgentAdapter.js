@@ -7,6 +7,8 @@ export class MockAgentAdapter extends EventEmitter {
         this.threads = new Map();
         this.requests = new Map();
         this.loggedIn = true;
+        this.threadBindings = new Map();
+        this.providerThreads = new Map();
     }
 
     async start() {
@@ -59,9 +61,22 @@ export class MockAgentAdapter extends EventEmitter {
         }];
     }
 
+    bindThread(threadId, providerThreadId) {
+        const state = this.providerThreads.get(providerThreadId) || this.threads.get(providerThreadId);
+        if (state) { this.threads.delete(providerThreadId); this.threads.set(threadId, state); }
+        this.threadBindings.set(threadId, providerThreadId);
+    }
+
+    async deleteReplacedThread(providerThreadId) {
+        this.providerThreads.delete(providerThreadId);this.threads.delete(providerThreadId);
+        for(const [logical,provider] of this.threadBindings)if(provider===providerThreadId){this.threads.delete(logical);this.threadBindings.delete(logical);}
+        return {deleted:true};
+    }
+
     async startThread({ model = 'mock-codex', mode = 'module' } = {}) {
         const threadId = `mock-thread-${crypto.randomUUID()}`;
         this.threads.set(threadId, { model, mode, activeTurn: null });
+        this.providerThreads.set(threadId,this.threads.get(threadId));
         queueMicrotask(() => this.emit('notification', {
             method: 'thread/started',
             params: { thread: { id: threadId } }
@@ -71,14 +86,23 @@ export class MockAgentAdapter extends EventEmitter {
 
     async resumeThread({
         threadId,
+        providerThreadId = threadId,
+        deferBinding = false,
         model = 'mock-codex',
         mode = 'module'
     } = {}) {
         if (!threadId) throw new Error('Mock thread id is required');
-        if (!this.threads.has(threadId)) {
-            this.threads.set(threadId, { model, mode, activeTurn: null });
-        }
+        if(!this.providerThreads.has(providerThreadId))this.providerThreads.set(providerThreadId,{model,mode,activeTurn:null});
+        if(!deferBinding)this.bindThread(threadId,providerThreadId);
         return { threadId, model, effort: 'medium', mode };
+    }
+
+    async steerTurn({ threadId, expectedTurnId, prompt } = {}) {
+        const thread = this.threads.get(threadId);
+        if (!thread?.activeTurn || thread.activeTurn !== expectedTurnId) throw new Error('No matching active turn');
+        this.emit('notification', { method: 'item/agentMessage/delta', params: { threadId,
+            turnId: expectedTurnId, itemId: `mock-steer-${crypto.randomUUID()}`, delta: `Mock Codex steering: ${prompt}` } });
+        return { turnId: expectedTurnId };
     }
 
     async startTurn({ threadId, prompt } = {}) {
@@ -100,6 +124,18 @@ export class MockAgentAdapter extends EventEmitter {
                     delta: `Mock Codex received: ${String(prompt).slice(0, 2_000)}`
                 }
             });
+
+            if (String(prompt).includes('[reasoning]')) this.emit('notification', {
+                method:'item/reasoning/summaryTextDelta',params:{threadId,turnId,itemId:`mock-reasoning-${turnId}`,summaryIndex:0,
+                    delta:'Mock reasoning summary: checking the saved context before choosing the next action.'}
+            });
+
+            if (String(prompt).includes('[chat-search]')) {
+                const id=`mock-chat-${crypto.randomUUID()}`;
+                this.requests.set(String(id),{kind:'conversation-tool',threadId,turnId});
+                this.emit('server-request',{id,method:'item/tool/call',params:{threadId,turnId,tool:'grid_conversations',arguments:{action:'search',query:'amber'}}});
+                return;
+            }
 
             if (String(prompt).includes('[grid-observe]')) {
                 const id = `mock-space-tool-${crypto.randomUUID()}`;
@@ -171,14 +207,14 @@ export class MockAgentAdapter extends EventEmitter {
         const request = this.requests.get(String(id));
         if (!request) return false;
         this.requests.delete(String(id));
-        if (request.kind === 'space-tool') {
+        if (request.kind === 'space-tool' || request.kind === 'conversation-tool') {
             this.emit('notification', {
                 method: 'item/agentMessage/delta',
                 params: {
                     threadId: request.threadId,
                     turnId: request.turnId,
                     itemId: `mock-space-result-${request.turnId}`,
-                    delta: result?.success
+                    delta: request.kind === 'conversation-tool' ? `Mock chat search: ${String(result?.contentItems?.[0]?.text || 'No result').slice(0,4000)}` : result?.success
                         ? 'I observed the active Grid space.'
                         : 'I could not observe the active Grid space.'
                 }
@@ -236,7 +272,9 @@ export class MockAgentAdapter extends EventEmitter {
     }
 
     async deleteThread(threadId) {
+        const provider=this.threadBindings.get(threadId)||threadId;
         await this.closeThread(threadId);
+        await this.deleteReplacedThread(provider);
         return { deleted: true };
     }
 

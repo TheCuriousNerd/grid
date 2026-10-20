@@ -8898,6 +8898,7 @@ test('generic world inspection is active-only, bounded, and omits arbitrary enti
         rotation: { x: 0, y: 0, z: 0 },
         scale: { x: 1, y: 1, z: 1 },
         visible: true,
+        movementLocked: false,
         owner: 'owner-key',
         canModify: true,
         canDelete: false,
@@ -9191,6 +9192,7 @@ test('core.ui exposes the generic world-action delegates', () => {
         pickEntity: (...args) => { calls.push(['pick', ...args]); return 'picked'; },
         inspectActiveWorld: (...args) => { calls.push(['inspect', ...args]); return 'snapshot'; },
         transformEntity: (...args) => { calls.push(['transform', ...args]); return 'transformed'; },
+        setEntitiesMovementLocked: (...args) => { calls.push(['lock', ...args]); return 'locked'; },
         renameEntity: (...args) => { calls.push(['rename', ...args]); return 'renamed'; },
         removeEntity: (...args) => { calls.push(['remove', ...args]); return true; },
         removeFileReferences: (...args) => { calls.push(['remove-files', ...args]); return 2; },
@@ -9206,6 +9208,7 @@ test('core.ui exposes the generic world-action delegates', () => {
         receiver, 'entity-1', { position: { x: 1 } }, 'move'
     ), 'transformed');
     assert.equal(CoreUI.api.renameEntity.call(receiver, 'entity-1', 'Name', 'rename'), 'renamed');
+    assert.equal(CoreUI.api.setEntitiesMovementLocked.call(receiver, ['entity-1'], true, 'lock'), 'locked');
     assert.equal(CoreUI.api.removeEntity.call(receiver, 'entity-1', 'delete'), true);
     assert.equal(CoreUI.api.removeFileReferences.call(
         receiver, ['a'.repeat(64)], 'forget missing file'
@@ -9217,6 +9220,7 @@ test('core.ui exposes the generic world-action delegates', () => {
         ['inspect', { limit: 4 }],
         ['transform', 'entity-1', { position: { x: 1 } }, 'move'],
         ['rename', 'entity-1', 'Name', 'rename'],
+        ['lock', ['entity-1'], true, 'lock'],
         ['remove', 'entity-1', 'delete'],
         ['remove-files', ['a'.repeat(64)], 'forget missing file'],
         ['interact', 'entity-1', 'module']
@@ -9567,4 +9571,329 @@ test('Free Transform and Move preserve negative object heights through release a
     interactions.moveState.snap = true;
     interactions._applyMovePosition();
     assert.equal(entity.position.y, -2.5);
+});
+
+
+test('movement-lock batches preflight all targets, persist, undo together and preserve components', async () => {
+    const make = (id, data = {}) => ({ id, type: 'core:cube',
+        data: { owner: id === 'denied' ? 'other' : 'owner', ...data },
+        position: new THREE.Vector3(), rotation: new THREE.Euler(), scale: new THREE.Vector3(1, 1, 1) });
+    const support = make('support');
+    const control = make('control', { movementLocked: false, bob: true,
+        components: [{ id: 'button', type: 'trigger', properties: { event: 'interact' } }] });
+    const denied = make('denied');
+    const childMeta = { cid: 'child-file' };
+    const child = make('child', { parentDir: 'folder', childId: childMeta.cid });
+    let rootCommits = 0;
+    const folder = { id: 'folder', children: [childMeta], _commitRoot() { rootCommits++; } };
+    const entities = new Map([support, control, denied, child, folder].map(e => [e.id, e]));
+    const active = new Set(entities.keys());
+    const commits = [];
+    const modules = new Map([
+        ['core.entities', { api: { get: id => entities.get(id), getAll: () => [...entities.values()] } }],
+        ['core.permissions', { api: { can: (action, options) => options.targetOwnerId !== 'other' } }],
+        ['core.spaces', { api: { getActiveEntityIds: () => active,
+            commitEntityTransform: (...args) => commits.push(args) } }],
+        ['core.components', { api: { getInteraction: id => id === control.id ? { label: 'Kick' } : null } }]
+    ]);
+    const interactions = new WorldInteractions({ modules: { get: id => modules.get(id), emit() {} } });
+    const beforeControl = structuredClone(control.data);
+    for (const ids of [['support', 'denied'], ['support', 'missing']]) {
+        assert.equal(interactions.setEntitiesMovementLocked(ids, true), null);
+        assert.equal(support.data.movementLocked, undefined);
+    }
+    active.delete(control.id);
+    assert.equal(interactions.setEntitiesMovementLocked(['support', 'control'], true), null);
+    active.add(control.id);
+    for (const [ids, locked] of [[[], true], [['support', 'support'], true], [['support'], 'true'],
+        [Array.from({ length: 33 }, (_, i) => String(i)), true], [[' '], true]]) {
+        assert.throws(() => interactions.setEntitiesMovementLocked(ids, locked));
+    }
+    assert.equal(commits.length, 0);
+    const ids = ['support', 'control', 'child'];
+    const result = interactions.setEntitiesMovementLocked(ids, true, 'lock demo');
+    assert.ok(result.every(e => e.movementLocked));
+    assert.equal(result[1].canInteract, true);
+    assert.equal(control.data.bob, true);
+    assert.deepEqual(control.data.components, beforeControl.components);
+    assert.equal(childMeta.movementLocked, true);
+    assert.equal(rootCommits, 1);
+    assert.equal(interactions.history.undoStack.length, 1);
+    interactions.setEntitiesMovementLocked(ids, true);
+    assert.equal(interactions.history.undoStack.length, 1, 'idempotent calls have no history or commits');
+    assert.equal(commits.length, 2);
+    await interactions.history.undo();
+    assert.equal(Object.hasOwn(support.data, 'movementLocked'), false);
+    assert.equal(control.data.movementLocked, false);
+    assert.equal(Object.hasOwn(childMeta, 'movementLocked'), false);
+    assert.deepEqual(commits.at(-2), ['support', { propertyOverrides: { movementLocked: false } }]);
+    await interactions.history.redo();
+    assert.equal(childMeta.movementLocked, true);
+    assert.ok(interactions.inspectActiveWorld({ entityId: support.id }).entities[0].movementLocked);
+    assert.ok(interactions.setEntitiesMovementLocked(ids, false).every(e => !e.movementLocked));
+});
+
+function objectToolsHarness() {
+    const live = new Map(), commits = [], attached = [];
+    const state = { owner: 'me', layer: 'personal', allowed: true, spawnCount: 0, failAt: 0, afterSpawn: null };
+    const make = (id, data = {}, type = 'core:cube') => {
+        const e = { id, type, data: { id, owner: 'me', name: id, ...structuredClone(data) },
+            position: new THREE.Vector3(), rotation: new THREE.Euler(), scale: new THREE.Vector3(1,1,1), mesh: new THREE.Group() };
+        if (data.position) e.position.copy(data.position);
+        if (data.rotation) e.rotation.set(data.rotation.x, data.rotation.y, data.rotation.z);
+        if (data.scale) e.scale.copy(data.scale);
+        live.set(id, e); return e;
+    };
+    const modules = new Map([
+        ['core.entities', { api: { get: id => live.get(id), getAll: () => [...live.values()],
+            remove: id => live.delete(id), async spawn(type, data, options) {
+                state.spawnCount++;
+                if (state.spawnCount === state.failAt) return null;
+                const e = make(options?.requiredId || data.id, data, type);
+                e._deferComponentRuntime = options?.deferComponentRuntime;
+                state.afterSpawn?.(e); return e;
+            } } }],
+        ['core.users', { api: { getCurrentUser: () => ({ publicKey: state.owner }) } }],
+        ['core.permissions', { api: { can: (_action, options) => state.allowed && options.targetOwnerId !== 'denied' } }],
+        ['core.spaces', { api: { getActiveEntityIds: () => new Set(live.keys()), getActiveLayer: () => state.layer,
+            getContext: () => 'personal', commitEntityTransform: (...args) => commits.push(args) } }]
+    ]);
+    const grid = { modules: { get: id => modules.get(id), emit() {} } };
+    const ui = new WorldInteractions(grid);
+    return { live, commits, attached, state, make, modules, grid, ui };
+}
+
+test('visibility batches preflight, update meshes, persist, and undo/redo one guarded entry', async () => {
+    const h = objectToolsHarness(), a = h.make('a'), b = h.make('b');
+    h.make('denied', { owner: 'denied' });
+    assert.equal(h.ui.setEntitiesVisibility(['a','denied'], false), null);
+    assert.equal(a.mesh.visible, true);
+    assert.equal(h.commits.length, 0);
+    h.ui.setEntitiesVisibility(['a','b'], false);
+    assert.equal(a.mesh.visible, false); assert.equal(b.mesh.visible, false);
+    assert.equal(h.commits.length, 2);
+    h.ui.setEntitiesVisibility(['a','b'], false);
+    assert.equal(h.ui.history.undoStack.length, 1);
+    const undo = h.ui.inspectWorldHistory().undo;
+    await h.ui.applyWorldHistory('undo', undo.entryId, undo.entityIds);
+    assert.equal(a.mesh.visible, true); assert.equal(Object.hasOwn(a.data, 'visible'), false);
+    assert.equal(h.commits.at(-1)[1].propertyOverrides.visible, true);
+    const redo = h.ui.inspectWorldHistory().redo;
+    await h.ui.applyWorldHistory('redo', redo.entryId, redo.entityIds);
+    assert.equal(b.mesh.visible, false);
+});
+
+test('Properties expose only applicable scalars and validate the complete patch before writing', async () => {
+    const h = objectToolsHarness(), a = h.make('a', { secretPath: '/private/file', owner: 'me', color: '#123456' });
+    a.applyWireframe = () => {}; a.nameTag = { update() {} };
+    const inspected = h.ui.inspectEntityProperties('a');
+    assert.equal(inspected.schema.showNameTag.type, 'boolean');
+    assert.equal(inspected.values.color, '#123456');
+    assert.equal(inspected.schema.volume, undefined);
+    assert.ok(!JSON.stringify(inspected).includes('secretPath'));
+    for (const patch of [{ color: '#ffffff', owner: 'other' }, { opacity: NaN }, { visible: 'false' }, { opacity: 2 }, { color: '#abc' }]) {
+        assert.throws(() => h.ui.setEntityProperties('a', patch), /unsupported/);
+    }
+    assert.equal(h.commits.length, 0); assert.equal(a.data.color, '#123456');
+    h.ui.setEntityProperties('a', { color: '#abcdef', visible: false, showNameTag: false, movementLocked: true });
+    assert.equal(a.mesh.visible, false); assert.equal(a.data.movementLocked, true);
+    await h.ui.history.undo();
+    assert.equal(a.data.color, '#123456'); assert.equal(a.data.showNameTag, undefined);
+    assert.equal(a.mesh.visible, true);
+    const video = h.make('video', { name: 'clip.mp4', mimeType: 'video/mp4' }, 'core:file');
+    const schema = h.ui.inspectEntityProperties(video.id).schema;
+    assert.equal(schema.volume.maximum, 5); assert.equal(schema.playbackRate.minimum, .1);
+    assert.equal(schema.autoplay.type, 'boolean'); assert.equal(schema.showBezel.type, 'boolean');
+    h.ui.setEntityProperties(video.id, { volume: 2, autoplay: true, playbackRate: .5 });
+    assert.equal(video.data.volume, 2);
+    h.state.allowed = false;
+    assert.equal(h.ui.setEntityProperties('a', { visible: false }), null);
+});
+
+test('guarded history rejects stale entries, mismatched scope, opaque entries, changed permission and layer', async () => {
+    const h = objectToolsHarness(); h.make('a');
+    h.ui.setEntitiesVisibility(['a'], false);
+    const old = h.ui.inspectWorldHistory().undo;
+    h.ui.setEntityProperties('a', { opacity: .5 });
+    await assert.rejects(h.ui.applyWorldHistory('undo', old.entryId, old.entityIds), /inspect history/);
+    const current = h.ui.inspectWorldHistory().undo;
+    await assert.rejects(h.ui.applyWorldHistory('undo', current.entryId, [], false), /inspect history/);
+    await assert.rejects(h.ui.applyWorldHistory('undo', current.entryId, current.entityIds, true), /inspect history/);
+    h.state.allowed = false;
+    assert.equal(h.ui.inspectWorldHistory().undo.available, false);
+    await assert.rejects(h.ui.applyWorldHistory('undo', current.entryId, current.entityIds), /permissions/);
+    h.state.allowed = true; h.state.layer = 'other';
+    await assert.rejects(h.ui.applyWorldHistory('undo', current.entryId, current.entityIds), /permissions/);
+    h.state.layer = 'personal'; h.state.owner = 'other-profile';
+    await assert.rejects(h.ui.applyWorldHistory('undo', current.entryId, current.entityIds), /permissions/);
+    h.ui.history.push({ label: 'private module action', undo() {}, redo() {} });
+    assert.equal(h.ui.inspectWorldHistory().undo.available, false);
+    assert.equal(h.ui.inspectWorldHistory().undo.entryId, undefined);
+});
+
+test('history serializes asynchronous callbacks and exposes space targets for budget accounting', async () => {
+    const h = objectToolsHarness(); h.make('a');
+    let finish, count = 0;
+    h.ui.registerWorldUndo({ label: 'components', undo: () => new Promise(resolve => { finish = resolve; count++; }), redo() {} }, { entityIds: ['a'], space: true });
+    const entry = h.ui.inspectWorldHistory().undo;
+    assert.equal(entry.space, true);
+    const pending = h.ui.applyWorldHistory('undo', entry.entryId, entry.entityIds, true);
+    assert.equal(h.ui.inspectWorldHistory().busy, true);
+    assert.equal(await h.ui.history.undo(), false);
+    assert.equal(await h.ui.history.redo(), false);
+    assert.equal(h.ui.setEntitiesVisibility(['a'], false), null);
+    finish(); await pending; assert.equal(count, 1);
+    assert.equal(h.ui.inspectWorldHistory().busy, false);
+});
+
+test('assembly inspection includes descendants and complete linked Prefabs, refuses oversized or denied graphs', async () => {
+    const h = objectToolsHarness();
+    h.make('root', { prefabInstance: { instanceId: 'p', structural: { addedObjectIds: ['added'] } } });
+    h.make('member', { prefabLink: { instanceId: 'p' } }); h.make('added');
+    h.make('child', { components: [{ id: 'attach', type: 'parent-attachment', properties: { parentObjectId: 'added' } }] });
+    assert.deepEqual(h.ui.inspectDuplication(['member']).entityIds, ['added','child','member','root']);
+    assert.deepEqual(h.ui.inspectDuplication(['member'], { includeChildren: false }).entityIds, ['added','member','root']);
+    h.live.get('child').data.owner = 'denied';
+    assert.equal(h.ui.inspectDuplication(['member']).canDuplicate, false);
+    await assert.rejects(h.ui.duplicateEntities(['member'], { expectedEntityIds: ['member'] }), /cannot be duplicated/);
+    h.live.delete('child');
+    await assert.rejects(h.ui.duplicateEntities(['member'], { expectedEntityIds: ['member'] }), /plan changed/);
+    for (let i = 0; i < 33; i++) h.make(`child-${i}`, { prefabLink: { instanceId: 'p' } });
+    const plan = h.ui.inspectDuplication(['root']);
+    assert.equal(plan.canDuplicate, false); assert.equal(plan.limitExceeded, true); assert.ok(plan.entityIds.length <= 32);
+});
+
+test('atomic copies remap typed object/component links and preserve external links, then undo/redo the graph', async () => {
+    const { ComponentRegistry, cloneComponentInstances } = await import('../src/modules/core/components/ComponentRegistry.js');
+    const registry = new ComponentRegistry();
+    registry.register({ type: 'linked', version: 1, targets: ['object'], propertySchema: {
+        target: { type: 'componentRef', required: false }, external: { type: 'componentRef', required: false }
+    } });
+    const h = objectToolsHarness();
+    h.modules.set('core.components', { api: { listDefinitions: () => registry.list(),
+        cloneComponents: list => cloneComponentInstances(list, undefined, registry),
+        mapComponentReferences: (c, mapper) => registry.mapReferences(c, mapper),
+        getSchemaDiagnostics: (c, options) => registry.diagnostics(c, options),
+        attachObject: e => { assert.ok(h.live.size >= 4); h.attached.push(e.id); } } });
+    const target = { kind: 'component', scope: 'space', objectId: 'b', componentId: 'b-c', state: 'resolved' };
+    h.make('a', { components: [{ id: 'a-c', type: 'linked', properties: { target, external: { ...target, scope: 'external' } } }] });
+    h.make('b', { components: [{ id: 'b-c', type: 'linked', properties: {} }] });
+    const expectedEntityIds = h.ui.inspectDuplication(['a','b']).entityIds;
+    const copies = await h.ui.duplicateEntities(['a','b'], { expectedEntityIds, offset: { x: 2, y: 0, z: 0 } });
+    const a = h.live.get(copies.find(e => e.name === 'a').id), b = h.live.get(copies.find(e => e.name === 'b').id);
+    assert.notEqual(a.data.components[0].id, 'a-c');
+    assert.equal(a.data.components[0].properties.target.objectId, b.id);
+    assert.equal(a.data.components[0].properties.target.componentId, b.data.components[0].id);
+    assert.equal(a.data.components[0].properties.external.objectId, 'b');
+    assert.equal(a.data.components[0].properties.external.componentId, 'b-c');
+    assert.equal(a.position.x, 2); assert.equal(h.attached.length, 2);
+    const original = structuredClone(a.data);
+    const undo = h.ui.inspectWorldHistory().undo;
+    await h.ui.applyWorldHistory('undo', undo.entryId, undo.entityIds); assert.equal(h.live.size, 2);
+    const redo = h.ui.inspectWorldHistory().redo;
+    await h.ui.applyWorldHistory('redo', redo.entryId, redo.entityIds); assert.equal(h.live.size, 4);
+    assert.deepEqual(h.live.get(a.id).data, original);
+});
+
+for (const scenario of ['spawn failure', 'permission change', 'cancelled']) test(`duplication rolls back all copies on ${scenario}`, async () => {
+    const h = objectToolsHarness(); h.make('a'); h.make('b');
+    const controller = new AbortController();
+    if (scenario === 'spawn failure') h.state.failAt = 2;
+    else h.state.afterSpawn = () => { if (scenario === 'cancelled') controller.abort(); else h.state.allowed = false; };
+    await assert.rejects(h.ui.duplicateEntities(['a','b'], { expectedEntityIds: ['a','b'] }, { signal: controller.signal }), /copied|changed/);
+    assert.deepEqual([...h.live.keys()], ['a','b']); assert.equal(h.ui.history.undoStack.length, 0);
+});
+
+test('duplicating attached objects preserves local poses and remaps built-in trigger targets', async () => {
+    const { ComponentRegistry, cloneComponentInstances } = await import('../src/modules/core/components/ComponentRegistry.js');
+    const { createParentAttachmentComponentDefinition } = await import('../src/modules/core/components/builtins/ParentAttachmentComponent.js');
+    const registry = new ComponentRegistry();
+    registry.register(createParentAttachmentComponentDefinition()); registry.register(createTriggerComponentDefinition());
+    const h = objectToolsHarness();
+    h.modules.set('core.components', { api: { listDefinitions: () => registry.list(), cloneComponents: c => cloneComponentInstances(c, undefined, registry),
+        mapComponentReferences: (c, mapper) => registry.mapReferences(c, mapper),
+        getSchemaDiagnostics: (c, options) => registry.diagnostics(c, options), attachObject() {} } });
+    h.make('parent', { position: { x: 5, y: 0, z: 0 }, components: [registry.create('trigger', { actions: [{
+        id: 'action', type: 'toggle-component', target: { kind: 'component', scope: 'space', objectId: 'child', componentId: 'child-trigger' }
+    }] }, { id: 'parent-trigger' })] });
+    h.make('child', { components: [registry.create('parent-attachment', { parentObjectId: 'parent', localY: 2 }, { id: 'attachment' }),
+        registry.create('trigger', {}, { id: 'child-trigger' })] });
+    const plan = h.ui.inspectDuplication(['parent']);
+    const results = await h.ui.duplicateEntities(['parent'], { expectedEntityIds: plan.entityIds, offset: { x: 2, y: 0, z: 0 } });
+    const p = h.live.get(results.find(e => e.name === 'parent').id), c = h.live.get(results.find(e => e.name === 'child').id);
+    assert.equal(c.data.components[0].properties.parentObjectId, p.id);
+    assert.equal(c.data.components[0].properties.localY, 2);
+    assert.equal(c.position.x, 7); assert.equal(c.position.y, 2);
+    const target = p.data.components[0].properties.actions[0].target;
+    assert.equal(target.objectId, c.id); assert.equal(target.componentId, c.data.components[1].id);
+    assert.notEqual(p.data.components[0].properties.actions[0].id, 'action');
+    // A child copied alone retains its external parent, with a local offset that
+    // keeps the requested world translation after the attachment runtime starts.
+    const alone = await h.ui.duplicateEntities(['child'], { includeChildren: false, expectedEntityIds: ['child'], offset: { x: 3, y: 0, z: 0 } });
+    const child = h.live.get(alone[0].id);
+    assert.equal(child.data.components[0].properties.parentObjectId, 'parent');
+    assert.equal(child.data.components[0].properties.localX, 3);
+});
+
+test('model orientation Properties use the native conversion and guarded undo', async () => {
+    const h = objectToolsHarness();
+    const model = h.make('model', { name: 'legacy.stl', mimeType: 'model/stl' }, 'core:file');
+    model.rotation.x = -Math.PI / 2;
+    assert.ok(h.ui.inspectEntityProperties('model').schema.modelUpAxis.separateEdit);
+    assert.throws(() => h.ui.setEntityProperties('model', { modelUpAxis: 'z-up', visible: false }), /separately/);
+    h.ui.setEntityProperties('model', { modelUpAxis: 'z-up' });
+    assert.equal(model.data.modelUpAxis, 'z-up'); assert.equal(model.rotation.x, 0);
+    const undo = h.ui.inspectWorldHistory().undo;
+    await h.ui.applyWorldHistory('undo', undo.entryId, undo.entityIds);
+    assert.equal(model.data.modelUpAxis, undefined); assert.equal(model.rotation.x, -Math.PI / 2);
+});
+
+test('Properties labels normalize through native label persistence and guarded history', async () => {
+    const h = objectToolsHarness(); const a = h.make('a');
+    const schema = h.ui.inspectEntityProperties('a').schema;
+    assert.equal(schema.displayLabel.maxLength, 128); assert.equal(schema.rotationSpeed.maximum, 1440);
+    assert.throws(() => h.ui.setEntityProperties('a', { displayLabel: 'x'.repeat(129) }), /unsupported/);
+    assert.throws(() => h.ui.setEntityProperties('a', { displayLabel: 'A', opacity: .5 }), /separately/);
+    h.ui.setEntityProperties('a', { displayLabel: '  Label  ' }); assert.equal(a.data.displayLabel, 'Label');
+    const undo = h.ui.inspectWorldHistory().undo;
+    assert.equal(undo.available, true);
+    await h.ui.applyWorldHistory('undo', undo.entryId, undo.entityIds); assert.equal(a.data.displayLabel, undefined);
+});
+
+test('graph redo rolls back when the active layer changes during asynchronous restoration', async () => {
+    const h = objectToolsHarness(); h.make('a');
+    const [copy] = await h.ui.duplicateEntities(['a'], { expectedEntityIds: ['a'] });
+    const undo = h.ui.inspectWorldHistory().undo;
+    await h.ui.applyWorldHistory('undo', undo.entryId, undo.entityIds);
+    h.state.afterSpawn = () => { h.state.layer = 'other'; };
+    const redo = h.ui.inspectWorldHistory().redo;
+    await assert.rejects(h.ui.applyWorldHistory('redo', redo.entryId, redo.entityIds), /could not apply/);
+    assert.equal(h.live.has(copy.id), false);
+    assert.equal(h.ui.history.redoStack.length, 1);
+    assert.equal(h.ui.history.busy, false);
+});
+
+test('directory copies preserve content metadata and start collapsed', async () => {
+    const h = objectToolsHarness();
+    const folder = h.make('folder', { expanded: true, children: [{ cid: 'file', name: 'file.txt', hash: 'stored' }] }, 'core:directory');
+    const [copied] = await h.ui.duplicateEntities(['folder'], { expectedEntityIds: ['folder'] });
+    const data = h.live.get(copied.id).data;
+    assert.equal(data.expanded, false); assert.deepEqual(data.children, folder.data.children);
+    assert.notEqual(data.children, folder.data.children);
+});
+
+test('Properties inspection separates serialized color alpha into schema-compatible scalars', () => {
+    const h = objectToolsHarness(); h.make('a', { color: '#11223380' });
+    const result = h.ui.inspectEntityProperties('a');
+    assert.equal(result.values.color, '#112233'); assert.equal(result.values.opacity, 128/255);
+    h.live.get('a').data.opacity = .25;
+    assert.equal(h.ui.inspectEntityProperties('a').values.opacity, .25);
+});
+
+test('graph history restoration removes partial objects when runtime attachment fails', async () => {
+    const h = objectToolsHarness();
+    h.modules.set('core.components', { api: { attachObject() { throw new Error('Attachment failed'); } } });
+    const snapshots = ['a','b'].map(id => ({ id, type:'core:cube', data:{ id, position:{x:0,y:0,z:0} } }));
+    await assert.rejects(h.ui._respawnGraphSnapshots(snapshots), /Attachment failed/);
+    assert.equal(h.live.size, 0);
 });

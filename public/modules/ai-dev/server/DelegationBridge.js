@@ -198,7 +198,7 @@ export class DelegationBridge extends EventEmitter {
         }
         return {
             taskId: thread.id,
-            status: pending.length ? 'waiting_for_user' : thread.turnStarting || thread.activeTurnId
+            status: pending.length ? 'waiting_for_user' : thread.turnStarting || thread.activeTurnId || thread.followupSending || thread.followupQueue?.length
                 ? 'running' : lastTurn?.status || 'idle',
             activeTurnId: thread.activeTurnId,
             needsUserAction: pending.length > 0,

@@ -76,6 +76,21 @@ Markdown exports keep each message's original text in a fenced block, so
 unfinished Markdown or HTML cannot swallow later speaker headings.
 
 The composer starts at one line and grows with your message up to six lines.
+AI Dev 0.19.2 keeps it available while a response is running. Choose **Steer now**
+to send input to the active Codex turn, or **Queue next** to start a follow-up
+after that response completes. The Send and Stop buttons remain separate.
+Pending messages appear above the composer; remove a queued message with ×.
+Attachments work with either choice and are checked again before delivery.
+Up to eight messages may be pending in one conversation. Steering keeps the
+current turn's model, limits and world-action budget; queued turns use the
+conversation's settings when they begin.
+
+Stop cancels pending messages as well as the response. Disconnect, profile
+change, delegation revocation, shutdown or a failed/interrupted response also
+cancel pending work. Their text and delivery status remain in history, but
+queued work never automatically resumes after a host restart. A failed steer
+is reported without retrying it as a new turn. This requires the updated client
+and server; existing conversations can use it without starting a new chat.
 
 The header shows the current thread's **model**, **reasoning**, and **Fast**
 setting beside the **gear** button. These choices are saved with each conversation
@@ -145,6 +160,34 @@ Examples of things you can ask:
 DEV receives only a sanitized active-space view. It cannot use this bridge to
 run arbitrary renderer code, read private window contents, inspect inactive
 layers, access file bytes, or call arbitrary Grid methods.
+
+## Conversation archive, access and tool upgrades (0.19.4)
+
+**Archive** sits at the right of the Chat/Workspace tabs. A conversation tab's × now archives an idle chat; Archive lets you search its saved messages, read them, and restore it. Existing history is retained. Permanent deletion remains a separate conversation-menu action with confirmation. Archived roots do not consume the six active-chat slots; the total saved-thread bound still applies.
+
+In 0.19.5, **Read messages** opens the same formatted transcript as Chat, with paged earlier messages, expandable activity/reasoning, native text selection, **Copy conversation**, and Markdown/JSON download options. It stays read-only until restored and does not change the active chat or its draft. If saved sub-agent conversations are present, the reader can switch between them and the root conversation. Archive uses the same square lower tab corners as the other views.
+
+In 0.19.6, each user/assistant message and fenced code block has a **Copy** button in both Chat and Archive. Message copy preserves its original Markdown; code copy includes only the code, without fences or the language label. Buttons briefly show **Copied** or **Copy failed**, with a notification on clipboard failure.
+
+In 0.19.7, message copy uses a small icon revealed on message hover or keyboard focus. Touch screens keep it visible. Successful copy briefly shows a checkmark; code-block copy buttons retain their text labels.
+
+In 0.19.8, code blocks use the same small icon and checkmark feedback, revealed on code-block hover or keyboard focus and kept visible on touch screens.
+
+In 0.19.9, code-block copy icons stay visible all the time. Message copy icons still appear on hover or keyboard focus (and stay visible on touch screens).
+
+In 0.19.10, message copy icons sit below the message text and attachments, retaining their hover/focus behavior. Code-block icons remain in their headers.
+
+In 0.19.13, delivered user messages in personal chats have an **Edit message** pencil beside Copy, including in Archive. The inline editor supports files, large-text pastes, Cancel, and **Save & resend** (Cmd/Ctrl+Enter). Normal composer drafts stay untouched. Resend keeps the same chat ID and title and saves a new version. Always-visible arrows and a version counter below each edited message switch between its original/edited text and the replies and follow-ups belonging to that version. Nested edits retain their own paths; each version remembers its most recently selected continuation. Versions persist across restarts and are available in Archive. Switching an archived chat's versions keeps it archived; editing and resending restores that same chat. World/workspace changes remain; files must be reattached for new input. Versions are retained for edits made with this update onward; content replaced by earlier versions of AI Dev cannot be recovered. Each chat permits 32 saved paths and 32 MiB of version snapshots; another edit fails explicitly at capacity instead of discarding old versions. Busy chats/agents and pending input must finish or stop before switching. Failed sends retain the editor, attachments, and original version. Inactive provider sessions are retained privately and deleted with the chat. The updated server is required; older hosts hide version arrows.
+
+Archived chats also have a visible **Delete…** option beside Read/Restore and in the transcript header. It opens the existing permanent-delete confirmation; Restore remains a separate reversible action.
+
+Settings → **Conversation access** has an off-by-default switch allowing agents to list/search/read this profile's personal AI Dev chats and archive/restore idle ones. This includes archived chats. The server enforces the switch on every `grid_conversations` call; agents cannot change it or delete chats. Other profiles and delegated Codex tasks never gain access. Disabling the setting immediately refuses further cross-chat calls. Search returns bounded excerpts; read follows `nextOffset` for 16,000-character pages and reports retained-history truncation.
+
+**Upgrade tools** appears on old personal conversations. The installed Codex protocol cannot replace their dynamic tools in place. Upgrade creates a continuation with current tools, the full retained visible transcript, and the same model/workspace settings; the original stays in Archive. It passes a bounded recent-message context to the provider and grants the continuation read access to its own predecessor through `grid_conversations` even when cross-chat access is disabled. It preserves stored messages, rather than copying raw commands, private provider payloads or former approvals into a live turn. No task starts automatically. Busy conversations/agents and pending input must finish or stop first; failed upgrades retain the original and clean up the unused provider thread. Historical messages are context, not proof of current scene state.
+
+Pastes of 8,000 characters or more become UTF-8 text-file attachments, retaining surrounding draft text. Sending a draft beyond the 65,536-character inline limit also converts it to a file. File-count and size limits still apply; failed uploads retain every pasted character. Limit errors show actual size, allowed size and excess in characters, files or bytes. Attachments use the same upload/reservation/steering/queue path as ordinary files.
+
+Activity appears from turn start, including while the provider has not yet reported tool steps. Provider-supplied reasoning summaries stream into a separate **Reasoning summary** disclosure; completed summaries replace their streamed fragments. Expansion survives updates and tab switches. Raw reasoning content and encrypted provider fields are not exposed; some turns supply no reasoning summary. Both sections remain in the saved transcript.
 
 ## VRM avatar
 
@@ -510,7 +553,7 @@ and mid-animation reversal. Older cores advertise only their actual actions.
 `references/NATIVE_AUTHORING.md` includes separate light-switch, hinged-door,
 portable Prefab, and Buddhist temple acceptance recipes. Workspace refreshes
 after turns finish and load controls explain unmet review/syntax prerequisites.
-Older conversations show a notice to start a new conversation for updated tools.
+Older conversations show Upgrade tools to create a current continuation while retaining the original in Archive.
 Native Prefab capture and placement require the core's advertised guarded APIs.
 Capture also requires the authorized-capture capability: every included object
 must permit duplication, including nested attached descendants. Authority is
@@ -518,6 +561,29 @@ checked before serialization and again after asynchronous work and in the save q
 They cancel on profile, world, permission or lifecycle changes, including
 thumbnail/manifest preparation and queued library writes. Older cores report
 the need for a core update instead of running an unguarded operation.
+
+### Object Properties, hide/show, duplication and undo/redo
+
+AI Dev 0.19.3 adds five tools (toolset 5):
+
+- `grid_inspect_object_properties`: returns a live schema and scalar values for the object's applicable native Properties controls.
+- `grid_set_object_properties`: validates a patch against that schema before applying it through native persistence and undo. Includes display labels, name-tag/model visibility, appearance/motion, file double-click, media volume/rate, loop/autoplay/bezel and model-axis controls where applicable. Edit display labels and model orientation separately to retain the native legacy correction.
+- `grid_set_visibility`: hides/shows 1–32 active objects with all-target permission checks and one undo entry.
+- `grid_duplicate_entities`: inspect the complete assembly, then apply the exact plan with an optional world offset. Attached descendants are included by default; linked Prefab instances stay complete. At most 32 copies, with fresh IDs and remapped internal component/action/attachment links. External links are retained. Missing component definitions must be registered first. Folder copies start collapsed. Cancellation, stale context or partial failure rolls back the copies.
+- `grid_history`: inspect native undo/redo heads, then apply an available entry with its exact ID, object targets and space flag. It checks current permissions and profile/layer, refuses intervening edits, and never skips an opaque native history entry. Opaque entries can still be applied with the user's native Undo/Redo controls.
+
+Inspection consumes read allowances. Visibility and duplication charge each target; history charges each object plus any space target. The tools require the updated core/server and a current conversation; use Upgrade tools for an older chat. See `workspace/references/NATIVE_AUTHORING.md` for call examples.
+
+### Remaining object-tool gaps
+
+Moving existing objects to another layer and intrinsic torus-dimension edits after creation still have no dedicated tool.
+
+Layer creation/switching, loading/importing/deleting saved worlds, and changing
+object ownership/access policies also have no direct world tool. Tools operate
+on the active layer; they deliberately exclude inactive layers, arbitrary host
+files, raw renderer evaluation and private DOM/window contents. Import and batch
+size limits, per-turn budgets, native permissions and code/shader consent still
+apply. These are distinct from missing tool capabilities.
 
 The adapter registers fixed Codex dynamic tools at thread start:
 
@@ -530,6 +596,7 @@ The adapter registers fixed Codex dynamic tools at thread start:
 - `grid_spawn_primitive`
 - `grid_transform_entity`
 - `grid_rename_entity`
+- `grid_set_movement_locked`
 - `grid_interact_entity`
 
 DEV follows an inspect → act → verify workflow for authorized tasks. Observation
@@ -537,6 +604,14 @@ accepts a `query` over public names, types, and IDs, an exact `entityId` for
 verification, and `after`/`limit` pagination (up to 25 objects per call). Use the
 returned `nextCursor` as `after` with the same filters. `total` counts active
 objects, `matchedTotal` counts matches, and `truncated` means more results remain.
+Observations include `movementLocked`. `grid_set_movement_locked` sets that flag
+for 1–32 distinct active objects, preflighting all modify permissions before
+writing. Locks prevent direct dragging and preserve physics, animation and
+interactions. They persist, sync to peers and share one undo entry per batch;
+children are explicit targets, not implicitly included. Each target consumes
+one world-action allowance. The tool requires the updated core's
+`core.ui.setEntitiesMovementLocked` API. AI Dev 0.19.1 also requires the updated
+server and a current conversation (toolset 6); older conversations offer Upgrade tools.
 Large responses may return fewer objects to fit the transport budget. Pages are
 live observations; after world changes, restart the search or verify exact IDs.
 
