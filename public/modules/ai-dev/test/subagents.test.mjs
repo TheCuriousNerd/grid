@@ -127,3 +127,62 @@ test('stopping a parent cancels child approval requests as well as child turns',
     assert.equal(host.pendingApprovals.size,0);
     assert.ok(calls.some(call=>call[0]==='response'&&call[1]==='approval'));
 });
+
+for (const failure of ['no rollout found for thread id', 'provider offline']) {
+    test(`archived descendants stay local while an active root initializes the adapter: ${failure}`, async t => {
+        const { host, root, session } = await harness(t);
+        root.activeTurnId = null;
+        host._onAdapterNotification(activity('child'));
+        host._onAdapterNotification(activity('nested', 'started', 'child'));
+        for (const id of ['child', 'nested']) host._appendEvent(host.threads.get(id), {
+            kind: 'assistant-delta', turnId: 'saved-turn', itemId: 'saved-reply', delta: `Saved ${id}`
+        });
+        host.conversations.archive(session, root.id, true);
+        const active = { ...root, id: 'active', archived: false, events: [], chatHistory: undefined };
+        host.threads.set(active.id, active); session.threads.add(active.id);
+        host._trackSubagent(active, { id: 'active-child' });
+        host._persistThreadStateNow();
+        const before = new Map(['child', 'nested'].map(id => [id, structuredClone(host.threads.get(id).chatHistory)]));
+        host.threads.clear(); session.threads.clear();
+        const resumed = [], watched = [];
+        host.adapter.resumeThread = async ({ threadId }) => { resumed.push(threadId); return { threadId }; };
+        host.adapter.watchSubagent = async id => {
+            watched.push(id);
+            if (id !== 'active-child') throw Error(failure);
+            return { thread: { status: { type: 'idle' } }, turns: [] };
+        };
+        await host._restoreSessionThreads(session);
+        await new Promise(resolve => setImmediate(resolve));
+        assert.deepEqual(resumed, ['active']);
+        assert.deepEqual(watched, ['active-child']);
+        for (const id of ['child', 'nested']) assert.deepEqual(host.threads.get(id).chatHistory, before.get(id));
+        host._persistThreadStateNow();
+        const disk = JSON.parse(await fs.readFile(host.threadStateFile, 'utf8'));
+        for (const id of ['child', 'nested']) assert.deepEqual(disk.profiles[0].threads.find(t => t.id === id).chatHistory, before.get(id));
+        host.conversations.archive(session, root.id, false);
+        await host._watchSubagent(host.threads.get('child'));
+        assert.deepEqual(watched, ['active-child'], 'restore alone must not restart provider watches');
+        host.threads.get(root.id).providerResumePending = false;
+        host.adapter.watchSubagent = async id => { watched.push(id); return { thread: {}, turns: [] }; };
+        await host._watchSubagent(host.threads.get('child'));
+        assert.deepEqual(watched, ['active-child', 'child'], 'watching is allowed once explicit-send recovery completes');
+    });
+}
+
+for (const fails of [false, true]) test(`archiving during a provider watch ignores its late result (fails=${fails})`, async t => {
+    const { host, root, session } = await harness(t);
+    root.activeTurnId = null;
+    const child = host._trackSubagent(root, { id: 'child' });
+    const history = structuredClone(child.chatHistory);
+    let finish;
+    host.adapter.watchSubagent = () => new Promise((resolve, reject) => {
+        finish = () => fails ? reject(Error('provider offline')) : resolve({ thread: { status: { type: 'idle' } },
+            turns: [{ id: 'late', items: [{ id: 'reply', type: 'agentMessage', text: 'Late update' }] }] });
+    });
+    const pending = host._watchSubagent(child);
+    host.conversations.archive(session, root.id, true);
+    finish(); await pending;
+    assert.deepEqual(child.chatHistory, history);
+    assert.equal(child.agentStatus, 'pendingInit');
+    assert.equal(child.watching, false);
+});
