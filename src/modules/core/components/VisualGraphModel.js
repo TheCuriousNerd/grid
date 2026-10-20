@@ -295,7 +295,7 @@ export const VISUAL_GRAPH_OPERATIONS = Object.freeze([
         grant: 'queries.object',
         description: 'Read an object\'s label and transform (empty id reads this object).',
         argStyle: 'list',
-        args: [{ key: 'id', label: 'Object id', kind: 'string', default: null, optional: true }],
+        args: [{ key: 'id', label: 'Object', kind: 'object-id', default: null, optional: true }],
         defaultAssign: 'object'
     },
     {
@@ -306,7 +306,7 @@ export const VISUAL_GRAPH_OPERATIONS = Object.freeze([
         grant: 'queries.object',
         description: 'Find one visible object by its display label.',
         argStyle: 'list',
-        args: [{ key: 'label', label: 'Label', kind: 'string', required: true, default: '' }],
+        args: [{ key: 'label', label: 'Object label', kind: 'object-label', required: true, default: '' }],
         defaultAssign: 'object'
     },
     {

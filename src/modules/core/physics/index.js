@@ -1343,10 +1343,10 @@ export function createPhysicsJointComponentDefinition() {
                 options: ['fixed', 'distance', 'ball', 'hinge', 'prismatic']
             },
             bodyA: {
-                type: 'componentRef', label: 'Body A', required: false,
+                type: 'componentRef', componentTypes: ['rigid-body'], label: 'Body A', required: false,
                 description: 'Leave empty to use the rigid body on this object.'
             },
-            bodyB: { type: 'componentRef', label: 'Body B', required: false },
+            bodyB: { type: 'componentRef', componentTypes: ['rigid-body'], label: 'Body B', required: false },
             anchorA: { type: 'vector3', label: 'Anchor A' },
             anchorB: { type: 'vector3', label: 'Anchor B' },
             axis: { type: 'vector3', label: 'Axis' },
