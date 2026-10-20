@@ -642,20 +642,13 @@ export class ChatPanel {
             if (tab.title) existing.title = tab.title;
             tab = existing;
         } else {
-            if (this.tabs.length >= MAX_TABS) {
-                const activeId = this._activeTab()?.id;
-                const unusedIndex = this.tabs.findIndex((candidate) =>
-                    candidate.id !== activeId && this._isUnusedAutoTab(candidate));
-                if (unusedIndex < 0) {
-                    this.ui?.api?.showNotification?.(`Chat supports up to ${MAX_TABS} tabs`, 2500);
-                    return null;
-                }
-                // Manual opens and incoming conversations take priority over
-                // untouched background tabs. Keep the selected chat intact.
-                this.tabs.splice(unusedIndex, 1);
+            if (!this._makeTabRoom()) {
+                this.ui?.api?.showNotification?.(`Chat supports up to ${MAX_TABS} tabs`, 2500);
+                return null;
             }
             this.tabs.push(tab);
         }
+        if (tab.type === 'layer') this._joinedLayerRooms.add(tab.roomId);
         if (activate) {
             this._retainTab(tab);
             this.activeTabId = tab.id;
@@ -676,6 +669,7 @@ export class ChatPanel {
         if (this.activeTabId === tabId) {
             this.activeTabId = this.tabs[Math.min(index, this.tabs.length - 1)]?.id || null;
         }
+        this._syncLayerTabs();
         this._ensureDefaultTab();
         this._persistState();
         this._renderAll({ focus: true, scroll: true });
@@ -796,24 +790,42 @@ export class ChatPanel {
             && !this.roomChat?.getRoomState?.(tab.roomId)?.messages?.length;
     }
 
+    _makeTabRoom() {
+        if (this.tabs.length < MAX_TABS) return true;
+        const activeId = this._activeTab()?.id;
+        const unusedIndex = this.tabs.findIndex((tab) =>
+            tab.id !== activeId && this._isUnusedAutoTab(tab));
+        if (unusedIndex < 0) return false;
+        // Manual opens, incoming conversations, and the newly joined current
+        // layer take priority over untouched, unselected background tabs.
+        this.tabs.splice(unusedIndex, 1);
+        return true;
+    }
+
     _syncLayerTabs() {
         // UI loads before spaces. A dependency being absent during boot/reload
         // is not evidence that the user has left their layers.
         if (!this.spaces?.api?.getContext?.()) return;
         const available = this._availableChannels().filter((channel) => channel.type === 'layer');
         const joined = new Set(available.map((channel) => channel.roomId));
+        const handled = new Set([...this._joinedLayerRooms].filter((roomId) => joined.has(roomId)));
         this.tabs = this.tabs.filter((tab) => joined.has(tab.roomId) || !this._isUnusedAutoTab(tab));
 
         // Put the current layer first on a fresh profile, and never activate a
         // new tab over an existing conversation or open/focus the chat window.
         const current = this._currentLayerDescriptor();
         for (const channel of [current, ...available]) {
-            if (!channel || this._joinedLayerRooms.has(channel.roomId)
-                || this.tabs.some((tab) => tab.roomId === channel.roomId)
-                || this.tabs.length >= MAX_TABS) continue;
-            this.tabs.push(normalizeChatTab({ ...channel, autoJoined: true }));
+            if (!channel || handled.has(channel.roomId)) continue;
+            if (!this.tabs.some((tab) => tab.roomId === channel.roomId)) {
+                if (this.tabs.length >= MAX_TABS
+                    && (channel.roomId !== current?.roomId || !this._makeTabRoom())) continue;
+                this.tabs.push(normalizeChatTab({ ...channel, autoJoined: true }));
+            }
+            handled.add(channel.roomId);
         }
-        this._joinedLayerRooms = joined;
+        // Capacity-skipped rooms remain eligible for a later refresh. Only
+        // handled rooms suppress restoration of closed or evicted tabs.
+        this._joinedLayerRooms = handled;
         for (const tab of this.tabs) {
             if (tab.type !== 'layer') continue;
             const match = available.find((channel) => channel.roomId === tab.roomId);

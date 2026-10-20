@@ -372,6 +372,57 @@ test('the tab limit still protects conversations when no unused automatic tab ca
     assert.deepEqual(panel.tabs, before);
 });
 
+test('joining a current layer at capacity replaces only an unused background tab', () => {
+    for (const type of ['personal', 'visiting']) {
+        const fixture = layerChatFixture();
+        const { panel, messages } = fixture;
+        const layers = Array.from({ length: 40 }, (_, i) => ({ id: i + 1, loaded: true }));
+        fixture.change({ type: 'personal', targetLayer: 1 }, layers);
+        const protectedTabs = panel.tabs.slice(0, 5);
+        panel._retainTab(protectedTabs[1]);
+        protectedTabs[2].draft = 'unfinished';
+        panel.unread.set(protectedTabs[3].id, 1);
+        messages.set(protectedTabs[4].roomId, [{ id: 'history' }]);
+        const selected = panel.activeTabId;
+        const evicted = panel.tabs[5];
+        fixture.renders.length = 0;
+
+        fixture.change({ type, owner: type === 'visiting' ? 'host' : 'owner', targetLayer: 41 },
+            type === 'personal' ? [...layers, { id: 41, loaded: true }] : layers);
+        const roomId = `layer-${type === 'visiting' ? 'host' : 'owner'}-41`;
+        assert.ok(panel.tabs.some((tab) => tab.roomId === roomId), `${type} layer gets its tab`);
+        assert.equal(panel.tabs.length, 32);
+        assert.equal(panel.activeTabId, selected);
+        assert.ok(protectedTabs.every((tab) => panel.tabs.includes(tab)));
+        assert.ok(!panel.tabs.includes(evicted));
+        assert.ok(fixture.renders.every((options) => !options?.focus && !options?.scroll));
+        panel._syncLayerTabs();
+        assert.equal(panel.tabs.filter((tab) => tab.roomId === roomId).length, 1);
+        assert.ok(!fixture.reload().tabs.some((tab) => tab.id === evicted.id));
+    }
+});
+
+test('capacity-skipped layers retry after reload and when closing a tab frees room', () => {
+    const fixture = layerChatFixture();
+    let { panel } = fixture;
+    for (const tab of panel.tabs) panel._retainTab(tab);
+    while (panel.tabs.length < 32) panel._openTab({ type: 'dm', publicKey: `friend-${panel.tabs.length}` });
+    const selected = panel.activeTabId;
+    fixture.change({ type: 'personal', targetLayer: 5 }, [{ id: 5, loaded: true }]);
+    assert.ok(!panel.tabs.some((tab) => tab.roomId === 'layer-owner-5'));
+    assert.ok(!panel._joinedLayerRooms.has('layer-owner-5'), 'a skipped room is not suppressed');
+    panel = fixture.reload();
+    assert.ok(!panel._joinedLayerRooms.has('layer-owner-5'));
+    panel._closeTab(panel.tabs[0].id);
+    const added = panel.tabs.find((tab) => tab.roomId === 'layer-owner-5');
+    assert.ok(added, 'the waiting current layer takes the freed slot');
+    assert.equal(panel.tabs.length, 32);
+    assert.equal(panel.activeTabId, selected);
+    panel._closeTab(added.id);
+    assert.ok(!fixture.reload().tabs.some((tab) => tab.id === added.id),
+        'closing the admitted tab is still respected across reload');
+});
+
 test('chat message authors expose standard user context menus', () => {
     const shownMenus = [];
     const peer = { id: 'peer-1', publicKey: 'peer-key', name: 'Peer' };
