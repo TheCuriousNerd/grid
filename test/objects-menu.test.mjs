@@ -6275,6 +6275,91 @@ test('movement lock persists and undoes through transient folder metadata', asyn
     assert.equal(rootCommits, 6, 'each undo and redo commits the durable folder once');
 });
 
+test('folder-child lock history survives collapse and new child IDs on re-expansion', async (t) => {
+    for (const nested of [false, true]) {
+        for (const initiallyLocked of [false, true]) {
+            await t.test(`${nested ? 'nested' : 'direct'} child, ${initiallyLocked ? 'unlock' : 'lock'}`, async (t) => {
+                const meta = {
+                    cid: 'file-record', name: 'notes.txt',
+                    ...(initiallyLocked ? { movementLocked: true } : {})
+                };
+                const children = nested
+                    ? [{ cid: 'folder-record', name: 'Nested', isDirectory: true, children: [meta] }]
+                    : [meta];
+                const harness = createHarness(t);
+                const live = new Map();
+                const commits = [];
+                let nextId = 0;
+                const makeDirectory = (id, data) => Object.assign(Object.create(DirectoryEntity.prototype), {
+                    id, type: 'core:directory', grid: harness.grid, data,
+                    position: new THREE.Vector3(), rotation: new THREE.Euler(),
+                    scale: new THREE.Vector3(1, 1, 1), mesh: new THREE.Group(),
+                    children: data.children, childEntities: [], childContainer: new THREE.Group(),
+                    _expandGeneration: 0, _destroyed: false
+                });
+                const entities = harness.modulesById.get('core.entities').api;
+                entities.get = (id) => live.get(id);
+                entities.getAll = () => [...live.values()];
+                entities.spawn = async (type, data) => {
+                    const id = `folder-view-${++nextId}`;
+                    const entity = type === 'core:directory'
+                        ? makeDirectory(id, data)
+                        : makePropertyEditObject(id, data);
+                    live.set(id, entity);
+                    return entity;
+                };
+                entities.remove = (id) => {
+                    live.get(id)?.despawnChildren?.();
+                    live.delete(id);
+                };
+                harness.modulesById.get('core.spaces').api.commitEntityTransform = (id) => {
+                    commits.push({ id, children: structuredClone(live.get(id).children) });
+                };
+                const root = makeDirectory('tracked-folder', { children, owner: 'local-user' });
+                live.set(root.id, root);
+                const expand = async () => {
+                    await root.expand();
+                    let parent = root;
+                    if (nested) {
+                        parent = live.get(root.childEntities[0]);
+                        await parent.expand();
+                    }
+                    return live.get(parent.childEntities[0]);
+                };
+                const child = await expand();
+                const interactions = new WorldInteractions(harness.grid, harness.windowManager);
+                interactions._setEntityMovementLocked(child, !initiallyLocked);
+                meta.volume = 0.25;
+                root.collapse();
+                assert.equal(live.has(child.id), false, 'collapse removes the original transient view');
+
+                await interactions.history.undo();
+                assert.equal(meta.movementLocked === true, initiallyLocked);
+                if (!initiallyLocked) assert.equal(Object.hasOwn(meta, 'movementLocked'), false);
+                assert.equal(commits.length, 2);
+                await interactions.history.redo();
+                assert.equal(meta.movementLocked, !initiallyLocked);
+                assert.equal(commits.length, 3);
+
+                const replacement = await expand();
+                assert.notEqual(replacement.id, child.id);
+                assert.equal(replacement.data.movementLocked, !initiallyLocked);
+                const win = interactions._showProperties(replacement, 20, 30);
+                await interactions.history.undo();
+                assert.equal(replacement.data.movementLocked === true, initiallyLocked);
+                assert.equal(win.content.querySelector('.entity-properties-movement-lock-toggle').checked,
+                    initiallyLocked, 'the inspector for the new child ID follows history');
+                await interactions.history.redo();
+                assert.equal(replacement.data.movementLocked, !initiallyLocked);
+                assert.equal(meta.movementLocked, !initiallyLocked);
+                assert.equal(meta.volume, 0.25, 'undo only changes the edited property');
+                assert.equal(commits.length, 5);
+                assert.ok(commits.every(({ id }) => id === root.id), 'only the tracked root is committed');
+            });
+        }
+    }
+});
+
 test('per-axis rotation round-trips through transient folder metadata', async (t) => {
     const childMeta = { cid: 'child-file', name: 'notes.txt' };
     let rootCommits = 0;
