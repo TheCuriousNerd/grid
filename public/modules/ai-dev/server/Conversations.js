@@ -68,6 +68,9 @@ export class Conversations {
     }
     tool(session, caller, args) {
         if (!args || Object.keys(args).some(k => !['action','threadId','query','archived','after','limit'].includes(k))) throw new Error('Invalid conversation arguments');
+        // A shared world-action budget does not grant a native child access
+        // to the personal root's chats or its continuation-read exception.
+        if (caller.parentThreadId) throw new Error('Personal chat tools are unavailable to native subagents');
         if (args.threadId) args = { ...args, threadId: this.host.adapter?.logicalThreadId?.(args.threadId) || args.threadId };
         const root = this.host._rootThread(caller);
         if (root.delegated || root.delegation || root.archived) throw new Error('Personal chat tools are unavailable to delegated or archived conversations');

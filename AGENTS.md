@@ -1721,7 +1721,7 @@ transactions. Batch authoring caps at 32 primitives with rollback and one undo;
 preflights every modify permission, persists/syncs and records one undo entry.
 Observations expose `movementLocked`; locks preserve component motion and
 interactions and do not implicitly include descendants. Each target counts
-toward the shared edit budget. It requires the core UI batch API and current toolset 5.
+toward the shared edit budget. It requires the core UI batch API and current toolset 6.
 Object Properties tools expose an applicable scalar schema, with validated edits
 through native runtime/persistence/undo. Visibility batches preflight up to 32
 objects. Duplication inspects and requires the complete target plan (descendants
@@ -1730,7 +1730,7 @@ and rolls back partial copies. Missing component definitions are refused.
 Guarded history requires exact top-entry IDs and object/space targets, current
 profile/layer and permissions; opaque native entries are never skipped. Each
 copy/visibility target and each history object/space target counts toward the
-shared edit allowance. These additions require toolset 5 and the updated core.
+shared edit allowance. These additions require toolset 6 and the updated core.
 Native component tools discover live schemas and inspect bounded configuration,
 status and links. Revision-checked edits support every registered built-in or
 external-module component on its declared object/space target kinds; there is
