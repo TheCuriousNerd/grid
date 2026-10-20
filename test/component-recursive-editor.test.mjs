@@ -447,23 +447,23 @@ test('a string property can adopt the object picker without changing its shape',
         (next) => changes.push(next),
         { selfValue: 'self', selfLabel: 'This object', emptyValue: '' }
     );
-    const select = control.querySelectorAll('select')[0];
+    const input = control.querySelector('input');
+    input.dispatch('focus');
     assert.deepEqual(
-        select.querySelectorAll('option').map((option) => option.textContent).slice(0, 2),
+        control.querySelectorAll('.ce-target-picker-option').map((option) => option.textContent).slice(0, 2),
         ['(none)', 'This object'],
         'the self sentinel is a named choice, not a typed id'
     );
-
-    select.value = 'entity-2';
-    select.dispatch('change');
+    const choose = (label) => {
+        input.dispatch('focus');
+        control.querySelectorAll('.ce-target-picker-option')
+            .find((option) => option.textContent.includes(label)).dispatch('click');
+    };
+    choose('Cube');
     assert.equal(changes.at(-1), 'entity-2');
-
-    select.value = '';
-    select.dispatch('change');
+    choose('(none)');
     assert.equal(changes.at(-1), '', 'a string-typed field keeps committing an empty string');
-
-    select.value = 'self';
-    select.dispatch('change');
+    choose('This object');
     assert.equal(changes.at(-1), 'self');
 });
 
@@ -471,12 +471,12 @@ test('a saved self sentinel is not reported as a missing object', (t) => {
     installDOM(t);
     const editor = createEditor();
     const control = editor._buildObjectRefControl('self', () => {}, { selfValue: 'self' });
-    const labels = control.querySelectorAll('option').map((option) => option.textContent);
+    const labels = [control.querySelector('input').value];
     assert.ok(!labels.some((label) => label.includes('missing')), labels.join(' | '));
 
     const orphan = editor._buildObjectRefControl('gone-id', () => {}, { selfValue: 'self' });
     assert.ok(
-        orphan.querySelectorAll('option').some((option) => option.textContent.includes('(missing)')),
+        orphan.querySelector('input').value.includes('(missing)'),
         'a genuinely absent object is still flagged'
     );
 });
@@ -638,9 +638,8 @@ test('canonical and legacy references keep their respective serialized shapes', 
     const legacyChanges = [];
     const legacy = editor._buildSchemaValueControl(
         'entity-2', { type: 'objectRef' }, (next) => legacyChanges.push(next));
-    const select = legacy.querySelector('select');
-    select.value = '';
-    select.dispatch('change');
+    legacy.querySelector('input').dispatch('focus');
+    legacy.querySelectorAll('.ce-target-picker-option')[0].dispatch('click');
     assert.equal(legacyChanges.at(-1), null);
 });
 
@@ -1048,4 +1047,432 @@ test('required module purposes are editable per entry and survive editor reconst
     editor.readOnly = true;
     control = editor._buildModuleListControl(component, 'modules', writes.at(-1));
     assert.ok(control.querySelectorAll('textarea').every((field) => field.disabled));
+});
+
+
+test('target picker filters scene names without committing search text and supports keyboard choice', (t) => {
+    installDOM(t);
+    const editor = createEditor();
+    const changes = [];
+    const control = editor._buildObjectRefControl(null, (next) => changes.push(next));
+    const input = control.querySelector('input');
+    assert.equal(input.getAttribute('role'), 'combobox');
+    input.dispatch('focus');
+    assert.equal(input.getAttribute('aria-expanded'), 'true');
+    input.value = 'cuB';
+    input.dispatch('input');
+    assert.deepEqual(changes, []);
+    const options = control.querySelectorAll('.ce-target-picker-option');
+    assert.equal(options.length, 1);
+    assert.match(options[0].textContent, /Cube/);
+    input.dispatch('keydown', { key: 'ArrowDown' });
+    input.dispatch('keydown', { key: 'Enter' });
+    assert.deepEqual(changes, ['entity-2']);
+    assert.match(input.value, /Cube/);
+    input.value = 'no match';
+    input.dispatch('input');
+    assert.equal(control.querySelectorAll('.ce-target-picker-option').length, 0);
+    input.dispatch('keydown', { key: 'Escape' });
+    assert.deepEqual(changes, ['entity-2']);
+    assert.match(input.value, /Cube/);
+    assert.equal(input.getAttribute('aria-expanded'), 'false');
+});
+
+test('component reference searches selected object components and preserves missing saved IDs', (t) => {
+    installDOM(t);
+    const editor = createEditor();
+    const changes = [];
+    const control = editor._buildComponentRefControl(
+        { componentId: 'unavailable-component' }, (next) => changes.push(next));
+    const inputs = control.querySelectorAll('input');
+    assert.match(inputs[1].value, /unavailable-component.*missing/);
+    inputs[0].dispatch('focus');
+    inputs[0].value = 'Cube';
+    inputs[0].dispatch('input');
+    inputs[0].dispatch('keydown', { key: 'Enter' });
+    assert.deepEqual(changes, []);
+    inputs[1].dispatch('focus');
+    inputs[1].value = 'Probe';
+    inputs[1].dispatch('input');
+    inputs[1].dispatch('keydown', { key: 'Enter' });
+    assert.deepEqual(changes, [{ objectId: 'entity-2', componentId: 'component-2' }]);
+});
+
+test('read-only reference pickers cannot open or commit a target', (t) => {
+    installDOM(t);
+    const editor = createEditor({ readOnly: true });
+    const changes = [];
+    const control = editor._buildComponentRefControl(null, (next) => changes.push(next));
+    for (const input of control.querySelectorAll('input')) {
+        assert.equal(input.disabled, true);
+        input.dispatch('focus');
+        input.dispatch('keydown', { key: 'Enter' });
+        assert.equal(input.getAttribute('aria-expanded'), 'false');
+    }
+    assert.deepEqual(changes, []);
+});
+
+test('cross-object actions browse compatible components and keep incomplete choices in drafts', (t) => {
+    installDOM(t);
+    const editor = createEditor();
+    editor.render = () => {};
+    editor.apiOverride = {
+        listDefinitions: () => [
+            { type: 'audio-source', displayName: 'Audio Source' },
+            { type: 'light', displayName: 'Light' }
+        ],
+        getComponents: ({ id }) => id === 'entity-2' ? [
+            { id: 'cube-audio', type: 'audio-source' }, { id: 'cube-light', type: 'light' }
+        ] : []
+    };
+    const owner = { id: 'owner' };
+    let actions = [{ id: 'action', type: 'play-audio', target: {
+        kind: 'component', objectId: 'self', componentId: 'old-audio'
+    } }];
+    const update = (next) => { actions = next; };
+    const build = () => editor._buildActionsControl(owner, 'actions', actions, [], update);
+    let control = build();
+    const scope = control.querySelector('.ce-action-grid').querySelector('select');
+    scope.value = 'object';
+    scope.dispatch('change');
+    assert.equal(actions[0].target.objectId, 'self', 'empty targets never reach persistence');
+    control = build();
+    let input = control.querySelector('input');
+    input.dispatch('focus');
+    input.value = 'Cube';
+    input.dispatch('input');
+    input.dispatch('keydown', { key: 'Enter' });
+    assert.equal(actions[0].target.objectId, 'self', 'object selection waits for a component');
+    control = build();
+    input = control.querySelector('.ce-component-target').querySelector('input');
+    input.dispatch('focus');
+    const labels = control.querySelector('.ce-component-target')
+        .querySelectorAll('.ce-target-picker-option').map((option) => option.textContent);
+    assert.ok(labels.some((label) => label.includes('Audio Source')));
+    assert.ok(!labels.some((label) => label.includes('Light')));
+    input.value = 'audio';
+    input.dispatch('input');
+    input.dispatch('keydown', { key: 'Enter' });
+    assert.deepEqual(actions[0].target, {
+        kind: 'component', objectId: 'entity-2', componentId: 'cube-audio'
+    });
+    control = build();
+    input = control.querySelector('input');
+    input.value = 'unfinished search';
+    input.dispatch('input');
+    input.dispatch('keydown', { key: 'Enter' });
+    assert.equal(actions[0].target.objectId, 'entity-2', 'arbitrary search is not an ID commit');
+    input.dispatch('keydown', { key: 'Escape' });
+    assert.match(input.value, /Cube/);
+});
+
+async function targetDefinitions() {
+    const modules = await Promise.all([
+        import('../src/modules/core/components/builtins/ParentAttachmentComponent.js'),
+        import('../src/modules/core/components/builtins/PortalSpawnComponent.js'),
+        import('../src/modules/core/physics/index.js'),
+        import('../src/modules/core/navigation/NavigationComponents.js'),
+        import('../src/modules/core/components/builtins/TriggerComponent.js'),
+        import('../src/modules/core/components/builtins/TimerSequenceComponent.js'),
+        import('../src/modules/core/components/builtins/StateMachineComponent.js'),
+        import('../src/modules/core/components/builtins/ModelAnimationComponent.js'),
+        import('../src/modules/core/components/builtins/TransformAnimatorComponent.js'),
+        import('../src/modules/core/components/builtins/TimelineComponent.js')
+    ]);
+    return modules.flatMap((module) => Object.entries(module)
+        .filter(([name]) => /^create.*ComponentDefinition$/.test(name))
+        .map(([, factory]) => factory()));
+}
+
+function actualTargetEditor(definitions, { readOnly = false, targetKind = 'object' } = {}) {
+    const records = [
+        { id: 'body-target', type: 'rigid-body' },
+        { id: 'sensor-target', type: 'ai-perception' },
+        { id: 'audio-target', type: 'audio-source' },
+        { id: 'model-target', type: 'model-animation' },
+        { id: 'camera-target', type: 'camera' },
+        { id: 'alternate-camera', type: 'camera' }
+    ];
+    const spaceRecords = [{ id: 'mesh-target', type: 'navigation-mesh' }];
+    const entities = [{ id: 'entity-2', type: 'core:cube', data: { name: 'Named target' } }];
+    const api = {
+        listDefinitions: () => [...definitions, { type: 'rigid-body', displayName: 'Rigid Body' },
+            { type: 'audio-source', displayName: 'Audio Source' }, { type: 'camera', displayName: 'Camera' }],
+        getComponents: (target) => target?.kind === 'space' ? spaceRecords : target?.id === 'entity-2' ? records : []
+    };
+    const modules = new Map([
+        ['core.entities', { api: { getAll: () => entities } }],
+        ['core.spaces', { api: { getActiveLayer: () => 0, getActiveEntityIds: () => new Set(['entity-2']) } }],
+        ['core.components', { api }]
+    ]);
+    const editor = new ComponentEditor({ modules: { get: (id) => modules.get(id), emit() {} } }, {
+        target: { kind: targetKind, id: targetKind === 'space' ? '0' : 'entity-1' }, api, readOnly
+    });
+    editor.render = () => {};
+    return editor;
+}
+
+function chooseTarget(control, inputIndex, query) {
+    const input = control.querySelectorAll('input')[inputIndex];
+    input.dispatch('focus');
+    input.value = query;
+    input.dispatch('input');
+    input.dispatch('keydown', { key: 'Enter' });
+}
+
+test('actual parent, portal, physics and navigation fields render searchable pickers and store valid references', async (t) => {
+    installDOM(t);
+    const definitions = await targetDefinitions();
+    const editor = actualTargetEditor(definitions);
+    const cases = [
+        ['parent-attachment', 'parentObjectId', 'Named target', 'entity-2'],
+        ['portal-spawn', 'targetObjectId', 'Named target', 'entity-2'],
+        ['physics-joint', 'bodyA', 'Rigid Body', { objectId: 'entity-2', componentId: 'body-target' }],
+        ['physics-joint', 'bodyB', 'Rigid Body', { objectId: 'entity-2', componentId: 'body-target' }],
+        ['navigation-agent', 'targetObject', 'Named target', 'entity-2'],
+        ['navigation-agent', 'navigationMesh', 'Navigation Mesh', { componentId: 'mesh-target' }],
+        ['navigation-obstacle', 'navigationMesh', 'Navigation Mesh', { componentId: 'mesh-target' }],
+        ['behavior-tree', 'perceptionSensor', 'AI Perception', { objectId: 'entity-2', componentId: 'sensor-target' }]
+    ];
+    for (const [type, key, query, expected] of cases) {
+        const definition = definitions.find((entry) => entry.type === type);
+        assert.ok(definition, type);
+        const component = { id: `owner-${type}`, type, properties: structuredClone(definition.defaultProperties) };
+        let written;
+        editor._setProperty = (_component, _key, next) => { written = next; };
+        const control = editor._buildField(component, definition, key, definition.propertySchema[key], [component]);
+        const inputs = control.querySelectorAll('input');
+        const comboboxes = inputs.filter((input) => input.getAttribute('role') === 'combobox');
+        assert.equal(comboboxes.length, typeof expected === 'string' ? 1 : 2, `${type}.${key}`);
+        const picker = control.querySelector('.ce-ref-control');
+        chooseTarget(picker, 0, key === 'navigationMesh' ? 'This space' : 'Named target');
+        if (typeof expected !== 'string') chooseTarget(picker, 1, query);
+        assert.deepEqual(written, expected, `${type}.${key} stores its existing serialized shape`);
+        assert.ok(!JSON.stringify(written).includes('object:entity-2'), 'picker keys never persist');
+    }
+});
+
+test('typed component IDs cannot bypass actual physics and navigation type filters', async (t) => {
+    installDOM(t);
+    const definitions = await targetDefinitions();
+    const editor = actualTargetEditor(definitions);
+    const cases = [
+        ['physics-joint', 'bodyA', 'audio-target', 'Named target', 'body-target', { objectId: 'entity-2', componentId: 'body-target' }],
+        ['physics-joint', 'bodyB', 'audio-target', 'Named target', 'body-target', { objectId: 'entity-2', componentId: 'body-target' }],
+        ['navigation-agent', 'navigationMesh', 'body-target', 'This space', 'mesh-target', { componentId: 'mesh-target' }],
+        ['navigation-obstacle', 'navigationMesh', 'body-target', 'This space', 'mesh-target', { componentId: 'mesh-target' }],
+        ['behavior-tree', 'perceptionSensor', 'body-target', 'Named target', 'sensor-target', { objectId: 'entity-2', componentId: 'sensor-target' }]
+    ];
+    for (const [type, key, incompatibleId, host, compatibleId, expected] of cases) {
+        const definition = definitions.find((entry) => entry.type === type);
+        const component = { id: `owner-${type}`, type, properties: structuredClone(definition.defaultProperties) };
+        const writes = [];
+        editor._setProperty = (_component, _key, next) => writes.push(next);
+        const control = editor._buildField(component, definition, key, definition.propertySchema[key], [component]);
+        chooseTarget(control, 0, 'Named target');
+        const input = control.querySelectorAll('input')[1];
+        const componentPicker = control.querySelectorAll('.ce-target-picker')[1];
+        input.dispatch('focus');
+        input.value = incompatibleId;
+        input.dispatch('input');
+        assert.equal(componentPicker.querySelectorAll('.ce-target-picker-option').length, 0, `${type}.${key} must not offer the incompatible ID`);
+        input.dispatch('keydown', { key: 'ArrowDown' });
+        input.dispatch('keydown', { key: 'Enter' });
+        assert.deepEqual(writes, [], `${type}.${key} must not persist the incompatible ID`);
+        chooseTarget(control, 0, host);
+        chooseTarget(control, 1, compatibleId);
+        assert.deepEqual(writes, [expected], `${type}.${key} still accepts a pasted compatible ID`);
+    }
+});
+
+test('custom component IDs remain supported for unavailable hosts and are rechecked at selection', async (t) => {
+    installDOM(t);
+    const editor = actualTargetEditor(await targetDefinitions());
+    const writes = [];
+    let control = editor._buildComponentRefControl(
+        { objectId: 'unavailable-object', componentId: 'saved-body' }, (next) => writes.push(next),
+        { componentTypes: ['rigid-body'] });
+    let input = control.querySelectorAll('input')[1];
+    assert.match(input.value, /saved-body.*missing/);
+    input.dispatch('focus');
+    input.value = 'unavailable-body';
+    input.dispatch('input');
+    assert.match(control.querySelectorAll('.ce-target-picker')[1].querySelector('.ce-target-picker-option').textContent, /Use ID: unavailable-body/);
+    input.dispatch('keydown', { key: 'ArrowDown' });
+    input.dispatch('keydown', { key: 'Enter' });
+    assert.deepEqual(writes, [{ objectId: 'unavailable-object', componentId: 'unavailable-body' }]);
+
+    writes.length = 0;
+    control = editor._buildComponentRefControl(null, (next) => writes.push(next), { componentTypes: ['rigid-body'] });
+    chooseTarget(control, 0, 'Named target');
+    input = control.querySelectorAll('input')[1];
+    input.dispatch('focus');
+    input.value = 'newly-available-audio';
+    input.dispatch('input');
+    assert.match(control.querySelectorAll('.ce-target-picker')[1].querySelector('.ce-target-picker-option').textContent, /Use ID/);
+    editor._api().getComponents({ kind: 'object', id: 'entity-2' })
+        .push({ id: 'newly-available-audio', type: 'audio-source' });
+    input.dispatch('keydown', { key: 'ArrowDown' });
+    input.dispatch('keydown', { key: 'Enter' });
+    assert.deepEqual(writes, [], 'a newly known incompatible component cannot commit through a stale custom option');
+});
+
+test('cross-object audio action IDs cannot bypass compatibility filtering', async (t) => {
+    installDOM(t);
+    const editor = actualTargetEditor(await targetDefinitions());
+    const actions = [{ id: 'audio-action', type: 'play-audio', target: {
+        kind: 'component', objectId: 'entity-2', componentId: 'audio-target'
+    } }];
+    const writes = [];
+    const control = editor._buildActionsControl({ id: 'owner' }, 'actions', actions, [], (next) => writes.push(next));
+    const componentPicker = control.querySelector('.ce-component-target');
+    const input = componentPicker.querySelector('input');
+    input.dispatch('focus');
+    input.value = 'model-target';
+    input.dispatch('input');
+    assert.equal(componentPicker.querySelectorAll('.ce-target-picker-option').length, 0);
+    input.dispatch('keydown', { key: 'ArrowDown' });
+    input.dispatch('keydown', { key: 'Enter' });
+    assert.deepEqual(writes, []);
+    assert.equal(actions[0].target.componentId, 'audio-target');
+    input.value = 'unavailable-audio';
+    input.dispatch('input');
+    input.dispatch('keydown', { key: 'ArrowDown' });
+    input.dispatch('keydown', { key: 'Enter' });
+    assert.equal(writes.at(-1)[0].target.componentId, 'unavailable-audio', 'unknown external IDs remain usable');
+});
+
+test('actual Navigation Mesh source list and Look At behavior use the shared object picker', async (t) => {
+    installDOM(t);
+    const definitions = await targetDefinitions();
+    const { STARTER_BEHAVIORS } = await import('../src/modules/core/components/builtins/StarterBehaviors.js');
+    const { createBehaviorComponentDefinition } = await import('../src/modules/core/components/builtins/BehaviorComponent.js');
+    const editor = actualTargetEditor(definitions, { targetKind: 'space' });
+    const mesh = definitions.find((entry) => entry.type === 'navigation-mesh');
+    const component = { id: 'mesh', type: mesh.type, properties: { ...mesh.defaultProperties, sourceObjects: [] } };
+    let written;
+    editor._setProperty = (_component, _key, next) => { written = next; };
+    const control = editor._buildField(component, mesh, 'sourceObjects', mesh.propertySchema.sourceObjects, [component]);
+    chooseTarget(control, 0, 'Named target');
+    assert.deepEqual(written, ['entity-2']);
+
+    const behavior = STARTER_BEHAVIORS.find((entry) => entry.type === 'look-at');
+    const behaviorDefinition = createBehaviorComponentDefinition();
+    editor.apiOverride.listBehaviors = () => [behavior];
+    const look = { id: 'look', type: 'behavior', properties: {
+        ...behaviorDefinition.defaultProperties, behaviorType: 'look-at',
+        properties: { ...behavior.defaultProperties, target: 'object' }
+    } };
+    const fields = editor._buildField(look, behaviorDefinition, 'properties',
+        behaviorDefinition.propertySchema.properties, [look]);
+    chooseTarget(fields.querySelector('.ce-ref-control'), 0, 'Named target');
+    assert.equal(written.objectId, 'entity-2');
+});
+
+test('canonical component reference selection updates scope and clears stale host metadata', async (t) => {
+    installDOM(t);
+    const editor = actualTargetEditor(await targetDefinitions());
+    let written;
+    const control = editor._buildSchemaValueControl({ kind: 'component', scope: 'self',
+        componentId: 'missing', state: 'missing', extension: 7 },
+    { type: 'reference', targetKind: 'component' }, (next) => { written = next; });
+    chooseTarget(control, 0, 'This space');
+    chooseTarget(control, 1, 'Navigation Mesh');
+    assert.equal(written.scope, 'space');
+    assert.equal(written.spaceId, '0');
+    assert.equal(written.componentId, 'mesh-target');
+    assert.equal(written.objectId, undefined);
+    assert.equal(written.extension, 7);
+});
+
+test('every actual action-list component and State Machine action slot exposes searchable target fields', async (t) => {
+    installDOM(t);
+    const definitions = await targetDefinitions();
+    const editor = actualTargetEditor(definitions);
+    const action = { id: 'cue', type: 'toggle-component',
+        target: { kind: 'component', objectId: 'entity-2', componentId: 'audio-target' } };
+    for (const definition of definitions) {
+        for (const [key, schema] of Object.entries(definition.propertySchema || {})) {
+            if (schema.type !== 'actions') continue;
+            const component = { id: `owner-${definition.type}`, type: definition.type,
+                properties: { ...definition.defaultProperties, [key]: [action] } };
+            const control = editor._buildField(component, definition, key, schema, [component]);
+            assert.equal(control.querySelectorAll('.ce-target-picker').length, 2, `${definition.type}.${key}`);
+        }
+    }
+    const state = definitions.find((definition) => definition.type === 'state-machine');
+    const component = { id: 'owner-state', type: state.type, properties: {
+        ...state.defaultProperties, states: [{ name: 'idle', onEnter: [action], onExit: [action] }],
+        transitions: [{ id: 'transition', from: 'idle', to: 'idle', event: 'go', actions: [action] }]
+    } };
+    const fields = editor._buildField(component, state, 'states', state.propertySchema.states, [component]);
+    assert.equal(fields.querySelectorAll('.ce-component-target').length, 3);
+    assert.equal(fields.querySelectorAll('.ce-target-picker').length, 6);
+});
+
+test('Visual Graph component arguments are searchable and remain restricted to their runtime host', async (t) => {
+    installDOM(t);
+    const { VisualGraphSession } = await import('../src/modules/core/components/VisualGraphEditorWindow.js');
+    const editor = actualTargetEditor(await targetDefinitions());
+    const graph = new VisualGraphSession({ grid: editor.grid }, { targetKind: 'object', targetId: 'entity-2', componentId: 'graph' });
+    let written;
+    const control = graph._componentPicker('audio-target', (next) => { written = next; });
+    assert.equal(control.querySelector('input').getAttribute('role'), 'combobox');
+    chooseTarget(control, 0, 'camera-target');
+    assert.equal(written, 'camera-target');
+    control.querySelector('input').dispatch('focus');
+    const labels = control.querySelectorAll('.ce-target-picker-option').map((option) => option.textContent);
+    assert.ok(!labels.some((label) => label.includes('Navigation Mesh')), 'space components are not sibling graph targets');
+    const bound = graph._valueEditor({ from: 'variables', path: 'picked.id' }, 'component-id', () => {});
+    assert.equal(bound.querySelector('.ce-target-picker'), null, 'dynamic bindings remain dynamic');
+    const { visualGraphOperation } = await import('../src/modules/core/components/VisualGraphModel.js');
+    assert.equal(visualGraphOperation('queries.object').args[0].kind, 'object-id');
+    assert.equal(visualGraphOperation('queries.objectByLabel').args[0].kind, 'object-label');
+    const object = graph._valueEditor(null, 'object-id', (next) => { written = next; });
+    chooseTarget(object, 0, 'Named target');
+    assert.equal(written, 'entity-2');
+    editor.grid.modules.get('core.entities').api.getAll()[0].data.displayLabel = 'Explicit label';
+    const label = graph._valueEditor('', 'object-label', (next) => { written = next; });
+    chooseTarget(label, 0, 'Explicit label');
+    assert.equal(written, 'Explicit label', 'label queries preserve the label contract rather than writing an ID');
+});
+
+test('actual Timeline fields expose camera, media, clip-binding and action targets without altering cue data', async (t) => {
+    installDOM(t);
+    const definitions = await targetDefinitions();
+    const editor = actualTargetEditor(definitions);
+    const definition = definitions.find((entry) => entry.type === 'timeline');
+    const action = { id: 'cue', type: 'toggle-component',
+        target: { kind: 'component', objectId: 'entity-2', componentId: 'audio-target' } };
+    const timeline = { id: 'timeline', version: 1, duration: 3, extension: 'keep', tracks: [
+        { id: 'camera', kind: 'camera', cameraId: 'camera-target', duration: 1 },
+        { id: 'audio', kind: 'audio', target: { kind: 'component', objectId: 'entity-2', componentId: 'audio-target' }, payload: { kept: true } },
+        { id: 'model', kind: 'model-animation', target: { kind: 'component', objectId: 'entity-2', componentId: 'model-target' } },
+        { id: 'action', kind: 'action', actions: [action] }
+    ] };
+    const library = { version: 1, clips: [{ id: 'clip', tracks: [
+        { id: 'object-track', binding: { target: { kind: 'object', scope: 'space', objectId: 'entity-2' } } },
+        { id: 'component-track', binding: { target: { kind: 'component', scope: 'space', objectId: 'entity-2', componentId: 'audio-target' } } }
+    ], events: [{ name: 'finish', actions: [action] }] }], timelines: [timeline] };
+    const component = { id: 'owner-timeline', type: definition.type,
+        properties: { ...definition.defaultProperties, timelineAsset: timeline, sourceAssets: library } };
+    let written;
+    editor._setProperty = (_owner, key, value) => { written = { key, value }; };
+    const fields = editor._buildField(component, definition, 'timelineAsset', definition.propertySchema.timelineAsset, [component]);
+    assert.equal(fields.querySelectorAll('.ce-target-picker').length, 8);
+    const camera = fields.querySelector('.ce-ref-control');
+    chooseTarget(camera, 0, 'Named target');
+    // Select the current component explicitly after switching host; camera id remains a scalar.
+    chooseTarget(camera, 1, 'alternate-camera');
+    assert.equal(written.value.tracks[0].cameraId, 'alternate-camera');
+    assert.equal(written.value.extension, 'keep');
+    assert.deepEqual(written.value.tracks.slice(1), timeline.tracks.slice(1));
+    const sourceFields = editor._buildField(component, definition, 'sourceAssets', definition.propertySchema.sourceAssets, [component]);
+    assert.equal(sourceFields.querySelectorAll('.ce-target-picker').length, 13);
+    const object = sourceFields.querySelector('.ce-ref-control');
+    chooseTarget(object, 0, 'This object');
+    assert.equal(written.key, 'sourceAssets');
+    assert.equal(written.value.clips[0].tracks[0].binding.target.objectId, 'self');
+    assert.deepEqual(written.value.timelines, library.timelines, 'unrelated timeline data survives target edits');
+    assert.equal(component.properties.sourceAssets.clips[0].tracks[0].binding.target.objectId, 'entity-2', 'input values are never mutated');
 });
