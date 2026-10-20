@@ -4185,9 +4185,44 @@ export class WorldInteractions {
     // The properties pane writes straight onto entity.data. History records the
     // keys an edit touched, so undo can put them back the same way the pane
     // wrote them: live value, folder-child metadata, runtime hook, commit.
+    _captureFolderChildReference(entity) {
+        const entities = this.grid.modules.get('core.entities');
+        const path = [];
+        const seen = new Set();
+        let current = entity;
+        while (current.data?.parentDir) {
+            if (seen.has(current.id)) return null;
+            seen.add(current.id);
+            const parent = entities?.api?.get?.(current.data.parentDir);
+            if (!parent?.children?.some?.((child) => child.cid === current.data.childId)) return null;
+            path.unshift(current.data.childId);
+            current = parent;
+        }
+        return path.length ? { rootId: current.id, path } : null;
+    }
+
+    _resolveFolderChildReference(reference) {
+        if (!reference) return null;
+        const entities = this.grid.modules.get('core.entities');
+        const root = entities?.api?.get?.(reference.rootId);
+        let children = root?.children;
+        let entity = root;
+        let meta;
+        for (const cid of reference.path) {
+            meta = children?.find?.((child) => child.cid === cid);
+            if (!meta) return null;
+            const parentId = entity?.id;
+            entity = entity?.childEntities?.map((id) => entities.api.get(id)).find((child) =>
+                child?.data?.parentDir === parentId && child.data.childId === cid);
+            children = meta.children;
+        }
+        return { root, meta, entity };
+    }
+
     _captureAuthoredProperties(entities, keys) {
         return entities.map((entity) => ({
             id: entity.id,
+            folderChild: this._captureFolderChildReference(entity),
             values: keys.map((key) => ({
                 key,
                 hasValue: Object.prototype.hasOwnProperty.call(entity.data || {}, key),
@@ -4198,17 +4233,39 @@ export class WorldInteractions {
 
     _applyAuthoredProperties(snapshots) {
         const entities = this.grid.modules.get('core.entities');
+        const refreshIds = new Set(snapshots.map(({ id }) => id));
         this._applyingSharedToggle = (this._applyingSharedToggle || 0) + 1;
         try {
             for (const snapshot of snapshots) {
-                const entity = entities?.api?.get?.(snapshot.id);
-                if (entity) this._writeAuthoredProperties(entity, snapshot.values);
+                let entity = entities?.api?.get?.(snapshot.id);
+                if (!entity) {
+                    // Collapse destroys transient IDs, including nested folders.
+                    // Resolve the durable CID path from the tracked root, then
+                    // update its current view if the folder has reopened.
+                    const target = this._resolveFolderChildReference(snapshot.folderChild);
+                    if (!target) continue;
+                    entity = target.entity;
+                    if (!entity) {
+                        for (const { key, hasValue, value } of snapshot.values) {
+                            if (hasValue) target.meta[key] = cloneAuthoredValue(value);
+                            else delete target.meta[key];
+                        }
+                        if (snapshot.values.some(({ key }) => PRESENTATION_MOTION_KEYS.has(key))) {
+                            target.meta[PRESENTATION_EPOCH_FIELD] = this._presentationEpochNow();
+                        }
+                        target.root._commitRoot?.();
+                        refreshIds.add(target.root.id);
+                        continue;
+                    }
+                }
+                this._writeAuthoredProperties(entity, snapshot.values);
+                refreshIds.add(entity.id);
             }
         } finally {
             this._applyingSharedToggle--;
         }
         this._refreshAuthoredPropertyInspectors(
-            snapshots.map(({ id }) => id),
+            [...refreshIds],
             {
                 allTabs: snapshots.some(({ values }) =>
                     values.some(({ key }) => key === 'visible'))
@@ -5036,6 +5093,7 @@ export class WorldInteractions {
 
         const next = locked === true;
         if ((entity.data.movementLocked === true) === next) return true;
+        const before = this._captureAuthoredProperties([entity], ['movementLocked']);
         entity.data.movementLocked = next;
 
         // Expanded-folder children are transient views. Mirror the lock into
@@ -5055,11 +5113,13 @@ export class WorldInteractions {
                 entity,
                 reason: 'movement-lock'
             });
+            this._pushAuthoredPropertyUndo(next ? 'lock movement' : 'unlock movement', before);
             if (refresh) this._refreshPropertiesWindows(entity.id);
             return true;
         }
 
         this.grid.modules.get('core.spaces')?.api?.commitEntityTransform?.(entity.id);
+        this._pushAuthoredPropertyUndo(next ? 'lock movement' : 'unlock movement', before);
         if (refresh) this._refreshPropertiesWindows(entity.id);
         return true;
     }
