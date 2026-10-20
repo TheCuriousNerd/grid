@@ -9154,7 +9154,7 @@ test('missing-file removal is active-only, permission-aware, committed, and undo
     assert.equal(entities.has(inactive.id), true);
 });
 
-test('generic interaction dispatches only an existing interaction on an active entity', () => {
+test('generic interaction dispatches only an existing interaction on an active entity', async () => {
     const entity = makeWorldActionEntity('interactive-target');
     const activeIds = new Set([entity.id]);
     const calls = [];
@@ -9174,8 +9174,8 @@ test('generic interaction dispatches only an existing interaction on an active e
         modules: { get: (id) => modules.get(id) || null }
     });
 
-    assert.equal(interactions.interactEntity(entity.id, 'external-module'), true);
-    assert.deepEqual(calls, [[entity.id, 'interact', { source: 'external-module' }]]);
+    assert.equal(await interactions.interactEntity(entity.id, 'external-module'), true);
+    assert.deepEqual(calls, [[entity.id, 'interact', { source: 'external-module' }, { waitForCompletion: true }]]);
 
     activeIds.clear();
     assert.equal(interactions.interactEntity(entity.id, 'external-module'), false);
@@ -9970,4 +9970,30 @@ test('successful async mutation commits once before history can undo it', async 
     await h.ui.history.undo(); assert.equal(a.data.opacity, undefined);
     await h.ui.history.redo(); assert.equal(a.data.opacity, .8);
     await h.ui.history.redo(); assert.equal(a.data.opacity, .4);
+});
+
+for (const fails of [false, true]) test(`interaction tool holds history lease until asynchronous completion (fails=${fails})`, async () => {
+    const { default: aiDev } = await import('../public/modules/ai-dev/index.js');
+    const h = objectToolsHarness(); h.make('a');
+    let finish;
+    h.modules.set('core.components', { api: { getInteraction: () => ({ label: 'Interact' }),
+        dispatchObjectEvent: () => new Promise((resolve, reject) => { finish = () => {
+            h.ui.setEntityPresentation('a', { opacity: .4 });
+            if (fails) { h.ui.setEntityPresentation('a', { opacity: 1 }); reject(Error('action rolled back')); }
+            else resolve(true);
+        }; }) } });
+    h.modules.set('core.ui', { api: { runWorldMutation: work => h.ui.history.runMutation(work),
+        interactEntity: (...args) => h.ui.interactEntity(...args), inspectActiveWorld: () => ({ entities: [{ id: 'a', canModify: true }] }) } });
+    const instance = Object.assign({}, aiDev, { grid: h.grid, sessionOwnerKey: 'me' });
+    const pending = instance._executeSpaceTool('grid_interact_entity', { entityId: 'a' });
+    const outcome = pending.then(() => 'ok', () => 'failed');
+    await new Promise(resolve => setImmediate(resolve));
+    try {
+        assert.equal(h.ui.history.mutating, true);
+        assert.equal(await h.ui.history.undo(), false);
+        await assert.rejects(h.ui.history.runMutation(() => {}), /progress/);
+    } finally { finish(); await outcome; }
+    assert.equal(await outcome, fails ? 'failed' : 'ok');
+    assert.equal(h.ui.history.mutating, false);
+    assert.equal(h.live.get('a').data.opacity, fails ? 1 : .4);
 });

@@ -6147,3 +6147,60 @@ test('model asset leases isolate materials and retain shared geometry until fina
     second.release();
     assert.equal(sharedDisposals, 1);
 });
+
+test('awaited component dispatch waits for all handlers including failure cleanup', async () => {
+    const registry = new ComponentRegistry();
+    registry.register(createInteractionComponentDefinition());
+    const finishes = [];
+    registry.register({ type: 'async-interaction-probe', version: 1, displayName: 'Probe', targets: ['object'],
+        allowMultiple: true, defaultProperties: {}, propertySchema: {},
+        createRuntime() { return { handleEvent() { return new Promise((resolve, reject) => finishes.push({ resolve, reject })); } }; } });
+    const h = createRuntimeHarness(registry);
+    const object = { id: 'awaited', data: { components: [
+        registry.create('interaction', {}, { id: 'interaction', targetKind: 'object' }),
+        ...['one', 'two'].map(id => registry.create('async-interaction-probe', {}, { id, targetKind: 'object' }))
+    ] } };
+    h.entities.set(object.id, object); h.runtime.attachObject(object); await waitForAsyncWork();
+    let settled = false;
+    const result = Promise.resolve(h.runtime.dispatchObjectEvent(object.id, 'interact', {}, { waitForCompletion: true }));
+    const outcome = result.then(() => { settled = true; return 'ok'; }, () => { settled = true; return 'failed'; });
+    try {
+        await Promise.resolve(); assert.equal(settled, false);
+        finishes[0].reject(Error('first failed'));
+        await waitForAsyncWork(); assert.equal(settled, false, 'another handler is still completing');
+    } finally { finishes.forEach(entry => entry.resolve()); await outcome; h.runtime.destroy(); }
+    assert.equal(await outcome, 'failed');
+});
+
+test('awaited interaction includes nested trigger messages and refuses unacknowledged scheduled events before mutation', async () => {
+    const registry = new ComponentRegistry();
+    registry.register(createTriggerComponentDefinition());
+    let finish, calls = 0;
+    registry.register({ type: 'message-completion-probe', version: 1, displayName: 'Probe', targets: ['object'],
+        defaultProperties: {}, propertySchema: {}, createRuntime() { return { handleEvent(name) {
+            calls++;
+            if (name === 'message') return new Promise(resolve => { finish = resolve; });
+        } }; } });
+    const h = createRuntimeHarness(registry);
+    const object = { id: 'nested-await', data: { components: [
+        registry.create('trigger', { event: 'interact', actions: [{ type: 'emit-message',
+            target: { kind: 'object', objectId: 'self' }, message: 'nested' }] }, { id: 'trigger', targetKind: 'object' }),
+        registry.create('message-completion-probe', {}, { id: 'probe', targetKind: 'object' })
+    ] } };
+    h.entities.set(object.id, object); h.runtime.attachObject(object); await waitForAsyncWork();
+    let settled = false;
+    const pending = h.runtime.dispatchObjectEvent(object.id, 'interact', {}, { waitForCompletion: true });
+    pending.then(() => { settled = true; });
+    await waitForAsyncWork();
+    assert.equal(settled, false); assert.equal(typeof finish, 'function');
+    finish(); assert.equal(await pending, true);
+    assert.equal(h.runtime.activeMessages.size, 0);
+    const record = h.runtime.componentIndex.get('probe');
+    record.scheduledEvents = true;
+    record.scheduleHandle = { queueEvent() { throw Error('must not enqueue'); }, dispose() {} };
+    const before = calls;
+    assert.throws(() => h.runtime.dispatchObjectEvent(object.id, 'interact', {}, { waitForCompletion: true }), /without completion tracking/);
+    assert.equal(calls, before);
+    assert.equal(h.runtime.activeMessages.size, 0);
+    h.runtime.destroy();
+});

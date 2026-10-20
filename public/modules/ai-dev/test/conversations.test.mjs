@@ -626,3 +626,35 @@ test('failed archive restore preserves archive and recovery flag; successful res
     f.host.conversations.archive(f.session, thread.id, false);
     assert.equal(thread.providerResumePending, false, 'idempotent restore does not re-arm an active chat');
 });
+
+test('restored archive keeps its recovery gate across restart until an explicit send durably clears it', async t => {
+    const f = await fixture(t), original = f.make('restore-restart');
+    f.host.conversations.archive(f.session, original.id, true);
+    f.host.conversations.archive(f.session, original.id, false);
+    const restored = new AgentHost({ dataDir: f.dir, enabled: true, adapterName: 'mock' });
+    t.after(() => restored.close());
+    const session = { ...f.session, id: 'restarted', threads: new Set() };
+    restored.sessions.set(session.id, session);
+    const getAdapter = restored._getAdapter.bind(restored);
+    let adapterRequests = 0;
+    restored._getAdapter = async () => { adapterRequests++; throw Error('provider offline'); };
+    await restored._restoreSessionThreads(session, f.socket);
+    assert.equal(adapterRequests, 0);
+    const thread = restored.threads.get(original.id);
+    assert.ok(thread);
+    assert.equal(thread.archived, false);
+    assert.equal(thread.providerResumePending, true);
+    assert.deepEqual(thread.chatHistory, original.chatHistory);
+    restored._getAdapter = getAdapter;
+    const adapter = await getAdapter();
+    adapter.resumeThread = async () => { throw Error('no rollout found for thread id'); };
+    const persist = restored._persistThreadStateNow;
+    restored._persistThreadStateNow = () => { throw Error('disk full'); };
+    await assert.rejects(restored._startTurn(session, { threadId: thread.id, prompt: 'Continue' }, f.socket), /disk full/);
+    assert.equal(thread.providerResumePending, true);
+    restored._persistThreadStateNow = persist;
+    adapter.resumeThread = Object.getPrototypeOf(adapter).resumeThread.bind(adapter);
+    await restored._startTurn(session, { threadId: thread.id, prompt: 'Retry' }, f.socket);
+    const disk = JSON.parse(await fs.readFile(restored.threadStateFile, 'utf8'));
+    assert.equal(disk.profiles[0].threads[0].providerResumePending, false);
+});

@@ -1565,7 +1565,7 @@ export class WorldInteractions {
         const safeSource = typeof source === 'string'
             ? source.trim().slice(0, 80) || 'module'
             : 'module';
-        return this._dispatchObjectInteraction(entity.id, safeSource);
+        return this._dispatchObjectInteraction(entity.id, safeSource, { waitForCompletion: true });
     }
 
     // --- Global shortcuts ---
@@ -3091,16 +3091,21 @@ export class WorldInteractions {
         this._endFreeTransform({ cancelActive: true });
     }
 
-    _dispatchObjectInteraction(objectId, source = 'world') {
+    _dispatchObjectInteraction(objectId, source = 'world', { waitForCompletion = false } = {}) {
         const api = this.grid.modules.get('core.components')?.api;
         if (!api?.dispatchObjectEvent) return false;
         try {
-            const result = api.dispatchObjectEvent(objectId, 'interact', { source });
-            Promise.resolve(result).catch((error) => {
+            const result = waitForCompletion
+                ? api.dispatchObjectEvent(objectId, 'interact', { source }, { waitForCompletion: true })
+                : api.dispatchObjectEvent(objectId, 'interact', { source });
+            const failed = (error) => {
                 console.error('[WorldInteractions] Object interaction failed:', error);
                 this.grid.modules.get('core.ui')?.api?.showNotification?.(
                     error?.message || 'Interaction failed', 3000);
-            });
+                return false;
+            };
+            if (waitForCompletion) return Promise.resolve(result).then(value => value !== false, failed);
+            Promise.resolve(result).catch(failed);
             return true;
         } catch (error) {
             console.error('[WorldInteractions] Object interaction failed:', error);

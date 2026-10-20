@@ -2460,8 +2460,8 @@ export default {
             return this.runtime.reconcileObject(objectOrId);
         },
 
-        dispatchObjectEvent(objectId, eventName, payload = {}) {
-            return this.runtime.dispatchObjectEvent(objectId, eventName, payload);
+        dispatchObjectEvent(objectId, eventName, payload = {}, options = {}) {
+            return this.runtime.dispatchObjectEvent(objectId, eventName, payload, options);
         },
 
         invokeComponentAction(componentId, actionName, args = {}) {
