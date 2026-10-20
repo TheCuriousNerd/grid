@@ -240,6 +240,7 @@ test('late cancelled placement rolls back without an undo entry', async () => {
     let resolveSpawn;
     const removed = [], history = [];
     const wi = Object.create(WorldInteractions.prototype);
+    wi.history = { busy: false };
     wi._canLocally = () => true;
     wi._pushSpawnUndo = (...args) => history.push(args);
     wi.grid = { modules: { get: (id) => id === 'core.entities' ? {
