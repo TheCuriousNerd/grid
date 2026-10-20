@@ -863,8 +863,8 @@ export class AgentHost {
         session.deferredThreads = [];
         if (!profile?.threads?.length) return;
 
-        const adapter = await this._getAdapter();
-        let prunedMissingThread = false;
+        // Archived history is local data, independent of provider availability.
+        let adapter;
         for (const saved of profile.threads.slice(0, MAX_TRACKED_THREADS)) {
             const mode = saved.mode === 'repo' ? 'repo' : 'module';
             if (mode === 'repo' && !this.repoDir) {
@@ -875,7 +875,7 @@ export class AgentHost {
             const attachmentRoot = this._ensureWorkspace(session);
             const runtimeWorkspaceRoots = [...new Set([cwd, attachmentRoot])];
             try {
-                const resumed = saved.parentThreadId ? { threadId: saved.id, model: saved.model } : await this.conversations.resumeSaved(saved,{
+                const resumed = saved.parentThreadId || saved.archived ? { threadId: saved.id, model: saved.model } : await this.conversations.resumeSaved(saved,{
                     threadId: saved.id,
                     providerThreadId: saved.providerThreadId || saved.id,
                     cwd,
@@ -883,10 +883,11 @@ export class AgentHost {
                     mode,
                     runtimeWorkspaceRoots,
                     conversationContext:this.conversations.editContext(saved)
-                },adapter);
+                },adapter ||= await this._getAdapter());
                 const events = Array.isArray(saved.events) ? saved.events : [];
                 const thread = {
                     id: saved.id,
+                    providerResumePending: saved.archived === true && !saved.parentThreadId,
                     providerThreadId: saved.providerThreadId || saved.id,
                     messageBranches:saved.messageBranches || null,
                     ...subagentFields(saved),
@@ -925,10 +926,6 @@ export class AgentHost {
                 for (const messageId of pending) this._appendEvent(thread, { kind: 'message-delivery', messageId,
                     delivery: 'cancelled', reason: 'Grid restarted; resend this message when ready' });
             } catch (error) {
-                if (isMissingCodexThreadError(error)) {
-                    prunedMissingThread = true;
-                    continue;
-                }
                 // Keep the record instead of converting a transient app-server
                 // failure into data loss. A later Grid restart can retry it.
                 session.deferredThreads.push(saved);
@@ -948,14 +945,6 @@ export class AgentHost {
                 continue;
             }
             void this._watchSubagent(child);
-        }
-        if (prunedMissingThread) {
-            this._syncSessionThreadState(session);
-            try {
-                this._persistThreadStateNow();
-            } catch (error) {
-                console.warn(`[AI Dev] Could not prune missing thread state: ${error.message}`);
-            }
         }
     }
 
@@ -1914,6 +1903,12 @@ export class AgentHost {
         // broadcasting a tool request across tabs.
         if (controllerSocket) thread.controllerSocket = controllerSocket;
         thread.delegation = delegation;
+        const recoveryHistory = thread.providerResumePending ? structuredClone(thread.chatHistory) : null;
+        if (recoveryHistory && submission?.alreadyLogged) {
+            const inputIndex = recoveryHistory.events.findIndex(event => event.kind === 'user-message' && event.messageId === submission.messageId);
+            if (inputIndex < 0) throw new Error('The pending message is no longer in the saved history');
+            recoveryHistory.events = recoveryHistory.events.slice(0, inputIndex);
+        }
         if (!submission?.alreadyLogged) this._appendEvent(thread, {
             kind: 'user-message',
             text: prompt,
@@ -1925,6 +1920,23 @@ export class AgentHost {
             const adapter = await this._getAdapter();
             if (submission?.isCurrent?.() === false) throw new Error('The pending message was cancelled');
             delegation?.assertActive();
+            if (thread.providerResumePending) {
+                // Recover only on an explicit send, using history from before
+                // this prompt so it is not supplied twice to the provider.
+                const saved = { ...thread, chatHistory: recoveryHistory };
+                await this.conversations.resumeSaved(saved, {
+                    threadId: thread.id, providerThreadId: thread.providerThreadId || thread.id,
+                    cwd: thread.cwd, mode: thread.mode, model: thread.model,
+                    runtimeWorkspaceRoots: thread.runtimeWorkspaceRoots || [thread.cwd],
+                    conversationContext: this.conversations.editContext(saved)
+                }, adapter);
+                Object.assign(thread, { providerThreadId: saved.providerThreadId || thread.id,
+                    editedFrom: saved.editedFrom, editContextSequence: saved.editContextSequence });
+                this._persistThreadStateNow();
+                thread.providerResumePending = false;
+                if (submission?.isCurrent?.() === false) throw new Error('The pending message was cancelled');
+                delegation?.assertActive();
+            }
             const started = await adapter.startTurn({
                 threadId: thread.id,
                 prompt,

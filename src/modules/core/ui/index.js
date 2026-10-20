@@ -632,6 +632,7 @@ const CoreUI = {
         inspectEntityProperties(entityId) { return this.worldInteractions.inspectEntityProperties(entityId); },
         setEntitiesVisibility(entityIds, visible) { return this.worldInteractions.setEntitiesVisibility(entityIds, visible); },
         setEntityProperties(entityId, properties) { return this.worldInteractions.setEntityProperties(entityId, properties); },
+        runWorldMutation(work) { return this.worldInteractions.history.runMutation(work); },
         inspectWorldHistory() { return this.worldInteractions.inspectWorldHistory(); },
         applyWorldHistory(action, expectedEntryId, entityIds, space) { return this.worldInteractions.applyWorldHistory(action, expectedEntryId, entityIds, space); },
         registerWorldUndo(entry, options) { return this.worldInteractions.registerWorldUndo(entry, options); },

@@ -13,7 +13,7 @@ export const manifest = {
     id: 'ext.ai-dev',
     name: 'AI Dev',
     icon: 'grid:sparkles',
-    version: '0.19.14',
+    version: '0.19.15',
     description: 'Private Codex presence, workspace review, and development inside Grid',
     dataLifecycle: true,
     dependencies: [
@@ -3990,7 +3990,7 @@ const aiDev = {
             summary: `Configured ${args.type}${interactionId ? ' with an owner-only toggle interaction' : ''}` };
     },
 
-    async _executeSpaceTool(tool, args = {}) {
+    _validateSpaceTool(tool, args) {
         if (this.disposed || this.ctx?.signal?.aborted) throw new Error('DEV is no longer active');
         if (!SPACE_TOOLS.has(tool)) throw new Error('Unsupported Grid space action');
         if (!args || typeof args !== 'object' || Array.isArray(args)) {
@@ -4001,6 +4001,30 @@ const aiDev = {
         if (!currentOwner || !this.sessionOwnerKey || currentOwner !== this.sessionOwnerKey) {
             throw new Error('The active Grid profile no longer owns this DEV session');
         }
+        return currentOwner;
+    },
+
+    async _executeSpaceTool(tool, args = {}) {
+        this._validateSpaceTool(tool, args);
+        const readOnly = ['grid_observe_space', 'grid_inspect_modules', 'grid_component_catalog',
+            'grid_inspect_components', 'grid_capture_scene', 'grid_capture_avatar_pov', 'grid_inspect_object_properties',
+            'grid_frame_entities'].includes(tool) ||
+            tool === 'grid_edit_components' && args?.dryRun === true ||
+            tool === 'grid_assets' && ['list', 'get'].includes(args?.action) ||
+            tool === 'grid_prefabs' && args?.action === 'list' ||
+            tool === 'grid_duplicate_entities' && args?.action === 'inspect';
+        if (readOnly || tool === 'grid_history') return this._executeSpaceToolNow(tool, args);
+        const ui = this.grid.modules.get('core.ui')?.api;
+        // The lease spans awaits and rollback, and also excludes native undo.
+        // History acquires its own busy guard; it must not nest this lease.
+        if (typeof ui?.runWorldMutation !== 'function') {
+            throw new Error('Update the running core.ui to enable guarded world actions');
+        }
+        return ui.runWorldMutation(() => this._executeSpaceToolNow(tool, args));
+    },
+
+    async _executeSpaceToolNow(tool, args = {}) {
+        const currentOwner = this._validateSpaceTool(tool, args);
         if (tool === 'grid_assets') return await this._nativeAssetsTool(args);
         if (tool === 'grid_component_action') return await this._nativeComponentAction(args);
         if (tool === 'grid_component_catalog') {
