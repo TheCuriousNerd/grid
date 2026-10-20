@@ -1,6 +1,7 @@
 import { normalizeAvatarModel } from '../../../../shared/avatar-model.js';
 import { PROCEDURAL_SKY_GLSL } from './ProceduralSkyShader.js';
 import * as THREE from 'three';
+import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
 import {
     createGridFloorGeometry,
     DEFAULT_GRID_FLOOR,
@@ -3077,6 +3078,72 @@ export default {
                         else this.renderer.render(this.scene, camera);
                     } catch { /* the next scheduled frame remains authoritative */ }
                 }
+            }
+        },
+
+        // Independent scene-only POV. The user camera, visible framebuffer,
+        // post-processing camera and immersive frame ownership stay untouched.
+        captureViewFrame({ position, rotation = {}, width = 960, height = 540, fov = 75, excludeEntityId = null } = {}) {
+            if (this.renderer?.xr?.isPresenting) throw new Error('Scene POV capture is unavailable during immersive XR');
+            if (!this.renderer || !this.scene) return null;
+            if (!['x', 'y', 'z'].every(axis => Number.isFinite(position?.[axis]) && Math.abs(position[axis]) <= 10000)
+                || !['x', 'y', 'z'].every(axis => Number.isFinite(rotation[axis] ?? 0))) throw new Error('Invalid capture pose');
+            const w = Math.round(THREE.MathUtils.clamp(Number(width) || 960, 1, 1280));
+            const h = Math.round(THREE.MathUtils.clamp(Number(height) || 540, 1, 720));
+            const camera = new THREE.PerspectiveCamera(THREE.MathUtils.clamp(Number(fov) || 75, 35, 110), w / h, 0.05, 10000);
+            camera.position.set(position.x, position.y, position.z);
+            camera.rotation.set(rotation.x || 0, rotation.y || 0, rotation.z || 0, 'YXZ');
+            camera.layers.disable(PLACED_WINDOW_PUNCH_LAYER);
+            const renderer = this.renderer;
+            const previousTarget = renderer.getRenderTarget();
+            const previousFace = renderer.getActiveCubeFace?.() || 0;
+            const previousLevel = renderer.getActiveMipmapLevel?.() || 0;
+            const viewport = renderer.getViewport(new THREE.Vector4());
+            const scissor = renderer.getScissor(new THREE.Vector4());
+            const scissorTest = renderer.getScissorTest();
+            const autoClear = renderer.autoClear;
+            const hidden = [];
+            const linearTarget = new THREE.WebGLRenderTarget(w, h, { depthBuffer: true, type: THREE.HalfFloatType });
+            const target = new THREE.WebGLRenderTarget(w, h, { depthBuffer: false });
+            const outputPass = new OutputPass();
+            try {
+                if (excludeEntityId) this.scene.traverse(object => {
+                    if (object.userData?.entityId === excludeEntityId && object.visible) {
+                        hidden.push(object);
+                        object.visible = false;
+                    }
+                });
+                const entityRoot = excludeEntityId && this.grid?.modules?.get('core.entities')?.api?.get?.(excludeEntityId)?.mesh;
+                if (entityRoot?.visible) { hidden.push(entityRoot); entityRoot.visible = false; }
+                renderer.setRenderTarget(linearTarget);
+                renderer.setViewport(0, 0, w, h);
+                renderer.setScissorTest(false);
+                renderer.autoClear = true;
+                renderer.render(this.scene, camera);
+                // Render targets contain linear HDR values. Apply the same
+                // exposure, tone mapping and output color conversion as the
+                // visible view before reading display-ready image bytes.
+                outputPass.render(renderer, target, linearTarget, 0, false);
+                const pixels = new Uint8Array(w * h * 4);
+                renderer.readRenderTargetPixels(target, 0, 0, w, h, pixels);
+                const canvas = document.createElement('canvas');
+                canvas.width = w; canvas.height = h;
+                const context = canvas.getContext('2d');
+                if (!context) return null;
+                const frame = context.createImageData(w, h);
+                for (let y = 0; y < h; y++) frame.data.set(pixels.subarray((h - y - 1) * w * 4, (h - y) * w * 4), y * w * 4);
+                context.putImageData(frame, 0, 0);
+                return canvas;
+            } finally {
+                for (const object of hidden) object.visible = true;
+                renderer.autoClear = autoClear;
+                renderer.setRenderTarget(previousTarget, previousFace, previousLevel);
+                renderer.setViewport(viewport);
+                renderer.setScissor(scissor);
+                renderer.setScissorTest(scissorTest);
+                target.dispose();
+                linearTarget.dispose();
+                outputPass.dispose();
             }
         },
 

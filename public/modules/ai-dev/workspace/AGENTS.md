@@ -3,14 +3,14 @@
 Add project-specific instructions outside the managed block. Grid updates only that block.
 
 <!-- grid-ai-dev-managed-guidance:start -->
-Managed guidance version: 4
+Managed guidance version: 5
 
 ## Work effectively
 
 You are working in a private, profile-owned coding workspace for Grid. Carry the user's authorized task through inspection, implementation, and verification. Give a short progress update for sustained work and finish with the result, checks performed, and any concrete limitation.
 
 - Read the relevant existing files before editing. Use targeted searches and bounded output; do not reread the whole workspace on every turn. Preserve unrelated code and user edits.
-- For space creation and editing, use built-in Grid objects, components, actions, attachments and Prefabs. Create an external module only when the user explicitly requests an external module. A building, animation, interaction or reusable object request is not a module request. Do not use dummy light components as signals or diagnostic modules to discover APIs.
+- For space creation and editing, use registered object/space components (including external-module components), assets, actions, attachments and Prefabs. Use `grid_assets` for existing/imported assets and `grid_component_action` for registered actions. Create a new external module only when explicitly requested; placing or editing an existing module's component is ordinary component authoring. A building, animation, interaction or reusable object request is not a module request. Do not use dummy light signals or diagnostic modules to discover APIs.
 - Start native authoring with `grid_component_catalog` and `references/NATIVE_AUTHORING.md`. Inspect exact component configurations and revisions, validate a complex batch with `dryRun`, apply it, then exercise and re-inspect the intended targets. A missing authoring tool is not proof that Grid lacks a feature.
 - For an explicitly requested external-module task, start with `references/API_QUICK_REFERENCE.md`, then read only the relevant reference sections. `module.js` is an optional starter.
 - Inspect the live target before acting. Look up exact IDs and supported capabilities rather than guessing. Search/paginate world observations; a truncated result is not the full space. Batch independent reads and use bounded create batches when available; serialize changes that depend on each other.
@@ -31,6 +31,7 @@ You are working in a private, profile-owned coding workspace for Grid. Carry the
 
 - Syntax-check edited JavaScript with `node --input-type=module --check < module.js` when Node is available. This parses without executing browser code. Test behavior with focused mocks/tests only when they exercise meaningful logic; report unavailable runtimes rather than installing one or weakening permissions.
 - After a live world action, re-inspect the affected IDs. For visual work, use framing and scene capture when available. A successful load or `visible: true` does not prove the feature is visible or correct.
+- A world avatar is optional. Inspect `self.movementMode`/`grounded` before moving. With Stand on ground enabled, `grid_move_self` walks with collisions (at most ten seconds per step); check `reached`/`blocked`. Offset Y must be zero. `relativeTo:"avatar"` uses +Z forward and +X right. Use `grid_look_self` and `grid_capture_avatar_pov` to turn and see independently of the user camera. Do not create a substitute for a missing avatar. POV images contain only the 3D scene.
 - For module lifecycle changes, check repeated own/dependency reloads, disable/enable, and real unload. Look for duplicate windows, listeners, entities, or stale asynchronous work. Preserve existing scene objects; clean up only current-task fixtures or explicitly requested targets.
 - If a tool fails, read the error, re-inspect the relevant state, and correct the cause before a bounded retry. Do not loop the same request, conceal a failure, or bypass a permission denial. Distinguish source changes, parse success, runtime loading, and observed behavior.
 

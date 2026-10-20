@@ -1528,7 +1528,7 @@ test('AI Dev executes allowlisted world tools through generic core.ui actions', 
         id: 'dev-self',
         type: 'core:capsule',
         position: { x: 1, y: 2, z: 3 },
-        data: { name: 'DEV' }
+        data: { name: 'DEV', owner: 'owner-key', aiDevAgent: true }
     };
     const ui = {
         inspectActiveWorld(options) {
@@ -1536,7 +1536,7 @@ test('AI Dev executes allowlisted world tools through generic core.ui actions', 
             return {
                 context: { type: 'personal' },
                 total: 1,
-                entities: [{ id: self.id, type: self.type, name: 'DEV' }]
+                entities: [{ id: self.id, type: self.type, name: 'DEV', canModify: true }]
             };
         },
         transformEntity(id, patch, label) {
@@ -1569,6 +1569,7 @@ test('AI Dev executes allowlisted world tools through generic core.ui actions', 
     const instance = Object.assign({}, aiDev, {
         sessionOwnerKey: 'owner-key',
         embodimentId: self.id,
+        spawnAvatar: true, avatarWalkMode: false,
         grid: {
             modules: {
                 get(id) {

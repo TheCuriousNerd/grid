@@ -21,6 +21,32 @@ import {
 const HASH_A = 'a'.repeat(64);
 const HASH_B = 'b'.repeat(64);
 
+test('action-list diagnostics follow active schema branches and retain exact nested paths', () => {
+    const schema = createComponentPropertySchema({
+        enabled: { type: 'boolean' },
+        queues: { type: 'map', values: { type: 'list', items: { type: 'union', discriminator: 'kind', variants: [
+            { tag: 'run', schema: { type: 'struct', fields: { steps: { type: 'actions' } } } },
+            { tag: 'data', schema: { type: 'object' } }
+        ] } } },
+        optional: { type: 'optional', value: { type: 'actions' } },
+        conditional: { type: 'conditional', when: { path: 'enabled', equals: true },
+            then: { type: 'actions' }, else: { type: 'object' } }
+    });
+    const wait = { type: 'wait', seconds: 1 };
+    const value = { enabled: true, queues: { main: [
+        { kind: 'run', steps: [wait] }, { kind: 'data', actions: [{ type: 'ordinary-metadata' }] }
+    ] }, optional: [wait], conditional: [wait] };
+    const { actionLists } = collectComponentSchemaDiagnostics(schema, value);
+    assert.deepEqual(actionLists.map(entry => entry.path), [
+        'properties.queues.main[0].steps', 'properties.optional', 'properties.conditional'
+    ]);
+    assert.deepEqual(actionLists[0].pathSegments, ['properties', 'queues', 'main', 0, 'steps']);
+    actionLists[0].actions[0].seconds = 99;
+    assert.equal(value.queues.main[0].steps[0].seconds, 1, 'discovery returns independent action values');
+    value.enabled = false; value.conditional = { actions: [wait] }; delete value.optional;
+    assert.equal(collectComponentSchemaDiagnostics(schema, value).actionLists.length, 1);
+});
+
 function recursiveSchema() {
     return createComponentPropertySchema({
         title: { type: 'string', default: 'Untitled', required: true },

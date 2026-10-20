@@ -6,6 +6,7 @@ import { validateAvatarBlob, acquireAvatarModel } from '../src/modules/core/pres
 import { AssetManager } from '../src/modules/core/assets/AssetManager.js';
 import { AvatarEntity } from '../src/modules/core/presence/entities/AvatarEntity.js';
 import { makeMinimalVRMBlob } from './helpers/vrm-fixture.mjs';
+import { getModelAssetEyePosition } from '../src/modules/core/assets/ModelAssetLoader.js';
 
 async function selection(blob) {
     const bytes = new Uint8Array(await crypto.subtle.digest('SHA-256', await blob.arrayBuffer()));
@@ -60,6 +61,14 @@ test('real VRM controller blends movement clips and leases release independently
     const grid = { modules: { get: id => id === 'core.assets' ? { api: { acquireModelAsset: (...args) => assets.acquireModelAsset(...args) } } : { api: { ensureBlob: async () => blob } } } };
     for (let i = 0; i < 3; i++) {
         const lease = await acquireAvatarModel(grid, meta);
+        const details = {};
+        const eye = getModelAssetEyePosition(lease.group, details);
+        assert.ok(eye && Number.isFinite(eye.y), 'real VRM exposes eye or head position');
+        assert.equal(details.source, 'humanoid-head', 'the fixture has a head bone and no optional eye bones');
+        lease.group.position.set(3, 2, 1);
+        const movedEye = getModelAssetEyePosition(lease.group);
+        assert.ok(movedEye.distanceTo(eye.clone().add(new THREE.Vector3(3, 2, 1))) < 1e-7,
+            'eye position includes live avatar world transforms');
         for (const state of ['idle', 'walk', 'run', 'jump', 'idle']) for (let frame = 0; frame < 20; frame++) lease.update(0.016, state);
         assert.ok(lease.group.children[0].animations.some(clip => clip.name === 'Grid Avatar / Run'));
         lease.release(); lease.release();

@@ -476,7 +476,7 @@ export class ComponentRegistry {
     diagnostics(component, options = {}) {
         const definition = this.get(component?.type);
         if (!definition) {
-            return { errors: [], references: [], assets: [], unknownPaths: ['properties'] };
+            return { errors: [], references: [], actionLists: [], assets: [], unknownPaths: ['properties'] };
         }
         return collectComponentSchemaDiagnostics(
             definition.propertyTreeSchema,
