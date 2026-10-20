@@ -1732,12 +1732,17 @@ rejects storage error results, and publishes items only after persistence.
 Cancellation during a completed save compensates the original profile's
 document before releasing the queue; reloads carry that queue and cleanup
 failures must be reported.
+Remember imported Inventory locations beyond the bounded discovery scan and
+revalidate their item/hash before use. Core schema diagnostics expose typed
+`actionLists`; validate their nested targets and arguments, including Timeline
+tracks, source-asset cues, external-module fields and future property writes.
 `grid_component_action` invokes registered runtime actions with inspected
 revisions and current permissions; native confirmations/editor-only gates
 remain authoritative. Actions need not create undo entries. Physics joint
 targets must be distinct enabled rigid-body components on active editable objects;
 same-batch bodies resolve before commit. Body removal/history guard dependent
-active joints, including body disabling, and force/impulse action arguments use bounded `{value:{x,y,z}}`.
+active joints, including body disabling from declarative actions, and
+force/impulse action arguments use bounded `{value:{x,y,z}}`.
 Native content is the default; create external modules only when explicitly
 requested. Component batches preflight revisions/references, roll back earlier
 commits after a failure, and register one undo entry. Reads/dry runs have a

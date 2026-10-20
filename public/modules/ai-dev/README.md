@@ -433,6 +433,11 @@ rollback and undo path. Space edits require `space:modify`; Plaza and background
 layers are not tool edit targets. Definitions, permissions and target revisions
 are checked again after asynchronous preparation. A module reload cannot swap
 in a different definition underneath an accepted edit.
+Nested native action lists use the core's schema action discovery, including
+Timeline/source-asset cues and external-module fields. Targets and physics
+arguments are checked before commit and in future `set-property` configuration.
+Disabling or toggling a body used by an active joint is rejected. Expanded
+authoring requires the updated core's schema action discovery support.
 
 `grid_assets` lists assets in the active space, profile Inventory and registered
 module resources/defaults, resolves
@@ -449,6 +454,8 @@ and component inspection omit private paths and share capabilities. Component
 asset assignments resolve a currently available source, strip local file
 reference fields and prepare sharing for the destination through `core.files`.
 Discovery is bounded; if `truncated` is true, narrow to an Inventory folder.
+Imports remember their exact Inventory location even beyond the traversal cap;
+using a remembered asset checks that its item and hash still exist.
 
 `grid_component_action` invokes a registered runtime action on an editable
 active host using its inspected revision. Argument objects are bounded JSON;

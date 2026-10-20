@@ -17,6 +17,8 @@ import { createParentAttachmentComponentDefinition } from '../../../../src/modul
 import { createLightComponentDefinition } from '../../../../src/modules/core/components/builtins/LightComponent.js';
 import { createMaterialSurfaceComponentDefinition } from '../../../../src/modules/core/components/builtins/MaterialSurfaceComponent.js';
 import { createTimerSequenceComponentDefinition } from '../../../../src/modules/core/components/builtins/TimerSequenceComponent.js';
+import { createTimelineComponentDefinition } from '../../../../src/modules/core/components/builtins/TimelineComponent.js';
+import { normalizeAnimationClip, normalizeTimelineAsset } from '../../../../src/modules/core/components/AnimationAssets.js';
 import { createCorePhysicsModule } from '../../../../src/modules/core/physics/index.js';
 import { InventoryManager } from '../../../../src/modules/core/inventory/InventoryManager.js';
 import { AgentHost, normalizeAiDevLimits } from '../server/index.js';
@@ -36,7 +38,8 @@ async function harness(t, { physics: withPhysics = false } = {}) {
     for (const create of [createTriggerComponentDefinition, createInteractionComponentDefinition,
         createStateMachineComponentDefinition, createTransformAnimatorComponentDefinition,
         createParentAttachmentComponentDefinition, createLightComponentDefinition,
-        createMaterialSurfaceComponentDefinition, createTimerSequenceComponentDefinition]) registry.register(create());
+        createMaterialSurfaceComponentDefinition, createTimerSequenceComponentDefinition,
+        createTimelineComponentDefinition]) registry.register(create());
     const entities = new Map(), modules = new Map(), undo = [], activeIds = new Set(), spaceComponents = new Map([[0, []], [1, []]]);
     let owner = 'temple-owner', failedObject = null, activeLayer = 0, spaceAccess = true;
     const grid = { modules: { get: id => modules.get(id) || null, emit() {}, on() {} } };
@@ -347,6 +350,44 @@ test('assets discover active space and Inventory files, import workspace bytes, 
     assert.equal(items.length, 2);
 });
 
+test('imports beyond the Inventory traversal cap remain selectable and assignable while their location is live', async t => {
+    const h = await harness(t); h.add('object'); h.register(externalDefinition());
+    const items = Array.from({ length: 10000 }, (_, index) => ({
+        cid: `existing-${index}`, hash: (index + 1).toString(16).padStart(64, '0'),
+        name: `existing-${index}.txt`, mimeType: 'text/plain', size: 1
+    }));
+    const inventory = h.modules.get('core.inventory').api;
+    const manager = new InventoryManager(h.dev.grid); manager.items = items; manager.loaded = true;
+    inventory.getItems = path => path.length ? [] : items;
+    inventory.supportsGuardedAssetImport = true;
+    inventory.importAssetFile = (...args) => manager.importAssetFile(...args);
+    h.modules.get('core.files').api.storeFile = async file => ({
+        hash: createHash('sha256').update(new Uint8Array(await file.arrayBuffer())).digest('hex'),
+        name: file.name, mimeType: file.type, size: file.size
+    });
+    h.dev._request = async () => ({ path: 'beyond-cap.txt', name: 'beyond-cap.txt', mimeType: 'text/plain', source: 'new imported asset' });
+    const imported = (await h.dev._executeSpaceTool('grid_assets', { action: 'import', path: 'beyond-cap.txt' })).result;
+    assert.equal(items[10000].cid, imported.cid);
+    for (const source of ['all', 'inventory']) {
+        const selected = (await h.dev._executeSpaceTool('grid_assets', { action: 'get', source, assetId: imported.assetId })).result;
+        assert.equal(selected.manifest.hash, imported.manifest.hash);
+    }
+    await h.dev._executeSpaceTool('grid_edit_components', { edits: [
+        h.edit('object', [h.upsert('imported-asset', 'ext:test-editor', { asset: imported.manifest })])
+    ] });
+    assert.equal(h.entities.get('object').data.components[0].properties.asset.hash, imported.manifest.hash);
+    const outsideFolder = (await h.dev._executeSpaceTool('grid_assets', { action: 'list', source: 'inventory', folder: ['other-folder'] })).result;
+    assert.equal(outsideFolder.assets.length, 0, 'remembered locations respect the requested folder');
+    await h.dev._executeSpaceTool('grid_edit_components', { edits: [
+        h.edit('object', [{ op: 'remove', componentId: 'imported-asset' }])
+    ] });
+    await manager.removeItems([imported.cid]);
+    await assert.rejects(h.dev._executeSpaceTool('grid_assets', { action: 'get', assetId: imported.assetId }), /currently available/);
+    await assert.rejects(h.dev._executeSpaceTool('grid_edit_components', { edits: [
+        h.edit('object', [h.upsert('removed-asset', 'ext:test-editor', { asset: imported.manifest })])
+    ] }), /not available/);
+});
+
 test('module default assets are usable and registry/session changes during preparation abort without writes', async t => {
     const h = await harness(t); h.add('object');
     const asset = { hash: 'c'.repeat(64), name: 'module-default.glb', mimeType: 'model/gltf-binary', size: 2 };
@@ -539,6 +580,108 @@ test('enabled joints require enabled bodies in live and proposed component state
         h.edit('a', [{ op: 'enable', componentId: 'joint', enabled: true }])
     ] });
     await settle(); assert.equal(h.physics.world.joints.size, 1);
+});
+
+test('native action lists cannot disable or toggle bodies used by active joints', async t => {
+    const h = await harness(t, { physics: true }); h.add('a'); h.add('b'); h.add('switch');
+    await h.dev._executeSpaceTool('grid_edit_components', { edits: [
+        h.edit('a', [h.upsert('body-a', 'rigid-body', {}), h.upsert('joint', 'physics-joint', { bodyB: bodyRef('b', 'body-b') })]),
+        h.edit('b', [h.upsert('body-b', 'rigid-body', {})])
+    ] });
+    const sources = [
+        ['trigger', action => ({ actions: [action] })],
+        ['timer-sequence', action => ({ autostart: false, actions: [action] })],
+        ['state-machine', action => ({ initialState: 'idle', runInitialActions: false,
+            states: [{ name: 'idle', onEnter: [action], onExit: [] }], transitions: [] })]
+    ];
+    for (const [type, properties] of sources) for (const operation of ['disable-component', 'toggle-component']) {
+        for (const id of ['a', 'b']) for (const dryRun of [true, false]) {
+            await assert.rejects(h.dev._executeSpaceTool('grid_edit_components', {
+                dryRun, edits: [h.edit('switch', [h.upsert('unsafe-action', type, properties({ type: operation, target: bodyRef(id, `body-${id}`) }))])]
+            }), /enabled rigid-body/);
+        }
+    }
+    assert.equal(h.undo.length, 1, 'invalid actions create no history or partial writes');
+    assert.deepEqual(h.entities.get('switch').data.components, []);
+    await settle(); assert.equal(h.physics.world.joints.size, 1);
+    await h.dev._executeSpaceTool('grid_edit_components', { edits: [
+        h.edit('a', [{ op: 'enable', componentId: 'joint', enabled: false }]),
+        h.edit('switch', [h.upsert('safe-action', 'trigger', { actions: [{ type: 'disable-component', target: bodyRef('b', 'body-b') }] })])
+    ] });
+    await h.dev._executeSpaceTool('grid_interact_entity', { entityId: 'switch' }); await settle();
+    assert.equal(h.entities.get('b').data.components[0].enabled, false);
+    assert.equal(h.physics.world.joints.size, 0);
+});
+
+test('Timeline and source-asset action cues validate targets and bounded physics arguments before editing', async t => {
+    const h = await harness(t, { physics: true }); h.add('body'); h.add('sequencer');
+    await h.dev._executeSpaceTool('grid_edit_components', { edits: [h.edit('body', [h.upsert('body-component', 'rigid-body', {})])] });
+    const track = action => ({ id: 'action-track', kind: 'action', start: 0.1, priority: 0, actions: [action] });
+    const timeline = action => normalizeTimelineAsset({ id: 'main', version: 1, duration: 1, tracks: [track(action)] });
+    const sources = [
+        action => ({ timelineAsset: timeline(action) }),
+        action => ({ sourceAssets: { version: 1, clips: [], timelines: [timeline(action)] } }),
+        action => ({ sourceAssets: { version: 1, clips: [normalizeAnimationClip({ id: 'source-clip', version: 1,
+            duration: 1, events: [{ id: 'event', time: 0.1, name: 'Push', actions: [action] }] })], timelines: [] } })
+    ];
+    for (const properties of sources) {
+        const missing = { type: 'disable-component', target: bodyRef('body', 'missing') };
+        const excessive = { type: 'invoke-component-action', target: bodyRef('body', 'body-component'),
+            actionName: 'applyImpulse', args: { value: { x: 10001, y: 0, z: 0 } } };
+        for (const [action, message] of [[missing, /existing registered component/], [excessive, /bounded value vector/]]) {
+            for (const dryRun of [true, false]) await assert.rejects(h.dev._executeSpaceTool('grid_edit_components', {
+                dryRun, edits: [h.edit('sequencer', [h.upsert('sequence', 'timeline', properties(action))])]
+            }), message);
+            const [property, value] = Object.entries(properties(action))[0];
+            await assert.rejects(h.dev._executeSpaceTool('grid_edit_components', { dryRun: true, edits: [h.edit('sequencer', [
+                h.upsert('sequence', 'timeline', {}), h.upsert('writer', 'trigger', { actions: [{
+                    type: 'set-property', target: bodyRef('self', 'sequence'), property, value
+                }] })
+            ])] }), message);
+        }
+        const bounded = { ...excessive, args: { value: { x: 10000, y: 0, z: 0 } } };
+        assert.equal((await h.dev._executeSpaceTool('grid_edit_components', {
+            dryRun: true, edits: [h.edit('sequencer', [h.upsert('sequence', 'timeline', properties(bounded))])]
+        })).result.valid, true);
+    }
+    assert.deepEqual(h.entities.get('sequencer').data.components, []);
+    assert.equal(h.undo.length, 1);
+});
+
+test('external schema-declared action lists use native link checks at arbitrary nested paths', async t => {
+    const h = await harness(t); h.add('source'); h.add('target');
+    await h.dev._executeSpaceTool('grid_edit_components', { edits: [h.edit('target', [h.upsert('light', 'light', {})])] });
+    h.register({ type: 'ext:nested-actions', version: 1, targets: ['object', 'space'],
+        defaultProperties: { settings: { queues: { main: [{ run: [] }] } }, metadata: {} },
+        propertySchema: {
+            settings: { type: 'struct', fields: { queues: { type: 'map', values: { type: 'list', items: {
+                type: 'struct', fields: { run: { type: 'actions' } }
+            } } } } }, metadata: { type: 'object' }
+        }, createRuntime: () => ({}) });
+    const properties = componentId => ({ settings: { queues: { main: [{ run: [{ type: 'toggle-component', target: bodyRef('target', componentId) }] }] } },
+        metadata: { actions: [{ type: 'ordinary-data', target: { componentId: 'keep-as-data' } }] } });
+    await assert.rejects(h.dev._executeSpaceTool('grid_edit_components', { dryRun: true,
+        edits: [h.edit('source', [h.upsert('nested', 'ext:nested-actions', properties('missing'))])]
+    }), /existing registered component/);
+    await h.dev._executeSpaceTool('grid_edit_components', { edits: [h.edit('source', [h.upsert('nested', 'ext:nested-actions', properties('light'))])] });
+    const changeQueue = { type: 'set-property', target: bodyRef('source', 'nested'), property: 'settings', value: properties('missing').settings };
+    await assert.rejects(h.dev._executeSpaceTool('grid_edit_components', { dryRun: true,
+        edits: [h.edit('source', [h.upsert('nested-write', 'trigger', { actions: [changeQueue] })])]
+    }), /existing registered component/);
+    assert.equal(h.entities.get('source').data.components[0].properties.metadata.actions[0].type, 'ordinary-data');
+    await h.dev._executeSpaceTool('grid_edit_components', { edits: [
+        h.edit('target', [h.upsert('target-actions', 'ext:nested-actions', {})])
+    ] });
+    assert.equal((await h.dev._executeSpaceTool('grid_edit_components', { dryRun: true, edits: [h.edit('source', [
+        h.upsert('future-self', 'trigger', { actions: [{ type: 'set-property', target: bodyRef('target', 'target-actions'),
+            property: 'settings', value: { queues: { main: [{ run: [{ type: 'toggle-component', target: bodyRef('self', 'light') }] }] } }
+        }] })
+    ])] })).result.valid, true, 'future self references resolve on the component whose property is being written');
+    const diagnostics = h.api.getSchemaDiagnostics;
+    h.api.getSchemaDiagnostics = (...args) => { const result = diagnostics(...args); delete result.actionLists; return result; };
+    await assert.rejects(h.dev._executeSpaceTool('grid_edit_components', { dryRun: true, edits: [
+        h.edit('source', [h.upsert('unsupported-core', 'ext:nested-actions', properties('light'))])
+    ] }), /core with schema action discovery/);
 });
 
 test('native physics refuses invalid links, foreign targets, unbounded properties and force arguments without writes', async t => {
