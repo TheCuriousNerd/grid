@@ -5036,6 +5036,7 @@ export class WorldInteractions {
 
         const next = locked === true;
         if ((entity.data.movementLocked === true) === next) return true;
+        const before = this._captureAuthoredProperties([entity], ['movementLocked']);
         entity.data.movementLocked = next;
 
         // Expanded-folder children are transient views. Mirror the lock into
@@ -5055,11 +5056,13 @@ export class WorldInteractions {
                 entity,
                 reason: 'movement-lock'
             });
+            this._pushAuthoredPropertyUndo(next ? 'lock movement' : 'unlock movement', before);
             if (refresh) this._refreshPropertiesWindows(entity.id);
             return true;
         }
 
         this.grid.modules.get('core.spaces')?.api?.commitEntityTransform?.(entity.id);
+        this._pushAuthoredPropertyUndo(next ? 'lock movement' : 'unlock movement', before);
         if (refresh) this._refreshPropertiesWindows(entity.id);
         return true;
     }
