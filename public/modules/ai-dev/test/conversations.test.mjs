@@ -500,3 +500,166 @@ test('resuming an inactive provider stages its original ID without changing the 
     assert.equal(requests[0][0],'thread/resume');assert.equal(requests[0][1].threadId,'chat');assert.equal(requests[0][3].rawThreadId,true);
     assert.equal(adapter.threadBindings.get('chat'),'edited-provider');assert.equal(adapter.retiredThreads.has('chat'),true);
 });
+
+for (const retryPrompt of ['Retry', 'Continue']) test(`ordinary archived transcript survives missing rollout and provider outage across restart: ${retryPrompt}`, async t => {
+    const f = await fixture(t), source = f.make('ordinary');
+    const history = structuredClone(source.chatHistory.events);
+    f.host.conversations.archive(f.session, source.id, true);
+    const restored = new AgentHost({ dataDir: f.dir, enabled: true, adapterName: 'mock' });
+    t.after(() => restored.close());
+    const adapter = await restored._getAdapter();
+    let resumes = 0;
+    adapter.resumeThread = async () => { resumes++; throw Error('no rollout found for thread id'); };
+    adapter.startThread = async () => { throw Error('provider offline'); };
+    const session = { ...f.session, id: 'restarted', threads: new Set() };
+    restored.sessions.set(session.id, session);
+    await restored._restoreSessionThreads(session, f.socket);
+    const thread = restored.threads.get(source.id);
+    assert.ok(thread, 'local archive must remain readable without its provider');
+    assert.equal(resumes, 0, 'archived startup must not require a provider');
+    assert.deepEqual(thread.chatHistory.events, history);
+    restored._persistThreadStateNow();
+    assert.deepEqual(restored.persistedProfiles.get(session.ownerPublicKey).threads[0].chatHistory.events, history);
+    restored.conversations.archive(session, thread.id, false);
+    await assert.rejects(restored._startTurn(session, { threadId: thread.id, prompt: 'Continue' }, f.socket), /provider offline/);
+    assert.deepEqual(thread.chatHistory.events.slice(0, history.length), history);
+    assert.ok(thread.chatHistory.events.some(event => event.kind === 'message-delivery' && event.delivery === 'failed'));
+    let settings, replacement;
+    const start = Object.getPrototypeOf(adapter).startThread.bind(adapter);
+    adapter.startThread = async value => { settings = value; const result = await start(value); replacement = result.threadId; return result; };
+    const prompts = [], startTurn = adapter.startTurn.bind(adapter);
+    adapter.startTurn = async value => { prompts.push(value.prompt); return startTurn(value); };
+    await restored._startTurn(session, { threadId: thread.id, prompt: retryPrompt }, f.socket);
+    assert.deepEqual(prompts, [retryPrompt]);
+    assert.equal(thread.id, source.id);
+    assert.equal(thread.providerThreadId, replacement);
+    assert.match(settings.conversationContext, /Completed ordinary/);
+    assert.doesNotMatch(settings.conversationContext, /Continue|Retry/);
+    assert.deepEqual(thread.chatHistory.events.slice(0, history.length), history);
+});
+
+for (const failure of ['no rollout found for thread id', 'provider offline', 'model not found']) {
+    test(`active ordinary transcript is retained when provider recovery fails: ${failure}`, async t => {
+        const f = await fixture(t), original = f.make('ordinary-active');
+        const history = structuredClone(original.chatHistory.events);
+        f.host._persistThreadStateNow();
+        const restored = new AgentHost({ dataDir: f.dir, enabled: true, adapterName: 'mock' });
+        t.after(() => restored.close());
+        const adapter = await restored._getAdapter();
+        let starts = 0;
+        adapter.resumeThread = async () => { throw Error(failure); };
+        adapter.startThread = async () => { starts++; throw Error('recovery unavailable'); };
+        const session = { ...f.session, id: 'restarted', threads: new Set() };
+        restored.sessions.set(session.id, session);
+        await restored._restoreSessionThreads(session, f.socket);
+        assert.equal(starts, failure.startsWith('no rollout') ? 1 : 0);
+        assert.equal(session.deferredThreads.length, 1);
+        restored._persistThreadStateNow();
+        const disk = JSON.parse(await fs.readFile(restored.threadStateFile, 'utf8'));
+        assert.deepEqual(disk.profiles[0].threads[0].chatHistory.events, history);
+    });
+}
+
+test('archived startup does not initialize an unavailable adapter and remains durable on a second restart', async t => {
+    const f = await fixture(t), source = f.make('local-only');
+    f.host.conversations.archive(f.session, source.id, true);
+    for (let attempt = 0; attempt < 2; attempt++) {
+        const restored = new AgentHost({ dataDir: f.dir, enabled: true, adapterName: 'mock' });
+        t.after(() => restored.close());
+        restored._getAdapter = async () => { throw Error('adapter unavailable'); };
+        const session = { ...f.session, id: `restart-${attempt}`, threads: new Set() };
+        restored.sessions.set(session.id, session);
+        await restored._restoreSessionThreads(session, f.socket);
+        assert.deepEqual(restored.threads.get(source.id).chatHistory, source.chatHistory);
+        restored._persistThreadStateNow();
+    }
+});
+
+test('provider recovery excludes an already logged queued message from context', async t => {
+    const f = await fixture(t), thread = f.make('queued-recovery', { providerResumePending: true });
+    f.host._appendEvent(thread, { kind: 'user-message', text: 'NEW QUEUED PROMPT', messageId: 'queued', delivery: 'queued' });
+    const adapter = await f.host._getAdapter(), start = adapter.startThread.bind(adapter);
+    let context;
+    adapter.resumeThread = async () => { throw Error('no rollout found for thread id'); };
+    adapter.startThread = async settings => { context = settings.conversationContext; return start(settings); };
+    await f.host._startTurn(f.session, { threadId: thread.id, prompt: 'NEW QUEUED PROMPT' }, f.socket, null,
+        { alreadyLogged: true, messageId: 'queued', isCurrent: () => true });
+    assert.match(context, /Completed queued-recovery/);
+    assert.doesNotMatch(context, /NEW QUEUED PROMPT/);
+    assert.equal(thread.chatHistory.events.filter(event => event.text === 'NEW QUEUED PROMPT').length, 1);
+});
+
+for (const missing of [false, true]) test(`same-session archive restore recovers provider on send (missing=${missing})`, async t => {
+    const f = await fixture(t), thread = f.make('same-session', { providerResumePending: false });
+    const history = structuredClone(thread.chatHistory.events);
+    const adapter = await f.host._getAdapter();
+    const resume = adapter.resumeThread.bind(adapter), start = adapter.startThread.bind(adapter);
+    let resumes = 0, starts = 0, context;
+    adapter.resumeThread = async settings => {
+        resumes++;
+        if (missing) throw Error('no rollout found for thread id');
+        return resume(settings);
+    };
+    adapter.startThread = async settings => { starts++; context = settings.conversationContext; return start(settings); };
+    f.host.conversations.archive(f.session, thread.id, true);
+    f.host.conversations.archive(f.session, thread.id, false);
+    assert.equal(thread.providerResumePending, true);
+    assert.equal(resumes, 0, 'restore must not contact the provider or start work');
+    assert.equal(starts, 0);
+    assert.deepEqual(thread.chatHistory.events, history);
+    await f.host._startTurn(f.session, { threadId: thread.id, prompt: 'Continue now' }, f.socket);
+    assert.equal(resumes, 1);
+    assert.equal(starts, missing ? 1 : 0);
+    if (missing) assert.match(context, /Completed same-session/);
+    assert.equal(thread.providerResumePending, false);
+    assert.equal(thread.id, 'same-session');
+    assert.deepEqual(thread.chatHistory.events.slice(0, history.length), history);
+});
+
+test('failed archive restore preserves archive and recovery flag; successful restore arms recovery once', async t => {
+    const f = await fixture(t), thread = f.make('restore-rollback', { providerResumePending: false });
+    f.host.conversations.archive(f.session, thread.id, true);
+    const persist = f.host._persistThreadStateNow;
+    f.host._persistThreadStateNow = () => { throw Error('disk full'); };
+    assert.throws(() => f.host.conversations.archive(f.session, thread.id, false), /disk full/);
+    assert.equal(thread.archived, true);
+    assert.equal(thread.providerResumePending, false);
+    f.host._persistThreadStateNow = persist;
+    f.host.conversations.archive(f.session, thread.id, false);
+    assert.equal(thread.providerResumePending, true);
+    thread.providerResumePending = false;
+    f.host.conversations.archive(f.session, thread.id, false);
+    assert.equal(thread.providerResumePending, false, 'idempotent restore does not re-arm an active chat');
+});
+
+test('restored archive keeps its recovery gate across restart until an explicit send durably clears it', async t => {
+    const f = await fixture(t), original = f.make('restore-restart');
+    f.host.conversations.archive(f.session, original.id, true);
+    f.host.conversations.archive(f.session, original.id, false);
+    const restored = new AgentHost({ dataDir: f.dir, enabled: true, adapterName: 'mock' });
+    t.after(() => restored.close());
+    const session = { ...f.session, id: 'restarted', threads: new Set() };
+    restored.sessions.set(session.id, session);
+    const getAdapter = restored._getAdapter.bind(restored);
+    let adapterRequests = 0;
+    restored._getAdapter = async () => { adapterRequests++; throw Error('provider offline'); };
+    await restored._restoreSessionThreads(session, f.socket);
+    assert.equal(adapterRequests, 0);
+    const thread = restored.threads.get(original.id);
+    assert.ok(thread);
+    assert.equal(thread.archived, false);
+    assert.equal(thread.providerResumePending, true);
+    assert.deepEqual(thread.chatHistory, original.chatHistory);
+    restored._getAdapter = getAdapter;
+    const adapter = await getAdapter();
+    adapter.resumeThread = async () => { throw Error('no rollout found for thread id'); };
+    const persist = restored._persistThreadStateNow;
+    restored._persistThreadStateNow = () => { throw Error('disk full'); };
+    await assert.rejects(restored._startTurn(session, { threadId: thread.id, prompt: 'Continue' }, f.socket), /disk full/);
+    assert.equal(thread.providerResumePending, true);
+    restored._persistThreadStateNow = persist;
+    adapter.resumeThread = Object.getPrototypeOf(adapter).resumeThread.bind(adapter);
+    await restored._startTurn(session, { threadId: thread.id, prompt: 'Retry' }, f.socket);
+    const disk = JSON.parse(await fs.readFile(restored.threadStateFile, 'utf8'));
+    assert.equal(disk.profiles[0].threads[0].providerResumePending, false);
+});

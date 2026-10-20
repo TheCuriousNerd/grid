@@ -23,6 +23,7 @@ async function harness(t) {
     modules.set('core.components', { api: { registerDefinition: () => () => {}, registerScheduledTask: () => () => {},
         getComponentRuntimeState: () => null, getComponentStatus: () => ({ state: 'ready' }) } });
     modules.set('core.ui', { api: {
+        runWorldMutation: work => work(),
         inspectActiveWorld: () => { inspections++; return { entities: present ? [{ id: entity.id, canModify }] : [], total: present ? 1 : 0 }; },
         transformEntity(id, patch) {
             if (!canModify || !present || owner !== 'owner') return null;

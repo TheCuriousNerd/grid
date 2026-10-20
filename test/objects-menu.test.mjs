@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { XRInteractionManager } from '../src/modules/core/webxr/XRInteractionManager.js';
 import * as THREE from 'three';
 
 import {
@@ -9154,7 +9155,7 @@ test('missing-file removal is active-only, permission-aware, committed, and undo
     assert.equal(entities.has(inactive.id), true);
 });
 
-test('generic interaction dispatches only an existing interaction on an active entity', () => {
+test('generic interaction dispatches only an existing interaction on an active entity', async () => {
     const entity = makeWorldActionEntity('interactive-target');
     const activeIds = new Set([entity.id]);
     const calls = [];
@@ -9176,6 +9177,20 @@ test('generic interaction dispatches only an existing interaction on an active e
 
     assert.equal(interactions.interactEntity(entity.id, 'external-module'), true);
     assert.deepEqual(calls, [[entity.id, 'interact', { source: 'external-module' }]]);
+
+    const emitted = [];
+    const xr = {
+        _activeEntity: () => entity,
+        grid: { modules: {
+            get: () => ({ api: { interactEntity: (...args) =>
+                CoreUI.api.interactEntity.call({ worldInteractions: interactions }, ...args) } }),
+            emit: name => emitted.push(name)
+        } }
+    };
+    assert.equal(XRInteractionManager.prototype._activateEntity.call(xr, entity.id), true);
+    assert.equal(calls.length, 2, 'XR dispatches exactly one additional interaction');
+    assert.equal(emitted.includes('entity:dblclicked'), false, 'XR must not activate the fallback too');
+    calls.pop();
 
     activeIds.clear();
     assert.equal(interactions.interactEntity(entity.id, 'external-module'), false);
@@ -9896,4 +9911,104 @@ test('graph history restoration removes partial objects when runtime attachment 
     const snapshots = ['a','b'].map(id => ({ id, type:'core:cube', data:{ id, position:{x:0,y:0,z:0} } }));
     await assert.rejects(h.ui._respawnGraphSnapshots(snapshots), /Attachment failed/);
     assert.equal(h.live.size, 0);
+});
+
+for (const direction of ['undo', 'redo']) test(`world mutations refuse overlapping async ${direction} before changing state`, async () => {
+    const h = objectToolsHarness(), a = h.make('a');
+    let finish;
+    const entry = { label: 'async edit', undo() {}, redo() {} };
+    entry[direction] = () => new Promise(resolve => { finish = resolve; });
+    h.ui.registerWorldUndo(entry, { entityIds: ['a'] });
+    if (direction === 'redo') { h.ui.history.undoStack.pop(); h.ui.history.redoStack.push(entry); }
+    const pending = h.ui.applyWorldHistory(direction, entry.worldAction.id, ['a']);
+    try {
+        assert.equal(h.ui.setEntityPresentation('a', { opacity: .5 }), null);
+        assert.equal(h.ui.transformEntity('a', { position: { x: 3 } }), null);
+        assert.equal(h.ui.renameEntity('a', 'changed'), null);
+        assert.equal(h.ui.setEntitiesMovementLocked(['a'], true), null);
+        assert.equal(h.ui.removeEntity('a'), false);
+        assert.equal(await h.ui.spawnEntityFromData('core:cube', { position: { x: 0, y: 0, z: 0 } }), null);
+        await assert.rejects(h.ui.spawnEntityGraphFromData([]), /progress/);
+        await assert.rejects(h.ui.history.runMutation(() => h.ui.setEntityPresentation('a', { opacity: .5 })), /progress/);
+        assert.equal(a.data.name, 'a');
+        assert.equal(a.data.opacity, undefined);
+        assert.equal(a.position.x, 0);
+        assert.equal(h.commits.length, 0);
+    } finally { finish(); await pending; }
+    assert.equal(h.ui.history[direction === 'undo' ? 'redoStack' : 'undoStack'].at(-1), entry);
+    h.ui.setEntityPresentation('a', { opacity: .25 });
+    assert.equal(a.data.opacity, .25);
+    assert.equal(h.ui.history.redoStack.length, 0);
+});
+
+test('async world tool transaction excludes history and concurrent tools, releases after rejection', async () => {
+    const { default: aiDev } = await import('../public/modules/ai-dev/index.js');
+    const h = objectToolsHarness(); h.make('a');
+    h.ui.setEntitiesVisibility(['a'], false);
+    h.modules.set('core.ui', { api: {
+        runWorldMutation: work => h.ui.history.runMutation(work),
+        inspectWorldHistory: () => h.ui.inspectWorldHistory(),
+        applyWorldHistory: (...args) => h.ui.applyWorldHistory(...args)
+    } });
+    const instance = Object.assign({}, aiDev, { grid: h.grid, sessionOwnerKey: 'me' });
+    let finish, entered = 0;
+    instance._nativeComponentAction = async () => { entered++; await new Promise(resolve => { finish = resolve; }); throw Error('fixture failure'); };
+    const pending = instance._executeSpaceTool('grid_component_action', {});
+    const rejected = assert.rejects(pending, /fixture failure/);
+    try {
+        const entry = h.ui.inspectWorldHistory().undo;
+        await assert.rejects(instance._executeSpaceTool('grid_history', { action: 'undo', expectedEntryId: entry.entryId, entityIds: ['a'] }), /history|History|progress/);
+        assert.equal(await h.ui.history.undo(), false, 'native undo also waits for tool completion');
+        const otherInstance = Object.assign({}, instance);
+        await assert.rejects(otherInstance._executeSpaceTool('grid_component_action', {}), /progress/);
+        assert.equal(entered, 1);
+    } finally { finish(); await rejected; }
+    assert.equal(await h.ui.history.undo(), true, 'rejected operation releases its lease');
+});
+
+test('successful async mutation commits once before history can undo it', async () => {
+    const h = objectToolsHarness(), a = h.make('a');
+    h.ui.setEntityPresentation('a', { opacity: .8 });
+    let finish;
+    const pending = h.ui.history.runMutation(async () => {
+        await new Promise(resolve => { finish = resolve; });
+        return h.ui.setEntityPresentation('a', { opacity: .4 });
+    });
+    const before = h.ui.inspectWorldHistory().undo;
+    assert.equal(before.available, false);
+    await assert.rejects(h.ui.applyWorldHistory('undo', before.entryId, before.entityIds), /inspect history/);
+    finish(); await pending;
+    assert.equal(a.data.opacity, .4);
+    assert.equal(h.ui.history.undoStack.length, 2);
+    assert.equal(h.ui.history.redoStack.length, 0);
+    await h.ui.history.undo(); assert.equal(a.data.opacity, .8);
+    await h.ui.history.undo(); assert.equal(a.data.opacity, undefined);
+    await h.ui.history.redo(); assert.equal(a.data.opacity, .8);
+    await h.ui.history.redo(); assert.equal(a.data.opacity, .4);
+});
+
+for (const fails of [false, true]) test(`interaction tool holds history lease until asynchronous completion (fails=${fails})`, async () => {
+    const { default: aiDev } = await import('../public/modules/ai-dev/index.js');
+    const h = objectToolsHarness(); h.make('a');
+    let finish;
+    h.modules.set('core.components', { api: { getInteraction: () => ({ label: 'Interact' }),
+        dispatchObjectEvent: () => new Promise((resolve, reject) => { finish = () => {
+            h.ui.setEntityPresentation('a', { opacity: .4 });
+            if (fails) { h.ui.setEntityPresentation('a', { opacity: 1 }); reject(Error('action rolled back')); }
+            else resolve(true);
+        }; }) } });
+    h.modules.set('core.ui', { api: { runWorldMutation: work => h.ui.history.runMutation(work),
+        interactEntity: (...args) => h.ui.interactEntity(...args), inspectActiveWorld: () => ({ entities: [{ id: 'a', canModify: true }] }) } });
+    const instance = Object.assign({}, aiDev, { grid: h.grid, sessionOwnerKey: 'me' });
+    const pending = instance._executeSpaceTool('grid_interact_entity', { entityId: 'a' });
+    const outcome = pending.then(() => 'ok', () => 'failed');
+    await new Promise(resolve => setImmediate(resolve));
+    try {
+        assert.equal(h.ui.history.mutating, true);
+        assert.equal(await h.ui.history.undo(), false);
+        await assert.rejects(h.ui.history.runMutation(() => {}), /progress/);
+    } finally { finish(); await outcome; }
+    assert.equal(await outcome, fails ? 'failed' : 'ok');
+    assert.equal(h.ui.history.mutating, false);
+    assert.equal(h.live.get('a').data.opacity, fails ? 1 : .4);
 });

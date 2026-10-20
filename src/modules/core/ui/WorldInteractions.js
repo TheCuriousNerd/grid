@@ -1112,9 +1112,9 @@ export class WorldInteractions {
         const summarize = (entry, direction) => entry?.worldAction ? {
             entryId: entry.worldAction.id, label: this._worldActionLabel(entry.label, 'world edit'),
             entityIds: [...entry.worldAction.entityIds], space: entry.worldAction.space,
-            available: !this.history.busy && entry.worldAction.allowed(direction)
+            available: !this.history.busy && !this.history.mutating && entry.worldAction.allowed(direction)
         } : entry ? { available: false, reason: 'This history entry is not exposed to world tools; use native undo/redo' } : null;
-        return { busy: this.history.busy === true,
+        return { busy: this.history.busy === true || this.history.mutating === true,
             undo: summarize(this.history.undoStack.at(-1), 'undo'), redo: summarize(this.history.redoStack.at(-1), 'redo') };
     }
 
@@ -1122,7 +1122,7 @@ export class WorldInteractions {
         if (!['undo', 'redo'].includes(action)) throw new Error('Choose undo or redo');
         const entry = this.history[`${action}Stack`].at(-1);
         const descriptor = entry?.worldAction;
-        if (!descriptor || descriptor.id !== expectedEntryId || descriptor.space !== space || this.history.busy || !descriptor.allowed(action) ||
+        if (!descriptor || descriptor.id !== expectedEntryId || descriptor.space !== space || this.history.busy || this.history.mutating || !descriptor.allowed(action) ||
             !Array.isArray(entityIds) || JSON.stringify([...entityIds].sort()) !== JSON.stringify([...descriptor.entityIds].sort())) {
             throw new Error('History or permissions changed; inspect history again');
         }
@@ -1172,6 +1172,7 @@ export class WorldInteractions {
     }
 
     setEntityPresentation(entityId, patch) {
+        if (this.history.busy) return null;
         const entity = this._getActiveEntity(entityId);
         if (!entity || !this._canLocally('entity:modify', entity.data?.owner, entity.data?.mutationAccess)) return null;
         if (!patch || typeof patch !== 'object' || Array.isArray(patch)) throw new Error('Invalid presentation patch');
@@ -1193,6 +1194,7 @@ export class WorldInteractions {
     }
 
     setEntitiesMovementLocked(entityIds, locked, historyLabel = 'lock movement') {
+        if (this.history.busy) return null;
         if (!Array.isArray(entityIds) || !entityIds.length || entityIds.length > 32 ||
             entityIds.some(id => typeof id !== 'string' || !id.trim() || id.length > 160) ||
             new Set(entityIds).size !== entityIds.length || typeof locked !== 'boolean') {
@@ -1403,6 +1405,7 @@ export class WorldInteractions {
     }
 
     transformEntity(entityId, patch, historyLabel = 'transform') {
+        if (this.history.busy) return null;
         const entity = this._getActiveEntity(entityId);
         if (!entity || !this._canLocally(
             'entity:modify', entity.data?.owner, entity.data?.mutationAccess
@@ -1427,6 +1430,7 @@ export class WorldInteractions {
     }
 
     renameEntity(entityId, name, historyLabel = 'rename') {
+        if (this.history.busy) return null;
         const entity = this._getActiveEntity(entityId);
         if (!entity || !this._canLocally(
             'entity:modify', entity.data?.owner, entity.data?.mutationAccess
@@ -1440,6 +1444,7 @@ export class WorldInteractions {
     }
 
     removeEntity(entityId, historyLabel = 'delete') {
+        if (this.history.busy) return false;
         const entity = this._getActiveEntity(entityId);
         if (!entity) return false;
         return this._deleteEntities(
@@ -1553,13 +1558,14 @@ export class WorldInteractions {
         return removed;
     }
 
-    interactEntity(entityId, source = 'module') {
+    interactEntity(entityId, source = 'module', { waitForCompletion = false } = {}) {
+        if (this.history.busy) return false;
         const entity = this._getActiveEntity(entityId);
         if (!entity || !this._getInteraction(entity.id)) return false;
         const safeSource = typeof source === 'string'
             ? source.trim().slice(0, 80) || 'module'
             : 'module';
-        return this._dispatchObjectInteraction(entity.id, safeSource);
+        return this._dispatchObjectInteraction(entity.id, safeSource, { waitForCompletion });
     }
 
     // --- Global shortcuts ---
@@ -3085,16 +3091,21 @@ export class WorldInteractions {
         this._endFreeTransform({ cancelActive: true });
     }
 
-    _dispatchObjectInteraction(objectId, source = 'world') {
+    _dispatchObjectInteraction(objectId, source = 'world', { waitForCompletion = false } = {}) {
         const api = this.grid.modules.get('core.components')?.api;
         if (!api?.dispatchObjectEvent) return false;
         try {
-            const result = api.dispatchObjectEvent(objectId, 'interact', { source });
-            Promise.resolve(result).catch((error) => {
+            const result = waitForCompletion
+                ? api.dispatchObjectEvent(objectId, 'interact', { source }, { waitForCompletion: true })
+                : api.dispatchObjectEvent(objectId, 'interact', { source });
+            const failed = (error) => {
                 console.error('[WorldInteractions] Object interaction failed:', error);
                 this.grid.modules.get('core.ui')?.api?.showNotification?.(
                     error?.message || 'Interaction failed', 3000);
-            });
+                return false;
+            };
+            if (waitForCompletion) return Promise.resolve(result).then(value => value !== false, failed);
+            Promise.resolve(result).catch(failed);
             return true;
         } catch (error) {
             console.error('[WorldInteractions] Object interaction failed:', error);
@@ -3259,6 +3270,7 @@ export class WorldInteractions {
     }
 
     async spawnEntityFromData(type, data, historyLabel = 'spawn', options = {}) {
+        if (this.history.busy) return null;
         if (options.signal?.aborted || options.isCurrent?.() === false) return null;
         if (!this._canLocally('entity:spawn')) {
             this.grid.modules.get('core.ui')?.api?.showNotification?.(
@@ -3291,6 +3303,7 @@ export class WorldInteractions {
     }
 
     async spawnEntityGraphFromData(records, historyLabel = 'spawn graph', options = {}) {
+        if (this.history.busy) throw new Error('A history operation is in progress');
         if (!this._canLocally('entity:spawn')) {
             throw new Error('You do not have permission to spawn entities here');
         }
@@ -3378,6 +3391,7 @@ export class WorldInteractions {
      * holding neither the original object nor a complete graph.
      */
     async replaceEntityWithGraph(sourceEntityId, records, historyLabel = 'unpack') {
+        if (this.history.busy) throw new Error('A history operation is in progress');
         const entities = this.grid.modules.get('core.entities');
         const source = entities?.api?.get?.(sourceEntityId);
         if (!source) throw new Error('That object is no longer in this space');

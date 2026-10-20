@@ -113,7 +113,7 @@ export class FollowupMessages {
                     }
                 } else {
                     await this.host._startTurn(session, { threadId: thread.id, prompt: entry.prompt, attachmentIds: entry.attachmentIds },
-                        entry.socket, thread.delegation, { alreadyLogged: true, isCurrent: () => this.current(thread, entry) });
+                        entry.socket, thread.delegation, { alreadyLogged: true, messageId: entry.id, isCurrent: () => this.current(thread, entry) });
                 }
                 if (this.current(thread, entry)) this.status(thread, entry, 'sent');
             } catch (error) {
