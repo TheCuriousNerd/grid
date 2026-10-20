@@ -3068,7 +3068,7 @@ test('external trigger targets accept cross-object component drops without local
     control = editor._buildActionsControl(owner, 'actions', actions, components, update);
     const inputs = control.querySelector('.ce-action-grid').querySelectorAll('input');
     assert.equal(actions[0].type, 'wait');
-    inputs[1].dispatch('drop', { dataTransfer: {
+    control.querySelector('.ce-component-target').dispatch('drop', { dataTransfer: {
         getData(mime) {
             if (mime !== COMPONENT_TARGET_DRAG_MIME) return '';
             return JSON.stringify({
@@ -3568,7 +3568,7 @@ test('component fields reset defaults, accept asset drops, pick world objects, a
     assert.equal(changes.at(-1).value.hash, file.hash);
 
     const objectRef = editor._buildObjectRefControl(null, (value) => changes.push({ key: 'target', value }));
-    objectRef.querySelector('button').dispatch('click');
+    objectRef.querySelectorAll('button').find((button) => button.textContent === 'Pick').dispatch('click');
     await new Promise((resolve) => setImmediate(resolve));
     assert.deepEqual(changes.at(-1), { key: 'target', value: 'picked-object' });
     editor.destroy();
