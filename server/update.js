@@ -79,10 +79,19 @@ export function classifySourceRemote(remoteUrl) {
     }
     // URL userinfo plus an explicit port also has an `@host:...` substring.
     // Recognize explicit URL syntax before falling back to Git's SCP-like
-    // `user@host:path` form, whose user/host prefix cannot contain a slash.
+    // `[user@]host:path` form, whose user/host prefix cannot contain a slash.
+    // Keep the userless form separate so `transport::address` remains a
+    // rejected remote-helper URL rather than being mistaken for SSH.
     const hasUrlSyntax = /^(?:file:|[A-Za-z][A-Za-z0-9+.-]*:\/\/)/i.test(raw);
     if (!hasUrlSyntax) {
-        if (/^[^@:/\\\s]+@[^/\\\s]+:.+$/.test(raw)) {
+        // Fail closed for malformed HTTP(S)-looking values instead of treating
+        // a missing `//` as an SSH host alias.
+        if (/^https?:/i.test(raw)) {
+            return { allowed: false, reason: 'unverifiable-source-remote' };
+        }
+        const scpWithUser = /^[^@:/\\\s]+@[^/\\\s]+:.+$/;
+        const scpWithoutUser = /^(?:\[[^\]\\\s]+\]|[^@:/\\\s]+):(?!:).+$/;
+        if (scpWithUser.test(raw) || scpWithoutUser.test(raw)) {
             return { allowed: true, transport: 'ssh', verification: null };
         }
         return { allowed: false, reason: 'unverifiable-source-remote' };
