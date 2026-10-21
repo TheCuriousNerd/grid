@@ -51,7 +51,7 @@ current source; planned work is kept separate under [What is next?](#what-is-nex
 
 | Area | Technology |
 |---|---|
-| Runtime | Node.js 22.13+, native ES modules |
+| Runtime | Patched Node.js 22.23.4+, 24.22.1+, or 26.12.1+; native ES modules |
 | 3D | Three.js 0.180, Spark 2.1 Gaussian splats |
 | Desktop | Electron 43 (Chromium 150, Node 24) |
 | Build | Vite 5 |
@@ -73,7 +73,7 @@ in-panel remote-desktop input is not implemented yet.
 ### Prerequisites
 
 ```text
-Node.js >= 22.13
+Node.js >= 22.23.4 < 23, >= 24.22.1 < 25, or >= 26.12.1 < 27
 npm >= 9
 ```
 

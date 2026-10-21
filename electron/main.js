@@ -20,6 +20,7 @@ import { load as loadYaml } from 'js-yaml';
 
 import { startServer } from '../server/server.js';
 import { DEFAULT_GITHUB_TOKEN } from '../server/github-token.js';
+import { assertPatchedRuntime } from '../shared/runtime-security.js';
 import {
     createReleaseUpdater,
     githubReleaseFeedFromPackage,
@@ -62,6 +63,7 @@ import { registerSandboxNetworkIpc } from './sandbox-network.js';
 import { registerSandboxProcessIpc } from './sandbox-process.js';
 import { registerSystemPermissionsIpc } from './system-permissions.js';
 
+assertPatchedRuntime();
 configureDesktopAudio(app);
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
