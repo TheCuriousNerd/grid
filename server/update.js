@@ -54,7 +54,7 @@ export function parseRepositorySlug(repository) {
         .replace(/^git\+/, '')
         .replace(/\.git$/, '');
     let match = candidate.match(/^github:([^/]+)\/([^/]+)$/);
-    if (!match) match = candidate.match(/^(?:https?|git|ssh):\/\/(?:[^@/]+@)?github\.com\/([^/]+)\/([^/]+)/);
+    if (!match) match = candidate.match(/^(?:https?|git|ssh):\/\/(?:[^@/]+@)?github\.com(?::\d+)?\/([^/]+)\/([^/]+)/);
     if (!match) match = candidate.match(/^git@github\.com:([^/]+)\/([^/]+)$/);
     if (!match) match = candidate.match(/^([A-Za-z0-9-]+)\/([A-Za-z0-9._-]+)$/);
     if (!match) return null;
@@ -68,12 +68,24 @@ export function classifySourceRemote(remoteUrl) {
     const raw = typeof remoteUrl === 'string' ? remoteUrl.trim() : '';
     if (!raw) return { allowed: false, reason: 'unverifiable-source-remote' };
 
+    // Git treats a relative name as local when a path separator appears before
+    // its first colon; only the inverse can be SCP-like syntax.
+    const firstColon = raw.indexOf(':');
+    const firstSeparator = raw.search(/[\\/]/);
     if (/^(?:\.{0,2}[\\/]|[A-Za-z]:[\\/]|\\\\)/.test(raw) ||
+        (firstColon > 0 && firstSeparator >= 0 && firstSeparator < firstColon) ||
         (!raw.includes(':') && !raw.startsWith('//'))) {
         return { allowed: true, transport: 'local', verification: null };
     }
-    if (/^[^@\s]+@[^:\s]+:.+$/.test(raw)) {
-        return { allowed: true, transport: 'ssh', verification: null };
+    // URL userinfo plus an explicit port also has an `@host:...` substring.
+    // Recognize explicit URL syntax before falling back to Git's SCP-like
+    // `user@host:path` form, whose user/host prefix cannot contain a slash.
+    const hasUrlSyntax = /^(?:file:|[A-Za-z][A-Za-z0-9+.-]*:\/\/)/i.test(raw);
+    if (!hasUrlSyntax) {
+        if (/^[^@:/\\\s]+@[^/\\\s]+:.+$/.test(raw)) {
+            return { allowed: true, transport: 'ssh', verification: null };
+        }
+        return { allowed: false, reason: 'unverifiable-source-remote' };
     }
 
     let parsed;
@@ -94,7 +106,7 @@ export function classifySourceRemote(remoteUrl) {
     if (parsed.hostname.toLowerCase() !== 'github.com') {
         return { allowed: false, reason: 'unverifiable-source-remote' };
     }
-    const slug = parseRepositorySlug(raw);
+    const slug = parseRepositorySlug(parsed.href);
     if (!slug) return { allowed: false, reason: 'unverifiable-source-remote' };
     return {
         allowed: true,

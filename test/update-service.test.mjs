@@ -246,10 +246,16 @@ test('source remote policy only permits authenticated transports', () => {
     assert.deepEqual(classifySourceRemote('file:///tmp/grid-origin.git'), {
         allowed: true, transport: 'local', verification: null
     });
+    assert.deepEqual(classifySourceRemote('dir/user@host:repo.git'), {
+        allowed: true, transport: 'local', verification: null
+    });
     assert.deepEqual(classifySourceRemote('git@github.com:TheCuriousNerd/grid.git'), {
         allowed: true, transport: 'ssh', verification: null
     });
     assert.deepEqual(classifySourceRemote('ssh://git@github.com/TheCuriousNerd/grid.git'), {
+        allowed: true, transport: 'ssh', verification: null
+    });
+    assert.deepEqual(classifySourceRemote('ssh://git@github.com:22/TheCuriousNerd/grid.git'), {
         allowed: true, transport: 'ssh', verification: null
     });
     assert.deepEqual(classifySourceRemote('https://github.com/TheCuriousNerd/grid.git'), {
@@ -258,9 +264,28 @@ test('source remote policy only permits authenticated transports', () => {
         verification: 'github-api',
         slug: { owner: 'TheCuriousNerd', repo: 'grid' }
     });
+    assert.deepEqual(classifySourceRemote('https://user@github.com:443/owner/repo.git'), {
+        allowed: true,
+        transport: 'https',
+        verification: 'github-api',
+        slug: { owner: 'owner', repo: 'repo' }
+    });
     assert.equal(classifySourceRemote('http://github.com/a/b.git').allowed, false);
+    assert.deepEqual(classifySourceRemote('http://user@host:80/repo.git'), {
+        allowed: false, reason: 'untrusted-source-remote'
+    });
     assert.equal(classifySourceRemote('git://github.com/a/b.git').allowed, false);
+    assert.equal(classifySourceRemote('git://user@github.com:9418/a/b.git').allowed, false);
     assert.equal(classifySourceRemote('https://gitlab.com/a/b.git').allowed, false);
+    assert.deepEqual(classifySourceRemote('https://user@gitlab.com:443/a/b.git'), {
+        allowed: false, reason: 'unverifiable-source-remote'
+    });
+    assert.deepEqual(classifySourceRemote('//user@github.com:443/owner/repo.git'), {
+        allowed: true, transport: 'local', verification: null
+    });
+    assert.deepEqual(classifySourceRemote('https:/user@github.com:443/owner/repo.git'), {
+        allowed: false, reason: 'unverifiable-source-remote'
+    });
 });
 
 test('GitHub API attests the exact fetched source branch head', async () => {
@@ -301,7 +326,7 @@ test('source updates reject an unauthenticated HTTP remote before fetching', asy
     const { workDir, installDir } = await makeRepos(t);
     await pushCommit(workDir, 'README.md', 'fixture 2\n', 'upstream work');
     const originalHead = await headOf(installDir);
-    await git(installDir, 'remote', 'set-url', 'origin', 'http://github.com/example/grid.git');
+    await git(installDir, 'remote', 'set-url', 'origin', 'http://user@host:80/repo.git');
 
     const update = service(installDir);
     const checked = await update.check();
