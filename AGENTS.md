@@ -4,9 +4,9 @@
 
 Grid is a local-first spatial computing environment. The renderer is a Three.js world in which users place and manipulate entities, files, media, models, and managed DOM windows. It runs in a browser or Electron and synchronizes local spaces over WebSocket and a LAN server mesh.
 
-The repository is native ES modules (`"type": "module"`). The main runtime stack is Node.js 22.13+, npm 9+, Three.js 0.180, Spark 2.1, Electron 43 (Chromium 150, bundled Node 24), Vite 5, Express 5, `ws`, and `pdfjs-dist` 6. The Node floor comes from `pdfjs-dist` 6's own `engines` (`>=22.13.0 || >=24`), not from Grid's own code.
+The repository is native ES modules (`"type": "module"`). The main runtime stack is patched Node.js 22.23.4+, 24.22.1+, or 26.12.1+, npm 9+, Three.js 0.180, Spark 2.1, Electron 43 (Chromium 150, bundled Node 24), Vite 5, Express 5, `ws`, and `pdfjs-dist` 6. Grid's branch-aware `engines` range and startup guard enforce the Node security-release floors even though `pdfjs-dist` 6 accepts older Node 22/24 releases.
 
-Electron 43 is an intentional compatibility pin (the lockfile selects 43.2.0),
+Electron 43 is an intentional compatibility pin (the lockfile selects 43.8.3),
 not a rolling latest-version requirement. Preserve the macOS 12 and Windows
 32-bit compatibility assumptions when changing it; recheck Electron's support
 schedule and platform requirements before carrying `build:win`'s `ia32` target
@@ -96,6 +96,7 @@ npm run electron        # Vite + Electron + embedded server; renderer HMR enable
 npm run mvp             # Repo-local data; Electron serves existing dist/ (build first)
 
 npm run smoke:test      # Deterministic server/WebSocket smoke suite
+npm run test:runtime-security # Patched Node/Electron dependency and startup floors
 npm run test:console    # Console manager lifecycle
 npm run test:minimap    # Minimap and Space Map
 npm run test:widgets    # Widget manager and FPS widget
@@ -1519,7 +1520,11 @@ automatic: a git checkout follows **commits**, a packaged install follows
   dirty tree or diverged history refuses cleanly. Apply returns immediately
   and progress is polled through status, because an install/build outlasts
   HTTP deadlines. Installs without a `.git` checkout report
-  `supported: false` rather than mounting an ability they cannot honor.
+  `supported: false` rather than mounting an ability they cannot honor. Local
+  and SSH remotes use their native trust boundary. For a GitHub HTTPS remote,
+  the exact fetched branch SHA must also match the GitHub API response received
+  through Grid's patched Node TLS stack before Grid displays or merges it;
+  HTTP, `git://`, non-GitHub HTTPS, and unknown transports fail closed.
 - **Releases channel.** The server only performs the read-only version check
   against the GitHub Releases API (repo from package.json `repository`, own
   version from package.json `version`). Replacing a packaged build is the
@@ -2236,7 +2241,7 @@ Choose tests based on the changed surface, and report what was not exercised.
 | Core images | `npm run test:core-images`, `npm run test:modules`, `npm run test:update`, `npm run build:core-image`, and `npm run build`; real served entry/chunks/workers, install versus activation, full-startup confirmation, import/init/process-exit rollback, host-only unsigned Developer Mode, token/redirect policy, deletion guards and older-backend capability detection |
 | Core renderer reload | Core-image checks plus `npm run test:windows`, `npm run test:browser`, and `npm run test:profiles`; retain desktop geometry/order/scroll and ordinary tabs, skip placed/incognito/sign-in records, reuse boot-opened windows once, consume presentation and full-profile credentials once at their separate boundaries, enforce exact window/address/profile/expiry/safe-boot gates, reject XR and cancelled reload, retain rollback; verify in Electron that its native window stays alive |
 | Legacy migrations | `npm run test:legacy`; re-detect before each write, sequential bulk results and report-only retention, manual model up-axis review, foreign identity isolation, and refusal while `legacyFiles` is pending |
-| Self-update service/routes | `npm run test:update` and `npm run test:remote`; confirm a foreign origin is refused, apply refuses a dirty tree and diverged history, install/build steps run only when their inputs changed, and an invalid channel is a 400 |
+| Self-update service/routes | `npm run test:update` and `npm run test:remote`; confirm a foreign origin is refused, apply refuses a dirty tree and diverged history, GitHub HTTPS fetches require an independently authenticated exact branch SHA, unverifiable transports fail closed, install/build steps run only when their inputs changed, and an invalid channel is a 400 |
 | Packaged release updates | `npm run test:update`; support detection must name why a build cannot self-replace, packaged feed metadata comes from `app-update.yml`, every private check rebuilds the provider with the current token, downloads stay explicit, and unsigned/missing-feed errors surface with a hint |
 | Alpha feedback widget/service | `npm run test:feedback`, `npm run test:widgets`, and `npm run build`; confirm the launcher opens the hosted access URL through `core.browser`, drag does not open it, hide/restore works, direct-call local compatibility routes stay guarded, and routine QA creates no real issue |
 | Entity/world interaction | `npm run test:objects`, `npm run test:spaces`, `npm run test:live-movement`, `node --test test/group-transform.test.mjs`, and focused entity tests; filtered/cursored inspection, presentation validation/undo, framing restrictions, cancelled graph rollback, interior selection dragging, shared-center multi-transform without reparenting, cross-parent before/after hierarchy insertion and failure rollback, spawn/persist/reload/select/transform/delete/restore, bounded drawing and one-transaction erase, hidden-root raycast exclusion, transient permission-checked transform previews that stay out of snapshots/revisions/undo until final commit, live Properties preview without overwriting active input, one commit/undo, unavailable-provider same-ID round-trip |
