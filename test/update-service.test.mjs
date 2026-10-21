@@ -252,6 +252,12 @@ test('source remote policy only permits authenticated transports', () => {
     assert.deepEqual(classifySourceRemote('git@github.com:TheCuriousNerd/grid.git'), {
         allowed: true, transport: 'ssh', verification: null
     });
+    assert.deepEqual(classifySourceRemote('github-work:TheCuriousNerd/grid.git'), {
+        allowed: true, transport: 'ssh', verification: null
+    });
+    assert.deepEqual(classifySourceRemote('[::1]:TheCuriousNerd/grid.git'), {
+        allowed: true, transport: 'ssh', verification: null
+    });
     assert.deepEqual(classifySourceRemote('ssh://git@github.com/TheCuriousNerd/grid.git'), {
         allowed: true, transport: 'ssh', verification: null
     });
@@ -284,6 +290,12 @@ test('source remote policy only permits authenticated transports', () => {
         allowed: true, transport: 'local', verification: null
     });
     assert.deepEqual(classifySourceRemote('https:/user@github.com:443/owner/repo.git'), {
+        allowed: false, reason: 'unverifiable-source-remote'
+    });
+    assert.deepEqual(classifySourceRemote('HTTP:github.com/owner/repo.git'), {
+        allowed: false, reason: 'unverifiable-source-remote'
+    });
+    assert.deepEqual(classifySourceRemote('ext::sh -c true'), {
         allowed: false, reason: 'unverifiable-source-remote'
     });
 });
