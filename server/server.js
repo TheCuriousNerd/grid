@@ -1,5 +1,6 @@
 import express from 'express';
 import { normalizeAvatarNameLabel } from '../shared/avatar-name-label.js';
+import { assertPatchedRuntime } from '../shared/runtime-security.js';
 import http from 'http';
 import https from 'https';
 import cors from 'cors';
@@ -605,6 +606,7 @@ export function startServer(
     staticDir = null,
     options = {}
 ) {
+    assertPatchedRuntime();
     const dataDir = resolveDataDirectory(customDataDir);
     const dataDirLock = acquireDataDirectoryLock(dataDir);
     try {
@@ -5820,9 +5822,10 @@ async function startServerLocked(
 
 // Auto-start if run directly
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
-    startServer(312).then(({ port }) => {
+    Promise.resolve().then(() => startServer(312)).then(({ port }) => {
         console.log(`Server started successfully on port ${port}`);
     }).catch(err => {
         console.error('Failed to start server:', err);
+        process.exitCode = 1;
     });
 }

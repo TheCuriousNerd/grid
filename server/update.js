@@ -54,11 +54,141 @@ export function parseRepositorySlug(repository) {
         .replace(/^git\+/, '')
         .replace(/\.git$/, '');
     let match = candidate.match(/^github:([^/]+)\/([^/]+)$/);
-    if (!match) match = candidate.match(/^(?:https?|git|ssh):\/\/(?:[^@/]+@)?github\.com\/([^/]+)\/([^/]+)/);
+    if (!match) match = candidate.match(/^(?:https?|git|ssh):\/\/(?:[^@/]+@)?github\.com(?::\d+)?\/([^/]+)\/([^/]+)/);
     if (!match) match = candidate.match(/^git@github\.com:([^/]+)\/([^/]+)$/);
     if (!match) match = candidate.match(/^([A-Za-z0-9-]+)\/([A-Za-z0-9._-]+)$/);
     if (!match) return null;
     return { owner: match[1], repo: match[2] };
+}
+
+// Source updates may use local paths or SSH directly. HTTPS fetches need an
+// independent attestation through this process's patched Node TLS stack before
+// Grid can trust the commit returned by the external git executable.
+export function classifySourceRemote(remoteUrl) {
+    const raw = typeof remoteUrl === 'string' ? remoteUrl.trim() : '';
+    if (!raw) return { allowed: false, reason: 'unverifiable-source-remote' };
+
+    // Git treats a relative name as local when a path separator appears before
+    // its first colon; only the inverse can be SCP-like syntax.
+    const firstColon = raw.indexOf(':');
+    const firstSeparator = raw.search(/[\\/]/);
+    if (/^(?:\.{0,2}[\\/]|[A-Za-z]:[\\/]|\\\\)/.test(raw) ||
+        (firstColon > 0 && firstSeparator >= 0 && firstSeparator < firstColon) ||
+        (!raw.includes(':') && !raw.startsWith('//'))) {
+        return { allowed: true, transport: 'local', verification: null };
+    }
+    // URL userinfo plus an explicit port also has an `@host:...` substring.
+    // Recognize explicit URL syntax before falling back to Git's SCP-like
+    // `[user@]host:path` form, whose user/host prefix cannot contain a slash.
+    // Keep the userless form separate so `transport::address` remains a
+    // rejected remote-helper URL rather than being mistaken for SSH.
+    const hasUrlSyntax = /^(?:file:|[A-Za-z][A-Za-z0-9+.-]*:\/\/)/i.test(raw);
+    if (!hasUrlSyntax) {
+        // Fail closed for malformed HTTP(S)-looking values instead of treating
+        // a missing `//` as an SSH host alias.
+        if (/^https?:/i.test(raw)) {
+            return { allowed: false, reason: 'unverifiable-source-remote' };
+        }
+        const scpWithUser = /^[^@:/\\\s]+@[^/\\\s]+:.+$/;
+        const scpWithoutUser = /^(?:\[[^\]\\\s]+\]|[^@:/\\\s]+):(?!:).+$/;
+        if (scpWithUser.test(raw) || scpWithoutUser.test(raw)) {
+            return { allowed: true, transport: 'ssh', verification: null };
+        }
+        return { allowed: false, reason: 'unverifiable-source-remote' };
+    }
+
+    let parsed;
+    try {
+        parsed = new URL(raw);
+    } catch {
+        return { allowed: false, reason: 'unverifiable-source-remote' };
+    }
+    if (parsed.protocol === 'file:') {
+        return { allowed: true, transport: 'local', verification: null };
+    }
+    if (parsed.protocol === 'ssh:') {
+        return { allowed: true, transport: 'ssh', verification: null };
+    }
+    if (parsed.protocol !== 'https:') {
+        return { allowed: false, reason: 'untrusted-source-remote' };
+    }
+    if (parsed.hostname.toLowerCase() !== 'github.com') {
+        return { allowed: false, reason: 'unverifiable-source-remote' };
+    }
+    const slug = parseRepositorySlug(parsed.href);
+    if (!slug) return { allowed: false, reason: 'unverifiable-source-remote' };
+    return {
+        allowed: true,
+        transport: 'https',
+        verification: 'github-api',
+        slug
+    };
+}
+
+export async function verifyFetchedGitHubHead({
+    slug,
+    ref,
+    fetchedHead,
+    fetchImpl,
+    token = null
+} = {}) {
+    if (!slug?.owner || !slug?.repo || !ref || typeof fetchImpl !== 'function') {
+        return { ok: false, reason: 'source-verification-failed', detail: 'verification is unavailable' };
+    }
+    const normalizedFetchedHead = String(fetchedHead || '').trim().toLowerCase();
+    if (!/^[0-9a-f]{40}$/.test(normalizedFetchedHead)) {
+        return { ok: false, reason: 'source-verification-failed', detail: 'git returned an invalid commit ID' };
+    }
+
+    const headers = {
+        Accept: 'application/vnd.github+json',
+        'X-GitHub-Api-Version': '2022-11-28',
+        'User-Agent': 'grid-self-update'
+    };
+    if (token) headers.Authorization = `Bearer ${token}`;
+
+    let response;
+    try {
+        response = await fetchImpl(
+            `https://api.github.com/repos/${encodeURIComponent(slug.owner)}/${encodeURIComponent(slug.repo)}/commits/${encodeURIComponent(ref)}`,
+            {
+                headers,
+                signal: AbortSignal.timeout(RELEASE_CHECK_TIMEOUT_MS)
+            }
+        );
+    } catch (error) {
+        return {
+            ok: false,
+            reason: 'source-verification-failed',
+            detail: String(error?.message || error).slice(0, 500)
+        };
+    }
+    if (!response.ok) {
+        return {
+            ok: false,
+            reason: 'source-verification-failed',
+            detail: `GitHub returned ${response.status}`
+        };
+    }
+
+    let payload;
+    try {
+        payload = await response.json();
+    } catch {
+        return { ok: false, reason: 'source-verification-failed', detail: 'GitHub returned invalid JSON' };
+    }
+    const authenticatedHead = String(payload?.sha || '').trim().toLowerCase();
+    if (!/^[0-9a-f]{40}$/.test(authenticatedHead)) {
+        return { ok: false, reason: 'source-verification-failed', detail: 'GitHub returned an invalid commit ID' };
+    }
+    if (authenticatedHead !== normalizedFetchedHead) {
+        return {
+            ok: false,
+            reason: 'source-head-mismatch',
+            detail: 'the fetched branch head does not match GitHub API'
+        };
+    }
+    return { ok: true, sha: authenticatedHead };
 }
 
 // Dotted-numeric version compare with a basic pre-release rule: 1.2.3 beats
@@ -226,12 +356,68 @@ export function createUpdateService({ repoRoot, logger = console, fetchImpl = nu
         }
         const upstream = await git(['rev-parse', '--abbrev-ref', '--symbolic-full-name', '@{u}']);
         if (upstream.ok && upstream.stdout.trim()) {
-            return { branch: branchName, upstream: upstream.stdout.trim() };
+            const upstreamName = upstream.stdout.trim();
+            const separator = upstreamName.indexOf('/');
+            if (separator > 0 && separator < upstreamName.length - 1) {
+                return {
+                    branch: branchName,
+                    upstream: upstreamName,
+                    remote: upstreamName.slice(0, separator),
+                    remoteBranch: upstreamName.slice(separator + 1)
+                };
+            }
+            return { branch: branchName, upstream: null, reason: 'no-upstream' };
         }
         const fallback = `origin/${branchName}`;
         const exists = await git(['rev-parse', '--verify', '--quiet', `refs/remotes/${fallback}`]);
-        if (exists.ok) return { branch: branchName, upstream: fallback };
+        if (exists.ok) {
+            return {
+                branch: branchName,
+                upstream: fallback,
+                remote: 'origin',
+                remoteBranch: branchName
+            };
+        }
         return { branch: branchName, upstream: null, reason: 'no-upstream' };
+    }
+
+    async function inspectSourceRemote(target) {
+        const remoteUrl = await git(['remote', 'get-url', target.remote]);
+        if (!remoteUrl.ok) {
+            return {
+                ok: false,
+                reason: 'remote-url-failed',
+                detail: 'could not resolve the source remote URL'
+            };
+        }
+        const policy = classifySourceRemote(remoteUrl.stdout.trim());
+        if (!policy.allowed) {
+            return {
+                ok: false,
+                reason: policy.reason,
+                detail: 'source updates require a local, SSH, or verifiable GitHub HTTPS remote'
+            };
+        }
+        return { ok: true, ...policy };
+    }
+
+    async function verifyFetchedUpstream(target, policy) {
+        if (policy.verification !== 'github-api') return { ok: true, skipped: true };
+        const fetched = await git(['rev-parse', target.upstream]);
+        if (!fetched.ok) {
+            return {
+                ok: false,
+                reason: 'source-verification-failed',
+                detail: 'could not resolve the fetched branch head'
+            };
+        }
+        return await verifyFetchedGitHubHead({
+            slug: policy.slug,
+            ref: target.remoteBranch,
+            fetchedHead: fetched.stdout,
+            fetchImpl: fetchFn,
+            token: resolveToken()
+        });
     }
 
     async function headInfo() {
@@ -404,8 +590,21 @@ export function createUpdateService({ repoRoot, logger = console, fetchImpl = nu
                 state.lastCheck = result;
                 return result;
             }
-            const [remote] = target.upstream.split('/');
-            const fetch = await git(['fetch', '--quiet', remote]);
+            const remotePolicy = await inspectSourceRemote(target);
+            if (!remotePolicy.ok) {
+                const result = {
+                    channel: 'source',
+                    supported: true,
+                    branch: target.branch,
+                    upstream: target.upstream,
+                    reason: remotePolicy.reason,
+                    detail: remotePolicy.detail,
+                    checkedAt: new Date().toISOString()
+                };
+                state.lastCheck = result;
+                return result;
+            }
+            const fetch = await git(['fetch', '--quiet', target.remote]);
             if (!fetch.ok) {
                 const result = {
                     channel: 'source',
@@ -414,6 +613,20 @@ export function createUpdateService({ repoRoot, logger = console, fetchImpl = nu
                     upstream: target.upstream,
                     reason: 'fetch-failed',
                     detail: (fetch.stderr || fetch.stdout).trim().slice(0, 2000),
+                    checkedAt: new Date().toISOString()
+                };
+                state.lastCheck = result;
+                return result;
+            }
+            const verification = await verifyFetchedUpstream(target, remotePolicy);
+            if (!verification.ok) {
+                const result = {
+                    channel: 'source',
+                    supported: true,
+                    branch: target.branch,
+                    upstream: target.upstream,
+                    reason: verification.reason,
+                    detail: verification.detail,
                     checkedAt: new Date().toISOString()
                 };
                 state.lastCheck = result;
@@ -494,13 +707,33 @@ export function createUpdateService({ repoRoot, logger = console, fetchImpl = nu
         }
         cleanStep.ok();
 
-        const fetchStep = jobStep(job, 'fetch', `Fetch ${target.upstream.split('/')[0]}`);
-        const fetch = await git(['fetch', '--quiet', target.upstream.split('/')[0]]);
+        const remoteStep = jobStep(job, 'remote', 'Validate source remote');
+        const remotePolicy = await inspectSourceRemote(target);
+        if (!remotePolicy.ok) {
+            remoteStep.fail(remotePolicy.detail);
+            return { ok: false, reason: remotePolicy.reason };
+        }
+        remoteStep.ok(remotePolicy.transport);
+
+        const fetchStep = jobStep(job, 'fetch', `Fetch ${target.remote}`);
+        const fetch = await git(['fetch', '--quiet', target.remote]);
         if (!fetch.ok) {
             fetchStep.fail(failureDetail(fetch));
             return { ok: false, reason: 'fetch-failed' };
         }
         fetchStep.ok();
+
+        const verifyStep = jobStep(job, 'verify', 'Authenticate fetched branch head');
+        const verification = await verifyFetchedUpstream(target, remotePolicy);
+        if (!verification.ok) {
+            verifyStep.fail(verification.detail);
+            return { ok: false, reason: verification.reason };
+        }
+        if (verification.skipped) {
+            verifyStep.skip(`${remotePolicy.transport} remote does not use WebPKI`);
+        } else {
+            verifyStep.ok(verification.sha.slice(0, 7));
+        }
 
         const before = await git(['rev-parse', 'HEAD']);
         const oldHead = before.ok ? before.stdout.trim() : null;
