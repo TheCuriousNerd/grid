@@ -1302,7 +1302,7 @@ test('the empty-world menu can teleport to its point and groups primitive shapes
     assert.equal(context.point, point);
     assert.deepEqual(
         items.filter((item) => item.label).map((item) => item.label),
-        ['Go To', 'Shapes', 'New Folder', 'Paste From Clipboard', 'Prefabs…']
+        ['Go To', 'Shapes', 'Empty Object', 'New Folder', 'Paste From Clipboard', 'Prefabs…']
     );
     items.find((item) => item.label === 'Go To').action();
     assert.deepEqual(teleportCalls, [{ x: 1, y: 1.55, z: 3 }]);
@@ -1316,6 +1316,8 @@ test('the empty-world menu can teleport to its point and groups primitive shapes
     );
     shapes.submenu.at(-1).action();
     assert.deepEqual(spawnCalls, [{ type: 'core:torus', target: point }]);
+    items.find((item) => item.label === 'Empty Object').action();
+    assert.deepEqual(spawnCalls.at(-1), { type: 'core:group', target: point });
 
     harness.modulesById.set('core.permissions', { api: { can: () => false } });
     interactions._onWorldRightClick({ point, screenX: 80, screenY: 100 });
@@ -1323,6 +1325,8 @@ test('the empty-world menu can teleport to its point and groups primitive shapes
         .find((item) => item.label === 'Shapes');
     assert.equal(deniedShapes.disabled, true);
     assert.ok(deniedShapes.submenu.every((item) => item.disabled));
+    assert.equal(harness.contextMenus.at(-1).items
+        .find((item) => item.label === 'Empty Object').disabled, true);
 });
 
 test('the paste hotkey places copied files in front of the camera and ignores companion text', async (t) => {
@@ -3801,6 +3805,9 @@ test('entity metadata supports core, player, extension, and normalized tags', ()
     assert.equal(getEntityLabel(titled), 'Sprint plan');
     assert.equal(getEntityCategory(titled), 'other');
     assert.equal(getEntityCategory(makeEntity('cube', 'core:cube')), 'object');
+    assert.equal(getEntityCategory(makeEntity('empty', 'core:group')), 'object');
+    assert.equal(getEntityLabel(makeEntity('empty', 'core:group')), 'Empty Object');
+    assert.equal(getEntityLabel(makeEntity('named-group', 'core:group', { name: 'Rig' })), 'Rig');
     assert.equal(getEntityCategory(makeEntity('file', 'core:file')), 'file');
     assert.equal(getEntityCategory(makeEntity('folder', 'core:directory')), 'file');
     assert.equal(getEntityCategory(makeEntity('avatar', 'core:avatar')), 'player');
@@ -3925,14 +3932,14 @@ test('sorting is stable and deterministic by name or type in both directions', (
 test('Library sorting preserves catalog order by default and supports name direction', () => {
     assert.deepEqual(
         sortObjectLibraryItems(BASIC_OBJECT_LIBRARY_ITEMS).map((item) => item.label),
-        ['Cube', 'Sphere', 'Pyramid', 'Cylinder', 'Plane', 'Capsule', 'Torus']
+        ['Cube', 'Sphere', 'Pyramid', 'Cylinder', 'Plane', 'Capsule', 'Torus', 'Empty Object']
     );
     assert.deepEqual(
         sortObjectLibraryItems(BASIC_OBJECT_LIBRARY_ITEMS, {
             sortBy: 'name',
             sortDirection: 'desc'
         }).map((item) => item.label),
-        ['Torus', 'Sphere', 'Pyramid', 'Plane', 'Cylinder', 'Cube', 'Capsule']
+        ['Torus', 'Sphere', 'Pyramid', 'Plane', 'Empty Object', 'Cylinder', 'Cube', 'Capsule']
     );
 });
 
@@ -4024,7 +4031,7 @@ test('Objects window separates the hierarchy and spawn library into accessible t
     assert.equal(panels[1].hidden, false);
     assert.deepEqual(
         root.querySelectorAll('.objects-menu-library-name').map((item) => item.textContent),
-        ['Cube', 'Sphere', 'Pyramid', 'Cylinder', 'Plane', 'Capsule', 'Torus']
+        ['Cube', 'Sphere', 'Pyramid', 'Cylinder', 'Plane', 'Capsule', 'Torus', 'Empty Object']
     );
     assert.deepEqual(
         root.querySelectorAll('.objects-menu-library-item')
@@ -4036,7 +4043,8 @@ test('Objects window separates the hierarchy and spawn library into accessible t
             'core:cylinder',
             'core:plane',
             'core:capsule',
-            'core:torus'
+            'core:torus',
+            'core:group'
         ]
     );
 
@@ -4153,7 +4161,7 @@ test('Library has persistent sort and grid/list controls', (t) => {
     harness.contextMenus.at(-1).items.find((item) => item.label === 'Descending').action();
     assert.deepEqual(
         root.querySelectorAll('.objects-menu-library-name').map((item) => item.textContent),
-        ['Torus', 'Sphere', 'Pyramid', 'Plane', 'Cylinder', 'Cube', 'Capsule']
+        ['Torus', 'Sphere', 'Pyramid', 'Plane', 'Empty Object', 'Cylinder', 'Cube', 'Capsule']
     );
 
     view.dispatch('click');
@@ -4184,7 +4192,7 @@ test('Objects toolbar opens the Component List through the live components modul
     assert.equal(opens, 1);
 });
 
-test('Objects library places primitives three metres in front through the undoable UI API',
+test('Objects library places empty objects three metres in front through the undoable UI API',
     async (t) => {
         const harness = createHarness(t);
         const spawnCalls = [];
@@ -4199,26 +4207,28 @@ test('Objects library places primitives three metres in front through the undoab
         harness.modulesById.get('core.ui').api.spawnEntityFromData =
             async (type, data, historyLabel) => {
                 spawnCalls.push({ type, data, historyLabel });
-                return { id: 'spawned-shape', type };
+                return { id: 'spawned-empty', type };
             };
         const root = harness.menu._buildOptions().content;
         harness.document.body.appendChild(root);
-        const sphere = root.querySelectorAll('.objects-menu-library-item')[1];
+        const emptyItem = BASIC_OBJECT_LIBRARY_ITEMS.find((item) => item.type === 'core:group');
+        const emptyButton = root.querySelectorAll('.objects-menu-library-item')
+            .find((item) => item.dataset.objectType === 'core:group');
 
         const entity = await harness.menu._spawnLibraryItem(
-            BASIC_OBJECT_LIBRARY_ITEMS[1],
-            sphere,
+            emptyItem,
+            emptyButton,
             root
         );
 
-        assert.equal(entity.id, 'spawned-shape');
+        assert.equal(entity.id, 'spawned-empty');
         assert.deepEqual(spawnCalls, [{
-            type: 'core:sphere',
+            type: 'core:group',
             data: { position: { x: 1, y: 2, z: 0 } },
-            historyLabel: 'add sphere'
+            historyLabel: 'add empty object'
         }]);
-        assert.equal(sphere.disabled, false);
-        assert.equal(sphere.classList.contains('busy'), false);
+        assert.equal(emptyButton.disabled, false);
+        assert.equal(emptyButton.classList.contains('busy'), false);
     });
 
 test('Objects library spawn position preserves the full three-metre camera ray', (t) => {
