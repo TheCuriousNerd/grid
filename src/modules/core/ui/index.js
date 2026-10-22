@@ -651,6 +651,10 @@ const CoreUI = {
             return this.worldInteractions.removeEntity(entityId, historyLabel);
         },
 
+        removeEntities(entityIds, historyLabel = 'delete') {
+            return this.worldInteractions.removeEntities(entityIds, historyLabel);
+        },
+
         removeFileReferences(hashes, historyLabel = 'forget missing file') {
             return this.worldInteractions.removeFileReferences(hashes, historyLabel);
         },

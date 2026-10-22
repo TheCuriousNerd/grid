@@ -13,7 +13,7 @@ export const manifest = {
     id: 'ext.ai-dev',
     name: 'AI Dev',
     icon: 'grid:sparkles',
-    version: '0.19.15',
+    version: '0.19.16',
     description: 'Private Codex presence, workspace review, and development inside Grid',
     dataLifecycle: true,
     dependencies: [
@@ -107,7 +107,8 @@ const PRIVATE_ASSET_KEYS = new Set([
 const PHYSICS_ACTION_ARGUMENTS = Object.freeze({
     applyForce: { value: { type: 'vector3', min: -PHYSICS_VECTOR_LIMIT, max: PHYSICS_VECTOR_LIMIT } },
     applyImpulse: { value: { type: 'vector3', min: -PHYSICS_VECTOR_LIMIT, max: PHYSICS_VECTOR_LIMIT } },
-    wake: {}
+    wake: {},
+    reset: {}
 });
 function nativeJSON(value, label = 'Native configuration', maxBytes = 64 * 1024) {
     const walk = (item, depth = 0) => {
@@ -215,7 +216,7 @@ function nativePublicJSON(value, assetPaths = []) {
 function validateNativeActionArguments(component, action) {
     if (component.type !== 'rigid-body') return;
     const args = action.args || {};
-    if (action.actionName === 'wake') return strictFields(args, []);
+    if (action.actionName === 'wake' || action.actionName === 'reset') return strictFields(args, []);
     if (!['applyForce', 'applyImpulse'].includes(action.actionName)) throw new Error('Unsupported rigid-body action');
     strictFields(args, ['value']);
     const value = args.value;

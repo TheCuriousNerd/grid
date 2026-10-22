@@ -1135,8 +1135,10 @@ test('disabling core.physics gates fixed work and enabling resumes the same live
         canSleep: false, shape: { type: 'sphere', radius: 0.25 }
     });
     const task = harness.components.scheduled.get('core.physics:fixed-step');
-    task.run({ delta: 1 / 60 });
+    // New bodies wait out the creation hold (a few quiet steps) before moving.
+    for (let index = 0; index < 4; index++) task.run({ delta: 1 / 60 });
     const beforeDisable = physics.api.getBodyState(owner, 'moving');
+    assert.ok(beforeDisable.position.x > 0, 'the body moves once the creation hold releases');
     const tick = physics.world.tick;
 
     physics.onDisable();
@@ -1779,4 +1781,87 @@ test('shrinking a grid wakes unsupported sleeping bodies and lets them fall', as
     for (let index = 0; index < 60; index++) h.physics.world.step(1 / 60);
     assert.ok(h.physics.api.getBodyState(owner, 'resting-body').position.y < -1);
     h.disposeContext();
+});
+
+test('joint components map limits, motors, springs and auto rest length; bodies reset to their start pose', async () => {
+    const harness = await createHarness();
+    const { physics } = harness;
+    const definitions = definitionsFor(harness);
+    const bodyDefaults = definitions['rigid-body'].defaultProperties;
+    const jointDefaults = definitions['physics-joint'].defaultProperties;
+    assert.equal(definitions['physics-collider'].defaultProperties.halfHeight, 0.3,
+        'the default capsule collider matches the core:capsule primitive');
+    assert.equal(typeof definitions['rigid-body'].actions.reset.execute, 'function');
+
+    const post = objectAt('post', { x: 0, y: 2, z: 0 });
+    const door = objectAt('door', { x: 1, y: 2, z: 0 });
+    const weight = objectAt('weight', { x: 0, y: 0.6, z: 3 });
+    const postBody = {
+        id: 'post-body', type: 'rigid-body', version: 1, enabled: true,
+        properties: { ...bodyDefaults, bodyType: 'static' }
+    };
+    const doorBody = {
+        id: 'door-body', type: 'rigid-body', version: 1, enabled: true,
+        properties: { ...bodyDefaults, bodyType: 'dynamic', rollingFriction: 0.01, canSleep: false }
+    };
+    const weightBody = {
+        id: 'weight-body', type: 'rigid-body', version: 1, enabled: true,
+        properties: { ...bodyDefaults, bodyType: 'dynamic' }
+    };
+    const hinge = {
+        id: 'door-hinge', type: 'physics-joint', version: 1, enabled: true,
+        properties: {
+            ...jointDefaults, jointType: 'hinge', bodyA: postBody.id, bodyB: doorBody.id,
+            axis: { x: 0, y: 1, z: 0 }, anchorB: { x: -1, y: 0, z: 0 },
+            limitEnabled: true, lowerLimit: -10, upperLimit: 90,
+            motorEnabled: true, motorSpeed: 120, motorMaxForce: 40
+        }
+    };
+    const rope = {
+        id: 'weight-rope', type: 'physics-joint', version: 1, enabled: true,
+        properties: {
+            ...jointDefaults, jointType: 'distance', bodyA: postBody.id, bodyB: weightBody.id,
+            restLength: 0, stiffness: 0.8, damping: 2
+        }
+    };
+    post.data.components = [postBody, hinge, rope];
+    door.data.components = [doorBody];
+    weight.data.components = [weightBody];
+    const runtimes = [
+        definitions['rigid-body'].createRuntime(componentContext(harness, postBody, post)),
+        definitions['rigid-body'].createRuntime(componentContext(harness, doorBody, door)),
+        definitions['rigid-body'].createRuntime(componentContext(harness, weightBody, weight)),
+        definitions['physics-joint'].createRuntime(componentContext(harness, hinge, post)),
+        definitions['physics-joint'].createRuntime(componentContext(harness, rope, post))
+    ];
+    for (const runtime of runtimes) runtime.start();
+
+    const worldHinge = physics.world.joints.get(hinge.id);
+    assert.ok(Math.abs(worldHinge.limits.lower + 10 * Math.PI / 180) < 1e-9);
+    assert.ok(Math.abs(worldHinge.limits.upper - Math.PI / 2) < 1e-9);
+    assert.ok(Math.abs(worldHinge.motor.speed - 120 * Math.PI / 180) < 1e-9);
+    assert.equal(worldHinge.motor.maxForce, 40);
+    assert.equal(worldHinge.collideConnected, false);
+    const worldRope = physics.world.joints.get(rope.id);
+    assert.ok(Math.abs(worldRope.restLength - Math.hypot(1.4, 3)) < 1e-9,
+        'a zero rest length keeps the authored distance');
+    assert.equal(worldRope.damping, 2);
+    assert.ok(worldRope.compliance > 0);
+    assert.equal(physics.world.bodies.get(doorBody.id).material.rollingFriction, 0.01);
+
+    const task = harness.components.scheduled.get('core.physics:fixed-step');
+    for (let index = 0; index < 90; index++) task.run({ delta: 1 / 60 });
+    assert.ok(door.position.distanceTo(new THREE.Vector3(1, 2, 0)) > 0.5, 'the motor swings the door');
+
+    assert.equal(definitions['rigid-body'].actions.reset.execute(runtimes[1]), true);
+    assert.ok(door.position.distanceTo(new THREE.Vector3(1, 2, 0)) < 1e-9);
+    const state = physics.api.getBodyState(runtimes[1].ownerToken, doorBody.id);
+    assert.deepEqual(state.velocity, { x: 0, y: 0, z: 0 });
+    assert.deepEqual(state.angularVelocity, { x: 0, y: 0, z: 0 });
+    assert.equal(definitions['rigid-body'].actions.reset.execute(runtimes[0]), false,
+        'static bodies have no simulated pose to reset');
+
+    for (const runtime of [...runtimes].reverse()) runtime.destroy();
+    physics.onUnload();
+    harness.disposeContext();
 });

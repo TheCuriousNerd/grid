@@ -1453,6 +1453,20 @@ export class WorldInteractions {
         ) === true;
     }
 
+    // Delete many active-layer objects as one undo step (no confirmation:
+    // callers such as `physics lab clear` name exactly what they remove).
+    removeEntities(entityIds, historyLabel = 'delete') {
+        if (this.history.busy || !Array.isArray(entityIds)) return false;
+        const list = [...new Set(entityIds)]
+            .map((id) => this._getActiveEntity(id))
+            .filter(Boolean);
+        if (!list.length) return false;
+        return this._deleteEntities(
+            list,
+            this._worldActionLabel(historyLabel, 'delete')
+        ) === true;
+    }
+
     _applyStrokeShape(id, shape) {
         const entity=this.grid.modules.get('core.entities')?.api?.get?.(id);
         if(entity?.type !== 'core:stroke' || typeof entity.setStrokeData !== 'function') return false;
@@ -3351,7 +3365,11 @@ export class WorldInteractions {
     async _spawnGraphRecords(records, options = {}) {
         const entities = this.grid.modules.get('core.entities');
         const scene = this.grid.modules.get('core.scene');
-        records = scene?.api?.preparePlacementGraph?.(records) || records;
+        // Flatland enlarges placements so they read from overhead. Graphs
+        // calibrated in world meters (joint anchors, rest lengths) opt out.
+        if (options.exactScale !== true) {
+            records = scene?.api?.preparePlacementGraph?.(records) || records;
+        }
         const spawned = [];
         try {
             for (const record of records) {

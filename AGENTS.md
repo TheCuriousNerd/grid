@@ -114,7 +114,8 @@ npm run test:replication # Component authority, transport, reconnect, prediction
 npm run test:cinematics # Camera director, animation clips/bindings, timelines
 npm run test:rendering # Audio mixer, rendering/VFX, shader assets, World UI
 npm run test:webxr      # XR sessions, hands/controllers, grabs, frame ownership
-npm run test:physics    # Spatial queries, fixed physics, controllers, component adapters
+npm run test:physics    # Spatial queries, contacts, solver, Physics Lab scenarios, component adapters
+npm run physics:lab     # Readable Physics Lab scorecard (headless edge-case scenarios)
 npm run test:navigation # Navigation mesh, agents, perception, behavior trees
 npm run test:input      # Keyboard/touch/gamepad/adapters and mobile viewport
 npm run test:remote     # Remote-origin and loopback access guards
@@ -631,7 +632,7 @@ Important entity rules:
 - Module-authored user-visible changes must use the permission-aware active-world
   actions on `core.ui.api`: `spawnEntityFromData`,
   `spawnEntityGraphFromData`, `transformEntity`, `setEntityPresentation`, `renameEntity`,
-  `removeEntity`, and `interactEntity`. `inspectActiveWorld` is the matching
+  `removeEntity`, `removeEntities` (one undo step), and `interactEntity`. `inspectActiveWorld` is the matching
   sanitized read path. These APIs keep edits in the active layer, enforce
   layer permissions and per-object `mutationAccess`, reuse undo/persistence,
   and preserve the owner-authoritative request/validation path when a visitor
@@ -805,6 +806,56 @@ floor API/event; do not recreate a separate infinite floor. Loading a saved
 pose below the floor preserves it rather than silently clamping it. Rotated box
 Collider components retain the object's world rotation for both Walk support
 and shared physics; do not reduce them to axis-aligned bounds.
+
+### Rigid-body solver and Physics Lab
+
+`PhysicsWorld` is a substepped XPBD solver (8 substeps, 3 position and 2
+velocity iterations per substep by default) over real contact manifolds from
+`PhysicsContacts.js`. Preserve these measured invariants; each has a Physics
+Lab scenario or world test that fails without it:
+
+- Contacts are ordered bottom-up along gravity and the last position pass uses
+  shock propagation for supporting (mostly vertical) dynamic pairs only, and
+  only when supporting contacts ground the lower body. Removing it makes stacks
+  creep and sink; applying it to side-by-side pairs breaks Newton's cradle;
+  holding a plank that hangs from joints pushes its load up with no reaction,
+  and the loaded rope bridge never settles. Steps below full substeps (adaptive
+  quality) still hold hanging supports, or a heavy load sinks through them.
+- Rotation integration and velocity derivation use the exact exponential/log
+  maps. The first-order pair leaks spin (about 5 % over 3 s).
+- Round shapes keep contacts on the support point facing the normal; fixed
+  body-local points make rolling bodies sink and lose speed. Static friction
+  measures slip at the material point under that support point, carried back
+  with the body's turn; measuring it at the core ignored rolling and kept the
+  loaded rope bridge from settling.
+- Compliant joint constraints accumulate λ per substep, so stiffness is
+  independent of iteration counts. Creation-time joint snapping is translation
+  only and adds no velocity. Hinge limits and motors act strictly about the
+  hinge axis. A partial axis such as `{ y: 1 }` is exactly that axis.
+- Joints that couple the same body pair are iterated locally (three passes)
+  inside each position pass. With one pass the loaded rope bridge keeps
+  swinging; alternating orders (global, per pair, or a forward-back sweep)
+  measured worse at reduced substeps. The bridge is laterally unstable by
+  nature (a boulder dropped 1 cm off center rolls off a bare deck), so its
+  planks carry side boards; do not read a boulder resting against a board as
+  solver drift.
+- Moving bodies wake sleeping islands before contacts are built; a sleeping
+  island must never act as a static wall for the step that reaches it.
+- The `core.physics` fixed task carries the scheduler's required-CPU capability:
+  the scheduler must never disable the world (that froze every body mid-motion
+  when a large scene spawned). The module's world bounds itself instead with
+  `adaptiveQuality` (never below four substeps) and `creationHoldSteps` (bodies
+  created during a restore burst start together with their joints). Both are
+  module-only options so headless worlds and tests stay deterministic.
+- Flatland graph placement enlarges positions and object scale but not
+  world-meter component data such as joint anchors; Physics Lab placement uses
+  the `exactScale` graph option. Prefab graphs with joints placed in Flatland
+  still need a component-aware scaling path.
+
+`PhysicsScenarios.js` is the shared source for `npm run physics:lab`, the
+`test:physics` scenario tests, and the in-world `physics lab spawn` command.
+When behavior improves, tighten a check rather than loosening it. See
+[`docs/PHYSICS.md`](./docs/PHYSICS.md).
 
 Voluntary movement checks always resolve the active source layer, ignore Space
 Map overlays, exempt the active layer's owner/admin, and treat **Allow general
@@ -1772,7 +1823,8 @@ remain authoritative. Actions need not create undo entries. Physics joint
 targets must be distinct enabled rigid-body components on active editable objects;
 same-batch bodies resolve before commit. Body removal/history guard dependent
 active joints, including body disabling from declarative actions, and
-force/impulse action arguments use bounded `{value:{x,y,z}}`.
+force/impulse action arguments use bounded `{value:{x,y,z}}`; `wake` and
+`reset` (Reset to Start Pose, AI Dev 0.19.16) take no arguments.
 Native content is the default; create external modules only when explicitly
 requested. Component batches preflight revisions/references, roll back earlier
 commits after a failure, and register one undo entry. Reads/dry runs have a
@@ -2263,6 +2315,7 @@ Choose tests based on the changed surface, and report what was not exercised.
 | Prefabs | `npm run test:prefabs`; detached/linked/nested/variant placement, explicit references, limits, atomic rollback/reconciliation, undo, legacy projection, and recursive asset retention |
 | Portable world saves/layers | `npm run test:spaces`; `.grid-save` validation, independent import, owner-only atomic restore, active/visible/background runtimes, requester-filtered owner-signed catalogs, rejection of unsigned/mismatched responses, presence privacy and health-dip retention |
 | Cameras/Flatland/animation/timelines | `npm run test:camera`, `npm run test:input`, and `npm run test:cinematics`; MMO/directional default mapping and custom-binding precedence, right-drag facing ownership with same-frame travel and per-avatar opt-out, Flatland enter/exit/zoom/resize/grounded pose, viewer-only presentation/depth/picking/transform proxies and dependency reload, authored-camera/WebXR suspension, plus cinematic activate/consent, blend, scrub/restore, reverse/loop/seek, and missing-target fallback |
+| Physics solver, joints, contacts | `npm run test:physics` (includes every Physics Lab scenario), `npm run physics:lab`, `npm run test:components`, `npm run test:replication`, `npm run test:navigation`, AI Dev tests, and `npm run build`; then `physics lab spawn all` in a live client: every component `ready`, the physics task never budget-disabled, Reset/Go pads working, and a reload restoring jointed scenarios intact |
 | Navigation/AI | `npm run test:navigation` and `npm run test:physics`; rebuild/cancel, path invalidation, agent budgets, authority fail-closed |
 | Audio/rendering/World UI | `npm run test:rendering`; viewer-local adaptive quality/hysteresis, renderer plus post-process resize, desired-versus-applied WebXR state, Performance monitor counters, accessibility fallbacks, budgets, focus/navigation, dependency reload and cleanup |
 | WebXR | `npm run test:webxr`; session/frame-driver ownership, hand/controller input, selection versus grab threshold, permission-aware local preview, one final commit/undo, cancellation, dependency teardown, and camera restoration; repeat core interactions on real hardware |

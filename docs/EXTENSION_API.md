@@ -132,7 +132,8 @@ Use this decision order for user-visible space content:
    Grid installation, they require no external module to render or operate.
 2. **Create and change content through `core.ui` active-world actions.** Use
    `spawnEntityFromData`, `spawnEntityGraphFromData`, `transformEntity`,
-   `setEntityPresentation`, `setEntitiesMovementLocked`, `renameEntity`, `removeEntity`, and `interactEntity`.
+   `setEntityPresentation`, `setEntitiesMovementLocked`, `renameEntity`, `removeEntity`,
+   `removeEntities` (several objects as one undo step), and `interactEntity`.
    They keep the active layer's permission, owner-authority, undo, persistence, and synchronization
    boundaries intact. Do not use the raw entity registry for ordinary
    user-visible edits.
@@ -331,6 +332,7 @@ ui.setEntityPresentation(entityId, { color: '#66ccff', opacity: 0.8 });
 ui.setEntitiesMovementLocked([entityId], true, 'lock support');
 ui.frameEntities([entityId]); // Local navigation camera only; not a world edit.
 ui.removeEntity(entityId, 'example delete');
+ui.removeEntities([firstId, secondId], 'example delete'); // One undo step.
 ui.interactEntity(entityId, grid.moduleId);
 ```
 

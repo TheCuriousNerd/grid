@@ -525,10 +525,13 @@ Enabled joint targets must resolve to distinct enabled rigid-body components on 
 objects, including bodies created later in the same batch. Null `bodyA` uses
 the host body; enabled joints need explicit `bodyB`. Body removal/history check
 dependent active joints outside the batch, including when disabling a body. Disabled joints may be staged
-without targets. Force/impulse actions use `args: {value: {x, y, z}}`; wake uses
-empty arguments. Physics vectors and force/impulse components are bounded to
-±10,000; collider geometry lists to 128 entries. The current solver has basic
-constraints and approximate contacts; verify actual simulated motion.
+without targets. Force/impulse actions use `args: {value: {x, y, z}}`; wake and
+reset (Reset to Start Pose, 0.19.16) use empty arguments. Physics vectors and
+force/impulse components are bounded to ±10,000; collider geometry lists to 128
+entries. Joints accept limits, motors, spring damping and `collideConnected`
+through their live schema. The solver is substepped XPBD with real contact
+manifolds; still verify actual simulated motion, and use the `physics lab`
+scenarios (docs/PHYSICS.md) as reference setups.
 
 Edits use stable component IDs and revision-checked transactions. IDs must be
 unique across loaded object and space hosts, including inactive layers; the
