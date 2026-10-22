@@ -51,6 +51,7 @@ const PARENT_ATTACHMENT_DEFAULTS = Object.freeze({
 });
 
 const CORE_OBJECT_TYPES = new Set([
+    'core:group',
     'core:stroke',
     'core:cube',
     'core:sphere',
@@ -89,6 +90,7 @@ const MEDIA_ACTIVITY_INTERVAL = 0.25;
 const ISSUE_STATUS_INTERVAL = 0.5;
 
 const TYPE_ICONS = {
+    'core:group': 'grid:move',
     'core:stroke': 'grid:edit',
     'core:cube': 'grid:cube',
     'core:sphere': 'grid:sphere',
@@ -338,12 +340,14 @@ function unquote(value) {
 
 export function getEntityLabel(entity) {
     const typeName = String(entity?.type || 'entity').split(':').pop() || 'entity';
+    const libraryLabel = BASIC_OBJECT_LIBRARY_ITEMS.find((item) => item.type === entity?.type)?.label;
     const displayLabel = typeof entity?.data?.displayLabel === 'string'
         ? entity.data.displayLabel.trim().slice(0, 128)
         : '';
     return displayLabel
         || entity?.data?.name
         || entity?.data?.title
+        || libraryLabel
         || typeName.charAt(0).toUpperCase() + typeName.slice(1);
 }
 
@@ -1707,7 +1711,7 @@ export class ObjectsMenu {
 
         const heading = document.createElement('div');
         heading.className = 'objects-menu-library-heading';
-        heading.textContent = 'Basic shapes';
+        heading.textContent = 'Basic objects';
 
         const sort = document.createElement('button');
         sort.className = 'objects-menu-library-control objects-menu-library-sort-button';
