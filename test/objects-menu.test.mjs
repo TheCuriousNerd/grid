@@ -9069,6 +9069,47 @@ test('generic rename and remove reuse permission, persistence, and undo history'
     assert.equal(entity, null);
 });
 
+test('batch remove deletes active objects as one undoable step', async () => {
+    const live = new Map(['lab-a', 'lab-b', 'other-layer'].map((id) =>
+        [id, makeWorldActionEntity(id, { entityData: { physicsLab: { scenario: 'chain' } } })]));
+    const activeIds = new Set(['lab-a', 'lab-b']);
+    const entitiesApi = {
+        get: (id) => live.get(id) || null,
+        getAll: () => [...live.values()],
+        remove: (id) => { live.delete(id); },
+        spawn: async (type, data) => {
+            const entity = makeWorldActionEntity(data.id, { type, entityData: data });
+            live.set(data.id, entity);
+            return entity;
+        }
+    };
+    const modules = new Map([
+        ['core.entities', { api: entitiesApi }],
+        ['core.spaces', { api: {
+            getActiveEntityIds: () => new Set(activeIds),
+            getActiveLayer: () => 5,
+            commitEntityTransform() {}
+        } }],
+        ['core.permissions', { api: { can: () => true } }],
+        ['core.ui', { api: { showNotification() {} } }]
+    ]);
+    const interactions = new WorldInteractions({
+        modules: { get: (id) => modules.get(id) || null }
+    });
+
+    assert.equal(interactions.removeEntities('lab-a'), false, 'requires an id list');
+    assert.equal(interactions.removeEntities(['missing']), false);
+    assert.equal(interactions.removeEntities(['lab-a', 'lab-b', 'lab-a', 'other-layer'], 'Clear lab'), true);
+    assert.deepEqual([...live.keys()], ['other-layer'], 'only active-layer objects are removed');
+    assert.equal(interactions.history.undoStack.length, 1);
+    assert.equal(interactions.history.undoStack.at(-1).label, 'Clear lab');
+
+    await interactions.history.undo();
+    assert.ok(live.has('lab-a') && live.has('lab-b'), 'one undo restores the whole batch');
+    await interactions.history.redo();
+    assert.deepEqual([...live.keys()], ['other-layer']);
+});
+
 test('missing-file removal is active-only, permission-aware, committed, and undoable', async () => {
     const file = makeWorldActionEntity('missing-file', {
         type: 'core:file',

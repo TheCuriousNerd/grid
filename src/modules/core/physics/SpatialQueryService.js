@@ -863,6 +863,24 @@ export class SpatialQueryService {
         return true;
     }
 
+    // Solver fast path: move an owned proxy without re-normalizing its shape or
+    // cloning metadata. Only the transform-derived world shape and AABB change.
+    _moveProxy(ownerToken, id, transform) {
+        const proxy = this.proxies.get(String(id));
+        if (!proxy || proxy.ownerToken !== ownerToken) return false;
+        proxy.transform.position.copy(transform.position);
+        proxy.transform.rotation.copy(transform.rotation);
+        if (transform.scale) {
+            proxy.transform.scale.set(
+                Math.abs(transform.scale.x) || 1,
+                Math.abs(transform.scale.y) || 1,
+                Math.abs(transform.scale.z) || 1);
+        }
+        proxy.worldShape = worldShape(proxy.shape, proxy.transform);
+        proxy.aabb = shapeAABB(proxy.worldShape, proxy.aabb);
+        return true;
+    }
+
     unregisterProxy(ownerToken, id) {
         const key = String(id);
         const existing = this.proxies.get(key);

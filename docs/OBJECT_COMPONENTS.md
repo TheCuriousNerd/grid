@@ -1556,11 +1556,16 @@ that service:
 - **Physics Collider**: box, sphere, capsule, convex, or bounded static triangle
   mesh; layer/mask, trigger/walkable, enabled state, and live transform
 - **Rigid Body**: static, kinematic, or dynamic body with mass, gravity scale,
-  damping, translation/rotation locks, sleep, and material controls
+  damping, translation/rotation locks, sleep, friction, restitution, and
+  rolling resistance; actions Apply Force, Apply Impulse, Wake, and Reset to
+  Start Pose (the persisted authored transform, at rest)
 - **Character Controller**: kinematic capsule movement with slope filtering,
   steps, grounding/snap, moving-platform deltas, sliding, and teleport reset
 - **Physics Joint**: bounded fixed, distance, ball, hinge, or prismatic
-  constraints between stable body identities
+  constraints between stable body identities, with spring stiffness and
+  damping, optional limits (hinge degrees, ball swing cone, prismatic/distance
+  meters), motors, and opt-in collision between the jointed bodies. A zero
+  distance rest length keeps the distance at creation
 
 The query service provides ray and segment casts, sphere/capsule/box sweeps,
 and sphere/capsule/box overlaps. Queries apply 16-bit layer/mask pairs, trigger
@@ -1570,9 +1575,10 @@ proxy counts are capped. Proxies carry cloneable object/component/owner/layer
 metadata and are registered, updated, and removed by an owner token so module
 or component teardown cannot remove another owner's proxy.
 
-The rigid-body world advances static, kinematic, and dynamic bodies at the
-shared fixed phase, bounds catch-up, sorts identities before solving, sleeps
-inactive dynamics, and bounds collision/trigger queues. Only authored component
+The rigid-body world is a substepped XPBD solver with shape-accurate contact
+manifolds, real inertia, angular joint constraints, and island sleeping. It
+advances at the shared fixed phase, bounds catch-up and its own step cost, sorts
+identities before solving, and bounds collision/trigger queues. Only authored component
 configuration is persisted. Position/velocity caches, contact pairs, event
 queues, controller grounding, and other solver state are transient local state.
 See [PHYSICS.md](./PHYSICS.md) for the complete contract and limitations.
