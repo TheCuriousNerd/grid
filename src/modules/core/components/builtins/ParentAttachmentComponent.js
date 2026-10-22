@@ -335,7 +335,14 @@ export function attachmentPropertiesForWorldMatrix(
 function applyWorldMatrixToMesh(mesh, worldMatrix) {
     let localMatrix = worldMatrix;
     if (mesh?.parent?.matrixWorld?.isMatrix4) {
-        mesh.parent.updateMatrixWorld?.(true);
+        // Refresh the render-parent ancestry without walking its other children.
+        // Most object roots share the Scene: updating every sibling here makes
+        // each attachment traverse the entire scene, including model bones.
+        if (typeof mesh.parent.updateWorldMatrix === 'function') {
+            mesh.parent.updateWorldMatrix(true, false);
+        } else {
+            mesh.parent.updateMatrixWorld?.(true);
+        }
         localMatrix = mesh.parent.matrixWorld.clone().invert().multiply(worldMatrix);
     }
     localMatrix.decompose(mesh.position, mesh.quaternion, mesh.scale);

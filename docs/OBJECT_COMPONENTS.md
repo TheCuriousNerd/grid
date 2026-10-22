@@ -1266,6 +1266,10 @@ as the ancestor turns. Ordinary poses keep using automatic matrix composition,
 and reclaiming the pose (component removal, an editor gesture, an unparent)
 restores it.
 
+Each update refreshes the render-parent ancestry and the child's own subtree.
+Unrelated scene branches are left for the normal render pass, keeping large
+assemblies inexpensive while updating attached descendants in the same frame.
+
 An attached object still animates itself. Ambient Spinner and Rotate spin,
 behaviors, the Transform Animator, and the scripting transform API all move an
 object by writing a live transform over a serializable base; the runtime applies
