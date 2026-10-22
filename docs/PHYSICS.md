@@ -158,9 +158,12 @@ Each fixed step (default 1/60 s):
 2. runs a sort-and-sweep broad phase over every enabled proxy's AABB, grown by
    a 2 cm speculative margin plus each side's travel this step, and wakes
    sleeping islands that a moving body is about to reach;
-3. generates contact manifolds once per step. Pairs within the margin become
-   speculative contacts, so 60 m/s pellets do not pass through 10 cm walls;
-4. runs `substeps` substeps (default 8). Each integrates bodies (exact rotation
+3. generates contact manifolds once per step, sharing derived polyhedra across
+   candidate pairs for that pass. Pairs within the margin become speculative
+   contacts, so 60 m/s pellets do not pass through 10 cm walls;
+4. runs `substeps` substeps (default 8) for moving bodies and active joints;
+   resting islands skip solver work while retaining collision bookkeeping.
+   Each integrates bodies (exact rotation
    exponential map, gyroscopic term), solves joints and contact normals/static
    friction for `constraintIterations` passes (default 3), derives velocities
    from positions, then runs `velocityIterations` passes (default 2) of
@@ -205,9 +208,16 @@ rotate with their body but do not inherit an entity's visual scale.
 
 Sleeping is island based: dynamic bodies linked by touching contacts or joints
 sleep together once every member has been below its threshold for its delay,
-and wake together. Bodies driven by a motor stay awake. A sleeping body acts as
-static for the step in which it is reached, which is why moving bodies wake
-islands before contacts are built.
+and wake together. Explicit forces, impulses, and transforms wake the whole
+sleeping island. Moving kinematic joint endpoints also wake attached islands,
+even when their colliders are far apart. Bodies driven by a motor stay awake.
+Moving bodies wake sleeping islands before contacts are built, so sleepers
+participate in the first impact step rather than absorbing it as a static wall.
+
+Unchanged proxy transforms retain their world geometry. Contacts initialize
+stationary endpoints once per detection pass; dynamic and kinematic endpoints
+continue to follow every solver update. The contact cache never spans a step,
+so moving a static support is visible on the next detection pass.
 
 Two options are meant for live worlds and are enabled by `core.physics`, not by
 default: `adaptiveQuality` keeps a moving average of step cost and sheds
@@ -386,6 +396,45 @@ Known limits the lab documents: position-based integration dissipates about
 contacts that engage in the same substep share momentum, so a Newton's cradle
 needs clearance larger than one substep of travel; fewer than four substeps let
 long chains gain energy.
+
+## Performance benchmark
+
+`node scripts/physics-benchmark.mjs` measures solver CPU milliseconds per fixed
+step. It runs deterministic workloads with adaptive quality and creation holds
+disabled, fixing the solver at 60 Hz, eight substeps, three position iterations,
+and two velocity iterations. Each workload is rebuilt three times; each run
+discards 60 warmup steps and measures the next 120. The report includes mean,
+median, and nearest-rank p95 across measured steps, with per-run timings and
+start/end body, sleeping-body, joint, and contact counts in `--json` output.
+
+The workloads cover:
+
+- `lab-all`: all 21 Physics Lab scenarios in one world, with separate IDs and
+  spaced positions, their impulses and kinematic motion, and one shared floor;
+- `sleeping-static`: 255 sleeping boxes on 256 static supports, plus the floor,
+  at the world's 512-body limit;
+- `independent-contacts`: 64 awake boxes/spheres touching the floor in separate
+  islands, exercising contacts without joints or inter-body collisions;
+- `body-limit`: the same independent-contact workload with 511 awake bodies
+  plus the floor, exposing scaling at the declared body limit.
+
+For example:
+
+```bash
+node scripts/physics-benchmark.mjs --json > /tmp/physics-before.json
+node scripts/physics-benchmark.mjs lab-all independent-contacts --runs 5
+node scripts/physics-benchmark.mjs body-limit --warmup 60 --steps 240 --runs 3
+```
+
+Compare the same arguments on the same idle host and Node version. Timings
+exclude setup, event/kinematic controls, validation, component traversal, and
+rendering, so they cannot be interpreted as renderer FPS. No wall-clock timing
+threshold fails the command: host load, JIT compilation, and garbage collection
+affect measurements. Non-finite state (including recovered bodies), contact
+overflow, dropped simulation time, unexpected wake-up in the sleeping workload,
+or changed solver quality do fail it. Run the Physics Lab scorecard and focused
+tests separately to check physical correctness; the benchmark measures only a
+short, fixed simulation window and does not evaluate scenario expectations.
 
 ## Deliberate omissions
 
