@@ -297,6 +297,14 @@ export class NavigationObstacleComponentRuntime {
                 ? 'Waiting for core.navigation' : 'Choose a Navigation Mesh');
             return false;
         }
+        // Mesh construction is asynchronous at startup. Keep this runtime
+        // alive so its scheduled sync can register once the mesh is installed;
+        // throwing here would prevent that retry task from being registered.
+        if (typeof api.getMeshStatus === 'function' && !api.getMeshStatus(descriptor.meshId)) {
+            this.lastSnapshot = null;
+            this.context.setStatus('loading', 'Waiting for Navigation Mesh');
+            return false;
+        }
         const token = apiToken(api);
         const snapshot = JSON.stringify(descriptor);
         if (!force && snapshot === this.lastSnapshot
