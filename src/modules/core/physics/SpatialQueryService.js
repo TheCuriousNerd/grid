@@ -868,14 +868,19 @@ export class SpatialQueryService {
     _moveProxy(ownerToken, id, transform) {
         const proxy = this.proxies.get(String(id));
         if (!proxy || proxy.ownerToken !== ownerToken) return false;
+        const scale = transform.scale || proxy.transform.scale;
+        const sx = Math.abs(scale.x) || 1;
+        const sy = Math.abs(scale.y) || 1;
+        const sz = Math.abs(scale.z) || 1;
+        // Static and sleeping bodies still synchronize each fixed step. Keep
+        // their world geometry (including mesh vertices) when nothing moved.
+        if (proxy.transform.position.equals(transform.position)
+            && proxy.transform.rotation.equals(transform.rotation)
+            && proxy.transform.scale.x === sx && proxy.transform.scale.y === sy
+            && proxy.transform.scale.z === sz) return true;
         proxy.transform.position.copy(transform.position);
         proxy.transform.rotation.copy(transform.rotation);
-        if (transform.scale) {
-            proxy.transform.scale.set(
-                Math.abs(transform.scale.x) || 1,
-                Math.abs(transform.scale.y) || 1,
-                Math.abs(transform.scale.z) || 1);
-        }
+        proxy.transform.scale.set(sx, sy, sz);
         proxy.worldShape = worldShape(proxy.shape, proxy.transform);
         proxy.aabb = shapeAABB(proxy.worldShape, proxy.aabb);
         return true;

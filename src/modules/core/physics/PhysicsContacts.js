@@ -36,12 +36,15 @@ function flipContacts(contacts) {
 }
 
 export function closestPointOnSegment(point, a, b, output = new THREE.Vector3()) {
-    const ab = new THREE.Vector3().subVectors(b, a);
-    const lengthSq = ab.lengthSq();
+    const x = b.x - a.x;
+    const y = b.y - a.y;
+    const z = b.z - a.z;
+    const lengthSq = x * x + y * y + z * z;
     const t = lengthSq > EPSILON
-        ? THREE.MathUtils.clamp(new THREE.Vector3().subVectors(point, a).dot(ab) / lengthSq, 0, 1)
+        ? THREE.MathUtils.clamp(((point.x - a.x) * x + (point.y - a.y) * y
+            + (point.z - a.z) * z) / lengthSq, 0, 1)
         : 0;
-    return output.copy(a).addScaledVector(ab, t);
+    return output.set(a.x + x * t, a.y + y * t, a.z + z * t);
 }
 
 function closestSegmentPoints(a0, a1, b0, b1) {
@@ -476,8 +479,67 @@ function spherePolyhedron(center, radius, polyhedron, margin, solid = true) {
         center.clone().addScaledVector(closest.normal, -radius), separation)];
 }
 
+// Capsule search only needs a distance. Keep its dozens of samples out of
+// the allocating surface-point/normal path used for the final contacts.
+function polygonDistanceSquared(point, vertices, face) {
+    const normal = face.normal;
+    const offset = face.offset - normal.dot(point);
+    const px = point.x + normal.x * offset;
+    const py = point.y + normal.y * offset;
+    const pz = point.z + normal.z * offset;
+    let inside = true;
+    for (let index = 0; index < face.indices.length; index++) {
+        const a = vertices[face.indices[index]];
+        const b = vertices[face.indices[(index + 1) % face.indices.length]];
+        const dx = b.x - a.x;
+        const dy = b.y - a.y;
+        const dz = b.z - a.z;
+        const sx = dy * normal.z - dz * normal.y;
+        const sy = dz * normal.x - dx * normal.z;
+        const sz = dx * normal.y - dy * normal.x;
+        if (sx * px + sy * py + sz * pz - (sx * a.x + sy * a.y + sz * a.z) > 1e-9) {
+            inside = false;
+            break;
+        }
+    }
+    if (inside) {
+        const dx = px - point.x;
+        const dy = py - point.y;
+        const dz = pz - point.z;
+        return dx * dx + dy * dy + dz * dz;
+    }
+    let best = Infinity;
+    for (let index = 0; index < face.indices.length; index++) {
+        const a = vertices[face.indices[index]];
+        const b = vertices[face.indices[(index + 1) % face.indices.length]];
+        const dx = b.x - a.x;
+        const dy = b.y - a.y;
+        const dz = b.z - a.z;
+        const lengthSq = dx * dx + dy * dy + dz * dz;
+        const t = lengthSq > EPSILON
+            ? THREE.MathUtils.clamp(((point.x - a.x) * dx + (point.y - a.y) * dy
+                + (point.z - a.z) * dz) / lengthSq, 0, 1) : 0;
+        const x = a.x + dx * t - point.x;
+        const y = a.y + dy * t - point.y;
+        const z = a.z + dz * t - point.z;
+        best = Math.min(best, x * x + y * y + z * z);
+    }
+    return best;
+}
+
 function signedDistance(point, polyhedron, solid) {
-    return pointPolyhedron(point, polyhedron, solid)?.distance ?? Infinity;
+    if (!polyhedron.faces.length) return Infinity;
+    let deepestDistance = -Infinity;
+    for (const face of polyhedron.faces) {
+        deepestDistance = Math.max(deepestDistance, face.normal.dot(point) - face.offset);
+    }
+    if (solid && deepestDistance <= 0) return deepestDistance;
+    let best = Infinity;
+    for (const face of polyhedron.faces) {
+        if (solid && face.normal.dot(point) - face.offset < 0) continue;
+        best = Math.min(best, polygonDistanceSquared(point, polyhedron.vertices, face));
+    }
+    return Math.sqrt(best);
 }
 
 function capsulePolyhedron(capsule, polyhedron, margin, solid = true) {
@@ -486,7 +548,8 @@ function capsulePolyhedron(capsule, polyhedron, margin, solid = true) {
     // ternary search finds the deepest interior point (capsule across an edge).
     let lo = 0;
     let hi = 1;
-    const sample = (t) => signedDistance(capsule.a.clone().lerp(capsule.b, t), polyhedron, solid);
+    const samplePoint = new THREE.Vector3();
+    const sample = (t) => signedDistance(samplePoint.copy(capsule.a).lerp(capsule.b, t), polyhedron, solid);
     for (let step = 0; step < CONTACT_LIMITS.capsuleSearchSteps; step++) {
         const third = (hi - lo) / 3;
         if (sample(lo + third) <= sample(hi - third)) hi -= third;
@@ -555,19 +618,22 @@ function capsuleCapsule(a, b, margin) {
 // Static triangle meshes
 // ---------------------------------------------------------------------------
 
-function triangleBounds(a, b, c) {
-    return new THREE.Box3().setFromPoints([a, b, c]);
+function triangleIntersectsBounds(a, b, c, bounds) {
+    return Math.max(a.x, b.x, c.x) >= bounds.min.x && Math.min(a.x, b.x, c.x) <= bounds.max.x
+        && Math.max(a.y, b.y, c.y) >= bounds.min.y && Math.min(a.y, b.y, c.y) <= bounds.max.y
+        && Math.max(a.z, b.z, c.z) >= bounds.min.z && Math.min(a.z, b.z, c.z) <= bounds.max.z;
 }
 
-function meshContacts(shape, mesh, bounds, margin) {
+function meshContacts(shape, mesh, bounds, margin, cache) {
     const contacts = [];
     const expanded = bounds.clone().expandByScalar(margin);
     let tested = 0;
+    let polyhedron = null;
     for (const [ia, ib, ic] of mesh.triangles) {
         const a = mesh.vertices[ia];
         const b = mesh.vertices[ib];
         const c = mesh.vertices[ic];
-        if (!expanded.intersectsBox(triangleBounds(a, b, c))) continue;
+        if (!triangleIntersectsBounds(a, b, c, expanded)) continue;
         if (++tested > CONTACT_LIMITS.maxMeshTriangles) break;
         const triangle = trianglePolyhedron(a, b, c);
         let found;
@@ -576,7 +642,8 @@ function meshContacts(shape, mesh, bounds, margin) {
         } else if (shape.type === 'capsule') {
             found = capsulePolyhedron(shape, triangle, margin, false);
         } else {
-            const polyhedron = shape.type === 'box' ? boxPolyhedron(shape) : convexPolyhedron(shape);
+            // The moving shape is the same for every candidate triangle.
+            polyhedron ||= polyhedronFor(shape, cache);
             found = flipContacts(polyhedronContacts(polyhedron, triangle, margin));
         }
         // Triangle contacts are generated mesh→shape; callers flip as needed.
@@ -600,27 +667,44 @@ function shapeBounds(shape) {
     if (shape.type === 'capsule') {
         return bounds.setFromPoints([shape.a, shape.b]).expandByScalar(shape.radius);
     }
-    if (shape.type === 'box') return bounds.setFromPoints(boxPolyhedron(shape).vertices);
+    if (shape.type === 'box') {
+        const x = new THREE.Vector3(1, 0, 0).applyQuaternion(shape.rotation);
+        const y = new THREE.Vector3(0, 1, 0).applyQuaternion(shape.rotation);
+        const z = new THREE.Vector3(0, 0, 1).applyQuaternion(shape.rotation);
+        const half = shape.halfExtents;
+        const ex = Math.abs(x.x * half.x) + Math.abs(y.x * half.y) + Math.abs(z.x * half.z);
+        const ey = Math.abs(x.y * half.x) + Math.abs(y.y * half.y) + Math.abs(z.y * half.z);
+        const ez = Math.abs(x.z * half.x) + Math.abs(y.z * half.y) + Math.abs(z.z * half.z);
+        bounds.min.set(shape.center.x - ex, shape.center.y - ey, shape.center.z - ez);
+        bounds.max.set(shape.center.x + ex, shape.center.y + ey, shape.center.z + ez);
+        // Rounded axis sums may differ from individual transformed corners
+        // by a few ulps; culling must remain conservative at exact touching.
+        return bounds.expandByScalar(EPSILON);
+    }
     return bounds.setFromPoints(shape.vertices);
 }
 
-function polyhedronFor(shape) {
-    if (shape.type === 'box') return boxPolyhedron(shape);
-    if (shape.type === 'convex') return convexPolyhedron(shape);
-    return null;
+function polyhedronFor(shape, cache = null) {
+    const cached = cache?.get(shape);
+    if (cached) return cached;
+    const polyhedron = shape.type === 'box' ? boxPolyhedron(shape)
+        : shape.type === 'convex' ? convexPolyhedron(shape) : null;
+    if (polyhedron) cache?.set(shape, polyhedron);
+    return polyhedron;
 }
 
 /**
  * Generates contacts between two world shapes. Returned normals point from A
- * to B; separation is negative when the shapes overlap.
+ * to B; separation is negative when the shapes overlap. An optional WeakMap
+ * shares polyhedra across one detection pass; discard it before mutating shapes.
  */
-export function generateContacts(shapeA, shapeB, margin = 0) {
+export function generateContacts(shapeA, shapeB, margin = 0, cache = null) {
     const typeA = shapeA?.type;
     const typeB = shapeB?.type;
     if (!typeA || !typeB) return [];
     if (typeA === 'mesh' && typeB === 'mesh') return [];
-    if (typeB === 'mesh') return flipContacts(meshContacts(shapeA, shapeB, shapeBounds(shapeA), margin));
-    if (typeA === 'mesh') return meshContacts(shapeB, shapeA, shapeBounds(shapeB), margin);
+    if (typeB === 'mesh') return flipContacts(meshContacts(shapeA, shapeB, shapeBounds(shapeA), margin, cache));
+    if (typeA === 'mesh') return meshContacts(shapeB, shapeA, shapeBounds(shapeB), margin, cache);
     if (typeA === 'sphere' && typeB === 'sphere') {
         return sphereSphere(shapeA.center, shapeA.radius, shapeB.center, shapeB.radius, margin);
     }
@@ -629,8 +713,8 @@ export function generateContacts(shapeA, shapeB, margin = 0) {
         return flipContacts(capsuleSphere(shapeB, shapeA.center, shapeA.radius, margin));
     }
     if (typeA === 'capsule' && typeB === 'capsule') return capsuleCapsule(shapeA, shapeB, margin);
-    const polyA = polyhedronFor(shapeA);
-    const polyB = polyhedronFor(shapeB);
+    const polyA = polyhedronFor(shapeA, cache);
+    const polyB = polyhedronFor(shapeB, cache);
     if (polyA && polyB) return polyhedronContacts(polyA, polyB, margin);
     if (polyA && typeB === 'sphere') return spherePolyhedron(shapeB.center, shapeB.radius, polyA, margin);
     if (polyB && typeA === 'sphere') {

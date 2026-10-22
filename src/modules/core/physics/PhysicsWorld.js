@@ -1025,6 +1025,9 @@ export class PhysicsWorld {
     wakeBody(id) {
         const body = this.bodies.get(String(id));
         if (!body) return false;
+        // Explicit forces, impulses and transforms must wake connected sleepers
+        // before preparation makes them immovable for the next solve.
+        this._wakeIsland(body);
         body.sleeping = false;
         body.sleepTimer = 0;
         return true;
@@ -1416,9 +1419,22 @@ export class PhysicsWorld {
             body.velocity.copy(targetPosition).sub(startPosition).multiplyScalar(1 / dt);
             const delta = targetRotation.clone().multiply(startRotation.clone().invert());
             if (delta.w < 0) delta.set(-delta.x, -delta.y, -delta.z, -delta.w);
-            body.angularVelocity.set(delta.x, delta.y, delta.z).multiplyScalar(2 / dt);
+            const sine = Math.hypot(delta.x, delta.y, delta.z);
+            const angle = 2 * Math.atan2(sine, delta.w);
+            const angularScale = sine > 1e-12 ? angle / (sine * dt) : 2 / dt;
+            body.angularVelocity.set(delta.x, delta.y, delta.z).multiplyScalar(angularScale);
             body.kinematicPath = { startPosition, startRotation, targetPosition, targetRotation };
             body.kinematicTarget = null;
+        }
+        // A joint can span well beyond collider bounds. Moving its kinematic
+        // endpoint must wake the attached island before contact detection and
+        // constraint solving, even when the endpoint colliders never meet.
+        for (const joint of this.joints.values()) {
+            const a = this.bodies.get(joint.bodyA);
+            const b = this.bodies.get(joint.bodyB);
+            if (!a?.enabled || !b?.enabled) continue;
+            if (a.type === 'kinematic' && this._isWaking(a)) this._wakeIsland(b, true);
+            if (b.type === 'kinematic' && this._isWaking(b)) this._wakeIsland(a, true);
         }
     }
 
@@ -1577,6 +1593,9 @@ export class PhysicsWorld {
         const links = [];
         const seen = new Set();
         const solving = [];
+        // A world shape is immutable for this detection pass. Share its
+        // derived polyhedron across all candidate pairs, then discard it.
+        const shapeCache = new WeakMap();
         let overflow = 0;
         const pairs = this._collectPairs(orderedBodies, dt);
         // Wake sleeping islands that something moving is about to reach, before
@@ -1628,7 +1647,7 @@ export class PhysicsWorld {
                 const speed = (entry) => entry && (isSolverDynamic(entry) || entry.type === 'kinematic')
                     ? entry.velocity.length() : 0;
                 const margin = solves ? CONTACT_MARGIN + (speed(body) + speed(otherBody)) * dt : CONTACT_SLOP;
-                generated = generateContacts(ownProxy.worldShape, proxy.worldShape, margin);
+                generated = generateContacts(ownProxy.worldShape, proxy.worldShape, margin, shapeCache);
                 if (!solves) this.pairCache.set(key, { versionA, versionB, contacts: generated });
                 else this.pairCache.delete(key);
             }
@@ -1664,15 +1683,18 @@ export class PhysicsWorld {
                 const radiusB = roundRadius(proxy.worldShape);
                 for (const entry of generated) {
                     if (contacts.length >= PHYSICS_LIMITS.maxContacts) { overflow++; break; }
-                    record.contacts.push(contacts.length);
                     const coreA = entry.pointA.clone().addScaledVector(entry.normal, -radiusA);
                     const coreB = entry.pointB.clone().addScaledVector(entry.normal, radiusB);
-                    contacts.push({
+                    const contact = {
                         record,
                         a: body,
                         b: otherBody,
                         radiusA,
                         radiusB,
+                        // Fixed for this solve, after the waking pass. Shock
+                        // propagation must not turn an awake endpoint fixed.
+                        fixedA: !isSolverDynamic(body) && body.type !== 'kinematic',
+                        fixedB: !otherBody || !isSolverDynamic(otherBody) && otherBody.type !== 'kinematic',
                         localA: coreA.sub(body.position).applyQuaternion(inverseA),
                         localB: otherBody
                             ? coreB.sub(otherBody.position).applyQuaternion(inverseB)
@@ -1692,7 +1714,10 @@ export class PhysicsWorld {
                         restitutionTarget: 0,
                         frictionLimit: 0,
                         normalMass: 0
-                    });
+                    };
+                    this._contactArms(contact, true);
+                    contacts.push(contact);
+                    record.contacts.push(contact);
                 }
             }
             collisions.set(key, record);
@@ -1749,16 +1774,19 @@ export class PhysicsWorld {
                 }
             }
         }
-        for (const record of solving) record.contacts = record.contacts.map((index) => contacts[index]);
         this.contactOverflow += overflow;
         return { contacts, collisions, triggers, links, solving };
     }
 
-    _contactArms(contact) {
-        worldPoint(contact.a, contact.localA, contact.pointA).addScaledVector(contact.normal, contact.radiusA);
-        worldPoint(contact.b, contact.localB, contact.pointB).addScaledVector(contact.normal, -contact.radiusB);
-        contact.armA.subVectors(contact.pointA, contact.a.position);
-        if (contact.b) contact.armB.subVectors(contact.pointB, contact.b.position);
+    _contactArms(contact, initialize = false) {
+        if (!contact.fixedA || initialize) {
+            worldPoint(contact.a, contact.localA, contact.pointA).addScaledVector(contact.normal, contact.radiusA);
+            contact.armA.subVectors(contact.pointA, contact.a.position);
+        }
+        if (!contact.fixedB || initialize) {
+            worldPoint(contact.b, contact.localB, contact.pointB).addScaledVector(contact.normal, -contact.radiusB);
+            if (contact.b) contact.armB.subVectors(contact.pointB, contact.b.position);
+        }
         return contact.b ? contact.armB : null;
     }
 
@@ -2124,7 +2152,6 @@ export class PhysicsWorld {
         const dt = this.fixedDelta;
         const orderedBodies = [...this.bodies.values()].sort(compareIds);
         const orderedJoints = [...this.joints.values()].sort(compareIds);
-        const jointGroups = groupJointsByBodyPair(orderedJoints);
         this._prepareBodies(orderedBodies, dt);
         if (this.pendingStabilization) {
             this.pendingStabilization = false;
@@ -2132,15 +2159,21 @@ export class PhysicsWorld {
         }
         const { contacts, collisions, triggers, links, solving } = this._detect(orderedBodies, dt);
         this.lastContactCount = contacts.length;
+        // Detection can wake sleeping islands. Build work lists afterward so
+        // an impact is solved immediately while resting islands do no substep work.
+        const movingBodies = orderedBodies.filter((body) => body.solverDynamic || body.kinematicPath);
+        const activeJoints = orderedJoints.filter((joint) =>
+            isSolverDynamic(this.bodies.get(joint.bodyA)) || isSolverDynamic(this.bodies.get(joint.bodyB)));
+        const jointGroups = groupJointsByBodyPair(activeJoints);
         const substeps = this.substeps;
         const h = dt / substeps;
         const gravityMagnitude = this.gravity.length();
         const restitutionThreshold = Math.max(0.2, 2 * gravityMagnitude * h);
-        for (let substep = 0; substep < substeps; substep++) {
+        for (let substep = 0; movingBodies.length && substep < substeps; substep++) {
             const fraction = (substep + 1) / substeps;
-            for (const body of orderedBodies) this._integrate(body, h, fraction);
+            for (const body of movingBodies) this._integrate(body, h, fraction);
             this._recordNormalSpeeds(contacts);
-            for (const joint of orderedJoints) {
+            for (const joint of activeJoints) {
                 joint.lambdas.rotation.value = 0;
                 joint.lambdas.point.value = 0;
             }
@@ -2158,14 +2191,14 @@ export class PhysicsWorld {
                 for (const contact of contacts) this._solveContactNormal(contact, shock);
                 for (const contact of contacts) this._solveContactFriction(contact, shock);
             }
-            for (const body of orderedBodies) this._deriveVelocities(body, h);
+            for (const body of movingBodies) this._deriveVelocities(body, h);
             for (const contact of contacts) this._prepareContactVelocity(contact, h, restitutionThreshold);
             for (const record of solving) this._prepareRollingResistance(record, h);
             for (let iteration = 0; iteration < this.velocityIterations; iteration++) {
                 for (const contact of contacts) this._solveContactVelocity(contact);
                 for (const record of solving) this._solveRollingResistance(record);
             }
-            for (const joint of orderedJoints) this._solveJointVelocities(joint, h);
+            for (const joint of activeJoints) this._solveJointVelocities(joint, h);
         }
         for (const body of orderedBodies) {
             body.force.set(0, 0, 0);
