@@ -1,3 +1,5 @@
+import { buildAvatarProperties } from '../src/modules/core/ui/AvatarProperties.js';
+import { ACTIVE_AVATAR } from '../src/modules/core/presence/AvatarEditing.js';
 import { registerModelAttachmentSource, listModelAttachmentTargets } from '../src/modules/core/assets/ModelAttachmentTargets.js';
 import assert from 'node:assert/strict';
 import test from 'node:test';
@@ -10462,4 +10464,26 @@ test('hierarchy reparenting detaches a bone binding and preserves its world posi
     assert.equal(after.attachment.properties.localX, 2.5);
     assert.equal(after.attachment.properties.localY, 3);
     assert.notEqual(child.data.components[0].properties.parentBone, '', 'undo snapshot retains the original binding');
+});
+
+
+test('avatar coordinate drafts survive focus changes and live player updates until Apply', t => {
+    const entity = makeWorldActionEntity('avatar-self', { type: 'core:avatar', owner: 'self', entityData: { localUser: true, publicKey: 'self' } });
+    entity[ACTIVE_AVATAR] = true;
+    const h = createHarness(t, { entities: [entity], currentUser: { publicKey: 'self' } });
+    h.modulesById.get('core.entities').api.get = () => entity;
+    let applied;
+    const pane = buildAvatarProperties({ grid: h.grid, _canLocally: () => true,
+        transformEntity(id, patch) { applied = patch; entity.position.copy(patch.position); return {}; } }, entity, 'Properties');
+    const fields = pane.querySelectorAll('input'), apply = pane.querySelectorAll('button')[0];
+    fields[0].value = '9'; fields[0].dispatch('input');
+    fields[1].value = '8'; fields[1].dispatch('input');
+    entity.position.set(3, 4, 5);
+    h.grid.modules.emit('avatar:pose-updated', { entityId: entity.id });
+    assert.equal(fields[0].value, '9'); assert.equal(fields[1].value, '8'); assert.equal(fields[2].value, '5');
+    apply.dispatch('click'); assert.deepEqual(applied, { position: { x: 9, y: 8, z: 5 } });
+    entity.position.x = 6; h.grid.modules.emit('avatar:pose-updated', { entityId: entity.id });
+    assert.equal(fields[0].value, '6');
+    pane._disposePropertyEdits(); entity.position.x = 7;
+    h.grid.modules.emit('avatar:pose-updated', { entityId: entity.id }); assert.equal(fields[0].value, '6');
 });

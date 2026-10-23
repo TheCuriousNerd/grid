@@ -54,7 +54,7 @@ export function buildAvatarProperties(interactions, entity, tab) {
         else note(pane, 'Only this avatar’s owner can pose its skeleton. You can attach your objects to its bones.');
         return pane;
     }
-    const fields = new Map();
+    const fields = new Map(), dirty = new Set();
     const editable = own && interactions._canLocally('entity:modify', entity.data.owner, entity.data.mutationAccess);
     note(pane, own ? 'Position moves your player and avatar together. Movement and teleport rules still apply.' : 'This user controls their own position. You can attach your objects to them.');
     for (const axis of ['x', 'y', 'z']) {
@@ -63,18 +63,20 @@ export function buildAvatarProperties(interactions, entity, tab) {
         const input = document.createElement('input'); input.type = 'number'; input.step = '0.01'; input.disabled = !editable;
         input.setAttribute('aria-label', `Avatar position ${axis.toUpperCase()}`);
         input.style.cssText = 'width:140px;background:#222;color:#eee;border:1px solid #555;border-radius:4px;padding:5px;';
+        input.addEventListener('input', () => dirty.add(axis));
         input.value = String(entity.position?.[axis] || 0); fields.set(axis, input); label.append(title, input); pane.appendChild(label);
     }
     const sync = ({ entityId } = {}) => {
         if (entityId !== entity.id) return;
         const object = live();
-        for (const [axis, input] of fields) if (document.activeElement !== input && object) input.value = String(+Number(object.position[axis]).toFixed(4));
+        for (const [axis, input] of fields) if (!dirty.has(axis) && document.activeElement !== input && object) input.value = String(+Number(object.position[axis]).toFixed(4));
     };
     grid.modules.on('avatar:pose-updated', sync);
     pane._disposePropertyEdits = () => grid.modules.off('avatar:pose-updated', sync);
     if (editable) button(pane, 'Apply position', () => {
         const position = Object.fromEntries([...fields].map(([axis, input]) => [axis, Number(input.value)]));
         if (!interactions.transformEntity(entity.id, { position }, 'move user')) note(pane, 'Grid could not move your player here.');
+        else dirty.clear();
         sync({ entityId: entity.id });
     });
     note(pane, 'Drag a child object onto this user in Objects, or choose this user in its Parent / Attachment component.');
