@@ -1,5 +1,5 @@
 import * as THREE from 'three';
-import { registerModelAttachmentSource } from '../../assets/ModelAttachmentTargets.js';
+import { isModelPoseManaged, registerModelAttachmentSource } from '../../assets/ModelAttachmentTargets.js';
 import {
     applyModelAssetOpacity,
     getModelAssetBounds,
@@ -187,7 +187,7 @@ export class ModelComponentRuntime {
     }
 
     updateFrame(deltaTime) {
-        if (!this.needsUpdate || !this.root?.visible) return;
+        if (!this.needsUpdate || !this.root?.visible || isModelPoseManaged(this.lease?.model)) return;
         updateModelAssetRuntime(this.lease?.model, deltaTime);
     }
 
@@ -287,6 +287,18 @@ export class ModelComponentRuntime {
         if (!result) throw new Error('Bone anchor creation is unavailable');
         this.context.grid.modules.get('core.ui')?.api?.showNotification?.(
             result.objectCount ? `Created ${result.objectCount} bone anchors` : 'Bone anchors already exist', 3000);
+        return result;
+    }
+
+    async createPoseControls(_args, source) {
+        if (this.destroyed || !this.context.isTrustedEditorInvocation(source, 'create-pose-rig')) {
+            throw new Error('Create pose controls from the Model component editor');
+        }
+        const result = await this.context.grid.modules.get('core.assets')?.api?.createModelBoneAnchors?.(
+            this.object.id, { signal: this.context.signal, pose: true });
+        if (!result) throw new Error('Pose rig creation is unavailable');
+        this.context.grid.modules.get('core.ui')?.api?.showNotification?.(
+            result.objectCount ? `Created ${result.objectCount} joint controls` : 'Pose controls already exist', 3000);
         return result;
     }
 
@@ -461,8 +473,12 @@ export function createModelComponentDefinition() {
                 description: 'Render back faces when the source model has missing or reversed surfaces.'
             }
         },
-        runtimeControls: [{ type: 'button', action: 'create-bone-anchors', label: 'Create bone anchors' }],
+        runtimeControls: [
+            { type: 'button', action: 'create-bone-anchors', label: 'Create bone anchors', requiresWrite: true },
+            { type: 'button', action: 'create-pose-rig', label: 'Create pose rig', requiresWrite: true }
+        ],
         actions: {
+            'create-pose-rig': { displayName: 'Create pose rig', execute: (runtime, args, _context, source) => runtime.createPoseControls(args, source) },
             'create-bone-anchors': {
                 displayName: 'Create bone anchors',
                 execute(runtime, args, _context, source) { return runtime.createBoneAnchors(args, source); }

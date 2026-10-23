@@ -479,7 +479,7 @@ object with these hooks:
   elapsed and duration values; this state is read-only and never persisted
 
 Scheduled work uses the fixed order `fixed`, `update`, `late-transform`,
-`pre-render`, the renderer call, `render-adjacent`, and `events`. A definition or
+`rig-pose`, `pre-render`, the renderer call, `render-adjacent`, and `events`. A definition or
 runtime may provide declarative `schedule.tasks`; each task names its phase,
 method, stable ID, and optional `before`/`after` edges. Cycles and
 phase-contradicting edges reject registration with an actionable error. Legacy
@@ -1268,9 +1268,42 @@ stable names such as `humanoid:leftHand`; extra skin bones and other glTF rigs
 use node paths so duplicate bone names stay distinct. Position, rotation and
 scale fields are offsets inside that bone's current frame. Parent props, lights
 or effects to the anchor through the ordinary hierarchy. These anchors follow
-the rendered pose after VRM constraints; they do not pose the skeleton, perform
-IK, or create a physical ragdoll. Dynamic rigid bodies still own their own
-simulation and should not also be treated as visual bone followers.
+the rendered pose after skeletal controls and VRM constraints. Dynamic rigid
+bodies still own their own simulation and should not also be treated as visual
+bone followers.
+
+**Create pose rig** on the same Model component or object context menu creates
+another set of empties, nested like the imported joint hierarchy. `bones rig
+[objectId]` does the same. Existing followers and controls are counted separately,
+so creating either set again skips its existing bones. Each control keeps the
+original model in **Rig model** even when its hierarchy parent is another control;
+this avoids applying the imported joint hierarchy twice.
+
+Select a joint control and use ordinary Move/Rotate/Scale tools or Properties.
+**Bone behavior → Pose joint (FK)** applies its local position, rotation and scale
+offset over the current animation pose. **Pose blend** blends that offset from
+zero to one. Children of the joint move with the skeleton, including separate
+attachment anchors and props. **Reset bone offset** restores zero translation and
+rotation, unit scale, with one undo entry. Transform gestures preview the rig,
+support cancellation, and commit one undoable edit.
+
+For a hand or foot control, choose **IK target (two joints)** and move the empty.
+The solver rotates its two parent joints toward that target, preserves limb
+segment lengths, and uses the target rotation for the end joint. **IK pole object**
+can reference another empty to choose elbow or knee bend direction; otherwise
+use the rig-space **IK bend direction**. Out-of-reach targets clamp to limb reach
+and report that state. Overlapping IK chains and duplicate controls on one joint
+report a conflict rather than combining nondeterministically. IK is applied after
+FK and can override rotations of those two parent joints.
+
+Posing requires permission to modify both the control and its model. It runs
+after animation, before VRM constraints/springs and before attachment followers;
+VRM runtime time advances once per frame. Disabling or removing controls restores
+the animation pose. Controls bind to placed models, including skinned islands
+kept together by Unpack; they do not edit the local player's presence avatar.
+This implements FK and two-joint IK, not a full DCC constraint stack, automatic
+ragdolls, or animation baking. Bone controls require TRS transforms; a world edit
+that would require shear is rejected so its helper cannot disagree with the rig.
 
 Bindings and offsets persist as component data and survive model reloads and
 prefab placement. A loading model reports a waiting attachment; missing bones

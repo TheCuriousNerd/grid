@@ -788,13 +788,18 @@ Component `runtimeScope` follows layer lifecycle:
   physics/navigation queries.
 - `background` continues while a retained layer runtime is hidden.
 
-Parent-attachment structural transforms are the only tasks granted the private
-`REQUIRED_COMPONENT_CPU` scheduler capability. They must still run when shared
-CPU budgets are exhausted so children never render a frame behind their parent.
+Parent-attachment structural transforms and the bounded core.assets rig-pose
+pass use the private `REQUIRED_COMPONENT_CPU` scheduler capability. They must
+still run when shared CPU budgets are exhausted so children never render a
+frame behind their parent and a deferred VRM runtime is advanced exactly once.
 Their measured CPU remains in profiler timing and the instance charge, but it
 does not consume the deferable type/space/global CPU pools or receive CPU
 runaway strikes. GPU, event, and queue budgets remain ordinary. Do not expose
-this private symbol as an authorable component option.
+this private symbol as an authorable component option. The `rig-pose` phase
+runs after animation/late transforms and before pre-render attachment followers.
+Restore the prior bone base before the next animation update; keep controls
+owner-scoped and resolve model/module replacements live. Placed model FK/IK
+controls must not mutate the presence avatar or serialize animated bone matrices.
 
 Environment, interaction, physics, and navigation components stay active-only.
 The public physics and navigation services likewise require stable caller-owned

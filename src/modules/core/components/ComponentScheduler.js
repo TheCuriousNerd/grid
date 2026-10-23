@@ -11,6 +11,7 @@ export const COMPONENT_PHASES = Object.freeze([
     'fixed',
     'update',
     'late-transform',
+    'rig-pose',
     'pre-render',
     'render-adjacent',
     'events'
@@ -824,7 +825,7 @@ export class ComponentScheduler {
         if (!pending) return this.lastFrame;
         const { base, fixedSteps, droppedTime, interpolationAlpha } = pending;
         this.pendingFrame = null;
-        for (const phase of ['pre-render', 'render-adjacent', 'events']) {
+        for (const phase of ['rig-pose', 'pre-render', 'render-adjacent', 'events']) {
             // Pause freezes simulation, variable updates, and event delivery.
             // Render-side tasks may still refresh editor/debug presentation at
             // delta zero around the renderer seam.

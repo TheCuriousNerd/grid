@@ -98,7 +98,11 @@ bone-local offsets and optional **Empty Helper** markers. The `bones list` and
 `bones create` console commands accept an object ID or the current selection.
 The rig remains one imported skeleton; anchors follow its final rendered pose
 without cloning the model per joint or serializing animated transforms.
-This is an attachment workflow; skeleton posing, IK, and ragdolls remain separate.
+**Create pose rig** (or `bones rig`) adds nested empty controls that drive those
+same joints through the ordinary transform tools. Parent / Attachment selects
+FK joint offsets or two-joint IK targets, optional pole empties, and animation
+blend weight. Controls persist offsets and references. Posing placed models
+does not edit the player's presence avatar or create a ragdoll.
 See [Object Components](OBJECT_COMPONENTS.md#empty-helpers-and-bone-anchors).
 
 ## The missing primitive

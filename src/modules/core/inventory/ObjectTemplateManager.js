@@ -171,7 +171,7 @@ function referenceFieldNames(componentsApi) {
 
 function rewriteObjectReferences(value, resolve, {
     path = [],
-    directKeys = new Set(['objectId', 'parentObjectId', 'targetObjectId'])
+    directKeys = new Set(['objectId', 'parentObjectId', 'targetObjectId', 'boneModelObjectId', 'ikPoleObjectId'])
 } = {}) {
     if (Array.isArray(value)) {
         for (let index = 0; index < value.length; index++) {
