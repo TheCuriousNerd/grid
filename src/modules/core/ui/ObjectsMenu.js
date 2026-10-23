@@ -3549,7 +3549,7 @@ export class ObjectsMenu {
         const derived = attachmentPropertiesForLocalMatrix(
             parent.id,
             local,
-            { ...attachment.properties, parentBone: '' }
+            { ...attachment.properties, parentBone: '', boneModelObjectId: '', boneMode: 'follow', ikPoleObjectId: '' }
         );
         if (derived.error) throw new Error(derived.error);
         attachment.enabled = true;

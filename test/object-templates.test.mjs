@@ -1940,3 +1940,42 @@ test('Prefab capture and placement preserve bone-local offsets while remapping t
     assert.equal(attachment.localX, 0.25, 'placement must not apply the bone origin twice');
     assert.equal(attachment.localRotationY, 10);
 });
+
+
+test('nested pose-rig prefabs and duplicated controls remap model and IK pole references without changing bone offsets', async () => {
+    const root = hierarchyEntity('rig-model', 'Rig'), upper = hierarchyEntity('rig-upper', 'Upper'), pole = hierarchyEntity('rig-pole', 'Pole');
+    const attachment = (parent, bone, extras = {}) => ({ id: `attach-${bone}`, type: 'parent-attachment', version: 1, enabled: true,
+        properties: { parentObjectId: parent, boneModelObjectId: root.id, parentBone: `humanoid:${bone}`, boneMode: 'pose',
+            localX: 0, localY: 0, localZ: 0, localRotationX: 0, localRotationY: 0, localRotationZ: 25,
+            localScaleX: 1, localScaleY: 1, localScaleZ: 1, ...extras } });
+    root.mesh = new THREE.Group();
+    const model = new THREE.Group(), upperBone = new THREE.Bone(), handBone = new THREE.Bone();
+    upperBone.name = 'leftUpperArm'; handBone.name = 'leftHand'; handBone.position.x = 1;
+    model.add(upperBone); upperBone.add(handBone); root.mesh.add(model);
+    registerModelAttachmentSource(root, model, model);
+    const key = name => listModelAttachmentTargets(root).find(target => target.label === name).value;
+    upper.data.components = [attachment(root.id, 'leftUpperArm', { parentBone: key('leftUpperArm') })];
+    pole.data.components = [{ id: 'pole-parent', type: 'parent-attachment', version: 1, enabled: true, properties: { parentObjectId: root.id } }];
+    const hand = hierarchyEntity('rig-hand', 'Hand', { components: [attachment(upper.id, 'leftHand', { parentBone: key('leftHand'), boneMode: 'ik', ikPoleObjectId: pole.id, localX: 0.2 })] });
+    for (const object of [root, upper, pole, hand]) object.type = 'core:group';
+    const { grid, calls, activeIds, modules } = managerHarness();
+    const live = new Map([root, upper, pole, hand].map(object => [object.id, object]));
+    for (const id of live.keys()) activeIds.add(id);
+    modules.set('core.entities', { api: { getTypes: () => ['core:group'], get: id => live.get(id), getAll: () => [...live.values()] } });
+    const manager = new PrefabManager(grid); await manager.init();
+    const definition = await manager.createFromEntity(root);
+    await manager.instantiate(definition.id, { x: 10, y: 2, z: 3 });
+    const records = calls.graphs.at(-1).records;
+    const byName = new Map(records.map(record => [record.data.name, record]));
+    const props = byName.get('Hand').data.components[0].properties;
+    assert.equal(props.parentObjectId, byName.get('Upper').data.id);
+    assert.equal(props.boneModelObjectId, byName.get('Rig').data.id);
+    assert.equal(props.ikPoleObjectId, byName.get('Pole').data.id);
+    assert.equal(props.boneMode, 'ik'); assert.equal(props.localX, 0.2); assert.equal(props.localRotationZ, 25);
+    const copy = structuredClone(hand.data.components), world = Object.create(WorldInteractions.prototype);
+    world._remapDirectComponentObjectIds(copy, new Map([[upper.id, 'copy-upper'], [root.id, 'copy-model'], [pole.id, 'copy-pole']]));
+    assert.equal(copy[0].properties.parentObjectId, 'copy-upper');
+    assert.equal(copy[0].properties.boneModelObjectId, 'copy-model');
+    assert.equal(copy[0].properties.ikPoleObjectId, 'copy-pole');
+    assert.equal(hand.data.components[0].properties.boneModelObjectId, root.id, 'source stays untouched');
+});

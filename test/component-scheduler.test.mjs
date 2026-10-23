@@ -56,7 +56,7 @@ test('declared phases execute in stable topological order around the render seam
     scheduler.runFrame(0.1, { onRender: () => calls.push('render') });
 
     assert.deepEqual(COMPONENT_PHASES, [
-        'fixed', 'update', 'late-transform', 'pre-render', 'render-adjacent', 'events'
+        'fixed', 'update', 'late-transform', 'rig-pose', 'pre-render', 'render-adjacent', 'events'
     ]);
     assert.deepEqual(calls, [
         'fixed-a',

@@ -4,6 +4,11 @@ import { modelNodePath } from './ModelGraph.js';
 
 // Lives on the entity under a nonserialized symbol, so source hot reloads can
 // resolve existing models without retaining a dead module or parsed rig.
+export const BONE_POSE_DEFERRED = Symbol.for('grid.bonePose.deferredRuntime');
+export const isModelPoseManaged = model => !!model?.[BONE_POSE_DEFERRED];
+export const BONE_POSE_BASE = Symbol.for('grid.bonePose.base');
+export const BONE_IK_FRAME = Symbol.for('grid.bonePose.ikFrame');
+
 const SOURCE = Symbol.for('grid.entity.modelAttachmentSource');
 const SOURCES = Symbol.for('grid.entity.modelAttachmentSources');
 export const MODEL_ATTACHMENT_TARGET_LIMIT = 512;
@@ -34,6 +39,15 @@ export function registerModelAttachmentSource(object, owner, model, { priority =
         if (path === null || path.length > 512) return;
         targets.set(`node:${path}`, { value: `node:${path}`, label: node.name || path, kind: 'bone', node });
     });
+    const keysByNode = new Map([...targets.values()].map(target => [target.node, target.value]));
+    for (const target of targets.values()) {
+        target.parentValue = '';
+        target.depth = 0;
+        for (let node = target.node.parent; node && node !== model.parent; node = node.parent) {
+            target.depth++;
+            if (!target.parentValue && keysByNode.has(node)) target.parentValue = keysByNode.get(node);
+        }
+    }
     const record = { model, targets, priority };
     const sources = object[SOURCES] || new Set();
     Object.defineProperty(object, SOURCES, { configurable: true, writable: true, value: sources });
@@ -51,12 +65,16 @@ export function modelAttachmentSourceToken(object) {
     return object?.[SOURCE] || null;
 }
 
-export function listModelAttachmentTargets(object) {
-    return [...(object?.[SOURCE]?.targets?.values() || [])]
-        .map(({ value, label, kind }) => ({ value, label, kind }));
+export function getModelAttachmentTarget(object, key) {
+    return object?.[SOURCE]?.targets?.get(String(key)) || null;
 }
 
-export function modelAttachmentTargetMatrix(object, key, out = new THREE.Matrix4()) {
+export function listModelAttachmentTargets(object) {
+    return [...(object?.[SOURCE]?.targets?.values() || [])]
+        .map(({ value, label, kind, parentValue, depth }) => ({ value, label, kind, parentValue, depth }));
+}
+
+export function modelAttachmentTargetMatrix(object, key, out = new THREE.Matrix4(), options = {}) {
     const source = object?.[SOURCE];
     const target = source?.targets?.get(String(key));
     if (!target) return { matrix: null, error: source ? `Bone '${key}' is unavailable in this model` : 'Waiting for the parent model', waiting: !source };
@@ -66,6 +84,15 @@ export function modelAttachmentTargetMatrix(object, key, out = new THREE.Matrix4
     if (Math.abs(object.mesh.matrixWorld.determinant()) < 1e-12) {
         return { matrix: null, error: 'The parent transform has zero scale' };
     }
-    out.copy(object.mesh.matrixWorld).invert().multiply(target.node.matrixWorld);
+    if (options.ikTarget && target.node[BONE_IK_FRAME]) {
+        out.copy(target.node[BONE_IK_FRAME]);
+    } else {
+        out.copy(object.mesh.matrixWorld).invert();
+        const base = options.base && target.node[BONE_POSE_BASE];
+        if (base && target.node.parent) {
+            target.node.parent.updateWorldMatrix(true, false);
+            out.multiply(target.node.parent.matrixWorld).multiply(base.matrix);
+        } else out.multiply(target.node.matrixWorld);
+    }
     return { matrix: out, error: null };
 }

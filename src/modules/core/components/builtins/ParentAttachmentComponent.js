@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import { assertBonePoseEditAllowed, boneModelObjectId, boneControlFrameOptions, drivesModelBone, BONE_POSE_IDENTITY } from '../../assets/ModelBonePose.js';
 import { listModelAttachmentTargets, modelAttachmentTargetMatrix } from '../../assets/ModelAttachmentTargets.js';
 import {
     claimParentAttachmentPose,
@@ -208,6 +209,9 @@ export function attachmentPropertiesForLocalMatrix(
     const recomposed = composedAttachmentLocalMatrix(properties);
     const hasUnrepresentableShear = localMatrix.elements.some((value, index) =>
         Math.abs(value - recomposed.elements[index]) > 1e-5);
+    if (hasUnrepresentableShear && drivesModelBone(existingProperties)) {
+        return { properties: null, error: 'This pose needs shear; use local bone offsets or a uniform rig scale' };
+    }
     if (hasUnrepresentableShear) {
         properties.localMatrix = {
             elements: [...localMatrix.elements],
@@ -288,12 +292,15 @@ export function resolveAttachmentWorldMatrix(object, entitiesApi, options = {}, 
             component.properties, options.presentation === true ? cursor : null);
         const bone = String(component.properties?.parentBone || '').trim();
         if (bone) {
-            const target = modelAttachmentTargetMatrix(parent, bone);
+            const modelId = boneModelObjectId(component.properties);
+            if (options.activeIds instanceof Set && !options.activeIds.has(modelId)) return { matrix: fallback, error: 'Rig model is outside this layer' };
+            const model = entitiesApi?.get?.(modelId);
+            const target = modelAttachmentTargetMatrix(model, bone, new THREE.Matrix4(), boneControlFrameOptions(component.properties));
             if (target.error) return { matrix: fallback, error: target.error, waiting: target.waiting };
             local = target.matrix.multiply(local);
         }
         localMatrices.push({ id: cursorId, matrix: local });
-        cursor = parent;
+        cursor = bone ? entitiesApi.get(boneModelObjectId(component.properties)) : parent;
     }
 
     for (let index = localMatrices.length - 1; index >= 0; index--) {
@@ -328,13 +335,16 @@ export function attachmentPropertiesForWorldMatrix(
     const parent = entitiesApi?.get?.(parentId);
     if (!parent) return { properties: null, error: `Parent '${parentId}' is unavailable` };
 
-    const parentResult = resolveAttachmentWorldMatrix(parent, entitiesApi, options);
+    const bone = String(component.properties?.parentBone || '').trim();
+    const modelId = boneModelObjectId(component.properties);
+    if (bone && options.activeIds instanceof Set && !options.activeIds.has(modelId)) return { properties: null, error: 'Rig model is outside this layer' };
+    const frameParent = bone ? entitiesApi?.get?.(modelId) : parent;
+    const parentResult = resolveAttachmentWorldMatrix(frameParent, entitiesApi, options);
     if (parentResult.error) return { properties: null, error: parentResult.error };
 
     const parentMatrix = parentResult.matrix.clone();
-    const bone = String(component.properties?.parentBone || '').trim();
     if (bone) {
-        const target = modelAttachmentTargetMatrix(parent, bone);
+        const target = modelAttachmentTargetMatrix(frameParent, bone, new THREE.Matrix4(), boneControlFrameOptions(component.properties));
         if (target.error) return { properties: null, error: target.error };
         parentMatrix.multiply(target.matrix);
     }
@@ -463,6 +473,9 @@ export class ParentAttachmentComponentRuntime {
         this.object = context.object;
         this.updatePriority = 50;
         this.needsUpdate = true;
+        this._poseLive = context.isStaging !== true;
+        this._poseGeneration = null;
+        this._poseDispose = null;
         this.scheduleTasks = [
             { id: 'update', phase: 'late-transform', method: 'updateFrame', continuous: true, legacyDelta: true },
             { id: 'bone-pose', phase: 'pre-render', method: 'updateBoneFrame', continuous: true, legacyDelta: true }
@@ -495,8 +508,9 @@ export class ParentAttachmentComponentRuntime {
         const parentMesh = parent?.mesh;
         if (!parentMesh || !this.object?.mesh) return false;
         this.object.mesh.getWorldPosition(this._linkFrom);
-        const bone = this.context.getComponent()?.properties?.parentBone;
-        if (bone) {
+        const properties = this.context.getComponent()?.properties || {};
+        const bone = properties.parentBone;
+        if (bone && !properties.boneModelObjectId) {
             const target = modelAttachmentTargetMatrix(parent, bone);
             if (target.error) return false;
             this._linkTo.setFromMatrixPosition(parentMesh.matrixWorld.clone().multiply(target.matrix));
@@ -530,8 +544,25 @@ export class ParentAttachmentComponentRuntime {
         this.gizmos.refresh();
     }
 
+    promote() { this._poseLive = true; this._syncPoseControl(); }
+
+    _syncPoseControl() {
+        const api = this.context.grid.modules.get('core.assets')?.api;
+        const generation = this._poseLive && drivesModelBone(this.context.getComponent?.()?.properties || getParentAttachmentComponent(this.object)?.properties)
+            ? api?.getBonePoseGeneration?.() : null;
+        if (generation === this._poseGeneration) return;
+        this._poseDispose?.(); this._poseDispose = null; this._poseGeneration = generation;
+        if (generation) this._poseDispose = api.registerBonePoseControl(this, this.context);
+    }
+
+    async resetBonePose(_args, source) {
+        if (!this.context.isTrustedEditorInvocation?.(source, 'reset-bone-pose')) throw new Error('Reset a bone pose from its component editor');
+        return this.context.grid.modules.get('core.components')?.api?.setComponentProperties?.(
+            this.context.target, this.context.getComponent().id, { ...BONE_POSE_IDENTITY });
+    }
+
     getEditorState() {
-        const id = this.context.getComponent()?.properties?.parentObjectId;
+        const id = boneModelObjectId(this.context.getComponent()?.properties);
         const spaces = this.context.grid.modules.get('core.spaces')?.api;
         if (!spaces?.getActiveEntityIds?.()?.has(id)) return { bones: [] };
         const parent = this.context.grid.modules.get('core.entities')?.api?.get?.(id);
@@ -546,6 +577,7 @@ export class ParentAttachmentComponentRuntime {
 
     updateFrame(_deltaTime, frame = null) {
         if (this.destroyed || !this.object?.mesh) return;
+        this._syncPoseControl();
         // WorldInteractions materializes an attached object's visible world
         // pose into its entity transform while a user gesture is active. The
         // normal Entity update then provides the preview; do not overwrite it
@@ -571,12 +603,13 @@ export class ParentAttachmentComponentRuntime {
         applyWorldMatrixToMesh(this.object.mesh, result.matrix);
         this.object.nameTag?.update?.(this.object);
         this._syncLink();
-        this.context.setStatus('ready', '');
+        this.context.setStatus(this._bonePoseStatus ? 'error' : 'ready', this._bonePoseStatus || '');
     }
 
     destroy() {
         if (this.destroyed) return;
         this.destroyed = true;
+        this._poseDispose?.(); this._poseDispose = null;
         this.gizmos.destroy();
         // Hand the pose back immediately rather than making the entity wait
         // out the claim window.
@@ -590,7 +623,7 @@ export function createParentAttachmentComponentDefinition() {
         type: 'parent-attachment',
         version: 1,
         displayName: 'Parent / Attachment',
-        description: 'Follows an object or a loaded VRM/model bone using an editable local transform.',
+        description: 'Follows an object or model bone, or drives a skeletal joint with FK or two-bone IK.',
         category: 'Structure',
         targets: ['object'],
         runtimeScope: 'visible',
@@ -598,6 +631,8 @@ export function createParentAttachmentComponentDefinition() {
         defaultProperties: {
             parentObjectId: '',
             parentBone: '',
+            boneModelObjectId: '', boneMode: 'follow', poseWeight: 1,
+            ikPoleObjectId: '', ikPoleX: 0, ikPoleY: 0, ikPoleZ: 1,
             localX: 0,
             localY: 0,
             localZ: 0,
@@ -618,6 +653,20 @@ export function createParentAttachmentComponentDefinition() {
                 label: 'Parent object',
                 description: 'The parent must exist in the same active layer.'
             },
+            boneModelObjectId: { type: 'string', editor: 'objectRef', label: 'Rig model',
+                description: 'Optional model source for a nested control hierarchy. Blank uses Parent object.' },
+            boneMode: { type: 'enum', label: 'Bone behavior', options: [
+                { value: 'follow', label: 'Follow bone (attachment)' },
+                { value: 'pose', label: 'Pose joint (FK)' },
+                { value: 'ik', label: 'IK target (two joints)' }
+            ], description: 'Pose controls edit the skeleton with the same move/rotate/scale tools. IK moves a hand or foot by rotating its two parent joints.' },
+            poseWeight: { type: 'number', editor: 'range-number', label: 'Pose blend', min: 0, max: 1, step: 0.01,
+                description: 'Blends the control over the current animation pose.' },
+            ikPoleObjectId: { type: 'string', editor: 'objectRef', label: 'IK pole object',
+                description: 'Optional empty that chooses elbow/knee bend direction. Otherwise uses the rig-space direction below.' },
+            ikPoleX: { type: 'number', label: 'IK bend direction X', min: -1000, max: 1000, step: 0.1 },
+            ikPoleY: { type: 'number', label: 'IK bend direction Y', min: -1000, max: 1000, step: 0.1 },
+            ikPoleZ: { type: 'number', label: 'IK bend direction Z', min: -1000, max: 1000, step: 0.1 },
             parentBone: {
                 type: 'string', editor: 'runtime-enum', runtimeOptions: 'bones', label: 'Parent bone', default: '',
                 description: 'Optional VRM humanoid or model bone. Empty follows the parent object origin.'
@@ -641,6 +690,10 @@ export function createParentAttachmentComponentDefinition() {
                 description: 'Exact local transform used when nested rotation and non-uniform scale require shear.'
             }
         },
+        prepareTransaction: assertBonePoseEditAllowed,
+        prepareTransactionSync: assertBonePoseEditAllowed,
+        runtimeControls: [{ type: 'button', action: 'reset-bone-pose', label: 'Reset bone offset', requiresWrite: true }],
+        actions: { 'reset-bone-pose': { displayName: 'Reset bone offset', execute: (runtime, args, _context, source) => runtime.resetBonePose(args, source) } },
         createRuntime: (context) => new ParentAttachmentComponentRuntime(context)
     };
 }

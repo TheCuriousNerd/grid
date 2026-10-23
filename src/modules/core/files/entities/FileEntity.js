@@ -1,5 +1,5 @@
 import * as THREE from 'three';
-import { registerModelAttachmentSource } from '../../assets/ModelAttachmentTargets.js';
+import { isModelPoseManaged, registerModelAttachmentSource } from '../../assets/ModelAttachmentTargets.js';
 import {
     applyModelAssetOpacity,
     createModelGeometryMesh,
@@ -2516,7 +2516,7 @@ export class FileEntity extends Entity {
         if (this.modelPreview) {
             this.modelPreview.rotation.y = (sharedElapsed * 0.5) % (Math.PI * 2);
         }
-        if (this.modelGroup?.visible) {
+        if (this.modelGroup?.visible && !isModelPoseManaged(this._modelObject)) {
             updateModelAssetRuntime(this._modelObject, deltaTime);
         }
 

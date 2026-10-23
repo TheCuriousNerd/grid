@@ -31,16 +31,23 @@ export async function createModelBoneAnchors(grid, objectId, options = {}) {
     if (!(activeIds instanceof Set) || !canEdit()) {
         throw new Error('You need permission to edit this model and add objects in its active layer');
     }
-    const targets = listModelAttachmentTargets(object);
+    const pose = options.pose === true;
+    const targets = listModelAttachmentTargets(object).sort((a, b) => a.depth - b.depth);
     if (!targets.length) throw new Error('This model has no loaded bones');
-    const existing = new Set();
+    const existing = new Set(), controlIds = new Map();
     for (const entity of entities.getAll?.() || []) {
         if (!activeIds.has(entity.id) || entity.type !== 'core:group') continue;
         const attachment = getParentAttachmentComponent(entity);
-        if (attachment?.properties?.parentObjectId === objectId) existing.add(attachment.properties.parentBone);
+        const properties = attachment?.properties || {};
+        if ((properties.boneModelObjectId || properties.parentObjectId) !== objectId) continue;
+        if (pose !== ['pose', 'ik'].includes(properties.boneMode)) continue;
+        existing.add(properties.parentBone); controlIds.set(properties.parentBone, entity.id);
     }
     const parent = resolveAttachmentWorldMatrix(object, entities, { activeIds, presentation: true });
     if (parent.error) throw new Error(parent.error);
+    for (const target of targets) {
+        if (!controlIds.has(target.value)) controlIds.set(target.value, createStableId('bone-anchor'));
+    }
     const records = targets.filter(target => !existing.has(target.value)).map(target => {
         const frame = modelAttachmentTargetMatrix(object, target.value);
         if (frame.error) throw new Error(frame.error);
@@ -49,16 +56,17 @@ export async function createModelBoneAnchors(grid, objectId, options = {}) {
         matrix.decompose(position, quaternion, scale);
         const rotation = new THREE.Euler().setFromQuaternion(quaternion);
         return { type: 'core:group', data: {
-            id: createStableId('bone-anchor'), name: target.label, pickSize: 0.08,
+            id: controlIds.get(target.value), name: pose ? `${target.label} · Control` : target.label, pickSize: 0.08,
             position: { x: position.x, y: position.y, z: position.z },
             rotation: { x: rotation.x, y: rotation.y, z: rotation.z },
             scale: { x: scale.x, y: scale.y, z: scale.z },
             components: [
                 { id: createStableId(), type: 'parent-attachment', version: 1, enabled: true,
-                    properties: { parentObjectId: objectId, parentBone: target.value,
+                    properties: { parentObjectId: pose && target.parentValue ? controlIds.get(target.parentValue) : objectId,
+                        parentBone: target.value, ...(pose ? { boneModelObjectId: objectId, boneMode: 'pose', poseWeight: 1 } : {}),
                         localX: 0, localY: 0, localZ: 0,
                         localRotationX: 0, localRotationY: 0, localRotationZ: 0,
-                        localScaleX: 1, localScaleY: 1, localScaleZ: 1, showGizmo: false } },
+                        localScaleX: 1, localScaleY: 1, localScaleZ: 1, showGizmo: pose } },
                 { id: createStableId(), type: 'empty-helper', version: 1, enabled: true,
                     properties: { style: 'axes', size: 0.08, color: '#67d8ef', showGizmo: true } }
             ]
@@ -70,7 +78,7 @@ export async function createModelBoneAnchors(grid, objectId, options = {}) {
     const token = {};
     object[CREATING] = token;
     try {
-        const spawned = await ui.spawnEntityGraphFromData(records, 'create bone anchors', {
+        const spawned = await ui.spawnEntityGraphFromData(records, pose ? 'create pose rig' : 'create bone anchors', {
             exactScale: true, signal: options.signal, isCurrent: canEdit
         });
         return { objectCount: spawned.length, existingCount: targets.length - records.length };

@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import { assertBonePoseEditAllowed, drivesModelBone } from '../assets/ModelBonePose.js';
 import { PREFAB_MAX_OBJECTS } from '../inventory/PrefabLinks.js';
 import { allowSpaceTeleport } from '../spaces/SpaceTeleportPolicy.js';
 import { PointerTools } from './PointerTools.js';
@@ -1751,6 +1752,10 @@ export class WorldInteractions {
     }
 
     _beginTransformEdit(targets, { live = false } = {}) {
+        for (const object of targets) {
+            const component = getParentAttachmentComponent(object);
+            if (drivesModelBone(component?.properties)) assertBonePoseEditAllowed({ grid: this.grid, component });
+        }
         const before = this._snapshotTransforms(targets);
         const entities = this.grid.modules.get('core.entities');
         for (const snapshot of before) {
@@ -1834,6 +1839,13 @@ export class WorldInteractions {
         for (const { before: snapshot, entity } of live) {
             const attachment = getParentAttachmentComponent(entity);
             if (!snapshot.attachment || !attachment || attachment.id !== snapshot.attachment.id) continue;
+            try {
+                if (drivesModelBone(attachment.properties)) assertBonePoseEditAllowed({ grid: this.grid, component: attachment });
+            } catch (error) {
+                this._cancelTransformEdit(before);
+                this.grid.modules.get('core.ui')?.api?.showNotification?.(error.message, 3000);
+                return before;
+            }
             if (!changedWorldIds.has(String(entity.id))) continue;
             const result = attachmentPropertiesForWorldMatrix(
                 entity,
@@ -1896,6 +1908,13 @@ export class WorldInteractions {
     _applyTransformSnapshots(snapshots, { commit = true } = {}) {
         const entities = this.grid.modules.get('core.entities');
         const components = this.grid.modules.get('core.components')?.api;
+        // History must recheck the model as well as the control. Cancellation
+        // still restores its local preview even if permission was revoked.
+        if (commit) for (const snap of snapshots) {
+            if (drivesModelBone(snap.attachment?.properties)) {
+                assertBonePoseEditAllowed({ grid: this.grid, component: { properties: snap.attachment.properties } });
+            }
+        }
         for (const snap of snapshots) {
             const entity = entities?.api?.get?.(snap.id);
             if (!entity) continue;
@@ -2210,16 +2229,15 @@ export class WorldInteractions {
         let changed = false;
         for (const component of components) {
             if (!component?.properties) continue;
-            const key = component.type === 'parent-attachment'
-                ? 'parentObjectId'
-                : component.type === 'portal-spawn'
-                    ? 'targetObjectId'
-                    : null;
-            if (!key) continue;
-            const objectId = String(component.properties[key] || '').trim();
-            if (!objectId || objectId === 'self' || !entityIdMap.has(objectId)) continue;
-            component.properties[key] = entityIdMap.get(objectId);
-            changed = true;
+            const keys = component.type === 'parent-attachment'
+                ? ['parentObjectId', 'boneModelObjectId', 'ikPoleObjectId']
+                : component.type === 'portal-spawn' ? ['targetObjectId'] : [];
+            for (const key of keys) {
+                const objectId = String(component.properties[key] || '').trim();
+                if (!objectId || objectId === 'self' || !entityIdMap.has(objectId)) continue;
+                component.properties[key] = entityIdMap.get(objectId);
+                changed = true;
+            }
         }
         return changed;
     }
@@ -2835,19 +2853,21 @@ export class WorldInteractions {
         }
 
         if (this.grid.modules.get('core.assets')?.api?.listModelBones?.(entity.id)?.length) {
-            items.push({
-                label: 'Create Bone Anchors', icon: 'grid:move', disabled: !canModify || !canSpawn,
-                action: async () => {
-                    try {
-                        const result = await this.grid.modules.get('core.assets')?.api?.createModelBoneAnchors?.(entity.id);
-                        if (!result) throw new Error('Bone anchor creation is unavailable');
-                        this.grid.modules.get('core.ui')?.api?.showNotification?.(
-                            result.objectCount ? `Created ${result.objectCount} bone anchors` : 'Bone anchors already exist', 3000);
-                    } catch (error) {
-                        this.grid.modules.get('core.ui')?.api?.showNotification?.(error?.message || 'Could not create bone anchors', 3000);
+            for (const [label, pose] of [['Create Bone Anchors', false], ['Create Pose Rig', true]]) {
+                items.push({
+                    label, icon: 'grid:move', disabled: !canModify || !canSpawn,
+                    action: async () => {
+                        try {
+                            const result = await this.grid.modules.get('core.assets')?.api?.createModelBoneAnchors?.(entity.id, { pose });
+                            if (!result) throw new Error('Rig creation is unavailable');
+                            this.grid.modules.get('core.ui')?.api?.showNotification?.(
+                                result.objectCount ? `Created ${result.objectCount} ${pose ? 'joint controls' : 'bone anchors'}` : 'These bone objects already exist', 3000);
+                        } catch (error) {
+                            this.grid.modules.get('core.ui')?.api?.showNotification?.(error?.message || 'Could not create rig objects', 3000);
+                        }
                     }
-                }
-            });
+                });
+            }
         }
 
         if (entity.type === 'core:directory') {
