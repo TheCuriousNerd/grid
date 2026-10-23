@@ -1,4 +1,4 @@
-import { boneModelObjectId } from './ModelBonePose.js';
+import { boneModelObjectId, drivesModelBone } from './ModelBonePose.js';
 import { modelAttachmentTargetMatrix } from './ModelAttachmentTargets.js';
 import { attachmentPropertiesForWorldMatrix, resolveAttachmentWorldMatrix } from '../components/builtins/ParentAttachmentComponent.js';
 
@@ -52,6 +52,72 @@ export function planBoneHelperRemoval(entities, activeIds, helperIds) {
                 before: clone(record), after: { ...clone(record), properties: clone(next) } });
             if (changes.length > 2048) throw new Error('Too many attached objects to rebind together');
         }
+    }
+    return changes;
+}
+
+
+// Direct bone followers belong under a recreated anchor. Keep authored prop
+// subtrees, pose controls, and the helper objects themselves in their places.
+export function directBoneProps(entities, activeIds, modelId) {
+    const result = [];
+    for (const object of entities.getAll()) {
+        if (!activeIds.has(object.id)) continue;
+        const records = object.data?.components || [], origin = object.data?.boneAnchorOrigin;
+        if (['anchor', 'control'].includes(origin?.kind)
+            || (object.type === 'core:group' && records.some(c => c.type === 'empty-helper')
+                && records.every(c => ['parent-attachment', 'empty-helper'].includes(c.type)))) continue;
+        for (const record of attachments(object)) {
+            const properties = record.properties || {};
+            if (properties.parentObjectId === modelId && properties.parentBone
+                && boneModelObjectId(properties) === modelId && !drivesModelBone(properties)) {
+                result.push({ object, record });
+                if (result.length > 2048) throw new Error('Too many attached objects to reparent together');
+            }
+        }
+    }
+    return result;
+}
+
+export function planBoneAnchorAdoption(entities, activeIds, modelId, anchorIds) {
+    if (!Array.isArray(anchorIds) || anchorIds.length > 2048 || new Set(anchorIds).size !== anchorIds.length) {
+        throw new Error('Choose distinct bone anchors');
+    }
+    const anchors = new Map();
+    for (const id of anchorIds) {
+        const anchor = entities.get(id), binding = attachments(anchor || {}).find(c => c.properties?.parentBone);
+        if (!activeIds.has(id) || anchor?.type !== 'core:group' || !binding
+            || boneModelObjectId(binding.properties) !== modelId || drivesModelBone(binding.properties)
+            || !anchor.data.components.some(c => c.type === 'empty-helper')) {
+            throw new Error('A matching bone anchor is unavailable');
+        }
+        // Disabled anchors keep their authored fallback; they cannot yet
+        // represent a live bone frame for a prop to follow.
+        if (binding.enabled !== false) anchors.set(binding.properties.parentBone, anchor);
+    }
+    const changes = [];
+    for (const { object, record } of directBoneProps(entities, activeIds, modelId)) {
+        const anchor = anchors.get(record.properties.parentBone);
+        if (!anchor) continue;
+        const seen = new Set();
+        for (let parent = anchor; parent; parent = entities.get(attachments(parent)
+            .find(c => c.enabled !== false)?.properties?.parentObjectId)) {
+            if (parent.id === object.id || seen.has(parent.id)) throw new Error('The matching anchor would create a parenting cycle');
+            seen.add(parent.id);
+        }
+        const virtual = { ...object, data: { components: [{ ...record, enabled: true }] } };
+        const world = resolveAttachmentWorldMatrix(virtual, entities, { activeIds });
+        if (world.error) throw new Error(world.error);
+        const parent = resolveAttachmentWorldMatrix(anchor, entities, { activeIds });
+        if (parent.error) throw new Error(parent.error);
+        if (Math.abs(parent.matrix.determinant()) < 1e-12) throw new Error('The anchor transform has zero scale');
+        virtual.data.components[0] = { ...record, enabled: true, properties: {
+            ...record.properties, parentObjectId: anchor.id, parentBone: '', boneModelObjectId: '', boneMode: 'follow'
+        } };
+        const derived = attachmentPropertiesForWorldMatrix(virtual, world.matrix, entities, { activeIds });
+        if (derived.error) throw new Error(derived.error);
+        changes.push({ entityId: object.id, componentId: record.id,
+            before: clone(record), after: { ...clone(record), properties: clone(derived.properties) } });
     }
     return changes;
 }

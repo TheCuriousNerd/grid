@@ -592,6 +592,10 @@ const CoreUI = {
             return this.worldInteractions.spawnEntityGraphFromData(records, historyLabel, options);
         },
 
+        spawnBoneAnchorGraph(records, modelId, anchorIds, options = {}) {
+            return this.worldInteractions.spawnBoneAnchorGraph(records, modelId, anchorIds, options);
+        },
+
         // Swap one object for a whole graph as a single undo entry, restoring
         // the original if the graph cannot be placed. Unpacking a model into
         // objects is the first caller.

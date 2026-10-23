@@ -49,7 +49,8 @@ export function buildAvatarProperties(interactions, entity, tab) {
                 const display = remove ? (result.remainingCount === 0 ? 'hide' : select.value) : 'show';
                 grid.modules.get('core.presence')?.api?.setAvatarBoneDisplay?.(entity.id, display); select.value = display;
                 status.textContent = remove ? `Removed ${result.objectCount} ${pose ? 'joint controls' : 'bone anchors'}. Undo restores them.`
-                    : `Created ${result.objectCount} controls (${result.existingCount} already present).`;
+                    : `Created ${result.objectCount} ${pose ? 'joint controls' : 'bone anchors'} (${result.existingCount} already present).`
+                        + (result.reattachedCount ? ` Reattached ${result.reattachedCount} prop${result.reattachedCount === 1 ? '' : 's'}.` : '');
             } catch (error) { status.textContent = error.message; }
             finally { controls.forEach(b => b.disabled = false); }
         };

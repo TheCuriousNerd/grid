@@ -394,6 +394,14 @@ cancellation and spawn permission during placement, rolls back partial creation,
 and adds one undo entry only on success. Tie asynchronous placement to the
 caller's lifecycle.
 
+`spawnBoneAnchorGraph(records, modelId, anchorIds, options)` uses the same
+placement boundary and returns `{ spawned, reattachedCount }`. It additionally
+reparents direct bone followers beneath matching anchors while preserving exact
+local transforms, checking every affected prop's edit permission, rolling back
+failed placement/rebinding, and recording one Undo for both parts. An empty
+record list can reuse existing anchors. Normally call the higher-level
+`core.assets.api.createModelBoneAnchors` instead of constructing helper graphs.
+
 Create DOM panels with `core.ui.api.createWindow()`, register a stable kind for
 reload/persistence reconstruction, and keep params serializable. Every managed
 desktop window has Grid's world-placement privacy toggle. A producer may set
@@ -1552,7 +1560,10 @@ A saved child's Parent / Attachment may reference a live user root or VRM bone.
 revealing the parser or live Three.js nodes; `parentValue`, `depth`, and `order`
 describe their imported hierarchy and traversal order.
 `createModelBoneAnchors(id, { pose })`
-creates nested, permission-checked saved empties; posing additionally requires
+creates nested, permission-checked saved empties. Follow-anchor creation also
+reparents direct bone-following props under matching anchors without changing
+their transforms, reuses existing helpers, and reports `reattachedCount` when
+props were moved. Creation and parenting share one Undo. Posing additionally requires
 the avatar owner. `removeModelBoneAnchors(id, { pose })` removes the corresponding
 generated anchor/control set as one undoable operation and returns
 `{ objectCount, remainingCount }`. It checks source edit and every helper's delete

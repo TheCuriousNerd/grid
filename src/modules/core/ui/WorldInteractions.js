@@ -1,4 +1,5 @@
-import { planBoneHelperRemoval } from '../assets/ModelBoneRemoval.js';
+import { modelAttachmentSourceToken } from '../assets/ModelAttachmentTargets.js';
+import { planBoneHelperRemoval, planBoneAnchorAdoption } from '../assets/ModelBoneRemoval.js';
 import { isActiveAvatar, isOwnAvatar } from '../presence/AvatarEditing.js';
 import { buildAvatarProperties } from './AvatarProperties.js';
 import * as THREE from 'three';
@@ -3528,6 +3529,111 @@ export class WorldInteractions {
         const spawned = await this._spawnGraphRecords(records, options);
         this._pushGraphSpawnUndo(historyLabel, spawned);
         return spawned;
+    }
+
+    // Bone creation and prop parenting share one history entry. Preparation
+    // uses draft helpers, then recomputes against the current pose after the
+    // asynchronous spawn so animation cannot be baked into a prop's offsets.
+    async spawnBoneAnchorGraph(records, modelId, anchorIds, options = {}) {
+        if (this.history.busy) throw new Error('A history operation is in progress');
+        if (!Array.isArray(records)) throw new Error('Choose a bone anchor graph');
+        if (records.length) this._validateGraphRecords(records);
+        const entities = this.grid.modules.get('core.entities')?.api;
+        const source = entities?.get?.(modelId), token = modelAttachmentSourceToken(source);
+        const owner = this.grid.modules.get('core.users')?.api?.getCurrentUser?.()?.publicKey;
+        const context = () => JSON.stringify([this.grid.modules.get('core.spaces')?.api?.getContext?.(),
+            this.grid.modules.get('core.spaces')?.api?.getActiveLayer?.()]);
+        const initialContext = context();
+        const assertWorld = () => {
+            const current = this.grid.modules.get('core.entities')?.api?.get?.(modelId);
+            if (this._destroyed || context() !== initialContext
+                || this.grid.modules.get('core.users')?.api?.getCurrentUser?.()?.publicKey !== owner
+                || !current || (!this._activeEntityIds().has(modelId) && !isActiveAvatar(current))
+                || !this._canLocally('entity:modify', current.data.owner, current.data.mutationAccess)) {
+                throw new Error('The active rig or edit permission changed');
+            }
+        };
+        const assertPlacement = () => {
+            assertWorld();
+            if (!token || options.signal?.aborted || options.isCurrent?.() === false
+                || this.grid.modules.get('core.entities')?.api !== entities
+                || modelAttachmentSourceToken(entities.get(modelId)) !== token
+                || !this._canLocally('entity:spawn')) throw new Error('Bone anchor creation was cancelled');
+        };
+        assertPlacement();
+        const draft = new Map(records.map(record => [record.data.id, { id: record.data.id,
+            type: record.type, data: record.data, position: record.data.position,
+            rotation: record.data.rotation, scale: record.data.scale }]));
+        if (!Array.isArray(anchorIds) || records.some(record => !anchorIds.includes(record.data.id))) {
+            throw new Error('The graph contains an unrelated object');
+        }
+        const preview = { get: id => draft.get(id) || entities.get(id), getAll: () => [...entities.getAll(), ...draft.values()] };
+        this._assertBoneAttachmentChanges(planBoneAnchorAdoption(preview,
+            new Set([...this._activeEntityIds(), ...draft.keys()]), modelId, anchorIds), 'after');
+        const rollback = spawned => {
+            for (const entity of [...spawned].reverse()) if (this.grid.modules.get('core.entities')?.api?.get?.(entity.id) === entity) {
+                this.grid.modules.get('core.entities').api.remove(entity.id, { reason: 'bone-anchor-rollback' });
+            }
+        };
+        let spawned = [], changes = [], applied = false;
+        try {
+            spawned = await this._spawnGraphRecords(records, { ...options,
+                isCurrent: () => { try { assertPlacement(); return true; } catch { return false; } } });
+            assertPlacement();
+            changes = planBoneAnchorAdoption(entities, this._activeEntityIds(), modelId, anchorIds);
+            this._applyBoneAttachmentChanges(changes, 'after');
+            applied = true;
+            if (!changes.length) {
+                if (spawned.length) this._pushGraphSpawnUndo('create bone anchors', spawned);
+                return { spawned, reattachedCount: 0 };
+            }
+            const snapshots = spawned.map(entity => this._serializeEntity(entity)), ids = snapshots.map(snapshot => snapshot.id);
+            const created = new Set(ids), changedIds = new Set(changes.map(change => change.entityId));
+            const existing = anchorIds.filter(id => !created.has(id)).map(id => ({ id,
+                attachment: JSON.stringify(entities.get(id).data.components.find(c => c.type === 'parent-attachment')) }));
+            const assertExisting = () => {
+                assertWorld();
+                for (const saved of existing) {
+                    const anchor = this._getActiveEntity(saved.id);
+                    if (!anchor || JSON.stringify(anchor.data.components.find(c => c.type === 'parent-attachment')) !== saved.attachment) {
+                        throw new Error('An existing anchor changed; retry the operation');
+                    }
+                }
+            };
+            this.history.push({ label: 'create bone anchors',
+                undo: () => {
+                    assertExisting();
+                    for (const snapshot of snapshots) {
+                        const entity = this._getActiveEntity(snapshot.id);
+                        if (!entity || !this._canLocally('entity:delete', entity.data.owner, entity.data.mutationAccess)
+                            || JSON.stringify(this._serializeEntity(entity)) !== JSON.stringify(snapshot)) {
+                            throw new Error('A bone anchor or its delete permission changed');
+                        }
+                    }
+                    for (const entity of this.grid.modules.get('core.entities').api.getAll()) {
+                        if (!this._activeEntityIds().has(entity.id) || created.has(entity.id) || changedIds.has(entity.id)) continue;
+                        if (entity.data?.components?.some(c => c.type === 'parent-attachment'
+                            && ['parentObjectId', 'boneModelObjectId', 'ikPoleObjectId'].some(key => created.has(c.properties?.[key])))) {
+                            throw new Error('Another object now uses these anchors; undo its attachment first');
+                        }
+                    }
+                    this._applyBoneAttachmentChanges(changes, 'before');
+                    this._removeByIds(ids);
+                },
+                redo: async () => {
+                    assertExisting();
+                    this._assertBoneAttachmentChanges(changes, 'after');
+                    const restored = snapshots.length ? await this._respawnGraphSnapshots(snapshots) : [];
+                    try { assertExisting(); this._applyBoneAttachmentChanges(changes, 'after'); }
+                    catch (error) { rollback(restored); throw error; }
+                }
+            });
+            return { spawned, reattachedCount: changes.length };
+        } catch (error) {
+            if (applied) this._applyBoneAttachmentChanges(changes, 'before');
+            rollback(spawned);
+            throw error;
+        }
     }
 
     /**

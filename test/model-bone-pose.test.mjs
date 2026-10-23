@@ -166,7 +166,9 @@ test('IK controls keep a stable target across frames, accept pole empties, and r
 
 test('pose rig creation mirrors joint hierarchy, keeps the source model reference and remains distinct from follow anchors', async () => {
     const f = fixture(); const graphs = [];
-    f.modules.set('core.ui', { api: { async spawnEntityGraphFromData(records, label) {
+    f.modules.set('core.ui', { api: { async spawnBoneAnchorGraph(records) {
+        return { spawned: await f.modules.get('core.ui').api.spawnEntityGraphFromData(records, 'create bone anchors'), reattachedCount: 0 };
+    }, async spawnEntityGraphFromData(records, label) {
         graphs.push({ records, label });
         return records.map(record => { const object = f.add(record.data.id); object.data = record.data; return object; });
     } } });

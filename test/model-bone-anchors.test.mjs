@@ -42,7 +42,9 @@ function harness(host) {
         ['core.entities', { api: { get: id => objects.get(id), getAll: () => [...objects.values()] } }],
         ['core.spaces', { api: { getActiveLayer: () => layer, getActiveEntityIds: () => activeIds } }],
         ['core.permissions', { api: { can: () => allowed } }],
-        ['core.ui', { api: { async spawnEntityGraphFromData(records, label, options) {
+        ['core.ui', { api: { async spawnBoneAnchorGraph(records, _modelId, _anchorIds, options) {
+            return { spawned: records.length ? await modules.get('core.ui').api.spawnEntityGraphFromData(records, 'create bone anchors', options) : [], reattachedCount: 0 };
+        }, async spawnEntityGraphFromData(records, label, options) {
             calls.push({ records, label, options });
             assert.equal(options.isCurrent(), true);
             return records.map(record => {
@@ -391,6 +393,7 @@ test('bone removal restores stable helper ids, offsets and component records in 
 
 function worldEditing(h, commit = () => true) {
     const entities = h.modules.get('core.entities').api;
+    entities.getTypes = () => ['core:group', 'core:cube'];
     entities.remove = id => { h.objects.delete(id); h.activeIds.delete(id); };
     entities.spawn = async (type, data) => {
         const entity = object(data.id); entity.type = type; entity.data = structuredClone(data);
@@ -401,6 +404,7 @@ function worldEditing(h, commit = () => true) {
     h.modules.set('core.components', { api: { reconcileObject() {}, attachObject() {} } });
     const ui = new WorldInteractions(h.grid);
     h.modules.get('core.ui').api.removeEntities = ui.removeEntities.bind(ui);
+    h.modules.get('core.ui').api.spawnBoneAnchorGraph = ui.spawnBoneAnchorGraph.bind(ui);
     return ui;
 }
 
@@ -509,4 +513,148 @@ test('removal refuses an IK pole dependency and stale prop history instead of lo
     prop.data.components[0].properties.localX += 1;
     assert.equal(await ui.history.undo(), false);
     assert.equal(h.objects.has(id), false); assert.equal(ui.history.undoStack.length, 1);
+});
+
+
+function addObject(h, entity) {
+    h.objects.set(entity.id, entity); h.activeIds.add(entity.id); return entity;
+}
+
+test('recreating removed anchors restores prop hierarchy, exact transforms and descendants in one undo step', async () => {
+    const { host, hand } = rig(), h = harness(host), ui = worldEditing(h);
+    await createModelBoneAnchors(h.grid, host.id);
+    const oldId = listModelBoneObjects(h.grid, host.id).anchors[0], oldAnchor = h.objects.get(oldId);
+    Object.assign(oldAnchor.data.components[0].properties, { localX: .7, localRotationZ: 25, localScaleX: 2 });
+    const prop = addObject(h, object('watch', { parentObjectId: oldId, localX: .3, localRotationY: 31, localScaleY: .6 })); prop.type = 'core:cube';
+    const child = addObject(h, object('label', { parentObjectId: prop.id, localY: .1 }));
+    const original = structuredClone(prop.data.components), descendant = structuredClone(child.data.components);
+    const entities = h.modules.get('core.entities').api;
+    const before = resolveAttachmentWorldMatrix(prop, entities).matrix.clone(), childBefore = resolveAttachmentWorldMatrix(child, entities).matrix.clone();
+    removeModelBoneAnchors(h.grid, host.id);
+    const direct = structuredClone(prop.data.components), historySize = ui.history.undoStack.length;
+    const created = await createModelBoneAnchors(h.grid, host.id);
+    const newId = listModelBoneObjects(h.grid, host.id).anchors[0];
+    assert.notEqual(newId, oldId);
+    assert.deepEqual(created, { objectCount: 1, existingCount: 0, reattachedCount: 1 });
+    assert.equal(ui.history.undoStack.length, historySize + 1);
+    assert.equal(prop.data.components[0].id, original[0].id);
+    assert.equal(prop.data.components[0].properties.parentObjectId, newId);
+    assert.equal(prop.data.components[0].properties.parentBone, '');
+    assert.equal(prop.data.components[0].properties.boneModelObjectId, '');
+    assertMatrix(resolveAttachmentWorldMatrix(prop, entities).matrix, before);
+    assertMatrix(resolveAttachmentWorldMatrix(child, entities).matrix, childBefore);
+    assert.deepEqual(child.data.components, descendant);
+    const recreated = structuredClone(prop.data.components);
+    assert.equal(await ui.history.undo(), true);
+    assert.equal(h.objects.has(newId), false); assert.deepEqual(prop.data.components, direct);
+    assert.equal(await ui.history.undo(), true);
+    assert.equal(h.objects.has(oldId), true); assert.deepEqual(prop.data.components, original);
+    assert.equal(await ui.history.redo(), true); assert.equal(h.objects.has(oldId), false);
+    assert.equal(await ui.history.redo(), true); assert.equal(h.objects.has(newId), true);
+    assert.deepEqual(prop.data.components, recreated);
+    hand.updateWorldMatrix(true, false);
+    const relative = hand.matrixWorld.clone().invert().multiply(before);
+    hand.position.x += .2; hand.rotation.z += .4; hand.updateWorldMatrix(true, false);
+    assertMatrix(resolveAttachmentWorldMatrix(prop, entities).matrix, hand.matrixWorld.clone().multiply(relative));
+});
+
+test('Create also adopts direct bone props under existing transformed anchors without duplicates or drift', async () => {
+    const { host, key } = rig(), h = harness(host), ui = worldEditing(h);
+    await createModelBoneAnchors(h.grid, host.id);
+    const id = listModelBoneObjects(h.grid, host.id).anchors[0], anchor = h.objects.get(id);
+    Object.assign(anchor.data.components[0].properties, { localX: .7, localRotationZ: 25, localScaleX: 2 });
+    const prop = addObject(h, object('prop', { parentObjectId: host.id, parentBone: key, localX: .3, localRotationY: 31, localScaleY: .6 })); prop.type = 'core:cube';
+    const entities = h.modules.get('core.entities').api, before = resolveAttachmentWorldMatrix(prop, entities).matrix.clone();
+    const saved = structuredClone(prop.data.components), count = h.objects.size, historySize = ui.history.undoStack.length;
+    assert.deepEqual(await createModelBoneAnchors(h.grid, host.id), { objectCount: 0, existingCount: 1, reattachedCount: 1 });
+    assert.equal(h.objects.size, count); assert.equal(ui.history.undoStack.length, historySize + 1);
+    assert.equal(prop.data.components[0].properties.parentObjectId, id);
+    assert.ok(prop.data.components[0].properties.localMatrix);
+    assertMatrix(resolveAttachmentWorldMatrix(prop, entities).matrix, before);
+    assert.deepEqual(await createModelBoneAnchors(h.grid, host.id), { objectCount: 0, existingCount: 1 });
+    assert.equal(ui.history.undoStack.length, historySize + 1, 'repeating Create adds no duplicate objects or history');
+    assert.equal(await ui.history.undo(), true); assert.deepEqual(prop.data.components, saved); assert.equal(h.objects.has(id), true);
+    assert.equal(await ui.history.redo(), true); assertMatrix(resolveAttachmentWorldMatrix(prop, entities).matrix, before);
+});
+
+test('anchor adoption matches stable bone keys, preserves disabled bindings, and respects explicit parents and pose controls', async () => {
+    const { host, model, key } = rig();
+    const secondBone = new THREE.Bone(); secondBone.name = 'Hand'; secondBone.position.set(.5, 1, 0); model.add(secondBone);
+    registerModelAttachmentSource(host, model, model);
+    const keys = listModelAttachmentTargets(host).map(target => target.value), h = harness(host); worldEditing(h);
+    const props = keys.map((key, i) => { const prop = addObject(h, object(`prop-${i}`, { parentObjectId: host.id, parentBone: key, localX: .1 * (i + 1) })); prop.type = 'core:cube'; return prop; });
+    props[1].data.components[0].enabled = false;
+    const control = addObject(h, object('control', { parentObjectId: host.id, parentBone: key, boneMode: 'pose' }));
+    const parent = addObject(h, object('authored-parent'));
+    const nested = addObject(h, object('already-nested', { parentObjectId: parent.id, boneModelObjectId: host.id, parentBone: key }));
+    const inactive = addObject(h, object('inactive-prop', { parentObjectId: host.id, parentBone: key })); h.activeIds.delete(inactive.id);
+    const untouched = [control, nested, inactive].map(item => structuredClone(item.data));
+    assert.equal((await createModelBoneAnchors(h.grid, host.id)).reattachedCount, 2);
+    for (let i = 0; i < props.length; i++) {
+        const anchor = h.objects.get(props[i].data.components[0].properties.parentObjectId);
+        assert.equal(anchor.data.components[0].properties.parentBone, keys[i]);
+        assert.ok(Math.abs(props[i].data.components[0].properties.localX - .1 * (i + 1)) < 1e-8);
+    }
+    assert.equal(props[1].data.components[0].enabled, false);
+    assert.deepEqual([control, nested, inactive].map(item => item.data), untouched);
+});
+
+for (const existing of [false, true]) test(`denied prop edits and failed commits leave props and anchors unchanged (existing=${existing})`, async () => {
+    const { host, key } = rig(), h = harness(host);
+    let failOnce = false, spawnCount = 0;
+    const ui = worldEditing(h, id => { if (id === 'second' && failOnce) { failOnce = false; return false; } return true; });
+    if (existing) await createModelBoneAnchors(h.grid, host.id);
+    const props = ['first', 'second'].map(id => { const prop = addObject(h, object(id, { parentObjectId: host.id, parentBone: key })); prop.type = 'core:cube'; prop.data.owner = id; return prop; });
+    const saved = props.map(prop => structuredClone(prop.data)), anchors = listModelBoneObjects(h.grid, host.id).anchors, historySize = ui.history.undoStack.length;
+    const entities = h.modules.get('core.entities').api, spawn = entities.spawn;
+    entities.spawn = async (...args) => { spawnCount++; return spawn(...args); };
+    h.modules.get('core.permissions').api.can = (action, context) => !(action === 'entity:modify' && context.targetOwnerId === 'second');
+    await assert.rejects(createModelBoneAnchors(h.grid, host.id), /permission/);
+    assert.equal(spawnCount, 0, 'permissions are checked before creating any helpers');
+    assert.deepEqual(props.map(prop => prop.data), saved); assert.deepEqual(listModelBoneObjects(h.grid, host.id).anchors, anchors);
+    h.modules.get('core.permissions').api.can = () => true; failOnce = true;
+    await assert.rejects(createModelBoneAnchors(h.grid, host.id), /save/);
+    assert.deepEqual(props.map(prop => prop.data), saved); assert.deepEqual(listModelBoneObjects(h.grid, host.id).anchors, anchors);
+    assert.equal(ui.history.undoStack.length, historySize);
+    assert.equal((await createModelBoneAnchors(h.grid, host.id)).reattachedCount, 2, 'failure releases the creation lock for retry');
+});
+
+test('cancelled creation rolls back helpers before adopting props', async () => {
+    const { host, key } = rig(), h = harness(host), ui = worldEditing(h);
+    const prop = addObject(h, object('prop', { parentObjectId: host.id, parentBone: key })); prop.type = 'core:cube';
+    const saved = structuredClone(prop.data), lifetime = new AbortController(), entities = h.modules.get('core.entities').api, spawn = entities.spawn;
+    entities.spawn = async (...args) => { const entity = await spawn(...args); lifetime.abort(); return entity; };
+    await assert.rejects(createModelBoneAnchors(h.grid, host.id, { signal: lifetime.signal }), /cancelled/);
+    assert.deepEqual(prop.data, saved); assert.deepEqual(listModelBoneObjects(h.grid, host.id).anchors, []);
+    assert.equal(ui.history.undoStack.length, 0);
+});
+
+test('partial recreation reuses surviving anchors and undoes only the missing helpers and prop parenting', async () => {
+    const { host, model, hand } = rig();
+    const finger = new THREE.Bone(); finger.name = 'Finger'; finger.position.set(.2, 0, 0); hand.add(finger);
+    registerModelAttachmentSource(host, model, model);
+    const h = harness(host), ui = worldEditing(h), targets = listModelAttachmentTargets(host);
+    await createModelBoneAnchors(h.grid, host.id);
+    const byBone = () => new Map(listModelBoneObjects(h.grid, host.id).anchors.map(id => {
+        const entity = h.objects.get(id); return [entity.data.components[0].properties.parentBone, entity];
+    }));
+    const original = byBone(), root = original.get(targets[0].value), oldLeaf = original.get(targets[1].value);
+    ui.removeEntities([oldLeaf.id], 'remove one helper', { preserveBoneAttachments: true });
+    const props = targets.map((target, i) => {
+        const prop = addObject(h, object(`prop-${i}`, { parentObjectId: host.id, parentBone: target.value, localRotationY: 19 }));
+        prop.type = 'core:cube'; return prop;
+    });
+    const historySize = ui.history.undoStack.length;
+    assert.deepEqual(await createModelBoneAnchors(h.grid, host.id), { objectCount: 1, existingCount: 1, reattachedCount: 2 });
+    const recreated = byBone(), leaf = recreated.get(targets[1].value);
+    assert.equal(recreated.get(targets[0].value).id, root.id);
+    assert.equal(leaf.data.components[0].properties.parentObjectId, root.id);
+    assert.equal(ui.history.undoStack.length, historySize + 1);
+    assert.deepEqual(props.map(prop => prop.data.components[0].properties.parentObjectId), [root.id, leaf.id]);
+    assert.equal(await ui.history.undo(), true);
+    assert.equal(h.objects.has(root.id), true); assert.equal(h.objects.has(leaf.id), false);
+    assert.ok(props.every(prop => prop.data.components[0].properties.parentObjectId === host.id));
+    assert.equal(await ui.history.redo(), true);
+    assert.equal(h.objects.has(root.id), true); assert.equal(h.objects.has(leaf.id), true);
+    assert.deepEqual(props.map(prop => prop.data.components[0].properties.parentObjectId), [root.id, leaf.id]);
 });
