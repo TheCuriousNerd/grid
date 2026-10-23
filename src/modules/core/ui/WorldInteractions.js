@@ -1,3 +1,5 @@
+import { isActiveAvatar, isOwnAvatar } from '../presence/AvatarEditing.js';
+import { buildAvatarProperties } from './AvatarProperties.js';
 import * as THREE from 'three';
 import { assertBonePoseEditAllowed, boneModelObjectId, drivesModelBone } from '../assets/ModelBonePose.js';
 import { createRigPinControls } from './RigPinControls.js';
@@ -1105,7 +1107,8 @@ export class WorldInteractions {
                 const mode = direction === 'undo' ? undo : redo;
                 if (mode === 'spawn') return this._canLocally('entity:spawn') && ids.every(id => !modules.get('core.entities')?.api?.get?.(id));
                 return ids.every(id => {
-                    const entity = this._getActiveEntity(id);
+                    const candidate = modules.get('core.entities')?.api?.get?.(id);
+                    const entity = this._getActiveEntity(id) || (mode === 'modify' && isOwnAvatar(this.grid, candidate) ? candidate : null);
                     return !!entity && this._canLocally(`entity:${mode}`, entity.data?.owner, entity.data?.mutationAccess);
                 });
             } };
@@ -1283,7 +1286,7 @@ export class WorldInteractions {
     }
 
     _activeEntitySummary(entity) {
-        if (!entity || !this._activeEntityIds().has(entity.id)) return null;
+        if (!entity || (!this._activeEntityIds().has(entity.id) && !isActiveAvatar(entity))) return null;
         const interaction = this._getInteraction(entity.id);
         const interactionLabel = typeof interaction === 'string'
             ? interaction
@@ -1333,8 +1336,8 @@ export class WorldInteractions {
             visible: entity.mesh?.visible !== false && entity.data?.visible !== false,
             movementLocked: entity.data?.movementLocked === true,
             owner,
-            canModify: this._canLocally('entity:modify', owner, targetAccess),
-            canDelete: this._canLocally('entity:delete', owner, targetAccess),
+            canModify: (entity.type !== 'core:avatar' || isOwnAvatar(this.grid, entity)) && this._canLocally('entity:modify', owner, targetAccess),
+            canDelete: entity.type !== 'core:avatar' && this._canLocally('entity:delete', owner, targetAccess),
             canInteract: !!interaction,
             interaction: interaction ? {
                 label: String(interactionLabel || 'Interact').slice(0, 512),
@@ -1352,7 +1355,7 @@ export class WorldInteractions {
             ? Math.max(1, Math.min(500, requestedLimit))
             : 100;
         const active = Array.from(entitiesApi?.getAll?.() || [])
-            .filter((entity) => entity?.id && activeIds.has(entity.id))
+            .filter((entity) => entity?.id && (activeIds.has(entity.id) || isActiveAvatar(entity)))
             .sort((left, right) => String(left.id).localeCompare(String(right.id)));
         // Search only fields already exposed by _activeEntitySummary. Never
         // search arbitrary data: even a match count could reveal private data.
@@ -1421,6 +1424,8 @@ export class WorldInteractions {
 
     transformEntity(entityId, patch, historyLabel = 'transform') {
         if (this.history.busy) return null;
+        const avatar = this.grid.modules.get('core.entities')?.api?.get?.(entityId);
+        if (avatar?.type === 'core:avatar') return this._transformAvatarPosition(avatar, patch, historyLabel);
         const entity = this._getActiveEntity(entityId);
         if (!entity || !this._canLocally(
             'entity:modify', entity.data?.owner, entity.data?.mutationAccess
@@ -1441,6 +1446,37 @@ export class WorldInteractions {
             before,
             after
         );
+        return this._activeEntitySummary(entity);
+    }
+
+    _transformAvatarPosition(entity, patch, label) {
+        const normalized = this._normalizeTransformPatch(patch);
+        const allowed = () => isOwnAvatar(this.grid, entity)
+            && this.grid.modules.get('core.entities')?.api?.get?.(entity.id) === entity
+            && this._canLocally('entity:modify', entity.data.owner, entity.data.mutationAccess)
+            && allowSpaceTeleport(this.grid, 'general');
+        if (!normalized?.position || Object.keys(normalized).length !== 1 || !allowed()
+            || this.grid.modules.get('core.scene')?.renderer?.xr?.isPresenting) return null;
+        const scene = this.grid.modules.get('core.scene')?.api;
+        const before = scene?.getPlayerPose?.()?.position;
+        if (!before) return null;
+        const next = { ...before, ...normalized.position };
+        if (Object.values(next).some(value => Math.abs(value) > 1e6)) return null;
+        const apply = position => {
+            const current = this.grid.modules.get('core.entities')?.api?.get?.(entity.id);
+            if (!isOwnAvatar(this.grid, current) || !this._canLocally('entity:modify', current.data.owner, current.data.mutationAccess)
+                || !allowSpaceTeleport(this.grid, 'general')) return false;
+            const api = this.grid.modules.get('core.scene')?.api;
+            if (!api?.setPlayerPosition?.(position)) return false;
+            current.setPresence?.(api.getPlayerPose(), { immediate: true });
+            this.grid.modules.emit('avatar:pose-updated', { entityId: current.id });
+            return true;
+        };
+        if (!apply(next)) return null;
+        const after = this.grid.modules.get('core.scene').api.getPlayerPose().position;
+        if (JSON.stringify(before) !== JSON.stringify(after)) this._pushWorldUndo({
+            label: this._worldActionLabel(label, 'move user'), undo: () => apply(before), redo: () => apply(after)
+        }, { entityIds: [entity.id] });
         return this._activeEntitySummary(entity);
     }
 
@@ -5314,19 +5350,24 @@ export class WorldInteractions {
             const movementLockLabel = document.createElement('span');
             movementLockLabel.textContent = 'Lock movement';
             movementLockControl.append(movementLockBox, movementLockLabel);
-            tools.append(visibilityButton, movementLockControl);
+            if (entity.type !== 'core:avatar') tools.append(visibilityButton, movementLockControl);
 
             const tabBar = document.createElement('div');
             tabBar.style.cssText = 'display:flex;gap:2px;margin-bottom:10px;border-bottom:1px solid #444;';
             const pane = document.createElement('div');
             content.append(tools, tabBar, pane);
-            const panes = entity.isUnavailableType
+            const avatar = entity.type === 'core:avatar';
+            const panes = avatar ? {
+                Properties: () => buildAvatarProperties(this, entity, 'Properties'),
+                Avatar: () => buildAvatarProperties(this, entity, 'Avatar'),
+                Profile: () => buildAvatarProperties(this, entity, 'Profile')
+            } : entity.isUnavailableType
                 ? { Info: () => this._buildInfoPane(entity) }
                 : { Properties: () => this._buildPropertiesPane(entity) };
-            if (!entity.data?.transient) {
+            if (!avatar && !entity.data?.transient) {
                 panes.Access = () => this._buildObjectAccessPane(entity);
             }
-            if (!entity.isUnavailableType) {
+            if (!avatar && !entity.isUnavailableType) {
                 panes.Components = () => this._buildComponentsPane(entity, componentViewState);
                 panes.Info = () => this._buildInfoPane(entity);
                 if (entity.type === 'core:file') {

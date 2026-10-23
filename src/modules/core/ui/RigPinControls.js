@@ -1,3 +1,4 @@
+import { isActiveAvatar } from '../presence/AvatarEditing.js';
 import { assertBonePoseEditAllowed, boneModelObjectId } from '../assets/ModelBonePose.js';
 import {
     attachmentPropertiesForWorldMatrix,
@@ -16,7 +17,7 @@ export function getRigPinStates(grid, modelId) {
     const entities = grid.modules.get('core.entities')?.api;
     const active = grid.modules.get('core.spaces')?.api?.getActiveEntityIds?.();
     const states = LIMBS.map(([key, label, shortLabel]) => ({ key, label, shortLabel, id: null, pinned: false }));
-    if (!modelId || !active?.has(modelId)) return states;
+    if (!modelId || (!active?.has(modelId) && !isActiveAvatar(entities?.get?.(modelId)))) return states;
     const byBone = new Map(states.map(state => [`humanoid:${state.key}`, state]));
     for (const id of active) {
         const object = entities?.get?.(id), component = getParentAttachmentComponent(object);

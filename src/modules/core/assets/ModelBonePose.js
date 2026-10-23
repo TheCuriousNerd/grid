@@ -1,3 +1,4 @@
+import { isActiveAvatar, isOwnAvatar } from '../presence/AvatarEditing.js';
 import * as THREE from 'three';
 import {
     BONE_POSE_BASE, BONE_IK_FRAME, BONE_POSE_DEFERRED, getModelAttachmentTarget,
@@ -38,7 +39,8 @@ export function assertBonePoseEditAllowed({ grid, component }) {
     const source = grid.modules.get('core.entities')?.api?.get?.(boneModelObjectId(properties));
     const spaces = grid.modules.get('core.spaces')?.api;
     const permission = grid.modules.get('core.permissions')?.api;
-    if (!source || !spaces?.getActiveEntityIds?.()?.has(source.id)
+    if (source?.type === 'core:avatar' && !isOwnAvatar(grid, source)) throw new Error('Only the avatar owner can edit its pose');
+    if (!source || (!spaces?.getActiveEntityIds?.()?.has(source.id) && !isActiveAvatar(source))
         || (permission?.can && !permission.can('entity:modify', {
             layerId: spaces.getActiveLayer?.(), targetOwnerId: source.data?.owner,
             targetAccess: source.data?.mutationAccess
@@ -148,7 +150,7 @@ export class ModelBonePoseManager {
             const component = context.getComponent();
             if (context.signal?.aborted || component?.enabled === false || !drivesModelBone(component?.properties)) continue;
             const source = this.grid.modules.get('core.entities')?.api?.get?.(boneModelObjectId(component.properties));
-            if (!visible?.has(context.object.id) || !visible.has(source?.id)) continue;
+            if (!visible?.has(context.object.id) || (!visible.has(source?.id) && !isActiveAvatar(source))) continue;
             const model = modelAttachmentSourceToken(source)?.model;
             if (model) { model[BONE_POSE_DEFERRED] = this.generation; this.managed.set(model, source); }
         }
@@ -173,10 +175,11 @@ export class ModelBonePoseManager {
             const properties = component.properties, source = entities?.get?.(boneModelObjectId(properties));
             const target = getModelAttachmentTarget(source, properties.parentBone);
             try {
-                if (!visible?.has(object.id) || !visible.has(source?.id)
-                    || (spaces?.getEntityLayerId && spaces.getEntityLayerId(object.id) !== spaces.getEntityLayerId(source.id))) continue;
+                if (!visible?.has(object.id) || (!visible.has(source?.id) && !isActiveAvatar(source))
+                    || (spaces?.getEntityLayerId && spaces.getEntityLayerId(object.id) !== (isActiveAvatar(source) ? spaces.getActiveLayer?.() : spaces.getEntityLayerId(source.id)))) continue;
                 if (!target) throw new Error('Waiting for the rig bone');
                 const author = object.data?.owner, sourceOwner = source.data?.owner;
+                if (isActiveAvatar(source) && author !== source.data.publicKey) throw new Error('Only the avatar owner can drive its bones');
                 if (author && sourceOwner && author !== sourceOwner) {
                     const allowed = this.grid.modules.get('core.permissions')?.api?.canUser?.(author, 'entity:modify', {
                         layerId: spaces.getEntityLayerId?.(source.id) ?? record.context.host?.layerId,
@@ -232,7 +235,7 @@ export class ModelBonePoseManager {
                 const poleObject = entities?.get?.(properties.ikPoleObjectId);
                 let pole;
                 if (poleObject && visible.has(poleObject.id)
-                    && (!spaces.getEntityLayerId || spaces.getEntityLayerId(poleObject.id) === spaces.getEntityLayerId(source.id))) {
+                    && (!spaces.getEntityLayerId || spaces.getEntityLayerId(poleObject.id) === (isActiveAvatar(source) ? spaces.getActiveLayer?.() : spaces.getEntityLayerId(source.id)))) {
                     poleObject.mesh.updateWorldMatrix(true, false); pole = poleObject.mesh.getWorldPosition(new THREE.Vector3());
                 } else {
                     const direction = new THREE.Vector3(finite(properties.ikPoleX), finite(properties.ikPoleY), finite(properties.ikPoleZ, 1));

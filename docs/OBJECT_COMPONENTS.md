@@ -1348,7 +1348,8 @@ Posing requires permission to modify both the control and its model. It runs
 after animation, before VRM constraints/springs and before attachment followers;
 VRM runtime time advances once per frame. Disabling or removing controls restores
 the animation pose. Controls bind to placed models, including skinned islands
-kept together by Unpack; they do not edit the local player's presence avatar.
+kept together by Unpack. A placed-model source stays independent of presence;
+a user avatar can explicitly expose its own rig through its Avatar properties tab.
 This implements FK and two-joint IK, not a full DCC constraint stack, automatic
 ragdolls, or animation baking. Bone controls require TRS transforms; a world edit
 that would require shear is rejected so its helper cannot disagree with the rig.

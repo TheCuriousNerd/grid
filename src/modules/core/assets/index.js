@@ -1,3 +1,4 @@
+import { isActiveAvatar } from '../presence/AvatarEditing.js';
 import { createModelBoneAnchors } from './ModelBoneAnchors.js';
 import { listModelAttachmentTargets } from './ModelAttachmentTargets.js';
 import { ModelBonePoseManager } from './ModelBonePose.js';
@@ -189,7 +190,7 @@ export default {
         registerBonePoseControl(owner, context) { return this.bonePoses?.register(owner, context) || (() => false); },
         listModelBones(objectId) {
             const activeIds = this.grid.modules.get('core.spaces')?.api?.getActiveEntityIds?.();
-            return activeIds?.has(objectId)
+            return activeIds?.has(objectId) || isActiveAvatar(this.grid.modules.get('core.entities')?.api?.get?.(objectId))
                 ? listModelAttachmentTargets(this.grid.modules.get('core.entities')?.api?.get?.(objectId)) : [];
         },
 

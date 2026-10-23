@@ -1,3 +1,4 @@
+import { attachmentTargetInScope, isActiveAvatar } from '../../presence/AvatarEditing.js';
 import * as THREE from 'three';
 import { getBoneControlDisplay } from '../../assets/ModelBoneDisplay.js';
 import { assertBonePoseEditAllowed, boneModelObjectId, boneControlFrameOptions, drivesModelBone, BONE_POSE_IDENTITY } from '../../assets/ModelBonePose.js';
@@ -284,7 +285,7 @@ export function resolveAttachmentWorldMatrix(object, entitiesApi, options = {}, 
         }
         const parentId = String(component.properties?.parentObjectId || '').trim();
         if (!parentId) return { matrix: fallback, error: 'Choose a parent object ID' };
-        if (options.activeIds instanceof Set && !options.activeIds.has(parentId)) {
+        if (entitiesApi?.get?.(parentId) && !attachmentTargetInScope(entitiesApi.get(parentId), options.activeIds, options)) {
             return { matrix: fallback, error: `Parent '${parentId}' is not in the active layer` };
         }
         const parent = entitiesApi?.get?.(parentId);
@@ -294,7 +295,7 @@ export function resolveAttachmentWorldMatrix(object, entitiesApi, options = {}, 
         const bone = String(component.properties?.parentBone || '').trim();
         if (bone) {
             const modelId = boneModelObjectId(component.properties);
-            if (options.activeIds instanceof Set && !options.activeIds.has(modelId)) return { matrix: fallback, error: 'Rig model is outside this layer' };
+            if (!attachmentTargetInScope(entitiesApi?.get?.(modelId), options.activeIds, options)) return { matrix: fallback, error: 'Rig model is outside this layer' };
             const model = entitiesApi?.get?.(modelId);
             const target = modelAttachmentTargetMatrix(model, bone, new THREE.Matrix4(), boneControlFrameOptions(component.properties));
             if (target.error) return { matrix: fallback, error: target.error, waiting: target.waiting };
@@ -330,7 +331,7 @@ export function attachmentPropertiesForWorldMatrix(
 
     const parentId = String(component.properties?.parentObjectId || '').trim();
     if (!parentId) return { properties: null, error: 'Choose a parent object ID' };
-    if (options.activeIds instanceof Set && !options.activeIds.has(parentId)) {
+    if (entitiesApi?.get?.(parentId) && !attachmentTargetInScope(entitiesApi.get(parentId), options.activeIds, options)) {
         return { properties: null, error: `Parent '${parentId}' is not in the active layer` };
     }
     const parent = entitiesApi?.get?.(parentId);
@@ -338,7 +339,7 @@ export function attachmentPropertiesForWorldMatrix(
 
     const bone = String(component.properties?.parentBone || '').trim();
     const modelId = boneModelObjectId(component.properties);
-    if (bone && options.activeIds instanceof Set && !options.activeIds.has(modelId)) return { properties: null, error: 'Rig model is outside this layer' };
+    if (bone && !attachmentTargetInScope(entitiesApi?.get?.(modelId), options.activeIds, options)) return { properties: null, error: 'Rig model is outside this layer' };
     const frameParent = bone ? entitiesApi?.get?.(modelId) : parent;
     const parentResult = resolveAttachmentWorldMatrix(frameParent, entitiesApi, options);
     if (parentResult.error) return { properties: null, error: parentResult.error };
@@ -567,8 +568,8 @@ export class ParentAttachmentComponentRuntime {
     getEditorState() {
         const id = boneModelObjectId(this.context.getComponent()?.properties);
         const spaces = this.context.grid.modules.get('core.spaces')?.api;
-        if (!spaces?.getActiveEntityIds?.()?.has(id)) return { bones: [] };
         const parent = this.context.grid.modules.get('core.entities')?.api?.get?.(id);
+        if (!spaces?.getActiveEntityIds?.()?.has(id) && !isActiveAvatar(parent)) return { bones: [] };
         return { bones: listModelAttachmentTargets(parent) };
     }
 
@@ -596,7 +597,7 @@ export class ParentAttachmentComponentRuntime {
         const result = resolveAttachmentWorldMatrix(
             this.object,
             entitiesApi,
-            { activeIds, presentation: true, worldMatrixCache }
+            { activeIds, presentation: true, worldMatrixCache, allowAvatars: !Number.isSafeInteger(Number(this.context.host?.layerId)) || Number(this.context.host.layerId) === this.context.grid.modules.get('core.spaces')?.api?.getActiveLayer?.() }
         );
         if (result.error) {
             restoreObjectMeshTransform(this.object);
@@ -656,7 +657,7 @@ export function createParentAttachmentComponentDefinition() {
                 type: 'string',
                 editor: 'objectRef',
                 label: 'Parent object',
-                description: 'The parent must exist in the same active layer.'
+                description: 'Choose an object in this layer or a user currently in this space.'
             },
             boneModelObjectId: { type: 'string', editor: 'objectRef', label: 'Rig model',
                 description: 'Optional model source for a nested control hierarchy. Blank uses Parent object.' },

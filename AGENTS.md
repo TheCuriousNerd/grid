@@ -801,7 +801,14 @@ this private symbol as an authorable component option. The `rig-pose` phase
 runs after animation/late transforms and before pre-render attachment followers.
 Restore the prior bone base before the next animation update; keep controls
 owner-scoped and resolve model/module replacements live. Placed model FK/IK
-controls must not mutate the presence avatar or serialize animated bone matrices.
+controls must stay bound to their registered model source. Presence avatars may
+explicitly register their own lease as a separate source; only the avatar
+owner's controls may drive it. Do not serialize animated bone matrices. User
+Properties position edits move the local player root, preserve the camera
+offset, retain ordinary edit/teleport checks, and never move a remote user.
+Avatar attachment IDs use `avatar-${publicKey}` on every viewer; keep the local
+root alive while first-person presentation hides it. Identity disc builder
+parts remain one attachment target.
 
 Environment, interaction, physics, and navigation components stay active-only.
 The public physics and navigation services likewise require stable caller-owned
