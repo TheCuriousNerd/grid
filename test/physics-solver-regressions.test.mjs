@@ -1,5 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import * as THREE from 'three';
+import { PHYSICS_SCENARIOS, scenarioBodyConfiguration, scenarioJointConfiguration }
+    from '../src/modules/core/physics/PhysicsScenarios.js';
 
 import { PhysicsWorld } from '../src/modules/core/physics/PhysicsWorld.js';
 
@@ -163,4 +166,40 @@ test('resting islands skip solver work while collision events and wake-up remain
     assert.equal(ended.length, 1, 'separating a resting contact emits one transition');
     assert.equal(ended[0].type, 'end');
     assert.ok(ended[0].bodyA === 'b' || ended[0].bodyB === 'b');
+});
+
+
+test('a hanging ball-joint chain does not turn floating-point position error into spin', () => {
+    const scenario = PHYSICS_SCENARIOS.find((entry) => entry.id === 'chain');
+    const world = new PhysicsWorld();
+    // Rotate the lab's horizontal release pose into a hanging rest pose. This
+    // retains alternating link orientations and their tiny roundoff errors.
+    const rotation = new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0, 0, 1), -Math.PI / 2);
+    for (const spec of scenario.bodies) {
+        const configuration = scenarioBodyConfiguration(spec);
+        const position = new THREE.Vector3(
+            configuration.position.x, configuration.position.y - 5.2, configuration.position.z
+        ).applyQuaternion(rotation);
+        configuration.position = { x: position.x, y: position.y + 5.2, z: position.z };
+        configuration.rotation = new THREE.Quaternion(
+            configuration.rotation.x, configuration.rotation.y, configuration.rotation.z, configuration.rotation.w
+        ).premultiply(rotation);
+        world.createBody('chain', configuration);
+    }
+    for (const spec of scenario.joints) world.createJoint('chain', scenarioJointConfiguration(spec));
+    let peakLateSpin = 0;
+    let peakLateSpeed = 0;
+    for (let tick = 0; tick < 1800; tick++) {
+        world.fixedStep();
+        if (tick < 300) continue;
+        for (const body of world.bodies.values()) {
+            if (body.type !== 'dynamic') continue;
+            peakLateSpin = Math.max(peakLateSpin, body.angularVelocity.length());
+            peakLateSpeed = Math.max(peakLateSpeed, body.velocity.length());
+        }
+    }
+    assert.ok(peakLateSpin < 0.05, `a resting chain developed ${peakLateSpin} rad/s of spin`);
+    assert.ok(peakLateSpeed < 0.02, `a resting chain developed ${peakLateSpeed} m/s of motion`);
+    assert.ok([...world.bodies.values()].filter((body) => body.type === 'dynamic')
+        .every((body) => body.sleeping), 'the undriven hanging chain settles to sleep');
 });

@@ -355,6 +355,12 @@ const scratch = {
 
 // Joint solving has its own scratch so it never aliases the contact or
 // inertia scratch above (generalizedInverseMass and impulses use d/e).
+const JOINT_POINT_AXES = [
+    new THREE.Vector3(1, 0, 0),
+    new THREE.Vector3(0, 1, 0),
+    new THREE.Vector3(0, 0, 1)
+];
+
 const jointScratch = {
     pointA: new THREE.Vector3(),
     pointB: new THREE.Vector3(),
@@ -995,6 +1001,20 @@ export class PhysicsWorld {
         return true;
     }
 
+    // Direct manipulation pins only the live simulation pose. The authored
+    // body type/configuration stays intact, and release resumes from rest.
+    setBodyEditing(id, editing) {
+        const body = this.bodies.get(String(id));
+        if (!body || body.type !== 'dynamic') return false;
+        const next = editing === true;
+        if ((body.editing === true) === next) return true;
+        body.editing = next;
+        body.velocity.set(0, 0, 0);
+        body.angularVelocity.set(0, 0, 0);
+        this.wakeBody(id);
+        return true;
+    }
+
     setKinematicTarget(id, target = {}) {
         const body = this.bodies.get(String(id));
         if (!body || body.type !== 'kinematic') return false;
@@ -1128,6 +1148,21 @@ export class PhysicsWorld {
     // one substep so compliant joints keep their stiffness as iterations grow.
     _solvePointConstraint(a, b, localA, localB, mode, target, compliance, h, slot = null) {
         const J = jointScratch;
+        if (mode === 'point' && compliance === 0) {
+            // A ball joint constrains three coordinates. Projecting only along
+            // its tiny residual's direction lets numerical noise choose a new
+            // rotation axis each pass, injecting spin into a hanging chain.
+            // Fixed world axes remain well-defined even at coincident anchors.
+            let correction = 0;
+            for (let axis = 0; axis < 3; axis++) {
+                const pointA = worldPoint(a, localA, J.pointA);
+                const pointB = worldPoint(b, localB, J.pointB);
+                const violation = pointB.getComponent(axis) - pointA.getComponent(axis);
+                correction += this._solveLinearAlong(
+                    a, b, localA, localB, JOINT_POINT_AXES[axis], violation, 0, h);
+            }
+            return correction;
+        }
         const pointA = worldPoint(a, localA, J.pointA);
         const pointB = worldPoint(b, localB, J.pointB);
         const normal = J.normal.subVectors(pointB, pointA);
@@ -1392,7 +1427,7 @@ export class PhysicsWorld {
                 && (quiet || this.tick - body.heldSince >= this.maxCreationHoldSteps)) {
                 body.heldSince = null;
             }
-            body.solverDynamic = body.enabled && body.type === 'dynamic' && !body.sleeping
+            body.solverDynamic = body.enabled && body.type === 'dynamic' && !body.sleeping && !body.editing
                 && body.heldSince == null;
             body.inverseMass = body.solverDynamic ? 1 / body.mass : 0;
             updateWorldInverseInertia(body);

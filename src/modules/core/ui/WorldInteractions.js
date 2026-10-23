@@ -1754,10 +1754,11 @@ export class WorldInteractions {
         const before = this._snapshotTransforms(targets);
         const entities = this.grid.modules.get('core.entities');
         for (const snapshot of before) {
-            if (!snapshot.attachment) continue;
             const entity = entities?.api?.get?.(snapshot.id)
                 || targets.find((candidate) => candidate.id === snapshot.id);
             if (!entity) continue;
+            entity._userTransformEdit = true;
+            if (!snapshot.attachment) continue;
             if (!entity._parentAttachmentTransformEdit) {
                 entity._parentAttachmentTransformEdit = {
                     authored: JSON.parse(JSON.stringify(snapshot.authored))
@@ -1787,6 +1788,7 @@ export class WorldInteractions {
     }
 
     _releaseTransformEdit(entity) {
+        if (entity) delete entity._userTransformEdit;
         const state = entity?._parentAttachmentTransformEdit;
         if (!state) return;
         this._applyPlainTransform(entity, state.authored);
@@ -1880,8 +1882,8 @@ export class WorldInteractions {
         for (const { before: snapshot, entity } of live) {
             if (snapshot.attachment) {
                 components?.reconcileObject?.(entity.id);
-                if (!keepSuspended) this._releaseTransformEdit(entity);
             }
+            if (!keepSuspended) this._releaseTransformEdit(entity);
         }
         this._syncPropertiesTransformFields(live.map(({ entity }) => entity.id));
         if (commit) {
@@ -1905,6 +1907,7 @@ export class WorldInteractions {
             } else {
                 this._applyPlainTransform(entity, snap);
             }
+            delete entity._userTransformEdit;
             delete entity._parentAttachmentTransformEdit;
             delete entity._suspendParentAttachment;
             this._syncPreviewMesh(entity, snap);

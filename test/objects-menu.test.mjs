@@ -10063,3 +10063,28 @@ for (const fails of [false, true]) test(`interaction tool holds history lease un
     assert.equal(h.ui.history.mutating, false);
     assert.equal(h.live.get('a').data.opacity, fails ? 1 : .4);
 });
+
+
+test('user transform edit state is released on finish, cancel, and tool teardown', (t) => {
+    const object = makePropertyEditObject('physics-drag-lifetime');
+    const harness = createHarness(t, { entities: [object], activeIds: [object.id] });
+    harness.modulesById.get('core.entities').api.get = (id) => id === object.id ? object : null;
+    const interactions = new WorldInteractions(harness.grid, harness.windowManager);
+    const original = object.position.clone();
+    const before = interactions._beginTransformEdit([object]);
+    assert.equal(object._userTransformEdit, true);
+    object.position.x += 2;
+    interactions._cancelTransformEdit(before);
+    assert.equal(object._userTransformEdit, undefined);
+    assert.ok(object.position.equals(original), 'cancel restores the starting pose');
+
+    const next = interactions._beginTransformEdit([object]);
+    object.position.x += 3;
+    interactions._finishTransformEdit(next, { commit: false });
+    assert.equal(object._userTransformEdit, undefined);
+    assert.equal(object.position.x, original.x + 3, 'finish preserves the edited pose');
+
+    interactions._beginTransformEdit([object]);
+    interactions._releaseTransformEdit(object);
+    assert.equal(object._userTransformEdit, undefined, 'detaching a tool unpins a plain entity too');
+});
