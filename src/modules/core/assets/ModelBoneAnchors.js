@@ -1,4 +1,4 @@
-import { directBoneProps } from './ModelBoneRemoval.js';
+import { boneHelperProps } from './ModelBoneRemoval.js';
 import { isActiveAvatar, isOwnAvatar } from '../presence/AvatarEditing.js';
 import * as THREE from 'three';
 import { createStableId } from '../components/ComponentRegistry.js';
@@ -78,7 +78,7 @@ export async function createModelBoneAnchors(grid, objectId, options = {}) {
             ]
         } };
     });
-    if (!records.length && !directBoneProps(entities, activeIds, objectId).length) {
+    if (!records.length && !boneHelperProps(entities, activeIds, objectId, { pose }).length) {
         return { objectCount: 0, existingCount: targets.length };
     }
     const ui = grid.modules.get('core.ui')?.api;

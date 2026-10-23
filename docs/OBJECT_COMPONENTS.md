@@ -1274,14 +1274,18 @@ bone transforms twice. The default/manual Objects view preserves imported
 sibling order; explicit manual ordering and other sort modes remain available.
 
 Creating or recreating bone anchors or joint controls places direct bone-following
-props under the matching helpers in Objects. Their exact transforms and
-component IDs are preserved, including offsets from a previously removed helper;
-their children keep following them. Existing helpers are reused, so repeating Create can
-restore parenting without adding duplicate helpers. Creation and prop parenting
-share one Undo step. Props with an explicit non-root parent and pose/IK controls
-are left in their existing hierarchy. Disabled prop bindings remain disabled.
-Props restored under joint controls keep their bone binding, so they follow the final posed bone even when a blended FK
-control or unreachable IK target has a different gizmo position or rotation.
+props under the matching helpers in Objects. Choosing **Create bone anchors**
+also moves props from joint controls to their matching anchors; **Create joint
+controls** moves them back to matching controls. Both helper sets stay available,
+and existing helpers are reused. This works when some destination helpers are
+missing, and repeating the same Create adds no duplicates or history.
+
+Switching preserves exact position, rotation, scale, component IDs, and prop
+subtrees. Creation and prop parenting share one Undo step. Disabled prop
+bindings remain disabled. Props under other authored parents and pose/IK drivers
+keep their hierarchy. Props restored under joint controls keep their bone
+binding, so they follow the final posed bone even when a blended FK control or
+unreachable IK target has a different gizmo position or rotation.
 
 The Model component's **Bones** dropdown offers **As authored**, **Show all**
 and **Hide all**. Show all draws the loaded skeleton and reveals created FK/IK

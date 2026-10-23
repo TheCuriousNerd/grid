@@ -3590,7 +3590,11 @@ export class WorldInteractions {
             }
             const snapshots = spawned.map(entity => this._serializeEntity(entity)), ids = snapshots.map(snapshot => snapshot.id);
             const created = new Set(ids), changedIds = new Set(changes.map(change => change.entityId));
-            const existing = helperIds.filter(id => !created.has(id)).map(id => ({ id,
+            // Undo also depends on the helpers props came from when switching
+            // sets. Do not restore an attachment onto a changed/deleted helper.
+            const dependencies = new Set([...helperIds, ...changes.map(change => change.before.properties.parentObjectId)]);
+            dependencies.delete(modelId);
+            const existing = [...dependencies].filter(id => !created.has(id)).map(id => ({ id,
                 attachment: JSON.stringify(entities.get(id).data.components.find(c => c.type === 'parent-attachment')) }));
             const assertExisting = () => {
                 assertWorld();

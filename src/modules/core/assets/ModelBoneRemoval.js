@@ -57,21 +57,52 @@ export function planBoneHelperRemoval(entities, activeIds, helperIds) {
 }
 
 
-// Direct bone followers belong under a recreated helper. Keep authored prop
-// subtrees, pose controls, and the helper objects themselves in their places.
-export function directBoneProps(entities, activeIds, modelId) {
-    const result = [];
+// Generated helpers are never props, including conservative legacy empties.
+// A copied marker's model ID may be stale; the live binding owns the source.
+function isBoneHelper(object) {
+    const records = object.data?.components || [], origin = object.data?.boneAnchorOrigin;
+    return ['anchor', 'control'].includes(origin?.kind)
+        || (object.type === 'core:group' && records.some(c => c.type === 'empty-helper')
+            && records.some(c => c.type === 'parent-attachment' && c.properties?.parentBone)
+            && records.every(c => ['parent-attachment', 'empty-helper'].includes(c.type)));
+}
+
+// Move only direct bone followers and immediate props on the opposite helper
+// set. Authored prop subtrees and unrelated rig bindings keep their hierarchy.
+export function boneHelperProps(entities, activeIds, modelId, { pose = false } = {}) {
+    const result = [], sourceHelpers = new Map();
+    const sourceBinding = id => {
+        if (!sourceHelpers.has(id)) {
+            const helper = entities.get(id);
+            const binding = helper?.type === 'core:group' && activeIds.has(id) && isBoneHelper(helper)
+                ? attachments(helper).find(c => c.properties?.parentBone) : null;
+            const origin = helper?.data?.boneAnchorOrigin;
+            const kind = ['anchor', 'control'].includes(origin?.kind) ? origin.kind
+                : !origin ? (drivesModelBone(binding?.properties) ? 'control' : 'anchor') : null;
+            sourceHelpers.set(id, binding && kind && boneModelObjectId(binding.properties) === modelId
+                && kind !== (pose ? 'control' : 'anchor') ? binding : null);
+        }
+        return sourceHelpers.get(id);
+    };
     for (const object of entities.getAll()) {
-        if (!activeIds.has(object.id)) continue;
-        const records = object.data?.components || [], origin = object.data?.boneAnchorOrigin;
-        if (['anchor', 'control'].includes(origin?.kind)
-            || (object.type === 'core:group' && records.some(c => c.type === 'empty-helper')
-                && records.every(c => ['parent-attachment', 'empty-helper'].includes(c.type)))) continue;
+        if (!activeIds.has(object.id) || isBoneHelper(object)) continue;
         for (const record of attachments(object)) {
             const properties = record.properties || {};
-            if (properties.parentObjectId === modelId && properties.parentBone
-                && boneModelObjectId(properties) === modelId && !drivesModelBone(properties)) {
-                result.push({ object, record });
+            if (drivesModelBone(properties)) continue;
+            let bone;
+            if (properties.parentObjectId === modelId) {
+                if (properties.parentBone && boneModelObjectId(properties) === modelId) bone = properties.parentBone;
+            } else {
+                const binding = sourceBinding(properties.parentObjectId);
+                if (!binding) continue;
+                // A prop can retain an explicit bone binding while its parent
+                // is only an outliner link. Match that bone, not the parent's.
+                if (properties.parentBone) {
+                    if (boneModelObjectId(properties) === modelId) bone = properties.parentBone;
+                } else bone = binding.properties.parentBone;
+            }
+            if (bone) {
+                result.push({ object, record, bone });
                 if (result.length > 2048) throw new Error('Too many attached objects to reparent together');
             }
         }
@@ -96,8 +127,8 @@ export function planBoneHelperAdoption(entities, activeIds, modelId, helperIds, 
         if (pose || binding.enabled !== false) helpers.set(binding.properties.parentBone, helper);
     }
     const changes = [];
-    for (const { object, record } of directBoneProps(entities, activeIds, modelId)) {
-        const helper = helpers.get(record.properties.parentBone);
+    for (const { object, record, bone } of boneHelperProps(entities, activeIds, modelId, { pose })) {
+        const helper = helpers.get(bone);
         if (!helper) continue;
         const seen = new Set();
         for (let parent = helper; parent; parent = entities.get(attachments(parent)
@@ -108,27 +139,35 @@ export function planBoneHelperAdoption(entities, activeIds, modelId, helperIds, 
         const virtual = { ...object, data: { components: [{ ...record, enabled: true }] } };
         const world = resolveAttachmentWorldMatrix(virtual, entities, { activeIds });
         if (world.error) throw new Error(world.error);
-        if (pose) {
+        let next;
+        if (pose && record.properties.parentBone) {
             // A control can display an animation-base frame, blended FK offset,
-            // or unreachable IK target. Props must follow the final posed bone,
-            // not that editor frame. Only change the outliner parent and make
-            // the existing rig source explicit; retain every bone-local value.
-            changes.push({ entityId: object.id, componentId: record.id,
-                before: clone(record), after: { ...clone(record), properties: {
-                    ...clone(record.properties), parentObjectId: helper.id, boneModelObjectId: modelId
-                } } });
-            continue;
+            // or unreachable IK target. Props keep following the final bone.
+            next = { ...record.properties, parentObjectId: helper.id, boneModelObjectId: modelId };
+        } else {
+            let frame;
+            if (pose) {
+                const model = entities.get(modelId), target = modelAttachmentTargetMatrix(model, bone);
+                if (target.error) throw new Error(target.error);
+                const parent = resolveAttachmentWorldMatrix(model, entities, { activeIds });
+                if (parent.error) throw new Error(parent.error);
+                frame = parent.matrix.clone().multiply(target.matrix);
+            } else {
+                const parent = resolveAttachmentWorldMatrix(helper, entities, { activeIds });
+                if (parent.error) throw new Error(parent.error);
+                frame = parent.matrix;
+            }
+            if (Math.abs(frame.determinant()) < 1e-12) throw new Error('The matching helper transform has zero scale');
+            virtual.data.components[0] = { ...record, enabled: true, properties: {
+                ...record.properties, parentObjectId: helper.id, parentBone: pose ? bone : '',
+                boneModelObjectId: pose ? modelId : '', boneMode: 'follow'
+            } };
+            const derived = attachmentPropertiesForWorldMatrix(virtual, world.matrix, entities, { activeIds });
+            if (derived.error) throw new Error(derived.error);
+            next = derived.properties;
         }
-        const parent = resolveAttachmentWorldMatrix(helper, entities, { activeIds });
-        if (parent.error) throw new Error(parent.error);
-        if (Math.abs(parent.matrix.determinant()) < 1e-12) throw new Error('The anchor transform has zero scale');
-        virtual.data.components[0] = { ...record, enabled: true, properties: {
-            ...record.properties, parentObjectId: helper.id, parentBone: '', boneModelObjectId: '', boneMode: 'follow'
-        } };
-        const derived = attachmentPropertiesForWorldMatrix(virtual, world.matrix, entities, { activeIds });
-        if (derived.error) throw new Error(derived.error);
         changes.push({ entityId: object.id, componentId: record.id,
-            before: clone(record), after: { ...clone(record), properties: clone(derived.properties) } });
+            before: clone(record), after: { ...clone(record), properties: clone(next) } });
     }
     return changes;
 }
