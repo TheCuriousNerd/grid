@@ -140,3 +140,17 @@ test('immediate avatar facing belongs to the attachment root exactly once', () =
     assert.equal(avatar.rotation.y, Math.PI / 2); assert.equal(avatar.mesh.rotation.y, Math.PI / 2);
     assert.equal(avatar.discGroup.rotation.y, 0);
 });
+
+
+test('player XYZ edits teleport the Walk Mode controller before its next authoritative step', () => {
+    const controller = new THREE.Vector3(0, 0, 10);
+    const scene = { camera: new THREE.PerspectiveCamera(), cameraMode: 'third', walkMode: true,
+        thirdPersonPlayerPosition: controller.clone(), velocity: new THREE.Vector3(), walkColliders: new Map(),
+        _resetWalkTapGesture() {}, _getMovementPosition() { return this.thirdPersonPlayerPosition; },
+        _syncThirdPersonCamera() { this.camera.position.copy(this.thirdPersonPlayerPosition).add(new THREE.Vector3(0, 1, 4)); },
+        _teleportWalkPhysicsController(position) { controller.copy(position); } };
+    scene.api = { resetMovement: () => Scene.api.resetMovement.call(scene) };
+    Scene.api.setPlayerPosition.call(scene, { x: 7, y: 3, z: 2 });
+    scene.thirdPersonPlayerPosition.copy(controller);
+    assert.deepEqual(scene.thirdPersonPlayerPosition.toArray(), [7, 3, 2]);
+});
