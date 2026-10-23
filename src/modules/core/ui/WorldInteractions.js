@@ -62,7 +62,8 @@ import {
     ObjectMutationMode,
     normalizeObjectMutationAccess
 } from '../permissions/PermissionManager.js';
-import { getFirstPersonCameraHeight } from '../scene/index.js';
+import { getFirstPersonCameraHeight, intersectEntityPickupTarget } from '../scene/index.js';
+import { setLayerAwareRaycasterFromCamera } from '../scene/CameraDirector.js';
 import {
     MODEL_UP_AXES,
     applyModelOrientationToEntity,
@@ -4023,6 +4024,31 @@ export class WorldInteractions {
         jointProxy.updateMatrixWorld(true);
     }
 
+    _prioritizeJointControlPicking(controls) {
+        const world = this, pointerHover = controls.pointerHover;
+        const raycaster = new THREE.Raycaster();
+        // A visible control wins where it overlaps another control's gizmo.
+        // Clearing the hovered axis lets the normal world click/pick route
+        // select it, without beginning or committing a transform on the old one.
+        controls.pointerHover = function(pointer) {
+            pointerHover.call(this, pointer);
+            const session = world.freeTransform;
+            if (!pointer || this.dragging || !this.axis || !session?.selectionDriven
+                || session.controls !== this) return;
+            const scene = world.grid.modules.get('core.scene');
+            setLayerAwareRaycasterFromCamera(raycaster, pointer, this.camera);
+            const hit = intersectEntityPickupTarget(raycaster, scene?.scene,
+                hits => scene?._sortFlatlandIntersections?.(hits) || hits, { selection: false });
+            const target = world._getActiveEntity(hit?.object.userData.entityId);
+            if (!target || target.id === session.entity.id || !world._isJointTransformTarget(target)
+                || !world._canLocally('entity:modify', target.data?.owner, target.data?.mutationAccess)) return;
+            try { assertBonePoseEditAllowed({ grid: world.grid, component: getParentAttachmentComponent(target) }); }
+            catch { return; }
+            this.axis = null;
+        };
+        return () => { controls.pointerHover = pointerHover; };
+    }
+
     _beginJointTransform(entity) {
         this._endFreeTransform();
         assertBonePoseEditAllowed({ grid: this.grid, component: getParentAttachmentComponent(entity) });
@@ -4040,6 +4066,7 @@ export class WorldInteractions {
         const pose = getParentAttachmentComponent(entity)?.properties?.boneMode === 'pose';
         controls.setMode(pose ? 'rotate' : 'translate');
         controls.setSpace(pose ? 'local' : 'world');
+        const releaseControlPicking = this._prioritizeJointControlPicking(controls);
         const configure = () => this._configureFreeTransformControls(controls, { flatland });
         configure();
         controls.attach(jointProxy);
@@ -4047,7 +4074,7 @@ export class WorldInteractions {
         helper.traverse(node => { node.renderOrder = 1_000_000; });
         scene.scene.add(helper);
         const session = this.freeTransform = {
-            entity, controls, transformObject: jointProxy, jointProxy, selectionDriven: true, flatland,
+            entity, controls, transformObject: jointProxy, jointProxy, selectionDriven: true, flatland, releaseControlPicking,
             flatlandAdapter: null,
             hud: this._buildGizmoHud(controls, {
                 flatland, jointName: entity.data?.name || 'Joint', onModeChange: configure,
@@ -4488,7 +4515,8 @@ export class WorldInteractions {
             targets = [entity],
             groupProxy,
             jointProxy,
-            selectionDriven
+            selectionDriven,
+            releaseControlPicking
         } = this.freeTransform;
         this.freeTransform = null;
 
@@ -4509,6 +4537,7 @@ export class WorldInteractions {
         }
         hud?.destroy?.();
         hud?.el?.remove();
+        releaseControlPicking?.();
         controls.detach();
         controls.getHelper().removeFromParent();
         controls.dispose();

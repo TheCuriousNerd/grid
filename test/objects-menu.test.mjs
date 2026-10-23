@@ -9686,6 +9686,94 @@ test('clicking FK and IK joints opens in-scene controls without freezing or auth
     assert.equal(wi.history.undoStack.length, 0);
 });
 
+function overlappingRigControls(t, options) {
+    const h = jointTransformHarness(t, options);
+    const geometry = new THREE.BoxGeometry(0.12, 0.12, 0.12);
+    const material = new THREE.MeshBasicMaterial();
+    t.after(() => { geometry.dispose(); material.dispose(); });
+    const addPole = (id, x) => {
+        const mesh = new THREE.Group(); mesh.position.x = x;
+        const proxy = new THREE.Mesh(geometry, material);
+        proxy.userData = { entityId: id, emptyHelperPick: true };
+        mesh.add(proxy); h.scene.scene.add(mesh);
+        const object = { id, type: 'core:group', mesh, pickProxy: proxy,
+            position: mesh.position.clone(), rotation: mesh.rotation.clone(), scale: mesh.scale.clone(),
+            data: { name: id, components: [{ id: `${id}-helper`, type: 'empty-helper', enabled: true }] } };
+        h.state.entities.push(object); h.state.activeIds.add(id);
+        return object;
+    };
+    const elbow = addPole('elbow pole', 0), knee = addPole('knee pole', 0.45);
+    const camera = h.scene.camera;
+    camera.position.set(0, 0, 5); camera.lookAt(0, 0, 0); camera.updateMatrixWorld(true);
+    const pointer = x => {
+        const ndc = new THREE.Vector3(x, 0, 0).project(camera);
+        return { x: ndc.x, y: ndc.y, button: 0 };
+    };
+    h.grid.modules.emit('entity:clicked', { entityId: elbow.id });
+    const controls = h.wi.freeTransform.controls;
+    h.scene.scene.updateMatrixWorld(true);
+    return Object.assign(h, { elbow, knee, controls, pointer });
+}
+
+for (const flatland of [false, true]) {
+    test(`overlapping rig controls switch on click without starting the old gizmo (${flatland ? 'Flatland' : '3D'})`, t => {
+        const h = overlappingRigControls(t, { flatland });
+        const { controls, knee, pointer, wi } = h;
+        const before = JSON.stringify(h.state.entities.map(e => e.data));
+        controls.pointerHover(pointer(0.45));
+        assert.equal(controls.axis, null, 'the knee cube takes priority over the elbow X handle');
+        controls.pointerDown(pointer(0.45));
+        assert.equal(controls.dragging, false, 'a selection click never opens a transform preview');
+        controls.pointerUp(pointer(0.45));
+        Object.assign(h.scene, { grid: h.grid, mouse: new THREE.Vector2(), raycaster: new THREE.Raycaster(),
+            _getInteractionCamera: () => h.scene.camera, _sortFlatlandIntersections: hits => hits });
+        const p = pointer(0.45);
+        CoreScene.onCanvasClick.call(h.scene, { target: h.scene.renderer.domElement, button: 0,
+            clientX: (p.x + 1) * window.innerWidth / 2, clientY: (1 - p.y) * window.innerHeight / 2 });
+        assert.equal(wi.freeTransform.entity.id, knee.id);
+        assert.equal(wi.freeTransform.controls.mode, 'translate');
+        assert.equal(controls.object, undefined, 'the old gizmo was detached');
+        assert.equal(wi.history.undoStack.length, 0);
+        assert.equal(h.commits.length, 0);
+        assert.equal(JSON.stringify(h.state.entities.map(e => e.data)), before);
+    });
+}
+
+test('rig gizmos keep ordinary handles and held drags while ignoring unavailable control targets', async t => {
+    const h = overlappingRigControls(t);
+    const { controls, knee, elbow, pointer, wi } = h;
+    knee.mesh.visible = false;
+    controls.pointerHover(pointer(0.45));
+    assert.equal(controls.axis, 'X', 'hidden controls do not take pointer priority');
+    knee.mesh.visible = true;
+    h.state.activeIds.delete(knee.id);
+    controls.pointerHover(pointer(0.45));
+    assert.equal(controls.axis, 'X', 'other layers do not take pointer priority');
+    h.state.activeIds.add(knee.id);
+    h.allowed = false;
+    controls.pointerHover(pointer(0.45));
+    assert.equal(controls.axis, 'X', 'uneditable controls do not block the current handle');
+    h.allowed = true;
+    knee.type = 'core:cube';
+    controls.pointerHover(pointer(0.45));
+    assert.equal(controls.axis, 'X', 'ordinary world geometry does not block the handle');
+    knee.type = 'core:group';
+    controls.pointerHover(pointer(-0.45));
+    assert.equal(controls.axis, 'X', 'the uncovered part of the handle still works');
+    controls.pointerDown(pointer(-0.45));
+    assert.equal(controls.dragging, true);
+    controls.pointerHover(pointer(0.45));
+    assert.equal(controls.axis, 'X', 'crossing a control during a held drag keeps the original axis');
+    controls.pointerMove({ ...pointer(-0.35), button: -1 });
+    controls.pointerUp(pointer(-0.35));
+    assert.equal(wi.freeTransform.entity.id, elbow.id);
+    assert.ok(elbow.position.x > 0.09, 'the actual TransformControls drag moved the elbow');
+    assert.equal(wi.history.undoStack.length, 1);
+    assert.equal(h.commits.length, 1);
+    await wi.history.undo();
+    assert.ok(Math.abs(elbow.position.x) < 1e-8);
+});
+
 test('joint rotation and movement preview live, commit once per handle release, and undo and redo', async t => {
     const h = jointTransformHarness(t);
     const { wi, fk } = h;
