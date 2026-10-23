@@ -4927,6 +4927,7 @@ export default {
             // Emit click event for other modules to handle
             this.grid.modules.emit('entity:clicked', {
                 cameraSelection, shift: event.shiftKey === true, alt: event.altKey === true,
+                clickCount: Number.isInteger(event.detail) ? Math.max(1, event.detail) : 1,
                 entityId,
                 object: clickedObject,
                 point: hit.point,

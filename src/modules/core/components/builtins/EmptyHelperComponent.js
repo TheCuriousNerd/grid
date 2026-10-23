@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import { getBoneControlDisplay } from '../../assets/ModelBoneDisplay.js';
 import { createComponentGizmoController, createWireBoxGizmo, createWireSphereGizmo } from '../ComponentGizmos.js';
 
 export class EmptyHelperComponentRuntime {
@@ -11,7 +12,10 @@ export class EmptyHelperComponentRuntime {
         this.quaternion = new THREE.Quaternion();
         this._pickToken = Symbol('empty-helper-pick');
         this._pickProxy = null;
+        this._hiddenPickProxy = null;
+        this._boneDisplay = getBoneControlDisplay(context.grid, context.object);
         this.gizmos = createComponentGizmoController(context, {
+            visibility: () => getBoneControlDisplay(context.grid, context.object),
             build: ({ properties, componentId }) => {
                 const size = Math.min(100, Math.max(0.01, Number(properties.size) || 0.2));
                 if (properties.style === 'box') return createWireBoxGizmo({ width: size, height: size, depth: size, color: properties.color, componentId });
@@ -40,7 +44,27 @@ export class EmptyHelperComponentRuntime {
         }
         this._pickProxy = null;
     }
+    _releasePickVisibility() {
+        const proxy = this._hiddenPickProxy;
+        if (proxy?.userData.emptyHelperHidden === this._pickToken) {
+            proxy.visible = this._pickVisibleBefore;
+            delete proxy.userData.emptyHelperHidden;
+            delete proxy.userData.emptyHelperVisibleBefore;
+        }
+        this._hiddenPickProxy = null;
+    }
     _syncPickPriority() {
+        const pick = this.context.object?.pickProxy;
+        const hide = this._boneDisplay === false && this.context.isEditorFocused?.() !== true;
+        if (!hide || this._hiddenPickProxy !== pick) this._releasePickVisibility();
+        if (hide && pick && this._hiddenPickProxy !== pick) {
+            this._pickVisibleBefore = pick.userData.emptyHelperHidden
+                ? pick.userData.emptyHelperVisibleBefore : pick.visible;
+            pick.userData.emptyHelperVisibleBefore = this._pickVisibleBefore;
+            pick.visible = false;
+            pick.userData.emptyHelperHidden = this._pickToken;
+            this._hiddenPickProxy = pick;
+        }
         // The visual is deliberately drawn through model geometry. Its empty's
         // existing pick proxy must likewise win over the model's broad bounds,
         // but only while the helper is visible. Keep ordinary empties and all
@@ -53,11 +77,19 @@ export class EmptyHelperComponentRuntime {
             this._pickProxy = proxy;
         }
     }
-    start() { this.gizmos.refresh(); this._syncPickPriority(); }
-    update() { this.gizmos.refresh(); this._syncPickPriority(); }
-    setEditorFocused() { this.gizmos.refresh(); this._syncPickPriority(); }
-    updateFrame() { this.gizmos.sync(); this._syncPickPriority(); }
-    destroy() { this._releasePickPriority(); this.gizmos.destroy(); }
+    _refresh() {
+        this._boneDisplay = getBoneControlDisplay(this.context.grid, this.context.object);
+        this.gizmos.refresh(); this._syncPickPriority();
+    }
+    start() { this._refresh(); }
+    update() { this._refresh(); }
+    setEditorFocused() { this._refresh(); }
+    updateFrame() {
+        const display = getBoneControlDisplay(this.context.grid, this.context.object);
+        if (display !== this._boneDisplay) { this._boneDisplay = display; this.gizmos.refresh(); }
+        this.gizmos.sync(); this._syncPickPriority();
+    }
+    destroy() { this._releasePickPriority(); this._releasePickVisibility(); this.gizmos.destroy(); }
 }
 
 export function createEmptyHelperComponentDefinition() {

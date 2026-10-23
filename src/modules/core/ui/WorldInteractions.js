@@ -1,6 +1,7 @@
 import * as THREE from 'three';
 import { assertBonePoseEditAllowed, boneModelObjectId, drivesModelBone } from '../assets/ModelBonePose.js';
 import { createRigPinControls } from './RigPinControls.js';
+import { getBoneObjectBinding } from '../assets/ModelBoneDisplay.js';
 import { PREFAB_MAX_OBJECTS } from '../inventory/PrefabLinks.js';
 import { allowSpaceTeleport } from '../spaces/SpaceTeleportPolicy.js';
 import { PointerTools } from './PointerTools.js';
@@ -1292,6 +1293,7 @@ export class WorldInteractions {
             ? entity.data.owner.slice(0, 4096)
             : null;
         const targetAccess = entity.data?.mutationAccess ?? null;
+        const bone = getBoneObjectBinding(entity);
         const name = entity.data?.name || entity.data?.title ||
             String(entity.type || 'entity').split(':').pop() || 'entity';
         return {
@@ -1301,6 +1303,8 @@ export class WorldInteractions {
             position: this._plainFiniteVector(entity.position),
             rotation: this._plainFiniteVector(entity.rotation),
             scale: this._plainFiniteVector(entity.scale),
+            bone: bone ? { modelObjectId: bone.modelObjectId.slice(0, 160),
+                key: bone.key.slice(0, 512), mode: bone.mode } : null,
             components: (Array.isArray(entity.data?.components) ? entity.data.components : [])
                 .filter(c => ['light', 'material-surface'].includes(c?.type)).slice(0, 16).map(c => ({
                     id: String(c.id || '').slice(0, 160), type: c.type, enabled: c.enabled !== false,
@@ -1333,7 +1337,8 @@ export class WorldInteractions {
             canDelete: this._canLocally('entity:delete', owner, targetAccess),
             canInteract: !!interaction,
             interaction: interaction ? {
-                label: String(interactionLabel || 'Interact').slice(0, 512)
+                label: String(interactionLabel || 'Interact').slice(0, 512),
+                activation: interaction.activation === 'single-click' ? 'single-click' : 'double-click'
             } : null
         };
     }
@@ -1359,8 +1364,10 @@ export class WorldInteractions {
             if (entityId !== null && entity.id !== entityId) return false;
             const name = entity.data?.name || entity.data?.title ||
                 String(entity.type || 'entity').split(':').pop() || 'entity';
+            const bone = getBoneObjectBinding(entity);
             return !query || [String(entity.id).slice(0, 512),
-                String(entity.type || 'unknown').slice(0, 256), String(name).slice(0, 512)]
+                String(entity.type || 'unknown').slice(0, 256), String(name).slice(0, 512),
+                bone?.key.slice(0, 512) || '', bone?.modelObjectId.slice(0, 160) || '']
                 .some((value) => value.toLowerCase().includes(query));
         });
         const remaining = after === null ? matching
@@ -3199,9 +3206,12 @@ export class WorldInteractions {
         // An enabled Interaction Settings component or interact Trigger owns
         // double-click before any legacy object/file default, so no-code
         // actions behave consistently without a separate input layer.
-        if (this._getInteraction(entity.id)) {
+        const interaction = this._getInteraction(entity.id);
+        if (interaction) {
             data.handled = true;
-            this._dispatchObjectInteraction(entity.id, 'double-click');
+            // The first click already activated a single-click object. Claim
+            // the double-click so it cannot also open a file or toggle free look.
+            if (interaction.activation !== 'single-click') this._dispatchObjectInteraction(entity.id, 'double-click');
             return;
         }
         if (this._isJointTransformTarget(entity)) {
@@ -3985,6 +3995,14 @@ export class WorldInteractions {
         if (this.entityPick || this.moveState || this.dragState || this.rotateState
             || this.boxState || this._gizmoBusy() || data.alt) return;
         const entity = this._getActiveEntity(data.entityId);
+        if (entity && !data.shift && !data.object?.userData?.mediaAction
+            && this._getInteraction(entity.id)?.activation === 'single-click') {
+            if (this.freeTransform?.selectionDriven) this._endFreeTransform();
+            // Native dblclick includes click(detail=1), click(detail=2), then
+            // dblclick. Run a single-click interaction only on the first one.
+            if ((data.clickCount || 1) === 1) this._dispatchObjectInteraction(entity.id, 'single-click');
+            return;
+        }
         if (!this._isJointTransformTarget(entity)) {
             if (this.freeTransform?.selectionDriven) this._endFreeTransform();
             if (data.cameraSelection) this._onCameraSelectionClick(data);

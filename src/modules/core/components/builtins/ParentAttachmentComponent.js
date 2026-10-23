@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import { getBoneControlDisplay } from '../../assets/ModelBoneDisplay.js';
 import { assertBonePoseEditAllowed, boneModelObjectId, boneControlFrameOptions, drivesModelBone, BONE_POSE_IDENTITY } from '../../assets/ModelBonePose.js';
 import { listModelAttachmentTargets, modelAttachmentTargetMatrix } from '../../assets/ModelAttachmentTargets.js';
 import {
@@ -520,6 +521,8 @@ export class ParentAttachmentComponentRuntime {
 
     _syncLink() {
         const gizmo = this.gizmos.current;
+        if (gizmo) gizmo.visible = getBoneControlDisplay(this.context.grid, this.object) !== false
+            || this.context.isEditorFocused?.() === true;
         const positions = gizmo?.geometry?.attributes?.position;
         if (!positions || !this._resolveLinkEnds()) return;
         // Rewriting the two endpoints in place keeps a per-frame helper from

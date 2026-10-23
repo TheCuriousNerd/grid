@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import { disposeComponentGizmo, tagComponentGizmo } from '../ComponentGizmos.js';
 import { isModelPoseManaged, registerModelAttachmentSource } from '../../assets/ModelAttachmentTargets.js';
 import {
     applyModelAssetOpacity,
@@ -34,6 +35,7 @@ export class ModelComponentRuntime {
         this.object = context.object;
         this.root = null;
         this.modelGroup = null;
+        this.boneHelper = null;
         this.hitProxy = null;
         this.lease = null;
         this.referenceId = null;
@@ -187,6 +189,11 @@ export class ModelComponentRuntime {
     }
 
     updateFrame(deltaTime) {
+        if (this.boneHelper) {
+            const scene = this.context.grid.modules.get('core.scene')?.scene;
+            if (scene && this.boneHelper.parent !== scene) scene.add(this.boneHelper);
+            this.boneHelper.visible = this.object?.mesh?.visible !== false;
+        }
         if (!this.needsUpdate || !this.root?.visible || isModelPoseManaged(this.lease?.model)) return;
         updateModelAssetRuntime(this.lease?.model, deltaTime);
     }
@@ -230,8 +237,31 @@ export class ModelComponentRuntime {
         applyShadowSettings(this.modelGroup, component?.properties);
     }
 
+    _applyBoneDisplay(component = this.context.getComponent()) {
+        const show = component?.properties?.boneDisplay === 'show' && !!this.lease?.model;
+        if (!show) {
+            disposeComponentGizmo(this.boneHelper);
+            this.boneHelper = null;
+        } else if (!this.boneHelper) {
+            const helper = new THREE.SkeletonHelper(this.lease.model);
+            if (helper.bones.length) {
+                helper.bones.length = Math.min(helper.bones.length, 512);
+                helper.geometry.setDrawRange(0, helper.bones.filter(bone => bone.parent?.isBone).length * 2);
+                helper.name = `grid-model-bones:${component.id}`;
+                helper.frustumCulled = false;
+                helper.material.depthTest = false;
+                helper.material.depthWrite = false;
+                helper.material.toneMapped = false;
+                this.boneHelper = tagComponentGizmo(helper, component.id);
+                this.context.grid.modules.get('core.scene')?.scene?.add(this.boneHelper);
+            } else disposeComponentGizmo(helper);
+        }
+        this.needsUpdate = hasModelAssetRuntime(this.lease?.model) || !!this.boneHelper;
+    }
+
     _applyVisibility(component = this.context.getComponent()) {
         const showModel = component?.properties?.showModel !== false;
+        this._applyBoneDisplay(component);
         if (this.root) this.root.visible = showModel;
         const hideBase = !!this.root && showModel && component?.properties?.replaceBaseVisual !== false;
         setBaseVisualReplacement(this.hiddenMaterials, hideBase);
@@ -314,6 +344,8 @@ export class ModelComponentRuntime {
     }
 
     async _reset() {
+        disposeComponentGizmo(this.boneHelper);
+        this.boneHelper = null;
         this._attachmentSourceDispose?.();
         this._attachmentSourceDispose = null;
         this.needsUpdate = false;
@@ -356,6 +388,7 @@ export function createModelComponentDefinition() {
         defaultProperties: {
             asset: null,
             showModel: true,
+            boneDisplay: 'authored',
             modelUpAxis: 'auto',
             vrmPose: 'authored',
             picking: 'geometry',
@@ -382,6 +415,12 @@ export function createModelComponentDefinition() {
                 assetKind: 'model',
                 label: 'Model asset',
                 description: 'Supports GLB/GLTF, VRM, Gaussian PLY, SPZ, SPLAT, KSPLAT, SOG, RAD, OBJ, STL, PLY, and FBX.'
+            },
+            boneDisplay: {
+                type: 'enum', label: 'Bones',
+                options: [{ value: 'authored', label: 'As authored' },
+                    { value: 'show', label: 'Show all' }, { value: 'hide', label: 'Hide all' }],
+                description: 'Show the skeleton and created joint controls, or hide them while keeping the rig active. Use Create pose rig to add editable joints.'
             },
             showModel: {
                 type: 'boolean',

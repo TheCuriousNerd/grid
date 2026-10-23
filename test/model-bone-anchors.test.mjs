@@ -285,3 +285,41 @@ test('a Model component takes precedence over a file preview and restores it aft
     removePreview();
     assert.deepEqual(listModelAttachmentTargets(host), []);
 });
+
+
+test('Model bone display reveals authored-hidden helpers, hides their picking, and leaves registered pose objects intact', async () => {
+    const host = Object.assign(Object.create(GroupEntity.prototype), object('hand-control'));
+    await host.onCreate();
+    const attachment = { id: 'bone', type: 'parent-attachment', enabled: true,
+        properties: { parentObjectId: 'model', boneModelObjectId: 'model', parentBone: 'humanoid:leftHand', boneMode: 'pose' } };
+    const helper = { id: 'helper', type: 'empty-helper', enabled: true,
+        properties: { ...createEmptyHelperComponentDefinition().defaultProperties, showGizmo: false } };
+    host.data.components = [attachment, helper];
+    let model = { id: 'model', data: { components: [{ type: 'model', enabled: true, properties: { boneDisplay: 'authored' } }] } };
+    const entities = new Map([[host.id, host]]);
+    const grid = { modules: { get: id => id === 'core.entities' ? { api: {
+        get: id => id === model.id ? model : entities.get(id), getAll: () => [...entities.values(), model]
+    } } : null } };
+    let focused = false;
+    const context = { object: host, grid, getComponent: () => helper, isEditorFocused: () => focused };
+    const runtime = new EmptyHelperComponentRuntime(context);
+    const authored = JSON.stringify(host.data.components);
+    runtime.start(); assert.equal(runtime.gizmos.current, null);
+    model.data.components[0].properties.boneDisplay = 'show'; runtime.updateFrame();
+    assert.ok(runtime.gizmos.current); assert.ok(host.pickProxy.userData.emptyHelperPick);
+    model.data.components[0].properties.boneDisplay = 'hide'; runtime.updateFrame();
+    assert.equal(runtime.gizmos.current, null); assert.equal(host.pickProxy.visible, false);
+    assert.equal(entities.get(host.id), host, 'hiding never removes the real bone object');
+    assert.equal(JSON.stringify(host.data.components), authored, 'pose, binding and authored helper settings are unchanged');
+    focused = true; runtime.setEditorFocused();
+    assert.ok(runtime.gizmos.current); assert.equal(host.pickProxy.visible, true);
+    focused = false; runtime.setEditorFocused(); assert.equal(host.pickProxy.visible, false);
+    const replacement = new EmptyHelperComponentRuntime(context); replacement.start(); runtime.destroy();
+    assert.equal(host.pickProxy.visible, false, 'old teardown cannot unhide the replacement');
+    replacement.destroy();
+    assert.equal(host.pickProxy.visible, true, 'the final owner restores the original pick visibility');
+    assert.equal(host.pickProxy.userData.emptyHelperHidden, undefined);
+    model = { id: 'model', data: { components: [{ type: 'model', enabled: true, properties: { boneDisplay: 'show' } }] } };
+    const next = new EmptyHelperComponentRuntime(context); next.start();
+    assert.ok(next.gizmos.current, 'replacement models are resolved live'); next.destroy(); host.grid = grid; host.onDestroy();
+});
