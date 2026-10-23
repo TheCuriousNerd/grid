@@ -2199,6 +2199,51 @@ test('trigger-only interactions supply the context label and own double-click', 
     ]);
 });
 
+test('single-click interactions activate once for a native double-click and preserve editing gestures', t => {
+    let wi; t.after(() => wi?.destroy());
+    const object = makeEntity('click-button', 'core:cube', { name: 'Button' });
+    const h = createHarness(t, { entities: [object], activeIds: [object.id] });
+    h.modulesById.get('core.entities').api.get = id => id === object.id ? object : null;
+    const calls = [];
+    let activation = 'single-click';
+    h.modulesById.set('core.components', { api: {
+        getInteraction: () => ({ label: 'Press', activation }),
+        dispatchObjectEvent: (...args) => calls.push(args)
+    } });
+    wi = new WorldInteractions(h.grid, h.windowManager);
+    const scene = Object.assign(Object.create(CoreScene), { grid: h.grid,
+        renderer: { domElement: {} }, mouse: new THREE.Vector2(), raycaster: new THREE.Raycaster(),
+        scene: new THREE.Scene(), _getInteractionCamera: () => camera, _sortFlatlandIntersections: hits => hits });
+    const mesh = new THREE.Mesh(new THREE.BoxGeometry(), new THREE.MeshBasicMaterial());
+    mesh.userData.entityId = object.id; scene.scene.add(mesh);
+    const camera = new THREE.PerspectiveCamera(); camera.position.z = 5; camera.updateMatrixWorld(true);
+    scene.scene.updateMatrixWorld(true);
+    h.grid.modules.on('entity:clicked', data => wi._onEntityClick(data));
+    const event = { target: scene.renderer.domElement, button: 0,
+        clientX: window.innerWidth / 2, clientY: window.innerHeight / 2 };
+    scene.onCanvasClick({ ...event, detail: 1 });
+    scene.onCanvasClick({ ...event, detail: 2 });
+    const double = { entityId: object.id };
+    wi._onEntityDoubleClick(double);
+    assert.equal(double.handled, true);
+    assert.deepEqual(calls, [[object.id, 'interact', { source: 'single-click' }]]);
+    scene.onCanvasClick({ ...event, detail: 1, shiftKey: true });
+    scene.onCanvasClick({ ...event, detail: 1, altKey: true });
+    wi.dragState = { active: true };
+    scene.onCanvasClick({ ...event, detail: 1 });
+    wi.dragState = null;
+    wi._onEntityClick({ entityId: object.id, object: { userData: { mediaAction: 'play' } } });
+    assert.equal(calls.length, 1, 'selection modifiers, active drags and transport buttons do not activate actions');
+    activation = 'double-click';
+    scene.onCanvasClick({ ...event, detail: 1 });
+    assert.equal(calls.length, 1, 'ordinary interactions keep the old single-click behavior');
+    wi._onEntityDoubleClick({ entityId: object.id });
+    assert.equal(calls.at(-1)[2].source, 'double-click');
+    wi.interactEntity(object.id, 'external-module');
+    assert.equal(calls.at(-1)[2].source, 'external-module');
+    mesh.geometry.dispose(); mesh.material.dispose();
+});
+
 test('object editing actions live in a keyboard-navigable Edit submenu', (t) => {
     const object = makeEntity('editable-cube', 'core:cube', { name: 'Editable Cube' });
     const harness = createHarness(t, {
@@ -8041,6 +8086,7 @@ test('default hierarchy view preserves the prior objects-and-extensions listing'
         includeFiles: true,
         includePlayers: false,
         includeOtherEntities: true,
+        includeBones: true,
         issuesOnly: false,
         showTags: true,
         showMediaActivity: true,
@@ -8906,6 +8952,7 @@ test('generic world inspection is active-only, bounded, and omits arbitrary enti
         id: 'active-a',
         type: 'core:cube',
         name: 'Private control surface',
+        bone: null,
         components: [],
         appearance: { color: null, opacity: 1, wireframe: false },
         motion: { rotate: false, rotateX: false, rotateZ: false, bob: false, rotationSpeed: 60 },
@@ -8919,7 +8966,7 @@ test('generic world inspection is active-only, bounded, and omits arbitrary enti
         canModify: true,
         canDelete: false,
         canInteract: true,
-        interaction: { label: 'Activate' }
+        interaction: { label: 'Activate', activation: 'double-click' }
     });
     assert.equal(Object.hasOwn(snapshot.entities[0], 'data'), false);
     assert.doesNotMatch(JSON.stringify(snapshot), /must-not-leak|inactive-secret/);
@@ -8942,6 +8989,32 @@ test('generic world inspection is active-only, bounded, and omits arbitrary enti
         action === 'entity:modify' && options.layerId === 7 &&
         options.targetOwnerId === 'owner-key' &&
         options.targetAccess?.mode === 'owner'));
+});
+
+test('bone hierarchy filtering leaves hidden joints discoverable and editable through world APIs', t => {
+    const bone = makeWorldActionEntity('hidden-joint', { type: 'core:group', entityData: {
+        visible: false, components: [{ id: 'joint-binding', type: 'parent-attachment', enabled: true,
+            properties: { parentObjectId: 'rig', boneModelObjectId: 'rig', parentBone: 'humanoid:leftHand', boneMode: 'pose' } }] } });
+    bone.mesh.visible = false;
+    const rig = makeWorldActionEntity('rig', { name: 'Rig' });
+    const h = createHarness(t, { entities: [bone, rig], activeIds: [bone.id, rig.id] });
+    h.modulesById.get('core.entities').api.get = id => [bone, rig].find(e => e.id === id);
+    const menu = h.menu;
+    menu.preferences.includeBones = false;
+    const root = menu._buildOptions().content;
+    const ids = root._objectsMenuState.listedEntityIds;
+    assert.equal(ids.has(bone.id), false);
+    assert.equal(ids.has(rig.id), true);
+    const wi = new WorldInteractions(h.grid, h.windowManager);
+    const result = wi.inspectActiveWorld({ query: 'humanoid:leftHand' });
+    assert.deepEqual(result.entities.map(e => e.id), [bone.id]);
+    assert.deepEqual(result.entities[0].bone, { modelObjectId: rig.id, key: 'humanoid:leftHand', mode: 'pose' });
+    assert.equal(result.entities[0].visible, false);
+    assert.equal(result.entities[0].canModify, true);
+    assert.equal(wi.inspectActiveWorld({ entityId: bone.id }).matchedTotal, 1);
+    assert.equal(wi.inspectActiveWorld({ query: 'rig' }).matchedTotal, 2);
+    menu._updatePreferences({ includeBones: true }); menu._renderRoot(root);
+    assert.equal(root._objectsMenuState.listedEntityIds.has(bone.id), true);
 });
 
 test('generic transform is permission-aware, active-only, committed, and undoable', async () => {

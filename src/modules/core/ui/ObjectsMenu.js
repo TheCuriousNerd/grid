@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import { getBoneObjectBinding } from '../assets/ModelBoneDisplay.js';
 import {
     attachmentPropertiesForLocalMatrix,
     resolveAttachmentWorldMatrix
@@ -113,6 +114,7 @@ export const DEFAULT_OBJECTS_MENU_VIEW = Object.freeze({
     // Retain this persisted key so existing view preferences keep working.
     includePlayers: false,
     includeOtherEntities: true,
+    includeBones: true,
     issuesOnly: false,
     showTags: true,
     showMediaActivity: true,
@@ -143,6 +145,8 @@ function normalizeViewPreferences(value = {}) {
         includeOtherEntities: typeof value.includeOtherEntities === 'boolean'
             ? value.includeOtherEntities
             : DEFAULT_OBJECTS_MENU_VIEW.includeOtherEntities,
+        includeBones: typeof value.includeBones === 'boolean'
+            ? value.includeBones : DEFAULT_OBJECTS_MENU_VIEW.includeBones,
         issuesOnly: typeof value.issuesOnly === 'boolean'
             ? value.issuesOnly
             : DEFAULT_OBJECTS_MENU_VIEW.issuesOnly,
@@ -2068,6 +2072,7 @@ export class ObjectsMenu {
             'includeFiles',
             'includePlayers',
             'includeOtherEntities',
+            'includeBones',
             'issuesOnly',
             'showTags',
             'showMediaActivity',
@@ -2175,6 +2180,13 @@ export class ObjectsMenu {
                 action: toggle('includeOtherEntities')
             },
             {
+                label: 'Bone objects',
+                icon: checked(this.preferences.includeBones),
+                role: 'menuitemcheckbox',
+                checked: this.preferences.includeBones,
+                action: toggle('includeBones')
+            },
+            {
                 label: `Problem Items (${issueCount})`,
                 icon: checked(this.preferences.issuesOnly),
                 role: 'menuitemcheckbox',
@@ -2266,6 +2278,7 @@ export class ObjectsMenu {
                         includeFiles: DEFAULT_OBJECTS_MENU_VIEW.includeFiles,
                         includePlayers: DEFAULT_OBJECTS_MENU_VIEW.includePlayers,
                         includeOtherEntities: DEFAULT_OBJECTS_MENU_VIEW.includeOtherEntities,
+                        includeBones: DEFAULT_OBJECTS_MENU_VIEW.includeBones,
                         issuesOnly: DEFAULT_OBJECTS_MENU_VIEW.issuesOnly,
                         showTags: DEFAULT_OBJECTS_MENU_VIEW.showTags,
                         showMediaActivity: DEFAULT_OBJECTS_MENU_VIEW.showMediaActivity,
@@ -2420,6 +2433,7 @@ export class ObjectsMenu {
                 (root._objectsMenuState.activeTab === 'annotations'
                     ? entity.type === 'core:stroke'
                     : this._categoryEnabled(getEntityCategory(entity)))
+                && (this.preferences.includeBones || !getBoneObjectBinding(entity))
                 && (!this.preferences.issuesOnly
                     || issuesById.get(String(entity.id))?.length > 0)
                 && matchesEntityQuery(entity, query)
@@ -2443,7 +2457,8 @@ export class ObjectsMenu {
         const directionLabel = this.preferences.sortBy === 'manual'
             ? ''
             : ` ${this.preferences.sortDirection === 'asc' ? 'ascending' : 'descending'}`;
-        const issueLabel = this.preferences.issuesOnly ? ' · problem items' : '';
+        const issueLabel = (this.preferences.issuesOnly ? ' · problem items' : '')
+            + (!this.preferences.includeBones ? ' · bones hidden from list' : '');
         scope.textContent =
             `${root._objectsMenuState.activeTab === 'annotations' ? 'annotations' : visibleKinds.join(' + ') || 'nothing'} · ${sortLabel}${directionLabel}${issueLabel}`;
         scope.title = scope.textContent;

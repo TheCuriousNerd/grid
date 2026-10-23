@@ -646,7 +646,9 @@ Important entity rules:
   edits someone else's layer. Do not bypass that boundary with raw registry
   mutations.
 - `inspectActiveWorld({ query, entityId, after, limit })` pages only active
-  objects; search matches public name/type/ID, never arbitrary data. Follow
+  objects, including hidden bones and objects filtered out of the hierarchy;
+  search matches public name/type/ID and bounded bone key/model ID metadata,
+  never arbitrary data. Display filters do not narrow module or AI Dev access. Follow
   `nextCursor` with the same filters and re-inspect exact IDs after changes.
   Summaries include bounded appearance/motion/torus geometry and allowlisted
   light/material fields, not full component records, window params, or file

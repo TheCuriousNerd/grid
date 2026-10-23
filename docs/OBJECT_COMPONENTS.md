@@ -1052,9 +1052,16 @@ optional `interaction` component, shown as **Interaction Settings** in the
 editor, remains useful when an object needs shared interaction configuration
 without a trigger of its own. Both use an **Interaction label** such as “Turn
 radio on/off”; no public editor field asks authors to understand the internal
-term “prompt.” The label appears in the object's context menu, and a
-double-click dispatches the same interaction event through GRID's existing
-hit-testing. Neither component installs a competing global pointer handler.
+term “prompt.” The label appears in the object's context menu. **Activate
+with** chooses **Single-click** or **Double-click** (the existing default).
+Interaction Settings overrides the gesture of the primary labelled Trigger;
+all Interact actions on that object share it. The first click activates a
+single-click object once, and the remaining native double-click events do not
+activate it again or open the object's legacy default. Dragging, media buttons
+and Shift/Alt selection retain their editing behavior. Context-menu, API and
+XR interactions continue to dispatch the same event independently of the click
+choice. Both components use GRID's existing hit-testing, without a competing
+global pointer handler.
 An interact Trigger's **Available to** setting is serialized as
 `audience: "everyone" | "owner"`. Owner-only triggers are filtered before the
 context menu or double-click affordance is exposed, so synchronized private
@@ -1261,6 +1268,22 @@ bone (up to 512) in one undo operation, skips existing anchors, and leaves the
 imported skeleton and skin together. Model-file previews support the context
 menu too. `bones list [objectId]` lists loaded targets; `bones create [objectId]`
 creates the same anchors for a selected or named model.
+
+The Model component's **Bones** dropdown offers **As authored**, **Show all**
+and **Hide all**. Show all draws the loaded skeleton and reveals created FK/IK
+joint helpers; Hide all hides those helpers and their pick targets without
+pausing the rig or changing its pose. Create a pose rig first when a model has
+no editable joint objects. As authored keeps each helper's individual display
+setting. Opening a specific helper's component card can still reveal it for
+inspection. Prop sockets and bend poles retain their own display settings.
+
+The Objects window has a separate **View → Bone objects** filter. It changes
+only that viewer's hierarchy listing. Hidden or filtered bone entities remain
+in `core.entities` and `core.ui.inspectActiveWorld()` with the same IDs,
+permissions, component bindings and transforms. Modules and AI Dev can still
+inspect or edit them. World inspection exposes bounded `bone` metadata
+(`modelObjectId`, stable `key`, and `mode`) and can search by bone key or model
+ID as well as name/type/ID. Neither display option is an access restriction.
 
 In **Parent / Attachment**, select the model as **Parent object** and choose a
 **Parent bone**. Blank follows the object origin. VRM humanoid references use

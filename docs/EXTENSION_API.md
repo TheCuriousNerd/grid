@@ -342,8 +342,12 @@ dispatches an interaction already authored for that active object; it does not
 create a general event or script-execution capability.
 
 Inspection accepts `{ query, entityId, after, limit }` (100 records by default,
-500 maximum). Search only matches exposed name/type/ID; follow `nextCursor` as
-`after` with the same filters. Appearance/motion, torus geometry, and
+500 maximum). Search matches exposed name/type/ID plus a bone object's stable
+bone key or model ID; follow `nextCursor` as `after` with the same filters.
+Hidden objects and bones filtered out of the Objects window remain queryable
+and editable through the same active-layer permissions. Bone summaries expose
+`bone: { modelObjectId, key, mode }`; they never expose live skeleton nodes.
+Appearance/motion, torus geometry, and
 allowlisted light/material fields are summaries, not arbitrary component data.
 Re-inspect exact IDs after changes instead of assuming a truncated page contains
 every object.

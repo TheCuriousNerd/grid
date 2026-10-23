@@ -1561,3 +1561,45 @@ test('Model component registers loaded bones and clears only its own source on t
     await runtime.destroy();
     assert.equal(listModelAttachmentTargets(harness.object).length, 1, 'late old cleanup leaves replacement bones live');
 });
+
+
+test('Model Bones display follows the live skeleton without reacquiring assets or authoring the pose', async () => {
+    const model = new THREE.Group(), shoulder = new THREE.Bone(), hand = new THREE.Bone();
+    shoulder.name = 'Shoulder'; hand.name = 'Hand'; hand.position.x = 1;
+    shoulder.add(hand); model.add(shoulder);
+    const h = makeModelRuntimeHarness({ importedModel: model });
+    const sceneModule = h.context.grid.modules.get('core.scene'); sceneModule.scene = new THREE.Scene();
+    sceneModule.scene.add(h.object.mesh);
+    const runtime = new ModelComponentRuntime(h.context);
+    await runtime.start(); assert.equal(runtime.boneHelper, null);
+    const initial = JSON.stringify([shoulder.position, shoulder.quaternion, hand.position, hand.quaternion]);
+    let before = h.setProperties({ boneDisplay: 'show' });
+    await runtime.update(h.component, JSON.stringify(before));
+    const helper = runtime.boneHelper;
+    assert.ok(helper?.isSkeletonHelper);
+    assert.equal(helper.parent, sceneModule.scene);
+    assert.equal(helper.material.depthTest, false);
+    assert.equal(helper.raycast(), undefined, 'skeleton lines never steal entity picks');
+    sceneModule.scene.updateMatrixWorld(true);
+    const attr = helper.geometry.getAttribute('position');
+    const endpoint = new THREE.Vector3().fromBufferAttribute(attr, 0).applyMatrix4(helper.matrixWorld);
+    assert.ok(endpoint.distanceTo(hand.getWorldPosition(new THREE.Vector3())) < 1e-7);
+    shoulder.rotation.z = 0.4; sceneModule.scene.updateMatrixWorld(true);
+    const moved = new THREE.Vector3().fromBufferAttribute(attr, 0).applyMatrix4(helper.matrixWorld);
+    assert.ok(moved.distanceTo(hand.getWorldPosition(new THREE.Vector3())) < 1e-7);
+    shoulder.rotation.z = 0;
+    sceneModule.scene = new THREE.Scene(); runtime.updateFrame(0);
+    assert.equal(helper.parent, sceneModule.scene, 'helper reattaches to the replacement scene');
+    h.object.mesh.visible = false; runtime.updateFrame(0); assert.equal(helper.visible, false);
+    h.object.mesh.visible = true; runtime.updateFrame(0); assert.equal(helper.visible, true);
+    let disposed = 0; helper.geometry.addEventListener('dispose', () => disposed++);
+    before = h.setProperties({ boneDisplay: 'hide' }); await runtime.update(h.component, JSON.stringify(before));
+    assert.equal(runtime.boneHelper, null); assert.equal(helper.parent, null); assert.equal(disposed, 1);
+    assert.equal(h.leases.length, 1);
+    assert.equal(h.leases[0].released, 0);
+    assert.equal(JSON.stringify([shoulder.position, shoulder.quaternion, hand.position, hand.quaternion]), initial);
+    assert.equal(listModelAttachmentTargets(h.object).length, 2, 'hidden bones stay in the attachment API');
+    before = h.setProperties({ boneDisplay: 'show' }); await runtime.update(h.component, JSON.stringify(before));
+    const shown = runtime.boneHelper;
+    await runtime.destroy(); assert.equal(shown.parent, null); assert.equal(h.leases[0].released, 1);
+});
