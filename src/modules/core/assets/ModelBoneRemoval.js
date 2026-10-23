@@ -57,7 +57,7 @@ export function planBoneHelperRemoval(entities, activeIds, helperIds) {
 }
 
 
-// Direct bone followers belong under a recreated anchor. Keep authored prop
+// Direct bone followers belong under a recreated helper. Keep authored prop
 // subtrees, pose controls, and the helper objects themselves in their places.
 export function directBoneProps(entities, activeIds, modelId) {
     const result = [];
@@ -79,40 +79,51 @@ export function directBoneProps(entities, activeIds, modelId) {
     return result;
 }
 
-export function planBoneAnchorAdoption(entities, activeIds, modelId, anchorIds) {
-    if (!Array.isArray(anchorIds) || anchorIds.length > 2048 || new Set(anchorIds).size !== anchorIds.length) {
-        throw new Error('Choose distinct bone anchors');
+export function planBoneHelperAdoption(entities, activeIds, modelId, helperIds, { pose = false } = {}) {
+    if (!Array.isArray(helperIds) || helperIds.length > 2048 || new Set(helperIds).size !== helperIds.length) {
+        throw new Error('Choose distinct bone helpers');
     }
-    const anchors = new Map();
-    for (const id of anchorIds) {
-        const anchor = entities.get(id), binding = attachments(anchor || {}).find(c => c.properties?.parentBone);
-        if (!activeIds.has(id) || anchor?.type !== 'core:group' || !binding
-            || boneModelObjectId(binding.properties) !== modelId || drivesModelBone(binding.properties)
-            || !anchor.data.components.some(c => c.type === 'empty-helper')) {
-            throw new Error('A matching bone anchor is unavailable');
+    const helpers = new Map();
+    for (const id of helperIds) {
+        const helper = entities.get(id), binding = attachments(helper || {}).find(c => c.properties?.parentBone);
+        if (!activeIds.has(id) || helper?.type !== 'core:group' || !binding
+            || boneModelObjectId(binding.properties) !== modelId || drivesModelBone(binding.properties) !== pose
+            || !helper.data.components.some(c => c.type === 'empty-helper')) {
+            throw new Error('A matching bone helper is unavailable');
         }
-        // Disabled anchors keep their authored fallback; they cannot yet
-        // represent a live bone frame for a prop to follow.
-        if (binding.enabled !== false) anchors.set(binding.properties.parentBone, anchor);
+        // Disabled follow anchors cannot represent a live frame. Controls only
+        // own the hierarchy link; their props still follow the actual bone.
+        if (pose || binding.enabled !== false) helpers.set(binding.properties.parentBone, helper);
     }
     const changes = [];
     for (const { object, record } of directBoneProps(entities, activeIds, modelId)) {
-        const anchor = anchors.get(record.properties.parentBone);
-        if (!anchor) continue;
+        const helper = helpers.get(record.properties.parentBone);
+        if (!helper) continue;
         const seen = new Set();
-        for (let parent = anchor; parent; parent = entities.get(attachments(parent)
+        for (let parent = helper; parent; parent = entities.get(attachments(parent)
             .find(c => c.enabled !== false)?.properties?.parentObjectId)) {
-            if (parent.id === object.id || seen.has(parent.id)) throw new Error('The matching anchor would create a parenting cycle');
+            if (parent.id === object.id || seen.has(parent.id)) throw new Error('The matching helper would create a parenting cycle');
             seen.add(parent.id);
         }
         const virtual = { ...object, data: { components: [{ ...record, enabled: true }] } };
         const world = resolveAttachmentWorldMatrix(virtual, entities, { activeIds });
         if (world.error) throw new Error(world.error);
-        const parent = resolveAttachmentWorldMatrix(anchor, entities, { activeIds });
+        if (pose) {
+            // A control can display an animation-base frame, blended FK offset,
+            // or unreachable IK target. Props must follow the final posed bone,
+            // not that editor frame. Only change the outliner parent and make
+            // the existing rig source explicit; retain every bone-local value.
+            changes.push({ entityId: object.id, componentId: record.id,
+                before: clone(record), after: { ...clone(record), properties: {
+                    ...clone(record.properties), parentObjectId: helper.id, boneModelObjectId: modelId
+                } } });
+            continue;
+        }
+        const parent = resolveAttachmentWorldMatrix(helper, entities, { activeIds });
         if (parent.error) throw new Error(parent.error);
         if (Math.abs(parent.matrix.determinant()) < 1e-12) throw new Error('The anchor transform has zero scale');
         virtual.data.components[0] = { ...record, enabled: true, properties: {
-            ...record.properties, parentObjectId: anchor.id, parentBone: '', boneModelObjectId: '', boneMode: 'follow'
+            ...record.properties, parentObjectId: helper.id, parentBone: '', boneModelObjectId: '', boneMode: 'follow'
         } };
         const derived = attachmentPropertiesForWorldMatrix(virtual, world.matrix, entities, { activeIds });
         if (derived.error) throw new Error(derived.error);

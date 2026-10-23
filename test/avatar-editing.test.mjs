@@ -94,7 +94,7 @@ test('avatar pose creation requires ownership and existing modify/spawn permissi
     const f = fixture(), model = new THREE.Group(), bone = new THREE.Bone(); bone.name = 'Head'; model.add(bone); f.local.mesh.add(model);
     registerModelAttachmentSource(f.local, model, model);
     let graphs = 0;
-    f.modules.set('core.ui', { api: { spawnEntityGraphFromData: async (records, label, guard) => { assert.equal(guard.isCurrent(), true); graphs++; return records; } } });
+    f.modules.set('core.ui', { api: { spawnBoneAnchorGraph: async (records, _modelId, _ids, guard) => { assert.equal(guard.isCurrent(), true); assert.equal(guard.pose, true); graphs++; return { spawned: records, reattachedCount: 0 }; } } });
     const result = await createModelBoneAnchors(f.grid, f.local.id, { pose: true });
     assert.equal(result.objectCount, 1); assert.equal(graphs, 1);
     f.permission = false;

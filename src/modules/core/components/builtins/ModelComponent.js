@@ -329,7 +329,8 @@ export class ModelComponentRuntime {
             this.object.id, { signal: this.context.signal, pose: true });
         if (!result) throw new Error('Pose rig creation is unavailable');
         this.context.grid.modules.get('core.ui')?.api?.showNotification?.(
-            result.objectCount ? `Created ${result.objectCount} joint controls` : 'Pose controls already exist', 3000);
+            (result.objectCount ? `Created ${result.objectCount} joint controls` : 'Pose controls already exist')
+                + (result.reattachedCount ? `; reattached ${result.reattachedCount} prop${result.reattachedCount === 1 ? '' : 's'}` : ''), 3000);
         return result;
     }
 

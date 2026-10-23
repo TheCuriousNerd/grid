@@ -4,6 +4,7 @@ import * as THREE from 'three';
 import { ModelBonePoseManager, solveTwoBoneIK, assertBonePoseEditAllowed } from '../src/modules/core/assets/ModelBonePose.js';
 import { listModelAttachmentTargets, getModelAttachmentTarget, registerModelAttachmentSource, isModelPoseManaged } from '../src/modules/core/assets/ModelAttachmentTargets.js';
 import { parseModelAsset, disposeModelAsset } from '../src/modules/core/assets/ModelAssetLoader.js';
+import { planBoneHelperAdoption } from '../src/modules/core/assets/ModelBoneRemoval.js';
 import { createModelBoneAnchors } from '../src/modules/core/assets/ModelBoneAnchors.js';
 import { createParentAttachmentComponentDefinition, attachmentPropertiesForWorldMatrix, resolveAttachmentWorldMatrix } from '../src/modules/core/components/builtins/ParentAttachmentComponent.js';
 import { ModelComponentRuntime } from '../src/modules/core/components/builtins/ModelComponent.js';
@@ -166,14 +167,14 @@ test('IK controls keep a stable target across frames, accept pole empties, and r
 
 test('pose rig creation mirrors joint hierarchy, keeps the source model reference and remains distinct from follow anchors', async () => {
     const f = fixture(); const graphs = [];
-    f.modules.set('core.ui', { api: { async spawnBoneAnchorGraph(records) {
-        return { spawned: await f.modules.get('core.ui').api.spawnEntityGraphFromData(records, 'create bone anchors'), reattachedCount: 0 };
+    f.modules.set('core.ui', { api: { async spawnBoneAnchorGraph(records, _modelId, _ids, options) {
+        return { spawned: await f.modules.get('core.ui').api.spawnEntityGraphFromData(records, options.pose ? 'create joint controls' : 'create bone anchors'), reattachedCount: 0 };
     }, async spawnEntityGraphFromData(records, label) {
         graphs.push({ records, label });
         return records.map(record => { const object = f.add(record.data.id); object.data = record.data; return object; });
     } } });
     const rig = await createModelBoneAnchors(f.grid, f.source.id, { pose: true });
-    assert.equal(rig.objectCount, 3); assert.equal(graphs[0].label, 'create pose rig');
+    assert.equal(rig.objectCount, 3); assert.equal(graphs[0].label, 'create joint controls');
     const [upper, forearm, hand] = graphs[0].records.map(record => record.data);
     assert.equal(upper.components[0].properties.parentObjectId, f.source.id);
     assert.equal(forearm.components[0].properties.parentObjectId, upper.id);
@@ -395,5 +396,44 @@ test('dragging hips previews a planted crouch, cancels, and commits one undoable
         world._recordTransformUndo('crouch', before, after); check(true);
         assert.equal(history.length, 1);
         await history[0].undo(); check(false); await history[0].redo(); check(true);
+    } finally { f.poses.destroy(); }
+});
+
+
+for (const boneMode of ['pose', 'ik']) test(`props restored under ${boneMode} controls follow the final animated bone rather than its gizmo frame`, () => {
+    const f = fixture(), entities = f.modules.get('core.entities').api;
+    f.source.position.set(3, 2, -1); f.source.mesh.position.copy(f.source.position);
+    f.source.scale.set(2, 1, .7); f.source.mesh.scale.copy(f.source.scale);
+    const control = f.control('Hand', { boneMode, poseWeight: .4, localX: 6, localY: 3,
+        localRotationZ: 60, ...(boneMode === 'ik' ? { ikTargetSpace: 'model' } : {}) });
+    control.data.components.push({ type: 'empty-helper', properties: {} });
+    f.register(control);
+    const prop = f.add('prop', { parentObjectId: f.source.id, parentBone: f.key('Hand'),
+        localX: .3, localRotationY: 31, localScaleZ: .6 });
+    prop.type = 'core:cube';
+    const child = f.add('child', { parentObjectId: prop.id, localY: .2 });
+    const original = structuredClone(prop.data.components[0]);
+    try {
+        f.poses.beginFrame(); f.root.rotation.z = .2; f.poses.applyFrame();
+        const before = resolveAttachmentWorldMatrix(prop, entities).matrix.clone();
+        const childBefore = resolveAttachmentWorldMatrix(child, entities).matrix.clone();
+        const changes = planBoneHelperAdoption(entities, f.active, f.source.id, [control.id], { pose: true });
+        assert.equal(changes.length, 1); prop.data.components[0] = changes[0].after;
+        assert.deepEqual(prop.data.components[0], { ...original, properties: { ...original.properties,
+            parentObjectId: control.id, boneModelObjectId: f.source.id } });
+        assertMatrix(resolveAttachmentWorldMatrix(prop, entities).matrix, before);
+        assertMatrix(resolveAttachmentWorldMatrix(child, entities).matrix, childBefore);
+        f.end.updateWorldMatrix(true, false);
+        const relative = f.end.matrixWorld.clone().invert().multiply(before);
+        for (let frame = 0; frame < 8; frame++) {
+            f.poses.beginFrame(); f.root.rotation.z = .1 * frame; f.poses.applyFrame();
+            f.end.updateWorldMatrix(true, false);
+            const expected = f.end.matrixWorld.clone().multiply(relative);
+            assertMatrix(resolveAttachmentWorldMatrix(prop, entities).matrix, expected);
+            assertMatrix(resolveAttachmentWorldMatrix(child, entities).matrix,
+                expected.clone().multiply(new THREE.Matrix4().makeTranslation(0, .2, 0)));
+            assert.notDeepEqual(resolveAttachmentWorldMatrix(control, entities).matrix.elements, f.end.matrixWorld.elements,
+                'weighted FK and unreachable IK handles have different frames from the rendered bone');
+        }
     } finally { f.poses.destroy(); }
 });

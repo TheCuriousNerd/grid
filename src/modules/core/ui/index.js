@@ -592,8 +592,8 @@ const CoreUI = {
             return this.worldInteractions.spawnEntityGraphFromData(records, historyLabel, options);
         },
 
-        spawnBoneAnchorGraph(records, modelId, anchorIds, options = {}) {
-            return this.worldInteractions.spawnBoneAnchorGraph(records, modelId, anchorIds, options);
+        spawnBoneAnchorGraph(records, modelId, helperIds, options = {}) {
+            return this.worldInteractions.spawnBoneAnchorGraph(records, modelId, helperIds, options);
         },
 
         // Swap one object for a whole graph as a single undo entry, restoring

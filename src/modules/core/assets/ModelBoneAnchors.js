@@ -78,18 +78,16 @@ export async function createModelBoneAnchors(grid, objectId, options = {}) {
             ]
         } };
     });
-    if (!records.length && (pose || !directBoneProps(entities, activeIds, objectId).length)) {
+    if (!records.length && !directBoneProps(entities, activeIds, objectId).length) {
         return { objectCount: 0, existingCount: targets.length };
     }
     const ui = grid.modules.get('core.ui')?.api;
-    if (pose ? !ui?.spawnEntityGraphFromData : !ui?.spawnBoneAnchorGraph) throw new Error('Object creation is unavailable');
+    if (!ui?.spawnBoneAnchorGraph) throw new Error('Object creation is unavailable');
     const token = {};
     object[CREATING] = token;
     try {
-        const placement = { exactScale: true, signal: options.signal, isCurrent: canEdit };
-        const result = pose
-            ? { spawned: await ui.spawnEntityGraphFromData(records, 'create pose rig', placement) }
-            : await ui.spawnBoneAnchorGraph(records, objectId, [...controlIds.values()], placement);
+        const placement = { exactScale: true, signal: options.signal, isCurrent: canEdit, pose };
+        const result = await ui.spawnBoneAnchorGraph(records, objectId, [...controlIds.values()], placement);
         return { objectCount: result.spawned.length, existingCount: targets.length - records.length,
             ...(result.reattachedCount ? { reattachedCount: result.reattachedCount } : {}) };
     } finally {
