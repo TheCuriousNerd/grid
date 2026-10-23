@@ -61,7 +61,8 @@ import { createTriggerComponentDefinition } from '../src/modules/core/components
 import { createSpaceSpawnPointComponentDefinition } from '../src/modules/core/components/builtins/SpaceSpawnPointComponent.js';
 import { createStateMachineComponentDefinition } from '../src/modules/core/components/builtins/StateMachineComponent.js';
 import { createBehaviorComponentDefinition } from '../src/modules/core/components/builtins/BehaviorComponent.js';
-import { resolveAttachmentWorldMatrix } from '../src/modules/core/components/builtins/ParentAttachmentComponent.js';
+import { resolveAttachmentWorldMatrix, createParentAttachmentComponentDefinition, ParentAttachmentComponentRuntime } from '../src/modules/core/components/builtins/ParentAttachmentComponent.js';
+import { ModelBonePoseManager } from '../src/modules/core/assets/ModelBonePose.js';
 import {
     SELECTION_BOX_LINE_WIDTH,
     SelectionBoxHelper
@@ -9590,6 +9591,194 @@ test('a world VRM context menu imports to Cyberdeck through the current UI modul
     file.data.name = 'model.glb';
     interactions._onEntityRightClick({ entityId: file.id, screenX: 1, screenY: 2, source: 'world' });
     assert.equal(h.contextMenus.at(-1).items.some(item => item.label === 'Import VRM avatar'), false);
+});
+
+function jointTransformHarness(t, { flatland = false } = {}) {
+    let wi, poses;
+    const runtimes = [];
+    t.after(async () => {
+        wi?.destroy();
+        for (const runtime of runtimes) runtime.destroy();
+        poses?.destroy();
+        await new Promise(resolve => setTimeout(resolve, 0));
+    });
+    const h = createHarness(t);
+    const make = (id, properties = null) => ({ id, type: 'core:group', data: { name: id,
+        components: properties ? [{ id: `${id}-attachment`, type: 'parent-attachment', version: 1, enabled: true,
+            properties: { ...createParentAttachmentComponentDefinition().defaultProperties, ...properties } }] : [] },
+        position: new THREE.Vector3(), rotation: new THREE.Euler(), scale: new THREE.Vector3(1, 1, 1), mesh: new THREE.Group() });
+    const model = make('rig');
+    model.position.set(2, 1, -4); model.mesh.position.copy(model.position);
+    model.rotation.y = 0.4; model.mesh.rotation.copy(model.rotation);
+    const root = new THREE.Bone(); root.name = 'UpperArm'; root.position.y = 1;
+    const elbow = new THREE.Bone(); elbow.name = 'Forearm'; elbow.position.x = 1;
+    const hand = new THREE.Bone(); hand.name = 'Hand'; hand.position.x = 1;
+    root.add(elbow); elbow.add(hand); model.mesh.add(root);
+    registerModelAttachmentSource(model, model, model.mesh);
+    const key = name => listModelAttachmentTargets(model).find(target => target.label === name).value;
+    const fk = make('FK joint', { parentObjectId: model.id, parentBone: key('UpperArm'), boneMode: 'pose' });
+    const ik = make('IK hand', { parentObjectId: model.id, parentBone: key('Hand'), boneMode: 'ik', poseWeight: 0 });
+    h.state.entities.push(model, fk, ik);
+    for (const entity of h.state.entities) h.state.activeIds.add(entity.id);
+    h.modulesById.get('core.entities').api.get = id => h.state.entities.find(entity => entity.id === id);
+    const canvas = { style: {}, addEventListener() {}, removeEventListener() {},
+        ownerDocument: { addEventListener() {}, removeEventListener() {} } };
+    const scene = { camera: new THREE.PerspectiveCamera(), scene: new THREE.Scene(), renderer: { domElement: canvas },
+        api: { isFlatlandPresentationActive: () => flatland, refreshFlatlandPresentation() {} } };
+    scene.scene.add(model.mesh, fk.mesh, ik.mesh);
+    h.modulesById.set('core.scene', scene);
+    let allowed = true, previews = 0, ended = 0;
+    h.modulesById.set('core.permissions', { api: { can: () => allowed } });
+    const commits = [];
+    Object.assign(h.modulesById.get('core.spaces').api, {
+        getActiveLayer: () => 0, getEntityLayerId: () => 0,
+        commitEntityTransform: (...args) => commits.push(args),
+        beginTransformPreview: () => ({}), updateTransformPreview: () => previews++, endTransformPreview: () => ended++
+    });
+    poses = new ModelBonePoseManager(h.grid);
+    h.modulesById.set('core.assets', { api: { getBonePoseGeneration: () => poses.generation,
+        registerBonePoseControl: (owner, context) => poses.register(owner, context) } });
+    runtimes.push(...[fk, ik].map(object => new ParentAttachmentComponentRuntime({ object, grid: h.grid,
+        host: { layerId: 0 }, getComponent: () => object.data.components[0], setStatus() {} })));
+    for (const runtime of runtimes) runtime.start();
+    h.modulesById.set('core.components', { api: { reconcileObject(id) {
+        runtimes.find(runtime => runtime.object.id === id)?.updateFrame();
+    } } });
+    wi = new WorldInteractions(h.grid, h.windowManager);
+    wi.init();
+    const frame = () => {
+        poses.beginFrame();
+        poses.applyFrame();
+        for (const runtime of runtimes) runtime.updateFrame();
+        h.grid.modules.emit('scene:before-render', {});
+    };
+    frame();
+    return { ...h, model, root, hand, fk, ik, scene, wi, frame, commits,
+        set allowed(value) { allowed = value; }, get previews() { return previews; }, get ended() { return ended; } };
+}
+
+test('clicking FK and IK joints opens in-scene controls without freezing or authoring the idle pose', t => {
+    const h = jointTransformHarness(t);
+    const { wi, fk, ik } = h;
+    const authored = JSON.stringify(fk.data);
+    h.grid.modules.emit('entity:clicked', { entityId: fk.id });
+    const first = wi.freeTransform;
+    assert.equal(first.controls.mode, 'rotate');
+    assert.equal(first.controls.space, 'local');
+    assert.ok(first.hud.el.children.some(child => child.textContent === 'Move'));
+    assert.ok(first.hud.el.children.some(child => child.textContent === 'Rotate'));
+    assert.equal(fk._suspendParentAttachment, undefined);
+    assert.equal(h.commits.length, 0);
+    h.root.position.y += 0.4;
+    h.frame();
+    const live = h.root.getWorldPosition(new THREE.Vector3());
+    assert.ok(first.jointProxy.position.distanceTo(live) < 1e-8, 'idle handles follow the final rendered joint');
+    assert.equal(JSON.stringify(fk.data), authored);
+
+    h.grid.modules.emit('entity:clicked', { entityId: ik.id, cameraSelection: true });
+    assert.equal(first.jointProxy.parent, null);
+    assert.equal(first.controls.object, undefined);
+    assert.equal(wi.freeTransform.controls.mode, 'translate');
+    assert.equal(wi.freeTransform.controls.space, 'world');
+    h.grid.modules.emit('world:clicked', { cameraSelection: false });
+    assert.equal(wi.freeTransform, null);
+    assert.equal(wi.selection.size, 0);
+    assert.equal(wi.history.undoStack.length, 0);
+});
+
+test('joint rotation and movement preview live, commit once per handle release, and undo and redo', async t => {
+    const h = jointTransformHarness(t);
+    const { wi, fk } = h;
+    h.grid.modules.emit('entity:clicked', { entityId: fk.id });
+    const { controls, jointProxy } = wi.freeTransform;
+    const start = h.root.quaternion.clone();
+    controls.dragging = true;
+    let undoWhileHeld = 0;
+    const undo = wi.history.undo;
+    wi.history.undo = () => { undoWhileHeld++; };
+    wi._onGlobalKeyDown({ ctrlKey: true, key: 'z' });
+    wi.history.undo = undo;
+    assert.equal(undoWhileHeld, 0, 'held handles own their transaction until release or cancellation');
+    jointProxy.rotateZ(Math.PI / 4);
+    controls.dispatchEvent({ type: 'objectChange' });
+    h.frame();
+    assert.ok(h.root.quaternion.angleTo(start) > 0.7, 'the skeleton follows the held rotation handle');
+    assert.equal(h.commits.length, 0, 'a preview is not a durable write');
+    assert.equal(h.previews, 1);
+    controls.dragging = false;
+    h.frame();
+    assert.equal(h.commits.length, 1);
+    assert.equal(wi.history.undoStack.length, 1);
+    assert.equal(h.ended, 1);
+    assert.equal(fk._suspendParentAttachment, undefined);
+    assert.ok(Math.abs(fk.data.components[0].properties.localRotationZ - 45) < 1e-7);
+    await wi.history.undo(); h.frame();
+    assert.ok(h.root.quaternion.angleTo(start) < 1e-7);
+    await wi.history.redo(); h.frame();
+    assert.ok(h.root.quaternion.angleTo(start) > 0.7);
+    const beforeMove = h.root.getWorldPosition(new THREE.Vector3());
+    wi._onFreeTransformKeyDown({ key: '1', stopPropagation() {} });
+    assert.equal(controls.mode, 'translate');
+    controls.dragging = true;
+    jointProxy.position.y += 0.25;
+    controls.dispatchEvent({ type: 'objectChange' });
+    controls.dragging = false;
+    h.frame();
+    assert.ok(Math.abs(h.root.getWorldPosition(new THREE.Vector3()).y - beforeMove.y - 0.25) < 1e-7);
+    assert.equal(wi.history.undoStack.length, 2);
+});
+
+test('joint selection respects permissions and modifiers and cancels previews on Escape or dependency unload', t => {
+    const h = jointTransformHarness(t);
+    const { wi, fk, ik } = h;
+    h.allowed = false;
+    h.grid.modules.emit('entity:clicked', { entityId: fk.id });
+    assert.equal(wi.freeTransform, null);
+    h.allowed = true;
+    h.grid.modules.emit('entity:clicked', { entityId: fk.id });
+    h.grid.modules.emit('entity:clicked', { entityId: ik.id, shift: true });
+    assert.equal(wi.selection.size, 2);
+    assert.equal(wi.freeTransform, null, 'Shift extends the selection without starting a single-joint edit');
+    h.grid.modules.emit('entity:clicked', { entityId: fk.id });
+    const session = wi.freeTransform;
+    session.controls.dragging = true;
+    session.jointProxy.position.y += 0.5;
+    session.controls.dispatchEvent({ type: 'objectChange' });
+    wi._onFreeTransformKeyDown({ key: 'Escape', stopPropagation() {} });
+    h.frame();
+    assert.equal(wi.freeTransform, null);
+    assert.equal(fk.data.components[0].properties.localY, 0);
+    assert.equal(h.commits.length, 0);
+    h.grid.modules.emit('entity:clicked', { entityId: fk.id });
+    const proxy = wi.freeTransform.jointProxy;
+    h.grid.modules.emit('module:before-unload', { id: 'core.assets' });
+    assert.equal(wi.freeTransform, null);
+    assert.equal(proxy.parent, null);
+    assert.equal(fk._userTransformEdit, undefined);
+});
+
+test('joint handles retain Flatland axes and cancel an active preview when editing authority is revoked', t => {
+    const h = jointTransformHarness(t, { flatland: true });
+    const { wi, fk } = h;
+    h.grid.modules.emit('entity:clicked', { entityId: fk.id });
+    const session = wi.freeTransform;
+    assert.equal(session.controls.mode, 'rotate');
+    assert.equal(session.controls.showX, false);
+    assert.equal(session.controls.showY, true);
+    wi._onFreeTransformKeyDown({ key: '1', stopPropagation() {} });
+    assert.equal(session.controls.showX, true);
+    assert.equal(session.controls.showY, false);
+    assert.equal(session.controls.showZ, true);
+    session.controls.dragging = true;
+    session.jointProxy.position.x += 0.2;
+    session.controls.dispatchEvent({ type: 'objectChange' });
+    assert.equal(h.commits.length, 0);
+    h.allowed = false;
+    h.frame();
+    assert.equal(wi.freeTransform, null);
+    assert.equal(fk.data.components[0].properties.localX, 0);
+    assert.equal(wi.history.undoStack.length, 0);
+    assert.equal(h.ended, 1);
 });
 
 test('Free Transform and Move preserve negative object heights through release and snap', t => {
