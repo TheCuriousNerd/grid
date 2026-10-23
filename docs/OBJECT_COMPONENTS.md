@@ -1273,6 +1273,14 @@ nearest imported parent bone, with skeleton roots under the model/user. Their
 bone transforms twice. The default/manual Objects view preserves imported
 sibling order; explicit manual ordering and other sort modes remain available.
 
+Creating or recreating anchors places direct bone-following props under the
+matching anchors in Objects. Their exact transforms and component IDs are
+preserved, including offsets from a previously removed anchor; their children
+keep following them. Existing anchors are reused, so repeating Create can
+restore parenting without adding duplicate helpers. Creation and prop parenting
+share one Undo step. Props with an explicit non-root parent and pose/IK controls
+are left in their existing hierarchy. Disabled prop bindings remain disabled.
+
 The Model component's **Bones** dropdown offers **As authored**, **Show all**
 and **Hide all**. Show all draws the loaded skeleton and reveals created FK/IK
 joint helpers; Hide all hides those helpers and their pick targets without

@@ -316,7 +316,8 @@ export class ModelComponentRuntime {
             ?.createModelBoneAnchors(this.object.id, { signal: this.context.signal });
         if (!result) throw new Error('Bone anchor creation is unavailable');
         this.context.grid.modules.get('core.ui')?.api?.showNotification?.(
-            result.objectCount ? `Created ${result.objectCount} bone anchors` : 'Bone anchors already exist', 3000);
+            (result.objectCount ? `Created ${result.objectCount} bone anchors` : 'Bone anchors already exist')
+                + (result.reattachedCount ? `; reattached ${result.reattachedCount} prop${result.reattachedCount === 1 ? '' : 's'}` : ''), 3000);
         return result;
     }
 

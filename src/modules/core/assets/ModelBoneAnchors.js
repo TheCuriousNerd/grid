@@ -1,3 +1,4 @@
+import { directBoneProps } from './ModelBoneRemoval.js';
 import { isActiveAvatar, isOwnAvatar } from '../presence/AvatarEditing.js';
 import * as THREE from 'three';
 import { createStableId } from '../components/ComponentRegistry.js';
@@ -77,16 +78,20 @@ export async function createModelBoneAnchors(grid, objectId, options = {}) {
             ]
         } };
     });
-    if (!records.length) return { objectCount: 0, existingCount: targets.length };
+    if (!records.length && (pose || !directBoneProps(entities, activeIds, objectId).length)) {
+        return { objectCount: 0, existingCount: targets.length };
+    }
     const ui = grid.modules.get('core.ui')?.api;
-    if (!ui?.spawnEntityGraphFromData) throw new Error('Object creation is unavailable');
+    if (pose ? !ui?.spawnEntityGraphFromData : !ui?.spawnBoneAnchorGraph) throw new Error('Object creation is unavailable');
     const token = {};
     object[CREATING] = token;
     try {
-        const spawned = await ui.spawnEntityGraphFromData(records, pose ? 'create pose rig' : 'create bone anchors', {
-            exactScale: true, signal: options.signal, isCurrent: canEdit
-        });
-        return { objectCount: spawned.length, existingCount: targets.length - records.length };
+        const placement = { exactScale: true, signal: options.signal, isCurrent: canEdit };
+        const result = pose
+            ? { spawned: await ui.spawnEntityGraphFromData(records, 'create pose rig', placement) }
+            : await ui.spawnBoneAnchorGraph(records, objectId, [...controlIds.values()], placement);
+        return { objectCount: result.spawned.length, existingCount: targets.length - records.length,
+            ...(result.reattachedCount ? { reattachedCount: result.reattachedCount } : {}) };
     } finally {
         if (object[CREATING] === token) delete object[CREATING];
     }

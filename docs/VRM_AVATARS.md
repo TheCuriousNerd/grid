@@ -112,6 +112,12 @@ For a VRM user, **Avatar → Bones** controls viewer-local skeleton display.
 joints. Anchors and controls nest under their nearest imported parent bone;
 only skeleton roots parent directly to the user. The default/manual Objects
 view preserves imported sibling order unless you arrange those rows yourself.
+Creating anchors also reparents props bound directly to those bones beneath
+the matching anchors in Objects, preserving position, rotation, scale, and
+prop descendants. Existing anchors are reused. This works after removing a
+set or when clicking Create again with anchors already present; one Undo
+restores both creation and the previous prop parenting. Explicitly parented
+prop subtrees and skeletal pose controls keep their authored hierarchy.
 **Create joint controls** is available for your own avatar and creates
 FK controls that work with the ordinary transform gizmos and Parent / Attachment
 IK settings. Controls add offsets over locomotion animation; the parsed rig,
