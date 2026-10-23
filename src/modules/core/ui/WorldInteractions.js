@@ -1465,7 +1465,8 @@ export class WorldInteractions {
         const apply = position => {
             const current = this.grid.modules.get('core.entities')?.api?.get?.(entity.id);
             if (!isOwnAvatar(this.grid, current) || !this._canLocally('entity:modify', current.data.owner, current.data.mutationAccess)
-                || !allowSpaceTeleport(this.grid, 'general')) return false;
+                || !allowSpaceTeleport(this.grid, 'general')
+                || this.grid.modules.get('core.scene')?.renderer?.xr?.isPresenting) return false;
             const api = this.grid.modules.get('core.scene')?.api;
             if (!api?.setPlayerPosition?.(position)) return false;
             current.setPresence?.(api.getPlayerPose(), { immediate: true });
@@ -1475,7 +1476,9 @@ export class WorldInteractions {
         if (!apply(next)) return null;
         const after = this.grid.modules.get('core.scene').api.getPlayerPose().position;
         if (JSON.stringify(before) !== JSON.stringify(after)) this._pushWorldUndo({
-            label: this._worldActionLabel(label, 'move user'), undo: () => apply(before), redo: () => apply(after)
+            label: this._worldActionLabel(label, 'move user'),
+            undo: () => { if (!apply(before)) throw new Error('Your player cannot be moved in the current context'); },
+            redo: () => { if (!apply(after)) throw new Error('Your player cannot be moved in the current context'); }
         }, { entityIds: [entity.id] });
         return this._activeEntitySummary(entity);
     }
