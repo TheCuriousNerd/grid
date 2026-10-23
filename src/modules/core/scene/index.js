@@ -2879,8 +2879,12 @@ export default {
                 this.camera.position.y += getFirstPersonCameraHeight(this.walkMode, this);
                 this.camera.updateMatrixWorld?.(true);
             }
+            // The active Walk Mode controller owns the next movement step.
+            // Teleport it through the same reset boundary as Go To or it
+            // would restore its pre-edit position on the following frame.
             this.velocity?.set?.(0, 0, 0); this.walkVerticalVelocity = 0;
             this._resetWalkTapGesture?.();
+            this.api?.resetMovement?.();
             return true;
         },
 
