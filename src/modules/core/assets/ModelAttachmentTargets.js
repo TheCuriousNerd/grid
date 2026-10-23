@@ -33,7 +33,10 @@ export function registerModelAttachmentSource(object, owner, model, { priority =
     }
     // Extra skin bones (including hair/accessories) use node paths, because
     // ordinary glTF rigs can contain several bones with the same name.
+    const nodeOrder = new WeakMap();
+    let order = 0;
     model.traverse(node => {
+        nodeOrder.set(node, order++);
         if (!node.isBone || humanNodes.has(node) || targets.size >= MODEL_ATTACHMENT_TARGET_LIMIT) return;
         const path = modelNodePath(node, model);
         if (path === null || path.length > 512) return;
@@ -43,6 +46,7 @@ export function registerModelAttachmentSource(object, owner, model, { priority =
     for (const target of targets.values()) {
         target.parentValue = '';
         target.depth = 0;
+        target.order = nodeOrder.get(target.node);
         for (let node = target.node.parent; node && node !== model.parent; node = node.parent) {
             target.depth++;
             if (!target.parentValue && keysByNode.has(node)) target.parentValue = keysByNode.get(node);
@@ -71,7 +75,7 @@ export function getModelAttachmentTarget(object, key) {
 
 export function listModelAttachmentTargets(object) {
     return [...(object?.[SOURCE]?.targets?.values() || [])]
-        .map(({ value, label, kind, parentValue, depth }) => ({ value, label, kind, parentValue, depth }));
+        .map(({ value, label, kind, parentValue, depth, order }) => ({ value, label, kind, parentValue, depth, order }));
 }
 
 export function modelAttachmentTargetMatrix(object, key, out = new THREE.Matrix4(), options = {}) {

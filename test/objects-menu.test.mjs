@@ -10530,3 +10530,23 @@ test('user descendant filtering is cycle-safe and excludes annotations and disab
     assert.equal(filterObjectMenuHierarchy([user, child], prefs).length, 2);
     assert.equal(filterObjectMenuHierarchy([user, child], prefs, { annotations: true }).length, 0);
 });
+
+
+test('manual hierarchy uses source bone sibling order while preserving explicit order and unrelated prop slots', () => {
+    const user = makeEntity('rig-user', 'core:avatar');
+    const helper = (id, order) => {
+        const entity = makeEntity(id, 'core:group');
+        entity.data.components = [{ type: 'parent-attachment', properties: { parentObjectId: user.id,
+            boneModelObjectId: user.id, parentBone: id } }];
+        entity.data.boneAnchorOrigin = { kind: 'anchor', order };
+        return entity;
+    };
+    const arm = helper('Arm', 3), spine = helper('Spine', 1), leg = helper('Leg', 5);
+    const prop = makeEntity('prop', 'core:cube');
+    prop.data.components = [{ type: 'parent-attachment', properties: { parentObjectId: user.id } }];
+    const entities = [user, arm, prop, leg, spine];
+    const ids = options => arrangeObjectMenuHierarchy(entities, options).map(row => row.entity.id);
+    assert.deepEqual(ids({ boneOrder: true }), [user.id, spine.id, prop.id, arm.id, leg.id]);
+    assert.deepEqual(ids({ boneOrder: false }), entities.map(entity => entity.id));
+    assert.deepEqual(ids({ boneOrder: true, manualOrder: [arm.id] }), [user.id, arm.id, prop.id, spine.id, leg.id]);
+});

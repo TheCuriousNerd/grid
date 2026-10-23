@@ -249,7 +249,7 @@ export function filterObjectMenuHierarchy(current, preferences, { query = '', an
  * attachment cycles. Search/filtering can remove a parent; its visible child
  * then becomes a root until that parent is visible again.
  */
-export function arrangeObjectMenuHierarchy(entities) {
+export function arrangeObjectMenuHierarchy(entities, { boneOrder = false, manualOrder = [] } = {}) {
     const ordered = [...entities];
     const byId = new Map(ordered.map((entity) => [String(entity.id), entity]));
     const parentById = new Map();
@@ -282,6 +282,33 @@ export function arrangeObjectMenuHierarchy(entities) {
         if (!parentId) continue;
         if (!children.has(parentId)) children.set(parentId, []);
         children.get(parentId).push(entity);
+    }
+
+    // Default/manual view keeps generated bone siblings in source rig order.
+    // Reorder only their own slots so props and explicitly ordered rows retain
+    // the viewer's choices. Name/type/size views keep their selected sort.
+    if (boneOrder) {
+        const ranked = new Set(manualOrder.map(String));
+        const reorder = siblings => {
+            const groups = new Map();
+            siblings.forEach((entity, index) => {
+                const origin = entity.data?.boneAnchorOrigin, binding = getBoneObjectBinding(entity);
+                if (ranked.has(String(entity.id)) || !binding || !Number.isSafeInteger(origin?.order)) return;
+                const key = JSON.stringify([binding.modelObjectId, origin.kind]);
+                if (!groups.has(key)) groups.set(key, []);
+                groups.get(key).push({ entity, index });
+            });
+            for (const group of groups.values()) {
+                const sorted = [...group].sort((a, b) => a.entity.data.boneAnchorOrigin.order - b.entity.data.boneAnchorOrigin.order);
+                group.forEach(({ index }, i) => { siblings[index] = sorted[i].entity; });
+            }
+        };
+        for (const siblings of children.values()) reorder(siblings);
+        // A filtered-out model root can leave several bone roots at top level.
+        const roots = ordered.filter(entity => !parentById.has(String(entity.id)));
+        reorder(roots);
+        let index = 0;
+        for (let i = 0; i < ordered.length; i++) if (!parentById.has(String(ordered[i].id))) ordered[i] = roots[index++];
     }
 
     const result = [];
@@ -2524,7 +2551,9 @@ export class ObjectsMenu {
             return;
         }
 
-        const hierarchy = arrangeObjectMenuHierarchy(filtered);
+        const hierarchy = arrangeObjectMenuHierarchy(filtered, {
+            boneOrder: this.preferences.sortBy === 'manual', manualOrder: this.manualOrder
+        });
         const parentIds = new Set(
             hierarchy.map(({ parentId }) => parentId).filter(Boolean)
         );

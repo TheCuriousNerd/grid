@@ -1,7 +1,7 @@
 import { isActiveAvatar, isOwnAvatar } from '../presence/AvatarEditing.js';
 import * as THREE from 'three';
 import { createStableId } from '../components/ComponentRegistry.js';
-import { getParentAttachmentComponent, resolveAttachmentWorldMatrix } from '../components/builtins/ParentAttachmentComponent.js';
+import { resolveAttachmentWorldMatrix } from '../components/builtins/ParentAttachmentComponent.js';
 import { listModelAttachmentTargets, modelAttachmentTargetMatrix, modelAttachmentSourceToken } from './ModelAttachmentTargets.js';
 
 const CREATING = Symbol.for('grid.entity.creatingBoneAnchors');
@@ -34,12 +34,13 @@ export async function createModelBoneAnchors(grid, objectId, options = {}) {
         throw new Error('You need permission to edit this model and add objects in its active layer');
     }
     const pose = options.pose === true;
-    const targets = listModelAttachmentTargets(object).sort((a, b) => a.depth - b.depth);
+    const targets = listModelAttachmentTargets(object).sort((a, b) => a.depth - b.depth || a.order - b.order);
     if (!targets.length) throw new Error('This model has no loaded bones');
     const existing = new Set(), controlIds = new Map();
-    for (const entity of entities.getAll?.() || []) {
-        if (!activeIds.has(entity.id) || entity.type !== 'core:group') continue;
-        const attachment = getParentAttachmentComponent(entity);
+    const helpers = listModelBoneObjects(grid, objectId)[pose ? 'controls' : 'anchors'];
+    for (const id of helpers) {
+        const entity = entities.get(id);
+        const attachment = entity.data.components.find(record => record.type === 'parent-attachment' && record.properties?.parentBone);
         const properties = attachment?.properties || {};
         if ((properties.boneModelObjectId || properties.parentObjectId) !== objectId) continue;
         if (pose !== ['pose', 'ik'].includes(properties.boneMode)) continue;
@@ -58,15 +59,16 @@ export async function createModelBoneAnchors(grid, objectId, options = {}) {
         matrix.decompose(position, quaternion, scale);
         const rotation = new THREE.Euler().setFromQuaternion(quaternion);
         return { type: 'core:group', data: {
-            boneAnchorOrigin: { modelObjectId: objectId, kind: pose ? 'control' : 'anchor' },
+            boneAnchorOrigin: { modelObjectId: objectId, kind: pose ? 'control' : 'anchor', order: target.order },
             id: controlIds.get(target.value), name: pose ? `${target.label} · Control` : target.label, pickSize: 0.08,
             position: { x: position.x, y: position.y, z: position.z },
             rotation: { x: rotation.x, y: rotation.y, z: rotation.z },
             scale: { x: scale.x, y: scale.y, z: scale.z },
             components: [
                 { id: createStableId(), type: 'parent-attachment', version: 1, enabled: true,
-                    properties: { parentObjectId: pose && target.parentValue ? controlIds.get(target.parentValue) : objectId,
-                        parentBone: target.value, ...(pose ? { boneModelObjectId: objectId, boneMode: 'pose', poseWeight: 1 } : {}),
+                    properties: { parentObjectId: target.parentValue ? controlIds.get(target.parentValue) : objectId,
+                        parentBone: target.value, boneModelObjectId: objectId, boneMode: pose ? 'pose' : 'follow',
+                        ...(pose ? { poseWeight: 1 } : {}),
                         localX: 0, localY: 0, localZ: 0,
                         localRotationX: 0, localRotationY: 0, localRotationZ: 0,
                         localScaleX: 1, localScaleY: 1, localScaleZ: 1, showGizmo: pose } },
@@ -107,7 +109,7 @@ export function listModelBoneObjects(grid, objectId) {
         const properties = attachment?.properties;
         if ((properties?.boneModelObjectId || properties?.parentObjectId) !== objectId) continue;
         const origin = object.data.boneAnchorOrigin;
-        const marked = origin?.modelObjectId === objectId && ['control', 'anchor'].includes(origin.kind);
+        const marked = ['control', 'anchor'].includes(origin?.kind);
         const legacy = !origin && records.some(c => c.type === 'empty-helper')
             && records.every(c => ['parent-attachment', 'empty-helper'].includes(c.type));
         if (!marked && !legacy) continue;
@@ -133,17 +135,10 @@ export function removeModelBoneAnchors(grid, objectId, options = {}) {
         throw new Error('You need permission to edit this rig to remove its bone helpers');
     }
     const { anchors, controls } = listModelBoneObjects(grid, objectId);
-    const ids = options.pose === true ? controls : anchors, selected = new Set(ids);
+    const ids = options.pose === true ? controls : anchors;
     if (ids.some(id => !can('entity:delete', entities.get(id)))) throw new Error('You need permission to remove every bone helper');
-    // A separate attachment must be detached deliberately. Deleting its
-    // parent would otherwise leave a dangling binding or remove user content.
-    const dependents = (entities.getAll?.() || []).filter(object => active?.has(object.id)
-        && !selected.has(object.id) && (Array.isArray(object.data?.components) ? object.data.components : []).some(c =>
-            c.type === 'parent-attachment' && ['parentObjectId', 'boneModelObjectId', 'ikPoleObjectId']
-                .some(key => selected.has(c.properties?.[key]))));
-    if (dependents.length) throw new Error(`Detach ${dependents.length} attached object${dependents.length === 1 ? '' : 's'} before removing these bone helpers`);
     if (ids.length && grid.modules.get('core.ui')?.api?.removeEntities?.(
-        ids, options.pose ? 'remove joint controls' : 'remove bone anchors') !== true) {
+        ids, options.pose ? 'remove joint controls' : 'remove bone anchors', { preserveBoneAttachments: true }) !== true) {
         throw new Error('Grid could not remove these bone helpers');
     }
     return { objectCount: ids.length, remainingCount: anchors.length + controls.length - ids.length };

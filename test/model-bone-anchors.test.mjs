@@ -335,7 +335,7 @@ test('removal distinguishes generated anchors and controls, preserves props, and
     await createModelBoneAnchors(h.grid, host.id, { pose: true });
     const original = listModelBoneObjects(h.grid, host.id);
     assert.equal(original.anchors.length, 1); assert.equal(original.controls.length, 1);
-    assert.deepEqual(h.objects.get(original.anchors[0]).data.boneAnchorOrigin, { modelObjectId: host.id, kind: 'anchor' });
+    assert.deepEqual(h.objects.get(original.anchors[0]).data.boneAnchorOrigin, { modelObjectId: host.id, kind: 'anchor', order: 1 });
     const prop = object('prop', { parentObjectId: host.id, parentBone: 'humanoid:head' }); prop.type = 'core:cube';
     const custom = object('custom', { parentObjectId: host.id, parentBone: 'humanoid:head' });
     custom.data.components.push({ type: 'empty-helper' }, { type: 'light' });
@@ -354,7 +354,7 @@ test('removal distinguishes generated anchors and controls, preserves props, and
     assert.equal(h.objects.has(legacy.id), false);
 });
 
-test('bone helper removal refuses cancellation, denied deletes and dependent props before any mutation', async () => {
+test('bone helper removal refuses cancellation and denied deletes before mutation', async () => {
     const { host } = rig(), h = harness(host);
     await createModelBoneAnchors(h.grid, host.id);
     const anchor = h.objects.get(listModelBoneObjects(h.grid, host.id).anchors[0]); anchor.data.owner = 'anchor-owner';
@@ -365,10 +365,6 @@ test('bone helper removal refuses cancellation, denied deletes and dependent pro
     h.modules.get('core.permissions').api.can = action => action !== 'entity:delete';
     assert.throws(() => removeModelBoneAnchors(h.grid, host.id), /permission/);
     h.modules.get('core.permissions').api.can = () => true;
-    const prop = object('dependent', { parentObjectId: anchor.id }); prop.type = 'core:cube';
-    prop.data.components[0].enabled = false;
-    h.objects.set(prop.id, prop); h.activeIds.add(prop.id);
-    assert.throws(() => removeModelBoneAnchors(h.grid, host.id), /Detach 1 attached object/);
     assert.equal(mutations, 0); assert.equal(h.objects.has(anchor.id), true);
     h.activeIds.delete(host.id); assert.throws(() => removeModelBoneAnchors(h.grid, host.id), /permission/);
 });
@@ -390,4 +386,127 @@ test('bone removal restores stable helper ids, offsets and component records in 
     assert.deepEqual(h.objects.get(id).data.components, saved.components);
     assert.deepEqual(h.objects.get(id).data.boneAnchorOrigin, saved.boneAnchorOrigin);
     assert.equal(await ui.history.redo(), true); assert.equal(h.objects.has(id), false);
+});
+
+
+function worldEditing(h, commit = () => true) {
+    const entities = h.modules.get('core.entities').api;
+    entities.remove = id => { h.objects.delete(id); h.activeIds.delete(id); };
+    entities.spawn = async (type, data) => {
+        const entity = object(data.id); entity.type = type; entity.data = structuredClone(data);
+        for (const key of ['position', 'rotation', 'scale']) if (data[key]) Object.assign(entity[key], data[key]);
+        h.objects.set(entity.id, entity); h.activeIds.add(entity.id); return entity;
+    };
+    h.modules.get('core.spaces').api.commitEntityTransform = commit;
+    h.modules.set('core.components', { api: { reconcileObject() {}, attachObject() {} } });
+    const ui = new WorldInteractions(h.grid);
+    h.modules.get('core.ui').api.removeEntities = ui.removeEntities.bind(ui);
+    return ui;
+}
+
+for (const pose of [false, true]) test(`VRM helpers nest in the imported bone hierarchy without applying parent transforms twice (pose=${pose})`, async () => {
+    const previous = globalThis.ProgressEvent;
+    globalThis.ProgressEvent ||= class ProgressEvent { constructor(type, values = {}) { Object.assign(this, { type }, values); } };
+    let model;
+    try {
+        model = await parseModelAsset(makeMinimalVRMBlob({ hierarchy: true }), { name: 'avatar.vrm', mimeType: 'model/gltf-binary' });
+        const host = object('avatar-rig'); host.mesh.add(model); registerModelAttachmentSource(host, model, model);
+        const h = harness(host), targets = listModelAttachmentTargets(host);
+        await createModelBoneAnchors(h.grid, host.id, { pose });
+        const helpers = new Map([...h.objects.values()].filter(o => o !== host)
+            .map(o => [o.data.components[0].properties.parentBone, o]));
+        assert.equal(helpers.size, 15);
+        for (const target of targets) {
+            const helper = helpers.get(target.value), binding = helper.data.components[0].properties;
+            assert.equal(binding.parentObjectId, target.parentValue ? helpers.get(target.parentValue).id : host.id);
+            assert.equal(binding.boneModelObjectId, host.id);
+            assertMatrix(resolveAttachmentWorldMatrix(helper, h.modules.get('core.entities').api, { activeIds: h.activeIds }).matrix,
+                modelAttachmentTargetMatrix(host, target.value).matrix);
+        }
+        assert.equal(helpers.get('humanoid:leftHand').data.components[0].properties.parentObjectId, helpers.get('humanoid:leftLowerArm').id);
+        assert.equal(helpers.get('humanoid:leftFoot').data.components[0].properties.parentObjectId, helpers.get('humanoid:leftLowerLeg').id);
+        assert.deepEqual(await createModelBoneAnchors(h.grid, host.id, { pose }), { objectCount: 0, existingCount: 15 });
+    } finally { disposeModelAsset(model); globalThis.ProgressEvent = previous; }
+});
+
+test('removing anchors rebinds props to the same bone, preserves exact transforms and descendants, and undoes as one edit', async () => {
+    const { host, hand, key } = rig(), h = harness(host);
+    await createModelBoneAnchors(h.grid, host.id);
+    const anchor = h.objects.get(listModelBoneObjects(h.grid, host.id).anchors[0]);
+    Object.assign(anchor.data.components[0].properties, { localX: .7, localRotationZ: 25, localScaleX: 2 });
+    const prop = object('watch', { parentObjectId: anchor.id, localX: .3, localRotationY: 31, localScaleY: .6 }); prop.type = 'core:cube';
+    const child = object('watch-label', { parentObjectId: prop.id, localY: .1 });
+    for (const item of [prop, child]) { h.objects.set(item.id, item); h.activeIds.add(item.id); }
+    const entities = h.modules.get('core.entities').api, ui = worldEditing(h);
+    const original = structuredClone(prop.data.components), descendant = structuredClone(child.data.components);
+    const before = resolveAttachmentWorldMatrix(prop, entities).matrix.clone();
+    const childBefore = resolveAttachmentWorldMatrix(child, entities).matrix.clone();
+    hand.updateWorldMatrix(true, false);
+    const relative = hand.matrixWorld.clone().invert().multiply(before);
+    assert.deepEqual(removeModelBoneAnchors(h.grid, host.id), { objectCount: 1, remainingCount: 0 });
+    assert.equal(h.objects.has(anchor.id), false); assert.equal(ui.history.undoStack.length, 1);
+    const binding = prop.data.components[0].properties;
+    assert.equal(binding.parentObjectId, host.id); assert.equal(binding.parentBone, key); assert.equal(binding.boneModelObjectId, host.id);
+    assert.equal(prop.data.components[0].id, original[0].id);
+    assert.ok(binding.localMatrix, 'rotated nonuniform helper scale preserves its exact local matrix');
+    assertMatrix(resolveAttachmentWorldMatrix(prop, entities).matrix, before);
+    assertMatrix(resolveAttachmentWorldMatrix(child, entities).matrix, childBefore);
+    assert.deepEqual(child.data.components, descendant);
+    hand.position.x += .5; hand.rotation.z += .3; hand.updateWorldMatrix(true, false);
+    assertMatrix(resolveAttachmentWorldMatrix(prop, entities).matrix, hand.matrixWorld.clone().multiply(relative));
+    const rebound = structuredClone(prop.data.components);
+    assert.equal(await ui.history.undo(), true);
+    assert.equal(h.objects.has(anchor.id), true); assert.deepEqual(prop.data.components, original);
+    assert.equal(await ui.history.redo(), true);
+    assert.equal(h.objects.has(anchor.id), false); assert.deepEqual(prop.data.components, rebound);
+});
+
+test('bone removal preserves disabled prop attachments and existing direct bone bindings', async () => {
+    const { host, key } = rig(), h = harness(host);
+    await createModelBoneAnchors(h.grid, host.id);
+    const anchor = h.objects.get(listModelBoneObjects(h.grid, host.id).anchors[0]);
+    const dormant = object('dormant', { parentObjectId: anchor.id, localX: .25 });
+    dormant.data.components[0].enabled = false;
+    const direct = object('direct', { parentObjectId: anchor.id, boneModelObjectId: host.id, parentBone: key, localRotationX: 23 });
+    for (const item of [dormant, direct]) { h.objects.set(item.id, item); h.activeIds.add(item.id); }
+    const oldDirect = structuredClone(direct.data.components[0].properties); worldEditing(h);
+    removeModelBoneAnchors(h.grid, host.id);
+    assert.equal(dormant.data.components[0].enabled, false);
+    assert.equal(dormant.data.components[0].properties.parentBone, key);
+    assert.ok(Math.abs(dormant.data.components[0].properties.localX - .25) < 1e-9);
+    assert.deepEqual(direct.data.components[0].properties, { ...oldDirect, parentObjectId: host.id });
+});
+
+test('a denied child edit or failed attachment commit leaves every prop and helper intact', async () => {
+    const { host } = rig(), h = harness(host);
+    await createModelBoneAnchors(h.grid, host.id);
+    const id = listModelBoneObjects(h.grid, host.id).anchors[0];
+    const props = [object('first', { parentObjectId: id }), object('second', { parentObjectId: id })];
+    for (const item of props) { item.data.owner = item.id; h.objects.set(item.id, item); h.activeIds.add(item.id); }
+    const saved = props.map(item => structuredClone(item.data.components));
+    let failOnce = false;
+    const ui = worldEditing(h, target => { if (target === 'second' && failOnce) { failOnce = false; return false; } return true; });
+    h.modules.get('core.permissions').api.can = (action, context) => !(action === 'entity:modify' && context.targetOwnerId === 'second');
+    assert.throws(() => removeModelBoneAnchors(h.grid, host.id), /permission/);
+    assert.equal(h.objects.has(id), true); assert.equal(ui.history.undoStack.length, 0);
+    assert.deepEqual(props.map(item => item.data.components), saved);
+    h.modules.get('core.permissions').api.can = () => true; failOnce = true;
+    assert.throws(() => removeModelBoneAnchors(h.grid, host.id), /save/);
+    assert.equal(h.objects.has(id), true); assert.equal(ui.history.undoStack.length, 0);
+    assert.deepEqual(props.map(item => item.data.components), saved);
+});
+
+test('removal refuses an IK pole dependency and stale prop history instead of losing bindings', async () => {
+    const { host } = rig(), h = harness(host);
+    await createModelBoneAnchors(h.grid, host.id);
+    const id = listModelBoneObjects(h.grid, host.id).anchors[0];
+    const prop = object('prop', { parentObjectId: id, ikPoleObjectId: id });
+    h.objects.set(prop.id, prop); h.activeIds.add(prop.id); const ui = worldEditing(h);
+    assert.throws(() => removeModelBoneAnchors(h.grid, host.id), /IK pole/);
+    assert.equal(h.objects.has(id), true);
+    prop.data.components[0].properties.ikPoleObjectId = '';
+    removeModelBoneAnchors(h.grid, host.id);
+    prop.data.components[0].properties.localX += 1;
+    assert.equal(await ui.history.undo(), false);
+    assert.equal(h.objects.has(id), false); assert.equal(ui.history.undoStack.length, 1);
 });
