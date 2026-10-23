@@ -79,7 +79,7 @@ import {
     readClipboardPayload,
     snapshotClipboardData
 } from '../files/ClipboardIngest.js';
-import { BASIC_OBJECT_LIBRARY_ITEMS } from './ObjectLibrary.js';
+import { EMPTY_OBJECT_LIBRARY_ITEM, SHAPE_OBJECT_LIBRARY_ITEMS } from './ObjectLibrary.js';
 
 const SNAP_POSITION = 0.5;
 const SNAP_ROTATION = 15; // degrees
@@ -2545,12 +2545,18 @@ export class WorldInteractions {
                 label: 'Shapes',
                 icon: 'grid:cube',
                 disabled: !canSpawn,
-                submenu: BASIC_OBJECT_LIBRARY_ITEMS.map(({ label, icon, type }) => ({
+                submenu: SHAPE_OBJECT_LIBRARY_ITEMS.map(({ label, icon, type }) => ({
                     label,
                     icon,
                     disabled: !canSpawn,
                     action: () => this._spawn(type, point)
                 }))
+            },
+            {
+                label: EMPTY_OBJECT_LIBRARY_ITEM.label,
+                icon: EMPTY_OBJECT_LIBRARY_ITEM.icon,
+                disabled: !canSpawn,
+                action: () => this._spawn(EMPTY_OBJECT_LIBRARY_ITEM.type, point)
             },
             { separator: true },
             {
