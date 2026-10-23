@@ -16,7 +16,8 @@ export const drivesModelBone = properties => ['pose', 'ik'].includes(properties?
 export const boneModelObjectId = properties => String(
     properties?.boneModelObjectId || properties?.parentObjectId || '').trim();
 export const boneControlFrameOptions = properties => ({
-    base: drivesModelBone(properties), ikTarget: properties?.boneMode === 'ik'
+    base: drivesModelBone(properties), ikTarget: properties?.boneMode === 'ik',
+    modelSpace: properties?.boneMode === 'ik' && properties?.ikTargetSpace === 'model'
 });
 const finite = (value, fallback = 0) => Number.isFinite(Number(value)) ? Number(value) : fallback;
 const vector = value => new THREE.Vector3(finite(value?.x), finite(value?.y), finite(value?.z));
@@ -221,7 +222,11 @@ export class ModelBonePoseManager {
                 const properties = propertiesForPreview(context.object, source, target.value, record.properties);
                 const weight = clamp(finite(properties.poseWeight, 1), 0, 1);
                 if (weight === 0) continue;
-                const targetFrame = source.mesh.matrixWorld.clone().multiply(baseFrame).multiply(bonePoseOffset(properties));
+                // A planted target is authored from the model origin, so upstream
+                // FK (especially moving the hips) changes the limb, not its goal.
+                const targetFrame = source.mesh.matrixWorld.clone();
+                if (properties.ikTargetSpace !== 'model') targetFrame.multiply(baseFrame);
+                targetFrame.multiply(bonePoseOffset(properties));
                 const targetPosition = new THREE.Vector3().setFromMatrixPosition(targetFrame);
                 const rootWorld = root.getWorldPosition(new THREE.Vector3());
                 const poleObject = entities?.get?.(properties.ikPoleObjectId);

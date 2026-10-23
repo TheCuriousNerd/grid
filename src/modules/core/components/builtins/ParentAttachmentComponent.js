@@ -632,6 +632,7 @@ export function createParentAttachmentComponentDefinition() {
             parentObjectId: '',
             parentBone: '',
             boneModelObjectId: '', boneMode: 'follow', poseWeight: 1,
+            ikTargetSpace: 'bone',
             ikPoleObjectId: '', ikPoleX: 0, ikPoleY: 0, ikPoleZ: 1,
             localX: 0,
             localY: 0,
@@ -662,6 +663,10 @@ export function createParentAttachmentComponentDefinition() {
             ], description: 'Pose controls edit the skeleton with the same move/rotate/scale tools. IK moves a hand or foot by rotating its two parent joints.' },
             poseWeight: { type: 'number', editor: 'range-number', label: 'Pose blend', min: 0, max: 1, step: 0.01,
                 description: 'Blends the control over the current animation pose.' },
+            ikTargetSpace: { type: 'enum', label: 'IK target space', options: [
+                { value: 'bone', label: 'Bone offset (follows pose)' },
+                { value: 'model', label: 'Model space (planted)' }
+            ], description: 'Model space measures Local position/rotation from the placed model, keeping feet or hands fixed while joints move. Moving the model still carries the targets. Bone offset uses the current joint frame.' },
             ikPoleObjectId: { type: 'string', editor: 'objectRef', label: 'IK pole object',
                 description: 'Optional empty that chooses elbow/knee bend direction. Otherwise uses the rig-space direction below.' },
             ikPoleX: { type: 'number', label: 'IK bend direction X', min: -1000, max: 1000, step: 0.1 },

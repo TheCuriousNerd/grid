@@ -282,3 +282,116 @@ test('joint edits reject shear instead of saving a helper transform the skeleton
     assert.match(converted.error, /shear/); assert.equal(converted.properties, null);
     f.poses.destroy();
 });
+
+function plantedLegFixture() {
+    const model = new THREE.Group(), hips = new THREE.Bone(), legs = [];
+    hips.name = 'Hips'; hips.position.y = 2; model.add(hips);
+    for (const [side, x] of [['Left', 0.2], ['Right', -0.2]]) {
+        const upper = new THREE.Bone(), knee = new THREE.Bone(), foot = new THREE.Bone();
+        upper.name = `${side}Thigh`; knee.name = `${side}Knee`; foot.name = `${side}Foot`;
+        upper.position.x = x; knee.position.y = -1; foot.position.y = -1;
+        hips.add(upper); upper.add(knee); knee.add(foot); legs.push({ upper, knee, foot, x });
+    }
+    const f = fixture(model), hipControl = f.control('Hips', {}, 'hips-control');
+    for (const [index, leg] of legs.entries()) {
+        leg.control = f.control(leg.foot.name, { boneMode: 'ik', ikTargetSpace: 'model', localX: leg.x }, `foot-${index}`);
+        leg.registration = f.register(leg.control);
+    }
+    f.register(hipControl);
+    return { ...f, hips, hipControl, legs };
+}
+
+test('model-space foot IK stays planted while the hips crouch, rotates the knees, and survives serialization', () => {
+    const f = plantedLegFixture(), hipProperties = f.hipControl.data.components[0].properties;
+    try {
+        for (let frame = 0; frame < 12; frame++) {
+            hipProperties.localY = -0.05 * (frame + 1);
+            hipProperties.localRotationY = frame;
+            f.poses.beginFrame(); f.poses.applyFrame();
+            for (const { foot, x, control, registration, knee, upper } of f.legs) {
+                assert.equal(registration.owner._bonePoseStatus, null);
+                const expected = new THREE.Vector3(x, 0, 0);
+                assert.ok(foot.getWorldPosition(new THREE.Vector3()).distanceTo(expected) < 1e-5, 'hip movement must not move the foot');
+                assert.ok(foot.getWorldQuaternion(new THREE.Quaternion()).angleTo(new THREE.Quaternion()) < 1e-6, 'the foot keeps its planted rotation');
+                assertMatrix(resolveAttachmentWorldMatrix(control, f.modules.get('core.entities').api).matrix,
+                    new THREE.Matrix4().makeTranslation(x, 0, 0));
+                assert.equal(knee.position.length(), 1); assert.equal(foot.position.length(), 1);
+                if (frame === 11) assert.ok(knee.getWorldPosition(new THREE.Vector3()).z > upper.getWorldPosition(new THREE.Vector3()).z + 0.2, 'the knee bends forward');
+            }
+        }
+        const saved = JSON.parse(JSON.stringify(f.legs.map(leg => leg.control.data.components)));
+        f.poses.destroy();
+        const replacement = new ModelBonePoseManager(f.grid);
+        replacement.register({}, { object: f.hipControl, getComponent: () => f.hipControl.data.components[0], host: { layerId: 0 } });
+        for (const [index, leg] of f.legs.entries()) {
+            leg.control.data.components = saved[index];
+            replacement.register({}, { object: leg.control, getComponent: () => leg.control.data.components[0], host: { layerId: 0 } });
+        }
+        try {
+            replacement.beginFrame(); replacement.applyFrame();
+            for (const leg of f.legs) assert.ok(leg.foot.getWorldPosition(new THREE.Vector3()).distanceTo(new THREE.Vector3(leg.x, 0, 0)) < 1e-5);
+        } finally { replacement.destroy(); }
+        assert.equal(f.hips.position.y, 2);
+        for (const leg of f.legs) assert.ok(leg.knee.quaternion.angleTo(new THREE.Quaternion()) < 1e-7);
+    } finally { f.poses.destroy(); }
+});
+
+test('planted IK follows model transforms and uses the same model frame for preview and committed target edits', () => {
+    const f = plantedLegFixture(), leg = f.legs[0], entities = f.modules.get('core.entities').api;
+    f.hipControl.data.components[0].properties.localY = -0.6;
+    try {
+        for (const moved of [false, true]) {
+            if (moved) {
+                f.source.position.set(4, 2, -3); f.source.rotation.set(0.2, 0.6, 0.1); f.source.scale.set(2, 0.7, 1.4);
+                f.source.mesh.position.copy(f.source.position); f.source.mesh.rotation.copy(f.source.rotation); f.source.mesh.scale.copy(f.source.scale);
+            }
+            f.source.mesh.updateWorldMatrix(true, true);
+            f.poses.beginFrame(); f.poses.applyFrame();
+            for (const current of f.legs) {
+                const expected = new THREE.Matrix4().copy(f.source.mesh.matrixWorld).multiply(new THREE.Matrix4().makeTranslation(current.x, 0, 0));
+                assertMatrix(resolveAttachmentWorldMatrix(current.control, entities).matrix, expected);
+                assert.ok(current.foot.getWorldPosition(new THREE.Vector3()).distanceTo(new THREE.Vector3().setFromMatrixPosition(expected)) < 1e-5);
+            }
+        }
+        const desired = f.source.mesh.matrixWorld.clone().multiply(new THREE.Matrix4().compose(
+            new THREE.Vector3(leg.x, 0.2, 0.1), new THREE.Quaternion().setFromEuler(new THREE.Euler(0, 0.2, 0)), new THREE.Vector3(1, 1, 1)));
+        const converted = attachmentPropertiesForWorldMatrix(leg.control, desired, entities);
+        assert.equal(converted.error, null); assert.ok(Math.abs(converted.properties.localY - 0.2) < 1e-7);
+        const previewRotation = new THREE.Quaternion();
+        // Native gizmo previews are TRS, so use a uniform model for this rotation preview.
+        f.source.scale.setScalar(1); f.source.mesh.scale.setScalar(1); f.source.mesh.updateWorldMatrix(true, true);
+        const preview = f.source.mesh.matrixWorld.clone().multiply(new THREE.Matrix4().makeTranslation(leg.x, 0.2, 0.1));
+        preview.decompose(leg.control.position, previewRotation, leg.control.scale);
+        leg.control.rotation.setFromQuaternion(previewRotation); leg.control._suspendParentAttachment = true;
+        f.poses.beginFrame(); f.poses.applyFrame();
+        assert.ok(leg.foot.getWorldPosition(new THREE.Vector3()).distanceTo(leg.control.position) < 1e-5);
+        delete leg.control._suspendParentAttachment;
+        leg.control.data.components[0].properties = converted.properties;
+        f.poses.beginFrame(); f.poses.applyFrame();
+        assert.ok(leg.foot.getWorldPosition(new THREE.Vector3()).distanceTo(new THREE.Vector3().setFromMatrixPosition(preview)) < 1e-5);
+    } finally { f.poses.destroy(); }
+});
+
+test('dragging hips previews a planted crouch, cancels, and commits one undoable pose', async () => {
+    const f = plantedLegFixture(), history = [], world = Object.create(WorldInteractions.prototype);
+    world.grid = f.grid; world._canLocally = () => true; world._syncPropertiesTransformFields = () => {};
+    world._transformPreviews = new WeakMap(); world.history = { push: entry => history.push(entry) };
+    world._pushWorldUndo = entry => history.push(entry);
+    f.modules.get('core.spaces').api.commitEntityTransform = () => {};
+    f.modules.set('core.components', { api: { reconcileObject() {} } });
+    const check = lowered => {
+        f.poses.beginFrame(); f.poses.applyFrame();
+        assert.ok(Math.abs(f.hips.getWorldPosition(new THREE.Vector3()).y - (lowered ? 1.4 : 2)) < 1e-5);
+        for (const leg of f.legs) assert.ok(leg.foot.getWorldPosition(new THREE.Vector3()).distanceTo(new THREE.Vector3(leg.x, 0, 0)) < 1e-5);
+    };
+    try {
+        check(false);
+        const cancelled = world._beginTransformEdit([f.hipControl]); f.hipControl.position.y -= 0.6;
+        check(true); world._cancelTransformEdit(cancelled); check(false);
+        const before = world._beginTransformEdit([f.hipControl]); f.hipControl.position.y -= 0.6;
+        check(true); const after = world._finishTransformEdit(before);
+        world._recordTransformUndo('crouch', before, after); check(true);
+        assert.equal(history.length, 1);
+        await history[0].undo(); check(false); await history[0].redo(); check(true);
+    } finally { f.poses.destroy(); }
+});

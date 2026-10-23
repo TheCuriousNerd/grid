@@ -84,7 +84,11 @@ export function modelAttachmentTargetMatrix(object, key, out = new THREE.Matrix4
     if (Math.abs(object.mesh.matrixWorld.determinant()) < 1e-12) {
         return { matrix: null, error: 'The parent transform has zero scale' };
     }
-    if (options.ikTarget && target.node[BONE_IK_FRAME]) {
+    // Model-space IK targets follow the placed model, independently of FK or
+    // animation inside its skeleton. Keep bone/source validation above.
+    if (options.modelSpace) {
+        out.identity();
+    } else if (options.ikTarget && target.node[BONE_IK_FRAME]) {
         out.copy(target.node[BONE_IK_FRAME]);
     } else {
         out.copy(object.mesh.matrixWorld).invert();
