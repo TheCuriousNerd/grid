@@ -1,5 +1,6 @@
 import * as THREE from 'three';
-import { assertBonePoseEditAllowed, drivesModelBone } from '../assets/ModelBonePose.js';
+import { assertBonePoseEditAllowed, boneModelObjectId, drivesModelBone } from '../assets/ModelBonePose.js';
+import { createRigPinControls } from './RigPinControls.js';
 import { PREFAB_MAX_OBJECTS } from '../inventory/PrefabLinks.js';
 import { allowSpaceTeleport } from '../spaces/SpaceTeleportPolicy.js';
 import { PointerTools } from './PointerTools.js';
@@ -4049,7 +4050,8 @@ export class WorldInteractions {
             entity, controls, transformObject: jointProxy, jointProxy, selectionDriven: true, flatland,
             flatlandAdapter: null,
             hud: this._buildGizmoHud(controls, {
-                flatland, jointName: entity.data?.name || 'Joint', onModeChange: configure
+                flatland, jointName: entity.data?.name || 'Joint', onModeChange: configure,
+                rigModelId: boneModelObjectId(getParentAttachmentComponent(entity)?.properties)
             })
         };
         controls.addEventListener('dragging-changed', event => {
@@ -4375,7 +4377,8 @@ export class WorldInteractions {
         resizePolicy = null,
         flatland = false,
         onModeChange = null,
-        jointName = null
+        jointName = null,
+        rigModelId = null
     } = {}) {
         const hud = document.createElement('div');
         hud.setAttribute('role', 'toolbar');
@@ -4446,6 +4449,18 @@ export class WorldInteractions {
         doneBtn.style.color = '#fff';
         doneBtn.style.background = 'rgba(99,102,241,0.5)';
 
+        const pins = rigModelId ? createRigPinControls(this, rigModelId, controls) : null;
+        if (pins) {
+            const actions = document.createElement('div');
+            actions.style.cssText = 'display:flex;flex-wrap:wrap;align-items:center;justify-content:center;gap:6px;';
+            while (hud.firstChild) actions.appendChild(hud.firstChild);
+            hud.style.flexDirection = 'column';
+            hud.style.borderRadius = '16px';
+            hud.style.maxWidth = 'calc(100vw - 32px)';
+            hud.appendChild(pins.el);
+            hud.appendChild(actions);
+        }
+
         const sync = () => {
             for (const [mode, btn] of modeButtons) {
                 const active = controls.mode === mode;
@@ -4454,11 +4469,12 @@ export class WorldInteractions {
                 btn.style.background = active ? 'rgba(99,102,241,0.5)' : 'none';
             }
             if (spaceBtn) spaceBtn.textContent = controls.space === 'world' ? 'World' : 'Local';
+            pins?.sync();
         };
         sync();
 
         document.body.appendChild(hud);
-        return { el: hud, sync };
+        return { el: hud, sync, destroy: () => pins?.destroy() };
     }
 
     _endFreeTransform({ cancelActive = false } = {}) {
@@ -4491,6 +4507,7 @@ export class WorldInteractions {
             this._releaseTransformEdit(target);
             target._suspendAmbientMotion = false;
         }
+        hud?.destroy?.();
         hud?.el?.remove();
         controls.detach();
         controls.getHelper().removeFromParent();
