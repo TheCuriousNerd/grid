@@ -33,7 +33,7 @@ export function buildAvatarProperties(interactions, entity, tab) {
         select.value = entity.data.avatarBoneDisplay || 'hide';
         select.addEventListener('change', () => grid.modules.get('core.presence')?.api?.setAvatarBoneDisplay?.(entity.id, select.value));
         note(pane, 'Bones'); pane.appendChild(select);
-        note(pane, 'Bone display is your view setting. Hidden joints remain available to modules. Create controls to select, pose, and attach objects to joints.');
+        note(pane, 'Bone display affects your view; modules can still access hidden joints. Creating anchors or controls moves props to matching helpers. Controls also let you select and pose joints.');
         const status = document.createElement('p'); status.setAttribute('role', 'status'); pane.appendChild(status);
         let disposed = false;
         const lifetime = new AbortController();

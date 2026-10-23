@@ -437,3 +437,36 @@ for (const boneMode of ['pose', 'ik']) test(`props restored under ${boneMode} co
         }
     } finally { f.poses.destroy(); }
 });
+
+
+for (const boneMode of ['pose', 'ik']) for (const startPose of [false, true])
+test(`switching from ${startPose ? 'control' : 'anchor'} preserves a prop across animated ${boneMode} frames`, () => {
+    const f = fixture(), entities = f.modules.get('core.entities').api;
+    f.source.position.set(3, 2, -1); f.source.mesh.position.copy(f.source.position);
+    f.source.scale.set(2, 1, .7); f.source.mesh.scale.copy(f.source.scale);
+    const control = f.control('Hand', { boneMode, poseWeight: .4, localX: 6, localY: 3, localRotationZ: 60,
+        ...(boneMode === 'ik' ? { ikTargetSpace: 'model' } : {}) });
+    control.data.components.push({ type: 'empty-helper' }); f.register(control);
+    const anchor = f.add('anchor', { parentObjectId: f.source.id, parentBone: f.key('Hand'), localX: .2, localRotationY: 15 });
+    anchor.data.components.push({ type: 'empty-helper' });
+    const prop = f.add('prop', { parentObjectId: startPose ? control.id : anchor.id, localX: .3, localRotationY: 31, localScaleZ: .6 }); prop.type = 'core:cube';
+    const child = f.add('child', { parentObjectId: prop.id, localY: .2 });
+    try {
+        f.poses.beginFrame(); f.root.rotation.z = .2; f.poses.applyFrame();
+        const initial = resolveAttachmentWorldMatrix(prop, entities).matrix.clone();
+        f.end.updateWorldMatrix(true, false); const relative = f.end.matrixWorld.clone().invert().multiply(initial);
+        for (const pose of [!startPose, startPose, !startPose]) {
+            const before = resolveAttachmentWorldMatrix(prop, entities).matrix.clone();
+            const changes = planBoneHelperAdoption(entities, f.active, f.source.id, [pose ? control.id : anchor.id], { pose });
+            assert.equal(changes.length, 1); prop.data.components[0] = changes[0].after;
+            assertMatrix(resolveAttachmentWorldMatrix(prop, entities).matrix, before);
+            for (let frame = 0; frame < 4; frame++) {
+                f.poses.beginFrame(); f.root.rotation.z = .1 * frame; f.poses.applyFrame();
+                f.end.updateWorldMatrix(true, false); const expected = f.end.matrixWorld.clone().multiply(relative);
+                assertMatrix(resolveAttachmentWorldMatrix(prop, entities).matrix, expected);
+                assertMatrix(resolveAttachmentWorldMatrix(child, entities).matrix,
+                    expected.clone().multiply(new THREE.Matrix4().makeTranslation(0, .2, 0)));
+            }
+        }
+    } finally { f.poses.destroy(); }
+});
