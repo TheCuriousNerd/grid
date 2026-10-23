@@ -59,7 +59,7 @@ The principal public methods are:
   `overlapSphere`, `overlapCapsule`, and `overlapBox`
 - bodies/joints: `createBody`, `updateBody`, `removeBody`,
   `unregisterBodyOwner`, `getBodyState`, `setBodyTransform`,
-  `setKinematicTarget`, `applyForce`, `applyImpulse`, `wakeBody`, `createJoint`,
+  `setKinematicTarget`, `setBodyEditing`, `applyForce`, `applyImpulse`, `wakeBody`, `createJoint`,
   and `removeJoint`
 - controllers: `createController`, `updateController`, `removeController`,
   `unregisterControllerOwner`, `moveController`, `teleportController`,
@@ -203,6 +203,10 @@ and prismatic joints constrain orientation as well as position. Joint options:
 - A missing `restLength` keeps the anchors' distance at creation; partial axis
   objects such as `{ y: 1 }` mean exactly that axis.
 
+Rigid point joints solve their three position coordinates on fixed world axes,
+so tiny residual errors cannot choose a different correction axis each pass
+and build up link spin in a resting chain.
+
 Joint anchors are unscaled body-local distances expressed in world meters; they
 rotate with their body but do not inherit an entity's visual scale.
 
@@ -337,7 +341,13 @@ window.
 Shared motion is transient rather than a stream of persistent transform
 patches. The runtime keeps the authored transform as the persistence view, so a
 physics frame cannot rewrite a save; a deliberate external transform edit
-re-bases the body and resets velocity at that commit boundary.
+re-bases the body and resets velocity at that commit boundary. Fixed physics
+consumes those edits before writing its simulated pose. While a user carries
+or transforms an object, its dynamic body stays pinned to that edit, including
+against attached joint loads; release or cancel restores normal simulation
+from rest. The hold is transient and does not change the authored body type.
+The owner-scoped `setBodyEditing(ownerToken, bodyId, editing)` API provides the
+same live hold for raw dynamic bodies.
 
 Static and kinematic bodies, joints, and character controllers remain local
 simulation. Collision and trigger events are not an authoritative replicated

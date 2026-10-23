@@ -1865,3 +1865,100 @@ test('joint components map limits, motors, springs and auto rest length; bodies 
     physics.onUnload();
     harness.disposeContext();
 });
+
+test('fixed physics consumes an external transform before publishing its simulated pose', async () => {
+    const harness = await createHarness();
+    const definition = definitionsFor(harness)['rigid-body'];
+    const object = objectAt('edited-body', { x: 0, y: 4, z: 0 });
+    const component = {
+        id: 'edited-rigid-body', type: 'rigid-body', version: 1, enabled: true,
+        properties: { ...definition.defaultProperties, bodyType: 'dynamic', gravityScale: 0 }
+    };
+    object.data.components = [component];
+    const runtime = definition.createRuntime(componentContext(harness, component, object));
+    runtime.start();
+    const task = harness.components.scheduled.get('core.physics:fixed-step');
+    task.run({ delta: 1 / 60 });
+    object.position.x = 3;
+    object.rotation.y = Math.PI / 2;
+    // Real scheduler order: fixed physics runs before the late-transform
+    // runtime, so it must not overwrite the user's input before reading it.
+    task.run({ delta: 1 / 60 });
+    runtime.updateFrame();
+    const state = harness.physics.api.getBodyState(runtime.ownerToken, component.id);
+    assert.equal(state.position.x, 3);
+    assert.equal(object.position.x, 3);
+    assert.ok(Math.abs(state.rotation.y - Math.SQRT1_2) < 1e-9);
+    runtime.destroy();
+    harness.physics.onUnload();
+    harness.disposeContext();
+});
+
+test('a user transform edit holds a dynamic body through fixed steps and resumes on release', async () => {
+    const harness = await createHarness();
+    const definition = definitionsFor(harness)['rigid-body'];
+    const object = objectAt('carried-body', { x: 0, y: 4, z: 0 });
+    const component = {
+        id: 'carried-rigid-body', type: 'rigid-body', version: 1, enabled: true,
+        properties: { ...definition.defaultProperties, bodyType: 'dynamic' }
+    };
+    object.data.components = [component];
+    const runtime = definition.createRuntime(componentContext(harness, component, object));
+    runtime.start();
+    const task = harness.components.scheduled.get('core.physics:fixed-step');
+    harness.physics.world.createBody(runtime.ownerToken, {
+        id: 'carried-payload', type: 'dynamic', position: { x: 2, y: 3, z: 0 },
+        shape: { type: 'sphere', radius: 0.1 }
+    });
+    harness.physics.world.createJoint(runtime.ownerToken, {
+        id: 'carried-rope', type: 'distance', bodyA: component.id, bodyB: 'carried-payload', restLength: 2
+    });
+    object._userTransformEdit = true;
+    object.position.x = 2;
+    object.position.y = 5;
+    for (let tick = 0; tick < 60; tick++) {
+        task.run({ delta: 1 / 60 });
+        runtime.updateFrame();
+        assert.equal(object.position.x, 2);
+        assert.equal(object.position.y, 5, 'physics must not pull a held object away from the pointer');
+    }
+    const state = harness.physics.api.getBodyState(runtime.ownerToken, component.id);
+    assert.equal(state.type, 'dynamic', 'the authored body type remains dynamic');
+    assert.deepEqual(state.velocity, { x: 0, y: 0, z: 0 });
+    assert.equal(harness.physics.api.setBodyEditing(Symbol('foreign'), component.id, false), false);
+    delete object._userTransformEdit;
+    for (let tick = 0; tick < 3; tick++) task.run({ delta: 1 / 60 });
+    assert.ok(object.position.y < 5, 'gravity resumes after release');
+    assert.equal(object.position.x, 2);
+    runtime.destroy();
+    harness.physics.onUnload();
+    harness.disposeContext();
+});
+
+
+test('preparing an unedited dynamic body preserves its authored launch velocity', async () => {
+    const harness = await createHarness();
+    const definition = definitionsFor(harness)['rigid-body'];
+    const object = objectAt('launched-body', { x: 0, y: 4, z: 0 });
+    const component = {
+        id: 'launched-rigid-body', type: 'rigid-body', version: 1, enabled: true,
+        properties: {
+            ...definition.defaultProperties, bodyType: 'dynamic', gravityScale: 0,
+            linearDamping: 0, angularDamping: 0,
+            initialVelocity: { x: 2, y: 0, z: 0 }, initialAngularVelocity: { x: 0, y: 1, z: 0 }
+        }
+    };
+    object.data.components = [component];
+    const runtime = definition.createRuntime(componentContext(harness, component, object));
+    runtime.start();
+    for (let tick = 0; tick < 4; tick++) {
+        harness.components.scheduled.get('core.physics:fixed-step').run({ delta: 1 / 60 });
+        runtime.updateFrame();
+    }
+    const state = harness.physics.api.getBodyState(runtime.ownerToken, component.id);
+    assert.ok(state.velocity.x > 1.99, 'an idle edit flag must not erase launch velocity');
+    assert.ok(state.angularVelocity.y > 0.99, 'an idle edit flag must not erase launch spin');
+    runtime.destroy();
+    harness.physics.onUnload();
+    harness.disposeContext();
+});

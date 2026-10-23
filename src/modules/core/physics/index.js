@@ -703,6 +703,7 @@ export class RigidBodyComponentRuntime extends PhysicsComponentRuntimeBase {
                 bodyProperties,
                 {
                     writeTransform: (state) => this._writePhysicsState(state),
+                    prepareTransform: () => this.preparePhysicsStep(),
                     layerId: authority.layerId
                 }
             );
@@ -715,7 +716,17 @@ export class RigidBodyComponentRuntime extends PhysicsComponentRuntimeBase {
         return true;
     }
 
+    preparePhysicsStep() {
+        // The scheduler runs fixed work before late-transform. Consume user
+        // input before that work can publish the previous simulated pose.
+        this._syncObjectTransform(false);
+    }
+
     updateFrame() {
+        this._syncObjectTransform(true);
+    }
+
+    _syncObjectTransform(writeState) {
         if (this.destroyed || !this._syncConfiguration(false)) return;
         const api = this.registeredApi;
         if (this.usesSharedSimulation()
@@ -724,6 +735,7 @@ export class RigidBodyComponentRuntime extends PhysicsComponentRuntimeBase {
         const externallyMoved = this.lastAppliedTransform
             && !transformsMatch(visible, this.lastAppliedTransform);
         if (this.bodyType === 'dynamic') {
+            api.setBodyEditing(this.ownerToken, this.context.component.id, this.object._userTransformEdit === true);
             if (externallyMoved) {
                 this.authoredTransform = cloneTransform(visible);
                 this.lastAppliedTransform = cloneTransform(visible);
@@ -736,6 +748,7 @@ export class RigidBodyComponentRuntime extends PhysicsComponentRuntimeBase {
                 );
                 return;
             }
+            if (!writeState) return;
             const state = api.getBodyState(this.ownerToken, this.context.component.id);
             if (!state) return;
             this._writePhysicsState(state);
@@ -760,6 +773,7 @@ export class RigidBodyComponentRuntime extends PhysicsComponentRuntimeBase {
         if (this.destroyed || !state || (state.type !== 'dynamic' && state.type !== 'kinematic')) {
             return false;
         }
+        if (this.object._userTransformEdit === true) return false;
         const visible = captureObjectTransform(this.object);
         const transform = {
             position: vector(state.position),
@@ -1564,6 +1578,7 @@ export function createCorePhysicsModule() {
                 [REQUIRED_COMPONENT_CPU]: true,
                 run: (frame) => {
                     if (!this._destroyed && this._enabled && this.world) {
+                        this._prepareComponentBodyTransforms();
                         this.lastStep = this.world.step(frame?.delta ?? this.world.fixedDelta);
                         this._writeComponentBodyTransforms();
                     }
@@ -1613,6 +1628,12 @@ export function createCorePhysicsModule() {
                 layerId: Number(layerId),
                 targetOwnerId: metadata?.ownerId || metadata?.owner || null
             }) === true;
+        },
+
+        _prepareComponentBodyTransforms() {
+            for (const record of this.componentBodies?.values?.() || []) {
+                record.prepareTransform?.();
+            }
         },
 
         _writeComponentBodyTransforms() {
@@ -2059,6 +2080,11 @@ export function createCorePhysicsModule() {
                 return this.world.setBodyTransform(id, { ...transform, ...options });
             },
 
+            setBodyEditing(ownerToken, id, editing) {
+                if (!this._ownsBody(ownerToken, id)) return false;
+                return this.world.setBodyEditing(id, editing);
+            },
+
             setKinematicTarget(ownerToken, id, target = {}) {
                 if (!this._ownsBody(ownerToken, id)) return false;
                 return this.world.setKinematicTarget(id, target);
@@ -2314,6 +2340,9 @@ export function createCorePhysicsModule() {
                     layerId: presentation?.layerId ?? object?.data?.layerId ?? null,
                     ownerId: object?.data?.owner || null,
                     targetAccess: clonePlain(object?.data?.mutationAccess, null),
+                    prepareTransform: typeof presentation?.prepareTransform === 'function'
+                        ? presentation.prepareTransform
+                        : existing?.prepareTransform || null,
                     writeTransform: typeof presentation?.writeTransform === 'function'
                         ? presentation.writeTransform
                         : existing?.writeTransform || null
