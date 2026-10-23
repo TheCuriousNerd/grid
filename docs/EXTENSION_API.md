@@ -333,6 +333,8 @@ ui.setEntitiesMovementLocked([entityId], true, 'lock support');
 ui.frameEntities([entityId]); // Local navigation camera only; not a world edit.
 ui.removeEntity(entityId, 'example delete');
 ui.removeEntities([firstId, secondId], 'example delete'); // One undo step.
+// For generated bone helpers, rebind surviving children directly to their bones:
+ui.removeEntities(helperIds, 'remove bone helpers', { preserveBoneAttachments: true });
 ui.interactEntity(entityId, grid.moduleId);
 ```
 
@@ -1547,12 +1549,16 @@ rename, removal, and duplication remain unsupported for presence-owned avatars.
 
 A saved child's Parent / Attachment may reference a live user root or VRM bone.
 `core.assets.api.listModelBones(id)` lists its bounded bone targets without
-revealing the parser or live Three.js nodes. `createModelBoneAnchors(id, { pose })`
-creates ordinary permission-checked saved empties; posing additionally requires
+revealing the parser or live Three.js nodes; `parentValue`, `depth`, and `order`
+describe their imported hierarchy and traversal order.
+`createModelBoneAnchors(id, { pose })`
+creates nested, permission-checked saved empties; posing additionally requires
 the avatar owner. `removeModelBoneAnchors(id, { pose })` removes the corresponding
 generated anchor/control set as one undoable operation and returns
 `{ objectCount, remainingCount }`. It checks source edit and every helper's delete
-permission before mutation, and refuses if other attached objects reference the
-helpers being removed. `core.presence.api.setAvatarBoneDisplay(id, 'show' | 'hide' | 'authored')`
+permission and each affected child's edit permission before mutation. Surviving
+props are rebound directly to the same bones with exact local transforms, and
+one Undo restores both helpers and original bindings. References that use a
+helper as an IK pole or rig model must be changed explicitly before removal. `core.presence.api.setAvatarBoneDisplay(id, 'show' | 'hide' | 'authored')`
 is viewer-local and leaves these public targets active. Identity disc builder
 parts do not expose separate attachment targets.

@@ -1267,7 +1267,11 @@ component or object context menu. This creates one ordinary empty per loaded
 bone (up to 512) in one undo operation, skips existing anchors, and leaves the
 imported skeleton and skin together. Model-file previews support the context
 menu too. `bones list [objectId]` lists loaded targets; `bones create [objectId]`
-creates the same anchors for a selected or named model.
+creates the same anchors for a selected or named model. Anchors nest under the
+nearest imported parent bone, with skeleton roots under the model/user. Their
+**Rig model** keeps the original source, so hierarchy nesting does not apply
+bone transforms twice. The default/manual Objects view preserves imported
+sibling order; explicit manual ordering and other sort modes remain available.
 
 The Model component's **Bones** dropdown offers **As authored**, **Show all**
 and **Hide all**. Show all draws the loaded skeleton and reveals created FK/IK
@@ -1305,9 +1309,12 @@ this avoids applying the imported joint hierarchy twice.
 The same Model component offers **Remove bone anchors** and **Remove joint
 controls**. Each removes only the corresponding generated set as one undoable
 operation, including helpers created by earlier Grid versions. Undo restores
-their IDs, offsets, and component settings. If another object is attached to a
-helper being removed, detach it first; removal refuses without deleting part
-of the set. Imported bones, the model asset, and the other helper set remain.
+their IDs, offsets, component settings, and original prop parenting. Attached
+props are rebound directly to the same bones with exact local transforms,
+including offsets from a transformed anchor. Their descendants keep following
+those props. Every affected prop must be editable; failed rebinding leaves the
+helpers and attachments intact. A helper used as another control's rig model
+or IK pole still requires choosing a different source/pole before removal. Imported bones, the model asset, and the other helper set remain.
 
 Select a joint control and use ordinary Move/Rotate/Scale tools or Properties.
 **Bone behavior → Pose joint (FK)** applies its local position, rotation and scale

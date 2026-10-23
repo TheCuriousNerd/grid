@@ -109,7 +109,10 @@ parts, not independent child objects.
 
 For a VRM user, **Avatar → Bones** controls viewer-local skeleton display.
 **Create bone anchors** creates saved empties for attaching props to loaded
-joints. **Create joint controls** is available for your own avatar and creates
+joints. Anchors and controls nest under their nearest imported parent bone;
+only skeleton roots parent directly to the user. The default/manual Objects
+view preserves imported sibling order unless you arrange those rows yourself.
+**Create joint controls** is available for your own avatar and creates
 FK controls that work with the ordinary transform gizmos and Parent / Attachment
 IK settings. Controls add offsets over locomotion animation; the parsed rig,
 constraints, and spring simulation still belong to the single live avatar lease.
@@ -118,8 +121,10 @@ are authored in the current space, not written into the user's profile.
 
 **Remove bone anchors** and **Remove joint controls** remove the respective
 generated set in one undo step. Undo restores the same helper IDs and settings.
-Detach any other objects attached to those helpers first; removal reports them
-and leaves the rig intact until they are detached. Removing the final helper
+Attached props are rebound directly to the same bones, preserving their bone
+offsets and world transforms; children of those props keep their existing
+parents. The same Undo also restores the original prop parenting. Removal
+checks edit permission for every affected prop before changing anything. Removing the final helper
 set also hides the avatar skeleton in your view.
 
 The Objects window's **Users** view includes objects attached below each user,

@@ -1,3 +1,4 @@
+import { planBoneHelperRemoval } from '../assets/ModelBoneRemoval.js';
 import { isActiveAvatar, isOwnAvatar } from '../presence/AvatarEditing.js';
 import { buildAvatarProperties } from './AvatarProperties.js';
 import * as THREE from 'three';
@@ -1509,16 +1510,115 @@ export class WorldInteractions {
 
     // Delete many active-layer objects as one undo step (no confirmation:
     // callers such as `physics lab clear` name exactly what they remove).
-    removeEntities(entityIds, historyLabel = 'delete') {
+    removeEntities(entityIds, historyLabel = 'delete', options = {}) {
         if (this.history.busy || !Array.isArray(entityIds)) return false;
-        const list = [...new Set(entityIds)]
-            .map((id) => this._getActiveEntity(id))
-            .filter(Boolean);
+        const ids = [...new Set(entityIds)];
+        const list = ids.map((id) => this._getActiveEntity(id)).filter(Boolean);
         if (!list.length) return false;
-        return this._deleteEntities(
-            list,
-            this._worldActionLabel(historyLabel, 'delete')
-        ) === true;
+        const label = this._worldActionLabel(historyLabel, 'delete');
+        if (options.preserveBoneAttachments === true) {
+            if (list.length !== ids.length) return false;
+            return this._removeBoneHelpers(list, label);
+        }
+        return this._deleteEntities(list, label) === true;
+    }
+
+    _assertBoneAttachmentChanges(changes, direction) {
+        const expected = direction === 'after' ? 'before' : 'after';
+        for (const change of changes) {
+            const entity = this._getActiveEntity(change.entityId);
+            const record = entity?.data?.components?.find(component => component.id === change.componentId);
+            if (!entity || !this._canLocally('entity:modify', entity.data.owner, entity.data.mutationAccess)
+                || JSON.stringify(record) !== JSON.stringify(change[expected])) {
+                throw new Error('An attached object or its edit permission changed; retry the operation');
+            }
+            assertBonePoseEditAllowed({ grid: this.grid, component: change[direction] });
+        }
+    }
+
+    _applyBoneAttachmentChanges(changes, direction) {
+        this._assertBoneAttachmentChanges(changes, direction);
+        const applied = [], previous = direction === 'after' ? 'before' : 'after';
+        const write = (change, side) => {
+            const entity = this._getActiveEntity(change.entityId);
+            const index = entity?.data?.components?.findIndex(component => component.id === change.componentId);
+            if (!entity || index < 0) throw new Error('An attached object is unavailable');
+            entity.data.components[index] = JSON.parse(JSON.stringify(change[side]));
+            this.grid.modules.get('core.components')?.api?.reconcileObject?.(entity.id);
+            if (this.grid.modules.get('core.spaces')?.api?.commitEntityTransform?.(entity.id, { components: true }) === false) {
+                throw new Error('Grid could not save the new bone attachment');
+            }
+            this.grid.modules.emit?.('component:changed', { target: { kind: 'object', id: entity.id } });
+        };
+        try {
+            for (const change of changes) {
+                this._assertBoneAttachmentChanges([change], direction);
+                applied.push(change);
+                write(change, direction);
+            }
+        } catch (error) {
+            for (const change of applied.reverse()) {
+                try { write(change, previous); } catch (rollbackError) { console.warn('[WorldInteractions] Bone attachment rollback failed:', rollbackError); }
+            }
+            throw error;
+        }
+    }
+
+    _removeBoneHelpers(list, label) {
+        if (list.length > 2048 || list.some(entity => entity.type !== 'core:group'
+            || !entity.data?.components?.some(component => component.type === 'empty-helper')
+            || !entity.data.components.some(component => component.type === 'parent-attachment' && component.properties?.parentBone)
+            || !this._canLocally('entity:delete', entity.data.owner, entity.data.mutationAccess))) {
+            throw new Error('Choose bone helpers you have permission to remove');
+        }
+        for (const entity of list) for (const component of entity.data.components) {
+            if (component.type === 'parent-attachment') assertBonePoseEditAllowed({ grid: this.grid, component });
+        }
+        const ids = list.map(entity => entity.id);
+        const changes = planBoneHelperRemoval(this.grid.modules.get('core.entities').api, this._activeEntityIds(), ids);
+        if (!changes.length) return this._deleteEntities(list, label) === true;
+        const snapshots = list.map(entity => this._serializeEntity(entity));
+        const owner = this.grid.modules.get('core.users')?.api?.getCurrentUser?.()?.publicKey;
+        const context = () => JSON.stringify([this.grid.modules.get('core.spaces')?.api?.getContext?.(),
+            this.grid.modules.get('core.spaces')?.api?.getActiveLayer?.()]);
+        const initialContext = context();
+        const assertCurrent = () => {
+            if (this._destroyed || context() !== initialContext
+                || this.grid.modules.get('core.users')?.api?.getCurrentUser?.()?.publicKey !== owner) {
+                throw new Error('The active world changed; return to this rig before using Undo');
+            }
+        };
+        const remove = () => {
+            assertCurrent();
+            for (const snapshot of snapshots) {
+                const entity = this._getActiveEntity(snapshot.id);
+                if (!entity || !this._canLocally('entity:delete', entity.data.owner, entity.data.mutationAccess)
+                    || JSON.stringify(this._serializeEntity(entity)) !== JSON.stringify(snapshot)) {
+                    throw new Error('A bone helper or its permission changed; retry the operation');
+                }
+            }
+            this._applyBoneAttachmentChanges(changes, 'after');
+            this._removeByIds(ids);
+        };
+        remove();
+        this.history.push({ label,
+            undo: async () => {
+                assertCurrent();
+                this._assertBoneAttachmentChanges(changes, 'before');
+                const spawned = await this._respawnGraphSnapshots(snapshots);
+                try {
+                    assertCurrent();
+                    this._applyBoneAttachmentChanges(changes, 'before');
+                } catch (error) {
+                    for (const entity of spawned) if (this.grid.modules.get('core.entities')?.api?.get?.(entity.id) === entity) {
+                        this.grid.modules.get('core.entities').api.remove(entity.id);
+                    }
+                    throw error;
+                }
+            },
+            redo: remove
+        });
+        return true;
     }
 
     _applyStrokeShape(id, shape) {
