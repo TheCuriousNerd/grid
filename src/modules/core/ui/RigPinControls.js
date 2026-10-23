@@ -5,6 +5,8 @@ import {
     resolveAttachmentWorldMatrix
 } from '../components/builtins/ParentAttachmentComponent.js';
 
+import { editRigStartingPose, inspectRigStartingPose } from './RigPoseControls.js';
+
 const LIMBS = [
     ['leftHand', 'Left hand', 'L Hand'], ['rightHand', 'Right hand', 'R Hand'],
     ['leftFoot', 'Left foot', 'L Foot'], ['rightFoot', 'Right foot', 'R Foot']
@@ -83,7 +85,7 @@ export async function setRigIKPin(world, entityId, pinned, { signal } = {}) {
 }
 
 export function createRigPinControls(world, modelId, controls) {
-    if (!getRigPinStates(world.grid, modelId).some(state => state.id)) return null;
+    if (!getRigPinStates(world.grid, modelId).some(state => state.id) && !inspectRigStartingPose(world, modelId).hasRig) return null;
     const el = document.createElement('div'), controller = new AbortController();
     el.setAttribute('role', 'group'); el.setAttribute('aria-label', 'Rig pins');
     el.style.cssText = 'display:flex;flex-wrap:wrap;align-items:center;justify-content:center;gap:6px;padding:4px 2px 0;';
@@ -115,10 +117,42 @@ export function createRigPinControls(world, modelId, controls) {
         });
         el.appendChild(button); return button;
     });
+    const poseButtons = [
+        ['Reset Pose', 'Reset pose', false], ['Set Start', 'Set starting pose', true]
+    ].map(([label, accessibleLabel, save]) => {
+        const button = document.createElement('button');
+        button.type = 'button'; button.textContent = label; button.setAttribute('aria-label', accessibleLabel);
+        button.style.cssText = 'border:1px solid #ffffff35;border-radius:14px;padding:5px 10px;font:inherit;color:#eee;background:#ffffff12;';
+        button.addEventListener('click', async event => {
+            event.stopPropagation();
+            const state = inspectRigStartingPose(world, modelId);
+            if (destroyed || pending || controls.dragging || world.history.busy || world.history.mutating
+                || !(save ? state.canSave : state.canReset)) return;
+            pending = true; const wasEnabled = controls.enabled; controls.enabled = false; sync();
+            try {
+                const changed = await editRigStartingPose(world, modelId, { save, signal: controller.signal });
+                if (!destroyed) world.grid.modules.get('core.ui')?.api?.showNotification?.(
+                    save ? 'Starting pose saved' : changed ? 'Pose reset' : 'Already at the starting pose', 1800);
+            } catch (error) {
+                if (!destroyed && !controller.signal.aborted) world.grid.modules.get('core.ui')?.api?.showNotification?.(error.message, 3500);
+            } finally {
+                pending = false;
+                if (!destroyed) { controls.enabled = wasEnabled; sync(); }
+            }
+        });
+        el.appendChild(button); return button;
+    });
     const sync = () => {
         if (destroyed) return;
         const states = getRigPinStates(world.grid, modelId);
-        el.hidden = !states.some(state => state.id);
+        const pose = inspectRigStartingPose(world, modelId);
+        el.hidden = !states.some(state => state.id) && !pose.hasRig;
+        poseButtons.forEach((button, index) => {
+            button.disabled = pending || controls.dragging || !(index ? pose.canSave : pose.canReset);
+            button.title = index ? 'Save the current whole rig as the starting pose (undoable)' : pose.reason;
+            button.style.opacity = button.disabled ? '0.5' : '1';
+            button.style.cursor = button.disabled ? 'default' : 'pointer';
+        });
         states.forEach((state, index) => {
             const button = buttons[index];
             button.textContent = `${state.shortLabel} · ${state.pinned ? 'Pinned' : 'Free'}`;

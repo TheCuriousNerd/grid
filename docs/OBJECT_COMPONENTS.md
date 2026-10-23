@@ -1311,6 +1311,16 @@ body). Each toggle preserves the current target position, rotation and scale,
 commits one undoable edit, and retains the existing pose blend and knee/elbow
 pole. The buttons update after undo/redo and other component edits.
 
+**Set Start** saves the whole rig’s current authored pose, including FK joints,
+IK targets, blend weights, pin states and referenced empty bend controls.
+**Reset Pose** restores that starting pose as one undoable action. Both commands
+use the existing component edit/permission path; an interrupted reset rolls
+back its accepted edits when their revisions and permissions still match.
+The starting pose persists on a rig control and addresses members by bone key,
+so it travels with a complete rig in saves and prefabs. Object placement,
+model bindings, helper appearance and bone-following attachments keep their
+current configuration. Set Start again after adding or removing rig controls.
+
 Posing requires permission to modify both the control and its model. It runs
 after animation, before VRM constraints/springs and before attachment followers;
 VRM runtime time advances once per frame. Disabling or removing controls restores

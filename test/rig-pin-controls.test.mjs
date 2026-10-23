@@ -8,6 +8,7 @@ import { ComponentRegistry } from '../src/modules/core/components/ComponentRegis
 import { ComponentTransactionCoordinator, componentRevision } from '../src/modules/core/components/ComponentTransaction.js';
 import { createParentAttachmentComponentDefinition, resolveAttachmentWorldMatrix } from '../src/modules/core/components/builtins/ParentAttachmentComponent.js';
 import { getRigPinStates, setRigIKPin, createRigPinControls } from '../src/modules/core/ui/RigPinControls.js';
+import { editRigStartingPose, inspectRigStartingPose } from '../src/modules/core/ui/RigPoseControls.js';
 import { UndoHistory } from '../src/modules/core/ui/UndoHistory.js';
 import { makeMinimalVRMBlob } from './helpers/vrm-fixture.mjs';
 
@@ -68,7 +69,7 @@ async function fixture(t) {
     const position = key => bone(key).getWorldPosition(new THREE.Vector3());
     frame();
     t.after(async () => { await coordinator.destroy(); poses.destroy(); disposeModelAsset(model); });
-    return { world, grid, modules, objects, active, poses, controls, source, events, commits, coordinator, frame, bone, position,
+    return { world, grid, modules, objects, active, poses, controls, source, events, commits, coordinator, frame, bone, position, add,
         set modelAllowed(value) { modelAllowed = value; }, set targetAllowed(value) { targetAllowed = value; }, set layer(value) { layer = value; } };
 }
 
@@ -166,7 +167,7 @@ test('quick pin buttons expose their state, follow undo and external changes, an
     globalThis.document = { createElement: () => new Element() };
     t.after(() => { globalThis.document = previousDocument; });
     const controls = new THREE.EventDispatcher(); controls.enabled = true; controls.dragging = false;
-    const ui = createRigPinControls(f.world, 'model', controls), buttons = ui.el.children.slice(1);
+    const ui = createRigPinControls(f.world, 'model', controls), buttons = ui.el.children.slice(1, 5);
     assert.equal(buttons.length, 4); assert.equal(buttons[0].attributes['aria-label'], 'Pin left hand');
     await buttons[0].click(); f.frame();
     assert.equal(buttons[0].attributes['aria-label'], 'Unpin left hand'); assert.equal(buttons[0].attributes['aria-pressed'], 'true');
@@ -177,7 +178,95 @@ test('quick pin buttons expose their state, follow undo and external changes, an
     controls.dragging = true; controls.dispatchEvent({ type: 'dragging-changed' }); assert.ok(buttons.every(button => button.disabled));
     controls.dragging = false; controls.dispatchEvent({ type: 'dragging-changed' });
     assert.equal(ui.el.children[1], buttons[0], 'state updates retain the focused button node');
+    const reset = ui.el.children.find(child => child.textContent === 'Reset Pose');
+    const setStart = ui.el.children.find(child => child.textContent === 'Set Start');
+    assert.equal(reset.disabled, true); assert.equal(setStart.disabled, false);
+    await setStart.click(); assert.equal(reset.disabled, false);
+    f.objects.get('hips').data.components[0].properties.localY = -0.15;
+    f.frame(); await reset.click(); f.frame();
+    assert.equal(f.objects.get('hips').data.components[0].properties.localY, 0);
+    await f.world.history.undo();
+    assert.equal(f.objects.get('hips').data.components[0].properties.localY, -0.15);
+    assert.equal(reset.disabled, false);
     ui.destroy(); ui.destroy();
     assert.ok([...f.events.values()].every(handlers => handlers.size === 0));
     const count = f.commits.length; await buttons[0].click(); assert.equal(f.commits.length, count);
+});
+
+async function resetFixture(t) {
+    const f = await fixture(t);
+    const head = f.add('head', { parentObjectId: 'model', parentBone: 'humanoid:head', boneMode: 'pose' });
+    f.poses.register({}, { object: head, getComponent: () => head.data.components[0], host: { layerId: 0 } });
+    const pole = f.add('knee-pole', { parentObjectId: 'model', localZ: 1 });
+    pole.mesh.position.z = 1;
+    f.objects.get('rightFoot').data.components[0].properties.ikPoleObjectId = pole.id;
+    await setRigIKPin(f.world, 'leftFoot', true); await setRigIKPin(f.world, 'rightFoot', true); f.frame();
+    await editRigStartingPose(f.world, 'model', { save: true });
+    const snapshot = () => [...f.objects.values()].map(object => [object.id, structuredClone(object.data.components).map(component => {
+        if (component.type === 'parent-attachment') component.properties.localMatrix ??= null;
+        return component;
+    })]);
+    const before = snapshot(), bones = ['hips', 'head', 'leftHand', 'rightHand', 'leftFoot', 'rightFoot'].map(key => [key, f.position(key)]);
+    f.objects.get('hips').data.components[0].properties.localY = -0.15;
+    f.objects.get('head').data.components[0].properties.localRotationX = 25;
+    f.objects.get('rightFoot').data.components[0].properties.localX += 0.05;
+    pole.data.components[0].properties.localZ = 2;
+    await setRigIKPin(f.world, 'leftFoot', false); f.frame();
+    return Object.assign(f, { snapshot, before, edited: snapshot(), bones });
+}
+
+test('reset restores FK, IK, poles and pins as one undoable action and preserves the saved baseline', async t => {
+    const f = await resetFixture(t), history = f.world.history.undoStack.length;
+    assert.equal(inspectRigStartingPose(f.world, 'model').canReset, true);
+    assert.equal(await editRigStartingPose(f.world, 'model'), true); f.frame();
+    assert.equal(f.world.history.undoStack.length, history + 1);
+    assert.deepEqual(f.snapshot(), f.before);
+    for (const [key, position] of f.bones) assert.ok(f.position(key).distanceTo(position) < 1e-5, `${key} returns to its starting pose`);
+    const saved = f.objects.get('hips').data.components[0].properties.rigStartingPose;
+    assert.equal(saved.entries.length, 7);
+    assert.ok(saved.entries.every(entry => !('rigStartingPose' in entry.pose)), 'the snapshot never recursively stores itself');
+    assert.ok(saved.entries.every(entry => Object.keys(entry).sort().join(',') === 'bone,kind,pose'), 'portable snapshots use bone keys, not object IDs');
+    assert.equal(await editRigStartingPose(f.world, 'model'), false);
+    assert.equal(f.world.history.undoStack.length, history + 1, 'an unchanged reset does not add history');
+    await f.world.history.undo(); f.frame(); assert.deepEqual(f.snapshot(), f.edited);
+    const previous = f.modules.get('core.components').api; let liveCalls = 0;
+    f.modules.set('core.components', { api: { ...previous, async applyComponentTransaction(...args) { liveCalls++; return previous.applyComponentTransaction(...args); } } });
+    await f.world.history.redo(); f.frame(); assert.deepEqual(f.snapshot(), f.before); assert.ok(liveCalls > 1);
+});
+
+test('a failed reset rolls back earlier members and adds no history entry', async t => {
+    const f = await resetFixture(t), count = f.world.history.undoStack.length;
+    const commit = f.coordinator.commit; let writes = 0;
+    f.coordinator.commit = async (...args) => ++writes === 2 ? false : commit(...args);
+    await assert.rejects(editRigStartingPose(f.world, 'model'), /rejected/);
+    assert.deepEqual(f.snapshot(), f.edited);
+    assert.equal(f.world.history.undoStack.length, count);
+    assert.equal(f.world.history.mutating, false);
+});
+
+test('cancelling a reset after its first accepted member restores the edited pose', async t => {
+    const f = await resetFixture(t), count = f.world.history.undoStack.length, controller = new AbortController();
+    let prepared, release, calls = 0;
+    const started = new Promise(resolve => { prepared = resolve; });
+    const wait = new Promise(resolve => { release = resolve; });
+    f.coordinator.preflight = async () => { if (++calls === 2) { prepared(); await wait; } };
+    const pending = editRigStartingPose(f.world, 'model', { signal: controller.signal });
+    await started; controller.abort(); release();
+    await assert.rejects(pending, /abort|cancel/i);
+    assert.deepEqual(f.snapshot(), f.edited);
+    assert.equal(f.world.history.undoStack.length, count);
+});
+
+test('saved pose data survives serialization and refuses changed membership, permissions and corrupt records', async t => {
+    const f = await resetFixture(t), host = f.objects.get('hips').data.components[0];
+    host.properties.rigStartingPose = JSON.parse(JSON.stringify(host.properties.rigStartingPose));
+    const before = f.snapshot();
+    f.modelAllowed = false; await assert.rejects(editRigStartingPose(f.world, 'model'), /permission/i); f.modelAllowed = true;
+    f.targetAllowed = false; await assert.rejects(editRigStartingPose(f.world, 'model'), /read-only/i); f.targetAllowed = true;
+    assert.deepEqual(f.snapshot(), before);
+    f.active.delete('head'); await assert.rejects(editRigStartingPose(f.world, 'model'), /controls changed/i); f.active.add('head');
+    const entry = host.properties.rigStartingPose.entries[0]; entry.pose.parentObjectId = 'unrelated';
+    assert.equal(inspectRigStartingPose(f.world, 'model').canReset, false);
+    await assert.rejects(editRigStartingPose(f.world, 'model'), /invalid/i);
+    assert.equal(f.world.history.mutating, false);
 });
