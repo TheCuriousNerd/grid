@@ -1,3 +1,4 @@
+import { createEmptyHelperComponentDefinition } from '../src/modules/core/components/builtins/EmptyHelperComponent.js';
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
@@ -48,6 +49,7 @@ import { createTriggerVolumeComponentDefinition } from '../src/modules/core/comp
 import { createWorldUIComponentDefinition } from '../src/modules/core/components/builtins/WorldUIComponent.js';
 
 const DEFINITION_FACTORIES = [
+    createEmptyHelperComponentDefinition,
     createAudioMixerComponentDefinition,
     createAudioZoneComponentDefinition,
     createAudioSourceComponentDefinition,
@@ -94,6 +96,7 @@ const DEFINITION_FACTORIES = [
 const VISIBLE_COMPONENT_TYPES = [
     'billboard',
     'decal',
+    'empty-helper',
     'light',
     'lod-group',
     'material-surface',

@@ -1884,13 +1884,18 @@ export class ObjectTemplateManager {
                 if (!attachment) {
                     throw new Error(`Prefab node '${node.id}' is missing its Parent / Attachment component`);
                 }
-                const attachmentResult = attachmentPropertiesForLocalMatrix(
-                    worldIdByNodeId.get(node.parentNodeId),
-                    localMatrix,
-                    attachment.properties
-                );
-                if (attachmentResult.error) throw new Error(attachmentResult.error);
-                attachment.properties = attachmentResult.properties;
+                const parentId = worldIdByNodeId.get(node.parentNodeId);
+                if (attachment.properties?.parentBone) {
+                    // The graph transform records the fallback relative to the
+                    // parent object. Bone offsets are a different frame: keep
+                    // their authored TRS, and only remap the owning model ID.
+                    attachment.properties.parentObjectId = parentId;
+                } else {
+                    const attachmentResult = attachmentPropertiesForLocalMatrix(
+                        parentId, localMatrix, attachment.properties);
+                    if (attachmentResult.error) throw new Error(attachmentResult.error);
+                    attachment.properties = attachmentResult.properties;
+                }
             }
             const prepared = await files?.prepareManifestForCurrentSpace?.(data) || data;
             this._assertPlacementCurrent(options);

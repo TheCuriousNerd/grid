@@ -1,3 +1,4 @@
+import { registerModelAttachmentSource, listModelAttachmentTargets } from '../src/modules/core/assets/ModelAttachmentTargets.js';
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { XRInteractionManager } from '../src/modules/core/webxr/XRInteractionManager.js';
@@ -4222,11 +4223,14 @@ test('Objects library places empty objects three metres in front through the und
         );
 
         assert.equal(entity.id, 'spawned-empty');
-        assert.deepEqual(spawnCalls, [{
-            type: 'core:group',
-            data: { position: { x: 1, y: 2, z: 0 } },
-            historyLabel: 'add empty object'
-        }]);
+        assert.equal(spawnCalls.length, 1);
+        assert.equal(spawnCalls[0].type, 'core:group');
+        assert.deepEqual(spawnCalls[0].data.position, { x: 1, y: 2, z: 0 });
+        assert.equal(spawnCalls[0].historyLabel, 'add empty object');
+        const helper = spawnCalls[0].data.components[0];
+        assert.ok(helper.id);
+        assert.equal(helper.type, 'empty-helper');
+        assert.equal(helper.properties.showGizmo, true);
         assert.equal(emptyButton.disabled, false);
         assert.equal(emptyButton.classList.contains('busy'), false);
     });
@@ -10087,4 +10091,25 @@ test('user transform edit state is released on finish, cancel, and tool teardown
     interactions._beginTransformEdit([object]);
     interactions._releaseTransformEdit(object);
     assert.equal(object._userTransformEdit, undefined, 'detaching a tool unpins a plain entity too');
+});
+
+
+test('hierarchy reparenting detaches a bone binding and preserves its world position', t => {
+    const host = makeEntity('model', 'core:group'), child = makeEntity('anchor', 'core:group'), next = makeEntity('next', 'core:group');
+    for (const entity of [host, child, next]) {
+        entity.position = new THREE.Vector3(); entity.rotation = new THREE.Euler(); entity.scale = new THREE.Vector3(1, 1, 1); entity.mesh = new THREE.Group();
+    }
+    const model = new THREE.Group(), hand = new THREE.Bone(); hand.name = 'Hand'; hand.position.set(2, 3, 4); model.add(hand); host.mesh.add(model);
+    registerModelAttachmentSource(host, model, model);
+    child.data.components = [{ id: 'binding', type: 'parent-attachment', version: 1, enabled: true,
+        properties: { parentObjectId: host.id, parentBone: listModelAttachmentTargets(host)[0].value, localX: 0.5,
+            localY: 0, localZ: 0, localRotationX: 0, localRotationY: 0, localRotationZ: 0, localScaleX: 1, localScaleY: 1, localScaleZ: 1 } }];
+    const entities = [host, child, next], byId = new Map(entities.map(entity => [entity.id, entity]));
+    const harness = createHarness(t, { entities, activeIds: entities.map(entity => entity.id) });
+    harness.modulesById.get('core.entities').api.get = id => byId.get(id);
+    const after = harness.menu._snapshotWithParent(child, next, harness.menu._captureParentingSnapshot(child));
+    assert.equal(after.attachment.properties.parentBone, '');
+    assert.equal(after.attachment.properties.localX, 2.5);
+    assert.equal(after.attachment.properties.localY, 3);
+    assert.notEqual(child.data.components[0].properties.parentBone, '', 'undo snapshot retains the original binding');
 });

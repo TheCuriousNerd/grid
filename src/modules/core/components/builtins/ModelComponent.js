@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import { registerModelAttachmentSource } from '../../assets/ModelAttachmentTargets.js';
 import {
     applyModelAssetOpacity,
     getModelAssetBounds,
@@ -159,6 +160,7 @@ export class ModelComponentRuntime {
         }
 
         tagModelMeshes(model, { entityId: this.object.id, componentId: component.id });
+        this._attachmentSourceDispose = registerModelAttachmentSource(this.object, this, model, { priority: 10 });
 
         const hitProxy = createModelHitProxy(bounds, {
             entityId: this.object.id,
@@ -276,6 +278,18 @@ export class ModelComponentRuntime {
         }
     }
 
+    async createBoneAnchors(_args, source) {
+        if (this.destroyed || !this.context.isTrustedEditorInvocation(source, 'create-bone-anchors')) {
+            throw new Error('Create bone anchors from the Model component editor');
+        }
+        const result = await this.context.grid.modules.get('core.assets')?.api
+            ?.createModelBoneAnchors(this.object.id, { signal: this.context.signal });
+        if (!result) throw new Error('Bone anchor creation is unavailable');
+        this.context.grid.modules.get('core.ui')?.api?.showNotification?.(
+            result.objectCount ? `Created ${result.objectCount} bone anchors` : 'Bone anchors already exist', 3000);
+        return result;
+    }
+
     getEditorState() {
         if (!this.modelGroup || !this.root?.visible) return null;
         const bounds = getModelAssetBounds(this.modelGroup);
@@ -288,6 +302,8 @@ export class ModelComponentRuntime {
     }
 
     async _reset() {
+        this._attachmentSourceDispose?.();
+        this._attachmentSourceDispose = null;
         this.needsUpdate = false;
         for (const [mesh, raycast] of this.meshRaycasts) mesh.raycast = raycast;
         this.meshRaycasts.clear();
@@ -443,6 +459,13 @@ export function createModelComponentDefinition() {
             doubleSided: {
                 type: 'boolean', label: 'Double-sided materials',
                 description: 'Render back faces when the source model has missing or reversed surfaces.'
+            }
+        },
+        runtimeControls: [{ type: 'button', action: 'create-bone-anchors', label: 'Create bone anchors' }],
+        actions: {
+            'create-bone-anchors': {
+                displayName: 'Create bone anchors',
+                execute(runtime, args, _context, source) { return runtime.createBoneAnchors(args, source); }
             }
         },
         migrations: {

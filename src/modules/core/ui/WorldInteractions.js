@@ -79,7 +79,7 @@ import {
     readClipboardPayload,
     snapshotClipboardData
 } from '../files/ClipboardIngest.js';
-import { EMPTY_OBJECT_LIBRARY_ITEM, SHAPE_OBJECT_LIBRARY_ITEMS } from './ObjectLibrary.js';
+import { emptyObjectHelperData, EMPTY_OBJECT_LIBRARY_ITEM, SHAPE_OBJECT_LIBRARY_ITEMS } from './ObjectLibrary.js';
 
 const SNAP_POSITION = 0.5;
 const SNAP_ROTATION = 15; // degrees
@@ -2834,6 +2834,22 @@ export class WorldInteractions {
             }
         }
 
+        if (this.grid.modules.get('core.assets')?.api?.listModelBones?.(entity.id)?.length) {
+            items.push({
+                label: 'Create Bone Anchors', icon: 'grid:move', disabled: !canModify || !canSpawn,
+                action: async () => {
+                    try {
+                        const result = await this.grid.modules.get('core.assets')?.api?.createModelBoneAnchors?.(entity.id);
+                        if (!result) throw new Error('Bone anchor creation is unavailable');
+                        this.grid.modules.get('core.ui')?.api?.showNotification?.(
+                            result.objectCount ? `Created ${result.objectCount} bone anchors` : 'Bone anchors already exist', 3000);
+                    } catch (error) {
+                        this.grid.modules.get('core.ui')?.api?.showNotification?.(error?.message || 'Could not create bone anchors', 3000);
+                    }
+                }
+            });
+        }
+
         if (entity.type === 'core:directory') {
             items.push({
                 label: entity.expanded ? 'Collapse' : 'Expand',
@@ -3281,11 +3297,9 @@ export class WorldInteractions {
     }
 
     async _spawn(type, point) {
-        return await this.spawnEntity(type, {
-            x: point.x,
-            y: point.y + 0.5,
-            z: point.z
-        });
+        const position = { x: point.x, y: point.y + 0.5, z: point.z };
+        if (type === 'core:group') return this.spawnEntityFromData(type, { ...emptyObjectHelperData(), position });
+        return await this.spawnEntity(type, position);
     }
 
     async spawnEntity(type, position) {

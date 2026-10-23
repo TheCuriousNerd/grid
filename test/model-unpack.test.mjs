@@ -278,15 +278,17 @@ test('core.assets registers an owner-scoped unpack command and hands back its di
         assert.ok(command, 'the unpack command is registered');
         assert.equal(command.options.owner, 'core.assets',
             'an owner-scoped command is purged when its module unloads');
-        assert.equal(disposers.length, 1, 'the disposer must reach ctx.use()');
+        assert.equal(disposers.length, 2, 'both command disposers must reach ctx.use()');
+        assert.equal(commands.get('bones').options.owner, 'core.assets');
 
         // With nothing selected and no argument, it explains itself instead of
         // throwing or acting on an arbitrary object.
         await command.callback([]);
         assert.ok(logged.some((message) => /Usage: unpack/.test(message)));
 
-        disposers[0]();
+        for (const dispose of disposers) dispose();
         assert.equal(commands.has('unpack'), false, 'the disposer removes the command');
+        assert.equal(commands.has('bones'), false, 'the bone command is also cleaned up');
     } finally {
         assetsModule.onUnload.call(assetsModule);
     }

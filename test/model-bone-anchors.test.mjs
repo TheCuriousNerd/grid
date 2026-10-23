@@ -1,0 +1,235 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import * as THREE from 'three';
+import { parseModelAsset, disposeModelAsset, setModelAssetPose } from '../src/modules/core/assets/ModelAssetLoader.js';
+import { listModelAttachmentTargets, modelAttachmentTargetMatrix, registerModelAttachmentSource, MODEL_ATTACHMENT_TARGET_LIMIT } from '../src/modules/core/assets/ModelAttachmentTargets.js';
+import { createModelBoneAnchors } from '../src/modules/core/assets/ModelBoneAnchors.js';
+import { createParentAttachmentComponentDefinition, resolveAttachmentWorldMatrix, attachmentPropertiesForWorldMatrix, ParentAttachmentComponentRuntime } from '../src/modules/core/components/builtins/ParentAttachmentComponent.js';
+import { createEmptyHelperComponentDefinition, EmptyHelperComponentRuntime } from '../src/modules/core/components/builtins/EmptyHelperComponent.js';
+import { ComponentRegistry } from '../src/modules/core/components/ComponentRegistry.js';
+import { ComponentRuntimeManager } from '../src/modules/core/components/ComponentRuntimeManager.js';
+import { FileEntity } from '../src/modules/core/files/entities/FileEntity.js';
+import { makeMinimalVRMBlob } from './helpers/vrm-fixture.mjs';
+
+function object(id, properties = null) {
+    return { id, type: 'core:group', position: new THREE.Vector3(), rotation: new THREE.Euler(), scale: new THREE.Vector3(1, 1, 1), mesh: new THREE.Group(),
+        data: { components: properties ? [{ id: `attachment-${id}`, type: 'parent-attachment', version: 1, enabled: true,
+            properties: { ...createParentAttachmentComponentDefinition().defaultProperties, ...properties } }] : [] } };
+}
+function assertMatrix(actual, expected) {
+    actual.elements.forEach((value, i) => assert.ok(Math.abs(value - expected.elements[i]) < 1e-7, `matrix entry ${i}: ${value} versus ${expected.elements[i]}`));
+}
+function rig() {
+    const host = object('model');
+    host.mesh.position.set(3, 4, -2); host.position.copy(host.mesh.position);
+    host.mesh.rotation.set(0.2, 0.6, -0.1); host.rotation.copy(host.mesh.rotation);
+    host.mesh.scale.set(2, 1, 0.7); host.scale.copy(host.mesh.scale);
+    const wrapper = new THREE.Group(); wrapper.position.set(0.5, -1, 0); wrapper.scale.setScalar(0.6);
+    const model = new THREE.Group(); model.name = 'Rig';
+    const hand = new THREE.Bone(); hand.name = 'Hand'; hand.position.set(0, 2, 0); hand.rotation.z = 0.5;
+    model.add(hand); wrapper.add(model); host.mesh.add(wrapper);
+    const unregister = registerModelAttachmentSource(host, model, model);
+    const key = listModelAttachmentTargets(host)[0].value;
+    return { host, model, hand, key, unregister };
+}
+function harness(host) {
+    const objects = new Map([[host.id, host]]), activeIds = new Set([host.id]), calls = [];
+    let allowed = true, layer = 0;
+    const modules = new Map([
+        ['core.entities', { api: { get: id => objects.get(id), getAll: () => [...objects.values()] } }],
+        ['core.spaces', { api: { getActiveLayer: () => layer, getActiveEntityIds: () => activeIds } }],
+        ['core.permissions', { api: { can: () => allowed } }],
+        ['core.ui', { api: { async spawnEntityGraphFromData(records, label, options) {
+            calls.push({ records, label, options });
+            assert.equal(options.isCurrent(), true);
+            return records.map(record => {
+                const entity = object(record.data.id); entity.data = structuredClone(record.data); objects.set(entity.id, entity); activeIds.add(entity.id); return entity;
+            });
+        } } }]
+    ]);
+    return { objects, modules, activeIds, calls, grid: { modules: { get: id => modules.get(id) } },
+        set allowed(value) { allowed = value; }, set layer(value) { layer = value; } };
+}
+
+test('VRM humanoid names remain stable across independent loads and pose changes', async () => {
+    const previous = globalThis.ProgressEvent;
+    globalThis.ProgressEvent ||= class ProgressEvent { constructor(type, values = {}) { Object.assign(this, { type }, values); } };
+    let model, replacement;
+    try {
+        model = await parseModelAsset(makeMinimalVRMBlob(), { name: 'avatar.vrm', mimeType: 'model/gltf-binary' });
+        const host = object('vrm'); host.mesh.add(model);
+        const clearOld = registerModelAttachmentSource(host, model, model);
+        const targets = listModelAttachmentTargets(host);
+        assert.equal(targets.filter(target => target.kind === 'humanoid').length, 15);
+        assert.ok(targets.some(target => target.value === 'humanoid:leftHand'));
+        const before = modelAttachmentTargetMatrix(host, 'humanoid:leftUpperArm').matrix.clone();
+        setModelAssetPose(model, 'relaxed');
+        const after = modelAttachmentTargetMatrix(host, 'humanoid:leftUpperArm').matrix;
+        assert.notDeepEqual(after.elements, before.elements, 'follows the live raw bone pose');
+        replacement = await parseModelAsset(makeMinimalVRMBlob(), { name: 'avatar.vrm', mimeType: 'model/gltf-binary' });
+        host.mesh.add(replacement);
+        const clearNew = registerModelAttachmentSource(host, replacement, replacement);
+        assert.deepEqual(listModelAttachmentTargets(host), targets);
+        assert.equal(clearOld(), false, 'old teardown cannot clear the replacement rig');
+        assert.equal(clearNew(), true);
+        assert.equal(modelAttachmentTargetMatrix(host, 'humanoid:leftHand').waiting, true);
+    } finally { disposeModelAsset(model); disposeModelAsset(replacement); globalThis.ProgressEvent = previous; }
+});
+
+test('bone frames include fit wrappers and nonuniform ancestors, while edits preserve bone-local offsets', () => {
+    const { host, hand, key } = rig();
+    const child = object('anchor', { parentObjectId: host.id, parentBone: key, localX: 0.3 });
+    const objects = new Map([[host.id, host], [child.id, child]]);
+    const api = { get: id => objects.get(id) };
+    hand.updateWorldMatrix(true, false);
+    const expected = hand.matrixWorld.clone().multiply(new THREE.Matrix4().makeTranslation(0.3, 0, 0));
+    assertMatrix(resolveAttachmentWorldMatrix(child, api).matrix, expected);
+    const desired = hand.matrixWorld.clone().multiply(new THREE.Matrix4().makeTranslation(0.6, 0.2, -0.1));
+    const converted = attachmentPropertiesForWorldMatrix(child, desired, api);
+    assert.equal(converted.error, null);
+    assert.equal(converted.properties.parentBone, key);
+    assert.ok(Math.abs(converted.properties.localX - 0.6) < 1e-7);
+    child.data.components[0].properties = converted.properties;
+    assertMatrix(resolveAttachmentWorldMatrix(child, api).matrix, desired);
+    hand.position.x += 1;
+    hand.updateWorldMatrix(true, false);
+    assertMatrix(resolveAttachmentWorldMatrix(child, api).matrix,
+        hand.matrixWorld.clone().multiply(new THREE.Matrix4().makeTranslation(0.6, 0.2, -0.1)));
+    const saved = JSON.stringify(child.data);
+    assert.equal(saved.includes('matrixWorld'), false);
+    assert.equal(saved.includes('node:'), true);
+});
+
+test('missing or unloaded bones keep the authored fallback and reject cross-layer resolution', () => {
+    const host = object('parent');
+    const child = object('child', { parentObjectId: host.id, parentBone: 'humanoid:head' });
+    child.position.set(9, 8, 7);
+    const api = { get: id => id === host.id ? host : child };
+    const waiting = resolveAttachmentWorldMatrix(child, api);
+    assert.equal(waiting.waiting, true);
+    assert.deepEqual(new THREE.Vector3().setFromMatrixPosition(waiting.matrix).toArray(), [9, 8, 7]);
+    registerModelAttachmentSource(host, host, new THREE.Group());
+    assert.match(resolveAttachmentWorldMatrix(child, api).error, /unavailable/);
+    assert.match(resolveAttachmentWorldMatrix(child, api, { activeIds: new Set([child.id]) }).error, /active layer/);
+});
+
+test('duplicate-named glTF bones have different keys and target enumeration is bounded', () => {
+    const host = object('host'), model = new THREE.Group();
+    for (let i = 0; i < 600; i++) { const bone = new THREE.Bone(); bone.name = 'Joint'; model.add(bone); }
+    host.mesh.add(model); registerModelAttachmentSource(host, model, model);
+    const targets = listModelAttachmentTargets(host);
+    assert.equal(targets.length, MODEL_ATTACHMENT_TARGET_LIMIT);
+    assert.equal(new Set(targets.map(target => target.value)).size, targets.length);
+});
+
+test('creating anchors is one exact-scale graph, leaves the rig intact, and skips existing bones', async () => {
+    const { host, model } = rig(), h = harness(host);
+    const sourceChildren = [...model.children];
+    const result = await createModelBoneAnchors(h.grid, host.id);
+    assert.deepEqual(result, { objectCount: 1, existingCount: 0 });
+    assert.equal(h.calls.length, 1); assert.equal(h.calls[0].label, 'create bone anchors');
+    assert.equal(h.calls[0].options.exactScale, true);
+    const record = h.calls[0].records[0];
+    assert.equal(record.type, 'core:group');
+    assert.equal(record.data.components[0].properties.parentObjectId, host.id);
+    assert.equal(record.data.components[1].type, 'empty-helper');
+    assert.deepEqual(model.children, sourceChildren);
+    assert.deepEqual(await createModelBoneAnchors(h.grid, host.id), { objectCount: 0, existingCount: 1 });
+    assert.equal(h.calls.length, 1, 'repeating the action creates no duplicates');
+});
+
+test('creation checks permissions, source replacement, active layer and cancellation throughout placement', async () => {
+    const { host, model } = rig(), h = harness(host);
+    h.allowed = false;
+    await assert.rejects(createModelBoneAnchors(h.grid, host.id), /permission/);
+    h.allowed = true;
+    h.activeIds.delete(host.id);
+    await assert.rejects(createModelBoneAnchors(h.grid, host.id), /permission/);
+    h.activeIds.add(host.id);
+    const controller = new AbortController(); controller.abort();
+    await assert.rejects(createModelBoneAnchors(h.grid, host.id, { signal: controller.signal }), /permission/);
+    let finish;
+    h.modules.get('core.ui').api.spawnEntityGraphFromData = async (_records, _label, options) => {
+        assert.equal(options.isCurrent(), true);
+        await new Promise(resolve => { finish = resolve; });
+        assert.equal(options.isCurrent(), false);
+        throw new Error('Placement was cancelled');
+    };
+    const pending = createModelBoneAnchors(h.grid, host.id);
+    await assert.rejects(createModelBoneAnchors(h.grid, host.id), /already being created/);
+    registerModelAttachmentSource(host, model, model);
+    finish(); await assert.rejects(pending, /cancelled/);
+    h.modules.get('core.ui').api.spawnEntityGraphFromData = async () => [];
+    await createModelBoneAnchors(h.grid, host.id); // failure cleared the creation lock
+});
+
+test('bone anchors and descendants see the current final pose through the actual component scheduler', async () => {
+    const { host, hand, key } = rig(), h = harness(host);
+    const registry = new ComponentRegistry();
+    registry.register(createParentAttachmentComponentDefinition());
+    registry.register({ type: 'late-bone-animation', version: 1, targets: ['object'], defaultProperties: {}, propertySchema: {},
+        createRuntime: () => ({ needsUpdate: true, updatePriority: 90, updateFrame() { hand.position.x += 1; } }) });
+    host.data.components = [registry.create('late-bone-animation', {}, { id: 'bone-animation', targetKind: 'object' })];
+    const anchor = object('anchor', { parentObjectId: host.id, parentBone: key });
+    const prop = object('prop', { parentObjectId: anchor.id, localX: 0.25 });
+    for (const entity of [anchor, prop]) { h.objects.set(entity.id, entity); h.activeIds.add(entity.id); }
+    const manager = new ComponentRuntimeManager(h.grid, registry, { get: () => null }, { api: {} });
+    for (const entity of [prop, anchor, host]) manager.attachObject(entity);
+    for (let i = 0; i < 8; i++) await new Promise(resolve => setImmediate(resolve));
+    try {
+        for (let i = 0; i < 3; i++) {
+            manager.update(1 / 60);
+            manager.runScheduledRenderFrame(() => {
+                hand.updateWorldMatrix(true, false);
+                anchor.mesh.updateWorldMatrix(true, false); prop.mesh.updateWorldMatrix(true, false);
+                assertMatrix(anchor.mesh.matrixWorld, hand.matrixWorld);
+                assertMatrix(prop.mesh.matrixWorld, hand.matrixWorld.clone().multiply(new THREE.Matrix4().makeTranslation(0.25, 0, 0)));
+            });
+        }
+        assert.deepEqual(anchor.position.toArray(), [0, 0, 0], 'no per-frame authored transform writes');
+    } finally { manager.destroy(); }
+});
+
+test('empty helper axes stay readable under scaled parents and release resources on update and teardown', () => {
+    const host = object('empty'); host.mesh.scale.set(7, 2, 0.4); host.mesh.rotation.z = 0.3;
+    let component = { id: 'helper', properties: { ...createEmptyHelperComponentDefinition().defaultProperties } };
+    let focused = false;
+    const runtime = new EmptyHelperComponentRuntime({ object: host, getComponent: () => component, isEditorFocused: () => focused });
+    runtime.start();
+    const axes = runtime.gizmos.current;
+    let released = 0; axes.geometry.addEventListener('dispose', () => released++);
+    axes.updateWorldMatrix(true, false);
+    const size = new THREE.Vector3().setFromMatrixScale(axes.matrixWorld);
+    assert.ok(size.distanceTo(new THREE.Vector3(1, 1, 1)) < 1e-7);
+    assert.equal(axes.userData.componentGizmo, true); assert.equal(axes.raycast(), undefined);
+    component.properties = { ...component.properties, showGizmo: false }; runtime.update();
+    assert.equal(released, 1); assert.equal(host.mesh.children.length, 0);
+    focused = true; runtime.setEditorFocused(); assert.ok(runtime.gizmos.current);
+    runtime.destroy(); assert.equal(host.mesh.children.length, 0);
+});
+
+test('legacy file preview disposal releases its bone attachment source', () => {
+    const { host, model } = rig();
+    const file = Object.assign(Object.create(FileEntity.prototype), host, { modelGroup: host.mesh,
+        _attachmentSourceDispose: registerModelAttachmentSource(host, model, model), _disposeModelObject() {} });
+    // The source is registered on the actual file entity, as the loading path does.
+    file._attachmentSourceDispose = registerModelAttachmentSource(file, model, model);
+    assert.equal(listModelAttachmentTargets(file).length, 1);
+    file._dispose3DModelPreview();
+    assert.equal(listModelAttachmentTargets(file).length, 0);
+});
+
+
+test('a Model component takes precedence over a file preview and restores it after removal', () => {
+    const host = object('file'), preview = new THREE.Group(), component = new THREE.Group();
+    const head = new THREE.Bone(); head.name = 'PreviewHead'; preview.add(head);
+    const hand = new THREE.Bone(); hand.name = 'ComponentHand'; component.add(hand);
+    host.mesh.add(preview, component);
+    const removeComponent = registerModelAttachmentSource(host, component, component, { priority: 10 });
+    const removePreview = registerModelAttachmentSource(host, preview, preview);
+    assert.equal(listModelAttachmentTargets(host)[0].label, 'ComponentHand', 'a later preview load does not steal the active model source');
+    removeComponent();
+    assert.equal(listModelAttachmentTargets(host)[0].label, 'PreviewHead');
+    removePreview();
+    assert.deepEqual(listModelAttachmentTargets(host), []);
+});
