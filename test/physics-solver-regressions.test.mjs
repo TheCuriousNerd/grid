@@ -203,3 +203,32 @@ test('a hanging ball-joint chain does not turn floating-point position error int
     assert.ok([...world.bodies.values()].filter((body) => body.type === 'dynamic')
         .every((body) => body.sleeping), 'the undriven hanging chain settles to sleep');
 });
+
+test('a directly held body wakes contacted sleepers and remains pinned when struck', () => {
+    const world = new PhysicsWorld({ gravity: { x: 0, y: 0, z: 0 } });
+    for (const [id, x] of [['held', -2], ['resting', 0]]) {
+        world.createBody('owner', {
+            id, type: 'dynamic', position: { x }, sleepDelay: 1 / 30,
+            shape: { type: 'sphere', radius: 0.5 }
+        });
+    }
+    for (let tick = 0; tick < 5; tick++) world.fixedStep();
+    assert.ok(world.getBodyState('resting').sleeping);
+    world.setBodyEditing('held', true);
+    world.setBodyTransform('held', { position: { x: -0.75 }, resetVelocity: true });
+    world.fixedStep();
+    assert.ok(world.getBodyState('resting').position.x > 0.1,
+        'moving a held object into a sleeper pushes that sleeper');
+    assert.equal(world.getBodyState('held').position.x, -0.75);
+
+    for (let tick = 0; tick < 40; tick++) world.fixedStep();
+    world.createBody('owner', {
+        id: 'striker', type: 'dynamic', position: { x: -3 }, velocity: { x: 10 },
+        shape: { type: 'sphere', radius: 0.5 }
+    });
+    for (let tick = 0; tick < 30; tick++) {
+        world.fixedStep();
+        assert.equal(world.getBodyState('held').position.x, -0.75,
+            'contact wake-up must not make a user-held body dynamic again');
+    }
+});

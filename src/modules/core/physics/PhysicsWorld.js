@@ -1615,6 +1615,7 @@ export class PhysicsWorld {
 
     _isWaking(body) {
         if (!body?.enabled) return false;
+        if (body.editing === true) return true;
         if (body.type === 'kinematic') return body.velocity.lengthSq() > EPSILON
             || body.angularVelocity.lengthSq() > EPSILON;
         return isSolverDynamic(body) && (body.velocity.length() > body.sleepThreshold
@@ -2088,7 +2089,8 @@ export class PhysicsWorld {
             member.sleeping = false;
             member.sleepTimer = 0;
             if (!immediate) continue;
-            member.solverDynamic = member.enabled && member.type === 'dynamic' && member.heldSince == null;
+            member.solverDynamic = member.enabled && member.type === 'dynamic'
+                && !member.editing && member.heldSince == null;
             member.inverseMass = member.solverDynamic ? 1 / member.mass : 0;
             member.previousPosition.copy(member.position);
             member.previousRotation.copy(member.rotation);
