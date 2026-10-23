@@ -633,6 +633,7 @@ export function createParentAttachmentComponentDefinition() {
             parentBone: '',
             boneModelObjectId: '', boneMode: 'follow', poseWeight: 1,
             ikTargetSpace: 'bone',
+            rigStartingPose: null,
             ikPoleObjectId: '', ikPoleX: 0, ikPoleY: 0, ikPoleZ: 1,
             localX: 0,
             localY: 0,
@@ -689,6 +690,8 @@ export function createParentAttachmentComponentDefinition() {
             localScaleX: { type: 'number', label: 'Local scale X', min: 0.001, max: MAX_SCALE, step: 0.1 },
             localScaleY: { type: 'number', label: 'Local scale Y', min: 0.001, max: MAX_SCALE, step: 0.1 },
             localScaleZ: { type: 'number', label: 'Local scale Z', min: 0.001, max: MAX_SCALE, step: 0.1 },
+            rigStartingPose: { type: 'object', editor: 'hidden',
+                description: 'Saved starting pose for this model rig, addressed by bone keys rather than object IDs.' },
             localMatrix: {
                 type: 'object',
                 editor: 'hidden',
