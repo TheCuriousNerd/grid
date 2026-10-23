@@ -1304,6 +1304,13 @@ model carries its targets with it. **Bone offset (follows pose)** keeps the
 existing joint-relative behavior. Switching spaces changes the meaning of Local
 position/rotation; place the target in the new space before posing.
 
+While a rig joint is selected, the gizmo toolbar shows **Pins** for the left and
+right hands and feet that have enabled humanoid IK controls. Click a limb to
+toggle **Pinned** (stays at its target while hips move) or **Free** (follows the
+body). Each toggle preserves the current target position, rotation and scale,
+commits one undoable edit, and retains the existing pose blend and knee/elbow
+pole. The buttons update after undo/redo and other component edits.
+
 Posing requires permission to modify both the control and its model. It runs
 after animation, before VRM constraints/springs and before attachment followers;
 VRM runtime time advances once per frame. Disabling or removing controls restores
