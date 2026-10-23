@@ -11,6 +11,7 @@ import {
     OBJECTS_MENU_ENTITY_DRAG_MIME,
     ObjectsMenu,
     arrangeObjectMenuHierarchy,
+    filterObjectMenuHierarchy,
     describeEntityIssues,
     describeEntityMedia,
     formatFileSize,
@@ -10486,4 +10487,46 @@ test('avatar coordinate drafts survive focus changes and live player updates unt
     assert.equal(fields[0].value, '6');
     pane._disposePropertyEdits(); entity.position.x = 7;
     h.grid.modules.emit('avatar:pose-updated', { entityId: entity.id }); assert.equal(fields[0].value, '6');
+});
+
+
+test('Users view retains child objects and bone hierarchy across categories and user-name searches', t => {
+    const user = makeEntity('avatar-self', 'core:avatar', { name: 'Alex' });
+    const makeChild = (id, type, parent, bone = '') => {
+        const child = makeEntity(id, type, { name: id });
+        child.data.components = [{ type: 'parent-attachment', properties: { parentObjectId: parent,
+            ...(bone ? { parentBone: bone, boneModelObjectId: user.id, boneMode: 'pose' } : {}) } }];
+        return child;
+    };
+    const hips = makeChild('hips', 'core:group', user.id, 'humanoid:hips');
+    const finger = makeChild('Index joint', 'core:group', hips.id, 'humanoid:leftIndexProximal');
+    const prop = makeChild('Watch.glb', 'core:file', finger.id);
+    const unrelated = makeEntity('unrelated', 'core:cube');
+    const inactive = makeChild('inactive', 'core:group', user.id);
+    const h = createHarness(t, { entities: [prop, finger, hips, user, unrelated, inactive], activeIds: [prop.id, finger.id, hips.id, unrelated.id] });
+    h.modulesById.get('core.entities').api.get = id => h.state.entities.find(e => e.id === id);
+    h.menu._updatePreferences({ includePlayers: true, includeObjects: false, includeFiles: false, includeOtherEntities: false, includeBones: true });
+    const root = h.menu._buildOptions().content; h.document.body.appendChild(root);
+    const rows = () => root.querySelectorAll('.objects-menu-row');
+    assert.deepEqual(rows().map(row => [row.dataset.entityId, row.dataset.depth]), [[user.id, '0'], [hips.id, '1'], [finger.id, '2'], [prop.id, '3']]);
+    const search = root.querySelector('.objects-menu-search'); search.value = 'Alex'; search.dispatch('input');
+    assert.equal(rows().length, 4, 'a user-name search keeps descendants with different names');
+    search.value = 'Index'; search.dispatch('input');
+    assert.deepEqual(rows().map(row => row.dataset.entityId), [user.id, hips.id, finger.id], 'a matching joint retains its user and parent context');
+    search.value = ''; search.dispatch('input');
+    rows()[0].querySelector('.objects-menu-row-expander').dispatch('click');
+    assert.deepEqual(rows().map(row => row.dataset.entityId), [user.id]);
+    rows()[0].querySelector('.objects-menu-row-expander').dispatch('click'); assert.equal(rows().length, 4);
+    h.menu._updatePreferences({ includeBones: false });
+    assert.deepEqual(new Set(rows().map(row => row.dataset.entityId)), new Set([user.id, prop.id]));
+    assert.equal(h.state.entities.includes(finger), true, 'display filtering never removes API targets');
+});
+
+test('user descendant filtering is cycle-safe and excludes annotations and disabled categories outside user trees', () => {
+    const user = makeEntity('user', 'core:avatar', { name: 'User' }), child = makeEntity('child', 'core:group');
+    user.data.components = [{ type: 'parent-attachment', properties: { parentObjectId: child.id } }];
+    child.data.components = [{ type: 'parent-attachment', properties: { parentObjectId: user.id } }];
+    const prefs = { includePlayers: true, includeBones: true };
+    assert.equal(filterObjectMenuHierarchy([user, child], prefs).length, 2);
+    assert.equal(filterObjectMenuHierarchy([user, child], prefs, { annotations: true }).length, 0);
 });

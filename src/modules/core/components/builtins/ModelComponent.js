@@ -332,6 +332,19 @@ export class ModelComponentRuntime {
         return result;
     }
 
+    async removeBoneObjects(pose, source) {
+        const action = pose ? 'remove-pose-rig' : 'remove-bone-anchors';
+        if (this.destroyed || !this.context.isTrustedEditorInvocation(source, action)) {
+            throw new Error('Remove bone helpers from the Model component editor');
+        }
+        const result = await this.context.grid.modules.get('core.assets')?.api?.removeModelBoneAnchors?.(
+            this.object.id, { pose, signal: this.context.signal });
+        if (!result) throw new Error('Bone helper removal is unavailable');
+        this.context.grid.modules.get('core.ui')?.api?.showNotification?.(
+            `Removed ${result.objectCount} ${pose ? 'joint controls' : 'bone anchors'} — Undo restores them`, 3000);
+        return result;
+    }
+
     getEditorState() {
         if (!this.modelGroup || !this.root?.visible) return null;
         const bounds = getModelAssetBounds(this.modelGroup);
@@ -514,9 +527,13 @@ export function createModelComponentDefinition() {
         },
         runtimeControls: [
             { type: 'button', action: 'create-bone-anchors', label: 'Create bone anchors', requiresWrite: true },
-            { type: 'button', action: 'create-pose-rig', label: 'Create pose rig', requiresWrite: true }
+            { type: 'button', action: 'create-pose-rig', label: 'Create pose rig', requiresWrite: true },
+            { type: 'button', action: 'remove-bone-anchors', label: 'Remove bone anchors', requiresWrite: true },
+            { type: 'button', action: 'remove-pose-rig', label: 'Remove joint controls', requiresWrite: true }
         ],
         actions: {
+            'remove-bone-anchors': { displayName: 'Remove bone anchors', execute: (runtime, _args, _context, source) => runtime.removeBoneObjects(false, source) },
+            'remove-pose-rig': { displayName: 'Remove joint controls', execute: (runtime, _args, _context, source) => runtime.removeBoneObjects(true, source) },
             'create-pose-rig': { displayName: 'Create pose rig', execute: (runtime, args, _context, source) => runtime.createPoseControls(args, source) },
             'create-bone-anchors': {
                 displayName: 'Create bone anchors',

@@ -1,5 +1,5 @@
 import { isActiveAvatar } from '../presence/AvatarEditing.js';
-import { createModelBoneAnchors } from './ModelBoneAnchors.js';
+import { createModelBoneAnchors, removeModelBoneAnchors } from './ModelBoneAnchors.js';
 import { listModelAttachmentTargets } from './ModelAttachmentTargets.js';
 import { ModelBonePoseManager } from './ModelBonePose.js';
 import { REQUIRED_COMPONENT_CPU } from '../components/ComponentScheduler.js';
@@ -52,6 +52,7 @@ export default {
         this.api.planModelUnpack = this.api.planModelUnpack.bind(this);
         this.api.unpackModelObject = this.api.unpackModelObject.bind(this);
         this.api.createModelBoneAnchors = this.api.createModelBoneAnchors.bind(this);
+        this.api.removeModelBoneAnchors = this.api.removeModelBoneAnchors.bind(this);
         this.api.listModelBones = this.api.listModelBones.bind(this);
         this.api.getBonePoseGeneration = this.api.getBonePoseGeneration.bind(this);
         this.api.registerBonePoseControl = this.api.registerBonePoseControl.bind(this);
@@ -196,6 +197,10 @@ export default {
 
         async createModelBoneAnchors(objectId, options = {}) {
             return createModelBoneAnchors(this.grid, objectId, options);
+        },
+
+        removeModelBoneAnchors(objectId, options = {}) {
+            return removeModelBoneAnchors(this.grid, objectId, options);
         },
 
         async load(url, type) {

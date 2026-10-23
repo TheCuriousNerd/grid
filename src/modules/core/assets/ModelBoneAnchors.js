@@ -58,6 +58,7 @@ export async function createModelBoneAnchors(grid, objectId, options = {}) {
         matrix.decompose(position, quaternion, scale);
         const rotation = new THREE.Euler().setFromQuaternion(quaternion);
         return { type: 'core:group', data: {
+            boneAnchorOrigin: { modelObjectId: objectId, kind: pose ? 'control' : 'anchor' },
             id: controlIds.get(target.value), name: pose ? `${target.label} · Control` : target.label, pickSize: 0.08,
             position: { x: position.x, y: position.y, z: position.z },
             rotation: { x: rotation.x, y: rotation.y, z: rotation.z },
@@ -87,4 +88,63 @@ export async function createModelBoneAnchors(grid, objectId, options = {}) {
     } finally {
         if (object[CREATING] === token) delete object[CREATING];
     }
+}
+
+
+// Select saved helper empties, including helpers created before provenance was
+// recorded. Never classify a prop/model or an unrelated component host as a
+// legacy generated helper merely because it follows a bone.
+export function listModelBoneObjects(grid, objectId) {
+    const entities = grid.modules.get('core.entities')?.api;
+    const active = grid.modules.get('core.spaces')?.api?.getActiveEntityIds?.();
+    const source = entities?.get?.(objectId);
+    if (!active?.has(objectId) && !isActiveAvatar(source)) return { anchors: [], controls: [] };
+    const result = { anchors: [], controls: [] };
+    for (const object of entities?.getAll?.() || []) {
+        if (object.type !== 'core:group' || !active?.has(object.id)) continue;
+        const records = Array.isArray(object.data?.components) ? object.data.components : [];
+        const attachment = records.find(c => c.type === 'parent-attachment' && c.properties?.parentBone);
+        const properties = attachment?.properties;
+        if ((properties?.boneModelObjectId || properties?.parentObjectId) !== objectId) continue;
+        const origin = object.data.boneAnchorOrigin;
+        const marked = origin?.modelObjectId === objectId && ['control', 'anchor'].includes(origin.kind);
+        const legacy = !origin && records.some(c => c.type === 'empty-helper')
+            && records.every(c => ['parent-attachment', 'empty-helper'].includes(c.type));
+        if (!marked && !legacy) continue;
+        const pose = marked ? origin.kind === 'control' : ['pose', 'ik'].includes(properties.boneMode);
+        result[pose ? 'controls' : 'anchors'].push(object.id);
+        if (result.anchors.length + result.controls.length > 2048) throw new Error('Too many bone helpers to remove together');
+    }
+    return result;
+}
+
+export function removeModelBoneAnchors(grid, objectId, options = {}) {
+    const entities = grid.modules.get('core.entities')?.api, source = entities?.get?.(objectId);
+    if (source?.[CREATING]) throw new Error('Wait for bone helper creation to finish');
+    const spaces = grid.modules.get('core.spaces')?.api, active = spaces?.getActiveEntityIds?.();
+    const permission = grid.modules.get('core.permissions')?.api;
+    const layerId = spaces?.getActiveLayer?.();
+    const can = (action, object) => !permission?.can || permission.can(action, {
+        layerId, targetOwnerId: object?.data?.owner, targetAccess: object?.data?.mutationAccess
+    });
+    if (!source || options.signal?.aborted || options.isCurrent?.() === false
+        || (!active?.has(objectId) && !isActiveAvatar(source)) || !can('entity:modify', source)
+        || (options.pose && isActiveAvatar(source) && !isOwnAvatar(grid, source))) {
+        throw new Error('You need permission to edit this rig to remove its bone helpers');
+    }
+    const { anchors, controls } = listModelBoneObjects(grid, objectId);
+    const ids = options.pose === true ? controls : anchors, selected = new Set(ids);
+    if (ids.some(id => !can('entity:delete', entities.get(id)))) throw new Error('You need permission to remove every bone helper');
+    // A separate attachment must be detached deliberately. Deleting its
+    // parent would otherwise leave a dangling binding or remove user content.
+    const dependents = (entities.getAll?.() || []).filter(object => active?.has(object.id)
+        && !selected.has(object.id) && (Array.isArray(object.data?.components) ? object.data.components : []).some(c =>
+            c.type === 'parent-attachment' && ['parentObjectId', 'boneModelObjectId', 'ikPoleObjectId']
+                .some(key => selected.has(c.properties?.[key]))));
+    if (dependents.length) throw new Error(`Detach ${dependents.length} attached object${dependents.length === 1 ? '' : 's'} before removing these bone helpers`);
+    if (ids.length && grid.modules.get('core.ui')?.api?.removeEntities?.(
+        ids, options.pose ? 'remove joint controls' : 'remove bone anchors') !== true) {
+        throw new Error('Grid could not remove these bone helpers');
+    }
+    return { objectCount: ids.length, remainingCount: anchors.length + controls.length - ids.length };
 }

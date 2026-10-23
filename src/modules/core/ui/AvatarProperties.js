@@ -38,20 +38,26 @@ export function buildAvatarProperties(interactions, entity, tab) {
         let disposed = false;
         const lifetime = new AbortController();
         pane._disposePropertyEdits = () => { disposed = true; lifetime.abort(); };
-        const create = async pose => {
+        const create = async (pose, remove = false) => {
             const controls = [...pane.querySelectorAll('button')]; controls.forEach(b => b.disabled = true);
             try {
-                const result = await grid.modules.get('core.assets')?.api?.createModelBoneAnchors?.(entity.id, { pose, signal: lifetime.signal, isCurrent: () => !disposed && live() === entity });
+                const api = grid.modules.get('core.assets')?.api;
+                const options = { pose, signal: lifetime.signal, isCurrent: () => !disposed && live() === entity };
+                const result = await (remove ? api?.removeModelBoneAnchors?.(entity.id, options) : api?.createModelBoneAnchors?.(entity.id, options));
                 if (disposed) return;
                 if (!result) throw new Error('Avatar bones are not ready');
-                grid.modules.get('core.presence')?.api?.setAvatarBoneDisplay?.(entity.id, 'show'); select.value = 'show';
-                status.textContent = `Created ${result.objectCount} controls (${result.existingCount} already present).`;
+                const display = remove ? (result.remainingCount === 0 ? 'hide' : select.value) : 'show';
+                grid.modules.get('core.presence')?.api?.setAvatarBoneDisplay?.(entity.id, display); select.value = display;
+                status.textContent = remove ? `Removed ${result.objectCount} ${pose ? 'joint controls' : 'bone anchors'}. Undo restores them.`
+                    : `Created ${result.objectCount} controls (${result.existingCount} already present).`;
             } catch (error) { status.textContent = error.message; }
             finally { controls.forEach(b => b.disabled = false); }
         };
         button(pane, 'Create bone anchors', () => create(false));
         if (own) button(pane, 'Create joint controls', () => create(true));
         else note(pane, 'Only this avatar’s owner can pose its skeleton. You can attach your objects to its bones.');
+        button(pane, 'Remove bone anchors', () => create(false, true));
+        if (own) button(pane, 'Remove joint controls', () => create(true, true));
         return pane;
     }
     const fields = new Map(), dirty = new Set();

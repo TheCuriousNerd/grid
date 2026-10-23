@@ -199,6 +199,51 @@ export function getEntityHierarchyParentId(entity) {
     return String(component?.properties?.parentObjectId || '').trim() || null;
 }
 
+// User filtering is a hierarchy scope: a user's attached objects keep their
+// place even when their own category is switched off. A matching user name
+// also carries its subtree through search; matching one child keeps its user
+// and intermediate parents for context. Explicit bone/problem filters remain
+// independent, and no registry or API visibility is changed.
+export function filterObjectMenuHierarchy(current, preferences, { query = '', annotations = false, hasIssues = () => true } = {}) {
+    const byId = new Map(current.map(entity => [String(entity.id), entity])), children = new Map();
+    for (const entity of current) {
+        const parent = getEntityHierarchyParentId(entity);
+        if (!parent || !byId.has(parent)) continue;
+        if (!children.has(parent)) children.set(parent, []);
+        children.get(parent).push(String(entity.id));
+    }
+    const subtree = roots => {
+        const result = new Set(roots), queue = [...result];
+        for (let i = 0; i < queue.length; i++) for (const id of children.get(queue[i]) || []) {
+            if (!result.has(id)) { result.add(id); queue.push(id); }
+        }
+        return result;
+    };
+    const users = !annotations && preferences.includePlayers
+        ? current.filter(entity => entity.type === 'core:avatar') : [];
+    const userTree = subtree(users.map(entity => String(entity.id)));
+    const matchingUserTree = subtree(users.filter(entity => matchesEntityQuery(entity, query)).map(entity => String(entity.id)));
+    const categoryEnabled = category => category === 'player' ? preferences.includePlayers
+        : category === 'file' ? preferences.includeFiles : category === 'other' ? preferences.includeOtherEntities : preferences.includeObjects;
+    const eligible = current.filter(entity => (annotations ? entity.type === 'core:stroke'
+        : categoryEnabled(getEntityCategory(entity)) || userTree.has(String(entity.id)))
+        && (preferences.includeBones || !getBoneObjectBinding(entity))
+        && (!preferences.issuesOnly || hasIssues(entity)));
+    const eligibleIds = new Set(eligible.map(entity => String(entity.id)));
+    const matching = new Set(eligible.filter(entity => matchingUserTree.has(String(entity.id)) || matchesEntityQuery(entity, query)).map(entity => String(entity.id)));
+    for (const id of [...matching]) {
+        if (!userTree.has(id)) continue;
+        let parent = getEntityHierarchyParentId(byId.get(id));
+        const visited = new Set([id]);
+        while (parent && !visited.has(parent) && userTree.has(parent)) {
+            visited.add(parent);
+            if (eligibleIds.has(parent)) matching.add(parent);
+            parent = getEntityHierarchyParentId(byId.get(parent));
+        }
+    }
+    return eligible.filter(entity => matching.has(String(entity.id)));
+}
+
 /**
  * Return a deterministic depth-first hierarchy without trusting malformed
  * attachment cycles. Search/filtering can remove a parent; its visible child
@@ -2386,13 +2431,6 @@ export class ObjectsMenu {
         };
     }
 
-    _categoryEnabled(category) {
-        if (category === 'file') return this.preferences.includeFiles;
-        if (category === 'player') return this.preferences.includePlayers;
-        if (category === 'other') return this.preferences.includeOtherEntities;
-        return this.preferences.includeObjects;
-    }
-
     _renderRoot(root) {
         if (!root) return;
         root._objectsMenuState ||= {};
@@ -2430,15 +2468,10 @@ export class ObjectsMenu {
         root._objectsMenuState.issueSignature =
             this._issueSignature(current, currentById, issuesById);
         const filtered = sortObjectMenuEntities(
-            current.filter((entity) =>
-                (root._objectsMenuState.activeTab === 'annotations'
-                    ? entity.type === 'core:stroke'
-                    : this._categoryEnabled(getEntityCategory(entity)))
-                && (this.preferences.includeBones || !getBoneObjectBinding(entity))
-                && (!this.preferences.issuesOnly
-                    || issuesById.get(String(entity.id))?.length > 0)
-                && matchesEntityQuery(entity, query)
-            ),
+            filterObjectMenuHierarchy(current, this.preferences, {
+                query, annotations: root._objectsMenuState.activeTab === 'annotations',
+                hasIssues: entity => issuesById.get(String(entity.id))?.length > 0
+            }),
             { ...this.preferences, manualOrder: this.manualOrder }
         );
         root._objectsMenuState.listedEntityIds = new Set(

@@ -1302,6 +1302,13 @@ so creating either set again skips its existing bones. Each control keeps the
 original model in **Rig model** even when its hierarchy parent is another control;
 this avoids applying the imported joint hierarchy twice.
 
+The same Model component offers **Remove bone anchors** and **Remove joint
+controls**. Each removes only the corresponding generated set as one undoable
+operation, including helpers created by earlier Grid versions. Undo restores
+their IDs, offsets, and component settings. If another object is attached to a
+helper being removed, detach it first; removal refuses without deleting part
+of the set. Imported bones, the model asset, and the other helper set remain.
+
 Select a joint control and use ordinary Move/Rotate/Scale tools or Properties.
 **Bone behavior → Pose joint (FK)** applies its local position, rotation and scale
 offset over the current animation pose. **Pose blend** blends that offset from
