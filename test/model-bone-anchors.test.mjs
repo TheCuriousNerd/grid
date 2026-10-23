@@ -1,9 +1,10 @@
+import { WorldInteractions } from '../src/modules/core/ui/WorldInteractions.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import * as THREE from 'three';
 import { parseModelAsset, disposeModelAsset, setModelAssetPose } from '../src/modules/core/assets/ModelAssetLoader.js';
 import { listModelAttachmentTargets, modelAttachmentTargetMatrix, registerModelAttachmentSource, MODEL_ATTACHMENT_TARGET_LIMIT } from '../src/modules/core/assets/ModelAttachmentTargets.js';
-import { createModelBoneAnchors } from '../src/modules/core/assets/ModelBoneAnchors.js';
+import { createModelBoneAnchors, listModelBoneObjects, removeModelBoneAnchors } from '../src/modules/core/assets/ModelBoneAnchors.js';
 import { createParentAttachmentComponentDefinition, resolveAttachmentWorldMatrix, attachmentPropertiesForWorldMatrix, ParentAttachmentComponentRuntime } from '../src/modules/core/components/builtins/ParentAttachmentComponent.js';
 import { createEmptyHelperComponentDefinition, EmptyHelperComponentRuntime } from '../src/modules/core/components/builtins/EmptyHelperComponent.js';
 import { ComponentRegistry } from '../src/modules/core/components/ComponentRegistry.js';
@@ -322,4 +323,71 @@ test('Model bone display reveals authored-hidden helpers, hides their picking, a
     model = { id: 'model', data: { components: [{ type: 'model', enabled: true, properties: { boneDisplay: 'show' } }] } };
     const next = new EmptyHelperComponentRuntime(context); next.start();
     assert.ok(next.gizmos.current, 'replacement models are resolved live'); next.destroy(); host.grid = grid; host.onDestroy();
+});
+
+
+test('removal distinguishes generated anchors and controls, preserves props, and supports legacy helpers', async () => {
+    const { host } = rig(), h = harness(host), removed = [];
+    h.modules.get('core.ui').api.removeEntities = (ids, label) => {
+        removed.push({ ids, label }); for (const id of ids) { h.objects.delete(id); h.activeIds.delete(id); } return true;
+    };
+    await createModelBoneAnchors(h.grid, host.id);
+    await createModelBoneAnchors(h.grid, host.id, { pose: true });
+    const original = listModelBoneObjects(h.grid, host.id);
+    assert.equal(original.anchors.length, 1); assert.equal(original.controls.length, 1);
+    assert.deepEqual(h.objects.get(original.anchors[0]).data.boneAnchorOrigin, { modelObjectId: host.id, kind: 'anchor' });
+    const prop = object('prop', { parentObjectId: host.id, parentBone: 'humanoid:head' }); prop.type = 'core:cube';
+    const custom = object('custom', { parentObjectId: host.id, parentBone: 'humanoid:head' });
+    custom.data.components.push({ type: 'empty-helper' }, { type: 'light' });
+    for (const item of [prop, custom]) { h.objects.set(item.id, item); h.activeIds.add(item.id); }
+    assert.deepEqual(removeModelBoneAnchors(h.grid, host.id), { objectCount: 1, remainingCount: 1 });
+    assert.deepEqual(removed[0].ids, original.anchors);
+    assert.equal(h.objects.has(original.controls[0]), true);
+    assert.equal(h.objects.has(prop.id), true); assert.equal(h.objects.has(custom.id), true);
+    assert.deepEqual(removeModelBoneAnchors(h.grid, host.id), { objectCount: 0, remainingCount: 1 });
+    assert.equal(removed.length, 1);
+    const legacy = object('legacy', { parentObjectId: host.id, parentBone: 'humanoid:head', boneMode: 'ik' });
+    legacy.data.components[0].enabled = false;
+    legacy.data.components.push({ type: 'empty-helper', properties: { showGizmo: true } });
+    h.objects.set(legacy.id, legacy); h.activeIds.add(legacy.id);
+    assert.deepEqual(removeModelBoneAnchors(h.grid, host.id, { pose: true }), { objectCount: 2, remainingCount: 0 });
+    assert.equal(h.objects.has(legacy.id), false);
+});
+
+test('bone helper removal refuses cancellation, denied deletes and dependent props before any mutation', async () => {
+    const { host } = rig(), h = harness(host);
+    await createModelBoneAnchors(h.grid, host.id);
+    const anchor = h.objects.get(listModelBoneObjects(h.grid, host.id).anchors[0]); anchor.data.owner = 'anchor-owner';
+    let mutations = 0; h.modules.get('core.ui').api.removeEntities = () => { mutations++; return true; };
+    const lifetime = new AbortController(); lifetime.abort();
+    assert.throws(() => removeModelBoneAnchors(h.grid, host.id, { signal: lifetime.signal }), /permission/);
+    assert.throws(() => removeModelBoneAnchors(h.grid, host.id, { isCurrent: () => false }), /permission/);
+    h.modules.get('core.permissions').api.can = action => action !== 'entity:delete';
+    assert.throws(() => removeModelBoneAnchors(h.grid, host.id), /permission/);
+    h.modules.get('core.permissions').api.can = () => true;
+    const prop = object('dependent', { parentObjectId: anchor.id }); prop.type = 'core:cube';
+    prop.data.components[0].enabled = false;
+    h.objects.set(prop.id, prop); h.activeIds.add(prop.id);
+    assert.throws(() => removeModelBoneAnchors(h.grid, host.id), /Detach 1 attached object/);
+    assert.equal(mutations, 0); assert.equal(h.objects.has(anchor.id), true);
+    h.activeIds.delete(host.id); assert.throws(() => removeModelBoneAnchors(h.grid, host.id), /permission/);
+});
+
+test('bone removal restores stable helper ids, offsets and component records in one normal undo', async () => {
+    const { host } = rig(), h = harness(host);
+    await createModelBoneAnchors(h.grid, host.id, { pose: true });
+    const ids = listModelBoneObjects(h.grid, host.id).controls, id = ids[0];
+    h.objects.get(id).data.components[0].properties.localRotationX = 15;
+    const saved = structuredClone(h.objects.get(id).data);
+    const entities = h.modules.get('core.entities').api;
+    entities.remove = id => { h.objects.delete(id); h.activeIds.delete(id); };
+    entities.spawn = async (type, data) => { const entity = object(data.id); entity.type = type; entity.data = structuredClone(data); h.objects.set(entity.id, entity); h.activeIds.add(entity.id); return entity; };
+    const ui = new WorldInteractions(h.grid);
+    h.modules.get('core.ui').api.removeEntities = ui.removeEntities.bind(ui);
+    assert.equal(removeModelBoneAnchors(h.grid, host.id, { pose: true }).objectCount, 1);
+    assert.equal(ui.history.undoStack.length, 1); assert.equal(h.objects.has(id), false);
+    assert.equal(await ui.history.undo(), true);
+    assert.deepEqual(h.objects.get(id).data.components, saved.components);
+    assert.deepEqual(h.objects.get(id).data.boneAnchorOrigin, saved.boneAnchorOrigin);
+    assert.equal(await ui.history.redo(), true); assert.equal(h.objects.has(id), false);
 });

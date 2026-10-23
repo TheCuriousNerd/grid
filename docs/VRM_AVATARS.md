@@ -116,6 +116,18 @@ constraints, and spring simulation still belong to the single live avatar lease.
 Only controls owned by the avatar's user can drive that skeleton. The controls
 are authored in the current space, not written into the user's profile.
 
+**Remove bone anchors** and **Remove joint controls** remove the respective
+generated set in one undo step. Undo restores the same helper IDs and settings.
+Detach any other objects attached to those helpers first; removal reports them
+and leaves the rig intact until they are detached. Removing the final helper
+set also hides the avatar skeleton in your view.
+
+The Objects window's **Users** view includes objects attached below each user,
+including bone anchors, nested joint controls, and props even when Objects or
+Files are switched off. Searching a user name keeps that user's subtree;
+searching a child keeps its user and parent context. **Bone objects** remains
+an independent visibility filter.
+
 Bone display and Objects-list filters do not remove API access. Modules can use
 `core.ui.api.inspectActiveWorld`, `transformEntity` for their own player's
 position, `core.assets.api.listModelBones`, and `createModelBoneAnchors` without

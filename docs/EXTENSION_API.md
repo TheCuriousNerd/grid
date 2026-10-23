@@ -1549,6 +1549,10 @@ A saved child's Parent / Attachment may reference a live user root or VRM bone.
 `core.assets.api.listModelBones(id)` lists its bounded bone targets without
 revealing the parser or live Three.js nodes. `createModelBoneAnchors(id, { pose })`
 creates ordinary permission-checked saved empties; posing additionally requires
-the avatar owner. `core.presence.api.setAvatarBoneDisplay(id, 'show' | 'hide' | 'authored')`
+the avatar owner. `removeModelBoneAnchors(id, { pose })` removes the corresponding
+generated anchor/control set as one undoable operation and returns
+`{ objectCount, remainingCount }`. It checks source edit and every helper's delete
+permission before mutation, and refuses if other attached objects reference the
+helpers being removed. `core.presence.api.setAvatarBoneDisplay(id, 'show' | 'hide' | 'authored')`
 is viewer-local and leaves these public targets active. Identity disc builder
 parts do not expose separate attachment targets.
