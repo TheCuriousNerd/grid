@@ -1296,6 +1296,14 @@ and report that state. Overlapping IK chains and duplicate controls on one joint
 report a conflict rather than combining nondeterministically. IK is applied after
 FK and can override rotations of those two parent joints.
 
+**IK target space → Model space (planted)** measures the target offsets from the
+placed model origin, independently of its posed or animated bones. Set the foot
+targets at the desired stance, then lower the hips with Move: the feet stay at
+those targets while the knees bend toward their pole controls. Moving the whole
+model carries its targets with it. **Bone offset (follows pose)** keeps the
+existing joint-relative behavior. Switching spaces changes the meaning of Local
+position/rotation; place the target in the new space before posing.
+
 Posing requires permission to modify both the control and its model. It runs
 after animation, before VRM constraints/springs and before attachment followers;
 VRM runtime time advances once per frame. Disabling or removing controls restores
