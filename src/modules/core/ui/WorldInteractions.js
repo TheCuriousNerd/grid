@@ -459,11 +459,10 @@ export class WorldInteractions {
         this.grid.modules.on('world:rightclicked', (data) => this._onWorldRightClick(data));
         this.grid.modules.on('entity:rightclicked', (data) => this._onEntityRightClick(data));
         this.grid.modules.on('entity:dblclicked', (data) => this._onEntityDoubleClick(data));
-        this.grid.modules.on('entity:clicked', (data) => {
-            if (data.cameraSelection) this._onCameraSelectionClick(data);
-        });
+        this.grid.modules.on('entity:clicked', (data) => this._onEntityClick(data));
         this.grid.modules.on('world:clicked', (data) => {
-            if (data.cameraSelection && !data.shift) this._clearSelection();
+            if (!data.shift && !this._gizmoBusy()
+                && (data.cameraSelection || this.freeTransform?.selectionDriven)) this._clearSelection();
         });
         this.grid.modules.on('entity:mousedown', (data) => this._onEntityMouseDown(data));
         this.grid.modules.on('world:mousedown', (data) => this._onWorldMouseDown(data));
@@ -528,11 +527,16 @@ export class WorldInteractions {
                 this._endResizeIfCapabilityChanged(target.id);
             }
         });
-        this.grid.modules.on('module:before-unload', ({ id } = {}) => {
+        const endDependentTransform = ({ id } = {}) => {
             if (id === 'core.components' && this.freeTransform?.resizeOnly) {
                 this._endFreeTransform({ cancelActive: true });
             }
-        });
+            if (this.freeTransform?.selectionDriven && [
+                'core.scene', 'core.entities', 'core.components', 'core.assets', 'core.input', 'core.spaces'
+            ].includes(id)) this._endFreeTransform({ cancelActive: true });
+        };
+        this.grid.modules.on('module:before-unload', endDependentTransform);
+        this.grid.modules.on('module:disabled', endDependentTransform);
         this.grid.modules.on('camera:view-mode-changed', () => {
             // TransformControls retains the camera object it was constructed
             // with. End an active handle session when Flatland swaps between
@@ -544,6 +548,7 @@ export class WorldInteractions {
             // Flatland presentation is applied at this final seam. Refresh
             // world-space helpers afterward so outlines and their raycasts
             // describe the same viewer-local pose as the rendered object.
+            this._syncJointTransform();
             for (const { helper } of this.selection.values()) helper?.update?.();
             this._dropTarget?.helper?.update?.();
         });
@@ -1585,7 +1590,7 @@ export class WorldInteractions {
 
     // --- Global shortcuts ---
     _onDeleteSelection(event) {
-        if (this.moveState || this.dragState || this.rotateState || this.boxState) return;
+        if (this.moveState || this.dragState || this.rotateState || this.boxState || this._gizmoUndoBefore) return;
         const targets = [...this.selection.values()].map(({ entity }) => entity);
         if (!targets.length) return;
 
@@ -1607,7 +1612,7 @@ export class WorldInteractions {
         }
         if (!(event.ctrlKey || event.metaKey)) return;
         // Not while mid-gesture — the gesture owns its own undo entry.
-        if (this.moveState || this.dragState || this.rotateState || this.boxState) return;
+        if (this.moveState || this.dragState || this.rotateState || this.boxState || this._gizmoUndoBefore) return;
 
         const key = event.key.toLowerCase();
         // Undo and redo are the history's wherever the user is in Grid: the
@@ -3197,6 +3202,10 @@ export class WorldInteractions {
             this._dispatchObjectInteraction(entity.id, 'double-click');
             return;
         }
+        if (this._isJointTransformTarget(entity)) {
+            data.handled = true;
+            return;
+        }
         // Resolve file behavior here instead of through FileEntity.onInteract:
         // live file instances survive core.files reloads and may retain the old
         // defaults that played media or opened generic files automatically.
@@ -3963,6 +3972,136 @@ export class WorldInteractions {
     }
 
     // --- Free transform: drag gizmos for move / rotate / per-axis scale ---
+    _isJointTransformTarget(entity) {
+        return entity?.type === 'core:group' && !!entity.mesh
+            && (entity.data?.components?.some(component => component.enabled !== false
+                && component.type === 'empty-helper')
+                || !!getParentAttachmentComponent(entity)?.properties?.parentBone);
+    }
+
+    _onEntityClick(data) {
+        if (this.entityPick || this.moveState || this.dragState || this.rotateState
+            || this.boxState || this._gizmoBusy() || data.alt) return;
+        const entity = this._getActiveEntity(data.entityId);
+        if (!this._isJointTransformTarget(entity)) {
+            if (this.freeTransform?.selectionDriven) this._endFreeTransform();
+            if (data.cameraSelection) this._onCameraSelectionClick(data);
+            return;
+        }
+        if (!this._canLocally('entity:modify', entity.data?.owner, entity.data?.mutationAccess)) return;
+        if (!data.shift && this.freeTransform?.selectionDriven
+            && this.freeTransform.entity.id === entity.id) return;
+        this._onCameraSelectionClick(data);
+        if (data.shift) {
+            if (this.freeTransform?.selectionDriven) this._endFreeTransform();
+            return;
+        }
+        try {
+            this._beginJointTransform(entity);
+        } catch (error) {
+            this.grid.modules.get('core.ui')?.api?.showNotification?.(error.message, 3000);
+        }
+    }
+
+    _syncJointTransform() {
+        const session = this.freeTransform;
+        if (!session?.selectionDriven) return;
+        const { entity, controls, jointProxy } = session;
+        const scene = this.grid.modules.get('core.scene');
+        if (this._getActiveEntity(entity.id) !== entity || !this._isJointTransformTarget(entity)
+            || !entity.mesh.visible || controls.camera !== interactionCamera(scene)
+            || !this._canLocally('entity:modify', entity.data?.owner, entity.data?.mutationAccess)) {
+            this._endFreeTransform({ cancelActive: true });
+            return;
+        }
+        try { assertBonePoseEditAllowed({ grid: this.grid, component: getParentAttachmentComponent(entity) }); }
+        catch { this._endFreeTransform({ cancelActive: true }); return; }
+        if (controls.dragging || this._gizmoUndoBefore) return;
+        entity.mesh.updateWorldMatrix(true, false);
+        entity.mesh.matrixWorld.decompose(jointProxy.position, jointProxy.quaternion, jointProxy.scale);
+        jointProxy.updateMatrixWorld(true);
+    }
+
+    _beginJointTransform(entity) {
+        this._endFreeTransform();
+        assertBonePoseEditAllowed({ grid: this.grid, component: getParentAttachmentComponent(entity) });
+        const scene = this.grid.modules.get('core.scene');
+        const camera = interactionCamera(scene);
+        if (!camera || !scene?.renderer || !scene.scene || scene.renderer.xr?.isPresenting) return false;
+        // An idle selection follows the rendered bone without taking ownership
+        // of its pose. Only a handle drag materializes and edits the world TRS.
+        const jointProxy = new THREE.Object3D();
+        scene.scene.add(jointProxy);
+        const flatland = scene.api?.isFlatlandPresentationActive?.() === true;
+        const controls = new TransformControls(camera, scene.renderer.domElement);
+        if (flatland) this._configureFlatlandRotationMath(controls);
+        controls.setSize(0.8);
+        const pose = getParentAttachmentComponent(entity)?.properties?.boneMode === 'pose';
+        controls.setMode(pose ? 'rotate' : 'translate');
+        controls.setSpace(pose ? 'local' : 'world');
+        const configure = () => this._configureFreeTransformControls(controls, { flatland });
+        configure();
+        controls.attach(jointProxy);
+        const helper = controls.getHelper();
+        helper.traverse(node => { node.renderOrder = 1_000_000; });
+        scene.scene.add(helper);
+        const session = this.freeTransform = {
+            entity, controls, transformObject: jointProxy, jointProxy, selectionDriven: true, flatland,
+            flatlandAdapter: null,
+            hud: this._buildGizmoHud(controls, {
+                flatland, jointName: entity.data?.name || 'Joint', onModeChange: configure
+            })
+        };
+        controls.addEventListener('dragging-changed', event => {
+            if (event.value) {
+                try {
+                    if (!this._canLocally('entity:modify', entity.data?.owner, entity.data?.mutationAccess)) {
+                        throw new Error('You do not have permission to edit this joint');
+                    }
+                    this._gizmoUndoBefore = this._beginTransformEdit([entity], { live: true });
+                    entity._suspendAmbientMotion = true;
+                    if (flatland) {
+                        jointProxy.updateMatrixWorld(true);
+                        session.flatlandAdapter = new FlatlandTransformAdapter(entity, jointProxy.matrixWorld);
+                        session.flatlandAdapter.proxy = jointProxy;
+                    }
+                } catch (error) {
+                    this._endFreeTransform({ cancelActive: true });
+                    this.grid.modules.get('core.ui')?.api?.showNotification?.(error.message, 3000);
+                }
+            } else if (this._gizmoUndoBefore) {
+                const before = this._gizmoUndoBefore;
+                this._gizmoUndoBefore = null;
+                try { this._pushTransformUndo('joint transform', before); }
+                finally {
+                    session.flatlandAdapter = null;
+                    entity._suspendAmbientMotion = false;
+                }
+                // The handle release also generates a canvas click. It must
+                // not select whichever bone is now underneath that handle.
+                const suppress = event => { event.stopPropagation(); event.preventDefault(); };
+                window.addEventListener('click', suppress, { capture: true, once: true });
+                setTimeout(() => window.removeEventListener('click', suppress, true), 0);
+            }
+        });
+        controls.addEventListener('objectChange', () => {
+            if (!this._gizmoUndoBefore || this.freeTransform !== session) return;
+            if (session.flatlandAdapter) session.flatlandAdapter.apply({ minY: -Infinity });
+            else {
+                entity.position.copy(jointProxy.position);
+                entity.rotation.copy(jointProxy.rotation);
+                entity.scale.copy(jointProxy.scale);
+            }
+            this._syncPreviewMesh(entity, this._plainTransform(entity));
+            scene.api?.refreshFlatlandPresentation?.(entity);
+            this._previewTransformEdit(this._gizmoUndoBefore);
+        });
+        this._syncJointTransform();
+        window.addEventListener('keydown', this._onFreeTransformKeyDown, true);
+        window.addEventListener('keyup', this._onFreeTransformKeyUp, true);
+        return true;
+    }
+
     _configureFlatlandRotationMath(controls) {
         const pointerMove = controls.pointerMove;
         controls.pointerMove = function(pointer) {
@@ -4203,7 +4342,7 @@ export class WorldInteractions {
         if (mode && !this.freeTransform.resizeOnly) {
             this.freeTransform.controls.setMode(mode);
             this._configureFreeTransformControls(this.freeTransform.controls, {
-                flatland: !!this.freeTransform.flatlandAdapter,
+                flatland: this.freeTransform.flatland === true || !!this.freeTransform.flatlandAdapter,
                 resizeOnly: false
             });
             this.freeTransform.hud?.sync();
@@ -4211,8 +4350,9 @@ export class WorldInteractions {
             return;
         }
         if (event.key === 'Escape' || event.key === 'Enter') {
+            event.preventDefault?.();
             event.stopPropagation();
-            this._endFreeTransform();
+            this._endFreeTransform({ cancelActive: event.key === 'Escape' && this.freeTransform.selectionDriven });
         }
     }
 
@@ -4234,9 +4374,12 @@ export class WorldInteractions {
         resizeOnly = false,
         resizePolicy = null,
         flatland = false,
-        onModeChange = null
+        onModeChange = null,
+        jointName = null
     } = {}) {
         const hud = document.createElement('div');
+        hud.setAttribute('role', 'toolbar');
+        hud.setAttribute('aria-label', jointName ? 'Joint transform controls' : 'Transform controls');
         hud.style.cssText =
             'position:fixed;left:50%;bottom:24px;transform:translateX(-50%);display:flex;gap:6px;' +
             'align-items:center;background:rgba(20,20,30,0.95);border:1px solid rgba(255,255,255,0.15);' +
@@ -4254,6 +4397,13 @@ export class WorldInteractions {
             hud.appendChild(btn);
             return btn;
         };
+
+        if (jointName) {
+            const label = document.createElement('span');
+            label.textContent = String(jointName).slice(0, 128);
+            label.style.cssText = 'color:#eee;max-width:220px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;padding:0 6px;';
+            hud.appendChild(label);
+        }
 
         const modeButtons = (resizeOnly ? [
             ['Resize', 'scale', 'Drag the local width and height handles']
@@ -4299,6 +4449,7 @@ export class WorldInteractions {
         const sync = () => {
             for (const [mode, btn] of modeButtons) {
                 const active = controls.mode === mode;
+                btn.setAttribute('aria-pressed', String(active));
                 btn.style.color = active ? '#fff' : '#bbb';
                 btn.style.background = active ? 'rgba(99,102,241,0.5)' : 'none';
             }
@@ -4319,7 +4470,9 @@ export class WorldInteractions {
             resizeOnly,
             flatlandAdapter,
             targets = [entity],
-            groupProxy
+            groupProxy,
+            jointProxy,
+            selectionDriven
         } = this.freeTransform;
         this.freeTransform = null;
 
@@ -4327,8 +4480,8 @@ export class WorldInteractions {
             if (cancelActive) {
                 this._cancelTransformEdit(this._gizmoUndoBefore);
             } else {
-                this._pushTransformUndo(resizeOnly ? 'resize' : 'transform', this._gizmoUndoBefore, {
-                    keepSuspended: true
+                this._pushTransformUndo(selectionDriven ? 'joint transform' : resizeOnly ? 'resize' : 'transform', this._gizmoUndoBefore, {
+                    keepSuspended: !selectionDriven
                 });
             }
             this._gizmoUndoBefore = null;
@@ -4344,6 +4497,7 @@ export class WorldInteractions {
         controls.dispose();
         flatlandAdapter?.proxy?.removeFromParent?.();
         groupProxy?.removeFromParent();
+        jointProxy?.removeFromParent();
         const scene = this.grid.modules.get('core.scene');
         if (flatlandAdapter && !groupProxy) {
             this._syncPreviewMesh(entity, this._visibleTransform(entity));
@@ -7870,7 +8024,7 @@ export class WorldInteractions {
     }
 
     // --- Drag mode: left-click-hold carries the entity at a fixed distance ---
-    async _onEntityMouseDown({ entityId, object, point, screenX, screenY, alt }) {
+    async _onEntityMouseDown({ entityId, object, point, screenX, screenY, alt, shift = false }) {
         if (this.entityPick) {
             if (!this.entityPick.excludeIds.has(String(entityId))) {
                 this._finishEntityPick(String(entityId));
@@ -7881,6 +8035,7 @@ export class WorldInteractions {
 
         let entity = this.grid.modules.get('core.entities')?.api?.get?.(entityId);
         if (!entity || entity.type === 'core:avatar') return;
+        if (shift && this._isJointTransformTarget(entity)) return;
 
         // Presses on media control meshes operate transport instead of grabbing
         // the object. Shared transport is a Viewer-level runtime permission;
@@ -7917,7 +8072,7 @@ export class WorldInteractions {
         let group = [entity];
         if (this.selection.has(entity.id) && this.selection.size > 1) {
             group = [...this.selection.values()].map(s => s.entity);
-        } else {
+        } else if (!(this.freeTransform?.selectionDriven && this.freeTransform.entity.id === entity.id)) {
             this._clearSelection();
         }
 
@@ -8014,6 +8169,7 @@ export class WorldInteractions {
     _activateDrag() {
         const drag = this.dragState;
         if (!drag || drag.active) return;
+        if (this.freeTransform?.selectionDriven) this._endFreeTransform();
         // A pending pickup is still just a click. Materializing attachment
         // transforms or restoring a snapshot on release would flash an open
         // door back to its authored pose and interrupt ongoing animation.
@@ -9016,6 +9172,7 @@ export class WorldInteractions {
     }
 
     _deselect(id) {
+        if (this.freeTransform?.selectionDriven && this.freeTransform.entity.id === id) this._endFreeTransform();
         const entry = this.selection.get(id);
         if (!entry) return;
         entry.helper.removeFromParent();

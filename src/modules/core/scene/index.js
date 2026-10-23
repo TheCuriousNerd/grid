@@ -4874,7 +4874,8 @@ export default {
                 point: hit.point,
                 screenX,
                 screenY,
-                alt: event.altKey
+                alt: event.altKey,
+                shift: event.shiftKey === true
             });
         } else if (!this.freeLookActive) {
             // Empty space: modules use this for box selection (which needs
@@ -4925,15 +4926,15 @@ export default {
 
             // Emit click event for other modules to handle
             this.grid.modules.emit('entity:clicked', {
-                cameraSelection, shift: event.shiftKey === true,
+                cameraSelection, shift: event.shiftKey === true, alt: event.altKey === true,
                 entityId,
                 object: clickedObject,
                 point: hit.point,
                 screenX: this.freeLookActive ? window.innerWidth / 2 : event.clientX,
                 screenY: this.freeLookActive ? window.innerHeight / 2 : event.clientY
             });
-        } else if (cameraSelection) {
-            this.grid.modules.emit('world:clicked', { cameraSelection: true, shift: event.shiftKey === true });
+        } else {
+            this.grid.modules.emit('world:clicked', { cameraSelection, shift: event.shiftKey === true });
         }
     },
 
