@@ -78,7 +78,14 @@ Electron bump (all were verified on 43):
   implemented APIs. The current scoped `grid.storage` module-data namespace is
   the documented exception.
 - Do not commit `grid_data/`; it contains per-install identities, spaces, permissions, and blobs.
-- When updating Grid or its modules, bump the patch version (the smallest/rightmost number) by default unless the user explicitly requests otherwise.
+- Change Grid, Grid Core/core-image, or module version numbers only when the
+  user explicitly requests a version change. Ordinary fixes, features, PRs,
+  local builds, and test core images must keep their existing versions.
+  Version bumps normally belong to explicitly requested release/versioning
+  work, such as a core release, a versioned core image, or a specific module
+  version update. Merely changing a core module or building/installing a new
+  core image does not authorize a bump. When a bump is explicitly requested
+  without a specified version, increment only the patch/rightmost number.
 
 ## Commands
 
@@ -1588,8 +1595,10 @@ automatic: a git checkout follows **commits**, a packaged install follows
   (Squirrel refuses at install) — report why, and the renderer falls back to
   opening the release page.
 
-Cutting an auto-updatable release requires: bump package.json `version`, then
-`npm run publish:mac` / `publish:win` with `GH_TOKEN` set (electron-builder
+A new auto-updatable release requires a new package.json `version`; change it
+only when the user explicitly requests the version bump as part of release
+work. Building, packaging, staging, or opening a PR does not authorize a bump.
+Publishing uses `npm run publish:mac` / `publish:win` with `GH_TOKEN` set (electron-builder
 uploads the artifacts AND the `latest*.yml` feed files the updater reads — a
 hand-made release without those yml files is invisible to it). `publish:mac`
 also requires Apple notarization credentials in the environment — so does plain
