@@ -304,8 +304,9 @@ export function getFirstPersonCameraHeight(_walkMode = false, scene = null) {
 }
 
 /**
- * Find the nearest ordinary entity surface, falling back to interactive
- * selection chrome only when the cursor did not hit an entity itself.
+ * Visible empty handles are drawn through models, so their pick proxies take
+ * the same priority over model bounds. Otherwise use the nearest entity surface,
+ * falling back to selection chrome only when the cursor missed every entity.
  */
 export function intersectEntityPickupTarget(raycaster, scene, sort = hits => hits, { selection = true } = {}) {
     const clickableObjects = [];
@@ -319,9 +320,13 @@ export function intersectEntityPickupTarget(raycaster, scene, sort = hits => hit
         }
     });
 
-    const entityHit = sort(raycaster.intersectObjects(clickableObjects, false))[0];
+    const entityHit = preferredEntityHit(sort(raycaster.intersectObjects(clickableObjects, false)));
     if (entityHit) return entityHit;
     return selection ? sort(raycaster.intersectObjects(selectionOutlines, false))[0] || null : null;
+}
+
+function preferredEntityHit(hits) {
+    return hits.find(hit => hit.object.userData.emptyHelperPick) || hits[0] || null;
 }
 
 export const DEFAULT_SCENE_BACKGROUND_COLOR = '#111111';
@@ -4143,7 +4148,7 @@ export default {
             });
 
             const intersects = this._sortFlatlandIntersections(this.raycaster.intersectObjects(hoverables, false));
-            entityId = intersects.length > 0 ? intersects[0].object.userData.entityId : null;
+            entityId = preferredEntityHit(intersects)?.object.userData.entityId || null;
         }
 
         if (entityId === this.hoveredEntityId) return;
@@ -4911,20 +4916,11 @@ export default {
             this._getInteractionCamera()
         );
 
-        // Get all clickable objects in the scene (skip hidden layers)
-        const clickableObjects = [];
-        this.scene.traverseVisible((object) => {
-            // Only check meshes that have an entity reference
-            if (object.isMesh && object.userData.entityId) {
-                clickableObjects.push(object);
-            }
-        });
+        const hit = intersectEntityPickupTarget(this.raycaster, this.scene,
+            hits => this._sortFlatlandIntersections(hits), { selection: false });
 
-        // Find intersections
-        const intersects = this._sortFlatlandIntersections(this.raycaster.intersectObjects(clickableObjects, false));
-
-        if (intersects.length > 0) {
-            const clickedObject = intersects[0].object;
+        if (hit) {
+            const clickedObject = hit.object;
             const entityId = clickedObject.userData.entityId;
 
             // Emit click event for other modules to handle
@@ -4932,7 +4928,7 @@ export default {
                 cameraSelection, shift: event.shiftKey === true,
                 entityId,
                 object: clickedObject,
-                point: intersects[0].point,
+                point: hit.point,
                 screenX: this.freeLookActive ? window.innerWidth / 2 : event.clientX,
                 screenY: this.freeLookActive ? window.innerHeight / 2 : event.clientY
             });
@@ -4960,21 +4956,15 @@ export default {
             this._getInteractionCamera()
         );
 
-        const clickableObjects = [];
-        this.scene.traverseVisible((object) => {
-            if (object.isMesh && object.userData.entityId) {
-                clickableObjects.push(object);
-            }
-        });
-
-        const intersects = this._sortFlatlandIntersections(this.raycaster.intersectObjects(clickableObjects, false));
-        if (intersects.length > 0) {
+        const hit = intersectEntityPickupTarget(this.raycaster, this.scene,
+            hits => this._sortFlatlandIntersections(hits), { selection: false });
+        if (hit) {
             // Object handlers claim only actual actions. Ordinary geometry,
             // including locked objects, leaves the mouse-mode gesture available.
             const interaction = {
-                entityId: intersects[0].object.userData.entityId,
-                object: intersects[0].object,
-                point: intersects[0].point,
+                entityId: hit.object.userData.entityId,
+                object: hit.object,
+                point: hit.point,
                 screenX: this.freeLookActive ? window.innerWidth / 2 : event.clientX,
                 screenY: this.freeLookActive ? window.innerHeight / 2 : event.clientY,
                 handled: false

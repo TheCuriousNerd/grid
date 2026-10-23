@@ -9,6 +9,8 @@ import { createEmptyHelperComponentDefinition, EmptyHelperComponentRuntime } fro
 import { ComponentRegistry } from '../src/modules/core/components/ComponentRegistry.js';
 import { ComponentRuntimeManager } from '../src/modules/core/components/ComponentRuntimeManager.js';
 import { FileEntity } from '../src/modules/core/files/entities/FileEntity.js';
+import { GroupEntity } from '../src/modules/core/entities/default/GroupEntity.js';
+import { intersectEntityPickupTarget } from '../src/modules/core/scene/index.js';
 import { makeMinimalVRMBlob } from './helpers/vrm-fixture.mjs';
 
 function object(id, properties = null) {
@@ -206,6 +208,56 @@ test('empty helper axes stay readable under scaled parents and release resources
     assert.equal(released, 1); assert.equal(host.mesh.children.length, 0);
     focused = true; runtime.setEditorFocused(); assert.ok(runtime.gizmos.current);
     runtime.destroy(); assert.equal(host.mesh.children.length, 0);
+});
+
+test('visible empty handles can be picked through model bounds and release priority with their runtime', async () => {
+    const scene = new THREE.Scene();
+    const host = Object.assign(Object.create(GroupEntity.prototype), object('hand'));
+    await host.onCreate();
+    const ancestor = new THREE.Group();
+    ancestor.scale.set(2, 1, 0.5);
+    ancestor.add(host.mesh);
+    scene.add(ancestor);
+    const modelBounds = new THREE.Mesh(new THREE.BoxGeometry(2, 2, 2), new THREE.MeshBasicMaterial({ visible: false }));
+    modelBounds.userData.entityId = 'model';
+    scene.add(modelBounds);
+    const raycaster = new THREE.Raycaster(new THREE.Vector3(0, 0, 5), new THREE.Vector3(0, 0, -1));
+    const pick = () => {
+        scene.updateMatrixWorld(true);
+        return intersectEntityPickupTarget(raycaster, scene)?.object.userData.entityId;
+    };
+    const component = { id: 'helper', properties: { ...createEmptyHelperComponentDefinition().defaultProperties } };
+    let focused = false;
+    const context = { object: host, getComponent: () => component, isEditorFocused: () => focused };
+    const runtime = new EmptyHelperComponentRuntime(context);
+    assert.equal(pick(), 'model', 'the enclosing box is nearer than the hand proxy');
+    runtime.start();
+    assert.equal(pick(), 'hand', 'the visible handle wins even when the model uses fast bounds picking');
+
+    component.properties.showGizmo = false;
+    runtime.update();
+    assert.equal(pick(), 'model', 'a hidden helper does not steal clicks');
+    focused = true;
+    runtime.setEditorFocused();
+    assert.equal(pick(), 'hand', 'an editor-focused helper is visible and pickable');
+    ancestor.visible = false;
+    assert.equal(pick(), 'model', 'a hidden ancestor still excludes the handle');
+    ancestor.visible = true;
+
+    const replacement = new EmptyHelperComponentRuntime(context);
+    replacement.start();
+    runtime.destroy();
+    assert.equal(pick(), 'hand', 'old teardown cannot clear the replacement handle');
+    host.setPickable(false);
+    replacement.updateFrame();
+    assert.equal(pick(), 'model', 'explicit pickability opt-out is respected');
+    host.setPickable(true);
+    replacement.updateFrame();
+    assert.equal(pick(), 'hand', 'a replacement proxy picks up the live helper');
+    replacement.destroy();
+    assert.equal(pick(), 'model', 'disable or unload restores ordinary picking');
+    modelBounds.geometry.dispose();
+    modelBounds.material.dispose();
 });
 
 test('legacy file preview disposal releases its bone attachment source', () => {
