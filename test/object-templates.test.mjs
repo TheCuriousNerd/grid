@@ -1,3 +1,4 @@
+import { registerModelAttachmentSource, listModelAttachmentTargets } from '../src/modules/core/assets/ModelAttachmentTargets.js';
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import * as THREE from 'three';
@@ -1906,4 +1907,36 @@ test('large deep Prefabs capture, reload, expand, and place at the shared object
     await assert.rejects(loaded.instantiate(parent.id),
         new RegExp(`exceeds ${PREFAB_MAX_OBJECTS} objects`));
     assert.equal(loadedHarness.calls.graphs.length, 1, 'expansion fails before spawning');
+});
+
+
+test('Prefab capture and placement preserve bone-local offsets while remapping the model reference', async () => {
+    const root = hierarchyEntity('model-source', 'Rig');
+    root.mesh = new THREE.Group();
+    const model = new THREE.Group(), bone = new THREE.Bone();
+    bone.name = 'Hand'; bone.position.set(1, 2, 3); model.add(bone); root.mesh.add(model);
+    registerModelAttachmentSource(root, model, model);
+    const key = listModelAttachmentTargets(root)[0].value;
+    const child = hierarchyEntity('anchor-source', 'Hand anchor', { components: [{
+        id: 'bone-attachment', type: 'parent-attachment', version: 1, enabled: true,
+        properties: { parentObjectId: root.id, parentBone: key, localX: 0.25, localY: 0, localZ: 0,
+            localRotationX: 0, localRotationY: 10, localRotationZ: 0,
+            localScaleX: 1, localScaleY: 1, localScaleZ: 1 }
+    }] });
+    child.type = 'core:group';
+    const { grid, calls, activeIds, modules } = managerHarness();
+    const live = new Map([[root.id, root], [child.id, child]]);
+    for (const id of live.keys()) activeIds.add(id);
+    modules.set('core.entities', { api: { getTypes: () => ['core:cube', 'core:group'], get: id => live.get(id), getAll: () => [...live.values()] } });
+    const manager = new PrefabManager(grid); await manager.init();
+    const definition = await manager.createFromEntity(root);
+    assert.equal(definition.nodes[1].transform.position.x, 1.25, 'fallback is relative to the object');
+    assert.equal(definition.nodes[1].data.components[0].properties.localX, 0.25, 'offset remains relative to the bone');
+    await manager.instantiate(definition.id, { x: 10, y: 0, z: 0 });
+    const [placedRoot, placedChild] = calls.graphs.at(-1).records;
+    const attachment = placedChild.data.components[0].properties;
+    assert.equal(attachment.parentObjectId, placedRoot.data.id);
+    assert.equal(attachment.parentBone, key);
+    assert.equal(attachment.localX, 0.25, 'placement must not apply the bone origin twice');
+    assert.equal(attachment.localRotationY, 10);
 });

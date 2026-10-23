@@ -89,6 +89,18 @@ Grid already has two pieces this work builds on directly:
   full rollback on any child failure (`src/modules/core/ui/WorldInteractions.js:2572`).
   A decomposed model is exactly that shape.
 
+## Bone attachment empties
+
+Placed VRMs and skinned models now expose loaded bone targets through
+**Parent / Attachment → Parent bone**. **Create bone anchors** on the Model
+card or object context menu creates ordinary `core:group` children with editable
+bone-local offsets and optional **Empty Helper** markers. The `bones list` and
+`bones create` console commands accept an object ID or the current selection.
+The rig remains one imported skeleton; anchors follow its final rendered pose
+without cloning the model per joint or serializing animated transforms.
+This is an attachment workflow; skeleton posing, IK, and ragdolls remain separate.
+See [Object Components](OBJECT_COMPONENTS.md#empty-helpers-and-bone-anchors).
+
 ## The missing primitive
 
 Nothing in Grid could reference *part* of a model asset. The `model` component's `asset`

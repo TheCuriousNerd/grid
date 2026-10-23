@@ -1246,6 +1246,38 @@ space owner bypass both settings. Automatic spawn placement on space entry
 still works. Both settings default to off and apply only from the active
 layer's enabled Users component, with role and policy checked on each action.
 
+### Empty helpers and bone anchors
+
+New **Empty Object** placements include **Empty Helper**, with local axes, box
+or sphere markers, a world-unit size, and a visibility toggle. Existing saved
+empties are unchanged; add Empty Helper from their Components tab if needed.
+Helpers do not add geometry to object bounds or create collision surfaces.
+Use empties as pivots, prop sockets, light/effect origins, trigger hosts, or
+parents for an assembly.
+
+For a placed VRM or skinned model, choose **Create bone anchors** on its Model
+component or object context menu. This creates one ordinary empty per loaded
+bone (up to 512) in one undo operation, skips existing anchors, and leaves the
+imported skeleton and skin together. Model-file previews support the context
+menu too. `bones list [objectId]` lists loaded targets; `bones create [objectId]`
+creates the same anchors for a selected or named model.
+
+In **Parent / Attachment**, select the model as **Parent object** and choose a
+**Parent bone**. Blank follows the object origin. VRM humanoid references use
+stable names such as `humanoid:leftHand`; extra skin bones and other glTF rigs
+use node paths so duplicate bone names stay distinct. Position, rotation and
+scale fields are offsets inside that bone's current frame. Parent props, lights
+or effects to the anchor through the ordinary hierarchy. These anchors follow
+the rendered pose after VRM constraints; they do not pose the skeleton, perform
+IK, or create a physical ragdoll. Dynamic rigid bodies still own their own
+simulation and should not also be treated as visual bone followers.
+
+Bindings and offsets persist as component data and survive model reloads and
+prefab placement. A loading model reports a waiting attachment; missing bones
+use the object's saved fallback rather than a different joint. Moving an
+anchor to a different object in the hierarchy removes its bone binding and
+preserves its world position. No animated bone matrices are saved each frame.
+
 ### Parent / Attachment
 
 `parent-attachment` visually composes one object's mesh from another object's

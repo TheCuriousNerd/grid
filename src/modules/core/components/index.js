@@ -49,6 +49,7 @@ import { createSpaceSpawnPointComponentDefinition } from './builtins/SpaceSpawnP
 import { createSpaceRequiredModuleComponentDefinition, reviewRequiredSpaceModules } from './builtins/SpaceRequiredModuleComponent.js';
 import { createSpaceUsersComponentDefinition } from './builtins/SpaceUsersComponent.js';
 import { createSpaceCameraEffectsComponentDefinition } from './builtins/SpaceCameraEffectsComponent.js';
+import { createEmptyHelperComponentDefinition } from './builtins/EmptyHelperComponent.js';
 import { createParentAttachmentComponentDefinition } from './builtins/ParentAttachmentComponent.js';
 import { createModelAnimationComponentDefinition } from './builtins/ModelAnimationComponent.js';
 import { createTextSignComponentDefinition } from './builtins/TextSignComponent.js';
@@ -112,6 +113,7 @@ const BUILTIN_DEFINITIONS = [
     createSpaceUsersComponentDefinition,
     createSpaceCameraEffectsComponentDefinition,
     createParentAttachmentComponentDefinition,
+    createEmptyHelperComponentDefinition,
     createModelAnimationComponentDefinition,
     createTextSignComponentDefinition,
     createMaterialSurfaceComponentDefinition,

@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import { listModelAttachmentTargets, modelAttachmentTargetMatrix } from '../../assets/ModelAttachmentTargets.js';
 import {
     claimParentAttachmentPose,
     getEntityPersistenceTransform,
@@ -283,13 +284,15 @@ export function resolveAttachmentWorldMatrix(object, entitiesApi, options = {}, 
         }
         const parent = entitiesApi?.get?.(parentId);
         if (!parent) return { matrix: fallback, error: `Parent '${parentId}' is unavailable` };
-        localMatrices.push({
-            id: cursorId,
-            matrix: attachmentLocalMatrix(
-                component.properties,
-                options.presentation === true ? cursor : null
-            )
-        });
+        let local = attachmentLocalMatrix(
+            component.properties, options.presentation === true ? cursor : null);
+        const bone = String(component.properties?.parentBone || '').trim();
+        if (bone) {
+            const target = modelAttachmentTargetMatrix(parent, bone);
+            if (target.error) return { matrix: fallback, error: target.error, waiting: target.waiting };
+            local = target.matrix.multiply(local);
+        }
+        localMatrices.push({ id: cursorId, matrix: local });
         cursor = parent;
     }
 
@@ -328,7 +331,14 @@ export function attachmentPropertiesForWorldMatrix(
     const parentResult = resolveAttachmentWorldMatrix(parent, entitiesApi, options);
     if (parentResult.error) return { properties: null, error: parentResult.error };
 
-    const local = parentResult.matrix.clone().invert().multiply(worldMatrix);
+    const parentMatrix = parentResult.matrix.clone();
+    const bone = String(component.properties?.parentBone || '').trim();
+    if (bone) {
+        const target = modelAttachmentTargetMatrix(parent, bone);
+        if (target.error) return { properties: null, error: target.error };
+        parentMatrix.multiply(target.matrix);
+    }
+    const local = parentMatrix.invert().multiply(worldMatrix);
     return attachmentPropertiesForLocalMatrix(parentId, local, component.properties);
 }
 
@@ -385,17 +395,16 @@ function getRuntimeFrameState(frame) {
     if (!frameToken || typeof frameToken !== 'object') {
         return {
             activeIdsByLayer: new Map(),
-            worldMatricesByLayer: new Map()
+            worldMatricesByLayer: new Map(), boneDependencies: new Map()
         };
     }
-    const existing = runtimeFrameStates.get(frameToken);
-    if (existing) return existing;
-    const state = {
-        activeIdsByLayer: new Map(),
-        worldMatricesByLayer: new Map()
-    };
-    runtimeFrameStates.set(frameToken, state);
-    return state;
+    let phases = runtimeFrameStates.get(frameToken);
+    if (!phases) { phases = new Map(); runtimeFrameStates.set(frameToken, phases); }
+    const phase = frame?.phase || 'update';
+    if (!phases.has(phase)) phases.set(phase, {
+        activeIdsByLayer: new Map(), worldMatricesByLayer: new Map(), boneDependencies: new Map()
+    });
+    return phases.get(phase);
 }
 
 function runtimeLayerKey(context) {
@@ -433,12 +442,31 @@ function getRuntimeWorldMatrixCache(context, frameState) {
     return frameState.worldMatricesByLayer.get(layerKey);
 }
 
+function followsModelBone(object, entities, cache) {
+    const path = [], seen = new Set();
+    let cursor = object, result = false;
+    while (cursor?.id && !seen.has(cursor.id)) {
+        if (cache?.has(cursor.id)) { result = cache.get(cursor.id); break; }
+        seen.add(cursor.id); path.push(cursor.id);
+        const component = getParentAttachmentComponent(cursor);
+        if (!component) break;
+        if (String(component.properties.parentBone || '').trim()) { result = true; break; }
+        cursor = entities?.get?.(String(component.properties.parentObjectId || ''));
+    }
+    for (const id of path) cache?.set(id, result);
+    return result;
+}
+
 export class ParentAttachmentComponentRuntime {
     constructor(context) {
         this.context = context;
         this.object = context.object;
         this.updatePriority = 50;
         this.needsUpdate = true;
+        this.scheduleTasks = [
+            { id: 'update', phase: 'late-transform', method: 'updateFrame', continuous: true, legacyDelta: true },
+            { id: 'bone-pose', phase: 'pre-render', method: 'updateBoneFrame', continuous: true, legacyDelta: true }
+        ];
         this.destroyed = false;
         this._linkFrom = new THREE.Vector3();
         this._linkTo = new THREE.Vector3();
@@ -462,12 +490,17 @@ export class ParentAttachmentComponentRuntime {
         const parentId = String(
             this.context.getComponent()?.properties?.parentObjectId || ''
         ).trim();
-        const parentMesh = parentId
-            ? this.context.grid.modules.get('core.entities')?.api?.get?.(parentId)?.mesh
-            : null;
+        const parent = parentId
+            ? this.context.grid.modules.get('core.entities')?.api?.get?.(parentId) : null;
+        const parentMesh = parent?.mesh;
         if (!parentMesh || !this.object?.mesh) return false;
         this.object.mesh.getWorldPosition(this._linkFrom);
-        parentMesh.getWorldPosition(this._linkTo);
+        const bone = this.context.getComponent()?.properties?.parentBone;
+        if (bone) {
+            const target = modelAttachmentTargetMatrix(parent, bone);
+            if (target.error) return false;
+            this._linkTo.setFromMatrixPosition(parentMesh.matrixWorld.clone().multiply(target.matrix));
+        } else parentMesh.getWorldPosition(this._linkTo);
         return true;
     }
 
@@ -497,6 +530,20 @@ export class ParentAttachmentComponentRuntime {
         this.gizmos.refresh();
     }
 
+    getEditorState() {
+        const id = this.context.getComponent()?.properties?.parentObjectId;
+        const spaces = this.context.grid.modules.get('core.spaces')?.api;
+        if (!spaces?.getActiveEntityIds?.()?.has(id)) return { bones: [] };
+        const parent = this.context.grid.modules.get('core.entities')?.api?.get?.(id);
+        return { bones: listModelAttachmentTargets(parent) };
+    }
+
+    updateBoneFrame(deltaTime, frame = null) {
+        const entities = this.context.grid.modules.get('core.entities')?.api;
+        const state = getRuntimeFrameState(frame);
+        if (followsModelBone(this.object, entities, state.boneDependencies)) this.updateFrame(deltaTime, frame);
+    }
+
     updateFrame(_deltaTime, frame = null) {
         if (this.destroyed || !this.object?.mesh) return;
         // WorldInteractions materializes an attached object's visible world
@@ -518,7 +565,7 @@ export class ParentAttachmentComponentRuntime {
         );
         if (result.error) {
             restoreObjectMeshTransform(this.object);
-            this.context.setStatus('error', result.error);
+            this.context.setStatus(result.waiting ? 'loading' : 'error', result.error);
             return;
         }
         applyWorldMatrixToMesh(this.object.mesh, result.matrix);
@@ -543,13 +590,14 @@ export function createParentAttachmentComponentDefinition() {
         type: 'parent-attachment',
         version: 1,
         displayName: 'Parent / Attachment',
-        description: 'Visually follows another object using a serializable local transform.',
+        description: 'Follows an object or a loaded VRM/model bone using an editable local transform.',
         category: 'Structure',
         targets: ['object'],
         runtimeScope: 'visible',
         allowMultiple: false,
         defaultProperties: {
             parentObjectId: '',
+            parentBone: '',
             localX: 0,
             localY: 0,
             localZ: 0,
@@ -569,6 +617,10 @@ export function createParentAttachmentComponentDefinition() {
                 editor: 'objectRef',
                 label: 'Parent object',
                 description: 'The parent must exist in the same active layer.'
+            },
+            parentBone: {
+                type: 'string', editor: 'runtime-enum', runtimeOptions: 'bones', label: 'Parent bone', default: '',
+                description: 'Optional VRM humanoid or model bone. Empty follows the parent object origin.'
             },
             showGizmo: {
                 type: 'boolean', label: 'Show link to parent',

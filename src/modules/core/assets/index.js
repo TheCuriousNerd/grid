@@ -1,3 +1,5 @@
+import { createModelBoneAnchors } from './ModelBoneAnchors.js';
+import { listModelAttachmentTargets } from './ModelAttachmentTargets.js';
 import { AssetManager } from './AssetManager.js';
 import { configureModelLoaders } from './ModelAssetLoader.js';
 import { planUnpackForObject, unpackModelObject } from './ModelUnpack.js';
@@ -31,6 +33,8 @@ export default {
         this.api.describeModelAsset = this.api.describeModelAsset.bind(this);
         this.api.planModelUnpack = this.api.planModelUnpack.bind(this);
         this.api.unpackModelObject = this.api.unpackModelObject.bind(this);
+        this.api.createModelBoneAnchors = this.api.createModelBoneAnchors.bind(this);
+        this.api.listModelBones = this.api.listModelBones.bind(this);
     },
 
     onReady() {
@@ -83,6 +87,27 @@ export default {
             return { objectId: positional[0] || null, preview, maxDepth };
         };
 
+        const disposeBones = consoleApi.registerCommand('bones', async (args) => {
+            const [action = 'list', explicitId, ...extra] = args;
+            if (!['list', 'create'].includes(action) || extra.length) {
+                say('Usage: bones [list|create] [objectId]', '#67d8ef', 'info');
+                return;
+            }
+            const objectId = explicitId || selectedObjectId();
+            if (!objectId) { say('Select a model object or pass its ID', '#fbbf24', 'warn'); return; }
+            try {
+                if (action === 'create') {
+                    const result = await createModelBoneAnchors(grid, objectId, { signal: ctx?.signal });
+                    say(`Created ${result.objectCount} bone anchors (${result.existingCount} already present).`, '#4ade80');
+                } else {
+                    const targets = this.api.listModelBones(objectId);
+                    say(`${targets.length} loaded bones`, '#67d8ef', 'info');
+                    for (const target of targets) say(`  ${target.label}: ${target.value}`);
+                }
+            } catch (error) { say(error?.message || String(error), '#ff7272', 'error'); }
+        }, 'bones [list|create] [objectId] - list bones or add editable attachment empties', { owner: grid.moduleId });
+        if (disposeBones) ctx?.use?.(disposeBones);
+
         const dispose = consoleApi.registerCommand('unpack', async (args) => {
             const parsed = parseArguments(args);
             if (!parsed) {
@@ -128,6 +153,16 @@ export default {
     },
 
     api: {
+        listModelBones(objectId) {
+            const activeIds = this.grid.modules.get('core.spaces')?.api?.getActiveEntityIds?.();
+            return activeIds?.has(objectId)
+                ? listModelAttachmentTargets(this.grid.modules.get('core.entities')?.api?.get?.(objectId)) : [];
+        },
+
+        async createModelBoneAnchors(objectId, options = {}) {
+            return createModelBoneAnchors(this.grid, objectId, options);
+        },
+
         async load(url, type) {
             return await this.manager.load(url, type);
         },

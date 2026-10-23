@@ -1,3 +1,4 @@
+import { registerModelAttachmentSource, listModelAttachmentTargets } from '../src/modules/core/assets/ModelAttachmentTargets.js';
 import { makeMinimalVRMBlob } from './helpers/vrm-fixture.mjs';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -1544,4 +1545,19 @@ test('markGltfMaterialConvention stamps every material so textureless imports ke
     multiA.dispose();
     multiB.dispose();
     multi.geometry.dispose();
+});
+
+
+test('Model component registers loaded bones and clears only its own source on teardown', async () => {
+    const model = new THREE.Group(), bone = new THREE.Bone(); bone.name = 'Hand'; model.add(bone);
+    const harness = makeModelRuntimeHarness({ importedModel: model });
+    const runtime = new ModelComponentRuntime(harness.context);
+    await runtime.start();
+    assert.equal(listModelAttachmentTargets(harness.object).length, 1);
+    await runtime.destroy();
+    assert.deepEqual(listModelAttachmentTargets(harness.object), []);
+    const next = new THREE.Group(); next.add(new THREE.Bone());
+    registerModelAttachmentSource(harness.object, next, next);
+    await runtime.destroy();
+    assert.equal(listModelAttachmentTargets(harness.object).length, 1, 'late old cleanup leaves replacement bones live');
 });

@@ -19,7 +19,7 @@ import {
     isTextEntryTarget,
     resolveListClickSelection
 } from './ListSelection.js';
-import { BASIC_OBJECT_LIBRARY_ITEMS } from './ObjectLibrary.js';
+import { emptyObjectHelperData, BASIC_OBJECT_LIBRARY_ITEMS } from './ObjectLibrary.js';
 import { renderIconValue, setGridIcon } from './icons/GridIcon.js';
 
 /**
@@ -38,6 +38,7 @@ export const OBJECTS_MENU_ENTITY_DRAG_MIME = 'application/x-grid-object-hierarch
 const PARENT_ATTACHMENT_TYPE = 'parent-attachment';
 const PARENT_ATTACHMENT_DEFAULTS = Object.freeze({
     parentObjectId: '',
+    parentBone: '',
     localX: 0,
     localY: 0,
     localZ: 0,
@@ -1888,7 +1889,7 @@ export class ObjectsMenu {
         try {
             const entity = await this.grid.modules.get('core.ui')?.api?.spawnEntityFromData?.(
                 item.type,
-                { position: this._librarySpawnPosition() },
+                { ...(item.type === 'core:group' ? emptyObjectHelperData() : {}), position: this._librarySpawnPosition() },
                 `add ${item.label.toLowerCase()}`
             );
             if (entity) this._notify(`Added ${item.label}`);
@@ -3548,7 +3549,7 @@ export class ObjectsMenu {
         const derived = attachmentPropertiesForLocalMatrix(
             parent.id,
             local,
-            attachment.properties
+            { ...attachment.properties, parentBone: '' }
         );
         if (derived.error) throw new Error(derived.error);
         attachment.enabled = true;
