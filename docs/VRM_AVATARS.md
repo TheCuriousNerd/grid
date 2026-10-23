@@ -88,3 +88,37 @@ are checked before model parsing. Saving avatar limits refreshes live avatars.
 The profile/recovery shell also normalizes avatar metadata: installations that
 still have the original 32 MiB metadata ceiling require an application rebuild
 for larger avatar selections, even when a new core image is running.
+
+
+## User objects and attachments
+
+Double-click a user in Objects, or choose **Properties** in its actions menu.
+**Properties** exposes the live player XYZ; **Apply position** moves your own
+player and avatar together, preserves the camera offset, and records one undo
+step. Other users' coordinates are read-only. Existing layer edit and teleport
+rules still apply. **Profile** opens the user's profile or your avatar settings.
+
+Drag a child object onto a user in Objects, or choose the user in a child's
+**Parent / Attachment → Parent object** picker. The child remains an ordinary
+saved, permission-checked object in this layer. Its parent uses the user's
+stable public identity, so it follows that person on different clients and
+reconnects when their avatar returns. A hidden first-person self avatar retains
+this attachment target. A user outside the active space is not a live target.
+Identity discs expose one root: builder layers and cutouts are baked visual
+parts, not independent child objects.
+
+For a VRM user, **Avatar → Bones** controls viewer-local skeleton display.
+**Create bone anchors** creates saved empties for attaching props to loaded
+joints. **Create joint controls** is available for your own avatar and creates
+FK controls that work with the ordinary transform gizmos and Parent / Attachment
+IK settings. Controls add offsets over locomotion animation; the parsed rig,
+constraints, and spring simulation still belong to the single live avatar lease.
+Only controls owned by the avatar's user can drive that skeleton. The controls
+are authored in the current space, not written into the user's profile.
+
+Bone display and Objects-list filters do not remove API access. Modules can use
+`core.ui.api.inspectActiveWorld`, `transformEntity` for their own player's
+position, `core.assets.api.listModelBones`, and `createModelBoneAnchors` without
+requiring visible list rows. Avatars remain presence-owned and cannot be
+renamed, deleted, duplicated, or given arbitrary world components through these
+world editing actions.

@@ -585,7 +585,7 @@ test('presence uses the Flatland player pose, neutral gaze, and self-avatar poli
     assert.equal(manager.localPresence.gaze.pitch, 0);
 
     viewMode = 'spatial';
-    assert.equal(manager._shouldShowSelfAvatar(), false);
+    assert.equal(manager._shouldShowSelfAvatar(), true, 'first-person user keeps its attachment root');
     cameraMode = 'third';
     assert.equal(manager._shouldShowSelfAvatar(), true);
 });

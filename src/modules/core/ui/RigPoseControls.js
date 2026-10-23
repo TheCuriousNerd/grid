@@ -1,3 +1,4 @@
+import { isActiveAvatar, isOwnAvatar } from '../presence/AvatarEditing.js';
 import { assertBonePoseEditAllowed, boneModelObjectId, BONE_POSE_IDENTITY, drivesModelBone } from '../assets/ModelBonePose.js';
 import { getModelAttachmentTarget } from '../assets/ModelAttachmentTargets.js';
 import { getParentAttachmentComponent } from '../components/builtins/ParentAttachmentComponent.js';
@@ -25,7 +26,7 @@ function poseValues(properties, kind) {
 function rigMembers(grid, modelId) {
     const entities = grid.modules.get('core.entities')?.api;
     const active = grid.modules.get('core.spaces')?.api?.getActiveEntityIds?.();
-    if (!active?.has(modelId)) throw new Error('The rig must be in the active space');
+    if (!active?.has(modelId) && !isActiveAvatar(entities?.get?.(modelId))) throw new Error('The rig must be in the active space');
     const model = entities?.get?.(modelId), controls = [], bones = new Set();
     for (const id of active) {
         const object = entities?.get?.(id), component = getParentAttachmentComponent(object);
@@ -107,7 +108,8 @@ async function applyGroup(world, modelId, plans, expected, { signal, origin } = 
         if (identity(grid) !== origin) throw new Error('Return to the original space to edit this pose');
         const active = grid.modules.get('core.spaces')?.api?.getActiveEntityIds?.();
         const entities = grid.modules.get('core.entities')?.api;
-        if (!active?.has(modelId)) throw new Error('The rig is no longer in the active space');
+        if (!active?.has(modelId) && !isActiveAvatar(entities?.get?.(modelId))) throw new Error('The rig is no longer in the active space');
+        if (isActiveAvatar(entities?.get?.(modelId)) && !isOwnAvatar(grid, entities.get(modelId))) throw new Error('Only the avatar owner can edit its pose');
         const model = entities?.get?.(modelId), permission = grid.modules.get('core.permissions')?.api;
         if (!model || permission?.can && !permission.can('entity:modify', {
             layerId: grid.modules.get('core.spaces')?.api?.getActiveLayer?.(),

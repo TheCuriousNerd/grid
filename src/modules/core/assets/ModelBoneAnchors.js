@@ -1,3 +1,4 @@
+import { isActiveAvatar, isOwnAvatar } from '../presence/AvatarEditing.js';
 import * as THREE from 'three';
 import { createStableId } from '../components/ComponentRegistry.js';
 import { getParentAttachmentComponent, resolveAttachmentWorldMatrix } from '../components/builtins/ParentAttachmentComponent.js';
@@ -24,7 +25,8 @@ export async function createModelBoneAnchors(grid, objectId, options = {}) {
             && modelAttachmentSourceToken(object) === source
             && grid.modules.get('core.entities')?.api?.get?.(objectId) === object
             && currentSpaces?.getActiveLayer?.() === layer
-            && currentSpaces?.getActiveEntityIds?.()?.has(objectId) === true
+            && (currentSpaces?.getActiveEntityIds?.()?.has(objectId) === true || isActiveAvatar(object))
+            && (!isActiveAvatar(object) || !options.pose || isOwnAvatar(grid, object))
             && (!permissions?.can || (permissions.can('entity:modify', context)
                 && permissions.can('entity:spawn', { layerId: layer })));
     };

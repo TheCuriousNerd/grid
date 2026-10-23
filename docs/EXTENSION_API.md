@@ -1532,3 +1532,23 @@ The extension API is versioned. Declare the minimum API version in your manifest
 ```
 
 Grid will warn users if an extension may be incompatible with their version.
+
+
+### User avatar object targets
+
+Active colocated presence avatars are included by `core.ui.api.inspectActiveWorld`
+even when the local first-person avatar is hidden. Their stable entity ID is
+`avatar-${publicKey}`, the same for the owner and other viewers. Their
+`canDelete` is false; only the local avatar may report `canModify`, subject to
+ordinary edit permission. `transformEntity(id, { position: { x, y, z } })` moves
+that local player through the scene's root-position path, respects teleport
+restrictions, and supports undo. Rotation/scale, arbitrary presentation changes,
+rename, removal, and duplication remain unsupported for presence-owned avatars.
+
+A saved child's Parent / Attachment may reference a live user root or VRM bone.
+`core.assets.api.listModelBones(id)` lists its bounded bone targets without
+revealing the parser or live Three.js nodes. `createModelBoneAnchors(id, { pose })`
+creates ordinary permission-checked saved empties; posing additionally requires
+the avatar owner. `core.presence.api.setAvatarBoneDisplay(id, 'show' | 'hide' | 'authored')`
+is viewer-local and leaves these public targets active. Identity disc builder
+parts do not expose separate attachment targets.

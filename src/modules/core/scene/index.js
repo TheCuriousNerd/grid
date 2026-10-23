@@ -2865,6 +2865,25 @@ export default {
             return this.api.setWalkMode(!this.walkMode);
         },
 
+        // Local navigation only: edit the player root without changing view offsets.
+        setPlayerPosition(position) {
+            if (!this.camera || !['x', 'y', 'z'].every(axis => typeof position?.[axis] === 'number'
+                && Number.isFinite(position[axis]) && Math.abs(position[axis]) <= 1e6)) return false;
+            if (this.viewMode === 'flatland' && this.flatlandPlayerPosition) {
+                this.flatlandPlayerPosition.copy(position);
+                this._groundFlatlandPlayer(); this._syncFlatlandCamera();
+            } else if (this.cameraMode === 'third' && this.thirdPersonPlayerPosition) {
+                this.thirdPersonPlayerPosition.copy(position); this._syncThirdPersonCamera();
+            } else {
+                this.camera.position.copy(position);
+                this.camera.position.y += getFirstPersonCameraHeight(this.walkMode, this);
+                this.camera.updateMatrixWorld?.(true);
+            }
+            this.velocity?.set?.(0, 0, 0); this.walkVerticalVelocity = 0;
+            this._resetWalkTapGesture?.();
+            return true;
+        },
+
         resetMovement() {
             if (this.viewMode === 'flatland' && this.flatlandPlayerPosition) {
                 // Legacy navigation/spawn APIs write scene.camera directly and

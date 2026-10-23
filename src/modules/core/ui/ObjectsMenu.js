@@ -1,3 +1,4 @@
+import { isActiveAvatar } from '../presence/AvatarEditing.js';
 import * as THREE from 'three';
 import { getBoneObjectBinding } from '../assets/ModelBoneDisplay.js';
 import {
@@ -2327,7 +2328,7 @@ export class ObjectsMenu {
         const current = all.filter((entity) => {
             // Avatars are transient rather than layer-tracked. Presence owns
             // their visibility and only reveals colocated remote users.
-            if (entity.type === 'core:avatar') return entity.mesh?.visible !== false;
+            if (entity.type === 'core:avatar') return isActiveAvatar(entity) || entity.mesh?.visible !== false;
 
             // Expanded-folder children are transient views of a tracked
             // directory. They may still be useful in the hierarchy while
@@ -2842,7 +2843,7 @@ export class ObjectsMenu {
                 this._handleRowSelection(entity, row, root, event);
             });
         }
-        if (!entity.data?.listOnly && entity.type !== 'core:avatar') {
+        if (!entity.data?.listOnly) {
             row.addEventListener('dblclick', (event) => {
                 if (event.target?.closest?.('button')) return;
                 event.preventDefault();
@@ -3126,6 +3127,7 @@ export class ObjectsMenu {
     }
 
     _canHostHierarchyChildren(entity) {
+        if (isActiveAvatar(entity)) return true;
         return !!entity?.id
             && entity.type !== 'core:avatar'
             && entity.data?.listOnly !== true
