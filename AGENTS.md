@@ -1021,8 +1021,19 @@ group fans stay reachable. Do not replace this with a permanently high z-index.
 A grouped circular member names `groupLeadId` instead of reserving its own
 corner slot. Open groups may reorder members by dragging along the pop-out lane;
 persist the resulting sequence and emit `widget:group-order-changed`. Dragging
-away from the lane ungroups the member, while the anchored lead remains the
-closed group's face. Do not remove a launcher merely because its window opened:
+away from the lane ungroups the member. Mobile uses folder groups by default;
+desktop keeps the original actionable lead unless **Cyberdeck → Settings → UI →
+General → Folder button groups on desktop** (`desktopFolderButtonGroups`, default
+`false`) is enabled. This preference must not override mobile's folder layout.
+In folder mode the closed group previews its lead's action under a separate
+toggle; expanding leaves a folder at the anchor and
+reveals the original lead action in the first pop-out slot. The toggle never
+runs that action. Keep the actual action DOM/listeners intact, make its closed
+preview inert, and reserve the extra expansion slot when checking collisions.
+Touch opens/closes by tapping the toggle and dismisses by tapping outside.
+Changes to the desktop preference or primary-pointer type refresh presentation
+without rewriting saved group membership, positions, or order.
+Do not remove a launcher merely because its window opened:
 the same control must close, restore, or retract that window and keep its group
 stable.
 
@@ -2192,7 +2203,9 @@ Move mode (the base posture):
   existing open/activate policy.
 - Left half: virtual joystick, placed where the thumb lands and following it
   past full deflection. Push past 85% to sprint.
-- Right half: drag to look.
+- Right half: drag to look and turn the avatar, so forward follows the new
+  heading in the same frame. Touch steering owns facing between samples for
+  both disc and VRM avatars, independently of desktop right-drag preferences.
 - Either screen edge: slide up or down for altitude (fly mode; `up`/`down` are
   already no-ops in walk mode).
 
@@ -2220,6 +2233,10 @@ still see motion. `core.scene` reads movement from the module object, not from
 silently disables analog input without any other symptom.
 `getTouchControls()` also reports `interactMode`, toggled through
 `setTouchInteractMode` / `toggleTouchInteractMode` on the api.
+`isTouchLooking()` is available on both the module and api. Sample it before
+`getMouseDelta()`, which consumes the pending touch sample; this preserves the
+final steering delta when touchend arrives before the next frame. Mode swaps,
+disable, and reload release the active gesture.
 
 ## Verification Matrix
 

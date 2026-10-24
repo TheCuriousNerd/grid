@@ -1220,6 +1220,52 @@ test('right camera drag turns the identity disk by default and can be disabled',
     }
 });
 
+test('touch look turns either avatar and drives forward along the new heading in the same frame', () => {
+    for (const mode of ['first', 'third']) for (const directional of [false, true]) {
+        for (const avatar of ['disc', 'vrm:' + 'a'.repeat(64)]) {
+            const input = createLookInput();
+            let looking = true;
+            let keys = { ...IDLE_KEYS };
+            input.isTouchLooking = () => looking;
+            input.getKeys = () => keys;
+            const { scene, modules } = createHarness({ input });
+            scene.api.setCameraMode(mode);
+            scene.directionalMovement = directional;
+            scene.avatarCameraKey = avatar;
+            // These are desktop mouse preferences, not touch navigation gates.
+            scene.disableRightDragDiscTurning = true;
+            scene.disableRightDragVrmTurning = true;
+            modules.set('core.ui', { api: { isRightDragCameraEnabled: () => false } });
+            const before = scene.api.getPlayerPose().position;
+            input.look(100, 12);
+            scene.handleInput(0.1);
+            const facing = scene.spatialPlayerYaw;
+            assert.ok(Math.abs(facing + 0.5) < 1e-8, `${avatar} ${mode} turns with touch`);
+            assert.deepEqual(scene.api.getPlayerPose().position, before, 'looking alone does not translate');
+
+            keys = { ...IDLE_KEYS, forward: true };
+            input.look(30, 0);
+            scene.handleInput(0.1);
+            const after = scene.api.getPlayerPose();
+            const travelYaw = Math.atan2(-(after.position.x - before.x), -(after.position.z - before.z));
+            assert.ok(Math.abs(travelYaw - after.rotation.y) < 1e-8, 'forward uses this frame\'s heading');
+            assert.ok(Math.abs(after.rotation.y + 0.65) < 1e-8);
+
+            keys = { ...IDLE_KEYS, right: true, rotateLeft: true };
+            scene.handleInput(0.1);
+            assert.ok(Math.abs(scene.spatialPlayerYaw + 0.65) < 1e-8, 'steering persists between samples');
+            looking = false;
+            scene.velocity.set(0, 0, 0);
+            keys = { ...IDLE_KEYS, backward: true };
+            scene.handleInput(0.1);
+            if (directional) assert.ok(Math.abs(scene.spatialPlayerYaw + 0.65) > 1,
+                'directional travel regains facing after release');
+            else assert.ok(Math.abs(scene.spatialPlayerYaw + 0.65) < 1e-8,
+                'MMO travel retains the new heading after release');
+        }
+    }
+});
+
 test('right-drag turning defaults off for VRMs and switches between independent avatar preferences', () => {
     for (const mode of ['first', 'third']) {
         const input = createLookInput();
