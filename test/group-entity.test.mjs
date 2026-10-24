@@ -80,3 +80,16 @@ test('destroying a group releases its proxy without disposing shared resources',
     assert.equal(survivor.pickProxy.geometry, geometry);
     assert.ok(geometry.attributes.position, 'the shared geometry is still usable');
 });
+
+
+test('small bone anchor picking keeps shared resources and survives pickability toggles', async () => {
+    const group = await spawn(GroupEntity, { pickSize: 0.04 });
+    const ordinary = await spawn(GroupEntity);
+    assert.equal(group.pickProxy.geometry, ordinary.pickProxy.geometry);
+    assert.ok(Math.abs(group.pickProxy.scale.x - 0.2) < 1e-9);
+    group.setPickable(false);
+    group.setPickable(true);
+    assert.ok(Math.abs(group.pickProxy.scale.x - 0.2) < 1e-9);
+    const bad = await spawn(GroupEntity, { pickSize: -10 });
+    assert.equal(bad.pickProxy.scale.x, 1);
+});

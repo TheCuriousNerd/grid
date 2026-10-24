@@ -132,7 +132,8 @@ Use this decision order for user-visible space content:
    Grid installation, they require no external module to render or operate.
 2. **Create and change content through `core.ui` active-world actions.** Use
    `spawnEntityFromData`, `spawnEntityGraphFromData`, `transformEntity`,
-   `setEntityPresentation`, `setEntitiesMovementLocked`, `renameEntity`, `removeEntity`, and `interactEntity`.
+   `setEntityPresentation`, `setEntitiesMovementLocked`, `renameEntity`, `removeEntity`,
+   `removeEntities` (several objects as one undo step), and `interactEntity`.
    They keep the active layer's permission, owner-authority, undo, persistence, and synchronization
    boundaries intact. Do not use the raw entity registry for ordinary
    user-visible edits.
@@ -331,6 +332,9 @@ ui.setEntityPresentation(entityId, { color: '#66ccff', opacity: 0.8 });
 ui.setEntitiesMovementLocked([entityId], true, 'lock support');
 ui.frameEntities([entityId]); // Local navigation camera only; not a world edit.
 ui.removeEntity(entityId, 'example delete');
+ui.removeEntities([firstId, secondId], 'example delete'); // One undo step.
+// For generated bone helpers, rebind surviving children directly to their bones:
+ui.removeEntities(helperIds, 'remove bone helpers', { preserveBoneAttachments: true });
 ui.interactEntity(entityId, grid.moduleId);
 ```
 
@@ -340,8 +344,12 @@ dispatches an interaction already authored for that active object; it does not
 create a general event or script-execution capability.
 
 Inspection accepts `{ query, entityId, after, limit }` (100 records by default,
-500 maximum). Search only matches exposed name/type/ID; follow `nextCursor` as
-`after` with the same filters. Appearance/motion, torus geometry, and
+500 maximum). Search matches exposed name/type/ID plus a bone object's stable
+bone key or model ID; follow `nextCursor` as `after` with the same filters.
+Hidden objects and bones filtered out of the Objects window remain queryable
+and editable through the same active-layer permissions. Bone summaries expose
+`bone: { modelObjectId, key, mode }`; they never expose live skeleton nodes.
+Appearance/motion, torus geometry, and
 allowlisted light/material fields are summaries, not arbitrary component data.
 Re-inspect exact IDs after changes instead of assuming a truncated page contains
 every object.
@@ -385,6 +393,20 @@ is inside the current camera frame.
 cancellation and spawn permission during placement, rolls back partial creation,
 and adds one undo entry only on success. Tie asynchronous placement to the
 caller's lifecycle.
+
+`spawnBoneAnchorGraph(records, modelId, helperIds, options)` uses the same
+placement boundary and returns `{ spawned, reattachedCount }`. It additionally
+reparents direct bone followers and props on the opposite helper set beneath
+matching anchors, or joint controls with `options.pose: true`, while preserving
+exact transforms, checking every affected prop's edit permission, rolling back failed placement/rebinding, and recording
+one Undo for both parts. An empty record list can reuse existing helpers and
+switch props between the sets. Other authored prop subtrees keep their hierarchy.
+Ordinary empty prop followers carry `boneHelperRole: 'prop'` on their Parent /
+Attachment record so helper removal and recreation preserve their identity.
+Props nested beneath controls retain their explicit bone binding so they follow
+the final posed joint, including blended FK and clamped IK, rather than the gizmo
+frame. Normally call
+`core.assets.api.createModelBoneAnchors` instead of constructing helper graphs.
 
 Create DOM panels with `core.ui.api.createWindow()`, register a stable kind for
 reload/persistence reconstruction, and keep params serializable. Every managed
@@ -1526,3 +1548,34 @@ The extension API is versioned. Declare the minimum API version in your manifest
 ```
 
 Grid will warn users if an extension may be incompatible with their version.
+
+
+### User avatar object targets
+
+Active colocated presence avatars are included by `core.ui.api.inspectActiveWorld`
+even when the local first-person avatar is hidden. Their stable entity ID is
+`avatar-${publicKey}`, the same for the owner and other viewers. Their
+`canDelete` is false; only the local avatar may report `canModify`, subject to
+ordinary edit permission. `transformEntity(id, { position: { x, y, z } })` moves
+that local player through the scene's root-position path, respects teleport
+restrictions, and supports undo. Rotation/scale, arbitrary presentation changes,
+rename, removal, and duplication remain unsupported for presence-owned avatars.
+
+A saved child's Parent / Attachment may reference a live user root or VRM bone.
+`core.assets.api.listModelBones(id)` lists its bounded bone targets without
+revealing the parser or live Three.js nodes; `parentValue`, `depth`, and `order`
+describe their imported hierarchy and traversal order.
+`createModelBoneAnchors(id, { pose })`
+creates nested, permission-checked saved empties. Both follow-anchor and joint-control
+creation reparent direct bone-following props and props on the opposite helper
+set under matching helpers without changing their transforms, reuse existing
+helpers, and report `reattachedCount` when props were moved. Creation and parenting share one Undo. Posing additionally requires
+the avatar owner. `removeModelBoneAnchors(id, { pose })` removes the corresponding
+generated anchor/control set as one undoable operation and returns
+`{ objectCount, remainingCount }`. It checks source edit and every helper's delete
+permission and each affected child's edit permission before mutation. Surviving
+props are rebound directly to the same bones with exact local transforms, and
+one Undo restores both helpers and original bindings. References that use a
+helper as an IK pole or rig model must be changed explicitly before removal. `core.presence.api.setAvatarBoneDisplay(id, 'show' | 'hide' | 'authored')`
+is viewer-local and leaves these public targets active. Identity disc builder
+parts do not expose separate attachment targets.

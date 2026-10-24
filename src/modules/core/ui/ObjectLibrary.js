@@ -1,3 +1,10 @@
+import { createStableId } from '../components/ComponentRegistry.js';
+
+export function emptyObjectHelperData() {
+    return { components: [{ id: createStableId(), type: 'empty-helper', version: 1, enabled: true,
+        properties: { style: 'axes', size: 0.2, color: '#67d8ef', showGizmo: true } }] };
+}
+
 /**
  * Built-in objects exposed by Grid's creation surfaces.
  *

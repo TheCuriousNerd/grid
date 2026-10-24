@@ -162,6 +162,8 @@ function createHarness({
         preparePlacementData: SceneModule.api.preparePlacementData.bind(scene),
         preparePlacementGraph: SceneModule.api.preparePlacementGraph.bind(scene),
         getPlayerPose: SceneModule.api.getPlayerPose.bind(scene),
+        setPlayerPosition: SceneModule.api.setPlayerPosition.bind(scene),
+        resetMovement: SceneModule.api.resetMovement.bind(scene),
         getPlacementPose: SceneModule.api.getPlacementPose.bind(scene)
     };
     return { scene, input, storageWrites, emitted };
@@ -531,6 +533,42 @@ test('Flatland live state survives the core.scene reload boundary', (t) => {
     assert.equal(scene.walkColliders, null);
 });
 
+for (const cameraMode of ['first', 'third']) {
+    test(`Flatland XYZ edits retain the grounded anchor and facing over the ${cameraMode}-person camera`, () => {
+        const { scene } = createHarness({ cameraMode });
+        scene.api.setViewMode('flatland', { persist: false });
+        scene.flatlandPlayerYaw = -1.2;
+        scene.flatlandViewHeight = 40;
+        scene.walkColliders.set('destination-platform', {
+            center: { x: 17, y: 1, z: -11 },
+            halfSize: { x: 2, y: 1, z: 2 },
+            walkable: true
+        });
+        const retainedCameraPosition = scene.camera.position.clone();
+        const retainedCameraQuaternion = scene.camera.quaternion.clone();
+        scene.velocity.set(2, 3, 4);
+        scene.walkVerticalVelocity = 5;
+        let tapResets = 0;
+        scene._resetWalkTapGesture = () => tapResets++;
+
+        assert.equal(scene.api.setPlayerPosition({ x: 17, y: 3, z: -11 }), true);
+        assert.deepEqual(scene.api.getPlayerPose(), {
+            position: { x: 17, y: 2, z: -11 },
+            rotation: { x: 0, y: -1.2, z: 0 }
+        });
+        assert.deepEqual(scene.flatlandCamera.position.toArray(), [17, 2 + FLATLAND_CAMERA_ALTITUDE, -11]);
+        assert.equal(scene.flatlandViewHeight, 40);
+        assert.deepEqual(scene.camera.position, retainedCameraPosition);
+        assert.deepEqual(scene.camera.quaternion.toArray(), retainedCameraQuaternion.toArray());
+        assert.deepEqual(scene.velocity.toArray(), [0, 0, 0]);
+        assert.equal(scene.walkVerticalVelocity, 0);
+        assert.equal(tapResets, 1);
+
+        scene.handleInput(1 / 60);
+        assert.deepEqual(scene.api.getPlayerPose().position, { x: 17, y: 2, z: -11 });
+    });
+}
+
 test('Flatland retains an underlying third-person rig and adopts direct spawn teleports', (t) => {
     const previousWindow = globalThis.window;
     globalThis.window = { innerWidth: 800, innerHeight: 800 };
@@ -585,7 +623,7 @@ test('presence uses the Flatland player pose, neutral gaze, and self-avatar poli
     assert.equal(manager.localPresence.gaze.pitch, 0);
 
     viewMode = 'spatial';
-    assert.equal(manager._shouldShowSelfAvatar(), false);
+    assert.equal(manager._shouldShowSelfAvatar(), true, 'first-person user keeps its attachment root');
     cameraMode = 'third';
     assert.equal(manager._shouldShowSelfAvatar(), true);
 });

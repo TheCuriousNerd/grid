@@ -142,6 +142,7 @@ export function createComponentGizmoController(context, {
     property = 'showGizmo',
     build,
     resolve = null,
+    visibility = null,
     // Space-target components have no object mesh and pass the scene root, whose
     // frame is already world space, so they usually need no placement resolver.
     host = () => context?.object?.mesh || null
@@ -167,7 +168,9 @@ export function createComponentGizmoController(context, {
         const component = context?.getComponent?.() || null;
         const properties = component?.properties || {};
         if (!parent?.add) return null;
-        if (properties[property] !== true && context?.isEditorFocused?.() !== true) return null;
+        const override = visibility?.();
+        if (context?.isEditorFocused?.() !== true
+            && (typeof override === 'boolean' ? !override : properties[property] !== true)) return null;
         let built = null;
         try {
             built = build?.({ properties, component, componentId: component?.id || null });

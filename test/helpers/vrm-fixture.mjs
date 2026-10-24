@@ -11,7 +11,7 @@ const REQUIRED_VRM_HUMAN_BONES = [
  * and one MToon material with a visible time-dependent UV scroll. Keeping this
  * synthetic avoids checking a large third-party avatar into the repository.
  */
-export function makeMinimalVRMBlob() {
+export function makeMinimalVRMBlob({ hierarchy = false } = {}) {
     const binary = new ArrayBuffer(80);
     new Float32Array(binary, 0, 9).set([
         0, 0, 0,
@@ -25,6 +25,11 @@ export function makeMinimalVRMBlob() {
         name,
         translation: [0, index * 0.01, 0]
     }));
+    if (hierarchy) {
+        const poses = [[0,0.9,0],[0,0.3,0],[0,0.4,0],[0.14,-0.05,0],[0,-0.4,0],[0,-0.4,0],[-0.14,-0.05,0],[0,-0.4,0],[0,-0.4,0],[0.2,0.2,0],[0.3,0,0],[0.25,0,0],[-0.2,0.2,0],[-0.3,0,0],[-0.25,0,0]];
+        nodes.forEach((node, index) => { node.translation = poses[index]; });
+        for (const [index, children] of [[0,[1,3,6]],[1,[2,9,12]],[3,[4]],[4,[5]],[6,[7]],[7,[8]],[9,[10]],[10,[11]],[12,[13]],[13,[14]]]) nodes[index].children = children;
+    }
     nodes[2].mesh = 0;
 
     const json = {
@@ -50,7 +55,7 @@ export function makeMinimalVRMBlob() {
             }
         },
         scene: 0,
-        scenes: [{ nodes: REQUIRED_VRM_HUMAN_BONES.map((_name, index) => index) }],
+        scenes: [{ nodes: hierarchy ? [0] : REQUIRED_VRM_HUMAN_BONES.map((_name, index) => index) }],
         nodes,
         buffers: [{ byteLength: binary.byteLength }],
         bufferViews: [
