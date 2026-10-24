@@ -505,4 +505,3 @@ export function registerPhysicsLabConsoleCommand(module, ctx = null) {
     if (dispose) ctx?.use?.(dispose);
     return dispose || null;
 }
-

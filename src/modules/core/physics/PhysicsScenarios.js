@@ -1500,4 +1500,3 @@ export function runPhysicsScenario(scenario, { World, worldOptions = {}, fixedDe
         trace
     };
 }
-
