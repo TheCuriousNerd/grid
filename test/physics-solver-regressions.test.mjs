@@ -232,3 +232,35 @@ test('a directly held body wakes contacted sleepers and remains pinned when stru
             'contact wake-up must not make a user-held body dynamic again');
     }
 });
+
+for (const type of ['hinge', 'ball']) for (const locked of [false, true])
+test(`${type} constraints recover from exactly antiparallel axes (locked=${locked})`, () => {
+    const world = new PhysicsWorld({ gravity: { x: 0, y: 0, z: 0 } });
+    try {
+        world.createBody('owner', { id: 'anchor', type: 'static', shape: { type: 'sphere', radius: 0.1 } });
+        world.createBody('owner', { id: 'body', type: 'dynamic', shape: { type: 'sphere', radius: 0.1 },
+            ...(locked ? { locks: { rotation: { x: true } } } : {}) });
+        world.createJoint('owner', { id: 'joint', type, bodyA: 'anchor', bodyB: 'body', axis: { y: 1 },
+            ...(type === 'ball' ? { limits: { upper: 45 } } : {}) });
+        world.setBodyTransform('body', { rotation: { x: Math.PI, y: 0, z: 0 }, resetVelocity: true });
+        for (let tick = 0; tick < 10; tick++) world.fixedStep();
+        const up = new THREE.Vector3(0, 1, 0);
+        const angle = up.clone().applyQuaternion(world.bodies.get('body').rotation).angleTo(up);
+        assert.ok(angle <= (type === 'ball' ? Math.PI / 4 : 0) + 1e-5,
+            `an exact 180 degree flip must recover within the joint limit (got ${angle})`);
+        assert.equal(world.recoveredBodies, 0);
+    } finally { world.destroy(); }
+});
+
+test('a negative ball-cone limit keeps aligned axes at zero instead of generating rotation', () => {
+    const world = new PhysicsWorld({ gravity: { x: 0, y: 0, z: 0 } });
+    try {
+        world.createBody('owner', { id: 'anchor', type: 'static' });
+        world.createBody('owner', { id: 'body', type: 'dynamic' });
+        world.createJoint('owner', { id: 'joint', type: 'ball', bodyA: 'anchor', bodyB: 'body',
+            axis: { y: 1 }, limits: { upper: -45 } });
+        for (let tick = 0; tick < 10; tick++) world.fixedStep();
+        assert.ok(world.bodies.get('body').rotation.angleTo(new THREE.Quaternion()) < 1e-9);
+        assert.ok(world.bodies.get('body').angularVelocity.length() < 1e-9);
+    } finally { world.destroy(); }
+});

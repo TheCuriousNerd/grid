@@ -470,3 +470,13 @@ test(`switching from ${startPose ? 'control' : 'anchor'} preserves a prop across
         }
     } finally { f.poses.destroy(); }
 });
+
+test('an idle pose manager avoids whole-space visibility scans', () => {
+    let scans = 0;
+    const ids = Array.from({ length: 2000 }, (_, i) => `object-${i}`);
+    const spaces = { api: { getVisibleEntityIds() { scans++; return new Set(ids); } } };
+    const poses = new ModelBonePoseManager({ modules: { get: id => id === 'core.spaces' ? spaces : null } });
+    for (let frame = 0; frame < 20; frame++) { poses.beginFrame(); poses.applyFrame(); }
+    poses.destroy();
+    assert.equal(scans, 0, 'scenes without pose controls must not copy their entity sets for rig work');
+});

@@ -561,6 +561,15 @@ function perpendicularTo(axis) {
     return reference.sub(axis.clone().multiplyScalar(reference.dot(axis))).normalize();
 }
 
+// An exact half turn has no cross-product axis. Choose a perpendicular
+// with available angular response instead of selecting a locked body axis.
+function antiparallelAxis(a, b, direction, out) {
+    const first = perpendicularTo(direction);
+    const second = new THREE.Vector3().crossVectors(direction, first).normalize();
+    const response = axis => angularInverseMass(a, axis) + angularInverseMass(b, axis);
+    return out.copy(response(second) > response(first) ? second : first);
+}
+
 function normalizeLimits(value, angular) {
     if (!value || typeof value !== 'object') return null;
     const scale = angular ? DEG : 1;
@@ -1239,9 +1248,15 @@ export class PhysicsWorld {
         const worldB = J.axisB.copy(axisB).applyQuaternion(b.rotation);
         const cross = J.cross.copy(worldB).cross(worldA);
         const sine = cross.length();
-        if (sine <= 1e-9) return;
-        const angle = Math.atan2(sine, worldA.dot(worldB));
-        this._solveAngular(a, b, cross.multiplyScalar(1 / sine), angle, compliance, h, slot);
+        const cosine = worldA.dot(worldB);
+        if (sine <= 1e-9) {
+            if (cosine >= 0) return;
+            // Opposite axes also have a zero cross product. Choose a stable
+            // perpendicular so an exact half turn can recover its constraint.
+            antiparallelAxis(a, b, worldA, cross);
+        } else cross.multiplyScalar(1 / sine);
+        const angle = Math.atan2(sine, cosine);
+        this._solveAngular(a, b, cross, angle, compliance, h, slot);
     }
 
     _alignRotation(a, b, relativeRotation, compliance, h, slot = null) {
@@ -1322,8 +1337,11 @@ export class PhysicsWorld {
                 const cross = worldB.clone().cross(worldA);
                 const sine = cross.length();
                 const angle = Math.atan2(sine, worldA.dot(worldB));
-                if (sine > 1e-9 && angle > joint.limits.upper) {
-                    this._solveAngular(a, b, cross.multiplyScalar(1 / sine), angle - joint.limits.upper, 0, h);
+                const upper = Math.max(0, joint.limits.upper);
+                if (angle > upper) {
+                    if (sine <= 1e-9) antiparallelAxis(a, b, worldA, cross);
+                    else cross.multiplyScalar(1 / sine);
+                    this._solveAngular(a, b, cross, angle - upper, 0, h);
                 }
             }
             this._solvePointConstraint(a, b, joint.anchorA, joint.anchorB, 'point', 0, compliance, h, slots.point);
