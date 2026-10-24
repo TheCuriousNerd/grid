@@ -278,9 +278,6 @@ export default {
 
         // Check if current user can visit another user's layer
         canVisitLayer(ownerPublicKey, layerId = 0) {
-            console.log(`[Permissions] canVisitLayer called for owner ${ownerPublicKey?.slice(0, 8)}, layer ${layerId}`);
-            console.log(`[Permissions] Remote permissions map:`, this.remotePermissions);
-
             // A request-bound signed layer response is newer authority than a
             // persisted update that may have been missed while disconnected.
             const sessionLevel = this.remoteSessionPermissions.get(ownerPublicKey)?.[layerId];
@@ -289,9 +286,7 @@ export default {
             // Otherwise use the last permission update received from the owner.
             if (this.remotePermissions.has(ownerPublicKey)) {
                 const ownerPerms = this.remotePermissions.get(ownerPublicKey);
-                console.log(`[Permissions] Found remote perms for owner:`, ownerPerms);
                 const level = ownerPerms[layerId];
-                console.log(`[Permissions] Level for layer ${layerId}: ${level}`);
                 if (level !== undefined) {
                     return level > PermissionLevel.NONE;
                 }

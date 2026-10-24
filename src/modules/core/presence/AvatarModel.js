@@ -2,6 +2,7 @@ import { normalizeAvatarLimits, readAvatarLimits } from '../../../../shared/avat
 import * as THREE from 'three';
 import { normalizeAvatarModel } from '../../../../shared/avatar-model.js';
 import { hasModelAssetRuntime, updateModelAssetRuntime } from '../assets/ModelAssetLoader.js';
+import { isModelPoseManaged } from '../assets/ModelAttachmentTargets.js';
 import { VRM_AVATAR_CLIPS } from '../assets/VRMAvatarAnimations.js';
 
 // Player avatars are deliberately narrower than arbitrary world models. A
@@ -145,7 +146,7 @@ export async function acquireAvatarModel(grid, value, blob = null, { own = false
         const fadeHooks = new Map();
         let active = null, released = false;
         return {
-            group,
+            group, model,
             setOpacity(value) {
                 if (released || !Number.isFinite(value)) return;
                 fade.value = THREE.MathUtils.clamp(value, 0, 1);
@@ -180,7 +181,7 @@ export async function acquireAvatarModel(grid, value, blob = null, { own = false
                 // Spring bones consume world transforms, including the avatar's
                 // parent rig. Camera presentation never changes that rig.
                 group.updateWorldMatrix(true, true);
-                updateModelAssetRuntime(model, delta);
+                if (!isModelPoseManaged(model)) updateModelAssetRuntime(model, delta);
             },
             release() {
                 if (released) return;

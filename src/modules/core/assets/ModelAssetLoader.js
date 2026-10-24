@@ -383,6 +383,12 @@ export function prepareModelGLTF(gltf) {
         let authoredPose = null;
         const runtime = {
             type: 'vrm',
+            getHumanoidBones() {
+                if (disposed) return [];
+                return Object.keys(vrm.humanoid?.humanBones || {})
+                    .map(name => ({ name, node: vrm.humanoid.getRawBoneNode(name) }))
+                    .filter(entry => entry.node?.isObject3D);
+            },
             getEyePosition(details = null) {
                 if (disposed) return null;
                 const bone = name => vrm.humanoid?.getRawBoneNode?.(name);
@@ -459,6 +465,10 @@ export function prepareModelGLTF(gltf) {
         ...(avatarClips.length ? avatarClips : scene.animations?.filter(clip => clip.name.startsWith('Grid Avatar / ')) || [])];
     markGltfMaterialConvention(scene);
     return scene;
+}
+
+export function getModelAssetHumanoidBones(model) {
+    return model?.[MODEL_ASSET_RUNTIME]?.getHumanoidBones?.() || [];
 }
 
 export function hasModelAssetRuntime(model) {

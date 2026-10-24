@@ -119,6 +119,10 @@ class FakeElement extends FakeNode {
         return this.attributes.get(name) ?? null;
     }
 
+    removeAttribute(name) {
+        this.attributes.delete(name);
+    }
+
     addEventListener(type, listener) {
         if (!this.listeners.has(type)) this.listeners.set(type, []);
         this.listeners.get(type).push(listener);
@@ -523,6 +527,7 @@ test('dropping one circular widget onto another creates a persistent inward-open
     assert.equal(member.el.inert, false, 'opening the group restores member focusability');
     assert.equal(member.el.classList.contains('grid-widget--group-open'), true);
     assert.equal(member.el.style['--widget-group-x'], '0px');
+    assert.equal(lead.body.style['--widget-group-y'], '0px', 'the desktop lead stays at its anchor');
     assert.equal(member.el.style['--widget-group-y'], '-58px');
     manager._closeGroup(lead);
     assert.equal(member.el.classList.contains('grid-widget--group-open'), false);
@@ -579,6 +584,229 @@ test('dropping one circular widget onto another creates a persistent inward-open
         'dissolving the group clears its obsolete root preference');
     assert.equal(harness.storage.get(WIDGET_LAYOUT_KEY)[freshLead.id].groupPopoutDirection, undefined);
     assert.equal(harness.storage.get(WIDGET_LAYOUT_KEY)['circle-b'].groupLeadId, undefined);
+});
+
+test('a group toggle previews the first action and reveals that original action beside its folder', (t) => {
+    const harness = createHarness(t);
+    const manager = initManager(harness);
+    harness.grid.modules.emit('settings:changed', { key: 'desktopFolderButtonGroups', value: true });
+    manager.layer.getBoundingClientRect = () => ({ left: 0, top: 0, width: 800, height: 600 });
+    let actions = 0;
+    const action = harness.document.createElement('button');
+    action.addEventListener('click', () => { actions++; });
+    const options = { owner: 'ext.actions', chrome: 'bare', width: 48, cornerSnapping: true };
+    const lead = manager.create({ ...options, id: 'folder-lead', title: 'Avatar', content: action });
+    const member = manager.create({ ...options, id: 'folder-member', content: 'Other action' });
+    lead.setPosition(376, 530);
+    manager.groupWidgets(member.id, lead.id);
+    const saved = clone(harness.storage.get(WIDGET_LAYOUT_KEY));
+    const toggle = lead._groupToggle;
+    assert.equal(toggle.children[0].getAttribute('data-icon'), 'folder');
+    assert.equal(toggle.getAttribute('aria-label'), 'Expand Avatar group');
+    assert.equal(toggle.getAttribute('aria-expanded'), 'false');
+    assert.equal(lead.body.inert, true, 'the collapsed preview cannot activate or take focus');
+    assert.equal(lead.body.children[0], action, 'the preview is the live action, without a duplicate');
+    assert.ok(lead.el.children.indexOf(toggle) < lead.el.children.indexOf(lead.body),
+        'the first action follows the folder in keyboard navigation');
+
+    const compatibilityHover = { sourceCapabilities: { firesTouchEvents: true } };
+    lead.el.listeners.get('mouseenter')[0](compatibilityHover);
+    manager._revealCircleAtPointer(compatibilityHover);
+    assert.equal(toggle.getAttribute('aria-expanded'), 'false',
+        'touch compatibility hover cannot open the group before its tap toggles it');
+
+    lead.el.listeners.get('focusin')[0]({ target: toggle });
+    assert.equal(toggle.getAttribute('aria-expanded'), 'false', 'focusing the toggle does not preempt its tap');
+    toggle.listeners.get('click')[0]();
+    assert.equal(actions, 0, 'opening the group does not run its first action');
+    assert.equal(toggle.getAttribute('aria-expanded'), 'true');
+    assert.equal(lead.body.inert, false);
+    assert.equal(lead.body.style['--widget-group-y'], '-58px');
+    assert.equal(member.el.style['--widget-group-y'], '-116px');
+    const anchorBounds = { left: 376, top: 530, width: 48, height: 48 };
+    lead.el.getBoundingClientRect = () => anchorBounds;
+    member.el.getBoundingClientRect = () => anchorBounds;
+    manager._revealCircleAtPointer({ target: toggle, clientX: 400, clientY: 554 });
+    assert.equal(manager._groupCloseTimer, null,
+        'a member animating through the anchor cannot close the hovered folder');
+    action.listeners.get('click')[0]();
+    assert.equal(actions, 1, 'the first action keeps its handler in the expanded list');
+
+    toggle.listeners.get('click')[0]();
+    assert.equal(toggle.getAttribute('aria-expanded'), 'false');
+    assert.equal(lead.body.inert, true);
+    assert.equal(member.el.inert, true);
+    assert.equal(actions, 1, 'closing the folder does not run the action');
+    toggle.listeners.get('click')[0]();
+    manager._onGroupPointerDown({ target: action });
+    assert.equal(toggle.getAttribute('aria-expanded'), 'true', 'an action press keeps the group open');
+    manager._onGroupPointerDown({ target: harness.document.body });
+    assert.equal(toggle.getAttribute('aria-expanded'), 'false', 'a tap outside dismisses the group');
+    assert.deepEqual(harness.storage.get(WIDGET_LAYOUT_KEY), saved, 'expansion never rewrites layout');
+
+    manager.ungroupWidget(member.id, { arrange: false });
+    assert.equal(lead._groupToggle, null);
+    assert.equal(lead.body.inert, false, 'ungrouping restores the standalone action');
+    assert.equal(lead.body.getAttribute('aria-hidden'), null);
+    assert.equal(lead.body.children[0], action);
+    assert.equal(toggle.parentNode, null, 'ungrouping removes the transient folder control');
+});
+
+test('folder groups default off on desktop, stay on for mobile, and switch without changing layout', (t) => {
+    const previousWindow = globalThis.window;
+    const listeners = new Set();
+    const pointer = {
+        matches: false,
+        addEventListener(type, listener) { listeners.add(listener); },
+        removeEventListener(type, listener) { listeners.delete(listener); }
+    };
+    globalThis.window = { matchMedia: () => pointer };
+    t.after(() => { globalThis.window = previousWindow; });
+    const harness = createHarness(t);
+    const manager = initManager(harness);
+    manager.layer.getBoundingClientRect = () => ({ left: 0, top: 0, width: 800, height: 600 });
+    const action = harness.document.createElement('button');
+    const options = { owner: 'ext.groups', chrome: 'bare', width: 48, cornerSnapping: true };
+    const lead = manager.create({ ...options, id: 'mode-lead', content: action });
+    const member = manager.create({ ...options, id: 'mode-member', content: 'Member' });
+    lead.setPosition(376, 530);
+    manager.groupWidgets(member.id, lead.id);
+    const saved = clone(harness.storage.get(WIDGET_LAYOUT_KEY));
+    const setDesktop = (value) => harness.grid.modules.emit('settings:changed', {
+        key: 'desktopFolderButtonGroups', value
+    });
+    assert.equal(lead._groupToggle, null, 'desktop preserves its original actionable lead by default');
+    assert.equal(lead.body.inert, false);
+    assert.equal(member.el.style['--widget-group-y'], '-58px');
+    manager._openGroupFor(lead);
+    setDesktop(true);
+    assert.equal(manager._openGroupLead, null, 'switching style closes the old expansion');
+    assert.ok(lead._groupToggle, 'desktop can opt into the folder layout');
+    assert.equal(lead.body.inert, true);
+    assert.equal(member.el.style['--widget-group-y'], '-116px');
+    assert.ok(manager._groupExpansionPlan(lead, 'up').fits);
+
+    pointer.matches = true;
+    for (const listener of listeners) listener();
+    setDesktop(false);
+    assert.ok(lead._groupToggle, 'turning the desktop preference off does not disable mobile folders');
+    assert.equal(lead.body.inert, true);
+    pointer.matches = false;
+    for (const listener of listeners) listener();
+    assert.equal(lead._groupToggle, null, 'returning to a desktop pointer restores the saved desktop preference');
+    assert.equal(lead.body.inert, false);
+    assert.equal(member.el.style['--widget-group-y'], '-58px');
+    assert.equal(lead.body.children[0], action, 'switching modes retains the original action');
+    assert.deepEqual(harness.storage.get(WIDGET_LAYOUT_KEY), saved);
+    manager.destroy();
+    assert.equal(listeners.size, 0, 'pointer listeners are removed on unload');
+});
+
+test('folder dragging ignores movement and release from every other pointer', (t) => {
+    const previousWindow = globalThis.window;
+    const listeners = new Map();
+    globalThis.window = {
+        addEventListener(type, listener) { listeners.set(type, listener); },
+        removeEventListener(type, listener) { if (listeners.get(type) === listener) listeners.delete(type); }
+    };
+    t.after(() => { globalThis.window = previousWindow; });
+    const harness = createHarness(t);
+    const manager = initManager(harness);
+    harness.grid.modules.emit('settings:changed', { key: 'desktopFolderButtonGroups', value: true });
+    manager.layer.getBoundingClientRect = () => ({ left: 0, top: 0, width: 800, height: 600 });
+    const options = { owner: 'ext.groups', chrome: 'bare', width: 48, cornerSnapping: true };
+    const lead = manager.create({ ...options, id: 'pointer-lead', content: 'Action' });
+    const member = manager.create({ ...options, id: 'pointer-member', content: 'Member' });
+    lead.setPosition(300, 300);
+    manager.groupWidgets(member.id, lead.id);
+    lead.el.getBoundingClientRect = () => ({ left: lead.x, top: lead.y, width: 48, height: 48 });
+    const writes = harness.storageWrites.length;
+    lead._groupToggle.listeners.get('pointerdown')[0]({ type: 'pointerdown', button: 0, pointerId: 2, clientX: 324, clientY: 324 });
+    listeners.get('pointermove')({ type: 'pointermove', pointerId: 1, clientX: 500, clientY: 500 });
+    assert.deepEqual([lead.x, lead.y], [300, 300], 'the joystick finger cannot drag the folder');
+    listeners.get('pointerup')({ type: 'pointerup', pointerId: 1 });
+    assert.ok(manager._dragState, 'an unrelated release does not end the folder gesture');
+    listeners.get('pointercancel')({ type: 'pointercancel', pointerId: 1 });
+    assert.ok(manager._dragState, 'an unrelated cancellation does not end the folder gesture');
+    assert.equal(harness.storageWrites.length, writes);
+    listeners.get('pointerup')({ type: 'pointerup', pointerId: 2 });
+    assert.equal(manager._dragState, null);
+    lead._groupToggle.listeners.get('click')[0]();
+    assert.equal(lead._groupToggle.getAttribute('aria-expanded'), 'true', 'the folder tap still opens the group');
+
+    lead._groupToggle.listeners.get('pointerdown')[0]({ type: 'pointerdown', button: 0, pointerId: 3, clientX: 324, clientY: 324 });
+    listeners.get('pointermove')({ type: 'pointermove', pointerId: 3, clientX: 344, clientY: 334 });
+    assert.deepEqual([lead.x, lead.y], [320, 310], 'the owning pointer can move the group');
+    listeners.get('blur')({ type: 'blur' });
+    assert.equal(manager._dragState, null, 'window blur releases the owning drag');
+});
+
+test('a secondary touch opens the folder once during navigation and respects drag, cancel and movement lock', (t) => {
+    const previousWindow = globalThis.window;
+    globalThis.window = { addEventListener() {}, removeEventListener() {} };
+    t.after(() => { globalThis.window = previousWindow; });
+    const harness = createHarness(t);
+    const manager = initManager(harness);
+    harness.grid.modules.emit('settings:changed', { key: 'desktopFolderButtonGroups', value: true });
+    manager.layer.getBoundingClientRect = () => ({ left: 0, top: 0, width: 800, height: 600 });
+    const options = { owner: 'ext.groups', chrome: 'bare', width: 48, cornerSnapping: true };
+    const lead = manager.create({ ...options, id: 'secondary-lead', content: 'Action' });
+    const member = manager.create({ ...options, id: 'secondary-member', content: 'Member' });
+    lead.setPosition(300, 300);
+    manager.groupWidgets(member.id, lead.id);
+    lead.el.getBoundingClientRect = () => ({ left: lead.x, top: lead.y, width: 48, height: 48 });
+    const toggle = lead._groupToggle;
+    const event = { type: 'pointerdown', button: 0, pointerType: 'touch', isPrimary: false, pointerId: 2, clientX: 324, clientY: 324 };
+    const dispatch = (type, patch = {}) => {
+        for (const listener of toggle.listeners.get(type) || []) listener({ ...event, type, ...patch });
+    };
+    for (const locked of [false, true]) {
+        lead.setMovementLocked(locked);
+        dispatch('pointerdown');
+        dispatch('pointerup', { pointerId: 1 });
+        assert.equal(toggle.getAttribute('aria-expanded'), 'false', 'another pointer cannot activate the folder');
+        dispatch('pointerup');
+        manager._dragState?.up({ ...event, type: 'pointerup' });
+        assert.equal(toggle.getAttribute('aria-expanded'), 'true', `secondary tap works with movementLocked=${locked}`);
+        dispatch('click', { detail: 1 });
+        assert.equal(toggle.getAttribute('aria-expanded'), 'true', 'a browser follow-up click cannot toggle twice');
+        dispatch('click', { detail: 0 });
+        assert.equal(toggle.getAttribute('aria-expanded'), 'false', 'keyboard activation stays available');
+
+        dispatch('pointerdown');
+        dispatch('pointermove', { clientX: 350 });
+        dispatch('pointerup');
+        manager._dragState?.up({ ...event, type: 'pointerup' });
+        assert.equal(toggle.getAttribute('aria-expanded'), 'false', 'a secondary drag is not a tap');
+        dispatch('pointerdown');
+        dispatch('pointercancel');
+        dispatch('pointerup');
+        manager._dragState?.up({ ...event, type: 'pointerup' });
+        assert.equal(toggle.getAttribute('aria-expanded'), 'false', 'cancellation does not open the group');
+        dispatch('pointerdown');
+        dispatch('contextmenu');
+        dispatch('pointerup');
+        manager._dragState?.up({ ...event, type: 'pointerup' });
+        assert.equal(toggle.getAttribute('aria-expanded'), 'false', 'a long-press menu does not open the group');
+    }
+});
+
+test('desktop folder preference loads on reload and a newer toggle wins over pending settings', async (t) => {
+    const harness = createHarness(t);
+    let resolveSettings;
+    const pending = new Promise((resolve) => { resolveSettings = resolve; });
+    const get = harness.grid.modules.get;
+    harness.grid.modules.get = (id) => id === 'core.storage'
+        ? { api: { ...get(id).api, getUserSettings: () => pending } } : get(id);
+    const manager = initManager(harness);
+    harness.grid.modules.emit('settings:changed', { key: 'desktopFolderButtonGroups', value: false });
+    resolveSettings({ desktopFolderButtonGroups: true });
+    await Promise.resolve();
+    assert.equal(manager._folderButtonGroups, false, 'a pending read cannot undo a more recent toggle');
+    manager.destroy();
+    const restored = initManager(harness);
+    await Promise.resolve();
+    assert.equal(restored._folderButtonGroups, true, 'a fresh manager restores the saved desktop setting');
 });
 
 test('opening a group fully shifts blockers and displaced hover still closes the fan', async (t) => {

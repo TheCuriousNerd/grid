@@ -1,4 +1,6 @@
+import { isActiveAvatar } from '../presence/AvatarEditing.js';
 import * as THREE from 'three';
+import { getBoneObjectBinding } from '../assets/ModelBoneDisplay.js';
 import {
     attachmentPropertiesForLocalMatrix,
     resolveAttachmentWorldMatrix
@@ -19,7 +21,7 @@ import {
     isTextEntryTarget,
     resolveListClickSelection
 } from './ListSelection.js';
-import { BASIC_OBJECT_LIBRARY_ITEMS } from './ObjectLibrary.js';
+import { emptyObjectHelperData, BASIC_OBJECT_LIBRARY_ITEMS } from './ObjectLibrary.js';
 import { renderIconValue, setGridIcon } from './icons/GridIcon.js';
 
 /**
@@ -38,6 +40,7 @@ export const OBJECTS_MENU_ENTITY_DRAG_MIME = 'application/x-grid-object-hierarch
 const PARENT_ATTACHMENT_TYPE = 'parent-attachment';
 const PARENT_ATTACHMENT_DEFAULTS = Object.freeze({
     parentObjectId: '',
+    parentBone: '',
     localX: 0,
     localY: 0,
     localZ: 0,
@@ -112,6 +115,7 @@ export const DEFAULT_OBJECTS_MENU_VIEW = Object.freeze({
     // Retain this persisted key so existing view preferences keep working.
     includePlayers: false,
     includeOtherEntities: true,
+    includeBones: true,
     issuesOnly: false,
     showTags: true,
     showMediaActivity: true,
@@ -142,6 +146,8 @@ function normalizeViewPreferences(value = {}) {
         includeOtherEntities: typeof value.includeOtherEntities === 'boolean'
             ? value.includeOtherEntities
             : DEFAULT_OBJECTS_MENU_VIEW.includeOtherEntities,
+        includeBones: typeof value.includeBones === 'boolean'
+            ? value.includeBones : DEFAULT_OBJECTS_MENU_VIEW.includeBones,
         issuesOnly: typeof value.issuesOnly === 'boolean'
             ? value.issuesOnly
             : DEFAULT_OBJECTS_MENU_VIEW.issuesOnly,
@@ -193,12 +199,57 @@ export function getEntityHierarchyParentId(entity) {
     return String(component?.properties?.parentObjectId || '').trim() || null;
 }
 
+// User filtering is a hierarchy scope: a user's attached objects keep their
+// place even when their own category is switched off. A matching user name
+// also carries its subtree through search; matching one child keeps its user
+// and intermediate parents for context. Explicit bone/problem filters remain
+// independent, and no registry or API visibility is changed.
+export function filterObjectMenuHierarchy(current, preferences, { query = '', annotations = false, hasIssues = () => true } = {}) {
+    const byId = new Map(current.map(entity => [String(entity.id), entity])), children = new Map();
+    for (const entity of current) {
+        const parent = getEntityHierarchyParentId(entity);
+        if (!parent || !byId.has(parent)) continue;
+        if (!children.has(parent)) children.set(parent, []);
+        children.get(parent).push(String(entity.id));
+    }
+    const subtree = roots => {
+        const result = new Set(roots), queue = [...result];
+        for (let i = 0; i < queue.length; i++) for (const id of children.get(queue[i]) || []) {
+            if (!result.has(id)) { result.add(id); queue.push(id); }
+        }
+        return result;
+    };
+    const users = !annotations && preferences.includePlayers
+        ? current.filter(entity => entity.type === 'core:avatar') : [];
+    const userTree = subtree(users.map(entity => String(entity.id)));
+    const matchingUserTree = subtree(users.filter(entity => matchesEntityQuery(entity, query)).map(entity => String(entity.id)));
+    const categoryEnabled = category => category === 'player' ? preferences.includePlayers
+        : category === 'file' ? preferences.includeFiles : category === 'other' ? preferences.includeOtherEntities : preferences.includeObjects;
+    const eligible = current.filter(entity => (annotations ? entity.type === 'core:stroke'
+        : categoryEnabled(getEntityCategory(entity)) || userTree.has(String(entity.id)))
+        && (preferences.includeBones || !getBoneObjectBinding(entity))
+        && (!preferences.issuesOnly || hasIssues(entity)));
+    const eligibleIds = new Set(eligible.map(entity => String(entity.id)));
+    const matching = new Set(eligible.filter(entity => matchingUserTree.has(String(entity.id)) || matchesEntityQuery(entity, query)).map(entity => String(entity.id)));
+    for (const id of [...matching]) {
+        if (!userTree.has(id)) continue;
+        let parent = getEntityHierarchyParentId(byId.get(id));
+        const visited = new Set([id]);
+        while (parent && !visited.has(parent) && userTree.has(parent)) {
+            visited.add(parent);
+            if (eligibleIds.has(parent)) matching.add(parent);
+            parent = getEntityHierarchyParentId(byId.get(parent));
+        }
+    }
+    return eligible.filter(entity => matching.has(String(entity.id)));
+}
+
 /**
  * Return a deterministic depth-first hierarchy without trusting malformed
  * attachment cycles. Search/filtering can remove a parent; its visible child
  * then becomes a root until that parent is visible again.
  */
-export function arrangeObjectMenuHierarchy(entities) {
+export function arrangeObjectMenuHierarchy(entities, { boneOrder = false, manualOrder = [] } = {}) {
     const ordered = [...entities];
     const byId = new Map(ordered.map((entity) => [String(entity.id), entity]));
     const parentById = new Map();
@@ -231,6 +282,33 @@ export function arrangeObjectMenuHierarchy(entities) {
         if (!parentId) continue;
         if (!children.has(parentId)) children.set(parentId, []);
         children.get(parentId).push(entity);
+    }
+
+    // Default/manual view keeps generated bone siblings in source rig order.
+    // Reorder only their own slots so props and explicitly ordered rows retain
+    // the viewer's choices. Name/type/size views keep their selected sort.
+    if (boneOrder) {
+        const ranked = new Set(manualOrder.map(String));
+        const reorder = siblings => {
+            const groups = new Map();
+            siblings.forEach((entity, index) => {
+                const origin = entity.data?.boneAnchorOrigin, binding = getBoneObjectBinding(entity);
+                if (ranked.has(String(entity.id)) || !binding || !Number.isSafeInteger(origin?.order)) return;
+                const key = JSON.stringify([binding.modelObjectId, origin.kind]);
+                if (!groups.has(key)) groups.set(key, []);
+                groups.get(key).push({ entity, index });
+            });
+            for (const group of groups.values()) {
+                const sorted = [...group].sort((a, b) => a.entity.data.boneAnchorOrigin.order - b.entity.data.boneAnchorOrigin.order);
+                group.forEach(({ index }, i) => { siblings[index] = sorted[i].entity; });
+            }
+        };
+        for (const siblings of children.values()) reorder(siblings);
+        // A filtered-out model root can leave several bone roots at top level.
+        const roots = ordered.filter(entity => !parentById.has(String(entity.id)));
+        reorder(roots);
+        let index = 0;
+        for (let i = 0; i < ordered.length; i++) if (!parentById.has(String(ordered[i].id))) ordered[i] = roots[index++];
     }
 
     const result = [];
@@ -1888,7 +1966,7 @@ export class ObjectsMenu {
         try {
             const entity = await this.grid.modules.get('core.ui')?.api?.spawnEntityFromData?.(
                 item.type,
-                { position: this._librarySpawnPosition() },
+                { ...(item.type === 'core:group' ? emptyObjectHelperData() : {}), position: this._librarySpawnPosition() },
                 `add ${item.label.toLowerCase()}`
             );
             if (entity) this._notify(`Added ${item.label}`);
@@ -2067,6 +2145,7 @@ export class ObjectsMenu {
             'includeFiles',
             'includePlayers',
             'includeOtherEntities',
+            'includeBones',
             'issuesOnly',
             'showTags',
             'showMediaActivity',
@@ -2174,6 +2253,13 @@ export class ObjectsMenu {
                 action: toggle('includeOtherEntities')
             },
             {
+                label: 'Bone objects',
+                icon: checked(this.preferences.includeBones),
+                role: 'menuitemcheckbox',
+                checked: this.preferences.includeBones,
+                action: toggle('includeBones')
+            },
+            {
                 label: `Problem Items (${issueCount})`,
                 icon: checked(this.preferences.issuesOnly),
                 role: 'menuitemcheckbox',
@@ -2265,6 +2351,7 @@ export class ObjectsMenu {
                         includeFiles: DEFAULT_OBJECTS_MENU_VIEW.includeFiles,
                         includePlayers: DEFAULT_OBJECTS_MENU_VIEW.includePlayers,
                         includeOtherEntities: DEFAULT_OBJECTS_MENU_VIEW.includeOtherEntities,
+                        includeBones: DEFAULT_OBJECTS_MENU_VIEW.includeBones,
                         issuesOnly: DEFAULT_OBJECTS_MENU_VIEW.issuesOnly,
                         showTags: DEFAULT_OBJECTS_MENU_VIEW.showTags,
                         showMediaActivity: DEFAULT_OBJECTS_MENU_VIEW.showMediaActivity,
@@ -2313,7 +2400,7 @@ export class ObjectsMenu {
         const current = all.filter((entity) => {
             // Avatars are transient rather than layer-tracked. Presence owns
             // their visibility and only reveals colocated remote users.
-            if (entity.type === 'core:avatar') return entity.mesh?.visible !== false;
+            if (entity.type === 'core:avatar') return isActiveAvatar(entity) || entity.mesh?.visible !== false;
 
             // Expanded-folder children are transient views of a tracked
             // directory. They may still be useful in the hierarchy while
@@ -2371,13 +2458,6 @@ export class ObjectsMenu {
         };
     }
 
-    _categoryEnabled(category) {
-        if (category === 'file') return this.preferences.includeFiles;
-        if (category === 'player') return this.preferences.includePlayers;
-        if (category === 'other') return this.preferences.includeOtherEntities;
-        return this.preferences.includeObjects;
-    }
-
     _renderRoot(root) {
         if (!root) return;
         root._objectsMenuState ||= {};
@@ -2415,14 +2495,10 @@ export class ObjectsMenu {
         root._objectsMenuState.issueSignature =
             this._issueSignature(current, currentById, issuesById);
         const filtered = sortObjectMenuEntities(
-            current.filter((entity) =>
-                (root._objectsMenuState.activeTab === 'annotations'
-                    ? entity.type === 'core:stroke'
-                    : this._categoryEnabled(getEntityCategory(entity)))
-                && (!this.preferences.issuesOnly
-                    || issuesById.get(String(entity.id))?.length > 0)
-                && matchesEntityQuery(entity, query)
-            ),
+            filterObjectMenuHierarchy(current, this.preferences, {
+                query, annotations: root._objectsMenuState.activeTab === 'annotations',
+                hasIssues: entity => issuesById.get(String(entity.id))?.length > 0
+            }),
             { ...this.preferences, manualOrder: this.manualOrder }
         );
         root._objectsMenuState.listedEntityIds = new Set(
@@ -2442,7 +2518,8 @@ export class ObjectsMenu {
         const directionLabel = this.preferences.sortBy === 'manual'
             ? ''
             : ` ${this.preferences.sortDirection === 'asc' ? 'ascending' : 'descending'}`;
-        const issueLabel = this.preferences.issuesOnly ? ' · problem items' : '';
+        const issueLabel = (this.preferences.issuesOnly ? ' · problem items' : '')
+            + (!this.preferences.includeBones ? ' · bones hidden from list' : '');
         scope.textContent =
             `${root._objectsMenuState.activeTab === 'annotations' ? 'annotations' : visibleKinds.join(' + ') || 'nothing'} · ${sortLabel}${directionLabel}${issueLabel}`;
         scope.title = scope.textContent;
@@ -2474,7 +2551,9 @@ export class ObjectsMenu {
             return;
         }
 
-        const hierarchy = arrangeObjectMenuHierarchy(filtered);
+        const hierarchy = arrangeObjectMenuHierarchy(filtered, {
+            boneOrder: this.preferences.sortBy === 'manual', manualOrder: this.manualOrder
+        });
         const parentIds = new Set(
             hierarchy.map(({ parentId }) => parentId).filter(Boolean)
         );
@@ -2826,7 +2905,7 @@ export class ObjectsMenu {
                 this._handleRowSelection(entity, row, root, event);
             });
         }
-        if (!entity.data?.listOnly && entity.type !== 'core:avatar') {
+        if (!entity.data?.listOnly) {
             row.addEventListener('dblclick', (event) => {
                 if (event.target?.closest?.('button')) return;
                 event.preventDefault();
@@ -3110,6 +3189,7 @@ export class ObjectsMenu {
     }
 
     _canHostHierarchyChildren(entity) {
+        if (isActiveAvatar(entity)) return true;
         return !!entity?.id
             && entity.type !== 'core:avatar'
             && entity.data?.listOnly !== true
@@ -3548,7 +3628,7 @@ export class ObjectsMenu {
         const derived = attachmentPropertiesForLocalMatrix(
             parent.id,
             local,
-            attachment.properties
+            { ...attachment.properties, parentBone: '', boneModelObjectId: '', boneMode: 'follow', ikPoleObjectId: '' }
         );
         if (derived.error) throw new Error(derived.error);
         attachment.enabled = true;

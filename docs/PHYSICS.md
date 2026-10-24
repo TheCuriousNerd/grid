@@ -3,9 +3,12 @@
 ## Status and scope
 
 `core.physics` is Grid's implemented, bounded CPU foundation for spatial
-queries, authoritative dynamic rigid-body simulation, local simple constraints,
-and capsule character movement. It is intentionally smaller than a production
-game-physics engine.
+queries, authoritative dynamic rigid-body simulation, joints, and capsule
+character movement. The solver is a substepped XPBD rigid-body solver
+(Müller et al., "Detailed Rigid Body Simulation with Extended Position Based
+Dynamics", 2020) with shape-accurate contact manifolds. It is intentionally
+smaller than a production game-physics engine, and its behavior is measured
+by the Physics Lab scenario suite described below.
 The service establishes shared shape, filter, ownership, lifecycle, fixed-clock,
 and persistence contracts so components do not each invent collision behavior.
 
@@ -26,13 +29,16 @@ fixed task before the unload, then reinstalls them against the replacement
 registry/scheduler after it loads. The changing physics registry token lets
 live component runtimes recreate their transient resources without duplicates.
 
-The implementation has three reusable layers:
+The implementation has five reusable layers:
 
 1. `SpatialQueryService` owns transient collision proxies and query filters.
-2. `PhysicsWorld` owns fixed-step bodies, colliders, simple joints, sleep state,
-   and bounded collision/trigger queues. Its colliders are also query proxies.
-3. `CapsuleCharacterController` moves a kinematic capsule through the same query
+2. `PhysicsContacts` generates contact manifolds between world shapes.
+3. `PhysicsWorld` owns fixed-step bodies, colliders, joints, sleep islands, and
+   bounded collision/trigger queues. Its colliders are also query proxies.
+4. `CapsuleCharacterController` moves a kinematic capsule through the same query
    service used by other callers.
+5. `PhysicsScenarios` / `PhysicsLab` define the measured edge-case scenarios
+   and turn them into headless checks or in-world objects.
 
 Public `core.physics.api` wrappers require a stable caller-owned token for every
 mutable registration and for owner-private state, event, and configuration
@@ -53,7 +59,7 @@ The principal public methods are:
   `overlapSphere`, `overlapCapsule`, and `overlapBox`
 - bodies/joints: `createBody`, `updateBody`, `removeBody`,
   `unregisterBodyOwner`, `getBodyState`, `setBodyTransform`,
-  `setKinematicTarget`, `applyForce`, `applyImpulse`, `wakeBody`, `createJoint`,
+  `setKinematicTarget`, `setBodyEditing`, `applyForce`, `applyImpulse`, `wakeBody`, `createJoint`,
   and `removeJoint`
 - controllers: `createController`, `updateController`, `removeController`,
   `unregisterControllerOwner`, `moveController`, `teleportController`,
@@ -131,53 +137,125 @@ continuous collision detection.
 ## Fixed-step physics world
 
 Bodies have stable IDs and are `static`, `kinematic`, or `dynamic`. Authored
-configuration includes colliders, mass, friction, restitution, gravity or
-gravity scale, linear/angular damping, translation/rotation locks, enabled
-state, and sleep thresholds. Runtime state includes transforms, velocities,
-forces, kinematic targets, sleep timers, contacts, and event queues.
+configuration includes colliders, mass, friction, restitution, rolling
+resistance, gravity or gravity scale, linear/angular damping,
+translation/rotation locks, enabled state, and sleep thresholds. Runtime state
+includes transforms, velocities, forces, kinematic targets, sleep timers, island
+membership, and event queues.
 
-The fixed step:
+Mass properties come from the enabled, non-trigger colliders: box, sphere,
+capsule, and convex (bounding-box approximation) volumes split the body's mass,
+and each collider contributes its rotated inertia plus the parallel-axis term.
+Off-diagonal products are omitted and the body origin is treated as the centre
+of mass. Rotation locks zero the matching rows and columns of the world inverse
+inertia; translation locks remove the matching linear inverse mass.
 
-1. sorts bodies by stable ID and integrates enabled bodies;
-2. solves the bounded joint list for a bounded iteration count;
-3. updates query proxies;
-4. detects overlaps, resolves simple dynamic contacts, and reconciles collision
-   and trigger start/end pairs;
-5. synchronizes final proxies and evaluates sleeping.
+Each fixed step (default 1/60 s):
 
-The module creates a nonserialized, module-owned static ground box at `y = 0`
-covering 10 km by 10 km. It preserves Grid's baseline floor behavior without
-making that solver body part of authored space configuration.
+1. snapshots poses, resolves kinematic targets into a per-substep path, and
+   snaps newly created joints into a valid pose without adding velocity
+   (translation only for point constraints);
+2. runs a sort-and-sweep broad phase over every enabled proxy's AABB, grown by
+   a 2 cm speculative margin plus each side's travel this step, and wakes
+   sleeping islands that a moving body is about to reach;
+3. generates contact manifolds once per step, sharing derived polyhedra across
+   candidate pairs for that pass. Pairs within the margin become speculative
+   contacts, so 60 m/s pellets do not pass through 10 cm walls;
+4. runs `substeps` substeps (default 8) for moving bodies and active joints;
+   resting islands skip solver work while retaining collision bookkeeping.
+   Each integrates bodies (exact rotation
+   exponential map, gyroscopic term), solves joints and contact normals/static
+   friction for `constraintIterations` passes (default 3), derives velocities
+   from positions, then runs `velocityIterations` passes (default 2) of
+   restitution, cone-clamped dynamic friction, rolling resistance, joint
+   damping, and motors;
+5. synchronizes proxies, reconciles collision/trigger start/end pairs, and
+   updates sleep islands.
 
-Disabling `core.physics` leaves owner-scoped registrations intact but gates its
-fixed task completely. Enabling it resumes the same live world on the next
-fixed step; unload remains the operation that destroys bodies and proxies.
+Contacts carry a per-point normal, body-local anchors, and a signed separation.
+Round shapes (spheres, capsules) keep the contact on the support point facing
+the normal, so a rolling body's contact stays at its bottom. Contacts are solved
+bottom-up along gravity; the final position pass uses shock propagation (the
+lower body of a supporting dynamic pair is held) so tall stacks neither sink nor
+creep. Only a lower body grounded through a chain of supporting contacts is
+held: holding a plank that hangs from joints lifts its load with no reaction and
+keeps a loaded rope bridge swinging. Steps running below full substeps (adaptive
+quality) still hold hanging supports so a heavy load cannot sink through them.
+Static friction measures slip at the material point under a round shape's
+contact, carried back with the body's turn, so rolling is not mistaken for
+slip. Restitution uses the larger coefficient of the pair and only applies
+above an approach speed of `max(0.2 m/s, 2|g|h)`; friction and rolling
+resistance use the geometric mean of the pair. Rolling resistance is a lever arm
+in meters (default 0.002): the resisting torque is arm × normal force.
 
-The solver uses one approximate contact and impulse/friction response rather
-than a full contact manifold. It does not provide continuous collision
-detection, speculative contacts, island solving, soft bodies, fluids, or a
-production stacking solver. Collision and trigger queues have fixed capacity;
-overflow is counted in diagnostics rather than growing memory.
+Supported joints are fixed, distance, ball, hinge, and prismatic. Hinge, fixed,
+and prismatic joints constrain orientation as well as position. Joint options:
 
-Supported joints are bounded fixed, distance, ball, hinge, and prismatic
-constraints between existing stable body IDs. They establish identity,
-lifecycle, serialization, and budget behavior, but currently omit motors,
-limits, break forces, projection settings, and production-grade constraint
-stability. Joint anchors are unscaled body-local distances expressed in world
-meters; they rotate with their body but do not inherit an entity's visual scale.
+- `stiffness` 1 is rigid; lower values are springs with
+  k = 1000 · s / (1 − s) N/m (or N·m/rad), and `damping` adds velocity damping
+  along the joint. Compliant constraints accumulate λ per substep, so their
+  stiffness does not change with iteration counts.
+- `limits` `{ lower, upper }`: hinge angle in degrees, ball swing cone (`upper`)
+  in degrees, prismatic travel and distance range (rope) in meters.
+- `motor` `{ speed, maxForce }`: hinge degrees per second, prismatic meters per
+  second, with the drive applied strictly about/along the joint axis.
+- `collideConnected` (default false) controls contacts between the two bodies.
+- A missing `restLength` keeps the anchors' distance at creation; partial axis
+  objects such as `{ y: 1 }` mean exactly that axis.
+
+World rotation locks take precedence over hinge limits and motors. An endpoint
+whose locks prevent rotation about the hinge axis stays still; the other
+endpoint receives the correction or drive if it can rotate about that axis.
+
+Rigid point joints solve their three position coordinates on fixed world axes,
+so tiny residual errors cannot choose a different correction axis each pass
+and build up link spin in a resting chain.
+
+Joint anchors are unscaled body-local distances expressed in world meters; they
+rotate with their body but do not inherit an entity's visual scale.
+
+Sleeping is island based: dynamic bodies linked by touching contacts or joints
+sleep together once every member has been below its threshold for its delay,
+and wake together. Explicit forces, impulses, and transforms wake the whole
+sleeping island. Moving kinematic joint endpoints also wake attached islands,
+even when their colliders are far apart. Bodies driven by a motor stay awake.
+Moving bodies wake sleeping islands before contacts are built, so sleepers
+participate in the first impact step rather than absorbing it as a static wall.
+
+Unchanged proxy transforms retain their world geometry. Contacts initialize
+stationary endpoints once per detection pass; dynamic and kinematic endpoints
+continue to follow every solver update. The contact cache never spans a step,
+so moving a static support is visible on the next detection pass.
+
+Two options are meant for live worlds and are enabled by `core.physics`, not by
+default: `adaptiveQuality` keeps a moving average of step cost and sheds
+substeps (never below four) when it exceeds `stepBudgetMs` (default 6 ms, the task's declared budget),
+restoring them after a calm stretch, and stops catch-up within a frame once the
+budget is spent (counted as dropped time). `creationHoldSteps` holds dynamic
+bodies created during a burst of body/joint creation (for example a space
+restore spawning objects across frames) until creation has been quiet for that
+many steps, capped at one second, so a contraption starts with its joints.
+
+The module creates a nonserialized, module-owned static ground body matching the
+configured grid floor. Disabling `core.physics` leaves owner-scoped
+registrations intact but gates its fixed task completely. Enabling it resumes
+the same live world on the next fixed step; unload remains the operation that
+destroys bodies and proxies.
 
 Collision and trigger events are copied into bounded queues for each involved
 public resource owner. System and component-generation tokens do not receive
 undrainable queues. Draining one owner's queue neither exposes nor consumes
 another owner's events, and event payloads are independent plain snapshots.
-New pair delivery applies the public active-layer and `entity:view` boundary to
-every participant, even though the private solver may continue reconciling a
-hidden pair. A previously delivered pair may receive an identifier-only `end`
-after a participant disappears or becomes hidden, closing the known lifecycle
-without exposing a new contact pose. Resource teardown purges the departing
-resource's queued events and emits `end` only to surviving owners; replacing an
-owner generation under stable proxy IDs reconciles an `end` followed by a
-`start`.
+A collision pair is active while its closest points are within 5 mm or its
+contact engaged during the step; event normals point from B toward A (they push
+A out of B). New pair delivery applies the public active-layer and
+`entity:view` boundary to every participant, even though the private solver may
+continue reconciling a hidden pair. A previously delivered pair may receive an
+identifier-only `end` after a participant disappears or becomes hidden, closing
+the known lifecycle without exposing a new contact pose. Resource teardown
+purges the departing resource's queued events and emits `end` only to surviving
+owners; replacing an owner generation under stable proxy IDs reconciles an `end`
+followed by a `start`.
 
 ## Capsule character controller
 
@@ -208,7 +286,14 @@ state:
 - `character-controller` creates a kinematic capsule controller with authored
   size, slope, step, snap, and filtering values.
 - `physics-joint` connects two stable rigid-body targets with one supported
-  constraint configuration.
+  constraint configuration, including stiffness/damping, `limitEnabled` with
+  `lowerLimit`/`upperLimit`, `motorEnabled` with `motorSpeed`/`motorMaxForce`,
+  and `collideConnected`. A zero `restLength` keeps the distance at creation.
+
+The rigid-body component's **Reset to Start Pose** action (`reset`) returns a
+dynamic body to its persisted authored transform at rest. It is an
+owner-authored replicated command like Apply Impulse and Wake, and it is what
+Physics Lab reset buttons invoke.
 
 An object may have multiple Physics Collider components but only one Rigid Body
 and one Character Controller. A rigid body consumes its object's collider
@@ -260,7 +345,13 @@ window.
 Shared motion is transient rather than a stream of persistent transform
 patches. The runtime keeps the authored transform as the persistence view, so a
 physics frame cannot rewrite a save; a deliberate external transform edit
-re-bases the body and resets velocity at that commit boundary.
+re-bases the body and resets velocity at that commit boundary. Fixed physics
+consumes those edits before writing its simulated pose. While a user carries
+or transforms an object, its dynamic body stays pinned to that edit, including
+against attached joint loads; release or cancel restores normal simulation
+from rest. The hold is transient and does not change the authored body type.
+The owner-scoped `setBodyEditing(ownerToken, bodyId, editing)` API provides the
+same live hold for raw dynamic bodies.
 
 Static and kinematic bodies, joints, and character controllers remain local
 simulation. Collision and trigger events are not an authoritative replicated
@@ -270,24 +361,105 @@ multiplayer contract.
 
 ## Profiling and budgets
 
-The physics fixed task is visible in the Component Profiler and consumes the
-scheduler's fixed-phase CPU/declarative budget. The query service and world also
-cap proxies, results, sweep work, bodies, colliders per body, joints, solver
-iterations, catch-up, controllers, and queued events. Diagnostics expose counts,
-fixed ticks, interpolation alpha, dropped time, and queue overflow.
+The physics fixed task is visible in the Component Profiler. It is registered
+with the scheduler's required-CPU capability, like structural transforms: the
+scheduler never defers, strikes, or disables it for CPU, because disabling the
+world simulation freezes every body in the space mid-motion. The world bounds
+its own cost instead (adaptive substeps and catch-up, see above). The query
+service and world also cap proxies, results, sweep work, bodies, colliders per
+body, contacts, joints, iterations, catch-up, controllers, and queued events.
+`getStats().world` reports contacts, the effective and configured substep
+counts, the last and average fixed-step cost, dropped time, and queue overflow.
 
 These limits contain work; they are not proof of a real-time deadline on every
 machine. GPU accounting is not relevant to the current CPU solver.
+
+## Physics Lab
+
+`PhysicsScenarios.js` defines 21 edge-case scenarios (joints, contacts,
+stacking) as plain data plus measured checks: a 12-link chain with a 7.5:1 tip
+weight, a large-amplitude pendulum period, Newton's cradle, a hinged door with
+limits, a motorized windmill with compound colliders, a limited prismatic
+slider, a rope bridge catching a boulder, damped springs, a 250:1 mass-ratio
+chain, an 8-box stack, a pyramid, a friction ramp, rolling ball and convex
+wheel, restitution ladder, bullet-through-wall and falling plate, dominoes, a
+corner drop, a mixed-shape pile, a kinematic carry, sleep-island wake-up, and
+120:1 heavy-on-light stacking.
+
+- `npm run physics:lab [id ...]` prints the headless scorecard; every scenario
+  is also a test in `npm run test:physics`.
+- In Grid, `physics lab` lists scenarios, `physics lab run [id|all]` measures
+  them against the live solver build, and
+  `physics lab spawn <id|all> [x z]` places them as ordinary objects (Rigid
+  Body, Physics Collider, Physics Joint components, a backdrop label, a blue
+  Reset pad and, where the scenario has an event, an orange Go pad) through the
+  permission-aware, single-undo graph spawn path. Placement uses exact scale:
+  Flatland's placement enlargement would not scale joint anchors.
+  `physics lab clear [id|all]` removes placed lab objects on the active layer as
+  one undo step, for example before spawning an updated lab.
+
+Joints that couple the same two bodies (for example a plank's two edge hinges)
+are iterated locally three times per pass: with a single sequential pass the
+loaded rope bridge never comes to rest. The bridge itself is laterally unstable
+(a deck hanging from two ropes banks as it swings, so a boulder dropped 1 cm off
+center rolls off a bare deck); its planks carry side boards as a real plank
+bridge would, and its checks require the loaded bridge to settle and sleep.
+
+Known limits the lab documents: position-based integration dissipates about
+1.8 %/s of a 90° pendulum's energy at 8 substeps (halving with each doubling);
+contacts that engage in the same substep share momentum, so a Newton's cradle
+needs clearance larger than one substep of travel; fewer than four substeps let
+long chains gain energy.
+
+## Performance benchmark
+
+`node scripts/physics-benchmark.mjs` measures solver CPU milliseconds per fixed
+step. It runs deterministic workloads with adaptive quality and creation holds
+disabled, fixing the solver at 60 Hz, eight substeps, three position iterations,
+and two velocity iterations. Each workload is rebuilt three times; each run
+discards 60 warmup steps and measures the next 120. The report includes mean,
+median, and nearest-rank p95 across measured steps, with per-run timings and
+start/end body, sleeping-body, joint, and contact counts in `--json` output.
+
+The workloads cover:
+
+- `lab-all`: all 21 Physics Lab scenarios in one world, with separate IDs and
+  spaced positions, their impulses and kinematic motion, and one shared floor;
+- `sleeping-static`: 255 sleeping boxes on 256 static supports, plus the floor,
+  at the world's 512-body limit;
+- `independent-contacts`: 64 awake boxes/spheres touching the floor in separate
+  islands, exercising contacts without joints or inter-body collisions;
+- `body-limit`: the same independent-contact workload with 511 awake bodies
+  plus the floor, exposing scaling at the declared body limit.
+
+For example:
+
+```bash
+node scripts/physics-benchmark.mjs --json > /tmp/physics-before.json
+node scripts/physics-benchmark.mjs lab-all independent-contacts --runs 5
+node scripts/physics-benchmark.mjs body-limit --warmup 60 --steps 240 --runs 3
+```
+
+Compare the same arguments on the same idle host and Node version. Timings
+exclude setup, event/kinematic controls, validation, component traversal, and
+rendering, so they cannot be interpreted as renderer FPS. No wall-clock timing
+threshold fails the command: host load, JIT compilation, and garbage collection
+affect measurements. Non-finite state (including recovered bodies), contact
+overflow, dropped simulation time, unexpected wake-up in the sleeping workload,
+or changed solver quality do fail it. Run the Physics Lab scorecard and focused
+tests separately to check physical correctness; the benchmark measures only a
+short, fixed simulation window and does not evaluate scenario expectations.
 
 ## Deliberate omissions
 
 The current foundation has no:
 
-- BVH or other accelerated broad-phase structure
-- continuous collision detection or full contact manifolds
-- compound mass/inertia calculation or advanced rotational collision response
+- BVH or other spatial broad-phase structure beyond sort-and-sweep
+- true continuous collision detection (speculative contacts only cover one
+  step of travel)
+- off-diagonal inertia products or centre-of-mass offsets from compound colliders
 - heightfields, soft bodies, cloth, fluids, vehicles, or ragdolls
-- production joint motors/limits/breakage
+- joint breakage, twist limits, or position-target drives
 - native, WASM, worker, or alternate browser/Electron backend
 - cross-device bitwise determinism guarantee
 - network-authoritative physics, prediction, rollback, or state replication
@@ -297,9 +469,11 @@ configuration-only persistence, scheduler, and permission boundaries.
 
 ## Verification
 
-Run the focused physics/query tests through `npm run test:physics`, the
+Run the focused physics/query/contact/scenario tests through
+`npm run test:physics` (`npm run physics:lab` for the readable scorecard), the
 component integration suite through `npm run test:components`, then
-`npm run build`. Changes to module lifecycle also require reloading
+`npm run build`. Solver changes must keep every Physics Lab scenario passing;
+tighten a check rather than loosen it when behavior improves. Changes to module lifecycle also require reloading
 `core.physics` twice and reloading `core.components`, `core.scene`,
 `core.entities`, and `core.ui`; verify disable/enable and real unload remove all
 tasks, bodies, controllers, joints, proxies, and events. Browser/Electron checks

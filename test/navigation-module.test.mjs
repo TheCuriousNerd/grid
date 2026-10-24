@@ -2,6 +2,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import * as THREE from 'three';
 
+import { ComponentRegistry } from '../src/modules/core/components/ComponentRegistry.js';
+import { ComponentRuntimeManager } from '../src/modules/core/components/ComponentRuntimeManager.js';
 import { createCoreNavigationModule } from '../src/modules/core/navigation/index.js';
 
 const FLOOR_SOURCE = Object.freeze({
@@ -88,7 +90,7 @@ async function createHarness() {
     modules.set('core.navigation', navigation);
     await navigation.onLoad(grid, ctx);
     return {
-        navigation, modules, entities, activeIds, scene,
+        navigation, modules, entities, activeIds, scene, grid,
         get components() { return components; },
         replaceComponents() {
             components = createComponentsStub();
@@ -277,4 +279,94 @@ test('authority snapshots require the active provider, current epoch, and increa
     assert.equal(disposeA(), true);
     assert.equal(disposeB(), true);
     harness.dispose();
+});
+
+
+test('obstacles that start before mesh construction retain their scheduled retry', async () => {
+    const harness = await createHarness();
+    const registry = new ComponentRegistry();
+    registry.register(harness.components.definitions.get('navigation-obstacle').definition);
+    const manager = new ComponentRuntimeManager(
+        harness.grid, registry, { get: () => null }, { api: {} });
+    const authored = registry.create('navigation-obstacle', {
+        navigationMesh: { componentId: 'late-mesh' },
+        sizeX: 1, sizeY: 2, sizeZ: 1
+    }, { id: 'early-obstacle', targetKind: 'object' });
+    const unchanged = structuredClone(authored);
+    const object = {
+        id: 'early-wall', data: { components: [authored] },
+        position: new THREE.Vector3(0, 0.5, 0),
+        rotation: new THREE.Euler(), scale: new THREE.Vector3(1, 1, 1)
+    };
+    harness.entities.set(object.id, object);
+    harness.activeIds.add(object.id);
+    const meshOwner = Symbol('mesh-owner');
+    const buildMesh = () => harness.navigation.api.buildMesh(meshOwner, 'navmesh:late-mesh', {
+        sources: structuredClone([FLOOR_SOURCE]),
+        profile: { cellSize: 0.5, cellHeight: 0.2, agentRadius: 0.25,
+            agentHeight: 1.7, maxSlope: 45, stepHeight: 0.4 }
+    });
+    try {
+        manager.attachObject(object);
+        const record = manager.getRecord(authored.id);
+        await record.taskChain;
+        assert.ok(record.runtime, 'a missing startup mesh must not destroy the obstacle runtime');
+        assert.notEqual(record.status.state, 'error');
+        assert.equal(manager.scheduler.getTaskStatus(authored.id)?.length, 1,
+            'the scheduled retry exists before any mesh is installed');
+        manager.scheduler.runFrame(0.1);
+        assert.deepEqual(record.status, { state: 'loading', message: 'Waiting for Navigation Mesh' });
+        assert.equal(harness.navigation.navigation.obstacles.size, 0);
+
+        await buildMesh();
+        manager.scheduler.runFrame(0.1);
+        assert.equal(record.status.state, 'ready');
+        assert.equal(harness.navigation.navigation.obstacles.size, 1);
+        assert.ok(harness.navigation.navigation.obstacles.has('navobstacle:early-obstacle'));
+        assert.deepEqual(authored, unchanged, 'waiting and retrying never edits authored component data');
+        assert.throws(() => harness.navigation.api.upsertObstacle(Symbol('foreign-owner'), {
+            id: 'navobstacle:early-obstacle', meshId: 'navmesh:late-mesh',
+            shape: 'sphere', position: { x: 0, y: 0, z: 0 }, radius: 1
+        }), /belongs to another owner/);
+
+        harness.navigation.api.removeMesh(meshOwner, 'navmesh:late-mesh');
+        manager.scheduler.runFrame(0.1);
+        assert.equal(record.status.state, 'loading');
+        assert.ok(record.runtime, 'temporary mesh loss also retains the retry');
+        await buildMesh();
+        manager.scheduler.runFrame(0.1);
+        assert.equal(record.status.state, 'ready');
+        assert.equal(harness.navigation.navigation.obstacles.size, 1);
+    } finally {
+        manager.destroy();
+        harness.dispose();
+    }
+});
+
+test('obstacle mesh waiting does not hide permanent authority or budget failures', async () => {
+    const harness = await createHarness();
+    const meshOwner = Symbol('mesh-owner');
+    await harness.navigation.api.buildMesh(meshOwner, 'navmesh:ready', {
+        sources: structuredClone([FLOOR_SOURCE]),
+        profile: { cellSize: 0.5, cellHeight: 0.2, agentRadius: 0.25,
+            agentHeight: 1.7, maxSlope: 45, stepHeight: 0.4 }
+    });
+    const component = { id: 'denied-obstacle', properties: { navigationMesh: { componentId: 'ready' } } };
+    const runtime = harness.components.definitions.get('navigation-obstacle').definition.createRuntime({
+        grid: harness.grid,
+        object: { id: 'wall', position: new THREE.Vector3(), scale: new THREE.Vector3(1, 1, 1) },
+        getComponent: () => component,
+        setStatus() {}
+    });
+    try {
+        harness.navigation.navigation.authority = (operation) => operation !== 'obstacle';
+        assert.throws(() => runtime.start(), (error) => error.code === 'NAVIGATION_AUTHORITY_REJECTED');
+        harness.navigation.navigation.authority = null;
+        harness.navigation.navigation.limits.maxObstacles = 0;
+        assert.throws(() => runtime.start(), /obstacle budget exhausted/);
+        assert.equal(harness.navigation.navigation.obstacles.size, 0);
+    } finally {
+        runtime.destroy();
+        harness.dispose();
+    }
 });

@@ -6,6 +6,7 @@ import {
     ModelNodeComponentRuntime,
     createModelNodeComponentDefinition
 } from '../src/modules/core/components/builtins/ModelNodeComponent.js';
+import { listModelAttachmentTargets, modelAttachmentSourceToken } from '../src/modules/core/assets/ModelAttachmentTargets.js';
 import { modelNodePath } from '../src/modules/core/assets/ModelGraph.js';
 import { cloneModelAssetNode } from '../src/modules/core/assets/ModelAssetLoader.js';
 
@@ -289,4 +290,17 @@ test('a source file larger than the preview budget is refused before parsing', a
     await assert.rejects(() => runtime.start(), /model preview limit/);
     assert.equal(harness.acquireCalls.length, 0);
     await runtime.destroy();
+});
+
+
+test('an unpacked node exposes its own bone targets and removes them on teardown', async () => {
+    const model = sourceModel(), bone = new THREE.Bone(); bone.name = 'Accessory';
+    model.getObjectByName('Shade').add(bone);
+    const harness = makeHarness({ model });
+    const runtime = new ModelNodeComponentRuntime(harness.context); await runtime.start();
+    assert.deepEqual(listModelAttachmentTargets(harness.object).map(target => target.label), ['Accessory']);
+    assert.equal(modelAttachmentSourceToken(harness.object).model, harness.leases[0].model);
+    await runtime.destroy();
+    assert.deepEqual(listModelAttachmentTargets(harness.object), []);
+    assert.equal(harness.leases[0].released, 1);
 });

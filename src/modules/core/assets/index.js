@@ -1,3 +1,8 @@
+import { isActiveAvatar } from '../presence/AvatarEditing.js';
+import { createModelBoneAnchors, removeModelBoneAnchors } from './ModelBoneAnchors.js';
+import { listModelAttachmentTargets } from './ModelAttachmentTargets.js';
+import { ModelBonePoseManager } from './ModelBonePose.js';
+import { REQUIRED_COMPONENT_CPU } from '../components/ComponentScheduler.js';
 import { AssetManager } from './AssetManager.js';
 import { configureModelLoaders } from './ModelAssetLoader.js';
 import { planUnpackForObject, unpackModelObject } from './ModelUnpack.js';
@@ -8,6 +13,20 @@ export default {
         console.log('core.assets loading...');
 
         this.manager = new AssetManager(grid);
+        this.bonePoses = new ModelBonePoseManager(grid);
+        this._poseSchedule = null;
+        const poseScheduleOwner = { dispose: null };
+        this._syncPoseSchedule = () => {
+            this._poseSchedule?.();
+            this._poseSchedule = grid.modules.get('core.components')?.api?.registerScheduledTask?.({
+                id: 'core.assets:rig-pose', instanceId: 'core.assets:rig-pose', type: 'core.assets',
+                owner: grid.moduleId, phase: 'rig-pose', continuous: true,
+                [REQUIRED_COMPONENT_CPU]: true,
+                run: frame => this.bonePoses?.applyFrame(frame)
+            }) || null;
+            poseScheduleOwner.dispose = this._poseSchedule;
+        };
+        ctx?.use?.(() => poseScheduleOwner.dispose?.());
 
         // KTX2/Basis transcoding targets the formats the live renderer's GPU
         // supports. Configure now if the scene is already up, after startup in
@@ -19,6 +38,7 @@ export default {
         this._configureModelLoaders();
         grid.modules.on('module:loaded', ({ id }) => {
             if (id === 'core.scene') this._configureModelLoaders?.();
+            if (id === 'core.components') this._syncPoseSchedule?.();
         });
 
         this._registerConsoleCommands(grid, ctx);
@@ -31,10 +51,23 @@ export default {
         this.api.describeModelAsset = this.api.describeModelAsset.bind(this);
         this.api.planModelUnpack = this.api.planModelUnpack.bind(this);
         this.api.unpackModelObject = this.api.unpackModelObject.bind(this);
+        this.api.createModelBoneAnchors = this.api.createModelBoneAnchors.bind(this);
+        this.api.removeModelBoneAnchors = this.api.removeModelBoneAnchors.bind(this);
+        this.api.listModelBones = this.api.listModelBones.bind(this);
+        this.api.getBonePoseGeneration = this.api.getBonePoseGeneration.bind(this);
+        this.api.registerBonePoseControl = this.api.registerBonePoseControl.bind(this);
     },
 
     onReady() {
         this._configureModelLoaders?.();
+        this._syncPoseSchedule?.();
+    },
+
+    onDisable() { if (this.bonePoses) { this.bonePoses.enabled = false; this.bonePoses.beginFrame(); } },
+    onEnable() { if (this.bonePoses) this.bonePoses.enabled = true; },
+
+    onUpdate() {
+        this.bonePoses?.beginFrame();
     },
 
     _registerConsoleCommands(grid, ctx) {
@@ -83,6 +116,27 @@ export default {
             return { objectId: positional[0] || null, preview, maxDepth };
         };
 
+        const disposeBones = consoleApi.registerCommand('bones', async (args) => {
+            const [action = 'list', explicitId, ...extra] = args;
+            if (!['list', 'create', 'rig'].includes(action) || extra.length) {
+                say('Usage: bones [list|create|rig] [objectId]', '#67d8ef', 'info');
+                return;
+            }
+            const objectId = explicitId || selectedObjectId();
+            if (!objectId) { say('Select a model object or pass its ID', '#fbbf24', 'warn'); return; }
+            try {
+                if (action === 'create' || action === 'rig') {
+                    const result = await createModelBoneAnchors(grid, objectId, { signal: ctx?.signal, pose: action === 'rig' });
+                    say(`Created ${result.objectCount} ${action === 'rig' ? 'joint controls' : 'bone anchors'} (${result.existingCount} already present).`, '#4ade80');
+                } else {
+                    const targets = this.api.listModelBones(objectId);
+                    say(`${targets.length} loaded bones`, '#67d8ef', 'info');
+                    for (const target of targets) say(`  ${target.label}: ${target.value}`);
+                }
+            } catch (error) { say(error?.message || String(error), '#ff7272', 'error'); }
+        }, 'bones [list|create|rig] [objectId] - list bones or add editable attachment empties', { owner: grid.moduleId });
+        if (disposeBones) ctx?.use?.(disposeBones);
+
         const dispose = consoleApi.registerCommand('unpack', async (args) => {
             const parsed = parseArguments(args);
             if (!parsed) {
@@ -122,12 +176,33 @@ export default {
     },
 
     onUnload() {
+        this._poseSchedule?.();
+        this._poseSchedule = null;
+        this._syncPoseSchedule = null;
+        this.bonePoses?.destroy();
+        this.bonePoses = null;
         this.manager?.destroy?.();
         this.manager = null;
         this._configureModelLoaders = null;
     },
 
     api: {
+        getBonePoseGeneration() { return this.bonePoses?.generation || null; },
+        registerBonePoseControl(owner, context) { return this.bonePoses?.register(owner, context) || (() => false); },
+        listModelBones(objectId) {
+            const activeIds = this.grid.modules.get('core.spaces')?.api?.getActiveEntityIds?.();
+            return activeIds?.has(objectId) || isActiveAvatar(this.grid.modules.get('core.entities')?.api?.get?.(objectId))
+                ? listModelAttachmentTargets(this.grid.modules.get('core.entities')?.api?.get?.(objectId)) : [];
+        },
+
+        async createModelBoneAnchors(objectId, options = {}) {
+            return createModelBoneAnchors(this.grid, objectId, options);
+        },
+
+        removeModelBoneAnchors(objectId, options = {}) {
+            return removeModelBoneAnchors(this.grid, objectId, options);
+        },
+
         async load(url, type) {
             return await this.manager.load(url, type);
         },

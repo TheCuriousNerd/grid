@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import * as THREE from 'three';
 
 import { CapsuleCharacterController } from '../src/modules/core/physics/CharacterController.js';
 import { PHYSICS_LIMITS, PhysicsWorld } from '../src/modules/core/physics/PhysicsWorld.js';
@@ -176,7 +177,7 @@ test('axis locks, mass, sleep, wake, and owner lifecycle are explicit', () => {
     near(world.getBodyState('locked').velocity.y, 2);
 
     world.createBody(owner, {
-        id: 'sleeper', type: 'dynamic', sleepDelay: 1 / 30,
+        id: 'sleeper', type: 'dynamic', sleepDelay: 1 / 30, position: { x: 5 },
         shape: { type: 'sphere', radius: 0.2 }
     });
     world.fixedStep();
@@ -334,4 +335,220 @@ test('controller treats tagged legacy platforms as one-way walkable surfaces', (
     assert.equal(falling.groundProxyId, 'one-way');
     assert.ok(falling.position.y >= 1.5,
         'the descending capsule lands with its bottom on the one-way top');
+});
+
+function speed(state) {
+    return Math.hypot(state.velocity.x, state.velocity.y, state.velocity.z);
+}
+
+test('joint creation snaps mismatched authoring without launching bodies', () => {
+    const world = new PhysicsWorld({ gravity: { x: 0, y: 0, z: 0 } });
+    world.createBody('owner', { id: 'anchor', type: 'static', shape: { type: 'sphere', radius: 0.1 } });
+    world.createBody('owner', {
+        id: 'bob', type: 'dynamic', position: { x: 0.4, y: -1.3 }, canSleep: false,
+        shape: { type: 'sphere', radius: 0.1 }
+    });
+    world.createJoint('owner', {
+        id: 'ball', type: 'ball', bodyA: 'anchor', bodyB: 'bob', anchorB: { y: 1 }
+    });
+    world.fixedStep();
+    const bob = world.getBodyState('bob');
+    const anchor = new THREE.Vector3(0, 1, 0).applyQuaternion(new THREE.Quaternion(
+        bob.rotation.x, bob.rotation.y, bob.rotation.z, bob.rotation.w));
+    near(Math.hypot(bob.position.x + anchor.x, bob.position.y + anchor.y, bob.position.z + anchor.z), 0, 1e-4);
+    assert.ok(speed(bob) < 1e-6, 'stabilization moves bodies without adding velocity');
+});
+
+test('held joint assemblies stabilize before their first integration step', () => {
+    const world = new PhysicsWorld({ gravity: { x: 0, y: 0, z: 0 }, creationHoldSteps: 3 });
+    world.createBody('owner', { id: 'anchor', type: 'static', shape: { type: 'sphere', radius: 0.1 } });
+    world.createBody('owner', {
+        id: 'bob', type: 'dynamic', position: { x: 0.4, y: -1.3 }, canSleep: false,
+        shape: { type: 'sphere', radius: 0.1 }
+    });
+    world.createJoint('owner', {
+        id: 'ball', type: 'ball', bodyA: 'anchor', bodyB: 'bob', anchorB: { y: 1 }
+    });
+    for (let tick = 0; tick < 3; tick++) {
+        world.fixedStep();
+        assert.equal(world.getBodyState('bob').position.x, 0.4, 'the creation hold keeps the authored pose');
+    }
+    world.fixedStep();
+    const bob = world.getBodyState('bob');
+    near(Math.hypot(bob.position.x, bob.position.y + 1, bob.position.z), 0, 1e-4);
+    assert.ok(speed(bob) < 1e-6, `release must not turn joint snapping into velocity (got ${speed(bob)})`);
+    world.fixedStep();
+    assert.ok(speed(world.getBodyState('bob')) < 1e-6, 'the stabilized assembly stays at rest');
+});
+
+test('distance joint limits constrain the range without restoring an out-of-range rest length or removing slack', () => {
+    for (const start of [1, 5]) {
+        const world = new PhysicsWorld({ gravity: { x: 0, y: 0, z: 0 } });
+        world.createBody('owner', { id: 'anchor', type: 'static', shape: { type: 'sphere', radius: 0.1 } });
+        world.createBody('owner', {
+            id: 'bob', type: 'dynamic', position: { x: start }, canSleep: false,
+            shape: { type: 'sphere', radius: 0.1 }
+        });
+        world.createJoint('owner', {
+            id: 'rope', type: 'distance', bodyA: 'anchor', bodyB: 'bob', restLength: 5,
+            limits: { lower: 0, upper: 2 }
+        });
+        for (let tick = 0; tick < 4; tick++) world.fixedStep();
+        const bob = world.getBodyState('bob');
+        near(bob.position.x, Math.min(start, 2), 1e-6, `starting distance ${start}: `);
+        assert.ok(speed(bob) < 1e-6, 'a valid resting rope adds no velocity');
+    }
+});
+
+test('hinge limits and motors drive bodies while jointed pairs skip collision by default', () => {
+    const world = new PhysicsWorld({ gravity: { x: 0, y: 0, z: 0 } });
+    world.createBody('owner', { id: 'post', type: 'static', shape: { type: 'box', halfExtents: { x: 0.1, y: 1, z: 0.1 } } });
+    world.createBody('owner', {
+        id: 'door', type: 'dynamic', mass: 5, position: { x: 0.6 }, canSleep: false,
+        shape: { type: 'box', halfExtents: { x: 0.5, y: 0.9, z: 0.03 } }
+    });
+    world.createJoint('owner', {
+        id: 'hinge', type: 'hinge', bodyA: 'post', bodyB: 'door', axis: { y: 1 },
+        anchorA: { x: 0.1 }, anchorB: { x: -0.5 },
+        limits: { lower: -5, upper: 60 }, motor: { speed: 180, maxForce: 200 }
+    });
+    let maximum = 0;
+    for (let index = 0; index < 120; index++) {
+        world.fixedStep();
+        const door = world.getBodyState('door');
+        const opening = 2 * Math.atan2(door.rotation.y, door.rotation.w) * 180 / Math.PI;
+        maximum = Math.max(maximum, opening);
+    }
+    assert.ok(maximum > 55 && maximum < 62, `motor opens the door to its 60° limit (got ${maximum})`);
+    const door = world.getBodyState('door');
+    const hingeX = door.position.x - 0.5 * Math.cos(2 * Math.atan2(door.rotation.y, door.rotation.w));
+    near(hingeX, 0.1, 0.01);
+
+    const overlapping = new PhysicsWorld({ gravity: { x: 0, y: 0, z: 0 } });
+    for (const id of ['a', 'b']) {
+        overlapping.createBody('owner', {
+            id, type: 'dynamic', position: { x: id === 'a' ? 0 : 0.3 }, canSleep: false,
+            shape: { type: 'sphere', radius: 0.25 }
+        });
+    }
+    overlapping.createJoint('owner', { id: 'tie', type: 'distance', bodyA: 'a', bodyB: 'b' });
+    overlapping.fixedStep();
+    near(overlapping.getBodyState('b').position.x - overlapping.getBodyState('a').position.x, 0.3, 1e-6);
+    overlapping.createJoint('owner', {
+        id: 'tie', type: 'distance', bodyA: 'a', bodyB: 'b', stiffness: 0.01, collideConnected: true
+    });
+    for (let index = 0; index < 10; index++) overlapping.fixedStep();
+    assert.ok(overlapping.getBodyState('b').position.x - overlapping.getBodyState('a').position.x > 0.45,
+        'collideConnected lets jointed bodies push apart');
+});
+
+test('soft joint stiffness is independent of solver iteration counts', () => {
+    const sag = (constraintIterations) => {
+        const world = new PhysicsWorld({ constraintIterations });
+        world.createBody('owner', { id: 'ceiling', type: 'static', position: { y: 3 }, shape: { type: 'box', halfExtents: { x: 1, y: 0.05, z: 1 } } });
+        world.createBody('owner', {
+            id: 'weight', type: 'dynamic', mass: 2, position: { y: 2 }, linearDamping: 2,
+            shape: { type: 'sphere', radius: 0.1 }
+        });
+        world.createJoint('owner', {
+            id: 'spring', type: 'distance', bodyA: 'ceiling', bodyB: 'weight', stiffness: 0.5, damping: 3
+        });
+        for (let index = 0; index < 360; index++) world.fixedStep();
+        return 2 - world.getBodyState('weight').position.y;
+    };
+    // k = 1000·s/(1−s) = 1000 N/m, so 2 kg sags m·g/k ≈ 19.6 mm.
+    const one = sag(1);
+    near(one, 2 * 9.81 / 1000, 1e-3);
+    near(sag(4), one, 5e-4);
+});
+
+test('contacts use shape normals, friction cones, and rolling resistance', () => {
+    const ramp = (friction, rollingFriction = undefined) => {
+        const world = new PhysicsWorld();
+        const angle = Math.PI / 6;
+        world.createBody('owner', {
+            id: 'ramp', type: 'static', rotation: { z: angle }, material: { friction: 1 },
+            shape: { type: 'box', halfExtents: { x: 3, y: 0.1, z: 1 } }
+        });
+        const lift = 0.1 + 0.2 + 0.001;
+        world.createBody('owner', {
+            id: 'block', type: 'dynamic', rotation: { z: angle }, material: { friction, rollingFriction },
+            position: { x: -Math.sin(angle) * lift, y: Math.cos(angle) * lift },
+            shape: { type: 'box', halfExtents: { x: 0.2, y: 0.2, z: 0.2 } }
+        });
+        for (let index = 0; index < 60; index++) world.fixedStep();
+        return world.getBodyState('block');
+    };
+    const holding = ramp(1);
+    assert.ok(Math.hypot(holding.position.x + Math.sin(Math.PI / 6) * 0.301,
+        holding.position.y - Math.cos(Math.PI / 6) * 0.301) < 0.02, 'μ 1 holds on a 30° slope');
+    assert.ok(ramp(0.05).position.y < -0.5, 'μ 0.05 slides down the slope');
+
+    const roll = (rollingFriction) => {
+        const world = new PhysicsWorld();
+        world.createBody('owner', {
+            id: 'floor', type: 'static', position: { y: -0.5 }, material: { friction: 1, rollingFriction },
+            shape: { type: 'box', halfExtents: { x: 50, y: 0.5, z: 50 } }
+        });
+        world.createBody('owner', {
+            id: 'ball', type: 'dynamic', position: { y: 0.25 }, velocity: { x: 2 },
+            angularVelocity: { z: -8 }, material: { friction: 1, rollingFriction }, canSleep: false,
+            shape: { type: 'sphere', radius: 0.25 }
+        });
+        for (let index = 0; index < 180; index++) world.fixedStep();
+        return world.getBodyState('ball');
+    };
+    const free = roll(0);
+    near(free.velocity.x, 2, 1e-3, 'a rolling ball keeps its speed without resistance: ');
+    near(free.angularVelocity.z * -0.25, free.velocity.x, 1e-3);
+    assert.ok(roll(0.05).velocity.x < 0.5, 'rolling resistance slows a rolling ball');
+});
+
+test('a moving body wakes a sleeping island before the impact is solved', () => {
+    const world = new PhysicsWorld();
+    world.createBody('owner', { id: 'floor', type: 'static', position: { y: -0.5 }, shape: { type: 'box', halfExtents: { x: 20, y: 0.5, z: 20 } } });
+    for (let index = 0; index < 3; index++) {
+        world.createBody('owner', {
+            id: `crate-${index}`, type: 'dynamic', position: { y: 0.25 + index * 0.501 },
+            shape: { type: 'box', halfExtents: { x: 0.25, y: 0.25, z: 0.25 } }
+        });
+    }
+    for (let index = 0; index < 120; index++) world.fixedStep();
+    assert.ok([0, 1, 2].every((index) => world.getBodyState(`crate-${index}`).sleeping));
+    world.createBody('owner', {
+        id: 'striker', type: 'dynamic', mass: 8, gravityScale: 0, position: { x: -0.6, y: 1.25 },
+        velocity: { x: 8 }, shape: { type: 'sphere', radius: 0.2 }
+    });
+    world.fixedStep();
+    world.fixedStep();
+    const top = world.getBodyState('crate-2');
+    assert.equal(top.sleeping, false);
+    assert.ok(top.velocity.x > 1, 'the struck crate moves instead of acting as a static wall');
+    assert.ok(world.getBodyState('striker').velocity.x < 8);
+});
+
+test('a creation hold lets a contraption assembled across frames start together', () => {
+    const world = new PhysicsWorld({ creationHoldSteps: 3 });
+    world.createBody('owner', { id: 'hook', type: 'static', position: { y: 3 }, shape: { type: 'sphere', radius: 0.05 } });
+    world.createBody('owner', {
+        id: 'bob', type: 'dynamic', position: { y: 2 }, canSleep: false, shape: { type: 'sphere', radius: 0.1 }
+    });
+    world.fixedStep();
+    world.fixedStep();
+    near(world.getBodyState('bob').position.y, 2, 1e-12, 'held while its joint has not arrived: ');
+    world.createJoint('owner', { id: 'string', type: 'distance', bodyA: 'hook', bodyB: 'bob' });
+    for (let index = 0; index < 30; index++) world.fixedStep();
+    near(world.getBodyState('bob').position.y, 2, 1e-3, 'released together with its joint: ');
+
+    const burst = new PhysicsWorld({ creationHoldSteps: 3 });
+    burst.createBody('owner', {
+        id: 'first', type: 'dynamic', position: { y: 5 }, canSleep: false, shape: { type: 'sphere', radius: 0.1 }
+    });
+    for (let index = 0; index < 70; index++) {
+        burst.createBody('owner', {
+            id: `late-${index}`, type: 'static', position: { x: 10 + index }, shape: { type: 'sphere', radius: 0.1 }
+        });
+        burst.fixedStep();
+    }
+    assert.ok(burst.getBodyState('first').position.y < 5, 'an endless creation burst cannot hold a body forever');
 });

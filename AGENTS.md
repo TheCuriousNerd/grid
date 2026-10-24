@@ -78,7 +78,14 @@ Electron bump (all were verified on 43):
   implemented APIs. The current scoped `grid.storage` module-data namespace is
   the documented exception.
 - Do not commit `grid_data/`; it contains per-install identities, spaces, permissions, and blobs.
-- When updating Grid or its modules, bump the patch version (the smallest/rightmost number) by default unless the user explicitly requests otherwise.
+- Change Grid, Grid Core/core-image, or module version numbers only when the
+  user explicitly requests a version change. Ordinary fixes, features, PRs,
+  local builds, and test core images must keep their existing versions.
+  Version bumps normally belong to explicitly requested release/versioning
+  work, such as a core release, a versioned core image, or a specific module
+  version update. Merely changing a core module or building/installing a new
+  core image does not authorize a bump. When a bump is explicitly requested
+  without a specified version, increment only the patch/rightmost number.
 
 ## Commands
 
@@ -114,7 +121,8 @@ npm run test:replication # Component authority, transport, reconnect, prediction
 npm run test:cinematics # Camera director, animation clips/bindings, timelines
 npm run test:rendering # Audio mixer, rendering/VFX, shader assets, World UI
 npm run test:webxr      # XR sessions, hands/controllers, grabs, frame ownership
-npm run test:physics    # Spatial queries, fixed physics, controllers, component adapters
+npm run test:physics    # Spatial queries, contacts, solver, Physics Lab scenarios, component adapters
+npm run physics:lab     # Readable Physics Lab scorecard (headless edge-case scenarios)
 npm run test:navigation # Navigation mesh, agents, perception, behavior trees
 npm run test:input      # Keyboard/touch/gamepad/adapters and mobile viewport
 npm run test:remote     # Remote-origin and loopback access guards
@@ -631,14 +639,16 @@ Important entity rules:
 - Module-authored user-visible changes must use the permission-aware active-world
   actions on `core.ui.api`: `spawnEntityFromData`,
   `spawnEntityGraphFromData`, `transformEntity`, `setEntityPresentation`, `renameEntity`,
-  `removeEntity`, and `interactEntity`. `inspectActiveWorld` is the matching
+  `removeEntity`, `removeEntities` (one undo step), and `interactEntity`. `inspectActiveWorld` is the matching
   sanitized read path. These APIs keep edits in the active layer, enforce
   layer permissions and per-object `mutationAccess`, reuse undo/persistence,
   and preserve the owner-authoritative request/validation path when a visitor
   edits someone else's layer. Do not bypass that boundary with raw registry
   mutations.
 - `inspectActiveWorld({ query, entityId, after, limit })` pages only active
-  objects; search matches public name/type/ID, never arbitrary data. Follow
+  objects, including hidden bones and objects filtered out of the hierarchy;
+  search matches public name/type/ID and bounded bone key/model ID metadata,
+  never arbitrary data. Display filters do not narrow module or AI Dev access. Follow
   `nextCursor` with the same filters and re-inspect exact IDs after changes.
   Summaries include bounded appearance/motion/torus geometry and allowlisted
   light/material fields, not full component records, window params, or file
@@ -780,13 +790,25 @@ Component `runtimeScope` follows layer lifecycle:
   physics/navigation queries.
 - `background` continues while a retained layer runtime is hidden.
 
-Parent-attachment structural transforms are the only tasks granted the private
-`REQUIRED_COMPONENT_CPU` scheduler capability. They must still run when shared
-CPU budgets are exhausted so children never render a frame behind their parent.
+Parent-attachment structural transforms and the bounded core.assets rig-pose
+pass use the private `REQUIRED_COMPONENT_CPU` scheduler capability. They must
+still run when shared CPU budgets are exhausted so children never render a
+frame behind their parent and a deferred VRM runtime is advanced exactly once.
 Their measured CPU remains in profiler timing and the instance charge, but it
 does not consume the deferable type/space/global CPU pools or receive CPU
 runaway strikes. GPU, event, and queue budgets remain ordinary. Do not expose
-this private symbol as an authorable component option.
+this private symbol as an authorable component option. The `rig-pose` phase
+runs after animation/late transforms and before pre-render attachment followers.
+Restore the prior bone base before the next animation update; keep controls
+owner-scoped and resolve model/module replacements live. Placed model FK/IK
+controls must stay bound to their registered model source. Presence avatars may
+explicitly register their own lease as a separate source; only the avatar
+owner's controls may drive it. Do not serialize animated bone matrices. User
+Properties position edits move the local player root, preserve the camera
+offset, retain ordinary edit/teleport checks, and never move a remote user.
+Avatar attachment IDs use `avatar-${publicKey}` on every viewer; keep the local
+root alive while first-person presentation hides it. Identity disc builder
+parts remain one attachment target.
 
 Environment, interaction, physics, and navigation components stay active-only.
 The public physics and navigation services likewise require stable caller-owned
@@ -805,6 +827,56 @@ floor API/event; do not recreate a separate infinite floor. Loading a saved
 pose below the floor preserves it rather than silently clamping it. Rotated box
 Collider components retain the object's world rotation for both Walk support
 and shared physics; do not reduce them to axis-aligned bounds.
+
+### Rigid-body solver and Physics Lab
+
+`PhysicsWorld` is a substepped XPBD solver (8 substeps, 3 position and 2
+velocity iterations per substep by default) over real contact manifolds from
+`PhysicsContacts.js`. Preserve these measured invariants; each has a Physics
+Lab scenario or world test that fails without it:
+
+- Contacts are ordered bottom-up along gravity and the last position pass uses
+  shock propagation for supporting (mostly vertical) dynamic pairs only, and
+  only when supporting contacts ground the lower body. Removing it makes stacks
+  creep and sink; applying it to side-by-side pairs breaks Newton's cradle;
+  holding a plank that hangs from joints pushes its load up with no reaction,
+  and the loaded rope bridge never settles. Steps below full substeps (adaptive
+  quality) still hold hanging supports, or a heavy load sinks through them.
+- Rotation integration and velocity derivation use the exact exponential/log
+  maps. The first-order pair leaks spin (about 5 % over 3 s).
+- Round shapes keep contacts on the support point facing the normal; fixed
+  body-local points make rolling bodies sink and lose speed. Static friction
+  measures slip at the material point under that support point, carried back
+  with the body's turn; measuring it at the core ignored rolling and kept the
+  loaded rope bridge from settling.
+- Compliant joint constraints accumulate λ per substep, so stiffness is
+  independent of iteration counts. Creation-time joint snapping is translation
+  only and adds no velocity. Hinge limits and motors act strictly about the
+  hinge axis. A partial axis such as `{ y: 1 }` is exactly that axis.
+- Joints that couple the same body pair are iterated locally (three passes)
+  inside each position pass. With one pass the loaded rope bridge keeps
+  swinging; alternating orders (global, per pair, or a forward-back sweep)
+  measured worse at reduced substeps. The bridge is laterally unstable by
+  nature (a boulder dropped 1 cm off center rolls off a bare deck), so its
+  planks carry side boards; do not read a boulder resting against a board as
+  solver drift.
+- Moving bodies wake sleeping islands before contacts are built; a sleeping
+  island must never act as a static wall for the step that reaches it.
+- The `core.physics` fixed task carries the scheduler's required-CPU capability:
+  the scheduler must never disable the world (that froze every body mid-motion
+  when a large scene spawned). The module's world bounds itself instead with
+  `adaptiveQuality` (never below four substeps) and `creationHoldSteps` (bodies
+  created during a restore burst start together with their joints). Both are
+  module-only options so headless worlds and tests stay deterministic.
+- Flatland graph placement enlarges positions and object scale but not
+  world-meter component data such as joint anchors; Physics Lab placement uses
+  the `exactScale` graph option. Prefab graphs with joints placed in Flatland
+  still need a component-aware scaling path.
+
+`PhysicsScenarios.js` is the shared source for `npm run physics:lab`, the
+`test:physics` scenario tests, and the in-world `physics lab spawn` command.
+When behavior improves, tighten a check rather than loosening it. See
+[`docs/PHYSICS.md`](./docs/PHYSICS.md).
 
 Voluntary movement checks always resolve the active source layer, ignore Space
 Map overlays, exempt the active layer's owner/admin, and treat **Allow general
@@ -1021,8 +1093,21 @@ group fans stay reachable. Do not replace this with a permanently high z-index.
 A grouped circular member names `groupLeadId` instead of reserving its own
 corner slot. Open groups may reorder members by dragging along the pop-out lane;
 persist the resulting sequence and emit `widget:group-order-changed`. Dragging
-away from the lane ungroups the member, while the anchored lead remains the
-closed group's face. Do not remove a launcher merely because its window opened:
+away from the lane ungroups the member. Mobile uses folder groups by default;
+desktop keeps the original actionable lead unless **Cyberdeck → Settings → UI →
+General → Folder button groups on desktop** (`desktopFolderButtonGroups`, default
+`false`) is enabled. This preference must not override mobile's folder layout.
+In folder mode the closed group previews its lead's action under a separate
+toggle; expanding leaves a folder at the anchor and
+reveals the original lead action in the first pop-out slot. The toggle never
+runs that action. Keep the actual action DOM/listeners intact, make its closed
+preview inert, and reserve the extra expansion slot when checking collisions.
+Touch opens/closes by tapping the toggle and dismisses by tapping outside.
+Drags follow only their initiating pointer. Secondary touch taps must remain
+actionable while another finger holds navigation, without a duplicate click.
+Changes to the desktop preference or primary-pointer type refresh presentation
+without rewriting saved group membership, positions, or order.
+Do not remove a launcher merely because its window opened:
 the same control must close, restore, or retract that window and keep its group
 stable.
 
@@ -1537,8 +1622,10 @@ automatic: a git checkout follows **commits**, a packaged install follows
   (Squirrel refuses at install) — report why, and the renderer falls back to
   opening the release page.
 
-Cutting an auto-updatable release requires: bump package.json `version`, then
-`npm run publish:mac` / `publish:win` with `GH_TOKEN` set (electron-builder
+A new auto-updatable release requires a new package.json `version`; change it
+only when the user explicitly requests the version bump as part of release
+work. Building, packaging, staging, or opening a PR does not authorize a bump.
+Publishing uses `npm run publish:mac` / `publish:win` with `GH_TOKEN` set (electron-builder
 uploads the artifacts AND the `latest*.yml` feed files the updater reads — a
 hand-made release without those yml files is invisible to it). `publish:mac`
 also requires Apple notarization credentials in the environment — so does plain
@@ -1772,7 +1859,8 @@ remain authoritative. Actions need not create undo entries. Physics joint
 targets must be distinct enabled rigid-body components on active editable objects;
 same-batch bodies resolve before commit. Body removal/history guard dependent
 active joints, including body disabling from declarative actions, and
-force/impulse action arguments use bounded `{value:{x,y,z}}`.
+force/impulse action arguments use bounded `{value:{x,y,z}}`; `wake` and
+`reset` (Reset to Start Pose) take no arguments.
 Native content is the default; create external modules only when explicitly
 requested. Component batches preflight revisions/references, roll back earlier
 commits after a failure, and register one undo entry. Reads/dry runs have a
@@ -2192,7 +2280,9 @@ Move mode (the base posture):
   existing open/activate policy.
 - Left half: virtual joystick, placed where the thumb lands and following it
   past full deflection. Push past 85% to sprint.
-- Right half: drag to look.
+- Right half: drag to look and turn the avatar, so forward follows the new
+  heading in the same frame. Touch steering owns facing between samples for
+  both disc and VRM avatars, independently of desktop right-drag preferences.
 - Either screen edge: slide up or down for altitude (fly mode; `up`/`down` are
   already no-ops in walk mode).
 
@@ -2220,6 +2310,10 @@ still see motion. `core.scene` reads movement from the module object, not from
 silently disables analog input without any other symptom.
 `getTouchControls()` also reports `interactMode`, toggled through
 `setTouchInteractMode` / `toggleTouchInteractMode` on the api.
+`isTouchLooking()` is available on both the module and api. Sample it before
+`getMouseDelta()`, which consumes the pending touch sample; this preserves the
+final steering delta when touchend arrives before the next frame. Mode swaps,
+disable, and reload release the active gesture.
 
 ## Verification Matrix
 
@@ -2263,6 +2357,7 @@ Choose tests based on the changed surface, and report what was not exercised.
 | Prefabs | `npm run test:prefabs`; detached/linked/nested/variant placement, explicit references, limits, atomic rollback/reconciliation, undo, legacy projection, and recursive asset retention |
 | Portable world saves/layers | `npm run test:spaces`; `.grid-save` validation, independent import, owner-only atomic restore, active/visible/background runtimes, requester-filtered owner-signed catalogs, rejection of unsigned/mismatched responses, presence privacy and health-dip retention |
 | Cameras/Flatland/animation/timelines | `npm run test:camera`, `npm run test:input`, and `npm run test:cinematics`; MMO/directional default mapping and custom-binding precedence, right-drag facing ownership with same-frame travel and per-avatar opt-out, Flatland enter/exit/zoom/resize/grounded pose, viewer-only presentation/depth/picking/transform proxies and dependency reload, authored-camera/WebXR suspension, plus cinematic activate/consent, blend, scrub/restore, reverse/loop/seek, and missing-target fallback |
+| Physics solver, joints, contacts | `npm run test:physics` (includes every Physics Lab scenario), `npm run physics:lab`, `npm run test:components`, `npm run test:replication`, `npm run test:navigation`, AI Dev tests, and `npm run build`; then `physics lab spawn all` in a live client: every component `ready`, the physics task never budget-disabled, Reset/Go pads working, and a reload restoring jointed scenarios intact |
 | Navigation/AI | `npm run test:navigation` and `npm run test:physics`; rebuild/cancel, path invalidation, agent budgets, authority fail-closed |
 | Audio/rendering/World UI | `npm run test:rendering`; viewer-local adaptive quality/hysteresis, renderer plus post-process resize, desired-versus-applied WebXR state, Performance monitor counters, accessibility fallbacks, budgets, focus/navigation, dependency reload and cleanup |
 | WebXR | `npm run test:webxr`; session/frame-driver ownership, hand/controller input, selection versus grab threshold, permission-aware local preview, one final commit/undo, cancellation, dependency teardown, and camera restoration; repeat core interactions on real hardware |
