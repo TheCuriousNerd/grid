@@ -234,19 +234,6 @@ async function waitForRecoveryJob(base, jobId, timeoutMs = 10_000) {
     throw new Error(`Timed out waiting for missing-file search ${jobId}`);
 }
 
-async function waitForRecoveryProgress(base, jobId, predicate, timeoutMs = 10_000) {
-    const deadline = Date.now() + timeoutMs;
-    while (Date.now() < deadline) {
-        const status = await json(await fetch(`${base}/recovery/jobs/${jobId}`));
-        if (predicate(status)) return status;
-        if (['complete', 'failed', 'cancelled'].includes(status.state)) {
-            throw new Error(`Missing-file search ${jobId} ended before expected progress`);
-        }
-        await new Promise((resolve) => setTimeout(resolve, 10));
-    }
-    throw new Error(`Timed out waiting for missing-file search progress ${jobId}`);
-}
-
 async function createReference(started, base, sourcePath, options = {}) {
     const stat = await fs.stat(sourcePath);
     const prepared = started.createFileReferenceToken(sourcePath, {
@@ -1877,27 +1864,34 @@ test('missing-file recovery validates scope, skips backend data, and cancels saf
         const movedRoot = path.join(container, 'swap-root-moved');
         await fs.mkdir(swapRoot);
         const swapBytes = Buffer.from('exact match staged before its parent is swapped');
-        await fs.writeFile(path.join(swapRoot, 'a-exact.bin'), swapBytes);
-        const slowSize = 512 * 1024 * 1024;
-        const slowHandle = await fs.open(path.join(swapRoot, 'z-slow.bin'), 'w');
-        await slowHandle.truncate(slowSize);
-        await slowHandle.close();
+        const exactPath = path.join(swapRoot, 'a-exact.bin');
+        await fs.writeFile(exactPath, swapBytes);
+        const canonicalExactPath = await fs.realpath(exactPath);
+        // Swap as soon as the bytes have been read, before the recovery job
+        // can validate and commit their reference. Directory iteration order
+        // and the time needed to hash another file must not decide this race.
+        let parentSwapped = false;
+        const createReadStream = syncFs.createReadStream;
+        const recoveryStream = t.mock.method(syncFs, 'createReadStream', (sourcePath, options) => {
+            const stream = createReadStream(sourcePath, options);
+            if (sourcePath === canonicalExactPath) stream.once('end', () => {
+                syncFs.renameSync(swapRoot, movedRoot);
+                syncFs.symlinkSync(movedRoot, swapRoot, 'dir');
+                parentSwapped = true;
+            });
+            return stream;
+        });
         const swapped = started.startMissingFileSearch(swapRoot, [{
             hash: sha256(swapBytes),
             size: swapBytes.length
-        }, {
-            hash: 'd'.repeat(64),
-            size: slowSize
         }]);
-        await waitForRecoveryProgress(base, swapped.jobId,
-            (status) => status.hashedFiles >= 1 && status.candidateFiles >= 2);
-        await fs.rename(swapRoot, movedRoot);
-        await fs.symlink(movedRoot, swapRoot, 'dir');
-        const cancelledSwap = await json(await fetch(
-            `${base}/recovery/jobs/${swapped.jobId}`, { method: 'DELETE' }));
-        assert.equal(cancelledSwap.status.state, 'cancelled');
-        assert.equal(cancelledSwap.status.matchedCount, 0);
-        assert.equal(cancelledSwap.status.remainingCount, 2);
+        const swappedStatus = await swapped.done;
+        recoveryStream.mock.restore();
+        assert.equal(parentSwapped, true, 'the parent changes before the catalog commit');
+        assert.equal(swappedStatus.state, 'complete');
+        assert.equal(swappedStatus.hashedFiles, 1, 'the real file was hashed before its reference was rejected');
+        assert.equal(swappedStatus.matchedCount, 0);
+        assert.equal(swappedStatus.remainingCount, 1);
         assert.equal((await json(await fetch(
             `${base}/blob/${sha256(swapBytes)}/status`))).available, false);
     }

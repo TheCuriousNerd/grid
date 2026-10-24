@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import { ACTIVE_AVATAR, avatarEntityId, isActiveAvatar } from './AvatarEditing.js';
 import { spaceRequiresIdentityDiscs, getSpaceIdentityDiscPolicy } from './SpaceAvatarPolicy.js';
 import { normalizeAvatarModel, normalizeAvatarMotion, playerAvatarMotion } from '../../../../shared/avatar-model.js';
 import {
@@ -33,6 +34,7 @@ export class PresenceManager {
     constructor(grid) {
         this.grid = grid;
         this.localPresence = null;
+        this.avatarBoneDisplays = grid.storage?.get?.('avatarBoneDisplays', {}) || {};
         this.remotePresences = new Map(); // publicKey -> presence data
         this.avatarEntities = new Map(); // publicKey -> entity instance
         this.selfAvatar = null; // own avatar entity, shown in third person or Flatland
@@ -112,10 +114,16 @@ export class PresenceManager {
                 this._networkHandlers = null;
             }
             if (id === 'core.users') this.grid.modules.get(id)?.api?.off?.('profile-updated', this._profileUpdatedHandler);
+            if (id === 'core.assets') {
+                for (const entity of [this.selfAvatar, ...this.avatarEntities.values()]) entity?.pauseAvatarModel?.(true);
+            }
         });
         this.grid.modules.on('module:loaded', ({ id }) => {
             if (id === 'core.network') { this._setupNetworkListeners(); this._markAppearanceChanged(); }
             if (id === 'core.users') this.grid.modules.get(id)?.api?.on?.('profile-updated', this._profileUpdatedHandler);
+            if (id === 'core.assets' && !this._paused && !this._destroyed) {
+                for (const entity of [this.selfAvatar, ...this.avatarEntities.values()]) entity?.pauseAvatarModel?.(false);
+            }
         });
         this.grid.modules.on('camera:mode-changed', () => this._syncSelfAvatarVisibility());
         this.grid.modules.on('camera:view-mode-changed', () => this._syncSelfAvatarVisibility());
@@ -178,12 +186,8 @@ export class PresenceManager {
     // --- Viewer-local self avatar ---
 
     _shouldShowSelfAvatar() {
-        const sceneApi = this.grid.modules.get('core.scene')?.api;
-        // Keep the local VRM and its spring simulation alive while hidden in
-        // first person. Recreating it on every zoom restarts spring settling.
-        return this._effectiveLocalAvatarModel()?.kind === 'vrm'
-            || sceneApi?.getViewMode?.() === 'flatland'
-            || sceneApi?.getCameraMode?.() === 'third';
+        // Keep a stable attachment target even when first person hides the disc.
+        return !!this.localPresence;
     }
 
     _syncSelfAvatarVisibility() {
@@ -194,6 +198,7 @@ export class PresenceManager {
         if (!this.selfAvatar) { this._ensureSelfAvatar(); return; }
         const opacity = sceneApi?.getLocalAvatarOpacity?.()
             ?? (sceneApi?.getViewMode?.() === 'flatland' || sceneApi?.getCameraMode?.() === 'third' ? 1 : 0);
+        this.selfAvatar[ACTIVE_AVATAR] = true;
         this.selfAvatar.setLocalAvatarOpacity?.(opacity);
     }
 
@@ -206,7 +211,8 @@ export class PresenceManager {
         this._spawningSelfAvatar = true;
         try {
             const entity = await entities.api.spawn('core:avatar', {
-                id: 'avatar-local-self',
+                id: avatarEntityId(this.localPresence.publicKey),
+                owner: this.localPresence.publicKey,
                 position: pose?.position || this.localPresence.position,
                 rotation: pose?.rotation || { y: 0 },
                 userId: this.localPresence.userId,
@@ -231,6 +237,10 @@ export class PresenceManager {
                 });
             }
             this.selfAvatar = entity || null;
+            if (entity) {
+                entity[ACTIVE_AVATAR] = !this._paused && !this._destroyed;
+                entity.setBoneDisplay?.(this.avatarBoneDisplays[entity.data.publicKey] || 'hide');
+            }
             this._syncSelfAvatarVisibility();
         } catch (e) {
             console.warn('[Presence] Failed to spawn self avatar:', e);
@@ -383,7 +393,8 @@ export class PresenceManager {
         for (const [publicKey, entity] of this.avatarEntities) {
             if (!entity.mesh) continue;
             const presence = this.remotePresences.get(publicKey);
-            entity.mesh.visible = !this._paused && this._isColocated(presence);
+            entity[ACTIVE_AVATAR] = !this._paused && this._isColocated(presence);
+            entity.mesh.visible = entity[ACTIVE_AVATAR];
         }
     }
 
@@ -400,12 +411,13 @@ export class PresenceManager {
             if (this.selfAvatar && entities.get(this.selfAvatar.id) !== this.selfAvatar) {
                 this.selfAvatar = entities.get(this.selfAvatar.id) || null;
                 this.selfAvatar?.setPresence?.(this.localPresence, { immediate: true });
+                this.selfAvatar?.setBoneDisplay?.(this.avatarBoneDisplays[this.localPresence.publicKey] || 'hide');
             }
             if (!this.selfAvatar && this._shouldShowSelfAvatar()) this._ensureSelfAvatar();
             for (const [key, avatar] of this.avatarEntities) {
                 const live = entities.get(avatar.id);
                 if (live === avatar) continue;
-                if (live) { this.avatarEntities.set(key, live); live.setPresence?.(this.remotePresences.get(key) || {}); }
+                if (live) { this.avatarEntities.set(key, live); live.setPresence?.(this.remotePresences.get(key) || {}); live.setBoneDisplay?.(this.avatarBoneDisplays[key] || 'hide'); live[ACTIVE_AVATAR] = !this._paused && this._isColocated(this.remotePresences.get(key)); }
                 else { this.avatarEntities.delete(key); const presence = this.remotePresences.get(key); if (presence) this._spawnAvatar(presence); }
             }
         }
@@ -420,6 +432,11 @@ export class PresenceManager {
                     { position: pose.position, rotation: pose.rotation },
                     { immediate: true }
                 );
+                const key = [pose.position.x, pose.position.y, pose.position.z].join(',');
+                if (key !== this._lastEditorPose) {
+                    this._lastEditorPose = key;
+                    this.grid.modules.emit?.('avatar:pose-updated', { entityId: this.selfAvatar.id });
+                }
             }
         }
 
@@ -924,7 +941,8 @@ export class PresenceManager {
 
         try {
             const entity = await entities.api.spawn(avatarType, {
-                id: `avatar-${presence.publicKey}`,
+                id: avatarEntityId(presence.publicKey),
+                owner: presence.publicKey,
                 position: presence.position,
                 rotation: presence.rotation,
                 userId: presence.userId,
@@ -947,9 +965,11 @@ export class PresenceManager {
                 }
                 if (this._paused) entity.pauseAvatarModel?.(true);
                 this.avatarEntities.set(presence.publicKey, entity);
+                entity[ACTIVE_AVATAR] = !this._paused && this._isColocated(presence);
+                entity.setBoneDisplay?.(this.avatarBoneDisplays[presence.publicKey] || 'hide');
                 if (entity.mesh) {
                     // Only show avatars that are in the same space/layer as us.
-                    entity.mesh.visible = !this._paused && this._isColocated(presence);
+                    entity.mesh.visible = entity[ACTIVE_AVATAR];
                 }
                 console.log(`[Presence] Spawned avatar for ${presence.name}`);
             }
@@ -964,8 +984,11 @@ export class PresenceManager {
 
         // Track layer/space changes: hide avatars that moved elsewhere.
         if (entity.mesh) {
-            entity.mesh.visible = !this._paused && this._isColocated(presence);
+            entity[ACTIVE_AVATAR] = !this._paused && this._isColocated(presence);
+            entity.mesh.visible = entity[ACTIVE_AVATAR];
         }
+
+        entity[ACTIVE_AVATAR] = !this._paused && this._isColocated(presence);
 
         // Update entity position (will be interpolated by entity)
         if (entity.setPresence) {
@@ -983,6 +1006,7 @@ export class PresenceManager {
                 entity.rotation.y = presence.rotation.y || 0;
             }
         }
+        this.grid.modules.emit?.('avatar:pose-updated', { entityId: entity.id });
     }
 
     _despawnAvatar(publicKey) {
@@ -1046,7 +1070,18 @@ export class PresenceManager {
     }
 
     getAvatarEntity(publicKey) {
-        return this.avatarEntities.get(publicKey) || null;
+        return this.localPresence?.publicKey === publicKey ? this.selfAvatar : this.avatarEntities.get(publicKey) || null;
+    }
+
+    setAvatarBoneDisplay(entityId, value) {
+        if (!['show', 'hide', 'authored'].includes(value)) return false;
+        const entity = this.grid.modules.get('core.entities')?.api?.get?.(entityId);
+        if (!isActiveAvatar(entity)) return false;
+        this.avatarBoneDisplays = { ...this.avatarBoneDisplays, [entity.data.publicKey]: value };
+        this.avatarBoneDisplays = Object.fromEntries(Object.entries(this.avatarBoneDisplays).slice(-64));
+        this.grid.storage?.set?.('avatarBoneDisplays', this.avatarBoneDisplays);
+        entity.setBoneDisplay?.(value);
+        return true;
     }
 
     setBroadcastRate(hz) {
@@ -1094,6 +1129,7 @@ export class PresenceManager {
                 ui?.api?.showContextMenu?.(screenX, screenY, [
                     { header: `${this.localPresence?.name || 'You'} (you)` },
                     { separator: true },
+                    { label: 'Properties', icon: 'grid:settings', action: () => this.grid.modules.get('core.ui')?.api?.showEntityProperties?.(entityId) },
                     {
                         label: 'View Profile',
                         icon: 'grid:profile',
@@ -1206,7 +1242,7 @@ export class PresenceManager {
         const peer = { publicKey, name };
         const result = network.api.buildPeerContextMenu(peer);
 
-        result.menuItems.splice(2, 0, {
+        result.menuItems.splice(2, 0, { label: 'Properties', icon: 'grid:settings', action: () => this.grid.modules.get('core.ui')?.api?.showEntityProperties?.(entity.id) }, {
             label: 'Go To',
             icon: 'grid:arrowRight',
             action: () => this.grid.modules.get('core.ui')?.api?.goToEntity?.(entity.id)

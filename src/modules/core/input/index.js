@@ -100,6 +100,7 @@ export default {
         this.api.getMouseDelta = this.api.getMouseDelta.bind(this);
         this.api.getMoveAxis = this.api.getMoveAxis.bind(this);
         this.api.getKeyboardMoveAxis = this.api.getKeyboardMoveAxis.bind(this);
+        this.api.isTouchLooking = this.api.isTouchLooking.bind(this);
         this.api.setTouchControls = this.api.setTouchControls.bind(this);
         this.api.getTouchControls = this.api.getTouchControls.bind(this);
         this.api.setTouchInteractMode = this.api.setTouchInteractMode.bind(this);
@@ -190,7 +191,12 @@ export default {
     },
 
     getMouseDelta() {
+        this.touch?.consumeLook();
         return this.controller.getMouseDelta();
+    },
+
+    isTouchLooking() {
+        return this.touch?.isLooking() === true;
     },
 
     // API object for consistent access pattern
@@ -200,7 +206,12 @@ export default {
         },
 
         getMouseDelta() {
+            this.touch?.consumeLook();
             return this.controller.getMouseDelta();
+        },
+
+        isTouchLooking() {
+            return this.touch?.isLooking() === true;
         },
 
         // Analog movement, zero unless a stick-like device is driving.

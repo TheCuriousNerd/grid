@@ -1,4 +1,7 @@
 import * as THREE from 'three';
+import { ACTIVE_AVATAR } from '../AvatarEditing.js';
+import { registerModelAttachmentSource } from '../../assets/ModelAttachmentTargets.js';
+import { tagComponentGizmo, disposeComponentGizmo } from '../../components/ComponentGizmos.js';
 import { normalizeAvatarModel, normalizeAvatarMotion } from '../../../../../shared/avatar-model.js';
 import { acquireAvatarModel, acquireAvatarModelWithFallback } from '../AvatarModel.js';
 import { spaceRequiresIdentityDiscs } from '../SpaceAvatarPolicy.js';
@@ -148,7 +151,9 @@ export class AvatarEntity extends Entity {
         this.interpolationSpeed = 5; // Lower = smoother, higher = more responsive
         this.lastUpdateTime = performance.now();
 
-        // Apply initial position
+        // Presence facing is a yaw on the root shared by the disc, VRM, and attachments.
+        this.rotation.set(0, this.targetRotation, 0);
+        this.mesh.rotation.copy(this.rotation);
         this.mesh.position.copy(this.position);
         this._avatarMotion = normalizeAvatarMotion(this.data.motion);
         this.setAvatarModel(this.data.avatarModel);
@@ -1464,6 +1469,30 @@ export class AvatarEntity extends Entity {
             + (label.placement === 'below' ? -offset : offset);
     }
 
+    _clearAvatarBones() {
+        this._boneSourceDisposer?.(); this._boneSourceDisposer = null;
+        disposeComponentGizmo(this._boneHelper); this._boneHelper = null;
+    }
+
+    setBoneDisplay(value) {
+        this.data.avatarBoneDisplay = ['show', 'authored'].includes(value) ? value : 'hide';
+        if (this.data.avatarBoneDisplay !== 'show' || !this._avatarLease?.model) {
+            disposeComponentGizmo(this._boneHelper); this._boneHelper = null;
+            return;
+        }
+        if (!this._boneHelper) {
+            const helper = new THREE.SkeletonHelper(this._avatarLease.model);
+            helper.bones.length = Math.min(512, helper.bones.length);
+            helper.geometry.setDrawRange(0, helper.bones.filter(b => b.parent?.isBone).length * 2);
+            helper.material.depthTest = false; helper.material.depthWrite = false; helper.material.toneMapped = false;
+            helper.frustumCulled = false;
+            this._boneHelper = tagComponentGizmo(helper, `avatar-bones:${this.id}`);
+        }
+        const scene = this.grid.modules.get('core.scene')?.scene;
+        if (scene && this._boneHelper.parent !== scene) scene.add(this._boneHelper);
+        this._boneHelper.visible = this.mesh?.visible !== false;
+    }
+
     setLocalAvatarOpacity(value) {
         if (this.data.localUser !== true || !Number.isFinite(value)) return;
         this._localAvatarOpacity = THREE.MathUtils.clamp(value, 0, 1);
@@ -1475,6 +1504,7 @@ export class AvatarEntity extends Entity {
         this._avatarPaused = paused;
         this._avatarModelKey = null;
         this._avatarGeneration = (this._avatarGeneration || 0) + 1;
+        this._clearAvatarBones();
         this._avatarLease?.release(); this._avatarLease = null;
         this._avatarLoading = false;
         this._avatarRetryTime = 0;
@@ -1494,6 +1524,7 @@ export class AvatarEntity extends Entity {
         this._avatarRetryTime = 0;
         const generation = this._avatarGeneration = (this._avatarGeneration || 0) + 1;
         if (!retainedLease) {
+            this._clearAvatarBones();
             this._avatarLease?.release(); this._avatarLease = null;
             this._avatarLoading = false;
             this.discGroup.visible = true;
@@ -1509,10 +1540,13 @@ export class AvatarEntity extends Entity {
             : acquireAvatarModelWithFallback(this.grid, selection, options);
         load.then(lease => {
             if (this._avatarDestroyed || generation !== this._avatarGeneration) { lease.release(); return; }
+            this._clearAvatarBones();
             retainedLease?.release();
             this._avatarLease = lease;
             lease.setOpacity(this._localAvatarOpacity ?? 1);
             this.mesh.add(lease.group);
+            this._boneSourceDisposer = registerModelAttachmentSource(this, lease, lease.model);
+            this.setBoneDisplay(this.data.avatarBoneDisplay || 'hide');
             lease.group.traverse(object => {
                 if (this._raycastEnabled) object.userData.entityId = this.id;
                 else delete object.userData.entityId;
@@ -1571,7 +1605,9 @@ export class AvatarEntity extends Entity {
         if (presence.rotation !== undefined) {
             this.targetRotation = presence.rotation.y || 0;
             if (immediate && this.discGroup) {
-                this.discGroup.rotation.y = this.targetRotation;
+                this.rotation.set(0, this.targetRotation, 0);
+                this.mesh.rotation.y = this.targetRotation;
+                this.discGroup.rotation.y = 0;
             }
         }
         if (presence.speaking !== undefined) {
@@ -1664,19 +1700,23 @@ export class AvatarEntity extends Entity {
         this.position.lerp(this.targetPosition, positionLerpFactor);
 
         // Interpolate rotation with wrap-around handling
-        const rotDiff = this.targetRotation - this.discGroup.rotation.y;
+        const rotDiff = this.targetRotation - this.rotation.y;
         // Handle wrap-around
         let adjustedDiff = rotDiff;
         if (rotDiff > Math.PI) adjustedDiff -= Math.PI * 2;
         if (rotDiff < -Math.PI) adjustedDiff += Math.PI * 2;
-        this.discGroup.rotation.y += adjustedDiff * rotationLerpFactor;
+        this.rotation.y += adjustedDiff * rotationLerpFactor;
+        this.mesh.rotation.y = this.rotation.y;
+        this.discGroup.rotation.y = 0;
 
         // Apply position to mesh
         this.mesh.position.copy(this.position);
         if (this._avatarLease) {
-            this._avatarLease.group.rotation.y = this.discGroup.rotation.y + Math.PI;
+            this._avatarLease.group.rotation.y = Math.PI;
             this._avatarLease.update(deltaTime, this._avatarMotion);
         }
+
+        if (this._boneHelper) this.setBoneDisplay(this.data.avatarBoneDisplay);
 
         // Hover bob, scaled by the authored amount. At 0 the disc sits exactly
         // on the shared camera-orbit height instead of breathing around it.
@@ -1753,8 +1793,10 @@ export class AvatarEntity extends Entity {
     }
 
     onDestroy() {
+        this[ACTIVE_AVATAR] = false;
         this._avatarDestroyed = true;
         this._avatarGeneration = (this._avatarGeneration || 0) + 1;
+        this._clearAvatarBones();
         this._avatarLease?.release(); this._avatarLease = null;
         // Clean up video
         this.disableVideo();

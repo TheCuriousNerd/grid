@@ -232,7 +232,7 @@ test('first-person VRM handoffs keep one local entity and model lease until a re
     }
     assert.equal(spawned, 1); assert.equal(removed, 0);
     mode = 'first'; manager.localPresence.avatarModel = { kind: 'disc' }; manager._syncSelfAvatarVisibility();
-    assert.equal(manager.selfAvatar, null); assert.equal(removed, 1);
+    assert.equal(manager.selfAvatar, entity, 'first-person discs remain stable attachment targets'); assert.equal(removed, 0);
 });
 
 test('viewer-local opacity cannot hide a remote avatar', () => {
@@ -771,4 +771,24 @@ test('Medium peer defaults admit standard morph-heavy VRoid rigs while Low rejec
     await assert.rejects(validateAvatarBlob(blob, AVATAR_QUALITY_PRESETS.low), /rig budget/);
     assert.equal(avatarQualityPreset(AVATAR_LIMIT_DEFAULTS.remote), 'medium');
     assert.equal(avatarQualityPreset(AVATAR_LIMIT_DEFAULTS.own, true), 'high');
+});
+
+
+test('avatar bone sources and display helpers share the live lease and clean up on selection changes', async t => {
+    const { listModelAttachmentTargets } = await import('../src/modules/core/assets/ModelAttachmentTargets.js');
+    const { avatar } = await fallbackAvatar(t);
+    let scene = new THREE.Scene();
+    const get = avatar.grid.modules.get;
+    avatar.grid.modules.get = id => id === 'core.scene' ? { scene } : get(id);
+    const lease = avatar._avatarLease;
+    assert.ok(listModelAttachmentTargets(avatar).length);
+    avatar.setBoneDisplay('show');
+    const helper = avatar._boneHelper; assert.ok(helper); assert.equal(helper.parent, scene);
+    scene = new THREE.Scene(); avatar.setBoneDisplay('show');
+    assert.equal(avatar._boneHelper, helper); assert.equal(helper.parent, scene);
+    assert.equal(avatar._avatarLease, lease);
+    avatar.setBoneDisplay('hide'); assert.equal(helper.parent, null); assert.equal(avatar._boneHelper, null);
+    assert.ok(listModelAttachmentTargets(avatar).length, 'hidden bones remain available');
+    avatar.setBoneDisplay('show'); avatar.setAvatarModel({ kind: 'disc' });
+    assert.equal(avatar._boneHelper, null); assert.equal(listModelAttachmentTargets(avatar).length, 0);
 });
