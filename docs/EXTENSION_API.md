@@ -398,12 +398,14 @@ caller's lifecycle.
 placement boundary and returns `{ spawned, reattachedCount }`. It additionally
 reparents direct bone followers and props on the opposite helper set beneath
 matching anchors, or joint controls with `options.pose: true`, while preserving
-exact transforms, checking every affected
-prop's edit permission, rolling back failed placement/rebinding, and recording
+exact transforms, checking every affected prop's edit permission, rolling back failed placement/rebinding, and recording
 one Undo for both parts. An empty record list can reuse existing helpers and
 switch props between the sets. Other authored prop subtrees keep their hierarchy.
-Props nested beneath controls retain their explicit bone binding so they follow the final posed joint, including
-blended FK and clamped IK, rather than the gizmo frame. Normally call
+Ordinary empty prop followers carry `boneHelperRole: 'prop'` on their Parent /
+Attachment record so helper removal and recreation preserve their identity.
+Props nested beneath controls retain their explicit bone binding so they follow
+the final posed joint, including blended FK and clamped IK, rather than the gizmo
+frame. Normally call
 `core.assets.api.createModelBoneAnchors` instead of constructing helper graphs.
 
 Create DOM panels with `core.ui.api.createWindow()`, register a stable kind for
