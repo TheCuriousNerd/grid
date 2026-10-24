@@ -88,3 +88,60 @@ are checked before model parsing. Saving avatar limits refreshes live avatars.
 The profile/recovery shell also normalizes avatar metadata: installations that
 still have the original 32 MiB metadata ceiling require an application rebuild
 for larger avatar selections, even when a new core image is running.
+
+
+## User objects and attachments
+
+Double-click a user in Objects, or choose **Properties** in its actions menu.
+**Properties** exposes the live player XYZ; **Apply position** moves your own
+player and avatar together, preserves the camera offset, and records one undo
+step. Other users' coordinates are read-only. Existing layer edit and teleport
+rules still apply. **Profile** opens the user's profile or your avatar settings.
+
+Drag a child object onto a user in Objects, or choose the user in a child's
+**Parent / Attachment → Parent object** picker. The child remains an ordinary
+saved, permission-checked object in this layer. Its parent uses the user's
+stable public identity, so it follows that person on different clients and
+reconnects when their avatar returns. A hidden first-person self avatar retains
+this attachment target. A user outside the active space is not a live target.
+Identity discs expose one root: builder layers and cutouts are baked visual
+parts, not independent child objects.
+
+For a VRM user, **Avatar → Bones** controls viewer-local skeleton display.
+**Create bone anchors** creates saved empties for attaching props to loaded
+joints. Anchors and controls nest under their nearest imported parent bone;
+only skeleton roots parent directly to the user. The default/manual Objects
+view preserves imported sibling order unless you arrange those rows yourself.
+Creating anchors also reparents props bound directly to those bones beneath
+the matching anchors in Objects, preserving position, rotation, scale, and
+prop descendants. Existing anchors are reused. This works after removing a
+set or when clicking Create again with anchors already present; one Undo
+restores both creation and the previous prop parenting. Explicitly parented
+prop subtrees and skeletal pose controls keep their authored hierarchy.
+**Create joint controls** is available for your own avatar and creates
+FK controls that work with the ordinary transform gizmos and Parent / Attachment
+IK settings. Controls add offsets over locomotion animation; the parsed rig,
+constraints, and spring simulation still belong to the single live avatar lease.
+Only controls owned by the avatar's user can drive that skeleton. The controls
+are authored in the current space, not written into the user's profile.
+
+**Remove bone anchors** and **Remove joint controls** remove the respective
+generated set in one undo step. Undo restores the same helper IDs and settings.
+Attached props are rebound directly to the same bones, preserving their bone
+offsets and world transforms; children of those props keep their existing
+parents. The same Undo also restores the original prop parenting. Removal
+checks edit permission for every affected prop before changing anything. Removing the final helper
+set also hides the avatar skeleton in your view.
+
+The Objects window's **Users** view includes objects attached below each user,
+including bone anchors, nested joint controls, and props even when Objects or
+Files are switched off. Searching a user name keeps that user's subtree;
+searching a child keeps its user and parent context. **Bone objects** remains
+an independent visibility filter.
+
+Bone display and Objects-list filters do not remove API access. Modules can use
+`core.ui.api.inspectActiveWorld`, `transformEntity` for their own player's
+position, `core.assets.api.listModelBones`, and `createModelBoneAnchors` without
+requiring visible list rows. Avatars remain presence-owned and cannot be
+renamed, deleted, duplicated, or given arbitrary world components through these
+world editing actions.

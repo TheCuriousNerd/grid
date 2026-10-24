@@ -8,9 +8,15 @@ export function createInteractionComponentDefinition() {
         targets: ['object'],
         allowMultiple: false,
         defaultProperties: {
-            prompt: 'Interact'
+            prompt: 'Interact',
+            activation: 'double-click'
         },
         propertySchema: {
+            activation: {
+                type: 'enum', label: 'Activate with',
+                options: [{ value: 'double-click', label: 'Double-click' }, { value: 'single-click', label: 'Single-click' }],
+                description: 'Sets the click gesture for this object’s interactions. Context-menu, API and XR activation still work.'
+            },
             prompt: {
                 type: 'string',
                 label: 'Interaction label',

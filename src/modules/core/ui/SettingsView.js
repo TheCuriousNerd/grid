@@ -460,6 +460,9 @@ async function fillGeneralPane(grid, pane, { notify, use, uiOnly, graphicsOnly }
 
     if (uiOnly) {
         const buttons = makeSection('Buttons');
+        toggleRow(buttons, 'desktopFolderButtonGroups', 'Folder button groups on desktop',
+            'Expand groups into a folder and a list containing every action. Mobile always uses this layout.',
+            { defaultValue: false });
         toggleRow(buttons, AUTO_HIDE_BUTTONS_SETTING, 'Auto-hide buttons',
             'Tuck idle buttons into their nearest screen edge. Move over their usual position or toward that edge to reveal them. Buttons stay visible while hovered or focused with Tab, and on touch devices.',
             { defaultValue: false });
@@ -517,6 +520,7 @@ async function fillGeneralPane(grid, pane, { notify, use, uiOnly, graphicsOnly }
                 if (grid.modules.get('core.ui')?.api !== ui
                     || grid.modules.get('core.storage')?.api !== storage) return;
                 const defaults = [
+                    ['desktopFolderButtonGroups', false],
                     [AUTO_HIDE_BUTTONS_SETTING, false],
                     [MAXIMIZE_WINDOWS_EDGE_TO_EDGE_SETTING, DEFAULT_MAXIMIZE_WINDOWS_EDGE_TO_EDGE],
                     [SELECTION_DRAG_COLOR_SETTING, DEFAULT_SELECTION_DRAG_COLOR],

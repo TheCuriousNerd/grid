@@ -111,6 +111,7 @@ export class TouchControls {
         // swap their roles the moment either finger lifts.
         this.gestures = new Map();
         this.lastTap = null;
+        this.lookPending = false;
 
         this.overlay = null;
         this.stickBase = null;
@@ -565,10 +566,30 @@ export class TouchControls {
     }
 
     _updateLook(gesture, touch) {
+        if ((gesture.looking || Math.hypot(
+            touch.clientX - gesture.startX, touch.clientY - gesture.startY
+        ) > TAP_SLOP_PX)
+            && (touch.clientX !== gesture.lastX || touch.clientY !== gesture.lastY)) {
+            gesture.looking = true;
+            this.lookPending = true;
+        }
         this.controller?.addLookDelta(
             (touch.clientX - gesture.lastX) * this.lookSensitivity,
             (touch.clientY - gesture.lastY) * this.lookSensitivity
         );
+    }
+
+    // Steering lasts for the gesture, including frames between touch samples.
+    // A tap or long press in the look zone must not take over avatar facing.
+    isLooking() {
+        return this.enabled && !this.interactMode && (this.lookPending || [...this.gestures.values()].some(
+            (gesture) => gesture.kind === 'look' && gesture.looking && !gesture.longPressed
+        ));
+    }
+
+    // Keep the final sample steering even if touchend arrives before the frame.
+    consumeLook() {
+        this.lookPending = false;
     }
 
     _updateLift(gesture, touch) {
@@ -600,6 +621,7 @@ export class TouchControls {
         }
         this.gestures.clear();
         this.lastTap = null;
+        this.lookPending = false;
         this.controller?.setMoveAxis(0, 0);
         this.controller?.setActionState('sprint', false);
         this.controller?.setActionState('up', false);

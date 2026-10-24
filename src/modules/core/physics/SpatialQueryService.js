@@ -863,6 +863,29 @@ export class SpatialQueryService {
         return true;
     }
 
+    // Solver fast path: move an owned proxy without re-normalizing its shape or
+    // cloning metadata. Only the transform-derived world shape and AABB change.
+    _moveProxy(ownerToken, id, transform) {
+        const proxy = this.proxies.get(String(id));
+        if (!proxy || proxy.ownerToken !== ownerToken) return false;
+        const scale = transform.scale || proxy.transform.scale;
+        const sx = Math.abs(scale.x) || 1;
+        const sy = Math.abs(scale.y) || 1;
+        const sz = Math.abs(scale.z) || 1;
+        // Static and sleeping bodies still synchronize each fixed step. Keep
+        // their world geometry (including mesh vertices) when nothing moved.
+        if (proxy.transform.position.equals(transform.position)
+            && proxy.transform.rotation.equals(transform.rotation)
+            && proxy.transform.scale.x === sx && proxy.transform.scale.y === sy
+            && proxy.transform.scale.z === sz) return true;
+        proxy.transform.position.copy(transform.position);
+        proxy.transform.rotation.copy(transform.rotation);
+        proxy.transform.scale.set(sx, sy, sz);
+        proxy.worldShape = worldShape(proxy.shape, proxy.transform);
+        proxy.aabb = shapeAABB(proxy.worldShape, proxy.aabb);
+        return true;
+    }
+
     unregisterProxy(ownerToken, id) {
         const key = String(id);
         const existing = this.proxies.get(key);
