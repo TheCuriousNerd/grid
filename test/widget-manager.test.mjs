@@ -741,6 +741,56 @@ test('folder dragging ignores movement and release from every other pointer', (t
     assert.equal(manager._dragState, null, 'window blur releases the owning drag');
 });
 
+test('a secondary touch opens the folder once during navigation and respects drag, cancel and movement lock', (t) => {
+    const previousWindow = globalThis.window;
+    globalThis.window = { addEventListener() {}, removeEventListener() {} };
+    t.after(() => { globalThis.window = previousWindow; });
+    const harness = createHarness(t);
+    const manager = initManager(harness);
+    harness.grid.modules.emit('settings:changed', { key: 'desktopFolderButtonGroups', value: true });
+    manager.layer.getBoundingClientRect = () => ({ left: 0, top: 0, width: 800, height: 600 });
+    const options = { owner: 'ext.groups', chrome: 'bare', width: 48, cornerSnapping: true };
+    const lead = manager.create({ ...options, id: 'secondary-lead', content: 'Action' });
+    const member = manager.create({ ...options, id: 'secondary-member', content: 'Member' });
+    lead.setPosition(300, 300);
+    manager.groupWidgets(member.id, lead.id);
+    lead.el.getBoundingClientRect = () => ({ left: lead.x, top: lead.y, width: 48, height: 48 });
+    const toggle = lead._groupToggle;
+    const event = { type: 'pointerdown', button: 0, pointerType: 'touch', isPrimary: false, pointerId: 2, clientX: 324, clientY: 324 };
+    const dispatch = (type, patch = {}) => {
+        for (const listener of toggle.listeners.get(type) || []) listener({ ...event, type, ...patch });
+    };
+    for (const locked of [false, true]) {
+        lead.setMovementLocked(locked);
+        dispatch('pointerdown');
+        dispatch('pointerup', { pointerId: 1 });
+        assert.equal(toggle.getAttribute('aria-expanded'), 'false', 'another pointer cannot activate the folder');
+        dispatch('pointerup');
+        manager._dragState?.up({ ...event, type: 'pointerup' });
+        assert.equal(toggle.getAttribute('aria-expanded'), 'true', `secondary tap works with movementLocked=${locked}`);
+        dispatch('click', { detail: 1 });
+        assert.equal(toggle.getAttribute('aria-expanded'), 'true', 'a browser follow-up click cannot toggle twice');
+        dispatch('click', { detail: 0 });
+        assert.equal(toggle.getAttribute('aria-expanded'), 'false', 'keyboard activation stays available');
+
+        dispatch('pointerdown');
+        dispatch('pointermove', { clientX: 350 });
+        dispatch('pointerup');
+        manager._dragState?.up({ ...event, type: 'pointerup' });
+        assert.equal(toggle.getAttribute('aria-expanded'), 'false', 'a secondary drag is not a tap');
+        dispatch('pointerdown');
+        dispatch('pointercancel');
+        dispatch('pointerup');
+        manager._dragState?.up({ ...event, type: 'pointerup' });
+        assert.equal(toggle.getAttribute('aria-expanded'), 'false', 'cancellation does not open the group');
+        dispatch('pointerdown');
+        dispatch('contextmenu');
+        dispatch('pointerup');
+        manager._dragState?.up({ ...event, type: 'pointerup' });
+        assert.equal(toggle.getAttribute('aria-expanded'), 'false', 'a long-press menu does not open the group');
+    }
+});
+
 test('desktop folder preference loads on reload and a newer toggle wins over pending settings', async (t) => {
     const harness = createHarness(t);
     let resolveSettings;

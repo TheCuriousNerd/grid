@@ -1103,6 +1103,8 @@ reveals the original lead action in the first pop-out slot. The toggle never
 runs that action. Keep the actual action DOM/listeners intact, make its closed
 preview inert, and reserve the extra expansion slot when checking collisions.
 Touch opens/closes by tapping the toggle and dismisses by tapping outside.
+Drags follow only their initiating pointer. Secondary touch taps must remain
+actionable while another finger holds navigation, without a duplicate click.
 Changes to the desktop preference or primary-pointer type refresh presentation
 without rewriting saved group membership, positions, or order.
 Do not remove a launcher merely because its window opened:
