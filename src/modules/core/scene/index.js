@@ -2869,7 +2869,8 @@ export default {
         setPlayerPosition(position) {
             if (!this.camera || !['x', 'y', 'z'].every(axis => typeof position?.[axis] === 'number'
                 && Number.isFinite(position[axis]) && Math.abs(position[axis]) <= 1e6)) return false;
-            if (this.viewMode === 'flatland' && this.flatlandPlayerPosition) {
+            const isFlatland = this.viewMode === 'flatland' && this.flatlandPlayerPosition;
+            if (isFlatland) {
                 this.flatlandPlayerPosition.copy(position);
                 this._groundFlatlandPlayer(); this._syncFlatlandCamera();
             } else if (this.cameraMode === 'third' && this.thirdPersonPlayerPosition) {
@@ -2884,7 +2885,9 @@ export default {
             // would restore its pre-edit position on the following frame.
             this.velocity?.set?.(0, 0, 0); this.walkVerticalVelocity = 0;
             this._resetWalkTapGesture?.();
-            this.api?.resetMovement?.();
+            // Flatland is already grounded and synced above. resetMovement()
+            // would replace that anchor and facing with the retained 3D camera.
+            if (!isFlatland) this.api?.resetMovement?.();
             return true;
         },
 
