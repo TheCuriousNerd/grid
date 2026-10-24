@@ -1670,14 +1670,47 @@ export class WidgetManager {
             toggle.type = 'button';
             toggle.className = 'grid-widget__group-toggle';
             setGridIcon(toggle, 'folder', { size: 22 });
-            toggle.addEventListener('pointerdown', (event) => {
-                if (event.button !== 0 || lead.movementLocked || lead._options.draggable === false) return;
-                this._startDrag(lead, event, { threshold: 5 });
-            });
-            toggle.addEventListener('click', () => {
+            let secondaryTap = null;
+            let suppressTouchClick = false;
+            const activate = () => {
                 if (lead._suppressGroupToggleClick) return;
                 if (lead.el.classList.contains('grid-widget--group-open')) this._closeGroup(lead);
                 else this._openGroupFor(lead);
+            };
+            toggle.addEventListener('pointerdown', (event) => {
+                suppressTouchClick = false;
+                secondaryTap = event.button === 0 && event.pointerType === 'touch' && event.isPrimary === false
+                    ? { id: event.pointerId, x: event.clientX, y: event.clientY, moved: false } : null;
+                if (event.button !== 0 || lead.movementLocked || lead._options.draggable === false) return;
+                this._startDrag(lead, event, { threshold: 5 });
+            });
+            toggle.addEventListener('pointermove', (event) => {
+                if (!secondaryTap || secondaryTap.id !== event.pointerId) return;
+                if (Math.hypot(event.clientX - secondaryTap.x, event.clientY - secondaryTap.y) >= 5) {
+                    secondaryTap.moved = true;
+                }
+            });
+            toggle.addEventListener('pointerup', (event) => {
+                if (!secondaryTap || secondaryTap.id !== event.pointerId) return;
+                const tap = secondaryTap;
+                secondaryTap = null;
+                if (tap.moved || this._dragState?.moved
+                    || Math.hypot(event.clientX - tap.x, event.clientY - tap.y) >= 5) return;
+                // A world-navigation finger suppresses compatibility clicks;
+                // the second finger still needs to activate this folder.
+                activate();
+                suppressTouchClick = true;
+            });
+            toggle.addEventListener('pointercancel', (event) => {
+                if (secondaryTap?.id === event.pointerId) secondaryTap = null;
+            });
+            toggle.addEventListener('contextmenu', () => { secondaryTap = null; });
+            toggle.addEventListener('click', (event) => {
+                if (suppressTouchClick && event?.detail !== 0) {
+                    suppressTouchClick = false;
+                    return;
+                }
+                activate();
             });
             lead.el.appendChild(toggle);
             // After expansion, Tab proceeds from the folder to its first action.
