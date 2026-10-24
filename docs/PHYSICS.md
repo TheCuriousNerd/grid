@@ -203,6 +203,10 @@ and prismatic joints constrain orientation as well as position. Joint options:
 - A missing `restLength` keeps the anchors' distance at creation; partial axis
   objects such as `{ y: 1 }` mean exactly that axis.
 
+World rotation locks take precedence over hinge limits and motors. An endpoint
+whose locks prevent rotation about the hinge axis stays still; the other
+endpoint receives the correction or drive if it can rotate about that axis.
+
 Rigid point joints solve their three position coordinates on fixed world axes,
 so tiny residual errors cannot choose a different correction axis each pass
 and build up link spin in a resting chain.

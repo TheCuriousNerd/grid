@@ -462,6 +462,16 @@ function angularInverseMass(body, axis) {
     return applyInverseInertia(body, axis, scratch.e).dot(axis);
 }
 
+// A strict axis rotation cannot cross a locked world axis. Reject incompatible
+// hinge motion rather than redirecting its limit correction or motor drive.
+function axisRotationInverseMass(body, axis) {
+    const locks = body.locks.rotation;
+    if ((locks.x && Math.abs(axis.x) > EPSILON)
+        || (locks.y && Math.abs(axis.y) > EPSILON)
+        || (locks.z && Math.abs(axis.z) > EPSILON)) return 0;
+    return angularInverseMass(body, axis);
+}
+
 function rotateBy(rotation, delta, scale = 1) {
     const x = delta.x * scale;
     const y = delta.y * scale;
@@ -1234,12 +1244,12 @@ export class PhysicsWorld {
     // inertia). Used for limits and drives along an axis the joint leaves free.
     _solveAxisRotation(a, b, axis, angle) {
         if (Math.abs(angle) <= EPSILON) return 0;
-        const wA = angularInverseMass(a, axis);
-        const wB = angularInverseMass(b, axis);
+        const wA = axisRotationInverseMass(a, axis);
+        const wB = axisRotationInverseMass(b, axis);
         if (wA + wB <= EPSILON) return 0;
         const lambda = angle / (wA + wB);
-        if (wA > 0) rotateBy(a.rotation, axis, -lambda * wA);
-        if (wB > 0) rotateBy(b.rotation, axis, lambda * wB);
+        if (wA > 0) rotateBy(a.rotation, zeroLockedRotation(a, scratch.a.copy(axis)), -lambda * wA);
+        if (wB > 0) rotateBy(b.rotation, zeroLockedRotation(b, scratch.a.copy(axis)), lambda * wB);
         return angle;
     }
 
@@ -1392,13 +1402,15 @@ export class PhysicsWorld {
             const axis = joint.axis.clone().applyQuaternion(a.rotation);
             const relative = b.angularVelocity.dot(axis)
                 - (isSolverDynamic(a) || a.type === 'kinematic' ? a.angularVelocity.dot(axis) : 0);
-            const w = angularInverseMass(a, axis) + angularInverseMass(b, axis);
+            const wA = axisRotationInverseMass(a, axis);
+            const wB = axisRotationInverseMass(b, axis);
+            const w = wA + wB;
             if (w <= EPSILON) return;
             const limit = joint.motor.maxForce * h;
             const impulse = THREE.MathUtils.clamp((joint.motor.speed - relative) / w, -limit, limit);
             // Drive strictly about the hinge axis; the hinge absorbs off-axis torque.
-            if (isSolverDynamic(a)) a.angularVelocity.addScaledVector(axis, -impulse * angularInverseMass(a, axis));
-            if (isSolverDynamic(b)) b.angularVelocity.addScaledVector(axis, impulse * angularInverseMass(b, axis));
+            if (wA > 0) zeroLockedRotation(a, a.angularVelocity.addScaledVector(axis, -impulse * wA));
+            if (wB > 0) zeroLockedRotation(b, b.angularVelocity.addScaledVector(axis, impulse * wB));
         } else if (joint.type === 'prismatic') {
             const axis = joint.axis.clone().applyQuaternion(a.rotation);
             const relative = b.velocity.dot(axis)
