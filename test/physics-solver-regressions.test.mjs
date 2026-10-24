@@ -252,6 +252,57 @@ test(`${type} constraints recover from exactly antiparallel axes (locked=${locke
     } finally { world.destroy(); }
 });
 
+for (const drive of ['limits', 'motor']) for (const lockedEndpoint of ['a', 'b'])
+for (const otherType of ['static', 'dynamic']) for (const compatible of [false, true])
+test(`hinge ${drive} respect ${lockedEndpoint}'s rotation lock (${otherType} partner, compatible=${compatible})`, () => {
+    const world = new PhysicsWorld({ gravity: { x: 0, y: 0, z: 0 } });
+    try {
+        const axis = new THREE.Vector3(compatible ? 0 : 1, 1, 0).normalize();
+        for (const id of ['a', 'b']) {
+            world.createBody('owner', {
+                id, type: id === lockedEndpoint ? 'dynamic' : otherType,
+                shape: { type: 'sphere', radius: 0.1 }, canSleep: false, angularDamping: 0,
+                ...(id === lockedEndpoint ? { locks: { rotation: { x: true } } } : {})
+            });
+        }
+        world.createJoint('owner', {
+            id: 'joint', type: 'hinge', bodyA: 'a', bodyB: 'b', axis,
+            ...(drive === 'limits' ? { limits: { lower: 30, upper: 60 } }
+                : { motor: { speed: 90, maxForce: 100 } })
+        });
+        for (let tick = 0; tick < 10; tick++) {
+            world.fixedStep();
+            const locked = world.bodies.get(lockedEndpoint);
+            assert.ok(Math.abs(locked.rotation.x) < 1e-9, 'the locked world X axis must not rotate');
+            assert.ok(Math.abs(locked.angularVelocity.x) < 1e-9, 'the locked world X axis must not spin');
+            if (!compatible) {
+                assert.ok(locked.rotation.angleTo(new THREE.Quaternion()) < 1e-9,
+                    'a hinge-axis rotation incompatible with the lock must leave this endpoint still');
+                assert.ok(locked.angularVelocity.length() < 1e-9);
+            }
+        }
+        const a = world.bodies.get('a');
+        const b = world.bodies.get('b');
+        for (const body of [a, b]) {
+            assert.ok(axis.clone().applyQuaternion(body.rotation).distanceTo(axis) < 1e-7,
+                'the hinge axis must remain aligned');
+        }
+        if (compatible || otherType === 'dynamic') {
+            if (drive === 'limits') {
+                const relative = b.rotation.clone().multiply(a.rotation.clone().invert());
+                const angle = 2 * Math.atan2(new THREE.Vector3(relative.x, relative.y, relative.z).dot(axis), relative.w);
+                assert.ok(angle >= Math.PI / 6 - 1e-6 && angle <= Math.PI / 3 + 1e-6,
+                    `the movable endpoint must enforce the hinge limit (got ${angle})`);
+            } else {
+                const speed = b.angularVelocity.clone().sub(a.angularVelocity).dot(axis);
+                assert.ok(Math.abs(speed - Math.PI / 2) < 1e-6,
+                    `the movable endpoint must receive the motor drive (got ${speed})`);
+            }
+        }
+        assert.equal(world.recoveredBodies, 0);
+    } finally { world.destroy(); }
+});
+
 test('a negative ball-cone limit keeps aligned axes at zero instead of generating rotation', () => {
     const world = new PhysicsWorld({ gravity: { x: 0, y: 0, z: 0 } });
     try {
