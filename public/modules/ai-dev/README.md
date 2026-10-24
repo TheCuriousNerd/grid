@@ -526,7 +526,7 @@ objects, including bodies created later in the same batch. Null `bodyA` uses
 the host body; enabled joints need explicit `bodyB`. Body removal/history check
 dependent active joints outside the batch, including when disabling a body. Disabled joints may be staged
 without targets. Force/impulse actions use `args: {value: {x, y, z}}`; wake and
-reset (Reset to Start Pose, 0.19.16) use empty arguments. Physics vectors and
+reset (Reset to Start Pose) use empty arguments. Physics vectors and
 force/impulse components are bounded to ±10,000; collider geometry lists to 128
 entries. Joints accept limits, motors, spring damping and `collideConnected`
 through their live schema. The solver is substepped XPBD with real contact

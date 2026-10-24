@@ -1847,7 +1847,7 @@ targets must be distinct enabled rigid-body components on active editable object
 same-batch bodies resolve before commit. Body removal/history guard dependent
 active joints, including body disabling from declarative actions, and
 force/impulse action arguments use bounded `{value:{x,y,z}}`; `wake` and
-`reset` (Reset to Start Pose, AI Dev 0.19.16) take no arguments.
+`reset` (Reset to Start Pose) take no arguments.
 Native content is the default; create external modules only when explicitly
 requested. Component batches preflight revisions/references, roll back earlier
 commits after a failure, and register one undo entry. Reads/dry runs have a
