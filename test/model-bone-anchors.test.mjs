@@ -862,6 +862,25 @@ for (const pose of [false, true]) test(`switching moves an ordinary empty prop p
     const childData = structuredClone(child.data);
     const result = await createModelBoneAnchors(h.grid, host.id, { pose });
     assert.equal(result.reattachedCount, 1);
+    assert.equal(pivot.data.components[0].boneHelperRole, 'prop');
+    const registry = new ComponentRegistry(); registry.register(createParentAttachmentComponentDefinition());
+    const prepared = registry.prepare(structuredClone(pivot.data.components[0]), 'object');
+    assert.deepEqual(prepared.errors, []); assert.equal(prepared.component.boneHelperRole, 'prop');
+    pivot.data.components[0] = prepared.component;
     assert.equal(pivot.data.components[0].properties.parentObjectId, listModelBoneObjects(h.grid, host.id)[pose ? 'controls' : 'anchors'][0]);
+    assert.deepEqual(child.data, childData); assertMatrix(resolveAttachmentWorldMatrix(child, entities).matrix, before);
+    for (const destination of [!pose, pose, !pose, pose]) {
+        assert.deepEqual(await createModelBoneAnchors(h.grid, host.id, { pose: destination }),
+            { objectCount: 0, existingCount: 1, reattachedCount: 1 });
+        assert.deepEqual(listModelBoneObjects(h.grid, host.id).anchors.length, 1);
+        assert.deepEqual(listModelBoneObjects(h.grid, host.id).controls.length, 1);
+        assert.deepEqual(child.data, childData); assertMatrix(resolveAttachmentWorldMatrix(child, entities).matrix, before);
+    }
+    assert.deepEqual(await createModelBoneAnchors(h.grid, host.id, { pose }), { objectCount: 0, existingCount: 1 });
+    assert.equal(removeModelBoneAnchors(h.grid, host.id, { pose }).objectCount, 1);
+    assert.equal(h.objects.has(pivot.id), true);
+    assert.equal(pivot.data.components[0].properties.parentObjectId, host.id);
+    assert.equal(pivot.data.components[0].boneHelperRole, 'prop');
+    assert.deepEqual(await createModelBoneAnchors(h.grid, host.id, { pose }), { objectCount: 1, existingCount: 0, reattachedCount: 1 });
     assert.deepEqual(child.data, childData); assertMatrix(resolveAttachmentWorldMatrix(child, entities).matrix, before);
 });

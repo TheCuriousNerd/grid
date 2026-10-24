@@ -5,6 +5,17 @@ import { attachmentPropertiesForWorldMatrix, resolveAttachmentWorldMatrix } from
 const clone = value => JSON.parse(JSON.stringify(value));
 const attachments = object => (object.data?.components || []).filter(record => record?.type === 'parent-attachment');
 
+// Preserve ordinary empty prop identity even after helper removal makes it
+// a direct bone follower, which otherwise resembles a legacy generated anchor.
+// Component record metadata survives normal prepare/save/undo without adding
+// authorable behavior or changing the Parent / Attachment version.
+function propAttachmentRecord(object, record, properties) {
+    const next = { ...clone(record), properties: clone(properties) };
+    if (object.type === 'core:group' && object.data?.components?.some(c => c.type === 'empty-helper')
+        && !modelBoneHelperKind(object)) next.boneHelperRole = 'prop';
+    return next;
+}
+
 // Prepare the whole edit before deleting anything. Only immediate surviving
 // children need rebinding: their descendants continue following the same prop.
 export function planBoneHelperRemoval(entities, activeIds, helperIds) {
@@ -49,7 +60,7 @@ export function planBoneHelperRemoval(entities, activeIds, helperIds) {
                 next = derived.properties;
             }
             changes.push({ entityId: object.id, componentId: record.id,
-                before: clone(record), after: { ...clone(record), properties: clone(next) } });
+                before: clone(record), after: propAttachmentRecord(object, record, next) });
             if (changes.length > 2048) throw new Error('Too many attached objects to rebind together');
         }
     }
@@ -57,14 +68,16 @@ export function planBoneHelperRemoval(entities, activeIds, helperIds) {
 }
 
 
-// Generated helpers are never props, including conservative legacy empties.
-// A copied marker's model ID may be stale; the live binding owns the source.
-function isBoneHelper(object) {
-    const records = object.data?.components || [], origin = object.data?.boneAnchorOrigin;
-    return ['anchor', 'control'].includes(origin?.kind)
-        || (object.type === 'core:group' && records.some(c => c.type === 'empty-helper')
-            && records.some(c => c.type === 'parent-attachment' && c.properties?.parentBone)
-            && records.every(c => ['parent-attachment', 'empty-helper'].includes(c.type)));
+// Marked helpers and conservative legacy empties retain the same discovery
+// rules. An explicit prop record keeps switched empty assemblies distinct.
+export function modelBoneHelperKind(object) {
+    if (object?.type !== 'core:group') return null;
+    const origin = object.data?.boneAnchorOrigin;
+    if (origin) return ['anchor', 'control'].includes(origin.kind) ? origin.kind : null;
+    const records = object.data?.components || [], binding = attachments(object).find(c => c.properties?.parentBone);
+    if (!binding || binding.boneHelperRole === 'prop' || !records.some(c => c.type === 'empty-helper')
+        || !records.every(c => ['parent-attachment', 'empty-helper'].includes(c.type))) return null;
+    return drivesModelBone(binding.properties) ? 'control' : 'anchor';
 }
 
 // Move only direct bone followers and immediate props on the opposite helper
@@ -74,18 +87,15 @@ export function boneHelperProps(entities, activeIds, modelId, { pose = false } =
     const sourceBinding = id => {
         if (!sourceHelpers.has(id)) {
             const helper = entities.get(id);
-            const binding = helper?.type === 'core:group' && activeIds.has(id) && isBoneHelper(helper)
-                ? attachments(helper).find(c => c.properties?.parentBone) : null;
-            const origin = helper?.data?.boneAnchorOrigin;
-            const kind = ['anchor', 'control'].includes(origin?.kind) ? origin.kind
-                : !origin ? (drivesModelBone(binding?.properties) ? 'control' : 'anchor') : null;
+            const kind = modelBoneHelperKind(helper);
+            const binding = kind && activeIds.has(id) ? attachments(helper).find(c => c.properties?.parentBone) : null;
             sourceHelpers.set(id, binding && kind && boneModelObjectId(binding.properties) === modelId
                 && kind !== (pose ? 'control' : 'anchor') ? binding : null);
         }
         return sourceHelpers.get(id);
     };
     for (const object of entities.getAll()) {
-        if (!activeIds.has(object.id) || isBoneHelper(object)) continue;
+        if (!activeIds.has(object.id) || object.data?.boneAnchorOrigin || modelBoneHelperKind(object)) continue;
         for (const record of attachments(object)) {
             const properties = record.properties || {};
             if (drivesModelBone(properties)) continue;
@@ -167,7 +177,7 @@ export function planBoneHelperAdoption(entities, activeIds, modelId, helperIds, 
             next = derived.properties;
         }
         changes.push({ entityId: object.id, componentId: record.id,
-            before: clone(record), after: { ...clone(record), properties: clone(next) } });
+            before: clone(record), after: propAttachmentRecord(object, record, next) });
     }
     return changes;
 }

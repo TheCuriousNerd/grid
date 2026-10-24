@@ -1,4 +1,4 @@
-import { boneHelperProps } from './ModelBoneRemoval.js';
+import { boneHelperProps, modelBoneHelperKind } from './ModelBoneRemoval.js';
 import { isActiveAvatar, isOwnAvatar } from '../presence/AvatarEditing.js';
 import * as THREE from 'three';
 import { createStableId } from '../components/ComponentRegistry.js';
@@ -111,12 +111,9 @@ export function listModelBoneObjects(grid, objectId) {
         const attachment = records.find(c => c.type === 'parent-attachment' && c.properties?.parentBone);
         const properties = attachment?.properties;
         if ((properties?.boneModelObjectId || properties?.parentObjectId) !== objectId) continue;
-        const origin = object.data.boneAnchorOrigin;
-        const marked = ['control', 'anchor'].includes(origin?.kind);
-        const legacy = !origin && records.some(c => c.type === 'empty-helper')
-            && records.every(c => ['parent-attachment', 'empty-helper'].includes(c.type));
-        if (!marked && !legacy) continue;
-        const pose = marked ? origin.kind === 'control' : ['pose', 'ik'].includes(properties.boneMode);
+        const kind = modelBoneHelperKind(object);
+        if (!kind) continue;
+        const pose = kind === 'control';
         result[pose ? 'controls' : 'anchors'].push(object.id);
         if (result.anchors.length + result.controls.length > 2048) throw new Error('Too many bone helpers to remove together');
     }
