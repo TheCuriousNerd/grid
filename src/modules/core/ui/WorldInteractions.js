@@ -3615,8 +3615,9 @@ export class WorldInteractions {
                             throw new Error('A bone helper or its delete permission changed');
                         }
                     }
+                    const activeIds = this._activeEntityIds();
                     for (const entity of this.grid.modules.get('core.entities').api.getAll()) {
-                        if (!this._activeEntityIds().has(entity.id) || created.has(entity.id) || changedIds.has(entity.id)) continue;
+                        if (!activeIds.has(entity.id) || created.has(entity.id) || changedIds.has(entity.id)) continue;
                         if (entity.data?.components?.some(c => c.type === 'parent-attachment'
                             && ['parentObjectId', 'boneModelObjectId', 'ikPoleObjectId'].some(key => created.has(c.properties?.[key])))) {
                             throw new Error('Another object now uses these bone helpers; undo its attachment first');

@@ -734,6 +734,9 @@ export class RigidBodyComponentRuntime extends PhysicsComponentRuntimeBase {
         const visible = captureObjectTransform(this.object);
         const externallyMoved = this.lastAppliedTransform
             && !transformsMatch(visible, this.lastAppliedTransform);
+        // Resubmitting a stationary static/kinematic pose invalidates sleeping
+        // contact caches (and creates an unnecessary kinematic substep path).
+        if (this.bodyType !== 'dynamic' && !externallyMoved) return;
         if (this.bodyType === 'dynamic') {
             api.setBodyEditing(this.ownerToken, this.context.component.id, this.object._userTransformEdit === true);
             if (externallyMoved) {

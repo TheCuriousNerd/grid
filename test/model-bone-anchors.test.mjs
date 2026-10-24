@@ -884,3 +884,17 @@ for (const pose of [false, true]) test(`switching moves an ordinary empty prop p
     assert.deepEqual(await createModelBoneAnchors(h.grid, host.id, { pose }), { objectCount: 1, existingCount: 0, reattachedCount: 1 });
     assert.deepEqual(child.data, childData); assertMatrix(resolveAttachmentWorldMatrix(child, entities).matrix, before);
 });
+
+test('undoing helper creation snapshots active membership once for unrelated scene objects', async () => {
+    const { host, key } = rig(), h = harness(host), ui = worldEditing(h);
+    const prop = addObject(h, object('direct-prop', { parentObjectId: host.id, parentBone: key }));
+    prop.type = 'core:cube';
+    for (let i = 0; i < 200; i++) addObject(h, object(`unrelated-${i}`));
+    await createModelBoneAnchors(h.grid, host.id);
+    let scans = 0;
+    const active = ui._activeEntityIds.bind(ui);
+    ui._activeEntityIds = () => { scans++; return active(); };
+    assert.equal(await ui.history.undo(), true);
+    assert.equal(prop.data.components[0].properties.parentObjectId, host.id);
+    assert.ok(scans < 12, `whole-scene membership must not be recopied for every unrelated object (got ${scans} scans)`);
+});

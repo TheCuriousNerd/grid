@@ -143,7 +143,8 @@ export class ModelBonePoseManager {
         this.applied.clear(); this.ikFrames.clear();
         for (const [model] of this.managed) if (model[BONE_POSE_DEFERRED] === this.generation) delete model[BONE_POSE_DEFERRED];
         this.managed.clear();
-        if (this.destroyed || !this.enabled || this.grid.modules.getState?.('core.components') === 'disabled') return;
+        if (this.destroyed || !this.enabled || !this.controls.size
+            || this.grid.modules.getState?.('core.components') === 'disabled') return;
         const spaces = this.grid.modules.get('core.spaces')?.api;
         const visible = spaces?.getVisibleEntityIds?.() || spaces?.getLoadedEntityIds?.() || spaces?.getActiveEntityIds?.();
         for (const { context } of this.controls.values()) {
@@ -162,7 +163,7 @@ export class ModelBonePoseManager {
         return this.applied.get(node);
     }
     applyFrame(frame = null) {
-        if (this.destroyed || !this.enabled) return;
+        if (this.destroyed || !this.enabled || !this.controls.size) return;
         const entities = this.grid.modules.get('core.entities')?.api;
         const spaces = this.grid.modules.get('core.spaces')?.api;
         const visible = spaces?.getVisibleEntityIds?.() || spaces?.getLoadedEntityIds?.() || spaces?.getActiveEntityIds?.();

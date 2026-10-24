@@ -1962,3 +1962,34 @@ test('preparing an unedited dynamic body preserves its authored launch velocity'
     harness.physics.onUnload();
     harness.disposeContext();
 });
+
+for (const bodyType of ['static', 'kinematic']) test(`stationary ${bodyType} components retain sleeping contact caches and still consume edits`, async t => {
+    const harness = await createHarness();
+    const definition = definitionsFor(harness)['rigid-body'];
+    const object = objectAt('support', { x: 0, y: 3, z: 0 });
+    const component = { id: 'support-body', type: 'rigid-body', version: 1, enabled: true,
+        properties: { ...definition.defaultProperties, bodyType } };
+    object.data.components = [component];
+    const runtime = definition.createRuntime(componentContext(harness, component, object));
+    t.after(() => { runtime.destroy(); harness.physics.onUnload(); harness.disposeContext(); });
+    runtime.start();
+    const world = harness.physics.world;
+    world.createBody('sleeper', { id: 'resting', type: 'dynamic', startSleeping: true,
+        position: { x: 0, y: 4, z: 0 }, shape: { type: 'sphere', radius: 0.5 } });
+    const task = harness.components.scheduled.get('core.physics:fixed-step');
+    task.run({ delta: 1 / 60 }); runtime.updateFrame();
+    const cached = new Map(world.pairCache);
+    assert.ok(cached.size > 0, 'a sleeping contact is cached');
+    for (let tick = 0; tick < 6; tick++) {
+        task.run({ delta: 1 / 60 }); runtime.updateFrame();
+        assert.equal(world.getBodyState('resting').sleeping, true);
+        for (const [key, value] of cached) assert.equal(world.pairCache.get(key), value,
+            'an unchanged authored transform must reuse its contact manifold');
+    }
+    object.position.x = 2;
+    task.run({ delta: 1 / 60 }); runtime.updateFrame();
+    assert.equal(world.getBodyState(component.id).position.x, 2, 'user edits reach physics before it publishes a pose');
+    task.run({ delta: 1 / 60 }); runtime.updateFrame();
+    assert.deepEqual(world.getBodyState(component.id).velocity, { x: 0, y: 0, z: 0 },
+        'an unchanged kinematic target stops after the move');
+});
