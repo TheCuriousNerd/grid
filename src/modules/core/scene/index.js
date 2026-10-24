@@ -4479,13 +4479,16 @@ export default {
         const { sprint, rotateLeft, rotateRight, lookUp, lookDown } = keys;
 
         // Resolve camera steering before movement so this frame uses its
-        // current heading. The whole right-drag gesture owns facing, including
-        // frames with no mouse delta; movement must not take it back between samples.
+        // current heading. A steering gesture owns facing between samples too.
+        const touchCameraSteering = input.isTouchLooking?.() === true;
         const mouseDelta = input.getMouseDelta();
         const turningDisabled = this.avatarCameraKey?.startsWith('vrm:')
             ? this.disableRightDragVrmTurning !== false : this.disableRightDragDiscTurning === true;
         const rightCameraSteering = this.rightDown?.moved === true && !turningDisabled
             && this.grid.modules.get?.('core.ui')?.api?.isRightDragCameraEnabled?.() !== false;
+        // Touch has no right mouse button. Its look gesture steers the avatar
+        // directly so the joystick follows the view in either movement mode.
+        const cameraSteering = rightCameraSteering || touchCameraSteering;
         if (this.leftCameraDelta) {
             mouseDelta.x += this.leftCameraDelta.x;
             mouseDelta.y += this.leftCameraDelta.y;
@@ -4502,7 +4505,7 @@ export default {
             }
         }
 
-        if (rightCameraSteering) {
+        if (cameraSteering) {
             const facing = this.cameraMode === 'third' ? this.thirdPersonPlayerQuaternion : this.camera.quaternion;
             this.spatialPlayerYaw = new THREE.Euler().setFromQuaternion(facing, 'YXZ').y;
         }
@@ -4510,7 +4513,7 @@ export default {
         // Get camera directions
         const direction = new THREE.Vector3();
         this.camera.getWorldDirection(direction);
-        if (this.directionalMovement === false || rightCameraSteering) {
+        if (this.directionalMovement === false || cameraSteering) {
             const yaw = this.spatialPlayerYaw ?? 0;
             direction.set(-Math.sin(yaw), 0, -Math.cos(yaw));
         }
@@ -4584,18 +4587,18 @@ export default {
 
         const movedX = movementPosition.x - previousX;
         const movedZ = movementPosition.z - previousZ;
-        if (!rightCameraSteering && this.directionalMovement !== false && movedX * movedX + movedZ * movedZ > 1e-12) {
+        if (!cameraSteering && this.directionalMovement !== false && movedX * movedX + movedZ * movedZ > 1e-12) {
             this.spatialPlayerYaw = flatlandYawFromMotion(movedX, movedZ, this.spatialPlayerYaw);
         }
 
-        if (rotateLeft && !rightCameraSteering) {
+        if (rotateLeft && !cameraSteering) {
             const angle = this.rotateSpeed * deltaTime;
             this.spatialPlayerYaw += angle;
             if (!this._rotateThirdPersonOrbitOnWorldY?.(angle)) {
                 this.camera.rotateOnWorldAxis(new THREE.Vector3(0, 1, 0), angle);
             }
         }
-        if (rotateRight && !rightCameraSteering) {
+        if (rotateRight && !cameraSteering) {
             const angle = -this.rotateSpeed * deltaTime;
             this.spatialPlayerYaw += angle;
             if (!this._rotateThirdPersonOrbitOnWorldY?.(angle)) {

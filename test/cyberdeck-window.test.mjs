@@ -5369,7 +5369,7 @@ test('Cyberdeck Settings lists circle buttons as their groups, above the panels'
 
 test('UI Reset All confirms and restores only UI preferences, with partial widget reporting', async (t) => {
     const harness = settingsHarness(t, {
-        settings: { autoHideButtons: true, maximizeWindowsEdgeToEdge: true, selectionDragColor: '#ff0000',
+        settings: { desktopFolderButtonGroups: true, autoHideButtons: true, maximizeWindowsEdgeToEdge: true, selectionDragColor: '#ff0000',
             selectionHighlightColor: '#00ff00', inventoryCopyOnDragOut: false, allowCustomShaders: true },
         widgetLayoutReset: { restored: ['button', 'panel'], skipped: ['inline'], failed: ['camera'] }
     });
@@ -5384,6 +5384,7 @@ test('UI Reset All confirms and restores only UI preferences, with partial widge
     assert.equal(harness.confirmations.length, 1, 'double clicks cannot duplicate approval');
     assert.match(harness.confirmations[0].message, /panel visibility/);
     assert.deepEqual(harness.writes, [
+        { key: 'desktopFolderButtonGroups', value: false },
         { key: 'autoHideButtons', value: false },
         { key: 'maximizeWindowsEdgeToEdge', value: false },
         { key: 'selectionDragColor', value: '#44aaff' },
@@ -5392,6 +5393,8 @@ test('UI Reset All confirms and restores only UI preferences, with partial widge
     assert.deepEqual(harness.widgetCalls, [{ op: 'reset' }]);
     assert.deepEqual(harness.notifications, ['UI preferences reset; widgets: 2 restored, 1 left in place, 1 unavailable']);
     const settings = await harness.grid.modules.get('core.storage').api.getUserSettings();
+    assert.equal(settings.desktopFolderButtonGroups, false);
+    assert.equal(pane.querySelector('[data-setting-key="desktopFolderButtonGroups"]').checked, false);
     assert.equal(settings.autoHideButtons, false);
     assert.equal(pane.querySelector('[data-setting-key="autoHideButtons"]').checked, false);
     assert.equal(settings.inventoryCopyOnDragOut, false);
@@ -7081,6 +7084,23 @@ test('General settings keep independent right-drag turning preferences with avat
     await reopened._ready;
     assert.equal(reopened.querySelector('[data-setting-key="disableRightDragVrmTurning"]').checked, false);
     assert.equal(reopened.querySelector('[data-setting-key="disableRightDragDiscTurning"]').checked, true);
+    pane._dispose(); reopened._dispose();
+});
+
+test('UI General desktop folder button groups defaults off and persists when toggled', async (t) => {
+    const harness = settingsHarness(t);
+    const pane = createGeneralPane(harness.grid, { uiOnly: true });
+    await pane._ready;
+    const toggle = pane.querySelector('[data-setting-key="desktopFolderButtonGroups"]');
+    assert.equal(toggle.checked, false);
+    assert.equal(toggle.getAttribute('aria-label'), 'Folder button groups on desktop');
+    toggle.checked = true;
+    toggle.dispatch('change');
+    await flush();
+    assert.deepEqual(harness.writes, [{ key: 'desktopFolderButtonGroups', value: true }]);
+    const reopened = createGeneralPane(harness.grid, { uiOnly: true });
+    await reopened._ready;
+    assert.equal(reopened.querySelector('[data-setting-key="desktopFolderButtonGroups"]').checked, true);
     pane._dispose(); reopened._dispose();
 });
 

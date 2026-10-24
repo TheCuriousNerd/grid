@@ -1086,6 +1086,7 @@ export class StorageManager {
             spawnImagesAndPdfsFlat: false,
             maximizeWindowsEdgeToEdge: false,
             autoHideButtons: false,
+            desktopFolderButtonGroups: false,
             confirmSingleObjectDelete: false,
             confirmGroupObjectDelete: true,
             selectionDragColor: '#44aaff',
