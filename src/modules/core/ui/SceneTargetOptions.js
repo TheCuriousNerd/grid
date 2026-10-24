@@ -1,3 +1,4 @@
+import { isActiveAvatar } from '../presence/AvatarEditing.js';
 import { getEntityDisplayName } from '../console/CommandUtils.js';
 
 export function listSceneObjects(grid) {
@@ -5,7 +6,7 @@ export function listSceneObjects(grid) {
     const activeIds = grid.modules.get('core.spaces')?.api?.getActiveEntityIds?.();
     return (Array.isArray(all) ? all : [])
         .filter((entity) => typeof entity?.id === 'string' && entity.id
-            && (!(activeIds instanceof Set) || activeIds.has(entity.id)))
+            && (!(activeIds instanceof Set) || activeIds.has(entity.id) || isActiveAvatar(entity)))
         .sort((a, b) => getEntityDisplayName(a).localeCompare(
             getEntityDisplayName(b), undefined, { sensitivity: 'base', numeric: true }));
 }

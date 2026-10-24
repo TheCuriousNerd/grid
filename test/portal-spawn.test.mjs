@@ -366,6 +366,7 @@ test('interactive portal supplies its own affordance and component actions', () 
     const component = registry.create('portal-spawn', { prompt: 'Beam me up' }, { targetKind: 'object' });
     assert.deepEqual(resolveObjectInteraction([component], registry), {
         componentId: component.id,
+        activation: 'double-click',
         label: 'Beam me up',
         prompt: 'Beam me up'
     });

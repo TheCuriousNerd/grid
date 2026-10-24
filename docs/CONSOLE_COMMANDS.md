@@ -118,13 +118,20 @@ colocated cannot be a `goto user` target; use `space visit` to enter their layer
 | `entity info <id\|name>` | Print an entity's type, transform, visibility, layer status, owner, and tags. |
 | `entity counts` | Count live entities by type. |
 | `unpack [objectId] [--preview] [--depth N]` | Replace an object holding a Model component with the graph of objects that model describes. Acts on the current selection when no ID is given. `--preview` reports the object count and warnings without changing anything; `--depth N` promotes only N levels and keeps the rest inside the deepest objects. See [Model Graph](./MODEL_GRAPH.md). |
+| `physics lab` / `physics lab list` | List the Physics Lab edge-case scenarios. |
+| `physics lab run [id\|all]` | Run scenarios headlessly against the live solver build and print each measured check against its expectation. Read-only. |
+| `physics lab spawn <id\|all> [x z]` | Place scenarios as ordinary objects with physics components, labels, and Reset/Go pads, at the given ground position or six meters ahead of the camera. See [Spatial Queries and Physics](./PHYSICS.md#physics-lab). |
+| `physics lab clear [id\|all]` | Remove placed Physics Lab objects (all, or one scenario's) from the active layer as one undo step. |
 
 `entities` is an alias for the entire `entity` command family.
 
-`unpack` is the one console command that creates many objects at once. It goes
-through the same permission-aware, atomic, single-undo-entry path as Prefab
-placement, and it refuses rather than partially building when a model would
-exceed the 256-object limit.
+`unpack` and `physics lab spawn` are the console commands that create many
+objects at once. Both go through the same permission-aware, atomic,
+single-undo-entry path as Prefab placement; `unpack` refuses rather than
+partially building when a model would exceed the 256-object limit, and
+`physics lab spawn` places at exact scale because its joints are calibrated in
+meters. `physics lab clear` removes only objects carrying Physics Lab data, through
+the same permission-checked, single-undo world path.
 
 The console intentionally does not expose raw delete, move, rename, or clone
 operations. Those mutations must remain permission-checked, undoable,

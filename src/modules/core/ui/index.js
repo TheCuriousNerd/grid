@@ -1,3 +1,4 @@
+import { isActiveAvatar } from '../presence/AvatarEditing.js';
 import { ConfirmationDialog } from './ConfirmationDialog.js';
 import { UIManager } from './UIManager.js';
 import { MainMenu } from './MainMenu.js';
@@ -510,9 +511,8 @@ const CoreUI = {
             const activeIds = this.grid.modules.get('core.spaces')?.api?.getActiveEntityIds?.();
             const isActive = activeIds instanceof Set ? activeIds.has(entityId)
                 : Array.isArray(activeIds) && activeIds.includes(entityId);
-            if (!isActive) return false;
             const entity = this.grid.modules.get('core.entities')?.api?.get?.(entityId);
-            if (!entity || !this.worldInteractions) return false;
+            if (!entity || (!isActive && !isActiveAvatar(entity)) || !this.worldInteractions) return false;
             return !!this.worldInteractions._showProperties(
                 entity,
                 Math.max(20, Math.round(window.innerWidth / 2 - 170)),
@@ -592,6 +592,10 @@ const CoreUI = {
             return this.worldInteractions.spawnEntityGraphFromData(records, historyLabel, options);
         },
 
+        spawnBoneAnchorGraph(records, modelId, helperIds, options = {}) {
+            return this.worldInteractions.spawnBoneAnchorGraph(records, modelId, helperIds, options);
+        },
+
         // Swap one object for a whole graph as a single undo entry, restoring
         // the original if the graph cannot be placed. Unpacking a model into
         // objects is the first caller.
@@ -649,6 +653,10 @@ const CoreUI = {
 
         removeEntity(entityId, historyLabel = 'delete') {
             return this.worldInteractions.removeEntity(entityId, historyLabel);
+        },
+
+        removeEntities(entityIds, historyLabel = 'delete', options = {}) {
+            return this.worldInteractions.removeEntities(entityIds, historyLabel, options);
         },
 
         removeFileReferences(hashes, historyLabel = 'forget missing file') {

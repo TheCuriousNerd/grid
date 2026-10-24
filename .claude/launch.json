@@ -8,6 +8,12 @@
             "port": 5173
         },
         {
+            "name": "grid-physics-lab",
+            "runtimeExecutable": "env",
+            "runtimeArgs": ["GRID_DISABLE_P2P=true", "npm", "run", "dev:full"],
+            "port": 5173
+        },
+        {
             "name": "grid-vite-alt",
             "runtimeExecutable": "npx",
             "runtimeArgs": ["vite", "--port", "5175", "--strictPort"],
