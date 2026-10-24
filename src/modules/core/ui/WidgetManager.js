@@ -2180,6 +2180,7 @@ export class WidgetManager {
         const layerRect = this.layer.getBoundingClientRect();
         const offsetX = event.clientX - widgetRect.left;
         const offsetY = event.clientY - widgetRect.top;
+        const pointer = event.type === 'pointerdown';
         const begin = () => {
             widget.el.classList.add('grid-widget--dragging');
             this.setPosition(
@@ -2191,6 +2192,7 @@ export class WidgetManager {
             widget.el.style.zIndex = String(++this.zCounter);
         };
         const move = (moveEvent) => {
+            if (pointer && moveEvent.pointerId !== event.pointerId) return;
             if (!state.moved) {
                 if (Math.hypot(moveEvent.clientX - event.clientX,
                     moveEvent.clientY - event.clientY) < threshold) return;
@@ -2204,8 +2206,10 @@ export class WidgetManager {
                 { persist: false, notify: false }
             );
         };
-        const up = () => this._stopDrag();
-        const pointer = event.type === 'pointerdown';
+        const up = (upEvent) => {
+            if (pointer && upEvent && upEvent.type !== 'blur' && upEvent.pointerId !== event.pointerId) return;
+            this._stopDrag();
+        };
         const state = {
             widget, move, up, moved: threshold === 0,
             suppressClick: threshold > 0,

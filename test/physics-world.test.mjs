@@ -359,6 +359,47 @@ test('joint creation snaps mismatched authoring without launching bodies', () =>
     assert.ok(speed(bob) < 1e-6, 'stabilization moves bodies without adding velocity');
 });
 
+test('held joint assemblies stabilize before their first integration step', () => {
+    const world = new PhysicsWorld({ gravity: { x: 0, y: 0, z: 0 }, creationHoldSteps: 3 });
+    world.createBody('owner', { id: 'anchor', type: 'static', shape: { type: 'sphere', radius: 0.1 } });
+    world.createBody('owner', {
+        id: 'bob', type: 'dynamic', position: { x: 0.4, y: -1.3 }, canSleep: false,
+        shape: { type: 'sphere', radius: 0.1 }
+    });
+    world.createJoint('owner', {
+        id: 'ball', type: 'ball', bodyA: 'anchor', bodyB: 'bob', anchorB: { y: 1 }
+    });
+    for (let tick = 0; tick < 3; tick++) {
+        world.fixedStep();
+        assert.equal(world.getBodyState('bob').position.x, 0.4, 'the creation hold keeps the authored pose');
+    }
+    world.fixedStep();
+    const bob = world.getBodyState('bob');
+    near(Math.hypot(bob.position.x, bob.position.y + 1, bob.position.z), 0, 1e-4);
+    assert.ok(speed(bob) < 1e-6, `release must not turn joint snapping into velocity (got ${speed(bob)})`);
+    world.fixedStep();
+    assert.ok(speed(world.getBodyState('bob')) < 1e-6, 'the stabilized assembly stays at rest');
+});
+
+test('distance joint limits constrain the range without restoring an out-of-range rest length or removing slack', () => {
+    for (const start of [1, 5]) {
+        const world = new PhysicsWorld({ gravity: { x: 0, y: 0, z: 0 } });
+        world.createBody('owner', { id: 'anchor', type: 'static', shape: { type: 'sphere', radius: 0.1 } });
+        world.createBody('owner', {
+            id: 'bob', type: 'dynamic', position: { x: start }, canSleep: false,
+            shape: { type: 'sphere', radius: 0.1 }
+        });
+        world.createJoint('owner', {
+            id: 'rope', type: 'distance', bodyA: 'anchor', bodyB: 'bob', restLength: 5,
+            limits: { lower: 0, upper: 2 }
+        });
+        for (let tick = 0; tick < 4; tick++) world.fixedStep();
+        const bob = world.getBodyState('bob');
+        near(bob.position.x, Math.min(start, 2), 1e-6, `starting distance ${start}: `);
+        assert.ok(speed(bob) < 1e-6, 'a valid resting rope adds no velocity');
+    }
+});
+
 test('hinge limits and motors drive bodies while jointed pairs skip collision by default', () => {
     const world = new PhysicsWorld({ gravity: { x: 0, y: 0, z: 0 } });
     world.createBody('owner', { id: 'post', type: 'static', shape: { type: 'box', halfExtents: { x: 0.1, y: 1, z: 0.1 } } });

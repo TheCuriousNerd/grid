@@ -1115,6 +1115,7 @@ export class PhysicsWorld {
             relativeOffset: bodyB.position.clone().sub(bodyA.position)
                 .applyQuaternion(bodyA.rotation.clone().invert()),
             relativeRotation,
+            pendingStabilization: true,
             lambdas: { rotation: { value: 0 }, point: { value: 0 } },
             authoredConfiguration: plain(configuration)
         };
@@ -1353,7 +1354,7 @@ export class PhysicsWorld {
                 lower: Math.max(0, joint.limits.lower),
                 upper: joint.limits.upper
             }, 0, h);
-            if (rigidOnly || !Number.isFinite(joint.compliance)) return;
+            return;
         }
         if (Number.isFinite(compliance)) {
             this._solvePointConstraint(a, b, joint.anchorA, joint.anchorB, 'distance',
@@ -2209,8 +2210,15 @@ export class PhysicsWorld {
         const orderedJoints = [...this.joints.values()].sort(compareIds);
         this._prepareBodies(orderedBodies, dt);
         if (this.pendingStabilization) {
-            this.pendingStabilization = false;
-            this._stabilizeJoints(orderedJoints);
+            // Held endpoints cannot be corrected yet. Keep their joints
+            // pending until release, before integration can turn snapping into
+            // velocity, while allowing unrelated ready joints to stabilize.
+            const ready = orderedJoints.filter((joint) => joint.pendingStabilization
+                && this.bodies.get(joint.bodyA)?.heldSince == null
+                && this.bodies.get(joint.bodyB)?.heldSince == null);
+            if (ready.length) this._stabilizeJoints(orderedJoints);
+            for (const joint of ready) joint.pendingStabilization = false;
+            this.pendingStabilization = orderedJoints.some((joint) => joint.pendingStabilization);
         }
         const { contacts, collisions, triggers, links, solving } = this._detect(orderedBodies, dt);
         this.lastContactCount = contacts.length;
