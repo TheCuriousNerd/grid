@@ -702,6 +702,45 @@ test('folder groups default off on desktop, stay on for mobile, and switch witho
     assert.equal(listeners.size, 0, 'pointer listeners are removed on unload');
 });
 
+test('folder dragging ignores movement and release from every other pointer', (t) => {
+    const previousWindow = globalThis.window;
+    const listeners = new Map();
+    globalThis.window = {
+        addEventListener(type, listener) { listeners.set(type, listener); },
+        removeEventListener(type, listener) { if (listeners.get(type) === listener) listeners.delete(type); }
+    };
+    t.after(() => { globalThis.window = previousWindow; });
+    const harness = createHarness(t);
+    const manager = initManager(harness);
+    harness.grid.modules.emit('settings:changed', { key: 'desktopFolderButtonGroups', value: true });
+    manager.layer.getBoundingClientRect = () => ({ left: 0, top: 0, width: 800, height: 600 });
+    const options = { owner: 'ext.groups', chrome: 'bare', width: 48, cornerSnapping: true };
+    const lead = manager.create({ ...options, id: 'pointer-lead', content: 'Action' });
+    const member = manager.create({ ...options, id: 'pointer-member', content: 'Member' });
+    lead.setPosition(300, 300);
+    manager.groupWidgets(member.id, lead.id);
+    lead.el.getBoundingClientRect = () => ({ left: lead.x, top: lead.y, width: 48, height: 48 });
+    const writes = harness.storageWrites.length;
+    lead._groupToggle.listeners.get('pointerdown')[0]({ type: 'pointerdown', button: 0, pointerId: 2, clientX: 324, clientY: 324 });
+    listeners.get('pointermove')({ type: 'pointermove', pointerId: 1, clientX: 500, clientY: 500 });
+    assert.deepEqual([lead.x, lead.y], [300, 300], 'the joystick finger cannot drag the folder');
+    listeners.get('pointerup')({ type: 'pointerup', pointerId: 1 });
+    assert.ok(manager._dragState, 'an unrelated release does not end the folder gesture');
+    listeners.get('pointercancel')({ type: 'pointercancel', pointerId: 1 });
+    assert.ok(manager._dragState, 'an unrelated cancellation does not end the folder gesture');
+    assert.equal(harness.storageWrites.length, writes);
+    listeners.get('pointerup')({ type: 'pointerup', pointerId: 2 });
+    assert.equal(manager._dragState, null);
+    lead._groupToggle.listeners.get('click')[0]();
+    assert.equal(lead._groupToggle.getAttribute('aria-expanded'), 'true', 'the folder tap still opens the group');
+
+    lead._groupToggle.listeners.get('pointerdown')[0]({ type: 'pointerdown', button: 0, pointerId: 3, clientX: 324, clientY: 324 });
+    listeners.get('pointermove')({ type: 'pointermove', pointerId: 3, clientX: 344, clientY: 334 });
+    assert.deepEqual([lead.x, lead.y], [320, 310], 'the owning pointer can move the group');
+    listeners.get('blur')({ type: 'blur' });
+    assert.equal(manager._dragState, null, 'window blur releases the owning drag');
+});
+
 test('desktop folder preference loads on reload and a newer toggle wins over pending settings', async (t) => {
     const harness = createHarness(t);
     let resolveSettings;

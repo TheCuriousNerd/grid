@@ -6852,7 +6852,10 @@ test('AvatarEntity multiplies authored alpha through live, away, speaking, and b
     assert.deepEqual(avatar.position.toArray(), [4, 2, -3]);
     assert.deepEqual(avatar.targetPosition.toArray(), [4, 2, -3]);
     assert.deepEqual(avatar.mesh.position.toArray(), [4, 2, -3]);
-    assert.equal(avatar.discGroup.rotation.y, Math.PI / 3);
+    const discFacing = new THREE.Euler().setFromQuaternion(
+        avatar.discGroup.getWorldQuaternion(new THREE.Quaternion()), 'YXZ').y;
+    assert.ok(Math.abs(discFacing - Math.PI / 3) < 1e-9,
+        'the disc retains the presence heading when the avatar root owns rotation');
     assert.equal(avatar.data.avatarDisc.style, 'orbit');
     assert.equal(avatar.data.avatarDisc.body, '#123456');
     assert.equal(avatar.discBody.material.color.getHex(), 0x123456);
