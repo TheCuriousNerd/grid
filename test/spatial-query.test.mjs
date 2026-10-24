@@ -247,3 +247,32 @@ test('serialized shape inputs reject unbounded or unsupported mesh work', () => 
         indices: [0, 1, 99]
     }), /out of range/);
 });
+
+test('solver proxy synchronization reuses resting geometry and refreshes moved geometry', () => {
+    const service = new SpatialQueryService();
+    const owner = Symbol('resting-shape');
+    service.registerProxy(owner, {
+        id: 'resting-box', shape: { type: 'box', halfExtents: { x: 1, y: 1, z: 1 } }
+    });
+    const proxy = service.proxies.get('resting-box');
+    const transform = {
+        position: proxy.transform.position.clone(),
+        rotation: proxy.transform.rotation.clone(),
+        scale: proxy.transform.scale.clone()
+    };
+    const restingShape = proxy.worldShape;
+    for (let i = 0; i < 100; i++) assert.equal(service._moveProxy(owner, proxy.id, transform), true);
+    assert.strictEqual(proxy.worldShape, restingShape, 'resting steps must not rebuild world geometry');
+    transform.position.x = 5;
+    assert.equal(service._moveProxy(Symbol('foreign'), proxy.id, transform), false);
+    assert.strictEqual(proxy.worldShape, restingShape);
+    assert.equal(service._moveProxy(owner, proxy.id, transform), true);
+    assert.notStrictEqual(proxy.worldShape, restingShape);
+    assert.equal(service.raycast({ origin: { x: 0, y: 0, z: 0 }, direction: { x: 1, y: 0, z: 0 }, maxDistance: 10 })[0].distance, 4);
+    transform.scale.x = 2;
+    service._moveProxy(owner, proxy.id, transform);
+    assert.equal(service.raycast({ origin: { x: 0, y: 0, z: 0 }, direction: { x: 1, y: 0, z: 0 }, maxDistance: 10 })[0].distance, 3);
+    transform.rotation.setFromAxisAngle(transform.position.clone().set(0, 0, 1), Math.PI / 2);
+    service._moveProxy(owner, proxy.id, transform);
+    assert.ok(Math.abs(service.raycast({ origin: { x: 0, y: 0, z: 0 }, direction: { x: 1, y: 0, z: 0 }, maxDistance: 10 })[0].distance - 4) < 1e-8);
+});

@@ -2610,6 +2610,7 @@ test('interact triggers target stable audio IDs in authored order and emit messa
 
     assert.deepEqual(resolveObjectInteraction(object.data.components, registry), {
         componentId: 'trigger-1',
+        activation: 'double-click',
         label: 'Turn radio on/off',
         prompt: 'Turn radio on/off'
     });
@@ -2713,6 +2714,23 @@ test('interaction eligibility ignores disabled, invalid, and non-interact trigge
     });
     assert.equal(Object.prototype.hasOwnProperty.call(defaultTrigger.properties, 'prompt'), false,
         'legacy-compatible Trigger v1 does not serialize a label until one is authored');
+});
+
+test('interaction activation defaults to double-click and Interaction Settings overrides the Trigger gesture', () => {
+    const registry = new ComponentRegistry();
+    registry.register(createInteractionComponentDefinition()); registry.register(createTriggerComponentDefinition());
+    const trigger = registry.create('trigger', { activation: 'single-click', prompt: 'Press', actions: [] },
+        { id: 'click-trigger', targetKind: 'object' });
+    assert.equal(resolveObjectInteraction([trigger], registry).activation, 'single-click');
+    const settings = registry.create('interaction', {}, { id: 'settings', targetKind: 'object' });
+    assert.equal(resolveObjectInteraction([trigger, settings], registry).activation, 'double-click');
+    settings.properties.activation = 'single-click';
+    trigger.properties.activation = 'double-click';
+    assert.equal(resolveObjectInteraction([trigger, settings], registry).activation, 'single-click');
+    settings.enabled = false;
+    assert.equal(resolveObjectInteraction([trigger, settings], registry).activation, 'double-click');
+    assert.equal(createTriggerComponentDefinition().version, 1);
+    assert.equal(createInteractionComponentDefinition().version, 1);
 });
 
 test('owner-audience triggers resolve only for the object owner', () => {

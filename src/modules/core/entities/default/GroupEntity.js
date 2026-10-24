@@ -51,9 +51,16 @@ export class GroupEntity extends Entity {
         if (this.data.pickable !== false) {
             const { geometry, material } = pickResources();
             this.pickProxy = new THREE.Mesh(geometry, material);
+            this._sizePickProxy();
             this.pickProxy.userData.entityId = this.id;
             this.mesh.add(this.pickProxy);
         }
+    }
+
+    _sizePickProxy() {
+        const size = Number(this.data.pickSize);
+        this.pickProxy.scale.setScalar(Number.isFinite(size) && size > 0
+            ? Math.min(10, Math.max(0.01, size)) / 0.2 : 1);
     }
 
     setPickable(pickable) {
@@ -62,6 +69,7 @@ export class GroupEntity extends Entity {
         if (next && !this.pickProxy) {
             const { geometry, material } = pickResources();
             this.pickProxy = new THREE.Mesh(geometry, material);
+            this._sizePickProxy();
             this.pickProxy.userData.entityId = this.id;
             this.mesh?.add(this.pickProxy);
             return;

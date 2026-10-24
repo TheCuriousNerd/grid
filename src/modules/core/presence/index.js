@@ -1,4 +1,5 @@
 import { AVATAR_LIMITS_SETTING } from '../../../../shared/avatar-limits.js';
+import { ACTIVE_AVATAR } from './AvatarEditing.js';
 import { PresenceManager } from './PresenceManager.js';
 import { AvatarEntity } from './entities/AvatarEntity.js';
 import { collectUserRecords, formatUserRecord } from '../console/CommandUtils.js';
@@ -44,6 +45,7 @@ export default {
         this.api.getRemotePresences = this.api.getRemotePresences.bind(this);
         this.api.getPresence = this.api.getPresence.bind(this);
         this.api.getAvatarEntity = this.api.getAvatarEntity.bind(this);
+        this.api.setAvatarBoneDisplay = this.api.setAvatarBoneDisplay.bind(this);
         this.api.isColocated = this.api.isColocated.bind(this);
         this.api.getColocatedPublicKeys = this.api.getColocatedPublicKeys.bind(this);
         this.api.setBroadcastRate = this.api.setBroadcastRate.bind(this);
@@ -114,6 +116,7 @@ export default {
     onDisable() {
         this.manager._paused = true;
         for (const entity of [this.manager.selfAvatar, ...this.manager.avatarEntities.values()]) {
+            if (entity) entity[ACTIVE_AVATAR] = false;
             entity?.pauseAvatarModel?.(true);
             if (entity?.mesh) entity.mesh.visible = false;
         }
@@ -122,6 +125,7 @@ export default {
     onEnable() {
         this.manager._paused = false;
         for (const entity of [this.manager.selfAvatar, ...this.manager.avatarEntities.values()]) {
+            if (entity) entity[ACTIVE_AVATAR] = true;
             entity?.pauseAvatarModel?.(false);
             if (entity?.mesh) entity.mesh.visible = true;
         }
@@ -181,6 +185,10 @@ export default {
         // Get avatar entity for a user
         getAvatarEntity(publicKey) {
             return this.manager.getAvatarEntity(publicKey);
+        },
+
+        setAvatarBoneDisplay(entityId, value) {
+            return this.manager.setAvatarBoneDisplay(entityId, value);
         },
 
         // Whether a remote user reports being in the space we are in. Pass

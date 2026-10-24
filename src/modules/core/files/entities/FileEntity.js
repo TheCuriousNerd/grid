@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import { isModelPoseManaged, registerModelAttachmentSource } from '../../assets/ModelAttachmentTargets.js';
 import {
     applyModelAssetOpacity,
     createModelGeometryMesh,
@@ -2119,6 +2120,8 @@ export class FileEntity extends Entity {
             });
             this.modelGroup.add(model);
             this._modelObject = model;
+            this._attachmentSourceDispose?.();
+            this._attachmentSourceDispose = registerModelAttachmentSource(this, model, model);
 
             let splatDetails = null;
             model.traverse?.((object) => {
@@ -2190,6 +2193,8 @@ export class FileEntity extends Entity {
     }
 
     _dispose3DModelPreview() {
+        this._attachmentSourceDispose?.();
+        this._attachmentSourceDispose = null;
         if (this.modelGroup) {
             for (const child of [...this.modelGroup.children]) this._disposeModelObject(child);
         }
@@ -2511,7 +2516,7 @@ export class FileEntity extends Entity {
         if (this.modelPreview) {
             this.modelPreview.rotation.y = (sharedElapsed * 0.5) % (Math.PI * 2);
         }
-        if (this.modelGroup?.visible) {
+        if (this.modelGroup?.visible && !isModelPoseManaged(this._modelObject)) {
             updateModelAssetRuntime(this._modelObject, deltaTime);
         }
 

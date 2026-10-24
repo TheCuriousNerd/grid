@@ -450,7 +450,7 @@ test('native physics discovery, falling body, impulse interaction and recreated 
     }
     const bodySchema = (await h.dev._executeSpaceTool('grid_component_catalog', { type: 'rigid-body' })).result.types[0];
     assert.equal(bodySchema.properties.initialVelocity.max, 10000);
-    assert.deepEqual(Object.keys(bodySchema.actionArguments), ['applyForce', 'applyImpulse', 'wake']);
+    assert.deepEqual(Object.keys(bodySchema.actionArguments), ['applyForce', 'applyImpulse', 'wake', 'reset']);
     h.add('ball', { position: { x: 0, y: 4, z: 0 } });
     h.add('button');
     const edits = [h.edit('ball', [

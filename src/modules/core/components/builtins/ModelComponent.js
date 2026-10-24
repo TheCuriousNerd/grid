@@ -1,4 +1,6 @@
 import * as THREE from 'three';
+import { disposeComponentGizmo, tagComponentGizmo } from '../ComponentGizmos.js';
+import { isModelPoseManaged, registerModelAttachmentSource } from '../../assets/ModelAttachmentTargets.js';
 import {
     applyModelAssetOpacity,
     getModelAssetBounds,
@@ -33,6 +35,7 @@ export class ModelComponentRuntime {
         this.object = context.object;
         this.root = null;
         this.modelGroup = null;
+        this.boneHelper = null;
         this.hitProxy = null;
         this.lease = null;
         this.referenceId = null;
@@ -159,6 +162,7 @@ export class ModelComponentRuntime {
         }
 
         tagModelMeshes(model, { entityId: this.object.id, componentId: component.id });
+        this._attachmentSourceDispose = registerModelAttachmentSource(this.object, this, model, { priority: 10 });
 
         const hitProxy = createModelHitProxy(bounds, {
             entityId: this.object.id,
@@ -185,7 +189,12 @@ export class ModelComponentRuntime {
     }
 
     updateFrame(deltaTime) {
-        if (!this.needsUpdate || !this.root?.visible) return;
+        if (this.boneHelper) {
+            const scene = this.context.grid.modules.get('core.scene')?.scene;
+            if (scene && this.boneHelper.parent !== scene) scene.add(this.boneHelper);
+            this.boneHelper.visible = this.object?.mesh?.visible !== false;
+        }
+        if (!this.needsUpdate || !this.root?.visible || isModelPoseManaged(this.lease?.model)) return;
         updateModelAssetRuntime(this.lease?.model, deltaTime);
     }
 
@@ -228,8 +237,31 @@ export class ModelComponentRuntime {
         applyShadowSettings(this.modelGroup, component?.properties);
     }
 
+    _applyBoneDisplay(component = this.context.getComponent()) {
+        const show = component?.properties?.boneDisplay === 'show' && !!this.lease?.model;
+        if (!show) {
+            disposeComponentGizmo(this.boneHelper);
+            this.boneHelper = null;
+        } else if (!this.boneHelper) {
+            const helper = new THREE.SkeletonHelper(this.lease.model);
+            if (helper.bones.length) {
+                helper.bones.length = Math.min(helper.bones.length, 512);
+                helper.geometry.setDrawRange(0, helper.bones.filter(bone => bone.parent?.isBone).length * 2);
+                helper.name = `grid-model-bones:${component.id}`;
+                helper.frustumCulled = false;
+                helper.material.depthTest = false;
+                helper.material.depthWrite = false;
+                helper.material.toneMapped = false;
+                this.boneHelper = tagComponentGizmo(helper, component.id);
+                this.context.grid.modules.get('core.scene')?.scene?.add(this.boneHelper);
+            } else disposeComponentGizmo(helper);
+        }
+        this.needsUpdate = hasModelAssetRuntime(this.lease?.model) || !!this.boneHelper;
+    }
+
     _applyVisibility(component = this.context.getComponent()) {
         const showModel = component?.properties?.showModel !== false;
+        this._applyBoneDisplay(component);
         if (this.root) this.root.visible = showModel;
         const hideBase = !!this.root && showModel && component?.properties?.replaceBaseVisual !== false;
         setBaseVisualReplacement(this.hiddenMaterials, hideBase);
@@ -276,6 +308,45 @@ export class ModelComponentRuntime {
         }
     }
 
+    async createBoneAnchors(_args, source) {
+        if (this.destroyed || !this.context.isTrustedEditorInvocation(source, 'create-bone-anchors')) {
+            throw new Error('Create bone anchors from the Model component editor');
+        }
+        const result = await this.context.grid.modules.get('core.assets')?.api
+            ?.createModelBoneAnchors(this.object.id, { signal: this.context.signal });
+        if (!result) throw new Error('Bone anchor creation is unavailable');
+        this.context.grid.modules.get('core.ui')?.api?.showNotification?.(
+            (result.objectCount ? `Created ${result.objectCount} bone anchors` : 'Bone anchors already exist')
+                + (result.reattachedCount ? `; reattached ${result.reattachedCount} prop${result.reattachedCount === 1 ? '' : 's'}` : ''), 3000);
+        return result;
+    }
+
+    async createPoseControls(_args, source) {
+        if (this.destroyed || !this.context.isTrustedEditorInvocation(source, 'create-pose-rig')) {
+            throw new Error('Create pose controls from the Model component editor');
+        }
+        const result = await this.context.grid.modules.get('core.assets')?.api?.createModelBoneAnchors?.(
+            this.object.id, { signal: this.context.signal, pose: true });
+        if (!result) throw new Error('Pose rig creation is unavailable');
+        this.context.grid.modules.get('core.ui')?.api?.showNotification?.(
+            (result.objectCount ? `Created ${result.objectCount} joint controls` : 'Pose controls already exist')
+                + (result.reattachedCount ? `; reattached ${result.reattachedCount} prop${result.reattachedCount === 1 ? '' : 's'}` : ''), 3000);
+        return result;
+    }
+
+    async removeBoneObjects(pose, source) {
+        const action = pose ? 'remove-pose-rig' : 'remove-bone-anchors';
+        if (this.destroyed || !this.context.isTrustedEditorInvocation(source, action)) {
+            throw new Error('Remove bone helpers from the Model component editor');
+        }
+        const result = await this.context.grid.modules.get('core.assets')?.api?.removeModelBoneAnchors?.(
+            this.object.id, { pose, signal: this.context.signal });
+        if (!result) throw new Error('Bone helper removal is unavailable');
+        this.context.grid.modules.get('core.ui')?.api?.showNotification?.(
+            `Removed ${result.objectCount} ${pose ? 'joint controls' : 'bone anchors'} — Undo restores them`, 3000);
+        return result;
+    }
+
     getEditorState() {
         if (!this.modelGroup || !this.root?.visible) return null;
         const bounds = getModelAssetBounds(this.modelGroup);
@@ -288,6 +359,10 @@ export class ModelComponentRuntime {
     }
 
     async _reset() {
+        disposeComponentGizmo(this.boneHelper);
+        this.boneHelper = null;
+        this._attachmentSourceDispose?.();
+        this._attachmentSourceDispose = null;
         this.needsUpdate = false;
         for (const [mesh, raycast] of this.meshRaycasts) mesh.raycast = raycast;
         this.meshRaycasts.clear();
@@ -328,6 +403,7 @@ export function createModelComponentDefinition() {
         defaultProperties: {
             asset: null,
             showModel: true,
+            boneDisplay: 'authored',
             modelUpAxis: 'auto',
             vrmPose: 'authored',
             picking: 'geometry',
@@ -354,6 +430,12 @@ export function createModelComponentDefinition() {
                 assetKind: 'model',
                 label: 'Model asset',
                 description: 'Supports GLB/GLTF, VRM, Gaussian PLY, SPZ, SPLAT, KSPLAT, SOG, RAD, OBJ, STL, PLY, and FBX.'
+            },
+            boneDisplay: {
+                type: 'enum', label: 'Bones',
+                options: [{ value: 'authored', label: 'As authored' },
+                    { value: 'show', label: 'Show all' }, { value: 'hide', label: 'Hide all' }],
+                description: 'Show the skeleton and created joint controls, or hide them while keeping the rig active. Use Create pose rig to add editable joints.'
             },
             showModel: {
                 type: 'boolean',
@@ -443,6 +525,21 @@ export function createModelComponentDefinition() {
             doubleSided: {
                 type: 'boolean', label: 'Double-sided materials',
                 description: 'Render back faces when the source model has missing or reversed surfaces.'
+            }
+        },
+        runtimeControls: [
+            { type: 'button', action: 'create-bone-anchors', label: 'Create bone anchors', requiresWrite: true },
+            { type: 'button', action: 'create-pose-rig', label: 'Create pose rig', requiresWrite: true },
+            { type: 'button', action: 'remove-bone-anchors', label: 'Remove bone anchors', requiresWrite: true },
+            { type: 'button', action: 'remove-pose-rig', label: 'Remove joint controls', requiresWrite: true }
+        ],
+        actions: {
+            'remove-bone-anchors': { displayName: 'Remove bone anchors', execute: (runtime, _args, _context, source) => runtime.removeBoneObjects(false, source) },
+            'remove-pose-rig': { displayName: 'Remove joint controls', execute: (runtime, _args, _context, source) => runtime.removeBoneObjects(true, source) },
+            'create-pose-rig': { displayName: 'Create pose rig', execute: (runtime, args, _context, source) => runtime.createPoseControls(args, source) },
+            'create-bone-anchors': {
+                displayName: 'Create bone anchors',
+                execute(runtime, args, _context, source) { return runtime.createBoneAnchors(args, source); }
             }
         },
         migrations: {

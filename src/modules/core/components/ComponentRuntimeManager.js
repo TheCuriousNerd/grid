@@ -73,6 +73,7 @@ export function resolveObjectInteraction(components, registry, {
     ).trim() || 'Interact';
     return {
         componentId: source.id,
+        activation: (interaction || source).properties?.activation === 'single-click' ? 'single-click' : 'double-click',
         label,
         // Retain the legacy response field for modules written against the
         // initial Interaction API while public UI consistently says “label”.

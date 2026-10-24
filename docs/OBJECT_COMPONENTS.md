@@ -479,7 +479,7 @@ object with these hooks:
   elapsed and duration values; this state is read-only and never persisted
 
 Scheduled work uses the fixed order `fixed`, `update`, `late-transform`,
-`pre-render`, the renderer call, `render-adjacent`, and `events`. A definition or
+`rig-pose`, `pre-render`, the renderer call, `render-adjacent`, and `events`. A definition or
 runtime may provide declarative `schedule.tasks`; each task names its phase,
 method, stable ID, and optional `before`/`after` edges. Cycles and
 phase-contradicting edges reject registration with an actionable error. Legacy
@@ -1052,9 +1052,16 @@ optional `interaction` component, shown as **Interaction Settings** in the
 editor, remains useful when an object needs shared interaction configuration
 without a trigger of its own. Both use an **Interaction label** such as “Turn
 radio on/off”; no public editor field asks authors to understand the internal
-term “prompt.” The label appears in the object's context menu, and a
-double-click dispatches the same interaction event through GRID's existing
-hit-testing. Neither component installs a competing global pointer handler.
+term “prompt.” The label appears in the object's context menu. **Activate
+with** chooses **Single-click** or **Double-click** (the existing default).
+Interaction Settings overrides the gesture of the primary labelled Trigger;
+all Interact actions on that object share it. The first click activates a
+single-click object once, and the remaining native double-click events do not
+activate it again or open the object's legacy default. Dragging, media buttons
+and Shift/Alt selection retain their editing behavior. Context-menu, API and
+XR interactions continue to dispatch the same event independently of the click
+choice. Both components use GRID's existing hit-testing, without a competing
+global pointer handler.
 An interact Trigger's **Available to** setting is serialized as
 `audience: "everyone" | "owner"`. Owner-only triggers are filtered before the
 context menu or double-click affordance is exposed, so synchronized private
@@ -1246,6 +1253,141 @@ space owner bypass both settings. Automatic spawn placement on space entry
 still works. Both settings default to off and apply only from the active
 layer's enabled Users component, with role and policy checked on each action.
 
+### Empty helpers and bone anchors
+
+New **Empty Object** placements include **Empty Helper**, with local axes, box
+or sphere markers, a world-unit size, and a visibility toggle. Existing saved
+empties are unchanged; add Empty Helper from their Components tab if needed.
+Helpers do not add geometry to object bounds or create collision surfaces.
+Use empties as pivots, prop sockets, light/effect origins, trigger hosts, or
+parents for an assembly.
+
+For a placed VRM or skinned model, choose **Create bone anchors** on its Model
+component or object context menu. This creates one ordinary empty per loaded
+bone (up to 512) in one undo operation, skips existing anchors, and leaves the
+imported skeleton and skin together. Model-file previews support the context
+menu too. `bones list [objectId]` lists loaded targets; `bones create [objectId]`
+creates the same anchors for a selected or named model. Anchors nest under the
+nearest imported parent bone, with skeleton roots under the model/user. Their
+**Rig model** keeps the original source, so hierarchy nesting does not apply
+bone transforms twice. The default/manual Objects view preserves imported
+sibling order; explicit manual ordering and other sort modes remain available.
+
+Creating or recreating bone anchors or joint controls places direct bone-following
+props under the matching helpers in Objects. Choosing **Create bone anchors**
+also moves props from joint controls to their matching anchors; **Create joint
+controls** moves them back to matching controls. Both helper sets stay available,
+and existing helpers are reused. This works when some destination helpers are
+missing, and repeating the same Create adds no duplicates or history.
+
+Switching preserves exact position, rotation, scale, component IDs, and prop
+subtrees. Creation and prop parenting share one Undo step. Disabled prop
+bindings remain disabled. Props under other authored parents and pose/IK drivers
+keep their hierarchy. Props restored under joint controls keep their bone
+binding, so they follow the final posed bone even when a blended FK control or
+unreachable IK target has a different gizmo position or rotation.
+
+The Model component's **Bones** dropdown offers **As authored**, **Show all**
+and **Hide all**. Show all draws the loaded skeleton and reveals created FK/IK
+joint helpers; Hide all hides those helpers and their pick targets without
+pausing the rig or changing its pose. Create a pose rig first when a model has
+no editable joint objects. As authored keeps each helper's individual display
+setting. Opening a specific helper's component card can still reveal it for
+inspection. Prop sockets and bend poles retain their own display settings.
+
+The Objects window has a separate **View → Bone objects** filter. It changes
+only that viewer's hierarchy listing. Hidden or filtered bone entities remain
+in `core.entities` and `core.ui.inspectActiveWorld()` with the same IDs,
+permissions, component bindings and transforms. Modules and AI Dev can still
+inspect or edit them. World inspection exposes bounded `bone` metadata
+(`modelObjectId`, stable `key`, and `mode`) and can search by bone key or model
+ID as well as name/type/ID. Neither display option is an access restriction.
+
+In **Parent / Attachment**, select the model as **Parent object** and choose a
+**Parent bone**. Blank follows the object origin. VRM humanoid references use
+stable names such as `humanoid:leftHand`; extra skin bones and other glTF rigs
+use node paths so duplicate bone names stay distinct. Position, rotation and
+scale fields are offsets inside that bone's current frame. Parent props, lights
+or effects to the anchor through the ordinary hierarchy. These anchors follow
+the rendered pose after skeletal controls and VRM constraints. Dynamic rigid
+bodies still own their own simulation and should not also be treated as visual
+bone followers.
+
+**Create pose rig** on the same Model component or object context menu creates
+another set of empties, nested like the imported joint hierarchy. `bones rig
+[objectId]` does the same. Existing followers and controls are counted separately,
+so creating either set again skips its existing bones. Each control keeps the
+original model in **Rig model** even when its hierarchy parent is another control;
+this avoids applying the imported joint hierarchy twice.
+
+The same Model component offers **Remove bone anchors** and **Remove joint
+controls**. Each removes only the corresponding generated set as one undoable
+operation, including helpers created by earlier Grid versions. Undo restores
+their IDs, offsets, component settings, and original prop parenting. Attached
+props are rebound directly to the same bones with exact local transforms,
+including offsets from a transformed anchor. Their descendants keep following
+those props. Every affected prop must be editable; failed rebinding leaves the
+helpers and attachments intact. A helper used as another control's rig model
+or IK pole still requires choosing a different source/pole before removal. Imported bones, the model asset, and the other helper set remain.
+
+Select a joint control and use ordinary Move/Rotate/Scale tools or Properties.
+**Bone behavior → Pose joint (FK)** applies its local position, rotation and scale
+offset over the current animation pose. **Pose blend** blends that offset from
+zero to one. Children of the joint move with the skeleton, including separate
+attachment anchors and props. **Reset bone offset** restores zero translation and
+rotation, unit scale, with one undo entry. Transform gestures preview the rig,
+support cancellation, and commit one undoable edit.
+
+For a hand or foot control, choose **IK target (two joints)** and move the empty.
+The solver rotates its two parent joints toward that target, preserves limb
+segment lengths, and uses the target rotation for the end joint. **IK pole object**
+can reference another empty to choose elbow or knee bend direction; otherwise
+use the rig-space **IK bend direction**. Out-of-reach targets clamp to limb reach
+and report that state. Overlapping IK chains and duplicate controls on one joint
+report a conflict rather than combining nondeterministically. IK is applied after
+FK and can override rotations of those two parent joints.
+
+**IK target space → Model space (planted)** measures the target offsets from the
+placed model origin, independently of its posed or animated bones. Set the foot
+targets at the desired stance, then lower the hips with Move: the feet stay at
+those targets while the knees bend toward their pole controls. Moving the whole
+model carries its targets with it. **Bone offset (follows pose)** keeps the
+existing joint-relative behavior. Switching spaces changes the meaning of Local
+position/rotation; place the target in the new space before posing.
+
+While a rig joint is selected, the gizmo toolbar shows **Pins** for the left and
+right hands and feet that have enabled humanoid IK controls. Click a limb to
+toggle **Pinned** (stays at its target while hips move) or **Free** (follows the
+body). Each toggle preserves the current target position, rotation and scale,
+commits one undoable edit, and retains the existing pose blend and knee/elbow
+pole. The buttons update after undo/redo and other component edits.
+
+**Set Start** saves the whole rig’s current authored pose, including FK joints,
+IK targets, blend weights, pin states and referenced empty bend controls.
+**Reset Pose** restores that starting pose as one undoable action. Both commands
+use the existing component edit/permission path; an interrupted reset rolls
+back its accepted edits when their revisions and permissions still match.
+The starting pose persists on a rig control and addresses members by bone key,
+so it travels with a complete rig in saves and prefabs. Object placement,
+model bindings, helper appearance and bone-following attachments keep their
+current configuration. Set Start again after adding or removing rig controls.
+
+Posing requires permission to modify both the control and its model. It runs
+after animation, before VRM constraints/springs and before attachment followers;
+VRM runtime time advances once per frame. Disabling or removing controls restores
+the animation pose. Controls bind to placed models, including skinned islands
+kept together by Unpack. A placed-model source stays independent of presence;
+a user avatar can explicitly expose its own rig through its Avatar properties tab.
+This implements FK and two-joint IK, not a full DCC constraint stack, automatic
+ragdolls, or animation baking. Bone controls require TRS transforms; a world edit
+that would require shear is rejected so its helper cannot disagree with the rig.
+
+Bindings and offsets persist as component data and survive model reloads and
+prefab placement. A loading model reports a waiting attachment; missing bones
+use the object's saved fallback rather than a different joint. Moving an
+anchor to a different object in the hierarchy removes its bone binding and
+preserves its world position. No animated bone matrices are saved each frame.
+
 ### Parent / Attachment
 
 `parent-attachment` visually composes one object's mesh from another object's
@@ -1265,6 +1407,10 @@ instead of a lossy decomposition, so a nested child no longer wobbles or breathe
 as the ancestor turns. Ordinary poses keep using automatic matrix composition,
 and reclaiming the pose (component removal, an editor gesture, an unparent)
 restores it.
+
+Each update refreshes the render-parent ancestry and the child's own subtree.
+Unrelated scene branches are left for the normal render pass, keeping large
+assemblies inexpensive while updating attached descendants in the same frame.
 
 An attached object still animates itself. Ambient Spinner and Rotate spin,
 behaviors, the Transform Animator, and the scripting transform API all move an
@@ -1556,11 +1702,16 @@ that service:
 - **Physics Collider**: box, sphere, capsule, convex, or bounded static triangle
   mesh; layer/mask, trigger/walkable, enabled state, and live transform
 - **Rigid Body**: static, kinematic, or dynamic body with mass, gravity scale,
-  damping, translation/rotation locks, sleep, and material controls
+  damping, translation/rotation locks, sleep, friction, restitution, and
+  rolling resistance; actions Apply Force, Apply Impulse, Wake, and Reset to
+  Start Pose (the persisted authored transform, at rest)
 - **Character Controller**: kinematic capsule movement with slope filtering,
   steps, grounding/snap, moving-platform deltas, sliding, and teleport reset
 - **Physics Joint**: bounded fixed, distance, ball, hinge, or prismatic
-  constraints between stable body identities
+  constraints between stable body identities, with spring stiffness and
+  damping, optional limits (hinge degrees, ball swing cone, prismatic/distance
+  meters), motors, and opt-in collision between the jointed bodies. A zero
+  distance rest length keeps the distance at creation
 
 The query service provides ray and segment casts, sphere/capsule/box sweeps,
 and sphere/capsule/box overlaps. Queries apply 16-bit layer/mask pairs, trigger
@@ -1570,9 +1721,10 @@ proxy counts are capped. Proxies carry cloneable object/component/owner/layer
 metadata and are registered, updated, and removed by an owner token so module
 or component teardown cannot remove another owner's proxy.
 
-The rigid-body world advances static, kinematic, and dynamic bodies at the
-shared fixed phase, bounds catch-up, sorts identities before solving, sleeps
-inactive dynamics, and bounds collision/trigger queues. Only authored component
+The rigid-body world is a substepped XPBD solver with shape-accurate contact
+manifolds, real inertia, angular joint constraints, and island sleeping. It
+advances at the shared fixed phase, bounds catch-up and its own step cost, sorts
+identities before solving, and bounds collision/trigger queues. Only authored component
 configuration is persisted. Position/velocity caches, contact pairs, event
 queues, controller grounding, and other solver state are transient local state.
 See [PHYSICS.md](./PHYSICS.md) for the complete contract and limitations.
