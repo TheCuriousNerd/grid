@@ -118,8 +118,12 @@ affects only the local VRM lease, including its hidden first-person body;
 tracking packets and expressions are never broadcast or saved in a space or
 profile. The locomotion toggle controls generated clips; enabled tracking can
 still pose the local body. Unreceived joints retain their animation. Tracking
-rotations are blended in, stale data is cleared after 500 ms, and loss of the
-bridge stream fades back to animation. Manual controls continue to layer over
+rotations are blended in; the receiver expires data after 500 ms, and each
+removed joint or expression retains its last target only while fading back to
+animation. Partial snapshots and empty expiry/stop frames fade out omitted
+targets independently; continuing updates to other targets cannot keep them
+active. Loss of the bridge stream also fades back to animation after its
+freshness timeout. Finished fade targets are discarded. Manual controls continue to layer over
 the tracked pose without accumulating their offsets each frame.
 
 The receiver accepts only IPv4 loopback senders, limits packets to 32 KiB,
