@@ -1713,7 +1713,12 @@ export class AvatarEntity extends Entity {
         this.mesh.position.copy(this.position);
         if (this._avatarLease) {
             this._avatarLease.group.rotation.y = Math.PI;
-            this._avatarLease.update(deltaTime, this._avatarMotion);
+            const velocity = this.data.localUser
+                ? this.grid.modules.get('core.scene')?.velocity : this.velocity;
+            const vertical = this.data.localUser ? this.grid.modules.get('core.scene')?.walkVerticalVelocity : velocity?.y;
+            this._avatarLease.update(deltaTime, this._avatarMotion, {
+                x: velocity?.x ?? 0, y: vertical ?? 0, z: velocity?.z ?? 0
+            });
         }
 
         if (this._boneHelper) this.setBoneDisplay(this.data.avatarBoneDisplay);

@@ -1,10 +1,15 @@
 import * as THREE from 'three';
+import { vrmNormalizedRotation } from './VRMPose.js';
 
 export const VRM_AVATAR_CLIPS = Object.freeze({
     idle: 'Grid Avatar / Idle',
     walk: 'Grid Avatar / Walk',
     run: 'Grid Avatar / Run',
     jump: 'Grid Avatar / Jump',
+    takeoff: 'Grid Avatar / Takeoff',
+    fall: 'Grid Avatar / Fall',
+    land: 'Grid Avatar / Land',
+    fly: 'Grid Avatar / Fly',
     thinking: 'Grid Avatar / Thinking',
     wave: 'Grid Avatar / Wave'
 });
@@ -16,13 +21,20 @@ const BONES = ['hips', 'spine', 'chest', 'neck', 'head',
 
 // Solve against each avatar's normalized arm lengths instead of assuming
 // VRoid proportions. The elbow pole keeps the gesture in front of the torso.
-function poseThinkingArm(humanoid, phase) {
+function poseThinkingArm(vrm, phase) {
+    const humanoid = vrm.humanoid;
     const upper = humanoid.getNormalizedBoneNode('rightUpperArm');
     const lower = humanoid.getNormalizedBoneNode('rightLowerArm');
     const hand = humanoid.getNormalizedBoneNode('rightHand');
     const head = humanoid.getNormalizedBoneNode('head');
     if (!upper || !lower || !hand || !head) return;
-    const point = node => node.getWorldPosition(new THREE.Vector3());
+    // Work in the model's canonical facing frame, independent of placement,
+    // parent rotation and scale. rotateVRM0 contributes the legacy half turn.
+    vrm.scene.updateWorldMatrix(true, true);
+    const frame = vrm.scene.matrixWorld.clone();
+    if (vrm.meta?.metaVersion === '0') frame.multiply(new THREE.Matrix4().makeRotationY(Math.PI));
+    const inverse = frame.clone().invert();
+    const point = node => node.getWorldPosition(new THREE.Vector3()).applyMatrix4(inverse);
     const shoulder = point(upper);
     const elbow = point(lower);
     const wrist = point(hand);
@@ -40,9 +52,9 @@ function poseThinkingArm(humanoid, phase) {
     const goalElbow = shoulder.clone().addScaledVector(axis, along)
         .addScaledVector(pole, Math.sqrt(Math.max(0, a * a - along * along)));
     const aim = (bone, child, targetPoint) => {
-        const origin = point(bone);
-        const from = point(child).sub(origin).normalize();
-        const to = targetPoint.clone().sub(origin).normalize();
+        const origin = bone.getWorldPosition(new THREE.Vector3());
+        const from = child.getWorldPosition(new THREE.Vector3()).sub(origin).normalize();
+        const to = targetPoint.clone().applyMatrix4(frame).sub(origin).normalize();
         const world = bone.getWorldQuaternion(new THREE.Quaternion());
         world.premultiply(new THREE.Quaternion().setFromUnitVectors(from, to));
         const parent = bone.parent.getWorldQuaternion(new THREE.Quaternion()).invert();
@@ -62,31 +74,21 @@ export function createVRMAvatarAnimations(vrm) {
     const normalized = humanoid.getNormalizedPose();
     const raw = humanoid.getRawPose();
     const autoUpdate = humanoid.autoUpdateHumanBones;
-    const quaternion = new THREE.Quaternion();
-    const euler = new THREE.Euler();
-    // rotateVRM0 turns the scene, but normalized bone coordinates retain
-    // VRM 0's opposite X/Z basis. Conjugate authored VRM 1 rotations by Y=pi
-    // before transferring them to raw bones (including arm lowering/stride).
-    const legacy = vrm.meta?.metaVersion === '0';
-    const rotation = (x, y, z) => {
-        quaternion.setFromEuler(euler.set(x, y, z));
-        if (legacy) { quaternion.x *= -1; quaternion.z *= -1; }
-        return quaternion.toArray();
-    };
+    const rotation = (x, y, z) => vrmNormalizedRotation(vrm, x, y, z);
     const nodes = BONES.map(name => [name, humanoid.getRawBoneNode(name)]).filter(([, node]) => node);
     const clips = [];
     try {
         humanoid.autoUpdateHumanBones = true;
-        for (const [mode, duration] of [['idle', 8], ['thinking', 6], ['wave', 3], ['walk', 1], ['run', 0.65], ['jump', 1]]) {
+        for (const [mode, duration] of [['idle', 8], ['thinking', 6], ['wave', 3], ['walk', 1], ['run', 0.65], ['jump', 1], ['takeoff', 0.18], ['fall', 1.2], ['land', 0.22], ['fly', 4]]) {
             const times = [];
             const values = new Map(nodes.map(([name]) => [name, []]));
-            const steps = Math.ceil(duration * 8);
+            const steps = Math.max(8, Math.ceil(duration * 24));
             for (let i = 0; i <= steps; i++) {
                 const t = i / steps;
                 const breath = Math.sin(t * Math.PI * 4);
                 const sway = Math.sin(t * Math.PI * 2);
                 const thinking = mode === 'thinking';
-                const wave = mode === 'wave' ? Math.sin(Math.PI * t) ** 2 : 0;
+                const wave = mode === 'wave' ? Math.min(1, t / 0.18, (1 - t) / 0.18) : 0;
                 // A quiet, asymmetric stance: arms hang near the torso rather
                 // than an A-pose, elbows stay soft, and one knee is unlocked.
                 // Keep the leg pose steady so breathing does not slide feet.
@@ -102,7 +104,7 @@ export function createVRMAvatarAnimations(vrm) {
                     leftUpperArm: { rotation: rotation(0.025, -0.08, -1.34 + 0.015 * breath) },
                     rightUpperArm: { rotation: rotation(-0.015, 0.06, 1.30 - 2.13 * wave - 0.012 * breath) },
                     leftLowerArm: { rotation: rotation(0, -0.24, -0.12) },
-                    rightLowerArm: { rotation: rotation(0, 0.20, 0.16 - 1.15 * wave) },
+                    rightLowerArm: { rotation: rotation(0, 0.20, 0.16 - 1.15 * wave + 0.32 * wave * Math.sin(t * Math.PI * 12)) },
                     leftHand: { rotation: rotation(0.04, 0.025, -0.06) },
                     rightHand: { rotation: rotation(thinking ? 0.22 : 0.035,
                         (thinking ? -0.18 : -0.02) + 0.3 * wave * Math.sin(t * Math.PI * 12), thinking ? 0.15 : 0.07) },
@@ -113,8 +115,8 @@ export function createVRMAvatarAnimations(vrm) {
                     rightLowerLeg: { rotation: rotation(0.11, 0, 0) },
                     rightFoot: { rotation: rotation(-0.055, 0.015, 0) }
                 });
-                if (mode === 'walk' || mode === 'run' || mode === 'jump') {
-                    const jumping = mode === 'jump';
+                if (['walk', 'run', 'jump', 'takeoff', 'fall', 'land', 'fly'].includes(mode)) {
+                    const jumping = !['walk', 'run'].includes(mode);
                     const stride = jumping ? 0 : Math.sin(t * Math.PI * 2);
                     const amplitude = mode === 'run' ? 0.85 : 0.45;
                     humanoid.setNormalizedPose({
@@ -129,7 +131,21 @@ export function createVRMAvatarAnimations(vrm) {
                         rightUpperArm: { rotation: rotation(jumping ? -0.4 : stride * amplitude * 0.6, 0, 1.34) }
                     });
                 }
-                if (thinking) poseThinkingArm(humanoid, t * Math.PI * 2);
+                if (['takeoff', 'fall', 'land', 'fly'].includes(mode)) {
+                    const impact = mode === 'land' ? Math.sin(Math.PI * t) : mode === 'takeoff' ? 1 - t : 0;
+                    const floating = mode === 'fly';
+                    humanoid.setNormalizedPose({
+                        hips: { rotation: rotation(0.1 * impact, 0, 0) },
+                        spine: { rotation: rotation(0.12 * impact, 0, 0) },
+                        leftUpperLeg: { rotation: rotation(-0.45 * impact - (floating ? 0.15 : 0.08), 0, -0.04) },
+                        rightUpperLeg: { rotation: rotation(-0.35 * impact - (floating ? 0.1 : 0.04), 0, 0.04) },
+                        leftLowerLeg: { rotation: rotation(0.8 * impact + 0.18, 0, 0) },
+                        rightLowerLeg: { rotation: rotation(0.7 * impact + 0.12, 0, 0) },
+                        leftUpperArm: { rotation: rotation(-0.15, 0, floating ? -1.05 : -1.15) },
+                        rightUpperArm: { rotation: rotation(-0.15, 0, floating ? 1.05 : 1.15) }
+                    });
+                }
+                if (thinking) poseThinkingArm(vrm, t * Math.PI * 2);
                 humanoid.update();
                 times.push(t * duration);
                 for (const [name, node] of nodes) values.get(name).push(...node.quaternion.toArray());
