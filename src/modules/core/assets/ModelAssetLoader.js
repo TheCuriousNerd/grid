@@ -9,6 +9,7 @@ import { STLLoader } from 'three/examples/jsm/loaders/STLLoader.js';
 import { MeshoptDecoder } from 'three/examples/jsm/libs/meshopt_decoder.module.js';
 import { clone as cloneSkeleton } from 'three/examples/jsm/utils/SkeletonUtils.js';
 import { VRMLoaderPlugin, VRMUtils } from '@pixiv/three-vrm';
+import { vrmNormalizedRotation } from './VRMPose.js';
 import { createVRMAvatarAnimations } from './VRMAvatarAnimations.js';
 import { resolveModelNodePath } from './ModelGraph.js';
 import {
@@ -383,6 +384,7 @@ export function prepareModelGLTF(gltf) {
         let authoredPose = null;
         const runtime = {
             type: 'vrm',
+            getExpressionManager() { return disposed ? null : vrm.expressionManager; },
             getHumanoidBones() {
                 if (disposed) return [];
                 return Object.keys(vrm.humanoid?.humanBones || {})
@@ -412,8 +414,7 @@ export function prepareModelGLTF(gltf) {
                         normalized: vrm.humanoid.getNormalizedPose(),
                         raw: vrm.humanoid.getRawPose()
                     };
-                    const rotation = (x, y, z) => new THREE.Quaternion()
-                        .setFromEuler(new THREE.Euler(x, y, z)).toArray();
+                    const rotation = (x, y, z) => vrmNormalizedRotation(vrm, x, y, z);
                     vrm.humanoid.setNormalizedPose({
                         leftUpperArm: { rotation: rotation(0, 0, -1.12) },
                         rightUpperArm: { rotation: rotation(0, 0, 1.12) },
@@ -465,6 +466,10 @@ export function prepareModelGLTF(gltf) {
         ...(avatarClips.length ? avatarClips : scene.animations?.filter(clip => clip.name.startsWith('Grid Avatar / ')) || [])];
     markGltfMaterialConvention(scene);
     return scene;
+}
+
+export function getModelAssetExpressionManager(model) {
+    return model?.[MODEL_ASSET_RUNTIME]?.getExpressionManager?.() || null;
 }
 
 export function getModelAssetHumanoidBones(model) {

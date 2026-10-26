@@ -1,0 +1,153 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import * as THREE from 'three';
+import { AvatarAnimationController } from '../src/modules/core/presence/AvatarAnimationController.js';
+import { AvatarTracking } from '../src/modules/core/presence/AvatarTracking.js';
+import { createVRMAvatarAnimations, VRM_AVATAR_CLIPS } from '../src/modules/core/assets/VRMAvatarAnimations.js';
+import { parseModelAsset, getModelAssetHumanoidBones, setModelAssetPose, disposeModelAsset } from '../src/modules/core/assets/ModelAssetLoader.js';
+import { makeMinimalVRMBlob } from './helpers/vrm-fixture.mjs';
+import { acquireAvatarModel } from '../src/modules/core/presence/AvatarModel.js';
+import { AssetManager } from '../src/modules/core/assets/AssetManager.js';
+import { playerAvatarMotion } from '../shared/avatar-model.js';
+globalThis.ProgressEvent ||= class {};
+
+test('stationary free flight floats while a missing/reloading scene remains idle', () => {
+    assert.equal(playerAvatarMotion({ walkMode: false, velocity: new THREE.Vector3() }), 'fly');
+    assert.equal(playerAvatarMotion(null), 'idle');
+});
+
+function controller(height = 1.7) {
+    const root = new THREE.Group(), mixer = new THREE.AnimationMixer(root);
+    const actions = new Map(Object.entries(VRM_AVATAR_CLIPS).map(([key, name]) =>
+        [key, mixer.clipAction(new THREE.AnimationClip(name, key === 'run' ? 0.65 : key === 'land' ? 0.22 : 1, []))]));
+    return { controller: new AvatarAnimationController(mixer, actions, height), mixer, actions };
+}
+test('cadence follows measured speed, scales for height and clamps invalid or extreme samples', () => {
+    const f = controller();
+    for (let i = 0; i < 90; i++) f.controller.update(1 / 60, 'walk', { x: 3, z: 0 });
+    assert.ok(Math.abs(f.actions.get('walk').getEffectiveTimeScale() - 0.5) < 1e-5);
+    for (let i = 0; i < 90; i++) f.controller.update(1 / 60, 'walk', { x: 12, z: 0 });
+    assert.ok(Math.abs(f.actions.get('walk').getEffectiveTimeScale() - 2) < 1e-5);
+    for (let i = 0; i < 90; i++) f.controller.update(1 / 60, 'run', { x: 1e8, z: 0 });
+    assert.ok(f.actions.get('run').getEffectiveTimeScale() <= 2.5);
+    const tall = controller(2.04);
+    for (let i = 0; i < 90; i++) tall.controller.update(1 / 60, 'walk', { x: 7.2, z: 0 });
+    assert.ok(Math.abs(tall.actions.get('walk').getEffectiveTimeScale() - 1) < 1e-5);
+    f.controller.update(NaN, 'walk', { x: NaN, z: Infinity });
+    assert.ok(Number.isFinite(f.mixer.time));
+});
+test('walking/running preserve stride phase and rapid fades recover full action weight', () => {
+    const f = controller(); f.controller.update(0.1, 'walk'); f.controller.update(0.1, 'walk');
+    const phase = f.actions.get('walk').time;
+    f.controller.update(0, 'run');
+    assert.ok(Math.abs(f.actions.get('run').time / 0.65 - phase) < 1e-6);
+    for (const mode of ['idle', 'walk', 'idle', 'run', 'walk']) f.controller.update(0.03, mode);
+    for (let i = 0; i < 20; i++) f.controller.update(0.03, 'walk');
+    assert.equal(f.actions.get('walk').getEffectiveWeight(), 1);
+    assert.equal(f.actions.get('run').getEffectiveWeight(), 0);
+});
+test('takeoff, ascent, fall and one landing settle in order; ledges skip takeoff and flight skips landing', () => {
+    const { controller: c, actions } = controller();
+    assert.equal(c.update(0.016, 'idle'), 'idle');
+    assert.equal(c.update(0.1, 'jump', { y: 4 }), 'takeoff');
+    c.update(0.1, 'jump', { y: 3 });
+    assert.equal(c.update(0.1, 'jump', { y: 2 }), 'jump');
+    assert.equal(c.update(0.1, 'jump', { y: -1 }), 'fall');
+    assert.equal(c.update(0.1, 'run'), 'land');
+    assert.equal(actions.get('land').loop, THREE.LoopOnce);
+    c.update(0.1, 'run'); c.update(0.1, 'run');
+    assert.equal(c.update(0.1, 'run'), 'run');
+    assert.equal(c.update(0.1, 'jump', { y: -0.1 }), 'fall');
+    assert.equal(c.update(0.1, 'fly'), 'fly');
+    assert.equal(c.update(0.1, 'idle'), 'idle');
+    c.update(0.1, 'jump', { y: -2 }); c.update(0.1, 'idle');
+    assert.equal(c.update(0.1, 'jump', { y: 4 }), 'takeoff', 'a second jump interrupts landing');
+});
+
+for (const legacy of [false, true]) test(`real VRM${legacy ? 0 : 1} gestures, rest restoration and relaxed arm axes`, async () => {
+    const model = await parseModelAsset(makeMinimalVRMBlob({ hierarchy: true, legacy }), { name: 'test.vrm' });
+    try {
+        const bones = new Map(getModelAssetHumanoidBones(model).map(({ name, node }) => [name, node]));
+        const point = name => bones.get(name).getWorldPosition(new THREE.Vector3());
+        const mixer = new THREE.AnimationMixer(model);
+        const pose = (mode, time) => {
+            mixer.stopAllAction(); mixer.clipAction(model.animations.find(c => c.name === VRM_AVATAR_CLIPS[mode])).play(); mixer.update(time);
+        };
+        pose('thinking', 1);
+        const head = point('head'), hand = point('rightHand');
+        assert.ok(hand.y < head.y && head.y - hand.y < 0.18, 'thinking hand reaches below the chin');
+        assert.ok(hand.z > head.z + 0.07, 'hand stays in front of the face');
+        assert.ok(point('rightLowerArm').z > 0.12, 'elbow pole keeps the arm in front of torso');
+        pose('wave', 1.125); const first = point('rightHand');
+        pose('wave', 1.375); const second = point('rightHand');
+        assert.ok(first.y > point('head').y && second.y > point('head').y, 'wave stays above head');
+        assert.ok(Math.abs(first.x - second.x) > 0.07, 'elbow sweep moves the hand, beyond wrist twist');
+        for (const clip of model.animations) {
+            assert.ok(clip.validate());
+            for (const track of clip.tracks) assert.ok([...track.values].every(Number.isFinite));
+        }
+        mixer.stopAllAction();
+        setModelAssetPose(model, 'relaxed');
+        for (const side of ['left', 'right']) assert.ok(point(side + 'Hand').y < point(side + 'UpperArm').y - 0.4);
+        setModelAssetPose(model, 'authored'); mixer.uncacheRoot(model);
+    } finally { disposeModelAsset(model); }
+});
+
+test('gesture baking is independent of model placement and restores normalized/raw pose plus auto-update', async () => {
+    const { VRMHumanoid } = await import('@pixiv/three-vrm');
+    const scene = new THREE.Group(), spine = new THREE.Object3D(), head = new THREE.Object3D();
+    const upper = new THREE.Object3D(), lower = new THREE.Object3D(), hand = new THREE.Object3D();
+    scene.add(spine); spine.add(head, upper); upper.add(lower); lower.add(hand);
+    head.position.set(0, 1.6, 0); upper.position.set(-0.2, 1.4, 0); lower.position.x = -0.3; hand.position.x = -0.25;
+    const humanoid = new VRMHumanoid({ spine: { node: spine }, head: { node: head }, rightUpperArm: { node: upper },
+        rightLowerArm: { node: lower }, rightHand: { node: hand } }, { autoUpdateHumanBones: false });
+    scene.add(humanoid.normalizedHumanBonesRoot);
+    const vrm = { scene, humanoid, meta: { metaVersion: '1' } };
+    const normalized = humanoid.getNormalizedPose(), raw = humanoid.getRawPose();
+    const first = createVRMAvatarAnimations(vrm).find(c => c.name === VRM_AVATAR_CLIPS.thinking);
+    scene.position.set(7, 3, -4); scene.rotation.y = 1.2; scene.scale.setScalar(2);
+    const second = createVRMAvatarAnimations(vrm).find(c => c.name === VRM_AVATAR_CLIPS.thinking);
+    first.tracks.forEach((track, i) => track.values.forEach((value, n) => assert.ok(Math.abs(value - second.tracks[i].values[n]) < 1e-6)));
+    assert.deepEqual(humanoid.getRawPose(), raw); assert.deepEqual(humanoid.getNormalizedPose(), normalized);
+    assert.equal(humanoid.autoUpdateHumanBones, false);
+});
+
+test('tracking restores the mixer base each frame, leaves untracked joints alone and fades when stale', () => {
+    let now = 0;
+    const arm = new THREE.Object3D(), other = new THREE.Object3D();
+    const tracking = new AvatarTracking(new Map([['rightUpperArm', arm], ['leftUpperArm', other]]), null, () => now);
+    const q = new THREE.Quaternion().setFromEuler(new THREE.Euler(0, 0, 1));
+    assert.equal(tracking.receive({ bones: [['rightUpperArm', q.toArray()]], expressions: [] }), true);
+    assert.equal(tracking.receive({ bones: [['__proto__', [0, 0, 0, 1]]], expressions: [] }), false);
+    for (let i = 0; i < 20; i++) {
+        tracking.restore(); arm.quaternion.identity(); tracking.apply(0.016);
+    }
+    assert.ok(arm.quaternion.angleTo(q) < 0.002);
+    assert.equal(other.quaternion.angleTo(new THREE.Quaternion()), 0);
+    now = 1000;
+    for (let i = 0; i < 30; i++) { tracking.restore(); tracking.apply(0.016); }
+    assert.ok(arm.quaternion.angleTo(new THREE.Quaternion()) < 0.001);
+    tracking.restore(); assert.equal(arm.quaternion.angleTo(new THREE.Quaternion()), 0);
+});
+
+for (const legacy of [false, true]) test(`VRM${legacy ? 0 : 1} tracking remains local through hidden-body updates and model lease release`, async () => {
+    const assets = new AssetManager({ modules: { get: () => null } });
+    const blob = makeMinimalVRMBlob({ hierarchy: true, legacy });
+    const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', await blob.arrayBuffer()));
+    const selection = { kind: 'vrm', hash: [...digest].map(v => v.toString(16).padStart(2, '0')).join(''), size: blob.size };
+    const grid = { modules: { get: () => ({ api: { acquireModelAsset: (...args) => assets.acquireModelAsset(...args) } }) } };
+    const local = await acquireAvatarModel(grid, selection, blob, { own: true });
+    const remote = await acquireAvatarModel(grid, selection, blob);
+    const rotation = new THREE.Quaternion().setFromEuler(new THREE.Euler(0.2, 0.3, 0.4));
+    const frame = { bones: [['rightUpperArm', rotation.toArray()]], expressions: [['happy', 0.9]] };
+    try {
+        assert.equal(local.setTrackingFrame(frame), true); assert.equal(remote.setTrackingFrame(frame), false);
+        local.setOpacity(0);
+        for (let i = 0; i < 3; i++) { local.update(0.1, 'walk'); remote.update(0.1, 'walk'); }
+        const arm = lease => getModelAssetHumanoidBones(lease.model).find(b => b.name === 'rightUpperArm').node;
+        assert.ok(arm(local).quaternion.angleTo(rotation) < 0.01);
+        assert.ok(arm(remote).quaternion.angleTo(rotation) > 0.5);
+        assert.equal(local.group.visible, false);
+        local.release(); assert.equal(local.setTrackingFrame(frame), false);
+    } finally { local.release(); remote.release(); assets.destroy(); }
+});

@@ -749,7 +749,9 @@ test('parseModelAsset loads VRM 1.0 MToon and keeps its live runtime clone-safe'
         assert.ok(head.quaternion.angleTo(startHead) > 0.005, 'idle moves the humanoid head');
         const animatedHead = head.quaternion.clone();
         updateModelAssetRuntime(parsed, 0);
-        assert.ok(head.quaternion.angleTo(animatedHead) < 1e-6, 'VRM constraints keep the mixer pose');
+        // Float32 animation keys need not have exactly unit length; angleTo
+        // assumes unit inputs even when comparing a quaternion to itself.
+        assert.ok(head.quaternion.equals(animatedHead), 'VRM constraints keep the mixer pose exactly');
         let face;
         parsed.traverse(node => { if (node.isMesh && node.morphTargetDictionary?.blink !== undefined) face = node; });
         assert.ok(face, 'optimized morphs remain bound to VRM expressions');
