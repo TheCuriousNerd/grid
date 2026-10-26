@@ -72,6 +72,7 @@ import {
     applyMediaElementVolume,
     setMediaVolume
 } from '../src/core/mediaVolume.js';
+import { WidgetManager } from '../src/modules/core/ui/WidgetManager.js';
 import { SettingsRegistry } from '../src/modules/core/ui/SettingsRegistry.js';
 import {
     MAXIMIZE_WINDOWS_EDGE_TO_EDGE_SETTING
@@ -5365,6 +5366,80 @@ test('Cyberdeck Settings lists circle buttons as their groups, above the panels'
             .querySelector('.cyb-settings-description').textContent,
         /^Stacked behind Cyberdeck button\./
     );
+});
+
+test('button settings use only visibility toggles and retain legacy layouts through reopen and UI reload', (t) => {
+    const harness = settingsHarness(t);
+    const clone = (value) => JSON.parse(JSON.stringify(value));
+    const placements = ['top-left', 'top-center', 'top-right', 'bottom-left', 'bottom-center', 'bottom-right'];
+    let saved = Object.fromEntries(placements.map((placement, index) => [`button-${index}`, {
+        visible: index % 2 === 0, placement, order: index,
+        ...(index === 1 ? { movementLocked: true } : {}),
+        ...(index === 0 ? { cornerSlot: { corner: 'top-left', axis: 'horizontal', index: 2 } } : {}),
+        ...(index === 1 ? { x: 260, y: 180 } : {}),
+        ...(index === 2 ? { groupLeadId: 'button-0' } : {})
+    }]));
+    const baseline = clone(saved);
+    const storage = harness.grid.modules.get('core.storage').api;
+    storage.get = () => clone(saved);
+    storage.set = (key, value) => { assert.equal(key, 'widgetLayout:v1'); saved = clone(value); };
+    const ui = harness.grid.modules.get('core.ui').api;
+    let manager;
+    const start = (state = null) => {
+        manager = new WidgetManager(harness.grid, {});
+        manager.init(state);
+        manager.layer._rect = { left: 0, top: 0, width: 1024, height: 768 };
+        manager.registerKind('test:button', () => ({ chrome: 'bare', cornerSnapping: true, width: 48 }),
+            { owner: 'ext.test' });
+        if (state) manager.restore();
+        else placements.forEach((_, index) => manager.create({ id: `button-${index}`, kind: 'test:button', title: `Button ${index}` }));
+        ui.listWidgets = () => manager.listSummaries();
+        ui.setWidgetVisible = (id, visible) => manager.setVisible(id, visible);
+        ui.setWidgetPlacement = () => assert.fail('button settings must never rewrite placement');
+    };
+    start();
+    t.after(() => {
+        const currentDocument = globalThis.document;
+        globalThis.document = harness.document;
+        try { manager.destroy(); } finally { globalThis.document = currentDocument; }
+    });
+    const pane = () => createWidgetsPane(harness.grid, { category: 'circles' });
+    const toggle = (view, index) => view.querySelector(`[data-widget-id="button-${index}"]`);
+    let view = pane();
+    assert.equal(view.querySelectorAll('select').length, 0, 'the Buttons pane has no corner dropdowns');
+    assert.equal(view.querySelectorAll('input').length, 6);
+    for (let index = 0; index < 6; index++) {
+        const box = toggle(view, index);
+        assert.equal(box.getAttribute('aria-label'), `Show Button ${index}`);
+        assert.equal(box.checked, baseline[`button-${index}`].visible);
+        for (const checked of [false, true]) {
+            box.checked = checked;
+            box.dispatch('change');
+            assert.equal(manager.get(`button-${index}`).visible, checked);
+            assert.equal(toggle(pane(), index).checked, checked, 'reopening reads the persisted visibility');
+        }
+        box.checked = index % 2 === 0;
+        box.dispatch('change');
+    }
+    for (const [id, layout] of Object.entries(baseline)) {
+        for (const [key, value] of Object.entries(layout)) {
+            if (key !== 'visible') assert.deepEqual(saved[id][key], value, `${id}: ${key}`);
+        }
+    }
+    // Both hot replacement (twice) and a clean restart use the actual manager
+    // and saved layout, not a settings-only fake of the visibility setter.
+    for (const hot of [true, true, false]) {
+        const state = hot ? manager.captureState() : null;
+        manager.destroy();
+        start(state);
+        view = pane();
+        assert.equal(view.querySelectorAll('select').length, 0);
+        for (let index = 0; index < 6; index++) assert.equal(toggle(view, index).checked, index % 2 === 0);
+        assert.equal(manager.get('button-1').x, 260);
+        assert.equal(manager.get('button-1').movementLocked, true);
+        assert.equal(manager.get('button-2').groupLeadId, 'button-0');
+        assert.deepEqual(manager.get('button-0').cornerSlot, baseline['button-0'].cornerSlot);
+    }
 });
 
 test('UI Reset All confirms and restores only UI preferences, with partial widget reporting', async (t) => {

@@ -1028,20 +1028,25 @@ export function createWidgetsPane(grid, { category = null } = {}) {
         const row = settingRow(widget.label, description);
         if (lead) row.classList.add('cyb-settings-row--grouped');
 
-        const placement = document.createElement('select');
-        placement.className = 'cyb-settings-select';
-        placement.title = `Placement for ${widget.label}`;
-        placement.setAttribute('aria-label', `Placement for ${widget.label}`);
-        for (const value of WIDGET_PLACEMENTS) {
-            const option = document.createElement('option');
-            option.value = value;
-            option.textContent = value.replace('-', ' ');
-            option.selected = value === widget.placement;
-            placement.appendChild(option);
+        // Buttons keep their saved docking/free position; only visibility is
+        // configurable here. Panels retain their region selector.
+        if (!widget.circular) {
+            const placement = document.createElement('select');
+            placement.className = 'cyb-settings-select';
+            placement.title = `Placement for ${widget.label}`;
+            placement.setAttribute('aria-label', `Placement for ${widget.label}`);
+            for (const value of WIDGET_PLACEMENTS) {
+                const option = document.createElement('option');
+                option.value = value;
+                option.textContent = value.replace('-', ' ');
+                option.selected = value === widget.placement;
+                placement.appendChild(option);
+            }
+            placement.addEventListener('change', () => {
+                grid.modules.get('core.ui')?.api?.setWidgetPlacement?.(widget.id, placement.value);
+            });
+            row.appendChild(placement);
         }
-        placement.addEventListener('change', () => {
-            grid.modules.get('core.ui')?.api?.setWidgetPlacement?.(widget.id, placement.value);
-        });
 
         const box = document.createElement('input');
         box.type = 'checkbox';
@@ -1056,7 +1061,7 @@ export function createWidgetsPane(grid, { category = null } = {}) {
             grid.modules.get('core.ui')?.api?.setWidgetVisible?.(widget.id, box.checked);
         });
 
-        row.append(placement, box);
+        row.appendChild(box);
         section.appendChild(row);
     };
 
@@ -1108,7 +1113,7 @@ export function createWidgetsPane(grid, { category = null } = {}) {
 
     const hint = document.createElement('div');
     hint.className = 'cyb-hint';
-    hint.textContent = 'Drag a visible widget by its grip to place it freely; placement returns it to a screen corner. Drop one circular button onto another to group them.';
+    hint.textContent = 'Drag a visible button to move it; drop it onto another button to group them. Drag a panel by its grip, or choose its screen region.';
     pane.appendChild(hint);
     return pane;
 }

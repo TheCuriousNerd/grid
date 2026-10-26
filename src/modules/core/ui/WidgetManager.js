@@ -153,8 +153,6 @@ export class WidgetManager {
         document.addEventListener?.('pointerdown', this._onGroupPointerDown, true);
         this.buttonAutoHide = new ButtonAutoHide(this);
         this.buttonAutoHide.init();
-        this._onCircleWindowBlur = () => this._lowerCircularLayer();
-        globalThis.window?.addEventListener?.('blur', this._onCircleWindowBlur);
     }
 
     /**
@@ -232,8 +230,6 @@ export class WidgetManager {
         document.removeEventListener?.('pointerdown', this._onGroupPointerDown, true);
         this._groupPointer?.removeEventListener?.('change', this._onGroupStyleChanged);
         this.grid.modules.off?.('settings:changed', this._onGroupSettingChanged);
-        globalThis.window?.removeEventListener?.('blur', this._onCircleWindowBlur);
-        this._lowerCircularLayer();
         this._clearGroupDropTarget();
         this._clearGroupReorder({ restore: false });
         this._clearGroupDisplacements();
@@ -582,14 +578,12 @@ export class WidgetManager {
         });
         el.addEventListener('mouseleave', () => {
             this._scheduleGroupClose(handle);
-            this._scheduleCircularLower();
         });
         el.addEventListener('focusin', (event) => {
             if (event?.target !== handle._groupToggle) this._openGroupFor(handle);
         });
         el.addEventListener('focusout', () => {
             this._scheduleGroupClose(handle);
-            this._scheduleCircularLower();
         });
         el.addEventListener('keydown', (event) => {
             if (event.key !== 'Escape') return;
@@ -1738,72 +1732,22 @@ export class WidgetManager {
         lead.body.setAttribute('aria-hidden', String(!expanded));
     }
 
-    // Pointer geometry also finds a circle covered by a desktop window, where
-    // ordinary mouseenter cannot fire. Never intercept a pressed-button drag.
+    // Use the browser's hit target, never geometry through a desktop window.
+    // The layer stays below windows even while a group fan is open, so covered
+    // pixels cannot receive hover, clicks or focus from a pointer.
     _revealCircleAtPointer(event) {
         if (this._destroyed || event.buttons || this._dragState || this._groupReorderState) return;
         if (event.sourceCapabilities?.firesTouchEvents
             || globalThis.window?.matchMedia?.('(pointer: coarse)')?.matches) return;
-        const target = event.target;
-        if (!this.circularLayer?.contains?.(target) && !target?.closest?.('.grid-window')) {
-            this._scheduleCircularLower();
-            if (this._openGroupLead && !this._groupCloseTimer) this._scheduleGroupClose(this._openGroupLead);
-            return;
-        }
-        const candidates = [...this.widgets.values()].reverse().filter((widget) =>
+        const hit = this.circularLayer?.contains?.(event.target) && [...this.widgets.values()].reverse().find((widget) =>
             this._isCircularControl(widget) && widget.visible && !widget.el.hidden && !widget.el.inert
-                && !widget.el.classList.contains('grid-button-tucked')
+                && !widget.el.classList.contains('grid-button-tucked') && widget.el.contains(event.target)
         );
-        // During expansion, members animate through the anchor's rectangle.
-        // The actual hovered control wins over an overlapping moving member.
-        const hit = candidates.find((widget) => widget.el.contains?.(target)) || candidates.find((widget) => {
-            const surfaces = [widget.el];
-            if (widget._groupToggle && widget.el.classList.contains('grid-widget--group-open')) {
-                surfaces.push(widget.body);
-            }
-            return surfaces.some((surface) => {
-                const rect = surface.getBoundingClientRect();
-                if (!rect.width || !rect.height) return false;
-                const dx = (event.clientX - rect.left - rect.width / 2) / (rect.width / 2);
-                const dy = (event.clientY - rect.top - rect.height / 2) / (rect.height / 2);
-                return dx * dx + dy * dy <= 1;
-            });
-        });
-        // Other overlays (menus, pickers, etc.) keep their own interaction
-        // priority. Only reach through managed desktop windows.
-        if (hit && (hit.el.contains?.(target) || target?.closest?.('.grid-window'))) {
-            this._openGroupFor(hit);
-        } else {
-            this._scheduleCircularLower();
-            if (this._openGroupLead && !this._groupCloseTimer) this._scheduleGroupClose(this._openGroupLead);
-        }
-    }
-
-    _raiseCircularLayer(widget) {
-        if (!this.circularLayer || !this._isCircularControl(widget)) return;
-        clearTimeout(this._circleLowerTimer);
-        this._circleLowerTimer = null;
-        const windows = this.grid.modules.get('core.ui')?.windowManager;
-        let top = Math.max(9000, Number(windows?.zCounter) || 0);
-        for (const win of windows?.windows || []) {
-            top = Math.max(top, Number(win.el?.style?.zIndex) || 0);
-        }
-        this.circularLayer.style.zIndex = String(top + 1);
-    }
-
-    _scheduleCircularLower() {
-        if (this._circleLowerTimer || !this.circularLayer?.style.zIndex) return;
-        this._circleLowerTimer = setTimeout(() => this._lowerCircularLayer(), GROUP_CLOSE_DELAY);
-    }
-
-    _lowerCircularLayer() {
-        clearTimeout(this._circleLowerTimer);
-        this._circleLowerTimer = null;
-        if (this.circularLayer) this.circularLayer.style.zIndex = '';
+        if (hit) this._openGroupFor(hit);
+        else if (this._openGroupLead && !this._groupCloseTimer) this._scheduleGroupClose(this._openGroupLead);
     }
 
     _openGroupFor(widget) {
-        this._raiseCircularLayer(widget);
         const presentation = this._groupPresentation(widget);
         const { root, lead, members } = presentation;
         if (!root || !lead || !members.length) return;
@@ -2455,8 +2399,8 @@ export class WidgetManager {
             this.circularRegions
         );
         // Panel widgets retain their established above-window layer. Circular
-        // launchers rest below desktop windows; pointer/focus interaction raises
-        // their layer temporarily so covered controls and expanded fans remain usable.
+        // launchers and their expanded fans stay below desktop windows so native
+        // hit-testing keeps covered pixels inert and exposed portions usable.
         document.body.appendChild(this.circularLayer);
         document.body.appendChild(this.layer);
     }

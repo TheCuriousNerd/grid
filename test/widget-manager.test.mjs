@@ -1442,69 +1442,48 @@ test('module unload purges an inline widget owned by that module', (t) => {
     ));
 });
 
-test('covered circular controls rise above live windows, then restore their resting layer', async (t) => {
+test('window hit targets never reveal covered circles; exposed controls and fans stay usable', (t) => {
     const harness = createHarness(t);
-    const get = harness.grid.modules.get;
-    const windowManager = { zCounter: 9200, windows: new Set([{ el: { style: { zIndex: '9500' } } }]) };
-    harness.grid.modules.get = (id) => id === 'core.ui'
-        ? { ...get(id), windowManager } : get(id);
     const manager = initManager(harness);
-    const circle = manager.create({ id: 'hover-circle', chrome: 'bare', cornerSnapping: true, width: 48 });
-    circle.el.getBoundingClientRect = () => ({ left: 100, top: 100, width: 48, height: 48 });
-    const covered = { closest: (selector) => selector === '.grid-window' ? {} : null };
-    const hover = { clientX: 124, clientY: 124, buttons: 0, target: covered };
-    manager._revealCircleAtPointer({ ...hover, buttons: 1 });
-    assert.ok(!manager.circularLayer.style.zIndex, 'window drags do not reveal controls');
-    manager._revealCircleAtPointer({ ...hover, clientX: 100, clientY: 100 });
-    assert.ok(!manager.circularLayer.style.zIndex, 'square corners outside the circle do not steal hover');
-    manager._revealCircleAtPointer(hover);
-    assert.equal(manager.circularLayer.style.zIndex, '9501');
-    windowManager.zCounter = 10010;
-    manager._revealCircleAtPointer(hover);
-    assert.equal(manager.circularLayer.style.zIndex, '10011', 'uses current desktop stacking order');
-    manager._revealCircleAtPointer({ ...hover, clientX: 400 });
-    await new Promise((resolve) => setTimeout(resolve, 180));
-    assert.equal(manager.circularLayer.style.zIndex, '');
-    circle.hide();
-    manager._revealCircleAtPointer(hover);
-    assert.equal(manager.circularLayer.style.zIndex, '', 'hidden widgets never reveal');
+    const lead = manager.create({ id: 'hover-circle', chrome: 'bare', cornerSnapping: true, width: 48 });
+    const member = manager.create({ id: 'hover-member', chrome: 'bare', cornerSnapping: true, width: 48 });
+    manager.groupWidgets(member.id, lead.id);
+    const windowTarget = harness.document.createElement('div');
+    windowTarget.className = 'grid-window';
+    // The native hit target changes at the actual window edge, even when a
+    // button's authored rectangle continues behind the window.
+    const hover = (target, buttons = 0) => manager._revealCircleAtPointer({
+        target, clientX: 124, clientY: 124, buttons
+    });
+    hover(windowTarget);
+    assert.equal(manager._openGroupLead, null);
+    assert.ok(!manager.circularLayer.style.zIndex);
+    hover(lead.el, 1);
+    assert.equal(manager._openGroupLead, null, 'pressed window drags cannot open groups');
+    hover(lead.body);
+    assert.equal(manager._openGroupLead, lead, 'an exposed portion opens the group');
+    assert.ok(!manager.circularLayer.style.zIndex, 'opening never promotes covered pixels above windows');
+    hover(member.body);
+    assert.equal(manager._groupCloseTimer, null, 'exposed fan members remain reachable');
+    hover(windowTarget);
+    assert.ok(manager._groupCloseTimer, 'moving back over the window leaves the group');
+    manager._closeGroup(lead);
+    lead.hide();
+    hover(lead.el);
+    assert.equal(manager._openGroupLead, null, 'hidden controls never reveal');
 });
 
-test('opening a circle group raises the whole fan and moving to its members keeps it raised', async (t) => {
+test('pointer movement over windows and unrelated overlays skips widget hit-testing', (t) => {
     const harness = createHarness(t);
     const manager = initManager(harness);
-    manager.layer.getBoundingClientRect = () => ({ left: 0, top: 0, width: 800, height: 600 });
-    const make = (id) => manager.create({ id, chrome: 'bare', cornerSnapping: true, width: 48 });
-    const lead = make('hover-lead');
-    const member = make('hover-member');
-    lead.setPosition(200, 300);
-    member.setPosition(260, 300);
-    assert.equal(manager.groupWidgets(member.id, lead.id), true);
-    manager._openGroupFor(lead);
-    assert.ok(Number(manager.circularLayer.style.zIndex) > 9000);
-    assert.equal(member.el.inert, false);
-    manager._scheduleCircularLower();
-    manager._openGroupFor(member);
-    await new Promise((resolve) => setTimeout(resolve, 180));
-    assert.ok(Number(manager.circularLayer.style.zIndex) > 9000);
-    manager._lowerCircularLayer();
-    assert.equal(manager.circularLayer.style.zIndex, '');
-});
-
-test('pointer movement outside circles and managed windows skips all widget hit-testing', (t) => {
-    const harness = createHarness(t);
-    const manager = initManager(harness);
-    const originalValues = manager.widgets.values;
-    manager.widgets.values = () => assert.fail('Unrelated pointer movement must not iterate widgets');
-    try {
-        manager.circularLayer.style.zIndex = '9501';
-        manager._revealCircleAtPointer({ buttons: 0, clientX: 200, clientY: 200, target: { closest: () => null } });
-        assert.ok(manager._circleLowerTimer, 'leaving still schedules restoration of the resting layer');
-    } finally {
-        manager.widgets.values = originalValues;
+    manager.widgets.values = () => assert.fail('Covered or unrelated pointer movement must not iterate widgets');
+    for (const className of ['grid-window', 'context-menu', 'modal-backdrop']) {
+        const target = harness.document.createElement('div');
+        target.className = className;
+        manager._revealCircleAtPointer({ buttons: 0, clientX: 200, clientY: 200, target });
     }
+    delete manager.widgets.values;
 });
-
 
 test('reset restores visible and hidden panels and survives repeat, restart, and UI reload', (t) => {
     const harness = createHarness(t);
@@ -1774,4 +1753,70 @@ test('auto-hide corner controls reveal from either adjoining edge without exposi
     assert.equal(corners[2].el.classList.contains('grid-button-tucked'), false);
     assert.equal(corners[3].el.classList.contains('grid-button-tucked'), false);
     manager.destroy();
+});
+
+
+test('auto-hide respects live native hit-testing for partial/full overlap, layout changes and overlays', (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const previousWindow = globalThis.window;
+    globalThis.window = { innerWidth: 800, innerHeight: 600 };
+    t.after(() => { globalThis.window = previousWindow; });
+    const harness = createHarness(t);
+    const manager = initManager(harness);
+    const circle = manager.create({ id: 'covered', chrome: 'bare', cornerSnapping: true, width: 48 });
+    circle.el.getBoundingClientRect = () => ({ left: 700, right: 748, top: 250, bottom: 298, width: 48, height: 48 });
+    const overlay = harness.document.createElement('div');
+    overlay.className = 'grid-window';
+    let bounds = { left: 650, top: 200, right: 725, bottom: 400 };
+    let pointerEvents = true;
+    harness.document.elementFromPoint = (x, y) => bounds && pointerEvents
+        && x >= bounds.left && x <= bounds.right && y >= bounds.top && y <= bounds.bottom
+        ? overlay : harness.document.body;
+    const auto = manager.buttonAutoHide;
+    const move = (x, y) => { auto.pointer = { x, y }; auto.refresh(); };
+    const tucked = () => circle.el.classList.contains('grid-button-tucked');
+    auto.setEnabled(true);
+    move(710, 274);
+    assert.equal(tucked(), true, 'covered half of the original footprint cannot reveal');
+    move(740, 274);
+    assert.equal(tucked(), false, 'the exposed half reveals normally');
+    assert.ok(!manager.circularLayer.style.zIndex, 'revealing leaves window hit-testing intact');
+    move(710, 274);
+    t.mock.timers.tick(900);
+    assert.equal(tucked(), true, 'covered pixels cannot hold the button open');
+    bounds.right = 800;
+    move(740, 274);
+    assert.equal(tucked(), true, 'full overlap blocks the entire footprint');
+    move(799, 274);
+    assert.equal(tucked(), true, 'a window-covered edge corridor cannot reveal either');
+    bounds.right = 725; // window resize exposes the same stationary pointer
+    auto.refresh();
+    assert.equal(tucked(), false);
+    bounds = { left: 760, top: 200, right: 800, bottom: 400 }; // move under the pointer
+    auto.refresh();
+    t.mock.timers.tick(900);
+    assert.equal(tucked(), true);
+    bounds = null; // window close
+    auto.refresh();
+    assert.equal(tucked(), false, 'closing the window restores normal hover');
+    for (const className of ['context-menu', 'modal-backdrop', 'grid-widget']) {
+        overlay.className = className;
+        bounds = { left: 0, top: 0, right: 800, bottom: 600 };
+        auto.revealed.clear();
+        auto.refresh();
+        assert.equal(tucked(), true, className);
+    }
+    pointerEvents = false;
+    auto.refresh();
+    assert.equal(tucked(), false, 'pointer-events:none overlays pass hover through');
+    auto.pointer = null;
+    harness.document.activeElement = circle.body;
+    auto.refresh();
+    assert.equal(tucked(), false, 'keyboard focus remains a supported reveal path');
+    harness.document.activeElement = null;
+    const canvas = harness.document.createElement('canvas');
+    canvas.className = 'grid-scene-canvas';
+    harness.document.elementFromPoint = () => canvas;
+    move(725, 274);
+    assert.equal(tucked(), false, 'the scene canvas permits ordinary footprint hover');
 });
