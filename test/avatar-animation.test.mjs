@@ -9,6 +9,7 @@ import { makeMinimalVRMBlob } from './helpers/vrm-fixture.mjs';
 import { acquireAvatarModel } from '../src/modules/core/presence/AvatarModel.js';
 import { AssetManager } from '../src/modules/core/assets/AssetManager.js';
 import { playerAvatarMotion } from '../shared/avatar-model.js';
+import { VMCReceiver } from '../electron/vmc.js';
 globalThis.ProgressEvent ||= class {};
 
 test('stationary free flight floats while a missing/reloading scene remains idle', () => {
@@ -128,6 +129,51 @@ test('tracking restores the mixer base each frame, leaves untracked joints alone
     for (let i = 0; i < 30; i++) { tracking.restore(); tracking.apply(0.016); }
     assert.ok(arm.quaternion.angleTo(new THREE.Quaternion()) < 0.001);
     tracking.restore(); assert.equal(arm.quaternion.angleTo(new THREE.Quaternion()), 0);
+});
+
+for (const partial of [false, true]) test(`receiver ${partial ? 'partial' : 'empty'} expiry snapshots fade body and face independently before discarding targets`, () => {
+    let now = 0;
+    const lost = new THREE.Object3D(), continuing = new THREE.Object3D();
+    const values = new Map(), expressionBase = new Map([['happy', 0.1], ['blink', 0]]);
+    const expressions = { getExpression: name => expressionBase.has(name), getValue: name => values.get(name),
+        setValue: (name, value) => values.set(name, value) };
+    const tracking = new AvatarTracking(new Map([['rightUpperArm', lost], ['leftUpperArm', continuing]]), expressions, () => now);
+    const receiver = new VMCReceiver({ now: () => now, onFrame: frame => tracking.receive(frame) });
+    const rotation = new THREE.Quaternion().setFromEuler(new THREE.Euler(0, 0, 1)).toArray();
+    receiver.bones.set('rightUpperArm', { value: rotation, at: now });
+    receiver.expressions.set('happy', { value: 0.9, at: now });
+    const animate = () => {
+        tracking.restore(); lost.quaternion.identity(); continuing.quaternion.identity();
+        for (const [name, value] of expressionBase) values.set(name, value);
+    };
+    const keepOthers = () => {
+        if (!partial) return;
+        receiver.bones.set('leftUpperArm', { value: rotation, at: now });
+        receiver.expressions.set('blink', { value: 0.8, at: now });
+        receiver.dirty = true;
+    };
+    receiver.dirty = true; keepOthers(); receiver.flush();
+    for (let i = 0; i < 20; i++) { now += 16; animate(); tracking.apply(0.016); }
+    assert.ok(lost.rotation.z > 0.99 && values.get('happy') > 0.89);
+    now = 501; keepOthers(); receiver.flush(); animate(); tracking.apply(0.016);
+    assert.ok(lost.rotation.z > 0.5 && lost.rotation.z < 0.99, 'omitted joint fades rather than snapping to animation');
+    assert.ok(values.get('happy') > 0.5 && values.get('happy') < 0.89, 'omitted face preset also fades');
+    let previous = lost.rotation.z;
+    for (let i = 0; i < 40; i++) {
+        now += 16; keepOthers(); receiver.flush(); animate(); tracking.apply(0.016);
+        assert.ok(lost.rotation.z <= previous + 1e-8, 'unrelated packets cannot revive the lost joint');
+        previous = lost.rotation.z;
+    }
+    assert.ok(Math.abs(lost.rotation.z) < 0.001 && Math.abs(values.get('happy') - 0.1) < 0.001);
+    assert.equal(tracking.rotationTargets.has('rightUpperArm'), false);
+    assert.equal(tracking.expressionTargets.has('happy'), false);
+    if (partial) {
+        assert.ok(continuing.rotation.z > 0.99 && values.get('blink') > 0.79, 'fresh targets keep their own full weight');
+        assert.equal(tracking.rotationTargets.size, 1); assert.equal(tracking.expressionTargets.size, 1);
+    } else {
+        assert.equal(tracking.rotationTargets.size, 0); assert.equal(tracking.expressionTargets.size, 0);
+    }
+    tracking.restore();
 });
 
 for (const legacy of [false, true]) test(`VRM${legacy ? 0 : 1} tracking remains local through hidden-body updates and model lease release`, async () => {
