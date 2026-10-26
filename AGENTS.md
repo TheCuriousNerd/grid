@@ -1075,8 +1075,10 @@ on screen or not, so a family of launchers that ship hidden must default to a
 `cornerSnapping` for docking after a drag; see `WindowLauncherWidgets`. Hiding
 or removing a launcher does not erase its saved layout. Any hideable
 configurable widget must remain listed in Cyberdeck → Settings → UI → Buttons
-or Panels so the user can re-enable it. Settings → UI → General contains Reset All for the UI preferences and shipped
-widget layout/visibility. Saved `widgets` and `ui:all` ids migrate to `ui:general`.
+or Panels so the user can re-enable it. Button rows expose visibility only;
+keep saved corners, free positions, and groups when toggling them. Panel rows
+retain their screen-region selectors. Settings → UI → General contains Reset All
+for the UI preferences and shipped widget layout/visibility. Saved `widgets` and `ui:all` ids migrate to `ui:general`.
 
 Circular launchers and panel widgets deliberately live in two sibling layers.
 Corner-snapping circles use `grid-circular-widget-layer` below desktop windows;
@@ -1085,10 +1087,11 @@ widgets back to the layer implied by their kind, and measure visible rendered
 widgets across both layers when avoiding overlap. Hidden, collapsed, or
 grouped-away widgets have no occupied rectangle; do not infer obstruction from
 their saved placement or assume `#grid-widget-layer` contains every widget.
-The circular layer rises temporarily on pointer/focus interaction, then returns
-to its resting layer. Pointer geometry can reach a circle covered by a managed
-window, but must skip pressed-button drags and unrelated overlays; expanded
-group fans stay reachable. Do not replace this with a permanently high z-index.
+The circular layer and its expanded group fans stay below desktop windows.
+Use native pointer hit targets: a window-covered portion must never reveal or
+interact with a button, while exposed portions remain usable. Auto-hide
+footprint/edge checks also respect windows, panels, menus, modal backdrops, and
+pointer-event passthrough. Do not promote the layer above windows on hover.
 
 A grouped circular member names `groupLeadId` instead of reserving its own
 corner slot. Open groups may reorder members by dragging along the pop-out lane;
@@ -2346,7 +2349,7 @@ Choose tests based on the changed surface, and report what was not exercised.
 | Browsed web content | `npm run test:browser`; the panel reload matrix below; right-click, full screen, zoom, and Ctrl/Cmd+Shift shortcuts in both a desktop and a placed panel |
 | Shared browser | `npm run test:browser`, `npm run build`, and the two-client matrix below; verify the narrow anchor, temporary partition, live/pause/control/revoke/reconnect lifecycle, and full teardown |
 | Screen Share / RustDesk | `npm run test:desktops`, `npm run test:browser`, `npm run test:windows`, and `npm run build`; explicit default-Cancel source/audio consent, view-only second client picture/sound and mute/volume, source end/reload/denial cleanup, one-shot Wayland portal re-selection, redacted RustDesk launch, private source metadata; repeat native audio/portal checks on supported platforms |
-| Managed widget | `npm run test:widgets`; stable-id restore, six-region/four-corner docking, circular groups/reorder, resting split layers and temporary pointer/focus raising without stealing drags/overlays, fine-pointer auto-hide with edge/corner/original-footprint reveal and no persisted layout mutation, reduced motion/coarse-pointer behavior, free drag, movement lock, hide/re-enable, owner unload, persistence, and UI reload |
+| Managed widget | `npm run test:widgets`; stable-id restore, six-region/four-corner docking, circular groups/reorder, split layers with window-covered pixels inert and exposed portions interactive without stealing drags/overlays, fine-pointer auto-hide with edge/corner/original-footprint reveal and no persisted layout mutation, reduced motion/coarse-pointer behavior, free drag, movement lock, hide/re-enable, owner unload, persistence, and UI reload |
 | Help/manual page | `npm run test:help`; links/history/search, cross-module and outbound links, owner unload, UI reload, placed-window restore |
 | Semantic icons | `npm run generate:icons` then `npm run test:icons`; manifest groups, generated asset parity, accessible SVG, and unknown-token text fallback |
 | Files/models/media | `npm run test:files`, `npm run test:components`, `npm run test:storage`, and `npm run test:avatars`; fresh/persisted/remote bytes, background-layer custody, passive/lazy previews, self-contained VRM validation and own/remote budgets, fallback/missing-byte retry/lease cleanup, authorized avatar sharing and disc fallback, Gaussian-splat formats, independent leases, depth order, iOS LOD, Safari shader compilation, and cleanup |

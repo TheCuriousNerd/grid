@@ -97,8 +97,6 @@ export class ButtonAutoHide {
     reveal(edge) {
         if (this.pressed || this.manager._dragState || this.manager._groupReorderState) return;
         this.revealed.add(edge);
-        const widget = [...this.manager.widgets.values()].find((item) => item.el.dataset.autoHideEdge === edge);
-        if (widget) this.manager._raiseCircularLayer(widget);
         this.refresh();
     }
 
@@ -123,6 +121,18 @@ export class ButtonAutoHide {
         this.timers.clear();
     }
 
+    pointerIsExposed() {
+        if (!this.pointer) return false;
+        // Tucked buttons cannot be the hit target. Only the world background
+        // or another circular control may reveal them; windows, panels, menus
+        // and modal backdrops keep their native pointer priority. Re-query on
+        // every refresh rather than caching an event target across layout changes.
+        const target = document.elementFromPoint?.(this.pointer.x, this.pointer.y);
+        return !target || target === document.body || target === document.documentElement
+            || target.classList?.contains('grid-scene-canvas')
+            || this.manager.circularLayer?.contains(target);
+    }
+
     refresh(schedule = true) {
         if (this.destroyed) return;
         const active = this.enabled && !this.coarse?.matches;
@@ -136,6 +146,7 @@ export class ButtonAutoHide {
         }
         const width = globalThis.window?.innerWidth || 0;
         const height = globalThis.window?.innerHeight || 0;
+        const pointerExposed = this.pointerIsExposed();
         const occupied = new Set();
         const held = new Set();
         const candidates = [];
@@ -172,7 +183,7 @@ export class ButtonAutoHide {
             // Reveal from that slot and its corridor to the nearest edge,
             // including while tucked, so the pointer can approach naturally.
             const eligible = widget.visible && !widget.temporarilyHidden && !widget.el.hidden && !widget.el.inert;
-            const hovered = eligible && (!this.pressed || shown) && p && ownRect
+            const hovered = eligible && pointerExposed && (!this.pressed || shown) && p && ownRect
                 && revealEdges.some((candidate) =>
                     p.x >= (candidate === 'left' ? 0 : ownRect.left - 16)
                     && p.x <= (candidate === 'right' ? width : ownRect.right + 16)
@@ -182,7 +193,7 @@ export class ButtonAutoHide {
             if (hovered || focused) held.add(edge);
             candidates.push({ widget, revealEdges });
         }
-        if (this.pointer && !this.pressed) {
+        if (pointerExposed && !this.pressed) {
             const { x, y } = this.pointer;
             if (x <= 12) held.add('left');
             if (x >= width - 12) held.add('right');
@@ -201,9 +212,7 @@ export class ButtonAutoHide {
             const heldInteraction = interacting && !widget.el.classList.contains('grid-button-tucked');
             const tucked = active && !heldInteraction && !revealEdges.some((edge) => held.has(edge) || this.revealed.has(edge));
             widget.el.classList.toggle('grid-button-tucked', tucked);
-            if (active && revealEdges.some((edge) => held.has(edge)) && !interacting) this.manager._raiseCircularLayer(widget);
         }
-        if (!held.size && !interacting) this.manager._scheduleCircularLower();
         for (const [edge, target] of this.targets) target.hidden = !active || !occupied.has(edge);
         if (schedule) this.schedule();
     }
