@@ -62,6 +62,7 @@ import { TimedProfileUnlockStore } from './timed-profile-unlock.js';
 import { registerSandboxNetworkIpc } from './sandbox-network.js';
 import { registerSandboxProcessIpc } from './sandbox-process.js';
 import { registerSystemPermissionsIpc } from './system-permissions.js';
+import { registerVMCIpc } from './vmc.js';
 
 assertPatchedRuntime();
 configureDesktopAudio(app);
@@ -250,6 +251,7 @@ const sandboxProcesses = registerSandboxProcessIpc({
 });
 
 registerSystemPermissionsIpc({ ipcMain, auth: authorizedGridWindow, systemPreferences, shell });
+const vmc = registerVMCIpc({ ipcMain, auth: authorizedGridWindow });
 
 ipcMain.handle('grid:profile-reload-session', (event, payload = {}) => {
     const win = authorizedGridWindow(event);
@@ -694,6 +696,7 @@ const createWindow = () => {
         if (isMainFrame) profileReloadSessions.navigate(win.id, _url, isInPlace);
         if (!isMainFrame || isInPlace) return;
         sandboxProcesses.stopForOwner(win);
+        vmc.stopForOwner(win);
         retireWindowMissingFileSearches(win);
         gridWindowBrowserProfiles.delete(win);
         releaseExternalBrowsersForWindow(win);
@@ -710,6 +713,7 @@ const createWindow = () => {
     });
     win.webContents.on('render-process-gone', (_event, details = {}) => {
         sandboxProcesses.stopForOwner(win);
+        vmc.stopForOwner(win);
         profileReloadSessions.revoke(win.id);
         // A renderer crash is not a clean close and must never start a fresh
         // no-password window on the next launch. Do not treat Chromium's
@@ -722,6 +726,7 @@ const createWindow = () => {
     });
     win.once('closed', () => {
         sandboxProcesses.stopForOwner(win);
+        vmc.stopForOwner(win);
         profileReloadSessions.revoke(win.id);
         retireWindowMissingFileSearches(win);
         desktopSharing?.releaseOwner?.(win);
@@ -760,5 +765,6 @@ app.on('window-all-closed', () => {
 // application can no longer cancel its quit. On macOS closing the red window
 // leaves the process running, so it intentionally does not count.
 app.on('quit', () => {
+    vmc.close();
     timedProfileUnlock.markCleanQuit();
 });

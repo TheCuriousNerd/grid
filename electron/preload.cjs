@@ -250,6 +250,17 @@ contextBridge.exposeInMainWorld('gridDesktop', Object.freeze({
         request: (requestId, request, networkOrigins) => ipcRenderer.invoke('grid:sandbox-network-request', { requestId, request, networkOrigins }),
         cancel: requestId => ipcRenderer.invoke('grid:sandbox-network-cancel', { requestId })
     }),
+    vmc: Object.freeze({
+        start: port => ipcRenderer.invoke('grid:vmc', { action: 'start', port }),
+        stop: () => ipcRenderer.invoke('grid:vmc', { action: 'stop' }),
+        status: () => ipcRenderer.invoke('grid:vmc', { action: 'status' }),
+        onFrame(callback) {
+            if (typeof callback !== 'function') return () => {};
+            const handler = (_event, frame) => callback(frame);
+            ipcRenderer.on('grid:vmc-frame', handler);
+            return () => ipcRenderer.removeListener('grid:vmc-frame', handler);
+        }
+    }),
     systemPermissions: Object.freeze({
         status: () => ipcRenderer.invoke('grid:system-permissions-status'),
         open: (id) => ipcRenderer.invoke('grid:system-permissions-open', id)
