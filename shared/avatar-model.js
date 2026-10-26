@@ -22,8 +22,9 @@ export function normalizeAvatarMotion(value) {
     return ['idle', 'walk', 'run', 'jump', 'fly'].includes(value) ? value : 'idle';
 }
 export function playerAvatarMotion(scene) {
+    if (!scene) return 'idle';
     const speed = Math.hypot(scene?.velocity?.x || 0, scene?.velocity?.z || 0);
-    if (scene?.viewMode !== 'flatland' && !scene?.walkMode) return speed > 0.08 ? 'fly' : 'idle';
+    if (scene?.viewMode !== 'flatland' && !scene?.walkMode) return 'fly';
     if (scene?.viewMode !== 'flatland' && scene?.walkGrounded === false) return 'jump';
     return speed < 0.08 ? 'idle' : speed > (scene?.moveSpeed || 2) * 1.2 ? 'run' : 'walk';
 }

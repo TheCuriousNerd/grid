@@ -12,8 +12,36 @@ import { ComponentRegistry } from '../src/modules/core/components/ComponentRegis
 import { ComponentRuntimeManager } from '../src/modules/core/components/ComponentRuntimeManager.js';
 import { WorldInteractions } from '../src/modules/core/ui/WorldInteractions.js';
 import { makeMinimalVRMBlob } from './helpers/vrm-fixture.mjs';
+import { AvatarTracking } from '../src/modules/core/presence/AvatarTracking.js';
 
 const definition = createParentAttachmentComponentDefinition();
+
+test('VRM animation, VMC tracking, manual FK and springs preserve their ordered ownership without accumulating offsets', async () => {
+    globalThis.ProgressEvent ||= class {};
+    const model = await parseModelAsset(makeMinimalVRMBlob({ hierarchy: true }), { name: 'pose.vrm' });
+    const f = fixture(model), registration = f.register(f.control('rightUpperArm', { localRotationZ: 30 }));
+    const runtime = model[Symbol.for('grid.modelAsset.runtime')];
+    const arm = runtime.getHumanoidBones().find(b => b.name === 'rightUpperArm').node;
+    const tracking = new AvatarTracking(new Map([['rightUpperArm', arm]]));
+    const target = new THREE.Quaternion().setFromEuler(new THREE.Euler(0, 0.3, 0.5));
+    tracking.receive({ bones: [['rightUpperArm', target.toArray()]], expressions: [] });
+    const mixer = new THREE.AnimationMixer(model);
+    mixer.clipAction(model.animations.find(c => c.name === 'Grid Avatar / Walk')).play();
+    const update = runtime.update; let ticks = 0;
+    runtime.update = delta => { ticks++; return update.call(runtime, delta); };
+    try {
+        for (let frame = 0; frame < 12; frame++) {
+            f.poses.beginFrame(); tracking.restore(); mixer.update(0.016); tracking.apply(0.016);
+            const tracked = arm.quaternion.clone();
+            assert.equal(isModelPoseManaged(model), true);
+            f.poses.applyFrame({ realDelta: 0.016, timeScale: 1 });
+            const expected = tracked.clone().multiply(new THREE.Quaternion().setFromEuler(new THREE.Euler(0, 0, Math.PI / 6)));
+            assert.ok(arm.quaternion.clone().normalize().angleTo(expected.normalize()) < 1e-6);
+            assert.equal(ticks, frame + 1, 'springs advance once after the final manual pose');
+        }
+        registration.dispose(); tracking.restore();
+    } finally { runtime.update = update; f.poses.destroy(); mixer.stopAllAction(); mixer.uncacheRoot(model); disposeModelAsset(model); }
+});
 function entity(id, properties = null) {
     return { id, type: 'core:group', position: new THREE.Vector3(), rotation: new THREE.Euler(), scale: new THREE.Vector3(1, 1, 1), mesh: new THREE.Group(),
         data: { owner: 'owner', components: properties ? [{ id: `attachment-${id}`, type: 'parent-attachment', version: 1, enabled: true,

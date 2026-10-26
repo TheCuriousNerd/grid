@@ -1,8 +1,10 @@
 import { normalizeAvatarLimits, readAvatarLimits } from '../../../../shared/avatar-limits.js';
 import * as THREE from 'three';
 import { normalizeAvatarModel } from '../../../../shared/avatar-model.js';
-import { hasModelAssetRuntime, updateModelAssetRuntime } from '../assets/ModelAssetLoader.js';
+import { getModelAssetHumanoidBones, getModelAssetExpressionManager, hasModelAssetRuntime, updateModelAssetRuntime } from '../assets/ModelAssetLoader.js';
 import { isModelPoseManaged } from '../assets/ModelAttachmentTargets.js';
+import { AvatarTracking } from './AvatarTracking.js';
+import { AvatarAnimationController } from './AvatarAnimationController.js';
 import { VRM_AVATAR_CLIPS } from '../assets/VRMAvatarAnimations.js';
 
 // Player avatars are deliberately narrower than arbitrary world models. A
@@ -144,9 +146,12 @@ export async function acquireAvatarModel(grid, value, blob = null, { own = false
         });
         const fade = { value: 1 };
         const fadeHooks = new Map();
-        let active = null, released = false;
+        const animation = new AvatarAnimationController(mixer, actions, selection.height);
+        const tracking = new AvatarTracking(new Map(getModelAssetHumanoidBones(model).map(({ name, node }) => [name, node])), getModelAssetExpressionManager(model));
+        let released = false;
         return {
             group, model,
+            setTrackingFrame(frame) { return !released && own && tracking.receive(frame); },
             setOpacity(value) {
                 if (released || !Number.isFinite(value)) return;
                 fade.value = THREE.MathUtils.clamp(value, 0, 1);
@@ -170,14 +175,12 @@ export async function acquireAvatarModel(grid, value, blob = null, { own = false
                     material.needsUpdate = true;
                 }
             },
-            update(delta, motion) {
+            update(delta, motion, velocity = null) {
                 if (released) return;
+                tracking.restore();
                 const key = selection.animate ? (actions.has(motion) ? motion : 'idle') : 'idle';
-                const next = actions.get(key);
-                if (next !== active) {
-                    next?.reset().fadeIn(0.18).play(); active?.fadeOut(0.18); active = next;
-                }
-                mixer.update(Math.min(0.1, Math.max(0, delta)));
+                animation.update(delta, key, velocity);
+                tracking.apply(delta);
                 // Spring bones consume world transforms, including the avatar's
                 // parent rig. Camera presentation never changes that rig.
                 group.updateWorldMatrix(true, true);
@@ -185,7 +188,7 @@ export async function acquireAvatarModel(grid, value, blob = null, { own = false
             },
             release() {
                 if (released) return;
-                released = true; mixer.stopAllAction(); mixer.uncacheRoot(model);
+                released = true; tracking.restore(); mixer.stopAllAction(); mixer.uncacheRoot(model);
                 for (const [material, hooks] of fadeHooks) {
                     material.onBeforeCompile = hooks.compile;
                     material.customProgramCacheKey = hooks.cacheKey;

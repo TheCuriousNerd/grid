@@ -11,7 +11,7 @@ const REQUIRED_VRM_HUMAN_BONES = [
  * and one MToon material with a visible time-dependent UV scroll. Keeping this
  * synthetic avoids checking a large third-party avatar into the repository.
  */
-export function makeMinimalVRMBlob({ hierarchy = false } = {}) {
+export function makeMinimalVRMBlob({ hierarchy = false, legacy = false } = {}) {
     const binary = new ArrayBuffer(80);
     new Float32Array(binary, 0, 9).set([
         0, 0, 0,
@@ -92,6 +92,17 @@ export function makeMinimalVRMBlob({ hierarchy = false } = {}) {
         }]
     };
 
+    if (legacy) {
+        // VRM0's facing/bone X/Z basis is the half turn of VRM1.
+        for (const node of nodes) { node.translation[0] *= -1; node.translation[2] *= -1; }
+        const modern = json.extensions.VRMC_vrm;
+        delete json.extensions.VRMC_vrm;
+        json.extensionsUsed = ['VRM', 'VRMC_materials_mtoon'];
+        json.extensions.VRM = { specVersion: '0.0', exporterVersion: 'Grid QA',
+            meta: { title: 'Legacy test avatar', author: 'Grid', allowedUserName: 'Everyone',
+                violentUssageName: 'Disallow', sexualUssageName: 'Disallow', commercialUssageName: 'Disallow', licenseName: 'CC0' },
+            humanoid: { humanBones: Object.entries(modern.humanoid.humanBones).map(([bone, info]) => ({ bone, node: info.node, useDefaultValues: true })) } };
+    }
     const jsonBytes = new TextEncoder().encode(JSON.stringify(json));
     const jsonLength = (jsonBytes.length + 3) & ~3;
     const binaryLength = (binary.byteLength + 3) & ~3;

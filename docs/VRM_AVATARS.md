@@ -13,11 +13,14 @@ The local body is visible in third person and Flatland, as with the disc.
 
 VRM 0.x and VRM 1.0 use the existing `@pixiv/three-vrm` loader. Original
 procedural clips are baked through normalized humanoid poses onto each model's
-raw bones. The mixer cross-fades idle, walking, running and airborne poses from
-Grid's actual scene velocity and grounded state, including keyboard, touch and
-gamepad movement. Fly mode uses idle rather than a walking cycle. These are
-basic in-place cycles; foot IK, bespoke animation imports/VRMA, tracking and
-root-motion are outside this first implementation. Crouch is deferred because
+raw bones. The mixer cross-fades idle, walking, running, takeoff, ascent,
+falling, landing and flight poses from Grid's actual scene velocity and grounded
+state, including keyboard, touch and gamepad movement. Walk/run cadence follows
+horizontal velocity, smooths changes, accounts for selected avatar height, and
+preserves stride phase when switching gaits. Reference speeds are Grid's default
+6 m/s walk and 15 m/s sprint at 1.7 m height; playback is bounded to 0.15–2.5×.
+These remain in-place cycles with some foot sliding; planted-foot IK, bespoke
+animation imports/VRMA and root-motion are outside this pass. Crouch is deferred because
 Grid has no crouch controller, collider-height state or existing input action.
 
 Avatar presence sends bounded hash/name/size/settings with the existing
@@ -65,8 +68,77 @@ and [VRMUtils](https://pixiv.github.io/three-vrm/docs/classes/three-vrm.VRMUtils
 No third-party avatar or animation assets are shipped.
 
 VRM 0 locomotion rotations account for its opposite normalized X/Z bone basis.
+The optional relaxed pose uses the same conversion. Thinking solves the right
+arm toward the chin in the avatar's facing frame, independent of placement;
+Wave holds the arm up and moves the forearm as well as the wrist. Both gestures
+remain available to model animation tools and AI Dev. There is no separate
+winking clip. Takeoff and landing play once; falling off an edge skips takeoff,
+and free flight has its own floating pose. Remote avatars derive pace and
+vertical phase from their received positions; the existing compact motion
+labels and intentional model/AI Dev playback replication are unchanged.
 Flatland currently shows player avatars from above; camera-facing file models use
 the separate Flatland presentation system.
+
+## Local OSC / VMC receiver (desktop)
+
+The desktop app can receive a bounded subset of
+[OSC 1.0](https://opensoundcontrol.stanford.edu/spec-1_0.html) and the
+[official VMC protocol](https://protocol.vmc.info/english.html). Open Grid's
+console and run `vmc start` (default port 39539), or `vmc start 39540` for a
+different port. Configure your local motion sender to send to `127.0.0.1` and
+that port. `vmc status` reports whether the receiver is running; `vmc stop`
+releases the listener. Ports must be 1024–65535. A port already in use reports
+an error. No software installation, firewall changes or LAN listener is needed.
+
+Receiving is off at startup, is never persisted, and stops on presence disable,
+unload/reload, renderer navigation/crash, window close and app quit. It requires
+an application rebuild with the matching main/preload bridge; a core image
+alone cannot add UDP support. Browser-only clients and older desktop shells
+report that VMC is unavailable. Receiving does not depend on other software
+being installed until you want to connect an actual motion sender.
+
+Supported messages:
+
+| OSC address | Arguments | Behavior |
+|---|---|---|
+| `/VMC/Ext/Bone/Pos` | `sfffffff`: Unity bone name, XYZ position, XYZW quaternion | Replaces received raw local bone rotations; position is validated but ignored to preserve body proportions and player/collision ownership |
+| `/VMC/Ext/Blend/Val` | `sf`: preset name, value in 0–1 | Stages a known expression |
+| `/VMC/Ext/Blend/Apply` | No arguments | Applies staged expressions |
+
+Use original/non-normalized bone output, as recommended by VMC, and the same
+avatar in sender and receiver. Raw rotations depend on bind axes; this is not a
+general animation retargeter. Unity's handedness is converted on receipt,
+Unity thumb names are mapped to three-vrm's metacarpal/proximal names, and VRM0
+facial preset names (Joy, Sorrow, A, Blink_L, etc.) map to three-vrm expressions
+for both VRM generations. Only expressions the avatar provides are applied.
+
+Pose order is locomotion mixer → received tracking → owner-authored manual
+FK/IK → VRM constraints and spring bones → attachment followers. Tracking
+affects only the local VRM lease, including its hidden first-person body;
+tracking packets and expressions are never broadcast or saved in a space or
+profile. The locomotion toggle controls generated clips; enabled tracking can
+still pose the local body. Unreceived joints retain their animation. Tracking
+rotations are blended in; the receiver expires data after 500 ms, and each
+removed joint or expression retains its last target only while fading back to
+animation. Partial snapshots and empty expiry/stop frames fade out omitted
+targets independently; continuing updates to other targets cannot keep them
+active. Loss of the bridge stream also fades back to animation after its
+freshness timeout. Finished fade targets are discarded. Manual controls continue to layer over
+the tracked pose without accumulating their offsets each frame.
+
+The receiver accepts only IPv4 loopback senders, limits packets to 32 KiB,
+coalesces updates to 30 Hz, and uses separate token buckets for 8192 packets,
+8192 decoded messages and 2 MiB per second (with one second of burst capacity).
+This accommodates unbundled 60 Hz skeletons. Nesting, strings, per-packet message
+count and tracked names are also bounded. Expiry and rate limits use monotonic
+time so a system-clock correction cannot revive stale joints. Malformed,
+nonfinite, invalid-quaternion, wrong-type or
+wrong-arity messages are discarded. Unknown commands, root movement, bone
+translations, arbitrary blendshapes, camera/input commands, remote model loads,
+OSCQuery, OSC sending and future-timetag scheduling are unsupported. Nested
+immediate/past OSC bundles are supported; future bundles are ignored. Local
+UDP is unauthenticated: any process on this Mac can send while receiving is
+enabled, so keep the receiver off when it is not needed.
 
 Camera orbit changes the view without turning a stationary avatar. Avatar facing
 follows actual horizontal travel. Pointer Tools has independent left/right camera

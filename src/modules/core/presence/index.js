@@ -25,6 +25,11 @@ export default {
             }
             return keep;
         });
+        const bridge = globalThis.window?.gridDesktop?.vmc;
+        ctx?.use?.(bridge?.onFrame?.(frame => {
+            this.manager?.selfAvatar?._avatarLease?.setTrackingFrame?.(frame);
+        }) || (() => {}));
+        ctx?.use?.(() => { bridge?.stop?.().catch(() => {}); });
         this.manager = new PresenceManager(grid);
         await this.manager.init();
         grid.modules.on('settings:changed', ({ key } = {}) => {
@@ -68,6 +73,22 @@ export default {
         };
         const say = (message, color = '#cbd5e1', level = 'log') =>
             grid.modules.get('core.console')?.api?.log?.(message, color, level);
+
+        register('vmc', async args => {
+            const bridge = globalThis.window?.gridDesktop?.vmc;
+            if (!bridge) { say('VMC receiving requires the Grid desktop app with OSC support.'); return; }
+            const action = args[0] || 'status';
+            if (!['start', 'stop', 'status'].includes(action) || args.length > (action === 'start' ? 2 : 1)) {
+                say('Usage: vmc start [1024–65535] | stop | status'); return;
+            }
+            try {
+                const status = await (action === 'start' ? bridge.start(args[1] === undefined ? 39539 : Number(args[1])) : bridge[action]());
+                if (action === 'stop') { this.manager?.selfAvatar?._avatarLease?.setTrackingFrame?.({ bones: [], expressions: [] }); }
+                say(status.running ? `VMC receiving on 127.0.0.1:${status.port || 'active port'}` : 'VMC receiver stopped.');
+            } catch (error) { say(`VMC: ${error.message}`, '#ff7272', 'error'); }
+        }, 'Receive local OSC/VMC bone rotations and facial expressions (desktop only)', {
+            usage: 'vmc start [port] | stop | status', category: 'Users'
+        });
 
         register('who', (args) => {
             const query = args.join(' ').trim();
@@ -114,6 +135,8 @@ export default {
     },
 
     onDisable() {
+        globalThis.window?.gridDesktop?.vmc?.stop?.().catch(() => {});
+        this.manager?.selfAvatar?._avatarLease?.setTrackingFrame?.({ bones: [], expressions: [] });
         this.manager._paused = true;
         for (const entity of [this.manager.selfAvatar, ...this.manager.avatarEntities.values()]) {
             if (entity) entity[ACTIVE_AVATAR] = false;
