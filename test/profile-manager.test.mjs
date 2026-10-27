@@ -698,7 +698,7 @@ test('encrypted profile backups import without exposing or changing the identity
         password: 'portable profile password'
     });
     await source.updateProfile({
-        avatarModel: { kind: 'vrm', hash: 'a'.repeat(64), size: 1000, name: 'User.vrm', height: 1.8, animate: false,
+        avatarModel: { kind: 'vrm', hash: 'a'.repeat(64), size: 1000, name: 'User.vrm', height: 1.8, scale: 1.5, animate: false,
             fallback: { kind: 'vrm', hash: 'b'.repeat(64), size: 500, name: 'Light.vrm', height: 1.8, animate: true } },
         avatarNameLabel: { placement: 'below', distance: 0.4 },
         avatarDisc: {
@@ -723,8 +723,8 @@ test('encrypted profile backups import without exposing or changing the identity
 
     assert.equal(backup.format, 'grid-profile');
     assert.equal(restored.profile.publicKey, original.profile.publicKey);
-    assert.deepEqual(restored.profile.avatarModel, { kind: 'vrm', hash: 'a'.repeat(64), size: 1000, name: 'User.vrm', height: 1.8, animate: false,
-            fallback: { kind: 'vrm', hash: 'b'.repeat(64), size: 500, name: 'Light.vrm', height: 1.8, animate: true } });
+    assert.deepEqual(restored.profile.avatarModel, { kind: 'vrm', hash: 'a'.repeat(64), size: 1000, name: 'User.vrm', height: 1.8, scale: 1.5, animate: false,
+            fallback: { kind: 'vrm', hash: 'b'.repeat(64), size: 500, name: 'Light.vrm', height: 1.8, scale: 1, animate: true } });
     assert.deepEqual(restored.profile.avatarNameLabel, { placement: 'below', distance: 0.4 });
     assert.deepEqual(restored.profile.avatarDisc, {
         style: 'orbit',

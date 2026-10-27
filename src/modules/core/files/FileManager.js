@@ -1,6 +1,9 @@
 import { getDefaultModelUpAxis, resolveMimeType } from './FileTypeSupport.js';
 import { PRESENTATION_EPOCH_FIELD } from '../entities/Entity.js';
 import { setGridIcon } from '../ui/icons/GridIcon.js';
+import { normalizeAvatarModel } from '../../../../shared/avatar-model.js';
+import { readAvatarLimits } from '../../../../shared/avatar-limits.js';
+import { spaceRequiresIdentityDiscs } from '../presence/SpaceAvatarPolicy.js';
 
 // Large enough to keep per-file chunk maps compact (a 1 TiB file is ~262k
 // chunks) while keeping each in-flight allocation bounded. The transport is
@@ -2133,8 +2136,12 @@ export class FileManager {
                 return;
             }
             const spaceBinding = this._normalizeTransferSpaceBinding(message.payload.space);
+            const avatar = message.payload.purpose === 'avatar';
+            const authorize = (size) => avatar
+                ? this._authorizeAvatarUpload(hash, signer, spaceBinding, size)
+                : this._authorizeUploadHash(hash, signer, spaceBinding);
             if (!spaceBinding ||
-                !(await this._authorizeUploadHash(hash, signer, spaceBinding))) {
+                !(await authorize())) {
                 await respond({ ok: false, reason: 'content not available on this peer' });
                 return;
             }
@@ -2158,7 +2165,7 @@ export class FileManager {
                 await respond({ ok: false, reason: 'duplicate transfer request' });
                 return;
             }
-            if (!(await this._authorizeUploadHash(hash, signer, spaceBinding))) {
+            if (this._destroyed || this._isBlockedTransferPeer(fromPeerId, signer) || !(await authorize(size))) {
                 await respond({ ok: false, reason: 'content not available on this peer' });
                 return;
             }
@@ -2179,6 +2186,7 @@ export class FileManager {
                 fromPeerId,
                 peerPublicKey: signer,
                 spaceBinding,
+                avatar,
                 size,
                 total,
                 chunkSize: TRANSFER_CHUNK_BYTES,
@@ -2223,9 +2231,10 @@ export class FileManager {
                 this._cancelUpload(upload);
                 return;
             }
-            if (Date.now() - (upload.lastAuthorizedAt || 0) >= UPLOAD_REAUTHORIZE_MS) {
-                const authorized = await this._authorizeUploadHash(
-                    upload.hash, upload.peerPublicKey, upload.spaceBinding);
+            if (upload.avatar || Date.now() - (upload.lastAuthorizedAt || 0) >= UPLOAD_REAUTHORIZE_MS) {
+                const authorized = upload.avatar
+                    ? this._authorizeAvatarUpload(upload.hash, upload.peerPublicKey, upload.spaceBinding, upload.size)
+                    : await this._authorizeUploadHash(upload.hash, upload.peerPublicKey, upload.spaceBinding);
                 if (this.activeUploads.get(upload.requestId) !== upload || upload.cancelled) return;
                 if (!authorized) {
                     this._cancelUpload(upload);
@@ -2251,6 +2260,11 @@ export class FileManager {
                 if (!bytes) throw new Error('content became unavailable');
                 if (bytes.byteLength !== expectedBytes) throw new Error('provider chunk size mismatch');
                 if (upload.cancelled) return;
+                if (upload.avatar && !this._authorizeAvatarUpload(
+                    upload.hash, upload.peerPublicKey, upload.spaceBinding, upload.size)) {
+                    this._cancelUpload(upload);
+                    return;
+                }
                 const encoded = this._bytesToBase64(bytes);
                 const sent = await this._sendSignedTransferPayload(fromPeerId, 'file-fetch-chunk', {
                     requestId: upload.requestId,
@@ -2297,6 +2311,7 @@ export class FileManager {
             if (!transfer || !session) return;
             if (!this._isAuthenticatedTransferPeer(
                 message, session.provider, session.providerPeerId)) return;
+            if (!this._checkAvatarTransfer(transfer)) return;
             if (this._recordedProviderIsBlocked(transfer)) {
                 this._failTransfer(transfer.requestId, 'provider is blocked');
                 return;
@@ -2323,6 +2338,7 @@ export class FileManager {
             if (!transfer || !session || transfer.state !== 'downloading') return;
             if (!this._isAuthenticatedTransferPeer(
                 message, session.provider, session.providerPeerId)) return;
+            if (!this._checkAvatarTransfer(transfer)) return;
             if (this._recordedProviderIsBlocked(transfer)) {
                 this._failTransfer(transfer.requestId, 'provider is blocked');
                 return;
@@ -2454,6 +2470,7 @@ export class FileManager {
             // The durable write is the one long await in this path, and on the
             // final chunk the next step publishes the file. A block applied
             // during that gap has to land before the bytes become readable.
+            if (!this._checkAvatarTransfer(transfer)) return;
             if (this._transferIsBlocked(transfer, message)) {
                 this._failTransfer(transfer.requestId, 'provider is blocked');
                 return;
@@ -2508,8 +2525,8 @@ export class FileManager {
             'peer-joined': (peer) => {
                 for (const transfer of this.transfers.values()) {
                     if (!['queued', 'downloading'].includes(transfer.state)) continue;
-                    const candidates = this._transferProviderCandidates(
-                        transfer.recordedProvider);
+                    const candidates = transfer.avatar ? [transfer.avatar.publicKey]
+                        : this._transferProviderCandidates(transfer.recordedProvider);
                     if (peer?.publicKey && candidates.includes(peer.publicKey)) {
                         if (!transfer.remainingProviders?.includes(peer.publicKey) &&
                             !transfer.failedProviders?.has(peer.publicKey)) {
@@ -2538,6 +2555,65 @@ export class FileManager {
         }
     }
 
+    // Avatar bytes use the normal bounded, signed and hash-verified transport,
+    // but only the avatar's owner is a provider. No world-file manifest or
+    // reusable share capability is created for an equipped inventory item.
+    async requestAvatarTransfer(publicKey, value) {
+        for (const transfer of this.transfersByHash.values()) {
+            if (['starting', 'queued', 'downloading', 'verifying'].includes(transfer.state)) this._checkAvatarTransfer(transfer);
+        }
+        const selection = normalizeAvatarModel(value);
+        if (selection.kind !== 'vrm') return { ok: false, reason: 'no-avatar' };
+        const limits = await readAvatarLimits(this.grid, false);
+        if (selection.size > limits.bytes) return { ok: false, reason: 'avatar-size-limit' };
+        return this.requestTransfer(`avatar:${publicKey}:${selection.hash}`, publicKey, {
+            automatic: true,
+            manifest: selection,
+            avatar: { publicKey, size: selection.size }
+        });
+    }
+
+    _avatarManifest(publicKey, hash) {
+        if (spaceRequiresIdentityDiscs(this.grid, publicKey)) return null;
+        const presence = this.grid.modules.get('core.presence')?.api;
+        const me = this.grid.modules.get('core.users')?.api?.getCurrentUser?.()?.publicKey;
+        const model = normalizeAvatarModel((publicKey === me
+            ? presence?.getLocalPresence?.() : presence?.getPresence?.(publicKey))?.avatarModel);
+        if (model.kind !== 'vrm') return null;
+        return [model, model.fallback].find(item => item?.hash === hash) || null;
+    }
+
+    _avatarPeerIsHere(publicKey, space) {
+        return !this._destroyed && !!publicKey && !!space
+            && !this._isBlockedTransferPeer(null, publicKey)
+            && JSON.stringify(space) === JSON.stringify(this._getTransferSpaceBinding())
+            && this.grid.modules.get('core.presence')?.api?.isColocated?.(
+                publicKey, { requireActivity: true }) === true;
+    }
+
+    _authorizeAvatarUpload(hash, requester, space, size) {
+        if (!this._avatarPeerIsHere(requester, space)) return false;
+        const me = this.grid.modules.get('core.users')?.api?.getCurrentUser?.()?.publicKey;
+        const manifest = this._avatarManifest(me, hash);
+        if (!manifest || (size !== undefined && manifest.size !== size)) return false;
+        if (space.type === 'personal' && space.ownerPublicKey === me) {
+            try {
+                return this.grid.modules.get('core.permissions')?.api?.canUserVisitLayer?.(
+                    requester, space.layerId) === true;
+            } catch { return false; }
+        }
+        return true;
+    }
+
+    _checkAvatarTransfer(transfer) {
+        if (!transfer?.avatar) return true;
+        const { publicKey, size } = transfer.avatar;
+        if (this._avatarPeerIsHere(publicKey, transfer.sourceSpace)
+            && this._avatarManifest(publicKey, transfer.hash)?.size === size) return true;
+        this._failTransfer(transfer.requestId, 'avatar is no longer shared in this space', transfer, { quiet: true });
+        return false;
+    }
+
     async requestTransfer(fileId, providerPublicKey = null, options = {}) {
         // A retry sweep or auto-download drain can still be mid-await when the
         // module unloads. Starting a transfer here would arm timers and network
@@ -2556,7 +2632,13 @@ export class FileManager {
         const automatic = options?.automatic === true;
         const currentUserKey = this.grid.modules.get('core.users')?.api
             ?.getCurrentUser?.()?.publicKey || null;
-        const sourceSpace = this._transferSpaceBindingForFile(fileId);
+        const avatar = options.avatar || null;
+        const sourceSpace = avatar ? this._getTransferSpaceBinding() : this._transferSpaceBindingForFile(fileId);
+        if (avatar && (avatar.publicKey !== provider
+            || !this._avatarPeerIsHere(provider, sourceSpace)
+            || this._avatarManifest(provider, hash)?.size !== avatar.size)) {
+            return { ok: false, reason: 'avatar-not-shared' };
+        }
         const requestedCustody = options?.requiredCustody === true
             || fileData?.requiredCustody === true;
         const custodySpace = this._validatedRequiredCustodyBinding(
@@ -2570,13 +2652,20 @@ export class FileManager {
         }
 
         const existing = this.transfersByHash.get(hash);
-        if (existing && ['starting', 'queued', 'downloading', 'verifying'].includes(existing.state)) {
+        if (existing && ['starting', 'queued', 'downloading', 'verifying'].includes(existing.state)
+            && this._checkAvatarTransfer(existing)) {
             if (!existing.fileIds.includes(fileId)) existing.fileIds.push(fileId);
             if (requiredCustody) {
                 await this._promoteTransferToRequiredCustody(existing, fileId, custodySpace);
             }
             entity?.updateVisualState?.('transferring');
             return { ok: true, requestId: existing.requestId, shared: true };
+        }
+        // AvatarEntity retries missing bytes at a bounded interval while it is
+        // visible; it yields to active file transfers instead of growing a queue
+        // of profiles that may already have left the space.
+        if (avatar && this._activeTransferCount() >= MAX_CONCURRENT_AUTO_DOWNLOADS) {
+            return { ok: false, reason: 'download-limit' };
         }
 
         // Reserve the hash synchronously, before the first storage/policy await.
@@ -2589,6 +2678,8 @@ export class FileManager {
             hash,
             provider,
             automatic,
+            avatar,
+            sourceSpace,
             requiredCustody,
             custodySpace,
             state: 'starting',
@@ -2609,7 +2700,7 @@ export class FileManager {
         // manager is gone, so nothing may register handlers or arm timers on it.
         const startIsActive = () => !this._destroyed &&
             this.transfersByHash.get(hash) === starting &&
-            starting.state === 'starting';
+            starting.state === 'starting' && this._checkAvatarTransfer(starting);
         const updateStartingVisualState = (state) => {
             for (const id of starting.fileIds) {
                 this.grid.modules.get('core.entities')?.api?.get?.(id)?.updateVisualState?.(state);
@@ -2666,7 +2757,7 @@ export class FileManager {
         const partial = await storage?.api?.getPartial?.(hash);
         starting.partialSession = partial?.session || crypto.randomUUID();
         if (!startIsActive()) return { ok: false, reason: 'cancelled' };
-        if (partial?.complete && storage?.api?.finalizePartial) {
+        if (!avatar && partial?.complete && storage?.api?.finalizePartial) {
             const finalized = await this._finalizePersistedPartial(
                 fileId, hash, partial, provider, automatic,
                 starting.requiredCustody === true,
@@ -2716,7 +2807,7 @@ export class FileManager {
         // yet, so walking the list never restarts from a peer that just declined.
         const candidates = blocked
             ? []
-            : (Array.isArray(options?.providers)
+            : (avatar ? [provider] : Array.isArray(options?.providers)
                 ? options.providers
                 : this._transferProviderCandidates(provider, sourceSpace)
             ).filter((key) => typeof key === 'string' && key && !isBlocked(key));
@@ -2791,7 +2882,8 @@ export class FileManager {
                 .filter((key) => !selectedKeys.has(key)),
             providerPeerId: providerPeer.id,
             sourceSpace,
-            storageOrigin: starting.requiredCustody === true
+            avatar,
+            storageOrigin: avatar ? 'remote' : starting.requiredCustody === true
                 ? 'owned'
                 : this._downloadStorageOrigin(sourceSpace),
             automatic,
@@ -2973,6 +3065,10 @@ export class FileManager {
             return await this.requestTransfer(fileId);
         }
         if (!['paused', 'failed', 'blocked'].includes(transfer.state)) return false;
+        if (transfer.avatar) {
+            return this.requestAvatarTransfer(transfer.avatar.publicKey,
+                this._avatarManifest(transfer.avatar.publicKey, transfer.hash));
+        }
         return await this.requestTransfer(
             fileId,
             transfer.recordedProvider || transfer.provider,
@@ -3446,7 +3542,9 @@ export class FileManager {
             {
                 automatic: transfer.automatic,
                 requiredCustody: transfer.requiredCustody === true,
-                providers
+                providers,
+                avatar: transfer.avatar,
+                manifest: transfer.avatar ? { hash: transfer.hash, size: transfer.avatar.size } : undefined
             }
         );
     }
@@ -3461,6 +3559,7 @@ export class FileManager {
         await this._cancelAllProviderSessions(transfer);
         if (this.transfers.get(requestId) !== transfer || transfer.state !== 'verifying') return;
         // Last gate before the bytes are committed and readable.
+        if (!this._checkAvatarTransfer(transfer)) return;
         if (this._transferIsBlocked(transfer)) {
             this._failTransfer(requestId, 'provider is blocked');
             return;
@@ -3502,6 +3601,8 @@ export class FileManager {
 
         if (this.transfers.get(requestId) !== transfer || transfer.state !== 'verifying') return;
 
+        if (!this._checkAvatarTransfer(transfer)) return;
+
         this.transfers.delete(requestId);
         // Verification has committed the blob, so cancellation no longer has
         // a partial transfer to stop. Publish the terminal state before the
@@ -3540,6 +3641,7 @@ export class FileManager {
 
         for (const id of transfer.fileIds) {
             const entity = this.grid.modules.get('core.entities')?.api?.get?.(id);
+            if (transfer.avatar && !entity && !this.files.has(id)) continue;
             const existing = this.files.get(id) || {};
             const mimeType = entity?.data?.mimeType || existing.mimeType || 'application/octet-stream';
             this.files.set(id, {
@@ -3558,7 +3660,7 @@ export class FileManager {
 
         const primary = this.grid.modules.get('core.entities')?.api?.get?.(transfer.fileId);
         const primaryFile = this.files.get(transfer.fileId);
-        this.grid.modules.get('core.ui')?.api?.showNotification?.(
+        if (!transfer.avatar) this.grid.modules.get('core.ui')?.api?.showNotification?.(
             `Downloaded ${primary?.data?.name || primaryFile?.name || 'file'}`, 3000);
         const snapshot = this._snapshotTransfer(transfer);
         this._emit('transfer-progress', snapshot);
@@ -3586,7 +3688,7 @@ export class FileManager {
         for (const id of transfer.fileIds || [transfer.fileId]) {
             this.grid.modules.get('core.entities')?.api?.get?.(id)?.updateVisualState?.('unavailable');
         }
-        if (!options.quiet) {
+        if (!options.quiet && !transfer.avatar) {
             this.grid.modules.get('core.ui')?.api?.showNotification?.(
                 `File download failed: ${reason}`, 3000);
         }
@@ -4023,6 +4125,8 @@ export class FileManager {
             legacy: true,
             transfer
         }) || !provider || !peer?.id || peer.publicKey !== provider) return false;
+        if (!this._checkAvatarTransfer(transfer)) return false;
+        if (transfer.avatar && provider !== transfer.avatar.publicKey) return false;
         if (this._recordedProviderIsBlocked(transfer) ||
             this._isBlockedTransferPeer(peer.id, provider)) return false;
         if (this._activeProviderSessions(transfer).some(
@@ -4056,7 +4160,8 @@ export class FileManager {
                     requestId,
                     hash: transfer.hash,
                     haveRanges: transfer.completedRanges || [],
-                    space: transfer.sourceSpace
+                    space: transfer.sourceSpace,
+                    ...(transfer.avatar ? { purpose: 'avatar' } : {})
                 }
             );
         } catch (error) {
@@ -4101,7 +4206,12 @@ export class FileManager {
         if (!this._providerSessionIsActive(transfer, session) ||
             !['queued', 'downloading'].includes(transfer.state)) return;
 
+        if (!this._checkAvatarTransfer(transfer)) return;
         const size = Number(payload.size);
+        if (transfer.avatar && size !== transfer.avatar.size) {
+            this._failTransfer(transfer.requestId, 'avatar size mismatch');
+            return;
+        }
         const total = Number(payload.total);
         const chunkSize = Number(payload.chunkSize) || TRANSFER_CHUNK_BYTES;
         const expectedTotal = Math.max(1, Math.ceil(size / chunkSize));
@@ -4184,6 +4294,7 @@ export class FileManager {
             return;
         }
 
+        if (!this._checkAvatarTransfer(transfer)) return;
         if (!this._providerSessionIsActive(transfer, session) ||
             transfer.state !== 'downloading') return;
         clearTimeout(session.timer);
@@ -4277,7 +4388,8 @@ export class FileManager {
         if (transfer.fillProviderPromise) return await transfer.fillProviderPromise;
 
         const fill = async () => {
-            const refreshed = this._transferProviderCandidates(transfer.recordedProvider);
+            const refreshed = transfer.avatar ? [transfer.avatar.publicKey]
+                : this._transferProviderCandidates(transfer.recordedProvider);
             transfer.candidateProviders ||= [];
             transfer.remainingProviders ||= [];
             for (const key of refreshed) {
@@ -4383,6 +4495,7 @@ export class FileManager {
 
     _recordProviderWait(hash, fileIds, recordedProvider, providers, automatic,
         requiredCustody = false) {
+        if (this.transfersByHash.get(hash)?.avatar) return;
         if (!this._isValidHash(hash)) return;
         const existing = this._providerWaits.get(hash);
         const ids = new Set([...(existing?.fileIds || []), ...(fileIds || [])]);
@@ -7001,6 +7114,14 @@ export class FileManager {
 
     async clearOldRemoteData(options = {}) {
         const keep = new Set(Array.isArray(options.keep) ? options.keep.filter((hash) => this._isValidHash(hash)) : []);
+        const presence = this.grid.modules.get('core.presence')?.api;
+        for (const key of presence?.getColocatedPublicKeys?.({ requireActivity: true }) || []) {
+            const model = normalizeAvatarModel(presence.getPresence?.(key)?.avatarModel);
+            if (model.kind !== 'vrm') continue;
+            for (const item of [model, model.fallback]) {
+                if (item && this._avatarManifest(key, item.hash)) keep.add(item.hash);
+            }
+        }
         for (const file of this._collectLoadedSpaceFileManifests()) {
             if (this._isValidHash(file.hash)) keep.add(file.hash);
         }

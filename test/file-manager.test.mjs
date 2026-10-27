@@ -17,9 +17,218 @@ import CoreFiles, {
     refreshModelPreviewBehavior
 } from '../src/modules/core/files/index.js';
 import { normalizeSpaceFile } from '../src/modules/core/ui/FileDataView.js';
+import { PresenceManager } from '../src/modules/core/presence/PresenceManager.js';
 
 const CHUNK_BYTES = 4 * 1024 * 1024;
 const MIB = 1024 * 1024;
+
+test('a retired model preview stops before reading the unloaded file manager after an await', async () => {
+    let finish;
+    const pending = new Promise(resolve => { finish = resolve; });
+    let limitsRead = false;
+    const entity = Object.assign(Object.create(FileEntity.prototype), {
+        id: 'retired-preview', data: { size: 3 }, _setModelPreviewStatus() {},
+        grid: { modules: { get: () => ({ api: {
+            getAuthoritativeFileSize: () => pending,
+            getPreviewLimits() { limitsRead = true; throw new Error('manager has unloaded'); }
+        } }) } }
+    });
+    const loading = entity._load3DModelPreview();
+    entity._destroyed = true;
+    finish(3);
+    await loading;
+    assert.equal(limitsRead, false);
+});
+
+test('file types activate only after their byte API is ready and cleanup tolerates the unload gap', async t => {
+    const previousDocument = globalThis.document;
+    globalThis.document = { addEventListener() {}, removeEventListener() {} };
+    const storage = makeStorage();
+    let finishSettings;
+    storage.api.getUserSettings = () => new Promise(resolve => { finishSettings = resolve; });
+    const grid = makeGrid({ network: new NetworkHub().add('reload', 'reload-key'), storage, userKey: 'reload-key' });
+    grid.modules.on = () => {};
+    grid.modules.emit = () => {};
+    const module = Object.assign(Object.create(CoreFiles), { api: { ...CoreFiles.api }, manager: null });
+    const activated = [];
+    grid.modules.get('core.entities').api.registerType = type => {
+        assert.ok(module.manager);
+        assert.doesNotThrow(() => module.api.getPreviewLimits());
+        activated.push(type);
+    };
+    t.after(() => { module.onUnload(grid); globalThis.document = previousDocument; });
+    const loading = module.onLoad(grid, {});
+    assert.deepEqual(activated, []);
+    finishSettings({});
+    await loading;
+    assert.deepEqual(activated, ['core:file', 'core:directory']);
+    module.onUnload(grid, { reloading: true });
+    assert.doesNotThrow(() => module.api.removeFile('retired-file'));
+});
+
+function avatarSharingPair(t, { bytes = new Uint8Array([1, 2, 3]), hostedByViewer = false } = {}) {
+    const hub = new NetworkHub();
+    const primary = { kind: 'vrm', hash: createHash('sha256').update(bytes).digest('hex'), size: bytes.length };
+    const lightBytes = new Uint8Array([4, 5]);
+    primary.fallback = { kind: 'vrm', hash: createHash('sha256').update(lightBytes).digest('hex'), size: lightBytes.length };
+    const ownerKey = 'avatar-owner', viewerKey = 'avatar-viewer';
+    const spaceOwner = hostedByViewer ? viewerKey : ownerKey;
+    const pair = { hub, primary, bytes, lightBytes, nodes: [] };
+    for (const key of [ownerKey, viewerKey]) {
+        const other = key === ownerKey ? viewerKey : ownerKey;
+        const context = { type: key === spaceOwner ? 'personal' : 'visiting', owner: spaceOwner, targetLayer: 2 };
+        const blocked = [];
+        const storage = makeStorage();
+        const network = hub.add(key, key);
+        const grid = makeGrid({ network, storage, userKey: key, context, blockedUsers: blocked });
+        const presence = Object.assign(Object.create(PresenceManager.prototype), {
+            grid, localPresence: { avatarModel: key === ownerKey ? primary : { kind: 'disc' } },
+            remotePresences: new Map([[other, {
+                avatarModel: other === ownerKey ? primary : { kind: 'disc' },
+                activity: { context: other === spaceOwner ? 'personal' : 'visiting', owner: spaceOwner, layerId: 2 }
+            }]])
+        });
+        const get = grid.modules.get;
+        grid.modules.get = id => id === 'core.presence' ? { api: {
+            getLocalPresence: () => presence.getLocalPresence(),
+            getPresence: key => presence.remotePresences.get(key),
+            isColocated: (key, options) => presence.isColocated(key, options),
+            getColocatedPublicKeys: options => presence.getColocatedPublicKeys(options)
+        } } : get(id);
+        const manager = new FileManager(grid);
+        manager._setupTransferHandlers();
+        const node = { key, other, grid, manager, presence, storage, network, context, blocked };
+        pair.nodes.push(node);
+        pair[key === ownerKey ? 'owner' : 'viewer'] = node;
+    }
+    pair.owner.manager.blobsByHash.set(primary.hash, new Blob([bytes]));
+    pair.owner.manager.blobsByHash.set(primary.fallback.hash, new Blob([lightBytes]));
+    t.after(() => pair.nodes.forEach(node => node.manager.destroy()));
+    return pair;
+}
+
+test('equipped primary and fallback transfer automatically without publishing inventory files', async t => {
+    for (const hostedByViewer of [false, true]) {
+        const { owner, viewer, hub, primary, bytes, lightBytes } = avatarSharingPair(t, { hostedByViewer });
+        for (const [model, content] of [[primary, bytes], [primary.fallback, lightBytes]]) {
+            const completed = waitFor(viewer.manager, 'transfer-complete');
+            assert.equal((await viewer.manager.requestAvatarTransfer(owner.key, model)).ok, true);
+            await completed;
+            assert.deepEqual(viewer.storage.blobs.get(model.hash), content);
+            assert.equal(viewer.manager.transfersByHash.get(model.hash).storageOrigin, 'remote');
+        }
+        await hub.flush();
+        assert.equal(owner.manager.files.size, 0);
+        assert.equal(viewer.manager.files.size, 0, 'avatar cache creates no shareable world manifest');
+        assert.ok(hub.messages.filter(m => m.type === 'file-fetch-request')
+            .every(m => m.signed && m.payload.purpose === 'avatar' && m.to === owner.key));
+        assert.equal(await viewer.manager._authorizeUploadHash(primary.hash, owner.key,
+            viewer.manager._getTransferSpaceBinding()), false, 'cache does not authorize ordinary re-seeding');
+        await viewer.manager.clearOldRemoteData();
+        assert.ok(viewer.storage.cleanupCalls.at(-1).keep.includes(primary.hash));
+        assert.ok(viewer.storage.cleanupCalls.at(-1).keep.includes(primary.fallback.hash));
+    }
+});
+
+test('avatar upload refuses private hashes, stale selections, other spaces, absent activity, blocks and denied visits', async t => {
+    const mutations = [
+        pair => { pair.request.hash = 'f'.repeat(64); },
+        pair => { pair.owner.presence.localPresence.avatarModel = { kind: 'disc' }; },
+        pair => { pair.request.space.layerId++; },
+        pair => { delete pair.owner.presence.remotePresences.get(pair.viewer.key).activity; },
+        pair => { pair.owner.blocked.push(pair.viewer.key); },
+        pair => { pair.owner.presence._paused = true; },
+        pair => { pair.owner.grid.modules.get('core.permissions').api.canUserVisitLayer = () => false; }
+    ];
+    for (const mutate of mutations) {
+        const pair = avatarSharingPair(t);
+        pair.request = { requestId: crypto.randomUUID(), hash: pair.primary.hash, purpose: 'avatar',
+            space: pair.owner.manager._getTransferSpaceBinding() };
+        mutate(pair);
+        await pair.viewer.network.sendSignedToPeer(pair.owner.key, 'file-fetch-request', pair.request);
+        await pair.hub.flush();
+        assert.equal(pair.owner.manager.activeUploads.size, 0);
+        assert.ok(pair.hub.messages.filter(m => m.type === 'file-fetch-response').every(m => m.payload.ok === false));
+    }
+});
+
+test('avatar authorization is checked again after reading each upload chunk', async t => {
+    for (const change of ['selection', 'space', 'blocked', 'disabled']) {
+        const { owner, viewer, hub, primary } = avatarSharingPair(t);
+        const read = owner.manager._readBlobChunk.bind(owner.manager);
+        owner.manager._readBlobChunk = async (...args) => {
+            const bytes = await read(...args);
+            if (change === 'selection') owner.presence.localPresence.avatarModel = { kind: 'disc' };
+            if (change === 'space') owner.context.targetLayer++;
+            if (change === 'blocked') owner.blocked.push(viewer.key);
+            if (change === 'disabled') owner.presence._paused = true;
+            return bytes;
+        };
+        await viewer.manager.requestAvatarTransfer(owner.key, primary);
+        await hub.flush();
+        assert.equal(hub.messages.filter(m => m.type === 'file-fetch-chunk').length, 0, change);
+        assert.equal(owner.manager.activeUploads.size, 0, change);
+        assert.equal(viewer.storage.blobs.size, 0);
+    }
+});
+
+test('leaving the space during an avatar chunk write prevents finalization', async t => {
+    const { owner, viewer, hub, primary } = avatarSharingPair(t);
+    const save = viewer.storage.api.savePartialChunk;
+    viewer.storage.api.savePartialChunk = async (...args) => {
+        const result = await save(...args);
+        viewer.context.targetLayer++;
+        return result;
+    };
+    const failed = waitFor(viewer.manager, 'transfer-failed');
+    await viewer.manager.requestAvatarTransfer(owner.key, primary);
+    assert.match((await failed).error, /no longer shared/);
+    await hub.flush();
+    assert.equal(viewer.storage.blobs.size, 0);
+    assert.equal(viewer.manager._providerWaits.size, 0, 'old profiles do not become background downloads');
+});
+
+test('avatar download budgets apply before requests and inconsistent size is rejected before chunks', async t => {
+    const { owner, viewer, hub, primary } = avatarSharingPair(t);
+    viewer.storage.api.getUserSettings = async () => ({ avatarResourceLimits: { remote: { bytes: 1 } } });
+    assert.equal((await viewer.manager.requestAvatarTransfer(owner.key, primary)).reason, 'avatar-size-limit');
+    assert.equal(hub.messages.length, 0);
+    viewer.storage.api.getUserSettings = async () => ({});
+    const send = owner.network.sendSignedToPeer;
+    owner.network.sendSignedToPeer = (peer, type, payload) => send(peer, type,
+        type === 'file-fetch-response' && payload.ok ? { ...payload, size: primary.size + 1 } : payload);
+    const failed = waitFor(viewer.manager, 'transfer-failed');
+    await viewer.manager.requestAvatarTransfer(owner.key, primary);
+    assert.match((await failed).error, /avatar size mismatch/);
+    await hub.flush();
+    assert.equal(hub.messages.filter(m => m.type === 'file-fetch-chunk-request').length, 0);
+});
+
+test('avatar download resumes verified partial bytes after both file managers reload', async t => {
+    const pair = avatarSharingPair(t, { bytes: new Uint8Array(CHUNK_BYTES + 7).fill(12) });
+    const { owner, viewer, hub, primary } = pair;
+    const fileId = `avatar:${owner.key}:${primary.hash}`;
+    viewer.manager.on('transfer-progress', state => {
+        if (state.state === 'downloading' && state.completedChunks === 1) void viewer.manager.pauseTransfer(fileId);
+    });
+    const paused = waitFor(viewer.manager, 'transfer-paused');
+    await viewer.manager.requestAvatarTransfer(owner.key, primary);
+    await paused;
+    await hub.flush();
+    for (const node of pair.nodes) {
+        const blobs = node.manager.blobsByHash;
+        node.manager.destroy();
+        assert.ok([...hub.nodesById.get(node.key).listeners.values()].every(list => list.size === 0));
+        node.manager = new FileManager(node.grid);
+        node.manager.blobsByHash = blobs;
+        node.manager._setupTransferHandlers();
+    }
+    const complete = waitFor(viewer.manager, 'transfer-complete');
+    await viewer.manager.requestAvatarTransfer(owner.key, primary);
+    await complete;
+    assert.deepEqual(viewer.storage.blobs.get(primary.hash), pair.bytes);
+    assert.deepEqual(hub.messages.filter(m => m.type === 'file-fetch-chunk-request').map(m => m.seq), [0, 1]);
+});
 
 test('space file rows preserve a separate live Details target', () => {
     const normalized = normalizeSpaceFile({

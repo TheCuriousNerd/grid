@@ -124,6 +124,13 @@ export class PresenceManager {
             if (id === 'core.assets' && !this._paused && !this._destroyed) {
                 for (const entity of [this.selfAvatar, ...this.avatarEntities.values()]) entity?.pauseAvatarModel?.(false);
             }
+            if (id === 'core.files') {
+                for (const entity of this.avatarEntities.values()) entity?.retryAvatarDownload?.();
+            }
+        });
+        this.grid.modules.on('files:transfer-complete', ({ hash } = {}) => {
+            if (!hash || this._paused || this._destroyed) return;
+            for (const entity of [this.selfAvatar, ...this.avatarEntities.values()]) entity?.retryAvatarDownload?.(hash);
         });
         this.grid.modules.on('camera:mode-changed', () => this._syncSelfAvatarVisibility());
         this.grid.modules.on('camera:view-mode-changed', () => this._syncSelfAvatarVisibility());
@@ -375,6 +382,7 @@ export class PresenceManager {
     // Public colocation surface. `core.files` uses it to decide which peers may
     // be asked for a hash, and which requester may be handed one.
     isColocated(publicKey, options = {}) {
+        if (this._paused || this._destroyed) return false;
         if (typeof publicKey !== 'string' || !publicKey) return false;
         const presence = this.remotePresences.get(publicKey);
         if (!presence) return false;

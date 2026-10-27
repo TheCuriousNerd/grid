@@ -349,6 +349,13 @@ async function fillGeneralPane(grid, pane, { notify, use, uiOnly, graphicsOnly }
         );
         toggleRow(
             controls,
+            'crouchToggle',
+            'Toggle crouch',
+            'Off: hold Z (or your Move down binding) to crouch on the ground. On: press once to crouch and again to stand. Crouching slows movement; low ceilings keep you crouched until there is room to stand.',
+            { defaultValue: false }
+        );
+        toggleRow(
+            controls,
             'disableRightDragVrmTurning',
             'Disable VRM turning on right-drag',
             'Orbit the camera without turning your VRM avatar. On by default.',
