@@ -713,11 +713,13 @@ test('left camera drag withholds marquee/pickup, keeps click jitter, suppresses 
     assert.equal(scene.leftCameraDown, null);
 });
 
-test('click selection withholds pickup and marquee, accepts click jitter and ignores drags without camera motion', (t) => {
+test('click selection on empty space accepts click jitter and ignores drags without camera motion', (t) => {
     const h = harness(t);
     let emitted = 0, locks = 0;
     const canvas = { requestPointerLock() { locks++; } };
     const scene = { renderer: { domElement: canvas }, leftCameraDelta: { x: 0, y: 0 },
+        mouse: new THREE.Vector2(), raycaster: new THREE.Raycaster(), scene: new THREE.Scene(),
+        _getInteractionCamera: () => h.scene.camera, _sortFlatlandIntersections: hits => hits,
         grid: { modules: { get: () => ({ api: {
             isLeftDragCameraEnabled: () => false,
             isPointerClickSelectionEnabled: () => true,
@@ -738,6 +740,120 @@ test('click selection withholds pickup and marquee, accepts click jitter and ign
     assert.deepEqual(scene.leftCameraDelta, { x: 0, y: 0 });
     SceneModule.onCanvasClick.call(scene, press);
     assert.equal(emitted, 0, 'drag release never selects');
+});
+
+test('click selection preserves click actions and supports single and group drags with undo', async (t) => {
+    const h = harness(t);
+    window.innerWidth = 800; window.innerHeight = 600;
+    const entities = ['one', 'two'].map((id, index) => {
+        const mesh = new THREE.Mesh(new THREE.BoxGeometry(), new THREE.MeshBasicMaterial());
+        mesh.position.set(index * 2, 0, -5);
+        mesh.userData.entityId = id;
+        h.scene.scene.add(mesh);
+        return { id, type: 'core:cube', data: {}, mesh,
+            position: mesh.position, rotation: mesh.rotation, scale: mesh.scale };
+    });
+    h.scene.scene.updateMatrixWorld(true);
+    const commits = [];
+    let wi;
+    const modules = {
+        'core.entities': { api: { get: id => entities.find(e => e.id === id), getAll: () => entities } },
+        'core.spaces': { api: { getActiveEntityIds: () => new Set(entities.map(e => e.id)),
+            commitEntityTransform: id => commits.push(id) } },
+        'core.ui': { api: { isPointerClickSelectionEnabled: () => true,
+            isPointerDragSelectionEnabled: () => true, isLeftDragCameraEnabled: () => false,
+            canBeginPointerCamera: () => !wi.dragState && !wi.boxState } }
+    };
+    const grid = { modules: {
+        get: id => modules[id],
+        emit: (event, data) => {
+            if (event === 'entity:mousedown') wi._onEntityMouseDown(data);
+            if (event === 'entity:clicked') wi._onEntityClick(data);
+            if (event === 'world:mousedown') wi._onWorldMouseDown(data);
+        }
+    } };
+    const scene = Object.assign(Object.create(SceneModule), h.scene, { grid,
+        mouse: new THREE.Vector2(), raycaster: new THREE.Raycaster(), leftCameraDelta: { x: 0, y: 0 } });
+    modules['core.scene'] = scene;
+    wi = new WorldInteractions(grid);
+    wi._canLocally = () => true;
+    t.after(() => {
+        wi._clearSelection();
+        for (const { mesh } of entities) { mesh.geometry.dispose(); mesh.material.dispose(); }
+    });
+    const press = h.event({ target: h.canvas, isTrusted: true });
+    const release = async event => {
+        scene.onWindowMouseUp(event);
+        await wi._onDragMouseUp(event);
+        scene.onCanvasClick(event);
+    };
+    scene.onCanvasMouseDown(press);
+    assert.ok(wi.dragState, 'an entity press arms the existing drag route');
+    assert.equal(wi.boxState, null, 'object presses do not start a marquee');
+    wi._onDragMouseMove({ ...press, clientX: 402, clientY: 301 });
+    assert.equal(wi.dragState.active, false, 'click jitter does not pick the object up');
+    await release(press);
+    assert.deepEqual([...wi.selection.keys()], ['one']);
+    assert.deepEqual(entities[0].position.toArray(), [0, 0, -5]);
+    assert.equal(commits.length, 0);
+    assert.equal(wi.history.undoStack.length, 0);
+
+    for (const group of [false, true]) {
+        if (group) wi._onCameraSelectionClick({ entityId: 'two', shift: true });
+        scene.onCanvasMouseDown(press);
+        assert.equal(wi.selection.size, group ? 2 : 1, 'press preserves the selected group');
+        const move = { ...press, clientX: 440, movementX: 40, movementY: 0 };
+        scene.onWindowMouseMove(move);
+        wi._onDragMouseMove(move);
+        assert.equal(wi.dragState.active, true);
+        assert.ok(entities[0].position.x > 0);
+        if (group) assert.ok(Math.abs(entities[1].position.x - entities[0].position.x - 2) < 1e-8);
+        await release(move);
+        assert.equal(wi.history.undoStack.length, 1, 'the drag is one undo step');
+        assert.deepEqual(commits.splice(0), group ? ['one', 'two'] : ['one']);
+        const moved = entities[0].position.clone();
+        assert.equal(await wi.history.undo(), true);
+        assert.deepEqual(entities[0].position.toArray(), [0, 0, -5]);
+        assert.equal(await wi.history.redo(), true);
+        assert.ok(entities[0].position.distanceTo(moved) < 1e-8);
+        await wi.history.undo();
+        wi.history.clear(); commits.length = 0;
+    }
+    scene.onCanvasMouseDown({ ...press, shiftKey: true });
+    assert.equal(wi.selection.size, 2, 'Shift press preserves the group until release');
+    await release({ ...press, shiftKey: true });
+    assert.deepEqual([...wi.selection.keys()], ['two'], 'Shift-click removes an already selected object');
+    scene.onCanvasMouseDown(press);
+    assert.deepEqual([...wi.selection.keys()], ['two'], 'a pending click on another object preserves selection');
+    await release(press);
+    assert.deepEqual([...wi.selection.keys()], ['one']);
+
+    let mediaToggles = 0, mediaActions = 0;
+    entities[0].type = 'core:file';
+    entities[0].isMediaFile = () => true;
+    entities[0].toggleMediaControls = () => { mediaToggles++; };
+    entities[0].mediaControls = { handleMouseDown: () => { mediaActions++; return true; } };
+    for (const state of ['editable', 'locked', 'read-only']) {
+        entities[0].data.movementLocked = state === 'locked';
+        wi._canLocally = () => state !== 'read-only';
+        scene.onCanvasMouseDown(press);
+        if (state !== 'editable') assert.equal(wi.dragState, null, 'locked and unauthorized objects cannot be dragged');
+        await release(press);
+        assert.equal(mediaToggles, ['editable', 'locked', 'read-only'].indexOf(state) + 1,
+            'media body clicks toggle controls exactly once');
+    }
+    wi._canLocally = () => true;
+    entities[0].mesh.userData.mediaAction = 'play';
+    scene.onCanvasMouseDown(press);
+    assert.equal(wi.dragState, null, 'media buttons do not arm object drags');
+    assert.equal(mediaActions, 0, 'selection-mode media actions wait for release');
+    await release(press);
+    assert.equal(mediaActions, 1);
+    assert.equal(mediaToggles, 3);
+    assert.equal(wi.history.undoStack.length, 0, 'stationary clicks never create undo entries');
+    assert.equal(commits.length, 0);
+    assert.deepEqual(scene.leftCameraDelta, { x: 0, y: 0 });
+    await new Promise(resolve => setTimeout(resolve, 0));
 });
 
 test('combined click and drag selection routes clicks, Shift toggles, empty clicks and marquee completion', async (t) => {
@@ -772,7 +888,8 @@ test('combined click and drag selection routes clicks, Shift toggles, empty clic
     const click = (shiftKey = false) => {
         const event = h.event({ target:h.canvas, isTrusted:true, shiftKey });
         SceneModule.onCanvasMouseDown.call(scene, event);
-        assert.equal(wi.boxState.clickSelection, true);
+        if (target) assert.equal(wi.boxState, null, 'object presses leave marquee selection idle');
+        else assert.equal(wi.boxState.clickSelection, true);
         wi._onBoxMouseUp(event);
         SceneModule.onWindowMouseUp.call(scene, event);
         SceneModule.onCanvasClick.call(scene, event);

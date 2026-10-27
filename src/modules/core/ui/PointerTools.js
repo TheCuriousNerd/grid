@@ -256,7 +256,7 @@ export class PointerTools {
             }
             section.append(badge, identity, choices);
             for (const [selectionKey, title, help] of key === 'left' ? [
-                ['leftClickSelection', 'Click selection', 'Click an object to select it without picking it up. Shift-click adds or removes objects. Works with drag selection; turns off drawing.'],
+                ['leftClickSelection', 'Click selection', 'Click an object to select it; drag the object to move it. Shift-click adds or removes objects. Works with drag selection; turns off drawing.'],
                 ['leftDragSelection', 'Drag selection', 'Drag a box to select objects. Works with click selection; turns off camera drag and drawing.']
             ] : []) {
                 const selectionRow = make('label', '');
