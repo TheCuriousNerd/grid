@@ -1,4 +1,4 @@
-import { normalizeAvatarModel } from '../../../../shared/avatar-model.js';
+import { AVATAR_DISC_CROUCH_DROP, normalizeAvatarModel, normalizeAvatarScale } from '../../../../shared/avatar-model.js';
 import { PROCEDURAL_SKY_GLSL } from './ProceduralSkyShader.js';
 import * as THREE from 'three';
 import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
@@ -67,6 +67,9 @@ export const WALK_GRAVITY = -16;
 export const WALK_MAX_PHYSICS_DELTA = 0.1;
 export const WALK_PLAYER_RADIUS = 0.3;
 export const WALK_STEP_HEIGHT = 0.45;
+export const WALK_CROUCH_HEIGHT = 1.1;
+export const WALK_CROUCH_SPEED = 0.4;
+const walkBodyHeight = scene => scene?.crouching ? WALK_CROUCH_HEIGHT : DEFAULT_WALK_EYE_HEIGHT;
 export const WALK_PLAYER_HALF_HEIGHT = Math.max(
     0,
     DEFAULT_WALK_EYE_HEIGHT / 2 - WALK_PLAYER_RADIUS
@@ -291,8 +294,25 @@ export function normalizeAvatarOrbitOrigins(value) {
     return result;
 }
 
-export function getAvatarOrbitOriginHeight(scene) {
-    return scene?.avatarOrbitOrigins?.[scene.avatarCameraKey] ?? AVATAR_DISC_CENTER_HEIGHT;
+function getAvatarCameraScale(scene) {
+    return scene?.avatarCameraKey?.startsWith('vrm:') ? normalizeAvatarScale(scene.avatarCameraScale) : 1;
+}
+
+function getAvatarCameraHeightOffset(scene) {
+    return (Number(scene?.thirdPersonPositionOffset?.y) || 0) * getAvatarCameraScale(scene);
+}
+
+export function getAvatarOrbitOriginHeight(scene, { posture = true } = {}) {
+    // Origins and Y offsets are stored at 1×, so repeated scale changes and
+    // reloads cannot accumulate rounding or overwrite the calibrated height.
+    const height = (scene?.avatarOrbitOrigins?.[scene.avatarCameraKey] ?? AVATAR_DISC_CENTER_HEIGHT) * getAvatarCameraScale(scene);
+    const amount = posture ? THREE.MathUtils.clamp(Number(scene?.crouchAmount) || 0, 0, 1) : 0;
+    // Capturing/resetting the orbit origin moves calibration between the origin
+    // and Y offset. Crouch follows their total so that operation cannot move the
+    // view or change the feet inferred from a first-person camera.
+    const drop = scene?.avatarCameraKey?.startsWith('vrm:')
+        ? Math.max(0, height + getAvatarCameraHeightOffset(scene)) * 0.22 : AVATAR_DISC_CROUCH_DROP;
+    return height - amount * drop;
 }
 
 export function getFirstPersonCameraHeight(_walkMode = false, scene = null) {
@@ -300,7 +320,7 @@ export function getFirstPersonCameraHeight(_walkMode = false, scene = null) {
     // Identity Disk retains its disc-center origin. Neither camera offset
     // changes the player root or Walk Mode collision capsule.
     return getAvatarOrbitOriginHeight(scene) + (scene?.avatarCameraKey?.startsWith('vrm:')
-        ? Number(scene.thirdPersonPositionOffset?.y) || 0 : 0);
+        ? getAvatarCameraHeightOffset(scene) : 0);
 }
 
 /**
@@ -1792,6 +1812,7 @@ export default {
         const avatarProfile = grid.modules.get('core.users')?.api?.getCurrentUser?.()
             || grid.profileManager?.getSession?.()?.profile;
         this.avatarCameraKey = avatarCameraHeightKey(avatarProfile?.avatarModel);
+        this.avatarCameraScale = normalizeAvatarModel(avatarProfile?.avatarModel).scale;
         this.avatarOrbitOrigins = normalizeAvatarOrbitOrigins(
             previousState?.avatarOrbitOrigins || initialUserSettings?.avatarOrbitOrigins);
         this.avatarCameraHeightOffsets = normalizeAvatarCameraHeightOffsets(
@@ -1826,6 +1847,10 @@ export default {
                 ...previousState,
                 walkMode: initialUserSettings?.walkMode === true
             };
+        this.crouchToggle = initialUserSettings?.crouchToggle === true;
+        this.crouching = previousState?.crouching === true;
+        this.crouchAmount = THREE.MathUtils.clamp(Number(previousState?.crouchAmount) || 0, 0, 1);
+        this._crouchLatched = this.crouchToggle && previousState?.crouchLatched === true;
         const firstPersonExtraHeight = this.cameraMode === 'first'
             ? getFirstPersonCameraHeight(true, this) - AVATAR_DISC_CENTER_HEIGHT : 0;
         const restoredWalk = resolveWalkRuntimeState(
@@ -1959,6 +1984,7 @@ export default {
         // The foreign listener is explicitly removed/rebound across dependency
         // reloads so scene HMR never stacks gesture handlers.
         this._walkUpHandler = (event) => this._onWalkUpAction(event);
+        this._walkDownHandler = event => this._onWalkDownAction(event);
         this._walkSuppressedHandler = ({ action }) => {
             if (action === 'up') this._resetWalkTapGesture();
         };
@@ -1974,7 +2000,7 @@ export default {
         });
         this._bindWalkInput();
         grid.modules.on('module:before-unload', ({ id }) => {
-            if (id === 'core.input') this._unbindWalkInput();
+            if (id === 'core.input') { this._crouchLatched = false; this._unbindWalkInput(); }
         });
         grid.modules.on('module:loaded', ({ id }) => {
             if (id === 'core.input') this._bindWalkInput();
@@ -2021,6 +2047,7 @@ export default {
             initialUserSettings?.showThirdPersonTargetingReticle !== false;
         grid.modules.on('settings:changed', ({ key, value }) => {
             if (key === 'doubleClickMouseLook') this.doubleClickMouseLook = value !== false;
+            if (key === 'crouchToggle') { this.crouchToggle = value === true; this._crouchLatched = false; }
             if (key === 'directionalMovement') this.directionalMovement = value === true;
             if (key === 'disableRightDragVrmTurning') this.disableRightDragVrmTurning = value !== false;
             if (key === 'disableRightDragDiscTurning') this.disableRightDragDiscTurning = value === true;
@@ -2272,6 +2299,9 @@ export default {
                 thirdPersonPlayerQuaternion: this.thirdPersonPlayerQuaternion?.clone?.() || null,
                 thirdPersonHandoffQuaternion:
                     this._thirdPersonHandoffQuaternion?.clone?.() || null,
+                crouching: this.crouching === true,
+                crouchAmount: this.crouchAmount || 0,
+                crouchLatched: this._crouchLatched === true,
                 walkMode: this.walkMode === true,
                 walkGrounded: this.walkGrounded === true,
                 preferredWalkMode: this._preferredWalkMode === true,
@@ -2677,8 +2707,9 @@ export default {
         getAvatarOrbitOrigin() {
             return {
                 avatarKey: this.avatarCameraKey,
-                height: getAvatarOrbitOriginHeight(this),
-                currentHeight: getAvatarOrbitOriginHeight(this) + (this.thirdPersonPositionOffset?.y || 0),
+                height: getAvatarOrbitOriginHeight(this, { posture: false }),
+                currentHeight: getAvatarOrbitOriginHeight(this, { posture: false }) + getAvatarCameraHeightOffset(this),
+                maxHeight: MAX_THIRD_PERSON_POSITION_OFFSET * getAvatarCameraScale(this),
                 custom: Object.hasOwn(this.avatarOrbitOrigins || {}, this.avatarCameraKey)
             };
         },
@@ -2687,7 +2718,7 @@ export default {
             if (!avatarKey?.startsWith('vrm:') || avatarKey !== this.avatarCameraKey
                 || typeof value !== 'number' || !Number.isFinite(value)) return null;
             const oldHeight = getFirstPersonCameraHeight(this.walkMode, this);
-            const height = THREE.MathUtils.clamp(value, 0, MAX_THIRD_PERSON_POSITION_OFFSET);
+            const height = THREE.MathUtils.clamp(value / getAvatarCameraScale(this), 0, MAX_THIRD_PERSON_POSITION_OFFSET);
             this.avatarOrbitOrigins ||= {};
             this.avatarOrbitOrigins[avatarKey] = height;
             // The saved origin becomes the zero point for subsequent Y offsets.
@@ -2711,7 +2742,7 @@ export default {
         resetAvatarOrbitOrigin({ avatarKey = this.avatarCameraKey } = {}) {
             if (!avatarKey?.startsWith('vrm:') || avatarKey !== this.avatarCameraKey) return null;
             const height = this.api.getAvatarOrbitOrigin().currentHeight;
-            const y = height - AVATAR_DISC_CENTER_HEIGHT;
+            const y = height / getAvatarCameraScale(this) - AVATAR_DISC_CENTER_HEIGHT;
             if (Math.abs(y) > MAX_THIRD_PERSON_POSITION_OFFSET) return null;
             delete this.avatarOrbitOrigins?.[avatarKey];
             // Transfer the baseline into Y without changing the eye/orbit height.
@@ -2728,7 +2759,7 @@ export default {
 
         captureAvatarOrbitOrigin({ avatarKey = this.avatarCameraKey } = {}) {
             const height = this.api.getAvatarOrbitOrigin().currentHeight;
-            if (height < 0 || height > MAX_THIRD_PERSON_POSITION_OFFSET) return null;
+            if (height < 0 || height > MAX_THIRD_PERSON_POSITION_OFFSET * getAvatarCameraScale(this)) return null;
             return this.api.setAvatarOrbitOriginHeight(height, { avatarKey });
         },
 
@@ -2798,6 +2829,10 @@ export default {
             return { position, rotation };
         },
 
+        getCrouchState() {
+            return { crouching: this.crouching === true, amount: this.crouchAmount || 0, toggle: this.crouchToggle === true };
+        },
+
         getWalkMode() {
             return this.walkMode === true;
         },
@@ -2819,6 +2854,7 @@ export default {
                 return next;
             }
 
+            if (!next) { this._crouchLatched = false; this._setCrouching?.(false, { force: true }); }
             this.walkMode = next;
             if (this.velocity) this.velocity.y = 0;
             this.walkVerticalVelocity = 0;
@@ -3739,7 +3775,7 @@ export default {
         const cameraOffset = (this._thirdPersonCameraOffset || new THREE.Vector3())
             .set(offset.x, 0, offset.z)
             .applyQuaternion(this.thirdPersonPlayerQuaternion);
-        cameraOffset.y += cameraOriginHeight + offset.y;
+        cameraOffset.y += cameraOriginHeight + getAvatarCameraHeightOffset(this);
 
         // Presence, movement, and physics retain the grounded body root, while
         // the camera looks around the mode's stable viewing origin above it.
@@ -3747,7 +3783,7 @@ export default {
         // make the camera bob with it.
         const orbitTarget = (this._thirdPersonOrbitTarget || new THREE.Vector3())
             .copy(this.thirdPersonPlayerPosition);
-        orbitTarget.y += cameraOriginHeight + offset.y;
+        orbitTarget.y += cameraOriginHeight + getAvatarCameraHeightOffset(this);
         const thirdPersonCameraPosition = (
             this._thirdPersonCameraPosition || new THREE.Vector3()
         ).copy(this.thirdPersonPlayerPosition).add(cameraOffset);
@@ -4000,10 +4036,12 @@ export default {
 
     _restoreAvatarCameraHeight(profile) {
         const key = avatarCameraHeightKey(profile?.avatarModel);
-        if (key === this.avatarCameraKey) return false;
+        const scale = normalizeAvatarModel(profile?.avatarModel).scale;
+        if (key === this.avatarCameraKey && scale === (this.avatarCameraScale ?? 1)) return false;
         const oldHeight = getFirstPersonCameraHeight(this.walkMode, this);
         this._persistAvatarCameraHeight();
         this.avatarCameraKey = key;
+        this.avatarCameraScale = scale;
         this.thirdPersonPositionOffset.y = this.avatarCameraHeightOffsets[key] ?? 0;
         if (this.cameraMode === 'first' && this.camera) {
             this.camera.position.y += getFirstPersonCameraHeight(this.walkMode, this) - oldHeight;
@@ -4306,7 +4344,7 @@ export default {
         return {
             x: Number(position?.x) || 0,
             y: (Number.isFinite(feetY) ? feetY : 0)
-                + WALK_PLAYER_HALF_HEIGHT + WALK_PLAYER_RADIUS,
+                + walkBodyHeight(this) / 2,
             z: Number(position?.z) || 0
         };
     },
@@ -4333,7 +4371,7 @@ export default {
                 id: this._walkPhysicsControllerId,
                 position: this._walkPhysicsCenter(position),
                 radius: WALK_PLAYER_RADIUS,
-                halfHeight: WALK_PLAYER_HALF_HEIGHT,
+                halfHeight: walkBodyHeight(this) / 2 - WALK_PLAYER_RADIUS,
                 skinWidth: 0.02,
                 stepHeight: WALK_STEP_HEIGHT,
                 groundSnap: 0.2,
@@ -4451,7 +4489,7 @@ export default {
         position.x = Number(result.position.x) || 0;
         position.z = Number(result.position.z) || 0;
         const feetY = (Number(result.position.y) || 0)
-            - WALK_PLAYER_HALF_HEIGHT - WALK_PLAYER_RADIUS;
+            - walkBodyHeight(this) / 2;
         position.y = feetY + (this.cameraMode === 'third'
             ? 0
             : getFirstPersonCameraHeight(true, this));
@@ -4489,6 +4527,7 @@ export default {
             this.freeLookDelta.y = 0;
             return;
         }
+        this._updateCrouch?.(deltaTime, input?.getKeys?.()?.down === true);
         if (!input) {
             if (this.viewMode === 'flatland') {
                 this.velocity?.set?.(0, 0, 0);
@@ -4575,7 +4614,7 @@ export default {
             .addScaledVector(rightVec, movement.x);
         wish.y += movement.vertical;
 
-        const targetSpeed = this.moveSpeed * (sprint ? this.sprintMultiplier : 1);
+        const targetSpeed = this.moveSpeed * (this.crouching ? WALK_CROUCH_SPEED : sprint ? this.sprintMultiplier : 1);
         wish.multiplyScalar(targetSpeed);
 
         // Smooth the velocity toward the target (frame-rate independent);
@@ -4602,6 +4641,7 @@ export default {
                 const resolved = resolveWalkHorizontalMovement({
                     previous: previousPosition,
                     desired: movementPosition,
+                    eyeHeight: walkBodyHeight(this),
                     feetY: this.cameraMode === 'third'
                         ? previousPosition.y
                         : previousPosition.y - getFirstPersonCameraHeight(true, this)
@@ -4673,6 +4713,7 @@ export default {
         if (!api?.on || !this._walkUpHandler || this._walkInputApi === api) return false;
         this._unbindWalkInput();
         api.on('up', this._walkUpHandler);
+        if (this._walkDownHandler) api.on('down', this._walkDownHandler);
         api.onSuppressedKeyDown?.(this._walkSuppressedHandler);
         this._walkInputApi = api;
         return true;
@@ -4685,6 +4726,7 @@ export default {
             return false;
         }
         this._walkInputApi.off?.('up', this._walkUpHandler);
+        if (this._walkDownHandler) this._walkInputApi.off?.('down', this._walkDownHandler);
         this._walkInputApi.offSuppressedKeyDown?.(this._walkSuppressedHandler);
         this._walkInputApi = null;
         this._resetWalkTapGesture();
@@ -4694,6 +4736,64 @@ export default {
     _resetWalkTapGesture() {
         this._lastWalkUpTapAt = null;
         this._lastWalkUpTapCode = null;
+    },
+
+    _onWalkDownAction(event) {
+        if (!this.crouchToggle || !this.walkMode || !this.walkGrounded || this.viewMode === 'flatland'
+            || this.cameraDirector?.isNavigationSuspended?.()
+            || event?.defaultPrevented || event?.isComposing || event?.repeat
+            || ((event?.ctrlKey || event?.metaKey || event?.altKey) && !/^(Control|Meta|Alt)(Left|Right)$/.test(event?.code || ''))
+            || keyboardEventTargetsInteractiveUI(event)) return;
+        this._crouchLatched = !this._crouchLatched;
+    },
+
+    _canStandFromCrouch() {
+        const position = this._getMovementPosition?.() || this.camera?.position;
+        if (!position) return false;
+        const feet = position.y - (this.cameraMode === 'third' ? 0 : getFirstPersonCameraHeight(true, this));
+        const api = this._ensureWalkPhysicsBridge?.();
+        if (api?.overlapCapsule) {
+            // Test only the space swept by the expanding upper hemisphere.
+            // The feet stay fixed, so the supporting floor cannot block standing.
+            return api.overlapCapsule({
+                a: { x: position.x, y: feet + WALK_CROUCH_HEIGHT - WALK_PLAYER_RADIUS + 0.02, z: position.z },
+                b: { x: position.x, y: feet + DEFAULT_WALK_EYE_HEIGHT - WALK_PLAYER_RADIUS, z: position.z },
+                radius: WALK_PLAYER_RADIUS - 0.01, triggers: 'exclude', maxResults: 1,
+                predicate: metadata => metadata?.oneWayWalkable !== true
+            }).length === 0;
+        }
+        return computeWalkCeilingY(this.walkColliders?.values?.() || [], position.x, position.z,
+            feet + WALK_CROUCH_HEIGHT, feet + DEFAULT_WALK_EYE_HEIGHT) === null;
+    },
+
+    _setCrouching(next, { force = false } = {}) {
+        if (next === (this.crouching === true)) return true;
+        if (!next && !force && !this._canStandFromCrouch()) return false;
+        this.crouching = next;
+        const position = this._getMovementPosition?.() || this.camera?.position;
+        const api = this._walkPhysicsControllerApi;
+        if (api && position) {
+            api.updateController?.(this._walkPhysicsControllerOwnerToken, this._walkPhysicsControllerId, {
+                halfHeight: walkBodyHeight(this) / 2 - WALK_PLAYER_RADIUS,
+                position: this._walkPhysicsCenter(position)
+            });
+        }
+        this.grid.modules.emit('player:crouch-changed', { crouching: next });
+        return true;
+    },
+
+    _updateCrouch(deltaTime, held = false) {
+        const grounded = this.walkMode && this.walkGrounded && this.viewMode !== 'flatland';
+        if (!grounded) this._crouchLatched = false;
+        this._setCrouching(!!grounded && (this.crouchToggle ? this._crouchLatched === true : held),
+            { force: !this.walkMode || this.viewMode === 'flatland' });
+        const oldHeight = getFirstPersonCameraHeight(this.walkMode, this);
+        const dt = Number.isFinite(deltaTime) ? THREE.MathUtils.clamp(deltaTime, 0, 0.1) : 0;
+        this.crouchAmount = THREE.MathUtils.damp(this.crouchAmount || 0, this.crouching ? 1 : 0, 16, dt);
+        if (Math.abs(this.crouchAmount - Number(this.crouching)) < 0.0001) this.crouchAmount = Number(this.crouching);
+        if (this.cameraMode !== 'third' && this.camera) {
+            this.camera.position.y += getFirstPersonCameraHeight(this.walkMode, this) - oldHeight;
+        }
     },
 
     _onWalkUpAction(event) {
@@ -4727,6 +4827,8 @@ export default {
         this._lastWalkUpTapAt = now;
         this._lastWalkUpTapCode = code;
         if (this.walkMode && this.walkGrounded) {
+            if (this.crouching && !this._setCrouching?.(false)) return 'blocked';
+            this._crouchLatched = false;
             this.walkGrounded = false;
             this.walkVerticalVelocity = WALK_JUMP_SPEED;
             return 'jump';
@@ -4771,8 +4873,8 @@ export default {
         this.walkGrounded = false;
         this.walkVerticalVelocity += WALK_GRAVITY * dt;
         const headOffset = isThirdPerson
-            ? DEFAULT_WALK_EYE_HEIGHT
-            : DEFAULT_WALK_EYE_HEIGHT - cameraHeight;
+            ? walkBodyHeight(this)
+            : walkBodyHeight(this) - cameraHeight;
         const previousHeadY = position.y + headOffset;
         const nextHeadY = previousHeadY + this.walkVerticalVelocity * dt;
         const ceilingY = computeWalkCeilingY(

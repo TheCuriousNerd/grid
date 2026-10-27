@@ -1,6 +1,7 @@
 import { SANDBOX_PERMISSION_LABELS } from '../../../core/sandbox/Permissions.js';
 import { importVrmAvatarFile } from './AvatarImport.js';
 import { renderAvatarModelSettings } from './AvatarModelSettings.js';
+import { createVMCSettings } from './VMCSettings.js';
 import { DiscPreview3D } from './DiscPreview3D.js';
 import { ModuleHubView } from './ModuleHubView.js';
 import { fetchCatalogSource, moduleUpdateSource } from './ModuleCatalog.js';
@@ -2018,6 +2019,7 @@ export class CyberdeckWindow {
         const buttons = [];
         const definitions = [['general', 'General'], ['disc', 'Identity Disk'], ['vrm', 'VRM']];
         let syncDiscStage = () => {};
+        const vmcControls = createVMCSettings(this.grid);
         const select = id => {
             state.avatarTab = id;
             if (root?._paramsRef) root._paramsRef.avatarTab = id;
@@ -2030,6 +2032,7 @@ export class CyberdeckWindow {
                 panels.get(key).style.display = active ? '' : 'none';
             }
             syncDiscStage();
+            vmcControls.setActive(id === 'vrm');
         };
         for (const [id, label] of definitions) {
             const button = document.createElement('button');
@@ -2052,6 +2055,7 @@ export class CyberdeckWindow {
         }
         renderAvatarModelSettings(pane, this.grid, info.profile, fields => this._commit(fields),
             { controlsPane: panels.get('vrm') });
+        panels.get('vrm').append(vmcControls.section);
         pane.append(tabs, ...panels.values());
         enableTabStripWheelScroll(tabs);
         select(panels.has(state.avatarTab) ? state.avatarTab : 'general');
@@ -2117,6 +2121,7 @@ export class CyberdeckWindow {
         pane._disposeAvatarView = () => {
             stageDisposed = true;
             stopDiscStage();
+            vmcControls.dispose();
         };
         syncDiscStage = () => {
             if (stageDisposed || state.avatarTab !== 'disc') { stopDiscStage(); return; }
@@ -2902,7 +2907,7 @@ export class CyberdeckWindow {
             'handoffs at the near limit; scroll back to pull out into third person. Hold Ctrl while ' +
             'scrolling to raise or lower it. Position X and Y are measured from the avatar disc ' +
             'center in both Fly and Walk Mode; for VRMs, Y is relative to the saved orbit origin. Their reset value is 0. Camera height (Position Y) ' +
-            'is saved separately for each avatar. VRM first person keeps that height as the eye location. ' +
+            'is saved separately for each avatar. VRM Y offsets use metres at 1× and follow avatar scale. VRM first person keeps that height as the eye location. ' +
             'Walk Mode adds gravity: press your Jump/Fly Up key once to jump, or double-press ' +
             'it to switch between Walk and Fly (Space by default). Flatland is a north-up ' +
             'orthographic canvas; scroll over the world to zoom it. FOV changes only the ' +
@@ -5478,6 +5483,7 @@ export class CyberdeckWindow {
                 color: rgba(255,255,255,0.65);
             }
             .cyb-disc-legacy > summary::marker { color: #a5b4fc; }
+            .cyb-settings-disclosure > summary:focus-visible,
             .cyb-disc-legacy > summary:focus-visible {
                 outline: 2px solid #6366f1;
                 outline-offset: 2px;

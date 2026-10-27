@@ -1,11 +1,12 @@
 import { normalizeAvatarLimits, readAvatarLimits } from '../../../../shared/avatar-limits.js';
 import * as THREE from 'three';
-import { normalizeAvatarModel } from '../../../../shared/avatar-model.js';
+import { getAvatarModelHeight, normalizeAvatarModel } from '../../../../shared/avatar-model.js';
 import { getModelAssetHumanoidBones, getModelAssetExpressionManager, hasModelAssetRuntime, updateModelAssetRuntime } from '../assets/ModelAssetLoader.js';
 import { isModelPoseManaged } from '../assets/ModelAttachmentTargets.js';
 import { AvatarTracking } from './AvatarTracking.js';
 import { AvatarAnimationController } from './AvatarAnimationController.js';
 import { VRM_AVATAR_CLIPS } from '../assets/VRMAvatarAnimations.js';
+import { AvatarFootPlanting, createAvatarFootGroundSampler } from './AvatarFootPlanting.js';
 
 // Player avatars are deliberately narrower than arbitrary world models. A
 // self-contained, uncompressed GLB prevents external requests and bounds the
@@ -100,15 +101,22 @@ export async function validateAvatarBlob(blob, limits = null) {
     return doc;
 }
 
-export async function acquireAvatarModel(grid, value, blob = null, { own = false } = {}) {
+export async function acquireAvatarModel(grid, value, blob = null, { own = false, publicKey = null } = {}) {
     const selection = normalizeAvatarModel(value);
     if (selection.kind !== 'vrm') throw new Error('Select a VRM avatar');
     const limits = await readAvatarLimits(grid, own);
     if (selection.size > limits.bytes) throw new Error(`VRM exceeds your ${limits.bytes / (1024 * 1024)} MiB avatar limit`);
     blob ||= await grid.modules.get('core.files')?.api?.ensureBlob?.(null, selection);
-    if (!blob) throw Object.assign(new Error('Avatar bytes unavailable; import it or share the file in this space'), {
-        code: 'AVATAR_BYTES_UNAVAILABLE'
-    });
+    if (!blob) {
+        if (!own && publicKey) {
+            // Starting the transfer must not delay showing a cached fallback.
+            // Completion wakes the avatar through the owner-scoped module bus.
+            void grid.modules.get('core.files')?.api?.requestAvatarTransfer?.(publicKey, selection)
+                ?.catch(() => {});
+        }
+        throw Object.assign(new Error(own ? 'Avatar bytes unavailable; import the original file again'
+            : 'Waiting for avatar download from its owner'), { code: 'AVATAR_BYTES_UNAVAILABLE' });
+    }
     if (blob.size !== selection.size) throw new Error('Avatar size mismatch');
     const digest = await crypto.subtle.digest('SHA-256', await blob.arrayBuffer());
     const hash = [...new Uint8Array(digest)].map(byte => byte.toString(16).padStart(2, '0')).join('');
@@ -124,7 +132,8 @@ export async function acquireAvatarModel(grid, value, blob = null, { own = false
         const box = new THREE.Box3().setFromObject(model);
         const size = box.getSize(new THREE.Vector3());
         if (!Number.isFinite(size.y) || size.y < 0.1 || size.y > 100) throw new Error('Invalid avatar bounds');
-        const scale = selection.height / size.y;
+        const height = getAvatarModelHeight(selection);
+        const scale = height / size.y;
         const group = new THREE.Group();
         group.add(model); group.scale.setScalar(scale);
         model.position.y -= box.min.y;
@@ -146,12 +155,20 @@ export async function acquireAvatarModel(grid, value, blob = null, { own = false
         });
         const fade = { value: 1 };
         const fadeHooks = new Map();
-        const animation = new AvatarAnimationController(mixer, actions, selection.height);
-        const tracking = new AvatarTracking(new Map(getModelAssetHumanoidBones(model).map(({ name, node }) => [name, node])), getModelAssetExpressionManager(model));
+        const animation = new AvatarAnimationController(mixer, actions, height);
+        const bones = new Map(getModelAssetHumanoidBones(model).map(({ name, node }) => [name, node]));
+        const tracking = new AvatarTracking(bones, getModelAssetExpressionManager(model));
+        const planting = own ? new AvatarFootPlanting(group, bones, createAvatarFootGroundSampler(grid), height) : null;
         let released = false;
         return {
             group, model,
-            setTrackingFrame(frame) { return !released && own && tracking.receive(frame); },
+            setTrackingFrame(frame, options) {
+                if (released || !own) return false;
+                if (options) tracking.setOptions(options);
+                return tracking.receive(frame);
+            },
+            setTrackingOptions(options) { if (!released && own) tracking.setOptions(options); },
+            getFootPlantingState() { return planting?.getStatus() || { active: false, reason: 'remote-avatar', feet: [] }; },
             setOpacity(value) {
                 if (released || !Number.isFinite(value)) return;
                 fade.value = THREE.MathUtils.clamp(value, 0, 1);
@@ -175,12 +192,25 @@ export async function acquireAvatarModel(grid, value, blob = null, { own = false
                     material.needsUpdate = true;
                 }
             },
-            update(delta, motion, velocity = null) {
+            update(delta, motion, velocity = null, locomotion = null) {
                 if (released) return;
+                planting?.restore();
                 tracking.restore();
+                const settings = own ? grid.modules.get('core.presence')?.api?.getTrackingSettings?.() : null;
+                if (settings) tracking.setOptions(settings);
+                const options = tracking.options;
+                const footEnabled = !!planting && selection.animate && options.footPlanting
+                    && (!options.enabled || options.strength === 0 || (!options.hips && !options.legs));
+                const scene = own ? grid.modules.get('core.scene') : null;
+                const grounded = own && (locomotion?.grounded ?? (scene?.walkMode === true && scene.walkGrounded === true && scene.viewMode !== 'flatland'));
+                const speed = Number.isFinite(velocity?.x) && Number.isFinite(velocity?.z) ? Math.hypot(velocity.x, velocity.z) : 0;
                 const key = selection.animate ? (actions.has(motion) ? motion : 'idle') : 'idle';
-                animation.update(delta, key, velocity);
+                animation.update(delta, key, velocity, footEnabled && grounded && speed > 0.08 ? planting.cadence(speed, key) : null);
                 tracking.apply(delta);
+                const duration = animation.active?.getClip().duration || 1;
+                planting?.update(delta, { enabled: footEnabled, grounded, motion: animation.mode, velocity,
+                    phase: (animation.active?.time || 0) / duration,
+                    frequency: (animation.active?.getEffectiveTimeScale() || 1) / duration });
                 // Spring bones consume world transforms, including the avatar's
                 // parent rig. Camera presentation never changes that rig.
                 group.updateWorldMatrix(true, true);
@@ -188,7 +218,7 @@ export async function acquireAvatarModel(grid, value, blob = null, { own = false
             },
             release() {
                 if (released) return;
-                released = true; tracking.restore(); mixer.stopAllAction(); mixer.uncacheRoot(model);
+                released = true; planting?.restore(); planting?.reset('released'); tracking.restore(); mixer.stopAllAction(); mixer.uncacheRoot(model);
                 for (const [material, hooks] of fadeHooks) {
                     material.onBeforeCompile = hooks.compile;
                     material.customProgramCacheKey = hooks.cacheKey;
@@ -208,7 +238,7 @@ export async function acquireAvatarModelWithFallback(grid, value, options = {}) 
     } catch (error) {
         if (selection.kind !== 'vrm' || !selection.fallback) throw error;
         const lease = await acquireAvatarModel(grid, {
-            ...selection.fallback, height: selection.height, animate: selection.animate
+            ...selection.fallback, height: selection.height, scale: selection.scale, animate: selection.animate
         }, null, options);
         lease.retryPrimary = error.code === 'AVATAR_BYTES_UNAVAILABLE';
         return lease;

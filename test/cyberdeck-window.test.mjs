@@ -1,4 +1,5 @@
 import { createAvatarLimitSettings } from '../src/modules/core/ui/AvatarLimitSettings.js';
+import { normalizeAvatarTracking } from '../shared/avatar-tracking.js';
 import { AVATAR_QUALITY_PRESETS, AVATAR_LIMITS_SETTING } from '../shared/avatar-limits.js';
 import assert from 'node:assert/strict';
 import test from 'node:test';
@@ -812,6 +813,10 @@ class FakeElement {
 
     getAttribute(name) {
         return this.attributes.get(name) ?? null;
+    }
+
+    removeAttribute(name) {
+        this.attributes.delete(name);
     }
 
     addEventListener(type, listener) {
@@ -7225,6 +7230,186 @@ test('Avatar keeps selection above General, Identity Disk and VRM tabs and switc
 });
 
 
+test('VRM receiver controls validate ports, start and stop, and follow console changes while visible', async t => {
+    const h = createHarness(t);
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const previousWindow = globalThis.window;
+    let state = { supported: true, running: false }, reads = 0;
+    const starts = [];
+    globalThis.window = { gridDesktop: { vmc: {
+        async status() { reads++; return state; },
+        async start(port) { starts.push(port); return state = { supported: true, running: true, port }; },
+        async stop() { return state = { supported: true, running: false }; }
+    } } };
+    t.after(() => { globalThis.window = previousWindow; });
+    const pane = h.document.createElement('div'); h.document.body.append(pane);
+    h.cyberdeck._renderAvatarPane(pane, { isSelf: true, profile: {} });
+    const tabs = pane.querySelectorAll('[role="tab"]');
+    const controls = pane.querySelector('.cyb-vmc-settings');
+    const port = controls.querySelector('input');
+    const [start, stop] = controls.querySelectorAll('button');
+    const status = controls.querySelector('[role="status"]'), error = controls.querySelector('[role="alert"]');
+    assert.equal(reads, 0, 'hidden VRM tab does not poll');
+    tabs[2].click(); await Promise.resolve();
+    assert.equal(status.textContent, 'Receiver stopped.');
+    assert.equal(port.value, '39539'); assert.equal(start.disabled, false); assert.equal(stop.disabled, true);
+    for (const invalid of ['', '1023', '65536', '39539.5']) {
+        port.value = invalid; start.click(); await Promise.resolve();
+        assert.match(error.textContent, /whole-number port/);
+    }
+    assert.deepEqual(starts, []);
+    port.value = '39540'; start.click();
+    assert.equal(start.disabled, true, 'pending start cannot be double-clicked');
+    await Promise.resolve();
+    assert.deepEqual(starts, [39540]); assert.match(status.textContent, /127\.0\.0\.1:39540/);
+    assert.equal(port.disabled, true); assert.equal(stop.disabled, false);
+    stop.click(); await Promise.resolve();
+    assert.equal(port.disabled, false); assert.equal(start.disabled, false);
+    port.value = '39541';
+    t.mock.timers.tick(1000); await Promise.resolve();
+    assert.equal(port.value, '39541', 'status polling preserves the edited port while stopped');
+    state = { supported: true, running: true, port: 39542 };
+    t.mock.timers.tick(1000); await Promise.resolve();
+    assert.match(status.textContent, /:39542/); assert.equal(port.value, '39542');
+    tabs[0].click(); const pausedReads = reads;
+    t.mock.timers.tick(2000); await Promise.resolve();
+    assert.equal(reads, pausedReads);
+    tabs[2].click(); await Promise.resolve();
+    pane._disposeAvatarView(); const disposedReads = reads;
+    t.mock.timers.tick(2000); await Promise.resolve();
+    assert.equal(reads, disposedReads);
+    assert.equal(state.running, true, 'closing the view never stops the desktop receiver');
+});
+
+test('manual VMC port edits survive view recreation without starting capture or saving invalid ports', t => {
+    const h = createHarness(t), saved = new Map();
+    let starts = 0;
+    const previousWindow = globalThis.window;
+    globalThis.window = { gridDesktop: { vmc: {
+        async status() { return { supported: true, running: false }; },
+        async start() { starts++; }, async stop() {}
+    } } };
+    t.after(() => { globalThis.window = previousWindow; });
+    h.grid.storage = { get: key => saved.get(key), set: (key, value) => saved.set(key, value) };
+    const create = () => {
+        const pane = h.document.createElement('div'); h.document.body.append(pane);
+        h.cyberdeck._renderAvatarPane(pane, { isSelf: true, profile: {} });
+        return pane;
+    };
+    const first = create(), port = first.querySelector('[aria-label="OSC / VMC UDP port"]');
+    port.value = '39530'; port.dispatch('change');
+    assert.equal(saved.get('vmcPort'), 39530, 'editing alone persists the selected port');
+    first._disposeAvatarView(); first.remove();
+    const reopened = create(), restored = reopened.querySelector('[aria-label="OSC / VMC UDP port"]');
+    assert.equal(restored.value, '39530'); assert.equal(starts, 0);
+    for (const value of ['', '1023', '65536', '39530.5']) { restored.value = value; restored.dispatch('change'); }
+    assert.equal(saved.get('vmcPort'), 39530);
+    h.grid.storage.set = () => false;
+    restored.value = '39531'; restored.dispatch('change');
+    assert.match(reopened.querySelector('.cyb-vmc-settings').querySelector('[role="alert"]').textContent, /Could not remember/);
+    reopened._disposeAvatarView();
+    h.grid.storage = { get: () => undefined };
+    assert.equal(create().querySelector('[aria-label="OSC / VMC UDP port"]').value, '39539', 'a different profile keeps its own default');
+});
+
+test('tracking mix controls apply presets and independent regions through the live presence API and restore saved choices', t => {
+    const h = createHarness(t), get = h.grid.modules.get;
+    let settings = normalizeAvatarTracking(), owner = 'original';
+    const calls = [];
+    h.grid.modules.get = id => id === 'core.presence' ? { api: {
+        getTrackingSettings: () => settings,
+        setTrackingSettings(patch) { calls.push(owner); return settings = normalizeAvatarTracking({ ...settings, ...patch }); }
+    } } : get(id);
+    const create = () => {
+        const pane = h.document.createElement('div'); h.document.body.append(pane);
+        h.cyberdeck._renderAvatarPane(pane, { isSelf: true, profile: {} }); return pane;
+    };
+    const pane = create(), legs = pane.querySelector('[aria-label="Track legs & feet"]');
+    assert.equal(legs.checked, false);
+    const planting = pane.querySelector('[aria-label="Foot planting IK"]');
+    assert.equal(planting.checked, true);
+    planting.checked = false; planting.dispatch('change'); assert.equal(settings.footPlanting, false);
+    legs.checked = true; legs.dispatch('change'); assert.equal(settings.legs, true);
+    assert.equal(pane.querySelector('[aria-label="Tracking preset"]').value, 'custom');
+    const preset = pane.querySelector('[aria-label="Tracking preset"]');
+    preset.value = 'faceOnly'; preset.dispatch('change');
+    assert.equal(settings.footPlanting, false, 'changing tracking presets preserves the independent foot planting choice');
+    assert.equal(settings.arms, false); assert.equal(settings.fingers, false); assert.equal(settings.face, true);
+    const strength = pane.querySelector('[aria-label="Tracking strength"]'); strength.value = '45'; strength.dispatch('change');
+    const smoothing = pane.querySelector('[aria-label="Tracking smoothing"]'); smoothing.value = '120'; smoothing.dispatch('change');
+    assert.equal(settings.strength, 0.45); assert.equal(settings.smoothing, 0.12);
+    pane._disposeAvatarView(); owner = 'replacement';
+    const restored = create();
+    assert.equal(restored.querySelector('[aria-label="Tracking preset"]').value, 'faceOnly');
+    assert.equal(restored.querySelector('[aria-label="Tracking strength"]').value, '45');
+    assert.equal(restored.querySelector('[aria-label="Foot planting IK"]').checked, false);
+    const arms = restored.querySelector('[aria-label="Track arms & shoulders"]'); arms.checked = true; arms.dispatch('change');
+    assert.equal(calls.at(-1), 'replacement'); assert.equal(settings.arms, true);
+});
+
+test('VRM receiver controls handle unavailable desktops, bind errors and stale status replies', async t => {
+    const h = createHarness(t);
+    const previousWindow = globalThis.window;
+    t.after(() => { globalThis.window = previousWindow; });
+    globalThis.window = {};
+    const pane = h.document.createElement('div'); h.document.body.append(pane);
+    h.cyberdeck._renderAvatarPane(pane, { isSelf: true, profile: {} });
+    const controls = pane.querySelector('.cyb-vmc-settings');
+    assert.ok(controls.querySelectorAll('button').every(button => button.disabled));
+    assert.match(controls.querySelector('[role="status"]').textContent, /requires the desktop app/);
+    pane._disposeAvatarView();
+
+    let resolveStatus, pending = false;
+    globalThis.window = { gridDesktop: { vmc: {
+        status: () => pending ? new Promise(resolve => { resolveStatus = resolve; }) : Promise.resolve({ supported: true, running: false }),
+        async start() { throw new Error('Port already in use'); },
+        async stop() { return { supported: true, running: false }; }
+    } } };
+    const second = h.document.createElement('div'); h.document.body.append(second);
+    h.cyberdeck._renderAvatarPane(second, { isSelf: true, profile: {} });
+    const tabs = second.querySelectorAll('[role="tab"]');
+    tabs[2].click(); await Promise.resolve();
+    const view = second.querySelector('.cyb-vmc-settings');
+    const start = view.querySelectorAll('button')[0];
+    start.click(); await Promise.resolve();
+    assert.match(view.querySelector('[role="alert"]').textContent, /Port already in use/);
+    assert.equal(start.disabled, false, 'bind failure allows retry');
+    tabs[0].click(); pending = true; tabs[2].click();
+    second._disposeAvatarView();
+    resolveStatus({ supported: true, running: true, port: 39539 }); await Promise.resolve();
+    assert.equal(view.querySelector('input').disabled, false, 'disposed view ignores late status responses');
+});
+
+test('VRM scale defaults to 1, persists with the avatar, restores on reopen and resets independently of base height', t => {
+    const h = createHarness(t);
+    const commits = [];
+    h.cyberdeck._commit = fields => commits.push(fields);
+    let model = { kind: 'vrm', hash: 'a'.repeat(64), name: 'A.vrm', size: 100, height: 1.8 };
+    const open = () => {
+        const pane = h.document.createElement('div'); h.document.body.append(pane);
+        h.cyberdeck._renderAvatarPane(pane, { isSelf: true, profile: { avatarModel: model } });
+        return pane;
+    };
+    const pane = open();
+    const scale = pane.querySelector('[aria-label="Avatar scale"]');
+    assert.equal(scale.value, '1'); assert.equal(scale.disabled, false);
+    for (const [typed, expected] of [['2', 2], ['0.1', 0.25], ['100', 4], ['1.5', 1.5]]) {
+        scale.value = typed; scale.dispatch('change');
+        assert.equal(commits.at(-1).avatarModel.scale, expected);
+        assert.equal(commits.at(-1).avatarModel.height, 1.8);
+        assert.equal(scale.value, String(expected));
+    }
+    const count = commits.length;
+    scale.value = ''; scale.dispatch('change');
+    assert.equal(commits.length, count); assert.equal(scale.value, '1.5');
+    model = commits.at(-1).avatarModel;
+    const reopened = open();
+    assert.equal(reopened.querySelector('[aria-label="Avatar scale"]').value, '1.5');
+    reopened.querySelectorAll('button').find(b => b.textContent === 'Reset to 1.0×').click();
+    assert.equal(commits.at(-1).avatarModel.scale, 1); assert.equal(commits.at(-1).avatarModel.height, 1.8);
+    pane._dispose?.(); reopened._dispose?.();
+});
+
 test('VRM orbit origin supports manual height and current-height capture using the live scene API', (t) => {
     const h = createHarness(t);
     const model = { kind: 'vrm', hash: 'a'.repeat(64), name: 'A.vrm', size: 100, height: 1.7 };
@@ -7678,4 +7863,27 @@ test('saved Data Previews Cyberdecks reopen under Settings Graphics', (t) => {
     assert.equal(params.tab, 'settings');
     assert.equal(params.settingsTab, 'graphics');
     assert.equal(params.dataTab, 'overview');
+});
+
+
+test('crouch toggle preference survives reopening General settings', async t => {
+    const h = settingsHarness(t), pane = createGeneralPane(h.grid); await pane._ready;
+    const toggle = pane.querySelector('[data-setting-key="crouchToggle"]');
+    assert.equal(toggle.checked, false);
+    toggle.checked = true; toggle.dispatch('change'); await flush();
+    const reopened = createGeneralPane(h.grid); await reopened._ready;
+    assert.equal(reopened.querySelector('[data-setting-key="crouchToggle"]').checked, true);
+    pane._dispose(); reopened._dispose();
+});
+
+test('VRM disclosures preserve open state across view recreation without changing tracking', async t => {
+    const { createSettingsDisclosure } = await import('../src/modules/core/ui/SettingsDisclosure.js');
+    const h = createHarness(t), saved = new Map();
+    h.grid.storage = { get: key => saved.get(key), set: (key, value) => saved.set(key, value) };
+    const first = createSettingsDisclosure(h.grid, 'origin', 'Camera orbit origin');
+    h.document.body.append(first.section); assert.equal(first.section.open, false);
+    first.section.open = true; first.section.dispatch('toggle');
+    const reopened = createSettingsDisclosure(h.grid, 'origin', 'Camera orbit origin');
+    assert.equal(reopened.section.open, true);
+    assert.equal(createSettingsDisclosure(h.grid, 'vmc', 'OSC / VMC tracking').section.open, false);
 });

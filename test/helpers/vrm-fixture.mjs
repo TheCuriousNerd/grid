@@ -11,9 +11,9 @@ const REQUIRED_VRM_HUMAN_BONES = [
  * and one MToon material with a visible time-dependent UV scroll. Keeping this
  * synthetic avoids checking a large third-party avatar into the repository.
  */
-export function makeMinimalVRMBlob({ hierarchy = false, legacy = false } = {}) {
+export function makeMinimalVRMBlob({ hierarchy = false, legacy = false, customExpressions = false, fullBodyBounds = false } = {}) {
     const binary = new ArrayBuffer(80);
-    new Float32Array(binary, 0, 9).set([
+    new Float32Array(binary, 0, 9).set(fullBodyBounds ? [0, -1.6, 0, 1, 0.1, 0, 0, 0.1, 0] : [
         0, 0, 0,
         1, 0, 0,
         0, 1, 0
@@ -69,8 +69,8 @@ export function makeMinimalVRMBlob({ hierarchy = false, legacy = false } = {}) {
                 componentType: 5126,
                 count: 3,
                 type: 'VEC3',
-                min: [0, 0, 0],
-                max: [1, 1, 0]
+                min: fullBodyBounds ? [0, -1.6, 0] : [0, 0, 0],
+                max: fullBodyBounds ? [1, 0.1, 0] : [1, 1, 0]
             },
             { bufferView: 1, componentType: 5123, count: 3, type: 'SCALAR' },
             { bufferView: 2, componentType: 5126, count: 3, type: 'VEC3' }
@@ -92,6 +92,11 @@ export function makeMinimalVRMBlob({ hierarchy = false, legacy = false } = {}) {
         }]
     };
 
+    if (customExpressions) {
+        json.extensions.VRMC_vrm.expressions.custom = {
+            JawOpen: { morphTargetBinds: [{ node: 2, index: 0, weight: 1 }] }
+        };
+    }
     if (legacy) {
         // VRM0's facing/bone X/Z basis is the half turn of VRM1.
         for (const node of nodes) { node.translation[0] *= -1; node.translation[2] *= -1; }
@@ -101,7 +106,10 @@ export function makeMinimalVRMBlob({ hierarchy = false, legacy = false } = {}) {
         json.extensions.VRM = { specVersion: '0.0', exporterVersion: 'Grid QA',
             meta: { title: 'Legacy test avatar', author: 'Grid', allowedUserName: 'Everyone',
                 violentUssageName: 'Disallow', sexualUssageName: 'Disallow', commercialUssageName: 'Disallow', licenseName: 'CC0' },
-            humanoid: { humanBones: Object.entries(modern.humanoid.humanBones).map(([bone, info]) => ({ bone, node: info.node, useDefaultValues: true })) } };
+            humanoid: { humanBones: Object.entries(modern.humanoid.humanBones).map(([bone, info]) => ({ bone, node: info.node, useDefaultValues: true })) },
+            ...(customExpressions ? { blendShapeMaster: { blendShapeGroups: [
+                { name: 'JawOpen', presetName: 'unknown', binds: [{ mesh: 0, index: 0, weight: 100 }] }
+            ] } } : {}) };
     }
     const jsonBytes = new TextEncoder().encode(JSON.stringify(json));
     const jsonLength = (jsonBytes.length + 3) & ~3;

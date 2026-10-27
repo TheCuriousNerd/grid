@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import * as THREE from 'three';
-import { normalizeAvatarModel, playerAvatarMotion } from '../shared/avatar-model.js';
+import { getAvatarModelHeight, normalizeAvatarModel, playerAvatarMotion } from '../shared/avatar-model.js';
 import { validateAvatarBlob, acquireAvatarModel } from '../src/modules/core/presence/AvatarModel.js';
 import { AssetManager } from '../src/modules/core/assets/AssetManager.js';
 import { AvatarEntity } from '../src/modules/core/presence/entities/AvatarEntity.js';
@@ -31,7 +31,43 @@ async function mutateBlob(mutator) {
 test('metadata is bounded and disc reset clears the selected hash', () => {
     assert.equal(normalizeAvatarModel({ kind: 'vrm', hash: 'https://evil' }).kind, 'disc');
     assert.equal(normalizeAvatarModel({ kind: 'vrm', hash: 'a'.repeat(64), size: 2e9 }).kind, 'disc');
-    assert.deepEqual(normalizeAvatarModel({ kind: 'disc', hash: 'a'.repeat(64), height: 90 }), { kind: 'disc', height: 2.4, animate: true });
+    assert.deepEqual(normalizeAvatarModel({ kind: 'disc', hash: 'a'.repeat(64), height: 90 }), { kind: 'disc', height: 2.4, scale: 1, animate: true });
+});
+test('avatar scale defaults to 1, is bounded independently of base height, and survives appearance serialization', () => {
+    const model = { kind: 'vrm', hash: 'a'.repeat(64), size: 100, height: 1.8 };
+    for (const scale of [undefined, null, NaN, Infinity, '2']) assert.equal(normalizeAvatarModel({ ...model, scale }).scale, 1);
+    assert.equal(normalizeAvatarModel({ ...model, scale: -1 }).scale, 0.25);
+    assert.equal(normalizeAvatarModel({ ...model, scale: 100 }).scale, 4);
+    const saved = JSON.parse(JSON.stringify(normalizeAvatarModel({ ...model, scale: 1.5 })));
+    assert.equal(normalizeAvatarModel(saved).scale, 1.5);
+    assert.equal(saved.height, 1.8);
+    assert.equal(getAvatarModelHeight(saved), 2.7);
+});
+
+test('scaled VRM leases change actual size and label height without changing the foot origin or other leases', async () => {
+    globalThis.ProgressEvent ||= class {};
+    const assets = new AssetManager({ modules: { get: () => null } });
+    const blob = makeMinimalVRMBlob(), meta = await selection(blob);
+    const grid = { modules: { get: id => id === 'core.assets' ? { api: { acquireModelAsset: (...args) => assets.acquireModelAsset(...args) } } : null } };
+    const original = await acquireAvatarModel(grid, meta, blob);
+    try {
+        for (const scale of [0.25, 0.5, 2, 4, 1]) {
+            const model = { ...meta, scale };
+            const lease = await acquireAvatarModel(grid, model, blob);
+            try {
+                const box = new THREE.Box3().setFromObject(lease.group);
+                assert.ok(Math.abs(box.getSize(new THREE.Vector3()).y - 1.8 * scale) < 1e-6);
+                assert.ok(Math.abs(box.min.y) < 1e-6, 'resizing stays anchored at the feet');
+                assert.ok(Math.abs(new THREE.Box3().setFromObject(original.group).getSize(new THREE.Vector3()).y - 1.8) < 1e-6);
+                const entity = Object.create(AvatarEntity.prototype);
+                Object.assign(entity, { data: { avatarModel: model }, _avatarLease: lease, nameLabel: new THREE.Object3D() });
+                entity.setNameLabel({ placement: 'above', distance: 0.2 });
+                assert.ok(Math.abs(entity.nameLabel.position.y - (1.8 * scale + 0.3025)) < 1e-6);
+                entity.setNameLabel({ placement: 'below', distance: 0.2 });
+                assert.ok(Math.abs(entity.nameLabel.position.y + 0.3025) < 1e-6);
+            } finally { lease.release(); }
+        }
+    } finally { original.release(); assets.destroy(); }
 });
 test('motion reflects actual grounded movement, sprint speed, airborne and flight state', () => {
     const scene = { walkMode: true, walkGrounded: true, moveSpeed: 6, velocity: new THREE.Vector3() };
@@ -381,7 +417,7 @@ test('fallback metadata is bounded, nonrecursive, and rejects the primary hash',
     const primary = { kind: 'vrm', hash: 'a'.repeat(64), size: 100 };
     const alternate = { kind: 'vrm', hash: 'b'.repeat(64), size: 80, name: 'Light.vrm' };
     const normalized = normalizeAvatarModel({ ...primary, fallback: { ...alternate, fallback: primary, url: 'https://example.com' } });
-    assert.deepEqual(normalized.fallback, { ...alternate, height: 1.7, animate: true });
+    assert.deepEqual(normalized.fallback, { ...alternate, height: 1.7, scale: 1, animate: true });
     assert.equal(normalizeAvatarModel({ ...primary, fallback: primary }).fallback, undefined);
     assert.equal(normalizeAvatarModel({ ...primary, fallback: { ...alternate, size: 2e9 } }).fallback, undefined);
 });
@@ -390,7 +426,7 @@ test('over-budget primary falls back before download; both models obey the viewe
     const { acquireAvatarModelWithFallback } = await import('../src/modules/core/presence/AvatarModel.js');
     const assets = new AssetManager({ modules: { get: () => null } });
     const blob = makeMinimalVRMBlob(), light = await selection(blob);
-    const primary = { ...light, hash: 'a'.repeat(64), size: 100 * 1024 * 1024, fallback: light, animate: false };
+    const primary = { ...light, hash: 'a'.repeat(64), size: 100 * 1024 * 1024, fallback: light, animate: false, scale: 2 };
     const requested = [];
     const grid = { modules: { get: id => id === 'core.assets'
         ? { api: { acquireModelAsset: (...args) => assets.acquireModelAsset(...args) } }
@@ -398,6 +434,8 @@ test('over-budget primary falls back before download; both models obey the viewe
     try {
         const lease = await acquireAvatarModelWithFallback(grid, primary);
         assert.deepEqual(requested, [light.hash], 'never fetch the oversized primary');
+        assert.ok(Math.abs(new THREE.Box3().setFromObject(lease.group).getSize(new THREE.Vector3()).y - 3.6) < 1e-6,
+            'the fallback inherits the selected avatar scale');
         lease.release();
         requested.length = 0;
         await assert.rejects(acquireAvatarModelWithFallback(grid, {
@@ -791,4 +829,24 @@ test('avatar bone sources and display helpers share the live lease and clean up 
     assert.ok(listModelAttachmentTargets(avatar).length, 'hidden bones remain available');
     avatar.setBoneDisplay('show'); avatar.setAvatarModel({ kind: 'disc' });
     assert.equal(avatar._boneHelper, null); assert.equal(listModelAttachmentTargets(avatar).length, 0);
+});
+
+
+test('replicated identity disc crouch shrinks the assembly, lowers it, and returns to its authored standing pose', async () => {
+    const avatar = new AvatarEntity('crouch-disc', 'core:avatar', { avatarDisc: { bob: 0 } }, { modules: { get: () => null } });
+    avatar.createNameLabel = () => new THREE.Sprite(new THREE.SpriteMaterial());
+    try {
+        await avatar.onCreate();
+        avatar.setPresence({ motion: 'crouch' });
+        avatar.onUpdate(1 / 60);
+        assert.ok(avatar.discGroup.scale.x < 1 && avatar.discGroup.scale.x > 0.82, 'entry is eased');
+        for (let i = 0; i < 90; i++) avatar.onUpdate(1 / 60);
+        assert.ok(Math.abs(avatar.discGroup.scale.x - 0.82) < 1e-6);
+        assert.ok(Math.abs(avatar.discGroup.position.y - 0.22) < 0.021);
+        assert.equal(avatar.mesh.scale.x, 1, 'posture never changes the player root');
+        avatar.setPresence({ motion: 'idle' });
+        for (let i = 0; i < 90; i++) avatar.onUpdate(1 / 60);
+        assert.ok(Math.abs(avatar.discGroup.scale.x - 1) < 1e-6);
+        assert.ok(Math.abs(avatar.discGroup.position.y - 0.3) < 0.021);
+    } finally { avatar.onDestroy(); }
 });

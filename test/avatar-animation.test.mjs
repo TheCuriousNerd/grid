@@ -4,12 +4,13 @@ import * as THREE from 'three';
 import { AvatarAnimationController } from '../src/modules/core/presence/AvatarAnimationController.js';
 import { AvatarTracking } from '../src/modules/core/presence/AvatarTracking.js';
 import { createVRMAvatarAnimations, VRM_AVATAR_CLIPS } from '../src/modules/core/assets/VRMAvatarAnimations.js';
-import { parseModelAsset, getModelAssetHumanoidBones, setModelAssetPose, disposeModelAsset } from '../src/modules/core/assets/ModelAssetLoader.js';
+import { parseModelAsset, getModelAssetHumanoidBones, getModelAssetExpressionManager, setModelAssetPose, disposeModelAsset } from '../src/modules/core/assets/ModelAssetLoader.js';
 import { makeMinimalVRMBlob } from './helpers/vrm-fixture.mjs';
 import { acquireAvatarModel } from '../src/modules/core/presence/AvatarModel.js';
 import { AssetManager } from '../src/modules/core/assets/AssetManager.js';
 import { playerAvatarMotion } from '../shared/avatar-model.js';
 import { VMCReceiver } from '../electron/vmc.js';
+import { avatarTrackingPreset, avatarTrackingBoneGroup, normalizeAvatarTracking } from '../shared/avatar-tracking.js';
 globalThis.ProgressEvent ||= class {};
 
 test('stationary free flight floats while a missing/reloading scene remains idle', () => {
@@ -131,11 +132,75 @@ test('tracking restores the mixer base each frame, leaves untracked joints alone
     tracking.restore(); assert.equal(arm.quaternion.angleTo(new THREE.Quaternion()), 0);
 });
 
+test('tracking presets classify every region independently and normalize only bounded local settings', () => {
+    assert.equal(avatarTrackingPreset('upperBody').legs, false);
+    assert.equal(avatarTrackingPreset('fullBody').legs, true);
+    assert.equal(avatarTrackingPreset('faceOnly').arms, false);
+    assert.equal(avatarTrackingPreset('faceOnly').face, true);
+    assert.equal(avatarTrackingBoneGroup('hips'), 'hips');
+    for (const [name, group] of [['leftFoot', 'legs'], ['rightToes', 'legs'], ['leftUpperArm', 'arms'], ['rightHand', 'hands'], ['leftThumbMetacarpal', 'fingers'], ['neck', 'head'], ['chest', 'torso'], ['leftEye', 'face']]) {
+        assert.equal(avatarTrackingBoneGroup(name), group);
+    }
+    const normalized = normalizeAvatarTracking({ legs: true, strength: 99, smoothing: -1, remote: true });
+    assert.equal(normalized.strength, 1); assert.equal(normalized.smoothing, 0); assert.equal(normalized.remote, undefined);
+    assert.equal(normalizeAvatarTracking({ strength: NaN }).strength, 1);
+});
+
+test('region switches restore the animated base without a new packet; strength and smoothing remain independent', () => {
+    const leg = new THREE.Object3D(), arm = new THREE.Object3D(), wrist = new THREE.Object3D(), finger = new THREE.Object3D();
+    const tracking = new AvatarTracking(new Map([['leftUpperLeg', leg], ['leftUpperArm', arm], ['leftHand', wrist], ['leftIndexProximal', finger]]), null, () => 0);
+    const target = new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(1, 0, 0), 1);
+    const frame = { bones: [...tracking.bones.keys()].map(name => [name, target.toArray()]), expressions: [] };
+    const step = () => { tracking.restore(); for (const node of tracking.bones.values()) node.quaternion.identity(); tracking.apply(0.016); };
+    tracking.receive(frame); for (let i = 0; i < 40; i++) step();
+    assert.ok(leg.quaternion.angleTo(new THREE.Quaternion()) < 0.001);
+    assert.ok(arm.quaternion.angleTo(target) < 0.001);
+    tracking.setOptions({ ...avatarTrackingPreset('fullBody'), hands: false, fingers: false, strength: 0.5, smoothing: 0 });
+    for (let i = 0; i < 40; i++) step();
+    assert.ok(Math.abs(leg.quaternion.angleTo(new THREE.Quaternion()) - 0.5) < 0.001);
+    assert.ok(wrist.quaternion.angleTo(new THREE.Quaternion()) < 0.001);
+    assert.ok(finger.quaternion.angleTo(new THREE.Quaternion()) < 0.001);
+    tracking.setOptions({ ...avatarTrackingPreset('fullBody'), smoothing: 0.3 });
+    tracking.receive({ bones: [['leftUpperArm', [0, 0, 0, 1]]], expressions: [] }); step();
+    assert.ok(arm.quaternion.angleTo(new THREE.Quaternion()) > 0.4, 'smoothing filters a changed input, not just ownership fades');
+    tracking.setOptions({ enabled: false }); for (let i = 0; i < 40; i++) step();
+    assert.ok(arm.quaternion.angleTo(new THREE.Quaternion()) < 0.001);
+});
+
+for (const legacy of [false, true]) test(`VRM${legacy ? 0 : 1} mixed tracking keeps locomotion legs and the revised gait bends knees during swing`, async () => {
+    const assets = new AssetManager({ modules: { get: () => null } });
+    const blob = makeMinimalVRMBlob({ hierarchy: true, legacy });
+    const hash = Buffer.from(await crypto.subtle.digest('SHA-256', await blob.arrayBuffer())).toString('hex');
+    const grid = { modules: { get: () => ({ api: { acquireModelAsset: (...args) => assets.acquireModelAsset(...args) } }) } };
+    const plain = await acquireAvatarModel(grid, { kind: 'vrm', hash, size: blob.size }, blob, { own: true });
+    const tracked = await acquireAvatarModel(grid, { kind: 'vrm', hash, size: blob.size }, blob, { own: true });
+    const bones = lease => new Map(getModelAssetHumanoidBones(lease.model).map(({ name, node }) => [name, node]));
+    const baseline = bones(plain), mixed = bones(tracked);
+    let kneeMotion = 0, footMotion = 0, hipLow = Infinity, hipHigh = -Infinity;
+    try {
+        tracked.setTrackingFrame({ bones: [['leftUpperLeg', [0, 0, 0, 1]], ['leftUpperArm', [0, 0, 0, 1]]], expressions: [] });
+        for (let i = 0; i < 60; i++) {
+            plain.update(1 / 60, 'walk', { x: 6, y: 0, z: 0 }); tracked.update(1 / 60, 'walk', { x: 6, y: 0, z: 0 });
+            assert.ok(baseline.get('leftUpperLeg').quaternion.clone().normalize().angleTo(mixed.get('leftUpperLeg').quaternion.clone().normalize()) < 1e-6);
+            kneeMotion = Math.max(kneeMotion, baseline.get('leftLowerLeg').quaternion.angleTo(new THREE.Quaternion()));
+            footMotion = Math.max(footMotion, baseline.get('leftFoot').quaternion.angleTo(new THREE.Quaternion()));
+            hipLow = Math.min(hipLow, baseline.get('hips').position.y); hipHigh = Math.max(hipHigh, baseline.get('hips').position.y);
+        }
+        assert.ok(kneeMotion > 0.8, 'swing clears the knee instead of marching with a stiff leg');
+        assert.ok(footMotion > 0.2, 'feet roll through the cycle');
+        assert.ok(hipHigh - hipLow > 0.01, 'hips have bounded gait motion');
+        assert.ok(mixed.get('leftUpperArm').quaternion.angleTo(new THREE.Quaternion()) < 0.001);
+        tracked.setTrackingOptions(avatarTrackingPreset('fullBody'));
+        for (let i = 0; i < 30; i++) tracked.update(1 / 60, 'walk', { x: 6, y: 0, z: 0 });
+        assert.ok(mixed.get('leftUpperLeg').quaternion.angleTo(new THREE.Quaternion()) < 0.001);
+    } finally { plain.release(); tracked.release(); assets.destroy(); }
+});
+
 for (const partial of [false, true]) test(`receiver ${partial ? 'partial' : 'empty'} expiry snapshots fade body and face independently before discarding targets`, () => {
     let now = 0;
     const lost = new THREE.Object3D(), continuing = new THREE.Object3D();
     const values = new Map(), expressionBase = new Map([['happy', 0.1], ['blink', 0]]);
-    const expressions = { getExpression: name => expressionBase.has(name), getValue: name => values.get(name),
+    const expressions = { getExpression: name => expressionBase.has(name) ? { expressionName: name } : null, getValue: name => values.get(name),
         setValue: (name, value) => values.set(name, value) };
     const tracking = new AvatarTracking(new Map([['rightUpperArm', lost], ['leftUpperArm', continuing]]), expressions, () => now);
     const receiver = new VMCReceiver({ now: () => now, onFrame: frame => tracking.receive(frame) });
@@ -174,6 +239,31 @@ for (const partial of [false, true]) test(`receiver ${partial ? 'partial' : 'emp
         assert.equal(tracking.rotationTargets.size, 0); assert.equal(tracking.expressionTargets.size, 0);
     }
     tracking.restore();
+});
+
+for (const legacy of [false, true]) test(`VRM${legacy ? 0 : 1} custom VMC expressions deform the loaded face, match sender casing and fade on stop`, async () => {
+    const assets = new AssetManager({ modules: { get: () => null } });
+    const blob = makeMinimalVRMBlob({ hierarchy: true, legacy, customExpressions: true });
+    const hash = Buffer.from(await crypto.subtle.digest('SHA-256', await blob.arrayBuffer())).toString('hex');
+    const grid = { modules: { get: () => ({ api: { acquireModelAsset: (...args) => assets.acquireModelAsset(...args) } }) } };
+    const local = await acquireAvatarModel(grid, { kind: 'vrm', hash, size: blob.size }, blob, { own: true });
+    try {
+        const expressions = getModelAssetExpressionManager(local.model);
+        for (const name of ['JawOpen', 'jawOpen']) {
+            // Real phone streams exceed the old 32-expression IPC limit.
+            const values = [...Array.from({ length: 52 }, (_, i) => [`Unused${i}`, 0]), [name, 0.9], ['toString', 1]];
+            assert.equal(local.setTrackingFrame({ bones: [], expressions: values }), true);
+            for (let i = 0; i < 4; i++) local.update(0.05, 'idle');
+            assert.ok(expressions.getValue('JawOpen') > 0.88);
+            let deformed = false;
+            local.model.traverse(node => { if (node.morphTargetInfluences?.some(value => value > 0.88)) deformed = true; });
+            assert.equal(deformed, true, 'expression must reach actual mesh morph weights, not just the manager');
+            assert.equal(Object.prototype.toString.weight, undefined, 'unregistered inherited names cannot be driven');
+            local.setTrackingFrame({ bones: [], expressions: [] });
+            for (let i = 0; i < 20; i++) local.update(0.05, 'idle');
+            assert.ok(expressions.getValue('JawOpen') < 0.001);
+        }
+    } finally { local.release(); assets.destroy(); }
 });
 
 for (const legacy of [false, true]) test(`VRM${legacy ? 0 : 1} tracking remains local through hidden-body updates and model lease release`, async () => {

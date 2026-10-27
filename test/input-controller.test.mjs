@@ -975,6 +975,29 @@ test('a chord replayed out of a panel reaches Grid only once focus has left it',
     assert.equal(controller.keys.forward, false);
 });
 
+test('macOS DevTools does not also open Inventory; plain keys, launchers and panel forwarding still work', (t) => {
+    const previousWindow = globalThis.window, previousDocument = globalThis.document;
+    const fakeWindow = new FakeWindow(), body = target('BODY');
+    globalThis.window = fakeWindow; globalThis.document = { activeElement: body };
+    const controller = new InputController();
+    t.after(() => { controller.dispose(); globalThis.window = previousWindow; globalThis.document = previousDocument; });
+    controller.bind('KeyI', 'toggleInventory');
+    let toggles = 0, prevented = 0;
+    controller.on('toggleInventory', () => toggles++);
+    fakeWindow.dispatch('keydown', { code: 'KeyI', metaKey: true, altKey: true, target: body,
+        preventDefault() { prevented++; } });
+    assert.equal(toggles, 0, 'Command+Option+I belongs to DevTools');
+    assert.equal(controller.heldKeys.has('toggleInventory'), false);
+    assert.equal(prevented, 0, 'the native accelerator must still reach Electron');
+    for (const modifiers of [{}, { ctrlKey: true, shiftKey: true }, { metaKey: true, shiftKey: true }]) {
+        fakeWindow.dispatch('keydown', { code: 'KeyI', ...modifiers, target: body });
+        fakeWindow.dispatch('keyup', { code: 'KeyI', ...modifiers, target: body });
+    }
+    assert.equal(toggles, 3, 'plain I and the documented panel chords remain available');
+    controller.triggerAction('toggleInventory'); assert.equal(toggles, 4, 'the widget uses the same action without a keyboard event');
+    assert.equal(controller.heldKeys.has('toggleInventory'), false);
+});
+
 test('a release stopped below the window still ends the press', (t) => {
     // The world context menu and the Objects list both stop keyup propagation
     // at the document/root to shield their own keystrokes, and the menu
@@ -1158,4 +1181,19 @@ test('InputController suppresses world actions in interactive UI and always rele
     assert.ok(fakeWindow.listenerCount() > 0);
     controller.dispose();
     assert.equal(fakeWindow.listenerCount(), 0);
+});
+
+
+test('undo/redo and modified Z chords do not hold the crouch/down action', t => {
+    const oldWindow = globalThis.window; globalThis.window = new FakeWindow();
+    const input = new InputController();
+    t.after(() => { input.dispose(); globalThis.window = oldWindow; });
+    for (const modifier of ['ctrlKey', 'metaKey', 'altKey']) {
+        input.onKeyDown({ code: 'KeyZ', [modifier]: true });
+        assert.equal(input.keys.down, false);
+    }
+    input.onKeyDown({ code: 'KeyZ', target: target('INPUT') });
+    assert.equal(input.keys.down, false);
+    input.onKeyDown({ code: 'KeyZ' }); assert.equal(input.keys.down, true);
+    input.onKeyUp({ code: 'KeyZ' }); assert.equal(input.keys.down, false);
 });
