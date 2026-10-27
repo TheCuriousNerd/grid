@@ -7,6 +7,7 @@ test('presence VMC wiring survives two reloads and disable/enable without retain
     const previousWindow = globalThis.window, init = PresenceManager.prototype.init;
     const listeners = new Set(), commands = new Map(), received = [], messages = [];
     let starts = 0, stops = 0;
+    const saved = new Map();
     globalThis.window = { gridDesktop: { vmc: {
         onFrame(callback) { listeners.add(callback); return () => listeners.delete(callback); },
         async start(port) { starts++; return { running: true, port }; },
@@ -14,7 +15,7 @@ test('presence VMC wiring survives two reloads and disable/enable without retain
         async status() { return { running: false }; }
     } } };
     PresenceManager.prototype.init = async function() {};
-    const grid = { moduleId: 'core.presence', hooks: { register() {} }, modules: {
+    const grid = { moduleId: 'core.presence', storage: { get: key => saved.get(key), set: (key, value) => saved.set(key, value) }, hooks: { register() {} }, modules: {
         get(id) { return id === 'core.console' ? { api: {
             log(message) { messages.push(message); },
             registerCommand(name, callback) { assert.equal(commands.has(name), false); commands.set(name, callback); return () => commands.delete(name); }
@@ -25,6 +26,10 @@ test('presence VMC wiring survives two reloads and disable/enable without retain
             const cleanup = [];
             await definition.onLoad(grid, { use(dispose) { cleanup.push(dispose); } });
             definition.manager.selfAvatar = { setPresence() {}, _avatarLease: { setTrackingFrame(frame) { received.push(frame); } } };
+            if (cycle === 0) definition.api.setTrackingSettings({ arms: false, legs: true, smoothing: 0.1 });
+            assert.equal(definition.api.getTrackingSettings().arms, false);
+            assert.equal(definition.api.getTrackingSettings().legs, true);
+            assert.equal(definition.api.getTrackingSettings().smoothing, 0.1);
             assert.equal(listeners.size, 1);
             await commands.get('vmc')(['start', '39540']); assert.equal(starts, cycle + 1);
             const frame = { bones: [['hips', [0, 0, 0, 1]]], expressions: [] };

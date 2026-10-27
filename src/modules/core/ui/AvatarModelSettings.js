@@ -1,5 +1,6 @@
+import { createSettingsDisclosure } from './SettingsDisclosure.js';
 import { prepareVrmAvatar } from './AvatarImport.js';
-import { normalizeAvatarModel } from '../../../../shared/avatar-model.js';
+import { getAvatarModelHeight, MAX_AVATAR_SCALE, MIN_AVATAR_SCALE, normalizeAvatarModel } from '../../../../shared/avatar-model.js';
 import { appendIconLabel, setGridIcon } from './icons/GridIcon.js';
 import { acquireAvatarModel } from '../presence/AvatarModel.js';
 
@@ -32,6 +33,7 @@ export function renderAvatarModelSettings(pane, grid, profile, commit, { control
     const save = next => { selection = normalizeAvatarModel(next); commit({ avatarModel: selection }); syncOrigin(); rebuildPicker(); };
     const rebuildPicker = () => {
         rebuildFallback();
+        syncModelControls();
         trigger.innerHTML = '';
         const label = document.createElement('span');
         if (selection.kind === 'vrm') label.textContent = selection.name;
@@ -132,14 +134,34 @@ export function renderAvatarModelSettings(pane, grid, profile, commit, { control
         if (file) void use({ name: file.name }, file, true);
         input.value = '';
     });
-    const heightLabel = document.createElement('label'); heightLabel.textContent = 'Avatar height (m) ';
+    const heightLabel = document.createElement('label'); heightLabel.textContent = 'Base avatar height (m) ';
     const height = document.createElement('input'); height.className = 'cyb-input'; height.style.width = '80px'; height.type = 'number'; height.min = '0.8'; height.max = '2.4'; height.step = '0.1'; height.value = String(selection.height);
+    height.setAttribute('aria-label', 'Base avatar height');
     height.addEventListener('change', () => { ++operation; save({ ...selection, height: Number(height.value) }); height.value = String(selection.height); });
     heightLabel.append(height);
+    const scaleRow = document.createElement('div'); scaleRow.style.cssText = 'display:flex;align-items:center;gap:8px;flex-wrap:wrap';
+    const scaleLabel = document.createElement('label'); scaleLabel.textContent = 'Avatar scale (×) ';
+    const scale = document.createElement('input'); scale.className = 'cyb-input'; scale.style.width = '80px'; scale.type = 'number';
+    scale.min = String(MIN_AVATAR_SCALE); scale.max = String(MAX_AVATAR_SCALE); scale.step = '0.05'; scale.setAttribute('aria-label', 'Avatar scale');
+    const resetScale = document.createElement('button'); resetScale.type = 'button'; resetScale.className = 'cyb-btn'; resetScale.textContent = 'Reset to 1.0×';
+    const scaleHint = document.createElement('p'); scaleHint.className = 'cyb-hint'; scaleHint.style.margin = '0';
+    const syncModelControls = () => {
+        height.value = String(selection.height);
+        scale.value = String(selection.scale);
+        scale.disabled = selection.kind !== 'vrm';
+        resetScale.disabled = scale.disabled || selection.scale === 1;
+        scaleHint.textContent = `Size: ${getAvatarModelHeight(selection).toFixed(2)} m (${MIN_AVATAR_SCALE}–${MAX_AVATAR_SCALE}×). Camera orbit and first-person height follow your scale. Saved with your profile.`;
+    };
+    scale.addEventListener('change', () => {
+        if (!scale.value.trim() || !Number.isFinite(Number(scale.value))) { syncModelControls(); return; }
+        ++operation; save({ ...selection, scale: Number(scale.value) });
+    });
+    resetScale.addEventListener('click', () => { ++operation; save({ ...selection, scale: 1 }); });
+    scaleLabel.append(scale); scaleRow.append(scaleLabel, resetScale);
     const animationLabel = document.createElement('label');
     const animation = document.createElement('input'); animation.type = 'checkbox'; animation.checked = selection.animate;
     animation.addEventListener('change', () => { ++operation; save({ ...selection, animate: animation.checked }); });
-    const animationText = document.createElement('span'); animationText.textContent = ' Animate walking, running and jumping';
+    const animationText = document.createElement('span'); animationText.textContent = ' Animate walking, running, crouching and jumping';
     animationLabel.append(animation, animationText);
     const importRow = document.createElement('div');
     importRow.className = 'cyb-avatar-import-row';
@@ -210,14 +232,13 @@ export function renderAvatarModelSettings(pane, grid, profile, commit, { control
     });
     importRow.append(dropZone, importButton);
     section.append(title, picker, importRow, input, status);
-    const controls = document.createElement('section');
-    controls.className = 'cyb-section';
-    controls.style.cssText = 'display:flex;flex-direction:column;gap:10px';
+    const modelDisclosure = createSettingsDisclosure(grid, 'model', 'Avatar size & fallback', { open: true });
+    const controls = modelDisclosure.body;
     const fallbackLabel = document.createElement('label'); fallbackLabel.textContent = 'Fallback VRM avatar';
     const fallback = document.createElement('select'); fallback.className = 'cyb-input';
     fallback.setAttribute('aria-label', 'Fallback VRM avatar');
     const fallbackHint = document.createElement('p'); fallbackHint.className = 'cyb-hint'; fallbackHint.style.margin = '0';
-    fallbackHint.textContent = 'Choose a lighter avatar from your inventory. Used when the primary VRM exceeds the viewer’s limits or cannot load. If neither works, the identity disc is shown. Share both files so peers can download them.';
+    fallbackHint.textContent = 'Your selected avatar and fallback are automatically shared with peers in the same space. A lighter fallback is used when the primary VRM exceeds a viewer’s limits or cannot load. If neither works, the identity disc is shown.';
     const rebuildFallback = () => {
         fallback.innerHTML = '';
         const none = document.createElement('option'); none.value = ''; none.textContent = 'Identity disc (no fallback VRM)'; fallback.append(none);
@@ -244,7 +265,7 @@ export function renderAvatarModelSettings(pane, grid, profile, commit, { control
             const [file] = await grid.modules.get('core.inventory')?.api?.readFiles?.([{ cid: record.meta.cid, path: record.path }]) || [];
             if (token !== operation || !section.isConnected) return;
             if (!file) throw new Error('Inventory avatar bytes unavailable');
-            const next = normalizeAvatarModel({ ...file.meta, kind: 'vrm', height: selection.height, animate: selection.animate });
+            const next = normalizeAvatarModel({ ...file.meta, kind: 'vrm', height: selection.height, scale: selection.scale, animate: selection.animate });
             lease = await acquireAvatarModel(grid, next, file.blob, { own: true });
             if (token !== operation || !section.isConnected) return;
             save({ ...selection, fallback: next });
@@ -254,13 +275,11 @@ export function renderAvatarModelSettings(pane, grid, profile, commit, { control
         } finally { lease?.release(); }
     });
     fallbackLabel.append(fallback);
-    controls.append(fallbackLabel, fallbackHint, heightLabel, animationLabel);
-    const originSection = document.createElement('section');
-    originSection.className = 'cyb-section';
-    originSection.style.cssText = 'display:flex;flex-direction:column;gap:10px;margin-top:12px';
-    const originTitle = document.createElement('h3'); originTitle.textContent = 'Camera orbit origin'; originTitle.style.margin = '0';
+    controls.append(fallbackLabel, fallbackHint, heightLabel, scaleRow, scaleHint, animationLabel);
+    const originDisclosure = createSettingsDisclosure(grid, 'origin', 'Camera orbit origin');
+    const originSection = originDisclosure.body;
     const originHint = document.createElement('p'); originHint.className = 'cyb-hint'; originHint.style.margin = '0';
-    originHint.textContent = 'Set the height above this avatar’s feet to orbit around its head. Saved separately for each VRM. This becomes the zero point for camera Y offsets and the first-person eye origin.';
+    originHint.textContent = 'Set the height above this avatar’s feet to orbit around its head. Saved separately for each VRM and follows avatar scale. This becomes the zero point for camera Y offsets and the first-person eye origin.';
     const originLabel = document.createElement('label'); originLabel.textContent = 'Origin height (m) ';
     const origin = document.createElement('input'); origin.type = 'number'; origin.className = 'cyb-input'; origin.style.width = '100px';
     origin.min = '0'; origin.max = '50'; origin.step = '0.05'; origin.setAttribute('aria-label', 'VRM orbit origin height');
@@ -275,6 +294,7 @@ export function renderAvatarModelSettings(pane, grid, profile, commit, { control
         origin.disabled = capture.disabled = !available;
         clearOrigin.disabled = !available || !state.custom;
         origin.value = String(available ? state.height : 0.3);
+        origin.max = String(state?.maxHeight ?? 50);
         originStatus.textContent = available ? (state.custom ? 'Custom origin saved for this VRM.' : 'Adjust camera Y, then capture it, or enter a height manually.') : 'Select a VRM avatar to set its orbit origin.';
     };
     origin.addEventListener('change', () => {
@@ -284,8 +304,8 @@ export function renderAvatarModelSettings(pane, grid, profile, commit, { control
     });
     capture.addEventListener('click', () => {
         const state = originApi()?.getAvatarOrbitOrigin?.();
-        if (state?.currentHeight < 0 || state?.currentHeight > 50) {
-            originStatus.textContent = 'Set the camera origin between 0 and 50 metres above the avatar’s feet before capturing.';
+        if (state?.currentHeight < 0 || state?.currentHeight > (state?.maxHeight ?? 50)) {
+            originStatus.textContent = `Set the camera origin between 0 and ${state?.maxHeight ?? 50} metres above the avatar’s feet before capturing.`;
             return;
         }
         if (state?.avatarKey === `vrm:${selection.hash}`) originApi()?.captureAvatarOrbitOrigin?.({ avatarKey: state.avatarKey });
@@ -297,10 +317,10 @@ export function renderAvatarModelSettings(pane, grid, profile, commit, { control
         if (!result) originStatus.textContent = 'Reduce the camera Y offset before clearing this origin.';
     });
     originLabel.append(origin);
-    originSection.append(originTitle, originHint, originLabel, capture, clearOrigin, originStatus);
-    controls.append(originSection);
+    originSection.append(originHint, originLabel, capture, clearOrigin, originStatus);
+
     syncOrigin();
     rebuildPicker();
-    (controlsPane || section).append(controls);
+    (controlsPane || section).append(modelDisclosure.section, originDisclosure.section);
     pane.append(section);
 }

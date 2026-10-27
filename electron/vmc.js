@@ -1,5 +1,5 @@
 import dgram from 'node:dgram';
-import { decodeOSCPacket, vmcMessage, VMC_STALE_MS } from '../shared/vmc.js';
+import { decodeOSCPacket, vmcMessage, VMC_STALE_MS, VMC_MAX_EXPRESSIONS } from '../shared/vmc.js';
 
 // VMC permits one UDP packet per joint. Allow a complete 60 Hz skeleton and
 // presets without requiring bundles, while bounding both decode work and bytes.
@@ -35,9 +35,15 @@ export class VMCReceiver {
             for (const message of messages) {
                 const value = vmcMessage(message);
                 if (value?.bone) { this.bones.set(value.bone, { value: value.rotation, at: now }); this.dirty = true; }
-                if (value?.expression) this.pending.set(value.expression, { value: value.value, at: now });
+                if (value?.expression && (this.pending.has(value.expression) || this.pending.size < VMC_MAX_EXPRESSIONS)) {
+                    this.pending.set(value.expression, { value: value.value, at: now });
+                }
                 if (value?.apply) {
-                    for (const [name, entry] of this.pending) if (now - entry.at <= VMC_STALE_MS) this.expressions.set(name, entry);
+                    for (const [name, entry] of this.pending) {
+                        if (now - entry.at <= VMC_STALE_MS && (this.expressions.has(name) || this.expressions.size < VMC_MAX_EXPRESSIONS)) {
+                            this.expressions.set(name, entry);
+                        }
+                    }
                     this.pending.clear(); this.dirty = true;
                 }
             }

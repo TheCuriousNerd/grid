@@ -2,7 +2,7 @@ import * as THREE from 'three';
 import { ACTIVE_AVATAR } from '../AvatarEditing.js';
 import { registerModelAttachmentSource } from '../../assets/ModelAttachmentTargets.js';
 import { tagComponentGizmo, disposeComponentGizmo } from '../../components/ComponentGizmos.js';
-import { normalizeAvatarModel, normalizeAvatarMotion } from '../../../../../shared/avatar-model.js';
+import { AVATAR_DISC_CROUCH_DROP, AVATAR_DISC_CROUCH_SCALE, isAvatarCrouching, getAvatarModelHeight, normalizeAvatarModel, normalizeAvatarMotion } from '../../../../../shared/avatar-model.js';
 import { acquireAvatarModel, acquireAvatarModelWithFallback } from '../AvatarModel.js';
 import { spaceRequiresIdentityDiscs } from '../SpaceAvatarPolicy.js';
 import {
@@ -1465,8 +1465,9 @@ export class AvatarEntity extends Entity {
         this.nameLabel.visible = label.placement !== 'hidden';
         // Clear the disc surface and the label's half-height, then add the gap.
         const offset = 0.04 + 0.0625 + label.distance;
-        this.nameLabel.position.y = (this._avatarLease ? (label.placement === 'below' ? 0 : this.data.avatarModel.height) : AVATAR_DISC_CENTER_HEIGHT)
-            + (label.placement === 'below' ? -offset : offset);
+        this.nameLabel.position.y = (this._avatarLease ? (label.placement === 'below' ? 0 : getAvatarModelHeight(this.data.avatarModel)) : AVATAR_DISC_CENTER_HEIGHT)
+            + (label.placement === 'below' ? -offset : offset)
+            - (this._avatarLease && label.placement !== 'below' ? getAvatarModelHeight(this.data.avatarModel) * 0.2 : !this._avatarLease ? AVATAR_DISC_CROUCH_DROP : 0) * (this._crouchAmount || 0);
     }
 
     _clearAvatarBones() {
@@ -1511,6 +1512,11 @@ export class AvatarEntity extends Entity {
         if (!paused) this.setAvatarModel(this.data.avatarModel);
     }
 
+    retryAvatarDownload(hash = null) {
+        const model = this.data.avatarModel;
+        if (!hash || model?.hash === hash || model?.fallback?.hash === hash) this._avatarRetryTime = 10;
+    }
+
     setAvatarModel(value, { retry = false } = {}) {
         const selection = normalizeAvatarModel(value);
         const discsRequired = spaceRequiresIdentityDiscs(this.grid, this.data.localUser ? undefined : this.data.publicKey || null);
@@ -1533,7 +1539,7 @@ export class AvatarEntity extends Entity {
         }
         if (discsRequired || selection.kind !== 'vrm' || this._avatarDestroyed || this._avatarPaused) return;
         this._avatarLoading = true;
-        const options = { own: this.data.localUser === true };
+        const options = { own: this.data.localUser === true, publicKey: this.data.publicKey };
         // Keep the alternate mounted while probing only the missing primary.
         const load = retainedLease
             ? acquireAvatarModel(this.grid, selection, null, options)
@@ -1686,7 +1692,7 @@ export class AvatarEntity extends Entity {
     onUpdate(deltaTime) {
         if ((!this._avatarLease || this._avatarLease.retryPrimary) && this.data.avatarModel?.kind === 'vrm' && !this._avatarPaused && !this._avatarLoading && this.mesh.visible
             && !this._identityDiscPolicyRequired) {
-            // Retry missing bytes after existing file sharing completes. One
+            // Retry missing bytes after automatic avatar sharing. One
             // attempt per ten seconds, rather than parsing on each frame.
             this._avatarRetryTime = (this._avatarRetryTime || 0) + deltaTime;
             if (this._avatarRetryTime >= 10) { this._avatarRetryTime = 0; this.setAvatarModel(this.data.avatarModel, { retry: true }); }
@@ -1725,9 +1731,13 @@ export class AvatarEntity extends Entity {
 
         // Hover bob, scaled by the authored amount. At 0 the disc sits exactly
         // on the shared camera-orbit height instead of breathing around it.
+        this._crouchAmount = THREE.MathUtils.damp(this._crouchAmount || 0, isAvatarCrouching(this._avatarMotion) ? 1 : 0, 16, Math.min(deltaTime, 0.1));
+        this.discGroup.scale.setScalar(THREE.MathUtils.lerp(1, AVATAR_DISC_CROUCH_SCALE, this._crouchAmount));
         this.hoverOffset += deltaTime * 2;
-        this.discGroup.position.y = AVATAR_DISC_CENTER_HEIGHT
+        this.discGroup.position.y = AVATAR_DISC_CENTER_HEIGHT - AVATAR_DISC_CROUCH_DROP * this._crouchAmount
             + Math.sin(this.hoverOffset) * 0.02 * (this._discAppearance.bob / 100);
+
+        this.setNameLabel(this.data.avatarNameLabel);
 
         // Pattern layers rotate at different rates; motion=0 freezes the disc
         // completely without changing its authored detail. Each layer keeps its

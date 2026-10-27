@@ -51,7 +51,7 @@ function buildControlsPage(grid) {
         left: 'Strafe left',
         right: 'Strafe right',
         up: 'Fly up / jump in Walk Mode',
-        down: 'Fly down (Fly Mode)',
+        down: 'Crouch on ground / fly down',
         sprint: 'Sprint (hold)',
         rotateLeft: 'Rotate camera left',
         rotateRight: 'Rotate camera right',

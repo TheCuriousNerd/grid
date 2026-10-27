@@ -2,6 +2,7 @@
 // camera, configuration or avatar-loading messages are acted on.
 export const VMC_MAX_PACKET_BYTES = 32768;
 export const VMC_STALE_MS = 500;
+export const VMC_MAX_EXPRESSIONS = 128;
 const decoder = new TextDecoder('utf-8', { fatal: true });
 const bones = ['hips', 'spine', 'chest', 'upperChest', 'neck', 'head', 'leftEye', 'rightEye', 'jaw'];
 for (const side of ['left', 'right']) {
@@ -16,8 +17,14 @@ const thumbNames = { leftThumbProximal: 'leftThumbMetacarpal', leftThumbIntermed
 const targetBones = new Set(bones.map(name => thumbNames[name] || name));
 const EXPRESSIONS = Object.freeze({ Neutral: 'neutral', Joy: 'happy', Angry: 'angry', Sorrow: 'sad', Fun: 'relaxed',
     A: 'aa', I: 'ih', U: 'ou', E: 'ee', O: 'oh', Blink: 'blink', Blink_L: 'blinkLeft', Blink_R: 'blinkRight',
-    LookUp: 'lookUp', LookDown: 'lookDown', LookLeft: 'lookLeft', LookRight: 'lookRight' });
-const expressionNames = new Set([...Object.keys(EXPRESSIONS), ...Object.values(EXPRESSIONS)]);
+    LookUp: 'lookUp', LookDown: 'lookDown', LookLeft: 'lookLeft', LookRight: 'lookRight', Surprised: 'surprised' });
+
+// Custom VRM expressions include the ARKit/Perfect Sync facial channels.
+// Keep names as data; the renderer resolves only expressions on its own VRM.
+export function validVMCExpressionName(name) {
+    return typeof name === 'string' && name.length > 0 && name.length <= 128
+        && !/[\u0000-\u001f\u007f]/u.test(name) && !['__proto__', 'prototype', 'constructor'].includes(name);
+}
 
 /** Strict framing, finite values, bounded nesting/work, OSC big-endian i/f/s.
  * Live capture ignores future-dated bundles rather than allocating a queue. */
@@ -87,19 +94,19 @@ export function vmcMessage(message) {
         const [x, y, z, w] = rotation.map(n => n / length);
         return { bone: thumbNames[name] || name, rotation: [-x, -y, z, w] };
     }
-    if (address === '/VMC/Ext/Blend/Val' && types === 'sf' && expressionNames.has(args[0])
+    if (address === '/VMC/Ext/Blend/Val' && types === 'sf' && validVMCExpressionName(args[0])
         && Number.isFinite(args[1]) && args[1] >= 0 && args[1] <= 1) {
-        return { expression: EXPRESSIONS[args[0]] || args[0], value: args[1] };
+        return { expression: Object.hasOwn(EXPRESSIONS, args[0]) ? EXPRESSIONS[args[0]] : args[0], value: args[1] };
     }
     if (address === '/VMC/Ext/Blend/Apply' && types === '') return { apply: true };
     return null;
 }
 
 // Validate the contextBridge boundary too. Never accept arbitrary object keys
-// as bones or expressions, or let timestamps come from the sender.
+// as bones, unbounded expression names, or timestamps from the sender.
 export function normalizeVMCFrame(frame) {
     if (!frame || !Array.isArray(frame.bones) || !Array.isArray(frame.expressions)
-        || frame.bones.length > VMC_BONES.size || frame.expressions.length > 32) return null;
+        || frame.bones.length > VMC_BONES.size || frame.expressions.length > VMC_MAX_EXPRESSIONS) return null;
     const result = { bones: [], expressions: [] };
     for (const entry of frame.bones) {
         if (!Array.isArray(entry) || entry.length !== 2 || !targetBones.has(entry[0]) || !Array.isArray(entry[1])
@@ -109,7 +116,7 @@ export function normalizeVMCFrame(frame) {
         result.bones.push([entry[0], [...entry[1]]]);
     }
     for (const entry of frame.expressions) {
-        if (!Array.isArray(entry) || entry.length !== 2 || !Object.values(EXPRESSIONS).includes(entry[0])
+        if (!Array.isArray(entry) || entry.length !== 2 || !validVMCExpressionName(entry[0])
             || !Number.isFinite(entry[1]) || entry[1] < 0 || entry[1] > 1) return null;
         result.expressions.push([...entry]);
     }

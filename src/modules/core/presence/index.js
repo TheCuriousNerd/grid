@@ -3,10 +3,13 @@ import { ACTIVE_AVATAR } from './AvatarEditing.js';
 import { PresenceManager } from './PresenceManager.js';
 import { AvatarEntity } from './entities/AvatarEntity.js';
 import { collectUserRecords, formatUserRecord } from '../console/CommandUtils.js';
+import { normalizeAvatarTracking } from '../../../../shared/avatar-tracking.js';
 
 export default {
     async onLoad(grid, ctx) {
         this.grid = grid;
+        this.trackingSettings = normalizeAvatarTracking(grid.storage?.get?.('vmcTracking'));
+        this.api.setTrackingFrame = this.api.setTrackingFrame.bind(this);
         console.log('core.presence loading...');
 
         // This module owns the avatar entity type; registering it here
@@ -27,7 +30,7 @@ export default {
         });
         const bridge = globalThis.window?.gridDesktop?.vmc;
         ctx?.use?.(bridge?.onFrame?.(frame => {
-            this.manager?.selfAvatar?._avatarLease?.setTrackingFrame?.(frame);
+            this.api.setTrackingFrame(frame);
         }) || (() => {}));
         ctx?.use?.(() => { bridge?.stop?.().catch(() => {}); });
         this.manager = new PresenceManager(grid);
@@ -42,6 +45,8 @@ export default {
 
         // Bind API methods
         this.api.getLocalPresence = this.api.getLocalPresence.bind(this);
+        this.api.getTrackingSettings = this.api.getTrackingSettings.bind(this);
+        this.api.setTrackingSettings = this.api.setTrackingSettings.bind(this);
         this.api.setStatus = this.api.setStatus.bind(this);
         this.api.setAvailability = this.api.setAvailability.bind(this);
         this.api.setSpeaking = this.api.setSpeaking.bind(this);
@@ -167,6 +172,19 @@ export default {
     },
 
     api: {
+        // Local validated input seam shared by OSC and future tracking modules.
+        setTrackingFrame(frame) {
+            if (this.manager?._paused) return false;
+            return this.manager?.selfAvatar?._avatarLease?.setTrackingFrame?.(frame, this.trackingSettings) ?? false;
+        },
+        getTrackingSettings() { return normalizeAvatarTracking(this.trackingSettings); },
+        setTrackingSettings(patch) {
+            const next = normalizeAvatarTracking({ ...this.trackingSettings, ...patch });
+            if (!this.grid.storage?.set || this.grid.storage.set('vmcTracking', next) === false) throw new Error('Could not save tracking settings.');
+            this.trackingSettings = next;
+            this.manager?.selfAvatar?._avatarLease?.setTrackingOptions?.(next);
+            return normalizeAvatarTracking(next);
+        },
         // Get current user's presence data
         getLocalPresence() {
             return this.manager.getLocalPresence();

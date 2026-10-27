@@ -3,13 +3,23 @@
 Open Cyberdeck → Avatar. Avatar selection stays above three settings tabs:
 **General** (shared name/camera/movement/FOV), **Identity Disk** (classic disc
 customization and the Identity Disk Builder; see
-[Identity Discs](./IDENTITY_DISCS.md)), and **VRM** (height and locomotion animation). Switching tabs
+[Identity Discs](./IDENTITY_DISCS.md)), and **VRM** (height, scale, locomotion animation, and tracking controls). Switching tabs
 keeps the selected avatar and settings. Choose a `.vrm` file already in inventory or use
 **Import VRM avatar…**. Import validates the humanoid before adding the file to
-inventory or changing the selection. Height (0.8–2.4 m), locomotion animation,
+inventory or changing the selection. Base height (0.8–2.4 m), scale (0.25–4×, default 1×), locomotion animation,
 and selection persist with the active profile. Choose **Identity disc** to
 return to the existing disc; disc customization remains available as fallback.
 The local body is visible in third person and Flatland, as with the disc.
+
+**Avatar scale** multiplies the base height, including the fallback VRM, name
+label height, stride sizing and foot planting. The camera's saved orbit origin
+and vertical offset follow the same multiplier, including first-person eye
+height. Origins and Y offsets retain their calibration at 1×; changing scale
+back restores that framing without accumulating changes. The origin-height
+field shows the current scaled height in metres; camera Y offsets use metres
+at 1×. Camera distance, movement speed and the collision capsule stay unchanged.
+**Reset to 1.0×** restores the original size. The scale is profile metadata and
+travels with avatar appearance to peers; Identity Disk size is unchanged.
 
 VRM 0.x and VRM 1.0 use the existing `@pixiv/three-vrm` loader. Original
 procedural clips are baked through normalized humanoid poses onto each model's
@@ -17,21 +27,33 @@ raw bones. The mixer cross-fades idle, walking, running, takeoff, ascent,
 falling, landing and flight poses from Grid's actual scene velocity and grounded
 state, including keyboard, touch and gamepad movement. Walk/run cadence follows
 horizontal velocity, smooths changes, accounts for selected avatar height, and
-preserves stride phase when switching gaits. Reference speeds are Grid's default
-6 m/s walk and 15 m/s sprint at 1.7 m height; playback is bounded to 0.15–2.5×.
-These remain in-place cycles with some foot sliding; planted-foot IK, bespoke
-animation imports/VRMA and root-motion are outside this pass. Crouch is deferred because
+preserves stride phase when switching gaits. Without foot planting, reference
+speeds are Grid's default 6 m/s walk and 15 m/s sprint at 1.7 m height; playback
+is bounded to 0.15–2.5×. Local foot planting instead chooses a height-scaled
+cadence (0.7–1.8 walk / 1.3–2.4 run cycles/s) and bounded support duration to keep contacts within
+leg reach at Grid's travel speeds. Bespoke animation imports/VRMA and root
+motion are outside this pass. Crouch is deferred because
 Grid has no crouch controller, collider-height state or existing input action.
 
+Walking and running use separate support and swing phases, knee lift, heel/toe
+roll, counter-rotation through the hips and spine, and a small visual hip bob.
+These tracks are bound to the raw rig for both VRM generations; they do not
+move the player root or change collision ownership.
+
 Avatar presence sends bounded hash/name/size/settings with the existing
-appearance packet and a short motion state with movement packets. Peers render
-that hash when its bytes are available locally. Share the VRM file in the space
-using ordinary inventory placement/file sharing so peers can obtain it through
-Grid's existing verified, permission-aware transfer path. Selection does not
-publish private inventory bytes or add a new transfer authorization. Peers with
-missing bytes use the disc and retry while visible every ten seconds; those in
-other spaces remain hidden. Cross-server peers need the shared file, and a
-profile backup contains selection metadata rather than the VRM itself.
+appearance packet and a short motion state with movement packets. Equipping a
+VRM automatically makes that file and its selected fallback available to peers
+in the same space. No inventory placement or extra Share step is needed.
+Viewers request missing bytes from the avatar's owner through Grid's signed,
+bounded, hash-verified file transport, subject to their avatar and download
+limits. The provider checks the current selection and strict same-space
+presence before each chunk, including after reading storage; changing avatars,
+leaving the space, disabling presence, or blocking the peer ends that access.
+This grants no access to other inventory files and creates no reusable share
+capability. Avatars are cached as remote data, not authored space content.
+Missing bytes keep the fallback/disc visible, retry at most every ten seconds,
+and refresh as soon as a transfer completes. Cross-server peers use the same
+transport. A profile backup contains selection metadata rather than the VRM.
 
 Player loading intentionally accepts a narrower subset than world models:
 self-contained uncompressed binary GLB; one embedded buffer; embedded PNG/JPEG
@@ -83,11 +105,16 @@ the separate Flatland presentation system.
 
 The desktop app can receive a bounded subset of
 [OSC 1.0](https://opensoundcontrol.stanford.edu/spec-1_0.html) and the
-[official VMC protocol](https://protocol.vmc.info/english.html). Open Grid's
-console and run `vmc start` (default port 39539), or `vmc start 39540` for a
-different port. Configure your local motion sender to send to `127.0.0.1` and
-that port. `vmc status` reports whether the receiver is running; `vmc stop`
-releases the listener. Ports must be 1024–65535. A port already in use reports
+[official VMC protocol](https://protocol.vmc.info/english.html). Open
+**Cyberdeck → Avatar → VRM → OSC / VMC tracking** to set the UDP port (default
+39539), start or stop the receiver, and see its current status. Status refreshes
+while the VRM tab is open, including changes made from the console. Stop receiving
+before editing the port. Valid port edits are remembered per profile across
+closing Cyberdeck, module reloads, and app restarts; this never starts receiving
+automatically. Closing Cyberdeck leaves the receiver running.
+Configure your local motion sender to send to `127.0.0.1` and that port.
+The console commands `vmc start [port]`, `vmc status`, and `vmc stop` remain
+available. Ports must be 1024–65535. A port already in use reports
 an error. No software installation, firewall changes or LAN listener is needed.
 
 Receiving is off at startup, is never persisted, and stops on presence disable,
@@ -97,12 +124,55 @@ alone cannot add UDP support. Browser-only clients and older desktop shells
 report that VMC is unavailable. Receiving does not depend on other software
 being installed until you want to connect an actual motion sender.
 
+### Tracking and locomotion mix
+
+The VRM tab's **Tracking & locomotion mix** section saves viewer-local choices
+in Presence's profile-scoped module data. **Upper body + locomotion** is the
+default: Grid animates hips, legs and feet while tracking drives the other
+regions. **Full body**, **Face only**, and custom combinations are available.
+Head/neck, chest/spine, hips, legs/feet, arms/shoulders, wrists, fingers, and
+face/eye bones can each be enabled independently. Disabling a region fades its
+tracking influence back to the current generated animation. Strength blends
+received poses over animation, and smoothing filters changing rotations and
+expression values (0–300 ms). **Apply incoming tracking** pauses all tracking
+without closing the UDP receiver. None of these settings or tracked poses is
+broadcast to other players. The existing locomotion-animation checkbox still
+controls generated clips.
+
+**Foot planting IK** is on by default and saves independently of the tracking
+preset. With hip and leg tracking off (or all tracking paused), the local
+grounded avatar holds each supporting ankle against a walkable physics surface
+in world space and lifts the other foot into the next step. The existing
+two-bone solver bends the knee. Walking targets follow a continuous stride
+relative to the moving body, with a bounded knee-folding swing arc and toe-off
+and landing roll. Touchdown accounts for the distance already travelled in the
+current frame. Targets stay within leg reach, and a released contact continues
+through IK instead of snapping back to the animation clip. Pelvis correction
+anticipates the stride and eases in while moving; standing preserves its
+authored height and the controller's floor clearance. Stopping closes the stride one
+foot at a time instead of retaining the last walking anchors. None of this
+moves the player/collision root. Contact frames follow moving and
+rotating supports, and feet align to their slope. Queries use the active
+layer's permission-filtered, finite ground/colliders; missing or steep support
+does not create a fallback floor. Foot planting releases for jumps, flight,
+landing transitions, Flatland, teleports, layer/physics changes, missing support
+and unreachable targets. It also yields when hip or leg tracking is enabled.
+Remote avatars retain their ordinary gait; contacts are not network state.
+
+`core.presence.api.getTrackingSettings()` and `setTrackingSettings(patch)` read
+and persist these choices. `setTrackingFrame({ bones, expressions })` accepts
+the same bounded local frame used by the desktop bridge, so a future tracking
+module can feed this mixer without implementing OSC. Bones use Grid's raw-bone
+names and right-handed local unit quaternions; expressions use registered VRM
+names and 0–1 weights. The method returns false without an active local VRM or
+while Presence is disabled. It grants no camera access or remote authority.
+
 Supported messages:
 
 | OSC address | Arguments | Behavior |
 |---|---|---|
 | `/VMC/Ext/Bone/Pos` | `sfffffff`: Unity bone name, XYZ position, XYZW quaternion | Replaces received raw local bone rotations; position is validated but ignored to preserve body proportions and player/collision ownership |
-| `/VMC/Ext/Blend/Val` | `sf`: preset name, value in 0–1 | Stages a known expression |
+| `/VMC/Ext/Blend/Val` | `sf`: expression name, value in 0–1 | Stages a preset or model-authored custom expression, including ARKit / Perfect Sync facial channels |
 | `/VMC/Ext/Blend/Apply` | No arguments | Applies staged expressions |
 
 Use original/non-normalized bone output, as recommended by VMC, and the same
@@ -111,9 +181,14 @@ general animation retargeter. Unity's handedness is converted on receipt,
 Unity thumb names are mapped to three-vrm's metacarpal/proximal names, and VRM0
 facial preset names (Joy, Sorrow, A, Blink_L, etc.) map to three-vrm expressions
 for both VRM generations. Only expressions the avatar provides are applied.
+Custom names match exactly first, with an unambiguous case-insensitive fallback
+for senders that change casing (for example `eyeBlinkLeft` → `EyeBlinkLeft`).
+Frames support up to 128 facial expressions, so a complete 52-channel iPhone
+face plus presets is accepted. Pending and active expression tables are bounded
+separately; expression names are limited to 128 characters.
 
-Pose order is locomotion mixer → received tracking → owner-authored manual
-FK/IK → VRM constraints and spring bones → attachment followers. Tracking
+Pose order is locomotion mixer → received tracking → local foot planting →
+owner-authored manual FK/IK → VRM constraints and spring bones → attachment followers. Tracking
 affects only the local VRM lease, including its hidden first-person body;
 tracking packets and expressions are never broadcast or saved in a space or
 profile. The locomotion toggle controls generated clips; enabled tracking can
@@ -134,7 +209,7 @@ count and tracked names are also bounded. Expiry and rate limits use monotonic
 time so a system-clock correction cannot revive stale joints. Malformed,
 nonfinite, invalid-quaternion, wrong-type or
 wrong-arity messages are discarded. Unknown commands, root movement, bone
-translations, arbitrary blendshapes, camera/input commands, remote model loads,
+translations, direct access to unregistered mesh morph targets, camera/input commands, remote model loads,
 OSCQuery, OSC sending and future-timetag scheduling are unsupported. Nested
 immediate/past OSC bundles are supported; future bundles are ignored. Local
 UDP is unauthenticated: any process on this Mac can send while receiving is
@@ -217,3 +292,20 @@ position, `core.assets.api.listModelBones`, and `createModelBoneAnchors` without
 requiring visible list rows. Avatars remain presence-owned and cannot be
 renamed, deleted, duplicated, or given arbitrary world components through these
 world editing actions.
+
+### Grounded crouching
+
+Hold Z (or the configured down action) while grounded in Walk Mode to crouch.
+Cyberdeck → Settings → General → **Toggle crouch** changes this to press once to
+crouch and again to stand. Jumping clears the toggle when there is headroom;
+flight and Flatland clear crouch. Crouching slows movement and reduces the
+collision capsule from 1.7 m to 1.1 m. Standing waits until the space above is clear.
+The camera eases lower without moving the feet or changing saved orbit calibration.
+
+Identity discs ease to 82% size and 8 cm lower. VRMs blend to a bent-knee crouch
+and a slower crouching gait, preserving tracking region choices and foot planting.
+Peers receive the crouch motion through normal presence updates.
+
+The VRM tab uses expandable Avatar size & fallback, Camera orbit origin,
+OSC / VMC tracking, and Tracking & locomotion mix sections. Open/closed choices
+are saved to the local profile; collapsing a section does not stop tracking.
