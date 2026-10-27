@@ -8344,7 +8344,7 @@ export class WorldInteractions {
     }
 
     // --- Drag mode: left-click-hold carries the entity at a fixed distance ---
-    async _onEntityMouseDown({ entityId, object, point, screenX, screenY, alt, shift = false }) {
+    async _onEntityMouseDown({ entityId, object, point, screenX, screenY, alt, shift = false, clickSelection = false }) {
         if (this.entityPick) {
             if (!this.entityPick.excludeIds.has(String(entityId))) {
                 this._finishEntityPick(String(entityId));
@@ -8363,6 +8363,9 @@ export class WorldInteractions {
         // are checked again by the authority.
         const mediaAction = object?.userData?.mediaAction;
         if (mediaAction) {
+            // Selection clicks dispatch media actions on release. Do not also
+            // activate them on press or let a control turn into an object drag.
+            if (clickSelection) return;
             const changesAuthoredVolume = mediaAction.startsWith('volume');
             const changesSharedTransport = entity.mediaPlaybackRuntime?.()
                 ?.usesSharedPlayback?.() === true;
@@ -8380,7 +8383,7 @@ export class WorldInteractions {
             'entity:modify', entity.data?.owner, entity.data?.mutationAccess)) {
             // No drag rights, but the control bar is view state — like
             // play/scrub above, a plain click still toggles it.
-            if (entity.type === 'core:file' && entity.isMediaFile?.()) {
+            if (!clickSelection && entity.type === 'core:file' && entity.isMediaFile?.()) {
                 this._watchMediaToggleClick(entity, screenX, screenY);
             }
             return;
@@ -8392,7 +8395,7 @@ export class WorldInteractions {
         let group = [entity];
         if (this.selection.has(entity.id) && this.selection.size > 1) {
             group = [...this.selection.values()].map(s => s.entity);
-        } else if (!(this.freeTransform?.selectionDriven && this.freeTransform.entity.id === entity.id)) {
+        } else if (!clickSelection && !(this.freeTransform?.selectionDriven && this.freeTransform.entity.id === entity.id)) {
             this._clearSelection();
         }
 
@@ -8400,7 +8403,7 @@ export class WorldInteractions {
         // but not explicit Move/Transform tools. In a mixed selection, locked
         // members stay anchored while the unlocked members can still move.
         if (entity.data?.movementLocked === true) {
-            if (entity.type === 'core:file' && entity.isMediaFile?.()) {
+            if (!clickSelection && entity.type === 'core:file' && entity.isMediaFile?.()) {
                 this._watchMediaToggleClick(entity, screenX, screenY);
             }
             return;
@@ -8465,6 +8468,8 @@ export class WorldInteractions {
                 sourceEntityId: duplicateSourceByCopyId.get(member.id) || member.id
             })),
             duplicated,
+            clickSelection,
+            clearSelection: clickSelection && !this.selection.has(entity.id),
             grabPoint,
             undoBefore: null,
             rotating: false,
@@ -8489,6 +8494,9 @@ export class WorldInteractions {
     _activateDrag() {
         const drag = this.dragState;
         if (!drag || drag.active) return;
+        // A selection press may still be a Shift-click toggle. Retain the
+        // highlights until movement starts dragging a different object.
+        if (drag.clearSelection) this._clearSelection();
         if (this.freeTransform?.selectionDriven) this._endFreeTransform();
         // A pending pickup is still just a click. Materializing attachment
         // transforms or restoring a snapshot on release would flash an open
@@ -8659,7 +8667,7 @@ export class WorldInteractions {
         if (event.button !== 0) return;
         this._exitPointerLock();
 
-        const { entity: grabbed, members, active, duplicated, undoBefore } = this.dragState;
+        const { entity: grabbed, members, active, duplicated, undoBefore, clickSelection } = this.dragState;
         this._endDragMode();
 
         if (!active) {
@@ -8671,7 +8679,7 @@ export class WorldInteractions {
             }
             // Clicking a media object's body (control presses never reach
             // here — they're consumed at mousedown) toggles its control bar.
-            if (grabbed.type === 'core:file' && grabbed.isMediaFile?.()) {
+            if (!clickSelection && grabbed.type === 'core:file' && grabbed.isMediaFile?.()) {
                 grabbed.toggleMediaControls?.();
             }
             return;
