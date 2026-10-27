@@ -230,6 +230,153 @@ test('avatar download resumes verified partial bytes after both file managers re
     assert.deepEqual(hub.messages.filter(m => m.type === 'file-fetch-chunk-request').map(m => m.seq), [0, 1]);
 });
 
+async function placeAvatarAsWorldFile(pair, id = 'world-vrm') {
+    for (const node of pair.nodes) {
+        await node.grid.modules.get('core.entities').api.spawn('core:file', {
+            id, hash: pair.primary.hash, size: pair.primary.size, name: 'avatar.vrm',
+            mimeType: 'model/gltf-binary', owner: 'offline-original-uploader', state: 'remote'
+        });
+        node.grid.modules.get('core.spaces').manager.layerEntities.get(2).add(id);
+    }
+    return id;
+}
+
+function holdFirstCall(target, key) {
+    const original = target[key].bind(target);
+    let release, entered;
+    const ready = new Promise(resolve => { entered = resolve; });
+    const gate = new Promise(resolve => { release = resolve; });
+    let first = true;
+    target[key] = async (...args) => {
+        if (first) { first = false; entered(); await gate; }
+        return original(...args);
+    };
+    return { ready, release };
+}
+
+for (const phase of ['starting', 'queued', 'downloading', 'writing', 'verifying']) {
+    test(`world-file acquisition survives avatar deselection during ${phase}`, async t => {
+        const pair = avatarSharingPair(t);
+        const { viewer, owner, primary, hub, bytes } = pair;
+        const id = await placeAvatarAsWorldFile(pair);
+        const targets = {
+            starting: [viewer.manager, 'hasBlobFor'],
+            queued: [owner.manager, '_getBlobSize'],
+            downloading: [owner.manager, '_readBlobChunk'],
+            writing: [viewer.storage.api, 'savePartialChunk'],
+            verifying: [viewer.storage.api, 'finalizePartial']
+        };
+        const gate = holdFirstCall(...targets[phase]);
+        t.after(gate.release);
+        const avatarRequest = viewer.manager.requestAvatarTransfer(owner.key, primary);
+        await gate.ready;
+        const old = viewer.manager.transfersByHash.get(primary.hash);
+        assert.equal(old.state, phase === 'writing' ? 'downloading' : phase);
+        owner.presence.localPresence.avatarModel = { kind: 'disc' };
+        viewer.presence.remotePresences.get(owner.key).avatarModel = { kind: 'disc' };
+        const completed = waitFor(viewer.manager, 'transfer-complete');
+        const fileRequest = phase === 'downloading'
+            ? viewer.manager.maybeAutoDownload(id)
+            : viewer.manager.requestTransfer(id, 'offline-original-uploader');
+        gate.release();
+        await Promise.all([avatarRequest, fileRequest]);
+        await completed;
+        await hub.flush();
+        const transfer = viewer.manager.transfersByHash.get(primary.hash);
+        assert.equal(transfer.state, 'available');
+        assert.equal(transfer.avatar, null);
+        assert.equal(transfer.recordedProvider || transfer.provider, 'offline-original-uploader');
+        assert.equal(transfer.sourceSpace.ownerPublicKey, owner.key, 'normal host fallback is retained');
+        assert.deepEqual(viewer.storage.blobs.get(primary.hash), bytes);
+        assert.equal(viewer.grid.modules.get('core.entities').api.get(id).data.state, 'local');
+        assert.ok([...viewer.manager.files.keys()].every(key => key === id));
+        if (phase !== 'verifying') {
+            assert.ok(hub.messages.some(m => m.type === 'file-fetch-request' && m.payload.purpose !== 'avatar'));
+        }
+        assert.equal(viewer.manager._downloadReservations.size, 0);
+    });
+}
+
+test('a world download replacing an avatar download waits for the ordinary host to reconnect', async t => {
+    const pair = avatarSharingPair(t);
+    const { owner, viewer, hub, primary } = pair;
+    const id = await placeAvatarAsWorldFile(pair);
+    const gate = holdFirstCall(owner.manager, '_readBlobChunk');
+    t.after(gate.release);
+    await viewer.manager.requestAvatarTransfer(owner.key, primary);
+    await gate.ready;
+    const host = hub.nodesByKey.get(owner.key);
+    hub.nodesByKey.delete(owner.key); hub.nodesById.delete(owner.key);
+    const result = await viewer.manager.requestTransfer(id, 'offline-original-uploader', { automatic: true });
+    assert.equal(result.reason, 'provider-unreachable');
+    assert.deepEqual(viewer.manager._providerWaits.get(primary.hash).fileIds, [id]);
+    owner.presence.localPresence.avatarModel = { kind: 'disc' };
+    viewer.presence.remotePresences.get(owner.key).avatarModel = { kind: 'disc' };
+    gate.release(); await hub.flush();
+    const completed = waitFor(viewer.manager, 'transfer-complete');
+    hub.nodesByKey.set(owner.key, host); hub.nodesById.set(owner.key, host);
+    await hub.emit(viewer.key, 'peer-joined', { id: owner.key, publicKey: owner.key });
+    await completed; await hub.flush();
+    assert.deepEqual(viewer.storage.blobs.get(primary.hash), pair.bytes);
+});
+
+test('an avatar joining an ordinary file download creates no synthetic file records', async t => {
+    const pair = avatarSharingPair(t);
+    const { viewer, owner, primary, hub } = pair;
+    const id = await placeAvatarAsWorldFile(pair);
+    const gate = holdFirstCall(owner.manager, '_readBlobChunk');
+    t.after(gate.release);
+    const completed = waitFor(viewer.manager, 'transfer-complete');
+    await viewer.manager.requestTransfer(id, 'offline-original-uploader');
+    await gate.ready;
+    const result = await viewer.manager.requestAvatarTransfer(owner.key, primary);
+    assert.equal(result.shared, true);
+    gate.release(); await completed; await hub.flush();
+    assert.deepEqual([...viewer.manager.files.keys()], [id]);
+    assert.deepEqual(viewer.manager.transfersByHash.get(primary.hash).fileIds, [id]);
+});
+
+test('concurrent file and avatar consumers share one normal transfer after a pending avatar write settles', async t => {
+    const pair = avatarSharingPair(t);
+    const { viewer, owner, primary, hub } = pair;
+    const id = await placeAvatarAsWorldFile(pair);
+    const secondId = await placeAvatarAsWorldFile(pair, 'second-world-vrm');
+    const gate = holdFirstCall(viewer.storage.api, 'savePartialChunk');
+    t.after(gate.release);
+    await viewer.manager.requestAvatarTransfer(owner.key, primary);
+    await gate.ready;
+    const completed = waitFor(viewer.manager, 'transfer-complete');
+    const requests = [viewer.manager.requestTransfer(id), viewer.manager.requestTransfer(secondId),
+        viewer.manager.requestAvatarTransfer(owner.key, primary)];
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(hub.messages.filter(m => m.type === 'file-fetch-request').length, 1,
+        'no replacement writer starts while the retired avatar write is pending');
+    gate.release();
+    await Promise.all(requests); await completed; await hub.flush();
+    assert.deepEqual([...viewer.manager.files.keys()].sort(), [id, secondId].sort());
+    assert.equal(hub.messages.filter(m => m.type === 'file-fetch-request' && !m.payload.purpose).length, 1);
+    assert.equal(viewer.manager.transfers.size, 0);
+    assert.equal(viewer.manager.transferSessions.size, 0);
+    assert.equal(viewer.manager._downloadReservations.size, 0);
+});
+
+test('superseding an avatar download does not grant ordinary file upload authority', async t => {
+    const pair = avatarSharingPair(t);
+    const { viewer, owner, primary, hub } = pair;
+    const id = await placeAvatarAsWorldFile(pair);
+    owner.grid.modules.get('core.entities').api.remove(id);
+    const gate = holdFirstCall(owner.manager, '_readBlobChunk');
+    t.after(gate.release);
+    await viewer.manager.requestAvatarTransfer(owner.key, primary);
+    await gate.ready;
+    const failed = waitFor(viewer.manager, 'transfer-failed');
+    await viewer.manager.requestTransfer(id);
+    gate.release(); await failed; await hub.flush();
+    assert.equal(viewer.storage.blobs.size, 0);
+    assert.equal(viewer.manager._providerWaits.size, 0);
+    assert.equal(owner.manager.activeUploads.size, 0);
+});
+
 test('space file rows preserve a separate live Details target', () => {
     const normalized = normalizeSpaceFile({
         id: 'remote-directory/song.mp3',

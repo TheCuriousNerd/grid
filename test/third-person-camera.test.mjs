@@ -1359,6 +1359,30 @@ test('capturing and clearing a scaled orbit origin preserve framing and store th
     }
 });
 
+test('crouched VRM calibration preserves the camera, feet and capsule across origin capture and reset', () => {
+    for (const scale of [0.25, 1, 4]) for (const mode of ['first', 'third']) {
+        const { scene } = avatarHeightHarness({ walkMode: true });
+        scene._restoreAvatarCameraHeight({ avatarModel: { ...avatarA, scale } });
+        scene.api.setThirdPersonPositionOffset({ y: 1.3 });
+        scene.api.setCameraMode(mode);
+        scene.crouching = true;
+        scene.crouchAmount = 1;
+        if (mode === 'first') scene.camera.position.y = getFirstPersonCameraHeight(true, scene);
+        else scene._syncThirdPersonCamera();
+        const camera = scene.camera.position.clone();
+        const feet = scene.api.getPlayerPose().position;
+        const capsule = SceneModule._walkPhysicsCenter.call(scene, scene._getMovementPosition());
+        for (const action of ['captureAvatarOrbitOrigin', 'resetAvatarOrbitOrigin']) {
+            scene.api[action]();
+            assert.ok(camera.distanceTo(scene.camera.position) < 1e-8, `${mode} ${action} preserves framing`);
+            assert.ok(new THREE.Vector3().copy(scene.api.getPlayerPose().position).distanceTo(feet) < 1e-8,
+                `${mode} ${action} preserves feet`);
+            assert.ok(new THREE.Vector3().copy(SceneModule._walkPhysicsCenter.call(scene, scene._getMovementPosition())).distanceTo(capsule) < 1e-8);
+        }
+        assert.ok(Math.abs(getFirstPersonCameraHeight(true, scene) - 1.6 * scale * 0.78) < 1e-8);
+    }
+});
+
 test('VRM orbit height remains the first-person eye origin during wheel handoff, without moving the body or capsule', () => {
     const { scene } = avatarHeightHarness({ walkMode: true });
     const root = scene.api.getPlayerPose().position;

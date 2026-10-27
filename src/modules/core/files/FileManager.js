@@ -2395,7 +2395,7 @@ export class FileManager {
                     null,
                     transfer.controller?.signal
                 );
-                let saved = await save();
+                let saved = await (transfer.pendingWrite = save());
                 if (saved?.status === 409 &&
                     this._providerSessionIsActive(transfer, session) &&
                     transfer.state === 'downloading') {
@@ -2606,12 +2606,35 @@ export class FileManager {
     }
 
     _checkAvatarTransfer(transfer) {
+        if (transfer?.fileHandoff) return false;
         if (!transfer?.avatar) return true;
         const { publicKey, size } = transfer.avatar;
         if (this._avatarPeerIsHere(publicKey, transfer.sourceSpace)
             && this._avatarManifest(publicKey, transfer.hash)?.size === size) return true;
         this._failTransfer(transfer.requestId, 'avatar is no longer shared in this space', transfer, { quiet: true });
         return false;
+    }
+
+    _handoffAvatarTransferToFile(transfer) {
+        if (transfer.fileHandoff) return transfer.fileHandoff;
+        // Keep the hash reserved while retiring the avatar-only authorization.
+        // A normal file request must negotiate its own space/provider policy;
+        // the verified partial can be reused, but the avatar session cannot.
+        clearTimeout(transfer.timer);
+        transfer.timer = null;
+        transfer.state = 'superseded';
+        transfer.controller?.abort?.();
+        this.transfers.delete(transfer.requestId);
+        transfer.fileHandoff = Promise.resolve().then(async () => {
+            await this._cancelAllProviderSessions(transfer);
+            await Promise.allSettled([transfer.manifestTail, transfer.pendingWrite]);
+            await this._releaseDownloadReservation(transfer.hash);
+            this._compactTransferState(transfer);
+            if (this.transfersByHash.get(transfer.hash) === transfer) {
+                this.transfersByHash.delete(transfer.hash);
+            }
+        });
+        return transfer.fileHandoff;
     }
 
     async requestTransfer(fileId, providerPublicKey = null, options = {}) {
@@ -2652,9 +2675,16 @@ export class FileManager {
         }
 
         const existing = this.transfersByHash.get(hash);
+        if (existing?.fileHandoff || (!avatar && existing?.avatar
+            && ['starting', 'queued', 'downloading', 'verifying'].includes(existing.state))) {
+            await this._handoffAvatarTransferToFile(existing);
+            return this.requestTransfer(fileId, providerPublicKey, options);
+        }
         if (existing && ['starting', 'queued', 'downloading', 'verifying'].includes(existing.state)
             && this._checkAvatarTransfer(existing)) {
-            if (!existing.fileIds.includes(fileId)) existing.fileIds.push(fileId);
+            // Avatar consumers wake on the hash's completion event; synthetic
+            // avatar IDs must never become ordinary, re-seedable file records.
+            if (!avatar && !existing.fileIds.includes(fileId)) existing.fileIds.push(fileId);
             if (requiredCustody) {
                 await this._promoteTransferToRequiredCustody(existing, fileId, custodySpace);
             }
@@ -2776,7 +2806,7 @@ export class FileManager {
             keepHash: hash
         });
         if (!startIsActive()) {
-            if (policyResult.ok) await this._releaseDownloadReservation(hash);
+            if (policyResult.ok && !starting.fileHandoff) await this._releaseDownloadReservation(hash);
             return { ok: false, reason: 'cancelled' };
         }
         if (!policyResult.ok) {
@@ -3257,6 +3287,11 @@ export class FileManager {
             || (mode === 'small' && size > this.policy.autoDownloadMaxBytes))) return false;
         if (this.autoDownloadQueue.has(fileId)) return true;
         const existingTransfer = this._findTransferForFile(fileId);
+        if (existingTransfer?.fileHandoff || (existingTransfer?.avatar
+            && ['starting', 'queued', 'downloading', 'verifying'].includes(existingTransfer.state))) {
+            const result = await this.requestTransfer(fileId, data?.owner, { automatic: true, requiredCustody });
+            return result.ok;
+        }
         if (existingTransfer && ['starting', 'queued', 'downloading', 'verifying']
             .includes(existingTransfer.state)) {
             if (!Array.isArray(existingTransfer.fileIds)) {
@@ -3571,10 +3606,10 @@ export class FileManager {
         if (alreadyStored && !stored) {
             throw new Error('completed local file is no longer available');
         } else if (!alreadyStored && storage?.api?.finalizePartial) {
-            const result = await storage.api.finalizePartial(transfer.hash, {
+            const result = await (transfer.pendingWrite = storage.api.finalizePartial(transfer.hash, {
                 origin: transfer.storageOrigin || 'remote', spaceKey: transfer.spaceKey,
                 session: transfer.partialSession
-            }, transfer.controller?.signal);
+            }, transfer.controller?.signal));
             stored = result === true || result?.success === true || result?.ok === true;
             if (!stored) throw new Error(result?.error || 'hash verification failed');
         } else if (!alreadyStored) {
@@ -3590,10 +3625,11 @@ export class FileManager {
             const actual = Array.from(new Uint8Array(digest))
                 .map((byte) => byte.toString(16).padStart(2, '0')).join('');
             if (actual !== transfer.hash) throw new Error('hash mismatch');
+            if (this.transfers.get(requestId) !== transfer || transfer.state !== 'verifying') return;
             const blob = new Blob([buffer]);
-            stored = !!(await storage?.api?.saveBlob?.(transfer.hash, blob, {
+            stored = !!(await (transfer.pendingWrite = storage?.api?.saveBlob?.(transfer.hash, blob, {
                 origin: transfer.storageOrigin || 'remote', spaceKey: transfer.spaceKey
-            }));
+            })));
             if (!stored) throw new Error('failed to persist completed file');
             // Only fallback storage retains the assembled browser Blob.
             this.blobsByHash.set(transfer.hash, blob);
@@ -3619,6 +3655,7 @@ export class FileManager {
         transfer.inFlightSeqs?.clear?.();
         transfer.providerSessions?.clear?.();
         transfer.manifestTail = null;
+        transfer.pendingWrite = null;
         transfer.fillProviderPromise = null;
         this.persistedPartialsByHash.delete(transfer.hash);
         this._providerWaits.delete(transfer.hash);
@@ -3673,7 +3710,7 @@ export class FileManager {
 
     _failTransfer(requestId, reason, transferOverride = null, options = {}) {
         const transfer = transferOverride || this.transfers.get(requestId);
-        if (!transfer || transfer.recoveredByLocalSearch === true) return;
+        if (!transfer || transfer.fileHandoff || transfer.recoveredByLocalSearch === true) return;
         clearTimeout(transfer.timer);
         transfer.timer = null;
         transfer.controller?.abort?.();
@@ -4263,7 +4300,7 @@ export class FileManager {
                 });
             if (this.transfers.get(transfer.requestId) !== transfer ||
                 transfer.state !== 'queued') {
-                if (policyResult.ok) await this._releaseDownloadReservation(transfer.hash);
+                if (policyResult.ok && !transfer.fileHandoff) await this._releaseDownloadReservation(transfer.hash);
                 return;
             }
             if (!policyResult.ok) {
@@ -5301,6 +5338,7 @@ export class FileManager {
         transfer.inFlightSeqs?.clear?.();
         transfer.providerSessions?.clear?.();
         transfer.manifestTail = null;
+        transfer.pendingWrite = null;
         transfer.fillProviderPromise = null;
     }
 
