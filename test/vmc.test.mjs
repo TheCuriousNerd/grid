@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import dgram from 'node:dgram';
 import { EventEmitter, once } from 'node:events';
-import { decodeOSCPacket, vmcMessage, normalizeVMCFrame, VMC_BONES } from '../shared/vmc.js';
+import { decodeOSCPacket, vmcMessage, normalizeVMCFrame, VMC_BONES, VMC_MAX_EXPRESSIONS } from '../shared/vmc.js';
 import { VMCReceiver, registerVMCIpc, VMC_PACKET_RATE, VMC_BYTE_RATE, VMC_MESSAGE_RATE } from '../electron/vmc.js';
 
 const str = value => { const b = Buffer.from(value); const out = Buffer.alloc(Math.ceil((b.length + 1) / 4) * 4); b.copy(out); return out; };
@@ -43,13 +43,50 @@ test('VMC exact-address/type/arity/finite/quaternion validation and Unity handed
     assert.equal(parse(bone('RightThumbIntermediate')).bone, 'rightThumbProximal');
     for (const packet of [bone('UnknownBone'), bone('Hips', [0, 0, 0, 0, 0, 0, 0]),
         bone('Hips', [1e6, 0, 0, 0, 0, 0, 1]), message('/VMC/Ext/Bone/Pos', 'siiiiiii', ['Hips', 0, 0, 0, 0, 0, 0, 1]),
-        message('/VMC/Ext/Blend/Val', 'sf', ['Joy', 1.1]), message('/VMC/Ext/Blend/Val', 'sf', ['privateCustom', 0.2]),
+        message('/VMC/Ext/Blend/Val', 'sf', ['Joy', 1.1]), message('/VMC/Ext/Blend/Val', 'sf', ['__proto__', 0.2]),
         message('/VMC/Ext/Blend/Apply', 'i', [1]), message('/VMC/Ext/Bone/*', 's', ['Hips']),
         message('/VMC/Ext/Config', 's', ['/secret']), message('/VMC/Ext/Bone/Pos', 's', ['Hips'])]) assert.equal(parse(packet), null);
     assert.equal(normalizeVMCFrame({ bones: [['hips', [0, 0, 0, 1e100]]], expressions: [] }), null);
     assert.equal(normalizeVMCFrame({ bones: [], expressions: [['happy', NaN]] }), null);
     assert.deepEqual(normalizeVMCFrame({ bones: [['leftThumbMetacarpal', [0, 0, 0, 1]]], expressions: [['happy', 0.5]] }),
         { bones: [['leftThumbMetacarpal', [0, 0, 0, 1]]], expressions: [['happy', 0.5]] });
+});
+
+test('custom facial channels survive OSC and IPC validation with bounded names and frame sizes', () => {
+    for (const name of ['JawOpen', 'EyeBlinkLeft', 'mouthSmileLeft', 'Surprised', 'surprised', 'toString']) {
+        const parsed = vmcMessage(decodeOSCPacket(message('/VMC/Ext/Blend/Val', 'sf', [name, 0.8]))[0]);
+        assert.equal(parsed.expression, name === 'Surprised' ? 'surprised' : name);
+        assert.ok(normalizeVMCFrame({ bones: [], expressions: [[parsed.expression, parsed.value]] }));
+    }
+    const expressions = Array.from({ length: 69 }, (_, i) => [`FacialChannel${i}`, 0.5]);
+    assert.deepEqual(normalizeVMCFrame({ bones: [], expressions }), { bones: [], expressions });
+    assert.equal(normalizeVMCFrame({ bones: [], expressions: Array.from({ length: VMC_MAX_EXPRESSIONS + 1 }, () => ['JawOpen', 0.5]) }), null);
+    for (const name of ['', '__proto__', 'constructor', 'prototype', 'x'.repeat(129), 'Jaw\nOpen']) {
+        assert.equal(vmcMessage(decodeOSCPacket(message('/VMC/Ext/Blend/Val', 'sf', [name, 0.8]))[0]), null);
+        assert.equal(normalizeVMCFrame({ bones: [], expressions: [[name, 0.8]] }), null);
+    }
+});
+
+test('receiver forwards custom facial channels only on Apply and bounds pending and active expression maps', async () => {
+    const socket = new EventEmitter();
+    socket.bind = () => queueMicrotask(() => socket.emit('listening')); socket.close = () => {};
+    const frames = [], receiver = new VMCReceiver({ createSocket: () => socket, onFrame: frame => frames.push(frame) });
+    await receiver.start();
+    const send = packet => socket.emit('message', packet, { address: '127.0.0.1' });
+    try {
+        send(message('/VMC/Ext/Blend/Val', 'sf', ['JawOpen', 0.8])); receiver.flush();
+        assert.equal(frames.length, 0);
+        send(message('/VMC/Ext/Blend/Apply')); receiver.flush();
+        assert.equal(frames[0].expressions[0][0], 'JawOpen');
+        assert.ok(frames[0].expressions[0][1] > 0.79);
+        for (let i = 0; i < VMC_MAX_EXPRESSIONS * 2; i++) send(message('/VMC/Ext/Blend/Val', 'sf', [`Channel${i}`, 0.5]));
+        assert.equal(receiver.pending.size, VMC_MAX_EXPRESSIONS);
+        send(message('/VMC/Ext/Blend/Apply')); receiver.flush();
+        assert.equal(receiver.expressions.size, VMC_MAX_EXPRESSIONS);
+        assert.ok(normalizeVMCFrame(frames.at(-1)));
+        send(message('/VMC/Ext/Blend/Val', 'sf', ['JawOpen', 0])); send(message('/VMC/Ext/Blend/Apply')); receiver.flush();
+        assert.equal(frames.at(-1).expressions.find(([name]) => name === 'JawOpen')[1], 0);
+    } finally { receiver.stop(); }
 });
 
 test('receiver binds only loopback, batches frames, honors Blend/Apply, expires joints and limits packet rate', async () => {

@@ -928,11 +928,18 @@ export class InputController {
         const targetsEditableUI = keyboardEventTargetsEditableUI(event);
         const isHeldWorldAction = !!action && action in this.keys;
         const isNativeActivationKey = ['Space', 'Enter', 'NumpadEnter'].includes(event?.code);
+        // Electron's macOS DevTools accelerator reaches the renderer before
+        // opening DevTools. Matching just KeyI also toggled Inventory behind
+        // it. Keep this native chord separate from Grid's Ctrl/Cmd+Shift+I
+        // browser-panel forwarding shortcut, which still belongs to Inventory.
+        const modifiedWorldKey = action === 'down' && (event?.ctrlKey || event?.metaKey || event?.altKey)
+            && !/^(Control|Meta|Alt)(Left|Right)$/.test(event?.code || '');
+        const opensNativeDevTools = event?.code === 'KeyI' && event.metaKey && event.altKey;
         // Editable controls keep every shortcut. Buttons, links, and ARIA
         // widgets only keep held world movement and their native activation
         // keys; window shortcuts such as Escape continue to work after a
         // button was clicked.
-        if (event?.defaultPrevented || event?.isComposing
+        if (event?.defaultPrevented || event?.isComposing || opensNativeDevTools || modifiedWorldKey
             || targetsEditableUI
             || (targetsInteractiveUI && (isHeldWorldAction || isNativeActivationKey))) {
             for (const callback of this.suppressedKeyDownListeners) {

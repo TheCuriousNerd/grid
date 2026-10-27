@@ -4,6 +4,8 @@ import { vrmNormalizedRotation } from './VRMPose.js';
 export const VRM_AVATAR_CLIPS = Object.freeze({
     idle: 'Grid Avatar / Idle',
     walk: 'Grid Avatar / Walk',
+    crouch: 'Grid Avatar / Crouch',
+    crouchWalk: 'Grid Avatar / Crouch Walk',
     run: 'Grid Avatar / Run',
     jump: 'Grid Avatar / Jump',
     takeoff: 'Grid Avatar / Takeoff',
@@ -17,7 +19,24 @@ export const VRM_AVATAR_CLIPS = Object.freeze({
 const BONES = ['hips', 'spine', 'chest', 'neck', 'head',
     'leftShoulder', 'rightShoulder', 'leftUpperArm', 'rightUpperArm',
     'leftLowerArm', 'rightLowerArm', 'leftHand', 'rightHand',
-    'leftUpperLeg', 'rightUpperLeg', 'leftLowerLeg', 'rightLowerLeg', 'leftFoot', 'rightFoot'];
+    'leftUpperLeg', 'rightUpperLeg', 'leftLowerLeg', 'rightLowerLeg', 'leftFoot', 'rightFoot', 'leftToes', 'rightToes'];
+
+function locomotionLeg(phase, running) {
+    const p = ((phase % 1) + 1) % 1;
+    const stance = running ? 0.42 : 0.62;
+    const amplitude = running ? 0.72 : 0.42;
+    const grounded = p < stance;
+    const u = grounded ? p / stance : (p - stance) / (1 - stance);
+    const ease = u * u * (3 - 2 * u);
+    const hip = grounded ? THREE.MathUtils.lerp(-amplitude, amplitude, ease)
+        : THREE.MathUtils.lerp(amplitude, -amplitude, ease);
+    const knee = grounded ? 0.07 + (running ? 0.22 : 0.12) * Math.pow(Math.sin(Math.PI * u), 2)
+        : 0.07 + (running ? 1.6 : 1.05) * Math.pow(Math.sin(Math.PI * u), 1.3);
+    // Keep the foot close to level through support, then roll off the toes.
+    const roll = grounded ? THREE.MathUtils.lerp(-0.12, 0.24, ease)
+        : THREE.MathUtils.lerp(0.24, -0.12, ease) - 0.12 * Math.sin(Math.PI * u);
+    return { hip, knee, foot: -hip - knee + roll, toes: grounded ? -0.3 * Math.pow(u, 4) : -0.3 * Math.pow(1 - u, 3) };
+}
 
 // Solve against each avatar's normalized arm lengths instead of assuming
 // VRoid proportions. The elbow pole keeps the gesture in front of the torso.
@@ -77,11 +96,16 @@ export function createVRMAvatarAnimations(vrm) {
     const rotation = (x, y, z) => vrmNormalizedRotation(vrm, x, y, z);
     const nodes = BONES.map(name => [name, humanoid.getRawBoneNode(name)]).filter(([, node]) => node);
     const clips = [];
+    vrm.scene.updateWorldMatrix(true, true);
+    const modelPoint = node => vrm.scene.worldToLocal(node.getWorldPosition(new THREE.Vector3()));
+    const feet = ['leftFoot', 'rightFoot'].map(name => humanoid.getRawBoneNode(name)).filter(Boolean);
+    const restAnkleY = feet.length ? feet.reduce((sum, foot) => sum + modelPoint(foot).y, 0) / feet.length : 0;
     try {
         humanoid.autoUpdateHumanBones = true;
-        for (const [mode, duration] of [['idle', 8], ['thinking', 6], ['wave', 3], ['walk', 1], ['run', 0.65], ['jump', 1], ['takeoff', 0.18], ['fall', 1.2], ['land', 0.22], ['fly', 4]]) {
+        for (const [mode, duration] of [['idle', 8], ['thinking', 6], ['wave', 3], ['walk', 1], ['crouch', 4], ['crouchWalk', 1.2], ['run', 0.65], ['jump', 1], ['takeoff', 0.18], ['fall', 1.2], ['land', 0.22], ['fly', 4]]) {
             const times = [];
             const values = new Map(nodes.map(([name]) => [name, []]));
+            const hipPositions = [];
             const steps = Math.max(8, Math.ceil(duration * 24));
             for (let i = 0; i <= steps; i++) {
                 const t = i / steps;
@@ -93,7 +117,7 @@ export function createVRMAvatarAnimations(vrm) {
                 // than an A-pose, elbows stay soft, and one knee is unlocked.
                 // Keep the leg pose steady so breathing does not slide feet.
                 humanoid.setNormalizedPose({
-                    hips: { rotation: rotation(0, 0.025, 0.018) },
+                    hips: { position: [0, 0, 0], rotation: rotation(0, 0.025, 0.018) },
                     spine: { rotation: rotation(0.018 + 0.012 * breath, -0.015, -0.018 + 0.009 * sway) },
                     chest: { rotation: rotation(-0.018 - 0.014 * breath, 0.008 * sway, -0.006 * sway) },
                     neck: { rotation: rotation(thinking ? 0.045 + 0.015 * breath : 0, thinking ? -0.025 : 0, thinking ? -0.055 : 0) },
@@ -131,6 +155,28 @@ export function createVRMAvatarAnimations(vrm) {
                         rightUpperArm: { rotation: rotation(jumping ? -0.4 : stride * amplitude * 0.6, 0, 1.34) }
                     });
                 }
+                if (mode === 'walk' || mode === 'run') {
+                    const running = mode === 'run';
+                    const left = locomotionLeg(t, running), right = locomotionLeg(t + 0.5, running);
+                    const phase = t * Math.PI * 2;
+                    const twist = 0.04 * Math.sin(phase);
+                    humanoid.setNormalizedPose({
+                        hips: { position: [0.01 * Math.sin(phase), 0.012 * (1 - Math.cos(phase * 2)), 0], rotation: rotation(running ? 0.08 : 0.015, twist, 0.018 * Math.sin(phase)) },
+                        spine: { rotation: rotation(running ? 0.06 : 0.01, -twist * 0.65, -0.012 * Math.sin(phase)) },
+                        leftUpperLeg: { rotation: rotation(left.hip, 0, -0.015) },
+                        rightUpperLeg: { rotation: rotation(right.hip, 0, 0.015) },
+                        leftLowerLeg: { rotation: rotation(left.knee, 0, 0) },
+                        rightLowerLeg: { rotation: rotation(right.knee, 0, 0) },
+                        leftFoot: { rotation: rotation(left.foot, 0, 0) },
+                        rightFoot: { rotation: rotation(right.foot, 0, 0) },
+                        leftToes: { rotation: rotation(left.toes, 0, 0) },
+                        rightToes: { rotation: rotation(right.toes, 0, 0) },
+                        leftUpperArm: { rotation: rotation(-left.hip * 0.65, -0.06, -1.34) },
+                        rightUpperArm: { rotation: rotation(-right.hip * 0.65, 0.06, 1.34) },
+                        leftLowerArm: { rotation: rotation(0, running ? -0.85 : -0.22, -0.1) },
+                        rightLowerArm: { rotation: rotation(0, running ? 0.85 : 0.22, 0.1) }
+                    });
+                }
                 if (['takeoff', 'fall', 'land', 'fly'].includes(mode)) {
                     const impact = mode === 'land' ? Math.sin(Math.PI * t) : mode === 'takeoff' ? 1 - t : 0;
                     const floating = mode === 'fly';
@@ -145,14 +191,44 @@ export function createVRMAvatarAnimations(vrm) {
                         rightUpperArm: { rotation: rotation(-0.15, 0, floating ? 1.05 : 1.15) }
                     });
                 }
+                if (mode === 'crouch' || mode === 'crouchWalk') {
+                    const stride = mode === 'crouchWalk' ? 0.16 * Math.sin(t * Math.PI * 2) : 0;
+                    humanoid.setNormalizedPose({
+                        hips: { rotation: rotation(0, 0, 0) },
+                        spine: { rotation: rotation(0.18, 0, 0) },
+                        chest: { rotation: rotation(-0.08, 0, 0) },
+                        leftUpperLeg: { rotation: rotation(-0.85 + stride, 0, -0.035) },
+                        rightUpperLeg: { rotation: rotation(-0.85 - stride, 0, 0.035) },
+                        leftLowerLeg: { rotation: rotation(1.7 - stride, 0, 0) },
+                        rightLowerLeg: { rotation: rotation(1.7 + stride, 0, 0) },
+                        leftFoot: { rotation: rotation(-0.85, 0, 0) },
+                        rightFoot: { rotation: rotation(-0.85, 0, 0) }
+                    });
+                }
                 if (thinking) poseThinkingArm(vrm, t * Math.PI * 2);
                 humanoid.update();
+                if ((mode === 'crouch' || mode === 'crouchWalk') && feet.length) {
+                    // Lower the pelvis by the bend's actual shortening, keeping
+                    // the ankles on the ground for both VRM0 and VRM1 proportions.
+                    vrm.scene.updateWorldMatrix(true, true);
+                    const ankleY = feet.reduce((sum, foot) => sum + modelPoint(foot).y, 0) / feet.length;
+                    const hips = humanoid.getRawBoneNode('hips');
+                    if (hips?.parent) {
+                        const target = modelPoint(hips); target.y -= ankleY - restAnkleY;
+                        hips.position.copy(hips.parent.worldToLocal(vrm.scene.localToWorld(target)));
+                        hips.updateMatrix();
+                    }
+                }
                 times.push(t * duration);
                 for (const [name, node] of nodes) values.get(name).push(...node.quaternion.toArray());
+                const hips = humanoid.getRawBoneNode('hips');
+                if (hips) hipPositions.push(...hips.position.toArray());
             }
             const tracks = nodes.map(([name, node]) => new THREE.QuaternionKeyframeTrack(
                 `${node.uuid}.quaternion`, times, values.get(name)
             ));
+            const hips = humanoid.getRawBoneNode('hips');
+            if (hips) tracks.push(new THREE.VectorKeyframeTrack(`${hips.uuid}.position`, times, hipPositions));
             const blink = vrm.expressionManager?.getExpressionTrackName('blink');
             // Short locomotion loops must close the second blink before
             // their final key, keeping expression times ordered and in range.

@@ -92,6 +92,39 @@ class FailingProviderEntity extends Entity {
     }
 }
 
+test('an activation sweep stops constructing through a provider retired during an awaited replacement', async () => {
+    const { runtime, states } = createHarness();
+    const owner = 'ext.reload-provider', type = `${owner}:item`;
+    await runtime.api.spawn(type, { id: 'first' }, { allowUnavailableType: true, requiredId: 'first' });
+    await runtime.api.spawn(type, { id: 'second' }, { allowUnavailableType: true, requiredId: 'second' });
+    let started, finish;
+    const entered = new Promise(resolve => { started = resolve; });
+    const pending = new Promise(resolve => { finish = resolve; });
+    const constructed = [];
+    class SlowProvider extends ProviderEntityA {
+        async onCreate() {
+            constructed.push(this.id);
+            started();
+            await pending;
+            await super.onCreate();
+        }
+    }
+    states.set(owner, 'active');
+    runtime.api.registerType(type, SlowProvider, { owner });
+    await entered;
+    states.set(owner, 'unloading');
+    runtime.api.purgeTypesByOwner(owner);
+    finish();
+    await runtime.api.whenTypeReconciliationSettled();
+    assert.deepEqual(constructed, ['first'], 'the second object must not call retired provider services');
+    states.set(owner, 'active');
+    runtime.api.registerType(type, ProviderEntityB, { owner });
+    await runtime.api.whenTypeReconciliationSettled();
+    assert.equal(runtime.api.get('first').providerVersion, 'B');
+    assert.equal(runtime.api.get('second').providerVersion, 'B');
+    for (const id of [...runtime.entities.keys()]) runtime.api.remove(id);
+});
+
 test('fallback presentation accepts only its bounded inert schema', () => {
     const presentation = normalizeFallbackPresentation({
         version: 1,

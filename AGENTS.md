@@ -1431,10 +1431,15 @@ Each viewer applies separate configurable source/accessor/texture/rig budgets:
 the default source ceilings are 512 MiB for its own avatar and 32 MiB for remote
 avatars, with validation before download where metadata permits. The profile
 stores bounded content metadata and camera-orbit origin by content hash; the
-bytes remain an Inventory/file blob and can reach peers only through the
-ordinary authorized file-transfer path. Never place avatar bytes or transfer
-authority in presence. Presence separates infrequent appearance from motion
-ticks.
+bytes remain an Inventory/file blob. Equipping a VRM automatically shares only
+that file and its selected fallback with strictly colocated peers. Signed
+`purpose: 'avatar'` file requests go only to the avatar's owner, who checks the
+current selection, space binding, visit permission (when hosting), and blocks
+before serving each chunk and after storage awaits. Ordinary file authorization
+and re-seeding remain separate; cached avatars confer no new sharing authority.
+Viewer avatar/download budgets still apply. Never place avatar bytes or
+reusable transfer capabilities in presence. Presence separates infrequent
+appearance from motion ticks.
 
 A primary VRM may name one lighter fallback VRM, with the identity disc as the
 final fallback. Missing primary bytes keep the fallback mounted and trigger
@@ -2193,7 +2198,9 @@ Bindings are user-rebindable; register actions through `core.input` rather than 
   and Q/E strafe. **Directional movement** swaps A/D to strafe and Q/E to rotate;
   travel faces the avatar along movement, including S. Saved custom keybindings
   take priority over either default layout. Space or Page Up moves up/jumps, Z
-  or Page Down moves down, and Left Shift sprints.
+  or Page Down crouches while grounded and descends in flight, and Left Shift sprints.
+  Crouch defaults to hold; Settings → General → Toggle crouch enables press-to-toggle.
+  Crouching reduces movement speed and capsule height; low ceilings block standing.
 - Left/Right arrows rotate and Up/Down arrows tilt in both movement modes;
   right-drag looks. When avatar turning is enabled for the selected avatar type,
   the whole right-drag gesture owns facing and movement uses its new heading in

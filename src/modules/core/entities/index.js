@@ -577,6 +577,11 @@ export default {
                     || !this._isRegistrationAvailable(liveRegistration)) return false;
                 let changed = false;
                 for (const entity of [...this.entities.values()]) {
+                    // Each replacement awaits onCreate. The provider may have
+                    // reloaded meanwhile; do not construct the next entity
+                    // through a retired registration or its unloaded services.
+                    if (this.types.get(typeId)?.token !== registrationToken
+                        || !this._isRegistrationAvailable(liveRegistration)) return changed;
                     if (entity.type !== typeId) continue;
                     if (!entity.isUnavailableType
                         && entity._entityTypeRegistrationToken === (

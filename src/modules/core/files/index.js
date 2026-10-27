@@ -158,20 +158,7 @@ export default {
     async onLoad(grid, ctx) {
         this.grid = grid;
         console.log('core.files loading...');
-
-        // This module owns the file entity types; registering them here
-        // (not in the Engine) means a hot reload refreshes the classes.
         const entities = grid.modules.get('core.entities');
-        entities?.api?.registerType?.('core:file', FileEntity, {
-            owner: grid.moduleId,
-            replace: true,
-            flatlandPresentation: 'camera-facing'
-        });
-        entities?.api?.registerType?.('core:directory', DirectoryEntity, {
-            owner: grid.moduleId,
-            replace: true,
-            flatlandPresentation: 'upright'
-        });
 
         const userSettings = await grid.modules.get('core.storage')?.api?.getUserSettings?.() || {};
         this.spawnImagesAndPdfsFlat = userSettings.spawnImagesAndPdfsFlat === true;
@@ -277,6 +264,7 @@ export default {
         // available. Keep this manager-owned so live FileEntity instances can
         // survive a core.files reload and adopt the replacement behavior/API.
         this._autoplayTransferComplete = (snapshot = {}) => {
+            this.grid.modules.emit('files:transfer-complete', { hash: snapshot.hash });
             const fileIds = new Set(snapshot.fileIds || []);
             if (snapshot.fileId) fileIds.add(snapshot.fileId);
             for (const fileId of fileIds) {
@@ -393,6 +381,7 @@ export default {
         this.api.removeFile = this.api.removeFile.bind(this);
         this.api.renameFile = this.api.renameFile.bind(this);
         this.api.requestTransfer = this.api.requestTransfer.bind(this);
+        this.api.requestAvatarTransfer = this.api.requestAvatarTransfer.bind(this);
         this.api.pauseTransfer = this.api.pauseTransfer.bind(this);
         this.api.resumeTransfer = this.api.resumeTransfer.bind(this);
         this.api.cancelTransfer = this.api.cancelTransfer.bind(this);
@@ -430,6 +419,20 @@ export default {
             this.api.getMediaPlaybackRuntime.bind(this);
         this.api.on = this.api.on.bind(this);
         this.api.off = this.api.off.bind(this);
+
+        // Register only after the manager, carried blobs and bound API are
+        // ready. Type replacement immediately constructs existing file entities,
+        // whose previews can ask for bytes before onLoad returns.
+        entities?.api?.registerType?.('core:file', FileEntity, {
+            owner: grid.moduleId,
+            replace: true,
+            flatlandPresentation: 'camera-facing'
+        });
+        entities?.api?.registerType?.('core:directory', DirectoryEntity, {
+            owner: grid.moduleId,
+            replace: true,
+            flatlandPresentation: 'upright'
+        });
     },
 
     onSpaceEnter() {
@@ -480,7 +483,7 @@ export default {
                     ...[...this.manager.transfersByHash.values()]
                         .filter((transfer) => transfer.state === 'starting')
                 ]
-                    .filter((transfer) => ['starting', 'queued', 'downloading', 'verifying']
+                    .filter((transfer) => !transfer.avatar && ['starting', 'queued', 'downloading', 'verifying']
                         .includes(transfer.state))
                     .map((transfer) => ({
                         fileId: transfer.fileId,
@@ -637,7 +640,9 @@ export default {
 
         // Remove file from tracking
         removeFile(fileId) {
-            this.manager.removeFile(fileId);
+            // Entity-type retirement can finish after onUnload released the
+            // manager, before the replacement finishes loading preferences.
+            this.manager?.removeFile(fileId);
         },
 
         // Rename a tracked file
@@ -646,6 +651,10 @@ export default {
         },
 
         // Request file transfer from peer
+        async requestAvatarTransfer(publicKey, selection) {
+            return this.manager.requestAvatarTransfer(publicKey, selection);
+        },
+
         async requestTransfer(fileId, fromPeerId, options = {}) {
             return await this.manager.requestTransfer(fileId, fromPeerId, options);
         },

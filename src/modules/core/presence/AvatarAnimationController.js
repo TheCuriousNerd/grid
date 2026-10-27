@@ -1,7 +1,7 @@
 import * as THREE from 'three';
 
 // Grid's default travel speeds at the reference 1.7 m avatar height.
-export const AVATAR_STRIDE_SPEED = Object.freeze({ walk: 6, run: 15 });
+export const AVATAR_STRIDE_SPEED = Object.freeze({ walk: 6, run: 15, crouchWalk: 2.4 });
 const airborne = mode => mode === 'jump';
 
 /** Viewer-local transitions; the compact presence state remains compatible. */
@@ -10,7 +10,7 @@ export class AvatarAnimationController {
         this.mixer = mixer; this.actions = actions; this.height = height;
         this.active = null; this.mode = null; this.previous = null; this.elapsed = 0;
     }
-    update(delta, motion = 'idle', velocity = null) {
+    update(delta, motion = 'idle', velocity = null, frequency = null) {
         const dt = Number.isFinite(delta) ? THREE.MathUtils.clamp(delta, 0, 0.1) : 0;
         const vertical = Number.isFinite(velocity?.y) ? velocity.y : 0;
         const speed = Number.isFinite(velocity?.x) && Number.isFinite(velocity?.z)
@@ -28,7 +28,7 @@ export class AvatarAnimationController {
         const next = this.actions.get(mode);
         if (next !== this.active) {
             const old = this.active;
-            const phase = old && ['walk', 'run'].includes(this.mode) && ['walk', 'run'].includes(mode)
+            const phase = old && ['walk', 'run', 'crouchWalk'].includes(this.mode) && ['walk', 'run', 'crouchWalk'].includes(mode)
                 ? old.time / old.getClip().duration : 0;
             next?.reset().setEffectiveWeight(1).setEffectiveTimeScale(1);
             const transient = ['takeoff', 'land'].includes(mode);
@@ -39,7 +39,7 @@ export class AvatarAnimationController {
             this.active = next; this.mode = mode; this.elapsed = 0;
         }
         if (next && AVATAR_STRIDE_SPEED[mode]) {
-            const rate = speed === null ? 1 : THREE.MathUtils.clamp(
+            const rate = Number.isFinite(frequency) && frequency > 0 ? frequency * next.getClip().duration : speed === null ? 1 : THREE.MathUtils.clamp(
                 speed / (AVATAR_STRIDE_SPEED[mode] * this.height / 1.7), 0.15, 2.5);
             next.setEffectiveTimeScale(THREE.MathUtils.lerp(next.getEffectiveTimeScale(), rate, 1 - Math.exp(-12 * dt)));
         }

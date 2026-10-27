@@ -2052,6 +2052,7 @@ export class FileEntity extends Entity {
         this._setModelPreviewStatus();
         try {
             const authoritativeSize = await files.api.getAuthoritativeFileSize?.(this.id, this.data);
+            if (this._destroyed || generation !== (this._modelPreviewGeneration || 0)) return;
             if (Number(authoritativeSize ?? this.data.size) > modelPreviewLimit(files)) {
                 if (isGaussianSplatType(this.data.mimeType, this.data.name)) {
                     this._setModelPreviewStatus('too large for an in-world preview');
@@ -2063,7 +2064,8 @@ export class FileEntity extends Entity {
             const blob = files.api.ensureBlob
                 ? await files.api.ensureBlob(this.id, { hash: this.data.hash, mimeType: this.data.mimeType })
                 : files.api.getFileBlob(this.id);
-            if (!blob || !this.modelGroup) return;
+            if (!blob || !this.modelGroup || this._destroyed
+                || generation !== (this._modelPreviewGeneration || 0)) return;
 
             const vertexLimit = previewLimits(files).modelMaxVertices;
             const model = await this._parseModelBlob(blob, vertexLimit);
