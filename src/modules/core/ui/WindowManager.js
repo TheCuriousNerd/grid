@@ -28,9 +28,8 @@ const WINDOW_EDGE_RESIZE_HANDLE_SIZE = 7;
 // reroutes the subsequent motion into the guest process.
 const ELECTRON_GUEST_RESIZE_CLEARANCE = 9;
 const WINDOW_BODY_VERTICAL_PADDING = ELECTRON_GUEST_RESIZE_CLEARANCE + 1;
-// How far a corner reaches along each edge it meets. This is the inset the edge
-// strips already leave at both ends of the window's bottom — one end for
-// Chromium's native resizer, the other for our own grip.
+// How far a corner reaches along each edge it meets. Edge strips leave this
+// inset for our corner grips and Chromium's native bottom-right resizer.
 const WINDOW_CORNER_RESIZE_HANDLE_REACH =
     WINDOW_EDGE_RESIZE_HANDLE_SIZE + ELECTRON_GUEST_RESIZE_CLEARANCE;
 const PLACED_WINDOW_HEADER_GAP = 8;
@@ -1791,6 +1790,10 @@ export class WindowManager {
         const gap = win.guestResizeClearance ? ELECTRON_GUEST_RESIZE_CLEARANCE : 0;
         const strip = WINDOW_EDGE_RESIZE_HANDLE_SIZE;
         const corner = WINDOW_CORNER_RESIZE_HANDLE_REACH;
+        if (y >= -gap - corner && y <= -gap) {
+            if (x >= -gap - corner && x <= -gap) return 'top-left';
+            if (x >= width + gap && x <= width + gap + corner) return 'top-right';
+        }
         if (y >= height + gap && y <= height + gap + corner) {
             if (x >= -gap - corner && x <= -gap) return 'bottom-left';
             if (x >= width + gap && x <= width + gap + corner) return 'bottom-right';
@@ -2388,12 +2391,12 @@ export class WindowManager {
             frame.style.minHeight = `${minHeight}px`;
             el.style.minWidth = `${minWidth}px`;
             el.style.minHeight = `${minHeight}px`;
-            // The corner grip is appended last so that it, not an edge strip,
+            // Corner grips are appended last so that a corner, not an edge strip,
             // owns any pixel the two ever end up sharing.
-            const edges = ['left', 'right', 'bottom', 'bottom-left'];
+            const edges = ['left', 'right', 'bottom', 'top-left', 'top-right', 'bottom-left'];
             if (exteriorResize) edges.push('bottom-right');
             for (const edge of edges) {
-                const corner = edge.startsWith('bottom-');
+                const corner = edge.includes('-');
                 const handle = document.createElement('div');
                 handle.className = 'grid-window-resize-handle';
                 handle.dataset.edge = edge;
@@ -2766,6 +2769,9 @@ export class WindowManager {
         const startLeft = Number.isFinite(Number(rect.left))
             ? Number(rect.left)
             : Number.parseFloat(win.el.style.left) || 0;
+        const startTop = Number.isFinite(Number(rect.top))
+            ? Number(rect.top)
+            : Number.parseFloat(win.el.style.top) || 0;
         const startScreen = {
             x: Number(event.clientX) || 0,
             y: Number(event.clientY) || 0
@@ -2776,11 +2782,12 @@ export class WindowManager {
         // A corner grip drives both axes; the edges each drive one. Which side
         // stays pinned is what separates a left drag from a right one.
         const horizontal = edge !== 'bottom';
-        const vertical = edge === 'bottom' || edge.startsWith('bottom-');
-        const pinsRightEdge = edge === 'left' || edge === 'bottom-left';
-        const cursor = edge === 'bottom-left'
+        const vertical = edge === 'bottom' || edge.includes('-');
+        const pinsRightEdge = edge === 'left' || edge.endsWith('-left');
+        const pinsBottomEdge = edge.startsWith('top-');
+        const cursor = edge === 'bottom-left' || edge === 'top-right'
             ? 'nesw-resize'
-            : edge === 'bottom-right' ? 'nwse-resize'
+            : edge === 'bottom-right' || edge === 'top-left' ? 'nwse-resize'
                 : edge === 'bottom' ? 'ns-resize' : 'ew-resize';
 
         // A browser guest can steal all motion after the initial edge press.
@@ -2836,11 +2843,14 @@ export class WindowManager {
             }
             if (vertical) {
                 const height = THREE.MathUtils.clamp(
-                    startHeight + deltaY,
+                    pinsBottomEdge ? startHeight - deltaY : startHeight + deltaY,
                     win.minHeight,
                     maxHeight
                 );
                 win.el.style.height = `${Math.round(height)}px`;
+                if (!win.entityId && pinsBottomEdge) {
+                    win.el.style.top = `${Math.round(startTop + startHeight - height)}px`;
+                }
             }
             this.placedWindowOcclusionDirty = true;
         };
@@ -3077,14 +3087,14 @@ export class WindowManager {
                 user-select: none;
             }
             .grid-window-resize-handle[data-edge="left"] {
-                top: 6px;
+                top: ${WINDOW_CORNER_RESIZE_HANDLE_REACH}px;
                 bottom: ${WINDOW_CORNER_RESIZE_HANDLE_REACH}px;
                 left: 0;
                 width: ${WINDOW_EDGE_RESIZE_HANDLE_SIZE}px;
                 cursor: ew-resize;
             }
             .grid-window-resize-handle[data-edge="right"] {
-                top: 6px;
+                top: ${WINDOW_CORNER_RESIZE_HANDLE_REACH}px;
                 right: 0;
                 bottom: ${WINDOW_CORNER_RESIZE_HANDLE_REACH}px;
                 width: ${WINDOW_EDGE_RESIZE_HANDLE_SIZE}px;
@@ -3096,6 +3106,37 @@ export class WindowManager {
                 left: ${WINDOW_CORNER_RESIZE_HANDLE_REACH}px;
                 height: ${WINDOW_EDGE_RESIZE_HANDLE_SIZE}px;
                 cursor: ns-resize;
+            }
+            .grid-window-resize-handle[data-edge="top-left"],
+            .grid-window-resize-handle[data-edge="top-right"] {
+                top: 0;
+                width: ${WINDOW_CORNER_RESIZE_HANDLE_REACH}px;
+                height: ${WINDOW_CORNER_RESIZE_HANDLE_REACH}px;
+            }
+            .grid-window-resize-handle[data-edge="top-left"] {
+                left: 0;
+                cursor: nwse-resize;
+                /* Leave the title-bar controls inside the frame strips clear. */
+                clip-path: polygon(
+                    0 0,
+                    ${WINDOW_CORNER_RESIZE_HANDLE_REACH}px 0,
+                    ${WINDOW_CORNER_RESIZE_HANDLE_REACH}px ${WINDOW_EDGE_RESIZE_HANDLE_SIZE}px,
+                    ${WINDOW_EDGE_RESIZE_HANDLE_SIZE}px ${WINDOW_EDGE_RESIZE_HANDLE_SIZE}px,
+                    ${WINDOW_EDGE_RESIZE_HANDLE_SIZE}px ${WINDOW_CORNER_RESIZE_HANDLE_REACH}px,
+                    0 ${WINDOW_CORNER_RESIZE_HANDLE_REACH}px
+                );
+            }
+            .grid-window-resize-handle[data-edge="top-right"] {
+                right: 0;
+                cursor: nesw-resize;
+                clip-path: polygon(
+                    0 0,
+                    ${WINDOW_CORNER_RESIZE_HANDLE_REACH}px 0,
+                    ${WINDOW_CORNER_RESIZE_HANDLE_REACH}px ${WINDOW_CORNER_RESIZE_HANDLE_REACH}px,
+                    ${WINDOW_CORNER_RESIZE_HANDLE_REACH - WINDOW_EDGE_RESIZE_HANDLE_SIZE}px ${WINDOW_CORNER_RESIZE_HANDLE_REACH}px,
+                    ${WINDOW_CORNER_RESIZE_HANDLE_REACH - WINDOW_EDGE_RESIZE_HANDLE_SIZE}px ${WINDOW_EDGE_RESIZE_HANDLE_SIZE}px,
+                    0 ${WINDOW_EDGE_RESIZE_HANDLE_SIZE}px
+                );
             }
             .grid-window-resize-handle[data-edge="bottom-left"] {
                 bottom: 0;
@@ -3142,18 +3183,31 @@ export class WindowManager {
                 left: 0;
                 right: 0;
             }
+            .grid-window[data-grid-window-exterior-resize="true"] > .grid-window-resize-handle[data-edge="top-left"],
+            .grid-window[data-grid-window-exterior-resize="true"] > .grid-window-resize-handle[data-edge="top-right"],
             .grid-window[data-grid-window-exterior-resize="true"] > .grid-window-resize-handle[data-edge="bottom-left"],
             .grid-window[data-grid-window-exterior-resize="true"] > .grid-window-resize-handle[data-edge="bottom-right"] {
-                bottom: calc(-${WINDOW_CORNER_RESIZE_HANDLE_REACH}px - var(--resize-gap));
                 width: ${WINDOW_CORNER_RESIZE_HANDLE_REACH}px;
                 height: ${WINDOW_CORNER_RESIZE_HANDLE_REACH}px;
                 clip-path: none;
             }
+            .grid-window[data-grid-window-exterior-resize="true"] > .grid-window-resize-handle[data-edge="top-left"],
+            .grid-window[data-grid-window-exterior-resize="true"] > .grid-window-resize-handle[data-edge="top-right"] {
+                top: calc(-${WINDOW_CORNER_RESIZE_HANDLE_REACH}px - var(--resize-gap));
+            }
+            .grid-window[data-grid-window-exterior-resize="true"] > .grid-window-resize-handle[data-edge="bottom-left"],
+            .grid-window[data-grid-window-exterior-resize="true"] > .grid-window-resize-handle[data-edge="bottom-right"] {
+                bottom: calc(-${WINDOW_CORNER_RESIZE_HANDLE_REACH}px - var(--resize-gap));
+            }
+            .grid-window[data-grid-window-exterior-resize="true"] > .grid-window-resize-handle[data-edge="top-left"],
             .grid-window[data-grid-window-exterior-resize="true"] > .grid-window-resize-handle[data-edge="bottom-left"] {
                 left: calc(-${WINDOW_CORNER_RESIZE_HANDLE_REACH}px - var(--resize-gap));
             }
+            .grid-window[data-grid-window-exterior-resize="true"] > .grid-window-resize-handle[data-edge="top-right"],
             .grid-window[data-grid-window-exterior-resize="true"] > .grid-window-resize-handle[data-edge="bottom-right"] {
                 right: calc(-${WINDOW_CORNER_RESIZE_HANDLE_REACH}px - var(--resize-gap));
+            }
+            .grid-window[data-grid-window-exterior-resize="true"] > .grid-window-resize-handle[data-edge="bottom-right"] {
                 cursor: nwse-resize;
             }
             .grid-window[data-grid-window-maximized="true"] > .grid-window-resize-handle {

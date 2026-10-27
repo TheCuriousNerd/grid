@@ -595,19 +595,31 @@ test('native frame resizing synchronizes the host and resumes fill sizing', (t) 
     assert.equal(win.frame.style.width, '100%');
 });
 
-test('placed panel hit testing includes exterior grips but not the guest clearance gap', (t) => {
+for (const guestResizeClearance of [false, true]) test(`placed panel hit testing includes exterior grips (guestResizeClearance=${guestResizeClearance})`, (t) => {
     const { manager } = createHarness(t);
-    const win = manager.create({ contentPadding: false, guestResizeClearance: true });
+    const win = manager.create({ contentPadding: false, guestResizeClearance });
     const size = { width: 300, height: 200 };
-    assert.equal(manager._exteriorResizeEdge(win, -12, 100, size), 'left');
-    assert.equal(manager._exteriorResizeEdge(win, 312, 100, size), 'right');
-    assert.equal(manager._exteriorResizeEdge(win, 100, 212, size), 'bottom');
-    assert.equal(manager._exteriorResizeEdge(win, 318, 218, size), 'bottom-right');
-    assert.equal(manager._exteriorResizeEdge(win, -18, 218, size), 'bottom-left');
-    assert.equal(manager._exteriorResizeEdge(win, 304, 100, size), null);
+    const gap = guestResizeClearance ? 9 : 0;
+    assert.equal(manager._exteriorResizeEdge(win, -gap - 3, 100, size), 'left');
+    assert.equal(manager._exteriorResizeEdge(win, 303 + gap, 100, size), 'right');
+    assert.equal(manager._exteriorResizeEdge(win, 100, 203 + gap, size), 'bottom');
+    assert.equal(manager._exteriorResizeEdge(win, 309 + gap, 209 + gap, size), 'bottom-right');
+    assert.equal(manager._exteriorResizeEdge(win, -gap - 9, 209 + gap, size), 'bottom-left');
+    assert.equal(manager._exteriorResizeEdge(win, -gap - 9, -gap - 9, size), 'top-left');
+    assert.equal(manager._exteriorResizeEdge(win, 309 + gap, -gap - 9, size), 'top-right');
+    assert.equal(manager._exteriorResizeEdge(win, -gap - 17, -gap - 9, size), null);
+    assert.equal(manager._exteriorResizeEdge(win, 309 + gap, -gap - 17, size), null);
+    assert.equal(manager._exteriorResizeEdge(win, 100, -gap - 9, size), null);
+    if (guestResizeClearance) {
+        assert.equal(manager._exteriorResizeEdge(win, 304, 100, size), null);
+        assert.equal(manager._exteriorResizeEdge(win, -4, -4, size), null);
+        assert.equal(manager._exteriorResizeEdge(win, 304, -4, size), null);
+    }
     assert.equal(manager._exteriorResizeEdge(win, 299, 100, size), null);
     win.preMaximize = {};
-    assert.equal(manager._exteriorResizeEdge(win, 312, 100, size), null);
+    assert.equal(manager._exteriorResizeEdge(win, 303 + gap, 100, size), null);
+    assert.equal(manager._exteriorResizeEdge(win, -gap - 9, -gap - 9, size), null);
+    assert.equal(manager._exteriorResizeEdge(win, 309 + gap, -gap - 9, size), null);
 });
 
 for (const contentPadding of [true, false]) test(`managed windows resize from every edge (contentPadding=${contentPadding})`, (t) => {
@@ -640,8 +652,8 @@ for (const contentPadding of [true, false]) test(`managed windows resize from ev
         minHeight: 80
     });
     assert.deepEqual(Object.keys(win.resizeHandles), contentPadding
-        ? ['left', 'right', 'bottom', 'bottom-left']
-        : ['left', 'right', 'bottom', 'bottom-left', 'bottom-right']);
+        ? ['left', 'right', 'bottom', 'top-left', 'top-right', 'bottom-left']
+        : ['left', 'right', 'bottom', 'top-left', 'top-right', 'bottom-left', 'bottom-right']);
     assert.equal(win.resizeHandles.left.getAttribute('aria-label'), 'Resize window from left edge');
     assert.equal(win.resizeHandles.right.getAttribute('aria-label'), 'Resize window from right edge');
     assert.equal(win.resizeHandles.bottom.getAttribute('aria-label'), 'Resize window from bottom edge');
@@ -703,6 +715,46 @@ for (const contentPadding of [true, false]) test(`managed windows resize from ev
     assert.equal(win.el.style.height, '240px', 'and grows on the vertical axis in the same drag');
     assert.equal(win.el.style.left, '80px', 'while the desktop right edge stays pinned');
     dispatchWindow('mouseup', pointer(80, 340));
+
+    for (const corner of ['top-left', 'top-right']) {
+        const left = corner === 'top-left';
+        const startX = left ? 120 : 420;
+        const handle = win.resizeHandles[corner];
+        assert.equal(handle.getAttribute('aria-label'), `Resize window from ${corner} corner`);
+        assert.equal(handle.getAttribute('aria-orientation'), null);
+        win.el.style.width = '300px';
+        win.el.style.height = '200px';
+        win.el.style.left = '120px';
+        win.el.style.top = '100px';
+        win.el.style.maxWidth = '360px';
+        win.el.style.maxHeight = '260px';
+        handle.dispatch('mousedown', pointer(startX, 100));
+        assert.equal(win.resizeShield.style.cursor, left ? 'nwse-resize' : 'nesw-resize');
+        dispatchWindow('mousemove', pointer(startX + (left ? -40 : 40), 60));
+        assert.equal(win.el.style.width, '340px');
+        assert.equal(win.el.style.height, '240px');
+        assert.equal(win.el.style.left, left ? '80px' : '120px');
+        assert.equal(win.el.style.top, '60px', 'top resizing keeps the desktop bottom edge fixed');
+
+        dispatchWindow('mousemove', pointer(startX + (left ? 500 : -500), 500));
+        assert.equal(win.el.style.width, '180px', 'inward drags respect the minimum width');
+        assert.equal(win.el.style.height, '80px', 'inward drags respect the minimum height');
+        assert.equal(win.el.style.left, left ? '240px' : '120px');
+        assert.equal(win.el.style.top, '220px', 'clamping still pins the opposite corner');
+
+        dispatchWindow('mousemove', pointer(startX + (left ? -500 : 500), -500));
+        assert.equal(win.el.style.width, '360px', 'outward drags respect the maximum width');
+        assert.equal(win.el.style.height, '260px', 'outward drags respect the maximum height');
+        assert.equal(win.el.style.left, left ? '60px' : '120px');
+        assert.equal(win.el.style.top, '40px');
+        dispatchWindow('mouseup', pointer(startX, 100));
+        assert.equal(win.resizeShield, null);
+
+        win.preMaximize = {};
+        handle.dispatch('mousedown', pointer(startX, 100));
+        assert.equal(win.resizeShield, null, 'maximized windows cannot begin a corner resize');
+        win.preMaximize = null;
+    }
 });
 
 test('placed windows translate edge drags through their CSS3D plane', (t) => {
@@ -740,6 +792,20 @@ test('placed windows translate edge drags through their CSS3D plane', (t) => {
     assert.equal(win.el.style.height, '250px',
         'the bottom edge uses local plane pixels instead of raw screen scale');
     dispatchWindow('mouseup', pointer(120, 125));
+
+    for (const corner of ['top-left', 'top-right']) {
+        win.el.style.width = '300px';
+        win.el.style.height = '200px';
+        const { left, top } = win.el.style;
+        const endX = corner === 'top-left' ? 80 : 120;
+        win.resizeHandles[corner].dispatch('mousedown', pointer(100, 100));
+        dispatchWindow('mousemove', pointer(endX, 85));
+        assert.equal(win.el.style.width, '340px');
+        assert.equal(win.el.style.height, '230px', 'top corners grow upward in local plane pixels');
+        assert.equal(win.el.style.left, left, 'placed windows keep their centered spatial anchor');
+        assert.equal(win.el.style.top, top);
+        dispatchWindow('mouseup', pointer(endX, 85));
+    }
 });
 
 test('managed window roots stay opaque for punch-through compositing', (t) => {
