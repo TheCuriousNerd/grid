@@ -307,7 +307,12 @@ export function getAvatarOrbitOriginHeight(scene, { posture = true } = {}) {
     // reloads cannot accumulate rounding or overwrite the calibrated height.
     const height = (scene?.avatarOrbitOrigins?.[scene.avatarCameraKey] ?? AVATAR_DISC_CENTER_HEIGHT) * getAvatarCameraScale(scene);
     const amount = posture ? THREE.MathUtils.clamp(Number(scene?.crouchAmount) || 0, 0, 1) : 0;
-    return height - amount * (scene?.avatarCameraKey?.startsWith('vrm:') ? height * 0.22 : AVATAR_DISC_CROUCH_DROP);
+    // Capturing/resetting the orbit origin moves calibration between the origin
+    // and Y offset. Crouch follows their total so that operation cannot move the
+    // view or change the feet inferred from a first-person camera.
+    const drop = scene?.avatarCameraKey?.startsWith('vrm:')
+        ? Math.max(0, height + getAvatarCameraHeightOffset(scene)) * 0.22 : AVATAR_DISC_CROUCH_DROP;
+    return height - amount * drop;
 }
 
 export function getFirstPersonCameraHeight(_walkMode = false, scene = null) {
