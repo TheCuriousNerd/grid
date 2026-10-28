@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import * as THREE from 'three';
+import { ComponentRegistry } from '../src/modules/core/components/ComponentRegistry.js';
 
 import {
     createSpaceUsersComponentDefinition,
@@ -17,6 +18,15 @@ test('Users is a single space component with starting and enforced movement cont
     assert.deepEqual(definition.defaultProperties, {
         startingMode: 'fly',
         enforceMode: 'none',
+        customMovementEnabled: false,
+        movementSpeed: 6,
+        sprintSpeed: 15,
+        crouchSpeed: 2.4,
+        flySpeed: 6,
+        flySprintSpeed: 15,
+        jumpSpeed: 5.5,
+        gravity: 16,
+        movementAcceleration: 10,
         fallResetEnabled: false,
         fallResetDistance: 100,
         disableTeleportToSpawn: false,
@@ -434,4 +444,32 @@ test('fall recovery resolves replacement modules and falls back to entry spawn',
     h.component.properties.fallResetEnabled = true;
     h.runtime.update();
     assert.equal(h.runtime.needsUpdate, true);
+});
+
+
+test('Users movement settings extend version 8 safely and reject invalid authored physics', () => {
+    const registry = new ComponentRegistry();
+    registry.register(createSpaceUsersComponentDefinition());
+    const saved = { id: 'existing-users', type: 'space-users', version: 8, enabled: true,
+        properties: { startingMode: 'walk', enforceMode: 'none' } };
+    const prepared = registry.prepare(saved, 'space');
+    assert.deepEqual(prepared.errors, []);
+    assert.equal(prepared.migrated, false);
+    assert.equal(prepared.component.version, 8);
+    assert.equal(prepared.component.properties.customMovementEnabled, false);
+    assert.equal(prepared.component.properties.gravity, 16);
+    assert.equal(saved.properties.customMovementEnabled, undefined, 'loading does not mutate source data');
+    for (const properties of [
+        { movementSpeed: -1 }, { sprintSpeed: 101 }, { crouchSpeed: -1 },
+        { flySpeed: 1001 }, { flySprintSpeed: -1 }, { jumpSpeed: 101 },
+        { gravity: -1 }, { movementAcceleration: 0 }, { movementAcceleration: 101 }
+    ]) {
+        assert.ok(registry.prepare({ ...saved,
+            properties: { ...saved.properties, customMovementEnabled: true, ...properties }
+        }, 'space').errors.length, JSON.stringify(properties));
+    }
+    assert.deepEqual(registry.prepare({ ...saved, properties: { ...saved.properties,
+        customMovementEnabled: true, movementSpeed: 0, sprintSpeed: 0, crouchSpeed: 0,
+        flySpeed: 0, flySprintSpeed: 0, jumpSpeed: 0, gravity: 0, movementAcceleration: 0.1
+    } }, 'space').errors, []);
 });

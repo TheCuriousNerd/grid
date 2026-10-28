@@ -1543,3 +1543,20 @@ test('VRM fades only during camera mode handoff while zoom preserves body and ca
     scene.viewMode = 'flatland';
     assert.equal(scene.api.getLocalAvatarOpacity(), 1, 'Flatland avatars remain visible');
 });
+
+
+test('floor-authored third-person Walk spawns recover scaled VRM origins without scaling the capsule', () => {
+    const { scene } = createHarness({ walkMode: true });
+    scene.avatarCameraKey = 'vrm:' + 'b'.repeat(64);
+    scene.avatarOrbitOrigins = { [scene.avatarCameraKey]: 1.7 };
+    scene.avatarCameraScale = 2;
+    scene.walkColliders = new Map([['floor', { shape: 'box',
+        center: { x: 0, y: -0.1, z: 0 }, halfSize: { x: 20, y: 0.1, z: 20 },
+        solid: true, walkable: true }]]);
+    scene.api.setCameraMode('third', { persist: false });
+    scene.camera.position.set(-0.04773102176304242, 0.019947832832071355, 8.284120658752116);
+    scene.api.resetMovement();
+    assert.ok(Math.abs(scene.api.getPlayerPose().position.y) < 1e-9);
+    assert.ok(Math.abs(scene.camera.position.y - 3.4) < 1e-9);
+    assert.equal(scene.walkGrounded, true);
+});

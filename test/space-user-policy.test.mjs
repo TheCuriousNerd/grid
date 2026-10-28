@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import * as THREE from 'three';
-import { getSpaceUserRestriction, getSpaceEmoteRestrictions } from '../src/modules/core/spaces/SpaceUserPolicy.js';
+import { getSpaceUserRestriction, getSpaceEmoteRestrictions, getSpaceUserMovementSettings } from '../src/modules/core/spaces/SpaceUserPolicy.js';
 import PermissionsModule from '../src/modules/core/permissions/index.js';
 import { PermissionManager } from '../src/modules/core/permissions/PermissionManager.js';
 import { WorldInteractions } from '../src/modules/core/ui/WorldInteractions.js';
@@ -193,4 +193,69 @@ test('selection blocks click, marquee, Objects hierarchy, and grabbing while all
     assert.equal(disposed, 1);
     h.component.properties.blockObjectSelection = false;
     assert.equal(objects._isSelectableEntity(entity), true);
+});
+
+
+test('custom user movement is opt-in and preserves caller defaults without mutating preferences', () => {
+    const h = harness({ movementSpeed: 2, gravity: 4 });
+    const defaults = Object.freeze({ movementSpeed: 9, sprintSpeed: 18, crouchSpeed: 3,
+        flySpeed: 12, flySprintSpeed: 36, jumpSpeed: 7, gravity: 20, movementAcceleration: 8 });
+    assert.deepEqual(getSpaceUserMovementSettings(h.grid, defaults), defaults);
+    assert.notEqual(getSpaceUserMovementSettings(h.grid, defaults), defaults);
+    h.component.properties.customMovementEnabled = true;
+    assert.deepEqual(getSpaceUserMovementSettings(h.grid, defaults), { ...defaults, movementSpeed: 2, gravity: 4 });
+    h.component.properties.customMovementEnabled = false;
+    assert.deepEqual(getSpaceUserMovementSettings(h.grid, defaults), defaults);
+    assert.equal(defaults.movementSpeed, 9);
+    assert.equal(h.component.properties.movementSpeed, 2);
+    assert.deepEqual(getSpaceUserMovementSettings(null), {
+        movementSpeed: 6, sprintSpeed: 15, crouchSpeed: 2.4, flySpeed: 6,
+        flySprintSpeed: 15, jumpSpeed: 5.5, gravity: 16, movementAcceleration: 10
+    });
+});
+
+test('user movement settings clamp authored extremes and ignore malformed or missing numbers', () => {
+    const h = harness({ customMovementEnabled: true,
+        movementSpeed: -10, sprintSpeed: 1e9, crouchSpeed: -1, flySpeed: 1e9,
+        flySprintSpeed: -3, jumpSpeed: 1e9, gravity: -20, movementAcceleration: 1e9 });
+    assert.deepEqual(getSpaceUserMovementSettings(h.grid), {
+        movementSpeed: 0, sprintSpeed: 100, crouchSpeed: 0, flySpeed: 1000,
+        flySprintSpeed: 0, jumpSpeed: 100, gravity: 0, movementAcceleration: 100
+    });
+    Object.assign(h.component.properties, {
+        movementSpeed: '12', sprintSpeed: NaN, crouchSpeed: null, flySpeed: false,
+        flySprintSpeed: Infinity, jumpSpeed: 0, gravity: 0, movementAcceleration: -1
+    });
+    assert.deepEqual(getSpaceUserMovementSettings(h.grid), {
+        movementSpeed: 6, sprintSpeed: 15, crouchSpeed: 2.4, flySpeed: 6,
+        flySprintSpeed: 15, jumpSpeed: 0, gravity: 0, movementAcceleration: 0.1
+    });
+    delete h.component.properties.gravity;
+    assert.equal(getSpaceUserMovementSettings(h.grid, { gravity: 3 }).gravity, 3);
+});
+
+test('user movement follows the active runtime layer and live component/module lifecycle', () => {
+    const h = harness({ customMovementEnabled: true, gravity: 3, movementSpeed: 2 });
+    h.components.set(3, [{ type: 'space-users', properties: { customMovementEnabled: true, gravity: 80 } }]);
+    assert.equal(getSpaceUserMovementSettings(h.grid).gravity, 3, 'visible overlay does not contribute');
+    h.component.properties.gravity = 5;
+    assert.equal(getSpaceUserMovementSettings(h.grid).gravity, 5, 'authored edits are read live');
+    h.state.layer = 3;
+    assert.equal(getSpaceUserMovementSettings(h.grid).gravity, 80);
+    h.state.layer = -2;
+    h.components.set(-2, [h.component]);
+    h.components.set(2, []);
+    assert.equal(getSpaceUserMovementSettings(h.grid).gravity, 5, 'visiting uses its active runtime layer');
+    h.component.enabled = false;
+    assert.equal(getSpaceUserMovementSettings(h.grid).gravity, 16);
+    h.component.enabled = true;
+    for (const state of ['disabled', 'unloading', 'error']) {
+        h.state.componentState = state;
+        assert.equal(getSpaceUserMovementSettings(h.grid).gravity, 16);
+    }
+    h.state.componentState = 'loaded';
+    h.modules.set('core.spaces', { api: { getActiveLayer: () => 4, getSpaceComponents: () => [] } });
+    assert.equal(getSpaceUserMovementSettings(h.grid).gravity, 16, 'replacement modules resolve live');
+    h.modules.delete('core.spaces');
+    assert.equal(getSpaceUserMovementSettings(h.grid).gravity, 16);
 });
