@@ -25,6 +25,8 @@ test('Users is a single space component with starting and enforced movement cont
         blockObjectSpawning: false,
         blockObjectSelection: false,
         exemptInteractionAdmins: true,
+        blockCustomAnimations: false,
+        blockBuiltinEmotes: false,
         forceIdentityDiscs: false,
         exemptIdentityDiscAdmins: false,
         exemptIdentityDiscEditors: false,

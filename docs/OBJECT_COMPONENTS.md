@@ -1265,6 +1265,17 @@ remain accessible so the owner/admin can undo the policy. These rules do not
 delete files from Inventory or storage. The layer owner also checks placement
 requests from visitors, including when that layer is not currently loaded.
 
+**Block custom animations** and **Block built-in emotes** independently prevent
+users from playing imported animations or Grid's built-in gestures on their own
+avatars in the active space. Both default to off and apply to everyone, including
+the owner and admins; the editing-block exemption above does not exempt emotes.
+Buttons, slash commands and local previews obey the rules. Enabling a block stops
+matching playback and cancels pending loads; it never removes saved animations,
+changes their parameters, or prevents imports and library editing. Locomotion,
+live tracking, text-only `/me` actions and animations on world models (including
+AI Dev avatars) are unaffected. Space modules forcing animation on players is a
+separate capability and is not provided by these settings.
+
 ### Empty helpers and bone anchors
 
 New **Empty Object** placements include **Empty Helper**, with local axes, box

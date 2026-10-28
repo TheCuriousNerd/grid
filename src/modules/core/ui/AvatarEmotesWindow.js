@@ -27,6 +27,8 @@ export class AvatarEmotesWindow {
         const hint = document.createElement('p'); hint.style.margin = '0';
         hint.textContent = 'Play an emote here or in space chat with /emote name. Use Edit to customize its slash command and playback. Built-in commands start as /wave, /nod, /shake, /bow, /cheer and /think.';
         const status = document.createElement('p'); status.setAttribute('role', 'status'); status.style.margin = '0';
+        const policy = document.createElement('p'); policy.setAttribute('role', 'status');
+        policy.setAttribute('aria-label', 'Space emote restrictions'); policy.style.cssText = 'margin:0;color:#fcd34d';
         const error = document.createElement('p'); error.setAttribute('role', 'alert'); error.hidden = true;
         error.style.cssText = 'margin:0;padding:10px;border:1px solid #b45353;border-radius:6px;color:#fecaca;overflow-wrap:anywhere;white-space:pre-line';
         let disposed = false, importing = false, importSelection = null, importRevision = 0, importMessage = '', importAbort = null;
@@ -160,10 +162,10 @@ export class AvatarEmotesWindow {
         resetCommands.title = 'Restore built-in shortcuts and clear imported shortcuts. Keep animation names and playback settings.';
         catalog.append(buttons, importButton, importInput, picker, libraryCount, libraryControls, library, pagination, resetCommands);
 
-        let editing = null, editorId = null, listKey = null, editorFields = [], title = null, nameInput = null, commandInput = null;
+        let editing = null, editorId = null, listKey = null, editorFields = [], title = null, nameInput = null, commandInput = null, editorPlay = null, editorPreview = null;
         const editor = document.createElement('div'); editor.style.cssText = 'display:flex;flex-direction:column;gap:12px';
         const renderEditor = entry => {
-            editor.replaceChildren(); editorFields = []; nameInput = null; commandInput = null;
+            editor.replaceChildren(); editorFields = []; nameInput = null; commandInput = null; editorPlay = editorPreview = null;
             if (!entry) return;
             const id = entry.id;
             editor.append(btn('Back to emotes', () => { editing = null; view.refresh(); }));
@@ -225,9 +227,9 @@ export class AvatarEmotesWindow {
                 bow.addEventListener('input', () => { void act(() => this.api?.setEmoteParameters?.(id, { bowDepth: Number(bow.value) })); });
             }
             const actions = document.createElement('div'); actions.style.cssText = 'display:flex;gap:8px;flex-wrap:wrap';
-            const play = btn('Play', () => this.api?.playEmote?.(id)); play.setAttribute('aria-label', 'Play edited emote');
-            const preview = btn('Preview', () => this.api?.playEmote?.(id, { preview: true })); preview.setAttribute('aria-label', 'Preview edited emote locally');
-            actions.append(play, preview, btn('Reset parameters', () => this.api?.resetEmoteParameters?.(id))); editor.append(actions);
+            editorPlay = btn('Play', () => this.api?.playEmote?.(id)); editorPlay.setAttribute('aria-label', 'Play edited emote');
+            editorPreview = btn('Preview', () => this.api?.playEmote?.(id, { preview: true })); editorPreview.setAttribute('aria-label', 'Preview edited emote locally');
+            actions.append(editorPlay, editorPreview, btn('Reset parameters', () => this.api?.resetEmoteParameters?.(id))); editor.append(actions);
             if (!entry.builtin) {
                 const remove = btn('Remove from emotes', () => this.api?.removeEmote?.(id));
                 remove.title = 'Keep the original file in Inventory'; editor.append(remove);
@@ -253,6 +255,9 @@ export class AvatarEmotesWindow {
         const view = { refresh: () => {
             const api = this.api, available = typeof api?.getEmoteParameters === 'function';
             const state = api?.getEmoteStatus?.() || {}, options = state.options || {}, entries = api?.listEmotes?.() || [];
+            const restrictions = state.restrictions || {};
+            policy.textContent = [restrictions.custom, restrictions.builtin].filter(Boolean).join(' ');
+            policy.hidden = !policy.textContent;
             status.textContent = importing ? importMessage : !available ? 'Emotes are unavailable.' : state.loading ? 'Loading animation…' : state.playing ? 'Playing: ' + state.playing + (state.playbackOptions?.preview ? ' · local preview' : '') : importMessage || 'Ready';
             if (document.activeElement !== face) face.value = String(Math.round((options.faceBlend ?? 1) * 100));
             faceValue.textContent = face.value + '%'; face.setAttribute('aria-valuetext', face.value + '%');
@@ -272,14 +277,16 @@ export class AvatarEmotesWindow {
             pageLabel.textContent = matches.length ? `${start + 1}–${start + page.length} of ${matches.length.toLocaleString()}` : '';
             previousPage.disabled = libraryPage === 0; nextPage.disabled = start + page.length >= matches.length;
             const visible = [...entries.filter(entry => entry.builtin), ...page];
-            const key = JSON.stringify([query, ...visible.map(entry => [entry.id, entry.label, entry.command])]);
+            const key = JSON.stringify([query, restrictions.custom, restrictions.builtin, ...visible.map(entry => [entry.id, entry.label, entry.command])]);
             if (key !== listKey) {
                 listKey = key; buttons.replaceChildren(); library.replaceChildren();
                 library.scrollTop = 0;
                 for (const entry of visible) {
                     const row = document.createElement('div'); row.style.cssText = 'display:flex;gap:4px;min-width:0;flex-shrink:0';
                     const play = btn(entry.label, () => this.api?.playEmote?.(entry.id)); play.style.cssText += ';flex:1;min-width:0;padding:9px 6px;overflow-wrap:anywhere';
-                    play.title = entry.command ? '/' + entry.command : '/emote ' + entry.label;
+                    const reason = restrictions[entry.builtin ? 'builtin' : 'custom'];
+                    play.disabled = !!reason;
+                    play.title = reason || (entry.command ? '/' + entry.command : '/emote ' + entry.label);
                     const edit = btn('Edit', () => { editing = entry.id; view.refresh(); }); edit.style.cssText += ';padding:9px 7px;font-size:12px';
                     edit.setAttribute('aria-label', 'Edit ' + entry.label);
                     row.append(play, edit); (entry.builtin ? buttons : library).append(row);
@@ -296,6 +303,9 @@ export class AvatarEmotesWindow {
             catalog.style.display = entry ? 'none' : 'flex'; editor.style.display = entry ? 'flex' : 'none';
             if (editorId !== editing) { editorId = editing; renderEditor(entry); }
             if (entry) {
+                const reason = restrictions[entry.builtin ? 'builtin' : 'custom'];
+                editorPlay.disabled = editorPreview.disabled = !!reason;
+                editorPlay.title = editorPreview.title = reason || '';
                 title.textContent = 'Edit ' + entry.label;
                 if (nameInput && document.activeElement !== nameInput) nameInput.value = entry.label;
                 if (commandInput && document.activeElement !== commandInput) commandInput.value = entry.command ? '/' + entry.command : '';
@@ -308,7 +318,7 @@ export class AvatarEmotesWindow {
             }
         } };
         this.views.add(view); view.refresh();
-        root.append(hint, status, error, catalog, editor, globals, stop, note);
+        root.append(hint, status, policy, error, catalog, editor, globals, stop, note);
         return { title: 'Avatar Emotes', content: root, width: 420, height: 630, minWidth: 300, minHeight: 280,
             resizable: true, onDispose: () => { disposed = true; importAbort?.abort(); importRevision++; importSelection = null; this.views.delete(view); } };
     }

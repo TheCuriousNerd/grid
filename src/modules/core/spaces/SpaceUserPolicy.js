@@ -42,3 +42,23 @@ export function allowSpaceUserAction(grid, action, options = {}) {
     grid.modules.get('core.ui')?.api?.showNotification?.(reason, 2500);
     return false;
 }
+
+// Avatar emote rules are independent of editing-role exemptions. They apply to
+// the active space only, without changing saved personal animation preferences.
+export function getSpaceEmoteRestrictions(grid) {
+    const restrictions = { custom: null, builtin: null };
+    if (['disabled', 'unloading', 'error'].includes(grid.modules.getState?.('core.components'))) return restrictions;
+    const spaces = grid.modules.get('core.spaces')?.api;
+    const layer = spaces?.getActiveLayer?.();
+    if (layer == null) return restrictions;
+    for (const component of spaces.getSpaceComponents?.(layer) || []) {
+        if (component?.type !== 'space-users' || component.enabled === false) continue;
+        if (component.properties?.blockCustomAnimations === true) {
+            restrictions.custom = 'Custom animations are blocked by this space’s Users settings.';
+        }
+        if (component.properties?.blockBuiltinEmotes === true) {
+            restrictions.builtin = 'Built-in emotes are blocked by this space’s Users settings.';
+        }
+    }
+    return restrictions;
+}

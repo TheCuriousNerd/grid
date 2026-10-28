@@ -132,7 +132,7 @@ export function createSpaceUsersComponentDefinition() {
         type: 'space-users',
         version: 8,
         displayName: 'Users',
-        description: 'Sets movement, placement, selection, teleport, and identity disc rules in this space.',
+        description: 'Sets movement, placement, selection, emote, teleport, and identity disc rules in this space.',
         category: 'Space',
         targets: ['space'],
         allowMultiple: false,
@@ -147,6 +147,8 @@ export function createSpaceUsersComponentDefinition() {
             blockObjectSpawning: false,
             blockObjectSelection: false,
             exemptInteractionAdmins: true,
+            blockCustomAnimations: false,
+            blockBuiltinEmotes: false,
             forceIdentityDiscs: false,
             exemptIdentityDiscAdmins: false,
             exemptIdentityDiscEditors: false,
@@ -168,6 +170,14 @@ export function createSpaceUsersComponentDefinition() {
             exemptInteractionAdmins: {
                 type: 'boolean', label: 'Exempt owner and admins from editing blocks',
                 description: 'Allow the space owner and admins to place, spawn, and select despite these blocks. Turn off to apply the blocks to everyone; space settings remain editable.'
+            },
+            blockCustomAnimations: {
+                type: 'boolean', label: 'Block custom animations',
+                description: 'Prevent everyone from playing imported animations on their own avatar in this space, including local previews. Saved animations and world-model playback are preserved.'
+            },
+            blockBuiltinEmotes: {
+                type: 'boolean', label: 'Block built-in emotes',
+                description: 'Prevent everyone from playing built-in avatar gestures in this space, including local previews. Locomotion, tracking, and text-only chat actions still work.'
             },
             fallResetEnabled: {
                 type: 'boolean', label: 'Reset after falling',

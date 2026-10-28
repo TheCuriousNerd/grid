@@ -2,6 +2,7 @@ import { BUILTIN_EMOTES, EMOTE_FRAME_TTL, EMOTE_LIBRARY_LIMIT, EMOTE_IMPORT_BATC
 import { playerAvatarMotion } from '../../../../shared/avatar-model.js';
 import { RESERVED_EMOTE_COMMANDS, normalizeEmoteCommandName, parseEmoteCommand } from '../../../../shared/avatar-emotes.js';
 import { builtinEmoteClip, loadEmoteClip } from './AvatarEmoteClip.js';
+import { getSpaceEmoteRestrictions } from '../spaces/SpaceUserPolicy.js';
 
 function readLibrary(value) {
     return Array.isArray(value) ? value.slice(0, EMOTE_LIBRARY_LIMIT).filter(item => item
@@ -43,12 +44,19 @@ export class AvatarEmotes {
         });
         grid.modules.on('module:loaded', ({ id }) => { if (id === 'core.network') this.bindNetwork(); });
         for (const event of ['context:changed', 'layer:changed']) grid.modules.on(event, () => { this.stop(); this.remote.clear(); });
+        grid.modules.on('space:components-changed', () => { this.enforcePolicy(); this.changed(); });
+        for (const event of ['module:loaded', 'module:unloaded', 'module:enabled', 'module:disabled']) {
+            grid.modules.on(event, ({ id }) => {
+                if (id === 'core.components' || id === 'core.spaces') { this.enforcePolicy(); this.changed(); }
+            });
+        }
         grid.hooks?.register?.('files:gc-keep', keep => { for (const item of this.library) keep.add(item.hash); return keep; });
         ctx?.use?.(() => this.destroy());
     }
     get presence() { return this.grid.modules.get('core.presence'); }
     get network() { return this.grid.modules.get('core.network'); }
     get roomId() { return this.network?.api?.chat?.getActiveRoomId?.() || null; }
+    get restrictions() { return getSpaceEmoteRestrictions(this.grid); }
     bindNetwork() { this.network?.api?.on?.('avatar-emote', this.handler); }
     unbindNetwork() { this.network?.api?.off?.('avatar-emote', this.handler); }
     changed() { this.grid.modules.emit?.('avatar:emotes-changed', this.status()); }
@@ -100,7 +108,8 @@ export class AvatarEmotes {
             mimeType: 'application/octet-stream' };
     }
     status() { return { playing: this.active?.label || null, id: this.active?.id || null, loading: !!this.loading,
-        options: { ...this.options }, playbackOptions: this.active ? { ...this.active.options } : null }; }
+        options: { ...this.options }, playbackOptions: this.active ? { ...this.active.options } : null,
+        restrictions: this.restrictions }; }
     savePreferences(options, parameters = this.parameters, commands = this.commands) {
         const record = { version: 1, global: options, parameters: Object.fromEntries(parameters), commands: Object.fromEntries(commands) };
         if (!this.grid.storage?.set || this.grid.storage.set('emotePreferences', record) === false) throw new Error('Could not save emote preferences.');
@@ -270,11 +279,13 @@ export class AvatarEmotes {
     async play(id, options = {}) {
         const entry = this.list().find(item => item.id === id || item.label.toLowerCase() === String(id).toLowerCase());
         if (!entry) throw new Error('Unknown emote. Open /emotes to see the available animations.');
+        const reason = this.restrictions[entry.builtin ? 'builtin' : 'custom'];
+        if (reason) throw new Error(reason);
         const manager = this.presence?.manager;
         if (this.destroyed || manager?._paused || !manager?.selfAvatar?._avatarLease) throw new Error('Select a loaded VRM avatar to play an emote.');
         const token = ++this.token, roomId = this.roomId;
         const selection = manager.selfAvatar._avatarModelKey;
-        this.loading = true; this.changed();
+        this.loading = true; this.loadingEntry = entry; this.changed();
         try {
             let clip = entry.builtin ? manager.selfAvatar._avatarLease.getBuiltinEmoteClip?.(entry.id) || builtinEmoteClip(entry.id) : this.clipCache.get(entry.hash);
             if (entry.builtin && !clip) throw new Error('This avatar gesture is not ready yet.');
@@ -290,25 +301,57 @@ export class AvatarEmotes {
                 || this.presence?.manager?._paused || this.presence?.manager?.selfAvatar?._avatarModelKey !== selection) return null;
             const current = this.list().find(item => item.id === entry.id);
             if (!current) return null;
+            const reason = this.restrictions[current.builtin ? 'builtin' : 'custom'];
+            if (reason) throw new Error(reason);
             if (entry.hash) this.cacheClip(entry.hash, clip);
             this.active = { ...current, clip, started: this.now(), selection, roomId,
                 options: { ...patchEmoteParameters(entry.id, this.getParameters(entry.id), options),
                     preview: typeof options.preview === 'boolean' ? options.preview : this.options.preview }, session: crypto.randomUUID() };
             this.lastSent = -Infinity;
             this.changed(); return { ...current };
-        } finally { if (token === this.token) { this.loading = false; this.changed(); } }
+        } finally { if (token === this.token) { this.loading = false; this.loadingEntry = null; this.changed(); } }
     }
     stop() {
-        const active = this.active;
-        ++this.token; this.loading = false; this.active = null; this.frame = null;
-        if (active && !active.options.preview) this.sendFrame(null, active.roomId);
+        ++this.token; this.loading = false; this.loadingEntry = null;
+        this.clearPlayback();
         this.changed();
+    }
+    clearPlayback() {
+        const active = this.active;
+        this.active = null; this.frame = null;
+        if (active && !active.options.preview) this.sendFrame(null, active.roomId);
     }
     getFrame(publicKey = null) {
         if (this.destroyed || this.presence?.manager?._paused) return null;
-        if (!publicKey) return this.frame || null;
+        const restrictions = this.restrictions;
+        if (!publicKey) return this.active && restrictions[this.active.builtin ? 'builtin' : 'custom'] ? null : this.frame || null;
         const entry = this.remote.get(publicKey);
-        return entry && this.now() - entry.received < EMOTE_FRAME_TTL && this.eligible(publicKey) ? entry.frame : null;
+        if (!entry?.frame || this.now() - entry.received >= EMOTE_FRAME_TTL || !this.eligible(publicKey)
+            || !this.frameAllowed(entry.frame, restrictions)) return null;
+        if (!restrictions.custom) return entry.frame;
+        // When custom motion is forbidden, a sender's builtin label is not
+        // permission to supply arbitrary joint poses. Sample our own gesture.
+        const { id, time, parameters } = entry.frame.emote;
+        const avatar = this.presence?.manager?.avatarEntities?.get(publicKey);
+        const clip = avatar?._avatarLease?.getBuiltinEmoteClip?.(id) || builtinEmoteClip(id);
+        if (!clip) return null;
+        return { ...entry.frame, ...maskEmotePose(clip.sample(time, parameters.body, parameters), parameters.parts), body: parameters.body };
+    }
+    frameAllowed(frame, restrictions = this.restrictions) {
+        if (!frame || (!restrictions.custom && !restrictions.builtin)) return true;
+        return !!frame.emote && !restrictions[frame.emote.type];
+    }
+    enforcePolicy() {
+        const restrictions = this.restrictions;
+        let changed = false;
+        if (this.active && restrictions[this.active.builtin ? 'builtin' : 'custom']) {
+            this.clearPlayback(); changed = true;
+        }
+        if (this.loadingEntry && restrictions[this.loadingEntry.builtin ? 'builtin' : 'custom']) {
+            ++this.token; this.loading = false; this.loadingEntry = null; changed = true;
+        }
+        for (const entry of this.remote.values()) if (!this.frameAllowed(entry.frame, restrictions)) entry.frame = null;
+        if (changed) this.changed();
     }
     eligible(key, peerId = null) {
         const peer = this.network?.api?.getPeers?.().find(item => item.publicKey === key && (!peerId || item.id === peerId));
@@ -328,6 +371,7 @@ export class AvatarEmotes {
             || (event.payload.frame !== null && previous && now - previous.received < 50)) return false;
         const frame = event.payload.frame === null ? null : normalizeEmoteFrame(event.payload.frame);
         if (event.payload.frame !== null && !frame) return false;
+        if (!this.frameAllowed(frame)) return false;
         if (!previous && this.remote.size >= 256) return false;
         this.remote.set(event.signer, { frame, timestamp: event.timestamp, received: now }); return true;
     }
@@ -341,6 +385,8 @@ export class AvatarEmotes {
             .finally(() => { this.sending = false; });
     }
     update() {
+        if (!this.active && !this.loadingEntry && !this.remote.size) return;
+        this.enforcePolicy();
         if (!this.active && !this.remote.size) return;
         const peers = new Set((this.network?.api?.getPeers?.() || []).map(peer => peer.publicKey));
         for (const key of this.remote.keys()) if (!peers.has(key)) this.remote.delete(key);
@@ -355,7 +401,8 @@ export class AvatarEmotes {
         const time = active.options.loop ? elapsed % active.clip.duration : elapsed;
         const fade = Math.min(1, elapsed / 0.2, active.options.loop ? 1 : (active.clip.duration - elapsed) / 0.2);
         this.frame = { ...maskEmotePose(active.clip.sample(time, active.options.body, active.options), active.options.parts), id: active.session, label: active.label,
-            weight: Math.max(0, fade), faceWeight: this.options.faceBlend, body: active.options.body };
+            weight: Math.max(0, fade), faceWeight: this.options.faceBlend, body: active.options.body,
+            emote: active.builtin ? { type: 'builtin', id: active.id, time, parameters: normalizeEmoteParameters(active.id, active.options) } : { type: 'custom' } };
         if (!active.options.preview && this.now() - this.lastSent >= 100) {
             this.lastSent = this.now(); this.sendFrame(this.frame);
         }

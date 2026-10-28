@@ -89,8 +89,19 @@ export function normalizeEmoteFrame(value) {
     const hips = value.hips;
     if (hips !== null && hips !== undefined && (!Array.isArray(hips) || hips.length !== 3
         || hips.some(n => !Number.isFinite(n) || Math.abs(n) > 2))) return null;
+    let emote;
+    if (value.emote !== undefined) {
+        if (value.emote?.type === 'custom') emote = { type: 'custom' };
+        else if (value.emote?.type === 'builtin') {
+            const entry = BUILTIN_EMOTES.find(item => item.id === value.emote.id);
+            if (!entry || !Number.isFinite(value.emote.time) || value.emote.time < 0 || value.emote.time > entry.duration) return null;
+            emote = { type: 'builtin', id: entry.id, time: value.emote.time,
+                parameters: normalizeEmoteParameters(entry.id, value.emote.parameters) };
+        } else return null;
+    }
     return { ...pose, id: value.id, label: value.label, weight: value.weight, faceWeight: value.faceWeight ?? 1,
-        body: value.body === 'full' ? 'full' : 'upper', hips: hips ? [...hips] : null };
+        body: value.body === 'full' ? 'full' : 'upper', hips: hips ? [...hips] : null,
+        ...(emote ? { emote } : {}) };
 }
 
 export function normalizeAvatarPhysics(value = {}) {

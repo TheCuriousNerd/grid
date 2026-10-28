@@ -7464,6 +7464,45 @@ test('emote Edit keeps Bow parameters separate, preserves active inputs, and ren
     built.onDispose(); window.destroy(); service.destroy(); assert.equal(window.views.size, 0);
 });
 
+test('space emote restrictions disable only the affected playback and previews while preserving library editing', t => {
+    const h = createHarness(t), get = h.grid.modules.get, hash = 'b'.repeat(64), id = 'custom-' + hash.slice(0, 16);
+    const properties = {};
+    const records = new Map([['emoteLibrary', [{ id, hash, label: 'Imported dance', duration: 2 }]]]);
+    h.grid.storage = { get: key => records.get(key), set: (key, value) => records.set(key, structuredClone(value)) };
+    const service = new AvatarEmotes(h.grid);
+    const api = Object.fromEntries([['listEmotes', 'list'], ['getEmoteStatus', 'status'], ['getEmoteParameters', 'getParameters'],
+        ['setEmoteParameters', 'setParameters'], ['setEmoteCommand', 'setCommand'], ['resetEmoteCommands', 'resetCommands']]
+        .map(([name, method]) => [name, service[method].bind(service)]));
+    h.grid.modules.get = name => name === 'core.presence' ? { api } : name === 'core.spaces' ? { api: {
+        getActiveLayer: () => 2, getSpaceComponents: () => [{ type: 'space-users', properties }]
+    } } : get(name);
+    const window = new AvatarEmotesWindow(h.grid, h.windowManager); window.init();
+    const built = window.build(), root = built.content; h.document.body.append(root);
+    const button = label => root.querySelectorAll('button').find(node => node.textContent === label);
+    const refresh = () => { for (const view of window.views) view.refresh(); };
+    const policy = root.querySelector('[aria-label="Space emote restrictions"]');
+    assert.equal(policy.hidden, true);
+    properties.blockCustomAnimations = true; refresh();
+    assert.match(policy.textContent, /Custom animations are blocked/);
+    assert.equal(button('Imported dance').disabled, true); assert.equal(button('Wave').disabled, false);
+    assert.equal(button('Import animations…').disabled, false);
+    root.querySelector('[aria-label="Edit Imported dance"]').click();
+    assert.equal(root.querySelector('[aria-label="Play edited emote"]').disabled, true);
+    assert.equal(root.querySelector('[aria-label="Preview edited emote locally"]').disabled, true);
+    const input = root.querySelector('[aria-label="Slash command"]'); input.value = '/dance'; button('Save command').click();
+    assert.equal(service.getCommand(id), 'dance', 'editing stays available while playback is restricted');
+    properties.blockCustomAnimations = false; properties.blockBuiltinEmotes = true; refresh();
+    assert.equal(root.querySelector('[aria-label="Preview edited emote locally"]').disabled, false);
+    assert.equal(root.querySelector('[aria-label="Slash command"]'), input, 'policy updates preserve the editor');
+    button('Back to emotes').click(); assert.equal(button('Imported dance').disabled, false); assert.equal(button('Wave').disabled, true);
+    root.querySelector('[aria-label="Edit Wave"]').click();
+    assert.equal(root.querySelector('[aria-label="Play edited emote"]').disabled, true);
+    assert.equal(root.querySelector('[aria-label="Preview edited emote locally"]').disabled, true);
+    properties.blockBuiltinEmotes = false; refresh();
+    assert.equal(policy.hidden, true); assert.equal(root.querySelector('[aria-label="Play edited emote"]').disabled, false);
+    built.onDispose(); window.destroy(); service.destroy();
+});
+
 test('large emote libraries page and search every import while keeping built-ins and editor actions available', t => {
     const h = createHarness(t), get = h.grid.modules.get, played = [];
     let imports = Array.from({ length: EMOTE_LIBRARY_LIMIT }, (_, i) => ({ id: `import-${i}`, label: `Animation ${i + 1}` }));
