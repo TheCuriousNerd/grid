@@ -9,7 +9,7 @@ import {
     normalizeCreatorQuotas,
     validateCreatorGraph
 } from '../src/modules/core/components/CreatorRuntimeABI.js';
-import { CreatorRuntimeHost } from '../src/modules/core/components/CreatorRuntimeHost.js';
+import { creatorLocalTimeSnapshot, CreatorRuntimeHost } from '../src/modules/core/components/CreatorRuntimeHost.js';
 import { ComponentRuntimeManager } from '../src/modules/core/components/ComponentRuntimeManager.js';
 import {
     BehaviorComponentRuntime,
@@ -558,4 +558,140 @@ test('behavior state commits do not restage their own worker but authority chang
     authorityChange.properties.grants = ['storage'];
     assert.equal(definition.requiresRuntimeRestage(previous, stateOnly), false);
     assert.equal(definition.requiresRuntimeRestage(stateOnly, authorityChange), true);
+});
+
+
+test('local-time snapshots follow device timezone, DST, and system clock changes', () => {
+    const previous = process.env.TZ;
+    const intl = globalThis.Intl;
+    try {
+        process.env.TZ = 'America/New_York';
+        const before = creatorLocalTimeSnapshot(Date.parse('2026-11-01T05:59:59.123Z'));
+        assert.deepEqual(before, {
+            epochMilliseconds: Date.parse('2026-11-01T05:59:59.123Z'),
+            year: 2026, month: 11, day: 1, weekday: 0,
+            hours: 1, minutes: 59, seconds: 59, milliseconds: 123,
+            timezoneOffsetMinutes: 240, timeZone: 'America/New_York'
+        });
+        const after = creatorLocalTimeSnapshot(Date.parse('2026-11-01T06:00:00Z'));
+        assert.equal(after.hours, 1);assert.equal(after.minutes, 0);
+        assert.equal(after.timezoneOffsetMinutes, 300);
+        process.env.TZ = 'Asia/Tokyo';
+        const changed = creatorLocalTimeSnapshot(after.epochMilliseconds);
+        assert.equal(changed.hours, 15);assert.equal(changed.timezoneOffsetMinutes, -540);
+        assert.equal(changed.timeZone, 'Asia/Tokyo');
+        assert.throws(() => creatorLocalTimeSnapshot(NaN), /unavailable/);
+        globalThis.Intl = undefined;
+        assert.equal(creatorLocalTimeSnapshot(after.epochMilliseconds).timeZone, null);
+    } finally {
+        globalThis.Intl = intl;
+        if (previous === undefined) delete process.env.TZ;
+        else process.env.TZ = previous;
+    }
+});
+
+test('creator local-time query uses host samples and cloned results while ambient clocks stay blocked', async (t) => {
+    let now = Date.parse('2026-01-02T03:04:05.678Z');
+    const host = new CreatorRuntimeHost(hostOptions({
+        grants: ['queries.time', 'logs'], localTimeNow: () => now,
+        query: () => { throw new Error('local time must not reach a module query'); },
+        source: `
+            grid.on('start', async () => {
+                if (typeof Date !== 'undefined' || typeof performance !== 'undefined') {
+                    throw new Error('an ambient clock became available');
+                }
+                const first = await grid.queries.localTime();
+                first.year = 0;
+                const second = await grid.queries.localTime();
+                grid.logs.info(second);
+            });
+        `
+    }));
+    t.after(() => host.destroy());
+    await host.start();
+    await host.dispatch('start');
+    assert.deepEqual(JSON.parse(host.getSnapshot().logs.at(-1).message), creatorLocalTimeSnapshot(now));
+    now -= 3600_000;
+    await host.dispatch('start');
+    assert.deepEqual(JSON.parse(host.getSnapshot().logs.at(-1).message), creatorLocalTimeSnapshot(now));
+    assert.equal(host.getSnapshot().usage.queries, 4);
+});
+
+test('local-time and presentation grants are checked in both Worker and host', async (t) => {
+    for (const operation of ['await grid.queries.localTime()',
+        'grid.commands.presentTransform({ rotation: { z: 1 } })',
+        'grid.commands.releaseTransform()']) {
+        const host = new CreatorRuntimeHost(hostOptions({
+            source: `grid.on('start', async () => { ${operation}; });`
+        }));
+        t.after(() => host.destroy());
+        await host.start();
+        await assert.rejects(host.dispatch('start'), /grant .* is required/);
+    }
+    let sampled = false;
+    const replies = [];
+    const host = new CreatorRuntimeHost(hostOptions({
+        source: '', localTimeNow: () => { sampled = true; return 0; }
+    }));
+    host.worker = { postMessage: message => replies.push(message) };
+    await host._handleQuery({ name: 'localTime', requestId: 'forged', options: {} });
+    assert.equal(replies[0].ok, false);assert.match(replies[0].error.message, /not granted/);
+    assert.equal(sampled, false, 'denied host requests cannot even sample the clock');
+    for (const type of ['present-transform', 'release-transform']) {
+        await assert.rejects(host._applyCommandBatch([{ type, patch: {} }], {}), /not granted/);
+    }
+});
+
+test('local-time reads and transient presentation share existing event quotas and command batches', async (t) => {
+    const batches = [];
+    const host = new CreatorRuntimeHost(hostOptions({
+        grants: ['queries.time', 'commands.presentation'], localTimeNow: () => 1234,
+        source: `
+            grid.on('start', async () => {
+                const time = await grid.queries.localTime();
+                grid.commands.presentTransform({ rotation: { z: -time.seconds } });
+                grid.commands.releaseTransform();
+            });
+        `,
+        applyCommands: commands => { batches.push(commands); }
+    }));
+    t.after(() => host.destroy());
+    await host.start();await host.dispatch('start');
+    assert.deepEqual(batches, [[
+        { type: 'present-transform', patch: { rotation: { z: -1 } } },
+        { type: 'release-transform' }
+    ]]);
+    const limited = new CreatorRuntimeHost(hostOptions({
+        grants: ['queries.time'], quotas: { initTimeoutMs: 1000, eventTimeoutMs: 250, maxQueriesPerEvent: 1 },
+        source: `grid.on('start', async () => {
+            await grid.queries.localTime(); await grid.queries.localTime();
+        });`
+    }));
+    t.after(() => limited.destroy());
+    await limited.start();
+    await assert.rejects(limited.dispatch('start'), /query quota/);
+});
+
+test('visual graphs can query local time and use the general local presentation command', async (t) => {
+    const graph = { version: 1, nodes: [
+        { id: 'start', type: 'event', event: 'start', next: 'time' },
+        { id: 'time', type: 'query', query: 'queries.localTime', args: [], assign: 'time', next: 'display' },
+        { id: 'display', type: 'command', command: 'commands.presentTransform', args: {
+            rotation: { z: { from: 'variables', path: 'time.seconds' } }
+        }, next: 'release' },
+        { id: 'release', type: 'command', command: 'commands.releaseTransform', args: [], next: null }
+    ] };
+    assert.deepEqual(validateCreatorGraph(graph).errors, []);
+    const batches = [];
+    const host = new CreatorRuntimeHost(hostOptions({
+        contentHash: creatorGraphHash(graph), graph,
+        grants: ['queries.time', 'commands.presentation'], localTimeNow: () => 4321,
+        applyCommands: commands => { batches.push(commands); }
+    }));
+    t.after(() => host.destroy());
+    await host.start();await host.dispatch('start');
+    assert.deepEqual(batches, [[
+        { type: 'present-transform', patch: { rotation: { z: 4 } } },
+        { type: 'release-transform' }
+    ]]);
 });

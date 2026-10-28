@@ -121,6 +121,32 @@ export const VISUAL_GRAPH_OPERATIONS = Object.freeze([
         }]
     },
     {
+        name: 'commands.presentTransform',
+        kind: 'command',
+        label: 'Present local transform',
+        group: 'Actions',
+        grant: 'commands.presentation',
+        description: 'Apply a viewer-local visual transform without saving or replicating it.',
+        argStyle: 'single',
+        args: [{
+            key: 'patch',
+            label: 'Patch',
+            kind: 'transform-patch',
+            default: { rotation: { x: 0, y: 0, z: 0 } },
+            description: 'Absolute local presentation values; rotation is in radians and scale stays positive.'
+        }]
+    },
+    {
+        name: 'commands.releaseTransform',
+        kind: 'command',
+        label: 'Release local transform',
+        group: 'Actions',
+        grant: 'commands.presentation',
+        description: 'Release this behavior’s visual transform contribution.',
+        argStyle: 'list',
+        args: []
+    },
+    {
         name: 'commands.setComponentProperty',
         kind: 'command',
         label: 'Set component property',
@@ -330,6 +356,17 @@ export const VISUAL_GRAPH_OPERATIONS = Object.freeze([
         argStyle: 'list',
         args: [],
         defaultAssign: 'player'
+    },
+    {
+        name: 'queries.localTime',
+        kind: 'query',
+        label: 'Query local time',
+        group: 'Queries',
+        grant: 'queries.time',
+        description: 'Read this viewer’s device-local date, time, timezone, and UTC offset.',
+        argStyle: 'list',
+        args: [],
+        defaultAssign: 'localTime'
     },
     physicsQuery('queries.raycast', 'Raycast',
         'Cast a ray and read the first hit.',

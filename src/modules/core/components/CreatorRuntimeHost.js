@@ -12,6 +12,8 @@ import { CREATOR_RUNTIME_WORKER_SOURCE } from './CreatorRuntimeWorker.js';
 
 const COMMAND_GRANTS = Object.freeze({
     transform: 'commands.transform',
+    'present-transform': 'commands.presentation',
+    'release-transform': 'commands.presentation',
     'set-component-property': 'commands.component',
     invoke: 'commands.action',
     emit: 'commands.emit',
@@ -24,6 +26,7 @@ const QUERY_GRANTS = Object.freeze({
     objectByLabel: 'queries.object',
     components: 'queries.components',
     player: 'queries.player',
+    localTime: 'queries.time',
     raycast: 'queries.physics',
     segmentCast: 'queries.physics',
     sphereCast: 'queries.physics',
@@ -66,6 +69,30 @@ export class CreatorRuntimeError extends Error {
     }
 }
 
+/** A cloneable device-local civil-time sample, never an ambient Worker clock. */
+export function creatorLocalTimeSnapshot(epochMilliseconds = Date.now()) {
+    const instant = new Date(Number(epochMilliseconds));
+    if (!Number.isFinite(instant.getTime())) throw new Error('Device local time is unavailable');
+    let timeZone = null;
+    try {
+        const name = globalThis.Intl?.DateTimeFormat?.().resolvedOptions?.().timeZone;
+        if (typeof name === 'string') timeZone = name.slice(0, 128);
+    } catch { /* civil time and its numeric UTC offset remain available */ }
+    return {
+        epochMilliseconds: instant.getTime(),
+        year: instant.getFullYear(),
+        month: instant.getMonth() + 1,
+        day: instant.getDate(),
+        weekday: instant.getDay(),
+        hours: instant.getHours(),
+        minutes: instant.getMinutes(),
+        seconds: instant.getSeconds(),
+        milliseconds: instant.getMilliseconds(),
+        timezoneOffsetMinutes: instant.getTimezoneOffset(),
+        timeZone
+    };
+}
+
 /**
  * Renderer-side controller for one isolated creator worker. The worker can
  * propose cloneable commands and request narrow reads; this host validates
@@ -83,6 +110,7 @@ export class CreatorRuntimeHost {
         seed = 1,
         workerFactory = defaultWorkerFactory,
         query = null,
+        localTimeNow = () => Date.now(),
         applyCommands = null,
         onDiagnostic = null,
         signal = null
@@ -97,6 +125,7 @@ export class CreatorRuntimeHost {
         this.seed = Number(seed) | 0;
         this.workerFactory = workerFactory;
         this.query = typeof query === 'function' ? query : async () => null;
+        this.localTimeNow = typeof localTimeNow === 'function' ? localTimeNow : () => Date.now();
         this.applyCommands = typeof applyCommands === 'function'
             ? applyCommands : async () => true;
         this.onDiagnostic = typeof onDiagnostic === 'function' ? onDiagnostic : null;
@@ -497,7 +526,9 @@ export class CreatorRuntimeHost {
                     code: 'CREATOR_MESSAGE_QUOTA'
                 });
             }
-            const value = await this.query(message.name, cloneCreatorValue(message.options, null));
+            const value = message.name === 'localTime'
+                ? creatorLocalTimeSnapshot(this.localTimeNow())
+                : await this.query(message.name, cloneCreatorValue(message.options, null));
             if (creatorValueBytes(value) > this.quotas.maxMessageBytes) {
                 throw new CreatorRuntimeError('Creator query result exceeds the message quota', {
                     code: 'CREATOR_MESSAGE_QUOTA'
