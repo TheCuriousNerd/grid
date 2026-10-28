@@ -14,6 +14,7 @@ export {
     MIN_SCENE_GRID_TILES, MAX_SCENE_GRID_TILES
 } from './GridFloor.js';
 import { composeMovementInput } from '../../../core/movementInput.js';
+import { getSpaceUserMovementSettings } from '../spaces/SpaceUserPolicy.js';
 import { AVATAR_DISC_CENTER_HEIGHT } from '../../../core/avatarDisc.js';
 import { splitSerializedColor } from '../../../core/color.js';
 import { FlatlandPresentationManager } from '../../../core/FlatlandPresentation.js';
@@ -141,6 +142,16 @@ export function flatlandPlacementScaleMultiplier(viewHeight) {
         1,
         MAX_FLATLAND_PLACEMENT_SCALE
     );
+}
+
+export function getSceneMovementSettings(scene) {
+    const base = finiteWalkNumber(scene?.moveSpeed, 6, 0);
+    const sprint = base * finiteWalkNumber(scene?.sprintMultiplier, 2.5, 0);
+    return getSpaceUserMovementSettings(scene?.grid, {
+        movementSpeed: base, sprintSpeed: sprint, crouchSpeed: base * WALK_CROUCH_SPEED,
+        flySpeed: base, flySprintSpeed: sprint, jumpSpeed: WALK_JUMP_SPEED,
+        gravity: -WALK_GRAVITY, movementAcceleration: 10
+    });
 }
 
 function scaledPlacementVector(value, multiplier) {
@@ -815,6 +826,55 @@ export function computeWalkGroundY(colliders, x, z, maxY = Infinity, floor = DEF
         if (surface > ground) ground = surface;
     }
     return ground;
+}
+
+/** Recover only a nearby supporting top with a clear head path and final body. */
+export function computeWalkRecoveryGroundY({ x, z, feetY, height = DEFAULT_WALK_EYE_HEIGHT,
+    maxRise = WALK_STEP_HEIGHT, maxDrop = 0.05, referenceHeight = height },
+colliders, floor = DEFAULT_GRID_FLOOR) {
+    if (![x, z, feetY, height, maxRise, maxDrop, referenceHeight].every(Number.isFinite)) return null;
+    const normalized = [...(colliders || [])].map(normalizeWalkCollider);
+    const headY = feetY + height;
+    // One-way surfaces support a player already above them. Being inside their
+    // non-solid volume must not become an upward snap or a new jump grant.
+    const supports = normalized.filter(collider => collider.solid
+        || (colliderSurfaceY(collider, x, z) ?? Infinity) <= feetY + WALK_COLLISION_EPSILON);
+    const ground = computeWalkGroundY(supports, x, z,
+        Math.min(feetY + Math.max(0, maxRise), feetY + Math.max(height, referenceHeight)), floor);
+    if (!Number.isFinite(ground) || ground < feetY - Math.max(0, maxDrop)
+        - WALK_COLLISION_EPSILON) return null;
+    const nextHeadY = ground + height;
+    // A scaled/calibrated camera can be higher than the fixed collision body.
+    // A floor-authored camera teleport then puts that whole body below its
+    // intended support. Only that supporting slab may be crossed on recovery;
+    // other ceilings and the final body volume must still be clear.
+    const headPath = ground > headY + WALK_COLLISION_EPSILON
+        ? normalized.filter(collider => {
+            const surface = colliderSurfaceY(collider, x, z);
+            return surface === null || Math.abs(surface - ground) > WALK_COLLISION_EPSILON;
+        }) : normalized;
+    if (computeWalkCeilingY(headPath, x, z, headY, nextHeadY) !== null) return null;
+    if (normalized.some(collider => colliderBlocksAt(collider, x, z,
+        ground + WALK_COLLISION_EPSILON, nextHeadY - WALK_COLLISION_EPSILON,
+        WALK_PLAYER_RADIUS, 0))) return null;
+    return ground;
+}
+
+function recoverWalkSupport(scene, maxRise = WALK_STEP_HEIGHT, { cameraAuthored = false } = {}) {
+    const position = scene._getMovementPosition?.() || scene.camera?.position;
+    if (!position) return false;
+    const cameraHeight = scene.cameraMode === 'third' ? 0 : getFirstPersonCameraHeight(true, scene);
+    const height = walkBodyHeight(scene);
+    const referenceHeight = cameraAuthored ? Math.max(height, getFirstPersonCameraHeight(true, scene)) : height;
+    const ground = computeWalkRecoveryGroundY({ x: position.x, z: position.z,
+        feetY: position.y - cameraHeight, height, referenceHeight,
+        maxRise: cameraAuthored ? Math.max(maxRise, referenceHeight) : maxRise },
+    scene.walkColliders?.values?.() || [], scene._gridFloorBounds);
+    if (ground === null) return false;
+    position.y = ground + cameraHeight;
+    scene.walkGrounded = true;
+    scene.walkVerticalVelocity = 0;
+    return true;
 }
 
 function colliderCeilingY(collider, x, z, radius) {
@@ -2849,7 +2909,10 @@ export default {
             }
             if (next === (this.walkMode === true)) {
                 const position = this._getMovementPosition?.() || this.camera?.position;
-                if (next && position) this._teleportWalkPhysicsController?.(position);
+                if (next && position) {
+                    recoverWalkSupport(this, walkBodyHeight(this), { cameraAuthored: true });
+                    this._teleportWalkPhysicsController?.(position);
+                }
                 else if (!next) this._removeWalkPhysicsController?.();
                 return next;
             }
@@ -2860,26 +2923,9 @@ export default {
             this.walkVerticalVelocity = 0;
             const movementPosition = this._getMovementPosition?.() || this.camera?.position;
             if (next && movementPosition) {
-                const isThirdPerson = this.cameraMode === 'third';
-                const cameraHeight = getFirstPersonCameraHeight(true, this);
-                const feetY = isThirdPerson
-                    ? movementPosition.y
-                    : movementPosition.y - cameraHeight;
-                const groundY = computeWalkGroundY(
-                    this.walkColliders?.values?.() || [],
-                    movementPosition.x,
-                    movementPosition.z,
-                    feetY + WALK_STEP_HEIGHT,
-                    this._gridFloorBounds
-                );
-                const groundedY = groundY + (isThirdPerson ? 0 : cameraHeight);
-                if (movementPosition.y <= groundedY) {
-                    movementPosition.y = groundedY;
-                    this.walkGrounded = true;
-                } else {
-                    // Switching to walk while flying starts a natural fall.
-                    this.walkGrounded = false;
-                }
+                // Legacy camera-authored spawns may name the supporting floor.
+                // Recover a nearby valid top instead of placing the feet below it.
+                this.walkGrounded = recoverWalkSupport(this, walkBodyHeight(this), { cameraAuthored: true });
             } else {
                 this.walkGrounded = false;
             }
@@ -2956,25 +3002,7 @@ export default {
             this._resetWalkTapGesture();
             const movementPosition = this._getMovementPosition?.() || this.camera?.position;
             if (this.walkMode && movementPosition) {
-                const isThirdPerson = this.cameraMode === 'third';
-                const cameraHeight = getFirstPersonCameraHeight(true, this);
-                const feetY = isThirdPerson
-                    ? movementPosition.y
-                    : movementPosition.y - cameraHeight;
-                const groundY = computeWalkGroundY(
-                    this.walkColliders?.values?.() || [],
-                    movementPosition.x,
-                    movementPosition.z,
-                    feetY + WALK_STEP_HEIGHT,
-                    this._gridFloorBounds
-                );
-                const groundedY = groundY + (isThirdPerson ? 0 : cameraHeight);
-                if (movementPosition.y <= groundedY) {
-                    movementPosition.y = groundedY;
-                    this.walkGrounded = true;
-                } else {
-                    this.walkGrounded = false;
-                }
+                this.walkGrounded = recoverWalkSupport(this, walkBodyHeight(this), { cameraAuthored: true });
             } else {
                 this.walkGrounded = false;
             }
@@ -3641,10 +3669,10 @@ export default {
                 this.flatlandPlayerYaw
             );
         }
-        const targetSpeed = this.moveSpeed
-            * (keys.sprint ? this.sprintMultiplier : 1);
+        const settings = getSceneMovementSettings(this);
+        const targetSpeed = keys.sprint ? settings.sprintSpeed : settings.movementSpeed;
         wish.multiplyScalar(targetSpeed);
-        const smoothing = 1 - Math.exp(-10 * deltaTime);
+        const smoothing = 1 - Math.exp(-settings.movementAcceleration * deltaTime);
         this.velocity.lerp(wish, smoothing);
         this.velocity.y = 0;
         if (wish.lengthSq() === 0 && this.velocity.lengthSq() < 0.0004) {
@@ -4456,7 +4484,7 @@ export default {
             ? Math.min(numericDelta, WALK_MAX_PHYSICS_DELTA)
             : 0;
         if (dt <= 0) return true;
-        if (!this.walkGrounded) this.walkVerticalVelocity += WALK_GRAVITY * dt;
+        if (!this.walkGrounded) this.walkVerticalVelocity -= getSceneMovementSettings(this).gravity * dt;
         else if (this.walkVerticalVelocity < 0) this.walkVerticalVelocity = 0;
         const desired = {
             x: (Number(horizontalVelocity?.x) || 0) * dt,
@@ -4614,12 +4642,15 @@ export default {
             .addScaledVector(rightVec, movement.x);
         wish.y += movement.vertical;
 
-        const targetSpeed = this.moveSpeed * (this.crouching ? WALK_CROUCH_SPEED : sprint ? this.sprintMultiplier : 1);
+        const settings = getSceneMovementSettings(this);
+        const targetSpeed = this.walkMode
+            ? this.crouching ? settings.crouchSpeed : sprint ? settings.sprintSpeed : settings.movementSpeed
+            : sprint ? settings.flySprintSpeed : settings.flySpeed;
         wish.multiplyScalar(targetSpeed);
 
         // Smooth the velocity toward the target (frame-rate independent);
         // gives gentle acceleration and a short glide on release.
-        const smoothing = 1 - Math.exp(-10 * deltaTime);
+        const smoothing = 1 - Math.exp(-settings.movementAcceleration * deltaTime);
         this.velocity.lerp(wish, smoothing);
         if (this.walkMode) this.velocity.y = 0;
 
@@ -4826,11 +4857,18 @@ export default {
         }
         this._lastWalkUpTapAt = now;
         this._lastWalkUpTapCode = code;
+        // Ground contact can remain true when a moving tabletop enters the
+        // capsule. Recover its higher walkable top before launching the jump.
+        if (this.walkMode && this.walkVerticalVelocity <= 0
+            && recoverWalkSupport(this, walkBodyHeight(this))) {
+            const position = this._getMovementPosition?.() || this.camera?.position;
+            this._teleportWalkPhysicsController?.(position);
+        }
         if (this.walkMode && this.walkGrounded) {
             if (this.crouching && !this._setCrouching?.(false)) return 'blocked';
             this._crouchLatched = false;
             this.walkGrounded = false;
-            this.walkVerticalVelocity = WALK_JUMP_SPEED;
+            this.walkVerticalVelocity = getSceneMovementSettings(this).jumpSpeed;
             return 'jump';
         }
         return 'tap';
@@ -4840,6 +4878,7 @@ export default {
         const position = this._getMovementPosition?.() || this.camera?.position;
         if (!this.walkMode || !position) return;
         if (usePhysics && this._moveWalkWithPhysics?.(deltaTime, { x: 0, z: 0 })) return;
+        if (this.walkVerticalVelocity <= 0 && recoverWalkSupport(this)) return;
         const isThirdPerson = this.cameraMode === 'third';
         const cameraHeight = getFirstPersonCameraHeight(true, this);
         const feetY = position.y - (isThirdPerson ? 0 : cameraHeight);
@@ -4871,7 +4910,7 @@ export default {
             : 0;
         if (dt === 0) return;
         this.walkGrounded = false;
-        this.walkVerticalVelocity += WALK_GRAVITY * dt;
+        this.walkVerticalVelocity -= getSceneMovementSettings(this).gravity * dt;
         const headOffset = isThirdPerson
             ? walkBodyHeight(this)
             : walkBodyHeight(this) - cameraHeight;

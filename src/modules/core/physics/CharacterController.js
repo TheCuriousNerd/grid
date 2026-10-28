@@ -139,11 +139,11 @@ export class CapsuleCharacterController {
         if (distance <= EPSILON) return [];
         const capsule = this._capsuleAt(position);
         const bottom = position.y - this.halfHeight - this.radius;
-        return this.queryService.capsuleCast(this._queryOptions({
+        const hits = this.queryService.capsuleCast(this._queryOptions({
             ...capsule,
             direction: delta,
             distance,
-            maxResults: maximumResults,
+            maxResults: CHARACTER_CONTROLLER_LIMITS.maxHits,
             predicate: (metadata, proxyId) => {
                 if (metadata?.oneWayWalkable !== true) return true;
                 if (delta.y >= -EPSILON) return false;
@@ -151,6 +151,13 @@ export class CapsuleCharacterController {
                 return !proxy?.aabb || bottom >= proxy.aabb.max.y - this.skinWidth * 2;
             }
         }), this._hits);
+        // A teleport or moving platform can leave a shallow initial overlap.
+        // Zero-distance hits must allow outward or tangential escape, while
+        // retaining inward contacts that would deepen the overlap.
+        // Keep other hits (especially ceilings) in the same bounded sweep.
+        return hits.filter(hit => hit.distance > EPSILON
+            || delta.x * hit.normal.x + delta.y * hit.normal.y + delta.z * hit.normal.z < -EPSILON)
+            .slice(0, maximumResults);
     }
 
     _overlaps(position) {

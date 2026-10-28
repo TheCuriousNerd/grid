@@ -552,3 +552,53 @@ test('a creation hold lets a contraption assembled across frames start together'
     }
     assert.ok(burst.getBodyState('first').position.y < 5, 'an endless creation burst cannot hold a body forever');
 });
+
+
+test('an initially embedded capsule can move outward without losing later ceiling hits', () => {
+    const service = new SpatialQueryService();
+    service.registerProxy('room', { id: 'floor',
+        shape: { type: 'box', halfExtents: { x: 3, y: 0.1, z: 3 } }, position: { y: -0.1 } });
+    const controller = new CapsuleCharacterController(service, {
+        id: 'embedded', position: { y: 0.8 }, radius: 0.3, halfHeight: 0.55,
+        skinWidth: 0.02, stepHeight: 0
+    });
+    controller.setVelocity({ y: 5.5 });
+    const escaped = controller.move({ y: 0.2 });
+    near(escaped.position.y, 1);
+    assert.equal(escaped.grounded, false);
+    controller.teleport({ y: 0.8 });
+    const inward = controller.move({ y: -0.2 });
+    near(inward.position.y, 0.8);
+    assert.equal(inward.grounded, true);
+    service.registerProxy('room', { id: 'ceiling',
+        shape: { type: 'box', halfExtents: { x: 3, y: 0.1, z: 3 } }, position: { y: 2.1 } });
+    controller.teleport({ y: 0.8 });controller.setVelocity({ y: 5.5 });
+    const blocked = controller.move({ y: 2 });
+    assert.ok(blocked.position.y + 0.85 <= 2.001);
+    assert.ok(blocked.contacts.some(contact => contact.proxyId === 'ceiling'));
+    controller.destroy();
+});
+
+
+test('a side-overlapped capsule slides upward but retains inward walls and later ceilings', () => {
+    const service = new SpatialQueryService();
+    service.registerProxy('room', { id: 'side-wall',
+        shape: { type: 'box', halfExtents: { x: 0.2, y: 2, z: 2 } },
+        position: { x: 0.4, y: 1 } });
+    const controller = new CapsuleCharacterController(service, {
+        id: 'side-embedded', position: { y: 0.85 }, radius: 0.3, halfHeight: 0.55,
+        skinWidth: 0.02, stepHeight: 0
+    });
+    controller.setVelocity({ y: 5.5 });
+    near(controller.move({ y: 0.3 }).position.y, 1.15);
+    controller.teleport({ y: 0.85 });
+    near(controller.move({ x: 0.2 }).position.x, 0);
+    service.registerProxy('room', { id: 'ceiling',
+        shape: { type: 'box', halfExtents: { x: 3, y: 0.1, z: 3 } }, position: { y: 2.1 } });
+    controller.teleport({ y: 0.85 });controller.setVelocity({ y: 5.5 });
+    const blocked = controller.move({ y: 2 });
+    assert.ok(blocked.position.y > 0.85, 'the side contact permits upward progress');
+    assert.ok(blocked.position.y + 0.85 <= 2.001);
+    assert.ok(blocked.contacts.some(contact => contact.proxyId === 'ceiling'));
+    controller.destroy();
+});
