@@ -148,6 +148,10 @@ function creatorWorkerMain() {
         },
         commands: Object.freeze({
             transform: (patch) => pushCommand('commands.transform', { type: 'transform', patch }),
+            presentTransform: (patch) => pushCommand('commands.presentation', {
+                type: 'present-transform', patch
+            }),
+            releaseTransform: () => pushCommand('commands.presentation', { type: 'release-transform' }),
             setComponentProperty: (componentId, property, value) =>
                 pushCommand('commands.component', {
                     type: 'set-component-property', componentId, property, value
@@ -165,6 +169,7 @@ function creatorWorkerMain() {
                 'objectByLabel', { label }, 'queries.object'),
             components: () => query('components', {}, 'queries.components'),
             player: () => query('player', {}, 'queries.player'),
+            localTime: () => query('localTime', {}, 'queries.time'),
             raycast: (options = {}) => query('raycast', options, 'queries.physics'),
             segmentCast: (options = {}) => query('segmentCast', options, 'queries.physics'),
             sphereCast: (options = {}) => query('sphereCast', options, 'queries.physics'),

@@ -187,6 +187,33 @@ test('stale transactions fail with an inspectable conflict before preparation or
     assert.deepEqual(calls, []);
 });
 
+test('synchronous commit preparation can reject and roll back the candidate before persistence', async () => {
+    const { coordinator, state, calls } = createHarness();
+    await assert.rejects(coordinator.execute(state.target, [
+        { op: 'set-properties', componentId: 'meter', updates: { value: 8 } }
+    ], { objectPatch: { name: 'After' }, beforeCommit() {
+        assert.equal(state.components[0].properties.value, 8);
+        throw new Error('presentation conflict');
+    } }), /presentation conflict/);
+    assert.equal(state.components[0].properties.value, 1);
+    assert.equal(state.object.name, 'Before');
+    assert.deepEqual(calls, ['apply', 'reconcile', 'rollback', 'reconcile-rollback']);
+});
+
+test('commit preparation cannot cross an async gap or bypass the final authority check', async () => {
+    for (const asynchronous of [false, true]) {
+        const { coordinator, state, calls } = createHarness();
+        await assert.rejects(coordinator.execute(state.target, [
+            { op: 'set-properties', componentId: 'meter', updates: { value: 8 } }
+        ], { beforeCommit() {
+            if (asynchronous) return Promise.resolve();
+            coordinator.resolve = () => null;
+        } }), asynchronous ? /must be synchronous/ : /Permission changed/);
+        assert.equal(state.components[0].properties.value, 1);
+        assert.ok(!calls.includes('commit'));
+    }
+});
+
 test('permission or concurrent changes after async preparation reject without a live swap', async () => {
     let release;
     let markStarted;

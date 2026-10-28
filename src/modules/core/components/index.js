@@ -1318,6 +1318,12 @@ export default {
                 delete object.data?.[dataKey];
             }
         }
+        // An active presentation still owns the display pose. Adopt the
+        // transaction's authored transform before its revision is checked,
+        // then reapply those viewer-local contributions against the new base.
+        this.runtime?.animationBindings?.reconcilePersistenceTransform({
+            object, authoredTransform: state
+        });
         return true;
     },
 
