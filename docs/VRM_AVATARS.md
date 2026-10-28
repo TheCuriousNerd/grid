@@ -164,22 +164,48 @@ commands** restores the built-ins and clears imported shortcuts together.
 These resets keep names, files and playback settings. Renaming an imported
 emote keeps its shortcut. Search also matches assigned slash commands.
 
-Each emote has an **Edit** button with saved speed (0.25–2×), loop and
+Each emote has an **Edit** button with saved speed (0.25–2×), loop, **Hold last frame** and
 upper/full-body settings, plus Play, local Preview and Reset parameters.
 Upper-body playback leaves hips and legs to locomotion; only keyed
-joints and expressions override tracking. Full-body playback is in place and
-ends when you walk, run, jump or crouch. Stop and missing peer frames blend back
+joints and expressions override tracking. Full-body playback is in place and,
+by default, ends when you walk, run, jump or crouch. Stop and missing peer frames blend back
 to the underlying pose. Buttons play without posting chat messages. Changing
 one emote's parameters does not change the others; edits apply to its current
 playback. Imported emotes also have a name field and **Save name**; built-in
 names remain fixed.
 
+Clicking an emote, Play, Preview or Stop returns keyboard focus to the world,
+so movement keys work without an extra canvas click. Keyboard activation keeps
+the button focused for accessible navigation; edit fields retain normal focus.
+
+**Playback speed** is at the top of each emote's editor. Drag the slider or enter
+an exact multiplier from 0.25× to 2×; 1× is the original speed. Adjustments keep
+the current playback position. **Reset to 1×** restores only that emote's speed,
+preserving its other parameters.
+
+**Override locomotion** lets a full-body emote keep playing while walking,
+running, jumping or crouching, for gestures such as Roll. The emote controls
+its selected keyed joints and suspends foot planting while its full-body pose
+is active. Unchecked parts keep their tracking or base animation. Movement
+input, collisions and player position remain controlled by Grid; this option
+does not add animation root motion. The setting saves per emote, applies to
+buttons and slash commands, updates current playback, and resets to off with
+Reset parameters. Stop, clip completion, space/avatar changes and space policy
+still end playback; Loop and Hold last frame keep their existing behavior.
+
+With Loop off, **Hold last frame** plays once and keeps the final pose at full
+influence until Stop, another emote, or a space/avatar change. It is useful for
+death, sitting and lying-down clips. Full-body movement cancellation still
+applies unless **Override locomotion** is on. Loop takes precedence; its checkbox temporarily disables the hold
+control without clearing the saved choice. Held poses continue streaming to
+peers, and Reset parameters turns holding off.
+
 **Parts controlled by this emote** has independent toggles for head/neck,
 chest/spine, hips, legs/feet, arms/shoulders, wrists, fingers and face/eyes.
 Unchecked channels keep their underlying tracking or locomotion. These choices
 save per emote, update current playback, and filter the pose sent to peers.
-Enabling either hips or legs selects full-body playback and its movement-cancel
-behavior. The upper/full-body selector switches those two regions together
+Enabling either hips or legs selects full-body playback; **Override locomotion**
+controls whether movement cancels it. The upper/full-body selector switches those two regions together
 while preserving the other toggles. **Face & eyes** can disable facial channels
 for one emote without changing global Facial influence.
 

@@ -38,10 +38,15 @@ export class AvatarEmotesWindow {
                 if (!disposed && root.isConnected) { error.textContent = reason?.message || 'The animation action failed. Please try again.'; error.hidden = false; }
             }
         };
-        const btn = (label, run) => {
+        const btn = (label, run, { returnFocusToWorld = false } = {}) => {
             const button = document.createElement('button'); button.type = 'button'; button.textContent = label;
             button.style.cssText = 'padding:9px 12px;border:1px solid #555568;border-radius:6px;background:#292937;color:#eee;cursor:pointer';
-            button.addEventListener('click', () => { void act(run); }); return button;
+            button.addEventListener('click', event => {
+                // Pointer playback must not leave movement keys owned by a UI button.
+                // Keyboard/assistive activation keeps its focus and visible focus ring.
+                if (returnFocusToWorld && event.detail > 0) button.blur();
+                void act(run);
+            }); return button;
         };
         const field = (parent, label, input) => {
             const row = document.createElement('label'); row.style.cssText = 'display:flex;align-items:center;gap:8px;flex-wrap:wrap';
@@ -173,6 +178,23 @@ export class AvatarEmotesWindow {
             const explanation = document.createElement('p'); explanation.style.cssText = 'margin:0;color:#aaa;font-size:12px';
             explanation.textContent = 'Parameters save automatically for this emote and update its current playback.';
             editor.append(explanation);
+            const speedGroup = document.createElement('fieldset'); speedGroup.style.cssText = 'border:0;margin:0;padding:0;min-width:0';
+            const speedLegend = document.createElement('legend'); speedLegend.textContent = 'Playback speed'; speedLegend.style.marginBottom = '8px';
+            const speedControls = document.createElement('div'); speedControls.style.cssText = 'display:flex;align-items:center;gap:8px;flex-wrap:wrap';
+            const speedSlider = document.createElement('input'); speedSlider.type = 'range';
+            speedSlider.min = '0.25'; speedSlider.max = '2'; speedSlider.step = '0.05'; speedSlider.style.cssText = 'flex:1;min-width:100px';
+            speedSlider.setAttribute('aria-label', 'Playback speed slider');
+            const speed = document.createElement('input'); speed.type = 'number'; speed.min = '0.25'; speed.max = '2'; speed.step = '0.05';
+            speed.setAttribute('aria-label', 'Playback speed'); styleInput(speed); speed.style.width = '64px';
+            const speedUnit = document.createElement('span'); speedUnit.textContent = '×';
+            const resetSpeed = btn('Reset to 1×', () => this.api?.setEmoteParameters?.(id, { speed: 1 }));
+            resetSpeed.setAttribute('aria-label', 'Reset playback speed');
+            speedControls.append(speedSlider, speed, speedUnit, resetSpeed); speedGroup.append(speedLegend, speedControls);
+            const speedHint = document.createElement('p'); speedHint.style.cssText = 'margin:6px 0 0;color:#aaa;font-size:12px';
+            speedHint.textContent = '0.25× is quarter speed; 1× is normal; 2× is double speed.';
+            speedGroup.append(speedHint); editor.append(speedGroup);
+            editorFields.push({ key: 'speed', input: speedSlider });
+            speedSlider.addEventListener('input', () => { void act(() => this.api?.setEmoteParameters?.(id, { speed: Number(speedSlider.value) })); });
             if (!entry.builtin) {
                 nameInput = field(editor, 'Emote name', document.createElement('input')); nameInput.type = 'text'; nameInput.maxLength = 64; styleInput(nameInput);
                 editor.append(btn('Save name', () => this.api?.renameEmote?.(id, nameInput.value)));
@@ -193,13 +215,19 @@ export class AvatarEmotesWindow {
             commandHint.textContent = 'Use up to 32 letters, numbers, hyphens or underscores, starting with a letter. Commands ignore case. Leave blank to remove this shortcut; /emote name still works. Reset restores the built-in command or clears an imported shortcut.';
             editor.append(commandActions, commandHint);
             const body = field(editor, 'Emote body', document.createElement('select')); styleInput(body);
-            for (const [value, label] of [['upper', 'Upper body · keep locomotion'], ['full', 'Full body · movement cancels']]) {
+            for (const [value, label] of [['upper', 'Upper body · keep locomotion'], ['full', 'Full body']]) {
                 const option = document.createElement('option'); option.value = value; option.textContent = label; body.append(option);
             }
-            const speed = field(editor, 'Playback speed', document.createElement('input'));
-            speed.type = 'number'; speed.min = '0.25'; speed.max = '2'; speed.step = '0.25'; styleInput(speed); speed.style.width = '70px';
+            const locomotion = field(editor, 'Override locomotion', document.createElement('input')); locomotion.type = 'checkbox';
+            const locomotionHint = document.createElement('p'); locomotionHint.style.cssText = 'margin:0;color:#aaa;font-size:12px';
+            locomotionHint.textContent = 'Keep a full-body emote playing while walking, running, jumping or crouching. Useful for rolls. Movement keys still move you; unchecked body parts keep their tracking or animation.';
+            editor.append(locomotionHint);
             const loop = field(editor, 'Loop emote', document.createElement('input')); loop.type = 'checkbox';
-            for (const [key, input] of [['body', body], ['speed', speed], ['loop', loop]]) {
+            const hold = field(editor, 'Hold last frame', document.createElement('input')); hold.type = 'checkbox';
+            const holdHint = document.createElement('p'); holdHint.style.cssText = 'margin:0;color:#aaa;font-size:12px';
+            holdHint.textContent = 'With Loop off, keep the final pose until stopped or replaced. Movement ends full-body emotes unless Override locomotion is on.';
+            editor.append(holdHint);
+            for (const [key, input] of [['body', body], ['overrideLocomotion', locomotion], ['speed', speed], ['loop', loop], ['holdLastFrame', hold]]) {
                 editorFields.push({ key, input });
                 input.addEventListener('change', () => { void act(() => {
                     if (key === 'speed' && (!input.value || !Number.isFinite(Number(input.value)))) throw new Error('Enter a playback speed from 0.25 to 2.');
@@ -216,7 +244,7 @@ export class AvatarEmotesWindow {
                 input.addEventListener('change', () => { void act(() => this.api?.setEmoteParameters?.(id, { parts: { [key]: input.checked } })); });
             }
             const partsHint = document.createElement('p'); partsHint.style.cssText = 'margin:0;color:#aaa;font-size:12px';
-            partsHint.textContent = 'Unchecked parts keep their tracking or locomotion. Enabling hips or legs makes this a full-body emote, which stops when you move. Face & eyes uses the global Facial influence setting.';
+            partsHint.textContent = 'Unchecked parts keep their tracking or locomotion. Enabling hips or legs makes this a full-body emote. Face & eyes uses the global Facial influence setting.';
             editor.append(parts, partsHint);
             if (id === 'bow') {
                 const bow = field(editor, 'Bow depth', document.createElement('input'));
@@ -227,8 +255,8 @@ export class AvatarEmotesWindow {
                 bow.addEventListener('input', () => { void act(() => this.api?.setEmoteParameters?.(id, { bowDepth: Number(bow.value) })); });
             }
             const actions = document.createElement('div'); actions.style.cssText = 'display:flex;gap:8px;flex-wrap:wrap';
-            editorPlay = btn('Play', () => this.api?.playEmote?.(id)); editorPlay.setAttribute('aria-label', 'Play edited emote');
-            editorPreview = btn('Preview', () => this.api?.playEmote?.(id, { preview: true })); editorPreview.setAttribute('aria-label', 'Preview edited emote locally');
+            editorPlay = btn('Play', () => this.api?.playEmote?.(id), { returnFocusToWorld: true }); editorPlay.setAttribute('aria-label', 'Play edited emote');
+            editorPreview = btn('Preview', () => this.api?.playEmote?.(id, { preview: true }), { returnFocusToWorld: true }); editorPreview.setAttribute('aria-label', 'Preview edited emote locally');
             actions.append(editorPlay, editorPreview, btn('Reset parameters', () => this.api?.resetEmoteParameters?.(id))); editor.append(actions);
             if (!entry.builtin) {
                 const remove = btn('Remove from emotes', () => this.api?.removeEmote?.(id));
@@ -248,9 +276,9 @@ export class AvatarEmotesWindow {
         const preview = field(globals, 'Preview locally', document.createElement('input')); preview.type = 'checkbox';
         preview.addEventListener('change', () => { void act(() => this.api?.setEmoteOptions?.({ preview: preview.checked })); });
         globals.append(faceHint);
-        const stop = btn('Stop emote', () => this.api?.stopEmote?.());
+        const stop = btn('Stop emote', () => this.api?.stopEmote?.(), { returnFocusToWorld: true });
         const note = document.createElement('p'); note.style.cssText = 'margin:0;color:#aaa;font-size:12px';
-        note.textContent = `Select one or several VRMA, FBX, BVH or GLB files (up to ${EMOTE_IMPORT_BATCH_LIMIT} files at once). FBX libraries can be up to 64 MiB; other files up to 8 MiB. Each clip can last up to 60 seconds. Choose one take from an FBX/GLB library or import all animations, up to ${EMOTE_LIBRARY_LIMIT.toLocaleString()} saved emotes. FBX/GLB body clips become portable VRMA files usable by your avatar and Aster. Files stay in Inventory. Preview is visible only to you; other playback is visible to people in your space.`;
+        note.textContent = `Select one or several VRMA, FBX, BVH or GLB files (up to ${EMOTE_IMPORT_BATCH_LIMIT} files at once). FBX libraries can be up to 64 MiB; other files up to 8 MiB. Each clip can last up to 60 seconds. Choose one take from an FBX/GLB library or import all animations, up to ${EMOTE_LIBRARY_LIMIT.toLocaleString()} saved emotes. FBX/GLB body clips become portable VRMA files usable by your avatar and spawned avatars. Files stay in Inventory. Preview is visible only to you; other playback is visible to people in your space.`;
 
         const view = { refresh: () => {
             const api = this.api, available = typeof api?.getEmoteParameters === 'function';
@@ -258,7 +286,7 @@ export class AvatarEmotesWindow {
             const restrictions = state.restrictions || {};
             policy.textContent = [restrictions.custom, restrictions.builtin].filter(Boolean).join(' ');
             policy.hidden = !policy.textContent;
-            status.textContent = importing ? importMessage : !available ? 'Emotes are unavailable.' : state.loading ? 'Loading animation…' : state.playing ? 'Playing: ' + state.playing + (state.playbackOptions?.preview ? ' · local preview' : '') : importMessage || 'Ready';
+            status.textContent = importing ? importMessage : !available ? 'Emotes are unavailable.' : state.loading ? 'Loading animation…' : state.playing ? (state.holding ? 'Holding: ' : 'Playing: ') + state.playing + (state.playbackOptions?.preview ? ' · local preview' : '') : importMessage || 'Ready';
             if (document.activeElement !== face) face.value = String(Math.round((options.faceBlend ?? 1) * 100));
             faceValue.textContent = face.value + '%'; face.setAttribute('aria-valuetext', face.value + '%');
             face.disabled = preview.disabled = resetFace.disabled = !available; preview.checked = options.preview === true;
@@ -283,7 +311,7 @@ export class AvatarEmotesWindow {
                 library.scrollTop = 0;
                 for (const entry of visible) {
                     const row = document.createElement('div'); row.style.cssText = 'display:flex;gap:4px;min-width:0;flex-shrink:0';
-                    const play = btn(entry.label, () => this.api?.playEmote?.(entry.id)); play.style.cssText += ';flex:1;min-width:0;padding:9px 6px;overflow-wrap:anywhere';
+                    const play = btn(entry.label, () => this.api?.playEmote?.(entry.id), { returnFocusToWorld: true }); play.style.cssText += ';flex:1;min-width:0;padding:9px 6px;overflow-wrap:anywhere';
                     const reason = restrictions[entry.builtin ? 'builtin' : 'custom'];
                     play.disabled = !!reason;
                     play.title = reason || (entry.command ? '/' + entry.command : '/emote ' + entry.label);
@@ -311,8 +339,10 @@ export class AvatarEmotesWindow {
                 if (commandInput && document.activeElement !== commandInput) commandInput.value = entry.command ? '/' + entry.command : '';
                 const parameters = api.getEmoteParameters(entry.id);
                 for (const { key, input, output, part } of editorFields) {
+                    if (key === 'holdLastFrame') input.disabled = parameters.loop;
                     if (input.type === 'checkbox') input.checked = (part ? parameters.parts?.[key] : parameters[key]) === true;
                     else if (document.activeElement !== input) input.value = String(parameters[key]);
+                    if (key === 'speed' && input.type === 'range') input.setAttribute('aria-valuetext', input.value + ' times normal speed');
                     if (output) { output.textContent = input.value + '°'; input.setAttribute('aria-valuetext', input.value + ' degrees'); }
                 }
             }

@@ -1,6 +1,7 @@
 import { createAvatarLimitSettings } from '../src/modules/core/ui/AvatarLimitSettings.js';
 import { AvatarEmotesWindow } from '../src/modules/core/ui/AvatarEmotesWindow.js';
 import { AvatarEmotes } from '../src/modules/core/presence/AvatarEmotes.js';
+import { InputController } from '../src/modules/core/input/InputController.js';
 import { renderAvatarPhysicsSettings } from '../src/modules/core/ui/AvatarPhysicsSettings.js';
 import { BUILTIN_EMOTES, EMOTE_LIBRARY_LIMIT, normalizeAvatarPhysics, normalizeEmoteParameters } from '../shared/avatar-emotes.js';
 import { normalizeAvatarTracking } from '../shared/avatar-tracking.js';
@@ -7405,6 +7406,52 @@ test('physics multiplier resets affect only that multiplier and use the current 
     assert.deepEqual(settings, normalizeAvatarPhysics()); assert.equal(resets, 1);
 });
 
+test('pointer emote playback releases button focus without breaking held movement or keyboard navigation', t => {
+    const h = createHarness(t), get = h.grid.modules.get;
+    const oldWindow = globalThis.window;
+    globalThis.window = { addEventListener() {}, removeEventListener() {} };
+    const input = new InputController();
+    const api = {
+        listEmotes: () => [{ id: 'wave', label: 'Wave', builtin: true }, { id: 'custom-roll', label: 'Roll' }],
+        getEmoteParameters: normalizeEmoteParameters,
+        getEmoteStatus: () => ({ playing: 'Wave' }),
+        playEmote() {}, stopEmote() {}
+    };
+    h.grid.modules.get = id => id === 'core.presence' ? { api } : get(id);
+    const emotesWindow = new AvatarEmotesWindow(h.grid, h.windowManager); emotesWindow.init();
+    const built = emotesWindow.build(), root = built.content; h.document.body.append(root);
+    t.after(() => {
+        built.onDispose(); emotesWindow.destroy(); input.dispose();
+        if (oldWindow === undefined) delete globalThis.window; else globalThis.window = oldWindow;
+    });
+    const button = label => root.querySelectorAll('button').find(node => node.textContent === label);
+    const focus = node => {
+        h.document.activeElement = node;
+        node.blur = () => { if (h.document.activeElement === node) h.document.activeElement = h.document.body; };
+    };
+    const key = code => ({ code, target: h.document.activeElement });
+    const checkPlayback = node => {
+        focus(h.document.body); input.onKeyDown(key('KeyW'));
+        focus(node); node.dispatch('click', { detail: 1 });
+        assert.equal(h.document.activeElement, h.document.body, node.textContent + ' returns pointer focus to the world');
+        assert.equal(input.keys.forward, true, 'a key held across the click keeps moving');
+        input.onKeyUp(key('KeyW')); assert.equal(input.keys.forward, false, 'release still stops movement');
+        input.onKeyDown(key('KeyW')); assert.equal(input.keys.forward, true, 'a new press works without clicking the canvas');
+        input.onKeyUp(key('KeyW'));
+        focus(node); node.dispatch('click', { detail: 0 });
+        assert.equal(h.document.activeElement, node, 'keyboard and assistive activation preserve focus');
+        input.onKeyDown(key('Space')); assert.equal(input.keys.up, false, 'keyboard button activation does not jump');
+        input.onKeyDown(key('KeyW')); assert.equal(input.keys.forward, false, 'keyboard navigation retains UI ownership');
+    };
+    for (const label of ['Wave', 'Roll', 'Stop emote']) checkPlayback(button(label));
+    const edit = root.querySelector('[aria-label="Edit Wave"]'); focus(edit); edit.dispatch('click', { detail: 1 });
+    assert.equal(h.document.activeElement, edit, 'editing does not opt into playback focus behavior');
+    checkPlayback(root.querySelector('[aria-label="Play edited emote"]'));
+    checkPlayback(root.querySelector('[aria-label="Preview edited emote locally"]'));
+    focus(root.querySelector('[aria-label="Playback speed"]'));
+    input.onKeyDown(key('KeyW')); assert.equal(input.keys.forward, false, 'editing an input still suppresses world movement');
+});
+
 test('emote Edit keeps Bow parameters separate, preserves active inputs, and renames only imports', t => {
     const h = createHarness(t), hash = 'a'.repeat(64), id = 'custom-' + hash.slice(0, 16);
     const records = new Map([['emoteLibrary', [{ id, hash, label: 'Imported greeting', duration: 2 }]]]);
@@ -7433,6 +7480,26 @@ test('emote Edit keeps Bow parameters separate, preserves active inputs, and ren
     assert.equal(root.querySelector('[aria-label="Bow depth"]'), null);
     const speed = root.querySelector('[aria-label="Playback speed"]'); speed.value = '1.5'; speed.dispatch('change');
     assert.equal(service.getParameters('wave').speed, 1.5); assert.equal(service.getParameters('bow').speed, 1);
+    const speedSlider = root.querySelector('[aria-label="Playback speed slider"]');
+    assert.equal(speedSlider.value, '1.5');
+    h.document.activeElement = speedSlider; speedSlider.value = '0.65'; speedSlider.dispatch('input');
+    assert.equal(service.getParameters('wave').speed, 0.65); assert.equal(speed.value, '0.65');
+    assert.equal(speedSlider.getAttribute('aria-valuetext'), '0.65 times normal speed');
+    assert.equal(root.querySelector('[aria-label="Playback speed slider"]'), speedSlider, 'live speed edits preserve the dragged slider');
+    h.document.activeElement = null;
+    const hold = root.querySelector('[aria-label="Hold last frame"]'); hold.checked = true; hold.dispatch('change');
+    assert.equal(service.getParameters('wave').holdLastFrame, true);
+    assert.equal(service.getParameters('bow').holdLastFrame, false);
+    const loop = root.querySelector('[aria-label="Loop emote"]'); loop.checked = true; loop.dispatch('change');
+    assert.equal(hold.disabled, true); assert.equal(hold.checked, true, 'loop preserves the saved hold choice');
+    loop.checked = false; loop.dispatch('change'); assert.equal(hold.disabled, false);
+    const locomotion = root.querySelector('[aria-label="Override locomotion"]'); locomotion.checked = true; locomotion.dispatch('change');
+    assert.equal(service.getParameters('wave').overrideLocomotion, true);
+    assert.equal(service.getParameters('bow').overrideLocomotion, false);
+    root.querySelector('[aria-label="Reset playback speed"]').click();
+    assert.equal(service.getParameters('wave').speed, 1); assert.equal(speed.value, '1'); assert.equal(speedSlider.value, '1');
+    assert.equal(service.getParameters('wave').holdLastFrame, true); assert.equal(service.getParameters('wave').overrideLocomotion, true);
+    speed.value = '1.5'; speed.dispatch('change');
     const shortcut = root.querySelector('[aria-label="Slash command"]'); assert.equal(shortcut.value, '/wave');
     shortcut.value = '/hello'; button('Save command').click(); assert.equal(service.getCommand('wave'), 'hello');
     shortcut.value = '/me'; button('Save command').click(); assert.match(root.querySelector('[role="alert"]').textContent, /reserved/);
@@ -7451,10 +7518,14 @@ test('emote Edit keeps Bow parameters separate, preserves active inputs, and ren
     assert.equal(service.list().at(-1).label, 'My greeting');
     const importedCommand = root.querySelector('[aria-label="Slash command"]'); importedCommand.value = '/greet'; button('Save command').click();
     assert.equal(service.getCommand(id), 'greet');
+    const importedLocomotion = root.querySelector('[aria-label="Override locomotion"]');
+    importedLocomotion.checked = true; importedLocomotion.dispatch('change');
+    assert.equal(service.getParameters(id).overrideLocomotion, true);
     root.querySelector('[aria-label="Preview edited emote locally"]').click();
     assert.deepEqual(played.at(-1), [id, { preview: true }]);
     assert.equal(service.options.preview, false, 'Preview does not change the global playback preference');
     button('Reset parameters').click(); assert.equal(service.list().at(-1).label, 'My greeting');
+    assert.equal(service.getParameters(id).overrideLocomotion, false); assert.equal(importedLocomotion.checked, false);
     assert.equal(service.getCommand(id), 'greet', 'parameter resets keep the shortcut');
     assert.equal(service.options.faceBlend, 0.25);
     button('Back to emotes').click(); button('Reset all slash commands').click();
