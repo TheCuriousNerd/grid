@@ -4928,21 +4928,17 @@ export default {
         const cameraLeft = event.button === 0 && ui?.isLeftDragCameraEnabled?.() === true;
         const clickSelection = event.button === 0 && ui?.isPointerClickSelectionEnabled?.(0) === true;
         // Click selection shares the stationary-click route with camera drag,
-        // but never collects camera movement or locks the pointer on its own.
+        // while object presses still arm a carry that waits for movement.
         if ((cameraLeft || clickSelection) && event.isTrusted !== false && event.sourceCapabilities?.firesTouchEvents !== true
             && ui?.canBeginPointerCamera?.() !== false && !this.freeLookActive) {
-            document.activeElement?.blur?.();
-            event.preventDefault();
             this.leftCameraDown = { travel: 0, moved: false, selectionOnly: !cameraLeft };
             this._leftCameraClick = false;
             this._suppressLeftCameraClick = false;
-            if (clickSelection && !cameraLeft && ui?.isPointerDragSelectionEnabled?.(0) === true) {
-                this.grid.modules.emit('world:mousedown', {
-                    screenX: event.clientX, screenY: event.clientY,
-                    shift: event.shiftKey, clickSelection: true
-                });
+            if (cameraLeft) {
+                document.activeElement?.blur?.();
+                event.preventDefault();
+                return;
             }
-            return;
         }
         // TouchControls synthesizes mouse events for its existing edit route;
         // mouse-button assignments must leave that route intact.
@@ -5006,15 +5002,18 @@ export default {
                 screenX,
                 screenY,
                 alt: event.altKey,
-                shift: event.shiftKey === true
+                shift: event.shiftKey === true,
+                clickSelection: this.leftCameraDown?.selectionOnly === true
             });
-        } else if (!this.freeLookActive) {
+        } else if (!this.freeLookActive && (!this.leftCameraDown?.selectionOnly
+            || ui?.isPointerDragSelectionEnabled?.(0) === true)) {
             // Empty space: modules use this for box selection (which needs
             // a movable cursor, so it's skipped while the pointer is locked).
             this.grid.modules.emit('world:mousedown', {
                 screenX: event.clientX,
                 screenY: event.clientY,
-                shift: event.shiftKey
+                shift: event.shiftKey,
+                clickSelection: this.leftCameraDown?.selectionOnly === true
             });
         }
     },
