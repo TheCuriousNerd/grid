@@ -5,11 +5,7 @@ import {
 } from './ComponentScheduler.js';
 import { AnimationBindingManager } from './AnimationBindingManager.js';
 import { RuntimeAuthorityPolicy } from './ComponentReplicationContract.js';
-import {
-    clearEntityPersistenceTransform,
-    getEntityPersistenceTransform,
-    setEntityPersistenceTransform
-} from '../entities/Entity.js';
+import { getEntityPersistenceTransform } from '../entities/Entity.js';
 
 // Keep editor-action authority outside the manager's inspectable public
 // fields. Only a private ticket claimer can brand a source, and the brand is
@@ -2107,8 +2103,8 @@ export class ComponentRuntimeManager {
     createBehaviorAPI(record) {
         const manager = this;
         const runtimeState = {};
-        let presentationBase = null;
-        let lastPresentation = null;
+        const presentationOwner = Symbol(`behavior-presentation:${record.component.id}`);
+        let presentationContributions = new Map();
         const generation = record.generation;
         const isCurrent = () => !record.destroyed && record.generation === generation;
         const transformSnapshot = (object) => object ? {
@@ -2128,12 +2124,6 @@ export class ComponentRuntimeManager {
                 z: Number.isFinite(Number(object.scale?.z)) ? Number(object.scale.z) : 1
             }
         } : null;
-        const transformMatches = (object, snapshot, epsilon = 1e-9) => {
-            if (!object || !snapshot) return false;
-            return ['position', 'rotation', 'scale'].every((channel) =>
-                ['x', 'y', 'z'].every((axis) =>
-                    Math.abs(Number(object[channel]?.[axis]) - Number(snapshot[channel]?.[axis])) <= epsilon));
-        };
         const applyVector = (target, source, { positive = false } = {}) => {
             if (!target || !source || typeof source !== 'object') return;
             for (const axis of ['x', 'y', 'z']) {
@@ -2186,38 +2176,67 @@ export class ComponentRuntimeManager {
                 if (!isCurrent() || record.host.target.kind !== 'object') return false;
                 const object = record.host.object;
                 if (!object?.position || !object?.rotation || !object?.scale) return false;
-                if (!presentationBase) {
-                    presentationBase = transformSnapshot(getEntityPersistenceTransform(object));
-                    setEntityPersistenceTransform(object, record, presentationBase);
+                const bindings = manager.animationBindings;
+                if (!bindings) return false;
+                const next = new Map(presentationContributions);
+                for (const channel of ['position', 'rotation', 'scale']) {
+                    for (const axis of ['x', 'y', 'z']) {
+                        const value = Number(patch?.[channel]?.[axis]);
+                        if (!Number.isFinite(value) || channel === 'scale' && value <= 0) continue;
+                        next.set(`${channel}.${axis}`, {
+                            binding: {
+                                target: { kind: 'object', scope: 'self', state: 'resolved', objectId: 'self' },
+                                path: ['transform', channel, axis], valueType: 'number'
+                            },
+                            valueType: 'number', value, weight: 1, blend: 'override', priority: 0
+                        });
+                    }
                 }
-                applyVector(object.position, patch.position);
-                applyVector(object.rotation, patch.rotation);
-                applyVector(object.scale, patch.scale, { positive: true });
-                if (object.mesh) {
-                    object.mesh.position?.copy?.(object.position);
-                    object.mesh.rotation?.copy?.(object.rotation);
-                    object.mesh.scale?.copy?.(object.scale);
+                if (!next.size) return true;
+                // All Behavior writers share the animation manager's authored
+                // base and latest applied pose. One writer must never mistake
+                // another writer's sample for an editor change during a save.
+                bindings.reconcilePersistenceTransform();
+                const options = { sourceTarget: record.host.target };
+                const result = bindings.applyAnimationContributions(
+                    presentationOwner, [...next.values()], options);
+                if (result.applied !== next.size) {
+                    // A conflicting binding or exhausted budget must not leave
+                    // a partially applied presentation patch behind.
+                    if (presentationContributions.size) {
+                        bindings.applyAnimationContributions(
+                            presentationOwner, [...presentationContributions.values()], options);
+                    } else {
+                        bindings.clearAnimationContributions(presentationOwner);
+                    }
+                    return false;
                 }
-                lastPresentation = transformSnapshot(object);
+                presentationContributions = next;
                 return true;
             },
             releaseObjectTransform({ restore = true } = {}) {
+                if (!presentationContributions.size) return false;
                 const object = record.host.object;
-                if (!presentationBase || !object) return false;
-                if (restore && transformMatches(object, lastPresentation)) {
-                    applyVector(object.position, presentationBase.position);
-                    applyVector(object.rotation, presentationBase.rotation);
-                    applyVector(object.scale, presentationBase.scale, { positive: true });
+                const bindings = manager.animationBindings;
+                if (!bindings) return false;
+                bindings.reconcilePersistenceTransform();
+                const displayed = !restore ? transformSnapshot(object) : null;
+                const released = bindings.clearAnimationContributions(presentationOwner);
+                presentationContributions.clear();
+                // Preserve the trusted API's explicit no-restore mode only
+                // after the final owner releases; remaining owners keep their
+                // own sampled pose rather than inheriting this writer's pose.
+                if (displayed && getEntityPersistenceTransform(object) === object) {
+                    applyVector(object.position, displayed.position);
+                    applyVector(object.rotation, displayed.rotation);
+                    applyVector(object.scale, displayed.scale, { positive: true });
                     if (object.mesh) {
                         object.mesh.position?.copy?.(object.position);
                         object.mesh.rotation?.copy?.(object.rotation);
                         object.mesh.scale?.copy?.(object.scale);
                     }
                 }
-                clearEntityPersistenceTransform(object, record);
-                presentationBase = null;
-                lastPresentation = null;
-                return true;
+                return released;
             },
             getComponents() {
                 if (!isCurrent()) return [];
@@ -2281,18 +2300,19 @@ export class ComponentRuntimeManager {
         if (!Array.isArray(commands)) throw new Error('Creator commands must be a cloneable list');
         const componentUpdates = new Map();
         const transient = [];
+        const presentation = [];
         let objectPatch = null;
         const protectedBehaviorFields = new Set([
             'runtimeVersion', 'behaviorType', 'scriptAsset', 'visualGraph',
             'grants', 'quotas', 'creatorState'
         ]);
-        const vectorPatch = (value, label, { positive = false } = {}) => {
+        const vectorPatch = (value, label, { positive = false, strict = false } = {}) => {
             if (!isObject(value) || Array.isArray(value)) throw new Error(`${label} must be an object`);
             const result = {};
             for (const axis of ['x', 'y', 'z']) {
                 if (value[axis] === undefined) continue;
                 const numeric = Number(value[axis]);
-                if (!Number.isFinite(numeric) || positive && numeric <= 0) {
+                if (strict && typeof value[axis] !== 'number' || !Number.isFinite(numeric) || positive && numeric <= 0) {
                     throw new Error(`${label}.${axis} must be ${positive ? 'positive and ' : ''}finite`);
                 }
                 result[axis] = numeric;
@@ -2322,7 +2342,33 @@ export class ComponentRuntimeManager {
             if (!command || typeof command !== 'object' || Array.isArray(command)) {
                 throw new Error('Creator command must be an object');
             }
-            if (command.type === 'transform') {
+            if (command.type === 'present-transform' || command.type === 'release-transform') {
+                if (!record.component.properties?.grants?.includes('commands.presentation')) {
+                    throw new Error('Creator presentation command is not granted');
+                }
+                if (record.host.target.kind !== 'object') {
+                    throw new Error('Creator presentation commands require an object host');
+                }
+                if (command.type === 'release-transform') {
+                    presentation.push({ type: command.type });
+                    continue;
+                }
+                if (!isObject(command.patch) || Array.isArray(command.patch)) {
+                    throw new Error('Creator presentation patch must be an object');
+                }
+                const unsupported = Object.keys(command.patch)
+                    .filter((key) => !['position', 'rotation', 'scale'].includes(key));
+                if (unsupported.length) throw new Error(
+                    `Unsupported creator presentation field '${unsupported[0]}'`);
+                const patch = {};
+                for (const channel of ['position', 'rotation', 'scale']) {
+                    if (command.patch[channel] !== undefined) {
+                        patch[channel] = vectorPatch(command.patch[channel], channel,
+                            { positive: channel === 'scale', strict: true });
+                    }
+                }
+                presentation.push({ type: command.type, patch });
+            } else if (command.type === 'transform') {
                 if (record.host.target.kind !== 'object') {
                     throw new Error('Creator transform commands require an object host');
                 }
@@ -2380,8 +2426,17 @@ export class ComponentRuntimeManager {
             }
         }
 
-        const resolved = this.module?._resolveMutableTarget?.(record.host.target);
-        if (!resolved) throw new Error('Creator command permission was denied');
+        // Viewer-local presentation has no authored transaction or authority
+        // side effect. Authored writes and actions retain their existing gate.
+        const hasAuthoredCommands = objectPatch || componentUpdates.size || transient.length;
+        if (hasAuthoredCommands && !this.module?._resolveMutableTarget?.(record.host.target)) {
+            throw new Error('Creator command permission was denied');
+        }
+        const presentationAPI = presentation.length ? record.runtime?.api : null;
+        if (presentation.length && (typeof presentationAPI?.setObjectTransform !== 'function'
+            || typeof presentationAPI?.releaseObjectTransform !== 'function')) {
+            throw new Error('Creator presentation runtime is unavailable');
+        }
         if (objectPatch && componentUpdates.size === 0) {
             // The Tier 8 coordinator requires an authored component operation.
             // Reasserting the unchanged creator state anchors an object-only
@@ -2424,6 +2479,19 @@ export class ComponentRuntimeManager {
                     componentId: record.component.id,
                     creatorRuntime: true
                 }, metadata?.payload?._messageTrace);
+            }
+        }
+        for (const command of presentation) {
+            if (record.destroyed || record.host?.records?.get?.(record.component.id) !== record
+                || record.runtime?.api !== presentationAPI) {
+                throw new Error('Creator behavior runtime was replaced');
+            }
+            // A creator must not write a moving display pose into a transform
+            // gizmo. Release our owned overlay while the editor controls it.
+            if (command.type === 'release-transform' || record.host.object?._suspendAmbientMotion) {
+                presentationAPI.releaseObjectTransform();
+            } else if (presentationAPI.setObjectTransform(command.patch) !== true) {
+                throw new Error('Creator presentation transform was rejected');
             }
         }
         return true;
