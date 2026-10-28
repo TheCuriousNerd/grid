@@ -1,5 +1,6 @@
 import { isActiveAvatar } from '../presence/AvatarEditing.js';
 import * as THREE from 'three';
+import { getSpaceUserRestriction } from '../spaces/SpaceUserPolicy.js';
 import { getBoneObjectBinding } from '../assets/ModelBoneDisplay.js';
 import {
     attachmentPropertiesForLocalMatrix,
@@ -754,6 +755,8 @@ export class ObjectsMenu {
         this.grid.modules.on('space:loaded', this._refreshHandler);
         this.grid.modules.on('layer:changed', this._refreshHandler);
         this.grid.modules.on('context:changed', this._refreshHandler);
+        this.grid.modules.on('space:components-changed', this._refreshHandler);
+        this.grid.modules.on('permissions:changed', this._refreshHandler);
         this.grid.modules.on('module:loaded', ({ id }) => {
             if (id === 'core.presence') {
                 this._bindPresence();
@@ -1919,6 +1922,7 @@ export class ObjectsMenu {
     }
 
     _canSpawnInActiveLayer() {
+        if (getSpaceUserRestriction(this.grid, 'entity:spawn')) return false;
         const permissions = this.grid.modules.get('core.permissions')?.api;
         if (!permissions?.can) return true;
         const layerId = this.grid.modules.get('core.spaces')?.api?.getActiveLayer?.() ?? 0;
@@ -3169,6 +3173,7 @@ export class ObjectsMenu {
     }
 
     _isSelectableEntity(entity) {
+        if (getSpaceUserRestriction(this.grid, 'entity:select')) return false;
         if (!entity?.id || entity.type === 'core:avatar' || entity.data?.listOnly) return false;
         const interactions = this._worldInteractions();
         return interactions?._canLocally

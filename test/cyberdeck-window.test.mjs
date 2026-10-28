@@ -1,10 +1,15 @@
 import { createAvatarLimitSettings } from '../src/modules/core/ui/AvatarLimitSettings.js';
+import { AvatarEmotesWindow } from '../src/modules/core/ui/AvatarEmotesWindow.js';
+import { AvatarEmotes } from '../src/modules/core/presence/AvatarEmotes.js';
+import { renderAvatarPhysicsSettings } from '../src/modules/core/ui/AvatarPhysicsSettings.js';
+import { BUILTIN_EMOTES, EMOTE_LIBRARY_LIMIT, normalizeAvatarPhysics, normalizeEmoteParameters } from '../shared/avatar-emotes.js';
 import { normalizeAvatarTracking } from '../shared/avatar-tracking.js';
 import { AVATAR_QUALITY_PRESETS, AVATAR_LIMITS_SETTING } from '../shared/avatar-limits.js';
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import * as THREE from 'three';
 import InventoryModule from '../src/modules/core/inventory/index.js';
+import { hiddenAvatarHashes, removeAvatarFromCyberdeck, setAvatarListed } from '../src/modules/core/ui/AvatarPickerState.js';
 import UpdateModule from '../src/modules/core/update/index.js';
 import { UpdateManager } from '../src/modules/core/update/UpdateManager.js';
 
@@ -726,6 +731,7 @@ class FakeElement {
     }
 
     get options() { return this.children.filter((child) => child.tagName === 'OPTION'); }
+    get parentElement() { return this.parentNode; }
 
     appendChild(node) {
         if (node.parentNode) node.parentNode.removeChild(node);
@@ -7232,6 +7238,7 @@ test('Avatar keeps selection above General, Identity Disk and VRM tabs and switc
 
 test('VRM receiver controls validate ports, start and stop, and follow console changes while visible', async t => {
     const h = createHarness(t);
+    const saved = new Map(); h.grid.storage = { get: key => saved.get(key), set: (key, value) => saved.set(key, value) };
     t.mock.timers.enable({ apis: ['setTimeout'] });
     const previousWindow = globalThis.window;
     let state = { supported: true, running: false }, reads = 0;
@@ -7248,6 +7255,7 @@ test('VRM receiver controls validate ports, start and stop, and follow console c
     const controls = pane.querySelector('.cyb-vmc-settings');
     const port = controls.querySelector('input');
     const [start, stop] = controls.querySelectorAll('button');
+    const reset = controls.querySelectorAll('button').find(button => button.textContent === 'Reset port');
     const status = controls.querySelector('[role="status"]'), error = controls.querySelector('[role="alert"]');
     assert.equal(reads, 0, 'hidden VRM tab does not poll');
     tabs[2].click(); await Promise.resolve();
@@ -7262,9 +7270,12 @@ test('VRM receiver controls validate ports, start and stop, and follow console c
     assert.equal(start.disabled, true, 'pending start cannot be double-clicked');
     await Promise.resolve();
     assert.deepEqual(starts, [39540]); assert.match(status.textContent, /127\.0\.0\.1:39540/);
+    assert.equal(reset.disabled, true, 'reset cannot change a running receiver');
     assert.equal(port.disabled, true); assert.equal(stop.disabled, false);
     stop.click(); await Promise.resolve();
     assert.equal(port.disabled, false); assert.equal(start.disabled, false);
+    reset.click(); assert.equal(port.value, '39539'); assert.equal(saved.get('vmcPort'), 39539);
+    assert.equal(state.running, false); assert.equal(starts.length, 1, 'reset never starts capture');
     port.value = '39541';
     t.mock.timers.tick(1000); await Promise.resolve();
     assert.equal(port.value, '39541', 'status polling preserves the edited port while stopped');
@@ -7325,6 +7336,13 @@ test('tracking mix controls apply presets and independent regions through the li
         h.cyberdeck._renderAvatarPane(pane, { isSelf: true, profile: {} }); return pane;
     };
     const pane = create(), legs = pane.querySelector('[aria-label="Track legs & feet"]');
+    const share = pane.querySelector('[aria-label="Share tracking with people in this space"]');
+    assert.equal(share.checked, true);
+    share.checked = false; share.dispatch('change'); assert.equal(settings.share, false);
+    const boneSpace = pane.querySelector('[aria-label="Sender bone poses"]');
+    assert.equal(boneSpace.value, 'raw');
+    boneSpace.value = 'normalized'; boneSpace.dispatch('change');
+    assert.equal(settings.boneSpace, 'normalized');
     assert.equal(legs.checked, false);
     const planting = pane.querySelector('[aria-label="Foot planting IK"]');
     assert.equal(planting.checked, true);
@@ -7335,16 +7353,263 @@ test('tracking mix controls apply presets and independent regions through the li
     preset.value = 'faceOnly'; preset.dispatch('change');
     assert.equal(settings.footPlanting, false, 'changing tracking presets preserves the independent foot planting choice');
     assert.equal(settings.arms, false); assert.equal(settings.fingers, false); assert.equal(settings.face, true);
-    const strength = pane.querySelector('[aria-label="Tracking strength"]'); strength.value = '45'; strength.dispatch('change');
-    const smoothing = pane.querySelector('[aria-label="Tracking smoothing"]'); smoothing.value = '120'; smoothing.dispatch('change');
+    const strength = pane.querySelector('[aria-label="Tracking strength"]'); strength.value = '45'; strength.dispatch('input');
+    const smoothing = pane.querySelector('[aria-label="Body tracking smoothing"]'); smoothing.value = '40'; smoothing.dispatch('input');
+    const face = pane.querySelector('[aria-label="Face smoothing"]'); face.value = '0'; face.dispatch('input');
+    const locomotion = pane.querySelector('[aria-label="Locomotion smoothing"]'); locomotion.value = '75'; locomotion.dispatch('input');
     assert.equal(settings.strength, 0.45); assert.equal(settings.smoothing, 0.12);
+    assert.equal(settings.faceSmoothing, 0); assert.equal(settings.locomotionSmoothing, 0.75);
+    preset.value = 'fullBody'; preset.dispatch('change');
+    assert.equal(settings.faceSmoothing, 0); assert.equal(settings.locomotionSmoothing, 0.75);
+    assert.equal(settings.smoothing, 0.12, 'presets leave all smoothing choices alone');
+    preset.value = 'faceOnly'; preset.dispatch('change');
     pane._disposeAvatarView(); owner = 'replacement';
     const restored = create();
+    assert.equal(restored.querySelector('[aria-label="Share tracking with people in this space"]').checked, false);
+    assert.equal(restored.querySelector('[aria-label="Sender bone poses"]').value, 'normalized');
     assert.equal(restored.querySelector('[aria-label="Tracking preset"]').value, 'faceOnly');
     assert.equal(restored.querySelector('[aria-label="Tracking strength"]').value, '45');
     assert.equal(restored.querySelector('[aria-label="Foot planting IK"]').checked, false);
+    assert.equal(restored.querySelector('[aria-label="Body tracking smoothing"]').value, '40');
+    assert.equal(restored.querySelector('[aria-label="Face smoothing"]').value, '0');
+    assert.equal(restored.querySelector('[aria-label="Locomotion smoothing"]').value, '75');
     const arms = restored.querySelector('[aria-label="Track arms & shoulders"]'); arms.checked = true; arms.dispatch('change');
     assert.equal(calls.at(-1), 'replacement'); assert.equal(settings.arms, true);
+    restored.querySelectorAll('button').find(button => button.textContent === 'Turn off smoothing').click();
+    assert.equal(settings.faceSmoothing, 0); assert.equal(settings.smoothing, 0); assert.equal(settings.locomotionSmoothing, 0);
+    restored.querySelector('[aria-label="Reset body tracking smoothing"]').click();
+    assert.equal(settings.smoothing, 0.05); assert.equal(settings.faceSmoothing, 0); assert.equal(settings.locomotionSmoothing, 0);
+    restored.querySelector('[aria-label="Reset tracking strength"]').click(); assert.equal(settings.strength, 1);
+    const enabled = restored.querySelector('[aria-label="Apply incoming tracking"]'); enabled.checked = false; enabled.dispatch('change');
+    restored.querySelectorAll('button').find(button => button.textContent === 'Reset mix & smoothing').click();
+    assert.deepEqual(settings, { ...normalizeAvatarTracking(), enabled: false, share: false, boneSpace: 'normalized' });
+    assert.equal(restored.querySelector('[aria-label="Face smoothing"]').value, '17');
+    assert.equal(restored.querySelector('[aria-label="Tracking preset"]').value, 'upperBody');
+});
+
+test('physics multiplier resets affect only that multiplier and use the current Presence module', t => {
+    const h = createHarness(t), get = h.grid.modules.get;
+    let settings = normalizeAvatarPhysics({ enabled: false, collisions: false, stiffness: 2, gravity: 0, damping: 0.5 }), resets = 0, calls = [];
+    const api = { getAvatarPhysicsSettings: () => settings, getAvatarPhysicsStatus: () => ({ joints: 3, colliders: 2 }),
+        setAvatarPhysicsSettings(patch) { calls.push(patch); settings = normalizeAvatarPhysics({ ...settings, ...patch }); },
+        resetAvatarPhysics() { resets++; } };
+    h.grid.modules.get = id => id === 'core.presence' ? { api } : get(id);
+    const pane = h.document.createElement('div'); h.document.body.append(pane); renderAvatarPhysicsSettings(pane, h.grid);
+    pane.querySelector('[aria-label="Reset stiffness multiplier"]').click();
+    assert.deepEqual(calls.at(-1), { stiffness: 1 });
+    assert.deepEqual(settings, { enabled: false, collisions: false, stiffness: 1, gravity: 0, damping: 0.5 });
+    const replacement = { ...api, setAvatarPhysicsSettings: patch => { calls.push({ replacement: true, ...patch }); settings = normalizeAvatarPhysics({ ...settings, ...patch }); } };
+    h.grid.modules.get = id => id === 'core.presence' ? { api: replacement } : get(id);
+    pane.querySelector('[aria-label="Reset gravity multiplier"]').click(); assert.deepEqual(calls.at(-1), { replacement: true, gravity: 1 });
+    pane.querySelectorAll('button').find(button => button.textContent === 'Reset to avatar defaults').click();
+    assert.deepEqual(settings, normalizeAvatarPhysics()); assert.equal(resets, 1);
+});
+
+test('emote Edit keeps Bow parameters separate, preserves active inputs, and renames only imports', t => {
+    const h = createHarness(t), hash = 'a'.repeat(64), id = 'custom-' + hash.slice(0, 16);
+    const records = new Map([['emoteLibrary', [{ id, hash, label: 'Imported greeting', duration: 2 }]]]);
+    h.grid.storage = { get: key => records.get(key), set: (key, value) => records.set(key, structuredClone(value)) };
+    const service = new AvatarEmotes(h.grid), played = [], get = h.grid.modules.get;
+    const api = Object.fromEntries([['listEmotes', 'list'], ['getEmoteStatus', 'status'], ['setEmoteOptions', 'setOptions'],
+        ['getEmoteParameters', 'getParameters'], ['setEmoteParameters', 'setParameters'], ['resetEmoteParameters', 'resetParameters'],
+        ['setEmoteCommand', 'setCommand'], ['resetEmoteCommand', 'resetCommand'], ['resetEmoteCommands', 'resetCommands'],
+        ['renameEmote', 'rename'], ['removeEmote', 'remove']].map(([name, method]) => [name, service[method].bind(service)]));
+    api.playEmote = (...args) => { played.push(args); };
+    h.grid.modules.get = name => name === 'core.presence' ? { api } : get(name);
+    const window = new AvatarEmotesWindow(h.grid, h.windowManager); window.init();
+    const built = window.build(), root = built.content; h.document.body.append(root);
+    const button = label => root.querySelectorAll('button').find(node => node.textContent === label);
+    assert.equal(root.querySelectorAll('input').find(input => input.getAttribute('aria-label') === 'Import VRMA, FBX, BVH or GLB animation').accept, '.vrma,.fbx,.bvh,.glb');
+    assert.ok(button('Import animations…'));
+    assert.equal(root.querySelector('[aria-label="Bow depth"]'), null, 'Bow depth is absent from global controls');
+    root.querySelector('[aria-label="Edit Bow"]').click();
+    assert.equal(root.querySelector('[aria-label="Emote name"]'), null, 'built-in names cannot be edited');
+    const bow = root.querySelector('[aria-label="Bow depth"]'); h.document.activeElement = bow;
+    bow.value = '70'; bow.dispatch('input');
+    assert.equal(service.getParameters('bow').bowDepth, 70);
+    assert.equal(root.querySelector('[aria-label="Bow depth"]'), bow, 'live refresh preserves the slider being dragged');
+    button('Back to emotes').click(); h.document.activeElement = null;
+    root.querySelector('[aria-label="Edit Wave"]').click();
+    assert.equal(root.querySelector('[aria-label="Bow depth"]'), null);
+    const speed = root.querySelector('[aria-label="Playback speed"]'); speed.value = '1.5'; speed.dispatch('change');
+    assert.equal(service.getParameters('wave').speed, 1.5); assert.equal(service.getParameters('bow').speed, 1);
+    const shortcut = root.querySelector('[aria-label="Slash command"]'); assert.equal(shortcut.value, '/wave');
+    shortcut.value = '/hello'; button('Save command').click(); assert.equal(service.getCommand('wave'), 'hello');
+    shortcut.value = '/me'; button('Save command').click(); assert.match(root.querySelector('[role="alert"]').textContent, /reserved/);
+    assert.equal(service.getCommand('wave'), 'hello');
+    button('Reset command').click(); assert.equal(shortcut.value, '/wave'); assert.equal(service.getParameters('wave').speed, 1.5);
+    assert.equal(root.querySelectorAll('input').filter(input => input.getAttribute('aria-label')?.startsWith('Emote controls ')).length, 8);
+    const head = root.querySelector('[aria-label="Emote controls Head & neck"]'); head.checked = false; head.dispatch('change');
+    const legs = root.querySelector('[aria-label="Emote controls Legs & feet"]'); legs.checked = true; legs.dispatch('change');
+    assert.equal(service.getParameters('wave').parts.head, false); assert.equal(service.getParameters('bow').parts.head, true);
+    assert.equal(service.getParameters('wave').body, 'full'); assert.equal(root.querySelector('[aria-label="Emote body"]').value, 'full');
+    assert.equal(root.querySelector('[aria-label="Emote controls Head & neck"]'), head, 'part edits keep the active editor intact');
+    const face = root.querySelector('[aria-label="Facial influence"]'); face.value = '25'; face.dispatch('input');
+    assert.equal(service.options.faceBlend, 0.25);
+    button('Back to emotes').click(); root.querySelector('[aria-label="Edit Imported greeting"]').click();
+    const name = root.querySelector('[aria-label="Emote name"]'); name.value = 'My greeting'; button('Save name').click();
+    assert.equal(service.list().at(-1).label, 'My greeting');
+    const importedCommand = root.querySelector('[aria-label="Slash command"]'); importedCommand.value = '/greet'; button('Save command').click();
+    assert.equal(service.getCommand(id), 'greet');
+    root.querySelector('[aria-label="Preview edited emote locally"]').click();
+    assert.deepEqual(played.at(-1), [id, { preview: true }]);
+    assert.equal(service.options.preview, false, 'Preview does not change the global playback preference');
+    button('Reset parameters').click(); assert.equal(service.list().at(-1).label, 'My greeting');
+    assert.equal(service.getCommand(id), 'greet', 'parameter resets keep the shortcut');
+    assert.equal(service.options.faceBlend, 0.25);
+    button('Back to emotes').click(); button('Reset all slash commands').click();
+    assert.equal(service.getCommand(id), ''); assert.equal(service.list().at(-1).label, 'My greeting');
+    service.setOptions({ preview: true }); root.querySelector('[aria-label="Reset facial influence"]').click();
+    assert.equal(service.options.faceBlend, 1); assert.equal(service.options.preview, true);
+    built.onDispose(); window.destroy(); service.destroy(); assert.equal(window.views.size, 0);
+});
+
+test('space emote restrictions disable only the affected playback and previews while preserving library editing', t => {
+    const h = createHarness(t), get = h.grid.modules.get, hash = 'b'.repeat(64), id = 'custom-' + hash.slice(0, 16);
+    const properties = {};
+    const records = new Map([['emoteLibrary', [{ id, hash, label: 'Imported dance', duration: 2 }]]]);
+    h.grid.storage = { get: key => records.get(key), set: (key, value) => records.set(key, structuredClone(value)) };
+    const service = new AvatarEmotes(h.grid);
+    const api = Object.fromEntries([['listEmotes', 'list'], ['getEmoteStatus', 'status'], ['getEmoteParameters', 'getParameters'],
+        ['setEmoteParameters', 'setParameters'], ['setEmoteCommand', 'setCommand'], ['resetEmoteCommands', 'resetCommands']]
+        .map(([name, method]) => [name, service[method].bind(service)]));
+    h.grid.modules.get = name => name === 'core.presence' ? { api } : name === 'core.spaces' ? { api: {
+        getActiveLayer: () => 2, getSpaceComponents: () => [{ type: 'space-users', properties }]
+    } } : get(name);
+    const window = new AvatarEmotesWindow(h.grid, h.windowManager); window.init();
+    const built = window.build(), root = built.content; h.document.body.append(root);
+    const button = label => root.querySelectorAll('button').find(node => node.textContent === label);
+    const refresh = () => { for (const view of window.views) view.refresh(); };
+    const policy = root.querySelector('[aria-label="Space emote restrictions"]');
+    assert.equal(policy.hidden, true);
+    properties.blockCustomAnimations = true; refresh();
+    assert.match(policy.textContent, /Custom animations are blocked/);
+    assert.equal(button('Imported dance').disabled, true); assert.equal(button('Wave').disabled, false);
+    assert.equal(button('Import animations…').disabled, false);
+    root.querySelector('[aria-label="Edit Imported dance"]').click();
+    assert.equal(root.querySelector('[aria-label="Play edited emote"]').disabled, true);
+    assert.equal(root.querySelector('[aria-label="Preview edited emote locally"]').disabled, true);
+    const input = root.querySelector('[aria-label="Slash command"]'); input.value = '/dance'; button('Save command').click();
+    assert.equal(service.getCommand(id), 'dance', 'editing stays available while playback is restricted');
+    properties.blockCustomAnimations = false; properties.blockBuiltinEmotes = true; refresh();
+    assert.equal(root.querySelector('[aria-label="Preview edited emote locally"]').disabled, false);
+    assert.equal(root.querySelector('[aria-label="Slash command"]'), input, 'policy updates preserve the editor');
+    button('Back to emotes').click(); assert.equal(button('Imported dance').disabled, false); assert.equal(button('Wave').disabled, true);
+    root.querySelector('[aria-label="Edit Wave"]').click();
+    assert.equal(root.querySelector('[aria-label="Play edited emote"]').disabled, true);
+    assert.equal(root.querySelector('[aria-label="Preview edited emote locally"]').disabled, true);
+    properties.blockBuiltinEmotes = false; refresh();
+    assert.equal(policy.hidden, true); assert.equal(root.querySelector('[aria-label="Play edited emote"]').disabled, false);
+    built.onDispose(); window.destroy(); service.destroy();
+});
+
+test('large emote libraries page and search every import while keeping built-ins and editor actions available', t => {
+    const h = createHarness(t), get = h.grid.modules.get, played = [];
+    let imports = Array.from({ length: EMOTE_LIBRARY_LIMIT }, (_, i) => ({ id: `import-${i}`, label: `Animation ${i + 1}` }));
+    const api = { listEmotes: () => [...BUILTIN_EMOTES.map(entry => ({ ...entry, builtin: true })), ...imports],
+        getEmoteParameters: normalizeEmoteParameters, playEmote: id => played.push(id) };
+    h.grid.modules.get = id => id === 'core.presence' ? { api } : get(id);
+    const window = new AvatarEmotesWindow(h.grid, h.windowManager); window.init();
+    const built = window.build(), root = built.content; h.document.body.append(root);
+    const library = root.querySelector('[aria-label="Imported animations"]');
+    const search = root.querySelector('[aria-label="Search imported animations"]');
+    const next = root.querySelector('[aria-label="Next animations page"]');
+    const previous = root.querySelector('[aria-label="Previous animations page"]');
+    const buttons = () => library.querySelectorAll('button');
+    assert.equal(buttons().length, 100, 'only 50 Play/Edit rows are mounted');
+    assert.equal(buttons()[0].textContent, 'Animation 1'); assert.equal(previous.disabled, true);
+    next.click(); assert.equal(buttons()[0].textContent, 'Animation 51'); assert.equal(previous.disabled, false);
+    const firstRow = buttons()[0]; window.views.values().next().value.refresh();
+    assert.equal(buttons()[0], firstRow, 'playback refresh does not rebuild an unchanged page');
+    search.value = `  ANIMATION ${EMOTE_LIBRARY_LIMIT}  `; search.dispatch('input');
+    assert.equal(buttons().length, 2, 'search finds the last entry beyond the current page');
+    buttons()[0].click(); assert.deepEqual(played, [`import-${EMOTE_LIBRARY_LIMIT - 1}`]);
+    assert.ok(root.querySelector('[aria-label="Edit Wave"]'), 'built-ins stay available during search');
+    buttons()[1].click(); assert.equal(root.querySelector('[aria-label="Emote name"]').value, `Animation ${EMOTE_LIBRARY_LIMIT}`);
+    root.querySelectorAll('button').find(button => button.textContent === 'Back to emotes').click();
+    assert.equal(search.value.trim(), `ANIMATION ${EMOTE_LIBRARY_LIMIT}`, 'editing preserves the search');
+    search.value = 'No such animation'; search.dispatch('input');
+    assert.equal(buttons().length, 0); assert.match(library.children[0].textContent, /No imported animations match/);
+    search.value = ''; search.dispatch('input'); next.click();
+    imports = imports.slice(0, 1); window.views.values().next().value.refresh();
+    assert.equal(buttons()[0].textContent, 'Animation 1', 'removal clamps an empty page back into range');
+    assert.equal(previous.disabled, true); assert.equal(next.disabled, true);
+    built.onDispose(); window.destroy();
+});
+
+test('animation import failures remain visible across refreshes and a retry can succeed', async t => {
+    const h = createHarness(t), get = h.grid.modules.get;
+    const api = { getEmoteParameters: () => ({}), listEmotes: () => [],
+        importEmote: async () => { throw new Error('Export a single Y-up animation without a mesh.'); } };
+    h.grid.modules.get = id => id === 'core.presence' ? { api } : get(id);
+    const window = new AvatarEmotesWindow(h.grid, h.windowManager); window.init();
+    const built = window.build(), root = built.content; h.document.body.append(root);
+    t.after(() => { built.onDispose(); window.destroy(); });
+    const input = root.querySelectorAll('input').find(input => input.type === 'file');
+    const error = root.querySelector('[role="alert"]');
+    input.files = [{ name: 'My motion.bvh' }]; input.dispatch('change'); await flush();
+    assert.equal(error.hidden, false); assert.match(error.textContent, /My motion.bvh.*single Y-up/);
+    h.grid.modules.emit('avatar:emotes-changed'); h.grid.modules.emit('module:loaded', { id: 'core.presence' });
+    assert.equal(error.hidden, false); assert.match(error.textContent, /single Y-up/);
+    assert.equal(root.querySelectorAll('button').find(b => b.textContent === 'Import animations…').disabled, false);
+    api.importEmote = async () => ({ label: 'My motion' });
+    input.dispatch('change'); await flush();
+    assert.equal(error.hidden, true); assert.match(root.querySelector('[role="status"]').textContent, /Imported My motion/);
+});
+
+for (const format of ['glb', 'fbx']) test(`${format} import asks for a clip before saving and ignores a late picker after disposal`, async t => {
+    const h = createHarness(t), get = h.grid.modules.get, saved = [];
+    const api = { getEmoteParameters: () => ({}), listEmotes: () => [],
+        inspectEmoteImport: async () => [{ index: 0, label: 'Nod' }, { index: 1, label: 'Dance' }],
+        importEmote: async (...args) => { saved.push(args); return { label: 'Dance' }; } };
+    h.grid.modules.get = id => id === 'core.presence' ? { api } : get(id);
+    const window = new AvatarEmotesWindow(h.grid, h.windowManager); window.init();
+    const built = window.build(), root = built.content; h.document.body.append(root);
+    t.after(() => { built.onDispose(); window.destroy(); });
+    const input = root.querySelectorAll('input').find(input => input.type === 'file');
+    const select = root.querySelector('[aria-label="Animation in library"]'), picker = select.parentElement.parentElement;
+    const button = label => root.querySelectorAll('button').find(b => b.textContent === label);
+    assert.equal(picker.hidden, true);
+    const file = { name: `Library.${format}` }; input.files = [file]; input.dispatch('change'); await flush();
+    assert.equal(saved.length, 0); assert.equal(picker.hidden, false);
+    assert.deepEqual(select.children.map(option => option.textContent), ['Nod', 'Dance']);
+    button('Cancel import').click(); assert.equal(picker.hidden, true); assert.equal(saved.length, 0);
+    input.dispatch('change'); await flush(); select.value = '1'; button('Import selected animation').click(); await flush();
+    assert.deepEqual(saved, [[file, { clipIndex: 1 }]]); assert.equal(picker.hidden, true);
+    delete api.inspectEmoteImport; input.dispatch('change'); await flush();
+    assert.match(root.querySelector('[role="alert"]').textContent, /updated Presence module/);
+    let finish; api.inspectEmoteImport = () => new Promise(resolve => { finish = resolve; });
+    input.dispatch('change'); built.onDispose(); finish([{ index: 0, label: 'Late clip' }]); await flush();
+    assert.equal(picker.hidden, true); assert.equal(saved.length, 1);
+});
+
+test('bulk import UI reports progress and partial results, supports stop, and aborts on close', async t => {
+    const h = createHarness(t), get = h.grid.modules.get; let operation;
+    const api = { getEmoteParameters: () => ({}), listEmotes: () => [],
+        inspectEmoteImport: async () => [{ index: 0, label: 'Dance' }, { index: 1, label: 'Walk' }],
+        importEmoteLibrary: (file, options) => new Promise(resolve => { operation = { file, ...options, resolve }; }) };
+    h.grid.modules.get = id => id === 'core.presence' ? { api } : get(id);
+    const window = new AvatarEmotesWindow(h.grid, h.windowManager); window.init();
+    const built = window.build(), root = built.content; h.document.body.append(root);
+    t.after(() => { built.onDispose(); window.destroy(); });
+    const input = root.querySelectorAll('input').find(input => input.type === 'file');
+    const button = label => root.querySelectorAll('button').find(b => b.textContent === label);
+    const status = root.querySelector('[role="status"]'), error = root.querySelector('[role="alert"]');
+    input.files = [{ name: 'All.glb' }]; input.dispatch('change'); await flush();
+    button('Import all animations').click();
+    assert.equal(button('Import selected animation').disabled, true); assert.equal(button('Import animations…').disabled, true);
+    operation.onProgress({ completed: 1, total: 2, label: 'Walk' }); h.grid.modules.emit('avatar:emotes-changed');
+    assert.match(status.textContent, /2 of 2: Walk/);
+    operation.resolve({ imported: [{}], skipped: [], errors: [{ label: 'Walk', message: 'Invalid keyframes.' }], cancelled: false }); await flush();
+    assert.match(status.textContent, /1 imported.*1 failed/); assert.match(error.textContent, /Walk: Invalid keyframes/);
+    h.grid.modules.emit('avatar:emotes-changed'); assert.equal(error.hidden, false);
+    button('Import all animations').click(); button('Stop import').click(); assert.equal(operation.signal.aborted, true);
+    operation.resolve({ imported: [], skipped: [{}], errors: [], cancelled: true }); await flush();
+    assert.match(status.textContent, /Import stopped.*1 already/); assert.equal(button('Import all animations').disabled, false);
+    button('Import all animations').click(); built.onDispose(); const text = status.textContent;
+    assert.equal(operation.signal.aborted, true); operation.onProgress({ completed: 0, total: 2, label: 'Late' });
+    operation.resolve({ imported: [], skipped: [], errors: [], cancelled: true }); await flush();
+    assert.equal(status.textContent, text); assert.equal(window.views.size, 0);
 });
 
 test('VRM receiver controls handle unavailable desktops, bind errors and stale status replies', async t => {
@@ -7407,6 +7672,10 @@ test('VRM scale defaults to 1, persists with the avatar, restores on reopen and 
     assert.equal(reopened.querySelector('[aria-label="Avatar scale"]').value, '1.5');
     reopened.querySelectorAll('button').find(b => b.textContent === 'Reset to 1.0×').click();
     assert.equal(commits.at(-1).avatarModel.scale, 1); assert.equal(commits.at(-1).avatarModel.height, 1.8);
+    const newScale = reopened.querySelector('[aria-label="Avatar scale"]'); newScale.value = '2'; newScale.dispatch('change');
+    reopened.querySelector('[aria-label="Reset base avatar height"]').click();
+    assert.equal(commits.at(-1).avatarModel.height, 1.7); assert.equal(commits.at(-1).avatarModel.scale, 2);
+    assert.equal(commits.at(-1).avatarModel.hash, model.hash);
     pane._dispose?.(); reopened._dispose?.();
 });
 
@@ -7462,39 +7731,46 @@ test('avatar dropdown shows a disc icon in its selection and menu', (t) => {
     assert.equal(trigger.children[0].children[0].dataset.icon, 'identityDisc');
 });
 
-test('avatar dropdown has red delete actions only for VRMs and deletes through the live inventory API', async (t) => {
+test('avatar dropdown removes only Cyberdeck entries through the live UI API and remembers removal', async (t) => {
     const h = createHarness(t);
     const a = { cid: 'a', name: 'A.vrm', hash: 'a'.repeat(64), size: 100 };
     const b = { cid: 'b', name: 'B.vrm', hash: 'b'.repeat(64), size: 100 };
     const get = h.grid.modules.get;
     const calls = [];
-    let owner = 'original'; let confirmed = false;
+    let owner = 'original'; let available = false;
+    let current = { ...a, kind: 'vrm', height: 1.7, fallback: { ...b, kind: 'vrm' } };
+    const saved = new Map();
+    h.grid.storage = { get: (key, fallback) => saved.get(key) ?? fallback, set: (key, value) => saved.set(key, value) };
     h.grid.modules.get = id => id === 'core.inventory' ? { api: {
         getItems: () => [a, { cid: 'folder', isDirectory: true, children: [b] }],
-        async deleteAvatar(record) { calls.push({ ...record, owner }); return confirmed; }
-    } } : get(id);
+        deleteAvatar() { assert.fail('Cyberdeck must not delete files'); }
+    } } : id === 'core.ui' ? { api: { removeAvatarFromCyberdeck(hash) {
+        calls.push({ hash, owner }); return available && removeAvatarFromCyberdeck(h.grid, hash);
+    } } } : id === 'core.users' ? { api: { getCurrentUser: () => ({ avatarModel: current }),
+        updateProfile: fields => { current = fields.avatarModel; } } } : get(id);
     const pane = h.document.createElement('div'); h.document.body.append(pane);
-    h.cyberdeck._renderAvatarPane(pane, { isSelf: true, profile: { avatarModel: { ...a, kind: 'vrm', height: 1.7 } } });
+    h.cyberdeck._renderAvatarPane(pane, { isSelf: true, profile: { avatarModel: current } });
     const menu = pane.querySelector('[role="menu"]');
     assert.equal(menu.hidden, true);
-    assert.equal(menu.children[0].querySelectorAll('button').length, 1, 'Identity Disk has no delete action');
+    assert.equal(menu.children[0].querySelectorAll('button').length, 1, 'Identity Disk has no remove action');
     const trigger = pane.querySelector('[aria-label="Avatar from inventory"]');
     assert.equal(trigger.querySelector('[data-icon="identityDisc"]'), null, 'a VRM selection keeps its own label');
     trigger.click(); assert.equal(menu.hidden, false);
     assert.equal(trigger.getAttribute('aria-expanded'), 'true');
-    let remove = pane.querySelector('[aria-label="Delete B.vrm"]');
+    let remove = pane.querySelector('[aria-label="Remove B.vrm from Cyberdeck"]');
     assert.match(remove.style.cssText, /color:#f87171/);
     h.document.activeElement = h.document.body;
     menu.parentNode.dispatch('focusout', { relatedTarget: remove });
     await flush();
     assert.equal(menu.hidden, false, 'moving focus from the trigger to a menu action must not close it before the click');
     owner = 'replacement'; remove.click(); await flush();
-    assert.deepEqual(calls[0], { cid: 'b', path: ['folder'], hash: b.hash, owner: 'replacement' });
-    assert.ok(pane.querySelector('[aria-label="Delete B.vrm"]'), 'cancel keeps the entry');
-    confirmed = true; remove.click(); await flush();
-    assert.equal(pane.querySelector('[aria-label="Delete B.vrm"]'), null);
-    assert.equal(trigger.children[0].textContent, 'A.vrm', 'deleting another avatar preserves the selection');
-    pane.querySelector('[aria-label="Delete A.vrm"]').click(); await flush();
+    assert.deepEqual(calls[0], { hash: b.hash, owner: 'replacement' });
+    assert.ok(pane.querySelector('[aria-label="Remove B.vrm from Cyberdeck"]'), 'failed removal keeps the entry');
+    available = true; remove.click(); await flush();
+    assert.equal(pane.querySelector('[aria-label="Remove B.vrm from Cyberdeck"]'), null);
+    assert.equal(trigger.children[0].textContent, 'A.vrm', 'removing another avatar preserves the selection');
+    assert.equal(current.fallback, undefined, 'removing the fallback clears only that choice');
+    pane.querySelector('[aria-label="Remove A.vrm from Cyberdeck"]').click(); await flush();
     assert.equal(trigger.children[0].children[1].textContent, 'Identity Disk');
     assert.equal(trigger.children[0].children[0].dataset.icon, 'identityDisc', 'returning to the disc restores its icon');
     assert.equal(pane.querySelectorAll('.cyb-avatar-delete').length, 0);
@@ -7502,48 +7778,52 @@ test('avatar dropdown has red delete actions only for VRMs and deletes through t
     assert.equal(menu.hidden, false);
     menu.dispatch('keydown', { key: 'Escape', preventDefault() {} });
     assert.equal(menu.hidden, true);
+    pane.remove();
+    const reopened = h.document.createElement('div'); h.document.body.append(reopened);
+    h.cyberdeck._renderAvatarPane(reopened, { isSelf: true, profile: { avatarModel: current } });
+    assert.equal(reopened.querySelectorAll('.cyb-avatar-delete').length, 0, 'kept inventory files do not reappear after reopening');
+    assert.equal(h.grid.modules.get('core.inventory').api.getItems()[0], a, 'source records remain intact');
+    assert.deepEqual([...hiddenAvatarHashes(h.grid)], [b.hash, a.hash]);
 });
 
-test('inventory avatar deletion confirms exact VRM records, switches an active avatar to disk, and rejects stale or non-avatar targets', async () => {
+test('the legacy avatar removal API cannot delete inventory, world files or blobs', async () => {
     const record = { cid: 'avatar', name: 'A.vrm', hash: 'a'.repeat(64), size: 100 };
     const other = { cid: 'text', name: 'notes.txt', hash: 'b'.repeat(64) };
     const folder = { children: [record, other] };
-    let confirmed = false; let removed = 0; let updated = null;
-    let current = { kind: 'vrm', hash: record.hash, size: 100, height: 1.7 };
-    const manager = { resolveFolder: () => folder, async removeItems(cids, path) {
-        assert.deepEqual(cids, [record.cid]); assert.deepEqual(path, ['nested']);
-        removed++; folder.children = folder.children.filter(item => item.cid !== record.cid); return [{ meta: record }];
+    const world = [{ id: 'world-vrm', data: { ...record } }], before = structuredClone({ folder, world });
+    let current = { kind: 'vrm', hash: record.hash, size: 100, height: 1.9, scale: 1.2 };
+    const saved = new Map();
+    const module = { manager: { removeItems() { assert.fail('must keep Inventory records'); } }, grid: {
+        storage: { get: (key, fallback) => saved.get(key) ?? fallback, set: (key, value) => saved.set(key, value) },
+        modules: { get(id) {
+            if (id === 'core.ui') return { api: { removeAvatarFromCyberdeck: hash => removeAvatarFromCyberdeck(module.grid, hash) } };
+            if (id === 'core.users') return { api: { getCurrentUser: () => ({ avatarModel: current }), updateProfile: fields => { current = fields.avatarModel; } } };
+            assert.fail(`removal must not access ${id}`);
+        } }
     } };
-    const module = { manager, grid: { modules: { get(id) {
-        if (id === 'core.files') return { api: { async confirmFileDeletion(files, options) { assert.deepEqual(files, [record]); assert.deepEqual(options, { scope: 'inventory' }); return { confirmed }; } } };
-        if (id === 'core.users') return { api: { getCurrentUser: () => ({ avatarModel: current }), updateProfile(fields) { updated = fields; current = fields.avatarModel; } } };
-        return null;
-    } } } };
     const remove = args => InventoryModule.api.deleteAvatar.call(module, args);
     const target = { cid: record.cid, path: ['nested'], hash: record.hash };
-    assert.equal(await remove(target), false); assert.equal(removed, 0); assert.equal(updated, null);
-    assert.equal(await remove({ cid: 'text', hash: other.hash }), false);
-    assert.equal(await remove({ cid: record.cid, hash: other.hash }), false);
-    confirmed = true;
-    assert.equal(await remove(target), true); assert.equal(removed, 1);
-    assert.equal(updated.avatarModel.kind, 'disc');
-    assert.equal(await remove(target), false, 'already removed record cannot delete another item');
-    assert.deepEqual(folder.children, [other]);
+    assert.equal(await remove(target), true);
+    assert.equal(current.kind, 'disc'); assert.equal(current.height, 1.9); assert.equal(current.scale, 1.2);
+    assert.equal(await remove(target), true, 'repeated removal is harmless');
+    assert.equal(await remove({ hash: 'disc' }), false);
+    assert.deepEqual({ folder, world }, before);
 });
 
 
-test('avatar deletion abandons confirmation when inventory reloads and never removes the identity disk', async () => {
-    const record = { cid: 'a', name: 'A.vrm', hash: 'a'.repeat(64) };
-    let removed = false;
-    const manager = { resolveFolder: () => ({ children: [record] }), removeItems() { removed = true; return []; } };
-    const module = { manager, grid: { modules: { get(id) {
-        if (id === 'core.files') return { api: { async confirmFileDeletion() { module.manager = {}; return { confirmed: true }; } } };
-        if (id === 'core.users') return { api: { getCurrentUser: () => ({ avatarModel: { kind: 'disc', hash: record.hash } }) } };
-        return null;
-    } } } };
-    assert.equal(await InventoryModule.api.deleteAvatar.call(module, { cid: 'a', hash: record.hash }), false);
-    assert.equal(removed, false);
-    assert.equal(await InventoryModule.api.deleteAvatar.call(module, { hash: record.hash }), false);
+test('Cyberdeck removal preserves selection on failed persistence and rolls back a failed profile change', () => {
+    const model = { kind: 'vrm', hash: 'a'.repeat(64), size: 100 };
+    let hidden = [], failStorage = true, updates = 0;
+    const grid = { storage: { get: () => hidden, set: (key, value) => { if (failStorage) return false; hidden = value; } },
+        modules: { get: () => ({ api: { getCurrentUser: () => ({ avatarModel: model }), updateProfile() { updates++; throw new Error('profile failed'); } } }) } };
+    assert.throws(() => removeAvatarFromCyberdeck(grid, model.hash), /Could not save/);
+    assert.equal(updates, 0); assert.deepEqual(hidden, []);
+    failStorage = false;
+    assert.throws(() => removeAvatarFromCyberdeck(grid, model.hash), /profile failed/);
+    assert.deepEqual(hidden, []); assert.equal(model.kind, 'vrm');
+    grid.ctx = { signal: AbortSignal.abort() };
+    assert.equal(removeAvatarFromCyberdeck(grid, model.hash), false);
+    assert.deepEqual(hidden, []);
 });
 
 test('VRM fallback picker lists inventory alternates, clears independently, and cancels stale reads', async (t) => {
@@ -7578,18 +7858,19 @@ test('VRM fallback picker lists inventory alternates, clears independently, and 
     assert.equal(commits.length, count, 'invalid VRMs cannot become the fallback');
 });
 
-test('deleting a fallback VRM clears only the alternate', async () => {
+test('removing a fallback VRM from Cyberdeck clears only the alternate and keeps its inventory file', () => {
     const light = { cid: 'light', name: 'Light.vrm', hash: 'b'.repeat(64), size: 80 };
     let current = { kind: 'vrm', hash: 'a'.repeat(64), size: 100, fallback: light };
-    const manager = { resolveFolder: () => ({ children: [light] }), removeItems: async () => [{ meta: light }] };
-    const module = { manager, grid: { modules: { get(id) {
-        if (id === 'core.files') return { api: { confirmFileDeletion: async () => ({ confirmed: true }) } };
+    const saved = new Map();
+    const grid = { storage: { get: (key, fallback) => saved.get(key) ?? fallback, set: (key, value) => saved.set(key, value) }, modules: { get(id) {
         if (id === 'core.users') return { api: { getCurrentUser: () => ({ avatarModel: current }), updateProfile: fields => { current = fields.avatarModel; } } };
-        return null;
-    } } } };
-    assert.equal(await InventoryModule.api.deleteAvatar.call(module, { cid: light.cid, hash: light.hash }), true);
+        assert.fail(`must not access ${id}`);
+    } } };
+    assert.equal(removeAvatarFromCyberdeck(grid, light.hash), true);
     assert.equal(current.hash, 'a'.repeat(64));
-    assert.equal(current.fallback, null);
+    assert.equal(current.fallback, undefined);
+    assert.equal(hiddenAvatarHashes(grid).has(light.hash), true);
+    assert.equal(light.cid, 'light');
 });
 
 test('VRM world drop copies and validates one avatar without changing the world source', async t => {
@@ -7886,4 +8167,30 @@ test('VRM disclosures preserve open state across view recreation without changin
     const reopened = createSettingsDisclosure(h.grid, 'origin', 'Camera orbit origin');
     assert.equal(reopened.section.open, true);
     assert.equal(createSettingsDisclosure(h.grid, 'vmc', 'OSC / VMC tracking').section.open, false);
+});
+
+
+test('emote file picker accepts mixed multi-selection and queues every file with visible file progress/errors', async t => {
+    const h = createHarness(t), get = h.grid.modules.get; let operation;
+    const api = { getEmoteParameters: () => ({}), listEmotes: () => [],
+        importEmoteFiles: (files, options) => new Promise(resolve => { operation = { files, ...options, resolve }; }) };
+    h.grid.modules.get = id => id === 'core.presence' ? { api } : get(id);
+    const window = new AvatarEmotesWindow(h.grid, h.windowManager); window.init();
+    const built = window.build(), root = built.content; h.document.body.append(root);
+    t.after(() => { built.onDispose(); window.destroy(); });
+    const input = root.querySelectorAll('input').find(input => input.type === 'file'); assert.equal(input.multiple, true);
+    const files = [{ name: 'First.fbx' }, { name: 'Other.bvh' }, { name: 'Face.vrma' }];
+    const button = label => root.querySelectorAll('button').find(b => b.textContent === label);
+    const status = root.querySelector('[role="status"]');
+    input.files = files; input.dispatch('change'); await flush();
+    assert.equal(button('Import selected animation').hidden, true);
+    assert.deepEqual(root.querySelector('[aria-label="Selected animation files"]').children.map(n => n.textContent), files.map(f => f.name));
+    assert.equal(operation, undefined); button('Import all animations').click(); assert.deepEqual(operation.files, files);
+    operation.onProgress({ fileIndex: 1, fileTotal: 3, file: 'Other.bvh', stage: 'reading', label: 'Other.bvh' });
+    assert.match(status.textContent, /File 2 of 3.*Reading Other.bvh/);
+    operation.resolve({ imported: [{}, {}], skipped: [{}], errors: [{ file: 'First.fbx', label: 'Bad take', message: 'Bake to one layer.' }], cancelled: false }); await flush();
+    assert.match(status.textContent, /2 imported.*1 already.*1 failed/);
+    assert.match(root.querySelector('[role="alert"]').textContent, /First.fbx \/ Bad take: Bake to one layer/);
+    button('Cancel import').click(); input.files = Array(65).fill(files[0]); input.dispatch('change'); await flush();
+    assert.match(root.querySelector('[role="alert"]').textContent, /64/);
 });

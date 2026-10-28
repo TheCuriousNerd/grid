@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import { normalizeAvatarPhysics } from '../../../../shared/avatar-emotes.js';
 import { ACTIVE_AVATAR, avatarEntityId, isActiveAvatar } from './AvatarEditing.js';
 import { spaceRequiresIdentityDiscs, getSpaceIdentityDiscPolicy } from './SpaceAvatarPolicy.js';
 import { normalizeAvatarModel, normalizeAvatarMotion, playerAvatarMotion } from '../../../../shared/avatar-model.js';
@@ -761,6 +762,7 @@ export class PresenceManager {
 
     _handlePresenceUpdate(presence, fromPeerId) {
         if (!presence) return;
+        if (Object.hasOwn(presence, 'avatarPhysics')) presence = { ...presence, avatarPhysics: normalizeAvatarPhysics(presence.avatarPhysics) };
         if (Object.hasOwn(presence, 'avatarModel')) presence = { ...presence, avatarModel: normalizeAvatarModel(presence.avatarModel) };
         if (Object.hasOwn(presence, 'motion')) presence = { ...presence, motion: normalizeAvatarMotion(presence.motion) };
 

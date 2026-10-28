@@ -1,6 +1,7 @@
 import { getLayerChatRoomId } from '../network/RoomChatManager.js';
 import { setGridIcon } from './icons/GridIcon.js';
 import { enableTabStripWheelScroll } from './TabStripScroll.js';
+import { parseEmoteCommand } from '../../../../shared/avatar-emotes.js';
 
 const CHAT_WINDOW_KIND = 'chat';
 export const CHAT_TOGGLE_WIDGET_KIND = 'core.ui:chat-toggle';
@@ -580,7 +581,10 @@ export class ChatPanel {
         send.type = 'button';
         send.className = 'chat-send';
         send.textContent = 'Send';
-        footer.append(input, send);
+        const emotes = document.createElement('button'); emotes.type = 'button'; emotes.className = 'chat-send'; emotes.textContent = 'Emotes';
+        emotes.setAttribute('aria-label', 'Open Avatar Emotes');
+        emotes.addEventListener('click', () => this.ui?.api?.openAvatarEmotes?.());
+        footer.append(input, emotes, send);
         root.append(top, picker, messageArea, footer);
         root._els = {
             status, tabs, add, clear, picker, messageArea, messages, jumpToLatest, input, send
@@ -1197,6 +1201,10 @@ export class ChatPanel {
         const text = document.createElement('div');
         text.className = 'chat-text';
         text.textContent = message.text || '';
+        if (/^\/me\s+/.test(message.text || '')) {
+            text.textContent = `* ${message.name || 'Unknown'} ${message.text.replace(/^\/me\s+/, '')}`;
+            text.style.fontStyle = 'italic';
+        }
         item.append(meta, text);
         return item;
     }
@@ -1297,12 +1305,31 @@ export class ChatPanel {
         const active = this._activeTab();
         const root = [...this.views].find((view) => view.isConnected);
         const input = root?._els?.input;
-        const text = String(input?.value || active?.draft || '').trim();
+        let text = String(input?.value || active?.draft || '').trim();
+        const submittedText = text;
         if (!active || !text) return;
         this._retainTab(active);
 
-        let sent = null;
-        if (active.type === 'layer') {
+        const api = this.presence?.api;
+        const command = typeof api?.resolveEmoteCommand === 'function' ? api.resolveEmoteCommand(text) : parseEmoteCommand(text);
+        try {
+            if (command?.type === 'open') this.ui?.api?.openAvatarEmotes?.();
+            if (command?.type === 'stop') this.presence?.api?.stopEmote?.();
+            if (command?.type === 'action') {
+                if (!command.text) throw new Error('Use /me followed by an action.');
+                text = `/me ${command.text}`;
+            }
+            if (command?.type === 'play') {
+                if (active.type !== 'layer' || active.roomId !== this.roomChat?.getActiveRoomId?.()) throw new Error('Use animated emotes in the current space chat. /me works in any conversation.');
+                const entry = await this.presence?.api?.playEmote?.(command.id, { loop: false, preview: false });
+                if (!entry) return;
+                text = `/me ${entry.action || `performs ${entry.label}`}`;
+            }
+        } catch (error) { this.ui?.api?.showNotification?.(error.message); return; }
+
+        let sent = ['open', 'stop'].includes(command?.type) ? true : null;
+        if (sent) { /* Local commands do not create chat messages. */ }
+        else if (active.type === 'layer') {
             sent = this.roomChat?.sendMessage?.(text, { roomId: active.roomId }) || null;
         } else if (active.type === 'party') {
             sent = await this.party?.sendPartyMessage?.(text);
@@ -1310,10 +1337,12 @@ export class ChatPanel {
             sent = await this.directChat?.sendDirectMessage?.(active.publicKey, text);
         }
         if (!sent) return;
-        active.draft = '';
-        for (const view of this.views) if (view._els?.input) view._els.input.value = '';
+        if (String(active.draft || '').trim() === submittedText) active.draft = '';
+        if (active.id === this.activeTabId && !active.draft) {
+            for (const view of this.views) if (view._els?.input) view._els.input.value = '';
+        }
         this._persistState();
-        this._renderAll({ focus: true, scroll: true });
+        this._renderAll({ focus: active.id === this.activeTabId, scroll: active.id === this.activeTabId });
     }
 
     _clearActive() {

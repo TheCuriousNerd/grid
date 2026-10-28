@@ -1,12 +1,13 @@
 import { normalizeAvatarLimits, readAvatarLimits } from '../../../../shared/avatar-limits.js';
 import * as THREE from 'three';
 import { getAvatarModelHeight, normalizeAvatarModel } from '../../../../shared/avatar-model.js';
-import { getModelAssetHumanoidBones, getModelAssetExpressionManager, hasModelAssetRuntime, updateModelAssetRuntime } from '../assets/ModelAssetLoader.js';
+import { getModelAssetHumanoidBones, getModelAssetExpressionManager, getModelAssetVMCMapper, hasModelAssetRuntime, updateModelAssetRuntime } from '../assets/ModelAssetLoader.js';
 import { isModelPoseManaged } from '../assets/ModelAttachmentTargets.js';
 import { AvatarTracking } from './AvatarTracking.js';
 import { AvatarAnimationController } from './AvatarAnimationController.js';
 import { VRM_AVATAR_CLIPS } from '../assets/VRMAvatarAnimations.js';
 import { AvatarFootPlanting, createAvatarFootGroundSampler } from './AvatarFootPlanting.js';
+import { createModelAssetEmoteLayer, getModelAssetBuiltinEmoteClip, setModelAssetPhysics, getModelAssetPhysics, resetModelAssetPhysics } from '../assets/ModelAssetLoader.js';
 
 // Player avatars are deliberately narrower than arbitrary world models. A
 // self-contained, uncompressed GLB prevents external requests and bounds the
@@ -157,17 +158,27 @@ export async function acquireAvatarModel(grid, value, blob = null, { own = false
         const fadeHooks = new Map();
         const animation = new AvatarAnimationController(mixer, actions, height);
         const bones = new Map(getModelAssetHumanoidBones(model).map(({ name, node }) => [name, node]));
-        const tracking = new AvatarTracking(bones, getModelAssetExpressionManager(model));
+        const tracking = new AvatarTracking(bones, getModelAssetExpressionManager(model), undefined, getModelAssetVMCMapper(model));
+        if (!own) tracking.setOptions({ hips: true, legs: true, smoothing: 0.03, faceSmoothing: 0.03 });
         const planting = own ? new AvatarFootPlanting(group, bones, createAvatarFootGroundSampler(grid), height) : null;
-        let released = false;
+        const emote = createModelAssetEmoteLayer(model);
+        let released = false, remoteTrackingFrame = null;
         return {
             group, model,
-            setTrackingFrame(frame, options) {
+            getBuiltinEmoteClip(id) { return released ? null : getModelAssetBuiltinEmoteClip(model, id); },
+            getPhysicsStatus() { return getModelAssetPhysics(model); },
+            resetPhysics() { resetModelAssetPhysics(model); },
+            setTrackingFrame(frame, options, source = 'model') {
                 if (released || !own) return false;
                 if (options) tracking.setOptions(options);
-                return tracking.receive(frame);
+                return tracking.receive(frame, source);
             },
             setTrackingOptions(options) { if (!released && own) tracking.setOptions(options); },
+            getSharedTrackingFrame() {
+                if (released || !own) return null;
+                const frame = tracking.getSharedFrame();
+                return frame ? { version: 1, avatarHash: selection.hash, ...frame } : null;
+            },
             getFootPlantingState() { return planting?.getStatus() || { active: false, reason: 'remote-avatar', feet: [] }; },
             setOpacity(value) {
                 if (released || !Number.isFinite(value)) return;
@@ -195,9 +206,18 @@ export async function acquireAvatarModel(grid, value, blob = null, { own = false
             update(delta, motion, velocity = null, locomotion = null) {
                 if (released) return;
                 planting?.restore();
+                emote?.restore();
                 tracking.restore();
                 const settings = own ? grid.modules.get('core.presence')?.api?.getTrackingSettings?.() : null;
                 if (settings) tracking.setOptions(settings);
+                const presence = grid.modules.get('core.presence')?.api;
+                if (!own) {
+                    const incoming = presence?.getRemoteTrackingFrame?.(publicKey) || null;
+                    if (incoming !== remoteTrackingFrame) {
+                        remoteTrackingFrame = incoming;
+                        tracking.receive(incoming || { bones: [], expressions: [] }, 'network');
+                    }
+                }
                 const options = tracking.options;
                 const footEnabled = !!planting && selection.animate && options.footPlanting
                     && (!options.enabled || options.strength === 0 || (!options.hips && !options.legs));
@@ -205,10 +225,15 @@ export async function acquireAvatarModel(grid, value, blob = null, { own = false
                 const grounded = own && (locomotion?.grounded ?? (scene?.walkMode === true && scene.walkGrounded === true && scene.viewMode !== 'flatland'));
                 const speed = Number.isFinite(velocity?.x) && Number.isFinite(velocity?.z) ? Math.hypot(velocity.x, velocity.z) : 0;
                 const key = selection.animate ? (actions.has(motion) ? motion : 'idle') : 'idle';
-                animation.update(delta, key, velocity, footEnabled && grounded && speed > 0.08 ? planting.cadence(speed, key) : null);
+                animation.update(delta, key, velocity, footEnabled && grounded && speed > 0.08 ? planting.cadence(speed, key) : null,
+                    options.locomotionSmoothing);
                 tracking.apply(delta);
+                const frame = presence?.getEmoteFrame?.(own ? null : publicKey);
+                emote?.apply(frame, delta, !own);
+                setModelAssetPhysics(model, own ? presence?.getAvatarPhysicsSettings?.()
+                    : presence?.getPresence?.(publicKey)?.avatarPhysics);
                 const duration = animation.active?.getClip().duration || 1;
-                planting?.update(delta, { enabled: footEnabled, grounded, motion: animation.mode, velocity,
+                planting?.update(delta, { enabled: footEnabled && !emote?.fullBody, grounded, motion: animation.mode, velocity,
                     phase: (animation.active?.time || 0) / duration,
                     frequency: (animation.active?.getEffectiveTimeScale() || 1) / duration });
                 // Spring bones consume world transforms, including the avatar's
@@ -218,7 +243,7 @@ export async function acquireAvatarModel(grid, value, blob = null, { own = false
             },
             release() {
                 if (released) return;
-                released = true; planting?.restore(); planting?.reset('released'); tracking.restore(); mixer.stopAllAction(); mixer.uncacheRoot(model);
+                released = true; planting?.restore(); planting?.reset('released'); emote?.restore(); tracking.restore(); mixer.stopAllAction(); mixer.uncacheRoot(model);
                 for (const [material, hooks] of fadeHooks) {
                     material.onBeforeCompile = hooks.compile;
                     material.customProgramCacheKey = hooks.cacheKey;

@@ -132,7 +132,7 @@ export function createSpaceUsersComponentDefinition() {
         type: 'space-users',
         version: 8,
         displayName: 'Users',
-        description: 'Sets movement modes, fall recovery, teleport permissions, and identity disc requirements in this space.',
+        description: 'Sets movement, placement, selection, emote, teleport, and identity disc rules in this space.',
         category: 'Space',
         targets: ['space'],
         allowMultiple: false,
@@ -143,12 +143,42 @@ export function createSpaceUsersComponentDefinition() {
             fallResetDistance: 100,
             disableTeleportToSpawn: false,
             disableTeleportation: false,
+            blockFilePlacement: false,
+            blockObjectSpawning: false,
+            blockObjectSelection: false,
+            exemptInteractionAdmins: true,
+            blockCustomAnimations: false,
+            blockBuiltinEmotes: false,
             forceIdentityDiscs: false,
             exemptIdentityDiscAdmins: false,
             exemptIdentityDiscEditors: false,
             identityDiscExemptUsers: []
         },
         propertySchema: {
+            blockFilePlacement: {
+                type: 'boolean', label: 'Block placing files',
+                description: 'Prevent users from placing files and folders in the world, including file drops, Inventory, and copies. Stored files and existing world content are preserved.'
+            },
+            blockObjectSpawning: {
+                type: 'boolean', label: 'Block spawning objects',
+                description: 'Prevent users from creating world objects, including files, drawings, Prefabs, and duplicates. Existing objects and component-driven spawning still work.'
+            },
+            blockObjectSelection: {
+                type: 'boolean', label: 'Block selecting objects',
+                description: 'Prevent object selection and grabbing through clicks, box selection, and the Objects list. Normal interactions such as buttons and media playback still work.'
+            },
+            exemptInteractionAdmins: {
+                type: 'boolean', label: 'Exempt owner and admins from editing blocks',
+                description: 'Allow the space owner and admins to place, spawn, and select despite these blocks. Turn off to apply the blocks to everyone; space settings remain editable.'
+            },
+            blockCustomAnimations: {
+                type: 'boolean', label: 'Block custom animations',
+                description: 'Prevent everyone from playing imported animations on their own avatar in this space, including local previews. Saved animations and world-model playback are preserved.'
+            },
+            blockBuiltinEmotes: {
+                type: 'boolean', label: 'Block built-in emotes',
+                description: 'Prevent everyone from playing built-in avatar gestures in this space, including local previews. Locomotion, tracking, and text-only chat actions still work.'
+            },
             fallResetEnabled: {
                 type: 'boolean', label: 'Reset after falling',
                 description: 'Return falling Walk Mode users to the space spawn below the fall reset distance, even when voluntary teleportation is disabled.'

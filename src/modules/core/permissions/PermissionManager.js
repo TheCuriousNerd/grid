@@ -1,3 +1,5 @@
+import { getSpaceUserRestriction } from '../spaces/SpaceUserPolicy.js';
+
 // Permission levels
 export const PermissionLevel = {
     NONE: 0,
@@ -305,6 +307,7 @@ export class PermissionManager {
         const level = Number.isInteger(levelOverride)
             ? levelOverride
             : this.getLevel(publicKey, layerId);
+        if (getSpaceUserRestriction(this.grid, action, { ...options, level })) return false;
 
         const isObjectOwner = !!targetOwnerId && targetOwnerId === publicKey;
         const isLayerOwner = level >= PermissionLevel.OWNER;
