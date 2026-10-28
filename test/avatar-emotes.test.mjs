@@ -378,6 +378,75 @@ test('emote streaming is bounded, current-space only, stops on movement, and pre
     h.emotes.destroy(); h.emotes.destroy(); assert.equal(h.handlers.size, 0);
 });
 
+test('hold last frame clamps imported poses without fading and keeps peers updated until stopped', async () => {
+    const h = harness(); importStore(h);
+    let notifications = 0;
+    h.grid.modules.emit = event => { if (event === 'avatar:emotes-changed') notifications++; };
+    const entry = await h.emotes.importFile(new File([makeVRMABlob((doc, binary) => {
+        binary.set([0.70710678, 0, 0, 0.70710678], 11);
+        binary.set([0, 0.2, 0], 21);
+        binary.set([0.6, 0, 0], 30);
+    })], 'Lie down.vrma'));
+    h.emotes.setParameters(entry.id, { body: 'full', holdLastFrame: true });
+    assert.equal(h.emotes.getParameters('wave').holdLastFrame, false);
+    await h.emotes.play(entry.id); h.advance(1950);
+    assert.equal(h.emotes.frame.weight, 1, 'no fade-out before reaching the final pose');
+    assert.equal(h.emotes.status().holding, false);
+    await new Promise(resolve => setImmediate(resolve));
+    const before = notifications;
+    h.advance(100);
+    assert.equal(h.emotes.status().holding, true);
+    assert.equal(notifications, before + 1, 'notify the UI when playback enters the held state');
+    const held = structuredClone(h.emotes.frame);
+    assert.equal(held.weight, 1);
+    assert.ok(Math.abs(held.bones.find(([name]) => name === 'head')[1][0] - Math.SQRT1_2) < 1e-6);
+    assert.ok(Math.abs(held.hips[1] + 0.8) < 1e-6);
+    assert.ok(Math.abs(held.expressions[0][1] - 0.6) < 1e-6);
+    await new Promise(resolve => setImmediate(resolve));
+    const sends = h.sent.length;
+    h.advance(5000); await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(h.emotes.frame, held, 'holding never wraps or samples beyond the clip');
+    assert.equal(h.sent.length, sends + 1);
+    assert.deepEqual(h.sent.at(-1)[2].frame, held, 'held poses refresh remote frame expiry');
+    assert.equal(notifications, before + 1, 'holding does not flood UI notifications');
+    h.emotes.setParameters(entry.id, { speed: 0.5 }); h.advance(0);
+    assert.deepEqual(h.emotes.frame, held, 'editing speed keeps the final pose');
+    h.emotes.destroy();
+    const next = new AvatarEmotes(h.grid, null, h.now);
+    assert.equal(next.getParameters(entry.id).holdLastFrame, true, 'the per-emote choice survives reload');
+    next.resetParameters(entry.id); assert.equal(next.getParameters(entry.id).holdLastFrame, false);
+    next.destroy();
+});
+
+test('loop takes precedence over holding and toggling hold off restores normal completion', async () => {
+    const h = harness();
+    await h.emotes.play('wave'); h.advance(3000);
+    assert.equal(h.emotes.active, null, 'default one-shot playback still ends');
+    await h.emotes.play('wave', { holdLastFrame: true, loop: true, preview: true }); h.advance(3500);
+    assert.equal(h.emotes.status().holding, false);
+    assert.equal(h.emotes.frame.emote.time, 0.5);
+    h.emotes.setParameters('wave', { loop: false }); h.advance(3000);
+    assert.equal(h.emotes.status().holding, true);
+    assert.equal(h.emotes.frame.emote.time, 3);
+    assert.ok(normalizeEmoteFrame(h.emotes.frame), 'builtin final time is valid on the wire');
+    h.emotes.setParameters('wave', { holdLastFrame: false }); h.advance(0);
+    assert.equal(h.emotes.active, null);
+    h.emotes.destroy();
+});
+
+test('held emotes still stop on explicit stop, replacement, movement, policy and space changes', async () => {
+    const h = harness(), policy = spaceEmotePolicy(h);
+    const hold = async () => { await h.emotes.play('wave', { body: 'full', holdLastFrame: true, preview: true }); h.advance(4000); assert.equal(h.emotes.status().holding, true); };
+    await hold(); h.emotes.stop(); assert.equal(h.emotes.getFrame(), null);
+    await hold(); await h.emotes.play('nod'); assert.equal(h.emotes.active.id, 'nod');
+    await hold(); h.modules.get('core.scene').velocity.x = 6; h.advance(); assert.equal(h.emotes.getFrame(), null);
+    h.modules.get('core.scene').velocity.x = 0;
+    await hold(); policy.properties.blockBuiltinEmotes = true; policy.refresh(); assert.equal(h.emotes.getFrame(), null);
+    policy.properties.blockBuiltinEmotes = false;
+    await hold(); for (const cb of h.events.get('context:changed')) cb(); assert.equal(h.emotes.getFrame(), null);
+    h.emotes.destroy();
+});
+
 test('per-emote parameters migrate existing choices, persist independently and update only the edited gesture', async () => {
     const h = harness({ emoteOptions: { body: 'upper', speed: 1.25, bowDepth: 40, loop: false, preview: true } });
     assert.equal(h.emotes.getParameters('bow').bowDepth, 40);
@@ -403,6 +472,53 @@ test('per-emote parameters migrate existing choices, persist independently and u
     h.grid.storage.set = () => false;
     assert.throws(() => next.setParameters('bow', { bowDepth: 1 }), /save/);
     assert.equal(next.getParameters('bow').bowDepth, 80, 'failed saves leave the current settings intact');
+    next.destroy();
+});
+
+test('locomotion override keeps imported full-body gestures active through every movement mode', async () => {
+    const h = harness(); importStore(h);
+    const entry = await h.emotes.importFile(new File([makeVRMABlob()], 'Roll.vrma'));
+    const scene = h.modules.get('core.scene');
+    h.emotes.setParameters(entry.id, { body: 'full' });
+    assert.equal(h.emotes.getParameters(entry.id).overrideLocomotion, false);
+    for (const movement of [
+        { velocity: { x: 1, z: 0 }, walkGrounded: true, crouching: false },
+        { velocity: { x: 6, z: 0 }, walkGrounded: true, crouching: false },
+        { velocity: { x: 1, z: 0 }, walkGrounded: false, crouching: false },
+        { velocity: { x: 0, z: 0 }, walkGrounded: true, crouching: true },
+        { velocity: { x: 1, z: 0 }, walkGrounded: true, crouching: true }
+    ]) {
+        Object.assign(scene, movement);
+        await h.emotes.play(entry.id); h.advance(); assert.equal(h.emotes.active, null, 'default behavior cancels on movement');
+        await new Promise(resolve => setImmediate(resolve));
+        await h.emotes.play(entry.id, { overrideLocomotion: true }); h.advance(400);
+        assert.equal(h.emotes.active.id, entry.id);
+        assert.equal(h.emotes.frame.body, 'full'); assert.equal(h.emotes.frame.weight, 1);
+        assert.ok(h.emotes.frame.hips, 'the moving emote retains ownership of its pelvis');
+        assert.deepEqual(scene.velocity, movement.velocity, 'playback never changes player movement');
+        await new Promise(resolve => setImmediate(resolve));
+        assert.deepEqual(h.sent.at(-1)[2].frame, h.emotes.frame, 'peers receive the same full-body pose');
+        h.emotes.setParameters(entry.id, { overrideLocomotion: false }); h.advance();
+        assert.equal(h.emotes.active, null, 'turning override off restores cancellation immediately');
+    }
+    Object.assign(scene, { velocity: { x: 1, z: 0 }, walkGrounded: true, crouching: false });
+    h.emotes.setParameters(entry.id, { overrideLocomotion: true }); h.emotes.setCommand(entry.id, 'roll');
+    await h.emotes.play(h.emotes.resolveCommand('/roll').id); h.advance(2100);
+    assert.equal(h.emotes.active, null, 'override does not change one-shot completion');
+    await h.emotes.play(entry.id, { holdLastFrame: true, preview: true }); h.advance(3000);
+    assert.equal(h.emotes.status().holding, true, 'held poses can also override movement');
+    h.emotes.stop(); assert.equal(h.emotes.getFrame(), null);
+    await h.emotes.play(entry.id, { loop: true, preview: true }); h.advance(7000);
+    assert.ok(h.emotes.getFrame(), 'looping gestures keep playing during movement');
+    for (const cb of h.events.get('layer:changed')) cb(); assert.equal(h.emotes.getFrame(), null);
+    const policy = spaceEmotePolicy(h);
+    await h.emotes.play(entry.id); h.advance(); policy.properties.blockCustomAnimations = true; policy.refresh();
+    assert.equal(h.emotes.getFrame(), null, 'override cannot bypass space animation policy');
+    h.emotes.destroy();
+    const next = new AvatarEmotes(h.grid, null, h.now);
+    assert.equal(next.getParameters(entry.id).overrideLocomotion, true);
+    assert.equal(next.getParameters('wave').overrideLocomotion, false, 'choices remain per emote');
+    next.resetParameters(entry.id); assert.equal(next.getParameters(entry.id).overrideLocomotion, false);
     next.destroy();
 });
 

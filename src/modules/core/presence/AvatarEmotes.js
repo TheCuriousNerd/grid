@@ -108,6 +108,8 @@ export class AvatarEmotes {
             mimeType: 'application/octet-stream' };
     }
     status() { return { playing: this.active?.label || null, id: this.active?.id || null, loading: !!this.loading,
+        holding: !!this.active && !this.active.options.loop && this.active.options.holdLastFrame
+            && (this.now() - this.active.started) / 1000 * this.active.options.speed >= this.active.clip.duration,
         options: { ...this.options }, playbackOptions: this.active ? { ...this.active.options } : null,
         restrictions: this.restrictions }; }
     savePreferences(options, parameters = this.parameters, commands = this.commands) {
@@ -139,7 +141,7 @@ export class AvatarEmotes {
         const active = this.active, elapsed = (this.now() - active.started) / 1000 * active.options.speed;
         const playback = { ...active.options, ...value };
         if (!active.options.preview && playback.preview) this.sendFrame(null, active.roomId);
-        active.started = this.now() - (active.options.loop ? elapsed % active.clip.duration : elapsed) / playback.speed * 1000;
+        active.started = this.now() - (active.options.loop ? elapsed % active.clip.duration : Math.min(elapsed, active.clip.duration)) / playback.speed * 1000;
         active.options = playback;
     }
     setOptions(value) {
@@ -396,13 +398,16 @@ export class AvatarEmotes {
         const elapsed = (this.now() - active.started) / 1000 * active.options.speed;
         if (this.presence?.manager?._paused || active.roomId !== this.roomId
             || this.presence?.manager?.selfAvatar?._avatarModelKey !== active.selection
-            || (!active.options.loop && elapsed >= active.clip.duration)
-            || (active.options.body === 'full' && (['walk', 'run', 'jump', 'crouch', 'crouchWalk'].includes(motion)))) { this.stop(); return; }
-        const time = active.options.loop ? elapsed % active.clip.duration : elapsed;
-        const fade = Math.min(1, elapsed / 0.2, active.options.loop ? 1 : (active.clip.duration - elapsed) / 0.2);
+            || (!active.options.loop && !active.options.holdLastFrame && elapsed >= active.clip.duration)
+            || (active.options.body === 'full' && !active.options.overrideLocomotion
+                && ['walk', 'run', 'jump', 'crouch', 'crouchWalk'].includes(motion))) { this.stop(); return; }
+        const time = active.options.loop ? elapsed % active.clip.duration : Math.min(elapsed, active.clip.duration);
+        const fade = Math.min(1, elapsed / 0.2, active.options.loop || active.options.holdLastFrame ? 1 : (active.clip.duration - elapsed) / 0.2);
         this.frame = { ...maskEmotePose(active.clip.sample(time, active.options.body, active.options), active.options.parts), id: active.session, label: active.label,
             weight: Math.max(0, fade), faceWeight: this.options.faceBlend, body: active.options.body,
             emote: active.builtin ? { type: 'builtin', id: active.id, time, parameters: normalizeEmoteParameters(active.id, active.options) } : { type: 'custom' } };
+        const holding = !active.options.loop && active.options.holdLastFrame && elapsed >= active.clip.duration;
+        if (!!active.holding !== holding) { active.holding = holding; this.changed(); }
         if (!active.options.preview && this.now() - this.lastSent >= 100) {
             this.lastSent = this.now(); this.sendFrame(this.frame);
         }
