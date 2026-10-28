@@ -804,6 +804,7 @@ test('camera click selection toggles a real highlight without moving the entity 
         grid: { modules: { get: id => id === 'core.entities' ? { api: { get: () => entity } } : { scene: world } } } };
     wi._clearSelection = WorldInteractions.prototype._clearSelection.bind(wi);
     wi._deselect = WorldInteractions.prototype._deselect.bind(wi);
+    wi._canSelectObjects = WorldInteractions.prototype._canSelectObjects.bind(wi);
     const click = () => WorldInteractions.prototype._onCameraSelectionClick.call(wi, { entityId: entity.id });
     click(); assert.equal(wi.selection.size, 1); assert.deepEqual(entity.mesh.position.toArray(), [0, 0, 0]);
     WorldInteractions.prototype._onCameraSelectionClick.call(wi, { entityId: entity.id, shift: true });

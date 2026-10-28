@@ -28,7 +28,7 @@ import {
     collectLocalHttpsNames,
     ensureLocalHttpsIdentity
 } from './local-https.js';
-import { ServerIdentityService } from './server-identity.js';
+import { ServerIdentityService, isPublicKeyHex } from './server-identity.js';
 import { ProfileAdministration, PROFILE_ADMIN_FILE } from './profile-administration.js';
 import { PublicMeshManager } from './public-mesh.js';
 
@@ -1223,6 +1223,28 @@ async function startServerLocked(
         } catch (error) {
             return coreImageRouteError(res, error, 'Activation');
         }
+    });
+
+    app.get('/api/network/connections', (req, res) => {
+        if (!isHostMachineWriteRequest(req)) {
+            return res.status(403).json({ error: 'Server connections can only be viewed from this machine' });
+        }
+        if (!p2pManager) return res.status(503).json({ error: 'Grid peer networking is still starting' });
+        res.set('Cache-Control', 'no-store');
+        return res.json({ connections: p2pManager.getConnections() });
+    });
+    app.post('/api/network/connections/disconnect', (req, res) => {
+        if (!isHostMachineWriteRequest(req)) {
+            return res.status(403).json({ error: 'Server connections can only be stopped from this machine' });
+        }
+        if (typeof req.body?.peerId !== 'string' || req.body.peerId.length > 512) {
+            return res.status(400).json({ error: 'Choose a server connection to disconnect' });
+        }
+        if (!p2pManager) return res.status(503).json({ error: 'Grid peer networking is still starting' });
+        if (!p2pManager.disconnectPeer(req.body.peerId)) {
+            return res.status(404).json({ error: 'That server connection is no longer available' });
+        }
+        return res.json({ disconnected: true, connections: p2pManager.getConnections() });
     });
 
     app.post('/api/network/connections', async (req, res) => {
@@ -5706,6 +5728,19 @@ async function startServerLocked(
                             data: msg.data
                         });
                     }
+                } else if (msg.type === 'reconnect-peer') {
+                    const client = clients.get(ws);
+                    if (!client || typeof msg.requestId !== 'string' || msg.requestId.length > 80) return;
+                    // Refresh one peer from the current roster. A reconnect
+                    // neither changes discoverability nor revives departed or
+                    // hidden people, and key fallback requires verified identity.
+                    let peer = null;
+                    if (client.discoverable !== false && isPublicKeyHex(msg.targetPublicKey)) {
+                        const local = findLocalTarget(null, msg.targetPublicKey);
+                        if (local && local.ws !== ws && local.discoverable !== false) peer = describeClient(local);
+                        if (!peer) peer = findRemoteTarget(null, msg.targetPublicKey)?.payload || null;
+                    }
+                    ws.send(JSON.stringify({ type: 'peer-reconnect-result', payload: { requestId: msg.requestId, peer } }));
                 } else if (msg.type === 'disconnect-peer') {
                     // Client wants to hide a specific peer from their view
                     // NOTE: This is NOT blocking - just removes them from this client's view

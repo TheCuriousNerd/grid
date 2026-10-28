@@ -407,8 +407,8 @@ export default {
             this.manager.sendMessage(peerId, data);
         },
 
-        async sendSignedToPeer(peerId, type, payload) {
-            return await this.manager.sendSignedToPeer(peerId, type, payload);
+        async sendSignedToPeer(peerId, type, payload, options) {
+            return await this.manager.sendSignedToPeer(peerId, type, payload, options);
         },
 
         async sendSignedToPublicKey(publicKey, type, payload) {
@@ -456,6 +456,8 @@ export default {
         getRecentConnections() {
             return this.manager.getRecentConnections();
         },
+
+        async reconnectPeer(publicKey) { return await this.manager.reconnectPeer(publicKey); },
 
         buildPeerContextMenu(peer, options = {}) {
             return this.manager.buildPeerContextMenu(peer, options);
@@ -542,6 +544,13 @@ export default {
         async connectDirectPeer(address) {
             return await this.manager.connectDirectPeer(address);
         },
+
+        getServerConnections() { return this.manager.serverConnections.map(item => ({ ...item })); },
+        async refreshServerConnections() { return await this.manager.refreshServerConnections(); },
+        async disconnectServer(peerId) { return await this.manager.disconnectServer(peerId); },
+        getSavedServers() { return this.manager.getSavedServers(); },
+        saveServer(address, name) { return this.manager.saveServer(address, name); },
+        removeSavedServer(address) { return this.manager.removeSavedServer(address); },
 
         // Public (Internet-facing) peer connections. The dial and the mutual
         // signed handshake happen in the backend; this returns either a

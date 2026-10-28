@@ -78,14 +78,26 @@ Electron bump (all were verified on 43):
   implemented APIs. The current scoped `grid.storage` module-data namespace is
   the documented exception.
 - Do not commit `grid_data/`; it contains per-install identities, spaces, permissions, and blobs.
-- Change Grid, Grid Core/core-image, or module version numbers only when the
-  user explicitly requests a version change. Ordinary fixes, features, PRs,
-  local builds, and test core images must keep their existing versions.
-  Version bumps normally belong to explicitly requested release/versioning
-  work, such as a core release, a versioned core image, or a specific module
-  version update. Merely changing a core module or building/installing a new
-  core image does not authorize a bump. When a bump is explicitly requested
-  without a specified version, increment only the patch/rightmost number.
+- Apply one patch-version increment (the smallest/rightmost number) per PR
+  for each affected distributable. Grid and its coherent core image share
+  `package.json`'s version; keep both root versions in `package-lock.json` in
+  sync. Independently distributed add-ons use their own versions; keep each
+  add-on's client manifest and `addon.json` aligned. Built-in core modules
+  have no individual versions; do not invent separate versions for them.
+- Count the bump once for the whole PR, relative to its target branch.
+  Follow-up commits, review fixes, local builds, packaging, and reloads do not
+  add further increments. If another PR advances the target's version before
+  merge, reconcile this PR to the next patch of that updated target. Use Git
+  commits and core-image hashes to distinguish intermediate builds. Changes
+  limited to documentation or tests do not need a distributable bump.
+  Explicit user version instructions override this default; do not choose a
+  larger minor/major increment without such an instruction.
+- Component integer versions describe saved-data compatibility, not PR or
+  commit counts. Increment them only when a saved format or its meaning needs
+  migration, and provide every consecutive `n -> n + 1` migration. Compatible
+  optional properties with safe defaults and runtime-only fixes keep the
+  component version. Apply the same compatibility reasoning to other data
+  schema and protocol versions rather than bumping them with the app.
 
 ## Commands
 
@@ -1630,9 +1642,10 @@ automatic: a git checkout follows **commits**, a packaged install follows
   (Squirrel refuses at install) — report why, and the renderer falls back to
   opening the release page.
 
-A new auto-updatable release requires a new package.json `version`; change it
-only when the user explicitly requests the version bump as part of release
-work. Building, packaging, staging, or opening a PR does not authorize a bump.
+A new auto-updatable release requires a package.json `version` newer than the
+previously published release. The per-PR patch bump above normally supplies it;
+building, packaging, staging, or publishing the same PR does not add another
+increment. Verify the release version and matching lockfile before packaging.
 Publishing uses `npm run publish:mac` / `publish:win` with `GH_TOKEN` set (electron-builder
 uploads the artifacts AND the `latest*.yml` feed files the updater reads — a
 hand-made release without those yml files is invisible to it). `publish:mac`

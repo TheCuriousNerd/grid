@@ -4,6 +4,7 @@ import { setGridIcon } from '../ui/icons/GridIcon.js';
 import { normalizeAvatarModel } from '../../../../shared/avatar-model.js';
 import { readAvatarLimits } from '../../../../shared/avatar-limits.js';
 import { spaceRequiresIdentityDiscs } from '../presence/SpaceAvatarPolicy.js';
+import { allowSpaceUserAction } from '../spaces/SpaceUserPolicy.js';
 
 // Large enough to keep per-file chunk maps compact (a 1 TiB file is ~262k
 // chunks) while keeping each in-flight allocation bounded. The transport is
@@ -912,7 +913,8 @@ export class FileManager {
     } = {}) {
         const entities = this.grid.modules.get('core.entities');
         const users = this.grid.modules.get('core.users');
-        if (this._destroyed || !entities) {
+        if (this._destroyed || !entities || !allowSpaceUserAction(
+            this.grid, 'entity:spawn', { entityType: 'core:file' })) {
             this.grid.modules.get('core.storage')?.api?.cancelLocalFileReference?.(
                 file, { referencePath, referenceCaptureKey });
             return null;
@@ -1236,7 +1238,8 @@ export class FileManager {
     async spawnDirectoryEntity(entry, position) {
         const entities = this.grid.modules.get('core.entities');
         const users = this.grid.modules.get('core.users');
-        if (!entities) return null;
+        if (!entities || !allowSpaceUserAction(
+            this.grid, 'entity:spawn', { entityType: 'core:directory' })) return null;
 
         const currentUser = users?.api?.getCurrentUser?.();
         const dirId = crypto.randomUUID();

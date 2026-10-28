@@ -11,6 +11,14 @@ and selection persist with the active profile. Choose **Identity disc** to
 return to the existing disc; disc customization remains available as fallback.
 The local body is visible in third person and Flatland, as with the disc.
 
+**Remove from Cyberdeck** removes a VRM from this profile's avatar and fallback
+pickers. Removing the equipped avatar switches to the Identity Disk; removing
+the selected fallback clears that fallback. Inventory files, world placements
+and their stored bytes are kept. The list remembers removals across reloads.
+To add an avatar back, right-click its file in Inventory, Local Files or a world
+and choose **Import VRM avatar**, or drop it onto the Cyberdeck avatar area.
+An existing Inventory file is reused.
+
 **Avatar scale** multiplies the base height, including the fallback VRM, name
 label height, stride sizing and foot planting. The camera's saved orbit origin
 and vertical offset follow the same multiplier, including first-person eye
@@ -20,6 +28,14 @@ field shows the current scaled height in metres; camera Y offsets use metres
 at 1×. Camera distance, movement speed and the collision capsule stay unchanged.
 **Reset to 1.0×** restores the original size. The scale is profile metadata and
 travels with avatar appearance to peers; Identity Disk size is unchanged.
+**Reset to 1.7 m** restores base height independently of scale. **Reset orbit
+origin** removes the selected VRM's saved origin while preserving the camera's
+current height as a Y offset; camera offsets have their own Reset in General.
+Tracking strength and each smoothing slider have individual resets, as do the
+hair stiffness, damping and gravity multipliers. **Reset mix & smoothing**
+restores upper-body tracking, foot planting, strength and smoothing defaults,
+preserving tracking enablement, sender bone format and sharing. **Reset port**
+restores 39539 only while the receiver is stopped and does not start capture.
 
 VRM 0.x and VRM 1.0 use the existing `@pixiv/three-vrm` loader. Original
 procedural clips are baked through normalized humanoid poses onto each model's
@@ -31,9 +47,9 @@ preserves stride phase when switching gaits. Without foot planting, reference
 speeds are Grid's default 6 m/s walk and 15 m/s sprint at 1.7 m height; playback
 is bounded to 0.15–2.5×. Local foot planting instead chooses a height-scaled
 cadence (0.7–1.8 walk / 1.3–2.4 run cycles/s) and bounded support duration to keep contacts within
-leg reach at Grid's travel speeds. Bespoke animation imports/VRMA and root
-motion are outside this pass. Crouch is deferred because
-Grid has no crouch controller, collider-height state or existing input action.
+leg reach at Grid's travel speeds. Imported animations play as emotes, described
+below; horizontal root motion does not drive the player. Grounded crouching
+uses the separate crouch controller and animation states.
 
 Walking and running use separate support and swing phases, knee lift, heel/toe
 roll, counter-rotation through the hips and spine, and a small visual hip bob.
@@ -92,14 +108,207 @@ No third-party avatar or animation assets are shipped.
 VRM 0 locomotion rotations account for its opposite normalized X/Z bone basis.
 The optional relaxed pose uses the same conversion. Thinking solves the right
 arm toward the chin in the avatar's facing frame, independent of placement;
-Wave holds the arm up and moves the forearm as well as the wrist. Both gestures
-remain available to model animation tools and AI Dev. There is no separate
+Wave bends the elbow below the shoulder and faces the palm forwards. The same
+canonical Wave, Nod, Shake head, Bow and Cheer poses, plus the fitted Thinking
+pose, are baked into Model Animation clips for AI Dev and ordinary VRM models.
+Thinking includes the finger joints and fits the fingertip in front of the chin;
+Bow holds the arms alongside the torso. Player-specific edits remain separate
+from these default clips. There is no separate
 winking clip. Takeoff and landing play once; falling off an edge skips takeoff,
 and free flight has its own floating pose. Remote avatars derive pace and
 vertical phase from their received positions; the existing compact motion
 labels and intentional model/AI Dev playback replication are unchanged.
 Flatland currently shows player avatars from above; camera-facing file models use
 the separate Flatland presentation system.
+
+## Emotes and animation imports
+
+Open **Avatar Emotes** from Cyberdeck → Avatar → VRM, the Chat **Emotes**
+button, or `/emotes`. Default built-in gestures are `/wave`, `/nod`, `/shake`, `/bow`,
+`/cheer` and `/think` (`/thinking` also works). Thinking reuses Grid's
+hand-to-chin solver, fitted to the selected avatar's arm lengths and index
+finger reach so the fingertip rests in front of the chin instead of entering
+the mouth. Rigs without index bones retain the wrist-based fallback.
+`/emote name` also finds an imported animation by its name.
+Submitting these in the current space chat plays once and posts an italic
+action such as “Alex waves”. `/me action` is text-only and works in any chat.
+`/stopemote` or `/emote stop` stops playback. Opening history never replays it.
+
+Every built-in or imported emote has an editable **Slash command** in **Edit**.
+Commands are profile-local, case-insensitive and use 1–32 letters, numbers,
+hyphens or underscores, starting with a letter. The leading slash is optional
+when editing. Blank removes the shortcut; `/emote name` keeps working.
+**Save command** refuses duplicates and the reserved `/me`, `/emote`, `/emotes`
+and `/stopemote` controls. To give `/wave` to an imported clip, first change or
+clear Wave's command, then assign `/wave` to that clip. `/thinking` remains an
+alias only while Thinking uses its default `/think` command.
+**Reset command** restores that built-in's shortcut or clears an imported
+shortcut; a conflicting assignment must be freed first. **Reset all slash
+commands** restores the built-ins and clears imported shortcuts together.
+These resets keep names, files and playback settings. Renaming an imported
+emote keeps its shortcut. Search also matches assigned slash commands.
+
+Each emote has an **Edit** button with saved speed (0.25–2×), loop and
+upper/full-body settings, plus Play, local Preview and Reset parameters.
+Upper-body playback leaves hips and legs to locomotion; only keyed
+joints and expressions override tracking. Full-body playback is in place and
+ends when you walk, run, jump or crouch. Stop and missing peer frames blend back
+to the underlying pose. Buttons play without posting chat messages. Changing
+one emote's parameters does not change the others; edits apply to its current
+playback. Imported emotes also have a name field and **Save name**; built-in
+names remain fixed.
+
+**Parts controlled by this emote** has independent toggles for head/neck,
+chest/spine, hips, legs/feet, arms/shoulders, wrists, fingers and face/eyes.
+Unchecked channels keep their underlying tracking or locomotion. These choices
+save per emote, update current playback, and filter the pose sent to peers.
+Enabling either hips or legs selects full-body playback and its movement-cancel
+behavior. The upper/full-body selector switches those two regions together
+while preserving the other toggles. **Face & eyes** can disable facial channels
+for one emote without changing global Facial influence.
+
+**Facial influence** is a global 0–100% blend for every emote. At 0%, the
+tracked/base face is preserved; at 100%, the emote fully controls its keyed
+expressions, eyes and jaw. Intermediate values blend those channels with the
+current tracked/base face. Head and body gestures are unaffected. This value
+and the **Preview locally** checkbox are saved separately from per-emote
+parameters; the editor's Preview button affects only that playback.
+**Reset facial influence** restores 100% without changing Preview locally.
+
+**Bow depth** ranges from 0° (upright) to 90° (folded forward at the waist),
+with a default of 25°. It lives in **Bow → Edit**, changes the current bow
+immediately and is saved only for Bow. Existing playback preferences carry
+over to the individual emotes, including the previously selected bow depth.
+The torso bends while hips and legs keep their
+base pose, so bowing also works with upper-body tracking and foot planting.
+Arms follow the torso with neutral shoulders and wrists, keeping the hands at
+the sides throughout the bow instead of letting them hang toward the floor.
+
+**Import animations…** supports these formats:
+
+- **VRMA**: self-contained VRM Animation 1.0 with LINEAR/STEP keyframes,
+  humanoid rotations, vertical hip motion and facial expressions.
+- **FBX**: binary (including compressed arrays) or ASCII 7.x, with one or
+  multiple animation takes and a positive Y-up or Z-up humanoid reference
+  skeleton. Select a take or **Import all animations**. Each take needs one baked
+  layer and all XYZ rotation channels. Meshes, materials, textures and their
+  external references are skipped, so libraries with a character model do not
+  need a separate mesh-free export. Mixamo namespaces, VRM/Unity humanoid names,
+  Unreal mannequin names and common BVH names map to normalized bones, including
+  fingers. Extracted takes become portable VRMA clips; old single-FBX library
+  records remain playable.
+- **BVH**: a single Y-up humanoid root with standard named joints, ordered
+  rotation channels and complete motion frames. Root-offset-zero files use
+  the reference leg lengths to retain standing height and vertical crouches.
+- **GLB library**: a self-contained glTF 2.0 file with named animations.
+  Grid reads skeletal transforms and baked LINEAR/STEP tracks, skips
+  meshes/materials/textures, and saves each selected motion as a standalone VRMA.
+
+**Import animations…** accepts multiple files at once, including mixed FBX,
+GLB, BVH and VRMA selections. A single FBX/GLB offers a take picker and
+**Import all animations**; multiple files show the selected filenames before
+importing every take in the queue. Quaternius Universal Animation Library's
+`Unity/UAL1_Standard.fbx` and `Unreal-Godot/UAL1_Standard.glb` both work directly,
+without installing either engine.
+
+The queue reads one file at a time and parses each FBX/GLB library once.
+Progress names the current file and clip. Results count imported, existing and
+failed clips and retain file/take-specific failure reasons; a bad file or take
+never prevents the remaining files from importing. Identical extracted files
+are skipped by content hash, preserving existing names and settings. Equivalent
+motion exported differently may have different bytes and appear separately.
+**Stop import** or closing the window stops further imports and keeps completed
+clips. Retry safely skips those completed clips. Original library files and
+extracted clips remain in Inventory and are available to both your avatar and
+Aster.
+
+A selection can include up to 64 files. FBX sources can be up to 64 MiB; GLB,
+BVH, VRMA and extracted clips remain limited to 8 MiB. FBX/GLB libraries support
+up to 64 takes, each lasting up to 60 seconds. The profile library holds 4,096
+imported emotes, plus the built-in emotes. Search filters the entire imported
+library; the window displays 50 results per page. Clips load on demand with
+only four decoded imports cached, regardless of library size. Excess clips
+report a capacity error without overwriting anything. Multi-layer FBX takes need baking before import. Skeletons,
+keyframe counts and decompression are bounded, and unsupported rigs or invalid
+motion produce visible errors.
+
+FBX/BVH/GLB import skeletal motion only. Their rest rotations and scale are
+retargeted to the selected VRM; arbitrary custom naming, nonhumanoid rigs,
+Unity `.anim` controllers and MMD `.vmd` files are not supported directly.
+Use VRMA for portable expressions. All formats play in place: horizontal
+root travel, animated scaling and look-at tracks do not move the player.
+Upper-body playback leaves hips and legs to Grid locomotion.
+
+Files stay in Inventory and the profile-local library keeps their content
+hashes, source formats and editable names. Old VRMA library records remain
+readable. Removing a button keeps the Inventory file. The loaders bound
+hierarchies, keyframes and decompression and never resolve external resources and reject
+invalid numeric data before playback.
+
+AI Dev's **Settings → Appearance & animation → Animation** uses this same
+imported library. Preview retargets the selected clip to the bot's VRM through
+its Model Animation component; Automatic restores its idle/walk/thinking state.
+The selected animation asset follows ordinary world asset retention/transfer
+and synchronized component playback. Other library files remain profile-local.
+AI Dev chat can discover that library and play it through `grid_avatar_animations`
+(toolset 7; use **Upgrade tools** in an older conversation). Emotes play once
+and return to Automatic, or loop when requested. With Stand on ground enabled,
+Automatic uses the player's animation controller and foot-planting solver,
+matching cadence to actual movement and avatar size. Imported emotes suspend
+automatic locomotion until they finish or are stopped, while keeping grounded
+feet supported by IK.
+Model Animation also exposes an optional **Imported humanoid animation** asset
+field for VRM objects; its derived `Grid Imported / <hash>` clip appears after
+loading and is available to ordinary component playback actions.
+Its independent **Automatic avatar locomotion** and **Avatar foot planting IK**
+settings are available for any VRM model, including NPCs. Enable foot planting
+for grounded emotes; disable it for animations that intentionally lift or move
+the legs freely. Contacts use real walkable physics surfaces, release without
+support or while airborne, and never move the object's collision root.
+
+Playback sends only the current normalized pose over targeted signed messages
+to authorized colocated peers, at most 10 Hz. Receivers check identity, room,
+freshness, ordering and bounded pose values; a missing stream expires after
+750 ms. The animation file is not transmitted. Tracking uses its own pose stream
+(described below). **Preview
+locally** suppresses the pose stream. A layer change, avatar replacement,
+Presence disable or dependency reload ends playback; there is no offline queue.
+
+### Shared body and facial tracking
+
+While tracking is active, Grid sends the applied body rotations and facial
+weights to authorized, unblocked people in the same space, at most 20 Hz.
+The sampled pose includes the sender's region selection, strength and smoothing;
+untracked regions continue using locomotion. Emotes remain a separate layer,
+so a local emote preview is not leaked through tracking. The pose uses VRM1
+normalized humanoid axes and is retargeted to the viewer's selected primary or
+fallback VRM, including VRM0 rigs with different original bone axes. Expressions
+use matching custom controls or supported standard-preset approximations.
+
+These targeted signed `avatar-tracking` messages are bound to the current room,
+sender identity and avatar hash. Receivers check colocation, permissions,
+freshness, ordering, finite pose values, duplicate names and size limits.
+Only rotations and expression weights are shared: no OSC packets, root
+translations, camera data, tracking settings or animation files. Streams expire
+within 750 ms and fade back to locomotion. Stop, sharing off, avatar changes,
+leaving the space, disconnect, disable and module reload all release the pose.
+Signing and socket backpressure drop stale poses rather than queueing them for
+reconnect. Local foot-contact anchors are not transmitted.
+
+## Hair and spring physics
+
+Cyberdeck → Avatar → VRM → **Hair & spring physics** exposes enable/disable,
+avatar colliders, stiffness, damping and gravity multipliers. These act on the
+VRM's existing spring joints (including clothing/accessories), not a separate
+world-physics rig. The panel reports spring/collider counts. It does not create
+colliders or add springs to a model that has none.
+
+Settings are saved per avatar content hash in profile-local module storage and
+sent with appearance so current viewers apply the same multipliers. Defaults
+are enabled, collisions on and 1× values. **Reset to avatar defaults** restores
+the original settings and clears spring momentum. Changes use the original
+authored values rather than multiplying an already-modified value, and releasing
+the model restores the authored settings.
 
 ## Local OSC / VMC receiver (desktop)
 
@@ -133,11 +342,23 @@ regions. **Full body**, **Face only**, and custom combinations are available.
 Head/neck, chest/spine, hips, legs/feet, arms/shoulders, wrists, fingers, and
 face/eye bones can each be enabled independently. Disabling a region fades its
 tracking influence back to the current generated animation. Strength blends
-received poses over animation, and smoothing filters changing rotations and
-expression values (0–300 ms). **Apply incoming tracking** pauses all tracking
-without closing the UDP receiver. None of these settings or tracked poses is
-broadcast to other players. The existing locomotion-animation checkbox still
-controls generated clips.
+received poses over animation. Three independent **0–100% smoothing** sliders
+apply immediately and save with the profile: **Face smoothing** filters
+expressions and eye/jaw rotations; **Body tracking smoothing** filters the
+other tracked joints, including head/neck; **Locomotion smoothing** adjusts
+Grid's animation cross-fades and stride-speed response. It does not delay
+player movement or camera input. At **0%** that filter is off; **Turn off
+smoothing** sets all three to zero. Higher values soften changes but add
+delay. Tracking filters span 0–300 ms; older profiles retain their existing
+filter amount for both face and body. Locomotion defaults to 50%, preserving
+the existing transition timing. Changing a tracking preset leaves these
+amounts unchanged. Signal loss and disabled regions still fade out safely.
+**Apply incoming tracking** pauses all tracking
+without closing the UDP receiver. The existing locomotion-animation checkbox
+still controls generated clips. **Share tracking with people in this space**
+is on by default and saves to your profile. Turn it off to keep tracking local.
+Viewers need a Grid core that supports tracking sharing; older clients continue
+to show ordinary locomotion.
 
 **Foot planting IK** is on by default and saves independently of the tracking
 preset. With hip and leg tracking off (or all tracking paused), the local
@@ -162,35 +383,55 @@ Remote avatars retain their ordinary gait; contacts are not network state.
 `core.presence.api.getTrackingSettings()` and `setTrackingSettings(patch)` read
 and persist these choices. `setTrackingFrame({ bones, expressions })` accepts
 the same bounded local frame used by the desktop bridge, so a future tracking
-module can feed this mixer without implementing OSC. Bones use Grid's raw-bone
-names and right-handed local unit quaternions; expressions use registered VRM
-names and 0–1 weights. The method returns false without an active local VRM or
+module can feed this mixer without implementing OSC. By default bones use
+Grid's raw-bone names and the selected model's right-handed local unit
+quaternions. The desktop bridge passes `{ source: 'vmc' }` as a second argument:
+its quaternions have already had Unity Z reflected and are converted for the
+selected VRM generation, then optionally retargeted from normalized bones.
+Expressions use VRM or supported phone channel names and 0–1 weights.
+The method returns false without an active local VRM or
 while Presence is disabled. It grants no camera access or remote authority.
 
 Supported messages:
 
 | OSC address | Arguments | Behavior |
 |---|---|---|
-| `/VMC/Ext/Bone/Pos` | `sfffffff`: Unity bone name, XYZ position, XYZW quaternion | Replaces received raw local bone rotations; position is validated but ignored to preserve body proportions and player/collision ownership |
+| `/VMC/Ext/Bone/Pos` | `sfffffff`: Unity bone name, XYZ position, XYZW quaternion | Converts bone axes for VRM 0/1 and applies the selected sender pose mode; position is validated but ignored to preserve body proportions and player/collision ownership |
 | `/VMC/Ext/Blend/Val` | `sf`: expression name, value in 0–1 | Stages a preset or model-authored custom expression, including ARKit / Perfect Sync facial channels |
 | `/VMC/Ext/Blend/Apply` | No arguments | Applies staged expressions |
 
-Use original/non-normalized bone output, as recommended by VMC, and the same
-avatar in sender and receiver. Raw rotations depend on bind axes; this is not a
-general animation retargeter. Unity's handedness is converted on receipt,
+**Sender bone poses** under **Tracking & locomotion mix** is saved with the
+profile. **Original avatar bones** is the VMC-compatible default: use the same
+VRM in sender and receiver. For senders exporting a normalized humanoid control
+rig, choose **Normalized humanoid bones**. This retargets every received joint
+through the model's original parent axes and rest rotation, including the
+spine, upper chest, fingers, eyes and jaw. It preserves untracked animation and
+does not infer the sender's mode from a moving pose. Bind axes are captured
+before model placement or animation, so switching avatars uses the new rig.
+
+Unity's handedness is converted on receipt and adapted to the loaded model:
+[UniVRM reflects Z for VRM 0 and X for VRM 1](https://vrm.dev/api/coordinate/).
 Unity thumb names are mapped to three-vrm's metacarpal/proximal names, and VRM0
 facial preset names (Joy, Sorrow, A, Blink_L, etc.) map to three-vrm expressions
-for both VRM generations. Only expressions the avatar provides are applied.
+for both VRM generations.
 Custom names match exactly first, with an unambiguous case-insensitive fallback
 for senders that change casing (for example `eyeBlinkLeft` → `EyeBlinkLeft`).
+If a custom channel is absent, common ARKit controls approximate standard VRM
+expressions: jaw opening → aa, left/right blink → blinkLeft/blinkRight (or
+blink), pucker/funnel → ou, smiles → happy, frowns → sad. Contributions merge
+by maximum, including when the sender also sends zeroed presets. Matching
+custom expressions always take precedence over approximations. Other ARKit
+details still require the avatar to provide those shapes; Grid does not create
+missing morph targets.
 Frames support up to 128 facial expressions, so a complete 52-channel iPhone
 face plus presets is accepted. Pending and active expression tables are bounded
 separately; expression names are limited to 128 characters.
 
-Pose order is locomotion mixer → received tracking → local foot planting →
+Pose order is locomotion mixer → received tracking → emote layer → local foot planting →
 owner-authored manual FK/IK → VRM constraints and spring bones → attachment followers. Tracking
-affects only the local VRM lease, including its hidden first-person body;
-tracking packets and expressions are never broadcast or saved in a space or
+first affects the local VRM lease, including its hidden first-person body;
+the mixed tracking layer is shared separately with authorized viewers in the
+same space when sharing is enabled. Tracking is never saved in a space or
 profile. The locomotion toggle controls generated clips; enabled tracking can
 still pose the local body. Unreceived joints retain their animation. Tracking
 rotations are blended in; the receiver expires data after 500 ms, and each

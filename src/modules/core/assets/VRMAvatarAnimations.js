@@ -1,5 +1,6 @@
 import * as THREE from 'three';
 import { vrmNormalizedRotation } from './VRMPose.js';
+import { builtinEmoteClip } from './VRMEmoteClips.js';
 
 export const VRM_AVATAR_CLIPS = Object.freeze({
     idle: 'Grid Avatar / Idle',
@@ -13,13 +14,20 @@ export const VRM_AVATAR_CLIPS = Object.freeze({
     land: 'Grid Avatar / Land',
     fly: 'Grid Avatar / Fly',
     thinking: 'Grid Avatar / Thinking',
-    wave: 'Grid Avatar / Wave'
+    wave: 'Grid Avatar / Wave',
+    nod: 'Grid Avatar / Nod',
+    shake: 'Grid Avatar / Shake head',
+    bow: 'Grid Avatar / Bow',
+    cheer: 'Grid Avatar / Cheer'
 });
 
 const BONES = ['hips', 'spine', 'chest', 'neck', 'head',
     'leftShoulder', 'rightShoulder', 'leftUpperArm', 'rightUpperArm',
     'leftLowerArm', 'rightLowerArm', 'leftHand', 'rightHand',
-    'leftUpperLeg', 'rightUpperLeg', 'leftLowerLeg', 'rightLowerLeg', 'leftFoot', 'rightFoot', 'leftToes', 'rightToes'];
+    'leftUpperLeg', 'rightUpperLeg', 'leftLowerLeg', 'rightLowerLeg', 'leftFoot', 'rightFoot', 'leftToes', 'rightToes',
+    ...['left', 'right'].flatMap(side => ['Thumb', 'Index', 'Middle', 'Ring', 'Little'].flatMap(finger =>
+        (finger === 'Thumb' ? ['Metacarpal', 'Proximal', 'Distal'] : ['Proximal', 'Intermediate', 'Distal'])
+            .map(joint => `${side}${finger}${joint}`)))];
 
 function locomotionLeg(phase, running) {
     const p = ((phase % 1) + 1) % 1;
@@ -40,7 +48,7 @@ function locomotionLeg(phase, running) {
 
 // Solve against each avatar's normalized arm lengths instead of assuming
 // VRoid proportions. The elbow pole keeps the gesture in front of the torso.
-function poseThinkingArm(vrm, phase) {
+function poseThinkingArm(vrm, phase, fingerContact = false) {
     const humanoid = vrm.humanoid;
     const upper = humanoid.getNormalizedBoneNode('rightUpperArm');
     const lower = humanoid.getNormalizedBoneNode('rightLowerArm');
@@ -62,14 +70,6 @@ function poseThinkingArm(vrm, phase) {
     if (a < 0.001 || b < 0.001) return;
     const size = (a + b) / 0.5;
     const target = point(head).add(new THREE.Vector3(-0.045, -0.085 + 0.006 * Math.sin(phase), 0.12).multiplyScalar(size));
-    const axis = target.clone().sub(shoulder);
-    const distance = THREE.MathUtils.clamp(axis.length(), Math.abs(a - b) + 0.001, a + b - 0.001);
-    axis.normalize();
-    const pole = new THREE.Vector3(-0.22, -0.45, 0.25);
-    pole.addScaledVector(axis, -pole.dot(axis)).normalize();
-    const along = (a * a - b * b + distance * distance) / (2 * distance);
-    const goalElbow = shoulder.clone().addScaledVector(axis, along)
-        .addScaledVector(pole, Math.sqrt(Math.max(0, a * a - along * along)));
     const aim = (bone, child, targetPoint) => {
         const origin = bone.getWorldPosition(new THREE.Vector3());
         const from = child.getWorldPosition(new THREE.Vector3()).sub(origin).normalize();
@@ -80,8 +80,80 @@ function poseThinkingArm(vrm, phase) {
         bone.quaternion.copy(parent.multiply(world));
         bone.updateWorldMatrix(false, true);
     };
-    aim(upper, lower, goalElbow);
-    aim(lower, hand, shoulder.clone().addScaledVector(axis, distance));
+    const solve = goal => {
+        const axis = goal.clone().sub(shoulder);
+        const distance = THREE.MathUtils.clamp(axis.length(), Math.abs(a - b) + 0.001, a + b - 0.001);
+        axis.normalize();
+        const pole = new THREE.Vector3(-0.22, -0.45, 0.25);
+        pole.addScaledVector(axis, -pole.dot(axis)).normalize();
+        const along = (a * a - b * b + distance * distance) / (2 * distance);
+        const goalElbow = shoulder.clone().addScaledVector(axis, along)
+            .addScaledVector(pole, Math.sqrt(Math.max(0, a * a - along * along)));
+        aim(upper, lower, goalElbow);
+        aim(lower, hand, shoulder.clone().addScaledVector(axis, distance));
+    };
+    solve(target);
+    const distal = humanoid.getNormalizedBoneNode('rightIndexDistal');
+    const middle = humanoid.getNormalizedBoneNode('rightIndexIntermediate');
+    if (fingerContact && distal && middle) {
+        // The wrist alone is not a contact point: a long index finger can
+        // reach through the mouth. Fit its pad just in front of the chin,
+        // including the last phalanx beyond the final humanoid joint.
+        const contact = point(head).add(new THREE.Vector3(0.005, -0.035, 0.14).multiplyScalar(size));
+        for (let i = 0; i < 6; i++) {
+            const tip = point(distal);
+            tip.addScaledVector(tip.clone().sub(point(middle)), 0.75);
+            const error = contact.clone().sub(tip);
+            if (error.length() < 0.0005 * size) break;
+            solve(point(hand).add(error));
+        }
+    }
+}
+
+/** Bake the existing hand-to-chin solver as a canonical, upper-body emote.
+ * The pose is fitted to this avatar once; peers retarget the resulting pose. */
+export function createVRMThinkingEmote(vrm) {
+    const humanoid = vrm.humanoid, saved = humanoid.getNormalizedPose();
+    const names = ['neck', 'head', 'rightShoulder', 'rightUpperArm', 'rightLowerArm', 'rightHand'];
+    const values = new Map(names.map(name => [name, []])), times = [], duration = 6;
+    const rotation = (x, y, z) => vrmNormalizedRotation(vrm, x, y, z);
+    const grip = [];
+    for (const finger of ['Index', 'Middle', 'Ring', 'Little']) {
+        const bends = finger === 'Index' ? [0.25, 0.4, 0.35] : [0.9, 1.1, 0.7];
+        for (const [i, joint] of ['Proximal', 'Intermediate', 'Distal'].entries()) {
+            grip.push([`right${finger}${joint}`, new THREE.Quaternion().setFromEuler(new THREE.Euler(0, 0, bends[i])).toArray()]);
+        }
+    }
+    try {
+        for (let i = 0; i <= 144; i++) {
+            const phase = i / 144 * Math.PI * 2, breath = Math.sin(phase * 2);
+            humanoid.resetNormalizedPose();
+            humanoid.setNormalizedPose({
+                neck: { rotation: rotation(0.045 + 0.015 * breath, -0.025, -0.055) },
+                head: { rotation: rotation(-0.035 + 0.018 * breath, -0.055 + 0.045 * Math.sin(phase), -0.045 + 0.012 * breath) },
+                rightShoulder: { rotation: rotation(0, -0.02, 0.025) },
+                rightUpperArm: { rotation: rotation(-0.015, 0.06, 1.30 - 0.012 * breath) },
+                rightLowerArm: { rotation: rotation(0, 0.2, 0.16) },
+                rightHand: { rotation: rotation(0.22, -0.18, 0.15) }
+            });
+            humanoid.setNormalizedPose(Object.fromEntries(grip.map(([name, q]) => [name,
+                { rotation: vrm.meta?.metaVersion === '0' ? [-q[0], q[1], -q[2], q[3]] : q }])));
+            poseThinkingArm(vrm, phase, true);
+            const pose = humanoid.getNormalizedPose();
+            times.push(i / 144 * duration);
+            for (const name of names) {
+                const q = [...(pose[name]?.rotation || [0, 0, 0, 1])];
+                if (vrm.meta?.metaVersion === '0') { q[0] *= -1; q[2] *= -1; }
+                values.get(name).push(...q);
+            }
+        }
+    } finally {
+        humanoid.setNormalizedPose(saved);
+        vrm.scene.updateWorldMatrix(true, true);
+    }
+    const tracks = [...values].map(([name, samples]) => [name,
+        new THREE.QuaternionKeyframeTrack(name, times, samples).createInterpolant()]);
+    return { duration, sample(time) { return { bones: [...tracks.map(([name, track]) => [name, Array.from(track.evaluate(time))]), ...grip], expressions: [], hips: null }; } };
 }
 
 /** Bake a few small humanoid clips once, then use Grid's ordinary mixer,
@@ -102,17 +174,20 @@ export function createVRMAvatarAnimations(vrm) {
     const restAnkleY = feet.length ? feet.reduce((sum, foot) => sum + modelPoint(foot).y, 0) / feet.length : 0;
     try {
         humanoid.autoUpdateHumanBones = true;
-        for (const [mode, duration] of [['idle', 8], ['thinking', 6], ['wave', 3], ['walk', 1], ['crouch', 4], ['crouchWalk', 1.2], ['run', 0.65], ['jump', 1], ['takeoff', 0.18], ['fall', 1.2], ['land', 0.22], ['fly', 4]]) {
+        const emotes = new Map(['wave', 'nod', 'shake', 'bow', 'cheer'].map(id => [id, builtinEmoteClip(id)]));
+        emotes.set('thinking', createVRMThinkingEmote(vrm));
+        for (const [mode, duration] of [['idle', 8], ...[...emotes].map(([id, clip]) => [id, clip.duration]), ['walk', 1], ['crouch', 4], ['crouchWalk', 1.2], ['run', 0.65], ['jump', 1], ['takeoff', 0.18], ['fall', 1.2], ['land', 0.22], ['fly', 4]]) {
             const times = [];
             const values = new Map(nodes.map(([name]) => [name, []]));
             const hipPositions = [];
+            const emote = emotes.get(mode);
+            const expressionValues = new Map();
             const steps = Math.max(8, Math.ceil(duration * 24));
             for (let i = 0; i <= steps; i++) {
                 const t = i / steps;
                 const breath = Math.sin(t * Math.PI * 4);
                 const sway = Math.sin(t * Math.PI * 2);
-                const thinking = mode === 'thinking';
-                const wave = mode === 'wave' ? Math.min(1, t / 0.18, (1 - t) / 0.18) : 0;
+                humanoid.resetNormalizedPose();
                 // A quiet, asymmetric stance: arms hang near the torso rather
                 // than an A-pose, elbows stay soft, and one knee is unlocked.
                 // Keep the leg pose steady so breathing does not slide feet.
@@ -120,18 +195,16 @@ export function createVRMAvatarAnimations(vrm) {
                     hips: { position: [0, 0, 0], rotation: rotation(0, 0.025, 0.018) },
                     spine: { rotation: rotation(0.018 + 0.012 * breath, -0.015, -0.018 + 0.009 * sway) },
                     chest: { rotation: rotation(-0.018 - 0.014 * breath, 0.008 * sway, -0.006 * sway) },
-                    neck: { rotation: rotation(thinking ? 0.045 + 0.015 * breath : 0, thinking ? -0.025 : 0, thinking ? -0.055 : 0) },
-                    head: { rotation: rotation((thinking ? -0.035 : 0) + 0.018 * breath,
-                        (thinking ? -0.055 : 0) + 0.045 * sway, thinking ? -0.045 + 0.012 * breath : 0.015 * sway) },
+                    neck: { rotation: rotation(0, 0, 0) },
+                    head: { rotation: rotation(0.018 * breath, 0.045 * sway, 0.015 * sway) },
                     leftShoulder: { rotation: rotation(0, 0.015, -0.035) },
                     rightShoulder: { rotation: rotation(0, -0.02, 0.025) },
                     leftUpperArm: { rotation: rotation(0.025, -0.08, -1.34 + 0.015 * breath) },
-                    rightUpperArm: { rotation: rotation(-0.015, 0.06, 1.30 - 2.13 * wave - 0.012 * breath) },
+                    rightUpperArm: { rotation: rotation(-0.015, 0.06, 1.30 - 0.012 * breath) },
                     leftLowerArm: { rotation: rotation(0, -0.24, -0.12) },
-                    rightLowerArm: { rotation: rotation(0, 0.20, 0.16 - 1.15 * wave + 0.32 * wave * Math.sin(t * Math.PI * 12)) },
+                    rightLowerArm: { rotation: rotation(0, 0.20, 0.16) },
                     leftHand: { rotation: rotation(0.04, 0.025, -0.06) },
-                    rightHand: { rotation: rotation(thinking ? 0.22 : 0.035,
-                        (thinking ? -0.18 : -0.02) + 0.3 * wave * Math.sin(t * Math.PI * 12), thinking ? 0.15 : 0.07) },
+                    rightHand: { rotation: rotation(0.035, -0.02, 0.07) },
                     leftUpperLeg: { rotation: rotation(-0.015, 0, -0.018) },
                     leftLowerLeg: { rotation: rotation(0.03, 0, 0) },
                     leftFoot: { rotation: rotation(-0.015, 0, 0) },
@@ -205,7 +278,24 @@ export function createVRMAvatarAnimations(vrm) {
                         rightFoot: { rotation: rotation(-0.85, 0, 0) }
                     });
                 }
-                if (thinking) poseThinkingArm(vrm, t * Math.PI * 2);
+                if (emote) {
+                    const frame = emote.sample(t * duration);
+                    // The automatic Thinking loop is continuous. One-shot
+                    // gestures ease to the resting stance at their boundaries.
+                    const ramp = mode === 'thinking' ? 1 : Math.min(1, t * duration / 0.2, (1 - t) * duration / 0.2);
+                    const weight = ramp * ramp * (3 - 2 * ramp);
+                    const base = humanoid.getNormalizedPose();
+                    humanoid.setNormalizedPose(Object.fromEntries(frame.bones.map(([name, value]) => {
+                        const target = new THREE.Quaternion().fromArray(value);
+                        if (vrm.meta?.metaVersion === '0') { target.x *= -1; target.z *= -1; }
+                        const q = new THREE.Quaternion().fromArray(base[name]?.rotation || [0, 0, 0, 1]).slerp(target, weight);
+                        return [name, { rotation: q.toArray() }];
+                    })));
+                    for (const [name, value] of frame.expressions) {
+                        if (!expressionValues.has(name)) expressionValues.set(name, []);
+                        expressionValues.get(name).push(value * weight);
+                    }
+                }
                 humanoid.update();
                 if ((mode === 'crouch' || mode === 'crouchWalk') && feet.length) {
                     // Lower the pelvis by the bend's actual shortening, keeping
@@ -238,11 +328,15 @@ export function createVRMAvatarAnimations(vrm) {
                     duration * 0.74, duration * 0.74 + blinkDuration * 0.4, duration * 0.74 + blinkDuration, duration],
                 [0, 0, 1, 0, 0, 1, 0, 0]));
             const happy = vrm.expressionManager?.getExpressionTrackName('happy');
-            if (happy) tracks.push(new THREE.NumberKeyframeTrack(happy,
-                [0, duration / 2, duration], mode === 'wave' ? [0.08, 0.4, 0.08] : [0.06, 0.1, 0.06]));
+            if (happy && !expressionValues.has('happy')) tracks.push(new THREE.NumberKeyframeTrack(happy,
+                [0, duration / 2, duration], [0.06, 0.1, 0.06]));
             const lookUp = vrm.expressionManager?.getExpressionTrackName('lookUp');
             if (lookUp) tracks.push(new THREE.NumberKeyframeTrack(lookUp,
                 [0, duration * 0.35, duration * 0.6, duration], mode === 'thinking' ? [0.06, 0.22, 0.12, 0.06] : [0, 0, 0, 0]));
+            for (const [name, samples] of expressionValues) {
+                const target = vrm.expressionManager?.getExpressionTrackName(name);
+                if (target) tracks.push(new THREE.NumberKeyframeTrack(target, times, samples));
+            }
             clips.push(new THREE.AnimationClip(VRM_AVATAR_CLIPS[mode], duration, tracks));
         }
     } finally {

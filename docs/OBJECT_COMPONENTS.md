@@ -1253,6 +1253,18 @@ space owner bypass both settings. Automatic spawn placement on space entry
 still works. Both settings default to off and apply only from the active
 layer's enabled Users component, with role and policy checked on each action.
 
+**Block placing files** prevents user placement of files and folders, including
+OS drops, clipboard paste, Inventory placement, and copies. **Block spawning
+objects** prevents all user-created world objects, including files, drawings,
+Prefabs, and duplicates. **Block selecting objects** disables click and box
+selection, selection in Objects, pickup dragging, and XR grabs. Buttons, media playback,
+existing objects, world loading, and component-driven spawning still work.
+All three blocks default to off. **Exempt owner and admins from editing blocks**
+defaults to on; turn it off to apply these rules to everyone. Space settings
+remain accessible so the owner/admin can undo the policy. These rules do not
+delete files from Inventory or storage. The layer owner also checks placement
+requests from visitors, including when that layer is not currently loaded.
+
 ### Empty helpers and bone anchors
 
 New **Empty Object** placements include **Empty Helper**, with local axes, box

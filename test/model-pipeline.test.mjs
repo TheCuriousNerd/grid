@@ -922,6 +922,7 @@ test('getEditorState exposes the clips/activeClip/playing inspector contract', (
     assert.deepEqual(runtime.getEditorState(), {
         clips: ['MoveX', 'MoveFarther'],
         activeClip: 'MoveX',
+        playbackState: 'playing',
         playing: true
     });
     runtime.pause();

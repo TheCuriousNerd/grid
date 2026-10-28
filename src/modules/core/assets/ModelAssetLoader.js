@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import { createVRMImportedAnimation } from './VRMImportedAnimation.js';
 import { DRACOLoader } from 'three/examples/jsm/loaders/DRACOLoader.js';
 import { FBXLoader } from 'three/examples/jsm/loaders/FBXLoader.js';
 import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
@@ -10,7 +11,9 @@ import { MeshoptDecoder } from 'three/examples/jsm/libs/meshopt_decoder.module.j
 import { clone as cloneSkeleton } from 'three/examples/jsm/utils/SkeletonUtils.js';
 import { VRMLoaderPlugin, VRMUtils } from '@pixiv/three-vrm';
 import { vrmNormalizedRotation } from './VRMPose.js';
-import { createVRMAvatarAnimations } from './VRMAvatarAnimations.js';
+import { createVRMTrackingPoseMapper } from './VRMTrackingPose.js';
+import { VRMEmoteLayer, VRMAvatarPhysics } from './VRMAvatarControls.js';
+import { createVRMAvatarAnimations, createVRMThinkingEmote } from './VRMAvatarAnimations.js';
 import { resolveModelNodePath } from './ModelGraph.js';
 import {
     disposeGaussianSplatModels,
@@ -377,13 +380,23 @@ export function prepareModelGLTF(gltf) {
         if (!gltf.animations?.length) VRMUtils.combineMorphs(vrm);
         // VRM 0.x faces the opposite direction from VRM 1.0. Normalize once at
         // import so both generations have the same local facing in Grid.
+        const mapVMCBoneRotation = createVRMTrackingPoseMapper(vrm);
         VRMUtils.rotateVRM0(vrm);
         avatarClips = createVRMAvatarAnimations(vrm);
         let disposed = false;
         let pose = 'authored';
         let authoredPose = null;
+        const physics = new VRMAvatarPhysics(vrm);
+        let thinkingEmote = null;
         const runtime = {
             type: 'vrm',
+            mapVMCBoneRotation,
+            getBuiltinEmoteClip(id) { return !disposed && id === 'think' ? thinkingEmote ||= createVRMThinkingEmote(vrm) : null; },
+            createEmoteLayer() { return disposed ? null : new VRMEmoteLayer(vrm); },
+            createImportedAnimation(motion, name) { return disposed ? null : createVRMImportedAnimation(vrm, motion, name); },
+            setAvatarPhysics(value) { if (!disposed) physics.set(value); },
+            getAvatarPhysics() { return disposed ? null : physics.status(); },
+            resetAvatarPhysics() { if (!disposed) physics.reset(); },
             getExpressionManager() { return disposed ? null : vrm.expressionManager; },
             getHumanoidBones() {
                 if (disposed) return [];
@@ -450,6 +463,8 @@ export function prepareModelGLTF(gltf) {
                 return true;
             },
             dispose() {
+                physics.dispose();
+                thinkingEmote = null;
                 disposed = true;
             }
         };
@@ -471,6 +486,21 @@ export function prepareModelGLTF(gltf) {
 export function getModelAssetExpressionManager(model) {
     return model?.[MODEL_ASSET_RUNTIME]?.getExpressionManager?.() || null;
 }
+
+export function getModelAssetVMCMapper(model) {
+    return model?.[MODEL_ASSET_RUNTIME]?.mapVMCBoneRotation || null;
+}
+
+export function createModelAssetEmoteLayer(model) { return model?.[MODEL_ASSET_RUNTIME]?.createEmoteLayer?.() || null; }
+export function createModelAssetImportedAnimation(model, motion, name) {
+    const clip = model?.[MODEL_ASSET_RUNTIME]?.createImportedAnimation?.(motion, name);
+    if (!clip) throw new Error('Imported humanoid animations require a VRM model.');
+    return clip;
+}
+export function getModelAssetBuiltinEmoteClip(model, id) { return model?.[MODEL_ASSET_RUNTIME]?.getBuiltinEmoteClip?.(id) || null; }
+export function setModelAssetPhysics(model, value) { model?.[MODEL_ASSET_RUNTIME]?.setAvatarPhysics?.(value); }
+export function getModelAssetPhysics(model) { return model?.[MODEL_ASSET_RUNTIME]?.getAvatarPhysics?.() || null; }
+export function resetModelAssetPhysics(model) { model?.[MODEL_ASSET_RUNTIME]?.resetAvatarPhysics?.(); }
 
 export function getModelAssetHumanoidBones(model) {
     return model?.[MODEL_ASSET_RUNTIME]?.getHumanoidBones?.() || [];

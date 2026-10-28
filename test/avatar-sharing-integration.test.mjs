@@ -12,8 +12,12 @@ import { CryptoManager } from '../src/modules/core/crypto/CryptoManager.js';
 import { PresenceManager } from '../src/modules/core/presence/PresenceManager.js';
 import { FileManager } from '../src/modules/core/files/FileManager.js';
 import { AssetManager } from '../src/modules/core/assets/AssetManager.js';
-import { acquireAvatarModelWithFallback } from '../src/modules/core/presence/AvatarModel.js';
+import { acquireAvatarModel, acquireAvatarModelWithFallback } from '../src/modules/core/presence/AvatarModel.js';
+import { getModelAssetHumanoidBones, getModelAssetExpressionManager } from '../src/modules/core/assets/ModelAssetLoader.js';
 import { makeMinimalVRMBlob } from './helpers/vrm-fixture.mjs';
+import { AvatarEmotes } from '../src/modules/core/presence/AvatarEmotes.js';
+import { AvatarTrackingStream } from '../src/modules/core/presence/AvatarTrackingStream.js';
+import { getLayerChatRoomId } from '../src/modules/core/network/RoomChatManager.js';
 
 // Actual server, verified peer identities, presence packets, signed file
 // transport and VRM parsing. Each profile has its own directory and blob cache;
@@ -132,7 +136,7 @@ test('automatic primary/fallback avatar loading crosses real signed transport an
     const owner = await client('Avatar owner', path.join(dir, 'owner'), server.port); clients.push(owner);
     const viewer = await client('Avatar visitor', path.join(dir, 'viewer'), server.port); clients.push(viewer);
     viewer.context.type = 'visiting'; viewer.context.owner = owner.key;
-    const primaryBlob = makeMinimalVRMBlob({ hierarchy: true }), fallbackBlob = makeMinimalVRMBlob();
+    const primaryBlob = makeMinimalVRMBlob({ hierarchy: true, facePresets: true }), fallbackBlob = makeMinimalVRMBlob();
     const meta = async blob => ({ kind: 'vrm', size: blob.size,
         hash: createHash('sha256').update(new Uint8Array(await blob.arrayBuffer())).digest('hex') });
     const fallback = await meta(fallbackBlob), primary = { ...await meta(primaryBlob), fallback };
@@ -149,6 +153,72 @@ test('automatic primary/fallback avatar loading crosses real signed transport an
             && owner.presence.isColocated(viewer.key, { requireActivity: true }), 'same-space presence');
     };
     await introduce();
+    // Emotes use the same authenticated peer channel, with a short-lived pose
+    // rather than distributing the imported animation or replaying chat logs.
+    const emotes = clients.map(item => {
+        const api = item.grid.modules.get('core.network').api;
+        api.getPeers = () => item.net.peers;
+        api.chat = { getActiveRoomId: () => getLayerChatRoomId(item.context.owner, item.context.targetLayer) };
+        item.presence.selfAvatar = { _avatarLease: {}, _avatarModelKey: 'test-avatar' };
+        return new AvatarEmotes(item.grid, null);
+    });
+    try {
+        await emotes[0].play('wave'); emotes[0].update();
+        await until(() => emotes[1].getFrame(owner.key)?.label === 'Wave', 'signed emote frame');
+        viewer.context.targetLayer = 9;
+        assert.equal(emotes[1].getFrame(owner.key), null, 'leaving the space immediately drops the emote');
+        viewer.context.targetLayer = 0;
+        await until(() => !emotes[0].sending, 'emote signing settled');
+        emotes[0].stop();
+        await until(() => !emotes[1].getFrame(owner.key), 'signed stop frame');
+    } finally { for (const service of emotes) service.destroy(); }
+    // Real signed body/face delivery reaches the remote model's bones and
+    // morphs. Supplying QA bytes directly does not pre-populate its file cache.
+    const trackingSettings = { share: true, strength: 0.5, smoothing: 0, faceSmoothing: 0, boneSpace: 'normalized' };
+    const streams = clients.map(item => {
+        const stream = new AvatarTrackingStream(item.grid, null);
+        Object.assign(item.grid.modules.get('core.presence').api, {
+            getTrackingSettings: () => trackingSettings, getRemoteTrackingFrame: key => stream.getFrame(key)
+        });
+        return stream;
+    });
+    const local = await acquireAvatarModel(owner.grid, primary, primaryBlob, { own: true });
+    const remote = await acquireAvatarModel(viewer.grid, primary, primaryBlob, { publicKey: owner.key });
+    owner.presence.selfAvatar._avatarLease = local;
+    const input = { bones: [['leftUpperArm', [0, 0, Math.sin(0.35), Math.cos(0.35)]], ['leftUpperLeg', [0, 0, 0, 1]]],
+        expressions: [['aa', 0], ['JawOpen', 0.8], ['EyeBlinkLeft', 0.6]] };
+    try {
+        for (let i = 0; i < 40; i++) { local.setTrackingFrame(input, trackingSettings, 'vmc'); local.update(1 / 60, 'idle'); }
+        assert.deepEqual(local.getSharedTrackingFrame().bones.map(([name]) => name), ['leftUpperArm'], 'disabled legs stay on locomotion');
+        streams[0].update();
+        await until(() => streams[1].getFrame(owner.key)?.expressions.length === 2, 'signed tracking frame');
+        for (let i = 0; i < 40; i++) remote.update(1 / 60, 'idle');
+        const bone = model => getModelAssetHumanoidBones(model).find(item => item.name === 'leftUpperArm').node;
+        assert.ok(bone(local.model).quaternion.angleTo(bone(remote.model).quaternion) < 0.001);
+        const face = getModelAssetExpressionManager(remote.model);
+        assert.ok(Math.abs(face.getValue('aa') - 0.4) < 0.001, 'viewer receives sender strength and phone mapping');
+        let deformed = false;
+        remote.model.traverse(node => { if (node.morphTargetInfluences?.some(value => Math.abs(value - 0.4) < 0.001)) deformed = true; });
+        assert.ok(deformed, 'remote mesh itself deforms');
+        viewer.context.targetLayer = 9;
+        for (let i = 0; i < 40; i++) remote.update(1 / 60, 'idle');
+        assert.ok(face.getValue('aa') < 0.001, 'leaving the space removes facial tracking');
+        viewer.context.targetLayer = 0;
+        await until(() => !streams[0].sending, 'tracking signing settled');
+        trackingSettings.share = false;
+        streams[0].invalidateLocal(); streams[0].update();
+        await until(() => !streams[1].getFrame(owner.key), 'signed tracking stop');
+        await viewer.disconnect(); await viewer.connect(); await introduce();
+        trackingSettings.share = true;
+        for (let cycle = 0; cycle < 2; cycle++) {
+            streams[1].destroy(); streams[1] = new AvatarTrackingStream(viewer.grid, null);
+            viewer.grid.modules.get('core.presence').api.getRemoteTrackingFrame = key => streams[1].getFrame(key);
+            for (let i = 0; i < 40; i++) { local.setTrackingFrame(input, trackingSettings, 'vmc'); local.update(1 / 60, 'idle'); }
+            await until(() => !streams[0].sending, 'tracking send ready');
+            streams[0].invalidateLocal(); streams[0].update();
+            await until(() => streams[1].getFrame(owner.key), 'tracking resumes after receiver reload');
+        }
+    } finally { local.release(); remote.release(); for (const stream of streams) stream.destroy(); }
     for (const motion of ['crouch', 'crouchWalk', 'idle']) {
         owner.presence.localPresence.motion = motion; owner.announce();
         await until(() => viewer.presence.getPresence(owner.key)?.motion === motion, `remote ${motion} posture`);

@@ -4423,7 +4423,8 @@ export class SpaceManager {
             ? permissions.api.canUser(requesterPublicKey, permAction, {
                 layerId,
                 targetOwnerId,
-                targetAccess
+                targetAccess,
+                ...(action === 'spawn' ? { entityType: data.entity?.type } : {})
             })
             : false;
 

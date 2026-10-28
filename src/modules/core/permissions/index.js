@@ -389,6 +389,7 @@ export default {
             return this.manager.canUser(publicKey, action, {
                 ...options,
                 layerId: remoteLayerId,
+                policyLayerId: activeLayer,
                 levelOverride: level
             });
         }

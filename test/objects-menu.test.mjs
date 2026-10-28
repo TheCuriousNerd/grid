@@ -2047,6 +2047,33 @@ test('an owned placed Properties window persists its selected tab on the anchor'
     object.mesh.material.dispose();
 });
 
+test('visitors can identify an AI Dev avatar without the add-on or private-window access', (t) => {
+    const bot = makeEntity('shared-bot', 'core:capsule', { owner: 'alice-public-key', displayLabel: 'Aster' });
+    bot.data.aiDevAgent = true;
+    bot.mesh = new THREE.Group();
+    const harness = createHarness(t, { entities: [bot], activeIds: [bot.id], currentUser: { publicKey: 'visitor' } });
+    harness.modulesById.get('core.entities').api.get = id => id === bot.id ? bot : null;
+    harness.modulesById.get('core.users').api.getRemoteUser = key => key === bot.data.owner ? { name: 'Alice' } : null;
+    assert.equal(harness.modulesById.has('ext.ai-dev'), false);
+    const interactions = new WorldInteractions(harness.grid, harness.windowManager);
+    let opened;
+    interactions._showProperties = (entity, x, y, tab) => { opened = { entity, tab }; };
+    interactions._onEntityRightClick({ entityId: bot.id, screenX: 20, screenY: 30, source: 'world' });
+    const menu = harness.contextMenus.at(-1).items;
+    assert.equal(menu[0].header, 'AI Dev avatar');
+    assert.ok(menu.some(item => item.label === 'Owner: Alice' && item.disabled));
+    assert.equal(menu.some(item => item.label === 'Open DEV window'), false);
+    menu.find(item => item.label === 'About this avatar').action();
+    assert.deepEqual(opened, { entity: bot, tab: 'Info' });
+    const pane = interactions._buildInfoPane(bot);
+    const rows = new Map(pane.children.filter(child => child.children.length === 2)
+        .map(child => child.children.map(node => node.textContent)));
+    assert.equal(rows.get('Origin'), 'AI Dev module');
+    assert.match(rows.get('Role'), /placed in this space by its owner/);
+    assert.match(rows.get('Privacy'), /conversations and workspace are private/);
+    assert.equal(rows.get('Owner'), 'Alice');
+});
+
 test('multi-selection context menu opens an undoable shared-toggle inspector', async (t) => {
     const first = makeEntity('first-object', 'core:cube', { name: 'First' });
     const second = makeEntity('second-object', 'core:sphere', { name: 'Second' });

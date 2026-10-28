@@ -752,17 +752,21 @@ const BUILT_IN_HELP_PAGES = [
             <p>Drag a VRM file from the space into <strong>Drop a VRM here</strong>, beside
             Import VRM avatar. Grid validates and copies it into your inventory; the world file stays
             in place. You can also drop a local file or import a self-contained VRM from your
-            <a href="#help/inventory">inventory</a>. Share the VRM file in your space so peers can
-            <a href="#help/files">download it</a>. Missing or unsupported files use the identity disc.</p>
+            <a href="#help/inventory">inventory</a>. Your selected avatar and fallback are automatically
+            shared with peers in the same space. Missing or unsupported files use the identity disc.</p>
             <p>Right-click a VRM in Inventory, Local Files, or the space and choose
             <strong>Import VRM avatar</strong> to validate it and add it to your Cyberdeck avatar list.
             Existing inventory entries are reused. This opens Avatar settings; select the avatar
             when you want to switch.</p>
+            <p><strong>Remove from Cyberdeck</strong> removes the avatar from your saved picker list.
+            Inventory files and files placed in worlds are kept. Removing the equipped VRM switches
+            to your Identity Disk; removing the fallback clears that alternate. Use
+            <strong>Import VRM avatar</strong> on the file to add it back.</p>
             <p>Under Avatar → VRM, choose a <strong>Fallback VRM avatar</strong> from your inventory.
             Pick a model with fewer polygons and smaller textures for viewers with lower resource limits.
             Grid tries it when the primary VRM exceeds a viewer's limits or fails to load, then uses
-            the identity disc if neither model loads. Both VRMs obey that viewer's limits. Share both
-            files in the space so peers can download them. Choose Identity disc to clear the alternate.</p>
+            the identity disc if neither model loads. Both VRMs obey that viewer's limits.
+            Choose Identity disc in the fallback picker to clear the alternate.</p>
             <p>Set your own avatar and peer resource limits separately in
             <a href="#help/cyberdeck">Cyberdeck → Settings → Graphics</a>. These local limits control
             which avatars your device loads; they do not change another person's chosen avatar.</p>

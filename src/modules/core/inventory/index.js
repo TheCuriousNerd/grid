@@ -159,33 +159,10 @@ export default {
             return await this.manager?.readFiles(records) || [];
         },
 
-        async deleteAvatar({ cid, path = [], hash } = {}) {
-            if (!/^[a-f0-9]{64}$/.test(hash || '')) return false;
-            const manager = this.manager;
-            const lookup = () => manager?.resolveFolder(path)?.children?.find(item => item.cid === cid
-                && !item.isDirectory && /\.vrm$/i.test(item.name || '') && item.hash === hash);
-            const record = cid ? lookup() : null;
-            const users = () => this.grid.modules.get('core.users')?.api;
-            if (cid && !record) return false;
-            const selected = users()?.getCurrentUser?.()?.avatarModel;
-            if (!cid && (selected?.kind !== 'vrm' || selected.hash !== hash)) return false;
-            const review = record
-                ? await this.grid.modules.get('core.files')?.api?.confirmFileDeletion?.([record], { scope: 'inventory' })
-                : { confirmed: await this.grid.modules.get('core.ui')?.api?.confirm?.({
-                    title: 'Remove avatar?', message: 'Remove this selected VRM avatar and use the Identity Disk?', confirmLabel: 'Remove avatar'
-                }) };
-            if (!review?.confirmed || this.manager !== manager) return false;
-            if (record) {
-                if (lookup() !== record) return false;
-                if (!(await manager.removeItems([cid], path)).length) return false;
-            }
-            const current = users()?.getCurrentUser?.()?.avatarModel;
-            if (current?.kind === 'vrm' && current.hash === hash) {
-                await users()?.updateProfile?.({ avatarModel: { ...current, kind: 'disc' } });
-            } else if (current?.fallback?.hash === hash) {
-                await users()?.updateProfile?.({ avatarModel: { ...current, fallback: null } });
-            }
-            return true;
+        async deleteAvatar({ hash } = {}) {
+            // Compatibility for older picker callbacks across a core reload.
+            // Avatar removal has no file-deletion authority.
+            return this.grid.modules.get('core.ui')?.api?.removeAvatarFromCyberdeck?.(hash) ?? false;
         },
 
         // Spawn inventory items into the world; removes them from the

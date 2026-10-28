@@ -15,6 +15,7 @@ import { NetworkManager } from '../src/modules/core/network/NetworkManager.js';
 import { RenderFeatureManager } from '../src/modules/core/scene/RenderFeatureManager.js';
 import spacesModuleDefinition from '../src/modules/core/spaces/index.js';
 import { SpaceManager } from '../src/modules/core/spaces/SpaceManager.js';
+import { PermissionManager } from '../src/modules/core/permissions/PermissionManager.js';
 import { reviewRequiredSpaceModules } from '../src/modules/core/components/builtins/SpaceRequiredModuleComponent.js';
 import { createWorldSavePreview } from '../src/modules/core/ui/WorldSavePreview.js';
 import {
@@ -395,6 +396,9 @@ test('AI Dev capsules and VRMs retain independent placements across layer unload
     globalThis.window = { THREE };
     try {
         await dev.onSpaceEnter();
+        assert.equal(dev._ownedEmbodiment(), null);
+        assert.equal(spawns, 0, 'entry does not create an avatar');
+        await dev._setSpawnAvatar(true);
         const capsule = dev._ownedEmbodiment();
         capsule.position.set(12, 3, -8);
         capsule.rotation.set(0.1, 1.2, -0.2);
@@ -409,6 +413,9 @@ test('AI Dev capsules and VRMs retain independent placements across layer unload
         assert.equal(h.entities.has(capsule.id), false, 'the previous layer runtime was unloaded');
         assert.deepEqual(spaces._getPersistedLayerSnapshot(PERSONAL_LAYER).entities, [capsuleRecord]);
 
+        assert.equal(dev._ownedEmbodiment(), null, 'the next layer also requires a summon');
+        assert.equal(spawns, 1);
+        await dev._setSpawnAvatar(true);
         const vrm = dev._ownedEmbodiment();
         vrm.position.set(-4, 1.5, 9);
         vrm.rotation.set(0, -0.7, 0);
@@ -439,8 +446,8 @@ test('AI Dev capsules and VRMs retain independent placements across layer unload
     }
 });
 
-for (const action of ['spawning off', 'disable', 'unload']) {
-    test(`AI Dev ${action} purges owned agents from active, background, and unloaded layers`, async () => {
+for (const action of ['dismiss here', 'disable', 'unload']) {
+    test(`AI Dev ${action} removes ${action === 'dismiss here' ? 'only the active placement' : 'owned agents from every layer'}`, async () => {
         const h = createHarness();
         const spaces = h.manager;
         const coldLayer = PERSONAL_LAYER + 1;
@@ -464,34 +471,43 @@ for (const action of ['spawning off', 'disable', 'unload']) {
         spaces.worldSaves = [makeSave('archive', coldRecords)];
         const archive = clone(spaces.worldSaves);
         h.modulesById.set('core.spaces', { api: {
+            getActiveEntityIds: () => spaces.getActiveEntityIds(),
             removeOwnedEntitiesByTag: (...args) => spaces.removeOwnedEntitiesByTag(...args)
         } });
+        h.modulesById.get('core.ui').api.removeEntity = id => {
+            assert.ok(spaces.getActiveEntityIds().has(id));
+            h.entityModule.api.remove(id);
+            spaces._onEntityRemoved({ id });
+            return true;
+        };
         const dev = Object.assign({}, aiDev, {
             grid: h.grid, embodimentOwner: OWNER_KEY, embodimentId: 'active-agent',
+            spawnAvatar: true,
             views: new Set(), viewDisposals: new Set(),
             _renderAll() {}, _closeSocket() {}
         });
-        if (action === 'spawning off') await dev._setSpawnAvatar(false);
+        if (action === 'dismiss here') await dev._setSpawnAvatar(false);
         else if (action === 'disable') await dev.onDisable();
         else await dev.onUnload(h.grid, { reloading: false });
 
-        assert.deepEqual([...h.entities.keys()], ['peer-agent', 'ordinary']);
+        const dismissed = action === 'dismiss here';
+        assert.deepEqual([...h.entities.keys()], ['peer-agent', 'ordinary', ...(dismissed ? ['background-agent'] : [])]);
         assert.deepEqual(spaces._getPersistedLayerSnapshot(coldLayer).entities,
-            coldRecords.filter(record => record.id !== 'cold-agent'));
-        assert.deepEqual(spaces._getPersistedLayerSnapshot(backgroundLayer).entities, []);
+            dismissed ? coldRecords : coldRecords.filter(record => record.id !== 'cold-agent'));
+        assert.equal(spaces.layerEntities.get(backgroundLayer)?.has('background-agent') === true, dismissed);
         assert.deepEqual(spaces.worldSaves, archive, 'named saves remain unchanged');
         assert.equal(spaces.layerEntities.has(coldLayer), false, 'cleanup never materializes the cold layer');
         assert.equal(dev.embodimentId, null);
         await spaces._persistState();
         const saved = h.storageWrites.at(-1).content;
         assert.equal(Object.values(saved.layers).flatMap(layer => layer.entities)
-            .some(record => record.data.owner === OWNER_KEY && record.data.aiDevAgent), false);
+            .some(record => record.data.owner === OWNER_KEY && record.data.aiDevAgent), dismissed);
         await spaces._authoritativeBroadcastQueue;
         assert.deepEqual(h.signedBroadcasts.filter(entry => entry.type === 'layer-entity')
             .map(entry => [entry.payload.layerId, entry.payload.entityId]).sort(),
-        [[PERSONAL_LAYER, 'active-agent'], [coldLayer, 'cold-agent'], [backgroundLayer, 'background-agent']]);
+        [[PERSONAL_LAYER, 'active-agent'], ...(dismissed ? [] : [[coldLayer, 'cold-agent'], [backgroundLayer, 'background-agent']])]);
         await spaces.switchLayer(coldLayer);
-        assert.equal(h.entities.has('cold-agent'), false, 'revisiting never resurrects a cleaned agent');
+        assert.equal(h.entities.has('cold-agent'), dismissed, 'dismissal preserves other placements; module teardown removes them');
     });
 }
 
@@ -1289,6 +1305,50 @@ test('accepted visitor directory spawns are stamped to the authenticated request
     assert.equal(harness.events.some(({ event }) =>
         event === 'space:visitor-spawn-accepted'), false,
     'the file-custody event is not published for non-file spawns');
+});
+
+test('Users placement policy is enforced by the owner for loaded and cold visitor layers', async () => {
+    for (const cold of [false, true]) {
+        const h = createHarness();
+        const layerId = cold ? PERSONAL_LAYER + 1 : PERSONAL_LAYER;
+        const properties = { blockFilePlacement: true };
+        const components = [{ type: 'space-users', enabled: true, properties }];
+        h.modulesById.set('core.spaces', { api: {
+            getActiveLayer: () => h.manager.activeLayer,
+            getSpaceComponents: id => h.manager.getSpaceComponents(id)
+        } });
+        const permissions = new PermissionManager(h.grid);
+        let level = 2;
+        permissions.getLevel = () => level;
+        h.grid.modules.get('core.permissions').api.canUser = permissions.canUser.bind(permissions);
+        if (cold) {
+            h.manager.layerInfo.set(layerId, { id: layerId, owner: OWNER_KEY, spaceId: 'cold-policy' });
+            h.manager.persistedState = { version: 1, activeLayer: PERSONAL_LAYER, layers: {
+                [layerId]: { spaceId: 'cold-policy', layerInfo: clone(h.manager.layerInfo.get(layerId)),
+                    components, entities: [] }
+            } };
+        } else h.manager.layerComponents.set(layerId, components);
+        const request = async (id, type) => h.manager._processLayerEntityRequest({
+            type: 'layer-entity-request', action: 'spawn', fromPeerId: 'visitor-peer',
+            ownerPublicKey: OWNER_KEY, layerId,
+            entity: makeSavedEntity(id, type, { owner: VISITOR_KEY, name: 'file.bin', hash: 'a'.repeat(64) })
+        });
+        for (const type of ['core:file', 'core:directory']) {
+            await request(`blocked-${type}`, type);
+            assert.equal(h.directMessages.at(-1)?.payload?.reason, 'not permitted');
+            assert.equal(h.signedBroadcasts.length, 0);
+        }
+        await request('permitted-cube', 'core:cube');
+        assert.equal(h.signedBroadcasts.at(-1)?.payload?.entity?.id, 'permitted-cube');
+        level = 3;
+        await request('admin-file', 'core:file');
+        assert.equal(h.signedBroadcasts.at(-1)?.payload?.entity?.id, 'admin-file');
+        properties.exemptInteractionAdmins = false;
+        const before = h.signedBroadcasts.length;
+        await request('blocked-admin-file', 'core:file');
+        assert.equal(h.signedBroadcasts.length, before);
+        assert.equal(h.directMessages.at(-1)?.payload?.reason, 'not permitted');
+    }
 });
 
 test('accepted visitor file spawns publish custody metadata for an unloaded owned layer', async () => {

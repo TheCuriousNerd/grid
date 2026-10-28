@@ -45,9 +45,16 @@ mod install /modules/ai-dev/index.js
 Open **Cyberdeck → Modules** and click the sparkles button on the **AI Dev**
 row (tooltip: **Open AI Dev**). The row's right-click menu offers the same action.
 AI Dev starts without a world object. In its **gear → Settings** view, enable **Show launcher
-button** for a movable circular launcher, or **Spawn avatar in space** for a world
-representation. Both controls also appear in **Cyberdeck → Settings → Module
-Settings → AI Dev**, and default off. The launcher supports dragging, corner
+button** for a movable circular launcher, or click **Summon here** for a world
+representation in the current space. Both controls also appear in **Cyberdeck → Settings → Module
+Settings → AI Dev**. Entering another space never creates an avatar automatically,
+even when a VRM is selected. Existing placements stay in their spaces and are
+adopted when you return; **Dismiss here** removes only the current placement and
+can be undone. Previous placements are preserved when upgrading from the old
+global spawn setting. The module row also offers **Summon avatar here**.
+Visitors can right-click a capsule or VRM to see its AI Dev origin, owner, and
+**About this avatar**, without installing AI Dev. Private conversations and
+workspaces remain owner-only. The launcher supports dragging, corner
 snapping, grouping, and hiding; recover it through AI Dev settings or **Widgets**.
 Right-click your spawned avatar and choose **Open DEV window**. The console command `ai_dev` remains a keyboard-friendly
 shortcut; other forms are `ai_dev sandbox`, `ai_dev repo`, and `ai_dev status`.
@@ -111,15 +118,21 @@ or a selected VRM. Each profile owns its bot and settings. Multiple users can sh
 their own capsules or VRMs in the same space; each bot keeps its owner's name,
 appearance, animation, and private launcher. Spawning respects the active space's
 create permission, including when visiting another user's layer. Changing your
-settings or disabling AI Dev only changes your own bot. Turning spawning off
-removes your world avatar while keeping your chosen appearance for later.
+settings or disabling AI Dev only changes your own bot. **Summon here** places
+your avatar in the active space; entering another space never creates one
+automatically. **Dismiss here** removes only the current placement through the
+normal undoable world-edit path, keeping your chosen appearance for later.
 Leaving a space keeps your bot in that space's saved content, including its
 position, rotation, scale, and VRM appearance. Returning reuses your existing
 bot instead of spawning another near the camera. Each space keeps its own
 placement, and other people's bots remain independent when anyone arrives or
 leaves. A bot left in another space is saved content; it does not run a separate
 AI Dev session there.
-Turning spawning off, disabling AI Dev, or uninstalling it also removes your
+Existing saved placements are retained when upgrading. Visitors can right-click
+either a capsule or VRM and choose **About this avatar** to see its owner and
+AI Dev origin, even without AI Dev installed themselves. The avatar does not
+grant access to its owner's private conversations or workspace.
+Disabling AI Dev or uninstalling it also removes your
 agents from unloaded personal layers. Other profiles' agents and named world
 saves are preserved.
 **Name placement** chooses above (the default), below, or hidden; **Gap from avatar**
@@ -214,13 +227,46 @@ idle, switches to a thinking animation during work, and displays
 **Codex · Working**. **Wave** plays a brief greeting before returning to the
 current state. These are ordinary **Model Animation** clips, so its clip,
 speed, pause and playback controls also work. Existing authored clips are kept.
-**Options → Animation** lists all available clips, including authored ones.
+**Settings → Appearance & animation → Animation** lists the model's clips and
+all imported animations in your profile's Avatar Emotes library. VRMA, FBX
+(including Mixamo **Without Skin**) and BVH files need to be imported only once.
+**Manage animations…** opens that shared library; imports and renames update the
+AI Dev picker immediately. No separate upload or avatar-specific copy is needed.
 Choose a clip and press **Preview** to loop it from the beginning. **Automatic**
-returns to idle/thinking; previewing does not change the saved animation settings.
+returns to idle/thinking/walking. An imported selection attaches its file reference
+to the avatar's Model Animation component and retargets motion to that VRM;
+Automatic removes the reference. Only the selected file is made available with
+the shared avatar, using ordinary asset transfer and synchronized playback.
+The player's own avatar and playback are unaffected. Imported clips use their
+full-body motion at normal speed in this looping preview; player-only emote
+parameters remain independent.
+In chat, ask your agent to play a named emote or choose a suitable animation.
+The `grid_avatar_animations` tool lists the same live library and model clips,
+plays a returned `animationId` once by default, and resumes Automatic when the
+clip finishes. An explicit `loop: true` repeats it; `action: "stop"` returns to
+Automatic immediately. This works for imported FBX, BVH and VRMA animations as
+well as built-in gestures. Playback uses only your already-summoned VRM avatar
+in the active space and ordinary modify permissions. Library discovery is a
+bounded read; play and stop each consume one world action. The tool cannot
+import arbitrary files, summon an avatar or change the player's avatar.
+New conversations receive toolset 7. Existing conversations offer **Upgrade
+tools**, which preserves the original chat in Archive and creates a continuation
+with the new tool. The updated core must be running for one-shot completion.
+With **Stand on ground** enabled, Automatic uses the player's locomotion
+controller, speed-matched cadence, transitions and foot-planting IK. Actual
+movement drives its stride, so a blocked avatar stops stepping. Avatar scale,
+the user's locomotion smoothing and foot-planting preference apply to this
+controller too. Selected emotes replace automatic locomotion while keeping
+ground-contact IK active, so a nod or bow cannot drag the feet through the
+floor. Automatic restores locomotion afterward. OSC tracking continues to
+drive only the user.
 The standing idle uses relaxed shoulders, soft elbows, an asymmetric stance,
 and a slightly bent resting knee.
-Thinking brings a hand near the chin, with a small head tilt and upward gaze;
-the arm gesture adapts to the avatar's bone lengths.
+Wave, Thinking, Nod, Shake head, Bow and Cheer use the same built-in poses as
+player emotes. Wave keeps a bent elbow and forward-facing palm; Thinking fits
+the index finger just in front of the chin. Bow keeps hands alongside the torso.
+The Animation list includes all six gestures. The default clip parameters apply
+to AI Dev; the player's per-emote edits and facial blend stay with that player.
 This is avatar presentation, without webcam tracking or lip sync.
 
 DEV uses the model's bounding box for selection to avoid expensive animated
@@ -632,7 +678,7 @@ object it created for the current task.
 **AI Dev settings → Stand on ground** defaults on for spawned avatars. Gravity,
 ground snapping, steps, slopes, platforms and obstacle sliding use Grid's capsule
 controller; turning it off allows direct flying movement. The avatar remains
-optional. Turning off **Spawn avatar in space** cancels walks and removes its
+optional. **Dismiss here** cancels walks and removes its
 controller. Grounded avatars do not bob or spin while working.
 
 `grid_observe_space` includes `self` with position, yaw, pitch, movement mode,
