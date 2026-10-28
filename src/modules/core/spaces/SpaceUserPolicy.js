@@ -62,3 +62,51 @@ export function getSpaceEmoteRestrictions(grid) {
     }
     return restrictions;
 }
+
+
+// These optional space rules affect local locomotion, never the viewer's saved
+// preferences or the gravity of rigid bodies in the world.
+export const SPACE_USER_MOVEMENT_DEFAULTS = Object.freeze({
+    movementSpeed: 6,
+    sprintSpeed: 15,
+    crouchSpeed: 2.4,
+    flySpeed: 6,
+    flySprintSpeed: 15,
+    jumpSpeed: 5.5,
+    gravity: 16,
+    movementAcceleration: 10
+});
+
+export const SPACE_USER_MOVEMENT_LIMITS = Object.freeze({
+    movementSpeed: Object.freeze({ min: 0, max: 100 }),
+    sprintSpeed: Object.freeze({ min: 0, max: 100 }),
+    crouchSpeed: Object.freeze({ min: 0, max: 100 }),
+    flySpeed: Object.freeze({ min: 0, max: 1000 }),
+    flySprintSpeed: Object.freeze({ min: 0, max: 1000 }),
+    jumpSpeed: Object.freeze({ min: 0, max: 100 }),
+    gravity: Object.freeze({ min: 0, max: 1000 }),
+    movementAcceleration: Object.freeze({ min: 0.1, max: 100 })
+});
+
+export function getSpaceUserMovementSettings(grid, defaults = {}) {
+    const settings = Object.fromEntries(Object.entries(SPACE_USER_MOVEMENT_DEFAULTS)
+        .map(([key, fallback]) => [key, typeof defaults?.[key] === 'number'
+            && Number.isFinite(defaults[key]) ? defaults[key] : fallback]));
+    if (['disabled', 'unloading', 'error'].includes(
+        grid?.modules?.getState?.('core.components'))) return settings;
+    const spaces = grid?.modules?.get?.('core.spaces')?.api;
+    const layer = spaces?.getActiveLayer?.();
+    if (layer == null) return settings;
+    const components = spaces.getSpaceComponents?.(layer);
+    if (!Array.isArray(components)) return settings;
+    const properties = components.find(component =>
+        component?.type === 'space-users' && component.enabled !== false)?.properties;
+    if (properties?.customMovementEnabled !== true) return settings;
+    for (const [key, { min, max }] of Object.entries(SPACE_USER_MOVEMENT_LIMITS)) {
+        const value = properties[key];
+        if (typeof value === 'number' && Number.isFinite(value)) {
+            settings[key] = Math.max(min, Math.min(max, value));
+        }
+    }
+    return settings;
+}

@@ -248,6 +248,28 @@ test('serialized shape inputs reject unbounded or unsupported mesh work', () => 
     }), /out of range/);
 });
 
+test('capsule escape sweeps preserve later mesh surfaces and default initial-hit query semantics', () => {
+    const service = new SpatialQueryService();
+    service.registerProxy('room', { id: 'room', shape: {
+        type: 'mesh', vertices: [
+            [-3, 0, -3], [3, 0, -3], [3, 0, 3], [-3, 0, 3],
+            [-3, 2, -3], [3, 2, -3], [3, 2, 3], [-3, 2, 3]
+        ], indices: [0, 1, 2, 0, 2, 3, 4, 5, 6, 4, 6, 7]
+    } });
+    const query = { a: { x: 0, y: 0.25, z: 0 }, b: { x: 0, y: 1.35, z: 0 },
+        radius: 0.3, direction: { x: 0, y: 1, z: 0 }, distance: 2, maxResults: 1 };
+    assert.equal(service.capsuleCast(query)[0].distance, 0);
+    const hits = service.capsuleCast({ ...query, initialOverlap: 'escape' });
+    assert.equal(hits.length, 1);
+    assert.equal(hits[0].proxyId, 'room');
+    assert.ok(Math.abs(hits[0].distance - 0.35) < 0.001);
+    assert.ok(hits[0].normal.y < -0.9);
+    assert.equal(service.capsuleCast({ ...query, initialOverlap: 'escape',
+        direction: { x: 0, y: -1, z: 0 } })[0].distance, 0, 'deepening initial contacts still block');
+    assert.deepEqual(service.capsuleCast({ ...query, initialOverlap: 'escape',
+        predicate: () => false }), [], 'mesh surface sweeps still honor query filters');
+});
+
 test('solver proxy synchronization reuses resting geometry and refreshes moved geometry', () => {
     const service = new SpatialQueryService();
     const owner = Symbol('resting-shape');
