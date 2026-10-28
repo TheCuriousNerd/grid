@@ -602,3 +602,29 @@ test('a side-overlapped capsule slides upward but retains inward walls and later
     assert.ok(blocked.contacts.some(contact => contact.proxyId === 'ceiling'));
     controller.destroy();
 });
+
+test('escaping a mesh floor still hits the ceiling and walls inside that same proxy', () => {
+    const service = new SpatialQueryService();
+    service.registerProxy('room', { id: 'room-mesh', shape: {
+        type: 'mesh', vertices: [
+            [-3, 0, -3], [3, 0, -3], [3, 0, 3], [-3, 0, 3],
+            [-3, 2, -3], [3, 2, -3], [3, 2, 3], [-3, 2, 3],
+            [2, 0, -3], [2, 3, -3], [2, 3, 3], [2, 0, 3]
+        ], indices: [0, 1, 2, 0, 2, 3, 4, 5, 6, 4, 6, 7, 8, 9, 10, 8, 10, 11]
+    } });
+    const controller = new CapsuleCharacterController(service, {
+        id: 'mesh-embedded', position: { y: 0.8 }, radius: 0.3, halfHeight: 0.55,
+        skinWidth: 0.02, stepHeight: 0
+    });
+    controller.setVelocity({ y: 5.5 });
+    const upward = controller.move({ y: 2 });
+    assert.ok(upward.position.y > 0.8, 'outward movement escapes the starting floor overlap');
+    assert.ok(upward.position.y + 0.85 <= 2.001, 'the same mesh ceiling remains solid');
+    assert.ok(upward.contacts.some(hit => hit.proxyId === 'room-mesh' && hit.normal.y < -0.9));
+    controller.teleport({ y: 0.8 });
+    const sideways = controller.move({ x: 3 });
+    assert.ok(sideways.position.x > 0.5, 'tangential movement clears the starting floor contact');
+    assert.ok(sideways.position.x + 0.3 <= 2.001, 'the same mesh wall remains solid');
+    assert.ok(sideways.contacts.some(hit => hit.proxyId === 'room-mesh' && hit.normal.x < -0.9));
+    controller.destroy();
+});

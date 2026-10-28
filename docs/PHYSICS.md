@@ -265,6 +265,11 @@ It supports bounded slide iterations, slope filtering, step-up attempts,
 ground snap, grounding state, moving-platform position deltas, velocity
 reporting, and teleport with velocity/ground reset.
 
+Controller capsule casts use `initialOverlap: 'escape'` to permit outward or
+tangential motion from a starting overlap. For an initially overlapping static
+mesh, escape is checked per triangle so later walls and ceilings in that same
+proxy still block. Ordinary casts retain their zero-distance initial-hit result.
+
 This is a kinematic controller, not a dynamic rigid body. It does not push a
 general rigid-body stack, predict remote movement, or guarantee tunneling-free
 motion. Moving-platform support follows a query proxy's translated position; it
