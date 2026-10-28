@@ -204,6 +204,91 @@ function importStore(h) {
     return { files, writes };
 }
 
+function spaceEmotePolicy(h) {
+    const component = { type: 'space-users', enabled: true, properties: {} };
+    Object.assign(h.modules.get('core.spaces').api, { getActiveLayer: () => -1, getSpaceComponents: () => [component] });
+    const refresh = () => { for (const cb of h.events.get('space:components-changed') || []) cb({ layerId: -1 }); };
+    return { component, properties: component.properties, refresh };
+}
+
+test('space emote toggles independently block all local entry points and stop current playback without changing the library', async () => {
+    const h = harness(); importStore(h);
+    const { properties, refresh } = spaceEmotePolicy(h);
+    const entry = await h.emotes.importFile(new File([makeVRMABlob()], 'My dance.vrma'));
+    h.emotes.setCommand('wave', 'hello'); h.emotes.setCommand(entry.id, 'wave');
+    h.emotes.setParameters(entry.id, { loop: true, speed: 1.5 });
+    const saved = structuredClone([...h.records]);
+    await h.emotes.play(entry.id); h.advance();
+    assert.equal(h.emotes.getFrame().emote.type, 'custom');
+    properties.blockCustomAnimations = true;
+    assert.equal(h.emotes.getFrame(), null, 'rendering checks the rule even before its change event');
+    refresh(); assert.equal(h.emotes.active, null);
+    let reads = 0;
+    h.modules.get('core.storage').api.loadBlob = () => { reads++; throw new Error('must not load'); };
+    for (const id of [entry.id, entry.label, h.emotes.resolveCommand('/wave').id]) {
+        for (const preview of [false, true]) await assert.rejects(h.emotes.play(id, { preview }), /Custom animations are blocked/);
+    }
+    assert.equal(reads, 0);
+    await h.emotes.play(h.emotes.resolveCommand('/hello').id, { loop: true }); h.advance();
+    assert.equal(h.emotes.getFrame().emote.type, 'builtin', 'command aliases do not determine the animation category');
+    properties.blockBuiltinEmotes = true; refresh(); assert.equal(h.emotes.active, null);
+    await assert.rejects(h.emotes.play('wave', { preview: true }), /Built-in emotes are blocked/);
+    properties.blockCustomAnimations = false; refresh();
+    await h.emotes.play(entry.id, { preview: true }); h.advance(); assert.ok(h.emotes.getFrame());
+    await assert.rejects(h.emotes.play('nod'), /Built-in emotes are blocked/);
+    assert.deepEqual(h.emotes.resolveCommand('/me waves'), { type: 'action', text: 'waves' });
+    assert.deepEqual([...h.records], saved, 'space rules do not edit stored files, commands, or preferences');
+    properties.blockBuiltinEmotes = false; refresh(); await h.emotes.play('wave');
+    h.emotes.destroy();
+});
+
+test('changing space policy cancels a pending custom load even when the block is lifted before it finishes', async () => {
+    const h = harness(), { files } = importStore(h), { properties, refresh } = spaceEmotePolicy(h);
+    const entry = await h.emotes.importFile(new File([makeVRMABlob()], 'My dance.vrma'));
+    h.emotes.clipCache.clear();
+    let finish;
+    h.modules.get('core.storage').api.loadBlob = () => new Promise(resolve => { finish = resolve; });
+    const playing = h.emotes.play(entry.id);
+    assert.equal(h.emotes.status().loading, true);
+    properties.blockCustomAnimations = true; refresh();
+    assert.equal(h.emotes.status().loading, false);
+    properties.blockCustomAnimations = false; refresh();
+    finish(files.get(entry.hash)); await playing;
+    assert.equal(h.emotes.status().playing, null); assert.equal(h.emotes.getFrame(), null);
+    h.emotes.destroy();
+});
+
+test('playback rechecks policy after asynchronous loading even without a change event', async () => {
+    const h = harness(), { files } = importStore(h), { properties } = spaceEmotePolicy(h);
+    const entry = await h.emotes.importFile(new File([makeVRMABlob()], 'My dance.vrma'));
+    h.emotes.clipCache.clear();
+    let finish;
+    h.modules.get('core.storage').api.loadBlob = () => new Promise(resolve => { finish = resolve; });
+    const playing = h.emotes.play(entry.id);
+    properties.blockCustomAnimations = true; finish(files.get(entry.hash));
+    await assert.rejects(playing, /Custom animations are blocked/);
+    assert.equal(h.emotes.status().playing, null); assert.equal(h.emotes.status().loading, false);
+    h.emotes.destroy();
+});
+
+test('blocking a pending import preserves an allowed current gesture, and blocking the gesture preserves an allowed pending import', async () => {
+    for (const blocked of ['blockCustomAnimations', 'blockBuiltinEmotes']) {
+        const h = harness(), { files } = importStore(h), { properties, refresh } = spaceEmotePolicy(h);
+        const entry = await h.emotes.importFile(new File([makeVRMABlob()], 'My dance.vrma'));
+        await h.emotes.play('wave', { loop: true }); h.advance(); h.emotes.clipCache.clear();
+        let finish;
+        h.modules.get('core.storage').api.loadBlob = () => new Promise(resolve => { finish = resolve; });
+        const playing = h.emotes.play(entry.id);
+        properties[blocked] = true; refresh();
+        const blocksImport = blocked === 'blockCustomAnimations';
+        assert.equal(h.emotes.active?.id || null, blocksImport ? 'wave' : null);
+        assert.equal(h.emotes.status().loading, !blocksImport);
+        finish(files.get(entry.hash)); await playing;
+        assert.equal(h.emotes.active?.id, blocksImport ? 'wave' : entry.id);
+        h.emotes.destroy();
+    }
+});
+
 test('custom slash commands rebind built-ins and imports, persist, and reset independently of animation settings', async () => {
     const h = harness(); importStore(h);
     const entry = await h.emotes.importFile(new File([makeVRMABlob()], 'My dance.vrma'));
@@ -400,6 +485,39 @@ test('receiver checks signer, colocation, room, freshness, ordering and frame bo
     h.advance(800); assert.equal(h.emotes.getFrame('peer-key'), null, 'stalled sender expires');
     h.modules.get('core.presence').api.isColocated = () => false;
     assert.equal(h.emotes.receive({ ...event, timestamp: 2000, receivedNetworkAt: 2000 }), false);
+});
+
+test('viewers enforce both emote rules and rebuild permitted built-ins instead of trusting supplied joint poses', () => {
+    const h = harness(), { properties, refresh } = spaceEmotePolicy(h);
+    const raw = { id: 'session', label: 'Wave', weight: 1, bones: [['head', [1, 0, 0, 0]]], expressions: [['angry', 1]], hips: [1, 1, 1] };
+    const receive = frame => h.emotes.receive({ verified: true, signature: 'test', fromPeerId: 'peer', signer: 'peer-key',
+        clockId: 'clock', receiverClockId: 'clock', timestamp: h.now(), receivedNetworkAt: h.now(), payload: { roomId: 'layer--1', frame } });
+    const custom = { ...raw, emote: { type: 'custom' } };
+    assert.equal(receive(custom), true); assert.ok(h.emotes.getFrame('peer-key'));
+    properties.blockCustomAnimations = true;
+    assert.equal(h.emotes.getFrame('peer-key'), null); refresh();
+    properties.blockCustomAnimations = false; refresh();
+    assert.equal(h.emotes.getFrame('peer-key'), null, 'lifting the rule does not resurrect discarded motion');
+    properties.blockCustomAnimations = true; h.advance();
+    assert.equal(receive(custom), false);
+    assert.equal(receive(raw), false, 'legacy poses without a category cannot evade an active rule');
+    const builtin = { ...raw, emote: { type: 'builtin', id: 'wave', time: 1, parameters: {} } };
+    assert.equal(receive(builtin), true);
+    const frame = h.emotes.getFrame('peer-key'), canonical = builtinEmoteClip('wave').sample(1, 'upper');
+    assert.deepEqual(frame.bones, canonical.bones);
+    assert.deepEqual(frame.expressions, canonical.expressions);
+    assert.equal(frame.hips, null, 'arbitrary hip offsets cannot hide behind a built-in label');
+    properties.blockBuiltinEmotes = true; refresh(); h.advance();
+    assert.equal(h.emotes.getFrame('peer-key'), null); assert.equal(receive(builtin), false);
+    properties.blockCustomAnimations = false; refresh();
+    assert.equal(receive(custom), true); assert.deepEqual(h.emotes.getFrame('peer-key').bones, raw.bones);
+    h.advance(); assert.equal(receive(raw), false);
+    properties.blockBuiltinEmotes = false; refresh();
+    assert.equal(receive(raw), true, 'unrestricted spaces retain compatibility with older senders');
+    for (const emote of [null, { type: 'admin' }, { type: 'builtin', id: 'custom-id', time: 1 },
+        { type: 'builtin', id: 'wave', time: -1 }, { type: 'builtin', id: 'wave', time: 4 },
+        { type: 'builtin', id: 'wave', time: NaN }]) assert.equal(normalizeEmoteFrame({ ...raw, emote }), null);
+    h.emotes.destroy();
 });
 
 test('stop/replacement wins an asynchronous import load and persisted library survives a new service', async () => {

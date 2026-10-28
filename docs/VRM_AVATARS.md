@@ -134,6 +134,22 @@ Submitting these in the current space chat plays once and posts an italic
 action such as “Alex waves”. `/me action` is text-only and works in any chat.
 `/stopemote` or `/emote stop` stops playback. Opening history never replays it.
 
+A space's **Users** component can independently enable **Block custom
+animations** (imports) and **Block built-in emotes**. Both default off and apply
+to everyone in that space, including admins and the owner. Blocked Play/Preview
+buttons explain the restriction; chat shortcuts use the same checks. Enabling a
+block stops matching playback and cancels pending loads. Library imports, edits,
+saved preferences, tracking, locomotion and text-only `/me` remain available.
+Leaving the space restores normal access without automatically resuming playback.
+
+Viewers also suppress blocked emote frames. When custom motion is blocked,
+permitted built-ins are sampled from Grid's own gestures using bounded playback
+parameters, rather than trusting supplied bone poses. Older sender frames without
+an animation category are suppressed while either block is active. Unrestricted
+spaces retain compatibility with older senders. These are avatar-emote rules;
+ordinary world-model/AI Dev animations keep their existing permissions. A space
+module forcing an animation on a player requires a separate future capability.
+
 Every built-in or imported emote has an editable **Slash command** in **Edit**.
 Commands are profile-local, case-insensitive and use 1–32 letters, numbers,
 hyphens or underscores, starting with a letter. The leading slash is optional

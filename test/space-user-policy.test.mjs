@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import * as THREE from 'three';
-import { getSpaceUserRestriction } from '../src/modules/core/spaces/SpaceUserPolicy.js';
+import { getSpaceUserRestriction, getSpaceEmoteRestrictions } from '../src/modules/core/spaces/SpaceUserPolicy.js';
 import PermissionsModule from '../src/modules/core/permissions/index.js';
 import { PermissionManager } from '../src/modules/core/permissions/PermissionManager.js';
 import { WorldInteractions } from '../src/modules/core/ui/WorldInteractions.js';
@@ -49,6 +49,39 @@ test('Users placement switches default to allowed and file-only blocks leave oth
     assert.equal(h.permissions.canUser('visitor', 'entity:spawn', { layerId: 2 }), false);
     assert.equal(h.permissions.canUser('visitor', 'entity:duplicate', { layerId: 2 }), false);
     assert.equal(h.permissions.canUser('visitor', 'entity:modify', { layerId: 2 }), true);
+});
+
+test('custom and built-in emote restrictions are independent, active-space only, and apply to every role', () => {
+    const h = harness();
+    assert.deepEqual(getSpaceEmoteRestrictions(h.grid), { custom: null, builtin: null });
+    h.component.properties.blockCustomAnimations = true;
+    for (const level of [0, 1, 2, 3, 4]) {
+        h.state.level = level;
+        assert.match(getSpaceEmoteRestrictions(h.grid).custom, /Custom animations are blocked/);
+        assert.equal(getSpaceEmoteRestrictions(h.grid).builtin, null);
+    }
+    h.component.properties.blockCustomAnimations = false;
+    h.component.properties.blockBuiltinEmotes = true;
+    assert.equal(getSpaceEmoteRestrictions(h.grid).custom, null);
+    assert.match(getSpaceEmoteRestrictions(h.grid).builtin, /Built-in emotes are blocked/);
+    h.component.properties.blockCustomAnimations = true;
+    assert.ok(Object.values(getSpaceEmoteRestrictions(h.grid)).every(Boolean));
+    h.state.layer = 3;
+    assert.deepEqual(getSpaceEmoteRestrictions(h.grid), { custom: null, builtin: null });
+    h.state.layer = -2;
+    h.state.context = { type: 'visiting', owner: 'remote-owner', targetLayer: 2 };
+    h.components.set(-2, [h.component]); h.components.set(2, []);
+    assert.ok(Object.values(getSpaceEmoteRestrictions(h.grid)).every(Boolean), 'visitor policy uses the runtime layer');
+    h.component.enabled = false;
+    assert.deepEqual(getSpaceEmoteRestrictions(h.grid), { custom: null, builtin: null });
+    h.component.enabled = true;
+    for (const state of ['disabled', 'unloading', 'error']) {
+        h.state.componentState = state;
+        assert.deepEqual(getSpaceEmoteRestrictions(h.grid), { custom: null, builtin: null });
+    }
+    h.state.componentState = 'loaded';
+    h.modules.set('core.spaces', { api: { getActiveLayer: () => 4, getSpaceComponents: () => [] } });
+    assert.deepEqual(getSpaceEmoteRestrictions(h.grid), { custom: null, builtin: null }, 'module replacement is resolved live');
 });
 
 test('owner/admin exemption is optional and never elevates an ordinary viewer', () => {
