@@ -16,6 +16,7 @@ import SceneModule, {
     FLATLAND_SKYBOX_SIZE,
     flatlandBackgroundTextureAspect,
     getFirstPersonCameraHeight,
+    getSceneMovementSettings,
     normalizeSceneColor,
     normalizeSceneGrid,
     normalizeSceneLighting,
@@ -27,6 +28,8 @@ import SceneModule, {
     WALK_JUMP_SPEED,
     WALK_MAX_PHYSICS_DELTA
 } from '../src/modules/core/scene/index.js';
+
+import { SpaceSpawnPointComponentRuntime } from '../src/modules/core/components/builtins/SpaceSpawnPointComponent.js';
 
 const WALK_CAMERA_HEIGHT = getFirstPersonCameraHeight(true);
 
@@ -1193,4 +1196,146 @@ test('fallback Walk Mode falls at grid edges and lands on authored platforms bel
         scene._updateWalkVertical(0.05);
         assert.ok(scene.camera.position.y < -2, 'moving back under the grid does not teleport upward');
     }
+});
+
+test('fallback Walk updates preserve restored falling poses just below the finite floor', () => {
+    for (const cameraMode of ['first', 'third']) {
+        for (const circular of [false, true]) {
+            const { scene } = createWalkHarness({ walkMode: true });
+            scene.cameraMode = cameraMode;
+            scene._gridFloorBounds = { size: 10, tileCount: 24, circular };
+            const restoredY = -0.2 + (cameraMode === 'first' ? WALK_CAMERA_HEIGHT : 0);
+            scene.camera.position.set(0, restoredY, 0);
+            scene.walkGrounded = false;
+            scene.walkVerticalVelocity = -1;
+            scene._updateWalkVertical(0.05);
+            assert.ok(scene.camera.position.y < restoredY,
+                `${cameraMode}/${circular}: a falling pose below the floor must keep falling`);
+            assert.equal(scene.walkGrounded, false);
+            assert.ok(scene.walkVerticalVelocity < -1);
+        }
+    }
+});
+
+
+function useWalkVrmOrigin(scene, eyeHeight = 1.7) {
+    scene.avatarCameraKey = 'vrm:' + 'a'.repeat(64);
+    scene.avatarOrbitOrigins = { [scene.avatarCameraKey]: eyeHeight };
+}
+
+test('a floor-level legacy Spawn Point safely recovers Walk feet without editing its coordinates', () => {
+    const { scene } = createWalkHarness({ walkMode: true, y: 5 });
+    useWalkVrmOrigin(scene);
+    const properties = { x: -0.04773102176304242, y: 0.019947832832071355,
+        z: 8.284120658752116, yaw: 178.2811266146058 };
+    const original = { ...properties };
+    scene.walkColliders = new Map([['floor', {
+        shape: 'box', center: { x: 0, y: -0.1, z: 0 },
+        halfSize: { x: 10, y: 0.1, z: 10 }, solid: true, walkable: true
+    }]]);
+    const runtime = new SpaceSpawnPointComponentRuntime({
+        grid: { modules: { get: id => id === 'core.scene' ? scene : null } },
+        getComponent: () => ({ properties })
+    });
+    assert.equal(runtime.handleEvent('space-enter'), true);
+    assert.equal(scene.camera.position.y, 1.7);
+    assert.equal(scene.api.getPlayerPose().position.y, 0);
+    assert.equal(scene.walkGrounded, true);
+    assert.deepEqual(properties, original);
+});
+
+test('Walk enable recovers a nearby floor while reset refuses to lift through a solid ceiling', () => {
+    const { scene } = createWalkHarness({ y: 0.02 });
+    useWalkVrmOrigin(scene);
+    scene.api.setWalkMode(true, { persist: false });
+    assert.equal(scene.camera.position.y, 1.7);
+    assert.equal(scene.walkGrounded, true);
+    scene.camera.position.y = 0.02;
+    scene.walkColliders = new Map([['ceiling', {
+        shape: 'box', center: { x: 0, y: 1.5, z: 0 },
+        halfSize: { x: 2, y: 0.1, z: 2 }, solid: true, walkable: true
+    }]]);
+    scene.api.resetMovement();
+    assert.equal(scene.camera.position.y, 0.02);
+    assert.equal(scene.walkGrounded, false);
+});
+
+test('jump escapes halfway through a walkable sofa but cannot create an air or wall jump', () => {
+    const target = { tagName: 'CANVAS', closest: () => null };
+    const sofa = { shape: 'box', center: { x: 0, y: 0.45, z: 0 },
+        halfSize: { x: 2, y: 0.45, z: 2 }, solid: true, walkable: true };
+    const make = (feet = 0.3, colliders = [sofa]) => {
+        const { scene } = createWalkHarness({ walkMode: true });
+        useWalkVrmOrigin(scene);
+        scene.camera.position.y = feet + 1.7;
+        scene.walkGrounded = false;
+        scene.walkColliders = new Map(colliders.map((collider, index) => [index, collider]));
+        return scene;
+    };
+    const embedded = make();
+    assert.equal(embedded._onWalkUpAction({ code: 'Space', timeStamp: 100, target }), 'jump');
+    assert.ok(Math.abs(embedded.api.getPlayerPose().position.y - 0.9) < 1e-9);
+    embedded._updateWalkVertical(0.1);
+    assert.ok(embedded.api.getPlayerPose().position.y > 0.9);
+    const air = make(2);
+    assert.equal(air._onWalkUpAction({ code: 'Space', timeStamp: 100, target }), 'tap');
+    assert.equal(air.walkVerticalVelocity, 0);
+    const wall = make(0.3, [{ ...sofa, walkable: false }]);
+    assert.equal(wall._onWalkUpAction({ code: 'Space', timeStamp: 100, target }), 'tap');
+    const ceiling = make(0.3, [sofa, { shape: 'box', center: { x: 0, y: 2.3, z: 0 },
+        halfSize: { x: 2, y: 0.1, z: 2 }, solid: true, walkable: true }]);
+    assert.equal(ceiling._onWalkUpAction({ code: 'Space', timeStamp: 100, target }), 'tap');
+    assert.equal(ceiling.camera.position.y, 2);
+    const oneWay = make(0.6, [{ ...sofa, solid: false }]);
+    assert.equal(oneWay._onWalkUpAction({ code: 'Space', timeStamp: 100, target }), 'tap');
+    oneWay._updateWalkVertical(0.05);
+    assert.ok(oneWay.api.getPlayerPose().position.y < 0.6,
+        'falling below a one-way top does not snap upward through it');
+    const rising = make();rising.walkVerticalVelocity = 2;
+    assert.equal(rising._onWalkUpAction({ code: 'Space', timeStamp: 100, target }), 'tap');
+});
+
+test('Scene consumes active space movement overrides without replacing saved viewer settings', () => {
+    const { scene, keys, handleInput } = createWalkHarness({ walkMode: false, y: 6 });
+    const originalGet = scene.grid.modules.get;
+    const properties = { customMovementEnabled: true, movementSpeed: 2, sprintSpeed: 4,
+        crouchSpeed: 1, flySpeed: 3, flySprintSpeed: 7, jumpSpeed: 8, gravity: 3,
+        movementAcceleration: 100 };
+    let enabled = true;
+    scene.grid.modules.get = id => id === 'core.spaces' ? { api: {
+        getActiveLayer: () => 2,
+        getSpaceComponents: () => [{ type: 'space-users', enabled, properties }]
+    } } : originalGet(id);
+    assert.equal(getSceneMovementSettings(scene).flySpeed, 3);
+    keys.forward = true;keys.sprint = true;handleInput(0.1);
+    assert.ok(Math.abs(scene.velocity.z + 7) < 0.001);
+    scene.walkMode = true;scene.walkGrounded = true;scene.velocity.set(0, 0, 0);
+    scene.camera.position.y = WALK_CAMERA_HEIGHT;handleInput(0.1);
+    assert.ok(Math.abs(scene.velocity.z + 4) < 0.001);
+    const target = { tagName: 'CANVAS', closest: () => null };
+    assert.equal(scene._onWalkUpAction({ code: 'Space', timeStamp: 100, target }), 'jump');
+    assert.equal(scene.walkVerticalVelocity, 8);
+    scene._updateWalkVertical(0.1);
+    assert.ok(Math.abs(scene.walkVerticalVelocity - 7.7) < 1e-9);
+    enabled = false;
+    assert.equal(getSceneMovementSettings(scene).movementSpeed, 6);
+    assert.equal(getSceneMovementSettings(scene).sprintSpeed, 15);
+    assert.equal(scene.moveSpeed, 6);assert.equal(scene.sprintMultiplier, 2.5);
+});
+
+
+test('a grounded player can jump out after a thin walkable tabletop moves into the capsule', () => {
+    const { scene } = createWalkHarness({ walkMode: true });
+    useWalkVrmOrigin(scene);
+    scene.camera.position.y = 1.7;
+    scene.walkGrounded = true;
+    scene.walkColliders = new Map([['tabletop', { shape: 'box',
+        center: { x: 0, y: 1.1, z: 0 }, halfSize: { x: 2, y: 0.025, z: 2 },
+        solid: true, walkable: true }]]);
+    const target = { tagName: 'CANVAS', closest: () => null };
+    assert.equal(scene._onWalkUpAction({ code: 'Space', timeStamp: 100, target }), 'jump');
+    assert.ok(Math.abs(scene.api.getPlayerPose().position.y - 1.125) < 1e-9,
+        'the higher overlapping top replaces stale floor support before jumping');
+    scene._updateWalkVertical(0.1);
+    assert.ok(scene.api.getPlayerPose().position.y > 1.125);
 });

@@ -1237,6 +1237,33 @@ next entry rather than changing the mode of users already in the space.
 take effect immediately and keep every local user in that mode while they
 remain in the space; None leaves movement switching unrestricted.
 
+**Use custom movement physics** is off by default, so existing spaces keep the
+viewer’s normal movement settings. Enable it to apply these settings to every
+user in the active space, including the owner and admins. Changes apply during
+movement immediately; disabling the toggle, disabling the component, or leaving
+the space restores normal movement without changing saved viewer preferences.
+Overlay spaces do not contribute movement settings.
+
+| Setting | Default | Allowed range | Applies to |
+| --- | ---: | ---: | --- |
+| Run speed | 6 | 0–100 | Walk Mode and Flatland |
+| Sprint speed | 15 | 0–100 | Walk Mode and Flatland |
+| Crouch speed | 2.4 | 0–100 | Walk Mode |
+| Fly speed | 6 | 0–1,000 | Fly Mode, horizontal and vertical |
+| Fly sprint speed | 15 | 0–1,000 | Fly Mode, horizontal and vertical |
+| Jump speed | 5.5 | 0–100 | Walk Mode, upward launch speed |
+| Gravity | 16 | 0–1,000 | Walk Mode, downward acceleration |
+| Movement acceleration | 10 | 0.1–100 | Movement and stopping response rate |
+
+Speeds use world units per second. Gravity is a positive downward magnitude in
+world units per second squared; zero adds no falling acceleration. Jump speed
+zero removes upward jump motion. Movement acceleration is the velocity response
+rate per second: higher values reach the target speed and stop faster. These
+settings control user locomotion, while world-object gravity remains under the
+physics settings. Walk Mode uses the same gravity and jump settings with the
+native capsule controller and its fallback collision path. Fly Mode and Flatland
+do not gain gravity or jumping from these settings.
+
 **Reset after falling** is off by default. When enabled, a falling Walk Mode
 user whose feet pass below **Fall reset distance** beneath world ground (Y=0)
 returns to the active space’s enabled Spawn Point, or the default entry position

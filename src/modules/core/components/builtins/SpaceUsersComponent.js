@@ -1,5 +1,9 @@
 import { spawnPointDestination } from './SpaceSpawnPointComponent.js';
 import { teleportSceneCamera } from './PortalSpawnComponent.js';
+import {
+    SPACE_USER_MOVEMENT_DEFAULTS,
+    SPACE_USER_MOVEMENT_LIMITS
+} from '../../spaces/SpaceUserPolicy.js';
 
 export class SpaceUsersComponentRuntime {
     constructor(context) {
@@ -139,6 +143,8 @@ export function createSpaceUsersComponentDefinition() {
         defaultProperties: {
             startingMode: 'fly',
             enforceMode: 'none',
+            customMovementEnabled: false,
+            ...SPACE_USER_MOVEMENT_DEFAULTS,
             fallResetEnabled: false,
             fallResetDistance: 100,
             disableTeleportToSpawn: false,
@@ -155,6 +161,50 @@ export function createSpaceUsersComponentDefinition() {
             identityDiscExemptUsers: []
         },
         propertySchema: {
+            customMovementEnabled: {
+                type: 'boolean', label: 'Use custom movement physics', group: 'Movement physics',
+                description: 'Apply this space’s movement speeds, jumping, and gravity to everyone in the active space. Turn off to use normal viewer movement settings.'
+            },
+            movementSpeed: {
+                type: 'number', label: 'Run speed', group: 'Movement physics', step: 0.1,
+                ...SPACE_USER_MOVEMENT_LIMITS.movementSpeed,
+                description: 'Normal movement speed in Walk Mode and Flatland, in world units per second. Used when custom movement physics is enabled.'
+            },
+            sprintSpeed: {
+                type: 'number', label: 'Sprint speed', group: 'Movement physics', step: 0.1,
+                ...SPACE_USER_MOVEMENT_LIMITS.sprintSpeed,
+                description: 'Sprinting speed in Walk Mode and Flatland, in world units per second. Used when custom movement physics is enabled.'
+            },
+            crouchSpeed: {
+                type: 'number', label: 'Crouch speed', group: 'Movement physics', step: 0.1,
+                ...SPACE_USER_MOVEMENT_LIMITS.crouchSpeed,
+                description: 'Movement speed while crouching in Walk Mode, in world units per second. Used when custom movement physics is enabled.'
+            },
+            flySpeed: {
+                type: 'number', label: 'Fly speed', group: 'Movement physics', step: 0.1,
+                ...SPACE_USER_MOVEMENT_LIMITS.flySpeed,
+                description: 'Normal horizontal and vertical Fly Mode speed, in world units per second. Used when custom movement physics is enabled.'
+            },
+            flySprintSpeed: {
+                type: 'number', label: 'Fly sprint speed', group: 'Movement physics', step: 0.1,
+                ...SPACE_USER_MOVEMENT_LIMITS.flySprintSpeed,
+                description: 'Horizontal and vertical Fly Mode speed while sprinting, in world units per second. Used when custom movement physics is enabled.'
+            },
+            jumpSpeed: {
+                type: 'number', label: 'Jump speed', group: 'Movement physics', step: 0.1,
+                ...SPACE_USER_MOVEMENT_LIMITS.jumpSpeed,
+                description: 'Upward speed when jumping in Walk Mode, in world units per second. Zero disables upward jump motion. Used when custom movement physics is enabled.'
+            },
+            gravity: {
+                type: 'number', label: 'Gravity', group: 'Movement physics', step: 0.1,
+                ...SPACE_USER_MOVEMENT_LIMITS.gravity,
+                description: 'Downward Walk Mode acceleration, in world units per second squared. Zero adds no downward acceleration. Does not change world-object gravity. Used when custom movement physics is enabled.'
+            },
+            movementAcceleration: {
+                type: 'number', label: 'Movement acceleration', group: 'Movement physics', step: 0.1,
+                ...SPACE_USER_MOVEMENT_LIMITS.movementAcceleration,
+                description: 'Velocity response rate per second for movement and stopping. Higher values respond faster; 10 is the normal response. Used when custom movement physics is enabled.'
+            },
             blockFilePlacement: {
                 type: 'boolean', label: 'Block placing files',
                 description: 'Prevent users from placing files and folders in the world, including file drops, Inventory, and copies. Stored files and existing world content are preserved.'

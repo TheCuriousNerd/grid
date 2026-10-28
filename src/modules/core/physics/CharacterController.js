@@ -139,10 +139,13 @@ export class CapsuleCharacterController {
         if (distance <= EPSILON) return [];
         const capsule = this._capsuleAt(position);
         const bottom = position.y - this.halfHeight - this.radius;
+        // The query must skip escaping starting contacts per surface, so a
+        // compound mesh still protects later ceiling and wall contacts.
         return this.queryService.capsuleCast(this._queryOptions({
             ...capsule,
             direction: delta,
             distance,
+            initialOverlap: 'escape',
             maxResults: maximumResults,
             predicate: (metadata, proxyId) => {
                 if (metadata?.oneWayWalkable !== true) return true;
