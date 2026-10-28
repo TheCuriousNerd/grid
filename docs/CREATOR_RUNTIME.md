@@ -48,12 +48,14 @@ contain only:
 | Grant | ABI surface |
 | --- | --- |
 | `commands.transform` | Authored position, rotation, or positive scale on this object |
+| `commands.presentation` | Transient viewer-local transform presentation on this object |
 | `commands.component` | Schema-declared property on a component attached to this host |
 | `commands.action` | A registered transient component action on this host |
 | `commands.emit` | A named message to this host |
 | `queries.object` | Permission-filtered active-object transform/name/label snapshot and exact label lookup |
 | `queries.components` | IDs, types, versions, and enabled state on this host |
 | `queries.player` | Clone of the local player pose |
+| `queries.time` | Viewer-local device date, time, timezone, and UTC offset snapshot |
 | `queries.physics` | Tier 10 public casts and overlap queries |
 | `timers` | Host-owned named one-shot or repeating timers |
 | `random` | Seeded deterministic random sequence |
@@ -102,6 +104,8 @@ grid.properties
 grid.on(event, callback)
 
 grid.commands.transform(patch)
+grid.commands.presentTransform(patch)
+grid.commands.releaseTransform()
 grid.commands.setComponentProperty(componentId, property, value)
 grid.commands.invoke(componentId, action, args)
 grid.commands.emit(name, payload, target = null)
@@ -110,6 +114,7 @@ grid.queries.object(id = self)
 grid.queries.objectByLabel(label)
 grid.queries.components()
 grid.queries.player()
+grid.queries.localTime()
 grid.queries.raycast(options)
 grid.queries.segmentCast(options)
 grid.queries.sphereCast(options)
@@ -141,6 +146,44 @@ clone of the Behavior settings. Object queries intentionally omit arbitrary
 entity metadata and component queries omit properties and asset grants, so a
 script cannot discover another user's private component data.
 
+### Viewer-local civil time
+
+`await grid.queries.localTime()` requires `queries.time` and samples the viewing
+device’s system clock. It returns a clone with `epochMilliseconds`, `year`,
+`month` (1–12), `day`, `weekday` (0–6, Sunday first), `hours` (0–23), `minutes`,
+`seconds`, `milliseconds`, `timezoneOffsetMinutes` (UTC minus local time), and
+`timeZone` (the system IANA name, or `null` when unavailable). Each call samples
+again, so operating-system clock, timezone, and daylight-saving changes appear
+on the next query. The snapshot is not a shared simulation or network clock.
+
+The query uses the existing per-event query and message quotas. It grants no
+ambient `Date`, `performance`, timers, locale APIs, or persistence. Use a bounded
+`update` handler or granted timer for repeated reads, and request only the
+separate command grants the script needs to display the result.
+
+```js
+grid.on('update', async () => {
+  const local = await grid.queries.localTime();
+  const hourAngle = (local.hours % 12 + local.minutes / 60
+    + local.seconds / 3600) * Math.PI / 6;
+  grid.commands.presentTransform({ rotation: { x: 0, y: 0, z: -hourAngle } });
+});
+```
+
+### Viewer-local transform presentation
+
+`grid.commands.presentTransform(patch)` requires `commands.presentation`. Its
+absolute position, rotation (radians), and positive scale patch controls only
+this behavior’s viewer-local display pose. It does not save an authored
+transform or send it to peers. `grid.commands.releaseTransform()` releases that
+pose explicitly; disable, replacement, restart, and teardown release it too.
+Only supplied axes are controlled. Concurrent Behavior presentations use the
+shared animation binding system; releasing one reveals any remaining
+contributions, and releasing the last restores the authored pose.
+Both operations use the normal per-event command and message quotas. They need
+no authored-transform grant. The local-time example above requires only
+`queries.time` and `commands.presentation`.
+
 ## Writes, queries, and cancellation
 
 A completed event returns one proposed command batch. Authored component,
@@ -149,6 +192,10 @@ component transaction. The transaction re-resolves the active host and checks
 permission before staging, before the live swap, and immediately before the
 durable destination commit. A failure rolls back the complete batch. Script
 storage is ordinary authored component state and is never an ambient database.
+Presentation commands run as one reversible batch after runtime reconciliation
+and before that durable commit, so animation conflicts cannot persist partial
+property or storage changes. Rollback restores this Behavior's previous
+contributions and blend order while preserving other writers.
 
 Tier 10 queries use the public query facade, which forces active-layer filtering
 and evaluates `entity:view` permission for every proxy. Direct object reads
