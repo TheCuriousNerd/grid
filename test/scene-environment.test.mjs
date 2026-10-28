@@ -1198,6 +1198,25 @@ test('fallback Walk Mode falls at grid edges and lands on authored platforms bel
     }
 });
 
+test('fallback Walk updates preserve restored falling poses just below the finite floor', () => {
+    for (const cameraMode of ['first', 'third']) {
+        for (const circular of [false, true]) {
+            const { scene } = createWalkHarness({ walkMode: true });
+            scene.cameraMode = cameraMode;
+            scene._gridFloorBounds = { size: 10, tileCount: 24, circular };
+            const restoredY = -0.2 + (cameraMode === 'first' ? WALK_CAMERA_HEIGHT : 0);
+            scene.camera.position.set(0, restoredY, 0);
+            scene.walkGrounded = false;
+            scene.walkVerticalVelocity = -1;
+            scene._updateWalkVertical(0.05);
+            assert.ok(scene.camera.position.y < restoredY,
+                `${cameraMode}/${circular}: a falling pose below the floor must keep falling`);
+            assert.equal(scene.walkGrounded, false);
+            assert.ok(scene.walkVerticalVelocity < -1);
+        }
+    }
+});
+
 
 function useWalkVrmOrigin(scene, eyeHeight = 1.7) {
     scene.avatarCameraKey = 'vrm:' + 'a'.repeat(64);
