@@ -661,6 +661,14 @@ export class ComponentTransactionCoordinator {
             ));
             this._assertActive(options, generation);
 
+            const beforeCommit = options.beforeCommit?.();
+            if (beforeCommit && typeof beforeCommit.then === 'function') {
+                throw new ComponentTransactionError('Commit preparation must be synchronous', {
+                    code: 'COMPONENT_TRANSACTION_ASYNC_COMMIT_PREPARATION'
+                });
+            }
+            this._assertActive(options, generation);
+
             // Keep the final authority/revision check adjacent to the durable
             // destination write. No await is allowed between this check and
             // entering commit.
