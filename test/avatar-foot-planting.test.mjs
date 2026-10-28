@@ -228,6 +228,42 @@ test('scaled avatar leases retain grounded contacts, reachable swings and their 
     } finally { assets.destroy(); }
 });
 
+test('a full-body emote owns moving legs, suspends planting and releases them on stop', async () => {
+    const assets = new AssetManager({ modules: { get: () => null } });
+    const blob = makeMinimalVRMBlob({ hierarchy: true, fullBodyBounds: true });
+    const hash = Buffer.from(await crypto.subtle.digest('SHA-256', await blob.arrayBuffer())).toString('hex');
+    const settings = avatarTrackingPreset('upperBody');
+    const rotation = new THREE.Quaternion().setFromEuler(new THREE.Euler(-1.1, 0.1, 0));
+    let frame = { id: 'roll', weight: 1, body: 'full', bones: [['leftUpperLeg', rotation.toArray()]], expressions: [], hips: [0, -0.4, 0] };
+    const grid = { modules: { get: id => ({
+        'core.assets': { api: { acquireModelAsset: (...args) => assets.acquireModelAsset(...args) } },
+        'core.presence': { api: { getTrackingSettings: () => settings, getEmoteFrame: () => frame } },
+        'core.scene': { walkMode: true, walkGrounded: true, viewMode: 'spatial' },
+        'core.physics': { query: {}, api: {
+            getProxy: () => ({ enabled: true, position: { x: 0, y: 0, z: 0 }, rotation: { x: 0, y: 0, z: 0, w: 1 } }),
+            raycast({ origin }, out) { out.length = 0; out.push({ proxyId: 'ground', point: { x: origin.x, y: 0, z: origin.z }, normal: { x: 0, y: 1, z: 0 } }); return out; }
+        } }
+    })[id] } };
+    const lease = await acquireAvatarModel(grid, { kind: 'vrm', hash, size: blob.size, height: 1.7 }, blob, { own: true });
+    try {
+        const bones = new Map(getModelAssetHumanoidBones(lease.model).map(({ name, node }) => [name, node]));
+        for (const motion of ['walk', 'run', 'jump', 'crouch', 'crouchWalk']) {
+            for (let i = 0; i < 90; i++) {
+                lease.group.position.z -= 0.05;
+                const root = lease.group.position.clone();
+                lease.update(1 / 60, motion, { x: 0, y: 0, z: -3 });
+                assert.deepEqual(lease.group.position, root, 'emote does not move the player root');
+            }
+            assert.ok(bones.get('leftUpperLeg').quaternion.angleTo(rotation) < 0.001, motion + ' yields to the emote');
+            assert.equal(lease.getFootPlantingState().active, false, 'IK cannot straighten the roll pose');
+        }
+        frame = null;
+        for (let i = 0; i < 180; i++) lease.update(1 / 60, 'idle', { x: 0, y: 0, z: 0 });
+        assert.ok(lease.getFootPlantingState().feet.every(foot => foot.planted));
+        assert.ok(bones.get('leftUpperLeg').quaternion.angleTo(rotation) > 0.5, 'normal stance returns after the emote');
+    } finally { lease.release(); assets.destroy(); }
+});
+
 for (const legacy of [false, true]) test(`VRM${legacy ? 0 : 1} local lease plants over upper-body tracking and yields to tracked legs`, async () => {
     const assets = new AssetManager({ modules: { get: () => null } });
     const blob = makeMinimalVRMBlob({ hierarchy: true, legacy, fullBodyBounds: true });

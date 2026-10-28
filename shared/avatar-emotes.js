@@ -46,6 +46,8 @@ export function normalizeEmoteParameters(id, value = {}) {
         body: parts.hips || parts.legs ? 'full' : 'upper', parts,
         speed: Number.isFinite(value.speed) ? Math.min(2, Math.max(0.25, value.speed)) : 1,
         loop: value.loop === true,
+        holdLastFrame: value.holdLastFrame === true,
+        overrideLocomotion: value.overrideLocomotion === true,
         ...(id === 'bow' ? { bowDepth: Number.isFinite(value.bowDepth) ? Math.min(90, Math.max(0, value.bowDepth)) : 25 } : {})
     };
 }
