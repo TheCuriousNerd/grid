@@ -5,6 +5,8 @@ import { MainMenu } from './MainMenu.js';
 import { SpaceMap } from './SpaceMap.js';
 import { ContextMenu } from './ContextMenu.js';
 import { ChatPanel } from './ChatPanel.js';
+import { AvatarEmotesWindow } from './AvatarEmotesWindow.js';
+import { removeAvatarFromCyberdeck } from './AvatarPickerState.js';
 import { WorldInteractions } from './WorldInteractions.js';
 import { getSpaceTeleportRestriction } from '../spaces/SpaceTeleportPolicy.js';
 import { WindowManager } from './WindowManager.js';
@@ -206,6 +208,8 @@ const CoreUI = {
 
         this.discBuilder = new DiscBuilderWindow(grid, this.windowManager);
         this.discBuilder.init();
+        this.avatarEmotes = new AvatarEmotesWindow(grid, this.windowManager);
+        this.avatarEmotes.init(ctx);
 
         this.friendsWindow = new FriendsWindow(grid);
         this.friendsWindow.init(this.windowManager);
@@ -408,7 +412,7 @@ const CoreUI = {
         // Reverse creation order; each destroy is isolated so one broken
         // component can't leave the rest of the UI half-alive.
         const components = [
-            this.partyHUD, this.friendsWindow, this.discBuilder, this.cyberdeck, this.helpMenu,
+            this.partyHUD, this.friendsWindow, this.avatarEmotes, this.discBuilder, this.cyberdeck, this.helpMenu,
             this.welcomeTour,
             this.moduleActionsRegistry,
             this.settingsRegistry, this.helpRegistry, this.objectsMenu,
@@ -429,6 +433,7 @@ const CoreUI = {
         }
         this.partyHUD = this.friendsWindow = this.cyberdeck = this.helpMenu = this.welcomeTour = null;
         this.discBuilder = null;
+        this.avatarEmotes = null;
         this.helpRegistry = this.objectsMenu = null;
         this.settingsRegistry = this.moduleActionsRegistry = null;
         this.worldInteractions = this.chatPanel = this.contextMenu = null;
@@ -454,6 +459,7 @@ const CoreUI = {
     },
 
     api: {
+        openAvatarEmotes() { return this.avatarEmotes?.open(); },
         confirm(options) {
             return this.confirmationDialog?.open(options) ?? Promise.resolve(false);
         },
@@ -491,6 +497,10 @@ const CoreUI = {
 
         async importVrmAvatar(source) {
             return this.cyberdeck?.importVrmAvatar?.(source) ?? null;
+        },
+
+        removeAvatarFromCyberdeck(hash) {
+            return removeAvatarFromCyberdeck(this.grid, hash);
         },
 
         // Open the Identity Disk Builder, optionally on a section

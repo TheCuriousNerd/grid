@@ -68,7 +68,7 @@ export class TransformGestureManager {
     }
 
     _canTransform(entity) {
-        return !!entity && this.world?._canLocally?.(
+        return !!entity && this.world?._canSelectObjects?.() !== false && this.world?._canLocally?.(
             'entity:modify',
             entity.data?.owner,
             entity.data?.mutationAccess

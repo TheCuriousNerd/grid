@@ -1,6 +1,7 @@
 import { normalizeAvatarModel } from '../../../../shared/avatar-model.js';
 import { readAvatarLimits } from '../../../../shared/avatar-limits.js';
 import { acquireAvatarModel } from '../presence/AvatarModel.js';
+import { setAvatarListed } from './AvatarPickerState.js';
 
 // The picker, drop target, and file menus all validate before storing or selecting.
 export async function prepareVrmAvatar(grid, meta, blob, {
@@ -16,21 +17,33 @@ export async function prepareVrmAvatar(grid, meta, blob, {
     const lease = await acquireAvatarModel(grid, next, blob, { own: true });
     try {
         if (!isCurrent()) return null;
+        let path;
         if (store) {
-            const file = blob.name === meta.name ? blob : new File([blob], meta.name, {
-                type: blob.type || meta.mimeType || 'model/vrm', lastModified: meta.lastModified || Date.now()
-            });
-            meta = await grid.modules.get('core.inventory')?.api?.addFile?.(file);
-            if (!meta?.hash) throw new Error('Could not save avatar to inventory');
+            const existing = findInventoryAvatar(grid.modules.get('core.inventory')?.api?.getItems?.(), hash);
+            if (existing) ({ meta, path } = existing);
+            else {
+                const file = blob.name === meta.name ? blob : new File([blob], meta.name, {
+                    type: blob.type || meta.mimeType || 'model/vrm', lastModified: meta.lastModified || Date.now()
+                });
+                meta = await grid.modules.get('core.inventory')?.api?.addFile?.(file);
+                path = [];
+                if (!meta?.hash) throw new Error('Could not save avatar to inventory');
+            }
         }
-        return isCurrent() ? { model: normalizeAvatarModel({ ...next, hash: meta.hash || hash, name: meta.name }), meta } : null;
+        if (!isCurrent()) return null;
+        setAvatarListed(grid, meta.hash || hash, true);
+        return { model: normalizeAvatarModel({ ...next, hash: meta.hash || hash, name: meta.name }), meta, ...(path ? { path } : {}) };
     } finally { lease.release(); }
 }
 
-function inventoryHasAvatar(items, hash) {
-    return (items || []).some(item => item.isDirectory
-        ? inventoryHasAvatar(item.children, hash)
-        : item.hash === hash && /\.vrm$/i.test(item.name || ''));
+function findInventoryAvatar(items, hash, path = []) {
+    for (const item of items || []) {
+        if (item.isDirectory) {
+            const nested = findInventoryAvatar(item.children, hash, [...path, item.cid]);
+            if (nested) return nested;
+        } else if (item.hash === hash && /\.vrm$/i.test(item.name || '')) return { meta: item, path };
+    }
+    return null;
 }
 
 export async function importVrmAvatarFile(grid, source, { isCurrent = () => true } = {}) {
@@ -56,9 +69,9 @@ export async function importVrmAvatarFile(grid, source, { isCurrent = () => true
         blob = await grid.modules.get('core.files')?.api?.ensureBlob?.(source.kind === 'world' ? source.entityId : null, meta);
     }
     if (!isCurrent()) return null;
-    // An inventory VRM is already listed. World/local imports reuse matching
-    // records instead of adding another copy every time the menu is clicked.
+    // Re-importing restores a removed picker entry. World/local imports reuse
+    // matching inventory records instead of adding another file copy.
     const store = source.kind !== 'inventory'
-        && !inventoryHasAvatar(grid.modules.get('core.inventory')?.api?.getItems?.(), meta.hash);
+        && !findInventoryAvatar(grid.modules.get('core.inventory')?.api?.getItems?.(), meta.hash);
     return prepareVrmAvatar(grid, meta, blob, { store, isCurrent });
 }

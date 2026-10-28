@@ -3,10 +3,14 @@ import { prepareVrmAvatar } from './AvatarImport.js';
 import { getAvatarModelHeight, MAX_AVATAR_SCALE, MIN_AVATAR_SCALE, normalizeAvatarModel } from '../../../../shared/avatar-model.js';
 import { appendIconLabel, setGridIcon } from './icons/GridIcon.js';
 import { acquireAvatarModel } from '../presence/AvatarModel.js';
+import { renderAvatarPhysicsSettings } from './AvatarPhysicsSettings.js';
+import { hiddenAvatarHashes } from './AvatarPickerState.js';
 
 export function renderAvatarModelSettings(pane, grid, profile, commit, { controlsPane = null } = {}) {
     let selection = normalizeAvatarModel(profile?.avatarModel);
+    const defaults = normalizeAvatarModel();
     let operation = 0;
+    let physicsPanel = null;
     const section = document.createElement('section');
     section.className = 'cyb-section';
     section.style.cssText = 'display:flex;flex-direction:column;gap:10px;margin-bottom:18px';
@@ -22,15 +26,16 @@ export function renderAvatarModelSettings(pane, grid, profile, commit, { control
     menu.style.cssText = 'max-height:240px;overflow:auto;border:1px solid #454552;border-radius:8px;padding:4px;background:#181820';
     picker.append(trigger, menu);
     const records = [];
+    const hidden = hiddenAvatarHashes(grid);
     const visit = (items, path = []) => {
         for (const meta of items || []) {
             if (meta.isDirectory) visit(meta.children, [...path, meta.cid]);
-            else if (/\.vrm$/i.test(meta.name || '')) records.push({ meta, path });
+            else if (/\.vrm$/i.test(meta.name || '') && !hidden.has(meta.hash)) records.push({ meta, path });
         }
     };
     visit(grid.modules.get('core.inventory')?.api?.getItems?.());
     const closeMenu = () => { menu.hidden = true; trigger.setAttribute('aria-expanded', 'false'); };
-    const save = next => { selection = normalizeAvatarModel(next); commit({ avatarModel: selection }); syncOrigin(); rebuildPicker(); };
+    const save = next => { selection = normalizeAvatarModel(next); commit({ avatarModel: selection }); syncOrigin(); rebuildPicker(); physicsPanel?.refresh(); };
     const rebuildPicker = () => {
         rebuildFallback();
         syncModelControls();
@@ -55,19 +60,22 @@ export function renderAvatarModelSettings(pane, grid, profile, commit, { control
             if (!entry.disc) {
                 const remove = document.createElement('button'); remove.type = 'button'; remove.className = 'cyb-btn cyb-avatar-delete';
                 remove.style.cssText = 'flex:none;width:32px;height:32px;padding:6px;color:#f87171';
-                remove.setAttribute('role', 'menuitem'); remove.setAttribute('aria-label', `Delete ${entry.meta.name}`); remove.title = `Delete ${entry.meta.name}`;
+                const label = `Remove ${entry.meta.name} from Cyberdeck`;
+                remove.setAttribute('role', 'menuitem'); remove.setAttribute('aria-label', label); remove.title = label;
                 setGridIcon(remove, 'close', { size: 16 });
                 remove.addEventListener('click', async () => {
-                    ++operation; remove.disabled = true;
+                    const token = ++operation; remove.disabled = true;
                     try {
-                        const deleted = await grid.modules.get('core.inventory')?.api?.deleteAvatar?.({ cid: entry.meta.cid, path: entry.path, hash: entry.meta.hash });
-                        if (!section.isConnected) return;
-                        if (!deleted) { remove.disabled = false; return; }
-                        const index = records.indexOf(entry); if (index >= 0) records.splice(index, 1);
+                        const removeAvatar = grid.modules.get('core.ui')?.api?.removeAvatarFromCyberdeck;
+                        if (!removeAvatar) throw new Error('Cyberdeck avatar settings are unavailable.');
+                        const removed = await removeAvatar(entry.meta.hash);
+                        if (token !== operation || !section.isConnected) return;
+                        if (!removed) { remove.disabled = false; return; }
+                        for (let i = records.length - 1; i >= 0; i--) if (records[i].meta.hash === entry.meta.hash) records.splice(i, 1);
                         if (selection.hash === entry.meta.hash) selection = normalizeAvatarModel({ ...selection, kind: 'disc' });
                         if (selection.fallback?.hash === entry.meta.hash) selection = normalizeAvatarModel({ ...selection, fallback: null });
                         syncOrigin(); rebuildPicker(); trigger.focus();
-                        status.textContent = `Deleted ${entry.meta.name}`;
+                        status.textContent = `Removed ${entry.meta.name} from Cyberdeck. Files in Inventory and worlds are kept.`;
                     } catch (error) { if (section.isConnected) { status.textContent = error.message; remove.disabled = false; } }
                 });
                 row.append(remove);
@@ -95,7 +103,7 @@ export function renderAvatarModelSettings(pane, grid, profile, commit, { control
         if (event.relatedTarget && picker.contains(event.relatedTarget)) return;
         queueMicrotask(() => { if (!picker.contains(document.activeElement)) closeMenu(); });
     });
-    const use = async (meta, blob, importing = false) => {
+    const use = async (meta, blob, importing = false, path = []) => {
         const token = ++operation;
         status.textContent = 'Validating avatar…';
         try {
@@ -104,9 +112,9 @@ export function renderAvatarModelSettings(pane, grid, profile, commit, { control
             });
             if (!prepared) return;
             meta = prepared.meta;
+            if (!records.some(record => record.meta.hash === meta.hash)) records.push({ meta, path: prepared.path || path });
             save(prepared.model);
             status.textContent = `Selected ${selection.name}`;
-            if (importing) { records.push({ meta, path: [] }); rebuildPicker(); }
 
         } catch (error) {
             if (token === operation && section.isConnected) status.textContent = error.message;
@@ -120,7 +128,7 @@ export function renderAvatarModelSettings(pane, grid, profile, commit, { control
             const [file] = await grid.modules.get('core.inventory')?.api?.readFiles?.([{ cid: record.meta.cid, path: record.path }]) || [];
             if (token !== operation || !section.isConnected) return;
             if (!file) throw new Error('Inventory avatar bytes unavailable');
-            await use(file.meta, file.blob);
+            await use(file.meta, file.blob, false, record.path);
         } catch (error) { if (token === operation && section.isConnected) status.textContent = error.message; }
     };
     const input = document.createElement('input'); input.type = 'file'; input.accept = '.vrm';
@@ -137,19 +145,29 @@ export function renderAvatarModelSettings(pane, grid, profile, commit, { control
     const heightLabel = document.createElement('label'); heightLabel.textContent = 'Base avatar height (m) ';
     const height = document.createElement('input'); height.className = 'cyb-input'; height.style.width = '80px'; height.type = 'number'; height.min = '0.8'; height.max = '2.4'; height.step = '0.1'; height.value = String(selection.height);
     height.setAttribute('aria-label', 'Base avatar height');
-    height.addEventListener('change', () => { ++operation; save({ ...selection, height: Number(height.value) }); height.value = String(selection.height); });
+    height.addEventListener('change', () => {
+        if (!height.value.trim() || !Number.isFinite(Number(height.value))) { syncModelControls(); return; }
+        ++operation; save({ ...selection, height: Number(height.value) });
+    });
     heightLabel.append(height);
+    const heightRow = document.createElement('div'); heightRow.style.cssText = 'display:flex;align-items:center;gap:8px;flex-wrap:wrap';
+    const resetHeight = document.createElement('button'); resetHeight.type = 'button'; resetHeight.className = 'cyb-btn';
+    resetHeight.textContent = `Reset to ${defaults.height} m`; resetHeight.setAttribute('aria-label', 'Reset base avatar height');
+    resetHeight.addEventListener('click', () => { ++operation; save({ ...selection, height: defaults.height }); });
+    heightRow.append(heightLabel, resetHeight);
     const scaleRow = document.createElement('div'); scaleRow.style.cssText = 'display:flex;align-items:center;gap:8px;flex-wrap:wrap';
     const scaleLabel = document.createElement('label'); scaleLabel.textContent = 'Avatar scale (×) ';
     const scale = document.createElement('input'); scale.className = 'cyb-input'; scale.style.width = '80px'; scale.type = 'number';
     scale.min = String(MIN_AVATAR_SCALE); scale.max = String(MAX_AVATAR_SCALE); scale.step = '0.05'; scale.setAttribute('aria-label', 'Avatar scale');
     const resetScale = document.createElement('button'); resetScale.type = 'button'; resetScale.className = 'cyb-btn'; resetScale.textContent = 'Reset to 1.0×';
+    resetScale.setAttribute('aria-label', 'Reset avatar scale to 1.0×'); resetScale.style.flexShrink = '0';
     const scaleHint = document.createElement('p'); scaleHint.className = 'cyb-hint'; scaleHint.style.margin = '0';
     const syncModelControls = () => {
         height.value = String(selection.height);
         scale.value = String(selection.scale);
         scale.disabled = selection.kind !== 'vrm';
         resetScale.disabled = scale.disabled || selection.scale === 1;
+        resetHeight.disabled = selection.height === defaults.height;
         scaleHint.textContent = `Size: ${getAvatarModelHeight(selection).toFixed(2)} m (${MIN_AVATAR_SCALE}–${MAX_AVATAR_SCALE}×). Camera orbit and first-person height follow your scale. Saved with your profile.`;
     };
     scale.addEventListener('change', () => {
@@ -176,12 +194,12 @@ export function renderAvatarModelSettings(pane, grid, profile, commit, { control
     const importDropped = async (read, importing = true) => {
         const token = ++operation;
         try {
-            const { meta, blob } = await read();
+            const { meta, blob, path = [] } = await read();
             if (token !== operation || !section.isConnected) return;
             if (!/\.vrm$/i.test(meta?.name || '')) throw new Error('Drop one VRM avatar file');
             if (!blob) throw new Error('Avatar bytes unavailable');
             // World/native drops are copied into inventory. Existing inventory files are reused.
-            await use(meta, blob, importing);
+            await use(meta, blob, importing, path);
         } catch (error) { if (token === operation && section.isConnected) status.textContent = error.message; }
     };
     dropZone.addEventListener('grid:entity-drop', event => {
@@ -217,7 +235,7 @@ export function renderAvatarModelSettings(pane, grid, profile, commit, { control
                 void importDropped(async () => {
                     const [file] = await grid.modules.get('core.inventory')?.api?.readFiles?.(records) || [];
                     if (!file) throw new Error('Inventory avatar bytes unavailable');
-                    return file;
+                    return { ...file, path: records[0].path || [] };
                 }, false);
             } else if (types.includes(localMime)) {
                 const meta = structuredClone(JSON.parse(transfer.getData(localMime)).file);
@@ -231,7 +249,9 @@ export function renderAvatarModelSettings(pane, grid, profile, commit, { control
         } catch (error) { status.textContent = error.message; }
     });
     importRow.append(dropZone, importButton);
-    section.append(title, picker, importRow, input, status);
+    const removalHint = document.createElement('p'); removalHint.className = 'cyb-hint'; removalHint.style.margin = '0';
+    removalHint.textContent = 'Removing an avatar here keeps its files in Inventory and worlds. Import the VRM again to add it back.';
+    section.append(title, picker, importRow, input, removalHint, status);
     const modelDisclosure = createSettingsDisclosure(grid, 'model', 'Avatar size & fallback', { open: true });
     const controls = modelDisclosure.body;
     const fallbackLabel = document.createElement('label'); fallbackLabel.textContent = 'Fallback VRM avatar';
@@ -275,7 +295,7 @@ export function renderAvatarModelSettings(pane, grid, profile, commit, { control
         } finally { lease?.release(); }
     });
     fallbackLabel.append(fallback);
-    controls.append(fallbackLabel, fallbackHint, heightLabel, scaleRow, scaleHint, animationLabel);
+    controls.append(fallbackLabel, fallbackHint, heightRow, scaleRow, scaleHint, animationLabel);
     const originDisclosure = createSettingsDisclosure(grid, 'origin', 'Camera orbit origin');
     const originSection = originDisclosure.body;
     const originHint = document.createElement('p'); originHint.className = 'cyb-hint'; originHint.style.margin = '0';
@@ -284,7 +304,8 @@ export function renderAvatarModelSettings(pane, grid, profile, commit, { control
     const origin = document.createElement('input'); origin.type = 'number'; origin.className = 'cyb-input'; origin.style.width = '100px';
     origin.min = '0'; origin.max = '50'; origin.step = '0.05'; origin.setAttribute('aria-label', 'VRM orbit origin height');
     const capture = document.createElement('button'); capture.type = 'button'; capture.className = 'cyb-btn'; capture.textContent = 'Use current camera height';
-    const clearOrigin = document.createElement('button'); clearOrigin.type = 'button'; clearOrigin.className = 'cyb-btn'; clearOrigin.textContent = 'Clear saved origin';
+    const clearOrigin = document.createElement('button'); clearOrigin.type = 'button'; clearOrigin.className = 'cyb-btn'; clearOrigin.textContent = 'Reset orbit origin';
+    clearOrigin.title = 'Remove this avatar’s saved origin while preserving the current camera height as a Y offset.';
     const originStatus = document.createElement('p'); originStatus.className = 'cyb-hint'; originStatus.style.margin = '0'; originStatus.setAttribute('role', 'status');
     const originApi = () => grid.modules.get('core.scene')?.api;
     const syncOrigin = () => {
@@ -322,5 +343,9 @@ export function renderAvatarModelSettings(pane, grid, profile, commit, { control
     syncOrigin();
     rebuildPicker();
     (controlsPane || section).append(modelDisclosure.section, originDisclosure.section);
+    const emotes = document.createElement('button'); emotes.type = 'button'; emotes.className = 'cyb-btn'; emotes.textContent = 'Open Avatar Emotes';
+    emotes.addEventListener('click', () => grid.modules.get('core.ui')?.api?.openAvatarEmotes?.());
+    (controlsPane || section).append(emotes);
+    physicsPanel = renderAvatarPhysicsSettings(controlsPane || section, grid);
     pane.append(section);
 }

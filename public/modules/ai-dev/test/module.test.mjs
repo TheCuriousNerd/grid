@@ -665,6 +665,7 @@ test('AI Dev registers an owned command and rejects foreign private-window adopt
     const listeners = [];
     const grid = {
         moduleId: 'ext.ai-dev',
+        storage: { get: (key, fallback) => key === 'spawnAvatar' ? true : fallback },
         modules: {
             get: (id) => modules.get(id),
             on: (event, handler) => listeners.push({ event, handler }),
@@ -684,7 +685,7 @@ test('AI Dev registers an owned command and rejects foreign private-window adopt
     await instance.onLoad(grid, ctx);
 
     assert.equal(instance.avatar, null, 'a fresh profile selects the capsule appearance');
-    assert.equal(instance.spawnAvatar, false, 'a fresh profile does not spawn an avatar');
+    assert.equal(instance.spawnAvatar, false, 'the old global preference cannot summon in a new space');
     assert.equal(instance.showLauncher, false, 'the circular launcher is opt-in');
     assert.equal(registeredCommand.name, 'ai_dev');
     assert.equal(registeredCommand.metadata.owner, 'ext.ai-dev');
@@ -1843,17 +1844,17 @@ test('AI Dev upgrades an existing embodiment once and persists its component pai
     assert.equal(commits.length, 1);
 });
 
-test('AI Dev disable and enable remove and restore its embodiment', async () => {
+test('AI Dev disable removes its embodiment and enable only adopts the current space', async () => {
     const calls = [];
     const instance = Object.assign({}, aiDev, {
         _removeEmbodiment: async () => calls.push('remove'),
-        _ensureEmbodiment: async () => calls.push('ensure')
+        onSpaceEnter: async () => calls.push('adopt')
     });
 
     await instance.onDisable();
     await instance.onEnable();
 
-    assert.deepEqual(calls, ['remove', 'ensure']);
+    assert.deepEqual(calls, ['remove', 'adopt']);
 });
 
 test('delegation setup cannot overwrite a reloaded module and disabling revokes access', async () => {

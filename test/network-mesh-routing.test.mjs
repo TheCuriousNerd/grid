@@ -76,6 +76,8 @@ class MeshClient {
             const signedData = {
                 type: 'identify',
                 challenge: challengeMessage.payload.challenge,
+                serverPublicKey: challengeMessage.payload.serverPublicKey,
+                at: Date.now(),
                 payload
             };
             identify.proof = {
@@ -288,6 +290,21 @@ test('LAN mesh routes pings and stale-id layer messages by stable public key', a
     await visitor.waitFor((message) =>
         message.type === 'peer-joined' && message.payload?.id === impostor.id
     );
+
+    visitor.send({ type: 'disconnect-peer', targetId: owner.id });
+    await visitor.waitFor(message => message.type === 'peer-left' && message.payload?.id === owner.id);
+    visitor.send({ type: 'reconnect-peer', requestId: 'restore-owner', targetPublicKey: owner.publicKey });
+    const restored = await visitor.waitFor(message => message.type === 'peer-reconnect-result' && message.payload?.requestId === 'restore-owner');
+    assert.equal(restored.payload.peer.id, owner.id, 'reconnect finds the remote peer without any discovery toggle');
+    assert.equal(restored.payload.peer.publicKeyVerified, true, 'an impostor claiming the same key cannot be restored');
+    owner.send({ type: 'visibility', payload: { discoverable: false } });
+    await owner.waitFor(message => message.type === 'peer-left' && message.payload?.id === impostor.id);
+    await new Promise(resolve => setTimeout(resolve, 60));
+    visitor.send({ type: 'reconnect-peer', requestId: 'hidden-owner', targetPublicKey: owner.publicKey });
+    const hidden = await visitor.waitFor(message => message.type === 'peer-reconnect-result' && message.payload?.requestId === 'hidden-owner');
+    assert.equal(hidden.payload.peer, null, 'reconnect cannot reveal a hidden peer or use an unverified key claimant');
+    owner.send({ type: 'visibility', payload: { discoverable: true } });
+    await new Promise(resolve => setTimeout(resolve, 60));
 
     visitor.send({
         type: 'ping',

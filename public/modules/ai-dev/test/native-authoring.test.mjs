@@ -1076,11 +1076,13 @@ test('verification and dry runs remain available after edit exhaustion and share
     t.after(() => { for (const pending of host.pendingSpaceTools.values()) clearTimeout(pending.timer); });
     for (const [id, tool, args] of [[1, 'grid_inspect_components', { entityId: 'a' }], [2, 'grid_edit_components', { dryRun: true, edits: [] }], [3, 'grid_spawn_primitive', { primitive: 'cube' }],
         [4, 'grid_assets', { action: 'list' }], [5, 'grid_assets', { action: 'get', assetId: 'inventory:hash' }],
-        [6, 'grid_assets', { action: 'import', path: 'asset.txt' }], [7, 'grid_component_action', { action: 'pulse' }]]) {
+        [6, 'grid_assets', { action: 'import', path: 'asset.txt' }], [7, 'grid_component_action', { action: 'pulse' }],
+        [8, 'grid_avatar_animations', { action: 'list' }], [9, 'grid_avatar_animations', { action: 'play', animationId: 'custom-test' }],
+        [10, 'grid_avatar_animations', { action: 'stop' }]]) {
         host._queueSpaceToolRequest({ id, params: { threadId: 'thread', turnId: 'turn', tool, arguments: args } });
     }
-    assert.equal(sent.length, 4); assert.equal(host._spaceToolBudget(thread, session, 'turn').remainingReads, 996);
-    assert.equal(responses.length, 3);
+    assert.equal(sent.length, 5); assert.equal(host._spaceToolBudget(thread, session, 'turn').remainingReads, 995);
+    assert.equal(responses.length, 5);
     assert.equal(responses[0].success, false); assert.match(responses[0].contentItems[0].text, /Inspection and dry-run/);
     assert.ok(GRID_SPACE_DYNAMIC_TOOLS.some(tool => tool.name === 'grid_edit_components'));
 });

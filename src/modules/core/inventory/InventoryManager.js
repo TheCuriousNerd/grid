@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import { getSpaceUserRestriction, allowSpaceUserAction } from '../spaces/SpaceUserPolicy.js';
 import {
     getDefaultModelUpAxis,
     getPortableModelUpAxis,
@@ -518,6 +519,7 @@ export class InventoryManager {
     }
 
     _canLocally(action, targetOwnerId, targetAccess) {
+        if (getSpaceUserRestriction(this.grid, action)) return false;
         // While visiting, the layer owner enforces permissions authoritatively.
         if (this._isVisiting()) return true;
         const permissions = this.grid.modules.get('core.permissions');
@@ -782,7 +784,8 @@ export class InventoryManager {
                             {
                                 allowUnavailableType: true,
                                 preserveSerializedData: true,
-                                requiredId: snapshot.id
+                                requiredId: snapshot.id,
+                                userInitiated: true
                             }
                         );
                         if (!entity) {
@@ -918,6 +921,9 @@ export class InventoryManager {
     }
 
     async _spawnManifest(meta, position) {
+        const entityType = meta?.itemType === 'module' ? 'core:module'
+            : meta?.isDirectory ? 'core:directory' : 'core:file';
+        if (!allowSpaceUserAction(this.grid, 'entity:spawn', { entityType })) return null;
         const entities = this.grid.modules.get('core.entities');
         const spaces = this.grid.modules.get('core.spaces');
         if (!entities?.api?.spawn) return null;

@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import { allowSpaceUserAction } from '../spaces/SpaceUserPolicy.js';
 import { Entity, getEntityPersistenceTransform } from './Entity.js';
 import { StrokeEntity } from './default/StrokeEntity.js';
 import { CubeEntity } from './default/CubeEntity.js';
@@ -786,6 +787,10 @@ export default {
         },
 
         async spawn(type, data = {}, options = {}) {
+            const userPlacement = options.placement === true || options.userInitiated === true;
+            const placementAllowed = () => !userPlacement || allowSpaceUserAction(
+                this.grid, 'entity:spawn', { entityType: type });
+            if (!placementAllowed()) return null;
             const allowUnavailableType = options.allowUnavailableType === true;
             const preserveSerializedData = options.preserveSerializedData === true;
             const availabilityOptions = { includeLoading: !preserveSerializedData };
@@ -858,6 +863,7 @@ export default {
                 data = this.grid.modules.get('core.scene')?.api
                     ?.preparePlacementData?.(data) || data;
             }
+            if (!placementAllowed()) return null;
             const id = data.id || crypto.randomUUID();
 
             // Entity IDs are global across every loaded layer. Hooks may
@@ -925,6 +931,10 @@ export default {
 
             // Construction can await. Repeat the collision check immediately
             // before insertion so a concurrent spawn cannot be overwritten.
+            if (!placementAllowed()) {
+                try { entity.onDestroy?.(); } catch (_) { /* cancelled placement */ }
+                return null;
+            }
             if (this.entities.has(id)) {
                 try { entity.onDestroy?.(); } catch (_) { /* detached entity */ }
                 console.error(`Entity id '${id}' is already in use`);

@@ -152,6 +152,32 @@ test('a dropped mesh link is rebuilt while the peer keeps broadcasting', async (
         () => p2pA.peers.size === 1 && p2pB.peers.size === 1,
         'mesh link was never rebuilt — the machines would stay unlinked until a restart'
     );
+
+    const connectionsUrl = `http://127.0.0.1:${serverA.port}/api/network/connections`;
+    const peerId = `${p2pB.machineId}:${serverB.port}`;
+    const before = await (await fetch(connectionsUrl)).json();
+    assert.ok(before.connections.some(peer => peer.peerId === peerId && peer.status === 'connected'));
+    for (const headers of [{ Origin: 'https://example.com' }, { 'X-Forwarded-For': '192.168.1.50' }]) {
+        assert.equal((await fetch(connectionsUrl, { headers })).status, 403);
+        assert.equal((await fetch(`${connectionsUrl}/disconnect`, { method: 'POST',
+            headers: { ...headers, 'Content-Type': 'application/json' }, body: JSON.stringify({ peerId }) })).status, 403);
+    }
+    const disconnected = await fetch(`${connectionsUrl}/disconnect`, { method: 'POST',
+        headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ peerId }) });
+    assert.equal(disconnected.status, 200);
+    assert.equal((await disconnected.json()).connections.find(row => row.peerId === peerId).status, 'disconnected');
+    await waitFor(() => p2pB.peers.size === 0, 'remote link did not close');
+    for (const record of p2pA.knownServers.values()) p2pA._redialIfLinkLost(record);
+    assert.equal(p2pA.peers.size, 0, 'discovery cannot undo an explicit disconnect');
+    const inbound = p2pB._connectToPeer('127.0.0.1', serverA.port, p2pA.machineId, { force: true });
+    await new Promise(resolve => inbound.ws.once('close', resolve));
+    assert.equal(p2pA.peers.size, 0, 'the other server cannot immediately reconnect either');
+    const reconnected = await fetch(connectionsUrl, { method: 'POST',
+        headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ address: `127.0.0.1:${serverB.port}` }) });
+    assert.equal(reconnected.status, 200);
+    assert.equal((await reconnected.json()).connected, true);
+    assert.equal(p2pA.pausedConnections.size, 0);
+    assert.equal(p2pA.getConnections().find(row => row.peerId === peerId).transport, 'direct');
 });
 
 test('a mesh peer that stops answering pings has its link dropped', async (t) => {
