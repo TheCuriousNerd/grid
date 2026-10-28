@@ -351,7 +351,7 @@ export class BehaviorComponentRuntime {
         try {
             // Start both cleanups even if a trusted behavior throws. Wrapping
             // that hook also turns a synchronous exception into a joined task.
-            teardown = Promise.all([
+            teardown = Promise.allSettled([
                 (async () => behavior?.onDestroy?.(this.api))(),
                 this._disposeCreatorHost({ dispatchDestroy: true })
             ]);
@@ -360,7 +360,9 @@ export class BehaviorComponentRuntime {
             // settles. Release now, while this generation still owns its pose.
             this.api.releaseObjectTransform?.();
         }
-        await teardown;
+        const results = await teardown;
+        const failed = results.find(result => result.status === 'rejected');
+        if (failed) throw failed.reason;
     }
 }
 

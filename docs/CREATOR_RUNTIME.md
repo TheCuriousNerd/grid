@@ -192,6 +192,10 @@ component transaction. The transaction re-resolves the active host and checks
 permission before staging, before the live swap, and immediately before the
 durable destination commit. A failure rolls back the complete batch. Script
 storage is ordinary authored component state and is never an ambient database.
+Presentation commands run as one reversible batch after runtime reconciliation
+and before that durable commit, so animation conflicts cannot persist partial
+property or storage changes. Rollback restores this Behavior's previous
+contributions and blend order while preserving other writers.
 
 Tier 10 queries use the public query facade, which forces active-layer filtering
 and evaluates `entity:view` permission for every proxy. Direct object reads

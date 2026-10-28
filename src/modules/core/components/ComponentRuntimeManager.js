@@ -12,6 +12,7 @@ import { getEntityPersistenceTransform } from '../entities/Entity.js';
 // live solely for the synchronous action call that consumes it.
 const EDITOR_TICKET_CLAIMERS = new WeakMap();
 const TRUSTED_EDITOR_INVOCATIONS = new WeakMap();
+const BEHAVIOR_PRESENTATION_CHECKPOINTS = new WeakMap();
 
 function targetKey(target) {
     return `${target.kind}:${target.id}`;
@@ -2137,7 +2138,7 @@ export class ComponentRuntimeManager {
             const target = manager.componentIndex.get(componentId);
             return target?.host === record.host ? cloneJSON(target.component, null) : null;
         };
-        return Object.freeze({
+        const api = Object.freeze({
             getObject(objectId = record.host.target.id) {
                 if (!isCurrent()) return null;
                 if (record.host.target.kind !== 'object') return null;
@@ -2289,6 +2290,19 @@ export class ComponentRuntimeManager {
                 );
             }
         });
+        BEHAVIOR_PRESENTATION_CHECKPOINTS.set(api, () => {
+            const previous = new Map(presentationContributions);
+            const restore = manager.animationBindings?.checkpointAnimationContributions(presentationOwner);
+            return () => {
+                if (!isCurrent() || record.runtime?.api !== api) {
+                    api.releaseObjectTransform();
+                    return;
+                }
+                restore?.();
+                presentationContributions = previous;
+            };
+        });
+        return api;
     }
 
     async executeCreatorCommands(record, rawCommands, metadata = {}) {
@@ -2451,48 +2465,74 @@ export class ComponentRuntimeManager {
         const operations = [...componentUpdates].map(([componentId, updates]) => ({
             op: 'set-properties', componentId, updates
         }));
-        if (operations.length) {
-            await this.module.transactions.execute(record.host.target, operations, {
-                ...(objectPatch ? { objectPatch } : {}),
-                signal: record.lifecycleController?.signal || null
-            });
-        }
-        for (const command of transient) {
-            if (command.type === 'invoke') {
-                const result = await this.invokeComponentAction(
-                    String(command.componentId),
-                    String(command.action || ''),
-                    cloneJSON(command.args, {}),
-                    {
-                        behaviorComponentId: record.component.id,
-                        creatorRuntime: true,
-                        event: cloneJSON(metadata, {})
-                    }
-                );
-                if (result === false) throw new Error(
-                    `Creator action '${command.action || 'unknown'}' was rejected`);
-            } else {
-                const name = typeof command.name === 'string' ? command.name.trim() : '';
-                if (!name) throw new Error('Creator message name cannot be empty');
-                this.emitMessage(record.host.target, name, cloneJSON(command.payload, null), {
-                    objectId: record.host.target.id,
-                    componentId: record.component.id,
-                    creatorRuntime: true
-                }, metadata?.payload?._messageTrace);
-            }
-        }
-        for (const command of presentation) {
+        const assertPresentationCurrent = () => {
             if (record.destroyed || record.host?.records?.get?.(record.component.id) !== record
                 || record.runtime?.api !== presentationAPI) {
                 throw new Error('Creator behavior runtime was replaced');
             }
-            // A creator must not write a moving display pose into a transform
-            // gizmo. Release our owned overlay while the editor controls it.
-            if (command.type === 'release-transform' || record.host.object?._suspendAmbientMotion) {
-                presentationAPI.releaseObjectTransform();
-            } else if (presentationAPI.setObjectTransform(command.patch) !== true) {
-                throw new Error('Creator presentation transform was rejected');
+        };
+        let rollbackPresentation = null;
+        const applyPresentation = () => {
+            if (!presentation.length) return;
+            assertPresentationCurrent();
+            const checkpoint = BEHAVIOR_PRESENTATION_CHECKPOINTS.get(presentationAPI);
+            if (!checkpoint) throw new Error('Creator presentation runtime is unavailable');
+            rollbackPresentation = checkpoint();
+            try {
+                for (const command of presentation) {
+                    // Release our overlay while the editor controls the gizmo.
+                    if (command.type === 'release-transform' || record.host.object?._suspendAmbientMotion) {
+                        presentationAPI.releaseObjectTransform();
+                    } else if (presentationAPI.setObjectTransform(command.patch) !== true) {
+                        throw new Error('Creator presentation transform was rejected');
+                    }
+                }
+            } catch (error) {
+                rollbackPresentation();
+                rollbackPresentation = null;
+                throw error;
             }
+        };
+        try {
+            if (operations.length) {
+                await this.module.transactions.execute(record.host.target, operations, {
+                    ...(objectPatch ? { objectPatch } : {}),
+                    signal: record.lifecycleController?.signal || null,
+                    // Reconciliation may introduce a new animation conflict.
+                    // Apply the complete reversible batch before durable writes.
+                    ...(presentation.length ? { beforeCommit: applyPresentation } : {})
+                });
+            } else {
+                applyPresentation();
+            }
+            for (const command of transient) {
+                if (command.type === 'invoke') {
+                    const result = await this.invokeComponentAction(
+                        String(command.componentId),
+                        String(command.action || ''),
+                        cloneJSON(command.args, {}),
+                        {
+                            behaviorComponentId: record.component.id,
+                            creatorRuntime: true,
+                            event: cloneJSON(metadata, {})
+                        }
+                    );
+                    if (result === false) throw new Error(
+                        `Creator action '${command.action || 'unknown'}' was rejected`);
+                } else {
+                    const name = typeof command.name === 'string' ? command.name.trim() : '';
+                    if (!name) throw new Error('Creator message name cannot be empty');
+                    this.emitMessage(record.host.target, name, cloneJSON(command.payload, null), {
+                        objectId: record.host.target.id,
+                        componentId: record.component.id,
+                        creatorRuntime: true
+                    }, metadata?.payload?._messageTrace);
+                }
+            }
+            if (presentation.length) assertPresentationCurrent();
+        } catch (error) {
+            rollbackPresentation?.();
+            throw error;
         }
         return true;
     }
