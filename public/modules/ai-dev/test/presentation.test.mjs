@@ -8,11 +8,13 @@ function world() {
     const entities = new Map();
     const commits = [];
     const spawns = [];
+    const layers = new Map();
     const entityModule = { api: {
         get: id => entities.get(id), getAll: () => [...entities.values()],
         remove: id => entities.delete(id)
     } };
     function client(owner, name, { allowed = true, defer } = {}) {
+        let activeLayer = 1;
         const saved = new Map();
         const modules = new Map([
             ['core.entities', entityModule],
@@ -20,18 +22,25 @@ function world() {
             ['core.scene', { camera: { position: new Vector3(0, 2, 0), getWorldDirection: v => v.set(0, 0, -1) } }],
             ['core.spaces', { api: {
                 getContext: () => ({ type: 'visiting' }),
-                getActiveEntityIds: () => new Set(entities.keys()),
+                getActiveLayer: () => activeLayer,
+                getActiveEntityIds: () => new Set([...entities.keys()].filter(id => (layers.get(id) ?? 1) === activeLayer)),
                 commitEntityTransform: id => commits.push(id)
             } }],
             ['core.components', { api: { reconcileObject() {} } }],
             ['core.ui', { api: { async spawnEntityFromData(type, data) {
+                const layer = activeLayer;
                 spawns.push({ owner, type, data });
                 if (!allowed) return null;
                 await defer;
                 const id = `${owner}-${spawns.length}`;
                 const entity = { id, type, data };
                 entities.set(id, entity);
+                layers.set(id, layer);
                 return entity;
+            }, removeEntity(id) {
+                assert.equal(entities.get(id)?.data.owner, owner);
+                assert.equal(layers.get(id) ?? 1, activeLayer);
+                return entities.delete(id);
             } } }]
         ]);
         const instance = Object.assign({}, aiDev, {
@@ -43,7 +52,7 @@ function world() {
                 storage: { set: (key, value) => saved.set(key, value) } },
             _renderAll() {}, _notify() {}, _restoreAvatar: async () => {}
         });
-        return { instance, saved, modules };
+        return { instance, saved, modules, setLayer: layer => { activeLayer = layer; } };
     }
     return { entities, commits, spawns, client };
 }
@@ -67,7 +76,7 @@ test('window-only use never spawns, even during work, and preserves the selected
     assert.equal(entities.size, 1);
     await instance._setSpawnAvatar(false);
     assert.equal(entities.size, 0);
-    assert.equal(saved.get('spawnAvatar'), false);
+    assert.equal(saved.has('spawnAvatar'), false, 'placement is no longer a global profile switch');
     assert.equal(instance.avatar.name, 'local.vrm');
 });
 
@@ -142,8 +151,8 @@ test('space leave cancels an in-flight spawn without removing a peer agent', asy
     assert.equal(alice.embodimentId, null);
     assert.equal(spawns.length, 2);
     await alice.onSpaceEnter();
-    assert.ok(alice._ownedEmbodiment());
-    assert.equal(entities.size, 2);
+    assert.equal(alice._ownedEmbodiment(), null, 'entering after cancellation cannot create another avatar');
+    assert.equal(entities.size, 1);
 }));
 
 test('the installation fallback cannot re-enter a space while travel is pending', async () => {
@@ -199,15 +208,50 @@ test('off/on during a pending spawn leaves exactly one current avatar', async ()
     assert.ok(instance._ownedEmbodiment());
 }));
 
-test('turning off an older auto-spawned bot removes only this profile and keeps normal objects', async () => {
+test('an older placed bot is adopted without creating or silently deleting content', async () => {
     const { client, entities } = world();
     for (const [id, owner, marker] of [['old', 'alice', true], ['peer', 'bob', true], ['cube', 'alice', false]]) {
         entities.set(id, { id, data: { owner, aiDevAgent: marker, components: createAiDevEmbodimentComponents() } });
     }
     const { instance } = client('alice', 'Aster');
     await instance.onSpaceEnter();
+    assert.equal(instance.embodimentId, 'old');
+    assert.deepEqual([...entities.keys()], ['old', 'peer', 'cube']);
+    await instance._setSpawnAvatar(false);
     assert.deepEqual([...entities.keys()], ['peer', 'cube']);
 });
+
+test('capsule and VRM appearances require an explicit summon in each new space', async () => withThree(async () => {
+    for (const avatar of [null, { hash: 'a'.repeat(64), name: 'selected.vrm' }]) {
+        const { client, entities, spawns } = world();
+        const { instance, setLayer } = client('alice', 'Aster');
+        instance.avatar = avatar;
+        await instance._setSpawnAvatar(true);
+        const first = instance.embodimentId;
+        await instance.onSpaceLeave();
+        setLayer(2);
+        await instance.onSpaceEnter();
+        await instance.onSpaceEnter(); // Repeated entry/reload notification is harmless.
+        instance._setEmbodimentBusy(true);
+        await instance._ensureEmbodiment();
+        assert.equal(instance._ownedEmbodiment(), null);
+        assert.equal(spawns.length, 1);
+        assert.ok(entities.has(first), 'the original placement stays in its own space');
+        assert.equal(instance.avatar, avatar);
+        await instance._setSpawnAvatar(true);
+        const second = instance.embodimentId;
+        assert.notEqual(second, first);
+        assert.equal(spawns.length, 2);
+        await instance._setSpawnAvatar(false);
+        assert.ok(entities.has(first), 'Dismiss here leaves other spaces intact');
+        assert.equal(entities.has(second), false);
+        await instance.onSpaceLeave();
+        setLayer(1);
+        await instance.onSpaceEnter();
+        assert.equal(instance.embodimentId, first);
+        assert.equal(spawns.length, 2, 'returning adopts the saved placement');
+    }
+}));
 
 test('launcher visibility persists from either settings or the widget hide menu; disable restores layout', async () => {
     const { instance, saved, modules } = world().client('alice', 'Aster');

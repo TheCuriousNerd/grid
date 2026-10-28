@@ -183,6 +183,7 @@ test('VRM 0 and 1 locomotion lower both arms in their opposite normalized bases'
         const bones = new Map(['leftUpperArm', 'leftLowerArm', 'leftHand', 'rightUpperArm'].map(name => [name, new THREE.Object3D()]));
         const humanoid = {
             getNormalizedPose: () => ({}), getRawPose: () => ({}), setRawPose() {}, update() {},
+            resetNormalizedPose() { for (const bone of bones.values()) bone.quaternion.identity(); },
             getRawBoneNode: name => bones.get(name),
             getNormalizedBoneNode: name => bones.get(name),
             setNormalizedPose(pose) { for (const [name, value] of Object.entries(pose)) bones.get(name)?.quaternion.fromArray(value.rotation); }
@@ -577,7 +578,9 @@ test('context import validates VRMs, deduplicates the avatar list, and never equ
     const source = { id: 'world-file', type: 'core:file', data: { ...meta } };
     const inventory = [], writes = [], reads = [];
     const profile = { avatarModel: { kind: 'disc' } };
-    const grid = { modules: { get: id => id === 'core.assets' ? { api: { acquireModelAsset: (...args) => assets.acquireModelAsset(...args) } }
+    const saved = new Map();
+    const grid = { storage: { get: (key, fallback) => saved.get(key) ?? fallback, set: (key, value) => saved.set(key, value) },
+        modules: { get: id => id === 'core.assets' ? { api: { acquireModelAsset: (...args) => assets.acquireModelAsset(...args) } }
         : id === 'core.entities' ? { api: { get: key => key === source.id ? source : null } }
         : id === 'core.files' ? { api: { ensureBlob: async key => { reads.push(key); return blob; } } }
         : id === 'core.users' ? { api: { getCurrentUser: () => profile, updateProfile: () => assert.fail('import must not equip') } }
@@ -590,10 +593,25 @@ test('context import validates VRMs, deduplicates the avatar list, and never equ
         await importVrmAvatarFile(grid, { kind: 'world', entityId: source.id });
         assert.equal(writes.length, 1); assert.equal(writes[0].name, 'Menu.vrm');
         assert.deepEqual(reads, [source.id]);
+        const { setAvatarListed, hiddenAvatarHashes } = await import('../src/modules/core/ui/AvatarPickerState.js');
+        setAvatarListed(grid, meta.hash, false);
         await importVrmAvatarFile(grid, { kind: 'world', entityId: source.id });
+        assert.equal(hiddenAvatarHashes(grid).has(meta.hash), false, 'world import restores a removed Cyberdeck entry');
+        setAvatarListed(grid, meta.hash, false);
         await importVrmAvatarFile(grid, { kind: 'inventory', record: { cid: meta.cid, path: [] } });
+        assert.equal(hiddenAvatarHashes(grid).has(meta.hash), false, 'Inventory import restores it without copying the file');
+        setAvatarListed(grid, meta.hash, false);
         await importVrmAvatarFile(grid, { kind: 'local', file: meta });
+        assert.equal(hiddenAvatarHashes(grid).has(meta.hash), false);
         assert.equal(writes.length, 1, 'existing inventory entries are reused');
+        const { prepareVrmAvatar } = await import('../src/modules/core/ui/AvatarImport.js');
+        inventory.splice(0, inventory.length, { cid: 'models', isDirectory: true, children: [meta] });
+        setAvatarListed(grid, meta.hash, false);
+        const restored = await prepareVrmAvatar(grid, source.data, blob, { store: true });
+        assert.deepEqual(restored.path, ['models'], 'native/world drops reuse nested Inventory records');
+        assert.equal(restored.meta, meta);
+        assert.equal(writes.length, 1, 'restoring a removed avatar never duplicates its existing file');
+        assert.equal(hiddenAvatarHashes(grid).has(meta.hash), false);
         assert.equal(profile.avatarModel.kind, 'disc');
         assert.deepEqual(source.data, meta);
         const stopped = await importVrmAvatarFile(grid, { kind: 'world', entityId: source.id }, { isCurrent: () => false });

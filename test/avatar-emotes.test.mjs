@@ -1,0 +1,623 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import * as THREE from 'three';
+import { makeVRMABlob } from './helpers/vrma-fixture.mjs';
+import { makeFBXFile, makeFBXLibraryFile, makeBVHFile } from './helpers/humanoid-motion-fixture.mjs';
+import { makeGLBAnimationFile } from './helpers/glb-animation-fixture.mjs';
+import { AVATAR_TRACKING_GROUPS, avatarTrackingBoneGroup } from '../shared/avatar-tracking.js';
+import { makeMinimalVRMBlob } from './helpers/vrm-fixture.mjs';
+import { loadEmoteClip, validateEmoteBlob, builtinEmoteClip } from '../src/modules/core/presence/AvatarEmoteClip.js';
+import { AvatarEmotes } from '../src/modules/core/presence/AvatarEmotes.js';
+import { VRMAvatarPhysics } from '../src/modules/core/assets/VRMAvatarControls.js';
+import { parseModelAsset, createModelAssetEmoteLayer, getModelAssetBuiltinEmoteClip, getModelAssetHumanoidBones, getModelAssetExpressionManager, disposeModelAsset } from '../src/modules/core/assets/ModelAssetLoader.js';
+import { BUILTIN_EMOTES, EMOTE_LIBRARY_LIMIT, normalizeAvatarPhysics, normalizeEmoteFrame, normalizeEmoteOptions, normalizeEmoteParameters, parseEmoteCommand } from '../shared/avatar-emotes.js';
+import { ChatPanel } from '../src/modules/core/ui/ChatPanel.js';
+globalThis.ProgressEvent ||= class {};
+
+test('new profiles and older storage records use default emote options', () => {
+    for (const value of [null, undefined, false, '', 42]) assert.deepEqual(normalizeEmoteOptions(value),
+        { faceBlend: 1, preview: false });
+    assert.equal(normalizeEmoteParameters('bow', { bowDepth: 200 }).bowDepth, 90);
+    assert.equal(normalizeEmoteParameters('bow', { bowDepth: -3 }).bowDepth, 0);
+    assert.equal(normalizeEmoteParameters('wave', { bowDepth: 90, faceBlend: 0 }).bowDepth, undefined);
+    assert.equal(normalizeEmoteOptions({ faceBlend: -2 }).faceBlend, 0);
+    assert.equal(normalizeEmoteOptions({ faceBlend: NaN }).faceBlend, 1);
+});
+
+test('VRMA import retargets canonical rotations/expressions and keeps full-body translation in place', async () => {
+    const clip = await loadEmoteClip(makeVRMABlob());
+    assert.equal(clip.duration, 2);
+    const upper = clip.sample(1), full = clip.sample(1, 'full');
+    assert.equal(upper.hips, null);
+    assert.ok(Math.abs(full.hips[1] + 0.3) < 1e-6); assert.deepEqual([full.hips[0], full.hips[2]], [0, 0]);
+    assert.ok(Math.abs(upper.bones[0][1][0] - Math.sin(Math.PI / 8)) < 1e-6);
+    assert.ok(Math.abs(upper.expressions[0][1] - 0.7) < 1e-6);
+});
+
+for (const [label, mutate] of [
+    ['external resources', doc => { doc.buffers[0].uri = 'https://example.com/animation.bin'; }],
+    ['embedded URI in extras', doc => { doc.extras = { uri: 'file:///private/file' }; }],
+    ['models', doc => { doc.meshes = [{}]; }],
+    ['cycle', doc => { doc.nodes[2].children = [0]; }],
+    ['multiple parents', doc => { doc.nodes[3].children = [2]; }],
+    ['large accessor', doc => { doc.accessors[0].count = 1e9; }],
+    ['out-of-range buffer', doc => { doc.bufferViews[0].byteLength = 9999; }],
+    ['cubic tangents', doc => { doc.animations[0].samplers[0].interpolation = 'CUBICSPLINE'; }],
+    ['extra animations', doc => { doc.animations.push(doc.animations[0]); }]
+]) test(`VRMA refuses ${label} before parsing`, async () => {
+    await assert.rejects(validateEmoteBlob(makeVRMABlob(mutate)));
+});
+test('VRMA rejects nonfinite and overlong animation keyframes', async () => {
+    await assert.rejects(loadEmoteClip(makeVRMABlob((doc, bytes) => { bytes[1] = NaN; })));
+    await assert.rejects(loadEmoteClip(makeVRMABlob((doc, bytes) => { bytes[2] = 61; })));
+});
+
+for (const legacy of [false, true]) test(`VRM ${legacy ? 0 : 1} emotes preserve legs, blend out and restore locomotion`, async () => {
+    const model = await parseModelAsset(makeMinimalVRMBlob({ hierarchy: true, legacy }), { name: 'test.vrm' });
+    const mixer = new THREE.AnimationMixer(model), action = mixer.clipAction(model.animations.find(c => c.name.endsWith('/ Idle'))).play();
+    const layer = createModelAssetEmoteLayer(model), bones = new Map(getModelAssetHumanoidBones(model).map(({ name, node }) => [name, node]));
+    try {
+        mixer.update(0.5);
+        const legs = bones.get('leftUpperLeg').quaternion.clone(), arm = bones.get('leftUpperArm').quaternion.clone();
+        const pose = builtinEmoteClip('wave').sample(1.125);
+        const frame = { ...pose, id: 'wave', weight: 1, body: 'upper' };
+        for (let i = 0; i < 60; i++) { layer.restore(); layer.apply(frame, 1 / 60); }
+        model.updateMatrixWorld(true);
+        const point = name => bones.get(name).getWorldPosition(new THREE.Vector3());
+        const elbow = point('rightLowerArm'), wrist = point('rightHand'), shoulder = point('rightUpperArm');
+        const flexion = elbow.clone().sub(shoulder).angleTo(wrist.clone().sub(elbow));
+        assert.ok(elbow.y < shoulder.y, 'wave keeps the elbow below the shoulder');
+        assert.ok(wrist.y > point('head').y - 0.2 && wrist.y < point('head').y + 0.1, 'hand sits beside the face');
+        assert.ok(flexion > Math.PI / 2 && flexion < Math.PI * 0.8, 'elbow is visibly bent');
+        const palm = new THREE.Vector3(0, -1, 0).applyQuaternion(bones.get('rightHand').getWorldQuaternion(new THREE.Quaternion()));
+        assert.ok(palm.z > 0.9, 'palm faces forwards rather than sideways');
+        assert.ok(bones.get('leftUpperLeg').quaternion.angleTo(legs) < 1e-7);
+        assert.ok(bones.get('leftUpperArm').quaternion.angleTo(arm) < 1e-7, 'unanimated arm remains under the base owner');
+        const raised = bones.get('rightUpperArm').quaternion.clone();
+        layer.restore(); layer.apply({ ...builtinEmoteClip('nod').sample(0.3), id: 'nod', weight: 1, body: 'upper' }, 1 / 60);
+        assert.ok(bones.get('rightUpperArm').quaternion.angleTo(raised) < 0.8, 'a replacement fades the previously owned arm');
+        for (let i = 0; i < 60; i++) { layer.restore(); layer.apply(null, 1 / 60); }
+        layer.restore();
+        assert.equal(layer.base.size, 0); assert.ok(layer.weight < 0.001);
+        assert.ok(bones.get('leftUpperLeg').quaternion.angleTo(legs) < 1e-7);
+        const raw = [...bones.values()].map(node => node.quaternion.toArray());
+        const thinking = getModelAssetBuiltinEmoteClip(model, 'think');
+        assert.deepEqual([...bones.values()].map(node => node.quaternion.toArray()), raw, 'baking thinking does not disturb the live rig');
+        for (let i = 0; i < 60; i++) { layer.restore(); layer.apply({ ...thinking.sample(1), id: 'think', weight: 1, body: 'upper' }, 1 / 60); }
+        model.updateMatrixWorld(true);
+        assert.ok(point('rightHand').distanceTo(point('head')) < 0.22, 'thinking fits the hand to the chin');
+        layer.restore();
+        const feet = ['leftFoot', 'rightFoot'].map(point);
+        const deepBow = builtinEmoteClip('bow').sample(1.5, 'upper', { bowDepth: 90 });
+        for (let i = 0; i < 60; i++) { layer.restore(); layer.apply({ ...deepBow, id: 'bow', weight: 1, body: 'upper' }, 1 / 60); }
+        model.updateMatrixWorld(true);
+        const torso = point('head').sub(point('spine')).normalize();
+        assert.ok(torso.z > 0.98 && Math.abs(torso.y) < 0.1, '90 degree bow folds the torso forward');
+        for (const side of ['left', 'right']) {
+            const arm = point(`${side}Hand`).sub(point(`${side}UpperArm`)).normalize();
+            assert.ok(arm.dot(torso) < -0.95, 'arms stay alongside the bowed torso instead of reaching down');
+        }
+        for (const [i, name] of ['leftFoot', 'rightFoot'].entries()) assert.ok(point(name).distanceTo(feet[i]) < 1e-6, 'bow leaves the planted legs alone');
+        layer.restore();
+        for (const entry of BUILTIN_EMOTES) {
+            const clip = getModelAssetBuiltinEmoteClip(model, entry.id) || builtinEmoteClip(entry.id);
+            for (const time of [0, clip.duration / 2, clip.duration]) assert.ok(normalizeEmoteFrame({ ...clip.sample(time), id: entry.id, label: entry.label, weight: 1 }));
+        }
+    } finally { layer.restore(); action.stop(); mixer.uncacheRoot(model); disposeModelAsset(model); }
+});
+
+for (const legacy of [false, true]) test(`VRM ${legacy ? 0 : 1} Bow keeps hands at the sides at shallow and deep angles`, async () => {
+    const model = await parseModelAsset(makeMinimalVRMBlob({ hierarchy: true, legacy }), { name: 'test.vrm' });
+    const layer = createModelAssetEmoteLayer(model), bones = new Map(getModelAssetHumanoidBones(model).map(({ name, node }) => [name, node]));
+    const point = name => bones.get(name).getWorldPosition(new THREE.Vector3());
+    try {
+        for (const depth of [0, 25, 40, 60, 90]) {
+            const frame = { ...builtinEmoteClip('bow').sample(1.2, 'upper', { bowDepth: depth }), id: 'bow', weight: 1, body: 'upper' };
+            for (let i = 0; i < 90; i++) {
+                layer.restore();
+                // Incoming wrist tracking must not turn the hands into a reach.
+                for (const side of ['left', 'right']) bones.get(`${side}Hand`).quaternion.setFromEuler(new THREE.Euler(0.7, 0.4, 0.2));
+                layer.apply(frame, 1 / 60);
+            }
+            model.updateMatrixWorld(true);
+            const torso = point('head').sub(point('spine')).normalize();
+            for (const side of ['left', 'right']) {
+                const arm = point(`${side}Hand`).sub(point(`${side}UpperArm`)).normalize();
+                assert.ok(arm.dot(torso) < -0.95, `${depth}° ${side} arm follows the torso`);
+                assert.ok(bones.get(`${side}Hand`).quaternion.angleTo(new THREE.Quaternion()) < 0.001, 'wrist stays neutral while bow owns the arms');
+            }
+        }
+    } finally { layer.restore(); disposeModelAsset(model); }
+});
+
+test('head gestures settle smoothly at loop boundaries and nodding completes quickly', () => {
+    assert.ok(builtinEmoteClip('nod').duration <= 1.2);
+    assert.equal(builtinEmoteClip('shake').duration, 2);
+    for (const id of ['nod', 'shake']) {
+        const clip = builtinEmoteClip(id), epsilon = 0.0001;
+        const head = time => new THREE.Quaternion().fromArray(clip.sample(time).bones.find(([name]) => name === 'head')[1]);
+        assert.ok(head(0).angleTo(head(clip.duration)) < 1e-7, 'loop closes');
+        assert.ok(head(0).angleTo(head(epsilon)) / epsilon < 0.01, 'starts with near-zero angular speed');
+        assert.ok(head(clip.duration - epsilon).angleTo(head(clip.duration)) / epsilon < 0.01, 'finishes with near-zero angular speed');
+        assert.ok(head(clip.duration * 0.3).angleTo(head(clip.duration * 0.7)) > 0.2, 'gesture has a visible excursion');
+    }
+});
+
+for (const legacy of [false, true]) test(`VRM ${legacy ? 0 : 1} Thinking keeps the index tip in front of the chin throughout its loop`, async () => {
+    const model = await parseModelAsset(makeMinimalVRMBlob({ hierarchy: true, legacy, fingers: true }), { name: 'test.vrm' });
+    const layer = createModelAssetEmoteLayer(model), bones = new Map(getModelAssetHumanoidBones(model).map(({ name, node }) => [name, node]));
+    try {
+        const clip = getModelAssetBuiltinEmoteClip(model, 'think');
+        const point = name => bones.get(name).getWorldPosition(new THREE.Vector3());
+        for (const t of [0, 1, 2, 3, 4, 5, 6]) {
+            for (let i = 0; i < 60; i++) { layer.restore(); layer.apply({ ...clip.sample(t), id: 'think', weight: 1, body: 'upper' }, 1 / 60); }
+            model.updateMatrixWorld(true);
+            const tip = point('rightIndexDistal');
+            tip.addScaledVector(tip.clone().sub(point('rightIndexIntermediate')), 0.75).sub(point('head'));
+            assert.ok(tip.z > 0.13 && tip.z < 0.18, `finger clears the face: ${tip.toArray()}`);
+            assert.ok(tip.y < -0.02 && tip.y > -0.06, 'finger rests below the mouth');
+            assert.ok(Math.abs(tip.x) < 0.02, 'finger stays near the chin center');
+        }
+    } finally { layer.restore(); disposeModelAsset(model); }
+});
+
+test('physics scales authored values, retains colliders, resets momentum, and restores defaults on teardown', () => {
+    let resets = 0;
+    const colliders = [{ colliders: [{}, {}] }];
+    const joint = { settings: { stiffness: 2, gravityPower: 0.4, dragForce: 0.6 }, colliderGroups: colliders };
+    const manager = { joints: new Set([joint]), reset() { resets++; } }, vrm = { springBoneManager: manager };
+    const physics = new VRMAvatarPhysics(vrm);
+    physics.set({ enabled: false, collisions: false, stiffness: 2, gravity: 0, damping: 2 });
+    assert.equal(vrm.springBoneManager, undefined); assert.equal(joint.settings.stiffness, 4); assert.equal(joint.settings.dragForce, 1);
+    assert.equal(joint.settings.gravityPower, 0); assert.deepEqual(joint.colliderGroups, []);
+    physics.set({}); assert.equal(vrm.springBoneManager, manager); assert.equal(joint.colliderGroups, colliders); assert.equal(resets, 2);
+    physics.set({}); assert.equal(resets, 2, 'unchanged per-frame settings do not reset springs');
+    physics.set({ stiffness: 3 }); physics.dispose(); assert.equal(joint.settings.stiffness, 2);
+    assert.equal(physics.status().colliders, 2);
+    assert.deepEqual(normalizeAvatarPhysics({ stiffness: NaN, gravity: Infinity, damping: -1 }), { enabled: true, collisions: true, stiffness: 1, gravity: 1, damping: 0 });
+});
+
+function harness(initial = {}) {
+    let time = 1000;
+    const records = new Map(Object.entries(initial)), handlers = new Map(), events = new Map(), sent = [], notices = [];
+    const modules = new Map();
+    const grid = { storage: { get: k => records.get(k), set: (k, v) => records.set(k, structuredClone(v)) },
+        modules: { get: id => modules.get(id), on: (event, cb) => { const list = events.get(event) || []; list.push(cb); events.set(event, list); }, emit() {} }, hooks: { register() {} } };
+    modules.set('core.presence', { manager: { selfAvatar: { _avatarLease: {}, _avatarModelKey: 'avatar-a' } }, api: { isColocated: () => true } });
+    modules.set('core.scene', { walkMode: true, walkGrounded: true, velocity: new THREE.Vector3() });
+    modules.set('core.spaces', { api: { getContext: () => ({ type: 'plaza' }) } });
+    modules.set('core.network', { api: { chat: { getActiveRoomId: () => 'layer--1' }, getPeers: () => [{ id: 'peer', publicKey: 'peer-key' }],
+        on: (name, cb) => handlers.set(name, cb), off: (name, cb) => { if (handlers.get(name) === cb) handlers.delete(name); },
+        getConnectionStatus: () => 'connected', sendSignedToPeer: async (...args) => { sent.push(args); } } });
+    const emotes = new AvatarEmotes(grid, null, () => time);
+    const advance = (ms = 100) => { time += ms; emotes.update(); };
+    return { grid, emotes, modules, events, sent, handlers, records, notices, advance, now: () => time };
+}
+
+function importStore(h) {
+    const files = new Map(), writes = [];
+    h.modules.set('core.inventory', { api: { addFile: async file => {
+        const hash = [...new Uint8Array(await crypto.subtle.digest('SHA-256', await file.arrayBuffer()))].map(n => n.toString(16).padStart(2, '0')).join('');
+        files.set(hash, new Blob([file])); writes.push(file.name); return { hash };
+    } } });
+    h.modules.set('core.storage', { api: { loadBlob: async hash => files.get(hash) } });
+    return { files, writes };
+}
+
+test('custom slash commands rebind built-ins and imports, persist, and reset independently of animation settings', async () => {
+    const h = harness(); importStore(h);
+    const entry = await h.emotes.importFile(new File([makeVRMABlob()], 'My dance.vrma'));
+    h.emotes.setCommand(entry.id, ' /Dance_1 ');
+    assert.deepEqual(h.emotes.resolveCommand('/DANCE_1'), { type: 'play', id: entry.id });
+    assert.equal(h.emotes.resolveCommand('/dance_1 extra'), null);
+    h.emotes.setCommand('wave', '/hello'); h.emotes.setCommand(entry.id, '/wave');
+    assert.deepEqual(h.emotes.resolveCommand('/hello'), { type: 'play', id: 'wave' });
+    assert.deepEqual(h.emotes.resolveCommand('/wave'), { type: 'play', id: entry.id });
+    assert.equal(h.emotes.resolveCommand('/dance_1'), null);
+    h.emotes.setParameters(entry.id, { speed: 1.5 }); h.emotes.setOptions({ faceBlend: 0.4, preview: true });
+    h.emotes.rename(entry.id, 'Renamed dance'); h.emotes.destroy();
+    const next = new AvatarEmotes(h.grid, null, h.now);
+    try {
+        assert.equal(next.list().find(item => item.id === entry.id).command, 'wave');
+        assert.deepEqual(next.resolveCommand('/wave'), { type: 'play', id: entry.id });
+        assert.throws(() => next.resetCommand('wave'), /already assigned to Renamed dance/);
+        assert.equal(next.getCommand('wave'), 'hello', 'a conflicting reset changes nothing');
+        next.resetCommand(entry.id); next.resetCommand('wave');
+        assert.equal(next.getCommand(entry.id), ''); assert.equal(next.getCommand('wave'), 'wave');
+        next.setCommand('wave', ''); assert.equal(next.resolveCommand('/wave'), null);
+        assert.deepEqual(next.resolveCommand('/emote Wave'), { type: 'play', id: 'Wave' });
+        next.setCommand(entry.id, 'dance'); next.resetCommands();
+        assert.equal(next.resolveCommand('/dance'), null);
+        assert.deepEqual(next.resolveCommand('/wave'), { type: 'play', id: 'wave' });
+        assert.equal(next.list().at(-1).label, 'Renamed dance');
+        assert.equal(next.getParameters(entry.id).speed, 1.5);
+        assert.deepEqual(next.options, { faceBlend: 0.4, preview: true });
+    } finally { next.destroy(); }
+});
+
+test('slash command validation and failed saves preserve bindings and protect chat controls and thinking aliases', () => {
+    const h = harness();
+    for (const value of ['me', '/EMOTE', 'emotes', 'stopemote', 'two words', '//wave', '1wave', 'a'.repeat(33), {}, null]) {
+        assert.throws(() => h.emotes.setCommand('wave', value));
+        assert.equal(h.emotes.getCommand('wave'), 'wave');
+    }
+    assert.throws(() => h.emotes.setCommand('wave', 'nod'), /already assigned/);
+    assert.throws(() => h.emotes.setCommand('wave', 'thinking'), /already assigned/);
+    h.emotes.setCommand('think', 'ponder'); h.emotes.setCommand('wave', 'thinking');
+    assert.deepEqual(h.emotes.resolveCommand('/thinking'), { type: 'play', id: 'wave' });
+    assert.equal(h.emotes.resolveCommand('/think'), null);
+    assert.throws(() => h.emotes.resetCommand('think'), /already assigned/);
+    h.emotes.resetCommands();
+    assert.deepEqual(h.emotes.resolveCommand('/thinking'), { type: 'play', id: 'think' });
+    h.grid.storage.set = () => false;
+    assert.throws(() => h.emotes.setCommand('wave', 'hello'), /Could not save/);
+    assert.deepEqual(h.emotes.resolveCommand('/wave'), { type: 'play', id: 'wave' });
+    assert.equal(h.emotes.resolveCommand('/hello'), null);
+    assert.deepEqual(h.emotes.resolveCommand('/me smiles'), { type: 'action', text: 'smiles' });
+    assert.deepEqual(h.emotes.resolveCommand('/emote stop'), { type: 'stop' });
+    h.emotes.destroy();
+});
+
+test('old preferences retain defaults and invalid stored command names cannot replace reserved chat actions', () => {
+    const legacy = harness({ emotePreferences: { version: 1, global: { faceBlend: 0.5 }, parameters: {} } });
+    assert.deepEqual(legacy.emotes.resolveCommand('/wave'), { type: 'play', id: 'wave' }); legacy.emotes.destroy();
+    const h = harness({ emotePreferences: { version: 1, commands: { wave: 'me', bow: 'two words', cheer: {}, shake: 'hello', nod: 'hello' } } });
+    assert.deepEqual(h.emotes.resolveCommand('/me waves'), { type: 'action', text: 'waves' });
+    assert.equal(h.emotes.list().filter(entry => entry.command === 'hello').length, 1);
+    assert.equal(h.emotes.getCommand('wave'), 'wave'); assert.equal(h.emotes.getCommand('bow'), 'bow');
+    h.emotes.destroy();
+});
+
+test('emote streaming is bounded, current-space only, stops on movement, and previews remain local', async () => {
+    const h = harness();
+    await h.emotes.play('wave'); h.advance(); await Promise.resolve();
+    assert.equal(h.sent.length, 1); assert.equal(h.sent[0][1], 'avatar-emote'); assert.equal(h.sent[0][2].roomId, 'layer--1');
+    assert.ok(normalizeEmoteFrame(h.sent[0][2].frame));
+    h.emotes.stop(); await Promise.resolve(); await Promise.resolve();
+    h.sent.length = 0;
+    await h.emotes.play('wave', { preview: true, loop: true }); h.advance(4000);
+    assert.ok(h.emotes.frame); assert.equal(h.sent.length, 0);
+    h.emotes.setParameters('wave', { speed: 2 });
+    assert.equal(h.emotes.active.options.speed, 2, 'speed updates current playback');
+    assert.equal(h.emotes.active.options.preview, true, 'a speed edit keeps the active preview private');
+    await h.emotes.play('bow', { preview: true, speed: 1 }); h.advance(1500);
+    const shallow = new THREE.Quaternion().fromArray(h.emotes.frame.bones.find(([name]) => name === 'spine')[1]);
+    h.emotes.setParameters('bow', { bowDepth: 90 }); h.advance(0);
+    const deep = new THREE.Quaternion().fromArray(h.emotes.frame.bones.find(([name]) => name === 'spine')[1]);
+    assert.ok(shallow.angleTo(deep) > 1, 'depth slider updates the currently playing bow');
+    assert.equal(h.records.get('emotePreferences').parameters.bow.bowDepth, 90, 'bow depth is saved only for Bow');
+    await h.emotes.play('wave', { body: 'full', preview: true });
+    h.modules.get('core.scene').velocity.x = 6; h.advance(); assert.equal(h.emotes.active, null);
+    await h.emotes.play('wave', { preview: true }); h.advance(); assert.ok(h.emotes.active, 'upper body keeps moving');
+    for (const cb of h.events.get('context:changed')) cb(); assert.equal(h.emotes.getFrame(), null);
+    h.emotes.destroy(); h.emotes.destroy(); assert.equal(h.handlers.size, 0);
+});
+
+test('per-emote parameters migrate existing choices, persist independently and update only the edited gesture', async () => {
+    const h = harness({ emoteOptions: { body: 'upper', speed: 1.25, bowDepth: 40, loop: false, preview: true } });
+    assert.equal(h.emotes.getParameters('bow').bowDepth, 40);
+    assert.equal(h.emotes.getParameters('wave').speed, 1.25);
+    h.emotes.setOptions({ faceBlend: 0.35 });
+    h.emotes.destroy();
+    const next = new AvatarEmotes(h.grid, null, h.now);
+    assert.equal(next.getParameters('bow').bowDepth, 40, 'saving only a global preserves migrated Bow settings');
+    assert.equal(next.options.faceBlend, 0.35);
+    next.setParameters('wave', { speed: 2, loop: true, body: 'full' });
+    assert.equal(next.getParameters('bow').speed, 1.25);
+    await next.play('wave', { preview: true });
+    next.setParameters('bow', { speed: 0.5, bowDepth: 80 });
+    assert.equal(next.active.options.speed, 2, 'editing Bow does not change an active Wave');
+    next.setOptions({ faceBlend: 0 }); next.update();
+    assert.equal(next.active.options.preview, true, 'global face edits keep an editor preview private');
+    assert.equal(next.frame.faceWeight, 0);
+    next.resetParameters('wave');
+    assert.equal(next.active.options.speed, 1); assert.equal(next.options.faceBlend, 0);
+    assert.equal(next.getParameters('bow').bowDepth, 80);
+    assert.throws(() => next.rename('wave', 'Custom wave'), /imported/);
+    assert.throws(() => next.setParameters('__proto__', { speed: 2 }), /Unknown/);
+    h.grid.storage.set = () => false;
+    assert.throws(() => next.setParameters('bow', { bowDepth: 1 }), /save/);
+    assert.equal(next.getParameters('bow').bowDepth, 80, 'failed saves leave the current settings intact');
+    next.destroy();
+});
+
+test('per-emote part toggles filter actual imported motion locally and on the wire, and survive reload', async () => {
+    const h = harness(); importStore(h);
+    const file = new File([makeVRMABlob(doc => {
+        for (const name of ['leftUpperLeg', 'leftUpperArm', 'leftHand', 'leftIndexProximal', 'jaw']) {
+            const node = doc.nodes.length; doc.nodes.push({ name }); doc.nodes[0].children.push(node);
+            doc.extensions.VRMC_vrm_animation.humanoid.humanBones[name] = { node };
+            doc.animations[0].channels.push({ sampler: 0, target: { node, path: 'rotation' } });
+        }
+        for (const node of [0, 1]) doc.animations[0].channels.push({ sampler: 0, target: { node, path: 'rotation' } });
+    })], 'All parts.vrma');
+    const entry = await h.emotes.importFile(file);
+    h.emotes.setOptions({ faceBlend: 0.4 });
+    await h.emotes.play(entry.id, { body: 'full', loop: true }); h.advance(500); await new Promise(resolve => setImmediate(resolve));
+    for (const [part] of AVATAR_TRACKING_GROUPS) {
+        h.emotes.setParameters(entry.id, { parts: { [part]: false } });
+        h.advance(); await new Promise(resolve => setImmediate(resolve));
+        assert.ok(h.emotes.frame.bones.every(([name]) => avatarTrackingBoneGroup(name) !== part), part);
+        assert.deepEqual(h.sent.at(-1)[2].frame, h.emotes.frame, 'peers receive the same masked pose');
+    }
+    assert.deepEqual(h.emotes.frame.bones, []); assert.deepEqual(h.emotes.frame.expressions, []); assert.equal(h.emotes.frame.hips, null);
+    assert.equal(h.emotes.frame.body, 'upper'); assert.equal(h.emotes.options.faceBlend, 0.4);
+    h.modules.get('core.scene').velocity.x = 6; h.advance(); assert.ok(h.emotes.active, 'disabling hips and legs releases locomotion');
+    h.emotes.setParameters(entry.id, { parts: { legs: true } }); h.advance(); assert.equal(h.emotes.active, null, 'leg emotes stop on movement');
+    h.emotes.setParameters(entry.id, { parts: { legs: false, arms: true } });
+    const saved = h.emotes.getParameters(entry.id); h.emotes.destroy();
+    const next = new AvatarEmotes(h.grid, null, h.now);
+    assert.deepEqual(next.getParameters(entry.id), saved); assert.equal(next.getParameters('wave').parts.head, true);
+    next.setParameters(entry.id, { body: 'full' });
+    assert.equal(next.getParameters(entry.id).parts.legs, true); assert.equal(next.getParameters(entry.id).parts.head, false, 'body range preserves individual upper-body choices');
+    next.resetParameters(entry.id); assert.equal(next.getParameters(entry.id).parts.head, true); assert.equal(next.getParameters(entry.id).parts.legs, false);
+    next.destroy();
+});
+
+for (const legacy of [false, true]) test(`VRM ${legacy ? 0 : 1} global facial influence blends against the tracked base without weakening body gestures`, async () => {
+    const model = await parseModelAsset(makeMinimalVRMBlob({ hierarchy: true, legacy, customExpressions: true }), { name: 'test.vrm' });
+    const layer = createModelAssetEmoteLayer(model), expressions = getModelAssetExpressionManager(model);
+    const arm = getModelAssetHumanoidBones(model).find(b => b.name === 'rightUpperArm').node;
+    const frame = { ...builtinEmoteClip('wave').sample(1), id: 'wave', label: 'Wave', weight: 1,
+        expressions: [['JawOpen', 0.2]], faceWeight: 0 };
+    try {
+        const settle = weight => {
+            for (let i = 0; i < 90; i++) {
+                layer.restore(); expressions.setValue('JawOpen', 0.8);
+                layer.apply({ ...frame, faceWeight: weight }, 1 / 60);
+            }
+            return expressions.getValue('JawOpen');
+        };
+        assert.ok(Math.abs(settle(0) - 0.8) < 0.001, '0% leaves tracking intact');
+        const waved = arm.quaternion.clone();
+        assert.ok(Math.abs(settle(0.5) - 0.5) < 0.001, '50% blends, rather than scaling expression values toward zero');
+        assert.ok(Math.abs(settle(1) - 0.2) < 0.001);
+        assert.ok(arm.quaternion.angleTo(waved) < 0.001, 'body influence stays full');
+        assert.ok(Math.abs(settle(0) - 0.8) < 0.001, 'turning face influence down releases current facial ownership');
+    } finally { layer.restore(); disposeModelAsset(model); }
+});
+
+test('global facial influence is included in signed pose payloads and defaults safely for older frames', async () => {
+    const h = harness(); h.emotes.setOptions({ faceBlend: 0.4 });
+    await h.emotes.play('wave'); h.advance(); await Promise.resolve();
+    assert.equal(h.sent[0][2].frame.faceWeight, 0.4);
+    assert.equal(normalizeEmoteFrame(h.sent[0][2].frame).faceWeight, 0.4);
+    const { faceWeight, ...old } = h.sent[0][2].frame;
+    assert.equal(normalizeEmoteFrame(old).faceWeight, 1);
+    for (const value of [null, NaN, Infinity, -1, 2, '0.5']) assert.equal(normalizeEmoteFrame({ ...old, faceWeight: value }), null);
+    h.emotes.destroy();
+});
+
+test('receiver checks signer, colocation, room, freshness, ordering and frame bounds; lost peers fade out', () => {
+    const h = harness();
+    const event = { verified: true, signature: 'test', fromPeerId: 'peer', signer: 'peer-key', timestamp: 1000,
+        clockId: 'clock', receiverClockId: 'clock', receivedNetworkAt: 1000,
+        payload: { roomId: 'layer--1', frame: { ...builtinEmoteClip('wave').sample(1), id: 'wave', label: 'Wave', weight: 1 } } };
+    for (const bad of [{ verified: false }, { signer: 'other-key' }, { fromPeerId: 'other' }, { timestamp: -4000 },
+        { payload: { ...event.payload, roomId: 'other-room' } }, { payload: { ...event.payload, frame: { ...event.payload.frame, hips: [Infinity, 0, 0] } } }]) assert.equal(h.emotes.receive({ ...event, ...bad }), false);
+    assert.equal(h.emotes.receive(event), true); assert.ok(h.emotes.getFrame('peer-key'));
+    assert.equal(h.emotes.receive(event), false, 'replay refused');
+    h.advance(800); assert.equal(h.emotes.getFrame('peer-key'), null, 'stalled sender expires');
+    h.modules.get('core.presence').api.isColocated = () => false;
+    assert.equal(h.emotes.receive({ ...event, timestamp: 2000, receivedNetworkAt: 2000 }), false);
+});
+
+test('stop/replacement wins an asynchronous import load and persisted library survives a new service', async () => {
+    const h = harness(), blob = makeVRMABlob(), file = new File([blob], 'My nod.vrma');
+    const hash = [...new Uint8Array(await crypto.subtle.digest('SHA-256', await blob.arrayBuffer()))].map(n => n.toString(16).padStart(2, '0')).join('');
+    h.modules.set('core.inventory', { api: { addFile: async () => ({ hash }) } });
+    const entry = await h.emotes.importFile(file); assert.equal(entry.label, 'My nod');
+    h.emotes.destroy();
+    const next = new AvatarEmotes(h.grid, null, h.now); assert.equal(next.list().at(-1).hash, hash);
+    let release; h.modules.set('core.storage', { api: { loadBlob: () => new Promise(resolve => { release = resolve; }) } });
+    const pending = next.play(entry.id); next.stop(); release(blob); assert.equal(await pending, null); assert.equal(next.active, null);
+    next.rename(entry.id, 'Greeting'); assert.equal(next.list().at(-1).label, 'Greeting');
+    next.remove(entry.id); assert.equal(next.list().length, BUILTIN_EMOTES.length); next.destroy();
+});
+
+for (const file of [makeFBXFile({ binary: true }), makeBVHFile()]) test(`${file.name} survives library reload with a nameless stored blob`, async () => {
+    const h = harness(), { files } = importStore(h);
+    const entry = await h.emotes.importFile(file), hash = entry.hash, blob = files.get(hash);
+    assert.equal(entry.format, file.name.endsWith('.fbx') ? 'vrma' : 'bvh');
+    assert.equal((await h.emotes.importFile(file)).id, entry.id);
+    h.emotes.setParameters(entry.id, { body: 'full', speed: 1.5, loop: true });
+    h.emotes.rename(entry.id, 'My motion'); h.emotes.destroy();
+    const next = new AvatarEmotes(h.grid, null, h.now);
+    try {
+        assert.equal(next.list().at(-1).label, 'My motion');
+        assert.deepEqual(await next.getAsset(entry.id), { hash, name: `My motion.${entry.format}`, size: blob.size, mimeType: 'application/octet-stream' });
+        await assert.rejects(next.getAsset('wave'), /imported animation/);
+        await next.play(entry.id, { preview: true });
+        assert.ok(next.active.clip.sample(1, 'full').bones.length);
+        assert.equal(next.active.options.speed, 1.5);
+        assert.equal(next.active.options.body, 'full');
+        assert.equal(next.active.options.loop, true);
+    } finally { next.destroy(); }
+});
+
+test('GLB selection saves source and portable clips for player and AI avatars across reloads', async () => {
+    const h = harness(), source = makeGLBAnimationFile(), files = new Map(), names = new Map();
+    h.modules.set('core.inventory', { api: { addFile: async file => {
+        const hash = [...new Uint8Array(await crypto.subtle.digest('SHA-256', await file.arrayBuffer()))].map(n => n.toString(16).padStart(2, '0')).join('');
+        files.set(hash, new Blob([file])); names.set(hash, file.name); return { hash };
+    } } });
+    h.modules.set('core.storage', { api: { loadBlob: async hash => files.get(hash) } });
+    assert.equal((await h.emotes.inspectImport(source)).length, 2); assert.equal(files.size, 0);
+    await assert.rejects(h.emotes.importFile(source), /Choose an animation/); assert.equal(files.size, 0);
+    const nod = await h.emotes.importFile(source, { clipIndex: 0 });
+    const crouch = await h.emotes.importFile(source, { clipIndex: 1 });
+    assert.equal(nod.format, 'vrma'); assert.equal(nod.label, 'Nod'); assert.notEqual(nod.hash, crouch.hash);
+    assert.equal((await h.emotes.importFile(source, { clipIndex: 0 })).id, nod.id);
+    assert.equal(files.size, 3); assert.ok([...names.values()].includes(source.name));
+    h.emotes.destroy(); const next = new AvatarEmotes(h.grid, null, h.now);
+    try {
+        const asset = await next.getAsset(crouch.id);
+        assert.equal(asset.name, 'Crouch.vrma'); assert.equal(asset.hash, crouch.hash);
+        await next.play(crouch.id, { preview: true, body: 'full' });
+        assert.ok(Math.abs(next.active.clip.sample(1, 'full').hips[1] + 0.3) < 1e-6);
+        next.remove(nod.id); next.remove(crouch.id); assert.equal(files.size, 3, 'removal leaves Inventory intact');
+    } finally { next.destroy(); }
+});
+
+test('bulk GLB import skips existing clips without replacing edits, stores the source once, and can be repeated', async () => {
+    const h = harness(), { files, writes } = importStore(h), source = makeGLBAnimationFile(), progress = [];
+    const existing = await h.emotes.importFile(source, { clipIndex: 0 });
+    h.emotes.rename(existing.id, 'My nod'); h.emotes.setParameters(existing.id, { speed: 1.5, parts: { face: false } });
+    writes.length = 0;
+    const result = await h.emotes.importLibrary(source, { onProgress: item => progress.push(item) });
+    assert.deepEqual(result.imported.map(e => e.label), ['Crouch']); assert.deepEqual(result.skipped.map(e => e.label), ['My nod']);
+    assert.deepEqual(result.errors, []); assert.equal(result.cancelled, false);
+    assert.deepEqual(progress.filter(p => p.stage === 'importing').map(p => [p.completed, p.total]), [[0, 2], [1, 2]]);
+    assert.deepEqual(writes, [source.name, 'Crouch.vrma']); assert.equal(files.size, 3);
+    assert.equal(h.emotes.getParameters(existing.id).speed, 1.5); assert.equal(h.emotes.getParameters(existing.id).parts.face, false);
+    writes.length = 0;
+    const repeated = await h.emotes.importLibrary(source);
+    assert.equal(repeated.imported.length, 0); assert.equal(repeated.skipped.length, 2); assert.equal(writes.length, 0);
+    h.emotes.destroy(); const next = new AvatarEmotes(h.grid, null, h.now);
+    assert.equal(next.library.length, 2); assert.ok((await next.getAsset(result.imported[0].id)).name.endsWith('.vrma')); next.destroy();
+});
+
+test('a large saved library survives reload and loads only the selected animation', async () => {
+    const entries = Array.from({ length: EMOTE_LIBRARY_LIMIT - 1 }, (_, i) => {
+        const hash = (i + 1).toString(16).padStart(16, '0') + 'a'.repeat(48);
+        return { id: 'custom-' + hash.slice(0, 16), hash, label: `Existing ${i}`, duration: 1, format: 'vrma' };
+    });
+    const h = harness({ emoteLibrary: entries }), { files, writes } = importStore(h);
+    assert.equal(h.emotes.library.length, EMOTE_LIBRARY_LIMIT - 1);
+    assert.equal(h.emotes.clipCache.size, 0);
+    const imported = await h.emotes.importFile(new File([makeVRMABlob()], 'Last animation.vrma'));
+    h.emotes.rename(imported.id, 'Saved at the end');
+    h.emotes.setParameters(imported.id, { speed: 1.5, parts: { face: false } });
+    assert.equal(writes.length, 1);
+    h.emotes.destroy();
+    let loads = 0;
+    h.modules.get('core.storage').api.loadBlob = async hash => { loads++; return files.get(hash); };
+    const next = new AvatarEmotes(h.grid, null, h.now);
+    try {
+        assert.equal(next.list().length, EMOTE_LIBRARY_LIMIT + BUILTIN_EMOTES.length);
+        assert.equal(next.list().at(-1).label, 'Saved at the end');
+        assert.equal(next.getParameters(imported.id).speed, 1.5);
+        assert.equal(next.getParameters(imported.id).parts.face, false);
+        assert.equal(loads, 0, 'restoring metadata never reads animation bytes');
+        await next.play(imported.id, { preview: true });
+        assert.equal(next.status().playing, 'Saved at the end');
+        assert.equal(loads, 1); assert.equal(next.clipCache.size, 1);
+    } finally { next.destroy(); }
+});
+
+test('bulk import reports a bad clip, keeps valid clips, and respects capacity without rejecting duplicates', async () => {
+    const h = harness(), { writes } = importStore(h);
+    const bad = makeGLBAnimationFile(doc => { doc.animations[1].samplers[0].interpolation = 'CUBICSPLINE'; });
+    const partial = await h.emotes.importLibrary(bad);
+    assert.equal(partial.imported.length, 1); assert.equal(partial.errors[0].label, 'Crouch'); assert.match(partial.errors[0].message, /linear or step/);
+    assert.equal(writes.filter(n => n === bad.name).length, 1);
+    h.emotes.saveLibrary([...h.emotes.library, ...Array.from({ length: EMOTE_LIBRARY_LIMIT - 1 }, (_, i) => {
+        const hash = (i + 1).toString(16).padStart(16, '0') + 'a'.repeat(48);
+        return { id: 'custom-' + hash.slice(0, 16), hash, label: `Existing ${i}`, duration: 1, format: 'vrma' };
+    })]);
+    writes.length = 0;
+    const full = await h.emotes.importLibrary(makeGLBAnimationFile());
+    assert.equal(full.skipped.length, 1); assert.equal(full.imported.length, 0); assert.match(full.errors[0].message, /full/);
+    assert.ok(full.errors[0].message.includes(EMOTE_LIBRARY_LIMIT.toLocaleString()));
+    assert.equal(writes.length, 0); assert.equal(h.emotes.library.length, EMOTE_LIBRARY_LIMIT); h.emotes.destroy();
+});
+
+test('bulk import cancellation preserves completed clips and unload prevents late library writes', async () => {
+    const h = harness(); importStore(h);
+    const abort = new AbortController();
+    const result = await h.emotes.importLibrary(makeGLBAnimationFile(), { signal: abort.signal,
+        onProgress: p => { if (p.completed === 1) abort.abort(); } });
+    assert.equal(result.cancelled, true); assert.equal(result.imported.length, 1); assert.equal(h.emotes.library.length, 1); h.emotes.destroy();
+    const pending = harness(); let started, finish, calls = 0;
+    const saving = new Promise(resolve => { started = resolve; });
+    pending.modules.set('core.inventory', { api: { addFile: () => { calls++; started(); return new Promise(resolve => { finish = resolve; }); } } });
+    const operation = pending.emotes.importLibrary(makeGLBAnimationFile()); await saving;
+    pending.emotes.destroy(); finish({ hash: 'a'.repeat(64) });
+    assert.equal((await operation).cancelled, true); assert.equal(calls, 1); assert.equal(pending.emotes.library.length, 0);
+    assert.equal(pending.records.has('emoteLibrary'), false);
+});
+
+test('chat commands perform only on submission, preserve failed drafts, and send plain action text', async () => {
+    const played = [], sent = [], errors = [];
+    const modules = new Map([
+        ['core.presence', { api: { playEmote: async id => { played.push(id); if (id === 'bad') throw new Error('Unknown emote'); return { action: 'waves' }; } } }],
+        ['core.network', { api: { chat: { getActiveRoomId: () => 'here', sendMessage: text => { sent.push(text); return {}; } } } }],
+        ['core.ui', { api: { showNotification: message => errors.push(message) } }]
+    ]);
+    const panel = new ChatPanel({ modules: { get: id => modules.get(id) } });
+    const tab = { id: 'layer:here', type: 'layer', roomId: 'here', draft: '/wave' }; panel.tabs = [tab]; panel.activeTabId = tab.id;
+    panel._retainTab = () => {}; panel._persistState = () => {}; panel._renderAll = () => {};
+    await panel._sendActive(); assert.deepEqual(played, ['wave']); assert.deepEqual(sent, ['/me waves']); assert.equal(tab.draft, '');
+    tab.draft = '/emote bad'; await panel._sendActive(); assert.equal(tab.draft, '/emote bad'); assert.equal(errors.length, 1);
+    tab.draft = '/wave'; tab.roomId = 'old-room'; await panel._sendActive(); assert.equal(sent.length, 1);
+    tab.roomId = 'here'; tab.draft = '/me smiles'; await panel._sendActive(); assert.equal(sent.at(-1), '/me smiles');
+    assert.deepEqual(parseEmoteCommand('/EmOtE My nod'), { type: 'play', id: 'My nod' });
+    assert.equal(parseEmoteCommand('hello /wave'), null);
+    assert.deepEqual(parseEmoteCommand('/think'), { type: 'play', id: 'think' });
+    assert.deepEqual(parseEmoteCommand('/thinking'), { type: 'play', id: 'think' });
+    let finish;
+    modules.get('core.presence').api.playEmote = () => new Promise(resolve => { finish = resolve; });
+    tab.draft = '/wave'; const pending = panel._sendActive(); tab.draft = 'Next message';
+    finish({ action: 'waves' }); await pending; assert.equal(tab.draft, 'Next message', 'loading an animation does not erase newer typing');
+});
+
+test('chat resolves customized commands through the current Presence instance and keeps conversation restrictions', async () => {
+    const h = harness(), sent = [], played = [], errors = [];
+    h.emotes.setCommand('wave', 'hello');
+    const presence = h.modules.get('core.presence');
+    presence.api.resolveEmoteCommand = text => h.emotes.resolveCommand(text);
+    presence.api.playEmote = async id => { played.push(id); return { action: id === 'wave' ? 'waves' : 'nods' }; };
+    h.modules.get('core.network').api.chat.sendMessage = text => { sent.push(text); return {}; };
+    h.modules.set('core.ui', { api: { showNotification: message => errors.push(message) } });
+    const panel = new ChatPanel(h.grid), tab = { id: 'layer:here', type: 'layer', roomId: 'layer--1', draft: '/HELLO' };
+    panel.tabs = [tab]; panel.activeTabId = tab.id;
+    panel._retainTab = () => {}; panel._persistState = () => {}; panel._renderAll = () => {};
+    await panel._sendActive(); assert.deepEqual(played, ['wave']); assert.deepEqual(sent, ['/me waves']);
+    tab.type = 'dm'; tab.draft = '/hello'; await panel._sendActive();
+    assert.equal(played.length, 1); assert.equal(sent.length, 1); assert.equal(tab.draft, '/hello'); assert.equal(errors.length, 1);
+    tab.type = 'layer';
+    h.modules.set('core.presence', { api: { ...presence.api, resolveEmoteCommand: text => parseEmoteCommand(text, new Map([['hello', 'nod']])) } });
+    await panel._sendActive(); assert.equal(played.at(-1), 'nod'); assert.equal(sent.at(-1), '/me nods');
+    h.emotes.destroy();
+});
+
+
+test('mixed-file bulk import expands FBX takes, continues after bad files, and preserves duplicates and settings', async () => {
+    const h = harness(), { writes, files } = importStore(h);
+    const fbx = makeFBXLibraryFile(), glb = makeGLBAnimationFile(), bvh = makeBVHFile();
+    const vrma = new File([makeVRMABlob()], 'Face.vrma');
+    const corrupt = new File(['broken FBX'], 'Broken.fbx'), unsupported = new File(['other'], 'Other.txt');
+    const selected = [fbx, corrupt, glb, bvh, unsupported, vrma], progress = [];
+    const result = await h.emotes.importFiles(selected, { onProgress: p => progress.push(p) });
+    assert.deepEqual(result.imported.map(e => e.label), ['Test Nod', 'Second nod', 'Nod', 'Crouch', 'Motion nod', 'Face']);
+    assert.equal(result.errors.length, 2); assert.equal(result.cancelled, false);
+    assert.deepEqual(result.errors.map(e => e.file), ['Broken.fbx', 'Other.txt']);
+    assert.equal(writes.filter(n => n === fbx.name).length, 1); assert.equal(writes.filter(n => n === glb.name).length, 1);
+    assert.deepEqual([...new Set(progress.map(p => p.fileIndex))], [0, 1, 2, 3, 4, 5]);
+    const id = result.imported[1].id;
+    h.emotes.rename(id, 'My second nod'); h.emotes.setParameters(id, { parts: { head: false } }); writes.length = 0;
+    const retry = await h.emotes.importFiles(selected);
+    assert.equal(retry.imported.length, 0); assert.equal(retry.skipped.length, 6); assert.equal(writes.length, 0);
+    assert.equal(h.emotes.getParameters(id).parts.head, false);
+    h.emotes.destroy(); const next = new AvatarEmotes(h.grid, null, h.now);
+    assert.equal(next.library.length, 6);
+    const asset = await next.getAsset(id); assert.equal(asset.name, 'My second nod.vrma');
+    assert.ok((await loadEmoteClip(files.get(asset.hash))).sample(1).bones[0][1][0] < 0);
+    next.destroy();
+});
+
+test('bulk FBX failures are isolated to one take, and cancellation between files stops the queue', async () => {
+    const h = harness(); importStore(h);
+    const bad = makeFBXLibraryFile({ mutate(nodes) {
+        nodes.find(n => n.name === 'Objects').children.find(n => n.props[0] === 114).children[1].props[0].values[1] = NaN;
+    } });
+    const partial = await h.emotes.importLibrary(bad);
+    assert.equal(partial.imported.length, 1); assert.equal(partial.errors.length, 1);
+    assert.equal(partial.errors[0].label, 'Second nod'); assert.match(partial.errors[0].message, /invalid animation keys/);
+    const abort = new AbortController();
+    const result = await h.emotes.importFiles([makeBVHFile(), makeGLBAnimationFile()], { signal: abort.signal,
+        onProgress: p => { if (p.fileIndex === 1) abort.abort(); } });
+    assert.equal(result.cancelled, true); assert.equal(result.imported.length, 1); assert.equal(h.emotes.library.length, 2);
+    await assert.rejects(h.emotes.importFiles(Array(65).fill(makeBVHFile())), /64/);
+    h.emotes.destroy();
+});

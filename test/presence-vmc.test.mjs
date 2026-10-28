@@ -25,16 +25,20 @@ test('presence VMC wiring survives two reloads and disable/enable without retain
         for (let cycle = 0; cycle < 3; cycle++) {
             const cleanup = [];
             await definition.onLoad(grid, { use(dispose) { cleanup.push(dispose); } });
-            definition.manager.selfAvatar = { setPresence() {}, _avatarLease: { setTrackingFrame(frame) { received.push(frame); } } };
-            if (cycle === 0) definition.api.setTrackingSettings({ arms: false, legs: true, smoothing: 0.1 });
+            let lastSource;
+            definition.manager.selfAvatar = { setPresence() {}, _avatarLease: { setTrackingFrame(frame, options, source) { lastSource = source; received.push(frame); } } };
+            if (cycle === 0) definition.api.setTrackingSettings({ arms: false, legs: true, smoothing: 0.1, boneSpace: 'normalized' });
             assert.equal(definition.api.getTrackingSettings().arms, false);
             assert.equal(definition.api.getTrackingSettings().legs, true);
             assert.equal(definition.api.getTrackingSettings().smoothing, 0.1);
+            assert.equal(definition.api.getTrackingSettings().boneSpace, 'normalized');
             assert.equal(listeners.size, 1);
             await commands.get('vmc')(['start', '39540']); assert.equal(starts, cycle + 1);
             const frame = { bones: [['hips', [0, 0, 0, 1]]], expressions: [] };
             for (const listener of listeners) listener(frame);
             assert.equal(received.at(-1), frame);
+            assert.equal(lastSource, 'vmc');
+            definition.api.setTrackingFrame(frame); assert.equal(lastSource, 'model');
             await commands.get('vmc')(['start', '39540', 'extra']); assert.equal(starts, cycle + 1);
             await commands.get('vmc')(['stop']); assert.deepEqual(received.at(-1), { bones: [], expressions: [] });
             definition.onDisable(); definition.onEnable();

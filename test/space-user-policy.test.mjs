@@ -1,0 +1,163 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import * as THREE from 'three';
+import { getSpaceUserRestriction } from '../src/modules/core/spaces/SpaceUserPolicy.js';
+import PermissionsModule from '../src/modules/core/permissions/index.js';
+import { PermissionManager } from '../src/modules/core/permissions/PermissionManager.js';
+import { WorldInteractions } from '../src/modules/core/ui/WorldInteractions.js';
+import { ObjectsMenu } from '../src/modules/core/ui/ObjectsMenu.js';
+import { TransformGestureManager } from '../src/modules/core/ui/TransformGestureManager.js';
+import { InventoryManager } from '../src/modules/core/inventory/InventoryManager.js';
+import { FileManager } from '../src/modules/core/files/FileManager.js';
+
+function harness(properties = {}) {
+    const state = { layer: 2, level: 2, componentState: 'loaded',
+        context: { type: 'personal', owner: 'owner', targetLayer: 2 } };
+    const component = { type: 'space-users', enabled: true, properties };
+    const components = new Map([[2, [component]]]);
+    const notifications = [], reads = [];
+    const modules = new Map();
+    const grid = { modules: { get: id => modules.get(id),
+        getState: id => id === 'core.components' ? state.componentState : 'loaded', emit() {} } };
+    const permissions = new PermissionManager(grid);
+    permissions.getLevel = () => state.level;
+    modules.set('core.users', { api: { getCurrentUser: () => ({ publicKey: 'user' }) } });
+    modules.set('core.spaces', { api: {
+        getActiveLayer: () => state.layer,
+        getContext: () => state.context,
+        getSpaceComponents: layer => { reads.push(layer); return components.get(layer) || []; }
+    } });
+    modules.set('core.permissions', { api: {
+        can: (action, options) => permissions.canUser('user', action, options),
+        getLevel: () => state.level
+    } });
+    modules.set('core.ui', { api: { showNotification: text => notifications.push(text) } });
+    return { grid, state, component, components, modules, permissions, notifications, reads };
+}
+
+test('Users placement switches default to allowed and file-only blocks leave other objects available', () => {
+    const h = harness();
+    for (const type of ['core:file', 'core:directory', 'core:cube']) {
+        assert.equal(h.permissions.canUser('visitor', 'entity:spawn', { layerId: 2, entityType: type }), true);
+    }
+    h.component.properties.blockFilePlacement = true;
+    for (const type of ['core:file', 'core:directory']) {
+        assert.equal(h.permissions.canUser('visitor', 'entity:spawn', { layerId: 2, entityType: type }), false);
+    }
+    assert.equal(h.permissions.canUser('visitor', 'entity:spawn', { layerId: 2, entityType: 'core:cube' }), true);
+    h.component.properties.blockObjectSpawning = true;
+    assert.equal(h.permissions.canUser('visitor', 'entity:spawn', { layerId: 2 }), false);
+    assert.equal(h.permissions.canUser('visitor', 'entity:duplicate', { layerId: 2 }), false);
+    assert.equal(h.permissions.canUser('visitor', 'entity:modify', { layerId: 2 }), true);
+});
+
+test('owner/admin exemption is optional and never elevates an ordinary viewer', () => {
+    const h = harness({ blockFilePlacement: true, blockObjectSpawning: true, blockObjectSelection: true });
+    for (const level of [3, 4]) {
+        h.state.level = level;
+        assert.equal(getSpaceUserRestriction(h.grid, 'entity:select'), null);
+        assert.equal(h.permissions.canUser('admin', 'entity:spawn', { layerId: 2 }), true);
+        h.component.properties.exemptInteractionAdmins = false;
+        assert.ok(getSpaceUserRestriction(h.grid, 'entity:select'));
+        assert.equal(h.permissions.canUser('admin', 'entity:spawn', { layerId: 2 }), false);
+        assert.equal(h.permissions.canUser('admin', 'space:modify', { layerId: 2 }), true);
+        delete h.component.properties.exemptInteractionAdmins;
+    }
+    h.state.level = 1;
+    h.component.enabled = false;
+    assert.equal(h.permissions.canUser('viewer', 'entity:spawn', { layerId: 2 }), false);
+});
+
+test('active policy follows layer changes and component lifecycle without overlay leakage or stale modules', () => {
+    const h = harness({ blockObjectSpawning: true });
+    assert.ok(getSpaceUserRestriction(h.grid, 'entity:spawn'));
+    h.state.layer = 3;
+    assert.equal(getSpaceUserRestriction(h.grid, 'entity:spawn'), null);
+    h.state.layer = 2;
+    h.component.enabled = false;
+    assert.equal(getSpaceUserRestriction(h.grid, 'entity:spawn'), null);
+    h.component.enabled = true;
+    for (const state of ['disabled', 'unloading', 'error']) {
+        h.state.componentState = state;
+        assert.equal(getSpaceUserRestriction(h.grid, 'entity:spawn'), null);
+    }
+    h.state.componentState = 'loaded';
+    assert.ok(getSpaceUserRestriction(h.grid, 'entity:spawn'));
+    h.modules.set('core.spaces', { api: { getActiveLayer: () => 4, getSpaceComponents: () => [] } });
+    assert.equal(getSpaceUserRestriction(h.grid, 'entity:spawn'), null);
+});
+
+test('visitors use the remote grant with policy from the active runtime layer, not a same-numbered local layer', () => {
+    const h = harness({ blockFilePlacement: true });
+    h.state.layer = -2;
+    h.state.context = { type: 'visiting', owner: 'remote-owner', targetLayer: 2 };
+    h.components.set(-2, [h.component]);
+    h.components.set(2, []);
+    const module = { ...PermissionsModule, grid: h.grid, manager: h.permissions,
+        remotePermissions: new Map(), remoteSessionPermissions: new Map([['remote-owner', { 2: 2 }]]) };
+    assert.equal(module._canUserWithContext('user', 'entity:spawn', { layerId: -2, entityType: 'core:file' }), false);
+    assert.equal(module._canUserWithContext('user', 'entity:spawn', { layerId: -2, entityType: 'core:cube' }), true);
+    module.remoteSessionPermissions.get('remote-owner')[2] = 3;
+    assert.equal(module._canUserWithContext('user', 'entity:spawn', { layerId: -2, entityType: 'core:file' }), true);
+    assert.ok(h.reads.includes(-2));
+    h.state.level = 4;
+    h.state.context.owner = null;
+    assert.ok(getSpaceUserRestriction(h.grid, 'entity:spawn', { entityType: 'core:file' }),
+        'an unresolved remote owner must not inherit the user’s local owner role');
+});
+
+test('blocked OS file/folder placement and Inventory manifests do not ingest bytes or consume stored items', async () => {
+    const h = harness({ blockFilePlacement: true });
+    let spawned = 0, cancelled = 0, prepared = 0;
+    h.modules.set('core.entities', { api: { spawn: () => { spawned++; } } });
+    h.modules.set('core.storage', { api: { cancelLocalFileReference: () => { cancelled++; } } });
+    h.modules.set('core.files', { api: { prepareManifestForCurrentSpace: () => { prepared++; } } });
+    const files = new FileManager(h.grid);
+    assert.equal(await files.spawnFileEntity({ name: 'test.glb' }, { x: 0, y: 1, z: 0 }), null);
+    assert.equal(await files.spawnDirectoryEntity({ name: 'folder' }, { x: 0, y: 1, z: 0 }), null);
+    const inventory = new InventoryManager(h.grid);
+    const meta = { cid: 'stored', name: 'avatar.vrm', hash: 'a'.repeat(64) };
+    inventory.items = [meta];
+    assert.deepEqual(await inventory.placeInWorld(['stored'], [], { x: 0, y: 1, z: 0 }, { keep: false }), []);
+    assert.deepEqual(inventory.items, [meta]);
+    assert.equal(await inventory._spawnManifest(meta, { x: 0, y: 1, z: 0 }), null);
+    assert.equal(await inventory._spawnManifest({ ...meta, isDirectory: true }, { x: 0, y: 1, z: 0 }), null);
+    assert.equal(spawned, 0);
+    assert.equal(prepared, 0);
+    assert.equal(cancelled, 1);
+    assert.equal(meta.cid, 'stored');
+    assert.match(h.notifications[0], /Placing files is blocked/);
+});
+
+test('selection blocks click, marquee, Objects hierarchy, and grabbing while allowing media controls', async () => {
+    const h = harness({ blockObjectSelection: true });
+    let mediaClicks = 0, mediaToggles = 0;
+    const entity = { id: 'file', type: 'core:file', data: { owner: 'user' }, mesh: new THREE.Group(),
+        isMediaFile: () => true, toggleMediaControls: () => { mediaToggles++; },
+        mediaControls: { handleMouseDown: () => { mediaClicks++; return true; } } };
+    h.modules.set('core.entities', { api: { get: () => entity, getAll: () => [entity] } });
+    const world = new WorldInteractions(h.grid);
+    world._watchMediaToggleClick = () => {};
+    world._getActiveEntity = () => entity;
+    const objects = new ObjectsMenu(h.grid);
+    const gestures = new TransformGestureManager(h.grid, world);
+    assert.equal(gestures.begin('file', { historyLabel: 'XR grab' }), null);
+    world._onCameraSelectionClick({ entityId: 'file' });
+    world._onWorldMouseDown({ button: 0, screenX: 1, screenY: 1 });
+    world._selectInRect(0, 0, 100, 100);
+    await world._onEntityMouseDown({ entityId: 'file', screenX: 1, screenY: 1 });
+    assert.equal(world.selection.size, 0);
+    assert.equal(world.boxState, null);
+    assert.equal(world.dragState, null);
+    assert.equal(objects._isSelectableEntity(entity), false);
+    world._onCameraSelectionClick({ entityId: 'file', object: { userData: { mediaAction: 'play' } } });
+    assert.equal(mediaClicks, 1);
+    assert.equal(mediaToggles, 1);
+    let disposed = 0;
+    world.selection.set('file', { entity, helper: { removeFromParent() {}, dispose() { disposed++; } } });
+    world._enforceSelectionPolicy();
+    assert.equal(world.selection.size, 0);
+    assert.equal(disposed, 1);
+    h.component.properties.blockObjectSelection = false;
+    assert.equal(objects._isSelectableEntity(entity), true);
+});

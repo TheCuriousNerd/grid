@@ -11,7 +11,7 @@ const REQUIRED_VRM_HUMAN_BONES = [
  * and one MToon material with a visible time-dependent UV scroll. Keeping this
  * synthetic avoids checking a large third-party avatar into the repository.
  */
-export function makeMinimalVRMBlob({ hierarchy = false, legacy = false, customExpressions = false, fullBodyBounds = false } = {}) {
+export function makeMinimalVRMBlob({ hierarchy = false, legacy = false, customExpressions = false, facePresets = false, fullBodyBounds = false, fingers = false } = {}) {
     const binary = new ArrayBuffer(80);
     new Float32Array(binary, 0, 9).set(fullBodyBounds ? [0, -1.6, 0, 1, 0.1, 0, 0, 0.1, 0] : [
         0, 0, 0,
@@ -31,6 +31,15 @@ export function makeMinimalVRMBlob({ hierarchy = false, legacy = false, customEx
         for (const [index, children] of [[0,[1,3,6]],[1,[2,9,12]],[3,[4]],[4,[5]],[6,[7]],[7,[8]],[9,[10]],[10,[11]],[12,[13]],[13,[14]]]) nodes[index].children = children;
     }
     nodes[2].mesh = 0;
+    const boneNames = [...REQUIRED_VRM_HUMAN_BONES];
+    if (fingers && hierarchy) {
+        let parent = 14;
+        for (const [joint, translation] of [['Proximal', [-0.07, -0.008, 0.018]], ['Intermediate', [-0.035, 0, 0]], ['Distal', [-0.025, 0, 0]]]) {
+            const name = `rightIndex${joint}`, id = nodes.length;
+            nodes[parent].children = [id];
+            nodes.push({ name, translation }); boneNames.push(name); parent = id;
+        }
+    }
 
     const json = {
         asset: { version: '2.0' },
@@ -45,7 +54,7 @@ export function makeMinimalVRMBlob({ hierarchy = false, legacy = false, customEx
                 },
                 humanoid: {
                     humanBones: Object.fromEntries(
-                        REQUIRED_VRM_HUMAN_BONES.map((name, node) => [name, { node }])
+                        boneNames.map((name, node) => [name, { node }])
                     )
                 },
                 expressions: { preset: {
@@ -97,6 +106,11 @@ export function makeMinimalVRMBlob({ hierarchy = false, legacy = false, customEx
             JawOpen: { morphTargetBinds: [{ node: 2, index: 0, weight: 1 }] }
         };
     }
+    if (facePresets) {
+        for (const name of ['aa', 'ou', 'blinkLeft', 'blinkRight', 'sad']) {
+            json.extensions.VRMC_vrm.expressions.preset[name] = { morphTargetBinds: [{ node: 2, index: 0, weight: 1 }] };
+        }
+    }
     if (legacy) {
         // VRM0's facing/bone X/Z basis is the half turn of VRM1.
         for (const node of nodes) { node.translation[0] *= -1; node.translation[2] *= -1; }
@@ -107,8 +121,10 @@ export function makeMinimalVRMBlob({ hierarchy = false, legacy = false, customEx
             meta: { title: 'Legacy test avatar', author: 'Grid', allowedUserName: 'Everyone',
                 violentUssageName: 'Disallow', sexualUssageName: 'Disallow', commercialUssageName: 'Disallow', licenseName: 'CC0' },
             humanoid: { humanBones: Object.entries(modern.humanoid.humanBones).map(([bone, info]) => ({ bone, node: info.node, useDefaultValues: true })) },
-            ...(customExpressions ? { blendShapeMaster: { blendShapeGroups: [
-                { name: 'JawOpen', presetName: 'unknown', binds: [{ mesh: 0, index: 0, weight: 100 }] }
+            ...(customExpressions || facePresets ? { blendShapeMaster: { blendShapeGroups: [
+                ...(customExpressions ? [{ name: 'JawOpen', presetName: 'unknown', binds: [{ mesh: 0, index: 0, weight: 100 }] }] : []),
+                ...(facePresets ? ['a', 'u', 'blink_l', 'blink_r', 'joy', 'sorrow'].map(name => ({ name, presetName: name,
+                    binds: [{ mesh: 0, index: 0, weight: 100 }] })) : [])
             ] } } : {}) };
     }
     const jsonBytes = new TextEncoder().encode(JSON.stringify(json));

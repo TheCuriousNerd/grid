@@ -273,6 +273,7 @@ export class NetworkPanel {
         statusTab.onclick = () => selectTab('status');
         connectionsTab.onclick = () => {
             selectTab('connections');
+            void this.net.refreshServerConnections?.();
             connectionsPanel.querySelector('.gn-direct-address')?.focus?.();
         };
         const tabButtons = [statusTab, connectionsTab];
@@ -409,6 +410,56 @@ export class NetworkPanel {
         card.append(heading, description, form);
         panel.appendChild(card);
 
+        const links = this._connectionSection('Server connections',
+            'Links shared by profiles on this machine. Disconnect pauses a link until you connect again or restart Grid.', 'gn-server-links');
+        const refresh = document.createElement('button');
+        refresh.type = 'button';
+        refresh.className = 'gn-ping-btn gn-connections-refresh';
+        refresh.textContent = 'Refresh';
+        refresh.onclick = async () => {
+            refresh.disabled = true;
+            try { await this.net.refreshServerConnections?.(); }
+            finally { refresh.disabled = false; }
+        };
+        links.querySelector('.gn-section-heading').appendChild(refresh);
+        panel.appendChild(links);
+        this._renderServerConnectionsInto(links.querySelector('.gn-peer-list'));
+
+        const saved = this._connectionSection('Saved servers',
+            'Save addresses for this profile. Public servers still need identity verification when you connect.', 'gn-saved-servers');
+        const saveForm = document.createElement('form');
+        saveForm.className = 'gn-saved-form';
+        const savedAddress = document.createElement('input');
+        savedAddress.className = 'gn-direct-address gn-saved-address';
+        savedAddress.placeholder = 'IP address or hostname:port';
+        savedAddress.setAttribute('aria-label', 'Server address to save');
+        savedAddress.autocomplete = 'off';
+        savedAddress.spellcheck = false;
+        const savedName = document.createElement('input');
+        savedName.className = 'gn-direct-address gn-saved-name';
+        savedName.placeholder = 'Name (optional)';
+        savedName.setAttribute('aria-label', 'Saved server name');
+        savedName.maxLength = 80;
+        const add = document.createElement('button');
+        add.type = 'submit';
+        add.className = 'gn-action-button gn-saved-add';
+        add.textContent = 'Add saved server';
+        const saveResult = document.createElement('div');
+        saveResult.className = 'gn-direct-result';
+        saveResult.setAttribute('role', 'status');
+        saveForm.append(savedAddress, savedName, add, saveResult);
+        saveForm.onsubmit = event => {
+            event?.preventDefault?.();
+            try {
+                const server = this.net.saveServer(savedAddress.value, savedName.value);
+                this._setDirectConnectionResult(saveResult, `Saved ${server.name || server.address}.`, 'success');
+                savedAddress.value = ''; savedName.value = '';
+            } catch (error) { this._setDirectConnectionResult(saveResult, error.message, 'error'); }
+        };
+        saved.appendChild(saveForm);
+        panel.appendChild(saved);
+        this._renderSavedServersInto(saved.querySelector('.gn-peer-list'));
+
         const trusted = document.createElement('section');
         trusted.className = 'gn-roster-section gn-trusted-section';
         const trustedHeading = document.createElement('div');
@@ -417,7 +468,7 @@ export class NetworkPanel {
         trustedCopy.className = 'gn-section-copy';
         const trustedLabel = document.createElement('div');
         trustedLabel.className = 'gn-section-label';
-        trustedLabel.textContent = 'Saved servers';
+        trustedLabel.textContent = 'Trusted public servers';
         const trustedDescription = document.createElement('div');
         trustedDescription.className = 'gn-section-description';
         trustedDescription.textContent = 'Servers trusted by this Grid installation, shared by every local profile and remembered by identity.';
@@ -433,6 +484,111 @@ export class NetworkPanel {
         this._renderTrustedServersInto(trustedList, trustedCount);
 
         return panel;
+    }
+
+    _connectionSection(title, description, className) {
+        const section = document.createElement('section');
+        section.className = `gn-roster-section ${className}`;
+        const heading = document.createElement('div');
+        heading.className = 'gn-section-heading';
+        const copy = document.createElement('div');
+        copy.className = 'gn-section-copy';
+        const label = document.createElement('div');
+        label.className = 'gn-section-label'; label.textContent = title;
+        const detail = document.createElement('div');
+        detail.className = 'gn-section-description'; detail.textContent = description;
+        copy.append(label, detail); heading.appendChild(copy);
+        const list = document.createElement('div');
+        list.className = 'gn-peer-list'; list.setAttribute('role', 'list');
+        section.append(heading, list);
+        return section;
+    }
+
+    hasConnectionPanels() {
+        return [...document.querySelectorAll('.gn-connections-panel')].some(panel => !panel.hidden);
+    }
+
+    renderServerConnections() {
+        for (const list of document.querySelectorAll('.gn-server-links .gn-peer-list')) this._renderServerConnectionsInto(list);
+    }
+
+    _serverRow(list, title, subtitle) {
+        const row = document.createElement('div');
+        row.className = 'gn-peer-item'; row.setAttribute('role', 'listitem');
+        const info = document.createElement('div'); info.className = 'gn-peer-info';
+        const name = document.createElement('div'); name.className = 'gn-peer-name'; name.textContent = title; name.title = title;
+        const meta = document.createElement('div'); meta.className = 'gn-peer-machine'; meta.textContent = subtitle;
+        info.append(name, meta); row.appendChild(info); list.appendChild(row);
+        return row;
+    }
+
+    _connectionButton(row, label, className, action) {
+        const button = document.createElement('button');
+        button.type = 'button'; button.className = `gn-ping-btn ${className}`; button.textContent = label;
+        button.onclick = async () => {
+            button.disabled = true;
+            try { await action(); }
+            catch (error) {
+                const result = row.closest('.gn-net-root')?.querySelector('.gn-direct-result');
+                if (result) this._setDirectConnectionResult(result, error.message, 'error');
+                this.ui?.api?.showNotification?.(error.message, 3000);
+            } finally { button.disabled = false; }
+        };
+        row.appendChild(button);
+    }
+
+    _connectSavedAddress(list, address) {
+        const root = list.closest('.gn-net-root');
+        const input = root?.querySelector('.gn-direct-address');
+        const form = root?.querySelector('.gn-direct-form');
+        if (!input || !form || input.disabled) return;
+        input.value = address;
+        return form.onsubmit({ preventDefault() {} });
+    }
+
+    _renderServerConnectionsInto(list) {
+        const connections = this.net.serverConnections || [];
+        const error = this.net.serverConnectionsError;
+        const signature = JSON.stringify([connections, error]);
+        if (list._connectionsSignature === signature) return; // Preserve focus on unchanged polls.
+        list._connectionsSignature = signature;
+        list.textContent = '';
+        if (error || !connections.length) {
+            const empty = document.createElement('div'); empty.className = 'gn-empty-state gn-empty-state-compact';
+            empty.textContent = error || 'No server connections. Connect to an address above.';
+            list.appendChild(empty);
+        }
+        for (const link of connections) {
+            const status = { connected: 'Connected', connecting: 'Connecting', reconnecting: 'Reconnecting', disconnected: 'Disconnected (paused)' }[link.status] || 'Unknown';
+            const transport = { direct: 'Direct', lan: 'LAN', public: 'Public TLS' }[link.transport] || 'Server';
+            const row = this._serverRow(list, link.target, `${transport} · ${status}`);
+            if (link.status !== 'disconnected') {
+                this._connectionButton(row, 'Disconnect', 'gn-server-disconnect', () => this.net.disconnectServer(link.peerId));
+            } else if (link.address) {
+                this._connectionButton(row, 'Connect', 'gn-server-connect', () => this._connectSavedAddress(list, link.address));
+            }
+            if (link.address) this._connectionButton(row, 'Save', 'gn-server-save', () => {
+                this.net.saveServer(link.address, link.machineId);
+            });
+        }
+    }
+
+    renderSavedServers() {
+        for (const list of document.querySelectorAll('.gn-saved-servers .gn-peer-list')) this._renderSavedServersInto(list);
+    }
+
+    _renderSavedServersInto(list) {
+        const servers = this.net.getSavedServers?.() || [];
+        list.textContent = '';
+        if (!servers.length) {
+            const empty = document.createElement('div'); empty.className = 'gn-empty-state gn-empty-state-compact';
+            empty.textContent = 'No saved servers yet.'; list.appendChild(empty);
+        }
+        for (const server of servers) {
+            const row = this._serverRow(list, server.name || server.address, server.name ? server.address : 'Saved address');
+            this._connectionButton(row, 'Connect', 'gn-saved-connect', () => this._connectSavedAddress(list, server.address));
+            this._connectionButton(row, 'Remove', 'gn-saved-remove', () => this.net.removeSavedServer(server.address));
+        }
     }
 
     _setDirectConnectionResult(element, message, tone) {
@@ -579,7 +735,7 @@ export class NetworkPanel {
         if (!servers.length) {
             const empty = document.createElement('div');
             empty.className = 'gn-empty-state gn-empty-state-compact';
-            empty.textContent = 'No saved servers yet.';
+            empty.textContent = 'No trusted public servers yet.';
             list.appendChild(empty);
             return;
         }
@@ -899,7 +1055,9 @@ export class NetworkPanel {
 
             const seen = document.createElement('div');
             seen.className = 'gn-peer-machine';
-            seen.textContent = `last seen ${this._formatTimeAgo(entry.lastSeen)}`;
+            seen.textContent = this.net.disconnectedPeers?.has(entry.publicKey)
+                ? 'Disconnected locally · messages still enabled'
+                : `last seen ${this._formatTimeAgo(entry.lastSeen)}`;
             info.appendChild(seen);
 
             const enterBtn = document.createElement('button');
@@ -923,6 +1081,13 @@ export class NetworkPanel {
 
             const actions = document.createElement('div');
             actions.className = 'gn-peer-actions';
+            if (!this.net.peers.some(peer => peer.publicKey === entry.publicKey) && !this.net.blockedPeers?.has(entry.publicKey)) {
+                this._connectionButton(actions, 'Reconnect', 'gn-peer-reconnect', async () => {
+                    const connected = await this.net.reconnectPeer(entry.publicKey);
+                    this.ui?.api?.showNotification?.(connected ? `Reconnected to ${entry.name || 'peer'}`
+                        : 'This peer is not currently discoverable on your connected servers.', 3000);
+                });
+            }
             actions.append(enterBtn, this._buildPeerMoreButton(entry));
 
             row.appendChild(info);
@@ -1313,6 +1478,16 @@ export class NetworkPanel {
                 grid-template-columns: minmax(0, 1fr) auto;
                 gap: 7px;
             }
+
+            .gn-saved-form {
+                display: grid;
+                grid-template-columns: minmax(0, 1fr);
+                gap: 7px;
+                margin-top: 10px;
+            }
+
+            .gn-saved-form .gn-action-button { justify-self: start; }
+            .gn-server-links, .gn-saved-servers, .gn-trusted-section { margin-top: 16px; }
 
             .gn-direct-address {
                 min-width: 0;

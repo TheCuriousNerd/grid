@@ -90,7 +90,9 @@ export function vmcMessage(message) {
         if (!VMC_BONES.has(name) || args.slice(1).some(n => !Number.isFinite(n) || Math.abs(n) > 10000)) return null;
         const rotation = args.slice(4), length = Math.hypot(...rotation);
         if (length < 0.5 || length > 1.5) return null;
-        // Unity left-handed → Three.js right-handed (reflect Z).
+        // Stable bridge basis: Unity → VRM0 right-handed (reflect Z).
+        // The renderer knows the selected rig and converts this to VRM1's
+        // X-reflected basis when needed; do not bake an avatar into the host.
         const [x, y, z, w] = rotation.map(n => n / length);
         return { bone: thumbNames[name] || name, rotation: [-x, -y, z, w] };
     }

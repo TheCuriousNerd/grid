@@ -463,3 +463,30 @@ Tests: `npm run test:public-peers` covers parsing/DNS, the claim lifecycle, the
 handshake and its rejections, listener isolation, and the HTTP routes.
 `npm run test:network` and `npm run test:remote` cover the LAN and origin-guard
 regressions this feature must not break.
+
+## Connection controls and saved addresses
+
+Network → Connections lists current LAN, direct and authenticated public server
+links, including reconnecting and deliberately disconnected links. **Disconnect**
+pauses that server link for this server process: discovery, automatic retries and
+incoming reconnects cannot undo it. **Connect** explicitly resumes it, subject to
+the usual public identity checks. Restarting the server clears these pauses.
+The server link is shared by all profiles on that machine; disconnecting does not
+revoke a public server's trust pin. **Forget** under Trusted public servers remains
+the separate machine-wide trust revocation action.
+
+**Saved servers → Add saved server** stores a name and bare address (optional
+port, bracketed IPv6) in the active profile's `core.network` module storage.
+Bookmarks survive reloads and restarts, can be connected to or removed, and never
+auto-connect or grant trust. Invite tokens and URLs are not stored. **Save** on a
+connection adds its reachable address. The host-only GET
+`/api/network/connections` and POST `/api/network/connections/disconnect` expose
+link state and session pause controls; older hosts show an unavailable message.
+
+The person-level **Disconnect** in a peer's menu only removes that person's local
+presence. DMs still use the shared server link; **Block User** is the separate
+message-blocking action. Recent connections retains a **Reconnect** button and
+its More menu offers the same action. Reconnect queries the connected server's
+current verified local/mesh roster, without changing anyone's Discoverable state.
+A verified message from a locally disconnected person requests the same presence
+refresh. Offline, hidden and blocked users are not restored from cached records.

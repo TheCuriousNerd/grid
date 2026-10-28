@@ -12,12 +12,20 @@ export const AVATAR_TRACKING_PRESETS = Object.freeze({
 // These are viewer-local input preferences, never avatar appearance or wire data.
 export function normalizeAvatarTracking(value = {}) {
     const result = { enabled: value?.enabled !== false };
+    result.share = value?.share !== false;
+    // VMC recommends original avatar bones; normalized ControlRig output is
+    // an explicit sender option and cannot be inferred from a moving pose.
+    result.boneSpace = value?.boneSpace === 'normalized' ? 'normalized' : 'raw';
     result.footPlanting = value?.footPlanting !== false;
     for (const [key] of AVATAR_TRACKING_GROUPS) result[key] = typeof value?.[key] === 'boolean' ? value[key] : !['hips', 'legs'].includes(key);
     const number = (key, fallback, max) => typeof value?.[key] === 'number' && Number.isFinite(value[key])
         ? Math.round(Math.min(max, Math.max(0, value[key])) * 1000) / 1000 : fallback;
     result.strength = number('strength', 1, 1);
     result.smoothing = number('smoothing', 0.05, 0.3);
+    // Older profiles used one filter for bones and expressions. Preserve that
+    // response until the user chooses an independent face amount.
+    result.faceSmoothing = number('faceSmoothing', result.smoothing, 0.3);
+    result.locomotionSmoothing = number('locomotionSmoothing', 0.5, 1);
     return result;
 }
 

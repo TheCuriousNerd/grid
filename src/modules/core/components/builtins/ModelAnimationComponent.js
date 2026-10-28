@@ -12,6 +12,10 @@ import {
     usesSharedPlayback
 } from '../SharedPlaybackReplication.js';
 import { SUPPORTED_TRIGGER_ACTIONS, validateComponentActions } from './TriggerComponent.js';
+import { EMOTE_FILE_LIMIT, emoteFileFormat, importedEmoteClipName } from '../../../../../shared/avatar-emotes.js';
+import { loadEmoteClip } from '../../presence/AvatarEmoteClip.js';
+import { createModelAssetImportedAnimation, getModelAssetHumanoidBones } from '../../assets/ModelAssetLoader.js';
+import { ModelAvatarLocomotion } from './ModelAvatarLocomotion.js';
 
 const LOOP_MODES = {
     repeat: THREE.LoopRepeat,
@@ -75,6 +79,12 @@ export class ModelAnimationComponentRuntime {
         this.pendingSourceDistance = 0;
         this.pendingReplicatedStateAnchored = false;
         this._searchElapsed = 0;
+        this.importedMotion = null;
+        this.importedClip = null;
+        this.importedSource = null;
+        this.importedReference = null;
+        this.importedGeneration = 0;
+        this.avatarLocomotion = null;
         // Bumped on every config change so an in-flight onFinished action
         // sequence cancels instead of executing a stale action list — the
         // same mid-sequence cancellation contract Trigger/Timer/StateMachine
@@ -83,6 +93,7 @@ export class ModelAnimationComponentRuntime {
         this._finishedController = null;
         this._onMixerFinished = (event) => {
             if (this.destroyed || event?.action !== this.action) return;
+            if (this.context.getComponent()?.properties?.avatarLocomotion === true) return;
             this.playbackState = 'finished';
             this.playbackTime = Number(event.action?.time) || 0;
             this.transportRevision++;
@@ -102,7 +113,51 @@ export class ModelAnimationComponentRuntime {
             && this.context.getComponent()?.properties?.autoplay === true
             ? 'playing'
             : 'stopped';
+        if (this.context.getComponent()?.properties?.animationAsset) {
+            return this._loadImportedAnimation().then(() => { if (!this.destroyed) this._refreshSource(true); });
+        }
         this._refreshSource(true);
+    }
+
+    async _loadImportedAnimation() {
+        const generation = ++this.importedGeneration;
+        const asset = this.context.getComponent()?.properties?.animationAsset;
+        const oldReference = this.importedReference;
+        this.importedReference = null; this.importedMotion = null;
+        this.importedClip = null; this.importedSource = null;
+        if (oldReference) this.context.releaseAsset(oldReference);
+        if (!asset) return;
+        const format = emoteFileFormat(asset.name);
+        if (!format || !Number.isFinite(asset.size) || asset.size < 28 || asset.size > EMOTE_FILE_LIMIT) {
+            throw new Error('Choose a VRMA, FBX or BVH animation up to 8 MiB.');
+        }
+        let referenceId;
+        try {
+            const resolved = await this.context.resolveAsset(asset, 'animationAsset');
+            referenceId = resolved.referenceId;
+            if (this.destroyed || generation !== this.importedGeneration) return;
+            if (resolved.blob.size > EMOTE_FILE_LIMIT) throw new Error('Choose an animation up to 8 MiB.');
+            const hash = [...new Uint8Array(await crypto.subtle.digest('SHA-256', await resolved.blob.arrayBuffer()))]
+                .map(n => n.toString(16).padStart(2, '0')).join('');
+            if (hash !== asset.hash) throw new Error('Animation integrity check failed.');
+            const motion = await loadEmoteClip(resolved.blob, { format });
+            if (this.destroyed || generation !== this.importedGeneration) return;
+            this.importedMotion = motion;
+            this.importedName = importedEmoteClipName(asset.hash);
+            this.importedReference = referenceId; referenceId = null;
+        } finally {
+            if (referenceId) this.context.releaseAsset(referenceId);
+        }
+    }
+
+    _clipsForSource(source) {
+        const clips = clipsOn(source);
+        if (!this.importedMotion) return clips;
+        if (source !== this.importedSource) {
+            this.importedClip = createModelAssetImportedAnimation(source, this.importedMotion, this.importedName);
+            this.importedSource = source;
+        }
+        return [...clips, this.importedClip];
     }
 
     usesSharedPlayback() {
@@ -344,12 +399,28 @@ export class ModelAnimationComponentRuntime {
         try { previous = JSON.parse(previousSnapshot || 'null'); } catch { /* current source is still valid */ }
         const before = previous?.properties || {};
         const properties = component?.properties || {};
+        if (JSON.stringify(before.animationAsset || null) !== JSON.stringify(properties.animationAsset || null)) {
+            const generation = this.importedGeneration + 1;
+            return this._loadImportedAnimation().then(() => {
+                if (!this.destroyed && generation === this.importedGeneration) this._updateProperties(properties, before);
+            });
+        }
+        this._updateProperties(properties, before);
+    }
+
+    _updateProperties(properties, before) {
         this._cancelFinishedActions('animation-component-updated');
+        if (properties.avatarLocomotion !== true && properties.avatarFootPlanting !== true) {
+            this.avatarLocomotion?.dispose(); this.avatarLocomotion = null;
+        }
         // Editing a property supersedes the matching transient play override.
         if (before.clip !== properties.clip) this.transientClip = null;
         if (before.speed !== properties.speed) this.transientSpeed = null;
         this._refreshSource(false);
-        if (this.source && before.clip !== properties.clip) {
+        if (this.avatarLocomotion && properties.avatarLocomotion === true) {
+            // The shared avatar controller owns automatic transitions and
+            // cadence. Re-selecting here would hard-cut a synchronized walk.
+        } else if (this.source && before.clip !== properties.clip) {
             this._selectClip(properties, true);
         } else if (this.action) {
             this._configureAction(this.action, properties);
@@ -368,6 +439,7 @@ export class ModelAnimationComponentRuntime {
 
     updateFrame(deltaTime) {
         if (this.destroyed) return;
+        this.avatarLocomotion?.restore();
         const elapsed = this.usesSharedPlayback()
             ? sharedPlaybackDelta(this.context, this.sharedClockTracker, deltaTime)
             : finiteNumber(deltaTime, 0, 0, 0.25);
@@ -377,9 +449,27 @@ export class ModelAnimationComponentRuntime {
             this._searchElapsed = 0;
             this._refreshSource(detached);
         }
-        if (this.mixer && this.playbackState === 'playing') {
-            this.mixer.timeScale = this._speedFor();
-            this.mixer.update(Math.max(0, Number(elapsed) || 0));
+        if (this.mixer && this.action && this.playbackState === 'playing') {
+            const properties = this.context.getComponent()?.properties || {};
+            if ((properties.avatarLocomotion === true || properties.avatarFootPlanting === true)
+                && this.context.grid && (this.avatarLocomotion || getModelAssetHumanoidBones(this.source).length)) {
+                const scale = this.object.mesh.getWorldScale(new THREE.Vector3());
+                if (this.avatarLocomotion && !scale.equals(this.avatarLocomotion.scale)) {
+                    this.avatarLocomotion.dispose(); this.avatarLocomotion = null;
+                }
+                this.avatarLocomotion ||= new ModelAvatarLocomotion(this.context, this.source, this.mixer);
+            }
+            if (properties.avatarLocomotion === true && this.avatarLocomotion
+                && (!this.usesSharedPlayback() || this.context.replication?.isAuthority?.() === true)) {
+                const before = this.action;
+                this.action = this.avatarLocomotion.update(deltaTime, properties.clip, this.action, properties.avatarFootPlanting === true);
+                if (this.action !== before) this.transportRevision++;
+            } else {
+                const options = this.avatarLocomotion?.sample(deltaTime);
+                this.mixer.timeScale = this._speedFor();
+                this.mixer.update(Math.max(0, Number(elapsed) || 0));
+                this.avatarLocomotion?.applyFeet(deltaTime, this.action, properties.avatarFootPlanting === true && options?.footPlanting !== false);
+            }
             this.playbackTime = Number(this.action?.time) || 0;
             const mixerCycle = Number(this.action?._loopCount);
             if (Number.isSafeInteger(mixerCycle) && mixerCycle >= 0) {
@@ -391,10 +481,20 @@ export class ModelAnimationComponentRuntime {
                 this.pendingSourceDistance
                     + Math.abs(this._speedFor()) * Math.max(0, Number(elapsed) || 0)
             );
+        } else if (this.avatarLocomotion && this.action) {
+            // Pausing or holding a one-shot's final pose must not release its
+            // ground contacts on the next frame after restore().
+            const options = this.avatarLocomotion.sample(deltaTime);
+            this.avatarLocomotion.applyFeet(deltaTime, this.action,
+                this.context.getComponent()?.properties?.avatarFootPlanting === true && options.footPlanting !== false);
         }
     }
 
     _speedFor(properties = this.context.getComponent()?.properties || {}) {
+        if (properties.avatarLocomotion === true && this.avatarLocomotion
+            && (!this.usesSharedPlayback() || this.context.replication?.isAuthority?.() === true)) {
+            return this.avatarLocomotion.animation.active?.getEffectiveTimeScale() || 1;
+        }
         return finiteNumber(
             this.transientSpeed ?? properties.speed,
             1,
@@ -429,7 +529,7 @@ export class ModelAnimationComponentRuntime {
             this.context.setStatus('ready', 'Waiting for a model with animation clips');
             return false;
         }
-        const clips = clipsOn(source);
+        const clips = this._clipsForSource(source);
         const changed = source !== this.source
             || clips.length !== this.clips.length
             || clips.some((clip, index) => clip !== this.clips[index]);
@@ -443,10 +543,17 @@ export class ModelAnimationComponentRuntime {
         const pendingDistance = this.pendingSourceDistance;
         this.playbackTime = desiredTime;
         this.playbackCycle = desiredCycle;
+        const previousLocomotion = source === this.source ? this.avatarLocomotion : null;
         this._disposeMixer();
         this.source = source;
         this.clips = clips;
         this.mixer = new THREE.AnimationMixer(source);
+        // Loading another imported clip must not recalibrate planted feet
+        // from a bowed/crouched pose. Preserve the rig's original rest frame.
+        if (previousLocomotion) {
+            this.avatarLocomotion = previousLocomotion;
+            previousLocomotion.bindMixer(this.mixer);
+        }
         this.mixer.addEventListener('finished', this._onMixerFinished);
         this.playbackState = desiredState === 'finished' ? 'stopped' : desiredState;
         this._selectClip(this.context.getComponent()?.properties || {}, false);
@@ -483,6 +590,9 @@ export class ModelAnimationComponentRuntime {
     _clipFor(properties) {
         const requested = String(this.transientClip ?? properties.clip ?? '').trim();
         if (!requested) return this.clips[0] || null;
+        // A replicated imported clip can arrive before its asset. Keep that
+        // intent pending instead of publishing an unrelated fallback clip.
+        if (requested.startsWith('Grid Imported / ')) return this.clips.find(clip => clip.name === requested) || null;
         return this.clips.find((clip) => clip.name === requested)
             || this.clips.find((clip) => clip.name.toLocaleLowerCase() === requested.toLocaleLowerCase())
             || this.clips[0]
@@ -493,6 +603,7 @@ export class ModelAnimationComponentRuntime {
         if (!this.mixer) return false;
         const clip = this._clipFor(properties);
         if (!clip) {
+            this.mixer.stopAllAction();
             this.action = null;
             return false;
         }
@@ -717,6 +828,8 @@ export class ModelAnimationComponentRuntime {
                 .map((clip) => String(clip?.name ?? ''))
                 .filter((name) => name),
             activeClip: this.action?.getClip?.()?.name || null,
+            playbackState: this.playbackState,
+            ...(this.avatarLocomotion ? { locomotion: this.avatarLocomotion.status() } : {}),
             playing: this.playbackState === 'playing'
         };
     }
@@ -733,6 +846,7 @@ export class ModelAnimationComponentRuntime {
     }
 
     _disposeMixer() {
+        this.avatarLocomotion?.dispose(); this.avatarLocomotion = null;
         if (this.mixer) {
             this.mixer.removeEventListener('finished', this._onMixerFinished);
             this.mixer.stopAllAction();
@@ -749,6 +863,9 @@ export class ModelAnimationComponentRuntime {
         this.destroyed = true;
         this._cancelFinishedActions('animation-runtime-destroyed');
         this.needsUpdate = false;
+        ++this.importedGeneration;
+        if (this.importedReference) this.context.releaseAsset(this.importedReference);
+        this.importedReference = this.importedMotion = this.importedClip = this.importedSource = null;
         this._disposeMixer();
     }
 }
@@ -763,10 +880,15 @@ function animationAction(displayName, command) {
 }
 
 function validateModelAnimation(component) {
-    return validateComponentActions(
+    const errors = validateComponentActions(
         component.properties?.onFinished || [],
         'properties.onFinished'
     );
+    const asset = component.properties?.animationAsset;
+    if (asset && (!emoteFileFormat(asset.name) || !Number.isFinite(asset.size) || asset.size < 28 || asset.size > EMOTE_FILE_LIMIT)) {
+        errors.push({ path: 'properties.animationAsset', message: 'Choose a VRMA, FBX or BVH animation up to 8 MiB.' });
+    }
+    return errors;
 }
 
 export function createModelAnimationComponentDefinition() {
@@ -781,6 +903,9 @@ export function createModelAnimationComponentDefinition() {
         allowMultiple: false,
         defaultProperties: {
             clip: '',
+            animationAsset: null,
+            avatarLocomotion: false,
+            avatarFootPlanting: false,
             speed: 1,
             loop: 'repeat',
             autoplay: true,
@@ -789,6 +914,18 @@ export function createModelAnimationComponentDefinition() {
             onFinished: []
         },
         propertySchema: {
+            avatarLocomotion: {
+                type: 'boolean', label: 'Automatic avatar locomotion',
+                description: 'For VRMs, use player walking transitions and speed-matched strides. Turn off for a selected emote.'
+            },
+            avatarFootPlanting: {
+                type: 'boolean', label: 'Avatar foot planting IK',
+                description: 'Keep VRM feet supported by walkable surfaces, including during grounded emotes. Turn off for intentional free-leg or airborne animation.'
+            },
+            animationAsset: {
+                type: 'asset', label: 'Imported humanoid animation',
+                description: 'Optional VRMA, FBX or BVH motion for a VRM model. Select its Grid Imported clip after loading.'
+            },
             clip: {
                 type: 'string',
                 editor: 'runtime-enum',

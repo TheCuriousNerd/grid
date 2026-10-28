@@ -5058,7 +5058,7 @@ export class CyberdeckWindow {
             version: payload.version || null,
             ...(payload.integrity ? { integrity: payload.integrity } : {}),
             ...(artifact ? { artifact } : {})
-        });
+        }, { userInitiated: true });
         if (entity) {
             spaces?.api?.commitEntityTransform?.(entity.id);
             // A placed chip is a world spawn like any other: undoable.

@@ -10,8 +10,16 @@ export class AvatarAnimationController {
         this.mixer = mixer; this.actions = actions; this.height = height;
         this.active = null; this.mode = null; this.previous = null; this.elapsed = 0;
     }
-    update(delta, motion = 'idle', velocity = null, frequency = null) {
+    update(delta, motion = 'idle', velocity = null, frequency = null, smoothing = 0.5) {
         const dt = Number.isFinite(delta) ? THREE.MathUtils.clamp(delta, 0, 0.1) : 0;
+        const amount = Number.isFinite(smoothing) ? THREE.MathUtils.clamp(smoothing, 0, 1) : 0.5;
+        // Turning smoothing off also cancels a fade already in flight.
+        if (amount === 0) {
+            for (const action of this.actions.values()) {
+                if (action && action !== this.active) action.stop();
+            }
+            this.active?.stopFading().setEffectiveWeight(1);
+        }
         const vertical = Number.isFinite(velocity?.y) ? velocity.y : 0;
         const speed = Number.isFinite(velocity?.x) && Number.isFinite(velocity?.z)
             ? Math.hypot(velocity.x, velocity.z) : null;
@@ -34,14 +42,16 @@ export class AvatarAnimationController {
             const transient = ['takeoff', 'land'].includes(mode);
             if (next) { next.setLoop(transient ? THREE.LoopOnce : THREE.LoopRepeat, Infinity); next.clampWhenFinished = transient; }
             if (next) next.time = (phase % 1) * next.getClip().duration;
-            const fade = transient ? 0.06 : 0.18;
-            next?.fadeIn(fade).play(); old?.fadeOut(fade);
+            const fade = (transient ? 0.12 : 0.36) * amount;
+            if (fade > 0) { next?.fadeIn(fade).play(); old?.fadeOut(fade); }
+            else { old?.stop(); next?.stopFading().play(); }
             this.active = next; this.mode = mode; this.elapsed = 0;
         }
         if (next && AVATAR_STRIDE_SPEED[mode]) {
             const rate = Number.isFinite(frequency) && frequency > 0 ? frequency * next.getClip().duration : speed === null ? 1 : THREE.MathUtils.clamp(
                 speed / (AVATAR_STRIDE_SPEED[mode] * this.height / 1.7), 0.15, 2.5);
-            next.setEffectiveTimeScale(THREE.MathUtils.lerp(next.getEffectiveTimeScale(), rate, 1 - Math.exp(-12 * dt)));
+            const response = amount > 0 ? 1 - Math.exp(-6 * dt / amount) : 1;
+            next.setEffectiveTimeScale(THREE.MathUtils.lerp(next.getEffectiveTimeScale(), rate, response));
         }
         this.mixer.update(dt); this.elapsed += dt; this.previous = motion;
         return this.mode;

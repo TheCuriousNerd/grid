@@ -312,7 +312,7 @@ test('Codex adapter uses a process-local restricted-read permission profile', as
         'grid_observe_space',
             'grid_inspect_modules',
             'grid_remove_entity',
-            'grid_look_self', 'grid_capture_avatar_pov',
+            'grid_look_self', 'grid_capture_avatar_pov', 'grid_avatar_animations',
             'grid_move_self',
             'grid_spawn_primitive',
             'grid_transform_entity',

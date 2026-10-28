@@ -8,6 +8,7 @@ import { createRigPinControls } from './RigPinControls.js';
 import { getBoneObjectBinding } from '../assets/ModelBoneDisplay.js';
 import { PREFAB_MAX_OBJECTS } from '../inventory/PrefabLinks.js';
 import { allowSpaceTeleport } from '../spaces/SpaceTeleportPolicy.js';
+import { getSpaceUserRestriction } from '../spaces/SpaceUserPolicy.js';
 import { PointerTools } from './PointerTools.js';
 import { serializeColor, splitSerializedColor } from '../../../core/color.js';
 import { FlatlandTransformAdapter } from '../../../core/FlatlandPresentation.js';
@@ -473,6 +474,10 @@ export class WorldInteractions {
         });
         this.grid.modules.on('entity:mousedown', (data) => this._onEntityMouseDown(data));
         this.grid.modules.on('world:mousedown', (data) => this._onWorldMouseDown(data));
+        for (const event of ['space:components-changed', 'permissions:changed', 'context:changed',
+            'layer:changed', 'module:loaded', 'module:enabled']) {
+            this.grid.modules.on(event, () => this._enforceSelectionPolicy());
+        }
         this.grid.modules.on('entity:removed', ({ id }) => {
             this._deselect(id);
             if (this.freeTransform?.entity?.id === id || this.freeTransform?.targets?.some(entity => entity.id === id)) this._endFreeTransform({ cancelActive: true });
@@ -788,12 +793,25 @@ export class WorldInteractions {
     }
 
     // --- Permission helpers ---
-    _canLocally(action, targetOwnerId, targetAccess = null) {
+    _canLocally(action, targetOwnerId, targetAccess = null, entityType = null) {
+        if (getSpaceUserRestriction(this.grid, action, { entityType })) return false;
         const permissions = this.grid.modules.get('core.permissions');
         if (!permissions?.api?.can) return true;
 
         const layerId = this.grid.modules.get('core.spaces')?.api?.getActiveLayer?.() ?? 0;
-        return permissions.api.can(action, { layerId, targetOwnerId, targetAccess });
+        return permissions.api.can(action, { layerId, targetOwnerId, targetAccess, ...(entityType ? { entityType } : {}) });
+    }
+
+    _canSelectObjects() {
+        return !getSpaceUserRestriction(this.grid, 'entity:select');
+    }
+
+    _enforceSelectionPolicy() {
+        if (this._canSelectObjects()) return;
+        if (this.boxState) this._endBoxSelect();
+        if (this.dragState) this._cancelDrag();
+        if (this.freeTransform?.selectionDriven) this._endFreeTransform({ cancelActive: true });
+        this._clearSelection();
     }
 
     _attachmentLayerMovePlan(entityIds) {
@@ -2186,7 +2204,8 @@ export class WorldInteractions {
                         allowUnavailableType: true,
                         preserveSerializedData: true,
                         requiredId: snapshot.id,
-                        deferComponentRuntime: true
+                        deferComponentRuntime: true,
+                        userInitiated: true
                     }
                 );
                 if (!entity) throw new Error(`Could not restore '${snapshot.type}'`);
@@ -2614,6 +2633,7 @@ export class WorldInteractions {
             data.id = plannedIdBySource.get(source.id);
             const copy = await entities?.api?.spawn?.(source.type, data, {
                 allowUnavailableType: source.isUnavailableType === true,
+                userInitiated: true,
                 ...(atomic ? { requiredId: data.id, deferComponentRuntime: true } : {})
             });
             if (copy) {
@@ -2689,6 +2709,7 @@ export class WorldInteractions {
         this._clearSelection();
         const scene = this.grid.modules.get('core.scene');
         for (const copy of spawned) {
+            if (!this._canSelectObjects()) break;
             if (!copy.mesh || !scene?.scene) continue;
             const helper = new SelectionBoxHelper(copy.mesh, this._selectionHighlightNumber(), {
                 entityId: copy.id
@@ -2931,8 +2952,15 @@ export class WorldInteractions {
 
         const typeName = entity.type.split(':')[1] || entity.type;
         const items = [
-            { header: typeName.charAt(0).toUpperCase() + typeName.slice(1) }
+            { header: entity.data?.aiDevAgent === true ? 'AI Dev avatar' : typeName.charAt(0).toUpperCase() + typeName.slice(1) }
         ];
+        // This information belongs to the shared object UI, so visitors can
+        // identify a bot even without installing its owner's AI Dev add-on.
+        if (entity.data?.aiDevAgent === true) items.push(
+            { label: `Owner: ${this._describeOwner(owner)}`, disabled: true },
+            { label: 'About this avatar', icon: 'grid:info',
+                action: () => this._showProperties(entity, screenX, screenY, 'Info') }
+        );
 
         // Surfaces that name an object away from the pointer (the Objects menu
         // list, the minimap) need a way to reach it; a world right-click is
@@ -3490,7 +3518,7 @@ export class WorldInteractions {
     async spawnEntityFromData(type, data, historyLabel = 'spawn', options = {}) {
         if (this.history.busy) return null;
         if (options.signal?.aborted || options.isCurrent?.() === false) return null;
-        if (!this._canLocally('entity:spawn')) {
+        if (!this._canLocally('entity:spawn', null, null, type)) {
             this.grid.modules.get('core.ui')?.api?.showNotification?.(
                 'You do not have permission to spawn entities here', 2500);
             return null;
@@ -3506,13 +3534,15 @@ export class WorldInteractions {
         const entities = this.grid.modules.get('core.entities');
         if (!entities?.api?.spawn) return null;
 
-        const entity = await entities.api.spawn(type, data, { placement: options.placement !== false });
+        const entity = await entities.api.spawn(type, data, {
+            placement: options.placement !== false, userInitiated: true
+        });
 
         if (!entity) {
             this.grid.modules.get('core.ui')?.api?.showNotification?.(`Could not spawn ${type}`, 2500);
             return null;
         }
-        if (options.signal?.aborted || options.isCurrent?.() === false || !this._canLocally('entity:spawn')) {
+        if (options.signal?.aborted || options.isCurrent?.() === false || !this._canLocally('entity:spawn', null, null, type)) {
             entities.api.remove(entity.id, { reason: 'placement-cancelled' });
             return null;
         }
@@ -3691,7 +3721,8 @@ export class WorldInteractions {
                 if (options.signal?.aborted || options.isCurrent?.() === false || !this._canLocally('entity:spawn')) throw new Error('Placement was cancelled');
                 const entity = await entities.api.spawn(record.type, record.data, {
                     requiredId: record.data.id,
-                    deferComponentRuntime: true
+                    deferComponentRuntime: true,
+                    userInitiated: true
                 });
                 if (!entity) throw new Error(`Could not create '${record.type}'`);
                 spawned.push(entity);
@@ -3773,6 +3804,7 @@ export class WorldInteractions {
     // Grid-native folder: contents exist only in the space (blob store),
     // unlike imported OS folders. Spawns empty and immediately renamable.
     async _spawnFolder(point, screenX, screenY) {
+        if (!this._canLocally('entity:spawn', null, null, 'core:directory')) return;
         const entities = this.grid.modules.get('core.entities');
         if (!entities?.api?.spawn) return;
 
@@ -3782,7 +3814,7 @@ export class WorldInteractions {
             origin: 'grid',
             children: [],
             expanded: false
-        });
+        }, { userInitiated: true });
         if (!entity) return;
 
         this._pushSpawnUndo('new folder', [entity]);
@@ -7021,6 +7053,11 @@ export class WorldInteractions {
         }
 
         row('Kind', () => this._describeKind(entity));
+        if (data.aiDevAgent === true) {
+            row('Origin', 'AI Dev module');
+            row('Role', 'AI assistant avatar placed in this space by its owner.');
+            row('Privacy', 'The owner’s conversations and workspace are private. This avatar does not grant access to them.');
+        }
         if (isFile) {
             row('Size', () => Number.isFinite(data.size) ? this._formatSize(data.size) : null);
         }
@@ -8376,7 +8413,7 @@ export class WorldInteractions {
             if (entity.mediaControls?.handleMouseDown(object, point)) return;
         }
 
-        if (!this._canLocally(
+        if (!this._canSelectObjects() || !this._canLocally(
             'entity:modify', entity.data?.owner, entity.data?.mutationAccess)) {
             // No drag rights, but the control bar is view state — like
             // play/scrub above, a plain click still toggles it.
@@ -8437,6 +8474,12 @@ export class WorldInteractions {
                 entity = copies[grabbedIndex] || copies[0];
                 duplicated = true;
             }
+        }
+
+        // A policy may have changed while Alt-drag awaited duplicate creation.
+        if (!this._canSelectObjects()) {
+            if (duplicated) this._removeByIds(group.map(member => member.id));
+            return;
         }
 
         // Anchor the drag to the point actually grabbed (raycast hit), not
@@ -9099,6 +9142,7 @@ export class WorldInteractions {
         const operations = [];
 
         for (const entity of outbound) {
+            if (!this._canLocally('entity:spawn', null, null, entity.type)) continue;
             const parent = entities?.api?.get?.(entity.data.parentDir);
             if (parent && !this._canLocally(
                 'entity:modify', parent.data?.owner, parent.data?.mutationAccess)) continue;
@@ -9117,8 +9161,11 @@ export class WorldInteractions {
             parent?._commitRoot?.();
             if (entities?.api?.get?.(entity.id)) entities.api.remove(entity.id);
 
-            const spawned = await entities?.api?.spawn?.(entity.type, data);
-            if (!spawned) continue;
+            const spawned = await entities?.api?.spawn?.(entity.type, data, { userInitiated: true });
+            if (!spawned) {
+                if (removed) { parent?.addChild?.(removed); parent?._commitRoot?.(); }
+                continue;
+            }
             spaces?.api?.commitEntityTransform?.(spawned.id);
 
             operations.push({
@@ -9325,6 +9372,7 @@ export class WorldInteractions {
     // --- Box selection: configured mouse drag selects entities ---
     _onWorldMouseDown({ screenX, screenY, shift = false, button = 0, clickSelection = false }) {
         if (button !== 0) return;
+        if (!this._canSelectObjects()) return;
         if (this.entityPick) {
             this._finishEntityPick(null);
             return;
@@ -9418,6 +9466,7 @@ export class WorldInteractions {
     }
 
     _selectInRect(minX, minY, maxX, maxY, { toggle = false } = {}) {
+        if (!this._canSelectObjects()) { this._clearSelection(); return; }
         if (!toggle) this._clearSelection();
 
         const scene = this.grid.modules.get('core.scene');
@@ -9482,6 +9531,7 @@ export class WorldInteractions {
             if (entity.mediaControls?.handleMouseDown?.(object, point)) return;
         }
         if (entity.type === 'core:file' && entity.isMediaFile?.()) entity.toggleMediaControls?.();
+        if (!this._canSelectObjects()) return;
         if (!this._canLocally('entity:modify', entity.data?.owner, entity.data?.mutationAccess)) return;
         if (shift && this.selection.has(entityId)) { this._deselect(entityId); return; }
         if (!shift) this._clearSelection();

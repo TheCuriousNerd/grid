@@ -4,6 +4,7 @@ import { createAvatarTrackingSettings } from './AvatarTrackingSettings.js';
 /** Desktop receiver controls. Closing this view leaves the receiver running. */
 export function createVMCSettings(grid) {
     const storageKey = 'vmcPort';
+    const defaultPort = 39539;
     const validPort = value => Number.isInteger(value) && value >= 1024 && value <= 65535;
     let savedPort;
     try { savedPort = grid?.storage?.get?.(storageKey); } catch { /* Use the default if profile storage is unavailable. */ }
@@ -12,16 +13,18 @@ export function createVMCSettings(grid) {
     section.style.cssText = 'display:flex;flex-direction:column;gap:10px;margin-top:18px';
     const receiverDisclosure = createSettingsDisclosure(grid, 'vmc', 'OSC / VMC tracking');
     const hint = document.createElement('p'); hint.className = 'cyb-hint'; hint.style.margin = '0';
-    hint.textContent = 'Send VMC bone rotations and facial expressions to 127.0.0.1 using the port below. Use the same VRM in your tracking app. Tracking applies to your local avatar only.';
+    hint.textContent = 'Send VMC bone rotations and facial expressions to 127.0.0.1 using the port below. Use the same VRM in your tracking app. Sharing with people in your space is controlled under Tracking & locomotion mix.';
     const label = document.createElement('label'); label.textContent = 'UDP port ';
     const port = document.createElement('input');
     port.className = 'cyb-input'; port.type = 'number'; port.min = '1024'; port.max = '65535'; port.step = '1';
-    port.value = String(validPort(savedPort) ? savedPort : 39539); port.style.width = '110px'; port.setAttribute('aria-label', 'OSC / VMC UDP port');
+    port.value = String(validPort(savedPort) ? savedPort : defaultPort); port.style.width = '110px'; port.setAttribute('aria-label', 'OSC / VMC UDP port');
     label.append(port);
     const actions = document.createElement('div'); actions.style.cssText = 'display:flex;flex-wrap:wrap;gap:8px';
     const start = document.createElement('button'); start.type = 'button'; start.className = 'cyb-btn'; start.textContent = 'Start receiver';
     const stop = document.createElement('button'); stop.type = 'button'; stop.className = 'cyb-btn'; stop.textContent = 'Stop receiver';
-    actions.append(start, stop);
+    const resetPort = document.createElement('button'); resetPort.type = 'button'; resetPort.className = 'cyb-btn'; resetPort.textContent = 'Reset port';
+    resetPort.title = `Reset to ${defaultPort}. Stop the receiver before changing ports.`;
+    actions.append(start, stop, resetPort);
     const status = document.createElement('p'); status.className = 'cyb-hint'; status.style.margin = '0';
     status.setAttribute('role', 'status'); status.setAttribute('aria-live', 'polite');
     const error = document.createElement('p'); error.className = 'cyb-hint'; error.style.cssText = 'margin:0;color:#f87171';
@@ -49,6 +52,7 @@ export function createVMCSettings(grid) {
     const render = () => {
         const supported = !!bridge();
         port.disabled = !supported || !!busy || !receiver || receiver.running;
+        resetPort.disabled = port.disabled || Number(port.value) === defaultPort;
         start.disabled = !supported || !!busy || !receiver || receiver.running;
         stop.disabled = !supported || !!busy || !receiver?.running;
         status.textContent = !supported ? 'OSC / VMC receiving requires the desktop app with VMC support.'
@@ -116,6 +120,11 @@ export function createVMCSettings(grid) {
     };
     start.addEventListener('click', () => { void run('start'); });
     stop.addEventListener('click', () => { void run('stop'); });
+    resetPort.addEventListener('click', () => {
+        if (resetPort.disabled || disposed) return;
+        port.value = String(defaultPort); port.removeAttribute('aria-invalid'); error.textContent = '';
+        rememberPort(defaultPort); render();
+    });
     port.addEventListener('input', () => { port.removeAttribute('aria-invalid'); error.textContent = ''; render(); });
     port.addEventListener('change', () => { rememberPort(Number(port.value)); render(); });
     const dispose = () => { disposed = true; ++revision; clearTimeout(timer); };

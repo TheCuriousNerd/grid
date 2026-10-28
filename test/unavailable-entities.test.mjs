@@ -92,6 +92,39 @@ class FailingProviderEntity extends Entity {
     }
 }
 
+test('placement rules stop user spawns but preserve restoration, replication, and runtime creation', async () => {
+    const { runtime, grid, events } = createHarness();
+    runtime.api.registerType('ext.provider:artifact', ProviderEntityA, { ownerId: 'ext.provider' });
+    const properties = { blockObjectSpawning: true, exemptInteractionAdmins: false };
+    const spaces = grid.modules.get('core.spaces').api;
+    spaces.getActiveLayer = () => 2;
+    spaces.getSpaceComponents = () => [{ type: 'space-users', properties }];
+    assert.equal(await runtime.api.spawn('ext.provider:artifact', { id: 'blocked' }, { placement: true }), null);
+    assert.equal(await runtime.api.spawn('ext.provider:artifact', { id: 'redo' }, { userInitiated: true, preserveSerializedData: true }), null);
+    assert.ok(await runtime.api.spawn('ext.provider:artifact', { id: 'runtime' }));
+    assert.ok(await runtime.api.spawn('ext.provider:artifact', { id: 'saved' }, { preserveSerializedData: true }));
+    assert.deepEqual(events.filter(e => e.event === 'entity:spawned').map(e => e.payload.id), ['runtime', 'saved']);
+});
+
+test('a policy enabled during awaited construction disposes the rejected object without publishing it', async () => {
+    const { runtime, grid, scene, events } = createHarness();
+    const properties = { blockObjectSpawning: false, exemptInteractionAdmins: false };
+    const spaces = grid.modules.get('core.spaces').api;
+    spaces.getActiveLayer = () => 2;
+    spaces.getSpaceComponents = () => [{ type: 'space-users', properties }];
+    let destroyed = 0;
+    class SlowPlacement extends ProviderEntityA {
+        async onCreate() { await super.onCreate(); properties.blockObjectSpawning = true; }
+        onDestroy() { destroyed++; super.onDestroy(); }
+    }
+    runtime.api.registerType('ext.provider:slow', SlowPlacement, { ownerId: 'ext.provider' });
+    assert.equal(await runtime.api.spawn('ext.provider:slow', { id: 'cancelled' }, { userInitiated: true }), null);
+    assert.equal(runtime.entities.size, 0);
+    assert.equal(scene.children.length, 0);
+    assert.equal(destroyed, 1);
+    assert.equal(events.some(e => e.event === 'entity:spawned'), false);
+});
+
 test('an activation sweep stops constructing through a provider retired during an awaited replacement', async () => {
     const { runtime, states } = createHarness();
     const owner = 'ext.reload-provider', type = `${owner}:item`;

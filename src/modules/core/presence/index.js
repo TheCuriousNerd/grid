@@ -4,11 +4,16 @@ import { PresenceManager } from './PresenceManager.js';
 import { AvatarEntity } from './entities/AvatarEntity.js';
 import { collectUserRecords, formatUserRecord } from '../console/CommandUtils.js';
 import { normalizeAvatarTracking } from '../../../../shared/avatar-tracking.js';
+import { normalizeAvatarPhysics } from '../../../../shared/avatar-emotes.js';
+import { AvatarEmotes } from './AvatarEmotes.js';
+import { AvatarTrackingStream } from './AvatarTrackingStream.js';
 
 export default {
     async onLoad(grid, ctx) {
         this.grid = grid;
         this.trackingSettings = normalizeAvatarTracking(grid.storage?.get?.('vmcTracking'));
+        this.physicsSettings = Object.fromEntries(Object.entries(grid.storage?.get?.('avatarPhysics') || {})
+            .filter(([hash]) => /^[a-f0-9]{64}$/.test(hash)).slice(-128).map(([hash, value]) => [hash, normalizeAvatarPhysics(value)]));
         this.api.setTrackingFrame = this.api.setTrackingFrame.bind(this);
         console.log('core.presence loading...');
 
@@ -30,11 +35,13 @@ export default {
         });
         const bridge = globalThis.window?.gridDesktop?.vmc;
         ctx?.use?.(bridge?.onFrame?.(frame => {
-            this.api.setTrackingFrame(frame);
+            this.api.setTrackingFrame(frame, { source: 'vmc' });
         }) || (() => {}));
         ctx?.use?.(() => { bridge?.stop?.().catch(() => {}); });
         this.manager = new PresenceManager(grid);
         await this.manager.init();
+        this.emotes = new AvatarEmotes(grid, ctx);
+        this.trackingStream = new AvatarTrackingStream(grid, ctx);
         grid.modules.on('settings:changed', ({ key } = {}) => {
             if (key !== AVATAR_LIMITS_SETTING) return;
             const manager = grid.modules.get('core.presence')?.manager;
@@ -47,6 +54,7 @@ export default {
         this.api.getLocalPresence = this.api.getLocalPresence.bind(this);
         this.api.getTrackingSettings = this.api.getTrackingSettings.bind(this);
         this.api.setTrackingSettings = this.api.setTrackingSettings.bind(this);
+        this.api.getRemoteTrackingFrame = this.api.getRemoteTrackingFrame.bind(this);
         this.api.setStatus = this.api.setStatus.bind(this);
         this.api.setAvailability = this.api.setAvailability.bind(this);
         this.api.setSpeaking = this.api.setSpeaking.bind(this);
@@ -61,6 +69,10 @@ export default {
         this.api.setBroadcastRate = this.api.setBroadcastRate.bind(this);
         this.api.on = this.api.on.bind(this);
         this.api.off = this.api.off.bind(this);
+        for (const name of ['listEmotes', 'getEmoteAsset', 'getEmoteStatus', 'setEmoteOptions', 'getEmoteParameters', 'setEmoteParameters', 'resetEmoteParameters', 'resolveEmoteCommand', 'setEmoteCommand', 'resetEmoteCommand', 'resetEmoteCommands', 'importEmote', 'renameEmote', 'removeEmote',
+            'playEmote', 'stopEmote', 'getEmoteFrame', 'inspectEmoteImport', 'importEmoteLibrary', 'importEmoteFiles', 'getAvatarPhysicsSettings', 'setAvatarPhysicsSettings', 'getAvatarPhysicsStatus', 'resetAvatarPhysics']) {
+            this.api[name] = this.api[name].bind(this);
+        }
 
         this._registerConsoleCommands(grid, ctx);
     },
@@ -137,12 +149,21 @@ export default {
     // instead of its own timer, which browsers throttle in background tabs.
     onUpdate(deltaTime) {
         this.manager?.update?.(deltaTime);
+        this.emotes?.update();
+        this.trackingStream?.update();
+        const settings = this.api.getAvatarPhysicsSettings();
+        if (this.manager?.localPresence && JSON.stringify(this.manager.localPresence.avatarPhysics) !== JSON.stringify(settings)) {
+            this.manager.localPresence.avatarPhysics = settings;
+            this.manager._markAppearanceChanged();
+        }
     },
 
     onDisable() {
+        this.emotes?.stop(); this.emotes?.remote.clear();
         globalThis.window?.gridDesktop?.vmc?.stop?.().catch(() => {});
         this.manager?.selfAvatar?._avatarLease?.setTrackingFrame?.({ bones: [], expressions: [] });
         this.manager._paused = true;
+        this.trackingStream?.clear(); this.trackingStream?.update();
         for (const entity of [this.manager.selfAvatar, ...this.manager.avatarEntities.values()]) {
             if (entity) entity[ACTIVE_AVATAR] = false;
             entity?.pauseAvatarModel?.(true);
@@ -166,23 +187,64 @@ export default {
     },
 
     onUnload(grid) {
+        this.emotes?.destroy(); this.emotes = null;
+        this.trackingStream?.destroy(); this.trackingStream = null;
         if (this.manager) {
             this.manager.destroy();
         }
     },
 
     api: {
+        listEmotes() { return this.emotes?.list() || []; },
+        getEmoteAsset(id) { return this.emotes?.getAsset(id); },
+        getEmoteStatus() { return this.emotes?.status() || { playing: null }; },
+        setEmoteOptions(value) { return this.emotes?.setOptions(value); },
+        getEmoteParameters(id) { return this.emotes?.getParameters(id); },
+        setEmoteParameters(id, patch) { return this.emotes?.setParameters(id, patch); },
+        resetEmoteParameters(id) { return this.emotes?.resetParameters(id); },
+        resolveEmoteCommand(text) { return this.emotes?.resolveCommand(text) || null; },
+        setEmoteCommand(id, value) { return this.emotes?.setCommand(id, value); },
+        resetEmoteCommand(id) { return this.emotes?.resetCommand(id); },
+        resetEmoteCommands() { return this.emotes?.resetCommands(); },
+        inspectEmoteImport(file) { return this.emotes?.inspectImport(file); },
+        importEmote(file, options) { return this.emotes?.importFile(file, options); },
+        importEmoteFiles(files, options) { return this.emotes?.importFiles(files, options); },
+        importEmoteLibrary(file, options) { return this.emotes?.importLibrary(file, options); },
+        renameEmote(id, label) { return this.emotes?.rename(id, label); },
+        removeEmote(id) { return this.emotes?.remove(id); },
+        playEmote(id, options) { return this.emotes?.play(id, options); },
+        stopEmote() { this.emotes?.stop(); },
+        getEmoteFrame(publicKey) { return this.emotes?.getFrame(publicKey) || null; },
+        getAvatarPhysicsSettings() {
+            const hash = this.grid.modules.get('core.users')?.api?.getCurrentUser?.()?.avatarModel?.hash;
+            return normalizeAvatarPhysics(this.physicsSettings?.[hash]);
+        },
+        setAvatarPhysicsSettings(patch) {
+            const hash = this.grid.modules.get('core.users')?.api?.getCurrentUser?.()?.avatarModel?.hash;
+            if (!/^[a-f0-9]{64}$/.test(hash || '')) throw new Error('Select a VRM avatar first.');
+            const next = normalizeAvatarPhysics({ ...this.api.getAvatarPhysicsSettings(), ...patch });
+            const settings = { ...this.physicsSettings, [hash]: next };
+            const bounded = Object.fromEntries(Object.entries(settings).slice(-128));
+            if (!this.grid.storage?.set || this.grid.storage.set('avatarPhysics', bounded) === false) throw new Error('Could not save avatar physics.');
+            this.physicsSettings = bounded;
+            this.grid.modules.emit?.('avatar:physics-changed', next);
+            return next;
+        },
+        getAvatarPhysicsStatus() { return this.manager?.selfAvatar?._avatarLease?.getPhysicsStatus?.() || null; },
+        resetAvatarPhysics() { this.manager?.selfAvatar?._avatarLease?.resetPhysics?.(); },
         // Local validated input seam shared by OSC and future tracking modules.
-        setTrackingFrame(frame) {
+        setTrackingFrame(frame, { source = 'model' } = {}) {
             if (this.manager?._paused) return false;
-            return this.manager?.selfAvatar?._avatarLease?.setTrackingFrame?.(frame, this.trackingSettings) ?? false;
+            return this.manager?.selfAvatar?._avatarLease?.setTrackingFrame?.(frame, this.trackingSettings, source) ?? false;
         },
         getTrackingSettings() { return normalizeAvatarTracking(this.trackingSettings); },
+        getRemoteTrackingFrame(publicKey) { return this.trackingStream?.getFrame(publicKey) || null; },
         setTrackingSettings(patch) {
             const next = normalizeAvatarTracking({ ...this.trackingSettings, ...patch });
             if (!this.grid.storage?.set || this.grid.storage.set('vmcTracking', next) === false) throw new Error('Could not save tracking settings.');
             this.trackingSettings = next;
             this.manager?.selfAvatar?._avatarLease?.setTrackingOptions?.(next);
+            this.trackingStream?.invalidateLocal();
             return normalizeAvatarTracking(next);
         },
         // Get current user's presence data
