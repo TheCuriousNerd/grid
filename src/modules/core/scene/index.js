@@ -4878,7 +4878,6 @@ export default {
         const position = this._getMovementPosition?.() || this.camera?.position;
         if (!this.walkMode || !position) return;
         if (usePhysics && this._moveWalkWithPhysics?.(deltaTime, { x: 0, z: 0 })) return;
-        if (this.walkVerticalVelocity <= 0 && recoverWalkSupport(this)) return;
         const isThirdPerson = this.cameraMode === 'third';
         const cameraHeight = getFirstPersonCameraHeight(true, this);
         const feetY = position.y - (isThirdPerson ? 0 : cameraHeight);
