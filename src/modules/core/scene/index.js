@@ -29,6 +29,7 @@ import {
     CameraDirector,
     setLayerAwareRaycasterFromCamera
 } from './CameraDirector.js';
+import { BroadcastRenderer } from './BroadcastRenderer.js';
 import { RenderFeatureManager } from './RenderFeatureManager.js';
 import {
     PostProcessStack,
@@ -1698,6 +1699,26 @@ export default {
             },
             onStateChange: (state) => this.grid.modules.emit('camera:director-state', state)
         });
+        this.broadcastRenderer = new BroadcastRenderer({
+            resolveScene: () => this,
+            previousState: ctx?.previousState?.broadcast || null,
+            punchLayer: PLACED_WINDOW_PUNCH_LAYER,
+            onStateChange: (state) => this.grid.modules.emit('scene:broadcast-changed', state),
+            prepareFrame: (camera, renderer) => {
+                this.flatlandPresentationManager?.restoreAll?.();
+                // Background presentation follows this output's projection,
+                // without assigning it as the user's active camera.
+                syncSceneBackgroundPresentation({ ...this, renderCamera: camera });
+                this.grid.modules.emit?.('scene:before-render', {
+                    scene: this.scene, renderer, camera, deltaTime: 0,
+                    broadcast: true
+                });
+            },
+            restoreFrame: () => {
+                syncSceneBackgroundPresentation(this);
+                this.flatlandPresentationManager?.applyAll?.();
+            }
+        });
 
         // Environment state deliberately starts from the legacy defaults on
         // every scene load. Space component runtimes reapply their authored
@@ -2206,7 +2227,15 @@ export default {
         ctx.addDOMListener(window, 'mouseup', this.onWindowMouseUp.bind(this), true);
     },
 
+    onDisable() {
+        this.broadcastRenderer?.stop?.();
+    },
+
     onUnload(grid, { reloading } = {}) {
+        const retainedBroadcast = reloading
+            ? this.broadcastRenderer?.getRetainedState?.() || null : null;
+        this.broadcastRenderer?.destroy?.();
+        this.broadcastRenderer = null;
         this._cancelLeftCameraDrag();
         this._unbindAvatarCameraProfile?.();
         this._gaussianSplatRendererGeneration =
@@ -2369,7 +2398,8 @@ export default {
                     ? this.walkVerticalVelocity
                     : 0,
                 walkColliders: retainedWalkColliders,
-                renderQuality: retainedRenderQuality
+                renderQuality: retainedRenderQuality,
+                broadcast: retainedBroadcast
             };
         }
     },
@@ -2596,6 +2626,40 @@ export default {
 
         getCameraDirector() {
             return this.cameraDirector || null;
+        },
+
+        listBroadcastCameras() {
+            return this.broadcastRenderer?.listCameras?.() || [];
+        },
+
+        selectBroadcastCamera(id, options) {
+            return this.broadcastRenderer?.selectCamera?.(id, options) === true;
+        },
+
+        getBroadcastState() {
+            return this.broadcastRenderer?.getState?.() || { running: false };
+        },
+
+        startBroadcastOutput(canvas, options) {
+            if (!this.broadcastRenderer) throw new Error('Broadcast output is unavailable');
+            return this.broadcastRenderer.start(canvas, options);
+        },
+
+        configureBroadcastOutput(options) {
+            if (!this.broadcastRenderer) throw new Error('Broadcast output is unavailable');
+            return this.broadcastRenderer.configure(options);
+        },
+
+        stopBroadcastOutput() {
+            return this.broadcastRenderer?.stop?.() || { running: false };
+        },
+
+        setBroadcastActionConsent(enabled) {
+            return this.broadcastRenderer?.setActionConsent?.(enabled) === true;
+        },
+
+        setBroadcastControlsEnabled(enabled) {
+            return this.api.setBroadcastActionConsent(enabled);
         },
 
         setAuthoredCameraConsent(enabled, { persist = true } = {}) {
@@ -3052,6 +3116,10 @@ export default {
                 if (!this.renderer || !this.scene || !camera) return;
                 const rendererInfoFrame = beginRendererInfoFrame(this.renderer);
                 try {
+                    // One extra view of the same final simulation state. Render
+                    // it before the editor seam, which restores camera-dependent
+                    // DOM/helper presentation for the user's visible frame.
+                    this.broadcastRenderer?.renderFrame?.();
                     this.flatlandPresentationManager?.applyAll?.();
                     // Placed-window punch meshes clear canvas pixels to alpha 0
                     // and belong only in the frame the user composites with the

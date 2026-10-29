@@ -1,0 +1,101 @@
+# Camera output for OBS
+
+Grid Zero can render a saved space camera into a separate native **Grid Zero
+Broadcast** window. The editor camera remains independent. This is an opaque,
+scene-only video output; it does not send audio or start an OBS stream.
+
+## Start a feed
+
+1. Open the apartment or another existing space and select the usual avatar and
+   VMC receiver. Broadcast reuses that live avatar; no second receiver is needed.
+2. Open **Broadcast** from the Cyberdeck's grouped launcher, or enter `broadcast`
+   in the Developer Console.
+3. Face the desired shot, enter a camera name, and choose **Save camera from my
+   current view**. Repeat for other shots. Each camera is an ordinary world
+   object with a Camera component. Space saves retain its name, transform and
+   projection. **Camera properties…** opens the existing object/component editor
+   to change its placement or field of view.
+4. Select an output camera, resolution and frame rate. Default: 1280 × 720 at
+   30 fps. HD, Full HD, portrait and square presets are available. Window size
+   scales the image; it does not change the configured render resolution.
+5. Optionally enable **Borderless output window** before opening it. Drag the
+   output canvas to move a borderless window; close it through Broadcast controls.
+   Changing native frame style requires closing and reopening the output.
+6. Choose **Open broadcast output**. In OBS, add a **macOS Screen Capture**
+   source, choose window capture, and select **Grid Zero Broadcast**. Older OBS
+   versions may label the source **Window Capture**. Frame/crop the source as
+   appropriate for the capture mode and installed OBS version.
+7. Change **Output camera** to cut between shots. This preserves the native
+   capture window. **Follow navigation camera** is a deliberate preview option;
+   a saved camera gives an independent shot.
+
+If a selected camera disappears or is disabled, the output goes black and
+reports that it is unavailable. It never silently switches to the editor view.
+Closing the native window releases its renderer. Closing just the controls
+panel leaves the feed running; reopening the panel recovers its controls.
+
+## Spatial camera buttons
+
+Select a saved camera and choose **Place camera switch button**. The resulting
+object uses the existing Trigger component to invoke the target Camera
+component's `broadcast` action. Save it with the space like any other object.
+
+The local broadcaster must explicitly enable **Allow in-space camera switches**
+while the feed is running. Without that session consent the action does nothing.
+Closing output or reloading the scene revokes consent. A button cannot open a
+native window or activate the editor's cinematic camera. Existing emote controls
+and VMC tracking keep their existing behavior.
+
+## Rendering and lifecycle
+
+The parent Grid renderer shares its live Three.js scene graph, animation and
+tracking state with one additional WebGLRenderer drawing into the child's
+canvas. It performs one extra scene render per delivered output frame, uses its
+own GPU resource cache, and does no per-frame CPU pixel readback, encoding or
+scene synchronization over IPC. Start with 720p/30 for complex apartments.
+
+Same-origin `window.open()` children can share an Electron renderer process and
+be drawn into by their opener, as documented in Electron's
+[window creation API](https://www.electronjs.org/docs/latest/api/window-open).
+The native process accepts only a short-lived, owner-bound prepared output URL.
+The child retains sandbox and context isolation, has an empty preload, cannot
+navigate elsewhere or open popups, and is closed when its owner reloads,
+crashes, locks/leaves the profile, or closes. It loads no Grid engine/profile.
+
+While broadcast is running, the hidden editor's existing worker loop requests
+the output cadence (up to 60 fps) rather than its ordinary 10 Hz. This is a
+target cadence; scene complexity, system load and capture overhead can lower
+actual delivered frames. WebXR retains exclusive frame ownership: output pauses
+to black during immersive XR and resumes afterward.
+
+A scene dependency reload rebinds the existing native window with a fresh
+canvas and retains the latest selected camera/configuration. UI reload closes
+the output and retains control settings; reopen it explicitly. Graphics context
+loss reports a recoverable error; close and reopen output.
+
+## MVP limits and extension points
+
+- Meshes, VRM avatars and scene lights are included. Editor panels, labels,
+  selection/frustum/transform helpers and the navigation grid are excluded.
+- Placed browser/DOM windows and Gaussian splats are excluded. Spark's renderer
+  is bound to the main GL context. The independent output also omits the main
+  post-processing chain; camera effects can therefore differ from the editor.
+- Output is opaque, with no audio transport. Transparent camera configuration
+  renders against an opaque background in this native MVP. Use existing audio
+  routing for OBS.
+- One output window is supported. Alpha transport, native virtual cameras,
+  transitions, multiple outputs, paths/keyframes, picture-in-picture, overlays,
+  Stream Deck/OSC and remote controls remain future work. The independent
+  selection/render seam and reusable Camera actions are their starting points.
+
+## Verification
+
+`npm run test:broadcast` covers camera persistence through the normal serializer,
+independent projection/selection, real Trigger-to-Camera actions and consent,
+frame cadence, lost cameras, rendering restoration, native owner isolation,
+initial navigation, context/window teardown, and scene reload rebinding.
+
+Run `npm run build` and relevant camera, cinematic, rendering, input, window,
+widget, avatar/VMC, space, module and WebXR suites for related changes. Native
+macOS window creation and actual OBS capture require live verification; unit
+tests alone do not establish capture compatibility or apartment performance.
