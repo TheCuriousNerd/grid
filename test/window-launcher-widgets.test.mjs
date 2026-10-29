@@ -322,10 +322,10 @@ function harness(t, { layout = {}, share = null, desktopBridge = false } = {}) {
 test('every listed window gets a circular launcher, and they ship on', (t) => {
     const h = harness(t);
 
-    assert.equal(WINDOW_LAUNCHERS.length, 12);
+    assert.equal(WINDOW_LAUNCHERS.length, 13);
     assert.deepEqual(
         WINDOW_LAUNCHERS.map((launcher) => launcher.label),
-        ['Cyberdeck', 'Objects', 'Inventory', 'Network', 'Space Map', 'Web Browser',
+        ['Cyberdeck', 'Objects', 'Inventory', 'Network', 'Space Map', 'Web Browser', 'Broadcast',
             'Help', 'Party', 'Friends', 'Console', 'Pointer Tools', 'Screen Share']
     );
 
@@ -415,6 +415,23 @@ test('Pointer Tools launcher resolves the live UI API without a keybind', (t) =>
     h.launchers._render();
     const button = h.button('pointer-tools');
     assert.equal(button.disabled, false);
+    button.dispatch('click');
+    assert.equal(opened, 1);
+    h.grid.modules.get = get;
+    h.launchers._render();
+    assert.equal(button.disabled, true);
+});
+
+test('Broadcast launcher opens live controls and becomes unavailable when the API unloads', (t) => {
+    const h = harness(t);
+    const get = h.grid.modules.get;
+    let opened = 0;
+    h.grid.modules.get = (id) => id === 'core.ui'
+        ? { api: { openBroadcast: () => opened++ } } : get(id);
+    h.launchers._render();
+    const button = h.button('broadcast');
+    assert.equal(button.disabled, false);
+    assert.equal(h.handle('broadcast').groupLeadId, launcherWidgetId('cyberdeck'));
     button.dispatch('click');
     assert.equal(opened, 1);
     h.grid.modules.get = get;

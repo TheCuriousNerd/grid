@@ -101,7 +101,10 @@ export default {
             try {
                 const status = await (action === 'start' ? bridge.start(args[1] === undefined ? 39539 : Number(args[1])) : bridge[action]());
                 if (action === 'stop') { this.manager?.selfAvatar?._avatarLease?.setTrackingFrame?.({ bones: [], expressions: [] }); }
-                say(status.running ? `VMC receiving on 127.0.0.1:${status.port || 'active port'}` : 'VMC receiver stopped.');
+                const counts = Number.isSafeInteger(status.framesDelivered)
+                    ? ` · ${status.boneCount || 0} bones · ${status.expressionCount || 0} facial channels · ${status.framesDelivered} validated frames`
+                    : '';
+                say(status.running ? `VMC receiving on 127.0.0.1:${status.port || 'active port'}${counts}` : 'VMC receiver stopped.');
             } catch (error) { say(`VMC: ${error.message}`, '#ff7272', 'error'); }
         }, 'Receive local OSC/VMC bone rotations and facial expressions (desktop only)', {
             usage: 'vmc start [port] | stop | status', category: 'Users'

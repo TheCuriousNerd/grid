@@ -1,6 +1,7 @@
 import { ModuleManager, isSafeBoot } from './ModuleManager.js';
 import { BUNDLED_CORE_MODULES } from './coreImageDefinitions.js';
 import { GRID_PRODUCT_NAME } from './appInfo.js';
+import { backgroundTickInterval } from './backgroundCadence.js';
 
 export class Engine {
     constructor(profileManager = null, { coreImage = null } = {}) {
@@ -169,9 +170,11 @@ export class Engine {
         this._lastTick = performance.now();
         this._rafId = null;
         this._hiddenInterval = null;
+        this._hiddenTickMs = 100;
 
         this._tick = (timestamp = performance.now()) => {
             if (this._shuttingDown) return;
+            this._updateHiddenTickRate?.();
             const supplied = Number(timestamp);
             const now = Number.isFinite(supplied) ? supplied : performance.now();
             // Real frame time, clamped so long stalls (throttled background
@@ -202,19 +205,25 @@ export class Engine {
         // rAF freezes entirely in hidden tabs/windows, which would stop
         // presence broadcasts and sync. Page timers are also intensively
         // throttled after ~5 min hidden, so use a Web Worker as the hidden-
-        // mode ticker: worker timers keep firing, and its messages drive
-        // the loop at ~10Hz. (The Electron window additionally disables
-        // background throttling, so it runs at full rate.)
+        // mode ticker. Ordinary background work runs at 10 Hz; an active
+        // broadcast requests its cadence without starting a second engine loop.
         let workerOk = false;
         try {
             const workerSrc = `
                 let id = null;
+                let interval = 100;
                 onmessage = (e) => {
                     if (e.data === 'start' && !id) {
-                        id = setInterval(() => postMessage('tick'), 100);
+                        id = setInterval(() => postMessage('tick'), interval);
                     } else if (e.data === 'stop' && id) {
                         clearInterval(id);
                         id = null;
+                    } else if (e.data?.action === 'interval') {
+                        interval = Math.min(100, Math.max(1000 / 60, Number(e.data.interval) || 100));
+                        if (id) {
+                            clearInterval(id);
+                            id = setInterval(() => postMessage('tick'), interval);
+                        }
                     }
                 };
             `;
@@ -233,7 +242,27 @@ export class Engine {
             console.warn('[Engine] Tick worker unavailable, falling back to page timer while hidden:', e);
         }
 
+        this._updateHiddenTickRate = () => {
+            const hidden = document.visibilityState === 'hidden';
+            const externalDriver = !!this._frameDriver;
+            const next = backgroundTickInterval({
+                hidden,
+                externalDriver,
+                broadcast: hidden && !externalDriver
+                    ? this.modules.get('core.scene')?.api?.getBroadcastState?.()
+                    : null
+            });
+            if (next === this._hiddenTickMs) return;
+            this._hiddenTickMs = next;
+            this._tickWorker?.postMessage({ action: 'interval', interval: next });
+            if (this._hiddenInterval !== null) {
+                clearInterval(this._hiddenInterval);
+                this._hiddenInterval = setInterval(() => this._tick(), next);
+            }
+        };
+
         const applyLoopMode = () => {
+            this._updateHiddenTickRate();
             if (this._shuttingDown || this._frameDriver) {
                 if (this._rafId !== null) {
                     cancelAnimationFrame(this._rafId);
@@ -253,7 +282,7 @@ export class Engine {
                     this._rafId = null;
                 }
                 if (!workerOk && !this._hiddenInterval) {
-                    this._hiddenInterval = setInterval(() => this._tick(), 100);
+                    this._hiddenInterval = setInterval(() => this._tick(), this._hiddenTickMs);
                 }
             } else {
                 if (this._hiddenInterval) {

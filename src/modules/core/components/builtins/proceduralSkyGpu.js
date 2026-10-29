@@ -2,6 +2,18 @@ import * as THREE from 'three';
 import { PROCEDURAL_SKY_GLSL } from '../../scene/ProceduralSkyShader.js';
 import { resolveMoon } from './skyTime.js';
 import { createSkyPaletteUniforms, updateSkyPaletteUniforms } from './skyPalette.js';
+import { registerRendererTextureSource, withRendererTargetState } from '../../scene/RendererLocalTextures.js';
+
+function cloneUniformValue(value) {
+    if (Array.isArray(value)) return value.map(cloneUniformValue);
+    if (ArrayBuffer.isView(value)) return value.slice();
+    return value?.clone ? value.clone() : value;
+}
+
+function snapshotUniformValues(uniforms) {
+    return Object.fromEntries(Object.entries(uniforms).map(([key, uniform]) =>
+        [key, cloneUniformValue(uniform.value)]));
+}
 
 // Three r180 WebGLRenderer requires WebGL2 (WebGL1 was removed in r163).
 // ShaderMaterial is translated to GLSL ES 3.00, including uint/bitwise cloud noise.
@@ -35,8 +47,50 @@ export class ProceduralSkyGenerator {
         this.mesh=new THREE.Mesh(new THREE.PlaneGeometry(2,2),this.material);
         this.mesh.frustumCulled=false;this.scene.add(this.mesh);
         this.lastEnvironment=-Infinity;
+        this.destroyed = false;
+        this.revision = 0;
+        this.environmentRevision = 0;
+        this.targetUniformValues = null;
+        this.environmentUniformValues = null;
+        this.unregisterRendererTextures = [
+            this._registerRendererTexture(this.target, () => this.revision, () => this.targetUniformValues),
+            this._registerRendererTexture(this.environmentTarget, () => this.environmentRevision, () => this.environmentUniformValues)
+        ];
+    }
+    _registerRendererTexture(source, getRevision, getValues) {
+        return registerRendererTextureSource(source.texture, {
+            kind: 'environment', getRevision,
+            create: (renderer) => {
+                const target = source.clone();
+                try { renderer.initRenderTarget?.(target); }
+                catch (error) { target.texture.dispose(); target.dispose(); throw error; }
+                return {
+                    texture: target.texture,
+                    update: () => {
+                        const captured = getValues();
+                        if (!captured) throw new Error('Procedural sky has not been captured yet');
+                        const uniforms = this.material.uniforms;
+                        const previous = Object.fromEntries(Object.entries(uniforms).map(([key, uniform]) =>
+                            [key, uniform.value]));
+                        renderer.xr.enabled = false;
+                        renderer.autoClear = true;
+                        renderer.setRenderTarget(target);
+                        // Recreate the values that produced this source
+                        // revision, including a throttled environment capture.
+                        // Keep uniform wrappers stable for Three's shader cache.
+                        for (const key of Object.keys(captured)) uniforms[key].value = captured[key];
+                        try { renderer.render(this.scene, this.camera); }
+                        finally {
+                            for (const key of Object.keys(previous)) uniforms[key].value = previous[key];
+                        }
+                    },
+                    dispose: () => target.dispose()
+                };
+            }
+        });
     }
     render(renderer,config,now=0) {
+        if (this.destroyed) throw new Error('Procedural sky generator is destroyed');
         const u=this.material.uniforms;
         updateSkyPaletteUniforms(u, config.palette);
         u.cloudEvolution.value=config.cloudEvolution ?? 0;
@@ -49,20 +103,27 @@ export class ProceduralSkyGenerator {
         const moon=config.moon || resolveMoon({});
         u.moonRight.value.fromArray(moon.right || [1,0,0]);u.moonUp.value.fromArray(moon.up || [0,0,1]);
         u.moonDirection.value.fromArray(moon.direction);u.moonSize.value=moon.size;u.moonEnabled.value=moon.enabled?1:0;
-        const target=renderer.getRenderTarget(),xr=renderer.xr.enabled,autoClear=renderer.autoClear;
-        const face=renderer.getActiveCubeFace(),mip=renderer.getActiveMipmapLevel();
-        try{
+        const captured = snapshotUniformValues(u);
+        withRendererTargetState(renderer, () => {
             renderer.xr.enabled=false;renderer.autoClear=true;
             renderer.setRenderTarget(this.target);renderer.render(this.scene,this.camera);
+            this.targetUniformValues = captured;
+            this.revision++;
             if(now-this.lastEnvironment>=1 || now===0){
                 renderer.setRenderTarget(this.environmentTarget);renderer.render(this.scene,this.camera);
-                this.environmentTarget.texture.needsPMREMUpdate=true;this.lastEnvironment=now;
+                this.environmentUniformValues = captured;
+                this.environmentTarget.texture.needsPMREMUpdate=true;this.lastEnvironment=now;this.environmentRevision++;
             }
-        }finally{
-            renderer.setRenderTarget(target,face,mip);renderer.xr.enabled=xr;renderer.autoClear=autoClear;
-        }
+        });
 
         return this.target.texture;
     }
-    dispose(){this.mesh.geometry.dispose();this.material.dispose();this.target.texture.dispose();this.target.dispose();this.environmentTarget.texture.dispose();this.environmentTarget.dispose();}
+    dispose(){
+        if (this.destroyed) return;
+        this.destroyed = true;
+        for (const unregister of this.unregisterRendererTextures.splice(0)) unregister();
+        this.targetUniformValues = null;
+        this.environmentUniformValues = null;
+        this.mesh.geometry.dispose();this.material.dispose();this.target.texture.dispose();this.target.dispose();this.environmentTarget.texture.dispose();this.environmentTarget.dispose();
+    }
 }

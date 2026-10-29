@@ -229,6 +229,7 @@ ipcRenderer.on('grid:sandbox-process-message', (_event, payload = {}) => {
 });
 
 contextBridge.exposeInMainWorld('gridDesktop', Object.freeze({
+    broadcastOutput: (options = {}) => ipcRenderer.invoke('grid:broadcast-output', options),
     sandboxProcess: Object.freeze({
         start: moduleId => ipcRenderer.invoke('grid:sandbox-process-start', { moduleId }),
         activate: (sessionId, code, previousState, permissions) =>
