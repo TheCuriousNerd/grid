@@ -475,8 +475,23 @@ the same no-symlink sandbox walk the review path uses, and are not undoable.
 
 The injected `grid_ai_dev_restricted` permission profile exposes only that
 directory as a read/write workspace, plus Codex's minimal runtime files, with
-network access disabled. It does not alter the user's global Codex config. If
+network access disabled by default. It also grants read-only access to Grid's
+Node runtime and its loaded runtime libraries. A server-owned `node` launcher
+is added to the child PATH; `GRID_NODE` provides the same launcher explicitly
+when a login shell overrides PATH. Packaged builds use Electron's bundled Node
+in Node mode. Self-contained local generators can create textures and other
+assets in the workspace without escalation or an installed system Node.
+The runtime directory is outside profile workspaces and is not writable by
+sandboxed commands. It does not alter the user's global Codex config. If
 the installed Codex cannot enforce this profile, AI Dev fails closed.
+
+Requests for broader command, filesystem, or network access use the normal
+Codex approval flow in both Sandbox and Repository modes. Grid shows the
+requested command and scope before granting anything; broader grants are
+limited to the command/turn rather than persisted for the session. A host
+policy block or expired request is reported separately from a user decline.
+Historical policy blocks appear as **Blocked by Grid policy**, with an explicit
+notice that no user rejection was recorded, rather than **Codex stopped**.
 
 On native Windows, AI Dev passes the process-local `features.prefer_mxc=true`
 setting so current Codex uses MXC when the device and managed policy support it.
@@ -750,6 +765,15 @@ not prevent trying the app bundle. Set `GRID_CODEX_BIN` to an absolute executabl
 path to prefer a particular installation. Gatekeeper/signing constraints depend
 on the packaging mode and remain separate from AI Dev.
 
+AI Dev checks the selected Codex installation every 30 seconds and before new
+work. If its version, executable, or bundled code-mode helper changes, Grid
+automatically reconnects when its conversations and agents are idle. Running
+turns, tool calls, approvals, sign-in, and chat maintenance finish first. Loaded
+chats resume with their existing profile, workspace, model, and message version;
+archived chats stay inactive and prompts are never replayed. An incomplete
+installation is retried. If a saved conversation cannot resume, its transcript
+is retained and the next explicit message retries the existing recovery path.
+
 ## Security boundaries
 
 - `/api/addons/ai-dev` accepts only loopback upgrades from a trusted localhost
@@ -761,7 +785,8 @@ on the packaging mode and remain separate from AI Dev.
 - Threads, replay, approvals, and Grid actions belong to one capability
   session. Another profile cannot read, approve, interrupt, or execute them.
 - Command, file-change, and permission escalation still require the existing
-  approval flow. Sandbox mode cannot expand filesystem or network authority.
+  approval flow. Sandbox defaults remain restricted; broader grants require
+  an explicit user decision and do not persist for the session.
 
 External JavaScript modules remain trusted renderer code after a user installs
 them. The Codex sandbox and world-action allowlist do not turn installed module

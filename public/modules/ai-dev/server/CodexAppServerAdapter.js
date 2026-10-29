@@ -29,9 +29,21 @@ const AI_DEV_PERMISSION_CONFIG =
 const AI_DEV_DEFAULT_PERMISSION_CONFIG =
     `default_permissions="${AI_DEV_PERMISSION_PROFILE}"`;
 
-function codexAppServerArgs({ platform = process.platform } = {}) {
+function permissionConfig(runtimeReadPaths = []) {
+    if (!runtimeReadPaths.length) return AI_DEV_PERMISSION_CONFIG;
+    const filesystem = { ':minimal': 'read', ':workspace_roots': { '.': 'write' } };
+    for (const file of runtimeReadPaths) {
+        if (!path.isAbsolute(file) || file === path.parse(file).root) throw new Error('Invalid AI Dev runtime path');
+        filesystem[file] = 'read';
+    }
+    const entries = Object.entries(filesystem).map(([file, access]) =>
+        `${JSON.stringify(file)}=${typeof access === 'string' ? JSON.stringify(access) : '{"."="write"}'}`);
+    return `permissions.${AI_DEV_PERMISSION_PROFILE}={description="Grid AI Dev isolated workspace",filesystem={${entries.join(',')}},network={enabled=false}}`;
+}
+
+function codexAppServerArgs({ platform = process.platform, runtimeReadPaths = [] } = {}) {
     return [
-        '-c', AI_DEV_PERMISSION_CONFIG,
+        '-c', permissionConfig(runtimeReadPaths),
         '-c', AI_DEV_DEFAULT_PERMISSION_CONFIG,
         // Legacy elevated Windows sandboxing requires root-wide reads, which
         // this profile intentionally withholds. Prefer MXC where supported;
@@ -48,6 +60,13 @@ function codexAppServerArgs({ platform = process.platform } = {}) {
 
 const MODULE_HANDOFF_INSTRUCTIONS =
     ' Work only in this dedicated Grid coding sandbox. Read AGENTS.md and the relevant existing files first.' +
+    ' A local Node.js runtime is available as node on PATH and via the GRID_NODE environment variable.' +
+    ' On POSIX shells use "$GRID_NODE" script.cjs if login-shell PATH settings select an unavailable system Node;' +
+    ' on PowerShell use & $env:GRID_NODE script.cjs. Local scripts and procedural texture generators run inside the normal sandbox.' +
+    ' Keep generated assets in this workspace and import them through grid_assets.' +
+    ' Broader filesystem, execution or network access requires an explicit user decision on a Grid approval card.' +
+    ' Distinguish Grid policy blocks, expired requests and unavailable runtimes from an actual user decline;' +
+    ' never say the user rejected a request unless a user decision was reported.' +
     ' For space creation and editing, use built-in Grid objects, components, actions, attachments and Prefabs.' +
     ' Create an external module only when the user explicitly requests an external module.' +
     ' A request for a building, interaction, animation or reusable object is not a request for a module.' +
@@ -453,7 +472,7 @@ function spaceToolEditCost(tool, args = {}) {
     return 1;
 }
 
-function minimalChildEnvironment(source = process.env) {
+function minimalChildEnvironment(source = process.env, localRuntime = null) {
     const allowed = [
         'HOME', 'CODEX_HOME', 'PATH', 'LANG', 'LC_ALL', 'LC_CTYPE',
         'TMPDIR', 'TEMP', 'TMP', 'SystemRoot', 'WINDIR', 'USERPROFILE',
@@ -468,6 +487,10 @@ function minimalChildEnvironment(source = process.env) {
     }
     env.NO_COLOR = '1';
     env.GRID_AI_DEV_CHILD = '1';
+    if (localRuntime) {
+        env.PATH = [localRuntime.bin, env.PATH].filter(Boolean).join(path.delimiter);
+        env.GRID_NODE = localRuntime.node;
+    }
     return env;
 }
 
@@ -489,6 +512,30 @@ function codexBinaryCandidates(configuredBin, { platform = process.platform, hom
         candidates.push('/opt/homebrew/bin/codex', '/usr/local/bin/codex');
     }
     return [...new Set(candidates.filter(Boolean))];
+}
+
+function codexRuntimeFingerprint(binary) {
+    try {
+        const extensions = process.platform === 'win32'
+            ? ['', ...(process.env.PATHEXT || '.EXE;.CMD;.BAT').split(';')]
+            : [''];
+        const executable = /[/\\]/.test(binary) ? binary : (process.env.PATH || '').split(path.delimiter)
+            .flatMap(dir => extensions.map(ext => path.join(dir, binary + ext)))
+            .find(file => { try { return fs.statSync(file).isFile(); } catch { return false; } });
+        if (!executable) return null;
+        const resolved = fs.realpathSync(executable);
+        // The macOS launcher is a stable shell script. Its actual CLI and
+        // code-mode helper can be replaced without changing that script.
+        const files = [...new Set([executable, resolved,
+            path.resolve(path.dirname(resolved), '../CodexCLI.app/Contents/MacOS/codex'),
+            path.join(path.dirname(resolved), 'codex-code-mode-host')])];
+        return JSON.stringify(files.map(file => {
+            try {
+                const stat = fs.statSync(file);
+                return [file, fs.realpathSync(file), stat.dev, stat.ino, stat.size, stat.mtimeMs, stat.ctimeMs];
+            } catch { return [file, null]; }
+        }));
+    } catch { return null; }
 }
 
 function spawnAndCollect(command, args, { env, timeoutMs = 4_000 } = {}) {
@@ -536,9 +583,10 @@ function spawnAndCollect(command, args, { env, timeoutMs = 4_000 } = {}) {
 }
 
 export class CodexAppServerAdapter extends EventEmitter {
-    constructor({ codexBin = process.env.GRID_CODEX_BIN || null } = {}) {
+    constructor({ codexBin = process.env.GRID_CODEX_BIN || null, localRuntime = null } = {}) {
         super();
         this.configuredBin = codexBin;
+        this.localRuntime = localRuntime;
         this.binary = null;
         this.version = null;
         this.child = null;
@@ -551,6 +599,9 @@ export class CodexAppServerAdapter extends EventEmitter {
         this.permissionProfileId = null;
         this.threadBindings = new Map();
         this.retiredThreads = new Set();
+        this.runtimeFingerprint = null;
+        this.requestsInFlight = 0;
+        this.loginPending = false;
     }
 
     async start() {
@@ -568,24 +619,26 @@ export class CodexAppServerAdapter extends EventEmitter {
         const { binary, version } = await this._resolveBinary();
         this.binary = binary;
         this.version = version;
+        this.runtimeFingerprint = codexRuntimeFingerprint(binary);
         this.stopping = false;
         // A failed or interrupted previous start must not poison the next
         // newline-delimited protocol session with partial bytes.
         this.stdoutBuffer = '';
         this.stderrBuffer = '';
 
-        const child = spawn(binary, codexAppServerArgs(), {
+        const child = spawn(binary, codexAppServerArgs({ runtimeReadPaths: this.localRuntime?.readPaths || [] }), {
             shell: false,
             stdio: ['pipe', 'pipe', 'pipe'],
-            env: minimalChildEnvironment()
+            env: minimalChildEnvironment(process.env, this.localRuntime)
         });
         this.child = child;
         child.stdout.setEncoding('utf8');
         child.stderr.setEncoding('utf8');
-        child.stdout.on('data', (chunk) => this._onStdout(chunk));
-        child.stderr.on('data', (chunk) => this._onStderr(chunk));
-        child.once('error', (error) => this._onExit(error));
+        child.stdout.on('data', (chunk) => { if (this.child === child) this._onStdout(chunk); });
+        child.stderr.on('data', (chunk) => { if (this.child === child) this._onStderr(chunk); });
+        child.once('error', (error) => { if (this.child === child) this._onExit(error); });
         child.once('exit', (code, signal) => {
+            if (this.child !== child) return;
             this._onExit(new Error(
                 this.stopping
                     ? 'Codex app-server stopped'
@@ -653,6 +706,19 @@ export class CodexAppServerAdapter extends EventEmitter {
             'Could not start Codex. Set GRID_CODEX_BIN to a working Codex CLI. ' +
             failures.join('; ')
         );
+    }
+
+    async hasRuntimeUpdate() {
+        if (!this.child || this.stopping || !this.binary) return false;
+        const child = this.child;
+        const before = codexRuntimeFingerprint(this.binary);
+        const result = await spawnAndCollect(this.binary, ['--version']);
+        const after = codexRuntimeFingerprint(this.binary);
+        // Installers can temporarily remove/replace files. Keep the running
+        // process until the selected installation answers and is stable.
+        if (this.child !== child || this.stopping || !result.ok || !before || before !== after) return false;
+        const version = (result.stdout || result.stderr || '').trim();
+        return !!version && (version !== this.version || after !== this.runtimeFingerprint);
     }
 
     _onStdout(chunk) {
@@ -744,6 +810,7 @@ export class CodexAppServerAdapter extends EventEmitter {
         }
 
         if (message.method) {
+            if (message.method === 'account/login/completed') this.loginPending = false;
             const providerId = message.params?.threadId || message.params?.thread?.id;
             if (this.retiredThreads.has(providerId)) return;
             message = { ...message, params: this._logicalThreadParams(message.params || {}) };
@@ -784,26 +851,33 @@ export class CodexAppServerAdapter extends EventEmitter {
     }
 
     async request(method, params = {}, timeoutMs = DEFAULT_REQUEST_TIMEOUT_MS, { skipStart = false, rawThreadId = false } = {}) {
-        if (!skipStart) await this.start();
-        if (!this.child?.stdin?.writable) throw new Error('Codex app-server is not running');
-        if (!rawThreadId && params.threadId) params = { ...params, threadId: this.threadBindings.get(params.threadId) || params.threadId };
-        const id = this.nextRequestId++;
-        return await new Promise((resolve, reject) => {
-            const timer = setTimeout(() => {
-                this.pending.delete(String(id));
-                reject(new Error(`Codex request timed out: ${method}`));
-            }, timeoutMs);
-            timer.unref?.();
-            this.pending.set(String(id), { resolve, reject, timer, method });
-            this.child.stdin.write(`${JSON.stringify({ id, method, params })}\n`, (error) => {
-                if (!error) return;
-                const pending = this.pending.get(String(id));
-                if (!pending) return;
-                this.pending.delete(String(id));
-                clearTimeout(timer);
-                reject(error);
+        // Count the await before a request is written as busy too, so an idle
+        // update check cannot stop the child during request admission.
+        this.requestsInFlight++;
+        try {
+            if (!skipStart) await this.start();
+            if (!this.child?.stdin?.writable) throw new Error('Codex app-server is not running');
+            if (!rawThreadId && params.threadId) params = { ...params, threadId: this.threadBindings.get(params.threadId) || params.threadId };
+            const id = this.nextRequestId++;
+            return await new Promise((resolve, reject) => {
+                const timer = setTimeout(() => {
+                    this.pending.delete(String(id));
+                    reject(new Error(`Codex request timed out: ${method}`));
+                }, timeoutMs);
+                timer.unref?.();
+                this.pending.set(String(id), { resolve, reject, timer, method });
+                this.child.stdin.write(`${JSON.stringify({ id, method, params })}\n`, (error) => {
+                    if (!error) return;
+                    const pending = this.pending.get(String(id));
+                    if (!pending) return;
+                    this.pending.delete(String(id));
+                    clearTimeout(timer);
+                    reject(error);
+                });
             });
-        });
+        } finally {
+            this.requestsInFlight--;
+        }
     }
 
     notify(method, params = {}) {
@@ -834,10 +908,13 @@ export class CodexAppServerAdapter extends EventEmitter {
     }
 
     async startLogin({ deviceCode = false } = {}) {
+        this.loginPending = true;
         const params = deviceCode
             ? { type: 'chatgptDeviceCode' }
             : { type: 'chatgpt', useHostedLoginSuccessPage: true, appBrand: 'codex' };
-        const result = await this.request('account/login/start', params, 30_000);
+        let result;
+        try { result = await this.request('account/login/start', params, 30_000); }
+        catch (error) { this.loginPending = false; throw error; }
         return {
             type: result?.type || params.type,
             loginId: result?.loginId || null,
@@ -849,11 +926,13 @@ export class CodexAppServerAdapter extends EventEmitter {
 
     async cancelLogin(loginId) {
         await this.request('account/login/cancel', { loginId });
+        this.loginPending = false;
         return { cancelled: true };
     }
 
     async logout() {
         await this.request('account/logout', {});
+        this.loginPending = false;
         return { loggedOut: true };
     }
 
@@ -1019,6 +1098,7 @@ export class CodexAppServerAdapter extends EventEmitter {
 
     async stop() {
         this.stopping = true;
+        this.loginPending = false;
         const child = this.child;
         if (!child) return;
         const exited = new Promise((resolve) => {
@@ -1048,5 +1128,7 @@ export {
     boundedText,
     codexAppServerArgs,
     codexBinaryCandidates,
+    codexRuntimeFingerprint,
+    permissionConfig,
     minimalChildEnvironment
 };
