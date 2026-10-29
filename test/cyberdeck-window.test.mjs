@@ -7138,19 +7138,19 @@ test('player name controls save placement and bounded gap and preview hidden lab
 });
 
 
-test('General settings persist the alternate directional movement toggle', async (t) => {
+test('General settings default to directional movement and persist opting out', async (t) => {
     const harness = settingsHarness(t);
     const pane = createGeneralPane(harness.grid);
     await pane._ready;
     const toggle = pane.querySelector('[data-setting-key="directionalMovement"]');
-    assert.equal(toggle.checked, false, 'MMO movement is the default');
-    toggle.checked = true;
+    assert.equal(toggle.checked, true, 'directional movement is the default');
+    toggle.checked = false;
     toggle.dispatch('change');
     await flush();
-    assert.deepEqual(harness.writes, [{ key: 'directionalMovement', value: true }]);
+    assert.deepEqual(harness.writes, [{ key: 'directionalMovement', value: false }]);
     const reopened = createGeneralPane(harness.grid);
     await reopened._ready;
-    assert.equal(reopened.querySelector('[data-setting-key="directionalMovement"]').checked, true);
+    assert.equal(reopened.querySelector('[data-setting-key="directionalMovement"]').checked, false);
     pane._dispose(); reopened._dispose();
 });
 
