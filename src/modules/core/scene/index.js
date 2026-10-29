@@ -2099,7 +2099,7 @@ export default {
         this._freeLookRequested = false;
         this.freeLookDelta = { x: 0, y: 0 };
         this.doubleClickMouseLook = initialUserSettings?.doubleClickMouseLook !== false;
-        this.directionalMovement = initialUserSettings?.directionalMovement === true;
+        this.directionalMovement = initialUserSettings?.directionalMovement !== false;
         this.disableRightDragVrmTurning = initialUserSettings?.disableRightDragVrmTurning !== false;
         this.disableRightDragDiscTurning = initialUserSettings?.disableRightDragDiscTurning === true;
         this.showTargetingReticle = initialUserSettings?.showTargetingReticle !== false;
@@ -2108,7 +2108,7 @@ export default {
         grid.modules.on('settings:changed', ({ key, value }) => {
             if (key === 'doubleClickMouseLook') this.doubleClickMouseLook = value !== false;
             if (key === 'crouchToggle') { this.crouchToggle = value === true; this._crouchLatched = false; }
-            if (key === 'directionalMovement') this.directionalMovement = value === true;
+            if (key === 'directionalMovement') this.directionalMovement = value !== false;
             if (key === 'disableRightDragVrmTurning') this.disableRightDragVrmTurning = value !== false;
             if (key === 'disableRightDragDiscTurning') this.disableRightDragDiscTurning = value === true;
             if (key === 'showTargetingReticle') {
