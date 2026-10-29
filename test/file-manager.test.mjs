@@ -18,6 +18,7 @@ import CoreFiles, {
 } from '../src/modules/core/files/index.js';
 import { normalizeSpaceFile } from '../src/modules/core/ui/FileDataView.js';
 import { PresenceManager } from '../src/modules/core/presence/PresenceManager.js';
+import { safeFileOpenContentType } from '../src/modules/core/files/FileOpenContentType.js';
 
 const CHUNK_BYTES = 4 * 1024 * 1024;
 const MIB = 1024 * 1024;
@@ -3299,6 +3300,164 @@ test('local file opening preserves MIME types and streams very large files', asy
     manager.ensureBlob = async () => assert.fail('large local files should stream directly');
     assert.equal(await manager.openLocalFile({ hash, name: 'huge.bin', size: 256 * MIB }), true);
     assert.deepEqual(opened[1], { url: `/api/storage/blob/${hash}`, target: '_blank', features: 'noopener' });
+});
+
+test('file-window MIME policy normalizes known decoders and refuses unknown document types', () => {
+    for (const [input, expected] of [
+        [' IMAGE/PNG ; charset=binary', 'image/png'],
+        [' Application/PDF;version=1.7', 'application/pdf'],
+        ['Text/HTML; Charset=UTF-8', 'text/plain'],
+        ['image/svg+xml', 'text/plain'],
+        ['application/xhtml+xml', 'text/plain'],
+        ['application/vnd.grid.world-save+json', 'text/plain'],
+        ['text/x-python', 'text/plain'],
+        ['application/javascript', 'text/plain'],
+        ['application/x-ecmascript', 'text/plain'],
+        ['application/yaml', 'text/plain'],
+        ['image/unknown', 'application/octet-stream'],
+        ['video/unknown', 'application/octet-stream'],
+        ['application/zip', 'application/octet-stream'],
+        ['', 'application/octet-stream'],
+        [null, 'application/octet-stream'],
+        ['not a MIME type', 'application/octet-stream']
+    ]) {
+        assert.equal(safeFileOpenContentType(input), expected, String(input));
+    }
+});
+
+test('opening active file documents exposes inert source without changing cached bytes or MIME', async (t) => {
+    const previousWindow = globalThis.window;
+    const previousCreateObjectURL = URL.createObjectURL;
+    const created = [];
+    const opened = [];
+    URL.createObjectURL = (blob) => {
+        created.push(blob);
+        return `blob:http://localhost:312/file-${created.length}`;
+    };
+    globalThis.window = { open: (...args) => opened.push(args) };
+    t.after(() => {
+        URL.createObjectURL = previousCreateObjectURL;
+        if (previousWindow === undefined) delete globalThis.window;
+        else globalThis.window = previousWindow;
+    });
+
+    const manager = new FileManager({ modules: { get: () => null } });
+    const hash = 'f'.repeat(64);
+    const source = '<script>localStorage.setItem("file-open-probe", "executed")</script>'
+        + '<form action="/api/storage/document" method="post"><button>submit</button></form>'
+        + '<iframe src="/index.html"></iframe>';
+    manager.hasBlobFor = async () => true;
+    manager.getAuthoritativeFileSize = async () => source.length;
+
+    for (const type of [
+        'text/html', 'image/svg+xml', 'application/xhtml+xml', 'application/xml',
+        'text/xml', 'text/javascript', 'application/javascript', 'text/css',
+        'application/json', 'model/gltf+json'
+    ]) {
+        const cached = new Blob([source], { type });
+        manager.blobsByHash.set(hash, cached);
+        const meta = { hash, name: 'source', mimeType: type };
+        assert.equal(await manager.openLocalFile(meta), true, type);
+        assert.equal(created.at(-1).type, 'text/plain', type);
+        assert.equal(await created.at(-1).text(), source, 'source bytes are preserved');
+        assert.equal(manager.blobsByHash.get(hash), cached, 'opening must not replace the original cache');
+        assert.equal(cached.type, type);
+        assert.equal(meta.mimeType, type);
+        assert.deepEqual(opened.at(-1), [
+            `blob:http://localhost:312/file-${created.length}`, '_blank', 'noopener'
+        ]);
+    }
+});
+
+test('opening passive text, raster, media and PDF files retains native MIME while unknown bytes download safely', async (t) => {
+    const previousWindow = globalThis.window;
+    const previousCreateObjectURL = URL.createObjectURL;
+    let outgoing;
+    URL.createObjectURL = (blob) => { outgoing = blob; return 'blob:http://localhost:312/passive'; };
+    globalThis.window = { open() {} };
+    t.after(() => {
+        URL.createObjectURL = previousCreateObjectURL;
+        if (previousWindow === undefined) delete globalThis.window;
+        else globalThis.window = previousWindow;
+    });
+
+    const manager = new FileManager({ modules: { get: () => null } });
+    const hash = 'f'.repeat(64);
+    const bytes = new Uint8Array([0, 1, 2, 127, 255]);
+    manager.hasBlobFor = async () => true;
+    manager.getAuthoritativeFileSize = async () => bytes.length;
+    for (const type of [
+        'text/plain', 'image/png', 'image/jpeg', 'image/gif', 'image/webp',
+        'audio/mpeg', 'audio/ogg', 'video/mp4', 'video/webm', 'application/pdf',
+        'application/zip', 'image/unknown', ''
+    ]) {
+        const cached = new Blob([bytes], { type });
+        manager.blobsByHash.set(hash, cached);
+        assert.equal(await manager.openLocalFile({ hash, mimeType: type }), true);
+        assert.equal(outgoing.type, ['application/zip', 'image/unknown', ''].includes(type)
+            ? 'application/octet-stream' : type, type);
+        assert.deepEqual(new Uint8Array(await outgoing.arrayBuffer()), bytes);
+        assert.equal(manager.blobsByHash.get(hash), cached);
+    }
+});
+
+test('large-file opening passes only inert MIME hints to both server and standalone URL providers', async (t) => {
+    const previousWindow = globalThis.window;
+    globalThis.window = { open() {} };
+    t.after(() => {
+        if (previousWindow === undefined) delete globalThis.window;
+        else globalThis.window = previousWindow;
+    });
+    const manager = new FileManager({ modules: { get: () => null } });
+    const hash = 'f'.repeat(64);
+    let requested;
+    manager.hasBlobFor = async () => true;
+    manager.getAuthoritativeFileSize = async () => 256 * MIB;
+    manager.ensureBlob = async () => assert.fail('large files must not be materialized');
+    for (const directUrl of [`/api/storage/blob/${hash}`, 'blob:http://localhost:312/large']) {
+        manager.getBlobUrl = (_hash, options) => { requested = options; return directUrl; };
+        for (const [mimeType, expected] of [
+            ['text/html', 'text/plain'], ['image/svg+xml', 'text/plain'],
+            ['application/xhtml+xml', 'text/plain'], ['image/png', 'image/png'],
+            ['video/mp4', 'video/mp4'], ['application/pdf', 'application/pdf'],
+            ['', 'application/octet-stream']
+        ]) {
+            const meta = { hash, name: 'large', mimeType };
+            assert.equal(await manager.openLocalFile(meta), true);
+            assert.equal(requested.mimeType, expected, `${directUrl}: ${mimeType}`);
+            assert.equal(meta.mimeType, mimeType);
+        }
+    }
+});
+
+test('large-file opening cannot infer an active MIME again after its safe fallback is selected', async (t) => {
+    const previousWindow = globalThis.window;
+    globalThis.window = { open() {} };
+    t.after(() => {
+        if (previousWindow === undefined) delete globalThis.window;
+        else globalThis.window = previousWindow;
+    });
+    const hash = 'f'.repeat(64);
+    let storageOptions;
+    const storage = { api: { getBlobUrl: (_hash, options) => {
+        storageOptions = options;
+        return 'blob:http://localhost:312/large-standalone';
+    } } };
+    const manager = new FileManager({ modules: { get: (id) => id === 'core.storage' ? storage : null } });
+    manager.hasBlobFor = async () => true;
+    manager.getAuthoritativeFileSize = async () => 256 * MIB;
+    manager.ensureBlob = async () => assert.fail('large files must not be materialized');
+    for (const [mimeType, name, expected] of [
+        ['application/x-unknown', 'payload.html', 'application/octet-stream'],
+        ['image/unknown', 'payload.svg', 'application/octet-stream'],
+        ['application/octet-stream', 'payload.html', 'text/plain'],
+        ['', 'payload.svg', 'text/plain'],
+        ['application/octet-stream', 'photo.png', 'image/png']
+    ]) {
+        assert.equal(await manager.openLocalFile({ hash, mimeType, name }), true);
+        assert.equal(storageOptions.mimeType, expected, `${mimeType}: ${name}`);
+        assert.equal(storageOptions.name, undefined, 'do not pass a name that can re-infer an unsafe type');
+    }
 });
 
 test('file data policy persists model preview limits and refreshes live file entities', async () => {

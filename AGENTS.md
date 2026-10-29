@@ -1183,9 +1183,12 @@ http/https/mailto go through the shared outbound policy in
 refused. Never let page markup reach the document's own navigation: an unclaimed
 href replaces Grid itself. Electron's main-window opening policy separates
 prepared broadcast output from ordinary HTTP(S)/same-origin blob windows. The
-latter have an empty preload and no webviews; file opens use `noopener` so active
-file content cannot reach Grid through its opener. Keep Help links on the shared
-outbound policy rather than relying on the native window fallback.
+latter have an empty preload and no webviews. File opens use `noopener` and an
+inert MIME allowlist: active document source is plain text, unknown binary is
+download-safe, and raster images/audio/video/PDF keep their native viewers.
+`noopener` alone does not isolate same-origin file scripts from Grid storage.
+Keep Help links on the shared outbound policy rather than relying on the native
+window fallback.
 
 Interface artwork comes from one semantic icon layer
 (`ui/icons/IconManifest.js`). Feature code names an icon by what it means
