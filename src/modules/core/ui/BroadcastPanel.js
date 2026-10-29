@@ -2,6 +2,7 @@ import * as THREE from 'three';
 import { createStableId } from '../components/ComponentRegistry.js';
 import { createCameraComponentDefinition } from '../components/builtins/CameraComponent.js';
 import { BroadcastOutput } from './BroadcastOutput.js';
+import { setGridIcon } from './icons/GridIcon.js';
 
 export const BROADCAST_WINDOW_KIND = 'broadcast-controls';
 const OUTPUT_PRESETS = [
@@ -86,7 +87,7 @@ export class BroadcastPanel {
         this.listeners = [];
         this.destroyed = false;
         this.lifecycle = new AbortController();
-        this.options = { width: 1280, height: 720, fps: 30, borderless: false };
+        this.options = { width: 1280, height: 720, fps: 30, borderless: false, transparent: false };
         this.output = new Output(grid, { onStateChange: () => this.refresh() });
     }
 
@@ -96,12 +97,13 @@ export class BroadcastPanel {
 
     init(ctx, previousState = null) {
         if (previousState?.options) {
-            const { width, height, fps, borderless } = previousState.options;
+            const { width, height, fps, borderless, transparent } = previousState.options;
             if (OUTPUT_PRESETS.some(([value]) => value === `${width}x${height}`)) {
                 this.options.width = width; this.options.height = height;
             }
             this.options.fps = fps === 60 ? 60 : 30;
-            this.options.borderless = borderless === true;
+            this.options.transparent = transparent === true;
+            this.options.borderless = borderless === true || this.options.transparent;
         }
         this.disposeKind = this.windowManager.registerKind(BROADCAST_WINDOW_KIND, () => this.build());
         ctx?.use?.(this.disposeKind);
@@ -118,6 +120,7 @@ export class BroadcastPanel {
 
     async configure(options) {
         const next = { ...this.options, ...options };
+        if (next.transparent) next.borderless = true;
         if (this.output.getState?.()?.open || this.sceneApi?.getBroadcastState?.().running) {
             await this.output.configure(next);
         }
@@ -157,6 +160,73 @@ export class BroadcastPanel {
         });
     }
 
+    _cameraTarget(cameraId) {
+        if (this.destroyed || typeof cameraId !== 'string' || !cameraId) return null;
+        const descriptor = this.sceneApi?.listBroadcastCameras?.().find(entry => entry.id === cameraId);
+        const target = descriptor?.metadata?.target
+            || (descriptor?.metadata?.objectId ? { kind: 'object', id: descriptor.metadata.objectId } : null);
+        if (target?.kind !== 'object' || typeof target.id !== 'string') return null;
+        const source = this.scene?.cameraDirector?.getCamera?.(cameraId);
+        if (source && (source === this.scene?.navigationCamera || source === this.scene?.camera)) return null;
+        const components = this.grid.modules.get('core.components')?.api;
+        if (!components?.getComponents?.(target)?.some(entry => entry.id === cameraId && entry.type === 'camera')) return null;
+        return { kind: 'object', id: target.id };
+    }
+
+    async removeCamera(cameraId) {
+        const ui = this.ui;
+        if (!ui?.runWorldMutation) throw new Error('Undoable camera editing is unavailable.');
+        return ui.runWorldMutation(() => this._removeCamera(cameraId));
+    }
+
+    _removeCamera(cameraId) {
+        const target = this._cameraTarget(cameraId);
+        if (!target) throw new Error('Only saved camera components can be deleted. The navigation camera is protected.');
+        const entities = this.grid.modules.get('core.entities')?.api;
+        const object = entities?.get?.(target.id);
+        const all = entities?.getAll?.();
+        const activeIds = this.grid.modules.get('core.spaces')?.api?.getActiveEntityIds?.();
+        // A standalone camera group has no other content to preserve. Cameras
+        // attached to models/groups with children lose only their component.
+        const standalone = object?.type === 'core:group' && object.data?.components?.length === 1
+            && activeIds instanceof Set && activeIds.has(target.id)
+            && Array.isArray(all) && !all.some(entity => entity.data?.components?.some(component =>
+                component.type === 'parent-attachment' && component.properties?.parentObjectId === target.id));
+        if (standalone) {
+            if (!this.ui?.removeEntity?.(target.id, 'delete camera')) {
+                throw new Error('This camera could not be deleted. Check your edit permissions.');
+            }
+        } else {
+            const api = this.grid.modules.get('core.components')?.api;
+            const before = api?.getComponentsWithRevision?.(target);
+            if (!before || !api.removeComponent || !api.restoreComponentsSnapshot || !this.ui?.registerUndo) {
+                throw new Error('Undoable camera editing is unavailable.');
+            }
+            if (!api.removeComponent(target, cameraId, { expectedRevision: before.revision })) {
+                throw new Error('This camera could not be deleted. Check your edit permissions.');
+            }
+            const after = api.getComponentsWithRevision(target);
+            const grid = this.grid;
+            let undoRevision = after.revision, redoRevision = null;
+            const restore = async (snapshot, expectedRevision) => {
+                const live = grid.modules.get('core.components')?.api;
+                if (!live?.restoreComponentsSnapshot) throw new Error('Camera editing is unavailable.');
+                const result = await live.restoreComponentsSnapshot(target, snapshot, { expectedRevision });
+                if (result === false || result === null) throw new Error('Camera history could not be restored.');
+                return grid.modules.get('core.components')?.api?.getComponentRevision?.(target) || null;
+            };
+            this.ui.registerUndo({
+                label: 'delete camera',
+                undo: async () => { redoRevision = await restore(before.components, undoRevision); },
+                redo: async () => { undoRevision = await restore(after.components, redoRevision); }
+            });
+        }
+        // Retain a deleted active ID: output blanks until another camera is
+        // explicitly selected, and undo can restore the exact same shot.
+        this.refresh();
+        return true;
+    }
+
     build() {
         const root = document.createElement('div');
         root.style.cssText = 'display:flex;flex-direction:column;gap:12px;padding:4px;color:var(--text-primary,#e2e8f0)';
@@ -167,6 +237,7 @@ export class BroadcastPanel {
         error.style.cssText = 'margin:0;color:#fecaca;overflow-wrap:anywhere';
         root.append(intro, status);
         let disposed = false, busy = false, listKey = '';
+        let cameraRows = [];
         const action = async run => {
             if (disposed || this.destroyed || busy) return;
             busy = true; error.hidden = true; view.refresh();
@@ -187,16 +258,47 @@ export class BroadcastPanel {
             if (input.type !== 'checkbox') input.style.cssText = 'flex:1;min-width:0;color:#eee;background:#292937;border:1px solid #555568;border-radius:4px;padding:6px;font:inherit';
             row.append(caption, input); root.append(row); return input;
         };
-        const camera = field('Output camera', document.createElement('select'));
-        camera.addEventListener('change', () => {
-            // The busy refresh restores the last accepted selection. Capture
-            // this gesture's value before action() refreshes the controls.
-            const cameraId = camera.value || null;
-            void action(() => this.sceneApi?.selectBroadcastCamera?.(cameraId));
+        const cameraField = document.createElement('div');
+        cameraField.style.cssText = 'display:flex;gap:8px;align-items:flex-start;flex-wrap:wrap';
+        const cameraCaption = document.createElement('span'); cameraCaption.textContent = 'Output camera';
+        const picker = document.createElement('div');
+        picker.style.cssText = 'flex:1;min-width:0;display:flex;flex-direction:column;gap:4px';
+        cameraField.append(cameraCaption, picker); root.append(cameraField);
+        const camera = document.createElement('button'); camera.type = 'button';
+        camera.setAttribute('aria-label', 'Output camera'); camera.setAttribute('aria-haspopup', 'menu');
+        camera.setAttribute('aria-expanded', 'false');
+        camera.style.cssText = 'padding:8px;color:#eee;background:#292937;border:1px solid #555568;border-radius:4px;text-align:left;font:inherit;cursor:pointer';
+        const cameraMenu = document.createElement('div'); cameraMenu.hidden = true;
+        cameraMenu.setAttribute('role', 'menu'); cameraMenu.setAttribute('aria-label', 'Available broadcast cameras');
+        cameraMenu.style.cssText = 'max-height:240px;overflow:auto;padding:4px;border:1px solid #454552;border-radius:8px;background:#181820';
+        picker.append(camera, cameraMenu);
+        const showCameraMenu = open => {
+            cameraMenu.hidden = !open; camera.setAttribute('aria-expanded', String(open));
+        };
+        camera.addEventListener('click', () => showCameraMenu(cameraMenu.hidden));
+        camera.addEventListener('keydown', event => {
+            if (!['ArrowDown', 'ArrowUp'].includes(event.key)) return;
+            event.preventDefault(); showCameraMenu(true);
+            const items = [...cameraMenu.querySelectorAll('button')].filter(item => !item.disabled);
+            items[event.key === 'ArrowDown' ? 0 : items.length - 1]?.focus();
+        });
+        cameraMenu.addEventListener('keydown', event => {
+            if (event.key === 'Escape') { event.preventDefault(); showCameraMenu(false); camera.focus(); return; }
+            if (!['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(event.key)) return;
+            event.preventDefault();
+            const items = [...cameraMenu.querySelectorAll('button')].filter(item => !item.disabled);
+            const index = items.indexOf(document.activeElement);
+            const next = event.key === 'Home' ? 0 : event.key === 'End' ? items.length - 1
+                : (index + (event.key === 'ArrowDown' ? 1 : items.length - 1)) % items.length;
+            items[next]?.focus();
+        });
+        picker.addEventListener('focusout', event => {
+            if (event.relatedTarget && picker.contains(event.relatedTarget)) return;
+            queueMicrotask(() => { if (!disposed && !picker.contains(document.activeElement)) showCameraMenu(false); });
         });
         const cameraActions = document.createElement('div'); cameraActions.style.cssText = 'display:flex;gap:8px;flex-wrap:wrap';
         const properties = button('Camera properties…', () => {
-            const descriptor = this.sceneApi?.listBroadcastCameras?.().find(entry => entry.id === camera.value);
+            const descriptor = this.sceneApi?.listBroadcastCameras?.().find(entry => entry.id === this.sceneApi?.getBroadcastState?.().cameraId);
             const objectId = descriptor?.metadata?.target?.id || descriptor?.metadata?.objectId;
             if (!objectId || !this.ui?.showEntityProperties?.(objectId)) throw new Error('This camera is no longer available.');
         });
@@ -218,11 +320,17 @@ export class BroadcastPanel {
         field('Borderless output window', borderless);
         const borderlessHint = document.createElement('p'); borderlessHint.style.cssText = 'margin:0;color:#aab4c4;font-size:12px';
         borderlessHint.textContent = 'Close the output before changing its window border.'; root.append(borderlessHint);
+        const transparent = document.createElement('input'); transparent.type = 'checkbox';
+        transparent.checked = this.options.transparent;
+        field('Transparent background (alpha)', transparent);
+        const alphaHint = document.createElement('p'); alphaHint.style.cssText = 'margin:0;color:#aab4c4;font-size:12px';
+        alphaHint.textContent = 'Removes the sky/background; visible world objects stay in the shot. Alpha uses a fixed-size borderless window. Close output to change this.';
+        root.append(alphaHint);
         const configure = async () => {
             const [width, height] = resolution.value.split('x').map(Number);
-            await this.configure({ width, height, fps: Number(fps.value), borderless: borderless.checked });
+            await this.configure({ width, height, fps: Number(fps.value), borderless: borderless.checked, transparent: transparent.checked });
         };
-        for (const input of [resolution, fps, borderless]) input.addEventListener('change', () => { void action(configure); });
+        for (const input of [resolution, fps, borderless, transparent]) input.addEventListener('change', () => { void action(configure); });
         const consent = document.createElement('input'); consent.type = 'checkbox';
         field('Allow in-space camera switches', consent);
         consent.addEventListener('change', () => {
@@ -245,18 +353,39 @@ export class BroadcastPanel {
                 const state = api?.getBroadcastState?.() || {};
                 const outputOpen = this.output.getState?.()?.open === true;
                 const cameras = api?.listBroadcastCameras?.() || [];
-                const nextKey = JSON.stringify([state.cameraId, cameras.map(entry => [entry.id, entry.label, entry.enabled])]);
+                const nextKey = JSON.stringify(cameras.map(entry => [entry.id, entry.label, entry.enabled, entry.metadata?.target, entry.metadata?.objectId]));
                 if (nextKey !== listKey) {
-                    listKey = nextKey; camera.replaceChildren();
-                    const navigation = document.createElement('option'); navigation.value = ''; navigation.textContent = 'Follow navigation camera'; camera.append(navigation);
-                    for (const entry of cameras) {
-                        const option = document.createElement('option'); option.value = entry.id; option.textContent = entry.label || entry.id; option.disabled = entry.enabled === false; camera.append(option);
-                    }
-                    if (state.cameraId && !cameras.some(entry => entry.id === state.cameraId)) {
-                        const missing = document.createElement('option'); missing.value = state.cameraId; missing.textContent = 'Selected camera unavailable'; missing.disabled = true; camera.append(missing);
+                    listKey = nextKey; cameraMenu.replaceChildren(); cameraRows = [];
+                    for (const entry of [{ id: null, label: 'Follow navigation camera' }, ...cameras]) {
+                        const row = document.createElement('div'); row.style.cssText = 'display:flex;align-items:center;gap:4px';
+                        const choice = document.createElement('button'); choice.type = 'button'; choice.textContent = entry.label || entry.id;
+                        choice.setAttribute('role', 'menuitemradio'); choice.setAttribute('data-camera-id', entry.id || '');
+                        choice.style.cssText = 'flex:1;min-width:0;padding:8px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;text-align:left;color:#eee;background:#292937;border:0;border-radius:4px;cursor:pointer';
+                        choice.addEventListener('click', () => {
+                            showCameraMenu(false); camera.focus();
+                            void action(() => this.sceneApi?.selectBroadcastCamera?.(entry.id));
+                        });
+                        row.append(choice);
+                        let remove = null;
+                        if (entry.id !== null) {
+                            remove = button('', async () => { await this.removeCamera(entry.id); if (!disposed) camera.focus(); });
+                            remove.setAttribute('role', 'menuitem');
+                            const label = `Delete camera ${entry.label || entry.id}`;
+                            remove.setAttribute('aria-label', label); remove.title = `${label} (undo available)`;
+                            remove.style.cssText = 'flex:none;width:32px;height:32px;padding:6px;color:#f87171;background:#292937;border:0;border-radius:4px;cursor:pointer';
+                            setGridIcon(remove, 'close', { size: 16 });
+                            row.append(remove);
+                        }
+                        cameraMenu.append(row); cameraRows.push({ entry, choice, remove });
                     }
                 }
-                camera.value = state.cameraId || '';
+                const current = cameras.find(entry => entry.id === state.cameraId);
+                camera.textContent = `${state.cameraId ? current?.label || 'Selected camera unavailable' : 'Follow navigation camera'} ▾`;
+                for (const { entry, choice, remove } of cameraRows) {
+                    choice.disabled = busy || entry.enabled === false;
+                    choice.setAttribute('aria-checked', String(entry.id === (state.cameraId || null)));
+                    if (remove) remove.disabled = busy || !this._cameraTarget(entry.id);
+                }
                 camera.disabled = busy || !api?.selectBroadcastCamera;
                 create.disabled = busy || !this.scene?.camera;
                 const selected = cameras.some(entry => entry.id === state.cameraId);
@@ -266,11 +395,13 @@ export class BroadcastPanel {
                 consent.disabled = busy || state.running !== true;
                 consent.checked = state.allowAuthoredSwitches === true;
                 for (const input of [resolution, fps, borderless]) input.disabled = busy;
-                borderless.disabled = busy || outputOpen;
+                borderless.disabled = busy || outputOpen || this.options.transparent;
+                transparent.disabled = busy || outputOpen;
                 if (!busy) {
                     resolution.value = `${this.options.width}x${this.options.height}`;
                     fps.value = String(this.options.fps);
                     borderless.checked = this.options.borderless;
+                    transparent.checked = this.options.transparent;
                 }
                 status.textContent = state.error || (state.running
                     ? (state.cameraAvailable === false ? 'Output open · selected camera unavailable' : `Output running · ${state.width} × ${state.height} · ${state.fps} fps`)

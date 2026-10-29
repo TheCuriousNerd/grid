@@ -64,7 +64,7 @@ function fixture(options = {}) {
 test('broadcast configuration enforces bounded fixed-resolution output', () => {
     assert.deepEqual(normalizeBroadcastOptions(), BROADCAST_DEFAULTS);
     assert.deepEqual(normalizeBroadcastOptions({ width: 1080, height: 1920, fps: 60 }), {
-        width: 1080, height: 1920, fps: 60
+        width: 1080, height: 1920, fps: 60, transparent: false
     });
     for (const options of [{ width: 3841 }, { height: 0 }, { fps: NaN }, { fps: 61 }, { width: '1920' }]) {
         assert.throws(() => normalizeBroadcastOptions(options), RangeError);
@@ -76,6 +76,55 @@ test('broadcast configuration enforces bounded fixed-resolution output', () => {
     assert.equal(f.renderers[0].pixelRatio, 1);
     assert.throws(() => f.broadcast.configure({ width: 4000 }), RangeError);
     assert.equal(f.broadcast.getState().width, 1920, 'failed changes leave last configuration intact');
+    assert.throws(() => f.broadcast.configure({ transparent: 'yes' }), TypeError);
+});
+
+test('alpha output removes only scene backgrounds, preserving geometry, lighting and the editor presentation', () => {
+    const f = fixture();
+    const liveSky = new THREE.Mesh(new THREE.PlaneGeometry(), new THREE.MeshBasicMaterial());
+    const flatlandSky = new THREE.Mesh(new THREE.PlaneGeometry(), new THREE.MeshBasicMaterial());
+    const content = new THREE.Mesh(new THREE.BoxGeometry(), new THREE.MeshBasicMaterial());
+    f.scene.add(liveSky, flatlandSky, content);
+    f.module.liveEquirectangularBackground = liveSky;
+    f.module.flatlandBackgroundSurface = flatlandSky;
+    const background = f.scene.background;
+    const environment = f.scene.environment = new THREE.Texture();
+    f.broadcast.start(f.canvas, { transparent: true });
+    const renderer = f.renderers[0];
+    renderer.render = () => {
+        assert.equal(f.scene.background, null);
+        assert.equal(f.scene.environment, environment, 'reflections/lighting remain shared');
+        assert.equal(liveSky.visible, false); assert.equal(flatlandSky.visible, false);
+        assert.equal(content.visible, true);
+        assert.deepEqual(renderer.clearSettings, { color: '#000000', alpha: 0 });
+    };
+    assert.equal(f.broadcast.renderFrame(0), true);
+    assert.equal(f.scene.background, background);
+    assert.equal(liveSky.visible, true); assert.equal(flatlandSky.visible, true);
+    assert.equal(f.broadcast.getRetainedState().transparent, true);
+    renderer.render = () => { throw new Error('GPU failure'); };
+    assert.equal(f.broadcast.renderFrame(40), false);
+    assert.equal(f.scene.background, background);
+    assert.equal(liveSky.visible, true); assert.equal(flatlandSky.visible, true);
+    assert.equal(renderer.clearSettings.alpha, 0);
+});
+
+test('alpha output blanks transparently for a removed camera or immersive XR and can return to opaque', () => {
+    const f = fixture();
+    const registration = f.director.register(Symbol(), { id: 'alpha-camera', camera: new THREE.PerspectiveCamera() });
+    f.broadcast.start(f.canvas, { transparent: true, cameraId: 'alpha-camera' });
+    registration.dispose();
+    assert.equal(f.broadcast.renderFrame(0), false);
+    assert.equal(f.renderers[0].clearSettings.alpha, 0);
+    assert.equal(f.broadcast.selectCamera(null), true);
+    f.module.renderer.xr.isPresenting = true;
+    assert.equal(f.broadcast.renderFrame(40), false);
+    assert.equal(f.renderers[0].clearSettings.alpha, 0);
+    f.module.renderer.xr.isPresenting = false;
+    f.broadcast.configure({ transparent: false });
+    assert.equal(f.broadcast.renderFrame(80), true);
+    assert.equal(f.renderers[0].clearSettings.alpha, 1);
+    assert.equal(f.broadcast.getRetainedState().transparent, false);
 });
 
 test('camera selection and independent aspect/FOV never activate the editor director', () => {

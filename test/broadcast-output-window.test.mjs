@@ -34,10 +34,29 @@ function childWindow() {
 }
 
 test('broadcast dimensions are bounded and native frame configuration is explicit', () => {
-    assert.deepEqual(normalizeBroadcastWindowOptions(), { width: 1280, height: 720, borderless: false });
-    for (const options of [{ width: Infinity }, { height: 2161 }, { width: '1280' }, { borderless: 'yes' }]) {
+    assert.deepEqual(normalizeBroadcastWindowOptions(), { width: 1280, height: 720, borderless: false, transparent: false });
+    for (const options of [{ width: Infinity }, { height: 2161 }, { width: '1280' }, { borderless: 'yes' }, { transparent: 'yes' }]) {
         assert.throws(() => normalizeBroadcastWindowOptions(options), TypeError);
     }
+});
+
+test('alpha output creates a transparent frameless window and cannot change native transparency in place', () => {
+    const h = nativeHarness();
+    const request = h.call({ action: 'prepare', transparent: true });
+    assert.equal(request.transparent, true);
+    assert.equal(request.borderless, true, 'alpha uses a frameless window on every platform');
+    const options = h.manager.windowOpen(h.owner, request).overrideBrowserWindowOptions;
+    assert.equal(options.transparent, true);
+    assert.equal(options.backgroundColor, '#00000000');
+    assert.equal(options.frame, false);
+    assert.equal(options.hasShadow, false);
+    assert.equal(options.resizable, false, 'avoid Electron transparent-window resize artifacts');
+    const child = childWindow(); h.manager.didCreateWindow(h.owner, child, request);
+    assert.throws(() => h.call({ action: 'configure', transparent: false }), /Close the output.*transparency/);
+    assert.equal(h.call({ action: 'status' }).transparent, true);
+    h.call({ action: 'configure', fps: 60, width: 1920, height: 1080 });
+    assert.equal(h.call({ action: 'status' }).transparent, true);
+    assert.equal(child.ratio, 16 / 9);
 });
 
 test('only the prepared owner, URL, and window name may create one sandboxed output', () => {
@@ -149,10 +168,10 @@ test('camera configuration reuses the captured native window and close releases 
 
 test('scene reload rebinds a fresh canvas without reopening the native capture window', async () => {
     const h = rendererHarness();
-    await h.output.open();
+    await h.output.open(undefined, { transparent: true });
     let rebound, retained;
     h.replaceScene({
-        getBroadcastState: () => ({ running: false, cameraId: 'latest-camera', width: 1920, height: 1080, fps: 60 }),
+        getBroadcastState: () => ({ running: false, cameraId: 'latest-camera', width: 1920, height: 1080, fps: 60, transparent: true }),
         startBroadcastOutput: (canvas, options) => { rebound = canvas; retained = options; }, stopBroadcastOutput() {}
     });
     h.tick();
@@ -160,6 +179,8 @@ test('scene reload rebinds a fresh canvas without reopening the native capture w
     assert.equal(h.opens, 1);
     assert.equal(retained.cameraId, 'latest-camera');
     assert.equal(retained.width, 1920);
+    assert.equal(retained.transparent, true);
+    assert.equal(retained.borderless, true);
     h.output.destroy();
 });
 
