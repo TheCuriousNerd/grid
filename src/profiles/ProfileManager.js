@@ -150,7 +150,8 @@ function normalizeDescriptor(raw) {
         ...(normalizeLegacyNamespace(raw.legacyNamespace)
             ? { legacyNamespace: raw.legacyNamespace }
             : {}),
-        guest: raw.guest === true
+        guest: raw.guest === true,
+        ...(raw.firstRunExperienceVersion === 1 ? { firstRunExperienceVersion: 1 } : {})
     };
 }
 
@@ -666,6 +667,7 @@ export class ProfileManager {
             lastUsed: now,
             legacyFiles: false,
             guest: false,
+            firstRunExperienceVersion: 1,
             avatarDisc: initialAvatarDisc(identity.publicKeyHex, color)
         });
         // Before anything is committed. A refusal here must not leave an
@@ -708,6 +710,7 @@ export class ProfileManager {
             lastUsed: now,
             legacyFiles: false,
             guest: true,
+            firstRunExperienceVersion: 1,
             avatarDisc: initialAvatarDisc(identity.publicKeyHex, color)
         });
         await this._applyPendingDiscoverable(descriptor);
@@ -942,6 +945,7 @@ export class ProfileManager {
         if (!descriptor || !validateVault(vault)) throw new Error('Profile vault is unavailable');
         const portableDescriptor = clone(descriptor);
         delete portableDescriptor.legacyNamespace;
+        delete portableDescriptor.firstRunExperienceVersion;
         return {
             format: BACKUP_FORMAT,
             version: 1,
@@ -969,6 +973,7 @@ export class ProfileManager {
         }
         descriptor.lastUsed = null;
         descriptor.legacyFiles = false;
+        delete descriptor.firstRunExperienceVersion;
         delete descriptor.legacyNamespace;
         descriptor.guest = false;
         await this.transport.save(profileFile(descriptor.id), backup.vault);
@@ -1395,6 +1400,7 @@ export class ProfileManager {
             profile: clone(payload.profile),
             legacyFiles: descriptor.legacyFiles === true,
             isGuest: descriptor.guest === true,
+            ...(descriptor.firstRunExperienceVersion === 1 ? { firstRunExperienceVersion: 1 } : {}),
             unlockedAt: Date.now()
         };
         // The staged choice has reached a real session, so it stops following

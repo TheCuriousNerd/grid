@@ -142,10 +142,13 @@ export class Engine {
             ui.api.showNotification(welcomeMsg);
 
             if (storage) {
+                // Only a creation-time profile marker opts into the interactive
+                // starter experience. A missing preference is not a new identity.
+                const firstRunStarted = !safeBoot && await ui.api.startFirstRun?.();
                 const lastRun = storage.api.get('lastRun');
                 if (lastRun) {
                     ui.api.showNotification(`Last login: ${new Date(lastRun).toLocaleTimeString()}`, 5000);
-                } else {
+                } else if (!firstRunStarted) {
                     // A profile sees the visual tour once. Help keeps the
                     // explicit way back in after this first-login launch.
                     ui.api.openTutorial?.();
