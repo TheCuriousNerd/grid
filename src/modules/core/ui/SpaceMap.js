@@ -229,6 +229,27 @@ export class SpaceMap {
         });
     }
 
+    // Open a specific existing surface without toggling an already-open map.
+    show({ tab = null, layerId = null } = {}) {
+        let win = [...(this.windowManager?.windows || [])].find(
+            candidate => candidate.kind === 'space-map' && !candidate.entityId
+        );
+        if (!win) {
+            this.toggle();
+            win = [...(this.windowManager?.windows || [])].find(
+                candidate => candidate.kind === 'space-map' && !candidate.entityId
+            );
+        }
+        const root = win?.body?.querySelector?.('.space-map-body');
+        if (root && ['map', 'layers', 'access', 'components', 'saves'].includes(tab)) {
+            root.dataset.tab = tab;
+            if (Number.isInteger(layerId) && layerId >= 0) root.dataset.accessLayer = String(layerId);
+            this._renderBody(root);
+        }
+        win?.activate?.();
+        return win || null;
+    }
+
     _refreshAll({ skipComponentsTab = false } = {}) {
         if (this._destroyed) return;
         for (const body of document.querySelectorAll('.space-map-body')) {

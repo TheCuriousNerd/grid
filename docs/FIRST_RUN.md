@@ -2,7 +2,7 @@
 
 New full and guest profiles open the managed **Getting Started** window after their normal startup space loads. **Enter playground** creates a separate personal layer named **Grid Playground**. **Try the sculpture** enters that layer and invokes its ordinary interaction. The small world panel has a **Lift / lower sculpture** button that runs the same real animation through World UI → named message → Trigger / Actions → Transform Animator.
 
-The first useful interaction takes two clicks. Everything in the playground is ordinary saved Grid content: signs, primitives, an authored World UI panel, component actions, animation, and a portal back to the original home layer. Users can edit these objects, inspect their components, undo the placement as one group, or remove the layer through the existing Space Map controls.
+After successful entry, Getting Started minimizes and the camera frames the sculpture and its control panel together. The first useful interaction takes two clicks. Everything in the playground is ordinary saved Grid content: signs, primitives, an authored World UI panel, component actions, animation, and a portal back to the original home layer. Users can edit these objects, inspect their components, undo the placement as one group, or remove the layer through the existing Space Map controls.
 
 **Skip for now** closes Getting Started and remembers that it has been opened. It cancels any unfinished launch before further placement. **Help → Playground** reopens the window for any profile; the existing **Tour** button still opens the visual slideshow. The playground is created only when explicitly requested. Returning to it keeps user edits and never resets its content. If the user deletes the playground layer, a later explicit visit creates a new one.
 
@@ -12,7 +12,7 @@ The first useful interaction takes two clicks. Everything in the playground is o
 
 A missing `lastRun` preference is not evidence that a profile is new. Older profiles retain the existing first-login slideshow behavior and can choose Playground through Help. Safe boot does not automatically open the interactive experience.
 
-Getting Started keeps progress and its layer pointer in `core.ui`'s profile-local `grid.storage` namespace. It creates a new personal layer through `core.spaces`, places content through the permission-aware `core.ui.spawnEntityGraphFromData` path, and uses a stable seed for its saved entity/component IDs. The original home layer is retained; no existing world, startup preference, avatar, VMC setting, or layer permission is replaced. Module reload cancels unfinished operations and restores the hub's open/minimized presentation. Recorded installed content is never regenerated over later user edits.
+Getting Started keeps progress and its layer pointer in `core.ui`'s profile-local `grid.storage` namespace. It creates a new personal layer through `core.spaces`, places content through the permission-aware `core.ui.spawnEntityGraphFromData` path, and uses a stable seed for its saved entity/component IDs. Its saved layer pointer also binds the owner and creation timestamp: numeric layer slots reused after deletion can never be adopted or seeded as a playground. Unbound or mismatched pointers require a fresh layer. The original home layer is retained; no existing world, startup preference, avatar, VMC setting, or layer permission is replaced. Module reload cancels unfinished operations and restores the hub's open/minimized presentation. Recorded installed content is never regenerated over later user edits.
 
 ## Reusable content and actions
 
@@ -24,14 +24,15 @@ Getting Started opens the existing Objects, Pointer Tools, Space Map, Cyberdeck 
 
 ## Collaboration discovery
 
-The hub and in-world signage explain that the space can be shared and guide users to the actual Friends **Invite** and **Join** controls for reachable peers. Network remains responsible for connections/discoverability; Space Map retains its existing personal and network layer navigation. The sculpture's Transform Animator uses Grid's existing shared playback support. No networking or invitation protocol changes are included.
+New playgrounds start **Private**. The hub links directly to **Space Map → Access** for the active layer and explains choosing Friends visibility or an explicit Viewer grant before inviting. Viewer allows interaction; Editor permission is needed to arrange objects together. The hub and in-world signage then guide users to the actual Friends **Invite** and **Join** controls for reachable peers. Sending an invitation does not grant layer access. Network remains responsible for connections/discoverability; Space Map retains its existing personal and network layer navigation. The sculpture's Transform Animator uses Grid's existing shared playback support. No networking or invitation protocol changes are included.
 
 Richer guided invitations, cross-session shared-space bookmarks, task completion detection, multiplayer-specific tutorial stations, drawing challenges, and automated new-profile world entry remain proposed follow-ups. The current release does not simulate those capabilities or claim that an unreachable peer can join.
 
 ## Verification
 
-- `npm run test:help` includes first-run eligibility, skip/cancellation, concurrent launch, independent layer creation, edit-preserving revisit, interrupted-placement recovery, generated component validation, and the real runtime World UI → Trigger → Transform Animator path.
+- `npm run test:help` includes first-run eligibility, skip/cancellation (including delayed layer switches), concurrent launch, independent layer creation, reused-slot identity checks, edit-preserving revisit, interrupted-placement recovery, spatial control framing, generated component validation, and the real runtime World UI → Trigger → Transform Animator path.
 - `npm run test:profiles` covers creation, legacy/import/unlock protection, identity and guest lifecycle, discoverability, and profile data isolation.
+- `npm run test:minimap` covers the existing Space Map surfaces, including the direct Access entry point.
 - `npm run test:spaces` covers personal layers, persistence, permissions, world saves, and unavailable entities.
 - `npm run test:components` protects the existing action/runtime behavior.
 - `npm run build` validates the renderer bundle.

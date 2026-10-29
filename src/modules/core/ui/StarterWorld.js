@@ -7,7 +7,7 @@ export const STARTER_STATIONS = Object.freeze([
     { id: 'move', title: 'Move & explore', text: 'Move with W A S D\nRight-drag to look around.' },
     { id: 'create', title: 'Make something', text: 'Select and drag these shapes.\nRight-click for more tools.' },
     { id: 'express', title: 'Be yourself', text: 'Your avatar, your expression\nTry Avatar & Emotes in Getting Started.' },
-    { id: 'together', title: 'Build together', text: 'Invite a friend to your layer.\nFriends has Invite and Join controls.' }
+    { id: 'together', title: 'Build together', text: 'First set Space Map → Access.\nThen use Friends → Invite / Join.' }
 ].map(Object.freeze));
 
 function component(id, type, properties) {
@@ -51,6 +51,9 @@ export function createStarterWorldRecords(seed, { homeLayerId = 0, owner = '' } 
                     event: 'interact', prompt: 'Lift / lower sculpture', actions: [action]
                 })
             ]
+        }),
+        entity('Control panel backing', 'core:cube', { x: 0, y: 1.2, z: 1.93 }, {
+            color: '#14213d', scale: { x: 2.6, y: 1.15, z: 0.08 }
         }),
         entity('Lift / lower sculpture', 'core:group', { x: 0, y: 1.2, z: 2 }, {
             components: [
