@@ -1,40 +1,50 @@
 # Getting Started and the Grid Playground
 
-New full and guest profiles open the managed **Getting Started** window after their normal startup space loads. **Enter playground** creates a separate personal layer named **Grid Playground**. **Try the sculpture** enters that layer and invokes its ordinary interaction. The small world panel has a **Lift / lower sculpture** button that runs the same real animation through World UI → named message → Trigger / Actions → Transform Animator.
+New full and guest profiles open **Getting Started** after their normal startup space loads. One **Enter playground** action creates a separate personal layer. The welcome window then minimizes and the client arrives at a readable, eye-level spatial workspace.
 
-After successful entry, Getting Started minimizes and the camera frames the sculpture and its control panel together. The first useful interaction takes two clicks. Everything in the playground is ordinary saved Grid content: signs, primitives, an authored World UI panel, component actions, animation, and a portal back to the original home layer. Users can edit these objects, inspect their components, undo the placement as one group, or remove the layer through the existing Space Map controls.
+The playground contains a real placed **Web Browser**, a placed **Playground guide**, a desk, editable colored shapes, the animated mint ring and its world button, and a portal home. The browser opens `https://start.duckduckgo.com/`; this needs internet. It uses the ordinary `core.browser:browser` kind, sandboxed Electron guest, title-bar movement, resizing, desktop retraction, tabs and persistence. The plain web client retains the browser module's iframe limitations. No guest security boundaries are changed.
 
-**Skip for now** closes Getting Started and remembers that it has been opened. It cancels any unfinished launch before further placement. **Help → Playground** reopens the window for any profile; the existing **Tour** button still opens the visual slideshow. The playground is created only when explicitly requested. Returning to it keeps user edits and never resets its content. If the user deletes the playground layer, a later explicit visit creates a new one.
+The guide has three short chapters:
+
+- **Browse:** use the web panel, move closer with the existing Go To action, or open another normal browser.
+- **Make:** move the ring through the real interaction, find the editable shapes, and open Objects.
+- **Connect:** open the actual Avatar, Pointer Tools, Layer Access and Friends controls. The guide explains that layer access is required before inviting and a browser's live view is shared only through its explicit Share control.
+
+The ring's button uses World UI → named message → Trigger / Actions → Transform Animator. It does not simulate a tutorial animation. The guide has no fabricated completion counter. All world objects can be moved, inspected, saved and edited normally.
+
+## Walk mode and the floor
+
+New playgrounds receive three ordinary, editable space components through a revision-checked component transaction:
+
+- **Grid & Floor:** a finite 20-by-20-unit floor, with a solid background and grid lines.
+- **Spawn Point:** X=-1.6, Y=2.65, Z=5.5, facing the workspace, safely inside the floor.
+- **Users:** **Reset after falling** enabled, **Fall reset distance** 12. The space starts in Fly mode and does not enforce a movement mode.
+
+The existing Users runtime returns a descending Walk-mode player below Y=-12 to the current space spawn and clears movement momentum. It leaves Fly, Flatland, grounded/rising players and inactive layers alone. The guide's Return action uses the saved spawn, so editing that component changes the destination. Onboarding does not add a parallel movement or recovery loop.
+
+## Returning, skipping and upgrading
+
+**Skip for now** remembers that the introduction was opened and cancels unfinished placement. **Help → Playground** reopens the hub. Returning keeps authored changes, including browser placement and owner-local tabs; deleted content is not automatically regenerated. A deleted or replaced layer slot cannot be adopted as the playground.
+
+Content revision 2 adds the spatial workspace and recovery settings. Existing revision-1 playgrounds are never rewritten. **Create the new playground** explicitly creates another layer while retaining the old one in Space Map and preserving the original home destination. An interrupted setup retries missing space components without overwriting components that already exist. Unavailable components, lost permissions, module replacement or navigation cancel creation instead of marking an empty world installed.
 
 ## Profile and data boundaries
 
-`ProfileManager` adds optional `firstRunExperienceVersion: 1` metadata only when creating a new identity, and carries it into that identity's unlocked session. Unlocking an existing full profile, reopening an old guest, upgrading a guest, migrating a legacy identity, and importing a backup do not add enrollment. Exports omit the marker, and imports strip it even if supplied.
+`ProfileManager` adds optional `firstRunExperienceVersion: 1` metadata only when creating a new identity. Unlocking an existing profile, reopening an old guest, upgrading a guest, migrating a legacy identity and importing a backup do not add enrollment. Exports omit the marker and imports strip it.
 
-A missing `lastRun` preference is not evidence that a profile is new. Older profiles retain the existing first-login slideshow behavior and can choose Playground through Help. Safe boot does not automatically open the interactive experience.
+Missing `lastRun` preferences do not establish a new profile. Older profiles keep the existing first-login slideshow behavior and can choose Playground through Help. Safe boot does not automatically open the interactive experience.
 
-Getting Started keeps progress and its layer pointer in `core.ui`'s profile-local `grid.storage` namespace. It creates a new personal layer through `core.spaces`, places content through the permission-aware `core.ui.spawnEntityGraphFromData` path, and uses a stable seed for its saved entity/component IDs. Its saved layer pointer also binds the owner and creation timestamp: numeric layer slots reused after deletion can never be adopted or seeded as a playground. Unbound or mismatched pointers require a fresh layer. The original home layer is retained; no existing world, startup preference, avatar, VMC setting, or layer permission is replaced. Module reload cancels unfinished operations and restores the hub's open/minimized presentation. Recorded installed content is never regenerated over later user edits.
+Progress lives in `core.ui`'s profile-local `grid.storage`. The layer pointer binds its owner and creation timestamp. Creation uses `core.spaces`, permission-aware `spawnEntityGraphFromData` for objects, and `applyComponentTransaction` for space rules, with lifecycle, active-world, profile and revision checks. The entity placement is one undo group; space rules remain editable through their normal component controls. No existing world, startup preference, avatar, VMC setting, discoverability or permission grant is replaced.
 
-## Reusable content and actions
+The placed guide registers a stable managed-window kind and only binds the enrolled owner's matching anchor. UI reload rebuilds fresh DOM and disposes old handlers. Browser tabs and cookies remain in the browser's existing owner-local stores; the authored anchor contains only the fixed public starter URL. Ordinary browser panels show a placeholder to other users; sharing a live browser still requires explicit consent through the existing sharing flow.
 
-`StarterWorld.js` defines five independent content stations: welcome, movement, creation, expression, and collaboration. `createStarterWorldRecords(seed, { homeLayerId, owner })` produces serializable records whose component configurations are validated by the existing registry. The scene requires no dedicated simulation or new module.
-
-Trigger / Actions now accepts an optional **Message name** for message events. A blank value retains the previous behavior of handling every message. The playground filters for `lift`, so World UI focus and blur events cannot accidentally toggle its sculpture. This is a compatible optional property; the component version remains 1.
-
-Getting Started opens the existing Objects, Pointer Tools, Space Map, Cyberdeck Avatar/Modules, Emotes, Friends, Network, and visual tour surfaces. It does not grant permissions, import an avatar, enable discoverability, or send invitations on the user's behalf.
-
-## Collaboration discovery
-
-New playgrounds start **Private**. The hub links directly to **Space Map → Access** for the active layer and explains choosing Friends visibility or an explicit Viewer grant before inviting. Viewer allows interaction; Editor permission is needed to arrange objects together. The hub and in-world signage then guide users to the actual Friends **Invite** and **Join** controls for reachable peers. Sending an invitation does not grant layer access. Network remains responsible for connections/discoverability; Space Map retains its existing personal and network layer navigation. The sculpture's Transform Animator uses Grid's existing shared playback support. No networking or invitation protocol changes are included.
-
-Richer guided invitations, cross-session shared-space bookmarks, task completion detection, multiplayer-specific tutorial stations, drawing challenges, and automated new-profile world entry remain proposed follow-ups. The current release does not simulate those capabilities or claim that an unreachable peer can join.
+Trigger / Actions accepts an optional **Message name** for message events. Blank preserves the earlier handle-all behavior. The ring filters for `lift`, preventing focus or blur from toggling it. This compatible optional property keeps component version 1.
 
 ## Verification
 
-- `npm run test:help` includes first-run eligibility, skip/cancellation (including delayed layer switches), concurrent launch, independent layer creation, reused-slot identity checks, edit-preserving revisit, interrupted-placement recovery, spatial control framing, generated component validation, and the real runtime World UI → Trigger → Transform Animator path.
-- `npm run test:profiles` covers creation, legacy/import/unlock protection, identity and guest lifecycle, discoverability, and profile data isolation.
-- `npm run test:minimap` covers the existing Space Map surfaces, including the direct Access entry point.
-- `npm run test:spaces` covers personal layers, persistence, permissions, world saves, and unavailable entities.
-- `npm run test:components` protects the existing action/runtime behavior.
-- `npm run build` validates the renderer bundle.
+- `npm run test:help`: eligibility, skip/cancellation, independent layers, revision-1 preservation, explicit upgrade, panel records and owner gating, guarded component creation, current spawn navigation, deleted stations, arrival framing and actual ring/fall-recovery runtimes.
+- `npm run test:browser`, `npm run test:windows`, `npm run test:spaces`: existing guest, managed window and persistence contracts.
+- `npm run test:components`, `npm run test:rendering`, `npm run test:physics`, and focused Users/Spawn Point/scene-environment suites: the reused world controls, floor and movement behavior.
+- `npm run build:mac:unsigned`: production renderer and isolated unsigned native macOS client.
 
-For manual QA, use a fresh isolated data root (or a new standalone origin), create a guest/full profile, skip and revisit, enter the playground, click its world button, move/rename a shape, return home, and revisit after restart. Repeat `core.ui` reload twice with the hub open, then reload `core.spaces` and `core.components` and verify that the ordinary saved content remains interactive. Returning profiles should keep their normal startup location and never receive automatic starter content.
+Native QA covers fresh enrollment, the placed browser, chapter controls, the ring interaction, a real Walk-mode fall beyond the finite floor, module reload and saved-content return. Older profile/import safeguards retain the earlier profile-suite coverage. Multiplayer invitation delivery, long browsing sessions and immersive hardware behavior remain separate verification work; onboarding does not claim those were exercised by the single-client walkthrough.

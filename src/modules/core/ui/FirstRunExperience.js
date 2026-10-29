@@ -1,4 +1,5 @@
-import { createStarterWorldRecords, STARTER_WORLD_NAME, STARTER_WORLD_VERSION } from './StarterWorld.js';
+import { createStarterWorldRecords, STARTER_WORLD_NAME, STARTER_WORLD_VERSION, STARTER_GUIDE_KIND, createStarterSpaceOperations, starterArrivalPose } from './StarterWorld.js';
+import { createFirstRunView } from './FirstRunView.js';
 
 export const FIRST_RUN_STATE_KEY = 'firstRunExperience:v1';
 export const FIRST_RUN_WINDOW_KIND = 'getting-started';
@@ -32,6 +33,7 @@ export class FirstRunExperience {
         this.grid = grid;
         this.windowManager = windowManager;
         this.signal = ctx.signal;
+        this.ctx = ctx;
         this.destroyed = false;
         this.roots = new Set();
         this.visitPromise = null;
@@ -41,6 +43,17 @@ export class FirstRunExperience {
 
     init() {
         this.disposeKind = this.windowManager.registerKind(FIRST_RUN_WINDOW_KIND, () => this._options());
+        this.disposeGuideKind = this.windowManager.registerKind(STARTER_GUIDE_KIND, (_params, context) => {
+            // A saved/imported/foreign window is data, not permission to bind
+            // this profile's navigation or tools to somebody else's anchor.
+            const state = this._state();
+            const owner = this._module('core.users')?.api?.getCurrentUser?.()?.publicKey;
+            if (!owner || context?.entity?.data?.owner !== owner
+                || context.entity.id !== `${state.seed}-Playground guide`) return null;
+            return this._options({ guide: true, anchorId: context.entity.id });
+        });
+        this.ctx.use?.(this.disposeKind);
+        this.ctx.use?.(this.disposeGuideKind);
     }
 
     _state() { return normalizeFirstRunState(this.grid.storage?.get(FIRST_RUN_STATE_KEY)); }
@@ -78,7 +91,7 @@ export class FirstRunExperience {
         const existing = [...(this.windowManager.windows || [])].find(w => w.kind === FIRST_RUN_WINDOW_KIND && !w.entityId);
         if (existing) { existing.activate?.(); return existing; }
         const win = this.windowManager.create({ ...this._options(), kind: FIRST_RUN_WINDOW_KIND, params: {},
-            x: Math.max(16, Math.round((globalThis.innerWidth || 1000) / 2 - 250)), y: 60 });
+            x: Math.max(16, Math.round((globalThis.innerWidth || 1000) / 2 - 270)), y: 60 });
         if (win) {
             try { this._save({ opened: true }); }
             catch (error) {
@@ -98,11 +111,11 @@ export class FirstRunExperience {
         }
     }
 
-    visitStarter() {
+    visitStarter({ fresh = false } = {}) {
         if (this.visitPromise) return this.visitPromise;
         const controller = new AbortController();
         this.visitController = controller;
-        this.visitPromise = this._visitStarter(controller.signal).finally(() => {
+        this.visitPromise = this._visitStarter(controller.signal, { fresh }).finally(() => {
             this.visitPromise = null;
             if (this.visitController === controller) this.visitController = null;
         });
@@ -117,7 +130,7 @@ export class FirstRunExperience {
             && identity.owner === state.layerIdentity.owner && identity.created === state.layerIdentity.created;
     }
 
-    async _visitStarter(signal) {
+    async _visitStarter(signal, { fresh = false } = {}) {
         const assertOperation = () => {
             this._assertLive();
             if (signal.aborted) throw new Error('Opening the playground was cancelled');
@@ -129,6 +142,8 @@ export class FirstRunExperience {
             throw new Error('Spaces and world editing must be enabled to open the playground');
         }
         let state = this._state();
+        const originalHome = state.homeLayerId;
+        if (fresh) state = { ...state, layerId: null, layerIdentity: null, seed: null, contentInstalled: false };
         const owner = this._module('core.users')?.api?.getCurrentUser?.()?.publicKey;
         if (!owner) throw new Error('Open a profile before creating a playground');
         if (state.layerId !== null && !this._matchesLayer(spaces, state, owner)) {
@@ -138,7 +153,8 @@ export class FirstRunExperience {
         }
         if (state.layerId === null) {
             const context = spaces.getContext?.();
-            const homeLayerId = context?.type === 'personal' ? layerId(spaces.getActiveLayer?.()) ?? 0 : 0;
+            const homeLayerId = fresh ? originalHome
+                : context?.type === 'personal' ? layerId(spaces.getActiveLayer?.()) ?? 0 : 0;
             const created = await spaces.createLayer({ name: STARTER_WORLD_NAME });
             assertOperation();
             if (layerId(created) === null) throw new Error('The playground layer could not be created');
@@ -185,35 +201,71 @@ export class FirstRunExperience {
             // Preserve it, including user edits, rather than resetting the world.
             const alreadyPresent = records.some(record => entities?.get?.(record.data.id));
             if (!alreadyPresent) {
-                await this._module('core.ui').api.spawnEntityGraphFromData(records, 'create starter playground', {
+                const components = this._module('core.components')?.api;
+                if (!components?.applyComponentTransaction || !components?.getComponentsWithRevision) {
+                    throw new Error('Components must be enabled to create the playground.');
+                }
+                const target = { kind: 'space', id: String(state.layerId) };
+                const snapshot = components.getComponentsWithRevision(target);
+                if (!snapshot) throw new Error('The playground settings are unavailable.');
+                const operations = createStarterSpaceOperations(state.seed).filter(operation =>
+                    !snapshot.components.some(component => component.type === operation.type));
+                if (operations.length) await components.applyComponentTransaction(target, operations, {
+                    signal, expectedRevision: snapshot.revision,
+                    isCurrent: () => isCurrent() && this._module('core.components')?.api === components
+                });
+                if (!isCurrent()) throw new Error('The active layer changed while building the playground');
+                const placed = await this._module('core.ui').api.spawnEntityGraphFromData(records, 'create starter playground', {
                     signal, isCurrent
                 });
+                if (!Array.isArray(placed) || placed.length !== records.length) {
+                    throw new Error('The playground could not be placed. Check layer access and try again.');
+                }
             }
             if (!isCurrent()) throw new Error('The active layer changed while building the playground');
-            this._save({ contentInstalled: true, contentVersion: STARTER_WORLD_VERSION, skipped: false });
-            this._frameStarter(state);
+            this._save({ contentInstalled: true,
+                contentVersion: alreadyPresent && !entities?.get?.(`${state.seed}-Spatial browser`)
+                    ? Math.max(1, state.contentVersion) : STARTER_WORLD_VERSION, skipped: false });
+            const scene = this._module('core.scene');
+            if (!alreadyPresent && scene?.camera?.isPerspectiveCamera && !scene.renderer?.xr?.isPresenting
+                && (scene.api?.getRenderCamera?.() || scene.camera) === scene.camera) {
+                const pose = starterArrivalPose({ fov: scene.camera.getEffectiveFOV(), aspect: scene.camera.aspect });
+                if (!ui.teleportTo?.(pose.position, { lookAt: pose.target })) await this._frameStarter(state);
+            } else await this._frameStarter(state);
         }
         for (const root of this.roots) this._refresh(root);
         return state.layerId;
     }
 
-    _frameStarter(state) {
+    async _frameStarter(state) {
         // Framing is a convenience. XR, Flatland, cinematic control, or user
         // edits may make it unavailable after the content already committed.
         const entities = this._module('core.entities')?.api;
-        const ids = ['Sculpture', 'Lift / lower sculpture', 'Control panel backing']
-            .map(name => `${state.seed}-${name}`).filter(id => entities?.get?.(id));
-        if (!ids.length) return false;
-        try { return this._module('core.ui')?.api?.frameEntities?.(ids) ?? false; }
-        catch { return false; }
+        const browser = entities?.get?.(`${state.seed}-Spatial browser`);
+        try {
+            if (browser) {
+                const scene = this._module('core.scene');
+                if (scene && (scene.renderer?.xr?.isPresenting || !scene.camera?.isPerspectiveCamera
+                    || (scene.api?.getRenderCamera?.() || scene.camera) !== scene.camera)) return false;
+                const spawn = this._module('core.spaces')?.api?.getSpaceComponents?.(state.layerId)
+                    ?.find(component => component.type === 'space-spawn-point' && component.enabled !== false);
+                if (spawn) return await this._module('core.components')?.api?.invokeComponentAction?.(spawn.id, 'go-to-spawn');
+            }
+            const names = browser ? ['Playground guide', 'Spatial browser']
+                : ['Sculpture', 'Lift / lower sculpture', 'Control panel backing'];
+            const ids = names.map(name => `${state.seed}-${name}`).filter(id => entities?.get?.(id));
+            if (!ids.length) return false;
+            return this._module('core.ui')?.api?.frameEntities?.(ids) ?? false;
+        } catch { return false; }
     }
 
-    async enterStarter() {
+    async enterStarter(options) {
         const revision = this.operationRevision;
-        const id = await this.visitStarter();
+        const alreadyInstalled = this._state().contentInstalled && !options?.fresh;
+        const id = await this.visitStarter(options);
         this._assertLive();
         if (revision !== this.operationRevision) throw new Error('Opening the playground was cancelled');
-        this._frameStarter(this._state());
+        if (alreadyInstalled) await this._frameStarter(this._state());
         for (const win of [...(this.windowManager.windows || [])]) {
             if (win.kind === FIRST_RUN_WINDOW_KIND && !win.entityId && !win.minimized) win.minimize?.();
         }
@@ -226,7 +278,10 @@ export class FirstRunExperience {
         this._assertLive();
         if (revision !== this.operationRevision) throw new Error('Interaction was cancelled');
         const state = this._state();
-        return this._module('core.ui')?.api?.interactEntity?.(`${state.seed}-Sculpture`);
+        this.focusStation('sculpture');
+        const result = await this._module('core.ui')?.api?.interactEntity?.(`${state.seed}-Sculpture`);
+        if (!result) throw new Error('The sculpture is unavailable. You can add objects through the Objects menu.');
+        return result;
     }
 
     async returnHome() {
@@ -259,61 +314,88 @@ export class FirstRunExperience {
         return false;
     }
 
-    _options() {
-        const root = document.createElement('div');
-        root.className = 'grid-first-run';
-        root.setAttribute('aria-label', 'Getting Started with Grid');
-        root.style.cssText = 'display:flex;flex-direction:column;gap:16px;padding:4px;color:#e2e8f0;line-height:1.5';
-        const title = document.createElement('h2'); title.textContent = 'Make your first place'; title.style.margin = '0';
-        const intro = document.createElement('p'); intro.style.margin = '0';
-        intro.textContent = 'Start with one interaction. Build a playground of your own, then lift the sculpture using its world button.';
-        const notice = document.createElement('p'); notice.style.cssText = 'margin:0;font-size:12px;color:#9eb5c9';
-        notice.textContent = 'The playground uses a separate personal layer. Your existing spaces stay where they are. Reopen this window from Help → Playground.';
-        const status = document.createElement('p'); status.style.cssText = 'margin:0;color:#83dfd4'; status.setAttribute('role', 'status');
-        const row = document.createElement('div'); row.style.cssText = 'display:flex;gap:8px;flex-wrap:wrap';
-        const button = (label, run, parent = row) => {
-            const el = document.createElement('button'); el.type = 'button'; el.textContent = label;
-            el.style.cssText = 'padding:9px 12px;min-height:36px;cursor:pointer';
-            el.onclick = async () => {
-                if (!this._live()) return;
-                el.disabled = true;
-                try { await run(); }
-                catch (error) { if (this._live()) status.textContent = error?.message || 'The action could not complete'; }
-                finally { if (this._live()) el.disabled = false; }
-            };
-            parent.appendChild(el); return el;
+    _requirePlayground() {
+        this._assertLive();
+        const state = this._state();
+        const spaces = this._module('core.spaces')?.api;
+        const owner = this._module('core.users')?.api?.getCurrentUser?.()?.publicKey;
+        if (!state.seed || !spaces || spaces.getContext?.()?.type !== 'personal'
+            || spaces.getActiveLayer?.() !== state.layerId || !this._matchesLayer(spaces, state, owner)) {
+            throw new Error('Return to your playground first.');
+        }
+        return state;
+    }
+
+    focusStation(station) {
+        const state = this._requirePlayground();
+        const names = {
+            browser: ['Spatial browser'],
+            sculpture: ['Sculpture', 'Lift / lower sculpture', 'Control panel backing'],
+            shapes: ['Try moving this cube', 'Try moving this sphere']
+        }[station];
+        const entities = this._module('core.entities')?.api;
+        const ids = names?.map(name => `${state.seed}-${name}`).filter(id => entities?.get?.(id)) || [];
+        if (!ids.length) throw new Error('This station was removed or belongs to an older playground. Your edits have been kept.');
+        const ui = this._module('core.ui')?.api;
+        const scene = this._module('core.scene');
+        if (scene && (scene.renderer?.xr?.isPresenting || !scene.camera?.isPerspectiveCamera
+            || (scene.api?.getRenderCamera?.() || scene.camera) !== scene.camera)) {
+            throw new Error('Switch to normal perspective navigation to move closer.');
+        }
+        // A live CSS3D window hides its placeholder mesh. The existing Go To
+        // action measures that anchor without mistaking it for hidden content.
+        const result = station === 'browser' ? ui?.goToEntity?.(ids[0]) : ui?.frameEntities?.(ids);
+        if (!result) throw new Error('Switch to normal perspective navigation to move closer.');
+        return result;
+    }
+
+    async visitStation(station) {
+        const revision = this.operationRevision;
+        await this.visitStarter();
+        this._assertLive();
+        if (revision !== this.operationRevision) throw new Error('Navigation was cancelled');
+        return this.focusStation(station);
+    }
+
+    async createUpdatedStarter() {
+        // An explicit additional layer, never an in-place migration/reset.
+        if (this._state().contentVersion >= STARTER_WORLD_VERSION) return this.enterStarter();
+        return this.enterStarter({ fresh: true });
+    }
+
+    _options({ guide = false, anchorId = null } = {}) {
+        const tool = action => () => {
+            if (guide) this._requirePlayground(); else this._assertLive();
+            return this._tool(action);
         };
-        const enter = button('Enter playground', () => this.enterStarter());
-        button('Try the sculpture', () => this.trySculpture());
-        const tools = document.createElement('div'); tools.style.cssText = 'display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:12px';
-        const card = (heading, text, actions) => {
-            const box = document.createElement('section'); box.style.cssText = 'padding:12px;border:1px solid #34465c;border-radius:8px';
-            const h = document.createElement('strong'); h.textContent = heading;
-            const p = document.createElement('p'); p.textContent = text; p.style.cssText = 'font-size:12px;margin:6px 0 10px';
-            box.append(h, p);
-            for (const [label, action] of actions) button(label, () => this._tool(action), box);
-            tools.appendChild(box);
-        };
-        card('Explore & create', 'W A S D moves. Right-drag looks around. Select a shape and drag it, or right-click to create.', [['Objects', 'objects'], ['Draw', 'drawing'], ['Space Map', 'map']]);
-        card('Your avatar', 'Choose an avatar or try an emote. VRM import and expression controls are in your Cyberdeck.', [['Avatar', 'avatar'], ['Emotes', 'emotes']]);
-        card('Build together', 'New playgrounds start Private. For the active layer, choose Friends visibility or grant Viewer in Space Map → Access before inviting. Viewer can interact; grant Editor to arrange objects together.', [['Layer access', 'access'], ['Friends', 'friends'], ['Network', 'network']]);
-        card('Go further', 'Bring files into your space, place useful windows, and add modules. The visual tour explains the controls.', [['Modules', 'modules'], ['Visual tour', 'tour']]);
-        const footer = document.createElement('div'); footer.style.cssText = 'display:flex;gap:8px;flex-wrap:wrap';
-        button('Return home', () => this.returnHome(), footer);
-        button('Skip for now', () => this.skip(), footer);
-        root.append(title, intro, notice, row, status, tools, footer);
-        root._firstRun = { status, enter };
-        this.roots.add(root); this._refresh(root);
-        return { title: 'Getting Started', content: root, width: 520, height: 650, minWidth: 300, minHeight: 300,
-            resizable: true, placeable: false, onDispose: () => this.roots.delete(root) };
+        const view = createFirstRunView({ guide, isLive: () => this._live()
+            && (!guide || anchorId === `${this._state().seed}-Playground guide`), actions: {
+            enter: () => this.enterStarter(), skip: () => this.skip(),
+            home: () => this.returnHome(), upgrade: () => this.createUpdatedStarter(),
+            browser: () => guide ? this.focusStation('browser') : this.visitStation('browser'),
+            shapes: () => guide ? this.focusStation('shapes') : this.visitStation('shapes'),
+            sculpture: () => this.trySculpture(),
+            newBrowser: () => {
+                this._requirePlayground();
+                const browser = this._module('core.browser')?.api;
+                if (!browser?.open) throw new Error('Enable Web Browser in Modules to open a panel.');
+                return browser.open(null, { mode: 'panel' });
+            },
+            objects: tool('objects'), avatar: tool('avatar'), drawing: tool('drawing'),
+            access: tool('access'), friends: tool('friends'), tour: tool('tour')
+        } });
+        view.root._firstRunView = view;
+        this.roots.add(view.root); this._refresh(view.root);
+        return { title: guide ? 'Playground guide' : 'Getting Started', content: view.root,
+            width: guide ? 400 : 540, height: guide ? 560 : 530, minWidth: 300, minHeight: 300,
+            contentPadding: false, resizable: true, placeable: guide,
+            onDispose: () => this.roots.delete(view.root) };
     }
 
     _refresh(root) {
         const state = this._state();
-        root._firstRun.enter.textContent = state.contentInstalled ? 'Return to playground' : 'Enter playground';
-        root._firstRun.status.textContent = state.contentInstalled
-            ? 'Your playground is saved as a personal layer. Your edits are kept when you return.'
-            : 'One click creates a small world using Grid’s real objects, panels, and components.';
+        root._firstRunView.update({ installed: state.contentInstalled,
+            newerAvailable: state.contentInstalled && state.contentVersion < STARTER_WORLD_VERSION });
     }
 
     destroy() {
@@ -321,6 +403,7 @@ export class FirstRunExperience {
         this.operationRevision++;
         this.visitController?.abort();
         this.disposeKind?.(); this.disposeKind = null;
+        this.disposeGuideKind?.(); this.disposeGuideKind = null;
         this.roots.clear();
     }
 }
