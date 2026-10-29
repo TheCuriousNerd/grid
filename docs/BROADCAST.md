@@ -101,3 +101,29 @@ Run `npm run build` and relevant camera, cinematic, rendering, input, window,
 widget, avatar/VMC, space, module and WebXR suites for related changes. Native
 macOS window creation and actual OBS capture require live verification; unit
 tests alone do not establish capture compatibility or apartment performance.
+
+
+### Live macOS check — 2026-10-29
+
+An unsigned isolated macOS arm64 build was exercised with Electron 43.8.3 and
+OBS Studio 32.2.2. A separate guest profile loaded a copy of the user's saved
+layer-11 apartment: 33 content entities, its environment components and managed
+assets, with private browser windows excluded. The original app/data stayed in
+place.
+
+The dedicated borderless window was captured using OBS's **macOS Screen Capture
+→ Window Capture**, with cursor capture off and the source fitted to the canvas.
+Saved camera cuts retained that capture window. The ordinary **Switch to
+Apartment wide** cube's context interaction also changed the selected output
+camera while OBS continued showing the scene. The real VRM was visible, Skeletor
+sent live UDP VMC input (54 active bones and increasing validated frame counts),
+and the existing Cheer emote control reported playback with output running.
+This verifies the control and live tracking paths; it does not establish the
+quality of simultaneous tracking/emote blending for every avatar.
+
+Scene and presence were each reloaded twice; scene rebind preserved the native
+output, and the VMC receiver could be restarted after presence cleanup. UI was
+reloaded twice and closed output as documented; reopening and selecting the new
+native window restored OBS capture. OBS showed 30 fps during the spot check.
+Streaming/recording was not started, and a long stream/performance soak remains
+manual validation.
