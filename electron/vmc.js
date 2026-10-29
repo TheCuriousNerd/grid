@@ -12,11 +12,13 @@ export class VMCReceiver {
         onFrame = () => {}, onError = () => {} } = {}) {
         this.createSocket = createSocket; this.now = now; this.wallNow = wallNow; this.onFrame = onFrame; this.onError = onError;
         this.socket = null; this.timer = null; this.bones = new Map(); this.expressions = new Map(); this.pending = new Map();
+        this.framesDelivered = 0;
     }
     async start(port = 39539) {
         if (!Number.isInteger(port) || port < 1024 || port > 65535) throw new Error('VMC port must be 1024–65535');
         if (this.socket) throw new Error('VMC receiver already running');
         const socket = this.createSocket(); this.socket = socket;
+        this.framesDelivered = 0;
         this.tokens = VMC_PACKET_RATE; this.byteTokens = VMC_BYTE_RATE; this.messageTokens = VMC_MESSAGE_RATE;
         this.refill = this.now(); this.dirty = false;
         socket.on('message', (bytes, remote) => {
@@ -72,8 +74,16 @@ export class VMCReceiver {
         }
         if (!this.dirty) return;
         this.dirty = false;
+        this.framesDelivered++;
         this.onFrame({ bones: [...this.bones].map(([name, entry]) => [name, entry.value]),
             expressions: [...this.expressions].map(([name, entry]) => [name, entry.value]) });
+    }
+    getStatus() {
+        return {
+            supported: true, running: !!this.socket, port: this.port,
+            boneCount: this.bones.size, expressionCount: this.expressions.size,
+            framesDelivered: this.framesDelivered
+        };
     }
     stop() {
         clearInterval(this.timer); this.timer = null;
@@ -94,7 +104,10 @@ export function registerVMCIpc({ ipcMain, auth, Receiver = VMCReceiver }) {
         const win = auth(event);
         if (!win) throw new Error('VMC requires a top-level Grid window');
         if (payload.action === 'stop') { stopForOwner(win); return { supported: true, running: false }; }
-        if (payload.action === 'status') return { supported: true, running: sessions.has(win), port: sessions.get(win)?.port };
+        if (payload.action === 'status') {
+            const receiver = sessions.get(win);
+            return receiver?.getStatus?.() || { supported: true, running: sessions.has(win), port: receiver?.port };
+        }
         if (payload.action !== 'start') throw new Error('Unknown VMC operation');
         if (sessions.has(win)) throw new Error('VMC receiver already running');
         const send = frame => {
