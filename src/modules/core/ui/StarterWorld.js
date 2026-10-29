@@ -117,8 +117,8 @@ export function createStarterWorldRecords(seed, { homeLayerId = 0, owner = '' } 
 }
 
 
-// Normal authored space components: the active layer owns its floor and recovery
-// policy, and the existing Users runtime performs Walk-only fall recovery.
+// Normal authored space components: the active layer owns its environment and
+// recovery policy; existing runtimes provide the sky and Walk-only reset.
 export function createStarterSpaceOperations(seed) {
     if (typeof seed !== 'string' || !/^[a-zA-Z0-9-]{1,80}$/.test(seed)) throw new TypeError('Starter world requires a stable seed');
     return [
@@ -126,6 +126,13 @@ export function createStarterSpaceOperations(seed) {
             floorEnabled: true, size: 20, tileCount: 20, circular: false,
             showGrid: true, gridLineColor: '#253e56', centerLineColor: '#486878',
             showBackground: true, backgroundColor: '#122435'
+        } },
+        { op: 'add', id: `${seed}-sky`, type: 'space-lighting', properties: {
+            skyMode: 'procedural', skySunControl: 'time', skyTimeOfDay: 17,
+            skyCycle: false, skyNorth: 100, skyFullSphere: true,
+            skyBrightness: 0.9, skyClouds: 0.3, skyCloudAnimate: true,
+            skyCloudSpeed: 0.01, skyCloudEvolutionSpeed: 0.005,
+            skyEnvironment: true
         } },
         { op: 'add', id: `${seed}-spawn`, type: 'space-spawn-point', properties: {
             x: -1.6, y: 2.65, z: 5.5, yaw: 0, showGizmo: false

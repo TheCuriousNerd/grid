@@ -4,6 +4,7 @@ import * as THREE from 'three';
 import { createSpaceUsersComponentDefinition, SpaceUsersComponentRuntime } from '../src/modules/core/components/builtins/SpaceUsersComponent.js';
 import { createSpaceSpawnPointComponentDefinition } from '../src/modules/core/components/builtins/SpaceSpawnPointComponent.js';
 import { createSpaceGridComponentDefinition } from '../src/modules/core/components/builtins/SpaceGridComponent.js';
+import { createSpaceLightingComponentDefinition } from '../src/modules/core/components/builtins/SpaceLightingComponent.js';
 import { SpaceMap } from '../src/modules/core/ui/SpaceMap.js';
 import { ComponentRuntimeManager } from '../src/modules/core/components/ComponentRuntimeManager.js';
 import { FirstRunExperience, FIRST_RUN_STATE_KEY, normalizeFirstRunState } from '../src/modules/core/ui/FirstRunExperience.js';
@@ -419,11 +420,11 @@ test('the placed guide only binds its owned anchor and disposes both managed kin
 });
 
 
-test('new playgrounds install validated floor, spawn and fall recovery through a guarded component transaction', async () => {
+test('new playgrounds install validated environment, spawn and fall recovery through a guarded component transaction', async () => {
     const h = harness();
     await h.experience.visitStarter();
     const registry = new ComponentRegistry();
-    for (const create of [createSpaceGridComponentDefinition, createSpaceUsersComponentDefinition, createSpaceSpawnPointComponentDefinition]) registry.register(create());
+    for (const create of [createSpaceGridComponentDefinition, createSpaceLightingComponentDefinition, createSpaceUsersComponentDefinition, createSpaceSpawnPointComponentDefinition]) registry.register(create());
     for (const operation of createStarterSpaceOperations('check')) {
         const component = registry.create(operation.type, operation.properties, { targetKind: 'space', id: operation.id });
         assert.deepEqual(registry.prepare(component, 'space').errors, []);
@@ -436,7 +437,7 @@ test('new playgrounds install validated floor, spawn and fall recovery through a
     assert.ok(Math.abs(spawn.x) < floor.size / 2 && Math.abs(spawn.z) < floor.size / 2);
     components.find(c => c.type === 'space-users').properties.fallResetDistance = 50;
     await h.experience.visitStarter();
-    assert.equal(h.spaceComponents.get('3').length, 3);
+    assert.equal(h.spaceComponents.get('3').length, 4);
     assert.equal(h.spaceComponents.get('3').find(c => c.type === 'space-users').properties.fallResetDistance, 50);
 });
 

@@ -12,11 +12,12 @@ The guide has three short chapters:
 
 The ring's button uses World UI → named message → Trigger / Actions → Transform Animator. It does not simulate a tutorial animation. The guide has no fabricated completion counter. All world objects can be moved, inspected, saved and edited normally.
 
-## Walk mode and the floor
+## Sky, floor and Walk mode
 
-New playgrounds receive three ordinary, editable space components through a revision-checked component transaction:
+New playgrounds receive four ordinary, editable space components through a revision-checked component transaction:
 
 - **Grid & Floor:** a finite 20-by-20-unit floor, with a solid background and grid lines.
+- **Space Lighting:** a full-sphere procedural afternoon sky with slow-moving clouds and sky reflections. The sun stays at 17:00 so onboarding lighting remains stable. No image assets or extra sky runtime are needed; all settings remain editable in Space Map → Components.
 - **Spawn Point:** X=-1.6, Y=2.65, Z=5.5, facing the workspace, safely inside the floor.
 - **Users:** **Reset after falling** enabled, **Fall reset distance** 12. The space starts in Fly mode and does not enforce a movement mode.
 
