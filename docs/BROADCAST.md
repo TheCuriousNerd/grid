@@ -158,3 +158,22 @@ reloaded twice and closed output as documented; reopening and selecting the new
 native window restored OBS capture. OBS showed 30 fps during the spot check.
 Streaming/recording was not started, and a long stream/performance soak remains
 manual validation.
+
+### Alpha and camera deletion follow-up — 2026-10-29
+
+The unsigned `d66efbba` build was checked in the native macOS client. The camera
+menu exposed an X for saved cameras and no X for navigation. A disposable saved
+camera was deleted with its X, restored with native Undo, then removed with Redo.
+
+On the isolated Home layer, alpha output of the actual VRM was captured in OBS
+using Window Capture. A purple Color source below the capture remained visible
+around the avatar, confirming actual alpha compositing without a chroma-key
+filter. The temporary color and duplicate test references were then removed.
+The final capture was rebound to the reopened native output, with one capture
+reference left in the QA scene; streaming and recording stayed stopped.
+
+With alpha enabled, scene reload was exercised twice without replacing the
+native capture window; OBS retained transparent compositing. UI reload was
+exercised twice, correctly closing output while retaining alpha/borderless
+options. Output reopened with those settings. VMC remained live afterward
+(54 bones, 51 facial channels and increasing validated frame counts).
