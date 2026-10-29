@@ -1180,9 +1180,12 @@ Help claims every link a page renders (`HelpMenu._helpLinkTarget`): `#help/<id>`
 navigates the manual, a bare `#section` scrolls inside the page being read, and
 http/https/mailto go through the shared outbound policy in
 `ui/OutboundLinks.js` — the same one previewed Markdown uses. Anything else is
-refused. Never let page markup reach the document's own navigation: the Electron
-main window installs no window-open handler, so an unclaimed `target="_blank"`
-spawns an unmanaged BrowserWindow and an unclaimed href replaces Grid itself.
+refused. Never let page markup reach the document's own navigation: an unclaimed
+href replaces Grid itself. Electron's main-window opening policy separates
+prepared broadcast output from ordinary HTTP(S)/same-origin blob windows. The
+latter have an empty preload and no webviews; file opens use `noopener` so active
+file content cannot reach Grid through its opener. Keep Help links on the shared
+outbound policy rather than relying on the native window fallback.
 
 Interface artwork comes from one semantic icon layer
 (`ui/icons/IconManifest.js`). Feature code names an icon by what it means

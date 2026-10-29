@@ -64,6 +64,7 @@ import { registerSandboxProcessIpc } from './sandbox-process.js';
 import { registerSystemPermissionsIpc } from './system-permissions.js';
 import { registerVMCIpc } from './vmc.js';
 import { createBroadcastOutputManager } from './broadcast-output.js';
+import { installMainWindowOpenHandler } from './main-window-open.js';
 
 assertPatchedRuntime();
 configureDesktopAudio(app);
@@ -693,9 +694,9 @@ const createWindow = () => {
         },
     });
     gridWindows.add(win);
-    win.webContents.setWindowOpenHandler((details) => broadcastOutputs.windowOpen(win, details));
-    win.webContents.on('did-create-window', (child, details) => {
-        broadcastOutputs.didCreateWindow(win, child, details);
+    installMainWindowOpenHandler(win, {
+        broadcastOutputs,
+        preloadPath: path.join(__dirname, 'window-content-preload.cjs')
     });
     gridWindowGenerations.set(win, 0);
     win.webContents.on('did-start-navigation', (_event, _url, isInPlace, isMainFrame) => {

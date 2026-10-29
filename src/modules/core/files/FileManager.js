@@ -1816,13 +1816,15 @@ export class FileManager {
                 name: meta.name
             });
             if (!directUrl) return false;
-            window.open(directUrl, '_blank');
+            window.open(directUrl, '_blank', 'noopener');
             return true;
         }
 
         const blob = await this.ensureBlob(null, meta);
         if (!blob) return false;
-        window.open(URL.createObjectURL(blob), '_blank');
+        // File content may be active HTML/SVG. It must not reach Grid through
+        // window.opener, even though its native window has no preload bridge.
+        window.open(URL.createObjectURL(blob), '_blank', 'noopener');
         return true;
     }
 

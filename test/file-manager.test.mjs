@@ -3266,7 +3266,7 @@ test('desktop missing-file search publishes committed batches before reporting a
 test('local file opening preserves MIME types and streams very large files', async (t) => {
     const previousWindow = globalThis.window;
     const opened = [];
-    globalThis.window = { open: (url, target) => opened.push({ url, target }) };
+    globalThis.window = { open: (url, target, features) => opened.push({ url, target, features }) };
     t.after(() => {
         if (previousWindow === undefined) delete globalThis.window;
         else globalThis.window = previousWindow;
@@ -3292,12 +3292,13 @@ test('local file opening preserves MIME types and streams very large files', asy
     assert.equal(ensured.meta.mimeType, 'text/plain');
     assert.match(opened[0].url, /^blob:/);
     assert.equal(opened[0].target, '_blank');
+    assert.equal(opened[0].features, 'noopener');
 
     manager.getAuthoritativeFileSize = async () => 256 * MIB;
     manager.getBlobUrl = () => `/api/storage/blob/${hash}`;
     manager.ensureBlob = async () => assert.fail('large local files should stream directly');
     assert.equal(await manager.openLocalFile({ hash, name: 'huge.bin', size: 256 * MIB }), true);
-    assert.deepEqual(opened[1], { url: `/api/storage/blob/${hash}`, target: '_blank' });
+    assert.deepEqual(opened[1], { url: `/api/storage/blob/${hash}`, target: '_blank', features: 'noopener' });
 });
 
 test('file data policy persists model preview limits and refreshes live file entities', async () => {
