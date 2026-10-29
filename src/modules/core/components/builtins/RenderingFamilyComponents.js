@@ -19,6 +19,7 @@ import {
     createWireSphereGizmo
 } from '../ComponentGizmos.js';
 import { MATERIAL_SLOTS_FIELD } from './materialSlotField.js';
+import { registerRendererTextureSource } from '../../scene/RendererLocalTextures.js';
 
 const DECAL_GIZMO_COLOR = 0xfb923c;
 const PROBE_GIZMO_COLOR = 0x818cf8;
@@ -424,6 +425,7 @@ export class ReflectionProbeComponentRuntime {
         this.ownerToken = Symbol('reflection-probe');
         this.target = null;
         this.camera = null;
+        this.unregisterRendererTexture = null;
         this.presentation = null;
         this.elapsed = Infinity;
         this.size = 0;
@@ -479,6 +481,7 @@ export class ReflectionProbeComponentRuntime {
             this.target
         );
         this.context.object.mesh.add(this.camera);
+        this.unregisterRendererTexture = this._registerRendererTexture();
         const manager = renderManager(this.context);
         this.presentation = manager?.presentation || null;
         this.feature = manager?.register(this.ownerToken, {
@@ -559,6 +562,54 @@ export class ReflectionProbeComponentRuntime {
         return materials.size > 0;
     }
 
+    _registerRendererTexture() {
+        const source = this.target;
+        return registerRendererTextureSource(source.texture, {
+            kind: 'probe',
+            getRevision: () => source.texture.pmremVersion,
+            create: (renderer) => {
+                const texture = source.texture;
+                const target = new THREE.WebGLCubeRenderTarget(this.size, {
+                    generateMipmaps: texture.generateMipmaps,
+                    minFilter: texture.minFilter, magFilter: texture.magFilter,
+                    type: texture.type, format: texture.format,
+                    colorSpace: texture.colorSpace
+                });
+                try { renderer.initRenderTarget?.(target); }
+                catch (error) { target.texture.dispose(); target.dispose(); throw error; }
+                const properties = this.context.getComponent()?.properties || {};
+                const camera = new THREE.CubeCamera(
+                    finite(properties.near, 0.1, 0.001, 10000),
+                    finite(properties.far, 100, 0.01, 1000000), target
+                );
+                return {
+                    texture: target.texture,
+                    update: ({ scene, excludedLayers = [] }) => {
+                        const sourceCamera = this.camera;
+                        const host = this.context.object?.mesh;
+                        if (!sourceCamera || !host) throw new Error('Reflection probe was replaced');
+                        sourceCamera.updateWorldMatrix(true, false);
+                        sourceCamera.matrixWorld.decompose(camera.position, camera.quaternion, camera.scale);
+                        camera.layers.mask = sourceCamera.layers.mask;
+                        for (const layer of excludedLayers) camera.layers.disable(layer);
+                        camera.updateMatrixWorld(true);
+                        const visible = host.visible;
+                        const mipmaps = target.texture.generateMipmaps;
+                        host.visible = false;
+                        try { camera.update(renderer, scene); }
+                        finally {
+                            host.visible = visible;
+                            // CubeCamera changes this before rendering all six
+                            // faces and does not restore it on a thrown render.
+                            target.texture.generateMipmaps = mipmaps;
+                        }
+                    },
+                    dispose: () => target.dispose()
+                };
+            }
+        });
+    }
+
     getEditorState() {
         return {
             feature: this.feature?.getStatus?.() || null,
@@ -573,12 +624,15 @@ export class ReflectionProbeComponentRuntime {
     update() { this.destroy(); this.start(); }
     destroy() {
         this.gizmos.destroy();
+        this.unregisterRendererTexture?.();
+        this.unregisterRendererTexture = null;
         this.feature?.destroy?.();
         this.feature = null;
         this.presentation?.clearMaterialOwner?.(this.ownerToken);
         this.presentation = null;
         this.camera?.removeFromParent?.();
         this.camera = null;
+        this.target?.texture?.dispose?.();
         this.target?.dispose?.();
         this.target = null;
         this.size = 0;

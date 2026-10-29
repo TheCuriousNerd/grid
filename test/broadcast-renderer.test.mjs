@@ -412,3 +412,18 @@ test('a failed camera preparation still restores presentation and cannot break t
     assert.equal(f.renderers[0].clearCalls, 1);
     assert.match(f.broadcast.getState().error, /rendering failed/);
 });
+
+test('unknown GPU environment textures fail with an actionable bounded error and preserve the alpha/editor state', () => {
+    const f = fixture();
+    const foreignTarget = new THREE.WebGLRenderTarget(32, 16);
+    f.scene.environment = foreignTarget.texture;
+    const background = f.scene.background;
+    f.broadcast.start(f.canvas, { transparent: true });
+    assert.equal(f.broadcast.renderFrame(0), false);
+    assert.match(f.broadcast.getState().error, /renderer-owned texture has no broadcast capture source/);
+    assert.equal(f.scene.environment, foreignTarget.texture);
+    assert.equal(f.scene.background, background);
+    assert.equal(f.renderers[0].clearSettings.alpha, 0);
+    assert.equal(f.renderers[0].renderCalls.length, 0);
+    f.broadcast.stop(); foreignTarget.dispose();
+});

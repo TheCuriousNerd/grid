@@ -1,5 +1,6 @@
 import * as THREE from 'three';
 import { createStableId } from '../components/ComponentRegistry.js';
+import { componentRevision } from '../components/ComponentTransaction.js';
 import { createCameraComponentDefinition } from '../components/builtins/CameraComponent.js';
 import { BroadcastOutput } from './BroadcastOutput.js';
 import { setGridIcon } from './icons/GridIcon.js';
@@ -87,6 +88,7 @@ export class BroadcastPanel {
         this.listeners = [];
         this.destroyed = false;
         this.lifecycle = new AbortController();
+        this.cameraRemovalPending = false;
         this.options = { width: 1280, height: 720, fps: 30, borderless: false, transparent: false };
         this.output = new Output(grid, { onStateChange: () => this.refresh() });
     }
@@ -174,34 +176,98 @@ export class BroadcastPanel {
     }
 
     async removeCamera(cameraId) {
-        const ui = this.ui;
-        if (!ui?.runWorldMutation) throw new Error('Undoable camera editing is unavailable.');
-        return ui.runWorldMutation(() => this._removeCamera(cameraId));
+        if (this.destroyed || this.lifecycle.signal.aborted || this.cameraRemovalPending) return false;
+        const before = this._cameraRemovalSnapshot(cameraId);
+        if (!before.ui.confirm) return false;
+        const label = String(before.object.data?.name || before.object.data?.title || 'Camera').slice(0, 120);
+        this.cameraRemovalPending = true;
+        try {
+            const confirmed = await before.ui.confirm({
+                title: 'Delete camera?', confirmLabel: 'Delete camera', signal: this.lifecycle.signal,
+                message: [
+                    `Delete camera “${label}”?`,
+                    before.standalone
+                        ? 'This removes the saved camera and its otherwise empty camera object from the space.'
+                        : 'This removes only the Camera component. The object and its other content stay in the space.',
+                    'An output using this camera will go blank until you choose another camera. The navigation view will not be shown.',
+                    'You can undo this deletion.'
+                ].join('\n\n')
+            });
+            if (confirmed !== true || this.destroyed || this.lifecycle.signal.aborted || this.ui !== before.ui) return false;
+            // Do not hold world history while a person considers the dialog.
+            // Revalidate inside the mutation boundary before making any edit.
+            return await this.ui.runWorldMutation(() => this._removeCamera(cameraId, before));
+        } finally {
+            this.cameraRemovalPending = false;
+        }
     }
 
-    _removeCamera(cameraId) {
+    _cameraRemovalSnapshot(cameraId) {
         const target = this._cameraTarget(cameraId);
         if (!target) throw new Error('Only saved camera components can be deleted. The navigation camera is protected.');
+        const ui = this.ui;
         const entities = this.grid.modules.get('core.entities')?.api;
+        const components = this.grid.modules.get('core.components')?.api;
         const object = entities?.get?.(target.id);
         const all = entities?.getAll?.();
-        const activeIds = this.grid.modules.get('core.spaces')?.api?.getActiveEntityIds?.();
+        const world = ui?.inspectActiveWorld?.({ entityId: target.id, limit: 1 });
+        const summary = world?.entities?.find(entry => entry.id === target.id);
+        const before = components?.getComponentsWithRevision?.(target);
+        if (!object || !Array.isArray(all) || !summary || !before?.revision || !ui?.runWorldMutation) {
+            throw new Error('Undoable camera editing is unavailable for this active object.');
+        }
+        const children = all.filter(entity => entity.data?.components?.some(component =>
+            component.type === 'parent-attachment' && component.properties?.parentObjectId === target.id))
+            .map(entity => entity.id).sort();
         // A standalone camera group has no other content to preserve. Cameras
         // attached to models/groups with children lose only their component.
         const standalone = object?.type === 'core:group' && object.data?.components?.length === 1
-            && activeIds instanceof Set && activeIds.has(target.id)
-            && Array.isArray(all) && !all.some(entity => entity.data?.components?.some(component =>
-                component.type === 'parent-attachment' && component.properties?.parentObjectId === target.id));
+            && children.length === 0;
+        if (summary[standalone ? 'canDelete' : 'canModify'] !== true) {
+            throw new Error('This camera could not be deleted. Check your edit permissions.');
+        }
+        if (standalone ? !ui.removeEntity : !components.removeComponent || !components.restoreComponentsSnapshot || !ui.registerUndo) {
+            throw new Error('Undoable camera editing is unavailable.');
+        }
+        // Runtime reload can reuse a definition/API object while replacing its
+        // managers or bound methods. Retain those identities as well as IDs.
+        const boundaries = ['core.ui', 'core.scene', 'core.components', 'core.entities', 'core.spaces', 'core.users', 'core.permissions']
+            .flatMap(id => {
+                const module = this.grid.modules.get(id);
+                return [module, module?.api, module?.manager, module?.registry, module?.runtime,
+                    module?.entities, module?.worldInteractions, module?.cameraDirector,
+                    ...Object.values(module?.api || {}).filter(value => typeof value === 'function')];
+            });
+        // Whole-object deletion covers its authored state. Removing only the
+        // Camera component must leave a tracked/moving host free to move.
+        const objectState = standalone
+            ? { type: object.type, data: object.data,
+                fullRevision: components.getComponentRevision?.(target, { includeObjectState: true }) }
+            : { type: object.type, name: object.data?.name, title: object.data?.title,
+                owner: object.data?.owner, mutationAccess: object.data?.mutationAccess };
+        return { target, object, ui, components, before, standalone, boundaries,
+            revision: componentRevision(before.components, objectState),
+            scope: JSON.stringify(children), world: JSON.stringify([world.activeLayer, world.context]),
+            user: this.grid.modules.get('core.users')?.api?.getCurrentUser?.()?.publicKey || null };
+    }
+
+    _removeCamera(cameraId, approved) {
+        if (!approved || this.destroyed || this.lifecycle.signal.aborted) return false;
+        const current = this._cameraRemovalSnapshot(cameraId);
+        if (current.object !== approved.object || current.target.id !== approved.target.id
+            || current.revision !== approved.revision || current.before.revision !== approved.before.revision
+            || current.standalone !== approved.standalone || current.scope !== approved.scope
+            || current.world !== approved.world || current.user !== approved.user
+            || current.boundaries.length !== approved.boundaries.length
+            || current.boundaries.some((value, index) => value !== approved.boundaries[index])) {
+            throw new Error('The camera or its deletion scope changed. Review the deletion again.');
+        }
+        const { target, standalone, ui, components: api, before } = current;
         if (standalone) {
-            if (!this.ui?.removeEntity?.(target.id, 'delete camera')) {
+            if (!ui.removeEntity(target.id, 'delete camera')) {
                 throw new Error('This camera could not be deleted. Check your edit permissions.');
             }
         } else {
-            const api = this.grid.modules.get('core.components')?.api;
-            const before = api?.getComponentsWithRevision?.(target);
-            if (!before || !api.removeComponent || !api.restoreComponentsSnapshot || !this.ui?.registerUndo) {
-                throw new Error('Undoable camera editing is unavailable.');
-            }
             if (!api.removeComponent(target, cameraId, { expectedRevision: before.revision })) {
                 throw new Error('This camera could not be deleted. Check your edit permissions.');
             }
@@ -215,7 +281,7 @@ export class BroadcastPanel {
                 if (result === false || result === null) throw new Error('Camera history could not be restored.');
                 return grid.modules.get('core.components')?.api?.getComponentRevision?.(target) || null;
             };
-            this.ui.registerUndo({
+            ui.registerUndo({
                 label: 'delete camera',
                 undo: async () => { redoRevision = await restore(before.components, undoRevision); },
                 redo: async () => { undoRevision = await restore(after.components, redoRevision); }

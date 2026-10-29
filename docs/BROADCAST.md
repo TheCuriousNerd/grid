@@ -36,7 +36,11 @@ The camera picker follows the avatar picker's menu pattern: each saved camera
 has an **X** beside its name. Deleting a standalone camera removes its ordinary
 camera object through world history. For a camera attached to a model or a group
 with children, only the Camera component is removed; the other content is kept.
-Deletion checks the normal edit permissions and supports Undo/Redo. The navigation
+Deletion first opens the shared confirmation dialog, naming the camera, what
+will be removed and the blank-output effect. Cancel/unload leaves the camera
+untouched. After approval, the target, module/world identity, revisions, edit
+permissions and deletion scope are checked again before mutation. Changes while
+the dialog is open require a fresh confirmation. Deletion supports Undo/Redo. The navigation
 camera has no delete control and cannot be deleted through this path.
 
 Deleting the active camera leaves its output blank until you explicitly choose
@@ -86,6 +90,20 @@ canvas. It performs one extra scene render per delivered output frame, uses its
 own GPU resource cache, and does no per-frame CPU pixel readback, encoding or
 scene synchronization over IPC. Start with 720p/30 for complex apartments.
 
+GPU-generated textures need separate pixels in each WebGL context. A renderer-local
+cache regenerates procedural-sky panoramas/environments and reflection-probe
+cubemaps for output, with its own automatic PMREM filtering. Source capture
+revisions invalidate those resources. Sky copies retain the uniform values from
+their successful source capture, including throttled environment updates; probes
+recapture the current shared scene at the source capture cadence. Probe copies
+can therefore differ from an older manual capture if objects moved afterward.
+Scene/material/uniform bindings and graphics state are restored after the pass,
+including failures. Producer teardown and output stop release local resources.
+An unregistered render-target texture reports an explicit output error rather
+than silently sampling empty pixels. CPU-backed image textures keep their normal
+per-context upload behavior. These resource updates add GPU work beyond the
+ordinary output scene render; they do not duplicate the simulation.
+
 Same-origin `window.open()` children can share an Electron renderer process and
 be drawn into by their opener, as documented in Electron's
 [window creation API](https://www.electronjs.org/docs/latest/api/window-open).
@@ -132,6 +150,12 @@ Run `npm run build` and relevant camera, cinematic, rendering, input, window,
 widget, avatar/VMC, space, module and WebXR suites for related changes. Native
 macOS window creation and actual OBS capture require live verification; unit
 tests alone do not establish capture compatibility or apartment performance.
+
+For a real two-context WebGL regression check, run Vite and open
+`/test/fixtures/broadcast-gpu-qa.html`. Its nine visible checks compare actual
+procedural-sky lighting and reflection-probe pixels, revision updates, editor
+restoration, alpha and output recreation. Readbacks are bounded test measurements;
+the production output path does not read pixels back to the CPU.
 
 
 ### Live macOS check — 2026-10-29
