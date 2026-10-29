@@ -42,7 +42,9 @@ import { AgentHost, AI_DEV_LIMIT_RANGES, DEFAULT_AI_DEV_LIMITS } from '../server
 test('AI Dev saves 4,000 world actions through the server and restores them on reconnect', async () => {
     const stored = new Map();
     const session = { limits: { ...DEFAULT_AI_DEV_LIMITS } };
-    const host = Object.create(AgentHost.prototype);
+    const host = Object.assign(Object.create(AgentHost.prototype), {
+        adapterOperations: 0, adapterOperationWaiters: new Set()
+    });
     const replies = [];
     const socket = { aiSession: session, readyState: 1, send: raw => replies.push(JSON.parse(raw)) };
     const instance = Object.assign({}, aiDev, {
@@ -1454,6 +1456,8 @@ test('AI Dev keeps only unresolved interactions in the transcript', () => {
     assert.deepEqual(items.map((item) => item.type), ['question', 'error']);
     assert.equal(items[0].event.requestId, 'question-1');
     assert.match(items[1].text, /allowed workspace/);
+    assert.equal(items[1].title, 'Blocked by Grid policy');
+    assert.match(items[1].text, /No user rejection was recorded/);
 });
 
 test('AI Dev finds unresolved approvals across threads for the blocking popup', () => {
