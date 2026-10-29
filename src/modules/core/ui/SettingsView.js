@@ -344,8 +344,8 @@ async function fillGeneralPane(grid, pane, { notify, use, uiOnly, graphicsOnly }
             controls,
             'directionalMovement',
             'Directional movement',
-            'Off: MMO controls — A/D turn, Q/E strafe, S backs up. On: A/D move sideways, Q/E turn, and the avatar faces its travel direction, including when pressing S. Left/right arrows turn in both modes. Custom keybindings take priority.',
-            { defaultValue: false }
+            'Off: MMO controls — A/D turn, Q/E strafe, S backs up. On: A/D move sideways, Q/E turn, and the avatar faces its travel direction, including when pressing S. Left/right arrows turn in both modes. Custom keybindings take priority. On by default.',
+            { defaultValue: true }
         );
         toggleRow(
             controls,

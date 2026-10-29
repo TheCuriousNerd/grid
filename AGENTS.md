@@ -2213,9 +2213,10 @@ Two client-side requirements come with it, both already handled:
 
 Bindings are user-rebindable; register actions through `core.input` rather than raw keydown handlers.
 
-- Movement defaults to MMO mode: W/S move along the avatar heading, A/D rotate,
-  and Q/E strafe. **Directional movement** swaps A/D to strafe and Q/E to rotate;
-  travel faces the avatar along movement, including S. Saved custom keybindings
+- **Directional movement** is on by default: W/S move forward/backward, A/D
+  strafe, and Q/E rotate; travel faces the avatar along movement, including S.
+  Turning it off selects MMO mode: W/S move along the avatar heading, A/D rotate,
+  and Q/E strafe. Saved custom keybindings
   take priority over either default layout. Space or Page Up moves up/jumps, Z
   or Page Down crouches while grounded and descends in flight, and Left Shift sprints.
   Crouch defaults to hold; Settings → General → Toggle crouch enables press-to-toggle.
