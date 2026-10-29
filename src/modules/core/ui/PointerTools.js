@@ -22,7 +22,7 @@ export function normalizePointerTools(value = {}) {
         drawingTool: value.drawingTool === 'erase' ? 'erase' : 'brush',
         leftDragCamera: value.leftDragCamera === true,
         rightDragCamera: typeof value.rightDragCamera === 'boolean' ? value.rightDragCamera : value.right !== 'draw',
-        leftClickSelection: value.left !== 'draw' && value.leftClickSelection !== false,
+        leftClickSelection: value.left !== 'draw' && value.leftClickSelection === true,
         leftDragSelection: typeof value.leftDragSelection === 'boolean' ? value.leftDragSelection : value.left !== 'draw' && value.leftDragCamera !== true,
         width: bounded(value.width, 0.04, 0.005, 2),
         thickness: bounded(value.thickness, 0.01, 0, 2),
@@ -153,7 +153,7 @@ export class PointerTools {
         // Deliberate tool selection restores that side’s camera default,
         // including reselection. Rendering/restoration preserves manual overrides.
         this.setPreferences({ [key]: tool, [`${key}DragCamera`]: key === 'right' && tool !== 'draw',
-            ...(key === 'left' ? { leftClickSelection:tool !== 'draw', leftDragSelection:tool !== 'draw' } : {}) });
+            ...(key === 'left' ? { leftClickSelection:false, leftDragSelection:tool !== 'draw' } : {}) });
         if (tool === 'draw') this.openDrawingTools();
     }
 
@@ -249,7 +249,7 @@ export class PointerTools {
                 button.dataset.tool = tool;
                 button.setAttribute('aria-label', `${label}: ${key === 'right' && tool === 'default' ? 'Context menu' : title}`);
                 button.title = tool === 'draw' ? 'Draw in the scene and open Drawing Tools. Camera drag turns off.'
-                    : key === 'right' ? 'Open context menus. Selecting Menu turns camera drag on.' : 'Restore click and drag selection. Toggle either option below.';
+                    : key === 'right' ? 'Open context menus. Selecting Menu turns camera drag on.' : 'Restore drag selection. Toggle click selection below.';
                 button.append(createGridIcon(icon, { size:18 }), make('span', title));
                 button.addEventListener('click', () => this.selectTool(key, tool));
                 choices.append(button);
@@ -296,8 +296,8 @@ export class PointerTools {
         reset.append(createGridIcon('reset', {size:14}), make('span', 'Reset'));
         reset.setAttribute('aria-label', buttonKey ? `Reset ${buttonKey} mouse action` : 'Reset mouse actions');
         reset.addEventListener('click', () => this.setPreferences(buttonKey
-            ? { [buttonKey]: 'default', [`${buttonKey}DragCamera`]: buttonKey === 'right', ...(buttonKey === 'left' ? { leftDragSelection:true, leftClickSelection:true } : {}) }
-            : { left:'default', right:'default', leftDragCamera:false, rightDragCamera:true, leftDragSelection:true, leftClickSelection:true }));
+            ? { [buttonKey]: 'default', [`${buttonKey}DragCamera`]: buttonKey === 'right', ...(buttonKey === 'left' ? { leftDragSelection:true, leftClickSelection:false } : {}) }
+            : { left:'default', right:'default', leftDragCamera:false, rightDragCamera:true, leftDragSelection:true, leftClickSelection:false }));
         footer.append(draw, reset);
         root.append(footer);
         this.refreshPanel(root);
