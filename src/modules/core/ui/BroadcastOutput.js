@@ -35,6 +35,7 @@ export class BroadcastOutput {
             available: this.available,
             open: !!this.child && !this.child.closed,
             borderless: this.options.borderless === true,
+            transparent: this.options.transparent === true,
             error: this.error || this._scene()?.getBroadcastState?.()?.error || null
         };
     }
@@ -55,7 +56,8 @@ export class BroadcastOutput {
         if (this.pending) return this.pending;
         const generation = ++this.generation;
         this.error = null;
-        this.options = { width: 1280, height: 720, fps: 30, borderless: false, ...options };
+        this.options = { width: 1280, height: 720, fps: 30, borderless: false, transparent: false, ...options };
+        if (this.options.transparent) this.options.borderless = true;
         const pending = this._open(generation).catch(async (error) => {
             if (generation === this.generation) {
                 this.error = error?.message || 'Broadcast output could not open';
@@ -124,9 +126,9 @@ export class BroadcastOutput {
                 replacement.setAttribute('aria-label', 'Grid Zero broadcast camera output');
                 this.canvas.replaceWith(replacement);
                 this.canvas = replacement;
-                const { width, height, fps, cameraId } = state;
+                const { width, height, fps, cameraId, transparent } = state;
                 const retained = { ...this.options };
-                for (const [key, value] of Object.entries({ width, height, fps, cameraId })) {
+                for (const [key, value] of Object.entries({ width, height, fps, cameraId, transparent })) {
                     if (value !== undefined) retained[key] = value;
                 }
                 sceneApi.startBroadcastOutput(this.canvas, retained);
@@ -139,6 +141,7 @@ export class BroadcastOutput {
 
     async configure(options = {}) {
         const next = { ...this.options, ...options };
+        if (next.transparent) next.borderless = true;
         if (this.child && !this.child.closed) {
             await this.desktop.broadcastOutput({ action: 'configure', ...next });
             this._scene()?.configureBroadcastOutput?.(next);

@@ -12,13 +12,17 @@ export function normalizeBroadcastWindowOptions(raw = {}, previous = {}) {
         }
         return value;
     };
-    if (raw.borderless !== undefined && typeof raw.borderless !== 'boolean') {
-        throw new TypeError('Broadcast borderless must be a boolean');
+    for (const key of ['borderless', 'transparent']) {
+        if (raw[key] !== undefined && typeof raw[key] !== 'boolean') {
+            throw new TypeError(`Broadcast ${key} must be a boolean`);
+        }
     }
+    const transparent = raw.transparent ?? previous.transparent ?? false;
     return {
         width: number('width', 1280, 160, 3840),
         height: number('height', 720, 90, 2160),
-        borderless: raw.borderless ?? previous.borderless ?? false
+        borderless: transparent || (raw.borderless ?? previous.borderless ?? false),
+        transparent
     };
 }
 
@@ -67,17 +71,20 @@ export function createBroadcastOutputManager({
         if (!entry?.pending || details.url !== entry.url || details.frameName !== entry.frameName
             || now() - entry.preparedAt > PREPARE_TTL_MS) return { action: 'deny' };
         entry.pending = false;
-        const { width, height, borderless } = entry.options;
+        const { width, height, borderless, transparent } = entry.options;
         const scale = Math.min(1, 1280 / width, 800 / height);
         return {
             action: 'allow',
             overrideBrowserWindowOptions: {
                 title: BROADCAST_OUTPUT_TITLE,
-                backgroundColor: '#000000',
+                backgroundColor: transparent ? '#00000000' : '#000000',
+                transparent, hasShadow: !transparent,
                 width: Math.round(width * scale), height: Math.round(height * scale),
                 useContentSize: true, minWidth: 160, minHeight: 90,
                 frame: !borderless, roundedCorners: !borderless,
-                resizable: true, fullscreenable: true, autoHideMenuBar: true,
+                // Electron does not support resizing transparent windows on
+                // every platform. Resolution remains separately configurable.
+                resizable: !transparent, fullscreenable: !transparent, autoHideMenuBar: true,
                 webPreferences: {
                     sandbox: true, nodeIntegration: false, contextIsolation: true,
                     webviewTag: false, backgroundThrottling: false, preload: preloadPath
@@ -129,6 +136,9 @@ export function createBroadcastOutputManager({
             const entry = entries.get(owner);
             if (!entry) throw new Error('Open broadcast output first');
             const options = normalizeBroadcastWindowOptions(payload, entry.options);
+            if (options.transparent !== entry.options.transparent) {
+                throw new Error('Close the output before changing transparency');
+            }
             if (options.borderless !== entry.options.borderless) {
                 throw new Error('Close the output before changing borderless presentation');
             }

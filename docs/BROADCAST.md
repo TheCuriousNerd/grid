@@ -1,8 +1,9 @@
 # Camera output for OBS
 
 Grid Zero can render a saved space camera into a separate native **Grid Zero
-Broadcast** window. The editor camera remains independent. This is an opaque,
-scene-only video output; it does not send audio or start an OBS stream.
+Broadcast** window. The editor camera remains independent. Scene-only video
+output supports opaque or transparent backgrounds; it does not send audio or
+start an OBS stream.
 
 ## Start a feed
 
@@ -31,7 +32,36 @@ scene-only video output; it does not send audio or start an OBS stream.
    capture window. **Follow navigation camera** is a deliberate preview option;
    a saved camera gives an independent shot.
 
-If a selected camera disappears or is disabled, the output goes black and
+The camera picker follows the avatar picker's menu pattern: each saved camera
+has an **X** beside its name. Deleting a standalone camera removes its ordinary
+camera object through world history. For a camera attached to a model or a group
+with children, only the Camera component is removed; the other content is kept.
+Deletion checks the normal edit permissions and supports Undo/Redo. The navigation
+camera has no delete control and cannot be deleted through this path.
+
+Deleting the active camera leaves its output blank until you explicitly choose
+another camera. Undo restores the same camera ID and can resume that shot. It
+never silently exposes the navigation view.
+
+## Transparent backgrounds
+
+Close output, enable **Transparent background (alpha)**, then open it again.
+The canvas, page and native window all preserve alpha, with no chroma key.
+The output clears the space's sky/background to zero alpha and hides Grid's
+managed panorama/video background surfaces for that render pass. Meshes, lights,
+VRM avatars and environment lighting remain. An apartment wall is still visible
+geometry; this option does not cut the avatar out of a furnished room.
+
+Alpha output uses a fixed-size borderless native window, following Electron's
+[transparent-window constraints](https://www.electronjs.org/docs/latest/tutorial/custom-window-styles#limitations).
+Opaque output remains resizable. Output resolution/cadence can still be changed;
+close/reopen to change native transparency or window presentation. Do not open
+DevTools on the output window itself, because Electron makes that window opaque.
+Use **macOS Screen Capture → Window Capture** in OBS and test over a colored source
+to distinguish preserved transparency from a black background. Display capture
+includes the desktop visible behind the window.
+
+If a selected camera disappears or is disabled, the output goes blank and
 reports that it is unavailable. It never silently switches to the editor view.
 Closing the native window releases its renderer. Closing just the controls
 panel leaves the feed running; reopening the panel recovers its controls.
@@ -68,7 +98,7 @@ While broadcast is running, the hidden editor's existing worker loop requests
 the output cadence (up to 60 fps) rather than its ordinary 10 Hz. This is a
 target cadence; scene complexity, system load and capture overhead can lower
 actual delivered frames. WebXR retains exclusive frame ownership: output pauses
-to black during immersive XR and resumes afterward.
+to blank during immersive XR and resumes afterward.
 
 A scene dependency reload rebinds the existing native window with a fresh
 canvas and retains the latest selected camera/configuration. UI reload closes
@@ -82,10 +112,10 @@ loss reports a recoverable error; close and reopen output.
 - Placed browser/DOM windows and Gaussian splats are excluded. Spark's renderer
   is bound to the main GL context. The independent output also omits the main
   post-processing chain; camera effects can therefore differ from the editor.
-- Output is opaque, with no audio transport. Transparent camera configuration
-  renders against an opaque background in this native MVP. Use existing audio
-  routing for OBS.
-- One output window is supported. Alpha transport, native virtual cameras,
+- Output has no audio transport. Use existing audio routing for OBS. In opaque
+  mode a camera's transparent clear configuration still uses an opaque clear;
+  the output-level alpha option explicitly enables transparent backgrounds.
+- One output window is supported. Native virtual cameras,
   transitions, multiple outputs, paths/keyframes, picture-in-picture, overlays,
   Stream Deck/OSC and remote controls remain future work. The independent
   selection/render seam and reusable Camera actions are their starting points.
@@ -93,7 +123,8 @@ loss reports a recoverable error; close and reopen output.
 ## Verification
 
 `npm run test:broadcast` covers camera persistence through the normal serializer,
-independent projection/selection, real Trigger-to-Camera actions and consent,
+independent projection/selection, camera deletion/undo and navigation protection,
+transparent clears and background restoration, real Trigger-to-Camera actions and consent,
 frame cadence, lost cameras, rendering restoration, native owner isolation,
 initial navigation, context/window teardown, and scene reload rebinding.
 

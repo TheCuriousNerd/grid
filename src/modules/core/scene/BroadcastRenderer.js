@@ -1,6 +1,6 @@
 import * as THREE from 'three';
 
-export const BROADCAST_DEFAULTS = Object.freeze({ width: 1280, height: 720, fps: 30 });
+export const BROADCAST_DEFAULTS = Object.freeze({ width: 1280, height: 720, fps: 30, transparent: false });
 export const BROADCAST_LIMITS = Object.freeze({ width: 3840, height: 2160, fps: 60 });
 
 export function normalizeBroadcastOptions(raw = {}, previous = BROADCAST_DEFAULTS) {
@@ -13,6 +13,10 @@ export function normalizeBroadcastOptions(raw = {}, previous = BROADCAST_DEFAULT
         }
         result[key] = Math.round(value);
     }
+    if (raw.transparent !== undefined && typeof raw.transparent !== 'boolean') {
+        throw new TypeError('Broadcast transparent must be a boolean');
+    }
+    result.transparent = raw.transparent ?? previous.transparent ?? false;
     return result;
 }
 
@@ -60,7 +64,7 @@ export class BroadcastRenderer {
         onStateChange, punchLayer = 31, now = () => performance.now() } = {}) {
         this.resolveScene = resolveScene;
         this.createRenderer = createRenderer || ((canvas) => new THREE.WebGLRenderer({
-            canvas, antialias: true, alpha: false, powerPreference: 'high-performance'
+            canvas, antialias: true, alpha: true, powerPreference: 'high-performance'
         }));
         this.prepareFrame = prepareFrame;
         this.restoreFrame = restoreFrame;
@@ -154,7 +158,7 @@ export class BroadcastRenderer {
             this.options = normalized;
             this.renderer.setPixelRatio?.(1);
             this.renderer.setSize(this.options.width, this.options.height, false);
-            this.renderer.setClearColor?.('#000000', 1);
+            this.renderer.setClearColor?.('#000000', this.options.transparent ? 0 : 1);
             canvas.addEventListener?.('webglcontextlost', this._contextLost);
             this.error = null;
             this.renderedFrames = 0;
@@ -187,7 +191,7 @@ export class BroadcastRenderer {
             this._setError(module?.renderer?.xr?.isPresenting
                 ? 'Output paused during immersive XR.'
                 : 'Selected camera is unavailable. Select a camera to resume.');
-            renderer.setClearColor?.('#000000', 1);
+            renderer.setClearColor?.('#000000', this.options.transparent ? 0 : 1);
             renderer.clear?.(true, true, true);
             return false;
         }
@@ -232,9 +236,17 @@ export class BroadcastRenderer {
             }
             if (showAvatar) avatar.setLocalAvatarOpacity?.(1);
             const clear = descriptor?.clear || { mode: 'space' };
-            if (clear.mode === 'color' || clear.mode === 'transparent') {
+            if (this.options.transparent) {
                 scene.background = null;
-                // The native MVP is opaque. Alpha transport is a future output capability.
+                // These scene-owned surfaces also draw sky/video backgrounds.
+                // Keep authored geometry and environment lighting in the shot.
+                for (const surface of [module.liveEquirectangularBackground, module.flatlandBackgroundSurface]) {
+                    if (!surface?.visible) continue;
+                    hidden.push(surface); surface.visible = false;
+                }
+                renderer.setClearColor?.('#000000', 0);
+            } else if (clear.mode === 'color' || clear.mode === 'transparent') {
+                scene.background = null;
                 renderer.setClearColor?.(clear.color || '#000000', 1);
             } else {
                 const color = module.renderer?.getClearColor?.(new THREE.Color()) || '#000000';
@@ -245,7 +257,10 @@ export class BroadcastRenderer {
             this._setError(null);
             return true;
         } catch {
-            try { renderer.clear?.(true, true, true); } catch { /* lost context */ }
+            try {
+                renderer.setClearColor?.('#000000', this.options.transparent ? 0 : 1);
+                renderer.clear?.(true, true, true);
+            } catch { /* lost context */ }
             this._setError('Broadcast rendering failed. Reopen the output window to retry.');
             return false;
         } finally {

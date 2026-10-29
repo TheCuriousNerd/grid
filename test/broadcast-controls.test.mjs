@@ -8,6 +8,8 @@ import { createTriggerComponentDefinition } from '../src/modules/core/components
 import { ComponentRegistry } from '../src/modules/core/components/ComponentRegistry.js';
 import { ComponentRuntimeManager } from '../src/modules/core/components/ComponentRuntimeManager.js';
 import { SpaceManager } from '../src/modules/core/spaces/SpaceManager.js';
+import { componentRevision } from '../src/modules/core/components/ComponentTransaction.js';
+import { UndoHistory } from '../src/modules/core/ui/UndoHistory.js';
 
 function ids() { let sequence = 0; return () => `broadcast-test-${++sequence}`; }
 function camera() {
@@ -110,6 +112,31 @@ test('an authored button cuts the armed broadcast without activating the navigat
 
 class FakeOutput { constructor() {} destroy() {} }
 
+function installDocument(t) {
+    const previous = globalThis.document;
+    const document = { activeElement: null };
+    class Element {
+        constructor(tag) {
+            this.tagName = tag; this.children = []; this.style = {}; this.ownerDocument = document;
+            this.listeners = new Map(); this.attributes = new Map(); this.value = '';
+        }
+        append(...items) { this.children.push(...items); }
+        appendChild(item) { this.append(item); return item; }
+        replaceChildren(...items) { this.children = items; }
+        setAttribute(name, value) { this.attributes.set(name, String(value)); }
+        addEventListener(name, listener) { this.listeners.set(name, listener); }
+        contains(item) { return this === item || this.children.some(child => child.contains(item)); }
+        querySelectorAll(tag) { return this.children.flatMap(child => [child, ...child.querySelectorAll(tag)]).filter(child => child.tagName === tag); }
+        focus() { document.activeElement = this; }
+    }
+    document.createElement = tag => new Element(tag);
+    globalThis.document = document;
+    t.after(() => { if (previous === undefined) delete globalThis.document; else globalThis.document = previous; });
+    return document;
+}
+
+const descendants = node => [node, ...node.children.flatMap(descendants)];
+
 test('panel camera creation uses atomic permission-aware placement and the current scene API', async () => {
     const navigation = camera();
     const placements = [], selected = [];
@@ -158,20 +185,8 @@ test('rejected output settings leave the last accepted panel configuration intac
     panel.destroy();
 });
 
-test('changing the camera dropdown cuts to the new camera before its busy refresh', async t => {
-    const previousDocument = globalThis.document;
-    class Element {
-        constructor(tag) {
-            this.tagName = tag; this.children = []; this.style = {};
-            this.listeners = new Map(); this.attributes = new Map(); this.value = '';
-        }
-        append(...items) { this.children.push(...items); }
-        replaceChildren(...items) { this.children = items; }
-        setAttribute(name, value) { this.attributes.set(name, value); }
-        addEventListener(name, listener) { this.listeners.set(name, listener); }
-    }
-    globalThis.document = { createElement: tag => new Element(tag) };
-    t.after(() => { if (previousDocument === undefined) delete globalThis.document; else globalThis.document = previousDocument; });
+test('camera picker cuts to a captured choice and keeps navigation protected from deletion', async t => {
+    const document = installDocument(t);
     class OpenOutput extends FakeOutput {
         getState() { return { open: true }; }
     }
@@ -186,33 +201,35 @@ test('changing the camera dropdown cuts to the new camera before its busy refres
     const panel = new BroadcastPanel(grid, {}, { Output: OpenOutput });
     t.after(() => panel.destroy());
     const view = panel.build();
-    const all = node => [node, ...node.children.flatMap(all)];
-    const dropdown = all(view.content).find(node => node.attributes.get('aria-label') === 'Output camera');
-    assert.equal(dropdown.value, 'camera-a');
-    dropdown.value = 'camera-b';
-    dropdown.listeners.get('change')({ target: dropdown });
+    const nodes = descendants(view.content);
+    const dropdown = nodes.find(node => node.attributes.get('aria-label') === 'Output camera');
+    const choose = id => nodes.find(node => node.attributes.get('data-camera-id') === id);
+    assert.equal(dropdown.textContent, 'Wide ▾');
+    dropdown.listeners.get('click')();
+    assert.equal(dropdown.attributes.get('aria-expanded'), 'true');
+    choose('camera-b').listeners.get('click')();
     await settle();
     assert.deepEqual(selected, ['camera-b']);
     assert.equal(state.cameraId, 'camera-b');
-    assert.equal(dropdown.value, 'camera-b');
-    dropdown.value = '';
-    dropdown.listeners.get('change')({ target: dropdown });
+    assert.equal(dropdown.textContent, 'Close up ▾');
+    assert.equal(dropdown.attributes.get('aria-expanded'), 'false');
+    assert.equal(document.activeElement, dropdown);
+    choose('').listeners.get('click')();
     await settle();
     assert.deepEqual(selected, ['camera-b', null]);
-    assert.equal(dropdown.value, '', 'navigation fallback remains selectable through the same listener');
+    assert.equal(dropdown.textContent, 'Follow navigation camera ▾');
+    const deletes = nodes.filter(node => node.attributes.get('aria-label')?.startsWith('Delete camera'));
+    assert.equal(deletes.length, 2, 'only saved cameras get an X; navigation never does');
+    dropdown.listeners.get('keydown')({ key: 'ArrowDown', preventDefault() {} });
+    assert.equal(document.activeElement, choose(''));
+    const menu = nodes.find(node => node.attributes.get('role') === 'menu');
+    menu.listeners.get('keydown')({ key: 'Escape', preventDefault() {} });
+    assert.equal(menu.hidden, true);
+    assert.equal(document.activeElement, dropdown);
 });
 
 test('native output can be closed after rendering fails and panel disposal removes subscriptions', t => {
-    const previousDocument = globalThis.document;
-    class Element {
-        constructor(tag) { this.tagName = tag; this.children = []; this.style = {}; this.listeners = new Map(); this.value = ''; }
-        append(...items) { this.children.push(...items); }
-        replaceChildren(...items) { this.children = items; }
-        setAttribute() {}
-        addEventListener(name, listener) { this.listeners.set(name, listener); }
-    }
-    globalThis.document = { createElement: tag => new Element(tag) };
-    t.after(() => { if (previousDocument === undefined) delete globalThis.document; else globalThis.document = previousDocument; });
+    installDocument(t);
     class OpenOutput extends FakeOutput {
         getState() { return { open: true }; }
     }
@@ -240,4 +257,141 @@ test('native output can be closed after rendering fails and panel disposal remov
     panel.destroy(); panel.destroy();
     assert.equal(listeners.size, 0);
     assert.equal(disposedKind, 1);
+});
+
+function deletionHarness({ type = 'core:cube', children = false } = {}) {
+    const record = createBroadcastCameraGraph(camera(), 'Wide', ids())[0];
+    const id = record.data.components[0].id;
+    const object = { id: record.data.id, type, data: record.data };
+    const objects = new Map([[object.id, object]]);
+    if (children) objects.set('child', { id: 'child', data: { components: [{ type: 'parent-attachment', enabled: false, properties: { parentObjectId: object.id } }] } });
+    const state = { running: true, cameraId: id };
+    const navigation = camera(), source = camera();
+    let allowed = true, useNavigation = false, restoredWithNewApi = 0, entityRemovals = 0;
+    const revision = () => componentRevision(object.data.components);
+    const assertRevision = expected => {
+        if (expected !== revision()) throw new Error('Component edit conflict');
+    };
+    const api = {
+        getComponents: () => structuredClone(object.data.components),
+        getComponentRevision: revision,
+        getComponentsWithRevision: target => ({ target, components: structuredClone(object.data.components), revision: revision() }),
+        removeComponent(target, componentId, options) {
+            if (!allowed) return false;
+            assertRevision(options.expectedRevision);
+            object.data.components = object.data.components.filter(component => component.id !== componentId);
+            return true;
+        },
+        async restoreComponentsSnapshot(target, snapshot, options) {
+            if (!allowed) return false;
+            assertRevision(options.expectedRevision);
+            object.data.components = structuredClone(snapshot);
+            return true;
+        }
+    };
+    let componentsApi = api;
+    const scene = { camera: navigation, navigationCamera: navigation,
+        cameraDirector: { getCamera: () => useNavigation ? navigation : source },
+        api: {
+            getBroadcastState: () => state,
+            listBroadcastCameras: () => objects.has(object.id) && object.data.components.some(component => component.id === id)
+                ? [{ id, label: 'Wide', metadata: { target: { kind: 'object', id: object.id } } }] : [],
+            selectBroadcastCamera: cameraId => { state.cameraId = cameraId; }
+        }
+    };
+    const grid = { modules: { get(moduleId) {
+        if (moduleId === 'core.scene') return scene;
+        if (moduleId === 'core.entities') return { api: { get: key => objects.get(key), getAll: () => [...objects.values()] } };
+        if (moduleId === 'core.components') return { api: componentsApi };
+        if (moduleId === 'core.spaces') return { api: { getActiveEntityIds: () => new Set(objects.keys()) } };
+        if (moduleId === 'core.ui') return { api: ui };
+        return null;
+    } } };
+    const history = new UndoHistory(grid);
+    const ui = {
+        runWorldMutation: work => history.runMutation(work),
+        registerUndo: entry => { history.push(entry); return true; },
+        removeEntity(key, label) {
+            if (!allowed || key !== object.id) return false;
+            entityRemovals++; objects.delete(key);
+            history.push({ label, undo: () => objects.set(key, object), redo: () => objects.delete(key) });
+            return true;
+        }
+    };
+    const panel = new BroadcastPanel(grid, {}, { Output: FakeOutput });
+    return { panel, id, state, object, objects, history, get entityRemovals() { return entityRemovals; },
+        get restoredWithNewApi() { return restoredWithNewApi; },
+        deny: () => { allowed = false; }, protectNavigation: () => { useNavigation = true; },
+        replaceComponentsApi: () => { componentsApi = { ...api, async restoreComponentsSnapshot(...args) {
+            restoredWithNewApi++; return api.restoreComponentsSnapshot(...args);
+        } }; }
+    };
+}
+
+test('camera X deletes a standalone camera through world history, blanks its selection and can undo', async t => {
+    installDocument(t);
+    const h = deletionHarness({ type: 'core:group' });
+    t.after(() => h.panel.destroy());
+    const view = h.panel.build();
+    const remove = descendants(view.content).find(node => node.attributes.get('aria-label') === 'Delete camera Wide');
+    assert.equal(remove.disabled, false);
+    remove.listeners.get('click')(); await settle();
+    assert.equal(h.entityRemovals, 1);
+    assert.equal(h.objects.has(h.object.id), false);
+    assert.equal(h.state.cameraId, h.id, 'deleting the active shot must not expose the navigation view');
+    const trigger = descendants(view.content).find(node => node.attributes.get('aria-label') === 'Output camera');
+    assert.equal(trigger.textContent, 'Selected camera unavailable ▾');
+    assert.equal(await h.history.undo(), true);
+    h.panel.refresh();
+    assert.equal(trigger.textContent, 'Wide ▾');
+    assert.equal(h.objects.has(h.object.id), true);
+    assert.equal(await h.history.redo(), true);
+    assert.equal(h.objects.has(h.object.id), false);
+});
+
+test('deleting a camera on a populated group preserves children and uses revision-checked live component history', async t => {
+    const h = deletionHarness({ type: 'core:group', children: true });
+    t.after(() => h.panel.destroy());
+    await h.panel.removeCamera(h.id);
+    assert.equal(h.entityRemovals, 0);
+    assert.equal(h.objects.size, 2);
+    assert.deepEqual(h.object.data.components, []);
+    h.replaceComponentsApi();
+    assert.equal(await h.history.undo(), true);
+    assert.equal(h.object.data.components[0].id, h.id);
+    assert.equal(await h.history.redo(), true);
+    assert.equal(h.restoredWithNewApi, 2, 'history resolves the replacement module API');
+    h.object.data.components.push({ id: 'external-edit', type: 'unknown-addon', properties: {} });
+    assert.equal(await h.history.undo(), false, 'concurrent component edits are preserved');
+    assert.equal(h.object.data.components[0].id, 'external-edit');
+});
+
+test('navigation cameras, stale IDs, edit rejection and a busy world history cannot delete anything', async t => {
+    const h = deletionHarness(); t.after(() => h.panel.destroy());
+    await assert.rejects(h.panel.removeCamera(null), /navigation camera is protected/);
+    await assert.rejects(h.panel.removeCamera('missing'), /navigation camera is protected/);
+    h.protectNavigation();
+    await assert.rejects(h.panel.removeCamera(h.id), /navigation camera is protected/);
+    const other = deletionHarness(); t.after(() => other.panel.destroy());
+    other.history.busy = true;
+    await assert.rejects(other.panel.removeCamera(other.id), /already in progress/);
+    other.history.busy = false; other.deny();
+    await assert.rejects(other.panel.removeCamera(other.id), /edit permissions/);
+    assert.equal(other.object.data.components[0].id, other.id);
+    assert.equal(other.history.undoStack.length, 0);
+});
+
+test('alpha window settings survive a controls reload, force borderless and stay locked while output is open', t => {
+    installDocument(t);
+    class OpenOutput extends FakeOutput { getState() { return { open: true }; } }
+    const grid = { modules: { get: () => null, on() {}, off() {} } };
+    const panel = new BroadcastPanel(grid, { registerKind: () => () => {} }, { Output: OpenOutput });
+    t.after(() => panel.destroy());
+    panel.init({ use() {} }, { options: { width: 1280, height: 720, transparent: true } });
+    assert.equal(panel.captureState().options.transparent, true);
+    assert.equal(panel.captureState().options.borderless, true);
+    const view = panel.build();
+    const alpha = descendants(view.content).find(node => node.attributes.get('aria-label') === 'Transparent background (alpha)');
+    assert.equal(alpha.checked, true);
+    assert.equal(alpha.disabled, true);
 });
