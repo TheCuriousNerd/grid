@@ -1,10 +1,13 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import * as THREE from 'three';
+import { createSpaceUsersComponentDefinition, SpaceUsersComponentRuntime } from '../src/modules/core/components/builtins/SpaceUsersComponent.js';
+import { createSpaceSpawnPointComponentDefinition } from '../src/modules/core/components/builtins/SpaceSpawnPointComponent.js';
+import { createSpaceGridComponentDefinition } from '../src/modules/core/components/builtins/SpaceGridComponent.js';
 import { SpaceMap } from '../src/modules/core/ui/SpaceMap.js';
 import { ComponentRuntimeManager } from '../src/modules/core/components/ComponentRuntimeManager.js';
 import { FirstRunExperience, FIRST_RUN_STATE_KEY, normalizeFirstRunState } from '../src/modules/core/ui/FirstRunExperience.js';
-import { createStarterWorldRecords, STARTER_STATIONS } from '../src/modules/core/ui/StarterWorld.js';
+import { createStarterWorldRecords, STARTER_GUIDE_KIND, STARTER_WORLD_VERSION, STARTER_BROWSER_URL, createStarterSpaceOperations, starterArrivalPose } from '../src/modules/core/ui/StarterWorld.js';
 import { ComponentRegistry } from '../src/modules/core/components/ComponentRegistry.js';
 import { normalizeWorldUIDocument } from '../src/modules/core/components/WorldUIDocument.js';
 import { createTriggerComponentDefinition, TriggerComponentRuntime } from '../src/modules/core/components/builtins/TriggerComponent.js';
@@ -37,10 +40,22 @@ function harness({ marker = 1, state = null } = {}) {
             return records;
         },
         interactEntity: id => { interactions.push(id); return true; },
-        frameEntities: ids => { frames.push([...ids]); return true; }
+        frameEntities: ids => { frames.push([...ids]); return true; },
+        goToEntity: id => { frames.push([id]); return true; }
     } };
+    const spaceComponents = new Map();
+    const componentAPI = {
+        getComponentsWithRevision: target => ({ components: structuredClone(spaceComponents.get(target.id) || []), revision: 'initial' }),
+        applyComponentTransaction: async (target, operations, options) => {
+            assert.equal(options.isCurrent(), true); assert.equal(options.signal.aborted, false);
+            const records = spaceComponents.get(target.id) || [];
+            for (const op of operations) records.push({ id: op.id, type: op.type, properties: structuredClone(op.properties), enabled: true });
+            spaceComponents.set(target.id, records);
+            return { components: records };
+        }
+    };
     const modules = new Map([
-        ['core.spaces', spaces], ['core.ui', ui],
+        ['core.spaces', spaces], ['core.ui', ui], ['core.components', { api: componentAPI }],
         ['core.users', { api: { getCurrentUser: () => ({ publicKey: 'owner-key' }) } }],
         ['core.entities', { api: { get: id => entities.get(id) } }],
         ['core.storage', { api: { getUserSettings: async () => marker === null ? {} : { firstRunExperienceVersion: marker } } }]
@@ -52,7 +67,7 @@ function harness({ marker = 1, state = null } = {}) {
     const controller = new AbortController();
     const wm = { windows: new Set(), registerKind: () => () => {} };
     const experience = new FirstRunExperience(grid, wm, { signal: controller.signal });
-    return { grid, experience, modules, stored, entities, created, placements, switches, interactions, frames, layers, controller, wm,
+    return { grid, experience, modules, stored, entities, created, placements, switches, interactions, frames, layers, controller, wm, spaceComponents,
         active: () => activeLayer, setActive: id => { activeLayer = id; } };
 }
 
@@ -141,7 +156,6 @@ test('starter world restores as ordinary validated components with resolvable ac
     const records = createStarterWorldRecords('fixture', { homeLayerId: 7, owner: 'owner' });
     assert.deepEqual(JSON.parse(JSON.stringify(records)), records);
     assert.equal(new Set(records.map(record => record.data.id)).size, records.length);
-    assert.equal(STARTER_STATIONS.length, 5);
     const registry = new ComponentRegistry();
     for (const create of [createTriggerComponentDefinition, createWorldUIComponentDefinition,
         createTransformAnimatorComponentDefinition, createPortalSpawnComponentDefinition, createTextSignComponentDefinition]) registry.register(create());
@@ -291,7 +305,7 @@ test('canceled switch recovery does not replace a newer independent navigation',
     assert.equal(h.placements.length, 0);
 });
 
-test('successful Enter reveals the spatial button and frames it with the sculpture; Try keeps the hub available', async () => {
+test('successful Enter frames the spatial workspace; Try focuses the real sculpture without hiding the hub', async () => {
     const h = harness(); let minimizes = 0;
     const win = { kind: 'getting-started', minimized: false, minimize() { this.minimized = true; minimizes++; } };
     h.wm.windows.add(win);
@@ -299,7 +313,7 @@ test('successful Enter reveals the spatial button and frames it with the sculptu
     assert.equal(minimizes, 1);
     const seed = h.stored.get(FIRST_RUN_STATE_KEY).seed;
     assert.deepEqual(h.frames.at(-1), [
-        `${seed}-Sculpture`, `${seed}-Lift / lower sculpture`, `${seed}-Control panel backing`
+        `${seed}-Playground guide`, `${seed}-Spatial browser`
     ]);
     win.minimized = false;
     await h.experience.trySculpture();
@@ -325,4 +339,170 @@ test('Layer access opens the actual Space Map Access surface without changing pe
     assert.equal(map.show({ tab: 'access', layerId: 2 }), win);
     assert.deepEqual(root.dataset, { tab: 'access', accessLayer: '2' });
     assert.equal(activated, 1); assert.equal(renders, 1);
+});
+
+
+test('the spatial browser and guide persist as ordinary owned windows with only public starter params', () => {
+    const records = createStarterWorldRecords('panels', { owner: 'owner-key' });
+    const windows = records.filter(record => record.type === 'core:window');
+    assert.equal(windows.length, 2);
+    const browser = windows.find(record => record.data.kind === 'core.browser:browser');
+    assert.deepEqual(browser.data.params, { url: STARTER_BROWSER_URL });
+    assert.equal(new URL(browser.data.params.url).protocol, 'https:');
+    assert.equal(browser.data.owner, 'owner-key');
+    assert.equal(browser.data.private, false, 'only the fixed public homepage is authored; tab state stays owner-local');
+    assert.equal(windows.find(record => record.data.kind === STARTER_GUIDE_KIND).data.owner, 'owner-key');
+});
+
+test('an explicit new layout preserves the prior playground, its edits and original home', async () => {
+    const h = harness({ state: { layerId: 2, layerIdentity: { owner: 'owner-key', created: 2000 },
+        homeLayerId: 0, seed: 'old', contentInstalled: true, contentVersion: 1 } });
+    h.entities.set('old-Sculpture', { data: { name: 'My edited artwork' } });
+    await h.experience.visitStarter();
+    assert.equal(h.placements.length, 0, 'revisiting old content never upgrades it');
+    const first = h.experience.createUpdatedStarter();
+    const second = h.experience.createUpdatedStarter();
+    await Promise.all([first, second]);
+    assert.equal(h.created.length, 1);
+    assert.equal(h.entities.get('old-Sculpture').data.name, 'My edited artwork');
+    assert.equal(h.layers.find(layer => layer.id === 2).name, 'My project');
+    assert.equal(h.experience._state().homeLayerId, 0);
+    assert.equal(h.experience._state().contentVersion, STARTER_WORLD_VERSION);
+    await h.experience.createUpdatedStarter();
+    assert.equal(h.created.length, 1, 'updated content is not recreated');
+});
+
+test('station focus follows edited objects but never recreates a deleted panel or targets a different layer', async () => {
+    const h = harness();
+    await h.experience.visitStarter();
+    const seed = h.experience._state().seed;
+    assert.equal(h.experience.focusStation('browser'), true);
+    assert.deepEqual(h.frames.at(-1), [`${seed}-Spatial browser`]);
+    h.entities.delete(`${seed}-Spatial browser`);
+    assert.throws(() => h.experience.focusStation('browser'), /removed/);
+    await h.experience.visitStarter();
+    assert.equal(h.placements.length, 1);
+    h.setActive(0);
+    assert.throws(() => h.experience.focusStation('shapes'), /Return to your playground/);
+    await h.experience.visitStation('shapes');
+    assert.equal(h.active(), 3);
+    h.experience.destroy();
+    assert.throws(() => h.experience.focusStation('shapes'), /closed or reloaded/);
+});
+
+test('a refused placement remains retryable rather than being marked installed', async () => {
+    const h = harness();
+    const place = h.modules.get('core.ui').api.spawnEntityGraphFromData;
+    h.modules.get('core.ui').api.spawnEntityGraphFromData = async () => null;
+    await assert.rejects(h.experience.visitStarter(), /could not be placed/);
+    assert.equal(h.experience._state().contentInstalled, false);
+    h.modules.get('core.ui').api.spawnEntityGraphFromData = place;
+    await h.experience.visitStarter();
+    assert.equal(h.created.length, 1);
+    assert.equal(h.experience._state().contentInstalled, true);
+});
+
+test('the placed guide only binds its owned anchor and disposes both managed kinds on teardown', async () => {
+    const h = harness();
+    await h.experience.visitStarter();
+    const kinds = new Map(), disposed = new Set();
+    h.wm.registerKind = (kind, builder) => { kinds.set(kind, builder); return () => disposed.add(kind); };
+    h.experience._options = options => options;
+    h.experience.init();
+    const build = kinds.get(STARTER_GUIDE_KIND);
+    const id = `${h.experience._state().seed}-Playground guide`;
+    assert.equal(build({}, { entity: { id, data: { owner: 'foreign' } } }), null);
+    assert.equal(build({}, { entity: { id: 'arbitrary', data: { owner: 'owner-key' } } }), null);
+    assert.deepEqual(build({}, { entity: { id, data: { owner: 'owner-key' } } }), { guide: true, anchorId: id });
+    h.experience.destroy();
+    assert.deepEqual([...disposed], ['getting-started', STARTER_GUIDE_KIND]);
+});
+
+
+test('new playgrounds install validated floor, spawn and fall recovery through a guarded component transaction', async () => {
+    const h = harness();
+    await h.experience.visitStarter();
+    const registry = new ComponentRegistry();
+    for (const create of [createSpaceGridComponentDefinition, createSpaceUsersComponentDefinition, createSpaceSpawnPointComponentDefinition]) registry.register(create());
+    for (const operation of createStarterSpaceOperations('check')) {
+        const component = registry.create(operation.type, operation.properties, { targetKind: 'space', id: operation.id });
+        assert.deepEqual(registry.prepare(component, 'space').errors, []);
+    }
+    const components = h.spaceComponents.get('3');
+    assert.equal(components.find(c => c.type === 'space-users').properties.fallResetEnabled, true);
+    assert.equal(components.find(c => c.type === 'space-users').properties.enforceMode, 'none');
+    const floor = components.find(c => c.type === 'space-grid').properties;
+    const spawn = components.find(c => c.type === 'space-spawn-point').properties;
+    assert.ok(Math.abs(spawn.x) < floor.size / 2 && Math.abs(spawn.z) < floor.size / 2);
+    components.find(c => c.type === 'space-users').properties.fallResetDistance = 50;
+    await h.experience.visitStarter();
+    assert.equal(h.spaceComponents.get('3').length, 3);
+    assert.equal(h.spaceComponents.get('3').find(c => c.type === 'space-users').properties.fallResetDistance, 50);
+});
+
+test('the authored recovery policy returns a falling walker to the safe playground spawn', () => {
+    const operations = createStarterSpaceOperations('fall');
+    const component = operations.find(c => c.type === 'space-users');
+    const spawn = operations.find(c => c.type === 'space-spawn-point');
+    const camera = new THREE.PerspectiveCamera(); camera.position.set(40, -13, 40);
+    const scene = { camera, walkGrounded: false, walkVerticalVelocity: -12,
+        api: { getWalkMode: () => true, getViewMode: () => 'spatial',
+            getPlayerPose: () => ({ position: camera.position }),
+            resetMovement: () => { scene.walkVerticalVelocity = 0; } } };
+    const grid = { modules: { get: id => id === 'core.scene' ? scene : id === 'core.spaces'
+        ? { api: { getActiveLayer: () => 3, getSpaceComponents: () => [spawn] } } : null } };
+    const runtime = new SpaceUsersComponentRuntime({ grid, target: { kind: 'space', id: '3' }, getComponent: () => component });
+    runtime.start(); runtime.updateFrame();
+    assert.deepEqual(camera.position.toArray(), [spawn.properties.x, spawn.properties.y, spawn.properties.z]);
+    assert.equal(scene.walkVerticalVelocity, 0);
+    runtime.destroy();
+});
+
+test('component-install cancellation cannot place content after navigation or replacement', async () => {
+    const h = harness(); let finish;
+    h.modules.get('core.components').api.applyComponentTransaction = async (_target, _operations, options) => {
+        await new Promise(resolve => { finish = resolve; });
+        assert.equal(options.isCurrent(), false);
+        throw new Error('cancelled');
+    };
+    const pending = h.experience.visitStarter();
+    while (!finish) await Promise.resolve();
+    h.setActive(0); finish();
+    await assert.rejects(pending, /cancelled/);
+    assert.equal(h.placements.length, 0);
+    assert.equal(h.experience._state().contentInstalled, false);
+});
+
+test('new-room arrival fits the panels at eye level and increases distance for narrow viewports', () => {
+    const wide = starterArrivalPose({ fov: 75, aspect: 1.6 });
+    const narrow = starterArrivalPose({ fov: 75, aspect: 0.7 });
+    assert.equal(wide.position.y, wide.target.y);
+    assert.ok(wide.position.z < 7, 'desktop arrival keeps the panels within reach');
+    assert.ok(narrow.position.z > wide.position.z);
+    assert.ok(wide.position.z > wide.target.z);
+});
+
+
+test('Return to playground uses its current saved spawn and keeps immersive framing ownership', async () => {
+    const h = harness(); await h.experience.visitStarter();
+    const calls = [];
+    h.modules.get('core.spaces').api.getSpaceComponents = () => [{ id: 'edited-spawn', type: 'space-spawn-point' }];
+    h.modules.get('core.components').api.invokeComponentAction = (...args) => { calls.push(args); return true; };
+    const scene = { camera: new THREE.PerspectiveCamera(), renderer: { xr: { isPresenting: false } } };
+    h.modules.set('core.scene', scene);
+    await h.experience.enterStarter();
+    assert.deepEqual(calls, [['edited-spawn', 'go-to-spawn']]);
+    scene.renderer.xr.isPresenting = true;
+    await h.experience.enterStarter();
+    assert.equal(calls.length, 1, 'the guide cannot move an immersive camera');
+    assert.throws(() => h.experience.focusStation('browser'), /normal perspective/);
+});
+
+test('browser focus uses Go To for a live CSS3D anchor with a hidden placeholder', async () => {
+    const h = harness(); await h.experience.visitStarter();
+    const id = `${h.experience._state().seed}-Spatial browser`;
+    h.entities.get(id).mesh = { visible: false };
+    h.modules.get('core.ui').api.frameEntities = () => assert.fail('CSS3D windows hide their placeholder');
+    h.experience.focusStation('browser');
+    assert.deepEqual(h.frames.at(-1), [id]);
 });
