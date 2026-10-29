@@ -7,12 +7,19 @@ function layerId(value) {
     return Number.isInteger(value) && value >= 0 && value <= 1000000 ? value : null;
 }
 
+function layerIdentity(info) {
+    return info && typeof info.owner === 'string' && info.owner.length > 0 && info.owner.length <= 256
+        && Number.isSafeInteger(info.created) && info.created >= 0
+        ? { owner: info.owner, created: info.created } : null;
+}
+
 export function normalizeFirstRunState(raw) {
     const value = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
     return {
         opened: value.opened === true,
         skipped: value.skipped === true,
         layerId: layerId(value.layerId),
+        layerIdentity: layerIdentity(value.layerIdentity),
         homeLayerId: layerId(value.homeLayerId) ?? 0,
         seed: typeof value.seed === 'string' && /^[a-zA-Z0-9-]{1,80}$/.test(value.seed) ? value.seed : null,
         contentInstalled: value.contentInstalled === true,
@@ -102,6 +109,14 @@ export class FirstRunExperience {
         return this.visitPromise;
     }
 
+    _matchesLayer(spaces, state, owner) {
+        const info = spaces.getLayerInfo?.(state.layerId)
+            || spaces.listLayers?.().find(layer => layer.id === state.layerId);
+        const identity = layerIdentity(info);
+        return !!identity && !!state.layerIdentity && identity.owner === owner
+            && identity.owner === state.layerIdentity.owner && identity.created === state.layerIdentity.created;
+    }
+
     async _visitStarter(signal) {
         const assertOperation = () => {
             this._assertLive();
@@ -114,12 +129,12 @@ export class FirstRunExperience {
             throw new Error('Spaces and world editing must be enabled to open the playground');
         }
         let state = this._state();
-        const layers = spaces.listLayers?.() || [];
         const owner = this._module('core.users')?.api?.getCurrentUser?.()?.publicKey;
         if (!owner) throw new Error('Open a profile before creating a playground');
-        if (state.layerId !== null && !layers.some(item => item.id === state.layerId)) {
-            // A deleted layer stays deleted; a deliberate revisit can create a new one.
-            state = this._save({ layerId: null, seed: null, contentInstalled: false });
+        if (state.layerId !== null && !this._matchesLayer(spaces, state, owner)) {
+            // Numeric slots are reused after deletion. Never switch to or seed
+            // a new user project that happens to occupy the old slot.
+            state = this._save({ layerId: null, layerIdentity: null, seed: null, contentInstalled: false });
         }
         if (state.layerId === null) {
             const context = spaces.getContext?.();
@@ -127,14 +142,40 @@ export class FirstRunExperience {
             const created = await spaces.createLayer({ name: STARTER_WORLD_NAME });
             assertOperation();
             if (layerId(created) === null) throw new Error('The playground layer could not be created');
-            state = this._save({ layerId: created, homeLayerId, seed: crypto.randomUUID(), contentInstalled: false });
+            const identity = layerIdentity(spaces.getLayerInfo?.(created)
+                || spaces.listLayers?.().find(layer => layer.id === created));
+            if (!identity || identity.owner !== owner) throw new Error('The playground identity could not be verified');
+            state = this._save({ layerId: created, layerIdentity: identity, homeLayerId,
+                seed: crypto.randomUUID(), contentInstalled: false });
         }
         assertOperation();
+        const previousContext = spaces.getContext?.();
+        const previousLayer = spaces.getActiveLayer?.();
+        const previousIdentity = layerIdentity(spaces.getLayerInfo?.(previousLayer));
         await spaces.switchLayer(state.layerId);
+        if (signal.aborted && this._live()
+            && this._module('core.spaces')?.api === spaces
+            && spaces.getActiveLayer?.() === state.layerId
+            && this._matchesLayer(spaces, state, owner)) {
+            // Switching has an awaited deactivation boundary. Skip can arrive
+            // there; restore only while our target is still the current view.
+            const currentOwner = this._module('core.users')?.api?.getCurrentUser?.()?.publicKey;
+            if (currentOwner === owner && previousLayer !== state.layerId) {
+                if (previousContext?.type === 'personal' && previousIdentity
+                    && this._matchesLayer(spaces, { layerId: previousLayer, layerIdentity: previousIdentity }, owner)) {
+                    await spaces.returnHome?.(previousLayer);
+                } else if (previousContext?.type === 'plaza') {
+                    await spaces.returnToPlaza?.();
+                } else if (previousContext?.type === 'visiting' && previousContext.owner) {
+                    await spaces.enterUserLayer?.(previousContext.owner, previousContext.targetLayer ?? 0);
+                }
+            }
+        }
         const isCurrent = () => this._live() && !signal.aborted
             && this._module('core.spaces')?.api === spaces
             && spaces.getContext?.()?.type === 'personal'
             && spaces.getActiveLayer?.() === state.layerId
+            && this._matchesLayer(spaces, state, owner)
             && this._module('core.users')?.api?.getCurrentUser?.()?.publicKey === owner;
         if (!isCurrent()) throw new Error('The active layer changed while opening the playground');
         if (!state.contentInstalled) {
@@ -150,12 +191,33 @@ export class FirstRunExperience {
             }
             if (!isCurrent()) throw new Error('The active layer changed while building the playground');
             this._save({ contentInstalled: true, contentVersion: STARTER_WORLD_VERSION, skipped: false });
-            this._module('core.ui')?.api?.frameEntities?.([
-                `${state.seed}-Sculpture`
-            ]);
+            this._frameStarter(state);
         }
         for (const root of this.roots) this._refresh(root);
         return state.layerId;
+    }
+
+    _frameStarter(state) {
+        // Framing is a convenience. XR, Flatland, cinematic control, or user
+        // edits may make it unavailable after the content already committed.
+        const entities = this._module('core.entities')?.api;
+        const ids = ['Sculpture', 'Lift / lower sculpture', 'Control panel backing']
+            .map(name => `${state.seed}-${name}`).filter(id => entities?.get?.(id));
+        if (!ids.length) return false;
+        try { return this._module('core.ui')?.api?.frameEntities?.(ids) ?? false; }
+        catch { return false; }
+    }
+
+    async enterStarter() {
+        const revision = this.operationRevision;
+        const id = await this.visitStarter();
+        this._assertLive();
+        if (revision !== this.operationRevision) throw new Error('Opening the playground was cancelled');
+        this._frameStarter(this._state());
+        for (const win of [...(this.windowManager.windows || [])]) {
+            if (win.kind === FIRST_RUN_WINDOW_KIND && !win.entityId && !win.minimized) win.minimize?.();
+        }
+        return id;
     }
 
     async trySculpture() {
@@ -188,6 +250,8 @@ export class FirstRunExperience {
         if (action === 'avatar') return ui?.api?.openCyberdeck?.('avatar');
         if (action === 'emotes') return ui?.api?.openAvatarEmotes?.();
         if (action === 'modules') return ui?.api?.openCyberdeck?.('modules');
+        if (action === 'access') return ui?.spaceMap?.show?.({ tab: 'access',
+            layerId: this._module('core.spaces')?.api?.getActiveLayer?.() });
         if (action === 'friends') return ui?.friendsWindow?.show?.();
         if (action === 'tour') return ui?.api?.openTutorial?.();
         if (action === 'drawing') return ui?.api?.openPointerTools?.();
@@ -219,7 +283,7 @@ export class FirstRunExperience {
             };
             parent.appendChild(el); return el;
         };
-        const enter = button('Enter playground', () => this.visitStarter());
+        const enter = button('Enter playground', () => this.enterStarter());
         button('Try the sculpture', () => this.trySculpture());
         const tools = document.createElement('div'); tools.style.cssText = 'display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:12px';
         const card = (heading, text, actions) => {
@@ -232,7 +296,7 @@ export class FirstRunExperience {
         };
         card('Explore & create', 'W A S D moves. Right-drag looks around. Select a shape and drag it, or right-click to create.', [['Objects', 'objects'], ['Draw', 'drawing'], ['Space Map', 'map']]);
         card('Your avatar', 'Choose an avatar or try an emote. VRM import and expression controls are in your Cyberdeck.', [['Avatar', 'avatar'], ['Emotes', 'emotes']]);
-        card('Build together', 'Friends has Invite and Join actions for reachable peers. Share a layer, arrange objects, and try the sculpture together.', [['Friends', 'friends'], ['Network', 'network']]);
+        card('Build together', 'New playgrounds start Private. For the active layer, choose Friends visibility or grant Viewer in Space Map → Access before inviting. Viewer can interact; grant Editor to arrange objects together.', [['Layer access', 'access'], ['Friends', 'friends'], ['Network', 'network']]);
         card('Go further', 'Bring files into your space, place useful windows, and add modules. The visual tour explains the controls.', [['Modules', 'modules'], ['Visual tour', 'tour']]);
         const footer = document.createElement('div'); footer.style.cssText = 'display:flex;gap:8px;flex-wrap:wrap';
         button('Return home', () => this.returnHome(), footer);

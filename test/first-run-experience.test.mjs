@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import * as THREE from 'three';
+import { SpaceMap } from '../src/modules/core/ui/SpaceMap.js';
 import { ComponentRuntimeManager } from '../src/modules/core/components/ComponentRuntimeManager.js';
 import { FirstRunExperience, FIRST_RUN_STATE_KEY, normalizeFirstRunState } from '../src/modules/core/ui/FirstRunExperience.js';
 import { createStarterWorldRecords, STARTER_STATIONS } from '../src/modules/core/ui/StarterWorld.js';
@@ -14,14 +15,17 @@ import { createTextSignComponentDefinition } from '../src/modules/core/component
 
 function harness({ marker = 1, state = null } = {}) {
     const stored = new Map(state ? [[FIRST_RUN_STATE_KEY, structuredClone(state)]] : []);
-    const created = [], placements = [], switches = [], interactions = [];
+    const created = [], placements = [], switches = [], interactions = [], frames = [];
     const entities = new Map([['existing-home-object', { id: 'existing-home-object', data: { name: 'My work' } }]]);
-    const layers = [{ id: 0, name: 'Home' }, { id: 2, name: 'My project' }];
+    const layers = [{ id: 0, name: 'Home', owner: 'owner-key', created: 1000 },
+        { id: 2, name: 'My project', owner: 'owner-key', created: 2000 }];
     let activeLayer = 2;
     const spaces = { api: {
         listLayers: () => structuredClone(layers), getActiveLayer: () => activeLayer,
+        getLayerInfo: id => structuredClone(layers.find(layer => layer.id === id)),
         getContext: () => ({ type: 'personal' }),
-        createLayer: async options => { const id = 3 + created.length; layers.push({ id, ...options }); created.push(id); return id; },
+        createLayer: async options => { let id = 3; while (layers.some(layer => layer.id === id)) id++;
+            layers.push({ id, owner: 'owner-key', created: 10000 + id, ...options }); created.push(id); return id; },
         switchLayer: async id => { activeLayer = id; switches.push(id); return true; },
         returnHome: async id => { activeLayer = id; switches.push(id); return true; }
     } };
@@ -33,7 +37,7 @@ function harness({ marker = 1, state = null } = {}) {
             return records;
         },
         interactEntity: id => { interactions.push(id); return true; },
-        frameEntities: () => true
+        frameEntities: ids => { frames.push([...ids]); return true; }
     } };
     const modules = new Map([
         ['core.spaces', spaces], ['core.ui', ui],
@@ -48,7 +52,7 @@ function harness({ marker = 1, state = null } = {}) {
     const controller = new AbortController();
     const wm = { windows: new Set(), registerKind: () => () => {} };
     const experience = new FirstRunExperience(grid, wm, { signal: controller.signal });
-    return { grid, experience, modules, stored, entities, created, placements, switches, interactions, layers, controller, wm,
+    return { grid, experience, modules, stored, entities, created, placements, switches, interactions, frames, layers, controller, wm,
         active: () => activeLayer, setActive: id => { activeLayer = id; } };
 }
 
@@ -98,7 +102,7 @@ test('simultaneous launch actions share one placement and the real interaction i
 });
 
 test('interrupted state reuses its committed content and never resets user changes', async () => {
-    const h = harness({ state: { layerId: 2, seed: 'recovered', contentInstalled: false } });
+    const h = harness({ state: { layerId: 2, layerIdentity: { owner: 'owner-key', created: 2000 }, seed: 'recovered', contentInstalled: false } });
     h.entities.set('recovered-Sculpture', { data: { name: 'Edited sculpture' } });
     await h.experience.visitStarter();
     assert.equal(h.created.length, 0); assert.equal(h.placements.length, 0);
@@ -224,4 +228,101 @@ test('the starter World UI emission runs its real Trigger and Transform Animator
     assert.ok(objects.get('runtime-Sculpture').position.y > 1.35, 'the authored sculpture actually moves');
     assert.equal(objects.get('runtime-Sculpture').data.position.y, 1.35, 'runtime motion does not bake into authored data');
     worldUI.destroy(); runtime.destroy();
+});
+
+
+for (const contentInstalled of [true, false]) {
+    test(`a reused numeric layer slot cannot adopt or seed an unrelated project (installed=${contentInstalled})`, async () => {
+        const h = harness({ state: { layerId: 3, layerIdentity: { owner: 'owner-key', created: 3000 },
+            seed: 'deleted-starter', contentInstalled } });
+        h.layers.push({ id: 3, owner: 'owner-key', created: 9000, name: 'Unrelated project' });
+        h.entities.set('unrelated-project-content', { data: { name: 'Keep this work' } });
+        const before = structuredClone(h.entities.get('unrelated-project-content'));
+        const id = await h.experience.visitStarter();
+        assert.equal(id, 4); assert.deepEqual(h.switches, [4]);
+        assert.equal(h.placements.length, 1);
+        assert.deepEqual(h.entities.get('unrelated-project-content'), before);
+        assert.equal(h.layers.find(layer => layer.id === 3).name, 'Unrelated project');
+        assert.notEqual(h.stored.get(FIRST_RUN_STATE_KEY).seed, 'deleted-starter');
+        assert.deepEqual(h.stored.get(FIRST_RUN_STATE_KEY).layerIdentity, { owner: 'owner-key', created: 10004 });
+    });
+}
+
+test('unbound old pointers are treated as stale rather than guessing from a layer number', async () => {
+    const h = harness({ state: { layerId: 2, seed: 'old', contentInstalled: false } });
+    assert.equal(await h.experience.visitStarter(), 3);
+    assert.deepEqual(h.switches, [3]);
+    assert.equal(h.layers.find(layer => layer.id === 2).name, 'My project');
+});
+
+test('the layer identity is rechecked after an awaited switch before any placement', async () => {
+    const h = harness();
+    h.modules.get('core.spaces').api.switchLayer = async id => {
+        h.setActive(id);
+        h.layers.find(layer => layer.id === id).created++;
+        return true;
+    };
+    await assert.rejects(h.experience.visitStarter(), /active layer changed/);
+    assert.equal(h.placements.length, 0);
+});
+
+test('Skip during an awaited switch returns to the original personal layer without placing content', async () => {
+    const h = harness(); let finish;
+    h.modules.get('core.spaces').api.switchLayer = id => new Promise(resolve => {
+        finish = () => { h.setActive(id); resolve(true); };
+    });
+    const pending = h.experience.visitStarter();
+    while (!finish) await Promise.resolve();
+    h.experience.skip(); finish();
+    await assert.rejects(pending, /active layer changed/);
+    assert.equal(h.active(), 2);
+    assert.equal(h.placements.length, 0);
+    assert.equal(h.stored.get(FIRST_RUN_STATE_KEY).skipped, true);
+});
+
+test('canceled switch recovery does not replace a newer independent navigation', async () => {
+    const h = harness(); let finish;
+    h.modules.get('core.spaces').api.switchLayer = () => new Promise(resolve => { finish = resolve; });
+    const pending = h.experience.visitStarter();
+    while (!finish) await Promise.resolve();
+    h.experience.skip(); h.setActive(0); finish(true);
+    await assert.rejects(pending, /active layer changed/);
+    assert.equal(h.active(), 0);
+    assert.equal(h.placements.length, 0);
+});
+
+test('successful Enter reveals the spatial button and frames it with the sculpture; Try keeps the hub available', async () => {
+    const h = harness(); let minimizes = 0;
+    const win = { kind: 'getting-started', minimized: false, minimize() { this.minimized = true; minimizes++; } };
+    h.wm.windows.add(win);
+    await h.experience.enterStarter();
+    assert.equal(minimizes, 1);
+    const seed = h.stored.get(FIRST_RUN_STATE_KEY).seed;
+    assert.deepEqual(h.frames.at(-1), [
+        `${seed}-Sculpture`, `${seed}-Lift / lower sculpture`, `${seed}-Control panel backing`
+    ]);
+    win.minimized = false;
+    await h.experience.trySculpture();
+    assert.equal(minimizes, 1, 'Try does not hide the hub');
+});
+
+test('optional framing refusal cannot report a failed placement after the playground is saved', async () => {
+    const h = harness();
+    h.modules.get('core.ui').api.frameEntities = () => { throw new Error('Framing requires normal perspective navigation'); };
+    assert.equal(await h.experience.enterStarter(), 3);
+    assert.equal(h.stored.get(FIRST_RUN_STATE_KEY).contentInstalled, true);
+});
+
+test('Layer access opens the actual Space Map Access surface without changing permissions', () => {
+    const h = harness(); let opened;
+    h.modules.get('core.ui').spaceMap = { show: options => { opened = options; } };
+    h.experience._tool('access');
+    assert.deepEqual(opened, { tab: 'access', layerId: 2 });
+    const root = { dataset: {} }; let activated = 0, renders = 0;
+    const win = { kind: 'space-map', body: { querySelector: () => root }, activate: () => activated++ };
+    const map = new SpaceMap({}, { windows: new Set([win]) });
+    map._renderBody = actual => { assert.equal(actual, root); renders++; };
+    assert.equal(map.show({ tab: 'access', layerId: 2 }), win);
+    assert.deepEqual(root.dataset, { tab: 'access', accessLayer: '2' });
+    assert.equal(activated, 1); assert.equal(renders, 1);
 });
