@@ -98,13 +98,18 @@ test('receiver binds only loopback, batches frames, honors Blend/Apply, expires 
     await receiver.start(39539); assert.deepEqual(bindArgs, [39539, '127.0.0.1']);
     const send = (packet, address = '127.0.0.1') => socket.emit('message', packet, { address });
     send(bone(), '192.168.1.12'); receiver.flush(); assert.equal(frames.length, 0);
+    assert.equal(receiver.getStatus().framesDelivered, 0, 'an open socket alone is not tracking evidence');
     send(bundle(bone(), message('/VMC/Ext/Blend/Val', 'sf', ['Joy', 0.7]))); receiver.flush();
     assert.equal(frames.length, 1); assert.equal(frames[0].bones.length, 1); assert.equal(frames[0].expressions.length, 0);
     send(message('/VMC/Ext/Blend/Apply')); receiver.flush(); assert.equal(frames[1].expressions[0][0], 'happy');
+    assert.deepEqual(receiver.getStatus(), {
+        supported: true, running: true, port: 39539, boneCount: 1, expressionCount: 1, framesDelivered: 2
+    });
     const packet = bone();
     for (let i = 0; i < VMC_PACKET_RATE + 10; i++) send(packet);
     assert.ok(receiver.tokens < 1 && receiver.tokens >= 0);
     now = 501; receiver.flush(); assert.deepEqual(frames.at(-1), { bones: [], expressions: [] });
+    assert.equal(receiver.getStatus().boneCount, 0, 'stale joints are not reported as active tracking');
     receiver.stop(); receiver.stop(); assert.equal(closes, 1); assert.equal(receiver.timer, null);
     await receiver.start(39539); receiver.stop(); assert.equal(closes, 2);
 });

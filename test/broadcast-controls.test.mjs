@@ -158,6 +158,50 @@ test('rejected output settings leave the last accepted panel configuration intac
     panel.destroy();
 });
 
+test('changing the camera dropdown cuts to the new camera before its busy refresh', async t => {
+    const previousDocument = globalThis.document;
+    class Element {
+        constructor(tag) {
+            this.tagName = tag; this.children = []; this.style = {};
+            this.listeners = new Map(); this.attributes = new Map(); this.value = '';
+        }
+        append(...items) { this.children.push(...items); }
+        replaceChildren(...items) { this.children = items; }
+        setAttribute(name, value) { this.attributes.set(name, value); }
+        addEventListener(name, listener) { this.listeners.set(name, listener); }
+    }
+    globalThis.document = { createElement: tag => new Element(tag) };
+    t.after(() => { if (previousDocument === undefined) delete globalThis.document; else globalThis.document = previousDocument; });
+    class OpenOutput extends FakeOutput {
+        getState() { return { open: true }; }
+    }
+    const state = { running: true, cameraId: 'camera-a', cameraAvailable: true, width: 1280, height: 720, fps: 30 };
+    const selected = [];
+    const api = {
+        getBroadcastState: () => state,
+        listBroadcastCameras: () => [{ id: 'camera-a', label: 'Wide' }, { id: 'camera-b', label: 'Close up' }],
+        selectBroadcastCamera: id => { selected.push(id); state.cameraId = id; return true; }
+    };
+    const grid = { modules: { get: id => id === 'core.scene' ? { api } : null } };
+    const panel = new BroadcastPanel(grid, {}, { Output: OpenOutput });
+    t.after(() => panel.destroy());
+    const view = panel.build();
+    const all = node => [node, ...node.children.flatMap(all)];
+    const dropdown = all(view.content).find(node => node.attributes.get('aria-label') === 'Output camera');
+    assert.equal(dropdown.value, 'camera-a');
+    dropdown.value = 'camera-b';
+    dropdown.listeners.get('change')({ target: dropdown });
+    await settle();
+    assert.deepEqual(selected, ['camera-b']);
+    assert.equal(state.cameraId, 'camera-b');
+    assert.equal(dropdown.value, 'camera-b');
+    dropdown.value = '';
+    dropdown.listeners.get('change')({ target: dropdown });
+    await settle();
+    assert.deepEqual(selected, ['camera-b', null]);
+    assert.equal(dropdown.value, '', 'navigation fallback remains selectable through the same listener');
+});
+
 test('native output can be closed after rendering fails and panel disposal removes subscriptions', t => {
     const previousDocument = globalThis.document;
     class Element {
