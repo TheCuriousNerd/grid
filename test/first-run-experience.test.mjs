@@ -16,6 +16,11 @@ import { createWorldUIComponentDefinition, WorldUIComponentRuntime } from '../sr
 import { createTransformAnimatorComponentDefinition } from '../src/modules/core/components/builtins/TransformAnimatorComponent.js';
 import { createPortalSpawnComponentDefinition } from '../src/modules/core/components/builtins/PortalSpawnComponent.js';
 import { createTextSignComponentDefinition } from '../src/modules/core/components/builtins/TextSignComponent.js';
+import { createMaterialSurfaceComponentDefinition } from '../src/modules/core/components/builtins/MaterialSurfaceComponent.js';
+import { createLightComponentDefinition } from '../src/modules/core/components/builtins/LightComponent.js';
+import { createParticleEffectsComponentDefinition } from '../src/modules/core/components/builtins/ParticleEffectsComponent.js';
+import { createParentAttachmentComponentDefinition } from '../src/modules/core/components/builtins/ParentAttachmentComponent.js';
+import { createPhysicsColliderComponentDefinition, createRigidBodyComponentDefinition } from '../src/modules/core/physics/index.js';
 
 function harness({ marker = 1, state = null } = {}) {
     const stored = new Map(state ? [[FIRST_RUN_STATE_KEY, structuredClone(state)]] : []);
@@ -85,6 +90,51 @@ test('missing preferences never classify returning, imported, or legacy identiti
     assert.equal(await h.experience.start(), false);
     assert.equal(opens, 1);
     assert.equal(h.created.length, 0, 'showing onboarding cannot modify any world');
+});
+
+test('profile progress restores before guide registration when the renderer origin has changed', async () => {
+    const h = harness({ state: { opened: true } }), documents = new Map();
+    h.grid.storage.getDurable = async key => structuredClone(documents.get(key) ?? null);
+    h.grid.storage.setDurable = async (key, value) => { documents.set(key, structuredClone(value)); };
+    await h.experience.init();
+    await h.experience.visitStarter();
+    const saved = h.experience._state();
+    assert.equal(documents.get(FIRST_RUN_STATE_KEY).contentInstalled, true);
+    h.experience.destroy();
+    h.stored.clear(); // a different localhost port has no localStorage cache
+    const restored = new FirstRunExperience(h.grid, h.wm, { signal: h.controller.signal });
+    const kinds = new Map();
+    h.wm.registerKind = (kind, build) => { kinds.set(kind, build); return () => {}; };
+    restored._options = options => options;
+    await restored.init();
+    assert.deepEqual(restored._state(), saved);
+    assert.equal(await restored.start(), false, 'the saved profile is not enrolled again');
+    const guideId = `${saved.seed}-Playground guide`;
+    assert.deepEqual(kinds.get(STARTER_GUIDE_KIND)({}, { entity: { id: guideId, data: { owner: 'owner-key' } } }),
+        { guide: true, anchorId: guideId });
+    await restored.visitStarter();
+    assert.equal(h.created.length, 1);
+    assert.equal(h.placements.length, 1);
+    assert.equal(restored._state().homeLayerId, 2);
+});
+
+test('unavailable profile documents cannot create another playground, and failed pointer writes are retryable', async () => {
+    const h = harness();
+    let readFails = true, writeFails = true;
+    h.grid.storage.getDurable = async () => { if (readFails) throw new Error('offline'); return null; };
+    h.grid.storage.setDurable = async () => { if (writeFails) throw new Error('save failed'); };
+    await h.experience.init();
+    assert.equal(await h.experience.start(), false);
+    await assert.rejects(h.experience.visitStarter(), /offline/);
+    assert.equal(h.created.length, 0);
+    readFails = false;
+    await assert.rejects(h.experience.visitStarter(), /save failed/);
+    assert.equal(h.created.length, 1);
+    assert.equal(h.placements.length, 0, 'the layer pointer must be durable before world content is placed');
+    writeFails = false;
+    await h.experience.visitStarter();
+    assert.equal(h.created.length, 1, 'retry reuses the reserved layer');
+    assert.equal(h.placements.length, 1);
 });
 
 test('starter placement creates an independent layer and preserves the user home and authored edits', async () => {
@@ -159,7 +209,9 @@ test('starter world restores as ordinary validated components with resolvable ac
     assert.equal(new Set(records.map(record => record.data.id)).size, records.length);
     const registry = new ComponentRegistry();
     for (const create of [createTriggerComponentDefinition, createWorldUIComponentDefinition,
-        createTransformAnimatorComponentDefinition, createPortalSpawnComponentDefinition, createTextSignComponentDefinition]) registry.register(create());
+        createTransformAnimatorComponentDefinition, createPortalSpawnComponentDefinition, createTextSignComponentDefinition,
+        createMaterialSurfaceComponentDefinition, createLightComponentDefinition, createParticleEffectsComponentDefinition,
+        createParentAttachmentComponentDefinition, createPhysicsColliderComponentDefinition, createRigidBodyComponentDefinition]) registry.register(create());
     const targets = new Map(records.map(record => [record.data.id, record]));
     for (const record of records) for (const component of record.data.components || []) {
         const prepared = registry.prepare(component, 'object');
@@ -167,12 +219,57 @@ test('starter world restores as ordinary validated components with resolvable ac
         assert.deepEqual(prepared.errors, [], `${record.data.name}: ${JSON.stringify(prepared.errors)}`);
         if (component.type === 'world-ui') {
             const model = normalizeWorldUIDocument(component.properties.document);
-            assert.equal(model.root.children[1].events.activate, 'lift');
+            const event = model.root.children.find(child => child.type === 'button').events.activate;
+            assert.ok(record.data.components.some(c => c.type === 'trigger'
+                && c.properties.event === 'message' && c.properties.message === event));
         }
+        if (component.type === 'parent-attachment') assert.ok(targets.has(component.properties.parentObjectId));
         for (const action of component.properties.actions || []) {
             assert.ok(targets.get(action.target.objectId)?.data.components.some(c => c.id === action.target.componentId));
         }
     }
+});
+
+test('the portal animates its attached markers without baking motion into saved objects', async () => {
+    const sources = createStarterWorldRecords('portal').filter(record => record.data.name === 'Return home'
+        || record.data.name.startsWith('Home orbit marker'));
+    const objects = new Map(sources.map(source => {
+        const mesh = new THREE.Object3D();
+        mesh.position.copy(source.data.position);
+        if (source.data.scale) mesh.scale.copy(source.data.scale);
+        return [source.data.id, { id: source.data.id, data: structuredClone(source.data), mesh,
+            position: mesh.position, rotation: mesh.rotation, scale: mesh.scale }];
+    }));
+    const registry = new ComponentRegistry();
+    registry.register(createTransformAnimatorComponentDefinition());
+    registry.register(createParentAttachmentComponentDefinition());
+    const grid = { modules: { get: id => id === 'core.entities' ? { api: { get: key => objects.get(key) } } : null,
+        emit() {} } };
+    const runtime = new ComponentRuntimeManager(grid, registry, { get: () => null }, { api: {} });
+    for (const object of objects.values()) runtime.attachObject(object);
+    for (let i = 0; i < 8; i++) await new Promise(resolve => setImmediate(resolve));
+    const ring = objects.get('portal-Return home');
+    const marker = objects.get('portal-Home orbit marker 1');
+    const start = marker.position.clone();
+    for (let i = 0; i < 60; i++) runtime.update(1 / 60);
+    assert.ok(ring.rotation.z > 0.1, 'the portal is visibly rotating');
+    assert.ok(marker.position.distanceTo(start) > 0.1, 'attached asymmetric markers orbit with it');
+    assert.equal(ring.data.rotation.z, 0, 'animation never replaces the authored pose');
+    assert.deepEqual(marker.data.position, sources.find(record => record.data.id === marker.id).data.position);
+    runtime.destroy();
+    assert.equal(ring.rotation.z, 0, 'unload restores the authored ring pose');
+});
+
+test('the guide drops through the sphere interaction and preserves removed objects', async () => {
+    const h = harness();
+    await h.experience.tryGravity();
+    const seed = h.experience._state().seed;
+    assert.equal(h.interactions.at(-1), `${seed}-Try moving this sphere`);
+    assert.deepEqual(h.frames.at(-1), ['Try moving this sphere', 'Gravity landing pad'].map(name => `${seed}-${name}`));
+    h.modules.get('core.ui').api.interactEntity = id => h.entities.has(id);
+    h.entities.delete(`${seed}-Try moving this sphere`);
+    await assert.rejects(h.experience.tryGravity(), /edits have been kept/);
+    assert.equal(h.placements.length, 1);
 });
 
 test('a named message trigger excludes focus/blur, with blank preserving existing behavior', async () => {
@@ -355,9 +452,9 @@ test('the spatial browser and guide persist as ordinary owned windows with only 
     assert.equal(windows.find(record => record.data.kind === STARTER_GUIDE_KIND).data.owner, 'owner-key');
 });
 
-test('an explicit new layout preserves the prior playground, its edits and original home', async () => {
+for (const contentVersion of [1, 2]) test(`an explicit new layout preserves revision ${contentVersion}, its edits and original home`, async () => {
     const h = harness({ state: { layerId: 2, layerIdentity: { owner: 'owner-key', created: 2000 },
-        homeLayerId: 0, seed: 'old', contentInstalled: true, contentVersion: 1 } });
+        homeLayerId: 0, seed: 'old', contentInstalled: true, contentVersion } });
     h.entities.set('old-Sculpture', { data: { name: 'My edited artwork' } });
     await h.experience.visitStarter();
     assert.equal(h.placements.length, 0, 'revisiting old content never upgrades it');
@@ -409,7 +506,7 @@ test('the placed guide only binds its owned anchor and disposes both managed kin
     const kinds = new Map(), disposed = new Set();
     h.wm.registerKind = (kind, builder) => { kinds.set(kind, builder); return () => disposed.add(kind); };
     h.experience._options = options => options;
-    h.experience.init();
+    await h.experience.init();
     const build = kinds.get(STARTER_GUIDE_KIND);
     const id = `${h.experience._state().seed}-Playground guide`;
     assert.equal(build({}, { entity: { id, data: { owner: 'foreign' } } }), null);

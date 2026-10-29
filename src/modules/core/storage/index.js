@@ -166,6 +166,7 @@ export default {
         this.api.getUserSettings = this.api.getUserSettings.bind(this);
         this.api.readUserSettings = this.api.readUserSettings.bind(this);
         this.api.setUserSetting = this.api.setUserSetting.bind(this);
+        this.api.setModuleData = this.api.setModuleData.bind(this);
 
         // Initialize user settings file (creates with defaults if missing)
         await this.manager.getUserSettings();
@@ -412,6 +413,10 @@ export default {
 
         async setUserSetting(key, value) {
             return await this.manager.setUserSetting(key, value);
+        },
+
+        async setModuleData(moduleId, key, value) {
+            return await this.manager.setModuleData(moduleId, key, value);
         }
     }
 };

@@ -1,13 +1,13 @@
 // Reusable authored content: ordinary entities/components, no tutorial runtime.
 // Keep stations independent so another starter experience can select a subset.
 // Content revision only: existing authored playgrounds are never rewritten.
-export const STARTER_WORLD_VERSION = 2;
+export const STARTER_WORLD_VERSION = 3;
 export const STARTER_GUIDE_KIND = 'grid-playground-guide';
 export const STARTER_BROWSER_URL = 'https://start.duckduckgo.com/';
 export const STARTER_WORLD_NAME = 'Grid Playground';
 
-function component(id, type, properties) {
-    return { id, type, version: 1, enabled: true, properties };
+function component(id, type, properties, version = 1) {
+    return { id, type, version, enabled: true, properties };
 }
 
 export function createStarterWorldRecords(seed, { homeLayerId = 0, owner = '' } = {}) {
@@ -25,6 +25,35 @@ export function createStarterWorldRecords(seed, { homeLayerId = 0, owner = '' } 
         type: 'invoke-component-action', target: { kind: 'component', objectId: sculptureId, componentId: animatorId },
         actionName: 'toggle', args: {}
     };
+    const dropAction = {
+        type: 'invoke-component-action', target: {
+            kind: 'component', objectId: id('Try moving this sphere'), componentId: id('gravity-body')
+        }, actionName: 'reset', args: {}
+    };
+    const homeAction = {
+        type: 'invoke-component-action', target: {
+            kind: 'component', objectId: id('Return home'), componentId: id('home-portal')
+        }, actionName: 'activate', args: {}
+    };
+    const home = { x: 7.2, y: 2.05, z: -2.8 };
+    const controls = (name, position, title, label, message, targetAction, color) => entity(name, 'core:group', position, {
+        components: [
+            component(id(`${message}-panel`), 'world-ui', {
+                document: { version: 1, id: id(`${message}-document`), initialFocus: message, width: 390, height: 150, pixelsPerUnit: 150,
+                    root: { id: 'root', type: 'canvas', style: {
+                        display: 'flex', direction: 'column', padding: 18, gap: 12,
+                        radius: 14, background: '#14213df5', color: '#f8fafc'
+                    }, children: [
+                        { id: 'title', type: 'text', text: title, style: { fontSize: 22 } },
+                        { id: message, type: 'button', text: label, event: message,
+                            style: { padding: 14, radius: 8, background: color, color: '#ffffff' } }
+                    ] }
+                }, interactive: true, doubleSided: true
+            }),
+            component(id(`${message}-button`), 'trigger', { event: 'message', message, actions: [targetAction] }),
+            component(id(`${message}-interact`), 'trigger', { event: 'interact', prompt: label, actions: [targetAction] })
+        ]
+    });
     const records = [
         // These are ordinary saved windows. Browser tabs/cookies remain in the
         // browser's owner-local store; only this public starter URL is authored.
@@ -94,23 +123,91 @@ export function createStarterWorldRecords(seed, { homeLayerId = 0, owner = '' } 
                 color: '#91e8da', backgroundOpacity: 0, offsetY: 0, billboard: false
             })]
         }),
-        entity('Try moving this cube', 'core:cube', { x: -4.4, y: 0.65, z: 3.1 }, { color: '#f1ae5b' }),
-        entity('Try moving this sphere', 'core:sphere', { x: -3, y: 0.65, z: 3.5 }, { color: '#be96ff' }),
+        entity('Try moving this cube', 'core:cube', { x: -5, y: 0.65, z: 3.1 }, { color: '#f1ae5b' }),
+        entity('Gravity landing pad', 'core:cube', { x: -3, y: 0.12, z: 3.1 }, {
+            color: '#423460', scale: { x: 2.6, y: 0.24, z: 2.6 }, components: [
+                component(id('gravity-pad-collider'), 'physics-collider', { shape: 'box' }),
+                component(id('gravity-pad-body'), 'rigid-body', { bodyType: 'static', friction: 0.6, restitution: 0.7 })
+            ]
+        }),
+        entity('Try moving this sphere', 'core:sphere', { x: -3, y: 3.2, z: 3.1 }, {
+            color: '#c4a2ff', scale: { x: 0.8, y: 0.8, z: 0.8 }, components: [
+                component(id('gravity-collider'), 'physics-collider', { shape: 'sphere', radius: 0.5 }),
+                component(id('gravity-body'), 'rigid-body', {
+                    bodyType: 'dynamic', mass: 1, gravityScale: 1, restitution: 0.72,
+                    friction: 0.6, linearDamping: 0.04, angularDamping: 0.1, canSleep: true
+                }),
+                component(id('gravity-surface'), 'material-surface', {
+                    overrideRoughness: true, roughness: 0.25, overrideMetalness: true, metalness: 0.35
+                }, 3),
+                component(id('gravity-interact'), 'trigger', {
+                    event: 'interact', prompt: 'Try gravity', actions: [dropAction]
+                })
+            ]
+        }),
         entity('Together bench', 'core:cube', { x: 0, y: 0.4, z: -4.5 }, {
             color: '#317f98', scale: { x: 2.4, y: 0.8, z: 0.7 }
         }),
-        entity('Return home', 'core:torus', { x: 6.5, y: 1.2, z: -4 }, {
-            color: '#c4a2ff', scale: { x: 1.3, y: 1.3, z: 1.3 },
+        entity('Home landing', 'core:cylinder', { x: home.x, y: 0.11, z: home.z }, {
+            color: '#242c48', scale: { x: 3.6, y: 0.22, z: 3.6 }
+        }),
+        entity('Home outer frame', 'core:torus', { ...home, z: home.z - 0.06 }, {
+            color: '#665981', torusRadius: 1.55, torusTube: 0.045
+        }),
+        entity('Home veil', 'core:cylinder', { ...home, z: home.z - 0.05 }, {
+            color: '#4c3582', rotation: { x: Math.PI / 2, y: 0, z: 0 }, scale: { x: 2.5, y: 0.025, z: 2.5 },
+            components: [component(id('home-veil-surface'), 'material-surface', {
+                mode: 'surface-shader', shaderPreset: 'hologram', shaderIntensity: 0.7,
+                opacity: 0.48, transparencyMode: 'fade', doubleSided: true,
+                overrideEmissive: true, emissive: '#462879', emissiveIntensity: 0.55
+            }, 3)]
+        }),
+        entity('Return home', 'core:torus', { ...home }, {
+            color: '#c4a2ff', torusRadius: 1.35, torusTube: 0.075,
             components: [
                 component(id('home-portal'), 'portal-spawn', {
                     targetMode: 'layer', targetOwner: owner, targetLayer: homeLayerId,
                     x: 0, y: 2, z: 5, activateOnInteract: true, prompt: 'Return to your home layer'
                 }),
-                component(id('home-sign'), 'text-sign', {
-                    text: 'HOME', fontSize: 46,
-                    width: 1.5, height: 0.45, offsetY: 1.7, billboard: false
-                })
+                component(id('home-motion'), 'transform-animator', {
+                    transformMode: 'relative', rotationZ: 360, duration: 18, easing: 'linear',
+                    loop: true, autoplay: true, syncPlayback: true
+                }),
+                component(id('home-surface'), 'material-surface', {
+                    overrideEmissive: true, emissive: '#b196ff', emissiveIntensity: 1.1,
+                    mode: 'surface-shader', shaderPreset: 'pulse', shaderIntensity: 0.45
+                }, 3),
+                component(id('home-light'), 'light', {
+                    lightType: 'point', color: '#b5a0ff', intensity: 4, distance: 5, castShadow: false, offsetZ: 0.4
+                }),
+                component(id('home-particles'), 'particle-effects', {
+                    shape: 'circle', shapeRadius: 1.23, radiusThickness: 0,
+                    directionX: 0, directionY: 0, directionZ: 1, spread: 0,
+                    rate: 16, maxParticles: 48, speed: 0.12, speedVariance: 0.2, lifetime: 1.8,
+                    gravity: { x: 0, y: 0, z: 0 }, blending: 'additive',
+                    colorOverLife: [{ t: 0, color: '#d6c5ff' }, { t: 0.5, color: '#7bf5e4' }, { t: 1, color: '#7bf5e400' }],
+                    sizeOverLife: [{ t: 0, v: 0.045 }, { t: 1, v: 0.01 }]
+                }, 4)
             ]
+        }),
+        entity('Home title', 'core:group', { ...home, y: 4.05 }, {
+            components: [component(id('home-sign'), 'text-sign', {
+                text: 'HOME', fontSize: 256, width: 3, height: 0.8,
+                color: '#e0d4ff', backgroundOpacity: 0, offsetY: 0, billboard: false
+            })]
+        }),
+        controls('Home controls', { x: home.x, y: 0.85, z: home.z + 1.7 }, 'A way back to your space', 'Return home', 'home', homeAction, '#645095'),
+        // Asymmetric attached markers make the ring's rotation visible. They
+        // follow the authored parent through the normal Attachment component.
+        ...[0, 2.1, 4.2].map((angle, index) => {
+            const x = Math.sin(angle) * 1.35, y = Math.cos(angle) * 1.35;
+            return entity(`Home orbit marker ${index + 1}`, 'core:cube', { x: home.x + x, y: home.y + y, z: home.z + 0.1 }, {
+                color: index === 0 ? '#8cf4df' : '#e1d4ff', scale: { x: 0.14, y: 0.3, z: 0.14 },
+                components: [component(id(`home-attachment-${index}`), 'parent-attachment', {
+                    parentObjectId: id('Return home'), localX: x, localY: y, localZ: 0.1,
+                    localRotationZ: angle ? -angle * 180 / Math.PI : 0, localScaleX: 0.14, localScaleY: 0.3, localScaleZ: 0.14
+                })]
+            });
         })
     ];
     return records;

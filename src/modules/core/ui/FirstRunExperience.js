@@ -39,9 +39,16 @@ export class FirstRunExperience {
         this.visitPromise = null;
         this.visitController = null;
         this.operationRevision = 0;
+        this.progressLoaded = false;
+        this.progressQueue = Promise.resolve();
     }
 
-    init() {
+    async init() {
+        // Resolve profile documents before placed windows restore. Browser
+        // preferences alone are tied to an origin, including Electron's port.
+        try { await this._loadProgress(); }
+        catch (error) { this.progressLoadError = error; }
+        if (!this._live()) return;
         this.disposeKind = this.windowManager.registerKind(FIRST_RUN_WINDOW_KIND, () => this._options());
         this.disposeGuideKind = this.windowManager.registerKind(STARTER_GUIDE_KIND, (_params, context) => {
             // A saved/imported/foreign window is data, not permission to bind
@@ -57,10 +64,45 @@ export class FirstRunExperience {
     }
 
     _state() { return normalizeFirstRunState(this.grid.storage?.get(FIRST_RUN_STATE_KEY)); }
+    async _loadProgress() {
+        if (this.progressLoaded) return;
+        const storage = this.grid.storage;
+        if (storage?.getDurable) {
+            const saved = await storage.getDurable(FIRST_RUN_STATE_KEY);
+            this._assertLive();
+            if (saved !== null) storage.set(FIRST_RUN_STATE_KEY, normalizeFirstRunState(saved));
+            else {
+                const local = storage.get(FIRST_RUN_STATE_KEY);
+                if (local) await storage.setDurable(FIRST_RUN_STATE_KEY, normalizeFirstRunState(local));
+            }
+        }
+        this._assertLive();
+        this.progressLoaded = true;
+        this.progressLoadError = null;
+    }
+
     _save(patch) {
+        if (this.progressLoadError) throw new Error('Playground progress is unavailable. Try again when profile storage is connected.');
         const next = { ...this._state(), ...patch };
         if (!this.grid.storage?.set) throw new Error('Profile storage is unavailable');
         this.grid.storage.set(FIRST_RUN_STATE_KEY, next);
+        if (this.grid.storage.setDurable) {
+            const storage = this.grid.storage;
+            this.progressQueue = this.progressQueue.catch(() => {}).then(() => storage.setDurable(FIRST_RUN_STATE_KEY, next));
+            // Open/Skip are synchronous UI paths. Critical placement stages
+            // await this queue; other failures stay visible and retryable.
+            const write = this.progressQueue;
+            write.then(() => {
+                if (this.progressQueue === write) this.progressWriteError = null;
+            }, error => {
+                if (this.progressQueue === write) this.progressWriteError = error;
+                if (!this._live()) return;
+                for (const root of this.roots) {
+                    const status = root.querySelector?.('[role="status"]');
+                    if (status) status.textContent = error?.message || 'Progress could not be saved.';
+                }
+            });
+        }
         return next;
     }
     _live() { return !this.destroyed && !this.signal?.aborted; }
@@ -70,7 +112,7 @@ export class FirstRunExperience {
     async start() {
         // The profile gate sets this only for identities created after the
         // starter experience was introduced; imports and migrations omit it.
-        if (!this._live() || this.grid.profileManager?.session?.firstRunExperienceVersion !== 1
+        if (!this._live() || this.progressLoadError || this.grid.profileManager?.session?.firstRunExperienceVersion !== 1
             || this._state().opened) return false;
         return !!this.open();
     }
@@ -136,6 +178,9 @@ export class FirstRunExperience {
             if (signal.aborted) throw new Error('Opening the playground was cancelled');
         };
         assertOperation();
+        if (!this.progressLoaded && this.grid.storage?.getDurable) await this._loadProgress();
+        assertOperation();
+        if (this.progressWriteError) this._save({});
         const spaces = this._module('core.spaces')?.api;
         const ui = this._module('core.ui')?.api;
         if (!spaces?.createLayer || !spaces?.switchLayer || !ui?.spawnEntityGraphFromData) {
@@ -164,6 +209,7 @@ export class FirstRunExperience {
             state = this._save({ layerId: created, layerIdentity: identity, homeLayerId,
                 seed: crypto.randomUUID(), contentInstalled: false });
         }
+        await this.progressQueue;
         assertOperation();
         const previousContext = spaces.getContext?.();
         const previousLayer = spaces.getActiveLayer?.();
@@ -226,6 +272,8 @@ export class FirstRunExperience {
             this._save({ contentInstalled: true,
                 contentVersion: alreadyPresent && !entities?.get?.(`${state.seed}-Spatial browser`)
                     ? Math.max(1, state.contentVersion) : STARTER_WORLD_VERSION, skipped: false });
+            await this.progressQueue;
+            if (!isCurrent()) throw new Error('The active layer changed while saving the playground');
             const scene = this._module('core.scene');
             if (!alreadyPresent && scene?.camera?.isPerspectiveCamera && !scene.renderer?.xr?.isPresenting
                 && (scene.api?.getRenderCamera?.() || scene.camera) === scene.camera) {
@@ -284,6 +332,20 @@ export class FirstRunExperience {
         return result;
     }
 
+    async tryGravity() {
+        const revision = this.operationRevision;
+        await this.visitStarter();
+        this._assertLive();
+        if (revision !== this.operationRevision) throw new Error('Interaction was cancelled');
+        const result = await this._module('core.ui')?.api?.interactEntity?.(`${this._state().seed}-Try moving this sphere`);
+        if (!result) throw new Error('The sphere is unavailable. Your playground edits have been kept.');
+        this._assertLive();
+        if (revision !== this.operationRevision) throw new Error('Interaction was cancelled');
+        // Frame the reset ball at its drop height so its whole fall is visible.
+        this.focusStation('gravity');
+        return result;
+    }
+
     async returnHome() {
         this._assertLive();
         this.operationRevision++;
@@ -331,6 +393,8 @@ export class FirstRunExperience {
         const names = {
             browser: ['Spatial browser'],
             sculpture: ['Sculpture', 'Lift / lower sculpture', 'Control panel backing'],
+            gravity: ['Try moving this sphere', 'Gravity landing pad'],
+            portal: ['Return home', 'Home title', 'Home controls'],
             shapes: ['Try moving this cube', 'Try moving this sphere']
         }[station];
         const entities = this._module('core.entities')?.api;
@@ -375,6 +439,8 @@ export class FirstRunExperience {
             browser: () => guide ? this.focusStation('browser') : this.visitStation('browser'),
             shapes: () => guide ? this.focusStation('shapes') : this.visitStation('shapes'),
             sculpture: () => this.trySculpture(),
+            gravity: () => this.tryGravity(),
+            portal: () => guide ? this.focusStation('portal') : this.visitStation('portal'),
             newBrowser: () => {
                 this._requirePlayground();
                 const browser = this._module('core.browser')?.api;

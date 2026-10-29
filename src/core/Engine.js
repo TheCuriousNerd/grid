@@ -45,7 +45,7 @@ export class Engine {
         await this.modules.loadModule('core.scene', core('core.scene'));
         await this.modules.loadModule('core.audio', core('core.audio'));
         await this.modules.loadModule('core.assets', core('core.assets'));
-        await this.modules.loadModule('core.ui', core('core.ui'));
+        await this.modules.loadModule('core.ui', core('core.ui'), { dataLifecycle: true });
 
         // Phase 3: Network and Collaboration
         await this.modules.loadModule('core.network', core('core.network'));
@@ -149,9 +149,11 @@ export class Engine {
                 const lastRun = storage.api.get('lastRun');
                 if (lastRun) {
                     ui.api.showNotification(`Last login: ${new Date(lastRun).toLocaleTimeString()}`, 5000);
-                } else if (!firstRunStarted) {
+                } else if (!firstRunStarted && this.profileManager?.session?.firstRunExperienceVersion !== 1) {
                     // A profile sees the visual tour once. Help keeps the
                     // explicit way back in after this first-login launch.
+                    // Enrolled profiles use the interactive experience even
+                    // when a new renderer origin has no lastRun preference.
                     ui.api.openTutorial?.();
                 }
                 storage.api.set('lastRun', Date.now());

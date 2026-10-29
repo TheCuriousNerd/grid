@@ -7,10 +7,14 @@ The playground contains a real placed **Web Browser**, a placed **Playground gui
 The guide has three short chapters:
 
 - **Browse:** use the web panel, focus it with the existing Go To action, or open another normal browser.
-- **Make:** move the ring through the real interaction, find the editable shapes, and open Objects.
+- **Make:** drop the sphere, move the ring through the real interaction, and find the animated home portal. The guide points to Properties → Components for editing their behavior.
 - **Connect:** open the actual Avatar, Pointer Tools, Layer Access and Friends controls. The guide explains that layer access is required before inviting and a browser's live view is shared only through its explicit Share control.
 
 The ring's button uses World UI → named message → Trigger / Actions → Transform Animator. It does not simulate a tutorial animation. The guide has no fabricated completion counter. All world objects can be moved, inspected, saved and edited normally.
+
+The sphere starts above a landing pad with ordinary **Physics Collider** and **Rigid Body** components. Gravity, restitution and friction produce the fall and bounce. The guide's **Try gravity** invokes the sphere's own Trigger / Actions → Rigid Body **Reset** interaction. Reset clears momentum and restores the authored drop pose, including a pose the user has subsequently edited. Simulation motion does not overwrite that saved pose. The physics station has no floating sign or separate reset panel.
+
+The home portal combines a rotating **Transform Animator**, three **Parent / Attachment** markers, emissive/pulsing and holographic **Material / Surface** presets, one shadow-free point **Light**, and a **Particle Effects** ring capped at 48 particles. Its world button invokes the existing **Portal / Spawn** action and keeps the original home-layer destination. No custom shader source, script, new permission or special tutorial runtime is involved.
 
 ## Sky, floor and Walk mode
 
@@ -27,7 +31,7 @@ The existing Users runtime returns a descending Walk-mode player below Y=-12 to 
 
 **Skip for now** remembers that the introduction was opened and cancels unfinished placement. **Help → Playground** reopens the hub. Returning keeps authored changes, including browser placement and owner-local tabs; deleted content is not automatically regenerated. A deleted or replaced layer slot cannot be adopted as the playground.
 
-Content revision 2 adds the spatial workspace and recovery settings. Existing revision-1 playgrounds are never rewritten. **Create the new playground** explicitly creates another layer while retaining the old one in Space Map and preserving the original home destination. An interrupted setup retries missing space components without overwriting components that already exist. Unavailable components, lost permissions, module replacement or navigation cancel creation instead of marking an empty world installed.
+Content revision 2 added the spatial workspace and recovery settings. Revision 3 adds the physics station and animated portal, together with the procedural sky. Earlier playgrounds are never rewritten. **Create the new playground** explicitly creates another layer while retaining the old one in Space Map and preserving the original home destination. An interrupted setup retries missing space components without overwriting components that already exist. Unavailable components, lost permissions, module replacement or navigation cancel creation instead of marking an empty world installed.
 
 ## Profile and data boundaries
 
@@ -35,7 +39,7 @@ Content revision 2 adds the spatial workspace and recovery settings. Existing re
 
 Missing `lastRun` preferences do not establish a new profile. Older profiles keep the existing first-login slideshow behavior and can choose Playground through Help. Safe boot does not automatically open the interactive experience.
 
-Progress lives in `core.ui`'s profile-local `grid.storage`. The layer pointer binds its owner and creation timestamp. Creation uses `core.spaces`, permission-aware `spawnEntityGraphFromData` for objects, and `applyComponentTransaction` for space rules, with lifecycle, active-world, profile and revision checks. The entity placement is one undo group; space rules remain editable through their normal component controls. No existing world, startup preference, avatar, VMC setting, discoverability or permission grant is replaced.
+Progress lives in `core.ui`'s profile-local `grid.storage`, with an opt-in durable copy in the profile settings document. That copy loads before guide windows restore, so a changed Electron port does not lose the layer pointer or enroll the same profile again. Existing local progress migrates when no durable copy exists; unavailable storage blocks setup rather than overwriting saved progress. The layer pointer is durably saved before content placement, and installation is acknowledged only after its final progress write. The pointer binds its owner and creation timestamp. Creation uses `core.spaces`, permission-aware `spawnEntityGraphFromData` for objects, and `applyComponentTransaction` for space rules, with lifecycle, active-world, profile and revision checks. The entity placement is one undo group; space rules remain editable through their normal component controls. No existing world, startup preference, avatar, VMC setting, discoverability or permission grant is replaced.
 
 The placed guide registers a stable managed-window kind and only binds the enrolled owner's matching anchor. UI reload rebuilds fresh DOM and disposes old handlers. Browser tabs and cookies remain in the browser's existing owner-local stores; the authored anchor contains only the fixed public starter URL. Ordinary browser panels show a placeholder to other users; sharing a live browser still requires explicit consent through the existing sharing flow.
 
@@ -43,10 +47,10 @@ Trigger / Actions accepts an optional **Message name** for message events. Blank
 
 ## Verification
 
-- `npm run test:help`: eligibility, skip/cancellation, independent layers, revision-1 preservation, explicit upgrade, panel records and owner gating, guarded component creation, current spawn navigation, deleted stations, arrival framing and actual ring/fall-recovery runtimes.
+- `npm run test:help`: eligibility, skip/cancellation, independent layers, earlier-revision preservation, explicit upgrade, panel records and owner gating, guarded component creation, current spawn navigation, deleted stations, arrival framing, attached portal animation and actual ring/fall-recovery runtimes.
 - `npm run test:browser`, `npm run test:windows`, `npm run test:spaces`: existing guest, managed window and persistence contracts.
-- `npm run test:components`, `npm run test:rendering`, `npm run test:physics`, and focused Users/Spawn Point/scene-environment suites: the reused world controls, floor and movement behavior.
+- `npm run test:components`, `npm run test:rendering`, `npm run test:physics`, and focused Users/Spawn Point/scene-environment suites: the reused world controls, floor and movement behavior, including a real authored sphere drop, collision, bounce and momentum-clearing reset.
 - `npm run test:console`: consumes Enter before a reload can focus another control, preserving the minimized hub.
 - `npm run build:mac:unsigned`: production renderer and isolated unsigned native macOS client.
 
-Native QA covers fresh enrollment, the placed browser, chapter controls, the ring interaction, a real Walk-mode fall beyond the finite floor, repeated module reload, a full application restart, minimized-hub retention and saved-content return. Older profile/import safeguards retain the earlier profile-suite coverage. Multiplayer invitation delivery, long browsing sessions and immersive hardware behavior remain separate verification work; onboarding does not claim those were exercised by the single-client walkthrough.
+Native QA covers fresh enrollment, the placed browser, chapter controls, the ring interaction, a real Walk-mode fall beyond the finite floor, repeated module reload, a full application restart, minimized-hub retention and saved-content return. The component showcase also verifies the sphere drop, portal motion and readable placement, portal travel home, and healthy component counts after repeated UI/components reloads and a physics reload. Older profile/import safeguards retain the earlier profile-suite coverage. Multiplayer invitation delivery, long browsing sessions and immersive hardware behavior remain separate verification work; onboarding does not claim those were exercised by the single-client walkthrough.

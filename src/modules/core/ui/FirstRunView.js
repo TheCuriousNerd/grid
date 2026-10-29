@@ -80,9 +80,9 @@ export function createFirstRunView({ guide = false, actions, isLive, document: d
             { title: 'Keep the web in reach.', copy: 'Search or open a website in the browser beside you.',
                 hint: 'Drag its title bar to move it. The header button brings it onto your desktop.',
                 actions: [['Focus browser', actions.browser], ['Open another browser', actions.newBrowser]] },
-            { title: 'Make the space respond.', copy: 'Try the mint ring’s button. Its movement uses components you can edit.',
-                hint: 'Drag the colored shapes. Right-click to inspect, duplicate, or change them.',
-                actions: [['Lift / lower the ring', actions.sculpture], ['Find the shapes', actions.shapes], ['Create an object', actions.objects]] },
+            { title: 'Make the space respond.', copy: 'Drop the sphere and watch gravity take over. Lift the mint ring with its button.',
+                hint: 'Right-click → Properties → Components to change physics, animation or effects.',
+                actions: [['Try gravity', actions.gravity], ['Lift / lower the ring', actions.sculpture], ['Find the home portal', actions.portal]] },
             { title: 'Make it yours. Then invite.', copy: 'Choose your avatar, draw in the space, or make room for a friend.',
                 hint: 'This layer starts Private. Set access before inviting. Each browser is personal; use Share from its menu to share a live view.',
                 actions: [['Avatar', actions.avatar], ['Draw', actions.drawing], ['Layer access', actions.access], ['Friends', actions.friends]] }
@@ -119,10 +119,11 @@ export function createFirstRunView({ guide = false, actions, isLive, document: d
     const savedTools = element(doc, 'div', '', 'fr-row');
     button('Find browser', actions.browser, savedTools);
     button('Try the ring', actions.sculpture, savedTools);
+    button('Try gravity', actions.gravity, savedTools);
     button('Objects', actions.objects, savedTools);
     inner.append(savedTools);
     const upgrade = element(doc, 'div', '', 'fr-upgrade');
-    upgrade.append(element(doc, 'p', 'A new playground includes a spatial browser and field guide. Your earlier playground and its edits stay in Space Map.'));
+    upgrade.append(element(doc, 'p', 'The new playground adds a bouncing sphere, an animated home portal and a procedural sky. Your earlier playground and its edits stay in Space Map.'));
     button('Create the new playground', actions.upgrade, upgrade);
     inner.append(upgrade, status);
     const footer = element(doc, 'div', '', 'fr-footer');

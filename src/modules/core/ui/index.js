@@ -125,6 +125,10 @@ export function registerWindowConsoleCommand(module, ctx = null) {
 }
 
 const CoreUI = {
+    async onClearData(grid) {
+        return grid.storage.clearDurable?.();
+    },
+
     async onLoad(grid, ctx) {
         this.grid = grid;
         console.log('core.ui loading...');
@@ -202,7 +206,8 @@ const CoreUI = {
         this.welcomeTour = new WelcomeTour(grid, this.windowManager);
         this.welcomeTour.init();
         this.firstRunExperience = new FirstRunExperience(grid, this.windowManager, ctx);
-        this.firstRunExperience.init();
+        await this.firstRunExperience.init();
+        if (ctx?.signal?.aborted) return;
 
         this.helpMenu = new HelpMenu(grid, this.windowManager, this.helpRegistry);
         this.helpMenu.init();
