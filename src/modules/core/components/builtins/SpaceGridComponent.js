@@ -1465,6 +1465,11 @@ export function createSpaceGridComponentDefinition() {
             }
         },
         propertySchema: {
+            floorEnabled: {
+                type: 'boolean',
+                label: 'Enable grid floor',
+                description: 'Shows the grid floor and enables its ground collision. Turn off to remove all floor layers and shadows.'
+            },
             size: {
                 type: 'number',
                 editor: 'range-number',

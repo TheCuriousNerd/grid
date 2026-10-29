@@ -1,6 +1,6 @@
 import * as THREE from 'three';
 
-export const DEFAULT_GRID_FLOOR = Object.freeze({ size: 100, tileCount: 100, circular: false });
+export const DEFAULT_GRID_FLOOR = Object.freeze({ floorEnabled: true, size: 100, tileCount: 100, circular: false });
 export const MIN_SCENE_GRID_SIZE = 1;
 export const MAX_SCENE_GRID_SIZE = 10000;
 export const MIN_SCENE_GRID_TILES = 1;
@@ -11,9 +11,10 @@ function bounded(value, fallback, min, max) {
     return Number.isFinite(number) ? THREE.MathUtils.clamp(number, min, max) : fallback;
 }
 
-// Presentation toggles affect the lines/media, not the floor's footprint.
+// Layer presentation toggles do not affect the footprint; floorEnabled disables it.
 export function normalizeGridFloor(value = {}) {
     return {
+        floorEnabled: value?.floorEnabled !== false,
         size: bounded(value?.size, DEFAULT_GRID_FLOOR.size, MIN_SCENE_GRID_SIZE, MAX_SCENE_GRID_SIZE),
         tileCount: Math.round(bounded(value?.tileCount, DEFAULT_GRID_FLOOR.tileCount,
             MIN_SCENE_GRID_TILES, MAX_SCENE_GRID_TILES)),
@@ -40,6 +41,7 @@ export function createGridFloorGeometry(value) {
 export function gridFloorContains(value, x, z) {
     const floor = normalizeGridFloor(value);
     const radius = floor.size / 2;
+    if (!floor.floorEnabled) return false;
     if (!Number.isFinite(x) || !Number.isFinite(z)) return false;
     if (!floor.circular) return Math.abs(x) <= radius && Math.abs(z) <= radius;
     // Match the rendered polygon, including the small gaps between a circle's
