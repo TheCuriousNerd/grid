@@ -63,6 +63,7 @@ import { registerSandboxNetworkIpc } from './sandbox-network.js';
 import { registerSandboxProcessIpc } from './sandbox-process.js';
 import { registerSystemPermissionsIpc } from './system-permissions.js';
 import { registerVMCIpc } from './vmc.js';
+import { createBroadcastOutputManager } from './broadcast-output.js';
 
 assertPatchedRuntime();
 configureDesktopAudio(app);
@@ -252,6 +253,10 @@ const sandboxProcesses = registerSandboxProcessIpc({
 
 registerSystemPermissionsIpc({ ipcMain, auth: authorizedGridWindow, systemPreferences, shell });
 const vmc = registerVMCIpc({ ipcMain, auth: authorizedGridWindow });
+const broadcastOutputs = createBroadcastOutputManager({
+    ipcMain, auth: authorizedGridWindow,
+    preloadPath: path.join(__dirname, 'broadcast-output-preload.cjs')
+});
 
 ipcMain.handle('grid:profile-reload-session', (event, payload = {}) => {
     const win = authorizedGridWindow(event);
@@ -688,6 +693,10 @@ const createWindow = () => {
         },
     });
     gridWindows.add(win);
+    win.webContents.setWindowOpenHandler((details) => broadcastOutputs.windowOpen(win, details));
+    win.webContents.on('did-create-window', (child, details) => {
+        broadcastOutputs.didCreateWindow(win, child, details);
+    });
     gridWindowGenerations.set(win, 0);
     win.webContents.on('did-start-navigation', (_event, _url, isInPlace, isMainFrame) => {
         // Profile startup spends one-shot query parameters with history.replaceState.
@@ -695,6 +704,7 @@ const createWindow = () => {
         // its profile binding, and its browser guests are all still the same.
         if (isMainFrame) profileReloadSessions.navigate(win.id, _url, isInPlace);
         if (!isMainFrame || isInPlace) return;
+        broadcastOutputs.release(win);
         sandboxProcesses.stopForOwner(win);
         vmc.stopForOwner(win);
         retireWindowMissingFileSearches(win);
@@ -712,6 +722,7 @@ const createWindow = () => {
         if (isMainFrame) profileReloadSessions.revoke(win.id);
     });
     win.webContents.on('render-process-gone', (_event, details = {}) => {
+        broadcastOutputs.release(win);
         sandboxProcesses.stopForOwner(win);
         vmc.stopForOwner(win);
         profileReloadSessions.revoke(win.id);
@@ -725,6 +736,7 @@ const createWindow = () => {
         releaseBrowserPanelGeneration(win, gridWindowGeneration(win));
     });
     win.once('closed', () => {
+        broadcastOutputs.release(win);
         sandboxProcesses.stopForOwner(win);
         vmc.stopForOwner(win);
         profileReloadSessions.revoke(win.id);

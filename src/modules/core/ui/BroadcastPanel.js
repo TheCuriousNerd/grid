@@ -1,0 +1,290 @@
+import * as THREE from 'three';
+import { createStableId } from '../components/ComponentRegistry.js';
+import { createCameraComponentDefinition } from '../components/builtins/CameraComponent.js';
+import { BroadcastOutput } from './BroadcastOutput.js';
+
+export const BROADCAST_WINDOW_KIND = 'broadcast-controls';
+const OUTPUT_PRESETS = [
+    ['1280x720', 'HD · 1280 × 720'],
+    ['1920x1080', 'Full HD · 1920 × 1080'],
+    ['720x1280', 'Portrait · 720 × 1280'],
+    ['1080x1080', 'Square · 1080 × 1080']
+];
+
+function pose(camera) {
+    if (!camera?.isCamera) throw new Error('The navigation camera is unavailable.');
+    const position = new THREE.Vector3();
+    const quaternion = new THREE.Quaternion();
+    camera.updateMatrixWorld?.(true);
+    camera.getWorldPosition(position);
+    camera.getWorldQuaternion(quaternion);
+    const rotation = new THREE.Euler().setFromQuaternion(quaternion, 'XYZ');
+    return { position, quaternion, rotation };
+}
+
+function xyz(value) { return { x: value.x || 0, y: value.y || 0, z: value.z || 0 }; }
+
+/** Serializable ordinary world objects, so save/load, permissions and undo
+ * use the same graph placement path as other authored content. */
+export function createBroadcastCameraGraph(camera, name = 'Broadcast camera', makeId = createStableId) {
+    const transform = pose(camera);
+    return [{
+        type: 'core:group',
+        data: {
+            id: makeId(), name: String(name).trim().slice(0, 80) || 'Broadcast camera',
+            position: xyz(transform.position), rotation: xyz(transform.rotation),
+            components: [{
+                id: makeId(), type: 'camera', version: 1, enabled: true,
+                properties: {
+                    ...createCameraComponentDefinition().defaultProperties,
+                    projection: camera.isOrthographicCamera ? 'orthographic' : 'perspective',
+                    fieldOfView: camera.isPerspectiveCamera ? camera.getEffectiveFOV() : 50,
+                    orthographicSize: camera.isOrthographicCamera
+                        ? (camera.top - camera.bottom) / Math.max(0.001, camera.zoom) : 10,
+                    near: camera.near, far: camera.far,
+                    activationPolicy: 'manual', showGizmo: false
+                }
+            }]
+        }
+    }];
+}
+
+export function createBroadcastSwitchGraph(descriptor, navigationCamera, makeId = createStableId) {
+    const objectId = descriptor?.metadata?.target?.id || descriptor?.metadata?.objectId;
+    if (!descriptor?.id || !objectId) throw new Error('Select a saved camera before creating its button.');
+    const transform = pose(navigationCamera);
+    const offset = new THREE.Vector3(0, -0.35, -2).applyQuaternion(transform.quaternion);
+    const position = transform.position.clone().add(offset);
+    const label = String(descriptor.label || 'Camera').slice(0, 80);
+    return [{
+        type: 'core:cube',
+        data: {
+            id: makeId(), name: `Switch to ${label}`, showNameTag: true, color: '#22d3ee',
+            position: xyz(position), rotation: xyz(transform.rotation),
+            scale: { x: 0.5, y: 0.18, z: 0.3 },
+            components: [{
+                id: makeId(), type: 'trigger', version: 1, enabled: true,
+                properties: {
+                    event: 'interact', audience: 'owner', activation: 'single-click',
+                    prompt: `Broadcast ${label}`,
+                    actions: [{
+                        type: 'invoke-component-action',
+                        target: { kind: 'component', objectId, componentId: descriptor.id },
+                        actionName: 'broadcast', args: {}
+                    }]
+                }
+            }]
+        }
+    }];
+}
+
+export class BroadcastPanel {
+    constructor(grid, windowManager, { Output = BroadcastOutput } = {}) {
+        this.grid = grid;
+        this.windowManager = windowManager;
+        this.views = new Set();
+        this.listeners = [];
+        this.destroyed = false;
+        this.lifecycle = new AbortController();
+        this.options = { width: 1280, height: 720, fps: 30, borderless: false };
+        this.output = new Output(grid, { onStateChange: () => this.refresh() });
+    }
+
+    get scene() { return this.grid.modules.get('core.scene'); }
+    get sceneApi() { return this.scene?.api; }
+    get ui() { return this.grid.modules.get('core.ui')?.api; }
+
+    init(ctx, previousState = null) {
+        if (previousState?.options) {
+            const { width, height, fps, borderless } = previousState.options;
+            if (OUTPUT_PRESETS.some(([value]) => value === `${width}x${height}`)) {
+                this.options.width = width; this.options.height = height;
+            }
+            this.options.fps = fps === 60 ? 60 : 30;
+            this.options.borderless = borderless === true;
+        }
+        this.disposeKind = this.windowManager.registerKind(BROADCAST_WINDOW_KIND, () => this.build());
+        ctx?.use?.(this.disposeKind);
+        const refresh = () => this.refresh();
+        for (const event of ['scene:broadcast-changed', 'camera:director-state', 'component:changed', 'space:loaded',
+            'entity:spawned', 'entity:removed', 'module:loaded', 'module:unloaded', 'module:reloaded']) {
+            this.grid.modules.on(event, refresh);
+            this.listeners.push([event, refresh]);
+        }
+    }
+
+    captureState() { return { options: { ...this.options } }; }
+    refresh() { if (!this.destroyed) for (const view of this.views) view.refresh(); }
+
+    async configure(options) {
+        const next = { ...this.options, ...options };
+        if (this.output.getState?.()?.open || this.sceneApi?.getBroadcastState?.().running) {
+            await this.output.configure(next);
+        }
+        if (this.destroyed) return false;
+        this.options = next;
+        this.refresh();
+        return true;
+    }
+
+    open() {
+        const existing = [...this.windowManager.windows].find(win => win.kind === BROADCAST_WINDOW_KIND && !win.entityId);
+        if (existing) { existing.restore?.(); existing.activate?.(); return existing; }
+        return this.windowManager.create({ ...this.build(), kind: BROADCAST_WINDOW_KIND, privatePlacement: true });
+    }
+
+    async createCamera(name) {
+        const graph = createBroadcastCameraGraph(this.scene?.renderCamera || this.scene?.navigationCamera || this.scene?.camera, name);
+        const api = this.ui;
+        if (!api?.spawnEntityGraphFromData) throw new Error('World editing is unavailable.');
+        const spawned = await api.spawnEntityGraphFromData(graph, 'create broadcast camera', {
+            signal: this.lifecycle.signal, isCurrent: () => !this.destroyed, exactScale: true
+        });
+        if (this.destroyed || !spawned?.length) return null;
+        const cameraId = graph[0].data.components[0].id;
+        this.sceneApi?.selectBroadcastCamera?.(cameraId);
+        this.refresh();
+        return { objectId: graph[0].data.id, cameraId };
+    }
+
+    async createSwitchButton() {
+        const state = this.sceneApi?.getBroadcastState?.();
+        const descriptor = this.sceneApi?.listBroadcastCameras?.().find(camera => camera.id === state?.cameraId);
+        const graph = createBroadcastSwitchGraph(descriptor, this.scene?.renderCamera || this.scene?.navigationCamera || this.scene?.camera);
+        if (!this.ui?.spawnEntityGraphFromData) throw new Error('World editing is unavailable.');
+        return this.ui.spawnEntityGraphFromData(graph, 'create broadcast camera button', {
+            signal: this.lifecycle.signal, isCurrent: () => !this.destroyed, exactScale: true
+        });
+    }
+
+    build() {
+        const root = document.createElement('div');
+        root.style.cssText = 'display:flex;flex-direction:column;gap:12px;padding:4px;color:var(--text-primary,#e2e8f0)';
+        const intro = document.createElement('p'); intro.style.margin = '0';
+        intro.textContent = 'Send a camera to a separate Grid Zero Broadcast window for OBS. Your editor view stays independent.';
+        const status = document.createElement('p'); status.setAttribute('role', 'status'); status.style.margin = '0';
+        const error = document.createElement('p'); error.setAttribute('role', 'alert'); error.hidden = true;
+        error.style.cssText = 'margin:0;color:#fecaca;overflow-wrap:anywhere';
+        root.append(intro, status);
+        let disposed = false, busy = false, listKey = '';
+        const action = async run => {
+            if (disposed || this.destroyed || busy) return;
+            busy = true; error.hidden = true; view.refresh();
+            try { await run(); }
+            catch (reason) { if (!disposed) { error.textContent = reason?.message || 'The broadcast action failed.'; error.hidden = false; } }
+            finally { busy = false; if (!disposed) view.refresh(); }
+        };
+        const button = (label, run) => {
+            const element = document.createElement('button'); element.type = 'button'; element.textContent = label;
+            element.style.cssText = 'padding:9px 12px;border:1px solid #555568;border-radius:6px;background:#292937;color:#eee;cursor:pointer';
+            element.addEventListener('click', () => { void action(run); });
+            return element;
+        };
+        const field = (label, input) => {
+            const row = document.createElement('label'); row.style.cssText = 'display:flex;gap:8px;align-items:center;flex-wrap:wrap';
+            const caption = document.createElement('span'); caption.textContent = label;
+            input.setAttribute('aria-label', label);
+            if (input.type !== 'checkbox') input.style.cssText = 'flex:1;min-width:0;color:#eee;background:#292937;border:1px solid #555568;border-radius:4px;padding:6px;font:inherit';
+            row.append(caption, input); root.append(row); return input;
+        };
+        const camera = field('Output camera', document.createElement('select'));
+        camera.addEventListener('change', () => { void action(() => this.sceneApi?.selectBroadcastCamera?.(camera.value || null)); });
+        const cameraActions = document.createElement('div'); cameraActions.style.cssText = 'display:flex;gap:8px;flex-wrap:wrap';
+        const properties = button('Camera properties…', () => {
+            const descriptor = this.sceneApi?.listBroadcastCameras?.().find(entry => entry.id === camera.value);
+            const objectId = descriptor?.metadata?.target?.id || descriptor?.metadata?.objectId;
+            if (!objectId || !this.ui?.showEntityProperties?.(objectId)) throw new Error('This camera is no longer available.');
+        });
+        const switchButton = button('Place camera switch button', () => this.createSwitchButton());
+        cameraActions.append(properties, switchButton); root.append(cameraActions);
+        const name = field('New camera name', document.createElement('input'));
+        name.type = 'text'; name.maxLength = 80; name.placeholder = 'Apartment wide';
+        const create = button('Save camera from my current view', () => this.createCamera(name.value));
+        root.append(create);
+        const resolution = field('Output resolution', document.createElement('select'));
+        for (const [value, label] of OUTPUT_PRESETS) {
+            const option = document.createElement('option'); option.value = value; option.textContent = label; resolution.append(option);
+        }
+        resolution.value = `${this.options.width}x${this.options.height}`;
+        const fps = field('Frames per second', document.createElement('select'));
+        for (const value of [30, 60]) { const option = document.createElement('option'); option.value = String(value); option.textContent = String(value); fps.append(option); }
+        fps.value = String(this.options.fps);
+        const borderless = document.createElement('input'); borderless.type = 'checkbox'; borderless.checked = this.options.borderless;
+        field('Borderless output window', borderless);
+        const borderlessHint = document.createElement('p'); borderlessHint.style.cssText = 'margin:0;color:#aab4c4;font-size:12px';
+        borderlessHint.textContent = 'Close the output before changing its window border.'; root.append(borderlessHint);
+        const configure = async () => {
+            const [width, height] = resolution.value.split('x').map(Number);
+            await this.configure({ width, height, fps: Number(fps.value), borderless: borderless.checked });
+        };
+        for (const input of [resolution, fps, borderless]) input.addEventListener('change', () => { void action(configure); });
+        const consent = document.createElement('input'); consent.type = 'checkbox';
+        field('Allow in-space camera switches', consent);
+        consent.addEventListener('change', () => {
+            this.sceneApi?.setBroadcastActionConsent?.(consent.checked); this.refresh();
+        });
+        const consentHint = document.createElement('p'); consentHint.style.cssText = 'margin:0;color:#aab4c4;font-size:12px';
+        consentHint.textContent = 'Camera buttons act only on your running output while this is enabled. Closing output turns it off.';
+        root.append(consentHint);
+        const outputActions = document.createElement('div'); outputActions.style.cssText = 'display:flex;gap:8px;flex-wrap:wrap';
+        const start = button('Open broadcast output', () => this.output.open(this.sceneApi, this.options));
+        const stop = button('Close output', () => this.output.close());
+        outputActions.append(start, stop); root.append(outputActions);
+        const help = document.createElement('p'); help.style.cssText = 'margin:0;color:#aab4c4;font-size:12px';
+        help.textContent = 'In OBS, add a macOS Screen Capture source and select the Grid Zero Broadcast window. Scene meshes and VRM avatars are included; browser panels, editor UI and Gaussian splats are excluded. OBS capture needs validation on your Mac.';
+        root.append(help, error);
+        const view = {
+            refresh: () => {
+                if (disposed) return;
+                const api = this.sceneApi;
+                const state = api?.getBroadcastState?.() || {};
+                const outputOpen = this.output.getState?.()?.open === true;
+                const cameras = api?.listBroadcastCameras?.() || [];
+                const nextKey = JSON.stringify([state.cameraId, cameras.map(entry => [entry.id, entry.label, entry.enabled])]);
+                if (nextKey !== listKey) {
+                    listKey = nextKey; camera.replaceChildren();
+                    const navigation = document.createElement('option'); navigation.value = ''; navigation.textContent = 'Follow navigation camera'; camera.append(navigation);
+                    for (const entry of cameras) {
+                        const option = document.createElement('option'); option.value = entry.id; option.textContent = entry.label || entry.id; option.disabled = entry.enabled === false; camera.append(option);
+                    }
+                    if (state.cameraId && !cameras.some(entry => entry.id === state.cameraId)) {
+                        const missing = document.createElement('option'); missing.value = state.cameraId; missing.textContent = 'Selected camera unavailable'; missing.disabled = true; camera.append(missing);
+                    }
+                }
+                camera.value = state.cameraId || '';
+                camera.disabled = busy || !api?.selectBroadcastCamera;
+                create.disabled = busy || !this.scene?.camera;
+                const selected = cameras.some(entry => entry.id === state.cameraId);
+                properties.disabled = switchButton.disabled = busy || !selected;
+                start.disabled = busy || !globalThis.gridDesktop?.broadcastOutput || !api?.startBroadcastOutput;
+                stop.disabled = busy || (!outputOpen && state.running !== true);
+                consent.disabled = busy || state.running !== true;
+                consent.checked = state.allowAuthoredSwitches === true;
+                for (const input of [resolution, fps, borderless]) input.disabled = busy;
+                borderless.disabled = busy || outputOpen;
+                if (!busy) {
+                    resolution.value = `${this.options.width}x${this.options.height}`;
+                    fps.value = String(this.options.fps);
+                    borderless.checked = this.options.borderless;
+                }
+                status.textContent = state.error || (state.running
+                    ? (state.cameraAvailable === false ? 'Output open · selected camera unavailable' : `Output running · ${state.width} × ${state.height} · ${state.fps} fps`)
+                    : (globalThis.gridDesktop?.broadcastOutput ? `${cameras.length} saved cameras · output closed` : 'Broadcast output requires the updated Grid Zero desktop app.'));
+                start.textContent = outputOpen ? 'Show broadcast output' : 'Open broadcast output';
+            },
+            dispose: () => { if (disposed) return; disposed = true; this.views.delete(view); }
+        };
+        this.views.add(view); view.refresh();
+        return { title: 'Broadcast', content: root, width: 460, height: 650, resizable: true, onDispose: view.dispose };
+    }
+
+    destroy() {
+        if (this.destroyed) return;
+        this.destroyed = true; this.lifecycle.abort();
+        this.output.destroy();
+        for (const [event, listener] of this.listeners) this.grid.modules.off?.(event, listener);
+        this.listeners.length = 0;
+        for (const view of [...this.views]) view.dispose();
+        this.disposeKind?.(); this.disposeKind = null;
+    }
+}
