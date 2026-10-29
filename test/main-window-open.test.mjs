@@ -307,3 +307,40 @@ test('managed HTTP windows close with their owner and reject POST fallback', () 
     assert.equal(child.dead, true);
     assert.equal(h.owner.listenerCount('closed'), 0);
 });
+
+test('profile navigation retires only that owner\'s ordinary children, preserving same-document and subframe loads', () => {
+    const h = harness();
+    const other = harness();
+    h.open(h.details(IDE_URL));
+    other.open(other.details(IDE_URL));
+    const web = h.webChildren.at(-1);
+    const blob = h.create(h.details(BLOB_URL));
+    h.owner.webContents.emit('did-start-navigation', {}, `${ORIGIN}/index.html#camera`, true, true);
+    h.owner.webContents.emit('did-start-navigation', {}, IDE_URL, false, false);
+    assert.equal(web.dead, undefined);
+    assert.equal(blob.dead, undefined);
+
+    h.owner.webContents.emit('did-start-navigation', {}, `${ORIGIN}/profile-picker.html`, false, true);
+    assert.equal(web.dead, true);
+    assert.equal(blob.dead, true);
+    assert.equal(other.webChildren.at(-1).dead, undefined);
+    assert.equal(h.owner.dead, undefined, 'profile exit keeps the owner window alive');
+
+    h.open(h.details(IDE_URL));
+    const nextGeneration = h.webChildren.at(-1);
+    h.owner.webContents.emit('did-start-navigation', {}, `${ORIGIN}/index.html`, false, true);
+    assert.equal(nextGeneration.dead, true, 'cleanup remains active across profile generations');
+});
+
+test('renderer failure retires web and blob children, including after an earlier child closes itself', () => {
+    const h = harness();
+    h.open(h.details(IDE_URL));
+    h.webChildren.at(-1).destroy();
+    h.open(h.details(IDE_URL));
+    const web = h.webChildren.at(-1);
+    const blob = h.create(h.details(BLOB_URL));
+    h.owner.webContents.emit('render-process-gone', {}, { reason: 'crashed' });
+    assert.equal(web.dead, true);
+    assert.equal(blob.dead, true);
+    assert.doesNotThrow(() => h.owner.destroy(), 'repeated retirement is harmless');
+});

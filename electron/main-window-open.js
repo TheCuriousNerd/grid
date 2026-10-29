@@ -52,6 +52,26 @@ function protectChild(child, details, ownerUrl) {
 export function installMainWindowOpenHandler(owner, {
     broadcastOutputs, preloadPath, prepareWebSession, createWebWindow
 }) {
+    const ordinaryChildren = new Set();
+    const trackChild = (child) => {
+        ordinaryChildren.add(child);
+        child.once('closed', () => ordinaryChildren.delete(child));
+    };
+    const retireChildren = () => {
+        const children = [...ordinaryChildren];
+        ordinaryChildren.clear();
+        for (const child of children) {
+            if (!child.isDestroyed()) child.destroy();
+        }
+    };
+    // Lock/switch/reload replaces the owner document without closing its native
+    // window. Retire its file views and authenticated pages with that profile
+    // generation, matching main.js's browser-panel and broadcast cleanup.
+    owner.webContents.on('did-start-navigation', (_event, _url, isInPlace, isMainFrame) => {
+        if (isMainFrame && !isInPlace) retireChildren();
+    });
+    owner.webContents.on('render-process-gone', retireChildren);
+    owner.once('closed', retireChildren);
     owner.webContents.setWindowOpenHandler((details) => {
         if (isBroadcastRequest(details)) return broadcastOutputs.windowOpen(owner, details);
         const ownerUrl = owner.webContents.getURL();
@@ -77,9 +97,7 @@ export function installMainWindowOpenHandler(owner, {
             webPreferences: { ...webPreferences, partition }
         });
         protectChild(child, details, ownerUrl);
-        const closeChild = () => { if (!child.isDestroyed()) child.destroy(); };
-        owner.once('closed', closeChild);
-        child.once('closed', () => owner.removeListener('closed', closeChild));
+        trackChild(child);
         // Chromium renders its normal network error page on load failure.
         void child.loadURL(details.url).catch(() => {});
         return { action: 'deny' };
@@ -95,5 +113,6 @@ export function installMainWindowOpenHandler(owner, {
             return;
         }
         protectChild(child, details, ownerUrl);
+        trackChild(child);
     });
 }

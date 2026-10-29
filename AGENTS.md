@@ -1192,6 +1192,8 @@ access and native PDF rendering. Navigation stays on the original blob, with a
 subframe exception for Chromium's built-in PDF viewer. File opens use `noopener`
 and an inert MIME allowlist: active document source is plain text, unknown binary is
 download-safe, and raster images/audio/video/PDF keep their native viewers.
+Ordinary children retire when their owner document navigates, its renderer exits,
+or its window closes; same-document and subframe navigation keep them alive.
 `noopener` alone does not isolate same-origin file scripts from Grid storage.
 Keep Help links on the shared outbound policy rather than relying on the native
 window fallback.
