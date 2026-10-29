@@ -1307,6 +1307,26 @@ test('module-owned data survives uninstall and clears only through the explicit 
     }, 'uninstall does not erase independently owned module data');
 });
 
+test('durable namespace survives module reload and is removed by explicit related-data reset', async () => {
+    const { manager } = managerWithStorage([{ id: 'ext.checkpoint', url: '/checkpoint.js', dataLifecycle: true }]);
+    const documents = {};
+    Object.assign(manager.get('core.storage').api, {
+        readUserSettings: async () => ({ settings: structuredClone(documents), failed: false }),
+        setModuleData: async (id, key, value) => {
+            const name = `moduleData:v1:${id}`;
+            documents[name] = { ...documents[name], [key]: structuredClone(value) };
+            return true;
+        },
+        setUserSetting: async (key, value) => { documents[key] = value; return true; }
+    });
+    await manager.loadModule('ext.checkpoint', { onLoad() {}, onClearData() {} }, { dataLifecycle: true });
+    await manager.contexts.get('ext.checkpoint').storage.setDurable('progress', { layer: 3 });
+    await manager.reloadModule('ext.checkpoint');
+    assert.deepEqual(await manager.contexts.get('ext.checkpoint').storage.getDurable('progress'), { layer: 3 });
+    await manager.clearRelatedData('ext.checkpoint');
+    assert.equal(await manager.contexts.get('ext.checkpoint').storage.getDurable('progress'), null);
+});
+
 test('custom data reset requires a disabled external module to be loaded', async () => {
     const { manager } = managerWithStorage([{
         id: 'ext.dormant',

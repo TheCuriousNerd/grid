@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import * as THREE from 'three';
 import { ComponentRegistry } from '../src/modules/core/components/ComponentRegistry.js';
+import { createStarterWorldRecords, createStarterSpaceOperations } from '../src/modules/core/ui/StarterWorld.js';
 import {
     createCorePhysicsModule,
     createPhysicsColliderComponentDefinition
@@ -122,6 +123,44 @@ function definitionsFor(harness) {
     return Object.fromEntries([...harness.components.definitions]
         .map(([type, entry]) => [type, entry.definition]));
 }
+
+test('the playground sphere falls, bounces on its authored pad, and resets without saving simulation motion', async () => {
+    const floor = createStarterSpaceOperations('gravity').find(op => op.type === 'space-grid').properties;
+    const h = await createHarness({ floor });
+    const definitions = definitionsFor(h);
+    const runtimes = [], objects = new Map();
+    for (const record of createStarterWorldRecords('gravity')) {
+        if (!record.data.components?.some(component => component.type === 'rigid-body')) continue;
+        const object = objectAt(record.data.id, record.data.position);
+        object.data = structuredClone(record.data);
+        object.scale.copy(record.data.scale);
+        object.mesh.scale.copy(object.scale);
+        objects.set(object.id, object);
+        for (const component of object.data.components) {
+            const definition = definitions[component.type];
+            if (!definition) continue;
+            component.properties = { ...definition.defaultProperties, ...component.properties };
+            const runtime = definition.createRuntime(componentContext(h, component, object));
+            runtimes.push(runtime); runtime.start();
+        }
+    }
+    const ball = objects.get('gravity-Try moving this sphere');
+    const body = runtimes.find(runtime => runtime.context.component.id === 'gravity-gravity-body');
+    const step = () => h.components.scheduled.get('core.physics:fixed-step').run({ delta: 1 / 60 });
+    const heights = [];
+    for (let i = 0; i < 240; i++) { step(); heights.push(ball.position.y); }
+    assert.ok(heights[20] < 3.1, 'gravity pulls the elevated ball down');
+    assert.ok(Math.min(...heights) > 0.6, 'the collider catches the radius-0.4 ball on the pad at Y=0.24');
+    assert.ok(heights.some((y, index) => index > 0 && y > heights[index - 1] + 0.02), 'the ball rebounds visibly');
+    assert.equal(ball.data.position.y, 3.2, 'saving retains the authored drop height');
+    assert.equal(definitions['rigid-body'].actions.reset.execute(body), true);
+    assert.equal(ball.position.y, 3.2, 'the reset action returns to the authored height');
+    step();
+    assert.ok(ball.position.y < 3.2 && ball.position.y > 3.19, 'reset clears old momentum before gravity resumes');
+    for (const runtime of runtimes.reverse()) runtime.destroy();
+    assert.equal(ball.position.y, 3.2);
+    h.physics.onUnload(); h.disposeContext();
+});
 
 test('core.physics registers a fixed task and four owner-scoped definitions, including after a components reload', async () => {
     const harness = await createHarness();
