@@ -243,10 +243,14 @@ export class Engine {
         }
 
         this._updateHiddenTickRate = () => {
+            const hidden = document.visibilityState === 'hidden';
+            const externalDriver = !!this._frameDriver;
             const next = backgroundTickInterval({
-                hidden: document.visibilityState === 'hidden',
-                externalDriver: !!this._frameDriver,
-                broadcast: this.modules.get('core.scene')?.api?.getBroadcastState?.()
+                hidden,
+                externalDriver,
+                broadcast: hidden && !externalDriver
+                    ? this.modules.get('core.scene')?.api?.getBroadcastState?.()
+                    : null
             });
             if (next === this._hiddenTickMs) return;
             this._hiddenTickMs = next;
