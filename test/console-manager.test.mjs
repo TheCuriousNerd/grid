@@ -216,7 +216,7 @@ test('tabs preserve independent command history and always leave one tab open', 
     const input = { value: 'echo hello' };
     const root = { _els: { input } };
 
-    manager._handleInput({ key: 'Enter' }, root);
+    manager._handleInput({ key: 'Enter', preventDefault() {} }, root);
     assert.equal(executed, 'echo hello');
     assert.deepEqual(secondTab.history, ['echo hello']);
     assert.equal(secondTab.historyIndex, 1);
@@ -585,7 +585,7 @@ test('command output is tagged so it can be pinned while log types are hidden', 
     const ambientError = manager.log('background failure', null, 'error');
 
     const input = { value: 'echo hello' };
-    manager._handleInput({ key: 'Enter' }, { _els: { input } });
+    manager._handleInput({ key: 'Enter', preventDefault() {} }, { _els: { input } });
     await new Promise((resolve) => setTimeout(resolve, 0));
 
     const echo = manager.entries.find((entry) => entry.message === '> echo hello');
@@ -1261,4 +1261,21 @@ test('retention stops checking full or cleared tabs before scanning older histor
     assert.equal(checks.get(manager.tabs[0].id), 2, 'full tab stops after two matches');
     assert.equal(checks.get(manager.tabs[1].id), 3, 'cleared tab checks only newer entries');
     assert.equal(checks.get(manager.tabs[2].id), 3, 'partially full tab stops at clear boundary');
+});
+
+
+test('Enter is consumed before a command can replace the focused UI', () => {
+    const manager = createManager();
+    let prevented = false, executed = 0;
+    manager.executeCommand = () => {
+        assert.equal(prevented, true, 'a reload must not activate a newly focused restore button');
+        executed++;
+    };
+    const event = { key: 'Enter', preventDefault() { prevented = true; } };
+    manager._handleInput(event, { _els: { input: { value: 'mod reload core.ui' } } });
+    assert.equal(executed, 1);
+    prevented = false;
+    manager._handleInput(event, { _els: { input: { value: '' } } });
+    assert.equal(prevented, true);
+    assert.equal(executed, 1);
 });

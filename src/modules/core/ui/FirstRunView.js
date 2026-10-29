@@ -79,7 +79,7 @@ export function createFirstRunView({ guide = false, actions, isLive, document: d
         const lessons = [
             { title: 'Keep the web in reach.', copy: 'Search or open a website in the browser beside you.',
                 hint: 'Drag its title bar to move it. The header button brings it onto your desktop.',
-                actions: [['Move closer to browser', actions.browser], ['Open another browser', actions.newBrowser]] },
+                actions: [['Focus browser', actions.browser], ['Open another browser', actions.newBrowser]] },
             { title: 'Make the space respond.', copy: 'Try the mint ring’s button. Its movement uses components you can edit.',
                 hint: 'Drag the colored shapes. Right-click to inspect, duplicate, or change them.',
                 actions: [['Lift / lower the ring', actions.sculpture], ['Find the shapes', actions.shapes], ['Create an object', actions.objects]] },
