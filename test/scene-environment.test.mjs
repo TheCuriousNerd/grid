@@ -222,6 +222,7 @@ test('scene environment defaults preserve the legacy background and lights', () 
     });
     assert.deepEqual(normalizeSceneLighting(), DEFAULT_SCENE_LIGHTING);
     assert.deepEqual(DEFAULT_SCENE_GRID, {
+        floorEnabled: true,
         showGrid: true,
         centerLineColor: '#444444',
         gridLineColor: '#222222',
@@ -314,6 +315,7 @@ test('scene lighting normalization accepts safe inputs and contains invalid valu
         showBackground: true,
         backgroundColor: '#fedcba'
     }), {
+        floorEnabled: true,
         showGrid: false,
         centerLineColor: '#aabbcc',
         gridLineColor: '#123456',
@@ -642,7 +644,7 @@ test('grid ownership composes lines, underlay, and a borrowed texture and reject
     assert.equal(scene.shadowCatcher.geometry, scene.gridFloorGeometry,
         'shadows stop at exactly the same edge as the visible floor');
     assert.deepEqual(SceneModule.api.getGridFloorBounds.call(scene), {
-        size: 50, tileCount: 10, circular: true
+        floorEnabled: true, size: 50, tileCount: 10, circular: true
     });
     assert.equal(scene.gridFloorTexture.visible, true);
     assert.equal(scene.gridFloorTexture.material.map, texture);
@@ -1338,4 +1340,41 @@ test('a grounded player can jump out after a thin walkable tabletop moves into t
         'the higher overlapping top replaces stale floor support before jumping');
     scene._updateWalkVertical(0.1);
     assert.ok(scene.api.getPlayerPose().position.y > 1.125);
+});
+
+
+test('grid floor toggle removes every visual layer and Walk ground and preserves lighting policy', () => {
+    const scene = createHarness();
+    const owner = Symbol('grid');
+    const texture = new THREE.Texture();
+    const events = [];
+    scene.grid = { modules: { emit: (name, value) => events.push({ name, value }) } };
+    const appearance = { showGrid: true, showBackground: true, texture, surface: true };
+    for (let index = 0; index < 2; index++) {
+        SceneModule.api.applyGridAppearance.call(scene, owner, { ...appearance, floorEnabled: false });
+        for (const mesh of [scene.gridHelper, scene.gridFloorBackground, scene.gridFloorTexture, scene.shadowCatcher]) {
+            assert.equal(mesh.visible, false);
+        }
+        assert.equal(SceneModule.api.getGridFloorBounds.call(scene).floorEnabled, false);
+        SceneModule.api.applyLighting.call(scene, Symbol('lighting'), { shadowCatcher: true });
+        assert.equal(scene.shadowCatcher.visible, false, 'lighting edits cannot restore a disabled floor');
+        SceneModule.api.applyGridAppearance.call(scene, owner, appearance);
+        for (const mesh of [scene.gridHelper, scene.gridFloorBackground, scene.gridFloorTexture, scene.shadowCatcher]) {
+            assert.equal(mesh.visible, true);
+        }
+    }
+    assert.deepEqual(events.map(event => event.value.floorEnabled), [false, true, false, true]);
+    SceneModule.api.applyLighting.call(scene, Symbol('lighting'), { shadowCatcher: false });
+    SceneModule.api.applyGridAppearance.call(scene, owner, { floorEnabled: false });
+    SceneModule.api.applyGridAppearance.call(scene, owner, appearance);
+    assert.equal(scene.shadowCatcher.visible, false);
+    const { scene: walk } = createWalkHarness({ walkMode: true });
+    walk._gridFloorBounds = { floorEnabled: false };
+    walk.camera.position.set(0, WALK_CAMERA_HEIGHT, 0);
+    walk._updateWalkVertical(0.05);
+    assert.equal(walk.walkGrounded, false);
+    assert.ok(walk.camera.position.y < WALK_CAMERA_HEIGHT);
+    SceneModule.api.resetGridAppearance.call(scene, owner);
+    assert.equal(SceneModule.api.getGridFloorBounds.call(scene).floorEnabled, true);
+    texture.dispose();
 });
