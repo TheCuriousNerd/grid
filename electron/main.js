@@ -36,7 +36,7 @@ import {
 import { configureDesktopAudio } from './desktop-audio.js';
 import { registerDesktopSharingIpc } from './desktop-sharing.js';
 import { createDisplayCaptureBroker } from './display-capture.js';
-import { normalizeBrowserProfileScope } from './browser-partitions.js';
+import { externalBrowserPartition, normalizeBrowserProfileScope } from './browser-partitions.js';
 import {
     createBrowsedSessionHardener,
     supportsBrowsedDisplayLoopback
@@ -696,7 +696,27 @@ const createWindow = () => {
     gridWindows.add(win);
     installMainWindowOpenHandler(win, {
         broadcastOutputs,
-        preloadPath: path.join(__dirname, 'window-content-preload.cjs')
+        preloadPath: path.join(__dirname, 'window-content-preload.cjs'),
+        createWebWindow: (options) => new BrowserWindow(options),
+        prepareWebSession: () => {
+            const scope = browserProfileForWindow(win);
+            if (!scope) return null;
+            // Same profile-scoped policy as the desktop browser: local IDE
+            // URLs work, while hardware access needs the existing site prompt.
+            const partition = externalBrowserPartition(scope);
+            hardenBrowsedSession(partition, {
+                allowFullscreen: true,
+                allowMicrophone: true,
+                allowCamera: true,
+                allowDisplayCapture: true,
+                permissionContext: 'desktop browser',
+                blockLoopback: false,
+                denyDownloads: false,
+                onDownload: onBrowsedDownload,
+                restrictSchemes: false
+            });
+            return partition;
+        }
     });
     gridWindowGenerations.set(win, 0);
     win.webContents.on('did-start-navigation', (_event, _url, isInPlace, isMainFrame) => {

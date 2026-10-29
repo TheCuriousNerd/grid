@@ -3,6 +3,7 @@ import { EventEmitter } from 'node:events';
 import test from 'node:test';
 import { createBroadcastOutputManager } from '../electron/broadcast-output.js';
 import { installMainWindowOpenHandler } from '../electron/main-window-open.js';
+import { createBrowsedSessionHardener } from '../electron/browser-session.js';
 
 const ORIGIN = 'http://localhost:312';
 const PRELOAD = '/empty-child-preload.cjs';
@@ -14,6 +15,7 @@ function nativeWindow(id) {
     const win = new EventEmitter();
     win.id = id;
     win.webContents = new EventEmitter();
+    win.webContents.session = { trustedGridSession: true };
     win.webContents.getURL = () => `${ORIGIN}/index.html`;
     win.webContents.setWindowOpenHandler = (handler) => { win.openHandler = handler; };
     win.isDestroyed = () => win.dead === true;
@@ -24,11 +26,27 @@ function nativeWindow(id) {
     return win;
 }
 
-function harness() {
+function harness({ mediaDecision = false, prepareWebSession } = {}) {
     const handlers = new Map();
     const owner = nativeWindow(1);
     let time = 0;
     let token = 0;
+    const prompts = [];
+    const webChildren = [];
+    const webSession = {
+        setPermissionRequestHandler(handler) { this.request = handler; },
+        setPermissionCheckHandler(handler) { this.check = handler; },
+        setDevicePermissionHandler(handler) { this.device = handler; },
+        setDisplayMediaRequestHandler(handler) { this.display = handler; }
+    };
+    const harden = createBrowsedSessionHardener({
+        fromPartition: () => webSession,
+        requestMediaPermission: async (request) => { prompts.push(request); return mediaDecision; }
+    });
+    const prepareSession = prepareWebSession ?? (() => {
+        harden('test-web-session', { allowMicrophone: true, allowCamera: true });
+        return 'test-web-session';
+    });
     const broadcastOutputs = createBroadcastOutputManager({
         ipcMain: { handle: (channel, handler) => handlers.set(channel, handler) },
         auth: (event) => event.owner || null,
@@ -36,10 +54,19 @@ function harness() {
         createToken: () => `test-token-${++token}`,
         now: () => time
     });
-    installMainWindowOpenHandler(owner, { broadcastOutputs, preloadPath: PRELOAD });
+    installMainWindowOpenHandler(owner, {
+        broadcastOutputs, preloadPath: PRELOAD, prepareWebSession: prepareSession,
+        createWebWindow: (options) => {
+            const child = nativeWindow(10 + webChildren.length);
+            child.options = options;
+            child.loadURL = async url => { child.loadedUrl = url; };
+            webChildren.push(child);
+            return child;
+        }
+    });
     const details = (url, frameName = '_blank') => ({ url, frameName, disposition: 'new-window' });
     return {
-        owner, broadcastOutputs, details,
+        owner, broadcastOutputs, details, webSession, prompts, webChildren,
         advance: () => { time += 31_000; },
         call: (payload, from = owner) => handlers.get('grid:broadcast-output')({ owner: from }, payload),
         open: (request) => owner.openHandler(request),
@@ -65,16 +92,19 @@ test('main window restores blob, streamed-file, IDE and ordinary web opens with 
             features: 'nodeIntegration=yes,contextIsolation=no,sandbox=no,webviewTag=yes,preload=/unsafe.cjs'
         };
         const result = h.open(request);
-        assert.equal(result.action, 'allow', url);
-        const preferences = result.overrideBrowserWindowOptions.webPreferences;
+        const isBlob = url.startsWith('blob:');
+        assert.equal(result.action, isBlob ? 'allow' : 'deny', 'native creator-session HTTP popup is cancelled');
+        const child = isBlob ? h.create(request) : h.webChildren.at(-1);
+        const preferences = isBlob ? result.overrideBrowserWindowOptions.webPreferences : child.options.webPreferences;
+        if (!isBlob) assert.equal(child.loadedUrl, url);
         assert.equal(preferences.sandbox, true);
         assert.equal(preferences.contextIsolation, true);
         assert.equal(preferences.nodeIntegration, false);
         assert.equal(preferences.webviewTag, false);
         assert.equal(preferences.plugins, true, 'preserve the native PDF viewer');
         assert.equal(preferences.preload, PRELOAD, 'never inherit the Grid preload');
-        assert.equal(preferences.partition, undefined, 'blob URLs need their creator session');
-        const child = h.create(request);
+        assert.equal(preferences.partition, isBlob ? undefined : 'test-web-session');
+        assert.equal(preferences.javascript, true, 'Chromium PDF viewer requires JavaScript');
         assert.equal(child.dead, undefined, 'an ordinary child must survive did-create-window');
         assert.equal(child.openHandler(h.details('https://example.com/')).action, 'deny');
         assert.equal(h.call({ action: 'status' }).open, false, 'ordinary children are not broadcast outputs');
@@ -107,8 +137,9 @@ test('ordinary opens neither consume a preparation nor replace or close an activ
     assert.equal(output.ratio, 16 / 9);
     assert.equal(h.call({ action: 'status' }).open, true);
 
-    assert.equal(h.open(h.details(IDE_URL)).action, 'allow');
-    const browserChild = h.create(h.details(IDE_URL));
+    assert.equal(h.open(h.details(IDE_URL)).action, 'deny');
+    const browserChild = h.webChildren.at(-1);
+    assert.equal(browserChild.loadedUrl, IDE_URL);
     assert.equal(browserChild.dead, undefined);
     assert.equal(output.dead, undefined);
     assert.equal(h.call({ action: 'status' }).open, true);
@@ -117,7 +148,8 @@ test('ordinary opens neither consume a preparation nor replace or close an activ
     assert.equal(output.dead, true);
     assert.equal(fileChild.dead, undefined, 'broadcast cleanup must not destroy an ordinary file child');
     assert.equal(browserChild.dead, undefined, 'broadcast cleanup must not destroy an IDE child');
-    assert.equal(h.open(h.details(FILE_URL)).action, 'allow');
+    assert.equal(h.open(h.details(FILE_URL)).action, 'deny');
+    assert.equal(h.webChildren.at(-1).loadedUrl, FILE_URL);
 });
 
 test('reserved broadcast paths and names cannot use the ordinary-open fallback', () => {
@@ -154,7 +186,8 @@ test('expired and retired broadcast requests remain denied while ordinary openin
     const expired = h.call({ action: 'prepare' });
     h.advance();
     assert.equal(h.open(expired).action, 'deny');
-    assert.equal(h.open(h.details(IDE_URL)).action, 'allow');
+    assert.equal(h.open(h.details(IDE_URL)).action, 'deny');
+    assert.equal(h.webChildren.at(-1).loadedUrl, IDE_URL);
 
     const retired = h.call({ action: 'prepare' });
     assert.equal(h.open(retired).action, 'allow');
@@ -165,22 +198,87 @@ test('expired and retired broadcast requests remain denied while ordinary openin
     assert.equal(h.open(h.details(BLOB_URL)).action, 'allow');
 });
 
-test('ordinary child navigation and redirects preserve supported URLs but refuse unsafe or broadcast destinations', () => {
+test('web child navigation and redirects preserve HTTP(S) URLs but refuse creator blobs, unsafe and broadcast destinations', () => {
     const h = harness();
     const request = h.details(FILE_URL);
-    assert.equal(h.open(request).action, 'allow');
-    const child = h.create(request);
-    for (const eventName of ['will-navigate', 'will-redirect']) {
-        for (const url of [FILE_URL, BLOB_URL, IDE_URL, 'https://example.com/next']) {
+    assert.equal(h.open(request).action, 'deny');
+    const child = h.webChildren.at(-1);
+    for (const eventName of ['will-navigate', 'will-redirect', 'will-frame-navigate']) {
+        for (const url of [FILE_URL, IDE_URL, 'https://example.com/next']) {
             assert.equal(navigationBlocked(child, eventName, url), false, `${eventName}: ${url}`);
         }
         for (const url of [
             'file:///tmp/private.txt', 'javascript:alert(1)', 'data:text/html,hello',
-            'blob:https://example.com/other', `${ORIGIN}/broadcast-output.html?session=forged`,
+            BLOB_URL, 'blob:https://example.com/other', `${ORIGIN}/broadcast-output.html?session=forged`,
             `${ORIGIN}/%62roadcast-output.html`, `${ORIGIN}/BROADCAST-OUTPUT.HTML`
         ]) {
             assert.equal(navigationBlocked(child, eventName, url), true, `${eventName}: ${url}`);
         }
+    }
+});
+
+test('blob children cannot navigate or embed active pages in the creator session', () => {
+    const h = harness();
+    const child = h.create(h.details(BLOB_URL));
+    for (const eventName of ['will-navigate', 'will-redirect', 'will-frame-navigate']) {
+        assert.equal(navigationBlocked(child, eventName, BLOB_URL), false);
+        assert.equal(navigationBlocked(child, eventName, `${BLOB_URL}#page=2`), false);
+        for (const url of [IDE_URL, FILE_URL, 'https://example.com/', `blob:${ORIGIN}/other`, 'about:blank']) {
+            assert.equal(navigationBlocked(child, eventName, url), true, `${eventName}: ${url}`);
+        }
+        let blocked = false;
+        child.webContents.emit(eventName, { url: IDE_URL, preventDefault: () => { blocked = true; } });
+        assert.equal(blocked, true, 'Electron event-details signature must also be guarded');
+    }
+});
+
+test('HTTP opening fails closed when a hardened session is unavailable without affecting blob or broadcast opening', () => {
+    const h = harness({ prepareWebSession: () => null });
+    assert.equal(h.open(h.details(IDE_URL)).action, 'deny');
+    assert.equal(h.webChildren.length, 0);
+    assert.equal(h.open(h.details(BLOB_URL)).action, 'allow');
+    assert.equal(h.open(h.call({ action: 'prepare' })).action, 'allow');
+});
+
+test('native PDF subframes load without granting arbitrary extension or top-level navigation', () => {
+    const h = harness();
+    const child = h.create(h.details(BLOB_URL));
+    const viewer = 'chrome-extension://mhjfbmdgcfjbbpaeojofohoefgiehjai/pdf-document';
+    for (const [url, isMainFrame, expected] of [
+        [viewer, false, false], [viewer, true, true],
+        ['chrome-extension://another-extension/pdf-document', false, true],
+        ['https://example.com/', false, true]
+    ]) {
+        let blocked = false;
+        child.webContents.emit('will-frame-navigate', {
+            url, isMainFrame, preventDefault: () => { blocked = true; }
+        });
+        assert.equal(blocked, expected, `${url}, main=${isMainFrame}`);
+    }
+});
+
+test('ordinary web children require an origin-specific device decision on both permission paths', async () => {
+    for (const grant of [false, true]) {
+        const h = harness({ mediaDecision: grant });
+        assert.equal(h.open(h.details(IDE_URL)).action, 'deny');
+        assert.equal(h.webChildren.at(-1).options.webPreferences.partition, 'test-web-session');
+        const session = h.webSession;
+        const origin = new URL(IDE_URL).origin;
+        assert.notEqual(session, h.owner.webContents.session);
+        assert.equal(session.check(null, 'media', origin, { mediaType: 'audio' }), false);
+        const allowed = await new Promise(resolve => session.request(null, 'media', resolve, {
+            requestingUrl: IDE_URL, mediaTypes: ['audio']
+        }));
+        assert.equal(allowed, grant);
+        assert.equal(h.prompts.length, 1, 'device access must reach the site permission prompt');
+        assert.equal(h.prompts[0].origin, origin);
+        assert.deepEqual(h.prompts[0].mediaTypes, ['audio']);
+        assert.equal(session.check(null, 'media', origin, { mediaType: 'audio' }), grant);
+        assert.equal(session.check(null, 'media', origin, { mediaType: 'video' }), false);
+        assert.equal(session.check(null, 'media', 'https://other.example', { mediaType: 'audio' }), false);
+        assert.equal(session.device({ deviceType: 'hid' }), false);
+        assert.equal(await new Promise(resolve => session.request(null, 'geolocation', resolve)), false);
+        assert.equal(h.owner.webContents.session.request, undefined, 'trusted Grid session stays unchanged');
     }
 });
 
@@ -197,4 +295,15 @@ test('broadcast children retain their stricter navigation and popup restrictions
     assert.equal(navigationBlocked(child, 'will-navigate', FILE_URL), true);
     assert.equal(navigationBlocked(child, 'will-redirect', request.url), true);
     assert.equal(child.openHandler(h.details(BLOB_URL)).action, 'deny');
+});
+
+test('managed HTTP windows close with their owner and reject POST fallback', () => {
+    const h = harness();
+    assert.equal(h.open({ ...h.details(IDE_URL), postBody: { data: [] } }).action, 'deny');
+    assert.equal(h.webChildren.length, 0);
+    h.open(h.details(IDE_URL));
+    const child = h.webChildren.at(-1);
+    h.owner.destroy();
+    assert.equal(child.dead, true);
+    assert.equal(h.owner.listenerCount('closed'), 0);
 });

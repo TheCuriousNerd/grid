@@ -1183,8 +1183,14 @@ http/https/mailto go through the shared outbound policy in
 refused. Never let page markup reach the document's own navigation: an unclaimed
 href replaces Grid itself. Electron's main-window opening policy separates
 prepared broadcast output from ordinary HTTP(S)/same-origin blob windows. The
-latter have an empty preload and no webviews. File opens use `noopener` and an
-inert MIME allowlist: active document source is plain text, unknown binary is
+latter have an empty preload and no webviews. HTTP(S) opens create a separate
+native window in the profile's hardened desktop-browser session; cancelling
+the native popup is necessary because Electron 43's pre-created WebContents
+ignores session/partition overrides. Both device permission paths use the
+existing site-consent policy. Blob viewers retain their creator session for byte
+access and native PDF rendering. Navigation stays on the original blob, with a
+subframe exception for Chromium's built-in PDF viewer. File opens use `noopener`
+and an inert MIME allowlist: active document source is plain text, unknown binary is
 download-safe, and raster images/audio/video/PDF keep their native viewers.
 `noopener` alone does not isolate same-origin file scripts from Grid storage.
 Keep Help links on the shared outbound policy rather than relying on the native
