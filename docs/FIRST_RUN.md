@@ -6,7 +6,7 @@ The playground contains a real placed **Web Browser**, a placed **Playground gui
 
 The guide has three short chapters:
 
-- **Browse:** use the web panel, move closer with the existing Go To action, or open another normal browser.
+- **Browse:** use the web panel, focus it with the existing Go To action, or open another normal browser.
 - **Make:** move the ring through the real interaction, find the editable shapes, and open Objects.
 - **Connect:** open the actual Avatar, Pointer Tools, Layer Access and Friends controls. The guide explains that layer access is required before inviting and a browser's live view is shared only through its explicit Share control.
 
@@ -45,6 +45,7 @@ Trigger / Actions accepts an optional **Message name** for message events. Blank
 - `npm run test:help`: eligibility, skip/cancellation, independent layers, revision-1 preservation, explicit upgrade, panel records and owner gating, guarded component creation, current spawn navigation, deleted stations, arrival framing and actual ring/fall-recovery runtimes.
 - `npm run test:browser`, `npm run test:windows`, `npm run test:spaces`: existing guest, managed window and persistence contracts.
 - `npm run test:components`, `npm run test:rendering`, `npm run test:physics`, and focused Users/Spawn Point/scene-environment suites: the reused world controls, floor and movement behavior.
+- `npm run test:console`: consumes Enter before a reload can focus another control, preserving the minimized hub.
 - `npm run build:mac:unsigned`: production renderer and isolated unsigned native macOS client.
 
-Native QA covers fresh enrollment, the placed browser, chapter controls, the ring interaction, a real Walk-mode fall beyond the finite floor, module reload and saved-content return. Older profile/import safeguards retain the earlier profile-suite coverage. Multiplayer invitation delivery, long browsing sessions and immersive hardware behavior remain separate verification work; onboarding does not claim those were exercised by the single-client walkthrough.
+Native QA covers fresh enrollment, the placed browser, chapter controls, the ring interaction, a real Walk-mode fall beyond the finite floor, repeated module reload, a full application restart, minimized-hub retention and saved-content return. Older profile/import safeguards retain the earlier profile-suite coverage. Multiplayer invitation delivery, long browsing sessions and immersive hardware behavior remain separate verification work; onboarding does not claim those were exercised by the single-client walkthrough.
