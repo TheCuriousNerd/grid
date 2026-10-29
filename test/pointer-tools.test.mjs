@@ -13,7 +13,7 @@ const drawing = () => ({
 });
 
 test('assignments are independent and recover corrupt preferences within bounds', () => {
-    assert.deepEqual(normalizePointerTools(), { left: 'default', right: 'default', drawingTool: 'brush', leftDragCamera: false, rightDragCamera: true, leftClickSelection: true, leftDragSelection: true, width: 0.04, thickness: 0.01, eraserMode: 'sections', eraserSize: 0.2, distance: 3, color: '#ffcc00' });
+    assert.deepEqual(normalizePointerTools(), { left: 'default', right: 'default', drawingTool: 'brush', leftDragCamera: false, rightDragCamera: true, leftClickSelection: false, leftDragSelection: true, width: 0.04, thickness: 0.01, eraserMode: 'sections', eraserSize: 0.2, distance: 3, color: '#ffcc00' });
     const tools = new PointerTools({ modules: {} }, {}, {});
     tools.preferences = normalizePointerTools({ right: 'draw', width: -3, distance: Infinity, color: '<bad>' });
     assert.equal(tools.isAssigned(0), false);
@@ -44,7 +44,7 @@ test('saved drawing reconstructs real mesh geometry and transforms and disposes 
     restored.onDestroy();
 });
 
-test('left click and drag selection default on and persist independently of each other', (t) => {
+test('left click selection defaults off and persists independently of drag selection', (t) => {
     const h = harness(t);
     h.tools.setPreferences({ leftClickSelection: true });
     assert.equal(h.tools.isClickSelectionEnabled(0), true);
@@ -69,6 +69,7 @@ test('left click and drag selection default on and persist independently of each
     assert.equal(h.tools.isDragSelectionEnabled(0), false);
     h.tools.selectTool('left', 'default');
     assert.equal(h.tools.isDragSelectionEnabled(0), true);
+    assert.equal(h.tools.isClickSelectionEnabled(0), false);
 });
 
 test('obsolete right drag selection never arms a marquee or disables right camera drag', (t) => {
@@ -395,6 +396,7 @@ test('Drawing Tools opens as a normal managed window, restores and activates wit
     const preference = key => assignments.querySelectorAll('[data-preference]').find(n => n.dataset.preference === key);
     assert.equal(preference('rightDragSelection'), undefined);
     const clickSelection = preference('leftClickSelection');
+    assert.equal(clickSelection.checked, false);
     clickSelection.checked = true; clickSelection.listeners.change();
     assert.equal(tools.isClickSelectionEnabled(0), true);
     assert.equal(preference('leftDragSelection').checked, true);
@@ -402,6 +404,9 @@ test('Drawing Tools opens as a normal managed window, restores and activates wit
     preference('leftDragSelection').checked = true; preference('leftDragSelection').listeners.change();
     assert.equal(clickSelection.checked, true);
     assert.equal(saved.get('pointerTools:v1').leftDragSelection, true);
+    assignments.children.at(-1).children.find(n => n.attributes['aria-label'] === 'Reset mouse actions').listeners.click();
+    assert.equal(tools.isClickSelectionEnabled(0), false);
+    assert.equal(tools.isDragSelectionEnabled(0), true);
 
     assert.equal(drawing.querySelectorAll('[data-brush-preference]').length,5);
     assert.equal(windowKinds.get(kind)().icon,undefined,'no Drawing Tools title icon');
