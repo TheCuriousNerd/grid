@@ -1180,9 +1180,23 @@ Help claims every link a page renders (`HelpMenu._helpLinkTarget`): `#help/<id>`
 navigates the manual, a bare `#section` scrolls inside the page being read, and
 http/https/mailto go through the shared outbound policy in
 `ui/OutboundLinks.js` — the same one previewed Markdown uses. Anything else is
-refused. Never let page markup reach the document's own navigation: the Electron
-main window installs no window-open handler, so an unclaimed `target="_blank"`
-spawns an unmanaged BrowserWindow and an unclaimed href replaces Grid itself.
+refused. Never let page markup reach the document's own navigation: an unclaimed
+href replaces Grid itself. Electron's main-window opening policy separates
+prepared broadcast output from ordinary HTTP(S)/same-origin blob windows. The
+latter have an empty preload and no webviews. HTTP(S) opens create a separate
+native window in the profile's hardened desktop-browser session; cancelling
+the native popup is necessary because Electron 43's pre-created WebContents
+ignores session/partition overrides. Both device permission paths use the
+existing site-consent policy. Blob viewers retain their creator session for byte
+access and native PDF rendering. Navigation stays on the original blob, with a
+subframe exception for Chromium's built-in PDF viewer. File opens use `noopener`
+and an inert MIME allowlist: active document source is plain text, unknown binary is
+download-safe, and raster images/audio/video/PDF keep their native viewers.
+Ordinary children retire when their owner document navigates, its renderer exits,
+or its window closes; same-document and subframe navigation keep them alive.
+`noopener` alone does not isolate same-origin file scripts from Grid storage.
+Keep Help links on the shared outbound policy rather than relying on the native
+window fallback.
 
 Interface artwork comes from one semantic icon layer
 (`ui/icons/IconManifest.js`). Feature code names an icon by what it means

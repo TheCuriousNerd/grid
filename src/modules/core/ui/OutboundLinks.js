@@ -4,8 +4,8 @@
  * registered by external modules.
  *
  * Such a link never gets to navigate Grid's own window, and never reaches
- * Electron's default popup path — the main window installs no window-open
- * handler, so `target="_blank"` there would spawn an unmanaged BrowserWindow.
+ * Electron's ordinary file/web popup path. Those sandboxed native children
+ * are separate from Grid's managed browser surfaces and broadcast output.
  * Web pages go to core.browser (or the desktop bridge behind it) and only a
  * plain browser tab is left as the fallback. core.browser is resolved live and
  * stays optional: it can be disabled for the session like any core module, and

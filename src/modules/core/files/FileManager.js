@@ -1,4 +1,5 @@
 import { getDefaultModelUpAxis, resolveMimeType } from './FileTypeSupport.js';
+import { safeFileOpenContentType } from './FileOpenContentType.js';
 import { PRESENTATION_EPOCH_FIELD } from '../entities/Entity.js';
 import { setGridIcon } from '../ui/icons/GridIcon.js';
 import { normalizeAvatarModel } from '../../../../shared/avatar-model.js';
@@ -1802,9 +1803,10 @@ export class FileManager {
             : blob;
     }
 
-    // Open locally held bytes with the same semantics as a world FileEntity:
-    // preserve the declared MIME type for normal files, but stream very large
-    // files directly from storage so the renderer never owns a giant Blob.
+    // Open locally held bytes with the same semantics as a world FileEntity.
+    // Keep browser-decoded media/PDF types, but display active document source
+    // as plain text: blob windows share Grid's origin even with noopener.
+    // Stream very large files so the renderer never owns a giant Blob.
     async openLocalFile(meta) {
         if (!this._isValidHash(meta?.hash)) return false;
         const available = await this.hasBlobFor(meta.hash);
@@ -1812,17 +1814,21 @@ export class FileManager {
         const size = await this.getAuthoritativeFileSize(null, meta);
         if (Number(size) >= DIRECT_LOCAL_OPEN_URL_MIN_BYTES) {
             const directUrl = this.getBlobUrl(meta.hash, {
-                mimeType: meta.mimeType,
-                name: meta.name
+                // Resolve the name before filtering. Passing it onward could
+                // turn an octet-stream fallback back into an active type.
+                mimeType: safeFileOpenContentType(resolveMimeType(meta.mimeType, meta.name))
             });
             if (!directUrl) return false;
-            window.open(directUrl, '_blank');
+            window.open(directUrl, '_blank', 'noopener');
             return true;
         }
 
         const blob = await this.ensureBlob(null, meta);
         if (!blob) return false;
-        window.open(URL.createObjectURL(blob), '_blank');
+        // Rewrap only the outgoing view. In-world consumers and cached bytes
+        // retain their original type (for example SVG image previews).
+        const openBlob = new Blob([blob], { type: safeFileOpenContentType(blob.type) });
+        window.open(URL.createObjectURL(openBlob), '_blank', 'noopener');
         return true;
     }
 
