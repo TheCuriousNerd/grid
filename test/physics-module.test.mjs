@@ -1723,6 +1723,13 @@ test('system ground follows the active grid footprint, edits, and scene replacem
     assert.equal(ray(4, 4).length, 0, 'square corners are outside the circular floor');
     assert.ok(Math.abs(ray(4.9, 0)[0]?.point.y) < 1e-8);
     assert.equal(ray(0, 0, -0.2).length, 0, 'space beneath the slab is empty');
+    floor.floorEnabled = false;
+    h.emit('scene:grid-changed');
+    assert.equal(ray(0, 0).length, 0, 'disabled grid has no ground collision');
+    assert.equal(h.physics.world.bodies.has('core.physics:ground'), false);
+    floor.floorEnabled = true;
+    h.emit('scene:grid-changed');
+    assert.ok(Math.abs(ray(0, 0)[0]?.point.y) < 1e-8, 're-enabling restores ground');
     const firstGround = h.physics.world.bodies.get('core.physics:ground');
     h.emit('scene:grid-changed');
     assert.equal(h.physics.world.bodies.get('core.physics:ground'), firstGround,
