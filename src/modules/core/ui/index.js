@@ -20,6 +20,7 @@ import { WindowLauncherWidgets } from './WindowLauncherWidgets.js';
 import { ObjectsMenu } from './ObjectsMenu.js';
 import { HelpMenu } from './HelpMenu.js';
 import { WelcomeTour } from './WelcomeTour.js';
+import { FirstRunExperience } from './FirstRunExperience.js';
 import { HelpRegistry } from './HelpRegistry.js';
 import { SettingsRegistry } from './SettingsRegistry.js';
 import { ModuleActionsRegistry } from './ModuleActionsRegistry.js';
@@ -199,6 +200,8 @@ const CoreUI = {
 
         this.welcomeTour = new WelcomeTour(grid, this.windowManager);
         this.welcomeTour.init();
+        this.firstRunExperience = new FirstRunExperience(grid, this.windowManager, ctx);
+        this.firstRunExperience.init();
 
         this.helpMenu = new HelpMenu(grid, this.windowManager, this.helpRegistry);
         this.helpMenu.init();
@@ -223,6 +226,7 @@ const CoreUI = {
         this.windowManager.restore();
         this.widgetManager.restore();
         this.welcomeTour.restore(ctx?.previousState?.welcomeTourState);
+        this.firstRunExperience.restore(ctx?.previousState?.firstRunState);
 
         // Static API methods are safe to pass as callbacks and always retain
         // the current module instance. Runtime-installed delegates such as
@@ -405,6 +409,9 @@ const CoreUI = {
         const moduleActions = reloading && this.moduleActionsRegistry
             ? this.moduleActionsRegistry.captureState()
             : null;
+        const firstRunState = reloading && this.firstRunExperience
+            ? this.firstRunExperience.captureState()
+            : null;
         const welcomeTourState = reloading && this.welcomeTour
             ? this.welcomeTour.captureState()
             : null;
@@ -413,7 +420,7 @@ const CoreUI = {
         // component can't leave the rest of the UI half-alive.
         const components = [
             this.partyHUD, this.friendsWindow, this.avatarEmotes, this.discBuilder, this.cyberdeck, this.helpMenu,
-            this.welcomeTour,
+            this.firstRunExperience, this.welcomeTour,
             this.moduleActionsRegistry,
             this.settingsRegistry, this.helpRegistry, this.objectsMenu,
             this.worldInteractions, this.chatPanel, this.contextMenu,
@@ -432,6 +439,7 @@ const CoreUI = {
             }
         }
         this.partyHUD = this.friendsWindow = this.cyberdeck = this.helpMenu = this.welcomeTour = null;
+        this.firstRunExperience = null;
         this.discBuilder = null;
         this.avatarEmotes = null;
         this.helpRegistry = this.objectsMenu = null;
@@ -445,7 +453,7 @@ const CoreUI = {
         this.mainMenu = this.manager = null;
 
         if (windowKinds || widgetState || helpPages || settingsSections
-            || moduleActions || welcomeTourState) {
+            || moduleActions || welcomeTourState || firstRunState) {
             return {
                 windowKinds,
                 windowKindDuplicateParams,
@@ -453,12 +461,15 @@ const CoreUI = {
                 helpPages,
                 settingsSections,
                 moduleActions,
-                welcomeTourState
+                welcomeTourState,
+                firstRunState
             };
         }
     },
 
     api: {
+        startFirstRun() { return this.firstRunExperience?.start?.() ?? false; },
+        openFirstRun() { return this.firstRunExperience?.open?.() || null; },
         openAvatarEmotes() { return this.avatarEmotes?.open(); },
         confirm(options) {
             return this.confirmationDialog?.open(options) ?? Promise.resolve(false);

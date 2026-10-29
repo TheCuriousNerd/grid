@@ -439,6 +439,10 @@ const BUILT_IN_HELP_PAGES = [
             <p><strong>Grid</strong> is a local-first 3D spatial computing environment. Instead of
             windows on a flat desktop, your apps, files, and objects live in a navigable 3D space
             that you can walk through, arrange, and share with other people in real time.</p>
+            <p>Choose <strong>Playground</strong> in this Help window to open Getting Started.
+            Its <strong>Enter playground</strong> button creates a separate personal layer with a real
+            interactive sculpture, editable objects, and a return-home portal. You can skip it, revisit it,
+            and keep your changes without replacing your existing spaces.</p>
             <h3>Your first five minutes</h3>
             <ul>
                 <li><strong>Move around</strong> — <kbd>W</kbd><kbd>A</kbd><kbd>S</kbd><kbd>D</kbd> to move,

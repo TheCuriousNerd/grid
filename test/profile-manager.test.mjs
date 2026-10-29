@@ -1593,3 +1593,27 @@ test('server-disabled profiles cannot activate even with valid vault credentials
     await assert.rejects(manager.unlockProfile(original.profileId, 'blocked profile password'), /disabled by the server/);
     assert.equal(manager.getSession(), null);
 });
+
+test('only newly created identities receive the first-run eligibility marker', async () => {
+    const transport = new MemoryTransport();
+    const manager = makeManager(transport); await manager._loadIndex();
+    const full = await manager.createProfile({ name: 'New user', password: 'new profile password' });
+    assert.equal(full.firstRunExperienceVersion, 1);
+    assert.equal(manager.getProfiles().find(profile => profile.id === full.profileId).firstRunExperienceVersion, 1);
+    const backup = await manager.exportCurrentProfile();
+    assert.equal(backup.profile.firstRunExperienceVersion, undefined, 'eligibility is local, not part of an exported identity');
+    backup.profile.firstRunExperienceVersion = 1;
+    const importedManager = makeManager(new MemoryTransport()); await importedManager._loadIndex();
+    const imported = await importedManager.importProfile(backup);
+    assert.equal(imported.firstRunExperienceVersion, undefined, 'an imported profile is not a new identity');
+    assert.equal((await importedManager.unlockProfile(imported.id, 'new profile password')).firstRunExperienceVersion, undefined);
+    const guest = await manager.createGuestProfile();
+    assert.equal(guest.firstRunExperienceVersion, 1);
+    // Simulate an index from before onboarding existed: reopening must not add a marker.
+    const index = await transport.load(ProfileFiles.INDEX_FILE);
+    for (const descriptor of index.profiles) delete descriptor.firstRunExperienceVersion;
+    await transport.save(ProfileFiles.INDEX_FILE, index);
+    const returning = makeManager(transport); await returning._loadIndex();
+    assert.equal((await returning.unlockProfile(full.profileId, 'new profile password')).firstRunExperienceVersion, undefined);
+    assert.equal((await returning.enterGuestProfile()).firstRunExperienceVersion, undefined);
+});
