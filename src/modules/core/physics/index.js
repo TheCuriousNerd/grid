@@ -1525,20 +1525,24 @@ export function createCorePhysicsModule() {
             if (this._destroyed || !this.world) return false;
             const floor = normalizeGridFloor(
                 this.grid?.modules?.get?.('core.scene')?.api?.getGridFloorBounds?.());
-            const key = gridFloorKey(floor);
+            const key = `${floor.floorEnabled}:${gridFloorKey(floor)}`;
             if (key === this._systemGroundKey) return false;
-            this.world.createBody(this.systemOwnerToken, {
-                id: SYSTEM_GROUND_ID,
-                type: 'static',
-                position: { x: 0, y: -0.05, z: 0 },
-                colliders: [{
-                    id: 'ground',
-                    shape: createGridFloorShape(floor),
-                    layers: MAX_LAYER_MASK,
-                    mask: MAX_LAYER_MASK,
-                    metadata: { system: true, walkable: true, spatialKind: 'implicit-ground' }
-                }]
-            });
+            if (!floor.floorEnabled) {
+                this.world.removeBody(this.systemOwnerToken, SYSTEM_GROUND_ID);
+            } else {
+                this.world.createBody(this.systemOwnerToken, {
+                    id: SYSTEM_GROUND_ID,
+                    type: 'static',
+                    position: { x: 0, y: -0.05, z: 0 },
+                    colliders: [{
+                        id: 'ground',
+                        shape: createGridFloorShape(floor),
+                        layers: MAX_LAYER_MASK,
+                        mask: MAX_LAYER_MASK,
+                        metadata: { system: true, walkable: true, spatialKind: 'implicit-ground' }
+                    }]
+                });
+            }
             this._systemGroundKey = key;
             // A resized floor may no longer support a sleeping object.
             for (const body of this.world.bodies.values()) {
