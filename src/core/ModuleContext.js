@@ -54,6 +54,36 @@ export class ScopedModuleStorage {
         return value;
     }
 
+    // Opt-in profile documents survive an origin/port change. Keep the
+    // synchronous preference API separate: existing modules do not acquire
+    // network writes merely by using set().
+    async getDurable(key, fallback = null) {
+        if (typeof key !== 'string' || !key) throw new TypeError('Module storage keys must be non-empty strings');
+        const result = await this._storage()?.readUserSettings?.();
+        if (!result || result.failed) throw new Error('Profile documents are unavailable');
+        const data = cloneModuleData(result.settings?.[this.storageKey]);
+        return Object.prototype.hasOwnProperty.call(data, key) ? data[key] : fallback;
+    }
+
+    async setDurable(key, value) {
+        if (typeof key !== 'string' || !key) throw new TypeError('Module storage keys must be non-empty strings');
+        if (await this._storage()?.setModuleData?.(this.moduleId, key, value) !== true) {
+            throw new Error(`Could not persist profile documents for '${this.moduleId}'`);
+        }
+        return value;
+    }
+
+    async clearDurable() {
+        const storage = this._storage();
+        // Compatibility with recovery cores that predate durable namespaces.
+        if (!storage?.setModuleData) return false;
+        const result = await storage.readUserSettings();
+        if (!result || result.failed) throw new Error('Profile documents are unavailable');
+        if (!Object.keys(cloneModuleData(result.settings?.[this.storageKey])).length) return false;
+        if (await storage.setUserSetting(this.storageKey, null) !== true) throw new Error('Profile documents could not be cleared');
+        return true;
+    }
+
     remove(key) {
         if (typeof key !== 'string' || !key) {
             throw new TypeError('Module storage keys must be non-empty strings');

@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 
 import { StorageManager } from '../src/modules/core/storage/StorageManager.js';
+import { ScopedModuleStorage } from '../src/core/ModuleContext.js';
 
 function clone(value) {
     return JSON.parse(JSON.stringify(value));
@@ -46,6 +47,44 @@ function createManager(initialSettings) {
         }
     };
 }
+
+test('durable module keys merge atomically with settings and restore across renderer origins', async () => {
+    const fixture = createManager({ cameraFov: 92 });
+    const api = {
+        readUserSettings: () => fixture.manager.readUserSettings(),
+        setUserSetting: (...args) => fixture.manager.setUserSetting(...args),
+        setModuleData: (...args) => fixture.manager.setModuleData(...args)
+    };
+    const manager = { get: id => id === 'core.storage' ? { api } : null };
+    const first = new ScopedModuleStorage(manager, 'ext.first');
+    const second = new ScopedModuleStorage(manager, 'ext.second');
+    await Promise.all([
+        first.setDurable('one', { layer: 3 }), first.setDurable('two', [1, 2]),
+        second.setDurable('one', 'separate'), fixture.manager.setUserSetting('cameraFov', 85)
+    ]);
+    const reopened = new ScopedModuleStorage(manager, 'ext.first');
+    assert.deepEqual(await reopened.getDurable('one'), { layer: 3 });
+    assert.deepEqual(await reopened.getDurable('two'), [1, 2]);
+    assert.equal(await second.getDurable('one'), 'separate');
+    assert.equal(fixture.getDisk().cameraFov, 85);
+    assert.equal(await first.clearDurable(), true);
+    assert.equal(await reopened.getDurable('one'), null);
+    assert.equal(await second.getDurable('one'), 'separate');
+});
+
+test('durable module reads and writes fail closed when the profile document is unavailable', async () => {
+    const fixture = createManager({ 'moduleData:v1:core.ui': { progress: { layer: 4 } } });
+    fixture.setRead(async () => ({ ok: false, content: null }));
+    const api = {
+        readUserSettings: () => fixture.manager.readUserSettings(),
+        setModuleData: (...args) => fixture.manager.setModuleData(...args)
+    };
+    const storage = new ScopedModuleStorage({ get: () => ({ api }) }, 'core.ui');
+    await assert.rejects(storage.getDurable('progress'), /unavailable/);
+    await assert.rejects(storage.setDurable('progress', { layer: 5 }), /Could not persist/);
+    await assert.rejects(storage.clearDurable(), /unavailable/);
+    assert.deepEqual(fixture.getDisk(), { 'moduleData:v1:core.ui': { progress: { layer: 4 } } });
+});
 
 test('getUserSettings upgrades missing defaults without replacing saved or unknown values', async () => {
     const fixture = createManager({ cameraFov: 92, extensionPreference: 'kept' });

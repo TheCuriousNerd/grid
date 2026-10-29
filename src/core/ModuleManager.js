@@ -1,6 +1,6 @@
 import { SpaceModuleUsage } from './SpaceModuleUsage.js';
 import { HookRegistry } from './HookRegistry.js';
-import { ModuleContext, createScopedGrid } from './ModuleContext.js';
+import { ModuleContext, ScopedModuleStorage, createScopedGrid } from './ModuleContext.js';
 import { fetchModuleText, importFromCode, deriveIdFromURL } from './ModuleLoader.js';
 import { scanModuleSource, summarizeScanFindings } from './ModuleScanner.js';
 import { selectRuntime, sandboxDefinition, executionMode, executionStatus, sandboxDetails } from './ModuleSandbox.js';
@@ -1383,6 +1383,7 @@ export class ModuleManager {
         }
 
         const context = this.contexts.get(id);
+        const durableDataCleared = await (context?.storage || new ScopedModuleStorage(this, id)).clearDurable();
         let localDataCleared = false;
         if (context?.storage) {
             localDataCleared = context.storage.clear();
@@ -1398,7 +1399,7 @@ export class ModuleManager {
             storage.remove(key);
         }
 
-        const result = { id, localDataCleared, custom };
+        const result = { id, localDataCleared: localDataCleared || durableDataCleared, custom };
         this.emit('module:data-cleared', result);
         return result;
     }

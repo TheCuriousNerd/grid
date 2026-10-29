@@ -286,14 +286,25 @@ hot-swap.
 
 ### Module-owned profile data
 
-`grid.storage` is a synchronous, JSON-backed namespace scoped to
-`grid.moduleId`:
+`grid.storage` is a JSON-backed namespace scoped to `grid.moduleId`.
+Its preference methods are synchronous:
 
 ```javascript
 grid.storage.set('preferences', { compact: true });
 const preferences = grid.storage.get('preferences', { compact: false });
 grid.storage.remove('preferences');
 ```
+
+For small state that must follow a server-backed profile across renderer
+origins (including a changed Electron port), use the opt-in asynchronous
+`getDurable(key, fallback)`, `setDurable(key, value)`, and `clearDurable()`
+methods. These use the module's own namespace in the profile settings document.
+Writes merge individual keys in the settings transaction queue and reject when
+storage is unavailable. Existing `set()` calls remain browser-local and do not
+implicitly make network writes. Standalone profiles still use origin-scoped
+IndexedDB. A module using durable data declares `dataLifecycle: true` and an
+`onClearData` hook; the explicit module reset also clears its durable namespace.
+Neither reload nor uninstall clears it.
 
 Reload, disable, unload, uninstall, and reinstall leave this data intact. The
 Cyberdeck Modules tab exposes **Clear related data** from an external module

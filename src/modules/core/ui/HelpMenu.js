@@ -280,7 +280,14 @@ export class HelpMenu {
         appendIconLabel(tourBtn, 'sparkles', 'Tour', { size: 16 });
         tourBtn.onclick = () => this._openTutorial();
 
-        toolbar.append(backBtn, fwdBtn, homeBtn, search, tourBtn);
+        const playgroundBtn = document.createElement('button');
+        playgroundBtn.type = 'button';
+        playgroundBtn.className = 'help-tour-btn';
+        playgroundBtn.textContent = 'Playground';
+        playgroundBtn.title = 'Open Getting Started and return to your starter world';
+        playgroundBtn.onclick = () => this.grid.modules.get('core.ui')?.api?.openFirstRun?.();
+
+        toolbar.append(backBtn, fwdBtn, homeBtn, search, playgroundBtn, tourBtn);
 
         const tabstrip = document.createElement('div');
         tabstrip.className = 'help-tabs';

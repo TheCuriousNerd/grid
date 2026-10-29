@@ -773,6 +773,9 @@ export class ConsoleManager {
         if (event.key === 'Tab') {
             if (this._completeCommand(input)) event.preventDefault();
         } else if (event.key === 'Enter') {
+            // Commands can rebuild the focused UI before this key's default
+            // action runs (for example, restoring a minimized window).
+            event.preventDefault();
             const command = input.value.trim();
             if (!command) return;
             this.log(`> ${command}`, LEVELS.command.color, 'command', 'command');

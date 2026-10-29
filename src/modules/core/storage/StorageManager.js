@@ -1162,6 +1162,24 @@ export class StorageManager {
     }
 
     // Set a single user setting, preserving others
+    async setModuleData(moduleId, key, value) {
+        if (typeof moduleId !== 'string' || !/^[a-zA-Z0-9_.-]{1,128}$/.test(moduleId)
+            || typeof key !== 'string' || !key) throw new TypeError('A module id and data key are required');
+        // Merge each key inside the same queue as all other profile settings
+        // writes, so independent keys/modules cannot overwrite each other.
+        const snapshot = JSON.parse(JSON.stringify(value));
+        return this._queueUserSettingsTask(async () => {
+            const { settings, failed } = await this._readMergedUserSettings();
+            if (failed) return false;
+            const namespace = `moduleData:v1:${moduleId}`;
+            const current = settings[namespace];
+            const data = current && typeof current === 'object' && !Array.isArray(current) ? current : {};
+            settings[namespace] = { ...data, [key]: snapshot };
+            const result = await this.saveFile('user_settings.json', settings);
+            return !result?.error;
+        });
+    }
+
     async setUserSetting(key, value) {
         return await this._queueUserSettingsTask(async () => {
             try {

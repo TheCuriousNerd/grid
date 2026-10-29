@@ -94,6 +94,9 @@ export class TriggerComponentRuntime {
         if (this.destroyed) return false;
         const component = this.context.getComponent();
         if ((component.properties.event || 'interact') !== eventName) return false;
+        const message = component.properties.message;
+        if (eventName === 'message' && typeof message === 'string'
+            && message.trim() && event?.name !== message.trim()) return false;
         const generation = this.sequenceGeneration;
         const controller = new AbortController();
         this.sequenceControllers.add(controller);
@@ -151,6 +154,7 @@ export function createTriggerComponentDefinition() {
         allowMultiple: true,
         defaultProperties: {
             event: 'interact',
+            message: '',
             audience: 'everyone',
             activation: 'double-click',
             actions: []
@@ -166,6 +170,11 @@ export function createTriggerComponentDefinition() {
                     { value: 'stay', label: 'Local player stays in a Trigger Volume' },
                     { value: 'exit', label: 'Local player exits a Trigger Volume' }
                 ]
+            },
+            message: {
+                type: 'string', label: 'Message name',
+                description: 'Only run for this message. Blank accepts every message.',
+                visibleWhen: { property: 'event', equals: 'message' }
             },
             activation: {
                 type: 'enum', label: 'Activate with',
