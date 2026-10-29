@@ -589,33 +589,47 @@ test('an action can be run without a key, and reports whether anything answered'
     assert.equal(errors.length, 1);
 });
 
-test('core.input awaits persisted movement style and keeps it through reload', async (t) => {
-    const previousWindow = globalThis.window;
-    const previousDocument = globalThis.document;
-    globalThis.window = new FakeWindow();
-    globalThis.document = { activeElement: target('BODY'), addEventListener() {}, removeEventListener() {} };
-    const grid = { modules: {
-        get: id => id === 'core.storage' ? { api: {
-            get: () => null,
-            getUserSettings: async () => ({ directionalMovement: true })
-        } } : null,
-        on() {}, off() {}, emit() {}
-    } };
-    t.after(() => {
-        inputModule.onUnload(grid, {});
-        if (previousWindow === undefined) delete globalThis.window;
-        else globalThis.window = previousWindow;
-        if (previousDocument === undefined) delete globalThis.document;
-        else globalThis.document = previousDocument;
+for (const directionalMovement of [undefined, false, true]) {
+    test(`core.input applies movement preference ${directionalMovement} through two reloads`, async (t) => {
+        const previousWindow = globalThis.window;
+        const previousDocument = globalThis.document;
+        globalThis.window = new FakeWindow();
+        globalThis.document = { activeElement: target('BODY'), addEventListener() {}, removeEventListener() {} };
+        let settingsChanged;
+        const grid = { modules: {
+            get: id => id === 'core.storage' ? { api: {
+                get: () => null,
+                getUserSettings: async () => ({ directionalMovement })
+            } } : null,
+            on(event, handler) { if (event === 'settings:changed') settingsChanged = handler; },
+            off() {}, emit() {}
+        } };
+        t.after(() => {
+            inputModule.onUnload(grid, {});
+            if (previousWindow === undefined) delete globalThis.window;
+            else globalThis.window = previousWindow;
+            if (previousDocument === undefined) delete globalThis.document;
+            else globalThis.document = previousDocument;
+        });
+        await inputModule.onLoad(grid, {});
+        const assertLayout = (enabled) => {
+            assert.equal(inputModule.controller.bindings.get('KeyA'), enabled ? 'left' : 'rotateLeft');
+            assert.equal(inputModule.controller.bindings.get('KeyQ'), enabled ? 'rotateLeft' : 'left');
+        };
+        assertLayout(directionalMovement !== false);
+        for (let reload = 0; reload < 2; reload++) {
+            const previousState = inputModule.onUnload(grid, { reloading: true });
+            await inputModule.onLoad(grid, { previousState });
+            assertLayout(directionalMovement !== false);
+        }
+        settingsChanged({ key: 'directionalMovement', value: false });
+        assertLayout(false);
+        settingsChanged({ key: 'directionalMovement', value: true });
+        assertLayout(true);
+        settingsChanged({ key: 'directionalMovement', value: undefined });
+        assertLayout(true);
     });
-    await inputModule.onLoad(grid, {});
-    assert.equal(inputModule.controller.bindings.get('KeyA'), 'left');
-    assert.equal(inputModule.controller.bindings.get('KeyQ'), 'rotateLeft');
-    const previousState = inputModule.onUnload(grid, { reloading: true });
-    await inputModule.onLoad(grid, { previousState });
-    assert.equal(inputModule.controller.bindings.get('KeyA'), 'left');
-    assert.equal(inputModule.controller.bindings.get('KeyQ'), 'rotateLeft');
-});
+}
 
 test('every core.input api method survives being called off the api object', async (t) => {
     const previousWindow = globalThis.window;

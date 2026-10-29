@@ -1211,7 +1211,9 @@ function applySceneEnvironment(sceneModule, value = {}) {
         sceneModule.directionalLight.castShadow = environment.keyCastShadow && sceneModule.directionalLight.intensity>0.0001;
     }
     if (sceneModule.shadowCatcher) {
-        sceneModule.shadowCatcher.visible = environment.shadowCatcher;
+        sceneModule._shadowCatcherEnabled = environment.shadowCatcher;
+        sceneModule.shadowCatcher.visible = environment.shadowCatcher
+            && sceneModule._gridFloorBounds?.floorEnabled !== false;
         // ShadowMaterial otherwise paints equally dark silhouettes even when a
         // celestial light fades to zero. Match the catcher to available light.
         const sun=sceneModule.directionalLight?.castShadow ? sceneModule.directionalLight.intensity : 0;
@@ -1404,13 +1406,13 @@ function applySceneGridResources(sceneModule, value = {}) {
     const appearance = normalizeSceneGrid(value);
     const texture = value?.texture?.isTexture ? value.texture : null;
     ensureSceneGridGeometry(sceneModule, appearance);
-    sceneModule.gridHelper.visible = appearance.showGrid;
+    sceneModule.gridHelper.visible = appearance.floorEnabled && appearance.showGrid;
     applyGridHelperColors(
         sceneModule.gridHelper,
         appearance.centerLineColor,
         appearance.gridLineColor
     );
-    sceneModule.gridFloorBackground.visible = appearance.showBackground;
+    sceneModule.gridFloorBackground.visible = appearance.floorEnabled && appearance.showBackground;
     const background = splitSerializedColor(
         appearance.backgroundColor,
         DEFAULT_SCENE_GRID.backgroundColor
@@ -1429,10 +1431,15 @@ function applySceneGridResources(sceneModule, value = {}) {
     // A floor shader draws on the same surface, so it keeps that surface
     // rendered even when no image is assigned. Without the request the mesh
     // would stay hidden and an image-less shader would have nothing to shade.
-    sceneModule.gridFloorTexture.visible = !!texture || value?.surface === true;
+    sceneModule.gridFloorTexture.visible = appearance.floorEnabled && (!!texture || value?.surface === true);
+    if (sceneModule.shadowCatcher) {
+        sceneModule.shadowCatcher.visible = appearance.floorEnabled
+            && (sceneModule._shadowCatcherEnabled ?? DEFAULT_SCENE_ENVIRONMENT.shadowCatcher);
+    }
     const previousFloor = sceneModule._gridFloorBounds;
     sceneModule._gridFloorBounds = normalizeGridFloor(appearance);
-    if (gridFloorKey(previousFloor) !== gridFloorKey(appearance)) {
+    if (gridFloorKey(previousFloor) !== gridFloorKey(appearance)
+        || normalizeGridFloor(previousFloor).floorEnabled !== appearance.floorEnabled) {
         sceneModule.grid?.modules?.emit?.('scene:grid-changed', { ...sceneModule._gridFloorBounds });
     }
     return appearance;
@@ -1838,7 +1845,8 @@ export default {
         this.shadowCatcher.rotation.x = -Math.PI / 2;
         this.shadowCatcher.position.y = SHADOW_CATCHER_HEIGHT;
         this.shadowCatcher.receiveShadow = true;
-        this.shadowCatcher.visible = DEFAULT_SCENE_ENVIRONMENT.shadowCatcher;
+        this._shadowCatcherEnabled = DEFAULT_SCENE_ENVIRONMENT.shadowCatcher;
+        this.shadowCatcher.visible = this._shadowCatcherEnabled;
         this.shadowCatcher.raycast = () => {};
         this.scene.add(this.shadowCatcher);
 
@@ -2099,7 +2107,7 @@ export default {
         this._freeLookRequested = false;
         this.freeLookDelta = { x: 0, y: 0 };
         this.doubleClickMouseLook = initialUserSettings?.doubleClickMouseLook !== false;
-        this.directionalMovement = initialUserSettings?.directionalMovement === true;
+        this.directionalMovement = initialUserSettings?.directionalMovement !== false;
         this.disableRightDragVrmTurning = initialUserSettings?.disableRightDragVrmTurning !== false;
         this.disableRightDragDiscTurning = initialUserSettings?.disableRightDragDiscTurning === true;
         this.showTargetingReticle = initialUserSettings?.showTargetingReticle !== false;
@@ -2108,7 +2116,7 @@ export default {
         grid.modules.on('settings:changed', ({ key, value }) => {
             if (key === 'doubleClickMouseLook') this.doubleClickMouseLook = value !== false;
             if (key === 'crouchToggle') { this.crouchToggle = value === true; this._crouchLatched = false; }
-            if (key === 'directionalMovement') this.directionalMovement = value === true;
+            if (key === 'directionalMovement') this.directionalMovement = value !== false;
             if (key === 'disableRightDragVrmTurning') this.disableRightDragVrmTurning = value !== false;
             if (key === 'disableRightDragDiscTurning') this.disableRightDragDiscTurning = value === true;
             if (key === 'showTargetingReticle') {

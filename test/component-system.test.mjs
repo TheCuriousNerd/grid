@@ -4596,6 +4596,8 @@ test('Space Skybox rejects stale async texture loads and preserves the newest ge
 test('Space Grid preserves legacy defaults, owns its floor texture, and updates presentation in place', async () => {
     const definition = createSpaceGridComponentDefinition();
     assert.equal(definition.type, 'space-grid');
+    assert.equal(definition.defaultProperties.floorEnabled, true);
+    assert.equal(definition.propertySchema.floorEnabled.type, 'boolean');
     assert.deepEqual(definition.targets, ['space']);
     assert.equal(definition.allowMultiple, false);
     assert.deepEqual(definition.defaultProperties, {
