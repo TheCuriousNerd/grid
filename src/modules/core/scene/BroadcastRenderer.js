@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import { RendererLocalTextureCache, UnsupportedRendererTextureError } from './RendererLocalTextures.js';
 
 export const BROADCAST_DEFAULTS = Object.freeze({ width: 1280, height: 720, fps: 30, transparent: false });
 export const BROADCAST_LIMITS = Object.freeze({ width: 3840, height: 2160, fps: 60 });
@@ -75,6 +76,7 @@ export class BroadcastRenderer {
         this.cameraId = typeof previousState?.cameraId === 'string' ? previousState.cameraId : null;
         this.allowAuthoredSwitches = false;
         this.renderer = null;
+        this.textureResources = null;
         this.canvas = null;
         this.camera = null;
         this.renderedFrames = 0;
@@ -154,6 +156,7 @@ export class BroadcastRenderer {
         this.stop();
         try {
             this.renderer = this.createRenderer(canvas);
+            this.textureResources = new RendererLocalTextureCache(this.renderer);
             this.canvas = canvas;
             this.options = normalized;
             this.renderer.setPixelRatio?.(1);
@@ -235,33 +238,36 @@ export class BroadcastRenderer {
                 }
             }
             if (showAvatar) avatar.setLocalAvatarOpacity?.(1);
-            const clear = descriptor?.clear || { mode: 'space' };
-            if (this.options.transparent) {
-                scene.background = null;
-                // These scene-owned surfaces also draw sky/video backgrounds.
-                // Keep authored geometry and environment lighting in the shot.
-                for (const surface of [module.liveEquirectangularBackground, module.flatlandBackgroundSurface]) {
-                    if (!surface?.visible) continue;
-                    hidden.push(surface); surface.visible = false;
+            this.textureResources.render(scene, () => {
+                const clear = descriptor?.clear || { mode: 'space' };
+                if (this.options.transparent) {
+                    scene.background = null;
+                    // Generate environment/probe pixels before hiding the sky
+                    // from the final alpha pass; lighting remains authored.
+                    for (const surface of [module.liveEquirectangularBackground, module.flatlandBackgroundSurface]) {
+                        if (!surface?.visible) continue;
+                        hidden.push(surface); surface.visible = false;
+                    }
+                    renderer.setClearColor?.('#000000', 0);
+                } else if (clear.mode === 'color' || clear.mode === 'transparent') {
+                    scene.background = null;
+                    renderer.setClearColor?.(clear.color || '#000000', 1);
+                } else {
+                    const color = module.renderer?.getClearColor?.(new THREE.Color()) || '#000000';
+                    renderer.setClearColor?.(color, 1);
                 }
-                renderer.setClearColor?.('#000000', 0);
-            } else if (clear.mode === 'color' || clear.mode === 'transparent') {
-                scene.background = null;
-                renderer.setClearColor?.(clear.color || '#000000', 1);
-            } else {
-                const color = module.renderer?.getClearColor?.(new THREE.Color()) || '#000000';
-                renderer.setClearColor?.(color, 1);
-            }
-            renderer.render(scene, this.camera);
+                renderer.render(scene, this.camera);
+            }, { excludedLayers: [this.punchLayer] });
             this.renderedFrames++;
             this._setError(null);
             return true;
-        } catch {
+        } catch (error) {
             try {
                 renderer.setClearColor?.('#000000', this.options.transparent ? 0 : 1);
                 renderer.clear?.(true, true, true);
             } catch { /* lost context */ }
-            this._setError('Broadcast rendering failed. Reopen the output window to retry.');
+            this._setError(error instanceof UnsupportedRendererTextureError
+                ? error.message : 'Broadcast rendering failed. Reopen the output window to retry.');
             return false;
         } finally {
             if (showAvatar) {
@@ -299,6 +305,8 @@ export class BroadcastRenderer {
     stop(error = null) {
         this.canvas?.removeEventListener?.('webglcontextlost', this._contextLost);
         const renderer = this.renderer;
+        this.textureResources?.destroy?.();
+        this.textureResources = null;
         this.renderer = null;
         this.canvas = null;
         this.camera = null;

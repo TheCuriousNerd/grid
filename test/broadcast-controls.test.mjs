@@ -259,7 +259,7 @@ test('native output can be closed after rendering fails and panel disposal remov
     assert.equal(disposedKind, 1);
 });
 
-function deletionHarness({ type = 'core:cube', children = false } = {}) {
+function deletionHarness({ type = 'core:cube', children = false, confirm = () => true } = {}) {
     const record = createBroadcastCameraGraph(camera(), 'Wide', ids())[0];
     const id = record.data.components[0].id;
     const object = { id: record.data.id, type, data: record.data };
@@ -267,25 +267,28 @@ function deletionHarness({ type = 'core:cube', children = false } = {}) {
     if (children) objects.set('child', { id: 'child', data: { components: [{ type: 'parent-attachment', enabled: false, properties: { parentObjectId: object.id } }] } });
     const state = { running: true, cameraId: id };
     const navigation = camera(), source = camera();
-    let allowed = true, useNavigation = false, restoredWithNewApi = 0, entityRemovals = 0;
-    const revision = () => componentRevision(object.data.components);
-    const assertRevision = expected => {
-        if (expected !== revision()) throw new Error('Component edit conflict');
+    let allowed = true, deleteAllowed = true, useNavigation = false, restoredWithNewApi = 0, entityRemovals = 0, activeLayer = 1;
+    let currentUser = 'owner';
+    const confirmations = [];
+    const revision = (target = { id: object.id }) => componentRevision(objects.get(target.id)?.data.components);
+    const assertRevision = (target, expected) => {
+        if (expected !== revision(target)) throw new Error('Component edit conflict');
     };
     const api = {
-        getComponents: () => structuredClone(object.data.components),
+        getComponents: target => structuredClone(objects.get(target.id)?.data.components || []),
         getComponentRevision: revision,
-        getComponentsWithRevision: target => ({ target, components: structuredClone(object.data.components), revision: revision() }),
+        getComponentsWithRevision: target => ({ target, components: structuredClone(objects.get(target.id)?.data.components || []), revision: revision(target) }),
         removeComponent(target, componentId, options) {
             if (!allowed) return false;
-            assertRevision(options.expectedRevision);
-            object.data.components = object.data.components.filter(component => component.id !== componentId);
+            assertRevision(target, options.expectedRevision);
+            const live = objects.get(target.id);
+            live.data.components = live.data.components.filter(component => component.id !== componentId);
             return true;
         },
         async restoreComponentsSnapshot(target, snapshot, options) {
             if (!allowed) return false;
-            assertRevision(options.expectedRevision);
-            object.data.components = structuredClone(snapshot);
+            assertRevision(target, options.expectedRevision);
+            objects.get(target.id).data.components = structuredClone(snapshot);
             return true;
         }
     };
@@ -294,48 +297,73 @@ function deletionHarness({ type = 'core:cube', children = false } = {}) {
         cameraDirector: { getCamera: () => useNavigation ? navigation : source },
         api: {
             getBroadcastState: () => state,
-            listBroadcastCameras: () => objects.has(object.id) && object.data.components.some(component => component.id === id)
+            listBroadcastCameras: () => objects.get(object.id)?.data.components.some(component => component.id === id)
                 ? [{ id, label: 'Wide', metadata: { target: { kind: 'object', id: object.id } } }] : [],
             selectBroadcastCamera: cameraId => { state.cameraId = cameraId; }
         }
     };
-    const grid = { modules: { get(moduleId) {
-        if (moduleId === 'core.scene') return scene;
-        if (moduleId === 'core.entities') return { api: { get: key => objects.get(key), getAll: () => [...objects.values()] } };
-        if (moduleId === 'core.components') return { api: componentsApi };
-        if (moduleId === 'core.spaces') return { api: { getActiveEntityIds: () => new Set(objects.keys()) } };
-        if (moduleId === 'core.ui') return { api: ui };
-        return null;
-    } } };
+    const modules = new Map();
+    const grid = { modules: { get: id => modules.get(id) } };
     const history = new UndoHistory(grid);
     const ui = {
+        confirm: options => { confirmations.push(options); return confirm(options); },
+        inspectActiveWorld: ({ entityId }) => ({ activeLayer,
+            context: { type: 'personal', owner: currentUser, targetLayer: activeLayer },
+            entities: objects.has(entityId) ? [{ id: entityId, canModify: allowed, canDelete: deleteAllowed }] : [] }),
         runWorldMutation: work => history.runMutation(work),
         registerUndo: entry => { history.push(entry); return true; },
         removeEntity(key, label) {
-            if (!allowed || key !== object.id) return false;
+            if (!deleteAllowed || key !== object.id) return false;
             entityRemovals++; objects.delete(key);
             history.push({ label, undo: () => objects.set(key, object), redo: () => objects.delete(key) });
             return true;
         }
     };
+    modules.set('core.ui', { api: ui });
+    modules.set('core.scene', scene);
+    modules.set('core.entities', { api: { get: key => objects.get(key), getAll: () => [...objects.values()] } });
+    modules.set('core.components', { get api() { return componentsApi; } });
+    modules.set('core.spaces', { api: { getActiveEntityIds: () => new Set(objects.keys()) } });
+    modules.set('core.users', { api: { getCurrentUser: () => ({ publicKey: currentUser }) } });
     const panel = new BroadcastPanel(grid, {}, { Output: FakeOutput });
-    return { panel, id, state, object, objects, history, get entityRemovals() { return entityRemovals; },
+    return { panel, id, state, object, objects, modules, ui, confirmations, history, get entityRemovals() { return entityRemovals; },
         get restoredWithNewApi() { return restoredWithNewApi; },
-        deny: () => { allowed = false; }, protectNavigation: () => { useNavigation = true; },
+        deny: () => { allowed = deleteAllowed = false; },
+        denyModify: () => { allowed = false; }, denyDelete: () => { deleteAllowed = false; },
+        protectNavigation: () => { useNavigation = true; },
+        changeWorld: layer => { activeLayer = layer; }, changeUser: key => { currentUser = key; },
         replaceComponentsApi: () => { componentsApi = { ...api, async restoreComponentsSnapshot(...args) {
             restoredWithNewApi++; return api.restoreComponentsSnapshot(...args);
         } }; }
     };
 }
 
+function pendingDeletion(options = {}) {
+    let decide;
+    const confirmation = new Promise(resolve => { decide = resolve; });
+    const harness = deletionHarness({ ...options, confirm: () => confirmation });
+    harness.decide = decide;
+    return harness;
+}
+
 test('camera X deletes a standalone camera through world history, blanks its selection and can undo', async t => {
     installDocument(t);
-    const h = deletionHarness({ type: 'core:group' });
+    const h = pendingDeletion({ type: 'core:group' });
     t.after(() => h.panel.destroy());
     const view = h.panel.build();
     const remove = descendants(view.content).find(node => node.attributes.get('aria-label') === 'Delete camera Wide');
     assert.equal(remove.disabled, false);
     remove.listeners.get('click')(); await settle();
+    assert.equal(h.confirmations.length, 1, 'the real X listener must request confirmation');
+    assert.equal(h.confirmations[0].signal, h.panel.lifecycle.signal);
+    assert.match(h.confirmations[0].message, /Wide/);
+    assert.match(h.confirmations[0].message, /empty camera object/);
+    assert.match(h.confirmations[0].message, /will go blank/);
+    assert.match(h.confirmations[0].message, /navigation view will not be shown/);
+    assert.equal(h.entityRemovals, 0, 'opening confirmation must not delete or reserve history');
+    assert.equal(h.history.mutating, false);
+    assert.equal(h.history.undoStack.length, 0);
+    h.decide(true); await settle();
     assert.equal(h.entityRemovals, 1);
     assert.equal(h.objects.has(h.object.id), false);
     assert.equal(h.state.cameraId, h.id, 'deleting the active shot must not expose the navigation view');
@@ -353,6 +381,8 @@ test('deleting a camera on a populated group preserves children and uses revisio
     const h = deletionHarness({ type: 'core:group', children: true });
     t.after(() => h.panel.destroy());
     await h.panel.removeCamera(h.id);
+    assert.match(h.confirmations[0].message, /only the Camera component/);
+    assert.match(h.confirmations[0].message, /other content stay/);
     assert.equal(h.entityRemovals, 0);
     assert.equal(h.objects.size, 2);
     assert.deepEqual(h.object.data.components, []);
@@ -379,6 +409,152 @@ test('navigation cameras, stale IDs, edit rejection and a busy world history can
     await assert.rejects(other.panel.removeCamera(other.id), /edit permissions/);
     assert.equal(other.object.data.components[0].id, other.id);
     assert.equal(other.history.undoStack.length, 0);
+});
+
+test('cancelling camera confirmation leaves the camera, output selection and undo history untouched', async t => {
+    for (const type of ['core:group', 'core:cube']) {
+        const h = pendingDeletion({ type }); t.after(() => h.panel.destroy());
+        const pending = h.panel.removeCamera(h.id);
+        assert.equal(h.confirmations.length, 1);
+        assert.equal(await h.panel.removeCamera(h.id), false, 'a second view cannot start a competing deletion');
+        h.decide(false);
+        assert.equal(await pending, false);
+        assert.equal(h.object.data.components[0].id, h.id);
+        assert.equal(h.objects.has(h.object.id), true);
+        assert.equal(h.state.cameraId, h.id);
+        assert.equal(h.history.undoStack.length, 0);
+    }
+});
+
+test('unavailable confirmation, UI replacement and lifecycle cancellation cannot authorize deletion', async t => {
+    const missing = deletionHarness(); t.after(() => missing.panel.destroy());
+    delete missing.ui.confirm;
+    assert.equal(await missing.panel.removeCamera(missing.id), false);
+    assert.equal(missing.object.data.components.length, 1);
+    for (const change of [
+        h => h.panel.destroy(),
+        h => h.panel.lifecycle.abort(),
+        h => h.modules.delete('core.ui'),
+        h => h.modules.set('core.ui', { api: { ...h.ui } })
+    ]) {
+        const h = pendingDeletion({ type: 'core:group' }); t.after(() => h.panel.destroy());
+        const pending = h.panel.removeCamera(h.id);
+        change(h);
+        h.decide(true); // A late or faulty dialog result is never sufficient.
+        assert.equal(await pending, false);
+        assert.equal(h.entityRemovals, 0);
+        assert.equal(h.object.data.components[0].id, h.id);
+        assert.equal(h.history.undoStack.length, 0);
+    }
+});
+
+test('confirmation cannot delete a replacement object or a camera edited while the dialog is open', async t => {
+    for (const change of [
+        h => h.objects.set(h.object.id, { ...h.object, data: structuredClone(h.object.data) }),
+        h => { h.object.data.components[0].properties.fieldOfView = 42; },
+        h => { h.object.data.name = 'A different shot'; }
+    ]) {
+        const h = pendingDeletion({ type: 'core:group' }); t.after(() => h.panel.destroy());
+        const pending = h.panel.removeCamera(h.id);
+        change(h); h.decide(true);
+        await assert.rejects(pending, /changed.*deletion again/);
+        assert.equal(h.entityRemovals, 0);
+        assert.equal(h.objects.get(h.object.id).data.components[0].id, h.id);
+        assert.equal(h.history.undoStack.length, 0);
+    }
+});
+
+test('confirmation cannot cross module reload, active world or profile boundaries', async t => {
+    for (const change of [
+        h => h.replaceComponentsApi(),
+        h => { h.modules.get('core.components').registry = {}; },
+        h => h.modules.set('core.entities', { ...h.modules.get('core.entities') }),
+        h => h.modules.set('core.spaces', { ...h.modules.get('core.spaces') }),
+        h => h.changeWorld(2),
+        h => h.changeUser('replacement-profile')
+    ]) {
+        const h = pendingDeletion(); t.after(() => h.panel.destroy());
+        const pending = h.panel.removeCamera(h.id);
+        change(h); h.decide(true);
+        await assert.rejects(pending, /changed.*deletion again/);
+        assert.equal(h.object.data.components[0].id, h.id);
+        assert.equal(h.history.undoStack.length, 0);
+    }
+});
+
+test('revoked delete or component-edit permission is rechecked after camera confirmation', async t => {
+    for (const type of ['core:group', 'core:cube']) {
+        const h = pendingDeletion({ type }); t.after(() => h.panel.destroy());
+        const pending = h.panel.removeCamera(h.id);
+        if (type === 'core:group') h.denyDelete(); else h.denyModify();
+        h.decide(true);
+        await assert.rejects(pending, /edit permissions/);
+        assert.equal(h.entityRemovals, 0);
+        assert.equal(h.object.data.components[0].id, h.id);
+        assert.equal(h.history.undoStack.length, 0);
+    }
+});
+
+test('camera deletion checks the permission matching its approved scope', async t => {
+    const standalone = deletionHarness({ type: 'core:group' }); t.after(() => standalone.panel.destroy());
+    standalone.denyModify();
+    assert.equal(await standalone.panel.removeCamera(standalone.id), true,
+        'a permitted whole-object delete does not require component-edit permission');
+    const attached = deletionHarness(); t.after(() => attached.panel.destroy());
+    attached.denyDelete();
+    assert.equal(await attached.panel.removeCamera(attached.id), true,
+        'a component-only edit does not require deleting the preserved host');
+    assert.equal(attached.objects.has(attached.object.id), true);
+});
+
+test('new or removed children cannot change the deletion scope approved for a camera', async t => {
+    for (const scenario of [
+        { children: false, change: h => h.objects.set('new-child', { id: 'new-child', data: { components: [
+            { type: 'parent-attachment', properties: { parentObjectId: h.object.id } }
+        ] } }) },
+        { children: true, change: h => h.objects.delete('child') },
+        { children: true, change: h => h.objects.set('new-child', { id: 'new-child', data: { components: [
+            { type: 'parent-attachment', properties: { parentObjectId: h.object.id } }
+        ] } }) }
+    ]) {
+        const h = pendingDeletion({ type: 'core:group', children: scenario.children }); t.after(() => h.panel.destroy());
+        const pending = h.panel.removeCamera(h.id);
+        scenario.change(h); h.decide(true);
+        await assert.rejects(pending, /deletion scope changed/);
+        assert.equal(h.entityRemovals, 0);
+        assert.equal(h.objects.has(h.object.id), true);
+        assert.equal(h.object.data.components[0].id, h.id);
+        assert.equal(h.history.undoStack.length, 0);
+    }
+});
+
+test('camera deletion revalidates again inside a delayed world mutation boundary', async t => {
+    const h = deletionHarness(); t.after(() => h.panel.destroy());
+    let enterMutation;
+    h.ui.runWorldMutation = work => new Promise((resolve, reject) => {
+        enterMutation = () => h.history.runMutation(work).then(resolve, reject);
+    });
+    const pending = h.panel.removeCamera(h.id);
+    while (!enterMutation) await Promise.resolve();
+    assert.equal(h.confirmations.length, 1);
+    h.deny(); enterMutation();
+    await assert.rejects(pending, /edit permissions/);
+    assert.equal(h.object.data.components[0].id, h.id);
+    assert.equal(h.history.undoStack.length, 0);
+});
+
+test('component-only deletion preserves a moving host and does not treat its pose as the camera revision', async t => {
+    const h = pendingDeletion(); t.after(() => h.panel.destroy());
+    const pending = h.panel.removeCamera(h.id);
+    h.object.data.position = { x: 10, y: 2, z: 3 };
+    h.decide(true);
+    assert.equal(await pending, true);
+    assert.equal(h.entityRemovals, 0);
+    assert.deepEqual(h.object.data.position, { x: 10, y: 2, z: 3 });
+    assert.deepEqual(h.object.data.components, []);
+    assert.equal(await h.history.undo(), true);
+    assert.deepEqual(h.object.data.position, { x: 10, y: 2, z: 3 });
+    assert.equal(h.object.data.components[0].id, h.id);
 });
 
 test('alpha window settings survive a controls reload, force borderless and stay locked while output is open', t => {
