@@ -14,6 +14,7 @@ import {
 } from './CodexAppServerAdapter.js';
 import { WORKSPACE_DEFAULTS, LEGACY_DEFAULT_HASHES, WORKSPACE_GUIDANCE_START, WORKSPACE_GUIDANCE_END, managedGuidance } from './workspaceDefaults.js';
 import { MockAgentAdapter } from './MockAgentAdapter.js';
+import { ensureLocalNodeRuntime } from './LocalRuntime.js';
 import { Conversations } from './Conversations.js';
 import { FollowupMessages } from './FollowupMessages.js';
 import { DelegationBridge } from './DelegationBridge.js';
@@ -676,10 +677,22 @@ export class AgentHost {
         this.delegations = new Map();
         this.adapter = null;
         this.adapterReady = null;
+        this.adapterOperations = 0;
+        this.adapterOperationWaiters = new Set();
+        this.adapterUpdateCheck = null;
+        this.adapterRestartPromise = null;
+        this.codexUpdatePending = false;
+        this.lastCodexUpdateCheck = 0;
         this.closed = false;
         this.nextSequence = 1;
         this.sweepTimer = setInterval(() => this._sweepSessions(), 60_000);
         this.sweepTimer.unref?.();
+        this.codexUpdateTimer = setInterval(() => {
+            void this._checkCodexUpdate().catch(error => {
+                if (!this.closed) console.warn(`[AI Dev] Codex update check failed: ${error.message}`);
+            });
+        }, 30_000);
+        this.codexUpdateTimer.unref?.();
         if (this.enabled) {
             fs.mkdirSync(this.workspaceRoot, { recursive: true, mode: 0o700 });
             this._loadAuthorizedProfiles();
@@ -972,7 +985,7 @@ export class AgentHost {
                 ? await this.adapterFactory()
                 : this.adapterName === 'mock'
                     ? new MockAgentAdapter()
-                    : new CodexAppServerAdapter();
+                    : new CodexAppServerAdapter({ localRuntime: ensureLocalNodeRuntime(this.stateRoot) });
             startingAdapter = adapter;
             this.adapter = adapter;
             adapter.on('notification', (message) => this._onAdapterNotification(message));
@@ -992,6 +1005,101 @@ export class AgentHost {
             if (this.adapter === startingAdapter) this.adapter = null;
             throw error;
         }
+    }
+
+    _codexConnectionIdle() {
+        return !this.closed && !this.adapterOperations &&
+            !this.adapter?.requestsInFlight && !this.adapter?.loginPending &&
+            !this.pendingApprovals.size && !this.pendingSpaceTools.size &&
+            ![...this.sessions.values()].some(session => session.restorePromise || session.pendingThreadStarts) &&
+            ![...this.threads.values()].some(thread => thread.activeTurnId || thread.turnStarting ||
+                thread.maintenance || thread.watching);
+    }
+
+    async _waitForAdapterOperations() {
+        if (this.adapterOperations) await new Promise(resolve => this.adapterOperationWaiters.add(resolve));
+    }
+
+    async _checkCodexUpdate({ force = false } = {}) {
+        if (this.closed) return false;
+        if (this.adapterUpdateCheck) return await this.adapterUpdateCheck;
+        const adapter = this.adapter;
+        if (!adapter?.hasRuntimeUpdate || !this.adapterReady) return false;
+        if (!this.codexUpdatePending && !force && Date.now() - this.lastCodexUpdateCheck < 30_000) return false;
+        this.adapterUpdateCheck = (async () => {
+            if (!this.codexUpdatePending) {
+                this.lastCodexUpdateCheck = Date.now();
+                const changed = await adapter.hasRuntimeUpdate();
+                if (this.closed || this.adapter !== adapter) return false;
+                this.codexUpdatePending = changed;
+            }
+            if (!this.codexUpdatePending || !this._codexConnectionIdle()) return false;
+            // Publish the gate synchronously before stopping the old child.
+            // New socket requests and adapter lookups wait for restoration.
+            const restart = this._restartCodexConnection(adapter);
+            this.adapterRestartPromise = restart;
+            this.adapterReady = restart;
+            try {
+                await restart;
+                this.codexUpdatePending = false;
+                this.lastCodexUpdateCheck = Date.now();
+                return true;
+            } catch (error) {
+                // Keep the same adapter/listeners and durable recovery gates.
+                // A later poll or explicit send can retry an incomplete update.
+                if (!this.closed) this._onAdapterError(new Error(`Codex updated, but reconnecting failed: ${error.message}`));
+                return false;
+            } finally {
+                if (this.adapterReady === restart) this.adapterReady = Promise.resolve(adapter);
+                this.adapterRestartPromise = null;
+                if (!this.closed) for (const session of this.sessions.values()) void this._pushStatus(session);
+            }
+        })();
+        try { return await this.adapterUpdateCheck; }
+        finally { this.adapterUpdateCheck = null; }
+    }
+
+    async _restartCodexConnection(adapter) {
+        const roots = [...this.threads.values()].filter(thread =>
+            !thread.parentThreadId && !thread.archived && !thread.providerResumePending);
+        for (const thread of roots) thread.providerResumePending = true;
+        try { this._persistThreadStateNow(); }
+        catch (error) {
+            for (const thread of roots) thread.providerResumePending = false;
+            throw error;
+        }
+        await adapter.stop();
+        try {
+            if (this.closed) throw new Error('Grid is shutting down');
+            await adapter.start();
+            if (this.closed) throw new Error('Grid is shutting down');
+        } catch (error) {
+            // Failed initialize/permission negotiation can leave a child alive.
+            // Stop it before a status read or later poll retries startup.
+            await adapter.stop().catch(() => {});
+            throw error;
+        }
+        for (const thread of roots) {
+            if (this.closed) throw new Error('Grid is shutting down');
+            if (this.threads.get(thread.id) !== thread || thread.archived) continue;
+            try {
+                await adapter.resumeThread({
+                    threadId: thread.id, providerThreadId: thread.providerThreadId || thread.id,
+                    cwd: thread.cwd, mode: thread.mode, model: thread.model,
+                    runtimeWorkspaceRoots: thread.runtimeWorkspaceRoots || [thread.cwd],
+                    conversationContext: this.conversations.editContext(thread)
+                });
+                thread.providerResumePending = false;
+            } catch {
+                // Keep the transcript and retry recovery on the next explicit
+                // send. Never recreate an archived chat or replay a prompt.
+            }
+        }
+        this._persistThreadStateNow();
+        for (const thread of this.threads.values()) {
+            if (thread.parentThreadId) void this._watchSubagent(thread);
+        }
+        return adapter;
     }
 
     attachSocket(ws) {
@@ -1273,6 +1381,24 @@ export class AgentHost {
     }
 
     async _handleMessage(ws, message) {
+        if (['thread/start', 'turn/start', 'message/send'].includes(message?.type)) {
+            await this._checkCodexUpdate({ force: true });
+        }
+        if (this.adapterRestartPromise) await this.adapterRestartPromise;
+        if (this.closed || !ws.aiSession || ws.readyState !== 1) {
+            throw new Error('AI Dev connection closed');
+        }
+        this.adapterOperations++;
+        try { return await this._dispatchMessage(ws, message); }
+        finally {
+            if (!--this.adapterOperations) {
+                for (const resolve of this.adapterOperationWaiters) resolve();
+                this.adapterOperationWaiters.clear();
+            }
+        }
+    }
+
+    async _dispatchMessage(ws, message) {
         const session = ws.aiSession;
         session.lastSeenAt = Date.now();
         const payload = message?.payload && typeof message.payload === 'object'
@@ -1668,6 +1794,7 @@ export class AgentHost {
     }
 
     async _startThread(session, payload, controllerSocket = null) {
+        if (!this.adapterOperations) await this._checkCodexUpdate({ force: true });
         if ([...session.threads].filter(id => !this.threads.get(id)?.parentThreadId && !this.threads.get(id)?.archived).length + (session.pendingThreadStarts || 0) >= MAX_THREADS_PER_SESSION || session.threads.size + (session.pendingThreadStarts || 0) >= MAX_TRACKED_THREADS) {
             throw new Error('Archive an AI Dev conversation before starting another, or remove a saved chat if storage capacity is reached');
         }
@@ -1890,6 +2017,10 @@ export class AgentHost {
     }
 
     async _startTurn(session, payload, controllerSocket = null, delegation = null, submission = null) {
+        // A follow-up can begin inside a tool-response notification. Let that
+        // request settle so its update preflight sees the actual idle boundary.
+        if (submission?.alreadyLogged) await this._waitForAdapterOperations();
+        if (!this.adapterOperations) await this._checkCodexUpdate({ force: true });
         const thread = this._ownedThread(session, payload.threadId);
         if (thread.archived || thread.maintenance) throw new Error('Restore the conversation or wait for its tool upgrade before sending');
         if (thread.activeTurnId || thread.turnStarting) {
@@ -2572,7 +2703,7 @@ export class AgentHost {
         const thread = this.threads.get(threadId);
         const session = thread && this.sessions.get(thread.sessionId);
         if (!thread || !session || this._rootThread(thread).delegation?.closed) {
-            this._denyUpstreamRequest(request);
+            this._denyUpstreamRequest(request, 'decline', 'The owning Grid conversation or permission grant is no longer available.');
             return;
         }
         if (request.method === USER_INPUT_METHOD) {
@@ -2587,17 +2718,6 @@ export class AgentHost {
             (Array.isArray(request.params?.proposedNetworkPolicyAmendments) &&
                 request.params.proposedNetworkPolicyAmendments.length)
         );
-        if (thread.mode === 'module' && asksForExpandedAuthority) {
-            this._denyUpstreamRequest(request);
-            this._appendEvent(thread, {
-                kind: 'approval-denied-policy',
-                turnId: request.params?.turnId || null,
-                itemId: request.params?.itemId || null,
-                approvalType: request.method.includes('file') ? 'file-change' : 'permissions',
-                reason: 'Sandbox mode cannot expand filesystem, execution, or network authority.'
-            });
-            return;
-        }
         const publicId = crypto.randomUUID();
         const pending = {
             publicId,
@@ -2615,7 +2735,7 @@ export class AgentHost {
         pending.timer = setTimeout(() => {
             if (!this.pendingApprovals.has(publicId)) return;
             this.pendingApprovals.delete(publicId);
-            this._denyUpstreamRequest(request);
+            this._denyUpstreamRequest(request, 'decline', 'The approval expired before the user answered.');
             this._appendEvent(thread, { kind: 'approval-expired', requestId: publicId });
         }, normalizeAiDevLimits(session.limits).approvalTimeoutSeconds * 1000);
         pending.timer.unref?.();
@@ -2862,9 +2982,15 @@ export class AgentHost {
         this._appendEvent(thread, questionRequest);
     }
 
-    _denyUpstreamRequest(request, decision = 'decline') {
+    _denyUpstreamRequest(request, decision = 'decline', reason = 'Grid could not authorize this request.') {
         if (request.method === USER_INPUT_METHOD) {
             this.adapter?.respond(request.id, { answers: {} });
+        } else if (decision === 'decline') {
+            // A host policy/timeout is not a user decline. Preserve that
+            // distinction on the wire rather than fabricating a decision.
+            this.adapter?.respond(request.id, null, {
+                code: -32003, message: `${reason} No user approval decision was made.`
+            });
         } else if (request.method === 'item/permissions/requestApproval') {
             this.adapter?.respond(request.id, { permissions: {}, scope: 'turn' });
         } else if (request.method === 'execCommandApproval' || request.method === 'applyPatchApproval') {
@@ -3032,6 +3158,10 @@ export class AgentHost {
     async close() {
         if (this.closed) return;
         this.closed = true;
+        clearInterval(this.codexUpdateTimer);
+        for (const resolve of this.adapterOperationWaiters) resolve();
+        this.adapterOperationWaiters.clear();
+        await this.adapterUpdateCheck?.catch(() => {});
         for (const thread of this.threads.values()) this.followups.cancel(thread, 'Grid is shutting down');
         for (const session of this.sessions.values()) this._revokeDelegation(session);
         clearInterval(this.sweepTimer);

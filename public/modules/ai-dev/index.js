@@ -13,7 +13,7 @@ export const manifest = {
     id: 'ext.ai-dev',
     name: 'AI Dev',
     icon: 'grid:sparkles',
-    version: '0.19.17',
+    version: '0.19.18',
     description: 'Private Codex presence, workspace review, and development inside Grid',
     dataLifecycle: true,
     dependencies: [
@@ -943,7 +943,8 @@ function eventText(event) {
         }
         case 'approval-resolved': return event.decision ? `Decision: ${event.decision}` : 'Resolved';
         case 'approval-expired': return event.reason || 'No decision was made before the approval expired.';
-        case 'approval-denied-policy': return event.reason || 'The module sandbox denied expanded authority.';
+        case 'approval-denied-policy': return (event.reason || 'Grid policy blocked this request.') +
+            '\nGrid blocked this request before showing an approval prompt. No user rejection was recorded.';
         case 'user-input-requested': return (event.questions || [])
             .map((question) => `${question.header || 'Question'}: ${question.question || ''}`)
             .join('\n');
@@ -1092,7 +1093,7 @@ export function projectTranscriptEvents(events = []) {
             continue;
         }
         if (event.kind === 'approval-denied-policy') {
-            items.push({ type: 'error', text: eventText(event), event });
+            items.push({ type: 'error', title: 'Blocked by Grid policy', text: eventText(event), event });
             continue;
         }
         if (event.kind === 'turn-limit-reached') {
@@ -1207,7 +1208,7 @@ export function conversationExport({ threadId, title, assistantName = 'AI Dev', 
         if (item.type === 'activity') return {
             type: item.type, entries: item.entries.map(entry => ({ label: entry.label, text: entry.text }))
         };
-        return { type: item.type, text: item.text || eventText(item.event) };
+        return { type: item.type, ...(item.title ? { title: item.title } : {}), text: item.text || eventText(item.event) };
     });
     const data = { version: 1, threadId, title, assistantName, historyTruncated, inProgress, transcript };
     const stem = String(title || 'conversation').normalize('NFKC')
@@ -1230,7 +1231,7 @@ export function conversationExport({ threadId, title, assistantName = 'AI Dev', 
                 parts.push(`### ${exportHeading(entry.label)}`, exportTextBlock(entry.text));
             }
         } else {
-            const label = { error: 'Error', reasoning:'Reasoning summary', approval: 'Approval needed', question: 'Question' }[item.type];
+            const label = item.title || { error: 'Error', reasoning:'Reasoning summary', approval: 'Approval needed', question: 'Question' }[item.type];
             parts.push(`## ${exportHeading(label || item.type)}`, exportTextBlock(item.text));
         }
     }
@@ -7414,7 +7415,7 @@ const aiDev = {
             if (item.type === 'error') {
                 const notice = makeElement('div', '', 'margin:0 0 13px;padding:9px 11px;border:1px solid #6b3943;border-radius:8px;background:#29171c;color:#ffb9c0;');
                 const title = makeElement('strong', '', 'display:block;margin-bottom:3px;');
-                title.textContent = 'Codex stopped';
+                title.textContent = item.title || 'Codex stopped';
                 const content = document.createElement('div');
                 appendRichText(content, item.text, (text, title, options) => this._createCopyButton(view, text, title, options));
                 notice.append(title, content);
