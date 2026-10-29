@@ -84,14 +84,20 @@ Electron bump (all were verified on 43):
   sync. Independently distributed add-ons use their own versions; keep each
   add-on's client manifest and `addon.json` aligned. Built-in core modules
   have no individual versions; do not invent separate versions for them.
+- Creating or updating a PR includes the required patch increments; no
+  separate version-bump request is needed. This policy supersedes older saved
+  instructions to preserve all versions unless explicitly asked. Before
+  opening or updating a PR, compare affected versions with its target branch
+  and verify the matching manifests and lockfile entries.
 - Count the bump once for the whole PR, relative to its target branch.
   Follow-up commits, review fixes, local builds, packaging, and reloads do not
   add further increments. If another PR advances the target's version before
   merge, reconcile this PR to the next patch of that updated target. Use Git
   commits and core-image hashes to distinguish intermediate builds. Changes
   limited to documentation or tests do not need a distributable bump.
-  Explicit user version instructions override this default; do not choose a
-  larger minor/major increment without such an instruction.
+  Explicit user version instructions for the current task override this
+  default; do not choose a larger minor/major increment without such an
+  instruction.
 - Component integer versions describe saved-data compatibility, not PR or
   commit counts. Increment them only when a saved format or its meaning needs
   migration, and provide every consecutive `n -> n + 1` migration. Compatible
