@@ -384,7 +384,7 @@ test('core image tools require owner opt-in, bound local files, and revoke pendi
     const { host, socket, bridge, file, root, session } = await fixture(t);
     assert.equal(bridge.publicStatus().coreImagesEnabled, false);
     await assert.rejects(callGrid(file, 'core_image', { action: 'status' }), /Enable core image testing/);
-    const other = { aiSession: session };
+    const other = { aiSession: session, readyState: 1 };
     await assert.rejects(host._handleMessage(other, { type: 'delegation/core-images', payload: { enabled: true } }), /this window/);
     await host._handleMessage(socket, { type: 'delegation/core-images', payload: { enabled: true } });
     assert.equal(bridge.publicStatus().coreImagesEnabled, true);

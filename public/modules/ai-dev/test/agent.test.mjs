@@ -1069,7 +1069,7 @@ test('AI Dev factory reset keeps its index when Codex cannot delete a saved thre
     }
 });
 
-test('sandbox mode denies app-server permission expansion requests without prompting', async () => {
+test('sandbox mode presents expanded-access requests for an explicit turn-scoped user decision', async () => {
     const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'grid-ai-dev-permission-denial-'));
     const host = new AgentHost({ dataDir, enabled: true, adapterName: 'mock' });
     const session = createHostSession(host);
@@ -1093,17 +1093,21 @@ test('sandbox mode denies app-server permission expansion requests without promp
             }
         });
 
-        assert.deepEqual(responses, [{
-            id: 'permission-request-1',
-            result: { permissions: {}, scope: 'turn' }
-        }]);
-        assert.equal(host.pendingApprovals.size, 0);
+        assert.deepEqual(responses, [], 'no automatic user decision is fabricated');
+        assert.equal(host.pendingApprovals.size, 1);
         const thread = host.threads.get(started.threadId);
-        assert.ok(thread.events.some((event) =>
-            event.kind === 'approval-denied-policy' &&
-            event.turnId === 'turn-permission-1' &&
-            event.approvalType === 'permissions'));
-        assert.equal(thread.events.some((event) => event.kind === 'approval-requested'), false);
+        const event = thread.events.find(event => event.kind === 'approval-requested');
+        assert.equal(event.approvalType, 'permissions');
+        assert.equal(event.turnId, 'turn-permission-1');
+        assert.deepEqual(event.availableDecisions, ['accept', 'decline']);
+        assert.deepEqual(event.permissions, { filesystem: { write: ['/tmp/outside-module-workspace'] }, network: { enabled: true } });
+        await assert.rejects(host._respondApproval(session, { requestId: event.requestId, decision: 'acceptForSession' }), /not available/);
+        assert.equal(responses.length, 0);
+        await host._respondApproval(session, { requestId: event.requestId, decision: 'accept' });
+        assert.deepEqual(responses, [{ id: 'permission-request-1', result: {
+            permissions: event.permissions, scope: 'turn'
+        } }]);
+        assert.equal(host.pendingApprovals.size, 0);
     } finally {
         await host.close();
         await fs.rm(dataDir, { recursive: true, force: true });
@@ -1755,7 +1759,7 @@ test('AI Dev refreshes bounded versioned Workspace guidance without following sw
             assert.equal(await fs.stat(path.join(workspace, reference)).then(() => true), true);
         }
         const initialAgents = await fs.readFile(agentsPath, 'utf8');
-        assert.match(initialAgents, /Managed guidance version: 8/);
+        assert.match(initialAgents, /Managed guidance version: 9/);
         assert.match(initialAgents, /Workspace -> Review -> Syntax test -> Load for session/);
         assert.match(initialAgents, /Load & install/);
         assert.match(initialAgents, /Never claim[\s\S]*loaded[\s\S]*installed/i);
@@ -1801,7 +1805,7 @@ test('AI Dev refreshes bounded versioned Workspace guidance without following sw
         assert.equal(session.workspace, cachedWorkspace);
 
         const refreshedAgents = await fs.readFile(agentsPath, 'utf8');
-        assert.match(refreshedAgents, /Managed guidance version: 8/);
+        assert.match(refreshedAgents, /Managed guidance version: 9/);
         assert.match(refreshedAgents, /Workspace -> Review -> Syntax test -> Load for session/);
         assert.match(refreshedAgents, /Load & install/);
         assert.match(refreshedAgents, /User-authored AGENTS note/);
