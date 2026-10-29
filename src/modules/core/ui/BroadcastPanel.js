@@ -188,7 +188,12 @@ export class BroadcastPanel {
             row.append(caption, input); root.append(row); return input;
         };
         const camera = field('Output camera', document.createElement('select'));
-        camera.addEventListener('change', () => { void action(() => this.sceneApi?.selectBroadcastCamera?.(camera.value || null)); });
+        camera.addEventListener('change', () => {
+            // The busy refresh restores the last accepted selection. Capture
+            // this gesture's value before action() refreshes the controls.
+            const cameraId = camera.value || null;
+            void action(() => this.sceneApi?.selectBroadcastCamera?.(cameraId));
+        });
         const cameraActions = document.createElement('div'); cameraActions.style.cssText = 'display:flex;gap:8px;flex-wrap:wrap';
         const properties = button('Camera properties…', () => {
             const descriptor = this.sceneApi?.listBroadcastCameras?.().find(entry => entry.id === camera.value);

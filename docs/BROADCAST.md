@@ -8,6 +8,8 @@ scene-only video output; it does not send audio or start an OBS stream.
 
 1. Open the apartment or another existing space and select the usual avatar and
    VMC receiver. Broadcast reuses that live avatar; no second receiver is needed.
+   `vmc status` reports validated frame, active bone and facial-channel counts
+   as well as socket state, so an open port can be distinguished from live input.
 2. Open **Broadcast** from the Cyberdeck's grouped launcher, or enter `broadcast`
    in the Developer Console.
 3. Face the desired shot, enter a camera name, and choose **Save camera from my
