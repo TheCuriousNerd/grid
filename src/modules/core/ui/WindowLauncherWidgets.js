@@ -45,6 +45,7 @@ export const WINDOW_LAUNCHERS = Object.freeze([
         slot: { corner: 'bottom-right', axis: 'horizontal', index: 2 }
     },
     { key: 'browser', label: 'Web Browser', icon: 'browser', action: 'toggleBrowser', groupUnder: 'cyberdeck' },
+    { key: 'broadcast', label: 'Broadcast', icon: 'camera', uiAPI: 'openBroadcast', groupUnder: 'cyberdeck' },
     {
         key: 'help', label: 'Help', icon: 'help', action: 'toggleHelp',
         slot: { corner: 'top-right', axis: 'vertical', index: 0 }
@@ -72,13 +73,13 @@ export const WINDOW_LAUNCHERS = Object.freeze([
  * WindowLauncherWidgets - a round button for every window, on and arranged.
  *
  * Grid's windows are reachable by key and from the deck; these are the same
- * doors for anyone who would rather click one. All twelve ship visible in the
+ * doors for anyone who would rather click one. They ship visible in the
  * layout the corner model was built for: a column and a row growing inward
  * from the bottom-right, alongside the chat and microphone circles; Help and
  * Screen Share down the top right; Console in the bottom-left corner. Windows
  * that belong together travel as groups behind one face — Objects behind
  * Inventory, Network and Web Browser behind the Cyberdeck, Party behind
- * Friends — so a screen of doors is four circles wide, not eleven.
+ * Friends — so the screen of doors stays compact.
  *
  * None of that is fixed. Every button can be dragged to any corner or dropped
  * onto another circle to regroup, hidden from its own right-click menu, and

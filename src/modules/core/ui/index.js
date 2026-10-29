@@ -6,6 +6,7 @@ import { SpaceMap } from './SpaceMap.js';
 import { ContextMenu } from './ContextMenu.js';
 import { ChatPanel } from './ChatPanel.js';
 import { AvatarEmotesWindow } from './AvatarEmotesWindow.js';
+import { BroadcastPanel } from './BroadcastPanel.js';
 import { removeAvatarFromCyberdeck } from './AvatarPickerState.js';
 import { WorldInteractions } from './WorldInteractions.js';
 import { getSpaceTeleportRestriction } from '../spaces/SpaceTeleportPolicy.js';
@@ -213,6 +214,8 @@ const CoreUI = {
         this.discBuilder.init();
         this.avatarEmotes = new AvatarEmotesWindow(grid, this.windowManager);
         this.avatarEmotes.init(ctx);
+        this.broadcastPanel = new BroadcastPanel(grid, this.windowManager);
+        this.broadcastPanel.init(ctx, ctx?.previousState?.broadcastPanelState);
 
         this.friendsWindow = new FriendsWindow(grid);
         this.friendsWindow.init(this.windowManager);
@@ -258,6 +261,10 @@ const CoreUI = {
         };
         const say = (message, color = '#cbd5e1', level = 'log') =>
             grid.modules.get('core.console')?.api?.log?.(message, color, level);
+        register('broadcast', () => grid.modules.get('core.ui')?.api?.openBroadcast?.(),
+            'Open saved camera and OBS broadcast controls', {
+                usage: 'broadcast', examples: ['broadcast'], category: 'Cameras'
+            });
         const finiteCoordinates = (values) => values.length === 3
             && values.every((value) => cleanCoordinate(value) !== null);
         const teleportCoordinates = (values) => {
@@ -415,11 +422,14 @@ const CoreUI = {
         const welcomeTourState = reloading && this.welcomeTour
             ? this.welcomeTour.captureState()
             : null;
+        const broadcastPanelState = reloading && this.broadcastPanel
+            ? this.broadcastPanel.captureState()
+            : null;
 
         // Reverse creation order; each destroy is isolated so one broken
         // component can't leave the rest of the UI half-alive.
         const components = [
-            this.partyHUD, this.friendsWindow, this.avatarEmotes, this.discBuilder, this.cyberdeck, this.helpMenu,
+            this.partyHUD, this.friendsWindow, this.broadcastPanel, this.avatarEmotes, this.discBuilder, this.cyberdeck, this.helpMenu,
             this.firstRunExperience, this.welcomeTour,
             this.moduleActionsRegistry,
             this.settingsRegistry, this.helpRegistry, this.objectsMenu,
@@ -442,6 +452,7 @@ const CoreUI = {
         this.firstRunExperience = null;
         this.discBuilder = null;
         this.avatarEmotes = null;
+        this.broadcastPanel = null;
         this.helpRegistry = this.objectsMenu = null;
         this.settingsRegistry = this.moduleActionsRegistry = null;
         this.worldInteractions = this.chatPanel = this.contextMenu = null;
@@ -453,7 +464,7 @@ const CoreUI = {
         this.mainMenu = this.manager = null;
 
         if (windowKinds || widgetState || helpPages || settingsSections
-            || moduleActions || welcomeTourState || firstRunState) {
+            || moduleActions || welcomeTourState || firstRunState || broadcastPanelState) {
             return {
                 windowKinds,
                 windowKindDuplicateParams,
@@ -462,7 +473,8 @@ const CoreUI = {
                 settingsSections,
                 moduleActions,
                 welcomeTourState,
-                firstRunState
+                firstRunState,
+                broadcastPanelState
             };
         }
     },
@@ -471,6 +483,7 @@ const CoreUI = {
         startFirstRun() { return this.firstRunExperience?.start?.() ?? false; },
         openFirstRun() { return this.firstRunExperience?.open?.() || null; },
         openAvatarEmotes() { return this.avatarEmotes?.open(); },
+        openBroadcast() { return this.broadcastPanel?.open(); },
         confirm(options) {
             return this.confirmationDialog?.open(options) ?? Promise.resolve(false);
         },
