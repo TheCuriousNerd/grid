@@ -466,6 +466,52 @@ async function fillGeneralPane(grid, pane, { notify, use, uiOnly, graphicsOnly }
     }
 
     if (uiOnly) {
+        const desktopWindows = globalThis.window?.gridDesktop?.windows;
+        if (desktopWindows?.canHideMenuBar) {
+            const section = makeSection('Desktop window');
+            const row = settingRow('Hide menu bar',
+                'Hide File, Edit, and View in all Grid windows on this computer. Open a New Window from the Escape menu or with Ctrl+N.');
+            const box = document.createElement('input');
+            box.type = 'checkbox';
+            box.className = 'cyb-settings-toggle';
+            box.dataset.windowPreference = 'menuBarHidden';
+            box.setAttribute('aria-label', 'Hide menu bar');
+            box.disabled = true;
+            row.append(box);
+            section.appendChild(row);
+            let revision = 0;
+            let appliedHidden = false;
+            const paint = (state) => {
+                if (controller.signal.aborted) return;
+                appliedHidden = state.menuBarHidden === true;
+                box.checked = appliedHidden;
+                box.disabled = !state.canHideMenuBar;
+            };
+            use(desktopWindows.onPreferencesChanged((state) => {
+                revision++;
+                paint(state);
+            }));
+            box.addEventListener('change', async () => {
+                const requestedRevision = revision;
+                box.disabled = true;
+                try {
+                    const state = await desktopWindows.setMenuBarHidden(box.checked);
+                    if (revision === requestedRevision) paint(state);
+                } catch {
+                    if (controller.signal.aborted) return;
+                    box.checked = appliedHidden;
+                    box.disabled = false;
+                    notify?.('Could not save the menu bar preference');
+                }
+            });
+            try {
+                const state = await desktopWindows.status();
+                if (revision === 0) paint(state);
+            } catch {
+                if (!controller.signal.aborted) notify?.('Could not read the menu bar preference');
+            }
+            if (controller.signal.aborted) return;
+        }
         const buttons = makeSection('Buttons');
         toggleRow(buttons, 'desktopFolderButtonGroups', 'Folder button groups on desktop',
             'Expand groups into a folder and a list containing every action. Mobile always uses this layout.',
@@ -483,6 +529,9 @@ async function fillGeneralPane(grid, pane, { notify, use, uiOnly, graphicsOnly }
         );
 
         const selectionAppearance = makeSection('Selection Appearance');
+        toggleRow(selectionAppearance, 'highlightInteractableObjects', 'Highlight interactable objects',
+            'Outline objects with interactions when you hover over them or aim at them in mouse look. Spaces can disable this for everyone.',
+            { defaultValue: false });
         toggleRow(selectionAppearance, 'selectionBoxDragInterior', 'Drag selection box interiors',
             'Grab anywhere inside a selected object’s bounding box to move the selection. Hold Shift to add objects. Actual object surfaces keep priority.',
             { defaultValue: false });
@@ -530,6 +579,7 @@ async function fillGeneralPane(grid, pane, { notify, use, uiOnly, graphicsOnly }
                     ['desktopFolderButtonGroups', false],
                     [AUTO_HIDE_BUTTONS_SETTING, false],
                     [MAXIMIZE_WINDOWS_EDGE_TO_EDGE_SETTING, DEFAULT_MAXIMIZE_WINDOWS_EDGE_TO_EDGE],
+                    ['highlightInteractableObjects', false],
                     [SELECTION_DRAG_COLOR_SETTING, DEFAULT_SELECTION_DRAG_COLOR],
                     [SELECTION_HIGHLIGHT_COLOR_SETTING, DEFAULT_SELECTION_HIGHLIGHT_COLOR]
                 ];

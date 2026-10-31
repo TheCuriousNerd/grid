@@ -2235,6 +2235,10 @@ export default {
             { passive: false }
         );
         ctx.addDOMListener(window, 'mousemove', this.onWindowMouseMove.bind(this));
+        ctx.addDOMListener(this.renderer.domElement, 'mouseleave', () => {
+            this._hoverOnCanvas = false;
+            this._hoverDirty = true;
+        });
         ctx.addDOMListener(window, 'mouseup', this.onWindowMouseUp.bind(this), true);
         const browserPanel = globalThis.window?.gridDesktop?.browserPanel;
         this._browserCameraDragEnabled = null;
@@ -4303,13 +4307,16 @@ export default {
         this.api.renderFrame(deltaTime);
     },
 
-    updateHover() {
+    updateHover({ force = false } = {}) {
         const interactionCamera = this.renderCamera || this.navigationCamera || this.camera;
-        if (!this._hoverDirty || !interactionCamera) return;
+        if ((!this._hoverDirty && !force) || !interactionCamera) return;
         this._hoverDirty = false;
 
         let entityId = null;
-        if (this._hoverOnCanvas) {
+        const onCanvas = this.freeLookActive || (this._hoverOnCanvas && (!force
+            || !document.elementFromPoint
+            || document.elementFromPoint(this._hoverX, this._hoverY) === this.renderer.domElement));
+        if (onCanvas) {
             // Free look hides the cursor and aims through the crosshair.
             if (this.freeLookActive) {
                 this.mouse.set(0, 0);

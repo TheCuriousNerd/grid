@@ -100,6 +100,24 @@ asked, and when the settings document cannot be read back at connect time,
 default. The opposite direction only warns, because the Network panel can
 restore discoverability from inside the session.
 
+## Multiple desktop windows
+
+Use **File → New Window**, **Ctrl+N** (**Cmd+N** on macOS), or
+**Escape → New Window** to open another Grid Zero window. Each new window
+opens the profile picker so you can use a different account while the existing
+windows stay connected. All windows share the same running local server.
+Startup guest/discoverability flags and remembered unlock do not select an
+account for a window opened with New Window.
+Profile-list writes merge each window's edits and use a shared browser lock
+within the app, preserving accounts created or renamed in other windows and
+preventing stale lists from restoring deleted entries.
+
+On Windows, **Cyberdeck → Settings → UI → General → Hide menu bar** hides
+File, Edit, and View in all Grid windows. The preference persists on this
+computer across restarts. The Escape menu and Ctrl+N remain available; turn
+the setting off in the Cyberdeck to restore the menu. macOS keeps its system
+menu bar.
+
 ## Avatar name labels
 
 **Cyberdeck → Avatar** includes name placement (above, below, hidden)

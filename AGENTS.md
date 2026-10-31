@@ -126,6 +126,7 @@ npm run test:console    # Console manager lifecycle
 npm run test:minimap    # Minimap and Space Map
 npm run test:widgets    # Widget manager and FPS widget
 npm run test:windows    # Managed windows
+npm run test:desktop-windows # Native Grid windows, menus, and menu-bar preferences
 npm run test:network    # Network panel, signed identity, mesh routing/recovery
 npm run test:help       # Help registry, module pages, and wiki navigation
 npm run test:icons      # Semantic icon manifest and generated artifacts
@@ -1216,8 +1217,17 @@ selected sub-tab round-trips through the window's `settingsTab` param like
 `dataTab` does. Modules contribute their own section with
 `core.ui.api.registerSettingsSection(section, { owner: grid.moduleId })`, which
 follows the same owner/disposer/hot-reload contract as the Help registry and
-stores no values of its own. The Escape menu (`ui/MainMenu.js`) owns only the
-profile session panel; add settings to the deck rather than growing it back.
+stores no values of its own. The Escape menu (`ui/MainMenu.js`) owns the
+profile session panel and shortcuts for Settings and New Window; add settings
+to the deck rather than growing it back. File → New Window and the Escape
+shortcut use the same main-process window factory and existing server, with an
+explicit profile-picker action so remembered unlock cannot choose an account.
+Windows menu-bar visibility is an installation preference in Electron's
+`window-preferences.json`, applied to all Grid windows and changed from
+Settings → UI → General; it is not profile storage or a browsing-window setting.
+`ProfileManager` merges profile-index edits against its last saved snapshot
+under a shared Web Lock, so stale native windows preserve other accounts and
+cannot resurrect deleted descriptors. Profile deletion uses the same commit path.
 The one setting that cannot live there is startup discoverability: it has to be
 decided before a session exists, so the profile picker's switch and
 `--discoverable` write it directly (see `docs/PROFILES.md`).
