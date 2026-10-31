@@ -1091,6 +1091,7 @@ export class StorageManager {
             confirmGroupObjectDelete: true,
             selectionDragColor: '#44aaff',
             selectionHighlightColor: '#44aaff',
+            highlightInteractableObjects: false,
             friends: [],
             friendRequests: {
                 incoming: {},
