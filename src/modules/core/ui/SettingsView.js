@@ -483,6 +483,9 @@ async function fillGeneralPane(grid, pane, { notify, use, uiOnly, graphicsOnly }
         );
 
         const selectionAppearance = makeSection('Selection Appearance');
+        toggleRow(selectionAppearance, 'highlightInteractableObjects', 'Highlight interactable objects',
+            'Outline objects with interactions when you hover over them or aim at them in mouse look. Spaces can disable this for everyone.',
+            { defaultValue: false });
         toggleRow(selectionAppearance, 'selectionBoxDragInterior', 'Drag selection box interiors',
             'Grab anywhere inside a selected object’s bounding box to move the selection. Hold Shift to add objects. Actual object surfaces keep priority.',
             { defaultValue: false });
@@ -530,6 +533,7 @@ async function fillGeneralPane(grid, pane, { notify, use, uiOnly, graphicsOnly }
                     ['desktopFolderButtonGroups', false],
                     [AUTO_HIDE_BUTTONS_SETTING, false],
                     [MAXIMIZE_WINDOWS_EDGE_TO_EDGE_SETTING, DEFAULT_MAXIMIZE_WINDOWS_EDGE_TO_EDGE],
+                    ['highlightInteractableObjects', false],
                     [SELECTION_DRAG_COLOR_SETTING, DEFAULT_SELECTION_DRAG_COLOR],
                     [SELECTION_HIGHLIGHT_COLOR_SETTING, DEFAULT_SELECTION_HIGHLIGHT_COLOR]
                 ];

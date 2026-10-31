@@ -136,7 +136,7 @@ export function createSpaceUsersComponentDefinition() {
         type: 'space-users',
         version: 8,
         displayName: 'Users',
-        description: 'Sets movement, placement, selection, emote, teleport, and identity disc rules in this space.',
+        description: 'Sets movement, placement, selection, interaction highlighting, emote, teleport, and identity disc rules in this space.',
         category: 'Space',
         targets: ['space'],
         allowMultiple: false,
@@ -152,6 +152,7 @@ export function createSpaceUsersComponentDefinition() {
             blockFilePlacement: false,
             blockObjectSpawning: false,
             blockObjectSelection: false,
+            disableInteractionHighlight: false,
             exemptInteractionAdmins: true,
             blockCustomAnimations: false,
             blockBuiltinEmotes: false,
@@ -220,6 +221,10 @@ export function createSpaceUsersComponentDefinition() {
             exemptInteractionAdmins: {
                 type: 'boolean', label: 'Exempt owner and admins from editing blocks',
                 description: 'Allow the space owner and admins to place, spawn, and select despite these blocks. Turn off to apply the blocks to everyone; space settings remain editable.'
+            },
+            disableInteractionHighlight: {
+                type: 'boolean', label: 'Disable interaction highlighting',
+                description: 'Disable hover outlines on interactable objects for everyone in this space, overriding personal settings. Useful for hidden-object games. Objects can still be interacted with.'
             },
             blockCustomAnimations: {
                 type: 'boolean', label: 'Block custom animations',
