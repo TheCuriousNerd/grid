@@ -6,6 +6,7 @@ import {
     desktopCapturer,
     dialog,
     ipcMain,
+    Menu,
     safeStorage,
     session,
     shell,
@@ -65,6 +66,7 @@ import { registerSystemPermissionsIpc } from './system-permissions.js';
 import { registerVMCIpc } from './vmc.js';
 import { createBroadcastOutputManager } from './broadcast-output.js';
 import { installMainWindowOpenHandler } from './main-window-open.js';
+import { gridApplicationMenuTemplate, registerGridWindowControls } from './grid-window-controls.js';
 
 assertPatchedRuntime();
 configureDesktopAudio(app);
@@ -247,6 +249,13 @@ const authorizedGridWindow = (event) => {
 };
 
 registerSandboxNetworkIpc({ ipcMain, auth: authorizedGridWindow });
+const gridWindowControls = registerGridWindowControls({
+    ipcMain,
+    auth: authorizedGridWindow,
+    windows: gridWindows,
+    createWindow: (options) => createWindow(options),
+    preferencesPath: path.join(dataDir, 'window-preferences.json')
+});
 const sandboxProcesses = registerSandboxProcessIpc({
     ipcMain, BrowserWindowClass: BrowserWindow, session, app, webContentsModule: webContents, auth: authorizedGridWindow,
     preloadPath: path.join(__dirname, 'sandbox-runner-preload.cjs')
@@ -660,6 +669,9 @@ app.whenReady().then(async () => {
     });
     setupRustDeskIntegration({ ipcMain, authorizedGridWindow });
 
+    Menu.setApplicationMenu(Menu.buildFromTemplate(gridApplicationMenuTemplate({
+        createWindow: (options) => createWindow(options)
+    })));
     createWindow();
 
     app.on('activate', () => {
@@ -669,7 +681,7 @@ app.whenReady().then(async () => {
     });
 });
 
-const createWindow = () => {
+const createWindow = ({ pickProfile = false } = {}) => {
     const win = new BrowserWindow({
         backgroundColor: '#10121a',
         width: 1200,
@@ -694,6 +706,7 @@ const createWindow = () => {
         },
     });
     gridWindows.add(win);
+    gridWindowControls.apply(win);
     installMainWindowOpenHandler(win, {
         broadcastOutputs,
         preloadPath: path.join(__dirname, 'window-content-preload.cjs'),
@@ -773,7 +786,7 @@ const createWindow = () => {
 
     const query = new URLSearchParams({
         serverPort: String(serverPort),
-        ...launchQueryParams(launchFlags)
+        ...(pickProfile ? { profileAction: 'switch' } : launchQueryParams(launchFlags))
     });
     launchFlags = spendLaunchFlags(launchFlags);
     const targetUrl = isViteRendererDev

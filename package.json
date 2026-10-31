@@ -51,6 +51,7 @@
         "test:navigation": "node --test test/navigation-mesh.test.mjs test/navigation-ai.test.mjs test/navigation-module.test.mjs",
         "test:input": "node --test test/input-controller.test.mjs test/input-device-manager.test.mjs test/touch-controls.test.mjs test/mobile-viewport.test.mjs",
         "test:webxr": "node --test test/webxr-input-model.test.mjs test/webxr-session.test.mjs test/transform-gesture-manager.test.mjs",
+        "test:desktop-windows": "node --test test/grid-window-controls.test.mjs",
         "test:build-mac": "node --test test/mac-build-paths.test.mjs test/system-permissions.test.mjs",
         "test:remote": "GRID_DISABLE_P2P=true node --test test/remote-access.test.mjs",
         "test:standalone": "GRID_DISABLE_P2P=true node --test test/local-grid-store.test.mjs test/local-profile-transport.test.mjs test/standalone-mode.test.mjs",

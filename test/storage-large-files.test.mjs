@@ -333,6 +333,7 @@ test('the production preload derives file authority only from the File brand che
                 }
             };
         },
+        process: { platform: 'win32' },
         window: {
             addEventListener(type, listener) { listeners.set(type, listener); }
         },
