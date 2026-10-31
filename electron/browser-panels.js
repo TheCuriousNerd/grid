@@ -1115,7 +1115,10 @@ export function registerBrowserPanelIpc({
         const owner = authorizedGridWindow(event);
         if (!owner) return;
         if (enabled === true) cameraDragOwners.set(owner, gridWindowGeneration(owner));
-        else cameraDragOwners.delete(owner);
+        else {
+            cameraDragOwners.delete(owner);
+            cameraDragRouters.get(owner)?.router.reset();
+        }
     });
     const resolve = (event, surfaceId) => {
         const owner = authorizedGridWindow(event);

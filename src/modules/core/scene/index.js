@@ -2240,22 +2240,18 @@ export default {
             this._hoverDirty = true;
         });
         ctx.addDOMListener(window, 'mouseup', this.onWindowMouseUp.bind(this), true);
-        const browserPanel = globalThis.window?.gridDesktop?.browserPanel;
-        this._browserCameraDragEnabled = null;
-        if (browserPanel?.onCameraDrag) {
-            ctx.use(browserPanel.onCameraDrag((gesture) => this.onBrowserCameraDrag(gesture)));
-            ctx.use(() => browserPanel.setCameraDragEnabled?.(false));
-            this._syncBrowserCameraDrag();
-        }
+        this._bindBrowserCameraDrag(ctx);
     },
 
     onDisable() {
         this.broadcastRenderer?.stop?.();
+        this._cancelBrowserCameraDrag();
         globalThis.window?.gridDesktop?.browserPanel?.setCameraDragEnabled?.(false);
-        this._browserCameraDragEnabled = null;
+        this._browserCameraDragEnabled = false;
     },
 
     onUnload(grid, { reloading } = {}) {
+        this._disposeBrowserCameraDrag?.();
         const retainedBroadcast = reloading
             ? this.broadcastRenderer?.getRetainedState?.() || null : null;
         this.broadcastRenderer?.destroy?.();
@@ -5266,6 +5262,43 @@ export default {
         }
     },
 
+    _bindBrowserCameraDrag(ctx) {
+        const bridge = globalThis.window?.gridDesktop?.browserPanel;
+        this._browserCameraDragEnabled = null;
+        this._browserCameraDragActive = false;
+        this._disposeBrowserCameraDrag = null;
+        if (!bridge?.onCameraDrag) return;
+        const unsubscribe = bridge.onCameraDrag((gesture) => this.onBrowserCameraDrag(gesture));
+        let disposed = false;
+        const dispose = () => {
+            if (disposed) return;
+            disposed = true;
+            // InputController survives a scene reload. End our press and discard
+            // queued look before removing the only listener that can release it.
+            this._cancelBrowserCameraDrag();
+            bridge.setCameraDragEnabled?.(false);
+            unsubscribe();
+            this._browserCameraDragEnabled = false;
+            this._disposeBrowserCameraDrag = null;
+        };
+        this._disposeBrowserCameraDrag = dispose;
+        ctx.use(dispose);
+        this._syncBrowserCameraDrag();
+    },
+
+    _cancelBrowserCameraDrag() {
+        if (!this._browserCameraDragActive) return;
+        this._browserCameraDragActive = false;
+        const input = this.grid.modules.get?.('core.input')?.controller;
+        input?.onMouseUp({ button: 2 });
+        input?.getMouseDelta();
+        this.rightDown = null;
+        const canvas = this.renderer?.domElement;
+        if (canvas && !this.freeLookActive && document.pointerLockElement === canvas) {
+            document.exitPointerLock?.();
+        }
+    },
+
     _canBrowserCameraDrag() {
         const ui = this.grid.modules.get?.('core.ui')?.api;
         return this.viewMode !== 'flatland' && !this.freeLookActive
@@ -5288,12 +5321,14 @@ export default {
         const input = this.grid.modules.get?.('core.input')?.controller;
         if (!input) return;
         if (gesture.type === 'end') {
+            this._browserCameraDragActive = false;
             input.onMouseUp({ button: 2 });
             this.onWindowMouseUp({ button: 2 });
             return;
         }
-        if (!this._canBrowserCameraDrag()) return;
+        if (this._browserCameraDragEnabled === false || !this._canBrowserCameraDrag()) return;
         if (gesture.type === 'start') {
+            this._browserCameraDragActive = true;
             this.rightDown ||= { travel: 0, moved: false };
             input.onMouseDown({ button: 2 });
         }
@@ -5375,6 +5410,7 @@ export default {
 
         const { moved } = this.rightDown;
         this.rightDown = null;
+        this._browserCameraDragActive = false;
 
         // Don't tear down an active free-look session on right-release.
         if (!this.freeLookActive && document.pointerLockElement === this.renderer.domElement) {
