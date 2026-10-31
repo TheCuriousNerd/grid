@@ -149,6 +149,7 @@ test('A to B to A browser drags deliver every sample and release through the rea
     let bridge;
     const context = vm.createContext({
         document: globalThis.document,
+        process: { platform: 'linux' },
         require: () => ({
             ipcRenderer: { on: (name, listener) => ipc.set(name, listener) },
             contextBridge: { exposeInMainWorld: (_name, value) => { bridge = value; } }
