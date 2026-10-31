@@ -79,6 +79,7 @@ test('getUserSettings upgrades missing defaults without replacing saved or unkno
     assert.equal(settings.allowCustomShaders, false);
     assert.equal(settings.selectionDragColor, '#44aaff');
     assert.equal(settings.selectionHighlightColor, '#44aaff');
+    assert.equal(settings.highlightInteractableObjects, false);
     assert.equal(settings.extensionPreference, 'kept');
     assert.equal(writes.length, 1);
     assert.deepEqual(writes[0], settings);

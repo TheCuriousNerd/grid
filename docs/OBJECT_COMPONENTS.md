@@ -1067,6 +1067,16 @@ An interact Trigger's **Available to** setting is serialized as
 context menu or double-click affordance is exposed, so synchronized private
 controls do not appear as inert actions for visitors.
 
+**Cyberdeck → Settings → UI → General → Selection Appearance → Highlight
+interactable objects** is an optional local preference, off by default. It
+outlines the object under the pointer, or under the center crosshair in mouse
+look, using the selected-object outline color. Enabled Interaction components,
+interact Triggers available to the viewer, and interactable portals qualify.
+The active space's Users component can force these hover outlines off with
+**Disable interaction highlighting**. This applies to everyone, including the
+owner and admins, without changing personal preferences or interaction behavior.
+Disabling the rule or leaving the space restores the viewer's preference.
+
 ### Trigger / Actions
 
 The `trigger` component evaluates its actions in authored order. The initial
