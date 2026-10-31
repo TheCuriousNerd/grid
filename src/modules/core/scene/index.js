@@ -2118,7 +2118,10 @@ export default {
         this.leftCameraDelta = { x: 0, y: 0 };
         this._leftCameraClick = false;
         this._suppressLeftCameraClick = false;
-        ctx.addDOMListener(window, 'blur', () => this._cancelLeftCameraDrag());
+        ctx.addDOMListener(window, 'blur', () => {
+            this._cancelLeftCameraDrag();
+            this.rightDown = null;
+        });
 
         // Free look: double-click on empty space locks the pointer and the
         // mouse steers the camera until the lock ends (Esc / dblclick).
@@ -2233,10 +2236,19 @@ export default {
         );
         ctx.addDOMListener(window, 'mousemove', this.onWindowMouseMove.bind(this));
         ctx.addDOMListener(window, 'mouseup', this.onWindowMouseUp.bind(this), true);
+        const browserPanel = globalThis.window?.gridDesktop?.browserPanel;
+        this._browserCameraDragEnabled = null;
+        if (browserPanel?.onCameraDrag) {
+            ctx.use(browserPanel.onCameraDrag((gesture) => this.onBrowserCameraDrag(gesture)));
+            ctx.use(() => browserPanel.setCameraDragEnabled?.(false));
+            this._syncBrowserCameraDrag();
+        }
     },
 
     onDisable() {
         this.broadcastRenderer?.stop?.();
+        globalThis.window?.gridDesktop?.browserPanel?.setCameraDragEnabled?.(false);
+        this._browserCameraDragEnabled = null;
     },
 
     onUnload(grid, { reloading } = {}) {
@@ -4272,6 +4284,7 @@ export default {
     },
 
     onUpdate(deltaTime) {
+        this._syncBrowserCameraDrag();
         // Flatland's billboard matrices live only between the final render
         // seam and this next simulation tick. Restore canonical/component
         // matrices before any module can read or advance shared world state.
@@ -5244,6 +5257,50 @@ export default {
                 this._freeLookRequested = false;
             }
         }
+    },
+
+    _canBrowserCameraDrag() {
+        const ui = this.grid.modules.get?.('core.ui')?.api;
+        return this.viewMode !== 'flatland' && !this.freeLookActive
+            && !this.renderer?.xr?.isPresenting
+            && !this.cameraDirector?.isNavigationSuspended?.()
+            && ui?.isRightDragCameraEnabled?.() !== false
+            && ui?.canBeginPointerCamera?.() !== false;
+    },
+
+    _syncBrowserCameraDrag() {
+        const bridge = globalThis.window?.gridDesktop?.browserPanel;
+        if (!bridge?.setCameraDragEnabled) return;
+        const enabled = this._canBrowserCameraDrag();
+        if (enabled === this._browserCameraDragEnabled) return;
+        this._browserCameraDragEnabled = enabled;
+        bridge.setCameraDragEnabled(enabled);
+    },
+
+    onBrowserCameraDrag(gesture) {
+        const input = this.grid.modules.get?.('core.input')?.controller;
+        if (!input) return;
+        if (gesture.type === 'end') {
+            input.onMouseUp({ button: 2 });
+            this.onWindowMouseUp({ button: 2 });
+            return;
+        }
+        if (!this._canBrowserCameraDrag()) return;
+        if (gesture.type === 'start') {
+            this.rightDown ||= { travel: 0, moved: false };
+            input.onMouseDown({ button: 2 });
+        }
+        // A native host mouseup may already have ended the drag after pointer
+        // lock succeeded. A queued guest sample must not restart it.
+        if (!this.rightDown || !input.isRightMouseDown) return;
+        const event = {
+            clientX: this._hoverX,
+            clientY: this._hoverY,
+            movementX: gesture.movementX,
+            movementY: gesture.movementY
+        };
+        input.onMouseMove(event);
+        this.onWindowMouseMove(event);
     },
 
     onWindowMouseMove(event) {

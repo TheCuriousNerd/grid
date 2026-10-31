@@ -1,0 +1,92 @@
+// Only physical right-button drags leave the guest. Page coordinates and
+// ordinary pointer motion never cross into Grid's renderer.
+export function createBrowserCameraDrag({ send, showMenu, enabled = () => true }) {
+    let held = false;
+    let moved = false;
+    let dx = 0;
+    let dy = 0;
+    let travel = 0;
+    let pendingMenu = null;
+    let previousPoint = null;
+    const screenPoint = (input) => Number.isFinite(input.globalX) && Number.isFinite(input.globalY)
+        ? { x: input.globalX, y: input.globalY } : null;
+
+    const reset = () => {
+        held = moved = false;
+        dx = dy = travel = 0;
+        pendingMenu = null;
+        previousPoint = null;
+    };
+    const cancel = () => {
+        if (held && moved) send({ type: 'end', movementX: 0, movementY: 0 });
+        reset();
+    };
+    return {
+        cancel,
+        mouse(event, input) {
+            if (!enabled()) { cancel(); return; }
+            if (input.type === 'mouseDown' && input.button === 'right') {
+                reset();
+                held = true;
+                previousPoint = screenPoint(input);
+            } else if (input.type === 'mouseMove') {
+                // Electron's observed native payload uses `button`, and omits
+                // modifiers entirely. Accept modifiers for injected input too.
+                const rightHeld = input.button === 'right'
+                    || input.modifiers?.includes('rightButtonDown');
+                if (!rightHeld) {
+                    if (held && moved) send({ type: 'end', movementX: 0, movementY: 0 });
+                    held = false;
+                    pendingMenu = null;
+                    previousPoint = null;
+                    return;
+                }
+                if (!held) reset();
+                // A drag may have begun on the world canvas and crossed into
+                // this guest before pointer lock was granted.
+                held = true;
+                const point = screenPoint(input);
+                // Screen coordinates survive CSS3D movement of the guest;
+                // guest-local x/y would feed camera movement back into itself.
+                // CDP input can report zero movement deltas even while moving.
+                const screenX = point && previousPoint ? point.x - previousPoint.x : 0;
+                const screenY = point && previousPoint ? point.y - previousPoint.y : 0;
+                const useScreen = screenX !== 0 || screenY !== 0;
+                const x = useScreen ? screenX : Number.isFinite(input.movementX) ? input.movementX : 0;
+                const y = useScreen ? screenY : Number.isFinite(input.movementY) ? input.movementY : 0;
+                previousPoint = point;
+                if (x === 0 && y === 0) return;
+                dx += x; dy += y;
+                travel += Math.hypot(x, y);
+                if (!moved && travel <= 5) return;
+                const type = moved ? 'move' : 'start';
+                moved = true;
+                pendingMenu = null;
+                event.preventDefault();
+                send({ type, movementX: dx, movementY: dy });
+                dx = dy = 0;
+            } else if (input.type === 'mouseUp' && input.button === 'right') {
+                held = false;
+                if (moved) {
+                    event.preventDefault();
+                    send({ type: 'end', movementX: 0, movementY: 0 });
+                } else if (pendingMenu) {
+                    showMenu(pendingMenu);
+                }
+                pendingMenu = null;
+            } else if (input.type === 'contextMenu' && moved) {
+                event.preventDefault();
+            }
+        },
+        menu(params) {
+            if (!enabled()) { cancel(); showMenu(params); return; }
+            // Keyboard context menus have no mouse gesture to disambiguate.
+            if (params.menuSourceType === 'keyboard') { showMenu(params); return; }
+            if (moved) return;
+            // macOS requests the menu on press; other platforms do so on
+            // release. Wait for release on either platform before opening it.
+            if (held) pendingMenu = params;
+            else showMenu(params);
+        }
+    };
+}

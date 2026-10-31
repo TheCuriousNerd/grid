@@ -14,6 +14,103 @@ import path from 'node:path';
 import test from 'node:test';
 import vm from 'node:vm';
 import { WebSocket } from 'ws';
+import { createBrowserCameraDrag } from '../electron/browser-camera-drag.js';
+
+function cameraDragHarness() {
+    const gestures = [], menus = [];
+    let enabled = true;
+    const drag = createBrowserCameraDrag({
+        send: (gesture) => gestures.push(gesture),
+        showMenu: (params) => menus.push(params),
+        enabled: () => enabled
+    });
+    const mouse = (type, extra = {}) => {
+        let prevented = false;
+        drag.mouse({ preventDefault: () => { prevented = true; } }, { type, ...extra });
+        return prevented;
+    };
+    const move = (x, y = 0, held = true) => mouse('mouseMove', {
+        movementX: x, movementY: y, modifiers: held ? ['rightButtonDown'] : []
+    });
+    return { drag, gestures, menus, mouse, move, disable: () => { enabled = false; } };
+}
+
+test('browser stationary right-click keeps press-time and release-time menus', () => {
+    const h = cameraDragHarness();
+    const menu = { menuSourceType: 'mouse', linkURL: 'https://example.com/' };
+    h.mouse('mouseDown', { button: 'right' });
+    h.drag.menu(menu);
+    assert.deepEqual(h.menus, [], 'press-time menus wait for click versus drag');
+    h.move(2, 1);
+    h.mouse('mouseUp', { button: 'right' });
+    assert.deepEqual(h.menus, [menu]);
+    assert.deepEqual(h.gestures, []);
+    h.mouse('mouseDown', { button: 'right' });
+    h.mouse('mouseUp', { button: 'right' });
+    h.drag.menu(menu);
+    assert.deepEqual(h.menus, [menu, menu]);
+});
+
+test('browser right-drag relays only held motion and suppresses the menu', () => {
+    const h = cameraDragHarness();
+    h.move(50, 20, false);
+    h.mouse('mouseDown', { button: 'right' });
+    h.drag.menu({ menuSourceType: 'mouse' });
+    assert.equal(h.move(3, 0), false);
+    assert.equal(h.move(3, 2), true);
+    assert.equal(h.move(-4, 1), true);
+    h.mouse('mouseUp', { button: 'right' });
+    h.drag.menu({ menuSourceType: 'mouse' });
+    h.move(100, 100, false);
+    assert.deepEqual(h.gestures, [
+        { type: 'start', movementX: 6, movementY: 2 },
+        { type: 'move', movementX: -4, movementY: 1 },
+        { type: 'end', movementX: 0, movementY: 0 }
+    ]);
+    assert.deepEqual(h.menus, []);
+    h.drag.menu({ menuSourceType: 'keyboard' });
+    assert.equal(h.menus.length, 1, 'keyboard menus remain usable after dragging');
+});
+
+test('native Electron mouse payloads use the held button and screen coordinates', () => {
+    const h = cameraDragHarness();
+    h.mouse('mouseDown', { button: 'right', globalX: 100, globalY: 200 });
+    h.mouse('mouseMove', { button: 'right', globalX: 104, globalY: 201, movementX: 0, movementY: 0 });
+    h.mouse('mouseMove', { button: 'right', globalX: 108, globalY: 202, movementX: 0, movementY: 0 });
+    // Moving the camera transforms the page underneath the stationary cursor.
+    h.mouse('mouseMove', { button: 'right', globalX: 108, globalY: 202, x: -400, y: 800 });
+    h.mouse('mouseUp', { button: 'right' });
+    h.mouse('mouseMove', { globalX: 130, globalY: 240 });
+    assert.deepEqual(h.gestures, [
+        { type: 'start', movementX: 8, movementY: 2 },
+        { type: 'end', movementX: 0, movementY: 0 }
+    ]);
+});
+
+test('world drags crossing a guest recover without a guest mousedown and cannot stick', () => {
+    const h = cameraDragHarness();
+    h.move(8, -2);
+    h.move(0, 0, false); // release went to the host after pointer lock
+    h.move(90, 20, false);
+    assert.deepEqual(h.gestures.map((g) => g.type), ['start', 'end']);
+    h.move(9);
+    assert.equal(h.gestures.at(-1).type, 'start', 'a later crossing starts a fresh drag');
+    h.drag.cancel(); // guest teardown/navigation
+    assert.equal(h.gestures.at(-1).type, 'end');
+});
+
+test('disabled browser camera dragging leaves the page input and menus intact', () => {
+    const h = cameraDragHarness();
+    h.move(8);
+    h.disable();
+    assert.equal(h.move(10), false);
+    assert.equal(h.gestures.at(-1).type, 'end');
+    h.mouse('mouseDown', { button: 'right' });
+    assert.equal(h.move(10), false);
+    h.drag.menu({ menuSourceType: 'mouse' });
+    assert.equal(h.menus.length, 1);
+    assert.equal(h.gestures.length, 2);
+});
 
 import {
     classifyPanelKey,

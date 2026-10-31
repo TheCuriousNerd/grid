@@ -28,6 +28,7 @@ import {
     restoreGuestScroll
 } from './browser-fullscreen.js';
 import { copyGuestText, showGuestContextMenu } from './browser-menu.js';
+import { createBrowserCameraDrag } from './browser-camera-drag.js';
 import { isMaterialPopupDisposition, takePopupToken } from './browser-popup-policy.js';
 import {
     classifyPanelKey,
@@ -51,6 +52,7 @@ import { sanitizeBrowserUrl, sanitizeGuestUrl } from './browser-urls.js';
 // Ordinary sessions persist per unlocked Grid profile. Incognito sessions
 // use a random, non-reusable epoch per profile.
 const SHARED_PANEL_PARTITION_PREFIX = 'grid-shared-browser-';
+const cameraDragOwners = new WeakMap();
 const partitionFor = (record) => record?.partition || null;
 
 // ERR_PROXY_CONNECTION_FAILED and ERR_MANDATORY_PROXY_CONFIGURATION_FAILED. The
@@ -767,11 +769,11 @@ function wireGuest(record, guest) {
         });
     });
 
-    // Mouse input inside a <webview> never bubbles into Grid's renderer. Send
-    // only the fact that a press happened — no coordinates or page data — so
-    // renderer-owned chrome such as the ⋯ menu can dismiss exactly as it does
-    // when the user clicks another 2D window.
-    guest.on('before-mouse-event', (_event, input) => {
+    // Mouse input inside a <webview> never bubbles into Grid's renderer.
+    // Right-drags can hand camera control back; ordinary presses only report
+    // activation so renderer-owned chrome such as the ⋯ menu can dismiss.
+    guest.on('before-mouse-event', (event, input) => {
+        cameraDrag.mouse(event, input);
         if (input?.type !== 'mouseDown') return;
         const owner = record.ownerKey;
         if (!owner || owner.isDestroyed?.() || owner.webContents?.isDestroyed?.()) return;
@@ -782,7 +784,7 @@ function wireGuest(record, guest) {
 
     // Electron provides no default context menu for a webContents, so before
     // this a right-click inside a panel did nothing at all.
-    guest.on('context-menu', (_event, params) => {
+    const showPanelContextMenu = (params) => {
         const owner = record.ownerKey;
         if (!owner || owner.isDestroyed?.()) return;
         if (record.guest !== guest || guest.isDestroyed()) return;
@@ -844,7 +846,21 @@ function wireGuest(record, guest) {
                 }
             }
         });
+    };
+    const cameraDrag = createBrowserCameraDrag({
+        enabled: () => record.shared !== true && record.guest === guest
+            && cameraDragOwners.get(record.ownerKey) === record.generation,
+        send: (gesture) => {
+            const owner = record.ownerKey;
+            if (!owner || owner.isDestroyed?.() || owner.webContents?.isDestroyed?.()) return;
+            owner.webContents.send('grid:browser-surface-camera-drag', {
+                surfaceId: record.surfaceId,
+                ...gesture
+            });
+        },
+        showMenu: showPanelContextMenu
     });
+    guest.on('context-menu', (_event, params) => cameraDrag.menu(params));
 
     // Ctrl/Cmd+wheel over a guest. Electron reports the intent and applies
     // nothing, and Chromium's visual (pinch) zoom is off by default, so without
@@ -866,11 +882,13 @@ function wireGuest(record, guest) {
     });
 
     guest.on('render-process-gone', () => {
+        cameraDrag.cancel();
         record.lastError = 'The page crashed';
         pushState(record);
     });
 
     guest.once('destroyed', () => {
+        cameraDrag.cancel();
         // A re-parent detaches and re-attaches within milliseconds, so this is
         // not necessarily a close. Start the grace window and let the sweep
         // decide.
@@ -1075,6 +1093,12 @@ export function registerBrowserPanelIpc({
     gridWindowGeneration,
     displayCaptureBroker
 }) {
+    ipcMain.on('grid:browser-camera-drag-enabled', (event, enabled) => {
+        const owner = authorizedGridWindow(event);
+        if (!owner) return;
+        if (enabled === true) cameraDragOwners.set(owner, gridWindowGeneration(owner));
+        else cameraDragOwners.delete(owner);
+    });
     const resolve = (event, surfaceId) => {
         const owner = authorizedGridWindow(event);
         if (!owner) throw new Error('Browser panel request is not authorized');
