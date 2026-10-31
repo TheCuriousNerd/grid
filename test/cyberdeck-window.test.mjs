@@ -6793,7 +6793,7 @@ test('Escape menu exposes session actions and gates profile deletion on the exac
     assert.deepEqual(deletions, ['Local User']);
 });
 
-test('Escape menu keeps the profile session and nothing else', (t) => {
+test('Escape menu keeps the profile session and shortcuts', (t) => {
     const harness = createHarness(t);
     harness.grid.profileManager = { getSession: () => ({ profile: { name: 'Local User' } }) };
     const menu = new MainMenu(harness.grid);
@@ -6811,6 +6811,100 @@ test('Escape menu keeps the profile session and nothing else', (t) => {
     }
     assert.match(menu.container.querySelector('.mm-hint').textContent, /Cyberdeck/,
         'the menu says where the moved surfaces went');
+});
+
+test('Escape → New Window opens independently and keeps the menu open on failure', async t => {
+    const harness = createHarness(t);
+    const previousWindow = globalThis.window;
+    t.after(() => { globalThis.window = previousWindow; });
+    let creates = 0, fail = false;
+    globalThis.window = { gridDesktop: { windows: { create: async () => {
+        creates++;
+        if (fail) throw new Error('unavailable');
+        return { ok: true };
+    } } } };
+    const menu = new MainMenu(harness.grid);
+    menu.createInterface();
+    menu.toggle();
+    const button = menu.container.querySelector('[data-menu-action="new-window"]');
+    assert.equal(button.textContent, 'New Window');
+    await button.onclick();
+    assert.equal(creates, 1);
+    assert.equal(menu.visible, false);
+    menu.toggle();
+    fail = true;
+    await button.onclick();
+    assert.equal(menu.visible, true);
+    assert.equal(button.disabled, false);
+    globalThis.window = {};
+    const browserMenu = new MainMenu(harness.grid);
+    browserMenu.createInterface();
+    assert.equal(browserMenu.container.querySelector('[data-menu-action="new-window"]'), null);
+});
+
+test('Windows menu preference synchronizes Cyberdeck copies and disposes its listeners', async t => {
+    const h = settingsHarness(t);
+    const previousWindow = globalThis.window;
+    t.after(() => { globalThis.window = previousWindow; });
+    const listeners = new Set(), writes = [];
+    let hidden = false, fail = false;
+    const state = () => ({ canHideMenuBar: true, menuBarHidden: hidden });
+    globalThis.window = { gridDesktop: { windows: {
+        canHideMenuBar: true,
+        status: async () => state(),
+        setMenuBarHidden: async value => {
+            if (fail) throw new Error('disk full');
+            writes.push(value); hidden = value;
+            for (const listener of listeners) listener(state());
+            return state();
+        },
+        onPreferencesChanged: callback => {
+            listeners.add(callback);
+            return () => listeners.delete(callback);
+        }
+    } } };
+    const first = createGeneralPane(h.grid, { uiOnly: true });
+    const second = createGeneralPane(h.grid, { uiOnly: true });
+    await Promise.all([first._ready, second._ready]);
+    const box = first.querySelector('[data-window-preference="menuBarHidden"]');
+    const other = second.querySelector('[data-window-preference="menuBarHidden"]');
+    assert.equal(box.checked, false);
+    assert.equal(box.disabled, false);
+    box.checked = true;
+    await box.listeners.get('change')[0]();
+    assert.deepEqual(writes, [true]);
+    assert.equal(other.checked, true);
+    fail = true;
+    box.checked = false;
+    await box.listeners.get('change')[0]();
+    assert.equal(box.checked, true, 'failed saves restore the applied value');
+    first._dispose(); second._dispose();
+    assert.equal(listeners.size, 0);
+    globalThis.window.gridDesktop.windows.canHideMenuBar = false;
+    const unsupported = createGeneralPane(h.grid, { uiOnly: true });
+    await unsupported._ready;
+    assert.equal(unsupported.querySelector('[data-window-preference="menuBarHidden"]'), null);
+    unsupported._dispose();
+});
+
+test('closing UI preferences during its native status read releases the listener and ignores the result', async t => {
+    const h = settingsHarness(t), previousWindow = globalThis.window;
+    t.after(() => { globalThis.window = previousWindow; });
+    let resolveStatus, disposals = 0;
+    globalThis.window = { gridDesktop: { windows: {
+        canHideMenuBar: true,
+        status: () => new Promise(resolve => { resolveStatus = resolve; }),
+        onPreferencesChanged: () => () => { disposals++; }
+    } } };
+    const pane = createGeneralPane(h.grid, { uiOnly: true });
+    await new Promise(resolve => setImmediate(resolve));
+    const box = pane.querySelector('[data-window-preference="menuBarHidden"]');
+    pane._dispose();
+    resolveStatus({ canHideMenuBar: true, menuBarHidden: true });
+    await pane._ready;
+    assert.equal(disposals, 1);
+    assert.equal(box.disabled, true);
+    assert.equal(box.checked, undefined);
 });
 
 test('Escape menu refreshes its guest protection label after profile upgrade', (t) => {

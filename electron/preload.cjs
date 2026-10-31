@@ -229,6 +229,20 @@ ipcRenderer.on('grid:sandbox-process-message', (_event, payload = {}) => {
 });
 
 contextBridge.exposeInMainWorld('gridDesktop', Object.freeze({
+    windows: Object.freeze({
+        create: () => ipcRenderer.invoke('grid:new-window'),
+        canHideMenuBar: process.platform === 'win32',
+        status: () => ipcRenderer.invoke('grid:window-preferences', { action: 'status' }),
+        setMenuBarHidden: hidden => ipcRenderer.invoke('grid:window-preferences', {
+            action: 'set-menu-bar-hidden', hidden
+        }),
+        onPreferencesChanged(callback) {
+            if (typeof callback !== 'function') return () => {};
+            const handler = (_event, state) => callback(state);
+            ipcRenderer.on('grid:window-preferences-changed', handler);
+            return () => ipcRenderer.removeListener('grid:window-preferences-changed', handler);
+        }
+    }),
     broadcastOutput: (options = {}) => ipcRenderer.invoke('grid:broadcast-output', options),
     sandboxProcess: Object.freeze({
         start: moduleId => ipcRenderer.invoke('grid:sandbox-process-start', { moduleId }),
