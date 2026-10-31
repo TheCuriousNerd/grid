@@ -14,7 +14,9 @@ import path from 'node:path';
 import test from 'node:test';
 import vm from 'node:vm';
 import { WebSocket } from 'ws';
-import { createBrowserCameraDrag } from '../electron/browser-camera-drag.js';
+import { createBrowserCameraDrag, createBrowserCameraDragRouter } from '../electron/browser-camera-drag.js';
+import { InputController } from '../src/modules/core/input/InputController.js';
+import SceneModule from '../src/modules/core/scene/index.js';
 
 function cameraDragHarness() {
     const gestures = [], menus = [];
@@ -123,6 +125,102 @@ test('completed browser drags suppress only their pending mouse menu', () => {
     h.move(0, 0, false);
     h.drag.menu(menu);
     assert.deepEqual(h.menus, [menu, menu], 'idle movement ends the previous mouse gesture');
+});
+
+test('A to B to A browser drags deliver every sample and release through the real preload', async (t) => {
+    const oldWindow = globalThis.window;
+    const oldDocument = globalThis.document;
+    globalThis.window = { addEventListener() {}, removeEventListener() {} };
+    globalThis.document = { activeElement: null, pointerLockElement: null };
+    const controller = new InputController();
+    t.after(() => {
+        controller.dispose();
+        globalThis.window = oldWindow;
+        globalThis.document = oldDocument;
+    });
+    const scene = {
+        renderer: { domElement: { requestPointerLock: () => Promise.reject(new Error('denied')) } },
+        grid: { modules: { get: (id) => id === 'core.input' ? { controller } : null } }
+    };
+    for (const method of ['_canBrowserCameraDrag', 'onBrowserCameraDrag', 'onWindowMouseMove', 'onWindowMouseUp']) {
+        scene[method] = SceneModule[method].bind(scene);
+    }
+    const ipc = new Map();
+    let bridge;
+    const context = vm.createContext({
+        document: globalThis.document,
+        require: () => ({
+            ipcRenderer: { on: (name, listener) => ipc.set(name, listener) },
+            contextBridge: { exposeInMainWorld: (_name, value) => { bridge = value; } }
+        })
+    });
+    vm.runInContext(await fs.readFile(new URL('../electron/preload.cjs', import.meta.url), 'utf8'), context);
+    vm.runInContext(`
+        panelSurfaces.set('A', { element: { blur() {} } });
+        panelSurfaces.set('B', { element: { blur() {} } });
+    `, context);
+    const delivered = [], payloads = [];
+    bridge.browserPanel.onCameraDrag((gesture) => {
+        delivered.push(gesture.type);
+        scene.onBrowserCameraDrag(gesture);
+    });
+    const router = createBrowserCameraDragRouter({
+        send: (surfaceId, gesture) => {
+            const payload = { surfaceId, ...gesture };
+            payloads.push(payload);
+            ipc.get('grid:browser-surface-camera-drag')({}, payload);
+        }
+    });
+    const mouse = (surface, type, extra = {}) => router.mouse(surface, { preventDefault() {} }, { type, ...extra });
+    mouse('A', 'mouseDown', { button: 'right' });
+    mouse('A', 'mouseMove', { button: 'right', movementX: 8, movementY: 1 });
+    mouse('B', 'mouseMove', { button: 'right', movementX: 4, movementY: 2 });
+    router.cancel('A'); // Closing the guest the pointer left cannot end B's drag.
+    mouse('A', 'mouseMove', { button: 'right', movementX: 6, movementY: -1 });
+    mouse('A', 'mouseUp', { button: 'right' });
+    assert.deepEqual(delivered, ['start', 'move', 'move', 'end']);
+    assert.ok(payloads.every(p => p.surfaceId === 'A'), 'one gesture keeps one preload identity across guests');
+    assert.deepEqual(controller.getMouseDelta(), { x: 18, y: 2 });
+    assert.equal(controller.isRightMouseDown, false);
+    assert.equal(scene.rightDown, null, 'release relinquishes avatar-facing ownership');
+    controller.onMouseMove({ movementX: 50, movementY: 50 });
+    assert.deepEqual(controller.getMouseDelta(), { x: 0, y: 0 }, 'world hover after release cannot rotate the camera');
+
+    mouse('A', 'mouseDown', { button: 'right' });
+    mouse('A', 'mouseMove', { button: 'right', movementX: 8, movementY: 0 });
+    mouse('B', 'mouseMove', { button: 'right', movementX: 4, movementY: 0 });
+    vm.runInContext("panelSurfaces.delete('A')", context);
+    router.cancel('A');
+    assert.equal(controller.isRightMouseDown, true, 'removing the origin leaves B in control');
+    mouse('B', 'mouseUp', { button: 'right' });
+    assert.equal(delivered.at(-1), 'end', 'release survives removal of the origin surface');
+    assert.equal(controller.isRightMouseDown, false);
+    assert.equal(scene.rightDown, null);
+});
+
+test('browser drag routing keeps menu actions with their originating panel', () => {
+    const shown = [], sent = [];
+    const router = createBrowserCameraDragRouter({ send: (surface, gesture) => sent.push({ surface, ...gesture }) });
+    const mouse = (surface, type, extra = {}) => router.mouse(surface, { preventDefault() {} }, { type, ...extra });
+    const menu = { menuSourceType: 'mouse' };
+    mouse('A', 'mouseDown', { button: 'right' });
+    router.menu(menu, () => shown.push('A'));
+    mouse('B', 'mouseUp', { button: 'right' });
+    assert.deepEqual(shown, ['A'], 'press-time menu actions stay with A even when release comes from B');
+    assert.deepEqual(sent, []);
+
+    mouse('A', 'mouseDown', { button: 'right' });
+    mouse('A', 'mouseMove', { button: 'right', globalX: 100, globalY: 100 });
+    mouse('A', 'mouseMove', { button: 'right', globalX: 110, globalY: 100 });
+    mouse('B', 'mouseMove', { button: 'right', globalX: 300, globalY: 100 });
+    mouse('B', 'mouseMove', { button: 'right', globalX: 304, globalY: 100 });
+    router.cancel('A');
+    router.cancel('B');
+    assert.deepEqual(sent, [
+        { surface: 'A', type: 'start', movementX: 10, movementY: 0 },
+        { surface: 'A', type: 'move', movementX: 4, movementY: 0 },
+        { surface: 'A', type: 'end', movementX: 0, movementY: 0 }
+    ], 'crossing omits world travel already applied and only the current guest can cancel');
 });
 
 test('world drags crossing a guest recover without a guest mousedown and cannot stick', () => {
