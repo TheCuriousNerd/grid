@@ -5457,7 +5457,8 @@ test('button settings use only visibility toggles and retain legacy layouts thro
 test('UI Reset All confirms and restores only UI preferences, with partial widget reporting', async (t) => {
     const harness = settingsHarness(t, {
         settings: { desktopFolderButtonGroups: true, autoHideButtons: true, maximizeWindowsEdgeToEdge: true, selectionDragColor: '#ff0000',
-            selectionHighlightColor: '#00ff00', inventoryCopyOnDragOut: false, allowCustomShaders: true },
+            selectionHighlightColor: '#00ff00', highlightInteractableObjects: true,
+            inventoryCopyOnDragOut: false, allowCustomShaders: true },
         widgetLayoutReset: { restored: ['button', 'panel'], skipped: ['inline'], failed: ['camera'] }
     });
     const pane = createGeneralPane(harness.grid, { uiOnly: true });
@@ -5474,6 +5475,7 @@ test('UI Reset All confirms and restores only UI preferences, with partial widge
         { key: 'desktopFolderButtonGroups', value: false },
         { key: 'autoHideButtons', value: false },
         { key: 'maximizeWindowsEdgeToEdge', value: false },
+        { key: 'highlightInteractableObjects', value: false },
         { key: 'selectionDragColor', value: '#44aaff' },
         { key: 'selectionHighlightColor', value: '#44aaff' }
     ]);
@@ -5483,6 +5485,7 @@ test('UI Reset All confirms and restores only UI preferences, with partial widge
     assert.equal(settings.desktopFolderButtonGroups, false);
     assert.equal(pane.querySelector('[data-setting-key="desktopFolderButtonGroups"]').checked, false);
     assert.equal(settings.autoHideButtons, false);
+    assert.equal(settings.highlightInteractableObjects, false);
     assert.equal(pane.querySelector('[data-setting-key="autoHideButtons"]').checked, false);
     assert.equal(settings.inventoryCopyOnDragOut, false);
     assert.equal(settings.allowCustomShaders, true);
@@ -5491,6 +5494,7 @@ test('UI Reset All confirms and restores only UI preferences, with partial widge
     const reopened = createGeneralPane(harness.grid, { uiOnly: true });
     await reopened._ready;
     assert.equal(reopened.querySelector('[data-setting-key="selectionHighlightColor"]').value, '#44aaff');
+    assert.equal(reopened.querySelector('[data-setting-key="highlightInteractableObjects"]').checked, false);
     reset.dispatch('click');
     await flush();
     assert.equal(harness.widgetCalls.length, 2, 'repeat resets work');
@@ -7191,6 +7195,23 @@ test('UI General desktop folder button groups defaults off and persists when tog
     const reopened = createGeneralPane(harness.grid, { uiOnly: true });
     await reopened._ready;
     assert.equal(reopened.querySelector('[data-setting-key="desktopFolderButtonGroups"]').checked, true);
+    pane._dispose(); reopened._dispose();
+});
+
+test('UI interaction highlighting defaults off and persists when toggled', async (t) => {
+    const harness = settingsHarness(t);
+    const pane = createGeneralPane(harness.grid, { uiOnly: true });
+    await pane._ready;
+    const toggle = pane.querySelector('[data-setting-key="highlightInteractableObjects"]');
+    assert.equal(toggle.checked, false);
+    assert.equal(toggle.getAttribute('aria-label'), 'Highlight interactable objects');
+    toggle.checked = true;
+    toggle.dispatch('change');
+    await flush();
+    assert.deepEqual(harness.writes, [{ key: 'highlightInteractableObjects', value: true }]);
+    const reopened = createGeneralPane(harness.grid, { uiOnly: true });
+    await reopened._ready;
+    assert.equal(reopened.querySelector('[data-setting-key="highlightInteractableObjects"]').checked, true);
     pane._dispose(); reopened._dispose();
 });
 

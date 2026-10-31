@@ -8,7 +8,7 @@ import { createRigPinControls } from './RigPinControls.js';
 import { getBoneObjectBinding } from '../assets/ModelBoneDisplay.js';
 import { PREFAB_MAX_OBJECTS } from '../inventory/PrefabLinks.js';
 import { allowSpaceTeleport } from '../spaces/SpaceTeleportPolicy.js';
-import { getSpaceUserRestriction } from '../spaces/SpaceUserPolicy.js';
+import { getSpaceUserRestriction, isSpaceInteractionHighlightDisabled } from '../spaces/SpaceUserPolicy.js';
 import { PointerTools } from './PointerTools.js';
 import { serializeColor, splitSerializedColor } from '../../../core/color.js';
 import { FlatlandTransformAdapter } from '../../../core/FlatlandPresentation.js';
@@ -425,6 +425,8 @@ export class WorldInteractions {
         this.selectionHighlightColor = DEFAULT_SELECTION_HIGHLIGHT_COLOR;
         this._selectionSettingsRevision = 0;
         this.selectionBoxDragInterior = false;
+        this.highlightInteractableObjects = false;
+        this._interactionHoverHighlight = null;
         this._destroyed = false;
         this._deleteConfirmationPending = false;
         this._confirmationLifetime = new AbortController();
@@ -540,6 +542,9 @@ export class WorldInteractions {
             }
         });
         const endDependentTransform = ({ id } = {}) => {
+            if (['core.scene', 'core.entities', 'core.components', 'core.spaces'].includes(id)) {
+                this._clearInteractionHoverHighlight();
+            }
             if (id === 'core.components' && this.freeTransform?.resizeOnly) {
                 this._endFreeTransform({ cancelActive: true });
             }
@@ -563,6 +568,7 @@ export class WorldInteractions {
             this._syncJointTransform();
             for (const { helper } of this.selection.values()) helper?.update?.();
             this._dropTarget?.helper?.update?.();
+            this._updateInteractionHoverHighlight();
         });
         this.grid.modules.on('file:autoplay-state-changed', ({ entityId }) => {
             if (entityId) this._refreshPropertiesWindows(entityId);
@@ -570,7 +576,8 @@ export class WorldInteractions {
         this.grid.modules.on('world:before-replace', () => this._prepareForWorldReplacement());
         this.grid.modules.on('settings:changed', ({ key, value } = {}) => {
             if (key === SELECTION_DRAG_COLOR_SETTING ||
-                key === SELECTION_HIGHLIGHT_COLOR_SETTING || key === 'selectionBoxDragInterior') {
+                key === SELECTION_HIGHLIGHT_COLOR_SETTING || key === 'selectionBoxDragInterior'
+                || key === 'highlightInteractableObjects') {
                 this._selectionSettingsRevision++;
                 this._applySelectionAppearance({ [key]: value });
             }
@@ -620,6 +627,7 @@ export class WorldInteractions {
             () => this._endBoxSelect(),
             () => this._finishEntityPick(null),
             () => this._clearDropTargetHighlight?.(),
+            () => this._clearInteractionHoverHighlight(),
             () => this._clearSelection(),
             () => this._renamePopup?.close?.(),
         ];
@@ -640,6 +648,7 @@ export class WorldInteractions {
     }
 
     _prepareForWorldReplacement() {
+        this._clearInteractionHoverHighlight();
         // A restore is a new world boundary: finish/cancel every gesture before
         // SpaceManager snapshots the rollback state, and prevent old history
         // closures from resurrecting objects that the restore replaced.
@@ -747,6 +756,10 @@ export class WorldInteractions {
 
     _applySelectionAppearance(settings = {}) {
         if (this._destroyed) return;
+        if (Object.hasOwn(settings, 'highlightInteractableObjects')) {
+            this.highlightInteractableObjects = settings.highlightInteractableObjects === true;
+            if (!this.highlightInteractableObjects) this._clearInteractionHoverHighlight();
+        }
         if (Object.hasOwn(settings, 'selectionBoxDragInterior')) {
             this.selectionBoxDragInterior = settings.selectionBoxDragInterior === true;
             this._selectionGroupKey = null;
@@ -773,6 +786,48 @@ export class WorldInteractions {
             helper.material?.color?.set?.(this.selectionHighlightColor);
             helper.dragInterior = this.selectionBoxDragInterior;
         }
+        this._interactionHoverHighlight?.helper.material.color.set(this.selectionHighlightColor);
+    }
+
+    _clearInteractionHoverHighlight() {
+        this._interactionHoverHighlight?.helper.removeFromParent();
+        this._interactionHoverHighlight?.helper.dispose();
+        this._interactionHoverHighlight = null;
+    }
+
+    _updateInteractionHoverHighlight() {
+        const scene = this.grid.modules.get('core.scene');
+        if (this._destroyed || !this.highlightInteractableObjects || !scene?.scene
+            || ['disabled', 'unloading', 'error'].includes(this.grid.modules.getState?.('core.components'))
+            || scene.renderer?.xr?.isPresenting || this.moveState || this.dragState
+            || this.rotateState || this.boxState || this.freeTransform || this.entityPick
+            || isSpaceInteractionHighlightDisabled(this.grid)) {
+            this._clearInteractionHoverHighlight();
+            return;
+        }
+        // Reuse the visible-world picker, including Flatland and free look.
+        // Refresh even with a stationary mouse: objects and cameras can move.
+        scene.updateHover?.({ force: true });
+        const entity = scene.hoveredEntityId
+            && this.grid.modules.get('core.entities')?.api?.get?.(scene.hoveredEntityId);
+        let visible = !!entity?.mesh;
+        for (let object = entity?.mesh; object; object = object.parent) {
+            if (object.visible === false) visible = false;
+        }
+        if (!visible || this.selection.has(entity.id) || !this._getInteraction(entity.id)) {
+            this._clearInteractionHoverHighlight();
+            return;
+        }
+        if (this._interactionHoverHighlight?.entity !== entity
+            || this._interactionHoverHighlight.helper.object !== entity.mesh
+            || this._interactionHoverHighlight.helper.parent !== scene.scene) {
+            this._clearInteractionHoverHighlight();
+            // No entityId marker: the outline cannot intercept clicks or grabs.
+            const helper = new SelectionBoxHelper(entity.mesh, this._selectionHighlightNumber());
+            scene.scene.add(helper);
+            this._interactionHoverHighlight = { entity, helper };
+        }
+        this._interactionHoverHighlight.helper.update();
     }
 
     _styleBoxSelectionElement(element) {
