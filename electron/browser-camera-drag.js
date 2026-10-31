@@ -8,6 +8,7 @@ export function createBrowserCameraDrag({ send, showMenu, enabled = () => true }
     let travel = 0;
     let pendingMenu = null;
     let previousPoint = null;
+    let suppressReleasedMenu = false;
     const screenPoint = (input) => Number.isFinite(input.globalX) && Number.isFinite(input.globalY)
         ? { x: input.globalX, y: input.globalY } : null;
 
@@ -16,6 +17,7 @@ export function createBrowserCameraDrag({ send, showMenu, enabled = () => true }
         dx = dy = travel = 0;
         pendingMenu = null;
         previousPoint = null;
+        suppressReleasedMenu = false;
     };
     const cancel = () => {
         if (held && moved) send({ type: 'end', movementX: 0, movementY: 0 });
@@ -35,10 +37,7 @@ export function createBrowserCameraDrag({ send, showMenu, enabled = () => true }
                 const rightHeld = input.button === 'right'
                     || input.modifiers?.includes('rightButtonDown');
                 if (!rightHeld) {
-                    if (held && moved) send({ type: 'end', movementX: 0, movementY: 0 });
-                    held = false;
-                    pendingMenu = null;
-                    previousPoint = null;
+                    cancel();
                     return;
                 }
                 if (!held) reset();
@@ -66,23 +65,36 @@ export function createBrowserCameraDrag({ send, showMenu, enabled = () => true }
                 send({ type, movementX: dx, movementY: dy });
                 dx = dy = 0;
             } else if (input.type === 'mouseUp' && input.button === 'right') {
-                held = false;
-                if (moved) {
+                const dragged = moved;
+                const menu = pendingMenu;
+                reset();
+                if (dragged) {
                     event.preventDefault();
                     send({ type: 'end', movementX: 0, movementY: 0 });
-                } else if (pendingMenu) {
-                    showMenu(pendingMenu);
+                    // Some platforms request this gesture's menu after mouseup.
+                    // Keep a single pending mouse-menu suppression, not drag state.
+                    suppressReleasedMenu = true;
+                } else if (menu) {
+                    showMenu(menu);
                 }
-                pendingMenu = null;
             } else if (input.type === 'contextMenu' && moved) {
                 event.preventDefault();
             }
         },
         menu(params) {
             if (!enabled()) { cancel(); showMenu(params); return; }
-            // Keyboard context menus have no mouse gesture to disambiguate.
-            if (params.menuSourceType === 'keyboard') { showMenu(params); return; }
-            if (moved) return;
+            // Touch, pen and keyboard menus belong to their own gestures, even
+            // when no idle mousemove followed the completed right-button drag.
+            const source = params.menuSourceType;
+            if (source && source !== 'mouse' && source !== 'none') {
+                if (!held) suppressReleasedMenu = false;
+                showMenu(params);
+                return;
+            }
+            if (moved || suppressReleasedMenu) {
+                suppressReleasedMenu = false;
+                return;
+            }
             // macOS requests the menu on press; other platforms do so on
             // release. Wait for release on either platform before opening it.
             if (held) pendingMenu = params;

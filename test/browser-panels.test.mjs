@@ -87,6 +87,44 @@ test('native Electron mouse payloads use the held button and screen coordinates'
     ]);
 });
 
+test('touch, pen and keyboard menus work after a completed browser camera drag', () => {
+    for (const source of ['touch', 'touchMenu', 'longPress', 'longTap', 'touchHandle',
+        'stylus', 'adjustSelection', 'adjustSelectionReset', 'keyboard']) {
+        for (const idleMove of [false, true]) {
+            const h = cameraDragHarness();
+            h.mouse('mouseDown', { button: 'right' });
+            h.move(12);
+            h.mouse('mouseUp', { button: 'right' });
+            if (idleMove) h.move(0, 0, false);
+            const menu = { menuSourceType: source };
+            h.drag.menu(menu);
+            assert.deepEqual(h.menus, [menu], `${source}, idle move: ${idleMove}`);
+            assert.deepEqual(h.gestures.map(g => g.type), ['start', 'end']);
+        }
+    }
+});
+
+test('completed browser drags suppress only their pending mouse menu', () => {
+    const h = cameraDragHarness();
+    const menu = { menuSourceType: 'mouse' };
+    h.mouse('mouseDown', { button: 'right' });
+    h.move(12);
+    assert.equal(h.mouse('contextMenu'), true, 'in-drag page menus stay suppressed');
+    h.mouse('mouseUp', { button: 'right' });
+    assert.equal(h.mouse('contextMenu'), false, 'completed drags do not block later page input');
+    h.drag.menu(menu);
+    assert.deepEqual(h.menus, [], 'the release-time mouse menu belongs to the drag');
+    h.drag.menu(menu);
+    assert.deepEqual(h.menus, [menu], 'suppressing that menu consumes the pending suppression');
+
+    h.mouse('mouseDown', { button: 'right' });
+    h.move(12);
+    h.mouse('mouseUp', { button: 'right' });
+    h.move(0, 0, false);
+    h.drag.menu(menu);
+    assert.deepEqual(h.menus, [menu, menu], 'idle movement ends the previous mouse gesture');
+});
+
 test('world drags crossing a guest recover without a guest mousedown and cannot stick', () => {
     const h = cameraDragHarness();
     h.move(8, -2);
