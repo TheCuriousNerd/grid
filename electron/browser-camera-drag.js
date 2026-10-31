@@ -122,6 +122,10 @@ export function createBrowserCameraDragRouter({ send, enabled = () => true }) {
         }
     });
     return {
+        reset() {
+            drag.cancel();
+            currentSurface = originSurface = null;
+        },
         hostMouse(input) {
             // The renderer already consumes host movement. Break the guest's
             // coordinate segment even when the pointer returns to the same guest.
