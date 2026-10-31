@@ -57,6 +57,45 @@ test('a stale window preserves accounts and metadata added by another window', a
     assert.notEqual(one.profileId, two.profileId);
 });
 
+test('profile edits made during a pending index commit survive in the picker, backup, and vault', async t => {
+    for (const phase of ['load', 'save']) {
+        await t.test(`edit during index ${phase}`, async () => {
+            const transport = new MemoryTransport();
+            const manager = makeManager(transport);
+            await manager._loadIndex();
+            const session = await manager.createProfile({ name: 'Original', password: 'profile edit password' });
+            const entered = Promise.withResolvers();
+            const resume = Promise.withResolvers();
+            const original = transport[phase].bind(transport);
+            let paused = false;
+            transport[phase] = async (filename, ...args) => {
+                if (filename === ProfileFiles.INDEX_FILE && !paused) {
+                    paused = true;
+                    entered.resolve();
+                    await resume.promise;
+                }
+                return await original(filename, ...args);
+            };
+
+            const first = manager.updateProfile({ name: 'First edit' });
+            await entered.promise;
+            const second = manager.updateProfile({ name: 'Latest edit', color: '#123456' });
+            resume.resolve();
+            await Promise.all([first, second]);
+
+            const fresh = makeManager(transport);
+            await fresh._loadIndex();
+            const picker = fresh.getProfiles().find(profile => profile.id === session.profileId);
+            const backup = await manager.exportCurrentProfile();
+            const unlocked = await fresh.unlockProfile(session.profileId, 'profile edit password');
+            for (const profile of [picker, backup.profile, unlocked.profile]) {
+                assert.equal(profile.name, 'Latest edit');
+                assert.equal(profile.color, '#123456');
+            }
+        });
+    }
+});
+
 test('deleting in a stale window keeps other accounts and later stale writes cannot resurrect it', async () => {
     const transport = new MemoryTransport();
     const first = makeManager(transport);
