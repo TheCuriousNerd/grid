@@ -1199,6 +1199,7 @@ export class ProfileManager {
     }
 
     async _saveIndex(proposed = this.index) {
+        const liveSnapshot = clone(this.index);
         const desired = clone(proposed);
         const baseline = clone(this._savedIndex);
         const save = async () => {
@@ -1211,7 +1212,11 @@ export class ProfileManager {
             };
             const merged = mergeProfileIndex(baseline, desired, latest);
             await this.transport.save(INDEX_FILE, merged);
-            this.index = merged;
+            // updateProfile can mutate the live descriptors while storage is
+            // pending. Reapply those newer edits without treating them as saved;
+            // the queued commit must still see and persist them. The live
+            // snapshot also keeps an explicit deletion out of this edit delta.
+            this.index = mergeProfileIndex(liveSnapshot, this.index, merged);
             this._savedIndex = clone(merged);
         };
         // Grid's native windows use the same origin and browser session. The
