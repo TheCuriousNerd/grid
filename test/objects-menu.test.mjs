@@ -61,6 +61,9 @@ import {
     yawPitchFromDirection
 } from '../src/modules/core/ui/ComponentEditor.js';
 import { createTriggerComponentDefinition } from '../src/modules/core/components/builtins/TriggerComponent.js';
+import { createInteractionComponentDefinition } from '../src/modules/core/components/builtins/InteractionComponent.js';
+import { ComponentRegistry } from '../src/modules/core/components/ComponentRegistry.js';
+import { resolveObjectInteraction } from '../src/modules/core/components/ComponentRuntimeManager.js';
 import { createSpaceSpawnPointComponentDefinition } from '../src/modules/core/components/builtins/SpaceSpawnPointComponent.js';
 import { createStateMachineComponentDefinition } from '../src/modules/core/components/builtins/StateMachineComponent.js';
 import { createBehaviorComponentDefinition } from '../src/modules/core/components/builtins/BehaviorComponent.js';
@@ -378,6 +381,125 @@ test('selection appearance ignores a settings load that finishes after UI teardo
     await loading;
 
     assert.equal(applied, 0);
+});
+
+test('world interaction hover follows visible picking, live settings, moving targets and component eligibility', (t) => {
+    const h = createHarness(t);
+    const canvas = {};
+    const scene = Object.assign(Object.create(CoreScene), {
+        scene: new THREE.Scene(), camera: new THREE.PerspectiveCamera(75, 1.6, 0.1, 1000),
+        renderer: { domElement: canvas }, raycaster: new THREE.Raycaster(), mouse: new THREE.Vector2(),
+        grid: h.grid, _hoverOnCanvas: true, _hoverX: 640, _hoverY: 400, _hoverDirty: false
+    });
+    h.document.elementFromPoint = () => canvas;
+    const registry = new ComponentRegistry();
+    registry.register(createInteractionComponentDefinition());
+    registry.register(createTriggerComponentDefinition());
+    const entity = { id: 'interactive', data: { components: [{ id: 'interaction', type: 'interaction', version: 1 }] },
+        mesh: new THREE.Mesh(new THREE.BoxGeometry(), new THREE.MeshBasicMaterial()) };
+    entity.mesh.position.z = -5;
+    entity.mesh.userData.entityId = entity.id;
+    scene.scene.add(entity.mesh);
+    scene.scene.updateMatrixWorld(true);
+    h.modulesById.set('core.scene', scene);
+    h.modulesById.get('core.entities').api.get = id => id === entity.id ? entity : null;
+    h.modulesById.set('core.components', { api: { getInteraction: () =>
+        resolveObjectInteraction(entity.data.components, registry) } });
+    const world = new WorldInteractions(h.grid, h.windowManager);
+    world.init();
+    const render = () => h.grid.modules.emit('scene:before-render');
+    render();
+    assert.equal(world._interactionHoverHighlight, null, 'opt in by default');
+    h.grid.modules.emit('settings:changed', { key: 'highlightInteractableObjects', value: true });
+    render();
+    assert.equal(scene.hoveredEntityId, entity.id);
+    assert.ok(world._getInteraction(entity.id));
+    let helper = world._interactionHoverHighlight.helper;
+    assert.equal(helper.parent, scene.scene);
+    assert.equal(helper.userData.selectionEntityId, undefined);
+    assert.deepEqual(scene.raycaster.intersectObject(helper), [], 'hover chrome never steals input');
+    const foreground = new THREE.Mesh(new THREE.BoxGeometry(), new THREE.MeshBasicMaterial());
+    foreground.position.z = -2; foreground.userData.entityId = 'noninteractive';
+    scene.scene.add(foreground); foreground.updateMatrixWorld(true); render();
+    assert.equal(world._interactionHoverHighlight, null, 'foreground objects occlude interactions behind them');
+    foreground.removeFromParent(); foreground.geometry.dispose(); foreground.material.dispose();
+    render();
+    helper = world._interactionHoverHighlight.helper;
+    h.grid.modules.emit('settings:changed', { key: 'selectionHighlightColor', value: '#ff00aa' });
+    assert.equal(helper.material.color.getHex(), 0xff00aa);
+    let disposed = 0;
+    helper.geometry.addEventListener('dispose', () => disposed++);
+    entity.mesh.position.x = 20; entity.mesh.updateMatrixWorld(true); render();
+    assert.equal(world._interactionHoverHighlight, null, 'moving away clears without mouse movement');
+    assert.equal(disposed, 1);
+    entity.mesh.position.x = 0; entity.mesh.updateMatrixWorld(true); render();
+    assert.ok(world._interactionHoverHighlight);
+    h.document.elementFromPoint = () => ({}); render();
+    assert.equal(world._interactionHoverHighlight, null, 'windows block hover through the canvas');
+    h.document.elementFromPoint = () => canvas;
+    entity.data.components[0].enabled = false; render();
+    assert.equal(world._interactionHoverHighlight, null);
+    entity.data.components = [{ id: 'trigger', type: 'trigger', version: 1, properties: { event: 'interact' } }];
+    render(); assert.ok(world._interactionHoverHighlight, 'interact triggers need no Interaction component');
+    entity.data.components[0].properties.event = 'space-enter'; render();
+    assert.equal(world._interactionHoverHighlight, null, 'unrelated triggers are not interactable');
+    entity.data.components[0].properties.event = 'interact';
+    const parent = new THREE.Group(); scene.scene.add(parent); parent.add(entity.mesh);
+    parent.visible = false; render();
+    assert.equal(world._interactionHoverHighlight, null, 'hidden roots stay hidden');
+    parent.visible = true;
+    scene.freeLookActive = true; scene._hoverOnCanvas = false;
+    scene._hoverX = 0; scene._hoverY = 0;
+    render(); assert.ok(world._interactionHoverHighlight, 'mouse look targets the center');
+    h.grid.modules.emit('settings:changed', { key: 'highlightInteractableObjects', value: false });
+    assert.equal(world._interactionHoverHighlight, null, 'turning off clears immediately');
+    h.grid.modules.emit('settings:changed', { key: 'highlightInteractableObjects', value: true });
+    render(); assert.ok(world._interactionHoverHighlight);
+    h.grid.modules.emit('module:before-unload', { id: 'core.components' });
+    assert.equal(world._interactionHoverHighlight, null, 'dependency unload clears synchronously');
+    h.grid.modules.getState = () => 'disabled'; render();
+    assert.equal(world._interactionHoverHighlight, null, 'disabled components provide no hover affordance');
+    world.destroy();
+    entity.mesh.geometry.dispose(); entity.mesh.material.dispose();
+});
+
+test('active-space highlight override applies to everyone and survives policy edits, leaving, reloads and teardown', (t) => {
+    const h = createHarness(t);
+    const scene = { scene: new THREE.Scene(), hoveredEntityId: 'interactive' };
+    const entity = { id: 'interactive', mesh: new THREE.Mesh(new THREE.BoxGeometry(), new THREE.MeshBasicMaterial()) };
+    scene.scene.add(entity.mesh);
+    h.modulesById.set('core.scene', scene);
+    h.modulesById.get('core.entities').api.get = () => entity;
+    h.modulesById.set('core.components', { api: { getInteraction: () => ({ label: 'Interact' }) } });
+    const rule = { type: 'space-users', properties: { disableInteractionHighlight: true, exemptInteractionAdmins: true } };
+    let layer = 2;
+    h.modulesById.set('core.spaces', { api: {
+        getActiveLayer: () => layer, getSpaceComponents: id => id === 2 ? [rule] : []
+    } });
+    for (let reload = 0; reload < 3; reload++) {
+        const world = new WorldInteractions(h.grid);
+        world._applySelectionAppearance({ highlightInteractableObjects: true });
+        world._updateInteractionHoverHighlight();
+        assert.equal(world._interactionHoverHighlight, null);
+        assert.equal(world.highlightInteractableObjects, true, 'space policy preserves the personal preference');
+        layer = 3; world._updateInteractionHoverHighlight();
+        assert.ok(world._interactionHoverHighlight, 'leaving restores personal highlighting');
+        layer = 2; world._updateInteractionHoverHighlight();
+        assert.equal(world._interactionHoverHighlight, null);
+        rule.enabled = false; world._updateInteractionHoverHighlight();
+        assert.ok(world._interactionHoverHighlight, 'disabled Users component has no override');
+        rule.enabled = true; rule.properties.disableInteractionHighlight = false;
+        world._updateInteractionHoverHighlight(); assert.ok(world._interactionHoverHighlight);
+        scene.renderer = { xr: { isPresenting: true } }; world._updateInteractionHoverHighlight();
+        assert.equal(world._interactionHoverHighlight, null, 'desktop hover does not leak into XR');
+        scene.renderer.xr.isPresenting = false; world._updateInteractionHoverHighlight();
+        const helper = world._interactionHoverHighlight.helper;
+        world.destroy();
+        assert.equal(helper.parent, null);
+        assert.equal(world._interactionHoverHighlight, null);
+        rule.properties.disableInteractionHighlight = true;
+    }
+    entity.mesh.geometry.dispose(); entity.mesh.material.dispose();
 });
 
 test('module chips with stable ids are eligible for inventory storage', () => {

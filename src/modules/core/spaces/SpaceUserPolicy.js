@@ -43,6 +43,18 @@ export function allowSpaceUserAction(grid, action, options = {}) {
     return false;
 }
 
+// This presentation override applies to everyone, independently of editing
+// exemptions, and never writes the viewer's personal highlight preference.
+export function isSpaceInteractionHighlightDisabled(grid) {
+    if (['disabled', 'unloading', 'error'].includes(grid.modules.getState?.('core.components'))) return false;
+    const spaces = grid.modules.get('core.spaces')?.api;
+    const layer = spaces?.getActiveLayer?.();
+    if (layer == null) return false;
+    return (spaces.getSpaceComponents?.(layer) || []).some(component =>
+        component?.type === 'space-users' && component.enabled !== false
+        && component.properties?.disableInteractionHighlight === true);
+}
+
 // Avatar emote rules are independent of editing-role exemptions. They apply to
 // the active space only, without changing saved personal animation preferences.
 export function getSpaceEmoteRestrictions(grid) {
