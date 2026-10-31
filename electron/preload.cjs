@@ -155,6 +155,8 @@ ipcRenderer.on('grid:browser-surface-camera-drag', (_event, payload = {}) => {
             if (document.activeElement === surface.host) surface.host?.blur?.();
         } catch { /* the guest may be detaching during placement */ }
     }
+    // Main keeps the start surface as this window-wide gesture's identity,
+    // including samples and release from any other guest it crosses.
     if (panelCameraDragSurfaceId !== payload.surfaceId) return;
     if (payload.type === 'end') panelCameraDragSurfaceId = null;
     const gesture = {

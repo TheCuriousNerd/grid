@@ -1,6 +1,6 @@
 // Only physical right-button drags leave the guest. Page coordinates and
 // ordinary pointer motion never cross into Grid's renderer.
-export function createBrowserCameraDrag({ send, showMenu, enabled = () => true }) {
+export function createBrowserCameraDrag({ send, showMenu = () => {}, enabled = () => true }) {
     let held = false;
     let moved = false;
     let dx = 0;
@@ -25,6 +25,10 @@ export function createBrowserCameraDrag({ send, showMenu, enabled = () => true }
     };
     return {
         cancel,
+        crossSurface() {
+            // World input between guests may already have applied that travel.
+            previousPoint = null;
+        },
         mouse(event, input) {
             if (!enabled()) { cancel(); return; }
             if (input.type === 'mouseDown' && input.button === 'right') {
@@ -75,20 +79,20 @@ export function createBrowserCameraDrag({ send, showMenu, enabled = () => true }
                     // Keep a single pending mouse-menu suppression, not drag state.
                     suppressReleasedMenu = true;
                 } else if (menu) {
-                    showMenu(menu);
+                    menu.show(menu.params);
                 }
             } else if (input.type === 'contextMenu' && moved) {
                 event.preventDefault();
             }
         },
-        menu(params) {
-            if (!enabled()) { cancel(); showMenu(params); return; }
+        menu(params, show = showMenu) {
+            if (!enabled()) { cancel(); show(params); return; }
             // Touch, pen and keyboard menus belong to their own gestures, even
             // when no idle mousemove followed the completed right-button drag.
             const source = params.menuSourceType;
             if (source && source !== 'mouse' && source !== 'none') {
                 if (!held) suppressReleasedMenu = false;
-                showMenu(params);
+                show(params);
                 return;
             }
             if (moved || suppressReleasedMenu) {
@@ -97,8 +101,39 @@ export function createBrowserCameraDrag({ send, showMenu, enabled = () => true }
             }
             // macOS requests the menu on press; other platforms do so on
             // release. Wait for release on either platform before opening it.
-            if (held) pendingMenu = params;
-            else showMenu(params);
+            if (held) pendingMenu = { params, show };
+            else show(params);
+        }
+    };
+}
+
+// A window has one physical mouse gesture, even when its samples arrive from
+// several guest processes. Keep its start surface as the IPC identity so every
+// move and the final release reach the same preload gesture.
+export function createBrowserCameraDragRouter({ send, enabled = () => true }) {
+    let currentSurface = null;
+    let originSurface = null;
+    const drag = createBrowserCameraDrag({
+        enabled: () => enabled(currentSurface),
+        send: (gesture) => {
+            if (gesture.type === 'start') originSurface = currentSurface;
+            if (originSurface) send(originSurface, gesture);
+            if (gesture.type === 'end') originSurface = null;
+        }
+    });
+    return {
+        mouse(surface, event, input) {
+            if (surface !== currentSurface) drag.crossSurface();
+            currentSurface = surface;
+            drag.mouse(event, input);
+        },
+        menu(params, show) { drag.menu(params, show); },
+        cancel(surface) {
+            // Closing a guest the pointer has left must not cancel the drag
+            // currently being sampled in another guest.
+            if (surface !== currentSurface) return;
+            drag.cancel();
+            currentSurface = null;
         }
     };
 }
