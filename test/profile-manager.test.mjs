@@ -96,6 +96,53 @@ test('profile edits made during a pending index commit survive in the picker, ba
     }
 });
 
+test('a guest upgrade queued behind an index commit updates the current descriptor and exports an importable backup', async t => {
+    for (const phase of ['load', 'save']) {
+        await t.test(`upgrade queued during index ${phase}`, async () => {
+            const transport = new MemoryTransport();
+            const manager = makeManager(transport);
+            await manager._loadIndex();
+            const guest = await manager.createGuestProfile();
+            const entered = Promise.withResolvers();
+            const resume = Promise.withResolvers();
+            const original = transport[phase].bind(transport);
+            let paused = false;
+            transport[phase] = async (filename, ...args) => {
+                if (filename === ProfileFiles.INDEX_FILE && !paused) {
+                    paused = true;
+                    entered.resolve();
+                    await resume.promise;
+                }
+                return await original(filename, ...args);
+            };
+
+            const edit = manager.updateProfile({ name: 'Secured guest', color: '#123456' });
+            await entered.promise;
+            const upgrade = manager.upgradeGuestProfile('upgraded guest password');
+            resume.resolve();
+            const [, upgraded] = await Promise.all([edit, upgrade]);
+
+            assert.equal(upgraded.profileId, guest.profileId);
+            assert.equal(upgraded.isGuest, false);
+            assert.equal(manager.getProfiles()[0].guest, false);
+            // Inspect the persisted index before startup reconciliation can
+            // repair the stale guest flag and conceal this ordering bug.
+            const stored = await transport.load(ProfileFiles.INDEX_FILE);
+            assert.equal(stored.profiles[0].guest, false);
+            const backup = await manager.exportCurrentProfile();
+            assert.equal(backup.profile.guest, false);
+            assert.equal(backup.vault.protection, 'password');
+            const destination = makeManager(new MemoryTransport());
+            await destination._loadIndex();
+            await destination.importProfile(backup);
+            const reopened = await destination.unlockProfile(guest.profileId, 'upgraded guest password');
+            assert.equal(reopened.isGuest, false);
+            assert.equal(reopened.profile.name, 'Secured guest');
+            assert.equal(reopened.profile.color, '#123456');
+        });
+    }
+});
+
 test('deleting in a stale window keeps other accounts and later stale writes cannot resurrect it', async () => {
     const transport = new MemoryTransport();
     const first = makeManager(transport);
