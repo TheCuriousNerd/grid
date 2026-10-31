@@ -964,6 +964,10 @@ export function setupBrowserPanels({
     // is monotonic across listeners on a single dispatch, so the deny would
     // always win and no panel guest would ever attach.
     const attach = (contents) => {
+        contents.on('before-mouse-event', (_event, input) => {
+            const owner = deps.gridWindowForContents(contents);
+            if (owner) cameraDragRouters.get(owner)?.router.hostMouse(input);
+        });
         contents.on('will-attach-webview', (event, webPreferences, params) => {
             // Only a real Grid window may embed a guest. Pop-out shells and
             // guests themselves never can.

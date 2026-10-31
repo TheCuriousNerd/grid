@@ -224,6 +224,26 @@ test('browser drag routing keeps menu actions with their originating panel', () 
     ], 'crossing omits world travel already applied and only the current guest can cancel');
 });
 
+test('returning from the host to the same guest does not replay host camera movement', () => {
+    const sent = [];
+    const router = createBrowserCameraDragRouter({ send: (surface, gesture) => sent.push({ surface, ...gesture }) });
+    const mouse = (type, x) => router.mouse('A', { preventDefault() {} }, {
+        type, button: 'right', globalX: x, globalY: 100, movementX: 0, movementY: 0
+    });
+    mouse('mouseDown', 100);
+    mouse('mouseMove', 110);
+    router.hostMouse({ type: 'mouseMove', button: 'right', globalX: 300, globalY: 100 });
+    mouse('mouseMove', 400);
+    mouse('mouseMove', 404);
+    router.hostMouse({ type: 'mouseUp', button: 'right' });
+    router.hostMouse({ type: 'mouseMove' });
+    assert.deepEqual(sent, [
+        { surface: 'A', type: 'start', movementX: 10, movementY: 0 },
+        { surface: 'A', type: 'move', movementX: 4, movementY: 0 },
+        { surface: 'A', type: 'end', movementX: 0, movementY: 0 }
+    ]);
+});
+
 test('world drags crossing a guest recover without a guest mousedown and cannot stick', () => {
     const h = cameraDragHarness();
     h.move(8, -2);
