@@ -3,6 +3,7 @@ import test from 'node:test';
 import * as THREE from 'three';
 
 import { AVATAR_DISC_CENTER_HEIGHT } from '../src/core/avatarDisc.js';
+import { InputController } from '../src/modules/core/input/InputController.js';
 import SceneModule, {
     CAMERA_MODE_TRANSITION_DURATION,
     avatarCameraHeightKey,
@@ -147,6 +148,52 @@ function createHarness({ walkMode = false, input = null } = {}) {
     };
     return { scene, storageWrites, emitted, modules };
 }
+
+test('browser right-drags rotate the navigation camera and release through the normal input path', (t) => {
+    const previousWindow = globalThis.window;
+    const previousDocument = globalThis.document;
+    globalThis.window = { addEventListener() {}, removeEventListener() {} };
+    globalThis.document = { pointerLockElement: null };
+    const controller = new InputController();
+    t.after(() => {
+        controller.dispose();
+        globalThis.window = previousWindow;
+        globalThis.document = previousDocument;
+    });
+    const input = {
+        controller,
+        getKeys: () => controller.keys,
+        getMouseDelta: () => controller.getMouseDelta()
+    };
+    const { scene, modules } = createHarness({ input });
+    let locks = 0;
+    scene.renderer = { domElement: { requestPointerLock: () => { locks++; return Promise.resolve(); } } };
+    for (const method of ['_canBrowserCameraDrag', 'onBrowserCameraDrag', 'onWindowMouseMove', 'onWindowMouseUp']) {
+        scene[method] = SceneModule[method].bind(scene);
+    }
+    scene.onBrowserCameraDrag({ type: 'start', movementX: 12, movementY: 4 });
+    assert.equal(controller.isRightMouseDown, true);
+    assert.equal(scene.rightDown.moved, true);
+    assert.equal(locks, 1);
+    scene.handleInput(0.016);
+    assert.ok(Math.abs(cameraOrientation(scene.camera).y + 0.06) < 1e-8);
+    assert.ok(Math.abs(cameraOrientation(scene.camera).x + 0.02) < 1e-8);
+
+    scene.onBrowserCameraDrag({ type: 'move', movementX: -2, movementY: 0 });
+    scene.onBrowserCameraDrag({ type: 'end', movementX: 0, movementY: 0 });
+    assert.equal(controller.isRightMouseDown, false);
+    assert.equal(scene.rightDown, null);
+    scene.handleInput(0.016);
+    const released = scene.camera.quaternion.clone();
+    scene.onBrowserCameraDrag({ type: 'move', movementX: 100, movementY: 100 });
+    scene.handleInput(0.016);
+    assert.deepEqual(scene.camera.quaternion.toArray(), released.toArray(), 'late samples cannot restart a released drag');
+
+    modules.set('core.ui', { api: { isRightDragCameraEnabled: () => false } });
+    scene.onBrowserCameraDrag({ type: 'start', movementX: 30, movementY: 0 });
+    assert.equal(controller.isRightMouseDown, false, 'a reassigned right button remains with the page');
+    assert.equal(scene.rightDown, null);
+});
 
 test('third-person offset normalization clamps unsafe values and preserves defaults', () => {
     assert.deepEqual(normalizeThirdPersonPositionOffset(),
