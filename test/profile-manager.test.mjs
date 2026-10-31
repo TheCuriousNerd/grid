@@ -26,6 +26,96 @@ const TEST_KDF = {
     hashLength: 32
 };
 
+test('a new native window reaches the profile picker without consuming another session or timed unlock', async () => {
+    const manager = makeManager(new MemoryTransport(), new MemoryStorage(), {
+        search: '?serverPort=312&profileAction=switch'
+    });
+    manager._tryReloadSession = () => assert.fail('a new window must not resume another session');
+    manager._tryTimedUnlock = () => assert.fail('a new window must not consume timed unlock');
+    let action;
+    manager.gate = { open: async options => { action = options.action; return 'picker'; } };
+    assert.equal(await manager.start(), 'picker');
+    assert.equal(action, 'switch');
+});
+
+test('a stale window preserves accounts and metadata added by another window', async () => {
+    const transport = new MemoryTransport();
+    const first = makeManager(transport);
+    await first._loadIndex();
+    const one = await first.createProfile({ name: 'One', password: 'first window password' });
+    const second = makeManager(transport);
+    await second._loadIndex();
+    await first.updateProfile({ name: 'One renamed' });
+    const two = await second.createProfile({ name: 'Two', password: 'second window password' });
+    const fresh = makeManager(transport);
+    await fresh._loadIndex();
+    assert.deepEqual(fresh.getProfiles().map(profile => profile.name), ['One renamed', 'Two']);
+    await first.unlockProfile(one.profileId, 'first window password');
+    await second.updateProfile({ name: 'Two renamed' });
+    await fresh._loadIndex();
+    assert.deepEqual(fresh.getProfiles().map(profile => profile.name), ['One renamed', 'Two renamed']);
+    assert.notEqual(one.profileId, two.profileId);
+});
+
+test('deleting in a stale window keeps other accounts and later stale writes cannot resurrect it', async () => {
+    const transport = new MemoryTransport();
+    const first = makeManager(transport);
+    await first._loadIndex();
+    const one = await first.createProfile({ name: 'One', password: 'first window password' });
+    const second = makeManager(transport);
+    await second._loadIndex();
+    const two = await second.createProfile({ name: 'Two', password: 'second window password' });
+    first.location.assign = () => {};
+    await first.deleteCurrentProfile('One');
+    await second.updateProfile({ name: 'Two renamed' });
+    const fresh = makeManager(transport);
+    await fresh._loadIndex();
+    assert.deepEqual(fresh.getProfiles().map(profile => profile.id), [two.profileId]);
+    assert.equal(fresh.getProfiles()[0].name, 'Two renamed');
+    assert.equal(transport.files.has(ProfileFiles.profileFile(one.profileId)), false);
+});
+
+test('simultaneous native-window account creation serializes the shared index commit', async t => {
+    const previous = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
+    let queue = Promise.resolve(), commits = 0;
+    const lockNames = [];
+    Object.defineProperty(globalThis, 'navigator', { configurable: true, value: { locks: {
+        request(name, work) {
+            lockNames.push(name);
+            const operation = queue.then(async () => {
+                commits++;
+                try { return await work(); } finally { commits--; }
+            });
+            queue = operation.catch(() => {});
+            return operation;
+        }
+    } } });
+    t.after(() => {
+        if (previous) Object.defineProperty(globalThis, 'navigator', previous);
+        else delete globalThis.navigator;
+    });
+    const transport = new MemoryTransport();
+    const save = transport.save.bind(transport);
+    transport.save = async (filename, content) => {
+        if (filename === ProfileFiles.INDEX_FILE) {
+            assert.equal(commits, 1, 'index writes must be inside the shared lock');
+            await new Promise(resolve => setImmediate(resolve));
+        }
+        return await save(filename, content);
+    };
+    const first = makeManager(transport), second = makeManager(transport);
+    await Promise.all([first._loadIndex(), second._loadIndex()]);
+    await Promise.all([
+        first.createProfile({ name: 'One', password: 'first window password' }),
+        second.createProfile({ name: 'Two', password: 'second window password' })
+    ]);
+    const fresh = makeManager(transport);
+    await fresh._loadIndex();
+    assert.deepEqual(fresh.getProfiles().map(profile => profile.name).sort(), ['One', 'Two']);
+    assert.equal(new Set(lockNames).size, 1);
+    assert.equal(lockNames.length, 2);
+});
+
 test('guest policy blocks creation and existing guest entry before writing, while full profiles still work', async () => {
     const transport = new MemoryTransport();
     let allowed = false;

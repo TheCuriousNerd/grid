@@ -16,6 +16,7 @@ import {
     profileScopedFile
 } from '../modules/core/storage/StorageManager.js';
 import { ProfileGate } from './ProfileGate.js';
+import { mergeProfileIndex } from './ProfileIndex.js';
 
 const INDEX_FILE = 'profiles_index.json';
 // core.storage owns this document once the engine runs. The gate only ever
@@ -265,6 +266,7 @@ export class ProfileManager {
         this.location = locationRef;
         this.history = historyRef;
         this.index = { version: INDEX_VERSION, lastUsedId: null, profiles: [] };
+        this._savedIndex = clone(this.index);
         this.session = null;
         this._legacy = null;
         // Set only when a launch flag or the gate's switch asked for a specific
@@ -1051,8 +1053,7 @@ export class ProfileManager {
             // Remove the picker entry first. From this commit onward the deleted
             // identity cannot be selected again even if a best-effort cleanup of
             // an already-orphaned document is interrupted.
-            await this.transport.save(INDEX_FILE, nextIndex);
-            this.index = nextIndex;
+            await this._saveIndex(nextIndex);
 
             const cleanupFailures = [];
             for (const filename of targets) {
@@ -1193,11 +1194,34 @@ export class ProfileManager {
                 : null,
             profiles
         };
+        this._savedIndex = clone(this.index);
         await this._reconcileProfileProtection();
     }
 
-    async _saveIndex() {
-        await this.transport.save(INDEX_FILE, this.index);
+    async _saveIndex(proposed = this.index) {
+        const desired = clone(proposed);
+        const baseline = clone(this._savedIndex);
+        const save = async () => {
+            const saved = await this.transport.load(INDEX_FILE);
+            const latest = {
+                version: INDEX_VERSION,
+                lastUsedId: saved?.lastUsedId || null,
+                profiles: Array.isArray(saved?.profiles)
+                    ? saved.profiles.map(normalizeDescriptor).filter(Boolean) : []
+            };
+            const merged = mergeProfileIndex(baseline, desired, latest);
+            await this.transport.save(INDEX_FILE, merged);
+            this.index = merged;
+            this._savedIndex = clone(merged);
+        };
+        // Grid's native windows use the same origin and browser session. The
+        // lock covers read/merge/write so simultaneous account creation cannot
+        // race. Serverless tabs receive the same protection for their local store.
+        const locks = globalThis.navigator?.locks;
+        if (locks?.request) {
+            return await locks.request(`grid:profile-index:${this.transport.apiBase || 'local'}`, save);
+        }
+        return await save();
     }
 
     async _reconcileProfileProtection() {

@@ -1,7 +1,6 @@
-// The Escape menu owns the profile session and nothing else. Settings,
+// The Escape menu owns profile and native window actions. Settings,
 // keybinds, widgets, module settings, and the startup space all live in the
-// Cyberdeck's Settings tab (C); the one other control here is a shortcut that
-// opens that tab rather than a second copy of it.
+// Cyberdeck's Settings tab (C); the Settings shortcut opens that tab.
 //
 // This menu is still the only caller of profileManager.exitSession, so its
 // toggle remains a binding that may never be cleared away. That guard moved
@@ -76,6 +75,9 @@ export class MainMenu {
         card.appendChild(logo);
 
         card.appendChild(this._createProfileSessionPanel());
+        if (globalThis.window?.gridDesktop?.windows?.create) {
+            card.appendChild(this._createNewWindowShortcut());
+        }
         card.appendChild(this._createSettingsShortcut());
 
         // Nothing else opens the moved surfaces from here, so the menu says
@@ -194,9 +196,28 @@ export class MainMenu {
         if (input) input.value = '';
     }
 
-    // The menu still owns no settings of its own; this is a jump link into
-    // the Cyberdeck's Settings tab so the most common reason to open this
-    // menu does not depend on knowing the C keybind.
+    _createNewWindowShortcut() {
+        const button = document.createElement('button');
+        button.type = 'button';
+        button.className = 'mm-settings-shortcut';
+        button.dataset.menuAction = 'new-window';
+        button.textContent = 'New Window';
+        button.onclick = async () => {
+            button.disabled = true;
+            try {
+                const result = await globalThis.window?.gridDesktop?.windows?.create?.();
+                if (!result?.ok) throw new Error('Window creation unavailable');
+                if (this.visible) this.toggle();
+            } catch {
+                this.ui?.api?.showNotification?.('Could not open a new window', 3000);
+            } finally {
+                button.disabled = false;
+            }
+        };
+        return button;
+    }
+
+    // Jump into the Cyberdeck without depending on knowing its C keybind.
     _createSettingsShortcut() {
         const button = document.createElement('button');
         button.type = 'button';

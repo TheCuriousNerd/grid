@@ -222,6 +222,7 @@ test('the sandboxed preload exposes only the bounded timed-unlock verbs', async 
                 webUtils: { getPathForFile() { return ''; } }
             };
         },
+        process: { platform: 'win32' },
         window: { addEventListener() {} },
         document: { addEventListener() {} },
         WeakMap,
