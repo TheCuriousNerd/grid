@@ -902,12 +902,13 @@ export class ProfileManager {
 
     async upgradeGuestProfile(newPassword) {
         if (!this.session || !this.#vaultPayload) throw new Error('No profile is unlocked');
-        const descriptor = this.index.profiles.find((profile) => profile.id === this.session.profileId);
-        if (!descriptor?.guest || !this.session.isGuest) throw new Error('The active profile is not a guest');
+        const profileId = this.session.profileId;
+        if (!this.index.profiles.some((profile) => profile.id === profileId && profile.guest)
+            || !this.session.isGuest) throw new Error('The active profile is not a guest');
         this._validatePassword(newPassword);
 
         await this._queueVaultWrite(async () => {
-            const currentVault = await this.transport.load(profileFile(this.session.profileId));
+            const currentVault = await this.transport.load(profileFile(profileId));
             if (!validateVault(currentVault) || currentVault.protection !== 'guest') {
                 throw new Error('Guest profile vault is unavailable');
             }
@@ -918,15 +919,20 @@ export class ProfileManager {
             }
 
             const encrypted = await this._encryptPayload(this.#vaultPayload, newPassword);
-            await this.transport.save(profileFile(this.session.profileId), encrypted.vault);
+            await this.transport.save(profileFile(profileId), encrypted.vault);
             this.#vaultKey = encrypted.key;
-            descriptor.guest = false;
             this.session.isGuest = false;
             if (globalThis.window) globalThis.window.gridProfileSession = clone(this.session);
             // The protected vault is the durable source of truth. If this
             // secondary metadata write fails, startup reconciliation restores
             // the password prompt instead of treating the identity as a guest.
             try {
+                // Earlier commits can replace the index while this upgrade is
+                // queued or awaiting storage. Resolve its live descriptor only
+                // when applying the metadata change, after the vault is secured.
+                const descriptor = this.index.profiles.find((profile) => profile.id === profileId);
+                if (!descriptor) throw new Error('The active profile is not in the local profile index');
+                descriptor.guest = false;
                 await this._saveIndex();
             } catch (error) {
                 console.warn('[Profiles] Secured the guest vault; index repair deferred:', error);
