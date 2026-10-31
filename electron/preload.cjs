@@ -51,6 +51,8 @@ const panelSurfaces = new Map();   // surfaceId -> { partition, element, host }
 const panelStateListeners = new Map(); // surfaceId -> Set<callback>
 const panelOpenTabListeners = new Map(); // surfaceId -> Set<callback>
 const panelPageActivatedListeners = new Map(); // surfaceId -> Set<callback>
+const panelCameraDragListeners = new Set();
+let panelCameraDragSurfaceId = null;
 // A closed shadow root is unreachable by design — `host.shadowRoot` is always
 // null, even to the code that created it — so a host can never be asked
 // whether it already has one. attachShadow() throws on a second call, which
@@ -136,6 +138,34 @@ ipcRenderer.on('grid:browser-surface-page-activated', (_event, payload = {}) => 
     if (!listeners) return;
     for (const callback of listeners) {
         try { callback(); } catch { /* a listener must not break the rest */ }
+    }
+});
+
+ipcRenderer.on('grid:browser-surface-camera-drag', (_event, payload = {}) => {
+    const surface = panelSurfaces.get(payload.surfaceId);
+    if (!['start', 'move', 'end'].includes(payload.type)
+        || !Number.isFinite(payload.movementX) || !Number.isFinite(payload.movementY)) return;
+    if (payload.type === 'start') {
+        if (!surface?.element || surface.shared === true) return;
+        panelCameraDragSurfaceId = payload.surfaceId;
+        // As with Escape, focus must leave both the guest and its shadow host
+        // so the same drag can resume keyboard movement in the world.
+        try {
+            surface.element.blur();
+            if (document.activeElement === surface.host) surface.host?.blur?.();
+        } catch { /* the guest may be detaching during placement */ }
+    }
+    // Main keeps the start surface as this window-wide gesture's identity,
+    // including samples and release from any other guest it crosses.
+    if (panelCameraDragSurfaceId !== payload.surfaceId) return;
+    if (payload.type === 'end') panelCameraDragSurfaceId = null;
+    const gesture = {
+        type: payload.type,
+        movementX: payload.movementX,
+        movementY: payload.movementY
+    };
+    for (const callback of panelCameraDragListeners) {
+        try { callback(gesture); } catch { /* a stale listener cannot break input */ }
     }
 });
 
@@ -420,6 +450,19 @@ contextBridge.exposeInMainWorld('gridDesktop', Object.freeze({
     browserPanel: Object.freeze({
         available: true,
 
+        setCameraDragEnabled(enabled) {
+            ipcRenderer.send('grid:browser-camera-drag-enabled', enabled === true);
+        },
+
+        onCameraDrag(callback) {
+            if (typeof callback !== 'function') return () => {};
+            panelCameraDragListeners.add(callback);
+            return () => {
+                panelCameraDragListeners.delete(callback);
+                if (!panelCameraDragListeners.size) panelCameraDragSurfaceId = null;
+            };
+        },
+
         async bindProfile(profileId) {
             return await ipcRenderer.invoke('grid:browser-profile-bind', { profileId });
         },
@@ -438,6 +481,7 @@ contextBridge.exposeInMainWorld('gridDesktop', Object.freeze({
             panelSurfaces.set(surface.surfaceId, {
                 partition: surface.partition,
                 url: surface.url || null,
+                shared: surface.shared === true,
                 element: null,
                 host: null
             });

@@ -2118,7 +2118,10 @@ export default {
         this.leftCameraDelta = { x: 0, y: 0 };
         this._leftCameraClick = false;
         this._suppressLeftCameraClick = false;
-        ctx.addDOMListener(window, 'blur', () => this._cancelLeftCameraDrag());
+        ctx.addDOMListener(window, 'blur', () => {
+            this._cancelLeftCameraDrag();
+            this.rightDown = null;
+        });
 
         // Free look: double-click on empty space locks the pointer and the
         // mouse steers the camera until the lock ends (Esc / dblclick).
@@ -2237,13 +2240,18 @@ export default {
             this._hoverDirty = true;
         });
         ctx.addDOMListener(window, 'mouseup', this.onWindowMouseUp.bind(this), true);
+        this._bindBrowserCameraDrag(ctx);
     },
 
     onDisable() {
         this.broadcastRenderer?.stop?.();
+        this._cancelBrowserCameraDrag();
+        globalThis.window?.gridDesktop?.browserPanel?.setCameraDragEnabled?.(false);
+        this._browserCameraDragEnabled = false;
     },
 
     onUnload(grid, { reloading } = {}) {
+        this._disposeBrowserCameraDrag?.();
         const retainedBroadcast = reloading
             ? this.broadcastRenderer?.getRetainedState?.() || null : null;
         this.broadcastRenderer?.destroy?.();
@@ -4276,6 +4284,7 @@ export default {
     },
 
     onUpdate(deltaTime) {
+        this._syncBrowserCameraDrag();
         // Flatland's billboard matrices live only between the final render
         // seam and this next simulation tick. Restore canonical/component
         // matrices before any module can read or advance shared world state.
@@ -5253,6 +5262,89 @@ export default {
         }
     },
 
+    _bindBrowserCameraDrag(ctx) {
+        const bridge = globalThis.window?.gridDesktop?.browserPanel;
+        this._browserCameraDragEnabled = null;
+        this._browserCameraDragActive = false;
+        this._disposeBrowserCameraDrag = null;
+        if (!bridge?.onCameraDrag) return;
+        const unsubscribe = bridge.onCameraDrag((gesture) => this.onBrowserCameraDrag(gesture));
+        let disposed = false;
+        const dispose = () => {
+            if (disposed) return;
+            disposed = true;
+            // InputController survives a scene reload. End our press and discard
+            // queued look before removing the only listener that can release it.
+            this._cancelBrowserCameraDrag();
+            bridge.setCameraDragEnabled?.(false);
+            unsubscribe();
+            this._browserCameraDragEnabled = false;
+            this._disposeBrowserCameraDrag = null;
+        };
+        this._disposeBrowserCameraDrag = dispose;
+        ctx.use(dispose);
+        this._syncBrowserCameraDrag();
+    },
+
+    _cancelBrowserCameraDrag() {
+        if (!this._browserCameraDragActive) return;
+        this._browserCameraDragActive = false;
+        const input = this.grid.modules.get?.('core.input')?.controller;
+        input?.onMouseUp({ button: 2 });
+        input?.getMouseDelta();
+        this.rightDown = null;
+        const canvas = this.renderer?.domElement;
+        if (canvas && !this.freeLookActive && document.pointerLockElement === canvas) {
+            document.exitPointerLock?.();
+        }
+    },
+
+    _canBrowserCameraDrag() {
+        const ui = this.grid.modules.get?.('core.ui')?.api;
+        return this.viewMode !== 'flatland' && !this.freeLookActive
+            && !this.renderer?.xr?.isPresenting
+            && !this.cameraDirector?.isNavigationSuspended?.()
+            && ui?.isRightDragCameraEnabled?.() !== false
+            && ui?.canBeginPointerCamera?.() !== false;
+    },
+
+    _syncBrowserCameraDrag() {
+        const bridge = globalThis.window?.gridDesktop?.browserPanel;
+        if (!bridge?.setCameraDragEnabled) return;
+        const enabled = this._canBrowserCameraDrag();
+        if (enabled === this._browserCameraDragEnabled) return;
+        this._browserCameraDragEnabled = enabled;
+        bridge.setCameraDragEnabled(enabled);
+    },
+
+    onBrowserCameraDrag(gesture) {
+        const input = this.grid.modules.get?.('core.input')?.controller;
+        if (!input) return;
+        if (gesture.type === 'end') {
+            this._browserCameraDragActive = false;
+            input.onMouseUp({ button: 2 });
+            this.onWindowMouseUp({ button: 2 });
+            return;
+        }
+        if (this._browserCameraDragEnabled === false || !this._canBrowserCameraDrag()) return;
+        if (gesture.type === 'start') {
+            this._browserCameraDragActive = true;
+            this.rightDown ||= { travel: 0, moved: false };
+            input.onMouseDown({ button: 2 });
+        }
+        // A native host mouseup may already have ended the drag after pointer
+        // lock succeeded. A queued guest sample must not restart it.
+        if (!this.rightDown || !input.isRightMouseDown) return;
+        const event = {
+            clientX: this._hoverX,
+            clientY: this._hoverY,
+            movementX: gesture.movementX,
+            movementY: gesture.movementY
+        };
+        input.onMouseMove(event);
+        this.onWindowMouseMove(event);
+    },
+
     onWindowMouseMove(event) {
         // Defer the hover raycast to the next frame; moving over UI
         // elements clears the hover instead of ray-testing through them.
@@ -5318,6 +5410,7 @@ export default {
 
         const { moved } = this.rightDown;
         this.rightDown = null;
+        this._browserCameraDragActive = false;
 
         // Don't tear down an active free-look session on right-release.
         if (!this.freeLookActive && document.pointerLockElement === this.renderer.domElement) {
