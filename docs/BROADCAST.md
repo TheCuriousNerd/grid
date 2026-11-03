@@ -1,16 +1,14 @@
-# Camera output for OBS
+# Broadcast and display capture
 
 Grid Zero can render a saved space camera into a separate native **Grid Zero
 Broadcast** window. The editor camera remains independent. Scene-only video
 output supports opaque or transparent backgrounds; it does not send audio or
-start an OBS stream.
+start a recording or stream in another app.
 
 ## Start a feed
 
-1. Open the apartment or another existing space and select the usual avatar and
-   VMC receiver. Broadcast reuses that live avatar; no second receiver is needed.
-   `vmc status` reports validated frame, active bone and facial-channel counts
-   as well as socket state, so an open port can be distinguished from live input.
+1. Open a space and select the avatar you want in the shot. Broadcast reuses
+   the live scene and avatar, including any enabled tracking.
 2. Open **Broadcast** from the Cyberdeck's grouped launcher, or enter `broadcast`
    in the Developer Console.
 3. Face the desired shot, enter a camera name, and choose **Save camera from my
@@ -24,10 +22,9 @@ start an OBS stream.
 5. Optionally enable **Borderless output window** before opening it. Drag the
    output canvas to move a borderless window; close it through Broadcast controls.
    Changing native frame style requires closing and reopening the output.
-6. Choose **Open broadcast output**. In OBS, add a **macOS Screen Capture**
-   source, choose window capture, and select **Grid Zero Broadcast**. Older OBS
-   versions may label the source **Window Capture**. Frame/crop the source as
-   appropriate for the capture mode and installed OBS version.
+6. Choose **Open broadcast output**. In your recording, streaming, or meeting
+   app, choose window capture and select **Grid Zero Broadcast**. Use display
+   capture to include the surrounding desktop. Frame/crop the source as needed.
 7. Change **Output camera** to cut between shots. This preserves the native
    capture window. **Follow navigation camera** is a deliberate preview option;
    a saved camera gives an independent shot.
@@ -61,9 +58,10 @@ Alpha output uses a fixed-size borderless native window, following Electron's
 Opaque output remains resizable. Output resolution/cadence can still be changed;
 close/reopen to change native transparency or window presentation. Do not open
 DevTools on the output window itself, because Electron makes that window opaque.
-Use **macOS Screen Capture → Window Capture** in OBS and test over a colored source
-to distinguish preserved transparency from a black background. Display capture
-includes the desktop visible behind the window.
+Choose a window-capture mode that preserves alpha in your capture app and test
+over a colored background to distinguish transparency from black. Support varies
+by app and capture mode. Display capture includes the desktop visible behind
+the window.
 
 If a selected camera disappears or is disabled, the output goes blank and
 reports that it is unavailable. It never silently switches to the editor view.
@@ -130,7 +128,7 @@ loss reports a recoverable error; close and reopen output.
 - Placed browser/DOM windows and Gaussian splats are excluded. Spark's renderer
   is bound to the main GL context. The independent output also omits the main
   post-processing chain; camera effects can therefore differ from the editor.
-- Output has no audio transport. Use existing audio routing for OBS. In opaque
+- Output has no audio transport. Configure audio separately in your capture app. In opaque
   mode a camera's transparent clear configuration still uses an opaque clear;
   the output-level alpha option explicitly enables transparent backgrounds.
 - One output window is supported. Native virtual cameras,
@@ -148,7 +146,7 @@ initial navigation, context/window teardown, and scene reload rebinding.
 
 Run `npm run build` and relevant camera, cinematic, rendering, input, window,
 widget, avatar/VMC, space, module and WebXR suites for related changes. Native
-macOS window creation and actual OBS capture require live verification; unit
+Native window creation and actual capture require live verification; unit
 tests alone do not establish capture compatibility or apartment performance.
 
 For a real two-context WebGL regression check, run Vite and open

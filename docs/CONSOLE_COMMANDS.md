@@ -5,6 +5,10 @@ list registered commands or `help <command>` for usage, aliases, and examples.
 Command names are case-insensitive, quoted arguments are supported, and Tab
 completes top-level command names.
 
+The in-app **Help → Console Command Reference** shows every currently registered
+command with a filter, usage, aliases, and examples. It updates as modules load
+or unload. **Help → Broadcast & Display Capture** explains the camera output.
+
 ## Filtering output
 
 **Filters** in the console's title row control what each tab captures and
