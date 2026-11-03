@@ -1294,3 +1294,35 @@ test('console module exposes command metadata through its public API', async t =
     assert.equal(api.listCommands()[0].name, 'sample');
     assert.equal(api.listCommands()[0].callback, undefined);
 });
+
+test('same-owner replacement notifies once with final metadata and aliases', () => {
+    const manager = createManager();
+    const observed = [];
+    manager.grid.modules.emit = event => {
+        assert.equal(event, 'console:commands-changed');
+        observed.push({
+            commands: manager.listCommands(),
+            oldAlias: manager._resolveCommand('old-alias')?.command.help,
+            newAlias: manager._resolveCommand('new-alias')?.command.help
+        });
+    };
+    const oldDispose = manager.registerCommand('sample', () => {}, 'Old help', {
+        owner: 'ext.sample', aliases: ['old-alias']
+    });
+    assert.equal(observed.length, 1);
+    observed.length = 0;
+    const newDispose = manager.registerCommand('sample', () => {}, 'New help', {
+        owner: 'ext.sample', aliases: ['new-alias']
+    });
+    assert.equal(observed.length, 1, 'replacement emits exactly once');
+    assert.equal(observed[0].commands.length, 1, 'observers never see the command missing');
+    assert.equal(observed[0].commands[0].help, 'New help');
+    assert.equal(observed[0].oldAlias, undefined);
+    assert.equal(observed[0].newAlias, 'New help');
+    assert.equal(oldDispose(), false);
+    assert.equal(observed.length, 1, 'stale disposer emits nothing');
+    assert.equal(newDispose(), true);
+    assert.equal(observed.length, 2, 'actual removal still emits once');
+    assert.deepEqual(observed[1].commands, []);
+    assert.equal(observed[1].newAlias, undefined);
+});
