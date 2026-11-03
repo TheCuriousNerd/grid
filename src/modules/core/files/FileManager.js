@@ -1180,11 +1180,11 @@ export class FileManager {
             current.preparing = false;
             current.storageKind = storageKind;
             delete current.preparedStorage;
+            // A browser File can still depend on its external source after a
+            // successful copy. Release it once ingestion completes: future
+            // viewers must read Grid's durable bytes, not that mutable source.
+            current.blob = null;
             if (storageKind === 'reference') {
-                // From now on every read must pass through the backend's
-                // fingerprint validation. Retaining the renderer File would
-                // let P2P chunk reads bypass missing/changed-source checks.
-                current.blob = null;
                 this.blobsByHash.delete(hash);
             }
             entity.data.hash = hash;
@@ -1666,7 +1666,7 @@ export class FileManager {
                 const hash = typeof result === 'string' ? result : result?.hash;
                 if (!hash) throw new Error(`Could not reference ${file.name || 'the selected file'}`);
                 const storageKind = result?.storageKind || result?.storageMode || 'reference';
-                if (storageKind === 'copy') this.blobsByHash.set(hash, file);
+                this.blobsByHash.delete(hash);
                 return {
                     hash,
                     storageKind,
@@ -1690,7 +1690,7 @@ export class FileManager {
                 const result = await storage.api.storeBlob(file, meta, onProgress, signal);
                 const hash = typeof result === 'string' ? result : result?.hash;
                 if (hash) {
-                    this.blobsByHash.set(hash, file);
+                    this.blobsByHash.delete(hash);
                     return {
                         hash,
                         storageKind: 'copy',
@@ -1707,9 +1707,12 @@ export class FileManager {
             const hash = await this._computeFileHash(file, signal);
             if (!hash) return null;
             if (signal?.aborted) return null;
-            this.blobsByHash.set(hash, file);
             const ok = await storage?.api?.saveBlob?.(hash, file, meta, onProgress, signal);
-            if (!ok) console.warn(`[Files] Failed to persist blob for ${file.name || 'file'}`);
+            if (ok) this.blobsByHash.delete(hash);
+            else {
+                this.blobsByHash.set(hash, file);
+                console.warn(`[Files] Failed to persist blob for ${file.name || 'file'}`);
+            }
             return {
                 hash,
                 storageKind: 'copy',
@@ -1785,7 +1788,20 @@ export class FileManager {
         // is moved or modified.
         if (referenced && hash) this.blobsByHash.delete(hash);
 
-        let blob = fileData?.blob || (!referenced && hash && this.blobsByHash.get(hash)) || null;
+        let blob = !referenced && (fileData?.blob || (hash && this.blobsByHash.get(hash))) || null;
+
+        if (blob) {
+            try {
+                // Old sessions may still hold File-backed Blob views (even
+                // new Blob([file]) retains the backing file). A bounded read
+                // detects a stale source before an object URL fails to fetch.
+                await blob.slice(0, Math.min(1, blob.size)).arrayBuffer();
+            } catch {
+                if (fileData?.blob === blob) fileData.blob = null;
+                if (hash && this.blobsByHash.get(hash) === blob) this.blobsByHash.delete(hash);
+                blob = null;
+            }
+        }
 
         if (!blob && hash) {
             blob = await storage?.api?.loadBlob?.(hash);
