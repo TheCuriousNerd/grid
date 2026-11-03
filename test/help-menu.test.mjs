@@ -988,3 +988,47 @@ test('built-in topic module labels do not change lifecycle ownership', () => {
     harness.grid.modules.emit('module:unloaded', { id: 'core.browser' });
     assert.equal(registry.getPage('core.browser:manual'), null, 'module pages retain owner cleanup');
 });
+
+test('command reference filters metadata, follows console replacement, and releases listeners', t => {
+    const previousDocument = globalThis.document;
+    const doc = createFakeDocument();
+    const create = doc.createElement;
+    doc.createElement = tag => {
+        const el = create(tag);
+        el.listeners = new Map();
+        el.addEventListener = (event, handler) => el.listeners.set(event, handler);
+        el.removeEventListener = (event, handler) => {
+            if (el.listeners.get(event) === handler) el.listeners.delete(event);
+        };
+        el.replaceChildren = (...nodes) => { el.children = nodes; };
+        return el;
+    };
+    globalThis.document = doc;
+    t.after(() => { globalThis.document = previousDocument; });
+    const command = { name: 'sample', help: '<img src=x>', usage: 'sample [value]',
+        aliases: ['shortcut'], examples: ['sample one'], category: 'Examples', owner: 'ext.sample' };
+    const listeners = new Map();
+    let api = { listCommands: () => [command] };
+    const grid = { modules: {
+        get: () => ({ api }),
+        on: (event, handler) => listeners.set(event, handler),
+        off: (event, handler) => { assert.equal(listeners.get(event), handler); listeners.delete(event); }
+    } };
+    const view = getHelpPage('console-commands').build(grid);
+    const [, search, status, results] = view.content.children;
+    assert.equal(status.textContent, '1 of 1 commands');
+    assert.equal(collectNodes(results, node => node.textContent === '<img src=x>').length, 1);
+    search.value = 'shortcut'; search.listeners.get('input')();
+    assert.equal(status.textContent, '1 of 1 commands');
+    search.value = 'missing'; search.listeners.get('input')();
+    assert.equal(status.textContent, '0 of 1 commands');
+    api = { listCommands: () => [] };
+    listeners.get('console:commands-changed')();
+    assert.equal(status.textContent, '0 of 0 commands');
+    api = { listCommands: () => [command] };
+    search.value = ''; listeners.get('module:loaded')();
+    assert.equal(status.textContent, '1 of 1 commands');
+    view.dispose();
+    assert.equal(listeners.size, 0);
+    assert.equal(search.listeners.size, 0);
+});

@@ -258,7 +258,7 @@ const CoreUI = {
         const say = (message, color = '#cbd5e1', level = 'log') =>
             grid.modules.get('core.console')?.api?.log?.(message, color, level);
         register('broadcast', () => grid.modules.get('core.ui')?.api?.openBroadcast?.(),
-            'Open saved camera and OBS broadcast controls', {
+            'Open saved cameras and display-capture output', {
                 usage: 'broadcast', examples: ['broadcast'], category: 'Cameras'
             });
         const finiteCoordinates = (values) => values.length === 3

@@ -2152,6 +2152,16 @@ export class ConsoleManager {
         }
     }
 
+    // Read-only metadata for Help and other command browsers; never expose callbacks.
+    listCommands() {
+        return [...this.commands.values()]
+            .map(({ name, help, usage, category, owner, aliases, examples }) => ({
+                name, help, usage, category, owner,
+                aliases: [...aliases], examples: [...examples]
+            }))
+            .sort((a, b) => a.category.localeCompare(b.category) || a.name.localeCompare(b.name));
+    }
+
     // Register a console command. Pass { owner: '<module id>' } so the
     // command is purged automatically when that module unloads. A command
     // owned by a different module is not silently overwritten.
@@ -2178,6 +2188,8 @@ export class ConsoleManager {
         if (existing) this._removeCommand(normalized.name);
         this.commands.set(normalized.name, normalized);
         for (const alias of normalized.aliases) this.aliases.set(alias, normalized.name);
+
+        this.grid.modules.emit?.('console:commands-changed');
 
         // A disposer from an older same-owner registration must not remove a
         // newer replacement that now occupies the canonical name.
@@ -2286,6 +2298,7 @@ export class ConsoleManager {
         for (const [alias, target] of [...this.aliases]) {
             if (target === canonical) this.aliases.delete(alias);
         }
+        this.grid.modules.emit?.('console:commands-changed');
         return true;
     }
 
