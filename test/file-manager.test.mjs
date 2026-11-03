@@ -1,5 +1,9 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
+import { openAsBlob } from 'node:fs';
+import { mkdtemp, writeFile, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import test from 'node:test';
 import * as THREE from 'three';
 
@@ -471,7 +475,7 @@ test('generated portable files can be stored without spawning a world entity', a
         storageKind: 'copy',
         shareCapability: null
     });
-    assert.equal(manager.blobsByHash.get(hash), file);
+    assert.equal(manager.blobsByHash.has(hash), false, 'persisted imports must not cache their mutable source');
 });
 
 test('OS file drops spawn three metres in front of the camera', async () => {
@@ -4988,7 +4992,86 @@ test('a reference request that deduplicates to a managed blob preserves copy mod
     Object.defineProperty(file, 'name', { value: 'already-managed.bin' });
     const stored = await manager._storeFileBlob(file, { referenceEligible: true });
     assert.equal(stored.storageKind, 'copy');
-    assert.equal(manager.blobsByHash.get(hash), file);
+    assert.equal(manager.blobsByHash.has(hash), false);
+});
+
+for (const mode of ['stream', 'legacy', 'reference-dedup']) {
+    test(`a ${mode} managed import survives changes to its original file`, async (t) => {
+        const directory = await mkdtemp(join(tmpdir(), 'grid-file-cache-'));
+        t.after(() => rm(directory, { recursive: true, force: true }));
+        const path = join(directory, 'apartment.glb');
+        const original = Buffer.from('original model bytes');
+        await writeFile(path, original);
+        const file = await openAsBlob(path);
+        Object.defineProperty(file, 'name', { value: 'apartment.glb' });
+        const hash = createHash('sha256').update(original).digest('hex');
+        const storage = makeStorage();
+        const persist = async () => {
+            // Match storage's independent copy rather than retaining the File.
+            storage.blobs.set(hash, new Uint8Array(await file.arrayBuffer()));
+            return { hash, size: file.size, storageKind: 'copy' };
+        };
+        storage.api.loadBlob = async () => new Blob([storage.blobs.get(hash)]);
+        if (mode === 'legacy') storage.api.saveBlob = async () => { await persist(); return true; };
+        else storage.api.storeBlob = persist;
+        if (mode === 'reference-dedup') {
+            storage.api.canReferenceLocalFile = () => true;
+            storage.api.referenceBlob = persist;
+        }
+        const entity = {
+            id: 'copied-model', type: 'core:file',
+            data: { name: file.name, state: 'transferring' },
+            updateVisualState(state) { this.data.state = state; }
+        };
+        const manager = new FileManager(makeGrid({
+            network: new NetworkHub().add('local-peer', 'local-key'),
+            storage, entity, userKey: 'local-key'
+        }));
+        t.after(() => manager.destroy());
+        manager.policy = normalizeFileDataPolicy({
+            referenceLargeLocalFiles: mode === 'reference-dedup', localReferenceThresholdBytes: 1
+        });
+        manager.files.set(entity.id, {
+            name: file.name, blob: file, preparing: true, referenceEligible: true
+        });
+        const completed = waitFor(manager, 'file-spawned');
+        manager._queueLocalIngest(entity.id, file);
+        await completed;
+        await writeFile(path, 'changed source with a different length');
+        await assert.rejects(file.arrayBuffer(), /could not be read|not readable|file/i);
+
+        assert.equal(manager.files.get(entity.id).blob, null);
+        assert.equal(await (await manager.ensureBlob(entity.id)).text(), original.toString());
+        assert.equal(await (await manager.ensureBlob(null, { hash })).text(), original.toString(),
+            'components resolve the saved copy by hash too');
+        assert.deepEqual(await manager._readBlobChunk(hash, 0, original.length, original.length),
+            new Uint8Array(original));
+    });
+}
+
+test('a stale File-backed Blob from an older session falls back to durable storage', async (t) => {
+    const directory = await mkdtemp(join(tmpdir(), 'grid-stale-blob-'));
+    t.after(() => rm(directory, { recursive: true, force: true }));
+    const path = join(directory, 'apartment.glb');
+    await writeFile(path, 'original model');
+    const stale = new Blob([await openAsBlob(path)]);
+    const hash = 'b'.repeat(64);
+    const storage = makeStorage();
+    let loads = 0;
+    storage.api.loadBlob = async () => { loads++; return new Blob(['original model']); };
+    const manager = new FileManager(makeGrid({
+        network: new NetworkHub().add('local-peer', 'local-key'), storage, userKey: 'local-key'
+    }));
+    t.after(() => manager.destroy());
+    manager.blobsByHash.set(hash, stale);
+    manager.files.set('old-file', { hash, blob: stale });
+    await writeFile(path, 'source edited after import');
+
+    assert.equal(await (await manager.ensureBlob('old-file')).text(), 'original model');
+    assert.equal(manager.files.get('old-file').blob, null);
+    assert.notEqual(manager.blobsByHash.get(hash), stale);
+    assert.equal(await (await manager.ensureBlob(null, { hash })).text(), 'original model');
+    assert.equal(loads, 1, 'the recovered stable Blob is shared');
 });
 
 test('a broken owned reference is unavailable and is never auto-downloaded as a peer file', async (t) => {
