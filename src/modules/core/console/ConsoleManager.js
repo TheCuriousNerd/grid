@@ -2185,7 +2185,8 @@ export class ConsoleManager {
             }
         }
 
-        if (existing) this._removeCommand(normalized.name);
+        // Replacement is one registry change; notify only after the new aliases are installed.
+        if (existing) this._removeCommand(normalized.name, { notify: false });
         this.commands.set(normalized.name, normalized);
         for (const alias of normalized.aliases) this.aliases.set(alias, normalized.name);
 
@@ -2291,14 +2292,14 @@ export class ConsoleManager {
         );
     }
 
-    _removeCommand(canonical) {
+    _removeCommand(canonical, { notify = true } = {}) {
         const command = this.commands.get(canonical);
         if (!command) return false;
         this.commands.delete(canonical);
         for (const [alias, target] of [...this.aliases]) {
             if (target === canonical) this.aliases.delete(alias);
         }
-        this.grid.modules.emit?.('console:commands-changed');
+        if (notify) this.grid.modules.emit?.('console:commands-changed');
         return true;
     }
 
