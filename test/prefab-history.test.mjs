@@ -290,6 +290,48 @@ test('every Prefab revision records a commit while the ring keeps being written'
     assert.equal((await history.listCommits(created.id)).length, 3);
 });
 
+test('cancelled and rejected captures leave no history, and a later capture records once', async t => {
+    for (const failure of ['cancelled', 'rejected']) {
+        await t.test(failure, async () => {
+            const { manager, history, harness } = await createManager();
+            manager._captureThumbnail = async () => null;
+            const storage = harness.modules.get('core.storage').api;
+            const saveFile = storage.saveFile;
+            let current = true;
+            let release;
+            if (failure === 'cancelled') {
+                manager._saving = new Promise(resolve => { release = resolve; });
+            } else {
+                storage.saveFile = async (name, value) => name.startsWith('object_templates_')
+                    ? { success: false }
+                    : saveFile(name, value);
+            }
+            const capture = manager.createFromEntity(sourceEntity(), 'Never committed', {
+                isCurrent: () => current
+            });
+            // Attach the rejection handler before allowing the queued work to run.
+            const rejected = assert.rejects(capture, /cancelled|rejected/);
+            if (failure === 'cancelled') {
+                await new Promise(resolve => setImmediate(resolve));
+                current = false;
+                release();
+            }
+            await rejected;
+            assert.equal(manager.list().length, 0);
+            assert.equal(harness.documents.size, 0, 'neither the library nor history refs were saved');
+            assert.equal(harness.blobs.size, 0, 'a failed capture did not write history objects');
+
+            storage.saveFile = saveFile;
+            const created = await manager.createFromEntity(sourceEntity(), 'Retry');
+            const commits = await history.listCommits(created.id);
+            assert.equal(commits.length, 1);
+            assert.equal(commits[0].message, 'Created');
+            assert.deepEqual(commits[0].parents, []);
+            assert.equal((await history.definitionAt(commits[0].hash)).name, 'Retry');
+        });
+    }
+});
+
 test('a Prefab commit is signed by the author it names', async () => {
     const { manager, history } = await createManager();
     const created = await manager.createFromEntity(sourceEntity());

@@ -338,13 +338,25 @@ signature checks.
 
 ### UI
 
-`core.ui` registers the managed `layer-history` window kind. Space Map →
-Layers has a clock button per row; `core.ui.api.openLayerHistory(layerId)` is
-the programmatic entry point. The window shows the branch and head, a commit
-box, and the commit list with author, relative time, checkpoint badge,
-non-committer contributors, a change summary, and a two-click Revert. The
-layer id lives in the window's serializable params, so a copy placed in 3D and
-a reload both come back pointing at the same layer.
+`core.ui` registers the managed `layer-history` window kind. Open **Space Map
+→ Layers → History** beside a layer; `core.ui.api.openLayerHistory(layerId)`
+is the programmatic entry point. The compact, resizable Version history window
+shows the layer, branch and current commit above a scrollable timeline. Each
+version includes its message, author, time, change summary and Current or
+checkpoint badge. **Show changes** expands the semantic diff; recording a version
+works with the button or Enter in the message field.
+
+**Branches & sharing** holds the branch picker, inline branch creation, fork,
+and package import/export controls. Older commits load in pages of 40, up to
+400 per window. Refreshes preserve the message draft and timeline scroll.
+Restore, selective apply, branch checkout and merge use Grid's managed
+confirmation dialog and recheck the layer state after approval. Merge conflicts
+have inline choices instead of browser prompts. Closing the window or unloading
+UI cancels pending confirmations; history ref writes drain before spaces reload.
+
+The layer id lives in the window's serializable params, so a copy placed in 3D
+and a reload both come back pointing at the same layer. Closing a window cancels its pending review state; unloading UI also releases
+the registered window builder.
 
 ### Prefab history (Phase 5)
 
