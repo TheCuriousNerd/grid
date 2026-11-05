@@ -1262,3 +1262,67 @@ test('retention stops checking full or cleared tabs before scanning older histor
     assert.equal(checks.get(manager.tabs[1].id), 3, 'cleared tab checks only newer entries');
     assert.equal(checks.get(manager.tabs[2].id), 3, 'partially full tab stops at clear boundary');
 });
+
+test('command reference metadata is detached and follows owner removal', () => {
+    const manager = createManager();
+    const events = [];
+    manager.grid.modules.emit = event => events.push(event);
+    const dispose = manager.registerCommand('sample', () => {}, 'Example command', {
+        owner: 'ext.sample', category: 'Samples', aliases: ['sample-alias'], examples: ['sample one']
+    });
+    const reference = manager.listCommands().find(command => command.name === 'sample');
+    assert.equal(reference.callback, undefined);
+    reference.aliases.push('unregistered');
+    reference.examples.length = 0;
+    const fresh = manager.listCommands().find(command => command.name === 'sample');
+    assert.deepEqual(fresh.aliases, ['sample-alias']);
+    assert.deepEqual(fresh.examples, ['sample one']);
+    manager.purgeCommandsByOwner('ext.sample');
+    assert.equal(manager.listCommands().some(command => command.name === 'sample'), false);
+    assert.equal(dispose(), false);
+    assert.deepEqual(events, ['console:commands-changed', 'console:commands-changed']);
+});
+
+test('console module exposes command metadata through its public API', async t => {
+    const { default: definition } = await import('../src/modules/core/console/index.js');
+    t.mock.method(ConsoleManager.prototype, 'init', () => {});
+    const instance = { ...definition, api: { ...definition.api } };
+    const grid = { modules: { has: () => false, on() {}, get: () => null } };
+    await instance.onLoad(grid, {});
+    instance.manager.registerCommand('sample', () => {}, 'Sample');
+    const api = instance.api;
+    assert.equal(api.listCommands()[0].name, 'sample');
+    assert.equal(api.listCommands()[0].callback, undefined);
+});
+
+test('same-owner replacement notifies once with final metadata and aliases', () => {
+    const manager = createManager();
+    const observed = [];
+    manager.grid.modules.emit = event => {
+        assert.equal(event, 'console:commands-changed');
+        observed.push({
+            commands: manager.listCommands(),
+            oldAlias: manager._resolveCommand('old-alias')?.command.help,
+            newAlias: manager._resolveCommand('new-alias')?.command.help
+        });
+    };
+    const oldDispose = manager.registerCommand('sample', () => {}, 'Old help', {
+        owner: 'ext.sample', aliases: ['old-alias']
+    });
+    assert.equal(observed.length, 1);
+    observed.length = 0;
+    const newDispose = manager.registerCommand('sample', () => {}, 'New help', {
+        owner: 'ext.sample', aliases: ['new-alias']
+    });
+    assert.equal(observed.length, 1, 'replacement emits exactly once');
+    assert.equal(observed[0].commands.length, 1, 'observers never see the command missing');
+    assert.equal(observed[0].commands[0].help, 'New help');
+    assert.equal(observed[0].oldAlias, undefined);
+    assert.equal(observed[0].newAlias, 'New help');
+    assert.equal(oldDispose(), false);
+    assert.equal(observed.length, 1, 'stale disposer emits nothing');
+    assert.equal(newDispose(), true);
+    assert.equal(observed.length, 2, 'actual removal still emits once');
+    assert.deepEqual(observed[1].commands, []);
+    assert.equal(observed[1].newAlias, undefined);
+});

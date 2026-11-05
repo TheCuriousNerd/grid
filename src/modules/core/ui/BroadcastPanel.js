@@ -297,7 +297,7 @@ export class BroadcastPanel {
         const root = document.createElement('div');
         root.style.cssText = 'display:flex;flex-direction:column;gap:12px;padding:4px;color:var(--text-primary,#e2e8f0)';
         const intro = document.createElement('p'); intro.style.margin = '0';
-        intro.textContent = 'Send a camera to a separate Grid Zero Broadcast window for OBS. Your editor view stays independent.';
+        intro.textContent = 'Create a camera feed for recording, streaming, or screen sharing. Your editor view stays independent.';
         const status = document.createElement('p'); status.setAttribute('role', 'status'); status.style.margin = '0';
         const error = document.createElement('p'); error.setAttribute('role', 'alert'); error.hidden = true;
         error.style.cssText = 'margin:0;color:#fecaca;overflow-wrap:anywhere';
@@ -317,6 +317,12 @@ export class BroadcastPanel {
             element.addEventListener('click', () => { void action(run); });
             return element;
         };
+        const section = title => {
+            const heading = document.createElement('h3');
+            heading.textContent = title;
+            heading.style.cssText = 'margin:8px 0 0;font-size:14px;font-weight:600';
+            root.append(heading);
+        };
         const field = (label, input) => {
             const row = document.createElement('label'); row.style.cssText = 'display:flex;gap:8px;align-items:center;flex-wrap:wrap';
             const caption = document.createElement('span'); caption.textContent = label;
@@ -324,6 +330,7 @@ export class BroadcastPanel {
             if (input.type !== 'checkbox') input.style.cssText = 'flex:1;min-width:0;color:#eee;background:#292937;border:1px solid #555568;border-radius:4px;padding:6px;font:inherit';
             row.append(caption, input); root.append(row); return input;
         };
+        section('Camera');
         const cameraField = document.createElement('div');
         cameraField.style.cssText = 'display:flex;gap:8px;align-items:flex-start;flex-wrap:wrap';
         const cameraCaption = document.createElement('span'); cameraCaption.textContent = 'Output camera';
@@ -371,9 +378,10 @@ export class BroadcastPanel {
         const switchButton = button('Place camera switch button', () => this.createSwitchButton());
         cameraActions.append(properties, switchButton); root.append(cameraActions);
         const name = field('New camera name', document.createElement('input'));
-        name.type = 'text'; name.maxLength = 80; name.placeholder = 'Apartment wide';
+        name.type = 'text'; name.maxLength = 80; name.placeholder = 'Wide shot';
         const create = button('Save camera from my current view', () => this.createCamera(name.value));
         root.append(create);
+        section('Output');
         const resolution = field('Output resolution', document.createElement('select'));
         for (const [value, label] of OUTPUT_PRESETS) {
             const option = document.createElement('option'); option.value = value; option.textContent = label; resolution.append(option);
@@ -397,6 +405,7 @@ export class BroadcastPanel {
             await this.configure({ width, height, fps: Number(fps.value), borderless: borderless.checked, transparent: transparent.checked });
         };
         for (const input of [resolution, fps, borderless, transparent]) input.addEventListener('change', () => { void action(configure); });
+        section('Camera switching');
         const consent = document.createElement('input'); consent.type = 'checkbox';
         field('Allow in-space camera switches', consent);
         consent.addEventListener('change', () => {
@@ -410,7 +419,9 @@ export class BroadcastPanel {
         const stop = button('Close output', () => this.output.close());
         outputActions.append(start, stop); root.append(outputActions);
         const help = document.createElement('p'); help.style.cssText = 'margin:0;color:#aab4c4;font-size:12px';
-        help.textContent = 'In OBS, add a macOS Screen Capture source and select the Grid Zero Broadcast window. Scene meshes and VRM avatars are included; browser panels, editor UI and Gaussian splats are excluded. OBS capture needs validation on your Mac.';
+        help.textContent = 'In your capture or meeting app, choose window capture and select Grid Zero Broadcast. Use display capture to include the surrounding desktop. Audio is configured separately in your capture app.';
+        const guide = button('Broadcast help', () => this.ui?.openHelpPage?.('broadcast'));
+        root.append(guide);
         root.append(help, error);
         const view = {
             refresh: () => {
@@ -477,7 +488,7 @@ export class BroadcastPanel {
             dispose: () => { if (disposed) return; disposed = true; this.views.delete(view); }
         };
         this.views.add(view); view.refresh();
-        return { title: 'Broadcast', content: root, width: 460, height: 650, resizable: true, onDispose: view.dispose };
+        return { title: 'Broadcast', content: root, width: 460, height: 720, resizable: true, onDispose: view.dispose };
     }
 
     destroy() {
