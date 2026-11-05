@@ -819,6 +819,76 @@ test('deleting a layer while its first commit is in flight leaves no history beh
         'nothing may stay pinned for a layer that no longer exists');
 });
 
+test('spaces reload drains a pending branch write before carrying history forward', async () => {
+    const harness = createHarness();
+    await harness.manager.layerHistory.load();
+    harness.addEntity(makeEntity('cube-1'));
+    const commit = await harness.manager.commitLayer(LAYER, { message: 'base' });
+    const storage = harness.grid.modules.get('core.storage').api;
+    const originalSave = storage.saveFile;
+    let releaseWrite;
+    let startedWrite;
+    const gate = new Promise((resolve) => { releaseWrite = resolve; });
+    const started = new Promise((resolve) => { startedWrite = resolve; });
+    storage.saveFile = async (...args) => {
+        startedWrite();
+        await gate;
+        return originalSave(...args);
+    };
+
+    const branching = harness.manager.createLayerBranch(LAYER, 'experiment');
+    await started;
+    let quiesced = false;
+    const quiescing = harness.manager.quiesce().then(() => { quiesced = true; });
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(quiesced, false, 'reload must wait until branch refs are durable');
+    assert.equal(await harness.manager.createLayerBranch(LAYER, 'too-late'), null);
+    assert.equal(await harness.manager.deleteLayerBranch(LAYER, 'experiment'), false);
+    releaseWrite();
+    await Promise.all([branching, quiescing]);
+
+    const replacement = new LayerHistoryStore(harness.grid);
+    assert.equal(replacement.adoptState(harness.manager.layerHistory.captureState()), true);
+    assert.equal(replacement.getLayerRefs(LAYER).branches.experiment, commit.hash);
+    assert.equal(harness.historyDocument().layers[LAYER].branches.experiment, commit.hash);
+    assert.ok(harness.events.some(({ event }) => event === 'layer-history:branches-changed'));
+});
+
+test('spaces reload drains package import through its incoming ref', async () => {
+    const source = createHarness();
+    await source.manager.layerHistory.load();
+    source.addEntity(makeEntity('cube-1'));
+    const commit = await source.manager.commitLayer(LAYER, { message: 'proposal' });
+    const pkg = await source.manager.exportLayerHistoryPackage(LAYER);
+    const target = createHarness();
+    await target.manager.layerHistory.load();
+    const recordIncoming = target.manager.layerHistory.recordIncoming.bind(target.manager.layerHistory);
+    let releaseIncoming;
+    let startedIncoming;
+    const gate = new Promise((resolve) => { releaseIncoming = resolve; });
+    const started = new Promise((resolve) => { startedIncoming = resolve; });
+    target.manager.layerHistory.recordIncoming = async (...args) => {
+        startedIncoming();
+        await gate;
+        return recordIncoming(...args);
+    };
+
+    const importing = target.manager.importLayerHistoryPackage(pkg);
+    await started;
+    let quiesced = false;
+    const quiescing = target.manager.quiesce().then(() => { quiesced = true; });
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(quiesced, false, 'import is unfinished until the proposal is retained');
+    assert.equal(await target.manager.importLayerHistoryPackage(pkg), null);
+    assert.equal(await target.manager.discardIncomingHistory(commit.hash), false);
+    releaseIncoming();
+    await Promise.all([importing, quiescing]);
+    const replacement = new LayerHistoryStore(target.grid);
+    replacement.adoptState(target.manager.layerHistory.captureState());
+    assert.equal(replacement.listIncoming()[0].head, commit.hash);
+    assert.ok(replacement.retainedHashes().has(commit.hash));
+});
+
 test('layer history survives a core.spaces hot reload without re-reading storage', async () => {
     const harness = createHarness();
     await harness.manager.layerHistory.load();
@@ -1824,10 +1894,19 @@ function installFakeDOM(t) {
         }
     };
     t.after(() => {
+        for (const root of roots) root.rootConnected = false;
         if (previous === undefined) delete globalThis.document;
         else globalThis.document = previous;
     });
     return roots;
+}
+
+async function waitForHistoryDOM(predicate) {
+    for (let attempt = 0; attempt < 200; attempt++) {
+        if (predicate()) return;
+        await new Promise(resolve => setTimeout(resolve, 5));
+    }
+    assert.fail('History DOM did not settle');
 }
 
 async function openHistoryWindowBody(t, harness, layerId = LAYER) {
@@ -1837,13 +1916,15 @@ async function openHistoryWindowBody(t, harness, layerId = LAYER) {
     const body = win._buildOptions({ layerId }).content;
     body.rootConnected = true;
     roots.add(body);
-    // Let the asynchronous commit read and its diff land.
-    await new Promise((resolve) => setTimeout(resolve, 10));
+    // Wait for the observed UI state, not the speed of this machine's blob reads.
+    await waitForHistoryDOM(() => body.querySelector('.glh-list')?.getAttribute('aria-busy') === 'false'
+        && body.querySelectorAll('.glh-commit-changes').every(node => node.textContent));
     return { win, body };
 }
 
 test('checking an object in the review list enables Apply selected', async (t) => {
     const harness = createHarness();
+    harness.grid.modules.get('core.ui').api.confirm = async () => true;
     await harness.manager.layerHistory.load();
     const cube = harness.addEntity(makeEntity('cube-1', 'core:cube', { name: 'Pedestal' }));
     const first = await harness.manager.commitLayer(LAYER, { message: 'one' });
@@ -1854,7 +1935,9 @@ test('checking an object in the review list enables Apply selected', async (t) =
     const rows = body.querySelectorAll('.glh-commit');
     const older = rows.find((row) => row.allText.includes('one'));
     older.querySelector('.glh-btn').click();
-    await new Promise((resolve) => setTimeout(resolve, 10));
+    for (let attempt = 0; attempt < 100 && !body.querySelector('.glh-apply'); attempt++) {
+        await new Promise(resolve => setTimeout(resolve, 5));
+    }
 
     const apply = body.querySelector('.glh-apply');
     assert.ok(apply, 'the owner gets an apply control');
@@ -1866,8 +1949,7 @@ test('checking an object in the review list enables Apply selected', async (t) =
     assert.equal(apply.disabled, false,
         'checking an object must enable the button that applies it, not its neighbour');
 
-    apply.click();
-    await new Promise((resolve) => setTimeout(resolve, 20));
+    await apply.click();
     assert.equal(harness.entities.get('cube-1').position.x, 0,
         'and pressing it must apply the object that was checked');
 });
@@ -1965,7 +2047,8 @@ test('reviewing an incoming proposal compares it against the layer', async (t) =
     const row = body.querySelector('.glh-incoming-row');
     assert.ok(row, 'an imported proposal is offered for review');
     row.querySelectorAll('.glh-btn').find((button) => button.textContent === 'Review').click();
-    await new Promise((resolve) => setTimeout(resolve, 10));
+    await waitForHistoryDOM(() => body.querySelector('.glh-diff')
+        && !body.querySelector('.glh-diff').allText.includes('Comparing…'));
 
     const detail = body.querySelector('.glh-diff');
     assert.ok(detail, 'reviewing opens a diff pane');
@@ -2008,14 +2091,160 @@ test('renaming a layer retitles the open history window, not only its body', asy
     history.init();
     const win = history.open(LAYER);
     await new Promise((resolve) => setTimeout(resolve, 10));
-    assert.equal(win.title, 'History · Workshop');
+    assert.equal(win.title, 'Version history · Workshop');
 
     harness.manager.renameLayer(LAYER, 'Studio');
     await new Promise((resolve) => setTimeout(resolve, 10));
 
     assert.ok(body.allText.includes('Studio'), 'the body header follows the rename');
-    assert.equal(win.title, 'History · Studio',
+    assert.equal(win.title, 'Version history · Studio',
         'and so must the title bar, which is stamped once and only moves through setTitle');
+});
+
+test('history refresh preserves a draft message and the timeline scroll position', async (t) => {
+    const harness = createHarness();
+    await harness.manager.layerHistory.load();
+    harness.addEntity(makeEntity('cube-1'));
+    await harness.manager.commitLayer(LAYER, { message: 'first' });
+    const { win, body } = await openHistoryWindowBody(t, harness);
+    body.querySelector('.glh-message-input').value = 'A description still being written';
+    body.querySelector('.glh-list').scrollTop = 180;
+    win._refreshAll();
+    await new Promise(resolve => setTimeout(resolve, 10));
+    assert.equal(body.querySelector('.glh-message-input').value, 'A description still being written');
+    assert.equal(body.querySelector('.glh-list').scrollTop, 180);
+    assert.equal(body.querySelector('.glh-tools').open, false);
+    assert.equal(body.querySelector('.glh-current').textContent, 'Current');
+});
+
+test('a history refresh keeps the composer disabled until its pending commit finishes', async (t) => {
+    const harness = createHarness();
+    await harness.manager.layerHistory.load();
+    const { win, body } = await openHistoryWindowBody(t, harness);
+    let finish;
+    harness.grid.modules.get('core.spaces').api.commitLayer = () => new Promise(resolve => { finish = resolve; });
+    body.querySelector('.glh-message-input').value = 'In flight';
+    const pending = body.querySelector('.glh-commit-form').querySelector('.glh-btn').click();
+    win._refreshAll();
+    assert.equal(body.querySelector('.glh-message-input').disabled, true);
+    assert.equal(body.querySelector('.glh-commit-form').querySelector('.glh-btn').disabled, true);
+    finish({committed: true});
+    await pending;
+    assert.equal(body.querySelector('.glh-message-input').disabled, false);
+    assert.equal(body.querySelector('.glh-message-input').value, '');
+});
+
+test('history loads older versions on demand without treating a full page as the end', async (t) => {
+    const harness = createHarness();
+    await harness.manager.layerHistory.load();
+    const api = harness.grid.modules.get('core.spaces').api;
+    const versions = Array.from({length: 43}, (_, index) => ({
+        hash: index.toString(16).padStart(64, '0'), message: `Version ${index}`,
+        committedAt: Date.now(), authorPublicKey: OWNER_KEY
+    }));
+    const requested = [];
+    api.listLayerCommits = async (_layer, {limit}) => {
+        requested.push(limit);
+        return versions.slice(0, limit);
+    };
+    api.summarizeLayerCommit = async () => ({ added: [], removed: [], changed: [] });
+    const { body } = await openHistoryWindowBody(t, harness);
+    assert.equal(body.querySelectorAll('.glh-commit').length, 40);
+    await body.querySelector('.glh-load-more').click();
+    await new Promise(resolve => setTimeout(resolve, 10));
+    assert.equal(body.querySelectorAll('.glh-commit').length, 43);
+    assert.equal(body.querySelector('.glh-load-more'), null);
+    assert.deepEqual(requested, [41, 81]);
+});
+
+test('restoring a version is cancellable and refuses approval after the live layer changes', async (t) => {
+    const harness = createHarness();
+    await harness.manager.layerHistory.load();
+    const cube = harness.addEntity(makeEntity('cube-1'));
+    const first = await harness.manager.commitLayer(LAYER, { message: 'first' });
+    cube.position.x = 7;
+    await harness.manager.commitLayer(LAYER, { message: 'second' });
+    const { body } = await openHistoryWindowBody(t, harness);
+    const ui = harness.grid.modules.get('core.ui').api;
+    let approvals = 0;
+    ui.confirm = async ({signal, message}) => {
+        approvals++;
+        assert.equal(signal.aborted, false);
+        assert.match(message, /whole layer/);
+        return false;
+    };
+    await body.querySelector('.glh-restore').click();
+    assert.equal(cube.position.x, 7);
+    assert.equal(approvals, 1);
+    await new Promise(resolve => setTimeout(resolve, 10));
+    ui.confirm = async () => { cube.position.x = 12; return true; };
+    await body.querySelector('.glh-restore').click();
+    assert.equal(cube.position.x, 12, 'approval cannot discard edits made while it was open');
+    assert.notEqual(harness.manager.getLayerHistory(LAYER).head, first.hash);
+});
+
+test('restore approval detects edits to an object that the selected version would delete', async (t) => {
+    const harness = createHarness();
+    await harness.manager.layerHistory.load();
+    harness.addEntity(makeEntity('original'));
+    await harness.manager.commitLayer(LAYER, {message: 'first'});
+    const added = harness.addEntity(makeEntity('added-later'));
+    await harness.manager.commitLayer(LAYER, {message: 'second'});
+    const { body } = await openHistoryWindowBody(t, harness);
+    harness.grid.modules.get('core.ui').api.confirm = async () => {
+        added.position.x = 9;
+        return true;
+    };
+    await body.querySelector('.glh-restore').click();
+    assert.equal(harness.entities.get('added-later')?.position.x, 9,
+        'the compact diff omits this transform, but the complete authored hash must detect it');
+});
+
+test('closing a history window during the post-approval read cancels that approval', async (t) => {
+    const harness = createHarness();
+    await harness.manager.layerHistory.load();
+    harness.addEntity(makeEntity('cube-1'));
+    const commit = await harness.manager.commitLayer(LAYER, {message: 'first'});
+    const { win, body } = await openHistoryWindowBody(t, harness);
+    const api = harness.grid.modules.get('core.spaces').api;
+    const original = api.diffLayerAgainstCommit;
+    let reads = 0;
+    let finishRead;
+    api.diffLayerAgainstCommit = async (...args) => {
+        const diff = await original(...args);
+        if (++reads === 2) return new Promise(resolve => { finishRead = () => resolve(diff); });
+        return diff;
+    };
+    harness.grid.modules.get('core.ui').api.confirm = async () => true;
+    const pending = win._confirmChange(LAYER, commit.hash, 'Restore?', 'Restore', body);
+    await waitForHistoryDOM(() => finishRead);
+    body._glhAbort.abort();
+    finishRead();
+    assert.equal(await pending, false);
+});
+
+test('closing a history window aborts its pending confirmation and prevents a restore', async (t) => {
+    const harness = createHarness();
+    await harness.manager.layerHistory.load();
+    const cube = harness.addEntity(makeEntity('cube-1'));
+    const first = await harness.manager.commitLayer(LAYER, {message: 'first'});
+    cube.position.x = 5;
+    await harness.manager.commitLayer(LAYER, {message: 'second'});
+    const { win, body } = await openHistoryWindowBody(t, harness);
+    let resolveApproval;
+    let signal;
+    harness.grid.modules.get('core.ui').api.confirm = options => {
+        signal = options.signal;
+        return new Promise(resolve => { resolveApproval = resolve; });
+    };
+    const pending = body.querySelector('.glh-restore').click();
+    await new Promise(resolve => setTimeout(resolve, 10));
+    win.destroy();
+    assert.equal(signal.aborted, true);
+    resolveApproval(true);
+    await pending;
+    assert.equal(cube.position.x, 5);
+    assert.notEqual(harness.manager.getLayerHistory(LAYER).head, first.hash);
 });
 
 test('the history window summarizes only the change kinds a commit actually has', () => {

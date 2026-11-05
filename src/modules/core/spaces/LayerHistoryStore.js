@@ -754,10 +754,12 @@ export class LayerHistoryStore {
         if (!commit) return null;
         const nextTree = await this.readObject(commit.tree);
         if (!nextTree) return null;
-        const { tree: liveTree, pendingWrites } = await this.buildTree(snapshot, layerInfo);
+        const { tree: liveTree, treeEncoded, pendingWrites } = await this.buildTree(snapshot, layerInfo);
 
         return {
             base: null,
+            // Exact authored state, including changes omitted from the readable diff.
+            liveTreeHash: treeEncoded.hash,
             commit: commitHash,
             ...(await this.diffTrees(liveTree, nextTree, unstoredObjects(pendingWrites)))
         };

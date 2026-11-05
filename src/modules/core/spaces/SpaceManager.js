@@ -2278,19 +2278,27 @@ export class SpaceManager {
     }
 
     createLayerBranch(layerId, name, fromCommit = null) {
-        if (!this.canCommitLayerHistory(layerId)) {
-            return Promise.reject(new Error('Only this layer\'s owner can branch it'));
-        }
-        return this.layerHistory.createBranch(layerId, name, fromCommit);
+        if (!this._acceptingWorldSaveOperations) return Promise.resolve(null);
+        return this._queueWorldSaveMutation(async () => {
+            if (!this.canCommitLayerHistory(layerId)) {
+                throw new Error('Only this layer\'s owner can branch it');
+            }
+            const result = await this.layerHistory.createBranch(layerId, name, fromCommit);
+            this.grid.modules.emit('layer-history:branches-changed', { layerId });
+            return result;
+        });
     }
 
-    async deleteLayerBranch(layerId, name) {
-        if (!this.canCommitLayerHistory(layerId)) {
-            throw new Error('Only this layer\'s owner can delete its branches');
-        }
-        const dropped = await this.layerHistory.deleteBranch(layerId, name);
-        if (dropped) this.grid.modules.emit('layer-history:branches-changed', { layerId });
-        return dropped;
+    deleteLayerBranch(layerId, name) {
+        if (!this._acceptingWorldSaveOperations) return Promise.resolve(false);
+        return this._queueWorldSaveMutation(async () => {
+            if (!this.canCommitLayerHistory(layerId)) {
+                throw new Error('Only this layer\'s owner can delete its branches');
+            }
+            const dropped = await this.layerHistory.deleteBranch(layerId, name);
+            if (dropped) this.grid.modules.emit('layer-history:branches-changed', { layerId });
+            return dropped;
+        });
     }
 
     // Whether the live world differs from what head recorded. Checking out
@@ -2593,7 +2601,14 @@ export class SpaceManager {
         return await this.importLayerHistoryPackage(parsed);
     }
 
-    async importLayerHistoryPackage(rawPackage) {
+    importLayerHistoryPackage(rawPackage) {
+        if (!this._acceptingWorldSaveOperations) return Promise.resolve(null);
+        // Import and its incoming ref are one lifecycle operation. Quiesce must
+        // wait for both before a replacement manager adopts this history.
+        return this._queueWorldSaveMutation(() => this._importLayerHistoryPackageNow(rawPackage));
+    }
+
+    async _importLayerHistoryPackageNow(rawPackage) {
         const result = await this.layerHistory.importPackage(rawPackage);
         // Recorded as a ref, which both keeps blob GC from collecting a
         // proposal before it is reviewed and gives the review UI its list.
@@ -2797,10 +2812,13 @@ export class SpaceManager {
         return this.layerHistory.listIncoming();
     }
 
-    async discardIncomingHistory(head) {
-        const dropped = await this.layerHistory.discardIncoming(head);
-        if (dropped) this.grid.modules.emit('layer-history:incoming-changed', { head });
-        return dropped;
+    discardIncomingHistory(head) {
+        if (!this._acceptingWorldSaveOperations) return Promise.resolve(false);
+        return this._queueWorldSaveMutation(async () => {
+            const dropped = await this.layerHistory.discardIncoming(head);
+            if (dropped) this.grid.modules.emit('layer-history:incoming-changed', { head });
+            return dropped;
+        });
     }
 
     // --- Applying part of a commit -----------------------------------------

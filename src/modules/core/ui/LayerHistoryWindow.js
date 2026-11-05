@@ -46,6 +46,7 @@ export const LAYER_HISTORY_WINDOW_KIND = 'layer-history';
 const STYLE_ID = 'layer-history-styles';
 const BODY_CLASS = 'glh-body';
 const COMMIT_PAGE_SIZE = 40;
+const MAX_VISIBLE_COMMITS = 400;
 
 function shortHash(hash) {
     return typeof hash === 'string' ? hash.slice(0, 8) : '';
@@ -81,6 +82,8 @@ export class LayerHistoryWindow {
         this.windowManager = windowManager;
         this._destroyed = false;
         this._refresh = null;
+        this._lifecycle = new AbortController();
+        this._bodies = new Set();
     }
 
     get spaces() { return this.grid.modules.get('core.spaces'); }
@@ -88,8 +91,9 @@ export class LayerHistoryWindow {
 
     init() {
         this._destroyed = false;
+        this._lifecycle = new AbortController();
         this._injectStyles();
-        this.windowManager?.registerKind?.(
+        this._unregisterKind = this.windowManager?.registerKind?.(
             LAYER_HISTORY_WINDOW_KIND,
             (params) => this._buildOptions(params)
         );
@@ -119,6 +123,11 @@ export class LayerHistoryWindow {
 
     destroy() {
         this._destroyed = true;
+        this._lifecycle.abort();
+        this._unregisterKind?.();
+        this._unregisterKind = null;
+        for (const body of this._bodies) body._glhAbort?.abort();
+        this._bodies.clear();
         this._refresh = null;
         document.getElementById(STYLE_ID)?.remove();
     }
@@ -153,20 +162,27 @@ export class LayerHistoryWindow {
         const content = document.createElement('div');
         content.className = BODY_CLASS;
         content.dataset.layerId = String(layerId);
+        content._glhAbort = new AbortController();
+        this._bodies.add(content);
         this._render(content);
 
         return {
             title: this._windowTitle(layerId),
             content,
             width: 520,
-            height: 520,
-            resizable: true
+            height: 500,
+            contentPadding: false,
+            resizable: true,
+            onDispose: () => {
+                content._glhAbort.abort();
+                this._bodies.delete(content);
+            }
         };
     }
 
     _windowTitle(layerId) {
         const name = this.spaces?.api?.getLayerInfo?.(layerId)?.name || `Layer ${layerId}`;
-        return `History · ${name}`;
+        return `Version history · ${name}`;
     }
 
     _refreshAll() {
@@ -189,8 +205,15 @@ export class LayerHistoryWindow {
     }
 
     _render(root) {
+        root._glhCancelReview?.();
         const api = this.spaces?.api;
         const layerId = Number(root.dataset.layerId);
+        const draft = root.querySelector('.glh-message-input');
+        const editingMessage = draft && document.activeElement === draft;
+        const selection = editingMessage ? [draft.selectionStart, draft.selectionEnd] : null;
+        if (draft) root._glhDraft = draft.value;
+        const previousList = root.querySelector('.glh-list');
+        if (previousList) root._glhScroll = previousList.scrollTop;
         root.innerHTML = '';
 
         // Counted per body rather than per manager: _refreshAll() re-renders
@@ -208,12 +231,19 @@ export class LayerHistoryWindow {
 
         const refs = api.getLayerHistory?.(layerId) || {};
         root.appendChild(this._buildHeader(root, layerId, refs));
+        if (editingMessage) {
+            const input = root.querySelector('.glh-message-input');
+            input?.focus?.({ preventScroll: true });
+            if (selection) input?.setSelectionRange?.(...selection);
+        }
 
         const incoming = refs.canRevert ? (api.listIncomingHistory?.() || []) : [];
         if (incoming.length) root.appendChild(this._buildIncoming(root, layerId, incoming));
 
         const list = document.createElement('div');
         list.className = 'glh-list';
+        list.setAttribute('aria-label', 'Version history');
+        list.setAttribute('aria-busy', 'true');
         const loading = document.createElement('div');
         loading.className = 'glh-empty';
         loading.textContent = 'Reading history…';
@@ -229,7 +259,7 @@ export class LayerHistoryWindow {
         try {
             commits = await this.spaces?.api?.listLayerCommits?.(
                 layerId,
-                { limit: COMMIT_PAGE_SIZE }
+                { limit: (root._glhLimit || COMMIT_PAGE_SIZE) + 1 }
             ) || [];
         } catch (error) {
             console.warn('[UI] Could not read layer history:', error);
@@ -241,33 +271,55 @@ export class LayerHistoryWindow {
         if (this._destroyed || generation !== root._glhGeneration || !root.isConnected) return;
 
         list.innerHTML = '';
+        list.setAttribute('aria-busy', 'false');
         if (failed) {
             const error = document.createElement('div');
             error.className = 'glh-empty glh-error';
             error.textContent = 'Could not read this layer\'s history.';
             list.appendChild(error);
+            list.appendChild(this._smallButton('Try again', () => this._render(root)));
             return;
         }
         if (!commits.length) {
             const empty = document.createElement('div');
             empty.className = 'glh-empty';
             empty.textContent = refs.canCommit
-                ? 'No commits yet. Record one to start this layer\'s history.'
-                : 'This layer has no recorded history.';
+                ? 'Your history starts here. Describe your changes above and record the first version.'
+                : 'This layer has no recorded history yet.';
             list.appendChild(empty);
             return;
         }
 
+        const limit = root._glhLimit || COMMIT_PAGE_SIZE;
+        const hasMore = commits.length > limit;
+        commits = commits.slice(0, limit);
+        const heading = document.createElement('div');
+        heading.className = 'glh-list-heading';
+        heading.textContent = `VERSION HISTORY · ${commits.length}${hasMore ? '+' : ''}`;
+        list.appendChild(heading);
         const now = Date.now();
         for (const commit of commits) {
             list.appendChild(this._buildCommitRow(root, layerId, refs, commit, now));
         }
 
-        if (commits.length >= COMMIT_PAGE_SIZE) {
-            const more = document.createElement('div');
-            more.className = 'glh-empty';
-            more.textContent = `Showing the ${COMMIT_PAGE_SIZE} most recent commits.`;
+        if (hasMore) {
+            const more = this._smallButton('Load older versions', () => {
+                root._glhLimit = Math.min(limit + COMMIT_PAGE_SIZE, MAX_VISIBLE_COMMITS);
+                this._render(root);
+            });
+            more.className += ' glh-load-more';
+            if (limit >= MAX_VISIBLE_COMMITS) {
+                more.disabled = true;
+                more.textContent = `Showing the latest ${MAX_VISIBLE_COMMITS} versions`;
+            }
             list.appendChild(more);
+        }
+        list.scrollTop = root._glhScroll || 0;
+        if (root._glhFocusHash) {
+            const row = [...list.querySelectorAll('.glh-commit')]
+                .find(node => node.dataset.commitHash === root._glhFocusHash);
+            row?.querySelector('.glh-btn')?.focus?.({ preventScroll: true });
+            delete root._glhFocusHash;
         }
     }
 
@@ -284,7 +336,14 @@ export class LayerHistoryWindow {
         meta.textContent = refs.head
             ? `${refs.detached ? 'detached head' : refs.branch || 'main'} · ${shortHash(refs.head)}`
             : 'no history yet';
-        header.append(title, meta);
+        const eyebrow = document.createElement('div');
+        eyebrow.className = 'glh-eyebrow';
+        eyebrow.textContent = 'LAYER SOURCE CONTROL';
+        meta.className += ' glh-branch-badge';
+        const identity = document.createElement('div');
+        identity.className = 'glh-identity';
+        identity.append(title, meta);
+        header.append(eyebrow, identity);
 
         const upstream = refs.upstream;
         if (upstream) {
@@ -310,49 +369,63 @@ export class LayerHistoryWindow {
         form.className = 'glh-commit-form';
 
         const input = document.createElement('input');
-        input.className = 'glh-input';
+        input.className = 'glh-input glh-message-input';
         input.type = 'text';
         input.maxLength = 200;
         input.placeholder = 'What changed?';
         input.setAttribute('aria-label', 'Commit message');
+        input.value = root._glhDraft || '';
+        input.oninput = () => { root._glhDraft = input.value; };
 
         const button = document.createElement('button');
         button.className = 'glh-btn primary';
         button.type = 'button';
-        button.textContent = 'Commit';
+        button.textContent = 'Record version';
+        input.disabled = button.disabled = root._glhCommitting === true;
 
         const status = document.createElement('div');
         status.className = 'glh-status';
+        status.setAttribute('role', 'status');
+        status.textContent = root._glhCommitStatus || '';
 
         const commit = async () => {
+            if (root._glhCommitting || this._destroyed) return;
+            root._glhCommitting = true;
             button.disabled = true;
             input.disabled = true;
-            status.textContent = 'Recording…';
+            root._glhCommitStatus = status.textContent = 'Recording…';
             try {
                 const result = await this.spaces?.api?.commitLayer?.(layerId, {
                     message: input.value.trim()
                 });
                 if (!result) {
-                    status.textContent = 'Could not record this layer\'s history.';
+                    root._glhCommitStatus = 'Could not record this layer\'s history.';
                 } else if (!result.committed) {
-                    status.textContent = 'No changes since the last commit.';
+                    root._glhCommitStatus = 'No changes since the last commit.';
                 } else {
                     input.value = '';
-                    status.textContent = '';
-                    this._refreshAll();
-                    return;
+                    root._glhDraft = '';
+                    const currentInput = root.querySelector('.glh-message-input');
+                    if (currentInput) currentInput.value = '';
+                    root._glhCommitStatus = '';
                 }
             } catch (error) {
                 console.warn('[UI] Layer commit failed:', error);
-                status.textContent = 'Could not record this layer\'s history.';
+                root._glhCommitStatus = 'Could not record this layer\'s history.';
             } finally {
+                root._glhCommitting = false;
                 button.disabled = false;
                 input.disabled = false;
+                this._refreshAll();
             }
         };
         button.onclick = commit;
         input.onkeydown = (event) => {
-            if (event.key === 'Enter') commit();
+            if (event.key === 'Enter') {
+                event.preventDefault();
+                event.stopPropagation();
+                if (!event.isComposing) void commit();
+            }
         };
 
         form.append(input, button);
@@ -369,8 +442,16 @@ export class LayerHistoryWindow {
      * owner sees the controls that write.
      */
     _buildBranchBar(root, layerId, refs) {
+        const section = document.createElement('details');
+        section.className = 'glh-tools';
+        section.open = root._glhToolsOpen === true;
+        section.ontoggle = () => { root._glhToolsOpen = section.open; };
+        const summary = document.createElement('summary');
+        summary.textContent = 'Branches & sharing';
+        section.appendChild(summary);
         const bar = document.createElement('div');
         bar.className = 'glh-branch-bar';
+        section.appendChild(bar);
         const api = this.spaces?.api;
         const branches = api?.listLayerBranches?.(layerId) || [];
 
@@ -397,21 +478,22 @@ export class LayerHistoryWindow {
         }
 
         if (refs.canCommit && refs.head) {
-            bar.appendChild(this._smallButton('New branch', async () => {
-                const name = globalThis.prompt?.('Name the new branch', 'experiment');
-                if (!name) return;
-                try {
-                    await api?.createLayerBranch?.(layerId, name.trim());
-                } catch (error) {
-                    this._notify(error?.message || 'Could not create that branch');
-                }
+            const input = document.createElement('input');
+            input.className = 'glh-input glh-branch-name';
+            input.placeholder = 'New branch name';
+            input.maxLength = 80;
+            input.setAttribute('aria-label', 'New branch name');
+            const create = this._smallButton('Create branch', async () => {
+                if (!input.value.trim()) { input.focus?.(); return; }
+                await this.spaces?.api?.createLayerBranch?.(layerId, input.value.trim());
                 this._refreshAll();
-            }));
+            });
+            bar.append(input, create);
         }
 
         bar.appendChild(this._smallButton('Fork', async () => {
             try {
-                const forkId = await api?.forkLayer?.(layerId, {});
+                const forkId = await this.spaces?.api?.forkLayer?.(layerId, {});
                 this._notify(Number.isSafeInteger(forkId) && forkId >= 0
                     ? `Forked into layer ${forkId}`
                     : 'Could not fork this layer');
@@ -428,7 +510,7 @@ export class LayerHistoryWindow {
         if (refs.canRevert) {
             bar.appendChild(this._smallButton('Import…', () => this._importPackage()));
         }
-        return bar;
+        return section;
     }
 
     _smallButton(label, onClick) {
@@ -436,30 +518,72 @@ export class LayerHistoryWindow {
         button.className = 'glh-btn tiny';
         button.type = 'button';
         button.textContent = label;
-        button.onclick = onClick;
+        button.onclick = async () => {
+            if (button.disabled || this._destroyed) return;
+            button.disabled = true;
+            try { await onClick(); }
+            catch (error) { this._notify(error?.message || 'The action could not be completed.'); }
+            finally { button.disabled = false; }
+        };
         return button;
     }
 
-    async _checkout(root, layerId, target) {
+    async _changeState(layerId, commitHash) {
         const api = this.spaces?.api;
-        let result = await api?.checkoutLayerHistory?.(layerId, target);
-        if (result?.reason === 'uncommitted-changes') {
-            const proceed = globalThis.confirm?.(
-                'This layer has changes that are not committed. Switching discards them. Continue?'
-            );
-            if (!proceed) {
+        const refs = api?.getLayerHistory?.(layerId);
+        if (!refs?.canRevert) return null;
+        const diff = await api.diffLayerAgainstCommit?.(layerId, commitHash);
+        if (!diff?.liveTreeHash || this._destroyed || api !== this.spaces?.api) return null;
+        return { api, key: JSON.stringify({ refs, diff,
+            user: this.users?.api?.getCurrentUser?.()?.publicKey }) };
+    }
+
+    async _stateStillCurrent(before, layerId, commitHash, root) {
+        if (!before || this._destroyed || root?._glhAbort?.signal.aborted) return false;
+        const after = await this._changeState(layerId, commitHash);
+        if (this._destroyed || root?._glhAbort?.signal.aborted) return false;
+        if (!after || before.api !== after.api || before.key !== after.key) {
+            this._notify('The layer changed while you were reviewing. Review it again before applying.');
+            this._refreshAll();
+            return false;
+        }
+        return true;
+    }
+
+    async _confirmChange(layerId, commitHash, message, confirmLabel, root) {
+        const before = await this._changeState(layerId, commitHash);
+        if (!before) return false;
+        const accepted = await this.grid.modules.get('core.ui')?.api?.confirm?.({
+            title: confirmLabel,
+            message,
+            confirmLabel,
+            signal: root?._glhAbort?.signal || this._lifecycle.signal
+        });
+        return accepted === true && await this._stateStillCurrent(before, layerId, commitHash, root);
+    }
+
+    async _checkout(root, layerId, target) {
+        try {
+            const refs = this.spaces?.api?.getLayerHistory?.(layerId);
+            const hash = refs?.branches?.[target] || target;
+            if (!await this._confirmChange(layerId, hash,
+                `Switch to “${target}”? This replaces the layer with that branch's recorded version. `
+                + 'Any changes you have not committed will be discarded.', 'Switch branch', root)) {
                 this._refreshAll();
                 return;
             }
-            result = await api?.checkoutLayerHistory?.(layerId, target, { force: true });
+            const result = await this.spaces?.api?.checkoutLayerHistory?.(layerId, target, { force: true });
+            if (!result?.ok) this._notify('Could not switch to that branch');
+        } catch (error) {
+            this._notify(error?.message || 'Could not switch to that branch');
         }
-        if (!result?.ok) this._notify('Could not switch to that branch');
         this._refreshAll();
     }
 
     async _exportPackage(layerId) {
         try {
             const envelope = await this.spaces?.api?.exportLayerHistoryPackage?.(layerId);
+            if (this._destroyed) return;
             if (!envelope) throw new Error('nothing to package');
             const name = this.spaces?.api?.getLayerInfo?.(layerId)?.name || `layer-${layerId}`;
             const blob = new Blob([JSON.stringify(envelope)], { type: LAYER_HISTORY_PACKAGE_MIME });
@@ -495,7 +619,7 @@ export class LayerHistoryWindow {
         input.addEventListener('change', async () => {
             const file = input.files?.[0] || null;
             try {
-                if (!file) return;
+                if (!file || this._destroyed) return;
                 const result = await this.spaces?.api?.importLayerHistoryPackageFile?.(file);
                 this._notify(
                     `Imported ${result.commits.length} commit(s)`
@@ -590,7 +714,6 @@ export class LayerHistoryWindow {
     }
 
     async _merge(root, layerId, theirCommit) {
-        const api = this.spaces?.api;
         const status = root.querySelector('.glh-status');
         const setStatus = (text) => {
             const target = [...root.querySelectorAll('.glh-status')]
@@ -598,17 +721,22 @@ export class LayerHistoryWindow {
             if (target) target.textContent = text;
         };
 
+        if (!await this._confirmChange(layerId, theirCommit,
+            'Merge this history into the current layer? Conflicting changes will be reviewed before they are applied.',
+            'Merge history', root)) return;
         setStatus('Merging…');
         let result = null;
         try {
-            result = await api?.mergeLayerCommit?.(layerId, theirCommit, {});
+            result = await this.spaces?.api?.mergeLayerCommit?.(layerId, theirCommit, {});
             if (result?.reason === 'conflicts') {
-                const resolutions = this._askConflictResolutions(result);
+                const before = await this._changeState(layerId, theirCommit);
+                const resolutions = await this._askConflictResolutions(root, result);
                 if (!resolutions) {
                     setStatus(`${result.conflicts.length} conflict(s) — not merged`);
                     return;
                 }
-                result = await api?.mergeLayerCommit?.(layerId, theirCommit, { resolutions });
+                if (!await this._stateStillCurrent(before, layerId, theirCommit, root)) return;
+                result = await this.spaces?.api?.mergeLayerCommit?.(layerId, theirCommit, { resolutions });
             }
         } catch (error) {
             // A merge can reject rather than resolve — a failed refs write, for
@@ -627,24 +755,71 @@ export class LayerHistoryWindow {
         this._refreshAll();
     }
 
-    // One prompt per conflict, because picking a side per object is the whole
-    // decision — a single "take theirs" would throw away work silently.
-    _askConflictResolutions(result) {
-        const resolutions = {};
-        for (const conflict of result.conflicts) {
-            const answer = globalThis.confirm?.(
-                `${describeConflict(conflict, result.names)}\n\n`
-                + 'OK keeps their version; Cancel keeps yours.'
-            );
-            if (answer === undefined) return null;
-            resolutions[conflict.id] = answer ? 'theirs' : 'ours';
-        }
-        return resolutions;
+    // A visible, cancellable review keeps every choice together in the window.
+    _askConflictResolutions(root, result) {
+        root._glhCancelReview?.();
+        return new Promise(resolve => {
+            const panel = document.createElement('div');
+            panel.className = 'glh-conflicts';
+            const heading = document.createElement('div');
+            heading.className = 'glh-title';
+            heading.textContent = `Resolve ${result.conflicts.length} conflict(s)`;
+            panel.appendChild(heading);
+            const picks = [];
+            for (const conflict of result.conflicts) {
+                const row = document.createElement('label');
+                row.className = 'glh-conflict-row';
+                const text = document.createElement('span');
+                text.textContent = describeConflict(conflict, result.names);
+                const select = document.createElement('select');
+                select.className = 'glh-select';
+                select.setAttribute('aria-label', describeConflict(conflict, result.names));
+                for (const [value, label] of [['', 'Choose a version…'], ['ours', 'Keep ours'], ['theirs', 'Use theirs']]) {
+                    const option = document.createElement('option');
+                    option.value = value;
+                    option.textContent = label;
+                    select.appendChild(option);
+                }
+                row.append(text, select);
+                panel.appendChild(row);
+                picks.push({ id: conflict.id, select });
+            }
+            const signal = root._glhAbort?.signal || this._lifecycle.signal;
+            let settled = false;
+            const finish = value => {
+                if (settled) return;
+                settled = true;
+                signal.removeEventListener('abort', cancel);
+                root._glhCancelReview = null;
+                panel.remove();
+                resolve(value);
+            };
+            const cancel = () => finish(null);
+            root._glhCancelReview = cancel;
+            const apply = this._smallButton('Merge selected versions', () => {
+                if (picks.every(({select}) => select.value)) {
+                    finish(Object.fromEntries(picks.map(({id, select}) => [id, select.value])));
+                }
+            });
+            apply.disabled = true;
+            for (const {select} of picks) select.onchange = () => {
+                apply.disabled = !picks.every(({select}) => select.value);
+            };
+            const actions = document.createElement('div');
+            actions.className = 'glh-commit-actions';
+            actions.append(this._smallButton('Cancel merge', cancel), apply);
+            panel.appendChild(actions);
+            signal.addEventListener('abort', cancel, { once: true });
+            if (signal.aborted || this._destroyed) { cancel(); return; }
+            root.appendChild(panel);
+            picks[0]?.select.focus?.();
+        });
     }
 
     _buildCommitRow(root, layerId, refs, commit, now) {
         const row = document.createElement('div');
         row.className = `glh-commit${commit.hash === refs.head ? ' current' : ''}`;
+        row.dataset.commitHash = commit.hash;
 
         const top = document.createElement('div');
         top.className = 'glh-commit-top';
@@ -658,10 +833,18 @@ export class LayerHistoryWindow {
         hash.textContent = shortHash(commit.hash);
         hash.title = commit.hash;
         top.append(message, hash);
+        if (commit.hash === refs.head) {
+            const current = document.createElement('span');
+            current.className = 'glh-badge glh-current';
+            current.textContent = 'Current';
+            top.appendChild(current);
+        }
 
         const sub = document.createElement('div');
         sub.className = 'glh-commit-sub';
         sub.textContent = `${this._displayName(commit.authorPublicKey)} · ${formatCommitTime(commit.committedAt, now)}`;
+        sub.title = Number.isFinite(commit.committedAt)
+            ? new Date(commit.committedAt).toLocaleString() : 'Unknown time';
         if (commit.checkpoint) {
             const badge = document.createElement('span');
             badge.className = 'glh-badge';
@@ -700,12 +883,13 @@ export class LayerHistoryWindow {
         details.onclick = () => {
             root.dataset.expandedCommit = expanded ? '' : commit.hash;
             root._glhSelected = new Set();
+            root._glhFocusHash = commit.hash;
             this._render(root);
         };
         actions.appendChild(details);
 
         if (refs.canRevert && commit.hash !== refs.head) {
-            actions.appendChild(this._buildRevertButton(layerId, commit));
+            actions.appendChild(this._buildRevertButton(layerId, commit, root));
         }
         row.appendChild(actions);
 
@@ -826,12 +1010,12 @@ export class LayerHistoryWindow {
         row.appendChild(summary);
 
         for (const change of object.changes) {
-            row.appendChild(this._buildChangeRow(layerId, commit, object, change, live));
+            row.appendChild(this._buildChangeRow(layerId, commit, object, change, live, root));
         }
         return row;
     }
 
-    _buildChangeRow(layerId, commit, object, change, live) {
+    _buildChangeRow(layerId, commit, object, change, live, root) {
         const row = document.createElement('div');
         row.className = 'glh-change';
 
@@ -869,9 +1053,13 @@ export class LayerHistoryWindow {
             revert.type = 'button';
             revert.textContent = 'Revert component';
             revert.onclick = async () => {
+                if (revert.disabled) return;
                 revert.disabled = true;
                 revert.textContent = 'Reverting…';
                 try {
+                    if (!await this._confirmChange(layerId, commit.hash,
+                        `Restore “${change.label || 'this component'}” on “${object.name}” from ${shortHash(commit.hash)}?`,
+                        'Restore component', root)) return;
                     const ok = await this.spaces?.api?.restoreLayerObjectComponent?.(
                         layerId, commit.hash, object.id, change.componentId
                     );
@@ -908,10 +1096,14 @@ export class LayerHistoryWindow {
         apply.disabled = !root._glhSelected?.size;
         apply.onclick = async () => {
             const ids = [...(root._glhSelected || [])];
-            if (!ids.length) return;
+            if (!ids.length || apply.disabled) return;
             apply.disabled = true;
             apply.textContent = 'Applying…';
             try {
+                if (!await this._confirmChange(layerId, commit.hash,
+                    `Apply ${ids.length} selected object(s) from ${shortHash(commit.hash)}? `
+                    + 'The selected objects will be restored, overwritten or deleted as shown in the comparison.',
+                    'Apply selected objects', root)) return;
                 const result = await this.spaces?.api?.applyLayerCommitObjects?.(
                     layerId, commit.hash, ids
                 );
@@ -933,6 +1125,7 @@ export class LayerHistoryWindow {
     }
 
     _notify(message) {
+        if (this._destroyed) return;
         this.grid.modules.get('core.ui')?.api?.showNotification?.(message);
     }
 
@@ -957,50 +1150,32 @@ export class LayerHistoryWindow {
         target.textContent = summarizeChanges(summary) || 'no object changes';
     }
 
-    _buildRevertButton(layerId, commit) {
+    _buildRevertButton(layerId, commit, root) {
         const revert = document.createElement('button');
-        revert.className = 'glh-btn';
+        revert.className = 'glh-btn glh-restore';
         revert.type = 'button';
-        revert.textContent = 'Revert';
-        revert.title = 'Replace this layer with this commit; history moves forward';
-
-        // Two-click confirm, matching the Space Map's destructive actions.
+        revert.textContent = 'Restore version';
+        revert.title = 'Restore the whole layer; a new commit preserves the existing history';
         revert.onclick = async () => {
-            if (!revert.dataset.armed) {
-                revert.dataset.armed = '1';
-                revert.textContent = 'Confirm?';
-                setTimeout(() => {
-                    if (!revert.isConnected) return;
-                    delete revert.dataset.armed;
-                    revert.textContent = 'Revert';
-                }, 2500);
-                return;
-            }
+            if (revert.disabled || this._destroyed) return;
             revert.disabled = true;
-            revert.textContent = 'Reverting…';
             try {
-                const api = this.spaces?.api;
-                let force = false;
-                if (await api?.hasUncommittedLayerChanges?.(layerId)) {
-                    force = globalThis.confirm?.(
-                        'This layer has changes that are not committed. '
-                        + 'Reverting discards them. Continue?'
-                    ) === true;
-                    if (!force) {
-                        revert.textContent = 'Revert';
-                        return;
-                    }
-                }
-                const ok = await api?.revertLayerToCommit?.(layerId, commit.hash, { force });
-                if (!ok) this._notify('Could not revert this layer');
+                if (!await this._confirmChange(layerId, commit.hash,
+                    `Restore “${commit.message || shortHash(commit.hash)}”? This replaces the whole layer `
+                    + 'and discards uncommitted changes. The restore is recorded as a new commit, so previous versions stay in history.',
+                    'Restore version', root)) return;
+                revert.textContent = 'Restoring…';
+                const ok = await this.spaces?.api?.revertLayerToCommit?.(layerId, commit.hash, { force: true });
+                if (!ok) this._notify('Could not restore this layer');
             } catch (error) {
-                console.warn('[UI] Layer revert failed:', error);
-                this._notify('Could not revert this layer');
+                console.warn('[UI] Layer restore failed:', error);
+                this._notify('Could not restore this layer');
             } finally {
+                revert.disabled = false;
+                revert.textContent = 'Restore version';
                 this._refreshAll();
             }
         };
-
         return revert;
     }
 
@@ -1178,6 +1353,76 @@ export class LayerHistoryWindow {
                 padding-top: 6px;
                 border-top: 1px solid rgba(120, 160, 200, 0.18);
             }
+            /* Compact managed-window layout: only the timeline scrolls. */
+            .glh-body {
+                box-sizing: border-box;
+                height: 100%; min-height: 0; overflow: hidden;
+                padding: 0; gap: 0;
+                background: #111923;
+                font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+                line-height: 1.45;
+                color-scheme: dark;
+            }
+            .glh-header { flex: 0 0 auto; padding: 18px 20px 14px; gap: 10px; background: #16212e; }
+            .glh-eyebrow, .glh-list-heading { font-size: 10px; font-weight: 650; letter-spacing: .09em; color: #94a8bd; }
+            .glh-identity { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+            .glh-title { font-size: 18px; font-weight: 600; line-height: 1.3; overflow-wrap: anywhere; min-width: 0; }
+            .glh-branch-badge { padding: 3px 8px; border: 1px solid #345068; border-radius: 6px; color: #a5d9ed; overflow-wrap: anywhere; }
+            .glh-note { color: #b0becd; }
+            .glh-commit-form { gap: 8px; }
+            .glh-input { border-radius: 6px; padding: 8px 10px; background: #0f1822; border-color: #35485a; }
+            .glh-input::placeholder { color: #8e9fb0; }
+            .glh-btn { border-radius: 6px; padding: 6px 10px; min-height: 30px; background: #213142; border-color: #3a4c5e; line-height: 1.3; }
+            .glh-btn.primary { background: #225a6b; border-color: #39788a; color: #e5f9ff; font-weight: 600; }
+            .glh-btn.primary:hover:not(:disabled) { background: #2b6e80; }
+            .glh-btn.tiny { padding: 5px 8px; }
+            .glh-btn:focus-visible, .glh-input:focus-visible, .glh-select:focus-visible,
+            .glh-tools summary:focus-visible, .glh-check:focus-visible { outline: 2px solid #8bdcf2; outline-offset: 3px; }
+            .glh-status { min-height: 0; color: #f2c386; }
+            .glh-status:empty { display: none; }
+            .glh-tools { font-size: 11px; color: #a9bed2; }
+            .glh-tools summary { width: fit-content; cursor: pointer; padding: 3px 0; border-radius: 3px; }
+            .glh-tools[open] summary { margin-bottom: 8px; }
+            .glh-branch-bar { gap: 8px; }
+            .glh-branch-name { flex: 1 1 140px; width: 140px; padding: 6px 8px; }
+            .glh-select { min-height: 30px; border-radius: 6px; border-color: #35485a; max-width: 100%; }
+            .glh-list { padding: 16px 20px 20px; gap: 0; scrollbar-width: thin; scrollbar-color: #405269 transparent; }
+            .glh-list-heading { padding-bottom: 14px; }
+            .glh-commit {
+                position: relative; flex: 0 0 auto; margin-left: 6px;
+                padding: 0 0 22px 22px; gap: 5px; border: 0; border-radius: 0;
+                background: transparent; border-left: 1px solid #334657;
+            }
+            .glh-commit:last-child { padding-bottom: 0; border-left-color: transparent; }
+            .glh-commit::before {
+                content: ''; position: absolute; width: 8px; height: 8px;
+                left: -5px; top: 5px; border-radius: 50%;
+                border: 1px solid #8b9fb3; background: #111923;
+            }
+            .glh-commit.current { border-color: #334657; }
+            .glh-commit.current::before { background: #8ce1bc; border-color: #8ce1bc; box-shadow: 0 0 0 4px #1c3934; }
+            .glh-commit-top { justify-content: flex-start; flex-wrap: wrap; gap: 6px 8px; }
+            .glh-commit-message { flex: 1 1 180px; font-size: 13px; font-weight: 550; }
+            .glh-commit-hash { color: #9eb1c5; }
+            .glh-current { color: #a8efcc; background: #224439; border-radius: 4px; }
+            .glh-commit-sub { color: #b1c0cf; }
+            .glh-commit-changes { color: #9eafc1; }
+            .glh-commit-actions { gap: 8px; flex-wrap: wrap; margin-top: 5px; }
+            .glh-commit-actions > .glh-btn { background: transparent; border-color: #344758; font-size: 11px; }
+            .glh-commit-actions > .glh-btn:hover:not(:disabled) { background: #213142; }
+            .glh-restore { color: #c2cbd7; }
+            .glh-empty { padding: 22px 6px; line-height: 1.65; color: #b0bfd0; }
+            .glh-error { color: #ffaeae; }
+            .glh-load-more { align-self: center; margin-top: 4px; }
+            .glh-incoming { flex: 0 0 auto; max-height: 32%; overflow: auto; margin: 12px 20px 0; }
+            .glh-diff { padding: 10px; margin-top: 6px; border: 1px solid #334657; border-radius: 7px; background: #16212b; }
+            .glh-diff-caption { line-height: 1.5; padding-bottom: 6px; color: #b4c3d1; }
+            .glh-change-value, .glh-change-detail { overflow-wrap: anywhere; }
+            .glh-object-head { flex-wrap: wrap; }
+            .glh-apply-bar { flex-wrap: wrap; }
+            .glh-conflicts { flex: 0 1 auto; overflow: auto; padding: 16px 20px; border-top: 1px solid #67513a; background: #28241f; }
+            .glh-conflict-row { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px; align-items: center; }
+            .glh-conflict-row > span { flex: 1 1 200px; overflow-wrap: anywhere; }
         `;
         document.head.appendChild(style);
     }

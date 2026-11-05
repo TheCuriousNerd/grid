@@ -1148,7 +1148,12 @@ export class SpaceMap {
                 const historyBtn = document.createElement('button');
                 historyBtn.className = 'sm-btn';
                 setGridIcon(historyBtn, 'clock', { size: 16 });
-                historyBtn.title = 'Browse this layer\'s commit history';
+                historyBtn.type = 'button';
+                const historyLabel = document.createElement('span');
+                historyLabel.textContent = 'History';
+                historyBtn.appendChild(historyLabel);
+                historyBtn.dataset.focusKey = `history-layer-${layer.id}`;
+                historyBtn.title = 'Open version history';
                 historyBtn.setAttribute('aria-label', `History for ${layer.name}`);
                 historyBtn.onclick = () => {
                     this.grid.modules.get('core.ui')?.api?.openLayerHistory?.(layer.id);
