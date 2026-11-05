@@ -8229,6 +8229,67 @@ const installedCoreFixture = () => ({
     ]
 });
 
+test('bulk core image deletion confirms exact targets and preserves protected and newly installed images', async (t) => {
+    const snapshot = installedCoreFixture();
+    const harness = await coreImagesPane(t, snapshot);
+    const button = harness.pane.querySelector('.cyb-core-images-delete-all');
+    button.click();
+    assert.deepEqual(harness.deleted, []);
+    assert.equal(button.disabled, true);
+    assert.match(harness.confirmation.message, /Image ID: old/);
+    assert.match(harness.confirmation.message, /Image ID: unreadable/);
+    assert.doesNotMatch(harness.confirmation.message, /Image ID: active/);
+    snapshot.installed.push({ imageId: 'new', deletionReason: null });
+    snapshot.installed.find((image) => image.imageId === 'old').deletionReason = 'Now pending';
+    harness.answer(true);
+    await harness.settle();
+    assert.deepEqual(harness.deleted, ['unreadable']);
+    assert.deepEqual(snapshot.installed.map((image) => image.imageId), ['active', 'old', 'new']);
+});
+
+test('bulk core image deletion handles cancellation, unload, and partial failures', async (t) => {
+    const harness = await coreImagesPane(t, installedCoreFixture());
+    const button = harness.pane.querySelector('.cyb-core-images-delete-all');
+    button.click();
+    harness.answer(false);
+    await harness.settle();
+    assert.deepEqual(harness.deleted, []);
+    const originalDelete = harness.module.manager.deleteCoreImage;
+    harness.module.manager.deleteCoreImage = async (id) => {
+        if (id === 'old') throw new Error('Now needed for rollback');
+        return originalDelete(id);
+    };
+    button.click();
+    harness.answer(true);
+    await harness.settle();
+    assert.deepEqual(harness.deleted, ['unreadable']);
+    assert.ok(harness.pane.querySelectorAll('.cyb-settings-description')
+        .some((element) => /Now needed for rollback/.test(element.textContent)));
+    button.click();
+    harness.dispose();
+    harness.answer(true);
+    await harness.settle();
+    assert.deepEqual(harness.deleted, ['unreadable']);
+});
+
+test('bulk core image deletion removes every unused image and disables when only protected images remain', async (t) => {
+    const harness = await coreImagesPane(t, installedCoreFixture());
+    const button = harness.pane.querySelector('.cyb-core-images-delete-all');
+    button.click();
+    harness.answer(true);
+    await harness.settle();
+    assert.deepEqual(harness.deleted, ['old', 'unreadable']);
+    assert.equal(button.disabled, true);
+    assert.equal(harness.pane.querySelectorAll('.cyb-core-image-row').length, 1);
+});
+
+test('bulk core image deletion is disabled when the host is too old', async (t) => {
+    const snapshot = installedCoreFixture();
+    snapshot.capabilities.deleteInstalledImage = false;
+    const harness = await coreImagesPane(t, snapshot);
+    assert.equal(harness.pane.querySelector('.cyb-core-images-delete-all').disabled, true);
+});
+
 test('Core runtime lists every image with its own delete control and protection reason', async (t) => {
     const { pane } = await coreImagesPane(t, installedCoreFixture());
     const rows = pane.querySelectorAll('.cyb-core-image-row');

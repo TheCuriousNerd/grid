@@ -364,6 +364,11 @@ export default {
         const installedHeading = document.createElement('div');
         installedHeading.className = 'cyb-system-card-heading';
         installedHeading.textContent = 'Installed images';
+        const deleteAllImagesButton = document.createElement('button');
+        deleteAllImagesButton.type = 'button';
+        deleteAllImagesButton.className = 'cyb-btn cyb-core-images-delete-all';
+        deleteAllImagesButton.textContent = 'Delete all unused images…';
+        deleteAllImagesButton.disabled = true;
         const imageList = document.createElement('div');
         imageList.className = 'cyb-core-image-list';
         imageList.setAttribute('aria-label', 'Installed core images');
@@ -407,6 +412,7 @@ export default {
             imageRow,
             coreControls,
             installedHeading,
+            deleteAllImagesButton,
             imageList,
             deleteHint,
             artifactControls,
@@ -479,6 +485,8 @@ export default {
         let imageListKey = null;
         const imageDeleteButtons = new Map();
         const updateImageControls = () => {
+            deleteAllImagesButton.disabled = deletingImage || !!deletionUnavailableReason ||
+                !installedImages.some((image) => !image.deletionReason);
             const selected = installedImages.find((image) => image.imageId === imageSelect.value);
             activateCoreButton.disabled = !selected || selected.invalid === true;
             for (const image of installedImages) {
@@ -489,6 +497,51 @@ export default {
             deleteHint.hidden = !deleteHint.textContent;
         };
         imageSelect.addEventListener('change', updateImageControls);
+        deleteAllImagesButton.addEventListener('click', async () => {
+            const targets = installedImages.filter((image) => !image.deletionReason);
+            if (disposed || deletingImage || deletionUnavailableReason || !targets.length) return;
+            deletionError = null;
+            deletingImage = true;
+            updateImageControls();
+            let deleted = 0;
+            let skipped = 0;
+            const failures = [];
+            try {
+                const approved = await confirm({
+                    title: 'Delete all unused core images?',
+                    message: `Delete ${targets.length} installed image(s) from this machine?\n\n` +
+                        targets.map((image) => `${imageName(image)}\nImage ID: ${image.imageId}`).join('\n\n') +
+                        '\n\nImages needed for running, next boot, or recovery are kept. You can reinstall deleted images from their original files or downloads.',
+                    confirmLabel: 'Delete unused images'
+                });
+                if (!approved || disposed || this.manager !== manager) return;
+                const snapshot = await manager.getCoreImageStatus();
+                if (disposed || this.manager !== manager) return;
+                const unavailable = manager.coreImageDeletionUnavailableReason(snapshot);
+                if (unavailable) throw new Error(unavailable);
+                for (const target of targets) {
+                    if (disposed || this.manager !== manager) return;
+                    const current = snapshot.installed?.find((image) => image.imageId === target.imageId);
+                    if (!current || current.deletionReason) { skipped++; continue; }
+                    try {
+                        // Each request also rechecks host-side running/recovery guards.
+                        await manager.deleteCoreImage(target.imageId);
+                        deleted++;
+                    } catch (error) {
+                        failures.push(`${target.imageId}: ${error?.message || error}`);
+                    }
+                }
+                if (disposed || this.manager !== manager) return;
+                notify(`${deleted} core image(s) deleted.${skipped ? ` ${skipped} image(s) kept because their status changed.` : ''}`);
+                if (failures.length) deletionError = `Could not delete ${failures.length} image(s): ${failures.join('; ')}`;
+                await refreshCore();
+            } catch (error) {
+                if (!disposed) deletionError = `Could not delete core images: ${error?.message || error}`;
+            } finally {
+                deletingImage = false;
+                if (!disposed) updateImageControls();
+            }
+        });
         const deleteImage = async (imageId) => {
             const selected = installedImages.find((image) => image.imageId === imageId);
             if (disposed || deletingImage || !selected || deletionUnavailableReason || selected.deletionReason) return;
