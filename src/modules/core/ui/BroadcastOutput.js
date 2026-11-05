@@ -115,7 +115,7 @@ export class BroadcastOutput {
             return;
         }
         // A scene dependency reload stops the old GL context. Rebind only to
-        // the current module, retaining the native window OBS is capturing.
+        // the current module, retaining the native window being captured.
         const state = sceneApi?.getBroadcastState?.();
         if (state && !state.running && !state.error && this.canvas) {
             try {

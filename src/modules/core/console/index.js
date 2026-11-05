@@ -22,6 +22,7 @@ export default {
         });
 
         // Bind API
+        this.api.listCommands = this.manager.listCommands.bind(this.manager);
         this.api.log = this.manager.log.bind(this.manager);
         this.api.registerCommand = this.manager.registerCommand.bind(this.manager);
         this.api.unregisterCommand = this.manager.unregisterCommand.bind(this.manager);
@@ -41,6 +42,10 @@ export default {
     },
 
     api: {
+        listCommands() {
+            return this.manager?.listCommands() || [];
+        },
+
         log(message, color, level) {
             this.manager.log(message, color, level);
         },

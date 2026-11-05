@@ -6,6 +6,8 @@
  * order, keywords, and related page ids for the manual index and search.
  */
 
+import { buildConsoleCommandsPage } from './ConsoleCommandsHelp.js';
+
 import { createGridIcon } from './icons/GridIcon.js';
 import {
     GRID_ICON_NAMES,
@@ -1468,6 +1470,56 @@ const BUILT_IN_HELP_PAGES = [
         `
     },
     {
+        id: 'broadcast',
+        icon: 'grid:camera',
+        title: 'Broadcast & Display Capture',
+        blurb: 'Saved cameras and a separate output window for recording, streaming, or screen sharing.',
+        keywords: ['broadcast', 'capture', 'record', 'stream', 'screen share', 'camera', 'alpha', 'transparent'],
+        html: `
+            <p>Broadcast renders your 3D scene into a separate <strong>Grid Zero Broadcast</strong>
+            window. Capture it in a recording, streaming, or meeting app while you keep navigating
+            and editing in Grid. Broadcast does not start a stream or recording itself.</p>
+            <h3>Set up a camera feed</h3>
+            <ol>
+                <li>Open <strong>Broadcast</strong> from the Cyberdeck launcher or type
+                    <code>broadcast</code> in the Console.</li>
+                <li>Frame a shot, name it, and choose <strong>Save camera from my current view</strong>.
+                    Select a saved camera for an independent shot, or follow the navigation camera.</li>
+                <li>Choose an output resolution and frame rate, then select
+                    <strong>Open broadcast output</strong>. Native output requires the desktop app.</li>
+                <li>In your capture app, choose window capture and select <strong>Grid Zero Broadcast</strong>.
+                    Use display capture if you want to include the surrounding desktop instead.</li>
+            </ol>
+            <p>Switching cameras keeps the same output window. Camera properties let you adjust a saved
+            shot. The camera picker's delete control supports confirmation and Undo. Deleting the
+            active camera blanks the output until you select another; it never exposes navigation automatically.</p>
+            <h3>Background and capture options</h3>
+            <p>For alpha output, close the output, enable <strong>Transparent background (alpha)</strong>,
+            and reopen it. This removes the sky/background, not visible scene objects. Alpha uses a
+            fixed-size borderless window. Transparency support depends on the capture app and mode;
+            whole-display capture includes whatever is visible behind the window.</p>
+            <p>Opaque output is resizable. Drag a borderless output window by its canvas; close it
+            from Broadcast controls. Closing the controls alone leaves the output running.</p>
+            <h3>In-space camera switches</h3>
+            <p>Select a saved camera and place a camera switch button. Enable <strong>Allow in-space
+            camera switches</strong> while the output is running to let those buttons change your shot.
+            Closing output turns this permission off.</p>
+            <h3>What's included</h3>
+            <p>Scene meshes, lights, and VRM avatars are included. Browser panels, editor UI,
+            Gaussian splats, and the main post-processing chain are excluded. Audio is configured
+            separately in your capture app. Output is unavailable during immersive XR.</p>
+        `
+    },
+    {
+        id: 'console-commands',
+        icon: 'grid:keyboard',
+        title: 'Console Command Reference',
+        blurb: 'Every registered command, with usage, aliases, examples, and a filter.',
+        keywords: ['console', 'commands', 'full list', 'reference', 'terminal', 'help', 'aliases', 'usage', 'examples'],
+        searchText: 'broadcast vmc goto where who entity space layer net mod update storage windows voice status perf doctor',
+        build: buildConsoleCommandsPage
+    },
+    {
         id: 'console',
         icon: 'grid:keyboard',
         title: 'Console',
@@ -1478,6 +1530,7 @@ const BUILT_IN_HELP_PAGES = [
             <p>Press <kbd>\`</kbd> (backquote, next to <kbd>1</kbd>) to open the developer console in a
             managed window. It shows system log output and accepts commands typed into the input line at
             the bottom.</p>
+            <p>Browse the <a href="#help/console-commands">Console Command Reference</a> for the full live list.</p>
             <p>Type <code>help</code> to browse commands, or <code>help &lt;command&gt;</code> for usage,
             aliases, and examples. Command names are case-insensitive, quoted names are supported, and
             <kbd>Tab</kbd> completes command names.</p>
@@ -1723,10 +1776,20 @@ const HELP_PAGE_METADATA = {
         section: 'Customize & Build', order: 310,
         related: ['controls', 'cyberdeck']
     },
+    broadcast: {
+        moduleIds: ['core.scene', 'core.ui'],
+        section: 'Create & Organize', order: 170,
+        related: ['windows', 'console-commands', 'components']
+    },
+    'console-commands': {
+        moduleIds: ['core.console'],
+        section: 'Customize & Build', order: 325,
+        related: ['console', 'broadcast', 'extensions']
+    },
     console: {
         moduleIds: ['core.console'],
         section: 'Customize & Build', order: 320,
-        related: ['extensions', 'network']
+        related: ['console-commands', 'extensions', 'network']
     },
     extensions: {
         section: 'Customize & Build', order: 330,
