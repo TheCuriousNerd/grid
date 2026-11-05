@@ -586,6 +586,18 @@ export class CameraDirector {
             .sort((a, b) => b.priority - a.priority || a.id.localeCompare(b.id));
     }
 
+    // Independent render consumers may inspect a registered camera without
+    // activating it, consenting to authored control, or suspending navigation.
+    getCamera(id) {
+        const descriptor = this.registrations.get(id)?.descriptor;
+        return !this.destroyed && descriptor?.enabled ? descriptor.camera : null;
+    }
+
+    getCameraDescriptor(id) {
+        const descriptor = this.registrations.get(id)?.descriptor;
+        return !this.destroyed && descriptor ? this._publicDescriptor(descriptor) : null;
+    }
+
     destroy() {
         if (this.destroyed) return false;
         this.destroyed = true;

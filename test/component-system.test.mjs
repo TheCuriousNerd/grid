@@ -1809,6 +1809,155 @@ test('an object activates components after its active-space membership is establ
     harness.runtime.destroy();
 });
 
+test('a deferred placeholder cannot start component records through direct reconciliation', async () => {
+    const registry = new ComponentRegistry();
+    let starts = 0;
+    registry.register({
+        type: 'deferred-probe',
+        version: 1,
+        displayName: 'Deferred Probe',
+        targets: ['object'],
+        defaultProperties: {},
+        propertySchema: {},
+        createRuntime() {
+            return { start() { starts++; } };
+        }
+    });
+    const activeIds = new Set(['deferred-object']);
+    const harness = createRuntimeHarness(registry, { activeIds });
+    const object = {
+        id: 'deferred-object',
+        _deferComponentRuntime: true,
+        data: {
+            components: [registry.create('deferred-probe', {}, {
+                id: 'deferred-1', targetKind: 'object'
+            })]
+        }
+    };
+    harness.entities.set(object.id, object);
+
+    assert.equal(harness.runtime.attachObject(object), null);
+    assert.equal(harness.runtime.reconcileObject(object), null);
+    await waitForAsyncWork();
+    assert.equal(starts, 0);
+
+    object._deferComponentRuntime = false;
+    harness.runtime.reconcileObject(object);
+    await waitForAsyncWork();
+    assert.equal(starts, 1);
+    harness.runtime.destroy();
+});
+
+test('dependency refresh keeps lighting owned by the active layer through later reconciliation', async () => {
+    const registry = new ComponentRegistry();
+    registry.register(createSpaceLightingComponentDefinition());
+    const components = new Map([1, 2].map((layer) => [layer, [registry.create(
+        'space-lighting', { exposure: layer }, { id: `lighting-${layer}`, targetKind: 'space' }
+    )]]));
+    let owner = null;
+    let exposure = null;
+    const applications = [];
+    const scene = { api: {
+        applyLighting(nextOwner, lighting) {
+            owner = nextOwner;
+            exposure = lighting.exposure;
+            applications.push(exposure);
+            return true;
+        },
+        resetLighting(previousOwner) {
+            if (owner !== previousOwner) return false;
+            owner = null;
+            exposure = null;
+            return true;
+        }
+    } };
+    const grid = { modules: {
+        get(id) {
+            if (id === 'core.scene') return scene;
+            if (id === 'core.spaces') return { api: {
+                getActiveLayer: () => 1,
+                getLoadedLayerIds: () => [1, 2],
+                getSpaceComponents: (layer) => components.get(Number(layer))
+            } };
+            return null;
+        },
+        emit() {}
+    } };
+    const runtime = new ComponentRuntimeManager(grid, registry, { get: () => null }, { api: {} });
+    try {
+        runtime.syncLoadedSpaces();
+        await waitForAsyncWork();
+        for (let reload = 0; reload < 2; reload++) {
+            runtime.suspendTypes(['space-lighting']);
+            runtime.refreshTypes(['space-lighting']);
+            await waitForAsyncWork();
+            assert.equal(exposure, 1, 'dependency reload must not apply lighting from a retained layer');
+            assert.equal(runtime.getRecord('lighting-2').runtime, null);
+            assert.equal(runtime.getRecord('lighting-2').status.state, 'paused');
+            const restoredOwner = owner;
+            // UI queries drain pending target reconciliation, including when a
+            // context menu opens. This must not reset restored lighting.
+            runtime.syncActiveSpace();
+            await waitForAsyncWork();
+            assert.equal(owner, restoredOwner);
+            assert.equal(exposure, 1);
+        }
+        assert.deepEqual(applications, [1, 1, 1]);
+    } finally {
+        runtime.destroy();
+    }
+});
+
+for (const refresh of ['types', 'assets', 'behaviors']) {
+    for (const scope of ['active', 'visible', 'background']) {
+        test(`${refresh} refresh respects ${scope} scope in active, overlaid and hidden layers`, async () => {
+            const registry = new ComponentRegistry();
+            const starts = [];
+            const type = refresh === 'behaviors' ? 'behavior' : 'refresh-probe';
+            registry.register({
+                type, version: 1, displayName: 'Refresh probe', targets: ['space'],
+                runtimeScope: scope,
+                defaultProperties: { asset: null, behaviorType: 'refresh-probe' },
+                propertySchema: { asset: { type: 'asset' }, behaviorType: { type: 'string' } },
+                createRuntime(context) {
+                    return { start() { starts.push(Number(context.target.id)); } };
+                }
+            });
+            const components = new Map([1, 2, 3].map((layer) => [layer, [registry.create(type, {
+                asset: { hash: 'a'.repeat(64), name: 'sky.png' }
+            }, { id: `probe-${layer}`, targetKind: 'space' })]]));
+            const grid = { modules: {
+                get: (id) => id === 'core.spaces' ? { api: {
+                    getActiveLayer: () => 1,
+                    getVisibleLayerIds: () => [1, 2],
+                    getLoadedLayerIds: () => [1, 2, 3],
+                    getSpaceComponents: (layer) => components.get(Number(layer))
+                } } : null,
+                emit() {}
+            } };
+            const runtime = new ComponentRuntimeManager(grid, registry, { get: () => null }, { api: {} });
+            try {
+                runtime.syncLoadedSpaces();
+                await waitForAsyncWork();
+                starts.length = 0;
+                if (refresh === 'types') runtime.refreshTypes([type]);
+                if (refresh === 'assets') runtime.refreshAssets('a'.repeat(64));
+                if (refresh === 'behaviors') runtime.refreshBehaviorTypes(['refresh-probe']);
+                await waitForAsyncWork();
+                const expected = scope === 'active' ? [1] : scope === 'visible' ? [1, 2] : [1, 2, 3];
+                assert.deepEqual(starts, expected);
+                for (const layer of [1, 2, 3]) {
+                    const record = runtime.getRecord(`probe-${layer}`);
+                    assert.equal(Boolean(record.runtime), expected.includes(layer));
+                    assert.equal(record.status.state, expected.includes(layer) ? 'ready' : 'paused');
+                }
+            } finally {
+                runtime.destroy();
+            }
+        });
+    }
+}
+
 test('background-scoped runtimes continue in a loaded inactive layer and stop on release', async () => {
     const registry = new ComponentRegistry();
     const entities = new Map();
@@ -2461,6 +2610,7 @@ test('interact triggers target stable audio IDs in authored order and emit messa
 
     assert.deepEqual(resolveObjectInteraction(object.data.components, registry), {
         componentId: 'trigger-1',
+        activation: 'double-click',
         label: 'Turn radio on/off',
         prompt: 'Turn radio on/off'
     });
@@ -2564,6 +2714,23 @@ test('interaction eligibility ignores disabled, invalid, and non-interact trigge
     });
     assert.equal(Object.prototype.hasOwnProperty.call(defaultTrigger.properties, 'prompt'), false,
         'legacy-compatible Trigger v1 does not serialize a label until one is authored');
+});
+
+test('interaction activation defaults to double-click and Interaction Settings overrides the Trigger gesture', () => {
+    const registry = new ComponentRegistry();
+    registry.register(createInteractionComponentDefinition()); registry.register(createTriggerComponentDefinition());
+    const trigger = registry.create('trigger', { activation: 'single-click', prompt: 'Press', actions: [] },
+        { id: 'click-trigger', targetKind: 'object' });
+    assert.equal(resolveObjectInteraction([trigger], registry).activation, 'single-click');
+    const settings = registry.create('interaction', {}, { id: 'settings', targetKind: 'object' });
+    assert.equal(resolveObjectInteraction([trigger, settings], registry).activation, 'double-click');
+    settings.properties.activation = 'single-click';
+    trigger.properties.activation = 'double-click';
+    assert.equal(resolveObjectInteraction([trigger, settings], registry).activation, 'single-click');
+    settings.enabled = false;
+    assert.equal(resolveObjectInteraction([trigger, settings], registry).activation, 'double-click');
+    assert.equal(createTriggerComponentDefinition().version, 1);
+    assert.equal(createInteractionComponentDefinition().version, 1);
 });
 
 test('owner-audience triggers resolve only for the object owner', () => {
@@ -4429,6 +4596,8 @@ test('Space Skybox rejects stale async texture loads and preserves the newest ge
 test('Space Grid preserves legacy defaults, owns its floor texture, and updates presentation in place', async () => {
     const definition = createSpaceGridComponentDefinition();
     assert.equal(definition.type, 'space-grid');
+    assert.equal(definition.defaultProperties.floorEnabled, true);
+    assert.equal(definition.propertySchema.floorEnabled.type, 'boolean');
     assert.deepEqual(definition.targets, ['space']);
     assert.equal(definition.allowMultiple, false);
     assert.deepEqual(definition.defaultProperties, {
@@ -5998,3 +6167,91 @@ test('model asset leases isolate materials and retain shared geometry until fina
     second.release();
     assert.equal(sharedDisposals, 1);
 });
+
+test('awaited component dispatch waits for all handlers including failure cleanup', async () => {
+    const registry = new ComponentRegistry();
+    registry.register(createInteractionComponentDefinition());
+    const finishes = [];
+    registry.register({ type: 'async-interaction-probe', version: 1, displayName: 'Probe', targets: ['object'],
+        allowMultiple: true, defaultProperties: {}, propertySchema: {},
+        createRuntime() { return { handleEvent() { return new Promise((resolve, reject) => finishes.push({ resolve, reject })); } }; } });
+    const h = createRuntimeHarness(registry);
+    const object = { id: 'awaited', data: { components: [
+        registry.create('interaction', {}, { id: 'interaction', targetKind: 'object' }),
+        ...['one', 'two'].map(id => registry.create('async-interaction-probe', {}, { id, targetKind: 'object' }))
+    ] } };
+    h.entities.set(object.id, object); h.runtime.attachObject(object); await waitForAsyncWork();
+    let settled = false;
+    const result = Promise.resolve(h.runtime.dispatchObjectEvent(object.id, 'interact', {}, { waitForCompletion: true }));
+    const outcome = result.then(() => { settled = true; return 'ok'; }, () => { settled = true; return 'failed'; });
+    try {
+        await Promise.resolve(); assert.equal(settled, false);
+        finishes[0].reject(Error('first failed'));
+        await waitForAsyncWork(); assert.equal(settled, false, 'another handler is still completing');
+    } finally { finishes.forEach(entry => entry.resolve()); await outcome; h.runtime.destroy(); }
+    assert.equal(await outcome, 'failed');
+});
+
+test('awaited interaction includes nested trigger messages and refuses unacknowledged scheduled events before mutation', async () => {
+    const registry = new ComponentRegistry();
+    registry.register(createTriggerComponentDefinition());
+    let finish, calls = 0;
+    registry.register({ type: 'message-completion-probe', version: 1, displayName: 'Probe', targets: ['object'],
+        defaultProperties: {}, propertySchema: {}, createRuntime() { return { handleEvent(name) {
+            calls++;
+            if (name === 'message') return new Promise(resolve => { finish = resolve; });
+        } }; } });
+    const h = createRuntimeHarness(registry);
+    const object = { id: 'nested-await', data: { components: [
+        registry.create('trigger', { event: 'interact', actions: [{ type: 'emit-message',
+            target: { kind: 'object', objectId: 'self' }, message: 'nested' }] }, { id: 'trigger', targetKind: 'object' }),
+        registry.create('message-completion-probe', {}, { id: 'probe', targetKind: 'object' })
+    ] } };
+    h.entities.set(object.id, object); h.runtime.attachObject(object); await waitForAsyncWork();
+    let settled = false;
+    const pending = h.runtime.dispatchObjectEvent(object.id, 'interact', {}, { waitForCompletion: true });
+    pending.then(() => { settled = true; });
+    await waitForAsyncWork();
+    assert.equal(settled, false); assert.equal(typeof finish, 'function');
+    finish(); assert.equal(await pending, true);
+    assert.equal(h.runtime.activeMessages.size, 0);
+    const record = h.runtime.componentIndex.get('probe');
+    record.scheduledEvents = true;
+    record.scheduleHandle = { queueEvent() { throw Error('must not enqueue'); }, dispose() {} };
+    const before = calls;
+    assert.throws(() => h.runtime.dispatchObjectEvent(object.id, 'interact', {}, { waitForCompletion: true }), /without completion tracking/);
+    assert.equal(calls, before);
+    assert.equal(h.runtime.activeMessages.size, 0);
+    h.runtime.destroy();
+});
+
+for (const currentUserId of ['peer-key', 'owner-key']) {
+    test(`awaited interaction preflight respects scheduled trigger audience for ${currentUserId}`, async t => {
+        const registry = new ComponentRegistry();
+        registry.register(createTriggerComponentDefinition());
+        const h = createRuntimeHarness(registry, { currentUserId });
+        t.after(() => h.runtime.destroy());
+        const object = { id: 'scheduled-audience', data: { owner: 'owner-key', components: [
+            registry.create('trigger', { event: 'interact', audience: 'everyone', actions: [] },
+                { id: 'public', targetKind: 'object' }),
+            registry.create('trigger', { event: 'interact', audience: 'owner', actions: [] },
+                { id: 'private', targetKind: 'object' })
+        ] } };
+        h.entities.set(object.id, object);
+        h.runtime.attachObject(object);
+        await waitForAsyncWork();
+        let publicCalls = 0, queued = 0;
+        h.runtime.componentIndex.get('public').runtime.handleEvent = () => { publicCalls++; };
+        const privateRecord = h.runtime.componentIndex.get('private');
+        privateRecord.scheduledEvents = true;
+        privateRecord.scheduleHandle = { queueEvent() { queued++; }, dispose() {} };
+        if (currentUserId === 'peer-key') {
+            assert.equal(await h.runtime.dispatchObjectEvent(object.id, 'interact', {}, { waitForCompletion: true }), true);
+            assert.equal(publicCalls, 1);
+        } else {
+            assert.throws(() => h.runtime.dispatchObjectEvent(object.id, 'interact', {}, { waitForCompletion: true }), /without completion tracking/);
+            assert.equal(publicCalls, 0, 'eligible scheduled handlers must refuse before any mutation');
+        }
+        assert.equal(queued, 0);
+    });
+}

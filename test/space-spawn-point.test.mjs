@@ -217,3 +217,33 @@ test('space runtime dispatch applies the active space spawn component', async ()
     assert.deepEqual(camera.position.toArray(), [9, 4, 2]);
     manager.destroy();
 });
+
+test('spawn restrictions block manual component actions while preserving entry placement', () => {
+    const camera = new THREE.PerspectiveCamera();
+    camera.position.set(10, 20, 30);
+    const users = { type: 'space-users', properties: { disableTeleportToSpawn: true } };
+    let level = 1;
+    const modules = new Map([
+        ['core.scene', { camera }],
+        ['core.spaces', { api: {
+            getActiveLayer: () => 2,
+            getContext: () => ({ type: 'personal', owner: 'owner' }),
+            getSpaceComponents: () => [users]
+        } }],
+        ['core.users', { api: { getCurrentUser: () => ({ publicKey: 'viewer' }) } }],
+        ['core.permissions', { api: { getLevel: () => level } }]
+    ]);
+    const runtime = new SpaceSpawnPointComponentRuntime({
+        target: { kind: 'space', id: '2' },
+        getComponent: () => ({ properties: { x: 4, y: 5, z: 6 } }),
+        grid: { modules: { get: (id) => modules.get(id) } }
+    });
+    assert.equal(runtime.goToSpawn(), false);
+    assert.deepEqual(camera.position.toArray(), [10, 20, 30]);
+    assert.equal(runtime.handleEvent('space-enter'), true);
+    assert.deepEqual(camera.position.toArray(), [4, 5, 6]);
+    users.properties = { disableTeleportation: true };
+    assert.equal(runtime.goToSpawn(), false);
+    level = 3;
+    assert.equal(runtime.goToSpawn(), true);
+});

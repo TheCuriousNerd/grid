@@ -6,6 +6,8 @@
  * order, keywords, and related page ids for the manual index and search.
  */
 
+import { buildConsoleCommandsPage } from './ConsoleCommandsHelp.js';
+
 import { createGridIcon } from './icons/GridIcon.js';
 import {
     GRID_ICON_NAMES,
@@ -51,7 +53,7 @@ function buildControlsPage(grid) {
         left: 'Strafe left',
         right: 'Strafe right',
         up: 'Fly up / jump in Walk Mode',
-        down: 'Fly down (Fly Mode)',
+        down: 'Crouch on ground / fly down',
         sprint: 'Sprint (hold)',
         rotateLeft: 'Rotate camera left',
         rotateRight: 'Rotate camera right',
@@ -491,7 +493,7 @@ const BUILT_IN_HELP_PAGES = [
             <p><strong>Fly Mode</strong> lets you move freely in every direction. Double-tap your
             Jump/Fly Up key (<kbd>SPACE</kbd> by default) to switch to <strong>Walk Mode</strong>,
             which keeps you on the floor, adds gravity, and lets you jump. You can also switch modes
-            from the Camera &amp; movement controls in the Cyberdeck's Avatar tab.</p>
+            from the <a href="#help/avatars">camera and movement controls</a> in the Cyberdeck's Avatar tab.</p>
             <ul>
                 <li><kbd>W</kbd> / <kbd>S</kbd> — forward / backward</li>
                 <li><kbd>A</kbd> / <kbd>D</kbd> — strafe left / right</li>
@@ -551,7 +553,7 @@ const BUILT_IN_HELP_PAGES = [
             <p>While touch controls are active, the round <strong>keyboard button</strong> opens the
                 phone or tablet's software keyboard for normal Grid shortcuts. Tap anywhere else on
                 the page to dismiss the keyboard and restore the button. Hide, show, or reposition it
-                under <strong>Cyberdeck → Settings → Widgets</strong>.</p>
+                under <strong>Cyberdeck → Settings → UI</strong>.</p>
             <h3>Camera view</h3>
             <p>Press <kbd>C</kbd> and open <strong>Avatar</strong> to switch between first- and third-person
             view, edit the third-person camera's XYZ position and rotation offsets, adjust the camera's
@@ -630,7 +632,7 @@ const BUILT_IN_HELP_PAGES = [
             <ul>
                 <li><strong>Drag the header</strong> to undock a widget and place it freely on screen.</li>
                 <li><strong>Right-click</strong> a draggable widget to lock or unlock its movement.</li>
-                <li>Open <strong><kbd>C</kbd> → Settings → Widgets</strong> to show or hide configurable
+                <li>Open <strong><kbd>C</kbd> → Settings → UI</strong> to show or hide configurable
                     widgets and dock them at the top or bottom, aligned left, center, or right.</li>
                 <li>The <strong>Performance</strong> monitor reports FPS, frame time, draw calls, triangles,
                     renderer assets, resolution scale, and the effective local shadow mode. Enable it while
@@ -657,8 +659,7 @@ const BUILT_IN_HELP_PAGES = [
         icon: 'grid:desktop',
         title: 'Cyberdeck',
         blurb: 'Your profile, avatar, camera, settings, keybinds, live modules, and local data.',
-        keywords: ['cyberdeck', 'profile', 'avatar', 'disc', 'pattern', 'signature', 'effect', 'glow',
-            'bloom', 'camera', 'fov', 'field of view', 'first person',
+        keywords: ['cyberdeck', 'profile', 'avatar', 'camera', 'fov', 'field of view', 'first person',
             'third person', 'walk mode', 'fly mode', 'module manager', 'install', 'reload',
             'module actions', 'launch', 'data',
             'storage', 'transfer', 'settings', 'preferences', 'keybinds', 'rebind', 'widgets',
@@ -669,48 +670,24 @@ const BUILT_IN_HELP_PAGES = [
             <p>Press <kbd>C</kbd> to open your <strong>Cyberdeck</strong>. It collects the controls and
             information tied to your identity and this device.</p>
             <ul>
-                <li><strong>Profile</strong> — edit your display name and bio, inspect your public identity,
+                <li><a href="#help/profiles-security"><strong>Profile</strong></a> — edit your display name and bio, inspect your public identity,
                     upgrade a passwordless guest, change your password, or export an encrypted profile backup.</li>
-                <li><strong>Avatar</strong> — shape your identity disc from a gallery of patterns, each
-                    previewed in your own colors. <strong>Signature</strong> is generated from your public
-                    key, so no other identity can produce it. Your key first picks a structure — Telemetry,
-                    Bold, Weave, Strata, Burst, Constellation, Orbital, Sector, Nested, or Split — and then
-                    fills in its details, so two people usually differ in kind rather than only in degree.
-                    The variant readout names the structure you landed on; rerolling walks to a different
-                    arrangement of the same key, and peers rebuild it locally rather than receiving the
-                    layout. Layer an
-                    <strong>ambient effect</strong> over any pattern — Bloom, Pulse, Scan, Echo, Flicker,
-                    Column, or Satellites — and scale them all with Intensity. Effects run on their own
-                    clock, so a frozen pattern with a live effect is a valid combination.
-                    <strong>Animation</strong> sets how the tracks move: Motion is the speed, and Steady,
-                    Sway, Tick, Drift, or Surge is the manner. Direction flips every track at once, and
-                    Hover is how far the disc breathes up and down — take it to zero to sit perfectly
-                    still. Then tune shell, secondary glow, forward marker and its opacity, detail,
-                    and Identity glow. <strong>Saved discs</strong> keeps a configuration you like on
-                    this device — a saved Signature keeps its variant, so it rebuilds exactly, and
-                    nothing is published until you apply one.
-                    Identity glow colors the primary tracks and public profile color; Shell colors the physical
-                    rim; Secondary glow colors supporting data tracks; Forward marker colors the facing dot.
-                    Reset disc signature restores Relay with a graphite shell, an Identity-glow-derived secondary
-                    and forward marker, 76% detail, and 34% motion. Switch first-
-                    or third-person camera;
-                    tune third-person position/rotation offsets; toggle Walk/Fly Mode; and adjust the camera
-                    field of view. Third-person X/Y position offsets are measured from the avatar disc center
-                    in both Fly and Walk Mode and reset to 0. Disc changes are
-                    part of your public presence, so other people in the space
-                    see the same design.</li>
+                <li><a href="#help/avatars"><strong>Avatar</strong></a> — choose an identity disc or VRM,
+                    open the Identity Disk Builder, and adjust camera and movement controls.
+                    See <a href="#help/avatars">Avatars &amp; Identity Discs</a> for design and sharing details.</li>
                 <li><strong>Settings</strong> — everything the <kbd>ESC</kbd> menu used to hold, in five
                     sub-tabs. <strong>General</strong> covers mouse and touch controls, rendering and shadow quality,
                     visual effects, selection colors, placement, inventory, object deletion, and which space Grid starts in.
-                    <strong>Keybinds</strong> is the keyboard layout. <strong>Hardware</strong> maps
+                    <a href="#help/keybindings"><strong>Keybinds</strong></a> is the keyboard layout. <strong>Hardware</strong> maps
                     every connected controller or adapter-backed peripheral, has a Sound section for
                     output levels, microphone, speakers, voice activation and push to talk, and has a
                     Camera section for choosing and locally testing a camera.
                     The round microphone button above the chat bubble does the same voice job on
                     screen, and right-clicking it switches modes or hides it.
-                    <strong>Widgets</strong> shows, hides, and docks managed screen widgets.
+                    <strong>UI</strong> groups General, Buttons, and Panels. General’s Reset All restores UI preferences and widget placement, grouping, and visibility to defaults.
+                    <strong>Graphics</strong> holds rendering and shadow quality, avatar Low/Medium/High presets, and model/image preview budgets.
                     <strong>Module Settings</strong> collects the settings installed modules contribute.</li>
-                <li><strong>Modules</strong> — inspect live module state; enable, disable, reload, install, or
+                <li><a href="#help/extensions"><strong>Modules</strong></a> — inspect live module state; enable, disable, reload, install, or
                     uninstall external modules. A module can hook its own entry points onto its row: the
                     leading row button opens its main surface (the IDE window, for example) and
                     right-clicking the row lists every command it registered, alongside its manual pages
@@ -718,7 +695,7 @@ const BUILT_IN_HELP_PAGES = [
                     before install, and export portable source from external-module rows. Drag a module row into
                     the world to make a module chip; double-click the chip to read its generated documentation
                     and exact source artifact when available, or drag the chip back onto this tab to reclaim it.</li>
-                <li><strong>Data</strong> — review transfer/storage usage, inspect previews, set automatic
+                <li><strong>Data</strong> — review transfer/storage usage, set automatic
                     download/cache rules, and configure large-file storage.</li>
                 <li><strong>System</strong> — keep this install healthy: check for and apply Grid
                     updates (git commits or GitHub releases, including the stored read-only GitHub
@@ -727,6 +704,80 @@ const BUILT_IN_HELP_PAGES = [
             <p class="help-note">Import backups from the profile picker. Profile switching, locking, and
             creating another profile live in the <kbd>ESC</kbd> menu. Your private Cyberdeck tabs are local-only;
             other people can see only your read-only public profile.</p>
+        `
+    },
+    {
+        id: 'avatars',
+        icon: 'grid:desktop',
+        title: 'Avatars & Identity Discs',
+        blurb: 'Build a custom identity disc, use a VRM avatar, and tune your camera.',
+        keywords: ['avatar', 'vrm', 'disc', 'disk', 'identity disk', 'builder', 'layers', 'colors',
+            'motion', 'legacy', 'classic', 'signature', 'glow', 'palette', 'camera', 'resource limits',
+            'avatar limits', 'pattern', 'effect', 'bloom', 'custom design', 'disc builder', 'disk builder'],
+        html: `
+            <p>Open <a href="#help/cyberdeck">Cyberdeck</a> (<kbd>C</kbd>) → Avatar to choose
+            an identity disc or a self-contained VRM 0.x / 1.0 avatar. Your avatar is part of your
+            public presence: other people in the space see the design you apply.</p>
+            <h3>Compose an identity disc</h3>
+            <p>Compose your own disc with layers, colors, and motion. Under Identity Disk, choose
+            <strong>Open Identity Disk Builder</strong>. New profiles start with a composed disc generated
+            from their public key; existing profiles keep their disc.</p>
+            <p>Start from a design generated from your key, an authored template, or a blank disc.
+            Add rings, segments, spokes, stars, waves, spirals, lattices, and text around the rim.
+            Each layer has its own color, motion, and position: float it above the face, tilt it,
+            or swing it around the disc like a gyroscope ring. Shape the shell and facing marker,
+            choose a six-color palette, and stack up to three ambient effects.</p>
+            <p>The builder works on a draft with a live 3D preview and its own undo. Choose
+            <strong>Apply to my avatar</strong> to publish your changes. Save designs you like and
+            share them as disc codes. Older Grid versions show a classic fallback for a custom design.</p>
+            <h3>Legacy disc settings</h3>
+            <p>Expand <strong>Legacy disc settings</strong> beneath the preview to use the original
+            classic patterns, materials, effects, and animation controls. In the builder,
+            <strong>Open as layers</strong> converts a classic disc into an editable composition.</p>
+            <p><strong>Signature</strong> is generated from your public key. It picks a structure —
+            Telemetry, Bold, Weave, Strata, Burst, Constellation, Orbital, Sector, Nested, or Split —
+            then fills in the details. The variant readout names the structure; rerolling chooses
+            another arrangement of the same key. Peers rebuild the layout locally.</p>
+            <p><strong>Ambient effects</strong> include Bloom, Pulse, Scan, Echo, Flicker, Column,
+            and Satellites. Intensity scales them together. Effects have their own clock, so a
+            frozen pattern can still have a moving effect.</p>
+            <p><strong>Animation</strong> controls track speed with Motion and its manner with Steady,
+            Sway, Tick, Drift, or Surge. Direction flips all tracks. Hover controls vertical movement;
+            set it to zero to keep the disc still.</p>
+            <p><strong>Identity glow</strong> colors the primary tracks and public profile color.
+            Shell colors the physical rim; Secondary glow colors supporting tracks; Forward marker
+            colors the facing dot. You can also tune marker opacity and detail. Saved discs retain
+            their configuration on this device, including a Signature variant, until you apply one.</p>
+            <p>Reset disc signature restores Relay with a graphite shell, secondary glow and forward
+            marker derived from Identity glow, 76% detail, and 34% motion.</p>
+            <h3>VRM files and resource limits</h3>
+            <p>Drag a VRM file from the space into <strong>Drop a VRM here</strong>, beside
+            Import VRM avatar. Grid validates and copies it into your inventory; the world file stays
+            in place. You can also drop a local file or import a self-contained VRM from your
+            <a href="#help/inventory">inventory</a>. Your selected avatar and fallback are automatically
+            shared with peers in the same space. Missing or unsupported files use the identity disc.</p>
+            <p>Right-click a VRM in Inventory, Local Files, or the space and choose
+            <strong>Import VRM avatar</strong> to validate it and add it to your Cyberdeck avatar list.
+            Existing inventory entries are reused. This opens Avatar settings; select the avatar
+            when you want to switch.</p>
+            <p><strong>Remove from Cyberdeck</strong> removes the avatar from your saved picker list.
+            Inventory files and files placed in worlds are kept. Removing the equipped VRM switches
+            to your Identity Disk; removing the fallback clears that alternate. Use
+            <strong>Import VRM avatar</strong> on the file to add it back.</p>
+            <p>Under Avatar → VRM, choose a <strong>Fallback VRM avatar</strong> from your inventory.
+            Pick a model with fewer polygons and smaller textures for viewers with lower resource limits.
+            Grid tries it when the primary VRM exceeds a viewer's limits or fails to load, then uses
+            the identity disc if neither model loads. Both VRMs obey that viewer's limits.
+            Choose Identity disc in the fallback picker to clear the alternate.</p>
+            <p>Set your own avatar and peer resource limits separately in
+            <a href="#help/cyberdeck">Cyberdeck → Settings → Graphics</a>. These local limits control
+            which avatars your device loads; they do not change another person's chosen avatar.</p>
+            <h3>Camera and movement</h3>
+            <p>In Avatar → General, switch first- or third-person camera, tune third-person position
+            and rotation offsets, adjust field of view, and toggle Walk/Fly Mode. Third-person X/Y
+            offsets are measured from the avatar disc center in both modes and reset to 0.</p>
+            <p>See <a href="#help/movement">Movement &amp; Camera</a> for navigation controls and
+            <a href="#help/keybindings">Keybindings</a> to change their keys.</p>
         `
     },
     {
@@ -775,7 +826,7 @@ const BUILT_IN_HELP_PAGES = [
             to <em>Owner</em>. Locked layers need the owner to grant you access.</p>
             <p class="help-note">You can choose whether Grid starts in the Plaza or in your home layer under
             <strong><kbd>C</kbd> → Settings → General → Startup Space</strong>. Under
-            <strong><kbd>C</kbd> → Settings → Widgets</strong>, you can also show, hide, or reposition managed
+            <strong><kbd>C</kbd> → Settings → UI</strong>, you can also show, hide, or reposition managed
             widgets such as the minimap and FPS counter.</p>
         `
     },
@@ -814,7 +865,8 @@ const BUILT_IN_HELP_PAGES = [
             type icon, so you can find whatever is making noise without walking the space. Turn the meters off
             under <strong>View → Show media playback</strong>.</p>
             <p>Click a row to select it, use <kbd>Cmd</kbd>/<kbd>Ctrl</kbd>-click to toggle rows, use
-            <kbd>Shift</kbd>-click for a range, or drag over rows to marquee-select.
+            <kbd>Shift</kbd>-click for a range, or drag from an unselected row or empty list space to box-select.
+            Hold <kbd>Shift</kbd>, <kbd>Ctrl</kbd>, or <kbd>Cmd</kbd> while box-selecting to add to the selection.
             <kbd>Ctrl</kbd>/<kbd>Cmd</kbd>+<kbd>A</kbd> selects everything the current filter lists and
             <kbd>Ctrl</kbd>/<kbd>Cmd</kbd>+<kbd>Shift</kbd>+<kbd>A</kbd> deselects; both are also in the
             right-click menu on empty list space. Objects you may not modify stay out of a range or a
@@ -994,7 +1046,7 @@ const BUILT_IN_HELP_PAGES = [
             <p>Your Cyberdeck has a private <strong>Data</strong> tab for upload/download usage, automatic
             download rules, the remote-cache cap, and clearing old remote data. Other users viewing your
             Cyberdeck never see these local metrics or settings.</p>
-            <p><strong>Data → Previews</strong> controls what Grid renders automatically: the largest 3D asset
+            <p><strong>Settings → Graphics</strong> controls what Grid renders automatically: the largest 3D asset
             file it will parse in-world (up to 5 GiB) and the vertex or splat budget that asset may use, plus the largest
             image file it will decode and the texture resolution still and animated pictures are resampled to.
             Higher limits can use several times more renderer and GPU memory.</p>
@@ -1164,7 +1216,8 @@ const BUILT_IN_HELP_PAGES = [
         blurb: 'Understand local identities, password scope, locking, and encrypted backups.',
         keywords: ['profile', 'identity', 'password', 'guest', 'full profile', 'security', 'vault',
             'backup', 'import', 'recovery', 'lock', 'switch', 'argon2', 'encryption', 'discoverable',
-            'launch', 'command line', 'flag', 'kiosk'],
+            'launch', 'command line', 'flag', 'kiosk', 'timed unlock', 'reopen window',
+            'keychain', 'dpapi'],
         html: `
             <p>Grid profiles are identities stored on this machine, not hosted accounts. A
             <strong>full profile</strong> must be unlocked before Grid starts its world and network. A
@@ -1175,7 +1228,8 @@ const BUILT_IN_HELP_PAGES = [
                 <li>Use the <kbd>ESC</kbd> menu to <strong>create</strong>, <strong>switch</strong>, or
                     <strong>lock</strong> profiles.</li>
                 <li>Use <strong>Cyberdeck → Profile → Security &amp; recovery</strong> to upgrade a guest,
-                    change a password, or export an encrypted identity backup.</li>
+                    change a password, configure a password-free reopen window, or export an encrypted
+                    identity backup.</li>
                 <li>Import a backup from the profile picker before Grid starts.</li>
             </ul>
             <h3>Discoverability starts at the picker</h3>
@@ -1193,6 +1247,15 @@ const BUILT_IN_HELP_PAGES = [
             It does <strong>not</strong> encrypt worlds, messages, inventory records, preferences, cached
             metadata, or stored file bytes. Use operating-system disk encryption when the whole data directory
             needs protection.</p>
+            <h3>Password-free reopen window</h3>
+            <p>The desktop app can use operating-system secure storage to remember the derived vault key for
+            five minutes through a maximum of 24 hours after Grid fully quits. The timer starts at a clean quit;
+            an expired window, crash, or backwards clock change requires the password. <strong>Lock
+            Profile</strong> and deletion revoke it immediately. Switching profiles keeps the current desktop
+            session eligible, so you can switch back without another password unless you explicitly lock it.
+            During the window, anyone who can
+            use your signed-in computer account can reopen the profile. Browser and standalone launches do not
+            offer this option.</p>
             <h3>Backups and recovery</h3>
             <p>An encrypted backup restores the identity and public profile only; it does not contain worlds,
             messages, inventory, or file bytes. Grid cannot reset a forgotten local password, so keep the backup
@@ -1301,6 +1364,17 @@ const BUILT_IN_HELP_PAGES = [
             someone new at a name you trusted.</p>
             <p>Reaching a verified server does not give it or its owner access to your private layers, files,
             or inventory. Layer permissions and file sharing still decide those exactly as they did before.</p>
+            <h3>Local server administration</h3>
+            <p>Open Cyberdeck → System → <strong>This Grid server</strong> for Mobile access
+            and local profiles. Claim an unowned server with a full profile first. The owner can
+            appoint administrators; admins can change Mobile access and enable, disable, or delete
+            regular local profiles. Only the owner can change admin roles or manage other admins.
+            The owner and your active administrator profile are protected from disable/delete actions.</p>
+            <p>Mobile access applies to every profile and can only be changed from this machine with
+            a signed administrator request. Disabling a profile ends its sessions until re-enabled.
+            Deleting it requires its exact name and removes its vault and scoped documents; shared
+            blobs, shared legacy data, and other devices' downloaded copies remain. See
+            <a href="#help/profiles-security">Profiles, Passwords &amp; Recovery</a> for identity backups.</p>
             <p>To let others reach <em>your</em> Grid, open Cyberdeck → System → <strong>This Grid server</strong>,
             claim it with your profile, and turn on <strong>Accept public Grid connections</strong>. You also
             need the port reachable from outside — global IPv6, a forwarded router port, or a proxy that
@@ -1396,6 +1470,56 @@ const BUILT_IN_HELP_PAGES = [
         `
     },
     {
+        id: 'broadcast',
+        icon: 'grid:camera',
+        title: 'Broadcast & Display Capture',
+        blurb: 'Saved cameras and a separate output window for recording, streaming, or screen sharing.',
+        keywords: ['broadcast', 'capture', 'record', 'stream', 'screen share', 'camera', 'alpha', 'transparent'],
+        html: `
+            <p>Broadcast renders your 3D scene into a separate <strong>Grid Zero Broadcast</strong>
+            window. Capture it in a recording, streaming, or meeting app while you keep navigating
+            and editing in Grid. Broadcast does not start a stream or recording itself.</p>
+            <h3>Set up a camera feed</h3>
+            <ol>
+                <li>Open <strong>Broadcast</strong> from the Cyberdeck launcher or type
+                    <code>broadcast</code> in the Console.</li>
+                <li>Frame a shot, name it, and choose <strong>Save camera from my current view</strong>.
+                    Select a saved camera for an independent shot, or follow the navigation camera.</li>
+                <li>Choose an output resolution and frame rate, then select
+                    <strong>Open broadcast output</strong>. Native output requires the desktop app.</li>
+                <li>In your capture app, choose window capture and select <strong>Grid Zero Broadcast</strong>.
+                    Use display capture if you want to include the surrounding desktop instead.</li>
+            </ol>
+            <p>Switching cameras keeps the same output window. Camera properties let you adjust a saved
+            shot. The camera picker's delete control supports confirmation and Undo. Deleting the
+            active camera blanks the output until you select another; it never exposes navigation automatically.</p>
+            <h3>Background and capture options</h3>
+            <p>For alpha output, close the output, enable <strong>Transparent background (alpha)</strong>,
+            and reopen it. This removes the sky/background, not visible scene objects. Alpha uses a
+            fixed-size borderless window. Transparency support depends on the capture app and mode;
+            whole-display capture includes whatever is visible behind the window.</p>
+            <p>Opaque output is resizable. Drag a borderless output window by its canvas; close it
+            from Broadcast controls. Closing the controls alone leaves the output running.</p>
+            <h3>In-space camera switches</h3>
+            <p>Select a saved camera and place a camera switch button. Enable <strong>Allow in-space
+            camera switches</strong> while the output is running to let those buttons change your shot.
+            Closing output turns this permission off.</p>
+            <h3>What's included</h3>
+            <p>Scene meshes, lights, and VRM avatars are included. Browser panels, editor UI,
+            Gaussian splats, and the main post-processing chain are excluded. Audio is configured
+            separately in your capture app. Output is unavailable during immersive XR.</p>
+        `
+    },
+    {
+        id: 'console-commands',
+        icon: 'grid:keyboard',
+        title: 'Console Command Reference',
+        blurb: 'Every registered command, with usage, aliases, examples, and a filter.',
+        keywords: ['console', 'commands', 'full list', 'reference', 'terminal', 'help', 'aliases', 'usage', 'examples'],
+        searchText: 'broadcast vmc goto where who entity space layer net mod update storage windows voice status perf doctor',
+        build: buildConsoleCommandsPage
+    },
+    {
         id: 'console',
         icon: 'grid:keyboard',
         title: 'Console',
@@ -1406,6 +1530,7 @@ const BUILT_IN_HELP_PAGES = [
             <p>Press <kbd>\`</kbd> (backquote, next to <kbd>1</kbd>) to open the developer console in a
             managed window. It shows system log output and accepts commands typed into the input line at
             the bottom.</p>
+            <p>Browse the <a href="#help/console-commands">Console Command Reference</a> for the full live list.</p>
             <p>Type <code>help</code> to browse commands, or <code>help &lt;command&gt;</code> for usage,
             aliases, and examples. Command names are case-insensitive, quoted names are supported, and
             <kbd>Tab</kbd> completes command names.</p>
@@ -1567,78 +1692,111 @@ const HELP_PAGE_METADATA = {
         related: ['controls', 'spaces', 'objects', 'files']
     },
     controls: {
+        moduleIds: ['core.input'],
         section: 'Start Here', order: 20,
         related: ['movement', 'keybindings', 'windows']
     },
     movement: {
+        moduleIds: ['core.input', 'core.scene'],
         section: 'Start Here', order: 30,
         related: ['controls', 'cyberdeck']
     },
     windows: {
+        moduleIds: ['core.ui'],
         section: 'Create & Organize', order: 100,
         related: ['widgets', 'objects']
     },
     widgets: {
+        moduleIds: ['core.ui'],
         section: 'Create & Organize', order: 110,
         related: ['windows', 'network', 'spaces']
     },
     spaces: {
+        moduleIds: ['core.spaces'],
         section: 'Create & Organize', order: 120,
         related: ['sharing-privacy', 'objects', 'components']
     },
     objects: {
+        moduleIds: ['core.entities', 'core.ui'],
         section: 'Create & Organize', order: 130,
         related: ['components', 'sharing-privacy', 'inventory']
     },
     components: {
+        moduleIds: ['core.components'],
         section: 'Create & Organize', order: 140,
         related: ['objects', 'extensions', 'spaces']
     },
     files: {
+        moduleIds: ['core.files'],
         section: 'Create & Organize', order: 150,
         related: ['inventory', 'sharing-privacy']
     },
     inventory: {
+        moduleIds: ['core.inventory'],
         section: 'Create & Organize', order: 160,
         related: ['files', 'spaces']
     },
     'profiles-security': {
+        moduleIds: ['core.users', 'core.crypto'],
         section: 'Connect & Protect', order: 200,
         related: ['cyberdeck', 'network', 'about', 'social']
     },
     'sharing-privacy': {
+        moduleIds: ['core.permissions'],
         section: 'Connect & Protect', order: 210,
         related: ['spaces', 'objects', 'files']
     },
     network: {
+        moduleIds: ['core.network'],
         section: 'Connect & Protect', order: 220,
         related: ['social', 'voice', 'widgets', 'profiles-security']
     },
     social: {
+        moduleIds: ['core.chat', 'core.users', 'core.presence'],
         section: 'Connect & Protect', order: 230,
         related: ['network', 'voice', 'profiles-security']
     },
     voice: {
+        moduleIds: ['core.voice'],
         section: 'Connect & Protect', order: 240,
         related: ['network', 'social']
     },
     cyberdeck: {
+        moduleIds: ['core.ui'],
         section: 'Customize & Build', order: 300,
-        related: ['profiles-security', 'movement', 'extensions']
+        related: ['avatars', 'profiles-security', 'movement', 'extensions']
+    },
+    avatars: {
+        moduleIds: ['core.presence'],
+        section: 'Customize & Build', order: 305,
+        related: ['cyberdeck', 'movement', 'files', 'inventory']
     },
     keybindings: {
+        moduleIds: ['core.input'],
         section: 'Customize & Build', order: 310,
         related: ['controls', 'cyberdeck']
     },
+    broadcast: {
+        moduleIds: ['core.scene', 'core.ui'],
+        section: 'Create & Organize', order: 170,
+        related: ['windows', 'console-commands', 'components']
+    },
+    'console-commands': {
+        moduleIds: ['core.console'],
+        section: 'Customize & Build', order: 325,
+        related: ['console', 'broadcast', 'extensions']
+    },
     console: {
+        moduleIds: ['core.console'],
         section: 'Customize & Build', order: 320,
-        related: ['extensions', 'network']
+        related: ['console-commands', 'extensions', 'network']
     },
     extensions: {
         section: 'Customize & Build', order: 330,
         related: ['console', 'widgets', 'components', 'icons']
     },
     icons: {
+        moduleIds: ['core.ui'],
         section: 'Customize & Build', order: 340,
         related: ['extensions', 'widgets', 'windows']
     },

@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import * as THREE from 'three';
 
+import { MODEL_UNPACK_MAX_OBJECTS } from '../src/modules/core/assets/ModelUnpackPlan.js';
 import { describeModelGraph } from '../src/modules/core/assets/ModelGraph.js';
 import {
     resolveUnpackRootTransform,
@@ -236,11 +237,8 @@ test('unpack refuses an object with no model, and a model with no local bytes', 
 test('a model over the object limit is refused before anything is built', async () => {
     const model = new THREE.Group();
     model.name = 'Crowd';
-    for (let index = 0; index < 300; index += 1) {
-        const mesh = new THREE.Mesh(
-            new THREE.BoxGeometry(1, 1, 1),
-            new THREE.MeshStandardMaterial()
-        );
+    for (let index = 0; index < MODEL_UNPACK_MAX_OBJECTS; index += 1) {
+        const mesh = new THREE.Group();
         mesh.name = `Part${index}`;
         model.add(mesh);
     }
@@ -280,15 +278,17 @@ test('core.assets registers an owner-scoped unpack command and hands back its di
         assert.ok(command, 'the unpack command is registered');
         assert.equal(command.options.owner, 'core.assets',
             'an owner-scoped command is purged when its module unloads');
-        assert.equal(disposers.length, 1, 'the disposer must reach ctx.use()');
+        assert.ok(disposers.length >= 2, 'both command disposers must reach ctx.use()');
+        assert.equal(commands.get('bones').options.owner, 'core.assets');
 
         // With nothing selected and no argument, it explains itself instead of
         // throwing or acting on an arbitrary object.
         await command.callback([]);
         assert.ok(logged.some((message) => /Usage: unpack/.test(message)));
 
-        disposers[0]();
+        for (const dispose of disposers) dispose();
         assert.equal(commands.has('unpack'), false, 'the disposer removes the command');
+        assert.equal(commands.has('bones'), false, 'the bone command is also cleaned up');
     } finally {
         assetsModule.onUnload.call(assetsModule);
     }

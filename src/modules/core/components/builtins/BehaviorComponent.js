@@ -267,9 +267,15 @@ export class BehaviorComponentRuntime {
         this.behavior = null;
         this.needsUpdate = false;
         this.scheduleTasks = null;
-        await previous?.onDestroy?.(this.api);
-        this.api.releaseObjectTransform?.();
-        await this._disposeCreatorHost({ dispatchDestroy: true });
+        try {
+            await previous?.onDestroy?.(this.api);
+        } finally {
+            try {
+                await this._disposeCreatorHost({ dispatchDestroy: true });
+            } finally {
+                this.api.releaseObjectTransform?.();
+            }
+        }
         if (!this.destroyed) await this.start();
     }
 
@@ -287,9 +293,14 @@ export class BehaviorComponentRuntime {
 
     async restartCreator() {
         if (!this.creatorHost) return false;
-        await this._disposeCreatorHost({ dispatchDestroy: true });
+        try {
+            await this._disposeCreatorHost({ dispatchDestroy: true });
+        } finally {
+            this.api.releaseObjectTransform?.();
+        }
         this.needsUpdate = false;
         this.scheduleTasks = null;
+        if (this.destroyed) return false;
         await this._startCreator(this.context.getComponent(), creatorMode(this.context.getComponent()));
         return true;
     }
@@ -310,24 +321,22 @@ export class BehaviorComponentRuntime {
         });
     }
 
-    _releaseCreatorAsset() {
-        if (!this.creatorAssetReferenceId) return false;
-        const referenceId = this.creatorAssetReferenceId;
-        this.creatorAssetReferenceId = null;
-        return this.context.releaseAsset?.(referenceId) === true;
-    }
-
     async _disposeCreatorHost({ dispatchDestroy = false } = {}) {
         const host = this.creatorHost;
         if (!host) return false;
+        const assetReferenceId = this.creatorAssetReferenceId;
         const shouldDispatch = dispatchDestroy
             && (this.creatorActive || !!this.creatorActivationPromise);
         // Detach first so an in-flight activation cannot mark a terminating
         // host active after its queued destroy callback completes.
         this.creatorHost = null;
         this.creatorActive = false;
-        await host.destroy({ dispatchDestroy: shouldDispatch });
-        this._releaseCreatorAsset();
+        this.creatorAssetReferenceId = null;
+        try {
+            await host.destroy({ dispatchDestroy: shouldDispatch });
+        } finally {
+            if (assetReferenceId) this.context.releaseAsset?.(assetReferenceId);
+        }
         return true;
     }
 
@@ -338,9 +347,22 @@ export class BehaviorComponentRuntime {
         this.behavior = null;
         this.needsUpdate = false;
         this.scheduleTasks = null;
-        await behavior?.onDestroy?.(this.api);
-        await this._disposeCreatorHost({ dispatchDestroy: true });
-        this.api.releaseObjectTransform?.();
+        let teardown;
+        try {
+            // Start both cleanups even if a trusted behavior throws. Wrapping
+            // that hook also turns a synchronous exception into a joined task.
+            teardown = Promise.allSettled([
+                (async () => behavior?.onDestroy?.(this.api))(),
+                this._disposeCreatorHost({ dispatchDestroy: true })
+            ]);
+        } finally {
+            // The manager may replace this runtime before asynchronous cleanup
+            // settles. Release now, while this generation still owns its pose.
+            this.api.releaseObjectTransform?.();
+        }
+        const results = await teardown;
+        const failed = results.find(result => result.status === 'rejected');
+        if (failed) throw failed.reason;
     }
 }
 

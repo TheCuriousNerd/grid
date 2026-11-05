@@ -22,6 +22,7 @@ function templateIcon(type) {
 export class ObjectTemplatePane {
     constructor(grid, manager, { openProperties = null } = {}) {
         this.grid = grid;
+        this._confirmationLifetime = new AbortController();
         this.manager = manager;
         this.openProperties = openProperties;
         this.placements = new Set();
@@ -36,12 +37,39 @@ export class ObjectTemplatePane {
         pane._templateState = {
             query: '',
             view: 'grid',
+            sortBy: 'recent',
+            sortDirection: 'desc',
             selection: new Set(),
             anchorId: null
         };
 
         const toolbar = document.createElement('div');
         toolbar.className = 'ginv-toolbar';
+        const sort = document.createElement('select');
+        sort.title = 'Sort Prefabs';
+        for (const [value, label] of [
+            ['name', 'Name'],
+            ['type', 'Type'],
+            ['recent', 'Recent']
+        ]) {
+            const option = document.createElement('option');
+            option.value = value;
+            option.textContent = label;
+            sort.appendChild(option);
+        }
+        sort.value = pane._templateState.sortBy;
+        sort.addEventListener('change', () => {
+            pane._templateState.sortBy = sort.value;
+            this.render(pane);
+        });
+        const direction = document.createElement('button');
+        direction.type = 'button';
+        direction.className = 'ginv-btn ginv-sort-direction';
+        direction.addEventListener('click', () => {
+            pane._templateState.sortDirection =
+                pane._templateState.sortDirection === 'asc' ? 'desc' : 'asc';
+            this.render(pane);
+        });
         const view = document.createElement('button');
         view.type = 'button';
         view.className = 'ginv-btn';
@@ -63,8 +91,8 @@ export class ObjectTemplatePane {
             this.render(pane);
         });
         search.addEventListener('keydown', (event) => event.stopPropagation());
-        toolbar.append(view, search);
-        pane._templateToolbar = { view, search };
+        toolbar.append(sort, direction, view, search);
+        pane._templateToolbar = { sort, direction, view, search };
 
         const summary = document.createElement('div');
         summary.className = 'ginv-local-summary';
@@ -100,6 +128,7 @@ export class ObjectTemplatePane {
     }
 
     destroy() {
+        this._confirmationLifetime.abort();
         this._marquee?.destroy();
         this._marquee = null;
     }
@@ -291,14 +320,40 @@ export class ObjectTemplatePane {
             view.title = gridView ? 'Switch to list view' : 'Switch to grid view';
             view.setAttribute('aria-label', view.title);
         }
+        const direction = pane._templateToolbar?.direction;
+        if (direction) {
+            const ascending = pane._templateState.sortDirection !== 'desc';
+            setGridIcon(direction, ascending ? 'arrowUp' : 'arrowDown', { size: 17 });
+            direction.title = ascending
+                ? 'Ascending — click to sort descending'
+                : 'Descending — click to sort ascending';
+            direction.setAttribute('aria-label',
+                `Sort direction: ${ascending ? 'ascending' : 'descending'}`);
+            direction.dataset.direction = ascending ? 'asc' : 'desc';
+        }
+        const collator = new Intl.Collator(undefined, { numeric: true, sensitivity: 'base' });
+        const directionMultiplier = pane._templateState.sortDirection === 'desc' ? -1 : 1;
         const templates = this.manager.list()
             .filter((template) => !query || [template.name, template.type]
                 .some((value) => String(value || '').toLocaleLowerCase().includes(query)))
-            .sort((left, right) => (right.updatedAt || 0) - (left.updatedAt || 0));
+            .sort((left, right) => {
+                let comparison = 0;
+                if (pane._templateState.sortBy === 'recent') {
+                    comparison = (left.updatedAt || 0) - (right.updatedAt || 0);
+                } else if (pane._templateState.sortBy === 'type') {
+                    comparison = collator.compare(left.type || '', right.type || '');
+                    if (!comparison) {
+                        comparison = collator.compare(left.name || '', right.name || '');
+                    }
+                } else {
+                    comparison = collator.compare(left.name || '', right.name || '');
+                }
+                return comparison * directionMultiplier;
+            });
         const total = this.manager.prefabs?.length ?? this.manager.templates?.length ?? templates.length;
         summary.dataset.listSummary = query
             ? `${templates.length} of ${total} Prefabs`
-            : `${templates.length} Prefab${templates.length === 1 ? '' : 's'} · Right-click an object to save it`;
+            : `${templates.length} Prefab${templates.length === 1 ? '' : 's'} · Double-click to place`;
         summary.textContent = summary.dataset.listSummary;
         list.replaceChildren();
 
@@ -638,7 +693,10 @@ export class ObjectTemplatePane {
     }
 
     async _delete(template) {
-        if (!window.confirm(`Delete the Prefab “${template.name}”?`)) return;
+        if (!await this.grid.modules.get('core.ui')?.api?.confirm?.({
+            title: 'Delete Prefab?', message: `Delete the Prefab “${template.name}”?`,
+            confirmLabel: 'Delete Prefab', signal: this._confirmationLifetime.signal
+        }) || this._confirmationLifetime.signal.aborted) return;
         try {
             await this.manager.remove(template.id);
         } catch (error) {

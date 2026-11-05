@@ -56,10 +56,10 @@ test('every operation descriptor names an operation the ABI validator accepts', 
 test('descriptor library covers the full v1 command and query surface', () => {
     const commands = VISUAL_GRAPH_OPERATIONS.filter((entry) => entry.kind === 'command');
     const queries = VISUAL_GRAPH_OPERATIONS.filter((entry) => entry.kind === 'query');
-    // 12 commands and 12 queries mirror GRAPH_COMMANDS/GRAPH_QUERIES in
+    // 14 commands and 13 queries mirror GRAPH_COMMANDS/GRAPH_QUERIES in
     // CreatorRuntimeABI.js; a new ABI operation must gain a descriptor here.
-    assert.equal(commands.length, 12);
-    assert.equal(queries.length, 12);
+    assert.equal(commands.length, 14);
+    assert.equal(queries.length, 13);
     const names = new Set(VISUAL_GRAPH_OPERATIONS.map((entry) => entry.name));
     assert.equal(names.size, VISUAL_GRAPH_OPERATIONS.length, 'names must be unique');
 });
@@ -78,6 +78,8 @@ test('every event descriptor names an event the ABI validator accepts', () => {
 test('node grants mirror the worker enforcement mapping', () => {
     const expected = {
         'commands.transform': 'commands.transform',
+        'commands.presentTransform': 'commands.presentation',
+        'commands.releaseTransform': 'commands.presentation',
         'commands.setComponentProperty': 'commands.component',
         'commands.invoke': 'commands.action',
         'commands.emit': 'commands.emit',
@@ -93,6 +95,7 @@ test('node grants mirror the worker enforcement mapping', () => {
         'queries.objectByLabel': 'queries.object',
         'queries.components': 'queries.components',
         'queries.player': 'queries.player',
+        'queries.localTime': 'queries.time',
         'queries.raycast': 'queries.physics',
         'queries.segmentCast': 'queries.physics',
         'queries.sphereCast': 'queries.physics',

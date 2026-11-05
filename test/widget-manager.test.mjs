@@ -119,6 +119,10 @@ class FakeElement extends FakeNode {
         return this.attributes.get(name) ?? null;
     }
 
+    removeAttribute(name) {
+        this.attributes.delete(name);
+    }
+
     addEventListener(type, listener) {
         if (!this.listeners.has(type)) this.listeners.set(type, []);
         this.listeners.get(type).push(listener);
@@ -268,10 +272,6 @@ test('kind ownership rejects collisions and disposers are token-aware', (t) => {
 test('widget handles show, collapse, and move while persisting layout', (t) => {
     const harness = createHarness(t);
     const manager = initManager(harness);
-    assert.equal(manager.layer.parentNode, harness.document.body,
-        'screen-space widgets use a body-level layer above desktop windows');
-    assert.match(harness.document.getElementById('grid-widget-styles').textContent,
-        /position:\s*fixed;[\s\S]*z-index:\s*9999;/);
 
     manager.registerKind(
         'example:controls',
@@ -319,6 +319,43 @@ test('widget handles show, collapse, and move while persisting layout', (t) => {
         }
     });
     assert.ok(harness.storageWrites.length >= 4);
+});
+
+test('circular controls sit below desktop windows while panel widgets remain above', (t) => {
+    const harness = createHarness(t);
+    const manager = initManager(harness);
+    const styles = harness.document.getElementById('grid-widget-styles').textContent;
+
+    assert.equal(manager.layer.parentNode, harness.document.body);
+    assert.equal(manager.circularLayer.parentNode, harness.document.body);
+    assert.match(styles, /#grid-circular-widget-layer\s*\{\s*z-index:\s*9000;\s*\}/,
+        'circular controls paint below the first desktop window at 9001');
+    assert.match(styles, /#grid-widget-layer\s*\{\s*z-index:\s*9999;\s*\}/,
+        'panel widgets keep their established above-window stacking context');
+
+    const panel = manager.create({
+        id: 'status-panel',
+        owner: 'test.ui',
+        title: 'Status',
+        content: 'Ready',
+        placement: 'top-left'
+    });
+    const circle = manager.create({
+        id: 'circle-launcher',
+        owner: 'test.ui',
+        chrome: 'bare',
+        content: 'Open',
+        width: 48,
+        placement: 'top-left',
+        cornerSnapping: true
+    });
+
+    assert.equal(panel.el.parentNode, manager.regions.get('top-left'));
+    assert.equal(circle.el.parentNode, manager.circularRegions.get('top-left'));
+    panel.setPosition(80, 90);
+    circle.setPosition(20, 30);
+    assert.equal(panel.el.parentNode, manager.layer);
+    assert.equal(circle.el.parentNode, manager.circularLayer);
 });
 
 test('widgets persist free positions and expose movement locking from right click', (t) => {
@@ -490,6 +527,7 @@ test('dropping one circular widget onto another creates a persistent inward-open
     assert.equal(member.el.inert, false, 'opening the group restores member focusability');
     assert.equal(member.el.classList.contains('grid-widget--group-open'), true);
     assert.equal(member.el.style['--widget-group-x'], '0px');
+    assert.equal(lead.body.style['--widget-group-y'], '0px', 'the desktop lead stays at its anchor');
     assert.equal(member.el.style['--widget-group-y'], '-58px');
     manager._closeGroup(lead);
     assert.equal(member.el.classList.contains('grid-widget--group-open'), false);
@@ -548,6 +586,229 @@ test('dropping one circular widget onto another creates a persistent inward-open
     assert.equal(harness.storage.get(WIDGET_LAYOUT_KEY)['circle-b'].groupLeadId, undefined);
 });
 
+test('a group toggle previews the first action and reveals that original action beside its folder', (t) => {
+    const harness = createHarness(t);
+    const manager = initManager(harness);
+    harness.grid.modules.emit('settings:changed', { key: 'desktopFolderButtonGroups', value: true });
+    manager.layer.getBoundingClientRect = () => ({ left: 0, top: 0, width: 800, height: 600 });
+    let actions = 0;
+    const action = harness.document.createElement('button');
+    action.addEventListener('click', () => { actions++; });
+    const options = { owner: 'ext.actions', chrome: 'bare', width: 48, cornerSnapping: true };
+    const lead = manager.create({ ...options, id: 'folder-lead', title: 'Avatar', content: action });
+    const member = manager.create({ ...options, id: 'folder-member', content: 'Other action' });
+    lead.setPosition(376, 530);
+    manager.groupWidgets(member.id, lead.id);
+    const saved = clone(harness.storage.get(WIDGET_LAYOUT_KEY));
+    const toggle = lead._groupToggle;
+    assert.equal(toggle.children[0].getAttribute('data-icon'), 'folder');
+    assert.equal(toggle.getAttribute('aria-label'), 'Expand Avatar group');
+    assert.equal(toggle.getAttribute('aria-expanded'), 'false');
+    assert.equal(lead.body.inert, true, 'the collapsed preview cannot activate or take focus');
+    assert.equal(lead.body.children[0], action, 'the preview is the live action, without a duplicate');
+    assert.ok(lead.el.children.indexOf(toggle) < lead.el.children.indexOf(lead.body),
+        'the first action follows the folder in keyboard navigation');
+
+    const compatibilityHover = { sourceCapabilities: { firesTouchEvents: true } };
+    lead.el.listeners.get('mouseenter')[0](compatibilityHover);
+    manager._revealCircleAtPointer(compatibilityHover);
+    assert.equal(toggle.getAttribute('aria-expanded'), 'false',
+        'touch compatibility hover cannot open the group before its tap toggles it');
+
+    lead.el.listeners.get('focusin')[0]({ target: toggle });
+    assert.equal(toggle.getAttribute('aria-expanded'), 'false', 'focusing the toggle does not preempt its tap');
+    toggle.listeners.get('click')[0]();
+    assert.equal(actions, 0, 'opening the group does not run its first action');
+    assert.equal(toggle.getAttribute('aria-expanded'), 'true');
+    assert.equal(lead.body.inert, false);
+    assert.equal(lead.body.style['--widget-group-y'], '-58px');
+    assert.equal(member.el.style['--widget-group-y'], '-116px');
+    const anchorBounds = { left: 376, top: 530, width: 48, height: 48 };
+    lead.el.getBoundingClientRect = () => anchorBounds;
+    member.el.getBoundingClientRect = () => anchorBounds;
+    manager._revealCircleAtPointer({ target: toggle, clientX: 400, clientY: 554 });
+    assert.equal(manager._groupCloseTimer, null,
+        'a member animating through the anchor cannot close the hovered folder');
+    action.listeners.get('click')[0]();
+    assert.equal(actions, 1, 'the first action keeps its handler in the expanded list');
+
+    toggle.listeners.get('click')[0]();
+    assert.equal(toggle.getAttribute('aria-expanded'), 'false');
+    assert.equal(lead.body.inert, true);
+    assert.equal(member.el.inert, true);
+    assert.equal(actions, 1, 'closing the folder does not run the action');
+    toggle.listeners.get('click')[0]();
+    manager._onGroupPointerDown({ target: action });
+    assert.equal(toggle.getAttribute('aria-expanded'), 'true', 'an action press keeps the group open');
+    manager._onGroupPointerDown({ target: harness.document.body });
+    assert.equal(toggle.getAttribute('aria-expanded'), 'false', 'a tap outside dismisses the group');
+    assert.deepEqual(harness.storage.get(WIDGET_LAYOUT_KEY), saved, 'expansion never rewrites layout');
+
+    manager.ungroupWidget(member.id, { arrange: false });
+    assert.equal(lead._groupToggle, null);
+    assert.equal(lead.body.inert, false, 'ungrouping restores the standalone action');
+    assert.equal(lead.body.getAttribute('aria-hidden'), null);
+    assert.equal(lead.body.children[0], action);
+    assert.equal(toggle.parentNode, null, 'ungrouping removes the transient folder control');
+});
+
+test('folder groups default off on desktop, stay on for mobile, and switch without changing layout', (t) => {
+    const previousWindow = globalThis.window;
+    const listeners = new Set();
+    const pointer = {
+        matches: false,
+        addEventListener(type, listener) { listeners.add(listener); },
+        removeEventListener(type, listener) { listeners.delete(listener); }
+    };
+    globalThis.window = { matchMedia: () => pointer };
+    t.after(() => { globalThis.window = previousWindow; });
+    const harness = createHarness(t);
+    const manager = initManager(harness);
+    manager.layer.getBoundingClientRect = () => ({ left: 0, top: 0, width: 800, height: 600 });
+    const action = harness.document.createElement('button');
+    const options = { owner: 'ext.groups', chrome: 'bare', width: 48, cornerSnapping: true };
+    const lead = manager.create({ ...options, id: 'mode-lead', content: action });
+    const member = manager.create({ ...options, id: 'mode-member', content: 'Member' });
+    lead.setPosition(376, 530);
+    manager.groupWidgets(member.id, lead.id);
+    const saved = clone(harness.storage.get(WIDGET_LAYOUT_KEY));
+    const setDesktop = (value) => harness.grid.modules.emit('settings:changed', {
+        key: 'desktopFolderButtonGroups', value
+    });
+    assert.equal(lead._groupToggle, null, 'desktop preserves its original actionable lead by default');
+    assert.equal(lead.body.inert, false);
+    assert.equal(member.el.style['--widget-group-y'], '-58px');
+    manager._openGroupFor(lead);
+    setDesktop(true);
+    assert.equal(manager._openGroupLead, null, 'switching style closes the old expansion');
+    assert.ok(lead._groupToggle, 'desktop can opt into the folder layout');
+    assert.equal(lead.body.inert, true);
+    assert.equal(member.el.style['--widget-group-y'], '-116px');
+    assert.ok(manager._groupExpansionPlan(lead, 'up').fits);
+
+    pointer.matches = true;
+    for (const listener of listeners) listener();
+    setDesktop(false);
+    assert.ok(lead._groupToggle, 'turning the desktop preference off does not disable mobile folders');
+    assert.equal(lead.body.inert, true);
+    pointer.matches = false;
+    for (const listener of listeners) listener();
+    assert.equal(lead._groupToggle, null, 'returning to a desktop pointer restores the saved desktop preference');
+    assert.equal(lead.body.inert, false);
+    assert.equal(member.el.style['--widget-group-y'], '-58px');
+    assert.equal(lead.body.children[0], action, 'switching modes retains the original action');
+    assert.deepEqual(harness.storage.get(WIDGET_LAYOUT_KEY), saved);
+    manager.destroy();
+    assert.equal(listeners.size, 0, 'pointer listeners are removed on unload');
+});
+
+test('folder dragging ignores movement and release from every other pointer', (t) => {
+    const previousWindow = globalThis.window;
+    const listeners = new Map();
+    globalThis.window = {
+        addEventListener(type, listener) { listeners.set(type, listener); },
+        removeEventListener(type, listener) { if (listeners.get(type) === listener) listeners.delete(type); }
+    };
+    t.after(() => { globalThis.window = previousWindow; });
+    const harness = createHarness(t);
+    const manager = initManager(harness);
+    harness.grid.modules.emit('settings:changed', { key: 'desktopFolderButtonGroups', value: true });
+    manager.layer.getBoundingClientRect = () => ({ left: 0, top: 0, width: 800, height: 600 });
+    const options = { owner: 'ext.groups', chrome: 'bare', width: 48, cornerSnapping: true };
+    const lead = manager.create({ ...options, id: 'pointer-lead', content: 'Action' });
+    const member = manager.create({ ...options, id: 'pointer-member', content: 'Member' });
+    lead.setPosition(300, 300);
+    manager.groupWidgets(member.id, lead.id);
+    lead.el.getBoundingClientRect = () => ({ left: lead.x, top: lead.y, width: 48, height: 48 });
+    const writes = harness.storageWrites.length;
+    lead._groupToggle.listeners.get('pointerdown')[0]({ type: 'pointerdown', button: 0, pointerId: 2, clientX: 324, clientY: 324 });
+    listeners.get('pointermove')({ type: 'pointermove', pointerId: 1, clientX: 500, clientY: 500 });
+    assert.deepEqual([lead.x, lead.y], [300, 300], 'the joystick finger cannot drag the folder');
+    listeners.get('pointerup')({ type: 'pointerup', pointerId: 1 });
+    assert.ok(manager._dragState, 'an unrelated release does not end the folder gesture');
+    listeners.get('pointercancel')({ type: 'pointercancel', pointerId: 1 });
+    assert.ok(manager._dragState, 'an unrelated cancellation does not end the folder gesture');
+    assert.equal(harness.storageWrites.length, writes);
+    listeners.get('pointerup')({ type: 'pointerup', pointerId: 2 });
+    assert.equal(manager._dragState, null);
+    lead._groupToggle.listeners.get('click')[0]();
+    assert.equal(lead._groupToggle.getAttribute('aria-expanded'), 'true', 'the folder tap still opens the group');
+
+    lead._groupToggle.listeners.get('pointerdown')[0]({ type: 'pointerdown', button: 0, pointerId: 3, clientX: 324, clientY: 324 });
+    listeners.get('pointermove')({ type: 'pointermove', pointerId: 3, clientX: 344, clientY: 334 });
+    assert.deepEqual([lead.x, lead.y], [320, 310], 'the owning pointer can move the group');
+    listeners.get('blur')({ type: 'blur' });
+    assert.equal(manager._dragState, null, 'window blur releases the owning drag');
+});
+
+test('a secondary touch opens the folder once during navigation and respects drag, cancel and movement lock', (t) => {
+    const previousWindow = globalThis.window;
+    globalThis.window = { addEventListener() {}, removeEventListener() {} };
+    t.after(() => { globalThis.window = previousWindow; });
+    const harness = createHarness(t);
+    const manager = initManager(harness);
+    harness.grid.modules.emit('settings:changed', { key: 'desktopFolderButtonGroups', value: true });
+    manager.layer.getBoundingClientRect = () => ({ left: 0, top: 0, width: 800, height: 600 });
+    const options = { owner: 'ext.groups', chrome: 'bare', width: 48, cornerSnapping: true };
+    const lead = manager.create({ ...options, id: 'secondary-lead', content: 'Action' });
+    const member = manager.create({ ...options, id: 'secondary-member', content: 'Member' });
+    lead.setPosition(300, 300);
+    manager.groupWidgets(member.id, lead.id);
+    lead.el.getBoundingClientRect = () => ({ left: lead.x, top: lead.y, width: 48, height: 48 });
+    const toggle = lead._groupToggle;
+    const event = { type: 'pointerdown', button: 0, pointerType: 'touch', isPrimary: false, pointerId: 2, clientX: 324, clientY: 324 };
+    const dispatch = (type, patch = {}) => {
+        for (const listener of toggle.listeners.get(type) || []) listener({ ...event, type, ...patch });
+    };
+    for (const locked of [false, true]) {
+        lead.setMovementLocked(locked);
+        dispatch('pointerdown');
+        dispatch('pointerup', { pointerId: 1 });
+        assert.equal(toggle.getAttribute('aria-expanded'), 'false', 'another pointer cannot activate the folder');
+        dispatch('pointerup');
+        manager._dragState?.up({ ...event, type: 'pointerup' });
+        assert.equal(toggle.getAttribute('aria-expanded'), 'true', `secondary tap works with movementLocked=${locked}`);
+        dispatch('click', { detail: 1 });
+        assert.equal(toggle.getAttribute('aria-expanded'), 'true', 'a browser follow-up click cannot toggle twice');
+        dispatch('click', { detail: 0 });
+        assert.equal(toggle.getAttribute('aria-expanded'), 'false', 'keyboard activation stays available');
+
+        dispatch('pointerdown');
+        dispatch('pointermove', { clientX: 350 });
+        dispatch('pointerup');
+        manager._dragState?.up({ ...event, type: 'pointerup' });
+        assert.equal(toggle.getAttribute('aria-expanded'), 'false', 'a secondary drag is not a tap');
+        dispatch('pointerdown');
+        dispatch('pointercancel');
+        dispatch('pointerup');
+        manager._dragState?.up({ ...event, type: 'pointerup' });
+        assert.equal(toggle.getAttribute('aria-expanded'), 'false', 'cancellation does not open the group');
+        dispatch('pointerdown');
+        dispatch('contextmenu');
+        dispatch('pointerup');
+        manager._dragState?.up({ ...event, type: 'pointerup' });
+        assert.equal(toggle.getAttribute('aria-expanded'), 'false', 'a long-press menu does not open the group');
+    }
+});
+
+test('desktop folder preference loads on reload and a newer toggle wins over pending settings', async (t) => {
+    const harness = createHarness(t);
+    let resolveSettings;
+    const pending = new Promise((resolve) => { resolveSettings = resolve; });
+    const get = harness.grid.modules.get;
+    harness.grid.modules.get = (id) => id === 'core.storage'
+        ? { api: { ...get(id).api, getUserSettings: () => pending } } : get(id);
+    const manager = initManager(harness);
+    harness.grid.modules.emit('settings:changed', { key: 'desktopFolderButtonGroups', value: false });
+    resolveSettings({ desktopFolderButtonGroups: true });
+    await Promise.resolve();
+    assert.equal(manager._folderButtonGroups, false, 'a pending read cannot undo a more recent toggle');
+    manager.destroy();
+    const restored = initManager(harness);
+    await Promise.resolve();
+    assert.equal(restored._folderButtonGroups, true, 'a fresh manager restores the saved desktop setting');
+});
+
 test('opening a group fully shifts blockers and displaced hover still closes the fan', async (t) => {
     const harness = createHarness(t);
     const manager = initManager(harness);
@@ -602,6 +863,86 @@ test('opening a group fully shifts blockers and displaced hover still closes the
     assert.equal(nearBlocker.el.classList.contains('grid-widget--group-displaced'), false);
     assert.equal(farBlocker.el.classList.contains('grid-widget--group-displaced'), false);
     assert.equal(nearBlocker.el.style['--widget-group-shift-x'], '');
+});
+
+test('dragging expanded circle members reorders the group and persists the sequence', (t) => {
+    const harness = createHarness(t);
+    const manager = initManager(harness);
+    const previousWindow = globalThis.window;
+    const windowListeners = new Map();
+    globalThis.window = {
+        addEventListener(type, listener) {
+            if (!windowListeners.has(type)) windowListeners.set(type, new Set());
+            windowListeners.get(type).add(listener);
+        },
+        removeEventListener(type, listener) {
+            windowListeners.get(type)?.delete(listener);
+        }
+    };
+    t.after(() => {
+        if (previousWindow === undefined) delete globalThis.window;
+        else globalThis.window = previousWindow;
+    });
+    manager.layer.getBoundingClientRect = () => ({ left: 0, top: 0, width: 800, height: 600 });
+    manager.registerKind('example:ordered-circle', ({ label }) => ({
+        chrome: 'bare', content: label, width: 48, ariaLabel: label,
+        cornerSnapping: { size: 48, gap: 10, edge: 20 }
+    }), { owner: 'ext.ordered-circles', singleton: false });
+
+    const make = (id) => manager.create({
+        id,
+        kind: 'example:ordered-circle',
+        params: { label: id }
+    });
+    const lead = make('order-lead');
+    const first = make('order-first');
+    const second = make('order-second');
+    const third = make('order-third');
+    lead.setPosition(300, 300);
+    manager.groupWidgets(first.id, lead.id);
+    manager.groupWidgets(second.id, lead.id);
+    manager.groupWidgets(third.id, lead.id);
+    lead.setGroupPopoutDirection('left');
+    lead.el.listeners.get('mouseenter')[0]();
+
+    assert.deepEqual(manager._groupMembers(lead).map(({ id }) => id),
+        [first.id, second.id, third.id]);
+
+    third.el.getBoundingClientRect = () => ({ left: 126, top: 300, width: 48, height: 48 });
+    manager._startDrag(third, { clientX: 126, clientY: 300 });
+    assert.equal(third.groupLeadId, lead.id,
+        'the drag start positions an expanded member without ungrouping it');
+    manager._dragState.move({ clientX: 242, clientY: 300 });
+    assert.equal(third.groupLeadId, lead.id, 'dragging along the fan keeps membership');
+    assert.deepEqual(manager._groupMembers(lead).map(({ id }) => id),
+        [third.id, first.id, second.id]);
+    assert.equal(third.el.classList.contains('grid-widget--group-reordering'), true);
+    assert.equal(third.el.style['--widget-group-reorder-x'], '-58px');
+
+    manager._dragState.up();
+    assert.equal(third.el.classList.contains('grid-widget--group-reordering'), false);
+    assert.deepEqual(
+        manager._groupMembers(lead).map(({ id, order }) => [id, order]),
+        [[third.id, 0], [first.id, 1], [second.id, 2]]
+    );
+    assert.deepEqual(
+        [third, first, second].map((widget) =>
+            harness.storage.get(WIDGET_LAYOUT_KEY)[widget.id].order),
+        [0, 1, 2]
+    );
+    assert.ok(harness.events.some(({ event, payload }) =>
+        event === 'widget:group-order-changed'
+        && payload.groupLeadId === lead.id
+        && payload.members.join(',') === [third.id, first.id, second.id].join(',')
+    ));
+
+    const state = manager.captureState();
+    manager.destroy();
+    const restored = initManager(harness, state);
+    restored.layer.getBoundingClientRect = () => ({ left: 0, top: 0, width: 800, height: 600 });
+    restored.restore();
+    assert.deepEqual(restored._groupMembers(restored.get(lead.id)).map(({ id }) => id),
+        [third.id, first.id, second.id]);
 });
 
 test('regrouping a dragged lead persists every member under the new lead', (t) => {
@@ -1099,4 +1440,383 @@ test('module unload purges an inline widget owned by that module', (t) => {
     assert.ok(harness.events.some(({ event, payload }) =>
         event === 'widget:removed' && payload.id === 'inline-owned'
     ));
+});
+
+test('window hit targets never reveal covered circles; exposed controls and fans stay usable', (t) => {
+    const harness = createHarness(t);
+    const manager = initManager(harness);
+    const lead = manager.create({ id: 'hover-circle', chrome: 'bare', cornerSnapping: true, width: 48 });
+    const member = manager.create({ id: 'hover-member', chrome: 'bare', cornerSnapping: true, width: 48 });
+    manager.groupWidgets(member.id, lead.id);
+    const windowTarget = harness.document.createElement('div');
+    windowTarget.className = 'grid-window';
+    // The native hit target changes at the actual window edge, even when a
+    // button's authored rectangle continues behind the window.
+    const hover = (target, buttons = 0) => manager._revealCircleAtPointer({
+        target, clientX: 124, clientY: 124, buttons
+    });
+    hover(windowTarget);
+    assert.equal(manager._openGroupLead, null);
+    assert.ok(!manager.circularLayer.style.zIndex);
+    hover(lead.el, 1);
+    assert.equal(manager._openGroupLead, null, 'pressed window drags cannot open groups');
+    hover(lead.body);
+    assert.equal(manager._openGroupLead, lead, 'an exposed portion opens the group');
+    assert.ok(!manager.circularLayer.style.zIndex, 'opening never promotes covered pixels above windows');
+    hover(member.body);
+    assert.equal(manager._groupCloseTimer, null, 'exposed fan members remain reachable');
+    hover(windowTarget);
+    assert.ok(manager._groupCloseTimer, 'moving back over the window leaves the group');
+    manager._closeGroup(lead);
+    lead.hide();
+    hover(lead.el);
+    assert.equal(manager._openGroupLead, null, 'hidden controls never reveal');
+});
+
+test('pointer movement over windows and unrelated overlays skips widget hit-testing', (t) => {
+    const harness = createHarness(t);
+    const manager = initManager(harness);
+    manager.widgets.values = () => assert.fail('Covered or unrelated pointer movement must not iterate widgets');
+    for (const className of ['grid-window', 'context-menu', 'modal-backdrop']) {
+        const target = harness.document.createElement('div');
+        target.className = className;
+        manager._revealCircleAtPointer({ buttons: 0, clientX: 200, clientY: 200, target });
+    }
+    delete manager.widgets.values;
+});
+
+test('reset restores visible and hidden panels and survives repeat, restart, and UI reload', (t) => {
+    const harness = createHarness(t);
+    const manager = initManager(harness);
+    const register = (target) => {
+        for (const [kind, visible] of [['shown', true], ['hidden', false]]) {
+            target.registerKind(`example:${kind}`, () => ({ title: kind, content: kind }),
+                { owner: 'ext.example', defaultPlacement: 'bottom-left', defaultVisible: visible });
+        }
+    };
+    register(manager);
+    for (const kind of ['shown', 'hidden']) manager.create({ id: kind, kind: `example:${kind}` });
+    manager.setVisible('shown', false);
+    manager.setVisible('hidden', true);
+    manager.setPosition('shown', 100, 200);
+    manager.setCollapsed('shown', true);
+    manager.setMovementLocked('shown', true);
+    manager.resetLayout();
+    assert.equal(manager.get('shown').visible, true);
+    assert.equal(manager.get('hidden').visible, false);
+    assert.equal(manager.get('shown').collapsed, false);
+    assert.equal(manager.get('shown').movementLocked, false);
+    assert.equal(manager.get('shown').placement, 'bottom-left');
+    const defaults = clone(harness.storage.get(WIDGET_LAYOUT_KEY));
+    manager.resetLayout();
+    assert.deepEqual(harness.storage.get(WIDGET_LAYOUT_KEY), defaults);
+    const snapshot = manager.captureState();
+    manager.destroy();
+    const hot = initManager(harness, snapshot);
+    hot.restore();
+    assert.equal(hot.get('shown').visible, true);
+    assert.equal(hot.get('hidden').visible, false);
+    const secondSnapshot = hot.captureState();
+    hot.destroy();
+    const secondHot = initManager(harness, secondSnapshot);
+    secondHot.restore();
+    assert.equal(secondHot.get('shown').visible, true);
+    assert.equal(secondHot.get('hidden').visible, false);
+    secondHot.destroy();
+    const restarted = initManager(harness);
+    register(restarted);
+    for (const kind of ['shown', 'hidden']) restarted.create({ id: kind, kind: `example:${kind}` });
+    assert.equal(restarted.get('shown').visible, true);
+    assert.equal(restarted.get('hidden').visible, false);
+    assert.equal(restarted.get('shown').placement, 'bottom-left');
+});
+
+test('reset clears layout overrides held by pending reload descriptors', (t) => {
+    const harness = createHarness(t);
+    const manager = initManager(harness, { widgets: [{
+        id: 'pending', kind: 'example:pending', owner: 'ext.example', params: { note: 'keep' },
+        visible: true, placement: 'top-right', collapsed: true, movementLocked: true,
+        x: 150, y: 200, groupLeadId: 'old-group'
+    }] });
+    manager.resetLayout();
+    manager.registerKind('example:pending', (params) => ({ title: params.note, content: 'Pending' }),
+        { owner: 'ext.example', defaultVisible: false, defaultPlacement: 'bottom-left' });
+    const widget = manager.get('pending');
+    assert.equal(widget.visible, false);
+    assert.equal(widget.placement, 'bottom-left');
+    assert.equal(widget.collapsed, false);
+    assert.equal(widget.movementLocked, false);
+    assert.equal(widget.groupLeadId, null);
+    assert.deepEqual(widget.params, { note: 'keep' });
+});
+
+test('auto-hide is reversible presentation for buttons, with edge, focus and drag protection', (t) => {
+    const previousWindow = globalThis.window;
+    globalThis.window = { innerWidth: 800, innerHeight: 600 };
+    t.after(() => { globalThis.window = previousWindow; });
+    const harness = createHarness(t);
+    const manager = initManager(harness);
+    const circle = manager.create({ id: 'auto-circle', chrome: 'bare', cornerSnapping: true, width: 48 });
+    const panel = manager.create({ id: 'auto-panel', title: 'Panel' });
+    circle.el.getBoundingClientRect = () => ({ left: 700, right: 748, top: 250, bottom: 298, width: 48, height: 48 });
+    const before = manager.captureState();
+    const writes = harness.storageWrites.length;
+    const auto = manager.buttonAutoHide;
+    assert.equal(auto.enabled, false);
+    auto.setEnabled(true);
+    auto.revealed.clear();
+    auto.refresh(false);
+    assert.equal(circle.el.dataset.autoHideEdge, 'right');
+    assert.equal(circle.el.classList.contains('grid-button-tucked'), true);
+    assert.equal(panel.el.classList.contains('grid-button-auto-hide'), false);
+    assert.deepEqual(manager.captureState(), before);
+    assert.equal(harness.storageWrites.length, writes);
+    auto.pressed = true;
+    auto.pointer = { x: 799, y: 275 };
+    auto.refresh(false);
+    assert.equal(circle.el.classList.contains('grid-button-tucked'), true, 'unrelated pressed drags do not reveal');
+    auto.pressed = false;
+    auto.pointer = { x: 799, y: 275 };
+    auto.refresh(false);
+    assert.equal(circle.el.classList.contains('grid-button-tucked'), false);
+    auto.pointer = { x: 725, y: 275 };
+    auto.refresh(false);
+    assert.equal(circle.el.classList.contains('grid-button-tucked'), false, 'journey from edge to button stays usable');
+    auto.pointer = null;
+    harness.document.activeElement = circle.el;
+    auto.refresh(false);
+    assert.equal(circle.el.classList.contains('grid-button-tucked'), false);
+    harness.document.activeElement = null;
+    manager._dragState = { widget: circle };
+    auto.refresh(false);
+    assert.equal(circle.el.classList.contains('grid-button-tucked'), false);
+    manager._dragState = null;
+    auto.revealed.clear();
+    auto.refresh(false);
+    assert.equal(circle.el.classList.contains('grid-button-tucked'), true);
+    auto.coarse = { matches: true };
+    auto.refresh(false);
+    assert.equal(circle.el.classList.contains('grid-button-tucked'), false, 'touch fallback remains visible');
+    auto.coarse = null;
+    auto.setEnabled(false);
+    assert.equal(circle.el.classList.contains('grid-button-tucked'), false);
+    assert.equal(circle.el.classList.contains('grid-button-auto-hide'), false);
+});
+
+test('auto-hide toggles immediately and reveals from the tucked button footprint', (t) => {
+    const previousWindow = globalThis.window;
+    globalThis.window = { innerWidth: 800, innerHeight: 600 };
+    t.after(() => { globalThis.window = previousWindow; });
+    const harness = createHarness(t);
+    const manager = initManager(harness);
+    const circle = manager.create({ id: 'slot-circle', chrome: 'bare', cornerSnapping: true, width: 48 });
+    circle.el.getBoundingClientRect = () => ({ left: 700, right: 748, top: 250, bottom: 298, width: 48, height: 48 });
+    const auto = manager.buttonAutoHide;
+    for (let cycle = 0; cycle < 3; cycle++) {
+        auto.pointer = { x: 400, y: 300 };
+        auto.setEnabled(true);
+        assert.equal(circle.el.classList.contains('grid-button-tucked'), true);
+        auto.pointer = { x: 725, y: 275 };
+        auto.refresh();
+        assert.equal(circle.el.classList.contains('grid-button-tucked'), false, 'the original footprint reveals without touching the screen edge');
+        auto.setEnabled(false);
+        assert.equal(circle.el.classList.contains('grid-button-auto-hide'), false);
+        assert.equal(circle.el.classList.contains('grid-button-tucked'), false);
+        assert.equal(auto.timers.size, 0);
+    }
+});
+
+test('auto-hide writes CSS custom properties for each edge and refreshes them on resize', (t) => {
+    const previousWindow = globalThis.window;
+    globalThis.window = { innerWidth: 800, innerHeight: 600 };
+    t.after(() => { globalThis.window = previousWindow; });
+    const manager = initManager(createHarness(t));
+    const cases = [
+        ['left', 16, 250, '-76px', '0px'],
+        ['right', 736, 250, '76px', '0px'],
+        ['top', 375, 16, '0px', '-76px'],
+        ['bottom', 375, 536, '0px', '76px']
+    ];
+    const widgets = cases.map(([edge, left, top]) => {
+        const widget = manager.create({ id: `css-${edge}`, chrome: 'bare', cornerSnapping: true, width: 48 });
+        widget.el.getBoundingClientRect = () => ({ left, right: left + 48, top, bottom: top + 48, width: 48, height: 48 });
+        // Browser custom properties live in the CSS declaration, independently
+        // of JavaScript expando properties on the style object.
+        const declarations = new Map();
+        widget.el.style.setProperty = (key, value) => declarations.set(key, value);
+        widget.el.style.getPropertyValue = key => declarations.get(key) || '';
+        return widget;
+    });
+    manager.buttonAutoHide.setEnabled(true);
+    widgets.forEach((widget, index) => {
+        assert.equal(widget.el.style.getPropertyValue('--button-hide-x'), cases[index][3]);
+        assert.equal(widget.el.style.getPropertyValue('--button-hide-y'), cases[index][4]);
+    });
+    globalThis.window.innerWidth = 900;
+    manager.buttonAutoHide.refresh(false);
+    assert.equal(widgets[1].el.style.getPropertyValue('--button-hide-x'), '176px');
+});
+
+test('auto-hide delay starts on leaving each edge and unrelated mouse motion cannot postpone it', (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const previousWindow = globalThis.window;
+    globalThis.window = { innerWidth: 800, innerHeight: 600 };
+    t.after(() => { globalThis.window = previousWindow; });
+    const harness = createHarness(t);
+    const manager = initManager(harness);
+    const right = manager.create({ id: 'right-circle', chrome: 'bare', cornerSnapping: true, width: 48 });
+    const left = manager.create({ id: 'left-circle', chrome: 'bare', cornerSnapping: true, width: 48 });
+    right.el.getBoundingClientRect = () => ({ left: 700, right: 748, top: 250, bottom: 298, width: 48, height: 48 });
+    left.el.getBoundingClientRect = () => ({ left: 20, right: 68, top: 250, bottom: 298, width: 48, height: 48 });
+    const auto = manager.buttonAutoHide;
+    auto.pointer = { x: 725, y: 275 };
+    auto.setEnabled(true);
+    t.mock.timers.tick(1500);
+    assert.equal(right.el.classList.contains('grid-button-tucked'), false, 'hover stays revealed');
+    auto.pointer = { x: 400, y: 300 }; auto.refresh();
+    t.mock.timers.tick(500);
+    auto.pointer = { x: 410, y: 310 }; auto.refresh();
+    t.mock.timers.tick(300);
+    auto.pointer = { x: 40, y: 275 }; auto.refresh();
+    t.mock.timers.tick(100);
+    assert.equal(right.el.classList.contains('grid-button-tucked'), true, 'right edge hides on time even while left is hovered');
+    assert.equal(left.el.classList.contains('grid-button-tucked'), false);
+    auto.pointer = { x: 785, y: 275 }; auto.refresh();
+    assert.equal(right.el.classList.contains('grid-button-tucked'), false, 'corridor between button and edge reveals');
+    auto.pointer = { x: 400, y: 300 }; auto.refresh();
+    t.mock.timers.tick(800);
+    auto.pointer = { x: 725, y: 275 }; auto.refresh();
+    t.mock.timers.tick(200);
+    assert.equal(right.el.classList.contains('grid-button-tucked'), false, 'returning cancels the pending hide');
+    manager.destroy();
+    assert.equal(auto.timers.size, 0);
+});
+
+test('auto-hide loads preferences, respects a newer toggle and removes pending resources on unload', async (t) => {
+    const harness = createHarness(t);
+    let resolveSettings;
+    const get = harness.grid.modules.get;
+    harness.grid.modules.get = (id) => id === 'core.storage'
+        ? { api: { ...get(id).api, getUserSettings: () => new Promise((resolve) => { resolveSettings = resolve; }) } }
+        : get(id);
+    const manager = initManager(harness);
+    const auto = manager.buttonAutoHide;
+    harness.grid.modules.emit('settings:changed', { key: 'autoHideButtons', value: true });
+    resolveSettings({ autoHideButtons: false });
+    await Promise.resolve();
+    assert.equal(auto.enabled, true, 'late storage read cannot override the toggle');
+    const layer = auto.layer;
+    manager.destroy();
+    assert.equal(layer.parentNode, null);
+    assert.equal(auto.destroyed, true);
+    assert.equal(auto.disposers.length, 0);
+    const replacement = initManager(harness);
+    resolveSettings({ autoHideButtons: true });
+    await Promise.resolve();
+    assert.equal(replacement.buttonAutoHide.enabled, true);
+    assert.equal(harness.document.body.children.filter((el) => el.className === 'grid-button-edges').length, 1);
+});
+
+
+test('auto-hide corner controls reveal from either adjoining edge without exposing other rails', (t) => {
+    const previousWindow = globalThis.window;
+    globalThis.window = { innerWidth: 800, innerHeight: 600 };
+    t.after(() => { globalThis.window = previousWindow; });
+    const harness = createHarness(t);
+    const manager = initManager(harness);
+    const make = (id, left, top) => {
+        const widget = manager.create({ id, chrome: 'bare', cornerSnapping: true, width: 48 });
+        widget.el.getBoundingClientRect = () => ({ left, top, right: left + 48, bottom: top + 48, width: 48, height: 48 });
+        return widget;
+    };
+    const corners = [make('tl', 20, 20), make('tr', 732, 20), make('bl', 20, 532), make('br', 732, 532)];
+    const rails = [make('left', 20, 250), make('right', 732, 250), make('top', 376, 20), make('bottom', 376, 532)];
+    const auto = manager.buttonAutoHide;
+    const cases = [
+        [{ x: 400, y: 599 }, [2, 3], 3],
+        [{ x: 400, y: 1 }, [0, 1], 2],
+        [{ x: 1, y: 300 }, [0, 2], 0],
+        [{ x: 799, y: 300 }, [1, 3], 1]
+    ];
+    for (const [pointer, visibleCorners, visibleRail] of cases) {
+        auto.pointer = null;
+        auto.setEnabled(true);
+        auto.pointer = pointer;
+        auto.refresh(false);
+        corners.forEach((widget, index) => assert.equal(widget.el.classList.contains('grid-button-tucked'), !visibleCorners.includes(index), widget.id));
+        rails.forEach((widget, index) => assert.equal(widget.el.classList.contains('grid-button-tucked'), index !== visibleRail, widget.id));
+    }
+    auto.pointer = null;
+    auto.setEnabled(true);
+    harness.document.activeElement = auto.targets.get('bottom');
+    auto.refresh(false);
+    assert.equal(corners[2].el.classList.contains('grid-button-tucked'), false);
+    assert.equal(corners[3].el.classList.contains('grid-button-tucked'), false);
+    manager.destroy();
+});
+
+
+test('auto-hide respects live native hit-testing for partial/full overlap, layout changes and overlays', (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const previousWindow = globalThis.window;
+    globalThis.window = { innerWidth: 800, innerHeight: 600 };
+    t.after(() => { globalThis.window = previousWindow; });
+    const harness = createHarness(t);
+    const manager = initManager(harness);
+    const circle = manager.create({ id: 'covered', chrome: 'bare', cornerSnapping: true, width: 48 });
+    circle.el.getBoundingClientRect = () => ({ left: 700, right: 748, top: 250, bottom: 298, width: 48, height: 48 });
+    const overlay = harness.document.createElement('div');
+    overlay.className = 'grid-window';
+    let bounds = { left: 650, top: 200, right: 725, bottom: 400 };
+    let pointerEvents = true;
+    harness.document.elementFromPoint = (x, y) => bounds && pointerEvents
+        && x >= bounds.left && x <= bounds.right && y >= bounds.top && y <= bounds.bottom
+        ? overlay : harness.document.body;
+    const auto = manager.buttonAutoHide;
+    const move = (x, y) => { auto.pointer = { x, y }; auto.refresh(); };
+    const tucked = () => circle.el.classList.contains('grid-button-tucked');
+    auto.setEnabled(true);
+    move(710, 274);
+    assert.equal(tucked(), true, 'covered half of the original footprint cannot reveal');
+    move(740, 274);
+    assert.equal(tucked(), false, 'the exposed half reveals normally');
+    assert.ok(!manager.circularLayer.style.zIndex, 'revealing leaves window hit-testing intact');
+    move(710, 274);
+    t.mock.timers.tick(900);
+    assert.equal(tucked(), true, 'covered pixels cannot hold the button open');
+    bounds.right = 800;
+    move(740, 274);
+    assert.equal(tucked(), true, 'full overlap blocks the entire footprint');
+    move(799, 274);
+    assert.equal(tucked(), true, 'a window-covered edge corridor cannot reveal either');
+    bounds.right = 725; // window resize exposes the same stationary pointer
+    auto.refresh();
+    assert.equal(tucked(), false);
+    bounds = { left: 760, top: 200, right: 800, bottom: 400 }; // move under the pointer
+    auto.refresh();
+    t.mock.timers.tick(900);
+    assert.equal(tucked(), true);
+    bounds = null; // window close
+    auto.refresh();
+    assert.equal(tucked(), false, 'closing the window restores normal hover');
+    for (const className of ['context-menu', 'modal-backdrop', 'grid-widget']) {
+        overlay.className = className;
+        bounds = { left: 0, top: 0, right: 800, bottom: 600 };
+        auto.revealed.clear();
+        auto.refresh();
+        assert.equal(tucked(), true, className);
+    }
+    pointerEvents = false;
+    auto.refresh();
+    assert.equal(tucked(), false, 'pointer-events:none overlays pass hover through');
+    auto.pointer = null;
+    harness.document.activeElement = circle.body;
+    auto.refresh();
+    assert.equal(tucked(), false, 'keyboard focus remains a supported reveal path');
+    harness.document.activeElement = null;
+    const canvas = harness.document.createElement('canvas');
+    canvas.className = 'grid-scene-canvas';
+    harness.document.elementFromPoint = () => canvas;
+    move(725, 274);
+    assert.equal(tucked(), false, 'the scene canvas permits ordinary footprint hover');
 });

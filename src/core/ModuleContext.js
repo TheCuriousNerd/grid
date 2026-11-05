@@ -276,7 +276,7 @@ export class ScopedModules {
     setInstalledOrder(ids) { return this._manager.setInstalledOrder(ids); }
     checkInstalledOrder() { return this._manager.checkInstalledOrder(); }
     autoSortInstalled(options) { return this._manager.autoSortInstalled(options); }
-    install(url) { return this._manager.install(url); }
+    install(url, options) { return this._manager.install(url, options); }
     installFromCode(code, options) { return this._manager.installFromCode(code, options); }
     uninstall(id) { return this._manager.uninstall(id); }
     clearRelatedData(id) { return this._manager.clearRelatedData(id); }
@@ -288,7 +288,15 @@ export class ScopedModules {
     }
     reloadFromCode(code, options) { return this._manager.reloadFromCode(code, options); }
     list() { return this._manager.list(); }
+    getSandboxPermissions(id) { return this._manager.getSandboxPermissions(id); }
+    setSandboxPermissions(id, permissions, options) { return this._manager.setSandboxPermissions(id, permissions, options); }
+    revokeSandboxPermissions(id) { return this._manager.revokeSandboxPermissions(id); }
+    getExecutionStatus(id) { return this._manager.getExecutionStatus(id); }
+    getExecutionMode(id) { return this._manager.getExecutionMode(id); }
     getState(id) { return this._manager.getState(id); }
+    acquireSpaceModule(options) { return this._manager.acquireSpaceModule(options); }
+    finalizeSpaceModuleJoin(space, success) { return this._manager.finalizeSpaceModuleJoin(space, success); }
+    getSpaceModuleUsage(id) { return this._manager.getSpaceModuleUsage(id); }
 
     // Introspection kept for backward compatibility
     // (e.g. ConsoleManager lists this.grid.modules.modules.keys()).

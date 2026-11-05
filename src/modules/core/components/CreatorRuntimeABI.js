@@ -2,12 +2,14 @@ export const CREATOR_RUNTIME_ABI_VERSION = 1;
 
 export const CREATOR_RUNTIME_GRANTS = Object.freeze([
     'commands.transform',
+    'commands.presentation',
     'commands.component',
     'commands.action',
     'commands.emit',
     'queries.object',
     'queries.components',
     'queries.player',
+    'queries.time',
     'queries.physics',
     'timers',
     'random',
@@ -37,6 +39,8 @@ const GRAPH_EVENTS = new Set([
 ]);
 const GRAPH_COMMANDS = new Set([
     'commands.transform',
+    'commands.presentTransform',
+    'commands.releaseTransform',
     'commands.setComponentProperty',
     'commands.invoke',
     'commands.emit',
@@ -54,6 +58,7 @@ const GRAPH_QUERIES = new Set([
     'queries.objectByLabel',
     'queries.components',
     'queries.player',
+    'queries.localTime',
     'queries.raycast',
     'queries.segmentCast',
     'queries.sphereCast',

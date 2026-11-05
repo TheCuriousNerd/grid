@@ -33,8 +33,7 @@ export class ContextMenu {
             display: 'none',
             minWidth: '160px',
             maxWidth: '280px',
-            backgroundColor: 'rgba(20, 20, 30, 0.95)',
-            backdropFilter: 'blur(12px)',
+            backgroundColor: '#14141e',
             borderRadius: '8px',
             border: '1px solid rgba(255, 255, 255, 0.1)',
             boxShadow: '0 8px 32px rgba(0, 0, 0, 0.4)',
@@ -42,7 +41,10 @@ export class ContextMenu {
             zIndex: '100000',
             fontFamily: "'Inter', sans-serif",
             fontSize: '13px',
-            overflow: 'hidden'
+            maxHeight: 'calc(100vh - 20px)',
+            boxSizing: 'border-box',
+            overflowX: 'hidden',
+            overflowY: 'auto'
         });
 
         document.body.appendChild(this.container);
@@ -120,8 +122,7 @@ export class ContextMenu {
                 display: none;
                 min-width: 160px;
                 max-width: 280px;
-                background-color: rgba(20, 20, 30, 0.95);
-                backdrop-filter: blur(12px);
+                background-color: #14141e;
                 border-radius: 8px;
                 border: 1px solid rgba(255, 255, 255, 0.1);
                 box-shadow: 0 8px 32px rgba(0, 0, 0, 0.4);

@@ -61,6 +61,43 @@ export default {
 };
 ```
 
+Use `core.ui.api.confirm` for an in-app confirmation instead of the browser's
+blocking `window.confirm`:
+
+```javascript
+const accepted = await grid.modules.get('core.ui')?.api?.confirm?.({
+  title: 'Delete saved item?',
+  message: 'This permanently removes the selected saved item.',
+  confirmLabel: 'Delete item',
+  signal: ctx.signal
+});
+if (!accepted || ctx.signal.aborted) return;
+// Recheck the target and relevant state before performing the action.
+```
+
+Confirmations use standard WindowManager chrome: they open in front, can be
+dragged by their title bar, and cannot be placed into the shared world.
+The promise resolves to `true` only after explicit confirmation. Cancel, Escape,
+an aborted signal, a replacement dialog, or a UI module unload resolves it to
+`false`. The action row stays at the bottom-right when the window grows, and
+small windows remain scrollable. Messages render as plain-text paragraphs.
+For structured content, pass `blocks` instead of the displayed message: an array
+of `{ type: 'paragraph' | 'code', text, label? }` entries. Code blocks use a
+monospace inset panel; optional labels appear above their text. All content is
+rendered as text, never HTML. For example:
+
+```javascript
+blocks: [
+  { type: 'paragraph', text: 'Delete this saved object?' },
+  { type: 'code', label: 'Red cube', text: 'core:cube\nobject-id' },
+  { type: 'paragraph', text: 'You can undo this action.' }
+]
+```
+
+Resolve the UI API live, pass the owning
+module or view's abort signal, and account for state changes while awaiting the
+dialog. This UI does not grant privileged Electron permissions.
+
 Install and manage a module from the in-world console:
 
 ```text
@@ -95,8 +132,9 @@ Use this decision order for user-visible space content:
    Grid installation, they require no external module to render or operate.
 2. **Create and change content through `core.ui` active-world actions.** Use
    `spawnEntityFromData`, `spawnEntityGraphFromData`, `transformEntity`,
-   `renameEntity`, `removeEntity`, and `interactEntity`. They keep the active
-   layer's permission, owner-authority, undo, persistence, and synchronization
+   `setEntityPresentation`, `setEntitiesMovementLocked`, `renameEntity`, `removeEntity`,
+   `removeEntities` (several objects as one undo step), and `interactEntity`.
+   They keep the active layer's permission, owner-authority, undo, persistence, and synchronization
    boundaries intact. Do not use the raw entity registry for ordinary
    user-visible edits.
 3. **Keep module-only state outside the shared object shape.** Preferences,
@@ -110,18 +148,37 @@ Use this decision order for user-visible space content:
    show the base object, but it does not run the missing component's rendering,
    behavior, or actions. Never present that degraded object as fully
    interactive.
-5. **Register a custom entity type only as a last resort.** Today a client
-   without the type's provider cannot instantiate that entity, so it will not
-   see or interact with the object. Put enough bounded, serializable fallback
-   metadata in the entity data for a future generic placeholder renderer, but
-   do not depend on that renderer until it exists. Never embed executable code,
-   secrets, or unbounded payloads as fallback metadata. More importantly, do
-   not load an owned personal layer containing custom entities while their
-   provider is disabled, uninstalled, or broken: the current restore path omits
-   unknown types and can then persist the reduced layer, permanently removing
-   those records and their fallback metadata. Re-enable or reinstall the exact
-   provider before loading that layer. The planned placeholder renderer must
-   preserve opaque missing-type records before this warning can be relaxed.
+5. **Register a custom entity type only as a last resort.** A client without an
+   active provider retains the entity's original type, stable ID, serialized
+   data, transforms, owner, and object access policy in an inert core-rendered
+   placeholder. Grid does not run its custom renderer, behavior, interactions,
+   or component records. Registering or enabling the provider replaces the
+   placeholder with the real implementation under the same ID; disabling,
+   unloading, or unregistering it returns the entity to its placeholder without
+   changing layer membership. Provider construction failure also degrades a
+   restored or replicated record instead of aborting the whole layer. These
+   same-ID transitions emit `entity:implementation-replaced` and
+   `entity:changed` (`reason: 'implementation-replaced'`), not the ordinary
+   `entity:removed` or `entity:spawned` lifecycle used for world edits.
+
+   The only provider-authored presentation data the placeholder interprets is
+   this optional, versioned schema:
+
+   ```javascript
+   fallbackPresentation: {
+     version: 1,
+     shape: 'box',                 // box | sphere | cylinder | pyramid | capsule
+     color: '#336699',             // exactly six hexadecimal RGB digits
+     label: 'Information marker',  // whitespace-normalized, at most 96 characters
+     bounds: { x: 1, y: 2, z: 1 }  // each axis clamped to 0.05–16
+   }
+   ```
+
+   URLs, HTML, shaders, asset references, and provider-specific fields are never
+   interpreted by the fallback. Renderer resources are globally bounded (512
+   visible placeholder meshes, 64 labels, and 64 shared material colors); every
+   record is still retained when a visual budget is exhausted. Never embed
+   executable code, secrets, or unbounded payloads as fallback metadata.
 
 For example, a module can create authored content that remains a normal Grid
 object by attaching built-in component records at spawn time:
@@ -258,8 +315,8 @@ space authority flows:
 const ui = grid.modules.get('core.ui')?.api;
 
 const world = ui.inspectActiveWorld({ limit: 100 });
-// Each entity summary contains only id/type/name, finite transforms,
-// visibility, interaction metadata, and canModify/canDelete flags.
+// Bounded summaries: identity, finite transforms, appearance/motion,
+// supported geometry/component fields, interaction and permission flags.
 
 await ui.spawnEntityFromData('core:cube', {
   position: { x: 0, y: 1, z: -3 },
@@ -271,7 +328,13 @@ ui.transformEntity(entityId, {
   position: { x: 1, y: 2, z: 3 }
 }, 'example move');
 ui.renameEntity(entityId, 'Renamed object', 'example rename');
+ui.setEntityPresentation(entityId, { color: '#66ccff', opacity: 0.8 });
+ui.setEntitiesMovementLocked([entityId], true, 'lock support');
+ui.frameEntities([entityId]); // Local navigation camera only; not a world edit.
 ui.removeEntity(entityId, 'example delete');
+ui.removeEntities([firstId, secondId], 'example delete'); // One undo step.
+// For generated bone helpers, rebind surviving children directly to their bones:
+ui.removeEntities(helperIds, 'remove bone helpers', { preserveBoneAttachments: true });
 ui.interactEntity(entityId, grid.moduleId);
 ```
 
@@ -280,12 +343,90 @@ params, file manifests/bytes, and inactive layers. `interactEntity()` only
 dispatches an interaction already authored for that active object; it does not
 create a general event or script-execution capability.
 
+Inspection accepts `{ query, entityId, after, limit }` (100 records by default,
+500 maximum). Search matches exposed name/type/ID plus a bone object's stable
+bone key or model ID; follow `nextCursor` as `after` with the same filters.
+Hidden objects and bones filtered out of the Objects window remain queryable
+and editable through the same active-layer permissions. Bone summaries expose
+`bone: { modelObjectId, key, mode }`; they never expose live skeleton nodes.
+Appearance/motion, torus geometry, and
+allowlisted light/material fields are summaries, not arbitrary component data.
+Re-inspect exact IDs after changes instead of assuming a truncated page contains
+every object.
+
+`setEntitiesMovementLocked(ids, locked, label)` accepts 1–32 distinct active IDs
+and a boolean. It checks all modify permissions before writing, persists and
+syncs locks, and records one undo entry. It returns sanitized summaries (including
+`movementLocked`) or null on refusal. Locks prevent direct dragging and preserve
+physics, animation and interactions; descendants must be targeted explicitly.
+
+`inspectEntityProperties(id)` returns a per-object scalar schema and values;
+`setEntityProperties(id, patch)` validates the entire patch and uses native
+property persistence/runtime/undo. It includes applicable file/media and model
+orientation controls. Model axis changes must be separate patches.
+`setEntitiesVisibility(ids, visible)` preflights 1–32 active targets and records
+one undo entry, updating rendered visibility immediately.
+
+`inspectDuplication(ids, { includeChildren })` reports a complete assembly plan.
+`await duplicateEntities(ids, { expectedEntityIds: plan.entityIds, includeChildren,
+offset }, { signal, isCurrent })` copies up to 32 objects atomically. Internal
+typed references, native action targets, attachments and linked Prefab provenance
+are remapped; external links remain external. Missing component definitions are
+refused. Stale plans, permission/lifecycle changes and placement failures leave
+no partial copies or history entry.
+
+`inspectWorldHistory()` exposes only guarded native top entries. Repeat the
+returned ID and targets in `await applyWorldHistory(action, entryId, entityIds,
+space)`; stale/denied requests fail. Generic module undo entries remain opaque.
+`registerWorldUndo(entry, { entityIds, space })` adds metadata and current
+profile/layer/modify guards to an object/space command. Use ordinary
+`registerUndo` for other kinds of state; never label private UI or settings
+changes as world edits. Native spawn/delete paths use direction-specific guards.
+
+`setEntityPresentation()` validates color, opacity, rotation/bob flags and
+speed, and wireframe through the existing permission-aware property/undo path.
+`frameEntities()` accepts 1–64 distinct visible active objects and refuses XR,
+orthographic, and cinematic cameras. Object visibility does not prove that it
+is inside the current camera frame.
+
+`spawnEntityGraphFromData(records, historyLabel, { signal, isCurrent })` rechecks
+cancellation and spawn permission during placement, rolls back partial creation,
+and adds one undo entry only on success. Tie asynchronous placement to the
+caller's lifecycle.
+
+`spawnBoneAnchorGraph(records, modelId, helperIds, options)` uses the same
+placement boundary and returns `{ spawned, reattachedCount }`. It additionally
+reparents direct bone followers and props on the opposite helper set beneath
+matching anchors, or joint controls with `options.pose: true`, while preserving
+exact transforms, checking every affected prop's edit permission, rolling back failed placement/rebinding, and recording
+one Undo for both parts. An empty record list can reuse existing helpers and
+switch props between the sets. Other authored prop subtrees keep their hierarchy.
+Ordinary empty prop followers carry `boneHelperRole: 'prop'` on their Parent /
+Attachment record so helper removal and recreation preserve their identity.
+Props nested beneath controls retain their explicit bone binding so they follow
+the final posed joint, including blended FK and clamped IK, rather than the gizmo
+frame. Normally call
+`core.assets.api.createModelBoneAnchors` instead of constructing helper graphs.
+
 Create DOM panels with `core.ui.api.createWindow()`, register a stable kind for
 reload/persistence reconstruction, and keep params serializable. Every managed
 desktop window has Grid's world-placement privacy toggle. A producer may set
 `privatePlacement: true` as its initial default, but the privacy control and
 serialization boundary belong to `WindowManager`, not the module. Placement
 privacy cannot change while a window is in 3D; retract it before toggling.
+
+Pass the token-aware window-kind registration disposer to `ctx.use()`; these
+kinds are not automatically purged by owner. For a clean core reload, an
+unplaced registered window can supply serializable `captureReloadState()` in
+its creation options; its kind builder receives `{ restoring: true,
+reloadState }`. This is bounded presentation-only state, never credentials or
+grants, and is separate from module HMR. Placed windows restore from world
+records. See [Core Images](./CORE_IMAGES.md).
+
+Await `core.ui.api.confirm(options)` for destructive or privileged UI actions,
+passing a lifecycle `signal`. Cancellation or UI teardown resolves false.
+After approval, re-resolve targets/modules and recheck permissions and scope;
+an answer for an old target cannot authorize changing its replacement.
 
 ### World templates
 
@@ -481,6 +622,15 @@ their owner unloads.
 - `onUnload(grid, { reloading })`
 - `onEnable(grid)` / `onDisable(grid)`
 - `onSpaceEnter(space)` / `onSpaceLeave(space)`
+
+For module-owned world objects that persist between visits, teardown can call
+`core.spaces.api.removeOwnedEntitiesByTag(tag, ownerPublicKey)`. It returns the
+number removed, requires the current profile's public key, and matches only
+objects whose own `data[tag]` is exactly `true`. It removes matching objects
+from loaded layers, unloaded personal-layer snapshots, and saved Plaza content
+through the usual persistence and replication paths. Named world saves remain
+unchanged. Use this for disable/unload cleanup; ordinary world edits still use
+the active-world actions above.
 
 Current hook points include `module:load` and `entity:spawn`. Return a transformed
 value or `null` to veto from a filter hook.
@@ -1398,3 +1548,34 @@ The extension API is versioned. Declare the minimum API version in your manifest
 ```
 
 Grid will warn users if an extension may be incompatible with their version.
+
+
+### User avatar object targets
+
+Active colocated presence avatars are included by `core.ui.api.inspectActiveWorld`
+even when the local first-person avatar is hidden. Their stable entity ID is
+`avatar-${publicKey}`, the same for the owner and other viewers. Their
+`canDelete` is false; only the local avatar may report `canModify`, subject to
+ordinary edit permission. `transformEntity(id, { position: { x, y, z } })` moves
+that local player through the scene's root-position path, respects teleport
+restrictions, and supports undo. Rotation/scale, arbitrary presentation changes,
+rename, removal, and duplication remain unsupported for presence-owned avatars.
+
+A saved child's Parent / Attachment may reference a live user root or VRM bone.
+`core.assets.api.listModelBones(id)` lists its bounded bone targets without
+revealing the parser or live Three.js nodes; `parentValue`, `depth`, and `order`
+describe their imported hierarchy and traversal order.
+`createModelBoneAnchors(id, { pose })`
+creates nested, permission-checked saved empties. Both follow-anchor and joint-control
+creation reparent direct bone-following props and props on the opposite helper
+set under matching helpers without changing their transforms, reuse existing
+helpers, and report `reattachedCount` when props were moved. Creation and parenting share one Undo. Posing additionally requires
+the avatar owner. `removeModelBoneAnchors(id, { pose })` removes the corresponding
+generated anchor/control set as one undoable operation and returns
+`{ objectCount, remainingCount }`. It checks source edit and every helper's delete
+permission and each affected child's edit permission before mutation. Surviving
+props are rebound directly to the same bones with exact local transforms, and
+one Undo restores both helpers and original bindings. References that use a
+helper as an IK pole or rig model must be changed explicitly before removal. `core.presence.api.setAvatarBoneDisplay(id, 'show' | 'hide' | 'authored')`
+is viewer-local and leaves these public targets active. Identity disc builder
+parts do not expose separate attachment targets.

@@ -345,6 +345,27 @@ export class AnimationBindingManager {
         return this.clearAnimationContributions(ownerToken);
     }
 
+    checkpointAnimationContributions(ownerToken) {
+        const previous = this.ownerRecords.get(ownerToken);
+        let restored = false;
+        return () => {
+            if (restored || this.destroyed) return false;
+            restored = true;
+            this.reconcilePersistenceTransform();
+            const current = this.ownerRecords.get(ownerToken);
+            if (previous) this.ownerRecords.set(ownerToken, previous);
+            else this.ownerRecords.delete(ownerToken);
+            const diagnostics = [];
+            // Restore only this owner, including its original blend order.
+            // Other writers and newer authored edits remain live.
+            for (const key of new Set([
+                ...(current?.groups.keys() || []), ...(previous?.groups.keys() || [])
+            ])) this._recomputeTarget(key, diagnostics);
+            this._recordDiagnostics(diagnostics);
+            return true;
+        };
+    }
+
     captureAnimationBindings(bindings = [], options = {}) {
         const result = new Map();
         const diagnostics = [];
@@ -373,11 +394,12 @@ export class AnimationBindingManager {
         return this.captureAnimationBindings(bindings, options);
     }
 
-    reconcilePersistenceTransform() {
+    reconcilePersistenceTransform({ object = null, authoredTransform = null } = {}) {
         if (this.destroyed) return false;
         let changed = false;
         for (const lease of this.objectLeases.values()) {
-            if (transformMatches(lease.object, lease.lastAppliedTransform)) continue;
+            const explicit = lease.object === object && authoredTransform;
+            if (!explicit && transformMatches(lease.object, lease.lastAppliedTransform)) continue;
             // Presentation-owned channels still contain their sampled values.
             // Adopt only axes that changed since our last application so an
             // unrelated editor rotation cannot accidentally serialize an
@@ -387,7 +409,9 @@ export class AnimationBindingManager {
             const authoredBase = persisted && persisted !== lease.object
                 ? captureTransform(persisted)
                 : lease.base;
-            lease.base = mergeChangedTransform(
+            // Explicit transaction state is authoritative even when an edited
+            // axis happens to equal the last displayed animation sample.
+            lease.base = explicit ? captureTransform(authoredTransform) : mergeChangedTransform(
                 authoredBase,
                 current,
                 lease.lastAppliedTransform

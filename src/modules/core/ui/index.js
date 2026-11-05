@@ -1,10 +1,16 @@
+import { isActiveAvatar } from '../presence/AvatarEditing.js';
+import { ConfirmationDialog } from './ConfirmationDialog.js';
 import { UIManager } from './UIManager.js';
 import { MainMenu } from './MainMenu.js';
 import { SpaceMap } from './SpaceMap.js';
 import { LayerHistoryWindow } from './LayerHistoryWindow.js';
 import { ContextMenu } from './ContextMenu.js';
 import { ChatPanel } from './ChatPanel.js';
+import { AvatarEmotesWindow } from './AvatarEmotesWindow.js';
+import { BroadcastPanel } from './BroadcastPanel.js';
+import { removeAvatarFromCyberdeck } from './AvatarPickerState.js';
 import { WorldInteractions } from './WorldInteractions.js';
+import { getSpaceTeleportRestriction } from '../spaces/SpaceTeleportPolicy.js';
 import { WindowManager } from './WindowManager.js';
 import { WidgetManager } from './WidgetManager.js';
 import { Minimap } from './Minimap.js';
@@ -20,6 +26,7 @@ import { HelpRegistry } from './HelpRegistry.js';
 import { SettingsRegistry } from './SettingsRegistry.js';
 import { ModuleActionsRegistry } from './ModuleActionsRegistry.js';
 import { CyberdeckWindow } from './CyberdeckWindow.js';
+import { DiscBuilderWindow } from './DiscBuilderWindow.js';
 import { FriendsWindow } from './FriendsWindow.js';
 import { PartyHUD } from './PartyHUD.js';
 import {
@@ -35,6 +42,88 @@ export function bindUiApi(module) {
     }
 }
 
+export function registerWindowConsoleCommand(module, ctx = null) {
+    const grid = module?.grid;
+    const consoleApi = grid?.modules?.get?.('core.console')?.api;
+    if (!consoleApi?.registerCommand) return false;
+    const owner = grid.moduleId || 'core.ui';
+    const say = (message, color = '#cbd5e1', level = 'log') =>
+        grid.modules.get('core.console')?.api?.log?.(message, color, level);
+    const dispose = consoleApi.registerCommand('windows', (args = []) => {
+        const sub = String(args[0] || 'list').toLowerCase();
+        if (!['list', 'summary', 'info'].includes(sub)
+            || (sub !== 'info' && args.length > 1)
+            || (sub === 'info' && args.length < 2)) {
+            say('Usage: windows [list|summary|info <id|title>]', '#ff7272', 'error');
+            return;
+        }
+        const diagnostics = grid.modules.get('core.ui')?.api?.getWindowDiagnostics?.()
+            || module.api?.getWindowDiagnostics?.();
+        if (!diagnostics) {
+            say('Window diagnostics are unavailable.', '#ff7272', 'error');
+            return;
+        }
+        const windows = diagnostics.windows || [];
+        const counts = (state) => windows.filter((entry) => entry.state === state).length;
+        if (sub === 'summary') {
+            say(
+                `Windows: ${windows.length} total · ${counts('desktop')} desktop · `
+                + `${counts('placed')} placed · ${counts('minimized')} minimized · `
+                + `${counts('maximized')} maximized`,
+                '#67d8ef',
+                'info'
+            );
+            say(
+                `  ${diagnostics.registeredKinds ?? 0} registered kinds · `
+                + `${diagnostics.worldSurfaces ?? 0} world surfaces · `
+                + `layer ${diagnostics.layerMode || 'unknown'}`
+            );
+            return;
+        }
+        if (sub === 'info') {
+            const target = args.slice(1).join(' ').trim().toLocaleLowerCase();
+            const matches = windows.filter((entry) =>
+                String(entry.id).toLocaleLowerCase() === target
+                || String(entry.title).toLocaleLowerCase() === target);
+            if (!matches.length) {
+                say(`No open window matches '${args.slice(1).join(' ')}'.`, '#ff7272', 'error');
+                return;
+            }
+            if (matches.length > 1) {
+                say(`Multiple open windows match '${args.slice(1).join(' ')}'; use an id from 'windows list'.`, '#ffbd66', 'warn');
+                return;
+            }
+            const entry = matches[0];
+            say(`${entry.title} (${entry.id})`, '#67d8ef', 'info');
+            say(
+                `  kind ${entry.kind} · ${entry.state} · ${entry.visible ? 'visible' : 'hidden'}`
+                + ` · ${entry.privatePlacement ? 'private placement' : 'ordinary placement'}`
+            );
+            say(
+                `  ${entry.placeable ? 'placeable' : 'desktop only'} · `
+                + `${entry.resizable ? 'resizable' : 'fixed size'}`
+            );
+            return;
+        }
+
+        say(`Open windows (${windows.length}):`, '#67d8ef', 'info');
+        if (!windows.length) say('  none', '#91a0b5', 'info');
+        for (const entry of windows) {
+            say(
+                `  ${entry.id} · ${entry.title} · ${entry.kind} · ${entry.state}`
+                + `${entry.privatePlacement ? ' · private' : ''}`
+            );
+        }
+    }, 'List open windows and inspect their lifecycle state', {
+        owner,
+        usage: 'windows [list|summary|info <id|title>]',
+        examples: ['windows', 'windows summary', 'windows info desktop-1'],
+        category: 'Windows'
+    });
+    if (dispose) ctx?.use?.(dispose);
+    return !!dispose;
+}
+
 const CoreUI = {
     async onLoad(grid, ctx) {
         this.grid = grid;
@@ -47,6 +136,9 @@ const CoreUI = {
         this.mainMenu.init();
 
         this.windowManager = new WindowManager(grid);
+        this.confirmationDialog = new ConfirmationDialog(this.windowManager);
+        const confirmationDialog = this.confirmationDialog;
+        ctx.use(() => confirmationDialog.destroy());
         // Hot reload: window kinds other modules registered survive the swap.
         this.windowManager.init(
             ctx?.previousState?.windowKinds,
@@ -122,6 +214,13 @@ const CoreUI = {
         this.cyberdeck = new CyberdeckWindow(grid, this.windowManager);
         this.cyberdeck.init();
 
+        this.discBuilder = new DiscBuilderWindow(grid, this.windowManager);
+        this.discBuilder.init();
+        this.avatarEmotes = new AvatarEmotesWindow(grid, this.windowManager);
+        this.avatarEmotes.init(ctx);
+        this.broadcastPanel = new BroadcastPanel(grid, this.windowManager);
+        this.broadcastPanel.init(ctx, ctx?.previousState?.broadcastPanelState);
+
         this.friendsWindow = new FriendsWindow(grid);
         this.friendsWindow.init(this.windowManager);
 
@@ -154,6 +253,8 @@ const CoreUI = {
         const consoleApi = grid.modules.get('core.console')?.api;
         if (!consoleApi?.registerCommand) return;
 
+        registerWindowConsoleCommand(this, ctx);
+
         const register = (name, callback, help, metadata) => {
             const dispose = consoleApi.registerCommand(name, callback, help, {
                 owner: grid.moduleId,
@@ -163,9 +264,18 @@ const CoreUI = {
         };
         const say = (message, color = '#cbd5e1', level = 'log') =>
             grid.modules.get('core.console')?.api?.log?.(message, color, level);
+        register('broadcast', () => grid.modules.get('core.ui')?.api?.openBroadcast?.(),
+            'Open saved cameras and display-capture output', {
+                usage: 'broadcast', examples: ['broadcast'], category: 'Cameras'
+            });
         const finiteCoordinates = (values) => values.length === 3
             && values.every((value) => cleanCoordinate(value) !== null);
         const teleportCoordinates = (values) => {
+            const restriction = getSpaceTeleportRestriction(grid);
+            if (restriction) {
+                say(restriction, '#ff7272', 'error');
+                return;
+            }
             const [x, y, z] = values.map(cleanCoordinate);
             const ui = grid.modules.get('core.ui')?.api;
             if (!ui?.teleportTo?.({ x, y, z })) {
@@ -176,6 +286,11 @@ const CoreUI = {
         };
 
         register('goto', (args) => {
+            const restriction = getSpaceTeleportRestriction(grid);
+            if (restriction) {
+                say(restriction, '#ff7272', 'error');
+                return;
+            }
             if (finiteCoordinates(args)) {
                 teleportCoordinates(args);
                 return;
@@ -277,6 +392,7 @@ const CoreUI = {
         // Keep the Objects hierarchy XYZ readouts live without rebuilding its
         // focused/searchable DOM every frame.
         this.objectsMenu?.update?.(deltaTime);
+        this.worldInteractions?.pointerTools?.update();
         // Renders windows placed into 3D space.
         this.windowManager?.onUpdate?.(deltaTime);
         // Lightweight Canvas2D redraw, throttled internally and skipped while hidden.
@@ -306,11 +422,14 @@ const CoreUI = {
         const welcomeTourState = reloading && this.welcomeTour
             ? this.welcomeTour.captureState()
             : null;
+        const broadcastPanelState = reloading && this.broadcastPanel
+            ? this.broadcastPanel.captureState()
+            : null;
 
         // Reverse creation order; each destroy is isolated so one broken
         // component can't leave the rest of the UI half-alive.
         const components = [
-            this.partyHUD, this.friendsWindow, this.cyberdeck, this.helpMenu,
+            this.partyHUD, this.friendsWindow, this.broadcastPanel, this.avatarEmotes, this.discBuilder, this.cyberdeck, this.helpMenu,
             this.welcomeTour,
             this.moduleActionsRegistry,
             this.settingsRegistry, this.helpRegistry, this.objectsMenu,
@@ -331,6 +450,9 @@ const CoreUI = {
             }
         }
         this.partyHUD = this.friendsWindow = this.cyberdeck = this.helpMenu = this.welcomeTour = null;
+        this.discBuilder = null;
+        this.avatarEmotes = null;
+        this.broadcastPanel = null;
         this.helpRegistry = this.objectsMenu = null;
         this.settingsRegistry = this.moduleActionsRegistry = null;
         this.worldInteractions = this.chatPanel = this.contextMenu = null;
@@ -343,7 +465,7 @@ const CoreUI = {
         this.mainMenu = this.manager = null;
 
         if (windowKinds || widgetState || helpPages || settingsSections
-            || moduleActions || welcomeTourState) {
+            || moduleActions || welcomeTourState || broadcastPanelState) {
             return {
                 windowKinds,
                 windowKindDuplicateParams,
@@ -351,12 +473,18 @@ const CoreUI = {
                 helpPages,
                 settingsSections,
                 moduleActions,
-                welcomeTourState
+                welcomeTourState,
+                broadcastPanelState
             };
         }
     },
 
     api: {
+        openAvatarEmotes() { return this.avatarEmotes?.open(); },
+        openBroadcast() { return this.broadcastPanel?.open(); },
+        confirm(options) {
+            return this.confirmationDialog?.open(options) ?? Promise.resolve(false);
+        },
         showNotification(text, duration) {
             this.manager.showNotification(text, duration);
         },
@@ -389,10 +517,40 @@ const CoreUI = {
             return this.cyberdeck?.open?.(null, tab) || null;
         },
 
+        async importVrmAvatar(source) {
+            return this.cyberdeck?.importVrmAvatar?.(source) ?? null;
+        },
+
+        removeAvatarFromCyberdeck(hash) {
+            return removeAvatarFromCyberdeck(this.grid, hash);
+        },
+
+        // Open the Identity Disk Builder, optionally on a section
+        // ('start'|'layers'|'body'|'colors'|'effects'|'motion'|'library').
+        openDiscBuilder(tab = null) {
+            return this.discBuilder?.open?.({ tab }) || null;
+        },
+
         // Teleport near an entity and face it. Entity lookup happens inside
         // WorldInteractions so callers remain safe across movement/reloads.
         goToEntity(entityId) {
             return this.worldInteractions.goToEntity(entityId);
+        },
+
+        // Opens the existing permission-aware inspector without changing the object.
+        showEntityProperties(entityId) {
+            if (typeof window === 'undefined' || !window) return false;
+            const activeIds = this.grid.modules.get('core.spaces')?.api?.getActiveEntityIds?.();
+            const isActive = activeIds instanceof Set ? activeIds.has(entityId)
+                : Array.isArray(activeIds) && activeIds.includes(entityId);
+            const entity = this.grid.modules.get('core.entities')?.api?.get?.(entityId);
+            if (!entity || (!isActive && !isActiveAvatar(entity)) || !this.worldInteractions) return false;
+            return !!this.worldInteractions._showProperties(
+                entity,
+                Math.max(20, Math.round(window.innerWidth / 2 - 170)),
+                Math.max(40, Math.round(window.innerHeight / 2 - 240)),
+                'Properties'
+            );
         },
 
         // Teleport to exact coordinates while preserving camera orientation.
@@ -422,14 +580,52 @@ const CoreUI = {
         // Permission-aware, undoable spawn with authored serializable data.
         // Used by local object templates so components and appearance travel
         // through the same history path as ordinary world creation.
-        spawnEntityFromData(type, data, historyLabel = 'spawn') {
-            return this.worldInteractions.spawnEntityFromData(type, data, historyLabel);
+        openPointerTools() {
+            return this.worldInteractions?.pointerTools?.open();
+        },
+
+        isPointerToolAssigned(button) {
+            return this.worldInteractions?.pointerTools?.isAssigned(button) === true;
+        },
+
+        isLeftDragCameraEnabled() {
+            return this.worldInteractions?.pointerTools?.isLeftDragCameraEnabled() === true;
+        },
+
+        canBeginPointerCamera() {
+            const wi = this.worldInteractions;
+            return !!wi && !wi.moveState && !wi.dragState && !wi.rotateState
+                && !wi.boxState && !wi.entityPick && !wi._gizmoBusy();
+        },
+
+        isRightDragCameraEnabled() {
+            return this.worldInteractions?.pointerTools?.isRightDragCameraEnabled() !== false;
+        },
+
+        isPointerDragSelectionEnabled(button) {
+            return this.worldInteractions?.pointerTools?.isDragSelectionEnabled(button) ?? button === 0;
+        },
+
+        isPointerClickSelectionEnabled(button) {
+            return this.worldInteractions?.pointerTools?.isClickSelectionEnabled(button) === true;
+        },
+
+        beginPointerTool(event) {
+            return this.worldInteractions?.pointerTools?.begin(event) === true;
+        },
+
+        spawnEntityFromData(type, data, historyLabel = 'spawn', options = {}) {
+            return this.worldInteractions.spawnEntityFromData(type, data, historyLabel, options);
         },
 
         // Atomic, permission-aware graph placement used by multi-object
         // Prefabs. Component runtimes start only after every object exists.
-        spawnEntityGraphFromData(records, historyLabel = 'spawn graph') {
-            return this.worldInteractions.spawnEntityGraphFromData(records, historyLabel);
+        spawnEntityGraphFromData(records, historyLabel = 'spawn graph', options = {}) {
+            return this.worldInteractions.spawnEntityGraphFromData(records, historyLabel, options);
+        },
+
+        spawnBoneAnchorGraph(records, modelId, helperIds, options = {}) {
+            return this.worldInteractions.spawnBoneAnchorGraph(records, modelId, helperIds, options);
         },
 
         // Swap one object for a whole graph as a single undo entry, restoring
@@ -461,6 +657,28 @@ const CoreUI = {
             return this.worldInteractions.transformEntity(entityId, patch, historyLabel);
         },
 
+        setEntityPresentation(entityId, patch) {
+            return this.worldInteractions.setEntityPresentation(entityId, patch);
+        },
+
+        setEntitiesMovementLocked(entityIds, locked, historyLabel = 'lock movement') {
+            return this.worldInteractions.setEntitiesMovementLocked(entityIds, locked, historyLabel);
+        },
+
+        inspectEntityProperties(entityId) { return this.worldInteractions.inspectEntityProperties(entityId); },
+        setEntitiesVisibility(entityIds, visible) { return this.worldInteractions.setEntitiesVisibility(entityIds, visible); },
+        setEntityProperties(entityId, properties) { return this.worldInteractions.setEntityProperties(entityId, properties); },
+        runWorldMutation(work) { return this.worldInteractions.history.runMutation(work); },
+        inspectWorldHistory() { return this.worldInteractions.inspectWorldHistory(); },
+        applyWorldHistory(action, expectedEntryId, entityIds, space) { return this.worldInteractions.applyWorldHistory(action, expectedEntryId, entityIds, space); },
+        registerWorldUndo(entry, options) { return this.worldInteractions.registerWorldUndo(entry, options); },
+        duplicateEntities(entityIds, options, guard) { return this.worldInteractions.duplicateEntities(entityIds, options, guard); },
+        inspectDuplication(entityIds, options) { return this.worldInteractions.inspectDuplication(entityIds, options); },
+
+        frameEntities(entityIds) {
+            return this.worldInteractions.frameEntities(entityIds);
+        },
+
         renameEntity(entityId, name, historyLabel = 'rename') {
             return this.worldInteractions.renameEntity(entityId, name, historyLabel);
         },
@@ -469,14 +687,18 @@ const CoreUI = {
             return this.worldInteractions.removeEntity(entityId, historyLabel);
         },
 
+        removeEntities(entityIds, historyLabel = 'delete', options = {}) {
+            return this.worldInteractions.removeEntities(entityIds, historyLabel, options);
+        },
+
         removeFileReferences(hashes, historyLabel = 'forget missing file') {
             return this.worldInteractions.removeFileReferences(hashes, historyLabel);
         },
 
         // Dispatch only an interaction already authored for an active entity;
         // this does not create a new event/action capability.
-        interactEntity(entityId, source = 'module') {
-            return this.worldInteractions.interactEntity(entityId, source);
+        interactEntity(entityId, source = 'module', ...options) {
+            return this.worldInteractions.interactEntity(entityId, source, ...options);
         },
 
         // Create a managed floating window; see WindowManager.create.
@@ -620,6 +842,10 @@ const CoreUI = {
 
         setWidgetGroupPopoutDirection(id, direction) {
             return this.widgetManager.setGroupPopoutDirection(id, direction);
+        },
+
+        getWindowDiagnostics() {
+            return this.windowManager?.getDiagnostics?.() || null;
         },
 
         ungroupWidget(id) {

@@ -1,5 +1,20 @@
+import { AVATAR_DISC_CROUCH_DROP, normalizeAvatarModel, normalizeAvatarScale } from '../../../../shared/avatar-model.js';
+import { PROCEDURAL_SKY_GLSL } from './ProceduralSkyShader.js';
 import * as THREE from 'three';
+import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
+import {
+    createGridFloorGeometry,
+    DEFAULT_GRID_FLOOR,
+    gridFloorContains,
+    gridFloorKey,
+    normalizeGridFloor
+} from './GridFloor.js';
+export {
+    MIN_SCENE_GRID_SIZE, MAX_SCENE_GRID_SIZE,
+    MIN_SCENE_GRID_TILES, MAX_SCENE_GRID_TILES
+} from './GridFloor.js';
 import { composeMovementInput } from '../../../core/movementInput.js';
+import { getSpaceUserMovementSettings } from '../spaces/SpaceUserPolicy.js';
 import { AVATAR_DISC_CENTER_HEIGHT } from '../../../core/avatarDisc.js';
 import { splitSerializedColor } from '../../../core/color.js';
 import { FlatlandPresentationManager } from '../../../core/FlatlandPresentation.js';
@@ -14,6 +29,7 @@ import {
     CameraDirector,
     setLayerAwareRaycasterFromCamera
 } from './CameraDirector.js';
+import { BroadcastRenderer } from './BroadcastRenderer.js';
 import { RenderFeatureManager } from './RenderFeatureManager.js';
 import {
     PostProcessStack,
@@ -53,6 +69,9 @@ export const WALK_GRAVITY = -16;
 export const WALK_MAX_PHYSICS_DELTA = 0.1;
 export const WALK_PLAYER_RADIUS = 0.3;
 export const WALK_STEP_HEIGHT = 0.45;
+export const WALK_CROUCH_HEIGHT = 1.1;
+export const WALK_CROUCH_SPEED = 0.4;
+const walkBodyHeight = scene => scene?.crouching ? WALK_CROUCH_HEIGHT : DEFAULT_WALK_EYE_HEIGHT;
 export const WALK_PLAYER_HALF_HEIGHT = Math.max(
     0,
     DEFAULT_WALK_EYE_HEIGHT / 2 - WALK_PLAYER_RADIUS
@@ -124,6 +143,16 @@ export function flatlandPlacementScaleMultiplier(viewHeight) {
         1,
         MAX_FLATLAND_PLACEMENT_SCALE
     );
+}
+
+export function getSceneMovementSettings(scene) {
+    const base = finiteWalkNumber(scene?.moveSpeed, 6, 0);
+    const sprint = base * finiteWalkNumber(scene?.sprintMultiplier, 2.5, 0);
+    return getSpaceUserMovementSettings(scene?.grid, {
+        movementSpeed: base, sprintSpeed: sprint, crouchSpeed: base * WALK_CROUCH_SPEED,
+        flySpeed: base, flySprintSpeed: sprint, jumpSpeed: WALK_JUMP_SPEED,
+        gravity: -WALK_GRAVITY, movementAcceleration: 10
+    });
 }
 
 function scaledPlacementVector(value, multiplier) {
@@ -251,18 +280,67 @@ export function resolveScenePlacementPose(sceneModule, {
     };
 }
 
-export function getFirstPersonCameraHeight(_walkMode = false) {
-    // Camera-mode handoffs share the avatar disc center in both locomotion
-    // modes. Walk Mode's taller capsule is a collision boundary, not an
-    // additional rendered-camera offset.
-    return AVATAR_DISC_CENTER_HEIGHT;
+export function avatarCameraHeightKey(avatarModel) {
+    const model = normalizeAvatarModel(avatarModel);
+    return model.kind === 'vrm' ? `vrm:${model.hash}` : 'disc';
+}
+
+export function normalizeAvatarCameraHeightOffsets(value) {
+    const result = {};
+    for (const [key, height] of Object.entries(value && typeof value === 'object' ? value : {})) {
+        if ((key === 'disc' || /^vrm:[a-f0-9]{64}$/.test(key))
+            && typeof height === 'number' && Number.isFinite(height)) {
+            result[key] = normalizeThirdPersonPositionOffset({ y: height }).y;
+        }
+    }
+    return result;
+}
+
+export function normalizeAvatarOrbitOrigins(value) {
+    const result = {};
+    for (const [key, height] of Object.entries(value && typeof value === 'object' ? value : {})) {
+        if (/^vrm:[a-f0-9]{64}$/.test(key) && typeof height === 'number' && Number.isFinite(height)) {
+            result[key] = THREE.MathUtils.clamp(height, 0, MAX_THIRD_PERSON_POSITION_OFFSET);
+        }
+    }
+    return result;
+}
+
+function getAvatarCameraScale(scene) {
+    return scene?.avatarCameraKey?.startsWith('vrm:') ? normalizeAvatarScale(scene.avatarCameraScale) : 1;
+}
+
+function getAvatarCameraHeightOffset(scene) {
+    return (Number(scene?.thirdPersonPositionOffset?.y) || 0) * getAvatarCameraScale(scene);
+}
+
+export function getAvatarOrbitOriginHeight(scene, { posture = true } = {}) {
+    // Origins and Y offsets are stored at 1×, so repeated scale changes and
+    // reloads cannot accumulate rounding or overwrite the calibrated height.
+    const height = (scene?.avatarOrbitOrigins?.[scene.avatarCameraKey] ?? AVATAR_DISC_CENTER_HEIGHT) * getAvatarCameraScale(scene);
+    const amount = posture ? THREE.MathUtils.clamp(Number(scene?.crouchAmount) || 0, 0, 1) : 0;
+    // Capturing/resetting the orbit origin moves calibration between the origin
+    // and Y offset. Crouch follows their total so that operation cannot move the
+    // view or change the feet inferred from a first-person camera.
+    const drop = scene?.avatarCameraKey?.startsWith('vrm:')
+        ? Math.max(0, height + getAvatarCameraHeightOffset(scene)) * 0.22 : AVATAR_DISC_CROUCH_DROP;
+    return height - amount * drop;
+}
+
+export function getFirstPersonCameraHeight(_walkMode = false, scene = null) {
+    // VRM handoffs keep the orbit-center height as the eye origin. The
+    // Identity Disk retains its disc-center origin. Neither camera offset
+    // changes the player root or Walk Mode collision capsule.
+    return getAvatarOrbitOriginHeight(scene) + (scene?.avatarCameraKey?.startsWith('vrm:')
+        ? getAvatarCameraHeightOffset(scene) : 0);
 }
 
 /**
- * Find the nearest ordinary entity surface, falling back to interactive
- * selection chrome only when the cursor did not hit an entity itself.
+ * Visible empty handles are drawn through models, so their pick proxies take
+ * the same priority over model bounds. Otherwise use the nearest entity surface,
+ * falling back to selection chrome only when the cursor missed every entity.
  */
-export function intersectEntityPickupTarget(raycaster, scene) {
+export function intersectEntityPickupTarget(raycaster, scene, sort = hits => hits, { selection = true } = {}) {
     const clickableObjects = [];
     const selectionOutlines = [];
     scene?.traverseVisible?.((object) => {
@@ -274,9 +352,13 @@ export function intersectEntityPickupTarget(raycaster, scene) {
         }
     });
 
-    const entityHit = raycaster.intersectObjects(clickableObjects, false)[0];
+    const entityHit = preferredEntityHit(sort(raycaster.intersectObjects(clickableObjects, false)));
     if (entityHit) return entityHit;
-    return raycaster.intersectObjects(selectionOutlines, false)[0] || null;
+    return selection ? sort(raycaster.intersectObjects(selectionOutlines, false))[0] || null : null;
+}
+
+function preferredEntityHit(hits) {
+    return hits.find(hit => hit.object.userData.emptyHelperPick) || hits[0] || null;
 }
 
 export const DEFAULT_SCENE_BACKGROUND_COLOR = '#111111';
@@ -297,9 +379,7 @@ export const DEFAULT_SCENE_GRID = Object.freeze({
     showGrid: true,
     centerLineColor: '#444444',
     gridLineColor: '#222222',
-    size: 100,
-    tileCount: 100,
-    circular: false,
+    ...DEFAULT_GRID_FLOOR,
     showBackground: false,
     backgroundColor: '#111111'
 });
@@ -340,11 +420,6 @@ export function fitKeyLightShadowCamera(light) {
     camera.far = Math.max(KEY_LIGHT_SHADOW.cameraFar, reach + KEY_LIGHT_SHADOW.cameraExtent * 2);
     camera.updateProjectionMatrix();
 }
-
-export const MIN_SCENE_GRID_SIZE = 1;
-export const MAX_SCENE_GRID_SIZE = 10000;
-export const MIN_SCENE_GRID_TILES = 1;
-export const MAX_SCENE_GRID_TILES = 500;
 
 /**
  * Keep the live spatial skybox world-axis aligned while making its finite
@@ -539,7 +614,9 @@ export function createLiveEquirectangularBackground() {
         uniform bool decodeVideoTexture;
 
         varying vec3 vWorldDirection;
-
+        #ifdef GRID_PROCEDURAL_SKY
+        ${PROCEDURAL_SKY_GLSL}
+        #endif
         #include <common>
 
         void main() {
@@ -556,6 +633,9 @@ export function createLiveEquirectangularBackground() {
                 ), texColor.w);
             }
 
+            #ifdef GRID_PROCEDURAL_SKY
+                texColor = vec4(gridProceduralSky(direction),1.0);
+            #endif
             gl_FragColor = texColor;
             #include <tonemapping_fragment>
             #include <colorspace_fragment>
@@ -601,7 +681,6 @@ const MIN_SCENE_EXPOSURE = 0.01;
 const MAX_SCENE_EXPOSURE = 10;
 const MAX_SCENE_FOG_DISTANCE = 100000;
 const MIN_SCENE_FOG_SPAN = 0.01;
-const SHADOW_CATCHER_SIZE = 400;
 const SHADOW_CATCHER_OPACITY = 0.35;
 // Slightly above the coplanar polygon-offset floor stack at y=0 so the
 // transparent shadow surface can never depth-fight the grid layers.
@@ -646,6 +725,15 @@ export function normalizeWalkCollider(value = {}) {
             z: finiteWalkNumber(
                 input.halfSize?.z, 0.5, WALK_COLLISION_EPSILON, MAX_WALK_COLLIDER_SIZE)
         };
+        if (input.rotation && typeof input.rotation === 'object') {
+            const rotation = new THREE.Quaternion(
+                finiteWalkNumber(input.rotation.x, 0, -1, 1),
+                finiteWalkNumber(input.rotation.y, 0, -1, 1),
+                finiteWalkNumber(input.rotation.z, 0, -1, 1),
+                finiteWalkNumber(input.rotation.w, 1, -1, 1)
+            ).normalize();
+            normalized.rotation = { x: rotation.x, y: rotation.y, z: rotation.z, w: rotation.w };
+        }
     }
     return normalized;
 }
@@ -665,6 +753,7 @@ export function walkColliderPhysicsDescriptor(value, id) {
             ? { type: 'sphere', radius: collider.radius }
             : { type: 'box', halfExtents: { ...collider.halfSize } },
         position: { ...collider.center },
+        ...(collider.rotation ? { rotation: { ...collider.rotation } } : {}),
         enabled: true,
         trigger: false,
         layers: 1,
@@ -680,17 +769,36 @@ export function walkColliderPhysicsDescriptor(value, id) {
     };
 }
 
-function colliderVerticalRange(collider) {
-    if (collider.shape === 'sphere') {
-        return {
-            min: collider.center.y - collider.radius,
-            max: collider.center.y + collider.radius
-        };
+function walkBoxAxes(collider) {
+    const rotation = new THREE.Quaternion().copy(collider.rotation || new THREE.Quaternion());
+    return [new THREE.Vector3(1, 0, 0), new THREE.Vector3(0, 1, 0), new THREE.Vector3(0, 0, 1)]
+        .map((axis) => axis.applyQuaternion(rotation));
+}
+
+// Clip a vertical line against the rotated box's face planes. A horizontal
+// radius expands the planes for head/body clearance without flattening slopes.
+function walkBoxVerticalInterval(collider, x, z, radius = 0) {
+    const axes = walkBoxAxes(collider);
+    const half = [collider.halfSize.x, collider.halfSize.y, collider.halfSize.z];
+    const dx = x - collider.center.x;
+    const dz = z - collider.center.z;
+    let min = -Infinity;
+    let max = Infinity;
+    for (let index = 0; index < 3; index++) {
+        const axis = axes[index];
+        const offset = axis.x * dx + axis.z * dz;
+        const extent = half[index] + radius * Math.hypot(axis.x, axis.z);
+        if (Math.abs(axis.y) < WALK_COLLISION_EPSILON) {
+            if (Math.abs(offset) > extent + WALK_COLLISION_EPSILON) return null;
+            continue;
+        }
+        const a = (-extent - offset) / axis.y;
+        const b = (extent - offset) / axis.y;
+        min = Math.max(min, Math.min(a, b));
+        max = Math.min(max, Math.max(a, b));
+        if (min > max + WALK_COLLISION_EPSILON) return null;
     }
-    return {
-        min: collider.center.y - collider.halfSize.y,
-        max: collider.center.y + collider.halfSize.y
-    };
+    return { min: min + collider.center.y, max: max + collider.center.y };
 }
 
 function colliderSurfaceY(collider, x, z) {
@@ -703,15 +811,15 @@ function colliderSurfaceY(collider, x, z) {
         if (horizontalSq > radiusSq) return null;
         return collider.center.y + Math.sqrt(Math.max(0, radiusSq - horizontalSq));
     }
-    if (Math.abs(dx) > collider.halfSize.x || Math.abs(dz) > collider.halfSize.z) return null;
-    return collider.center.y + collider.halfSize.y;
+    return walkBoxVerticalInterval(collider, x, z)?.max ?? null;
 }
 
-/** Highest authored walkable surface below maxY, with the legacy y=0 floor. */
-export function computeWalkGroundY(colliders, x, z, maxY = Infinity) {
+/** Highest supporting surface below maxY; -Infinity means there is no floor. */
+export function computeWalkGroundY(colliders, x, z, maxY = Infinity, floor = DEFAULT_GRID_FLOOR) {
     const numericMax = Number(maxY);
     const ceiling = Number.isFinite(numericMax) ? numericMax : Infinity;
-    let ground = 0;
+    let ground = ceiling >= -WALK_COLLISION_EPSILON && gridFloorContains(floor, x, z)
+        ? 0 : -Infinity;
     for (const raw of colliders || []) {
         const collider = normalizeWalkCollider(raw);
         const surface = colliderSurfaceY(collider, x, z);
@@ -721,14 +829,61 @@ export function computeWalkGroundY(colliders, x, z, maxY = Infinity) {
     return ground;
 }
 
+/** Recover only a nearby supporting top with a clear head path and final body. */
+export function computeWalkRecoveryGroundY({ x, z, feetY, height = DEFAULT_WALK_EYE_HEIGHT,
+    maxRise = WALK_STEP_HEIGHT, maxDrop = 0.05, referenceHeight = height },
+colliders, floor = DEFAULT_GRID_FLOOR) {
+    if (![x, z, feetY, height, maxRise, maxDrop, referenceHeight].every(Number.isFinite)) return null;
+    const normalized = [...(colliders || [])].map(normalizeWalkCollider);
+    const headY = feetY + height;
+    // One-way surfaces support a player already above them. Being inside their
+    // non-solid volume must not become an upward snap or a new jump grant.
+    const supports = normalized.filter(collider => collider.solid
+        || (colliderSurfaceY(collider, x, z) ?? Infinity) <= feetY + WALK_COLLISION_EPSILON);
+    const ground = computeWalkGroundY(supports, x, z,
+        Math.min(feetY + Math.max(0, maxRise), feetY + Math.max(height, referenceHeight)), floor);
+    if (!Number.isFinite(ground) || ground < feetY - Math.max(0, maxDrop)
+        - WALK_COLLISION_EPSILON) return null;
+    const nextHeadY = ground + height;
+    // A scaled/calibrated camera can be higher than the fixed collision body.
+    // A floor-authored camera teleport then puts that whole body below its
+    // intended support. Only that supporting slab may be crossed on recovery;
+    // other ceilings and the final body volume must still be clear.
+    const headPath = ground > headY + WALK_COLLISION_EPSILON
+        ? normalized.filter(collider => {
+            const surface = colliderSurfaceY(collider, x, z);
+            return surface === null || Math.abs(surface - ground) > WALK_COLLISION_EPSILON;
+        }) : normalized;
+    if (computeWalkCeilingY(headPath, x, z, headY, nextHeadY) !== null) return null;
+    if (normalized.some(collider => colliderBlocksAt(collider, x, z,
+        ground + WALK_COLLISION_EPSILON, nextHeadY - WALK_COLLISION_EPSILON,
+        WALK_PLAYER_RADIUS, 0))) return null;
+    return ground;
+}
+
+function recoverWalkSupport(scene, maxRise = WALK_STEP_HEIGHT, { cameraAuthored = false } = {}) {
+    const position = scene._getMovementPosition?.() || scene.camera?.position;
+    if (!position) return false;
+    const cameraHeight = scene.cameraMode === 'third' ? 0 : getFirstPersonCameraHeight(true, scene);
+    const height = walkBodyHeight(scene);
+    const referenceHeight = cameraAuthored ? Math.max(height, getFirstPersonCameraHeight(true, scene)) : height;
+    const ground = computeWalkRecoveryGroundY({ x: position.x, z: position.z,
+        feetY: position.y - cameraHeight, height, referenceHeight,
+        maxRise: cameraAuthored ? Math.max(maxRise, referenceHeight) : maxRise },
+    scene.walkColliders?.values?.() || [], scene._gridFloorBounds);
+    if (ground === null) return false;
+    position.y = ground + cameraHeight;
+    scene.walkGrounded = true;
+    scene.walkVerticalVelocity = 0;
+    return true;
+}
+
 function colliderCeilingY(collider, x, z, radius) {
     if (!collider.solid) return null;
     const dx = x - collider.center.x;
     const dz = z - collider.center.z;
     if (collider.shape === 'box') {
-        if (Math.abs(dx) > collider.halfSize.x + radius
-            || Math.abs(dz) > collider.halfSize.z + radius) return null;
-        return collider.center.y - collider.halfSize.y;
+        return walkBoxVerticalInterval(collider, x, z, radius)?.min ?? null;
     }
 
     // The walking user is a vertical cylinder. Find the nearest point in the
@@ -771,13 +926,15 @@ export function computeWalkCeilingY(
 
 function colliderBlocksAt(collider, x, z, feetY, headY, radius, stepHeight) {
     if (!collider.solid) return false;
-    const range = colliderVerticalRange(collider);
+    const range = collider.shape === 'box'
+        ? walkBoxVerticalInterval(collider, x, z, radius)
+        : { min: collider.center.y - collider.radius, max: collider.center.y + collider.radius };
+    if (!range) return false;
     if (headY <= range.min + WALK_COLLISION_EPSILON
         || feetY >= range.max - WALK_COLLISION_EPSILON) return false;
 
-    const surface = collider.shape === 'box'
-        ? (collider.walkable ? range.max : null)
-        : colliderSurfaceY(collider, x, z);
+    const surface = colliderSurfaceY(collider, x, z)
+        ?? (collider.shape === 'box' && collider.walkable ? range.max : null);
     if (surface !== null && surface <= feetY + stepHeight + WALK_COLLISION_EPSILON) {
         return false;
     }
@@ -785,8 +942,7 @@ function colliderBlocksAt(collider, x, z, feetY, headY, radius, stepHeight) {
         return Math.hypot(x - collider.center.x, z - collider.center.z)
             < collider.radius + radius - WALK_COLLISION_EPSILON;
     }
-    return Math.abs(x - collider.center.x) < collider.halfSize.x + radius - WALK_COLLISION_EPSILON
-        && Math.abs(z - collider.center.z) < collider.halfSize.z + radius - WALK_COLLISION_EPSILON;
+    return true;
 }
 
 function colliderHorizontalPenetration(collider, x, z, feetY, headY, radius, stepHeight) {
@@ -795,11 +951,21 @@ function colliderHorizontalPenetration(collider, x, z, feetY, headY, radius, ste
         return Math.max(0, collider.radius + radius
             - Math.hypot(x - collider.center.x, z - collider.center.z));
     }
-    const penetrationX = collider.halfSize.x + radius - Math.abs(x - collider.center.x);
-    const penetrationZ = collider.halfSize.z + radius - Math.abs(z - collider.center.z);
-    // Sum both horizontal overlaps so movement toward any exit face reduces
-    // the score, including when the nearest face lies on the other axis.
-    return Math.max(0, penetrationX) + Math.max(0, penetrationZ);
+    const axes = walkBoxAxes(collider);
+    const half = [collider.halfSize.x, collider.halfSize.y, collider.halfSize.z];
+    const dy = (feetY + headY) / 2 - collider.center.y;
+    let penetration = 0;
+    for (let index = 0; index < 3; index++) {
+        const axis = axes[index];
+        const horizontal = Math.hypot(axis.x, axis.z);
+        if (horizontal < WALK_COLLISION_EPSILON) continue;
+        const offset = axis.x * (x - collider.center.x) + axis.y * dy
+            + axis.z * (z - collider.center.z);
+        const extent = half[index] + radius * horizontal
+            + Math.abs(axis.y) * (headY - feetY) / 2;
+        penetration += Math.max(0, extent - Math.abs(offset)) / horizontal;
+    }
+    return penetration;
 }
 
 /**
@@ -866,7 +1032,7 @@ export function resolveWalkHorizontalMovement({
     return { x, z, blockedX, blockedZ };
 }
 
-export function resolveWalkRuntimeState(previousState, cameraY) {
+export function resolveWalkRuntimeState(previousState, cameraY, { restoring = false } = {}) {
     const hasPreviousWalkMode = typeof previousState?.walkMode === 'boolean';
     const walkMode = hasPreviousWalkMode ? previousState.walkMode : false;
     let walkVerticalVelocity = Number.isFinite(previousState?.walkVerticalVelocity)
@@ -877,6 +1043,11 @@ export function resolveWalkRuntimeState(previousState, cameraY) {
     let walkGrounded = false;
     if (!walkMode) {
         walkVerticalVelocity = 0;
+    } else if (restoring && Number.isFinite(cameraY)) {
+        // A retained runtime pose may be falling beyond the finite grid or
+        // standing on an authored platform below zero. Only initial spawn and
+        // invalid camera recovery use the legacy floor clamp.
+        walkGrounded = previousState?.walkGrounded === true && walkVerticalVelocity === 0;
     } else if (resolvedCameraY < cameraHeight
         || (resolvedCameraY <= cameraHeight && walkVerticalVelocity <= 0)) {
         resolvedCameraY = cameraHeight;
@@ -992,6 +1163,17 @@ export function normalizeSceneLighting(value = {}) {
     };
 }
 
+export function applyMoonLight(light, value) {
+    if (!light) return;
+    light.intensity=normalizeFiniteNumber(value?.intensity,0,0,MAX_LIGHT_INTENSITY);
+    const direction=Array.isArray(value?.direction) ? value.direction : [0,1,0];
+    light.position.set(...direction.map((v,i)=>normalizeFiniteNumber(v,i===1?1:0,-1,1)));
+    if (light.position.lengthSq()<1e-8) light.position.set(0,1,0);
+    light.position.normalize().multiplyScalar(100);
+    light.castShadow=value?.castShadow !== false && light.intensity>0.0001;
+    fitKeyLightShadowCamera(light);
+}
+
 export function normalizeSceneEnvironment(value = {}) {
     const environment = value && typeof value === 'object' ? value : {};
     const fog = environment.fog && typeof environment.fog === 'object'
@@ -1027,10 +1209,18 @@ function applySceneEnvironment(sceneModule, value = {}) {
         sceneModule.renderer.toneMappingExposure = environment.exposure;
     }
     if (sceneModule.directionalLight) {
-        sceneModule.directionalLight.castShadow = environment.keyCastShadow;
+        sceneModule.directionalLight.castShadow = environment.keyCastShadow && sceneModule.directionalLight.intensity>0.0001;
     }
     if (sceneModule.shadowCatcher) {
-        sceneModule.shadowCatcher.visible = environment.shadowCatcher;
+        sceneModule._shadowCatcherEnabled = environment.shadowCatcher;
+        sceneModule.shadowCatcher.visible = environment.shadowCatcher
+            && sceneModule._gridFloorBounds?.floorEnabled !== false;
+        // ShadowMaterial otherwise paints equally dark silhouettes even when a
+        // celestial light fades to zero. Match the catcher to available light.
+        const sun=sceneModule.directionalLight?.castShadow ? sceneModule.directionalLight.intensity : 0;
+        const moon=sceneModule.moonLight?.castShadow ? sceneModule.moonLight.intensity : 0;
+        if (sceneModule.shadowCatcher.material) sceneModule.shadowCatcher.material.opacity=
+            SHADOW_CATCHER_OPACITY*Math.min(1,(sun+moon)/DEFAULT_SCENE_LIGHTING.directionalIntensity);
     }
     if (sceneModule.scene) {
         sceneModule.scene.fog = environment.fog.enabled
@@ -1054,19 +1244,7 @@ export function normalizeSceneGrid(value = {}) {
             grid.centerLineColor, DEFAULT_SCENE_GRID.centerLineColor),
         gridLineColor: normalizeSceneColor(
             grid.gridLineColor, DEFAULT_SCENE_GRID.gridLineColor),
-        size: normalizeFiniteNumber(
-            grid.size,
-            DEFAULT_SCENE_GRID.size,
-            MIN_SCENE_GRID_SIZE,
-            MAX_SCENE_GRID_SIZE
-        ),
-        tileCount: Math.round(normalizeFiniteNumber(
-            grid.tileCount,
-            DEFAULT_SCENE_GRID.tileCount,
-            MIN_SCENE_GRID_TILES,
-            MAX_SCENE_GRID_TILES
-        )),
-        circular: grid.circular === true,
+        ...normalizeGridFloor(grid),
         showBackground: typeof grid.showBackground === 'boolean'
             ? grid.showBackground
             : DEFAULT_SCENE_GRID.showBackground,
@@ -1212,17 +1390,14 @@ function ensureSceneGridGeometry(sceneModule, appearance) {
     }
     // Circle segment count tracks tile density, while square floor geometry
     // depends only on side length.
-    const floorKey = appearance.circular
-        ? `${appearance.size}:true:${appearance.tileCount}`
-        : `${appearance.size}:false`;
+    const floorKey = gridFloorKey(appearance);
     if (sceneModule._gridFloorGeometryKey !== floorKey) {
         const previous = sceneModule.gridFloorGeometry;
-        const geometry = appearance.circular
-            ? new THREE.CircleGeometry(appearance.size / 2, Math.max(48, Math.min(256, appearance.tileCount * 2)))
-            : new THREE.PlaneGeometry(appearance.size, appearance.size);
+        const geometry = createGridFloorGeometry(appearance);
         sceneModule.gridFloorGeometry = geometry;
         sceneModule.gridFloorBackground.geometry = geometry;
         sceneModule.gridFloorTexture.geometry = geometry;
+        if (sceneModule.shadowCatcher) sceneModule.shadowCatcher.geometry = geometry;
         sceneModule._gridFloorGeometryKey = floorKey;
         previous?.dispose?.();
     }
@@ -1232,13 +1407,13 @@ function applySceneGridResources(sceneModule, value = {}) {
     const appearance = normalizeSceneGrid(value);
     const texture = value?.texture?.isTexture ? value.texture : null;
     ensureSceneGridGeometry(sceneModule, appearance);
-    sceneModule.gridHelper.visible = appearance.showGrid;
+    sceneModule.gridHelper.visible = appearance.floorEnabled && appearance.showGrid;
     applyGridHelperColors(
         sceneModule.gridHelper,
         appearance.centerLineColor,
         appearance.gridLineColor
     );
-    sceneModule.gridFloorBackground.visible = appearance.showBackground;
+    sceneModule.gridFloorBackground.visible = appearance.floorEnabled && appearance.showBackground;
     const background = splitSerializedColor(
         appearance.backgroundColor,
         DEFAULT_SCENE_GRID.backgroundColor
@@ -1257,7 +1432,17 @@ function applySceneGridResources(sceneModule, value = {}) {
     // A floor shader draws on the same surface, so it keeps that surface
     // rendered even when no image is assigned. Without the request the mesh
     // would stay hidden and an image-less shader would have nothing to shade.
-    sceneModule.gridFloorTexture.visible = !!texture || value?.surface === true;
+    sceneModule.gridFloorTexture.visible = appearance.floorEnabled && (!!texture || value?.surface === true);
+    if (sceneModule.shadowCatcher) {
+        sceneModule.shadowCatcher.visible = appearance.floorEnabled
+            && (sceneModule._shadowCatcherEnabled ?? DEFAULT_SCENE_ENVIRONMENT.shadowCatcher);
+    }
+    const previousFloor = sceneModule._gridFloorBounds;
+    sceneModule._gridFloorBounds = normalizeGridFloor(appearance);
+    if (gridFloorKey(previousFloor) !== gridFloorKey(appearance)
+        || normalizeGridFloor(previousFloor).floorEnabled !== appearance.floorEnabled) {
+        sceneModule.grid?.modules?.emit?.('scene:grid-changed', { ...sceneModule._gridFloorBounds });
+    }
     return appearance;
 }
 
@@ -1370,6 +1555,10 @@ export async function ensureGaussianSplatRenderer(
         shared.name = 'grid-gaussian-splat-renderer';
         if (!shared.userData || typeof shared.userData !== 'object') shared.userData = {};
         shared.userData.gridPostProcessAuxiliaryExcluded = true;
+        // WindowManager raycasts the source SplatMesh nodes for DOM input
+        // occlusion. The shared full-screen renderer is only their draw pass
+        // and must never be mistaken for world geometry.
+        shared.userData.gridGaussianSplatRenderer = true;
         scene.add(shared);
         sceneModule.gaussianSplatRenderer = shared;
         return shared;
@@ -1517,6 +1706,26 @@ export default {
             },
             onStateChange: (state) => this.grid.modules.emit('camera:director-state', state)
         });
+        this.broadcastRenderer = new BroadcastRenderer({
+            resolveScene: () => this,
+            previousState: ctx?.previousState?.broadcast || null,
+            punchLayer: PLACED_WINDOW_PUNCH_LAYER,
+            onStateChange: (state) => this.grid.modules.emit('scene:broadcast-changed', state),
+            prepareFrame: (camera, renderer) => {
+                this.flatlandPresentationManager?.restoreAll?.();
+                // Background presentation follows this output's projection,
+                // without assigning it as the user's active camera.
+                syncSceneBackgroundPresentation({ ...this, renderCamera: camera });
+                this.grid.modules.emit?.('scene:before-render', {
+                    scene: this.scene, renderer, camera, deltaTime: 0,
+                    broadcast: true
+                });
+            },
+            restoreFrame: () => {
+                syncSceneBackgroundPresentation(this);
+                this.flatlandPresentationManager?.applyAll?.();
+            }
+        });
 
         // Environment state deliberately starts from the legacy defaults on
         // every scene load. Space component runtimes reapply their authored
@@ -1524,6 +1733,7 @@ export default {
         // ownership through its own hot-reload state.
         this._lightingOwner = null;
         this._backgroundOwner = null;
+        this._atmosphere = null;
         this._backgroundTexture = null;
         this._backgroundLive = false;
         this._backgroundColor = splitSerializedColor(
@@ -1531,6 +1741,7 @@ export default {
             DEFAULT_SCENE_BACKGROUND_COLOR
         );
         this._gridOwner = null;
+        this._gridFloorBounds = normalizeGridFloor();
         this.walkColliders = ctx?.previousState?.walkColliders instanceof Map
             ? new Map(ctx.previousState.walkColliders)
             : new Map();
@@ -1588,6 +1799,12 @@ export default {
         this.directionalLight.shadow.normalBias = KEY_LIGHT_SHADOW.normalBias;
         fitKeyLightShadowCamera(this.directionalLight);
         this.scene.add(this.directionalLight);
+        this.moonLight = new THREE.DirectionalLight('#c6d7ff',0);
+        this.moonLight.shadow.mapSize.set(KEY_LIGHT_SHADOW.mapSize,KEY_LIGHT_SHADOW.mapSize);
+        this.moonLight.shadow.bias=KEY_LIGHT_SHADOW.bias;
+        this.moonLight.shadow.normalBias=KEY_LIGHT_SHADOW.normalBias;
+        fitKeyLightShadowCamera(this.moonLight);
+        this.scene.add(this.moonLight);
 
         // The legacy 100x100 grid remains the no-component default. Floor
         // resources are scene-owned and untagged so they never participate in
@@ -1607,10 +1824,7 @@ export default {
         // closest, the texture uses polygon offset 1, and the solid underlay
         // uses offset 2. This remains stable when depth precision is low at
         // shallow or distant camera angles.
-        this.gridFloorGeometry = new THREE.PlaneGeometry(
-            DEFAULT_SCENE_GRID.size,
-            DEFAULT_SCENE_GRID.size
-        );
+        this.gridFloorGeometry = createGridFloorGeometry(DEFAULT_SCENE_GRID);
         this._gridFloorGeometryKey = `${DEFAULT_SCENE_GRID.size}:false`;
         const gridFloorMaterials = createSceneGridFloorMaterials();
         this.gridFloorBackground = new THREE.Mesh(
@@ -1638,11 +1852,11 @@ export default {
         this.scene.add(this.gridFloorTexture);
 
         // Shadow catcher: the grid floor is unlit MeshBasicMaterial and can't
-        // receive shadows, so a large ShadowMaterial plane renders them. It
-        // only draws where a shadow-casting light darkens it, so an empty
-        // scene stays untouched.
+        // receive shadows, so a ShadowMaterial on the same footprint renders
+        // them. It only draws where a shadow-casting light darkens it, so an
+        // empty scene stays untouched.
         this.shadowCatcher = new THREE.Mesh(
-            new THREE.PlaneGeometry(SHADOW_CATCHER_SIZE, SHADOW_CATCHER_SIZE),
+            this.gridFloorGeometry,
             new THREE.ShadowMaterial({
                 opacity: SHADOW_CATCHER_OPACITY,
                 depthWrite: false
@@ -1652,7 +1866,8 @@ export default {
         this.shadowCatcher.rotation.x = -Math.PI / 2;
         this.shadowCatcher.position.y = SHADOW_CATCHER_HEIGHT;
         this.shadowCatcher.receiveShadow = true;
-        this.shadowCatcher.visible = DEFAULT_SCENE_ENVIRONMENT.shadowCatcher;
+        this._shadowCatcherEnabled = DEFAULT_SCENE_ENVIRONMENT.shadowCatcher;
+        this.shadowCatcher.visible = this._shadowCatcherEnabled;
         this.shadowCatcher.raycast = () => {};
         this.scene.add(this.shadowCatcher);
 
@@ -1683,9 +1898,26 @@ export default {
         const normalizedThirdPersonPosition = normalizeThirdPersonPositionOffset(
             thirdPersonPositionSource
         );
-        this.thirdPersonPositionOffset = normalizeProfileThirdPersonPositionOffset(
-            thirdPersonPositionSource
-        );
+        const avatarProfile = grid.modules.get('core.users')?.api?.getCurrentUser?.()
+            || grid.profileManager?.getSession?.()?.profile;
+        this.avatarCameraKey = avatarCameraHeightKey(avatarProfile?.avatarModel);
+        this.avatarCameraScale = normalizeAvatarModel(avatarProfile?.avatarModel).scale;
+        this.avatarOrbitOrigins = normalizeAvatarOrbitOrigins(
+            previousState?.avatarOrbitOrigins || initialUserSettings?.avatarOrbitOrigins);
+        this.avatarCameraHeightOffsets = normalizeAvatarCameraHeightOffsets(
+            previousState?.avatarCameraHeightOffsets || initialUserSettings?.avatarCameraHeightOffsets);
+        this.thirdPersonPositionOffset = this.avatarCameraKey === 'disc'
+            ? normalizeProfileThirdPersonPositionOffset(thirdPersonPositionSource)
+            : normalizedThirdPersonPosition;
+        if (Object.hasOwn(this.avatarCameraHeightOffsets, this.avatarCameraKey)) {
+            this.thirdPersonPositionOffset.y = this.avatarCameraHeightOffsets[this.avatarCameraKey];
+        } else if (Object.keys(this.avatarCameraHeightOffsets).length) {
+            this.thirdPersonPositionOffset.y = 0;
+        }
+        this.avatarCameraHeightOffsets[this.avatarCameraKey] = this.thirdPersonPositionOffset.y;
+        if (!prevCamera && this.cameraMode === 'first') {
+            this.camera.position.y += getFirstPersonCameraHeight(false, this) - AVATAR_DISC_CENTER_HEIGHT;
+        }
         if (normalizedThirdPersonPosition.y !== this.thirdPersonPositionOffset.y) {
             try {
                 await storageApi?.setUserSetting?.(
@@ -1704,7 +1936,16 @@ export default {
                 ...previousState,
                 walkMode: initialUserSettings?.walkMode === true
             };
-        const restoredWalk = resolveWalkRuntimeState(walkStateSource, this.camera.position.y);
+        this.crouchToggle = initialUserSettings?.crouchToggle === true;
+        this.crouching = previousState?.crouching === true;
+        this.crouchAmount = THREE.MathUtils.clamp(Number(previousState?.crouchAmount) || 0, 0, 1);
+        this._crouchLatched = this.crouchToggle && previousState?.crouchLatched === true;
+        const firstPersonExtraHeight = this.cameraMode === 'first'
+            ? getFirstPersonCameraHeight(true, this) - AVATAR_DISC_CENTER_HEIGHT : 0;
+        const restoredWalk = resolveWalkRuntimeState(
+            walkStateSource, this.camera.position.y - firstPersonExtraHeight,
+            { restoring: !!prevCamera }
+        );
         const { hasPreviousWalkMode } = restoredWalk;
         this.walkMode = restoredWalk.walkMode;
         this.walkVerticalVelocity = restoredWalk.walkVerticalVelocity;
@@ -1737,7 +1978,7 @@ export default {
         this.rotateSpeed = 1.5; // rad/s
         this.lookSpeed = 0.005; // rad/px — full turn in ~1250px of mouse travel
         this.velocity = new THREE.Vector3();
-        this.camera.position.y = restoredWalk.cameraY;
+        this.camera.position.y = restoredWalk.cameraY + firstPersonExtraHeight;
         this.thirdPersonPlayerPosition = null;
         this.thirdPersonPlayerQuaternion = null;
         this._thirdPersonSyncedCameraPosition = null;
@@ -1792,7 +2033,7 @@ export default {
         const spatialPosition = this.cameraMode === 'third' && this.thirdPersonPlayerPosition
             ? this.thirdPersonPlayerPosition
             : this.camera.position.clone().add(
-                new THREE.Vector3(0, -getFirstPersonCameraHeight(this.walkMode), 0)
+                new THREE.Vector3(0, -getFirstPersonCameraHeight(this.walkMode, this), 0)
             );
         this.flatlandPlayerPosition = retainedFlatlandPosition
             ? new THREE.Vector3().copy(retainedFlatlandPosition)
@@ -1803,6 +2044,12 @@ export default {
         const spatialYaw = spatialQuaternion
             ? new THREE.Euler().setFromQuaternion(spatialQuaternion, 'YXZ').y
             : 0;
+        // The third-person quaternion owns camera orbit, not body facing.
+        // Directional movement faces travel; MMO movement retains body facing
+        // for strafing. Right camera drags turn it when avatar turning is on.
+        // Other stationary orbit changes retain the body's facing.
+        this.spatialPlayerYaw = Number.isFinite(previousState?.spatialPlayerYaw)
+            ? previousState.spatialPlayerYaw : spatialYaw;
         this.flatlandPlayerYaw = Number.isFinite(previousState?.flatlandPlayerYaw)
             ? previousState.flatlandPlayerYaw
             : spatialYaw;
@@ -1813,6 +2060,7 @@ export default {
             getEntities: () => this.grid.modules.get('core.entities')?.api?.getAll?.() || [],
             getPolicy: (entity) => this.grid.modules.get('core.entities')?.api
                 ?.getFlatlandPresentationPolicy?.(entity),
+            getCamera: () => this.flatlandCamera,
             isActive: () => isFlatlandObjectPresentationActive(this)
         });
         if (this.viewMode === 'flatland') {
@@ -1825,13 +2073,23 @@ export default {
         // The foreign listener is explicitly removed/rebound across dependency
         // reloads so scene HMR never stacks gesture handlers.
         this._walkUpHandler = (event) => this._onWalkUpAction(event);
+        this._walkDownHandler = event => this._onWalkDownAction(event);
         this._walkSuppressedHandler = ({ action }) => {
             if (action === 'up') this._resetWalkTapGesture();
         };
         this._walkInputApi = null;
+        this._avatarProfileUpdatedHandler = profile => this._restoreAvatarCameraHeight(profile);
+        this._avatarCameraUsersApi = null;
+        this._bindAvatarCameraProfile();
+        grid.modules.on('module:before-unload', ({ id } = {}) => {
+            if (id === 'core.users') this._unbindAvatarCameraProfile();
+        });
+        grid.modules.on('module:loaded', ({ id } = {}) => {
+            if (id === 'core.users') this._bindAvatarCameraProfile();
+        });
         this._bindWalkInput();
         grid.modules.on('module:before-unload', ({ id }) => {
-            if (id === 'core.input') this._unbindWalkInput();
+            if (id === 'core.input') { this._crouchLatched = false; this._unbindWalkInput(); }
         });
         grid.modules.on('module:loaded', ({ id }) => {
             if (id === 'core.input') this._bindWalkInput();
@@ -1855,7 +2113,15 @@ export default {
 
         // Right-click menus open on button release, and only when the mouse
         // didn't drag in between (right-drag is camera look).
-        this.rightDown = null; // { x, y, moved }
+        this.rightDown = null; // { travel, moved }
+        this.leftCameraDown = null;
+        this.leftCameraDelta = { x: 0, y: 0 };
+        this._leftCameraClick = false;
+        this._suppressLeftCameraClick = false;
+        ctx.addDOMListener(window, 'blur', () => {
+            this._cancelLeftCameraDrag();
+            this.rightDown = null;
+        });
 
         // Free look: double-click on empty space locks the pointer and the
         // mouse steers the camera until the lock ends (Esc / dblclick).
@@ -1865,11 +2131,18 @@ export default {
         this._freeLookRequested = false;
         this.freeLookDelta = { x: 0, y: 0 };
         this.doubleClickMouseLook = initialUserSettings?.doubleClickMouseLook !== false;
+        this.directionalMovement = initialUserSettings?.directionalMovement !== false;
+        this.disableRightDragVrmTurning = initialUserSettings?.disableRightDragVrmTurning !== false;
+        this.disableRightDragDiscTurning = initialUserSettings?.disableRightDragDiscTurning === true;
         this.showTargetingReticle = initialUserSettings?.showTargetingReticle !== false;
         this.showThirdPersonTargetingReticle =
             initialUserSettings?.showThirdPersonTargetingReticle !== false;
         grid.modules.on('settings:changed', ({ key, value }) => {
             if (key === 'doubleClickMouseLook') this.doubleClickMouseLook = value !== false;
+            if (key === 'crouchToggle') { this.crouchToggle = value === true; this._crouchLatched = false; }
+            if (key === 'directionalMovement') this.directionalMovement = value !== false;
+            if (key === 'disableRightDragVrmTurning') this.disableRightDragVrmTurning = value !== false;
+            if (key === 'disableRightDragDiscTurning') this.disableRightDragDiscTurning = value === true;
             if (key === 'showTargetingReticle') {
                 this.showTargetingReticle = value !== false;
                 this._updateTargetingReticleVisibility();
@@ -1925,6 +2198,8 @@ export default {
         ctx.addDOMListener(document, 'pointerlockchange', () => {
             const locked = document.pointerLockElement === this.renderer.domElement;
             this.freeLookActive = locked && this._freeLookRequested;
+            if (locked && this.leftCameraDown) this.leftCameraDown.locked = true;
+            if (!locked && this.leftCameraDown?.locked) this._cancelLeftCameraDrag();
             if (!locked) this._freeLookRequested = false;
             this._updateTargetingReticleVisibility();
         });
@@ -1944,6 +2219,11 @@ export default {
         document.body.appendChild(this.crosshair);
 
         // Click handler for entity interactions
+        ctx.addDOMListener(this.renderer.domElement, 'pointerdown', (event) => {
+            if (event.target === this.renderer.domElement) {
+                this.grid.modules.get('core.ui')?.api?.beginPointerTool?.(event);
+            }
+        });
         this.renderer.domElement.addEventListener('mousedown', this.onCanvasMouseDown.bind(this));
         this.renderer.domElement.addEventListener('click', this.onCanvasClick.bind(this));
         this.renderer.domElement.addEventListener('dblclick', this.onCanvasDoubleClick.bind(this));
@@ -1955,10 +2235,29 @@ export default {
             { passive: false }
         );
         ctx.addDOMListener(window, 'mousemove', this.onWindowMouseMove.bind(this));
-        ctx.addDOMListener(window, 'mouseup', this.onWindowMouseUp.bind(this));
+        ctx.addDOMListener(this.renderer.domElement, 'mouseleave', () => {
+            this._hoverOnCanvas = false;
+            this._hoverDirty = true;
+        });
+        ctx.addDOMListener(window, 'mouseup', this.onWindowMouseUp.bind(this), true);
+        this._bindBrowserCameraDrag(ctx);
+    },
+
+    onDisable() {
+        this.broadcastRenderer?.stop?.();
+        this._cancelBrowserCameraDrag();
+        globalThis.window?.gridDesktop?.browserPanel?.setCameraDragEnabled?.(false);
+        this._browserCameraDragEnabled = false;
     },
 
     onUnload(grid, { reloading } = {}) {
+        this._disposeBrowserCameraDrag?.();
+        const retainedBroadcast = reloading
+            ? this.broadcastRenderer?.getRetainedState?.() || null : null;
+        this.broadcastRenderer?.destroy?.();
+        this.broadcastRenderer = null;
+        this._cancelLeftCameraDrag();
+        this._unbindAvatarCameraProfile?.();
         this._gaussianSplatRendererGeneration =
             (this._gaussianSplatRendererGeneration || 0) + 1;
         this._gaussianSplatRendererPromise = null;
@@ -2033,7 +2332,6 @@ export default {
         this.liveEquirectangularBackground = null;
         this.flatlandBackgroundSurface = null;
         this.shadowCatcher?.removeFromParent?.();
-        this.shadowCatcher?.geometry?.dispose?.();
         this.shadowCatcher?.material?.dispose?.();
         this.shadowCatcher = null;
         this.directionalLight?.shadow?.map?.dispose?.();
@@ -2070,8 +2368,13 @@ export default {
         this.renderer = null;
         this.hemisphereLight = null;
         this.directionalLight = null;
+        this.moonLight?.removeFromParent();
+        this.moonLight?.shadow?.dispose?.();
+        this.moonLight?.dispose?.();
+        this.moonLight = null;
         this._lightingOwner = null;
         this._backgroundOwner = null;
+        this._atmosphere = null;
         this._backgroundTexture = null;
         this._backgroundLive = false;
         this._backgroundColor = null;
@@ -2094,19 +2397,29 @@ export default {
                 flatlandViewHeight: this.flatlandViewHeight,
                 flatlandPlayerPosition: this.flatlandPlayerPosition?.clone?.() || null,
                 flatlandPlayerYaw: this.flatlandPlayerYaw,
+                spatialPlayerYaw: this.spatialPlayerYaw,
+                avatarCameraKey: this.avatarCameraKey,
+                avatarOrbitOrigins: { ...this.avatarOrbitOrigins },
+                avatarCameraHeightOffsets: { ...this.avatarCameraHeightOffsets,
+                    [this.avatarCameraKey || 'disc']: this.thirdPersonPositionOffset.y },
                 thirdPersonPositionOffset: { ...this.thirdPersonPositionOffset },
                 thirdPersonRotationOffset: { ...this.thirdPersonRotationOffset },
                 thirdPersonPlayerPosition: this.thirdPersonPlayerPosition?.clone?.() || null,
                 thirdPersonPlayerQuaternion: this.thirdPersonPlayerQuaternion?.clone?.() || null,
                 thirdPersonHandoffQuaternion:
                     this._thirdPersonHandoffQuaternion?.clone?.() || null,
+                crouching: this.crouching === true,
+                crouchAmount: this.crouchAmount || 0,
+                crouchLatched: this._crouchLatched === true,
                 walkMode: this.walkMode === true,
+                walkGrounded: this.walkGrounded === true,
                 preferredWalkMode: this._preferredWalkMode === true,
                 walkVerticalVelocity: Number.isFinite(this.walkVerticalVelocity)
                     ? this.walkVerticalVelocity
                     : 0,
                 walkColliders: retainedWalkColliders,
-                renderQuality: retainedRenderQuality
+                renderQuality: retainedRenderQuality,
+                broadcast: retainedBroadcast
             };
         }
     },
@@ -2335,6 +2648,40 @@ export default {
             return this.cameraDirector || null;
         },
 
+        listBroadcastCameras() {
+            return this.broadcastRenderer?.listCameras?.() || [];
+        },
+
+        selectBroadcastCamera(id, options) {
+            return this.broadcastRenderer?.selectCamera?.(id, options) === true;
+        },
+
+        getBroadcastState() {
+            return this.broadcastRenderer?.getState?.() || { running: false };
+        },
+
+        startBroadcastOutput(canvas, options) {
+            if (!this.broadcastRenderer) throw new Error('Broadcast output is unavailable');
+            return this.broadcastRenderer.start(canvas, options);
+        },
+
+        configureBroadcastOutput(options) {
+            if (!this.broadcastRenderer) throw new Error('Broadcast output is unavailable');
+            return this.broadcastRenderer.configure(options);
+        },
+
+        stopBroadcastOutput() {
+            return this.broadcastRenderer?.stop?.() || { running: false };
+        },
+
+        setBroadcastActionConsent(enabled) {
+            return this.broadcastRenderer?.setActionConsent?.(enabled) === true;
+        },
+
+        setBroadcastControlsEnabled(enabled) {
+            return this.api.setBroadcastActionConsent(enabled);
+        },
+
         setAuthoredCameraConsent(enabled, { persist = true } = {}) {
             const value = this.cameraDirector?.setAutomaticConsent?.(enabled === true) || false;
             if (persist) {
@@ -2501,6 +2848,65 @@ export default {
             return this.api.setCameraMode(this.cameraMode === 'first' ? 'third' : 'first');
         },
 
+        getAvatarOrbitOrigin() {
+            return {
+                avatarKey: this.avatarCameraKey,
+                height: getAvatarOrbitOriginHeight(this, { posture: false }),
+                currentHeight: getAvatarOrbitOriginHeight(this, { posture: false }) + getAvatarCameraHeightOffset(this),
+                maxHeight: MAX_THIRD_PERSON_POSITION_OFFSET * getAvatarCameraScale(this),
+                custom: Object.hasOwn(this.avatarOrbitOrigins || {}, this.avatarCameraKey)
+            };
+        },
+
+        setAvatarOrbitOriginHeight(value, { avatarKey = this.avatarCameraKey, persist = true } = {}) {
+            if (!avatarKey?.startsWith('vrm:') || avatarKey !== this.avatarCameraKey
+                || typeof value !== 'number' || !Number.isFinite(value)) return null;
+            const oldHeight = getFirstPersonCameraHeight(this.walkMode, this);
+            const height = THREE.MathUtils.clamp(value / getAvatarCameraScale(this), 0, MAX_THIRD_PERSON_POSITION_OFFSET);
+            this.avatarOrbitOrigins ||= {};
+            this.avatarOrbitOrigins[avatarKey] = height;
+            // The saved origin becomes the zero point for subsequent Y offsets.
+            this.thirdPersonPositionOffset = { ...this.thirdPersonPositionOffset, y: 0 };
+            if (this.cameraMode === 'first' && this.camera) {
+                this.camera.position.y += getFirstPersonCameraHeight(this.walkMode, this) - oldHeight;
+                this.camera.updateMatrixWorld?.(true);
+            }
+            if (this.cameraMode === 'third') this._syncThirdPersonCamera();
+            this._updateTargetingReticleVisibility();
+            if (persist) {
+                const storage = this.grid.modules.get('core.storage')?.api;
+                storage?.setUserSetting?.('avatarOrbitOrigins', { ...this.avatarOrbitOrigins });
+                this._persistAvatarCameraHeight?.();
+                storage?.setUserSetting?.('thirdPersonPositionOffset', { ...this.thirdPersonPositionOffset });
+            }
+            this._emitThirdPersonOffsetsChanged();
+            return this.api.getAvatarOrbitOrigin();
+        },
+
+        resetAvatarOrbitOrigin({ avatarKey = this.avatarCameraKey } = {}) {
+            if (!avatarKey?.startsWith('vrm:') || avatarKey !== this.avatarCameraKey) return null;
+            const height = this.api.getAvatarOrbitOrigin().currentHeight;
+            const y = height / getAvatarCameraScale(this) - AVATAR_DISC_CENTER_HEIGHT;
+            if (Math.abs(y) > MAX_THIRD_PERSON_POSITION_OFFSET) return null;
+            delete this.avatarOrbitOrigins?.[avatarKey];
+            // Transfer the baseline into Y without changing the eye/orbit height.
+            this.thirdPersonPositionOffset = { ...this.thirdPersonPositionOffset, y };
+            if (this.cameraMode === 'third') this._syncThirdPersonCamera();
+            this._updateTargetingReticleVisibility();
+            this._persistAvatarCameraHeight?.();
+            const storage = this.grid.modules.get('core.storage')?.api;
+            storage?.setUserSetting?.('thirdPersonPositionOffset', { ...this.thirdPersonPositionOffset });
+            storage?.setUserSetting?.('avatarOrbitOrigins', { ...this.avatarOrbitOrigins });
+            this._emitThirdPersonOffsetsChanged();
+            return this.api.getAvatarOrbitOrigin();
+        },
+
+        captureAvatarOrbitOrigin({ avatarKey = this.avatarCameraKey } = {}) {
+            const height = this.api.getAvatarOrbitOrigin().currentHeight;
+            if (height < 0 || height > MAX_THIRD_PERSON_POSITION_OFFSET * getAvatarCameraScale(this)) return null;
+            return this.api.setAvatarOrbitOriginHeight(height, { avatarKey });
+        },
+
         getThirdPersonOffsets() {
             return {
                 position: { ...this.thirdPersonPositionOffset },
@@ -2516,10 +2922,16 @@ export default {
             const changed = ['x', 'y', 'z'].some(
                 (axis) => next[axis] !== this.thirdPersonPositionOffset?.[axis]
             );
+            const previousHeight = getFirstPersonCameraHeight(this.walkMode, this);
             this.thirdPersonPositionOffset = next;
+            if (this.cameraMode === 'first' && this.camera) {
+                this.camera.position.y += getFirstPersonCameraHeight(this.walkMode, this) - previousHeight;
+                this.camera.updateMatrixWorld?.(true);
+            }
             if (this.cameraMode === 'third') this._syncThirdPersonCamera();
             this._updateTargetingReticleVisibility();
             if (persist) {
+                this._persistAvatarCameraHeight?.();
                 this.grid.modules.get('core.storage')?.api?.setUserSetting?.(
                     'thirdPersonPositionOffset',
                     { ...next }
@@ -2561,6 +2973,10 @@ export default {
             return { position, rotation };
         },
 
+        getCrouchState() {
+            return { crouching: this.crouching === true, amount: this.crouchAmount || 0, toggle: this.crouchToggle === true };
+        },
+
         getWalkMode() {
             return this.walkMode === true;
         },
@@ -2577,35 +2993,23 @@ export default {
             }
             if (next === (this.walkMode === true)) {
                 const position = this._getMovementPosition?.() || this.camera?.position;
-                if (next && position) this._teleportWalkPhysicsController?.(position);
+                if (next && position) {
+                    recoverWalkSupport(this, walkBodyHeight(this), { cameraAuthored: true });
+                    this._teleportWalkPhysicsController?.(position);
+                }
                 else if (!next) this._removeWalkPhysicsController?.();
                 return next;
             }
 
+            if (!next) { this._crouchLatched = false; this._setCrouching?.(false, { force: true }); }
             this.walkMode = next;
             if (this.velocity) this.velocity.y = 0;
             this.walkVerticalVelocity = 0;
             const movementPosition = this._getMovementPosition?.() || this.camera?.position;
             if (next && movementPosition) {
-                const isThirdPerson = this.cameraMode === 'third';
-                const cameraHeight = getFirstPersonCameraHeight(true);
-                const feetY = isThirdPerson
-                    ? movementPosition.y
-                    : movementPosition.y - cameraHeight;
-                const groundY = computeWalkGroundY(
-                    this.walkColliders?.values?.() || [],
-                    movementPosition.x,
-                    movementPosition.z,
-                    feetY + WALK_STEP_HEIGHT
-                );
-                const groundedY = groundY + (isThirdPerson ? 0 : cameraHeight);
-                if (movementPosition.y <= groundedY) {
-                    movementPosition.y = groundedY;
-                    this.walkGrounded = true;
-                } else {
-                    // Switching to walk while flying starts a natural fall.
-                    this.walkGrounded = false;
-                }
+                // Legacy camera-authored spawns may name the supporting floor.
+                // Recover a nearby valid top instead of placing the feet below it.
+                this.walkGrounded = recoverWalkSupport(this, walkBodyHeight(this), { cameraAuthored: true });
             } else {
                 this.walkGrounded = false;
             }
@@ -2625,6 +3029,32 @@ export default {
 
         toggleWalkMode() {
             return this.api.setWalkMode(!this.walkMode);
+        },
+
+        // Local navigation only: edit the player root without changing view offsets.
+        setPlayerPosition(position) {
+            if (!this.camera || !['x', 'y', 'z'].every(axis => typeof position?.[axis] === 'number'
+                && Number.isFinite(position[axis]) && Math.abs(position[axis]) <= 1e6)) return false;
+            const isFlatland = this.viewMode === 'flatland' && this.flatlandPlayerPosition;
+            if (isFlatland) {
+                this.flatlandPlayerPosition.copy(position);
+                this._groundFlatlandPlayer(); this._syncFlatlandCamera();
+            } else if (this.cameraMode === 'third' && this.thirdPersonPlayerPosition) {
+                this.thirdPersonPlayerPosition.copy(position); this._syncThirdPersonCamera();
+            } else {
+                this.camera.position.copy(position);
+                this.camera.position.y += getFirstPersonCameraHeight(this.walkMode, this);
+                this.camera.updateMatrixWorld?.(true);
+            }
+            // The active Walk Mode controller owns the next movement step.
+            // Teleport it through the same reset boundary as Go To or it
+            // would restore its pre-edit position on the following frame.
+            this.velocity?.set?.(0, 0, 0); this.walkVerticalVelocity = 0;
+            this._resetWalkTapGesture?.();
+            // Flatland is already grounded and synced above. resetMovement()
+            // would replace that anchor and facing with the retained 3D camera.
+            if (!isFlatland) this.api?.resetMovement?.();
+            return true;
         },
 
         resetMovement() {
@@ -2656,24 +3086,7 @@ export default {
             this._resetWalkTapGesture();
             const movementPosition = this._getMovementPosition?.() || this.camera?.position;
             if (this.walkMode && movementPosition) {
-                const isThirdPerson = this.cameraMode === 'third';
-                const cameraHeight = getFirstPersonCameraHeight(true);
-                const feetY = isThirdPerson
-                    ? movementPosition.y
-                    : movementPosition.y - cameraHeight;
-                const groundY = computeWalkGroundY(
-                    this.walkColliders?.values?.() || [],
-                    movementPosition.x,
-                    movementPosition.z,
-                    feetY + WALK_STEP_HEIGHT
-                );
-                const groundedY = groundY + (isThirdPerson ? 0 : cameraHeight);
-                if (movementPosition.y <= groundedY) {
-                    movementPosition.y = groundedY;
-                    this.walkGrounded = true;
-                } else {
-                    this.walkGrounded = false;
-                }
+                this.walkGrounded = recoverWalkSupport(this, walkBodyHeight(this), { cameraAuthored: true });
             } else {
                 this.walkGrounded = false;
             }
@@ -2723,6 +3136,10 @@ export default {
                 if (!this.renderer || !this.scene || !camera) return;
                 const rendererInfoFrame = beginRendererInfoFrame(this.renderer);
                 try {
+                    // One extra view of the same final simulation state. Render
+                    // it before the editor seam, which restores camera-dependent
+                    // DOM/helper presentation for the user's visible frame.
+                    this.broadcastRenderer?.renderFrame?.();
                     this.flatlandPresentationManager?.applyAll?.();
                     // Placed-window punch meshes clear canvas pixels to alpha 0
                     // and belong only in the frame the user composites with the
@@ -2847,6 +3264,72 @@ export default {
             }
         },
 
+        // Independent scene-only POV. The user camera, visible framebuffer,
+        // post-processing camera and immersive frame ownership stay untouched.
+        captureViewFrame({ position, rotation = {}, width = 960, height = 540, fov = 75, excludeEntityId = null } = {}) {
+            if (this.renderer?.xr?.isPresenting) throw new Error('Scene POV capture is unavailable during immersive XR');
+            if (!this.renderer || !this.scene) return null;
+            if (!['x', 'y', 'z'].every(axis => Number.isFinite(position?.[axis]) && Math.abs(position[axis]) <= 10000)
+                || !['x', 'y', 'z'].every(axis => Number.isFinite(rotation[axis] ?? 0))) throw new Error('Invalid capture pose');
+            const w = Math.round(THREE.MathUtils.clamp(Number(width) || 960, 1, 1280));
+            const h = Math.round(THREE.MathUtils.clamp(Number(height) || 540, 1, 720));
+            const camera = new THREE.PerspectiveCamera(THREE.MathUtils.clamp(Number(fov) || 75, 35, 110), w / h, 0.05, 10000);
+            camera.position.set(position.x, position.y, position.z);
+            camera.rotation.set(rotation.x || 0, rotation.y || 0, rotation.z || 0, 'YXZ');
+            camera.layers.disable(PLACED_WINDOW_PUNCH_LAYER);
+            const renderer = this.renderer;
+            const previousTarget = renderer.getRenderTarget();
+            const previousFace = renderer.getActiveCubeFace?.() || 0;
+            const previousLevel = renderer.getActiveMipmapLevel?.() || 0;
+            const viewport = renderer.getViewport(new THREE.Vector4());
+            const scissor = renderer.getScissor(new THREE.Vector4());
+            const scissorTest = renderer.getScissorTest();
+            const autoClear = renderer.autoClear;
+            const hidden = [];
+            const linearTarget = new THREE.WebGLRenderTarget(w, h, { depthBuffer: true, type: THREE.HalfFloatType });
+            const target = new THREE.WebGLRenderTarget(w, h, { depthBuffer: false });
+            const outputPass = new OutputPass();
+            try {
+                if (excludeEntityId) this.scene.traverse(object => {
+                    if (object.userData?.entityId === excludeEntityId && object.visible) {
+                        hidden.push(object);
+                        object.visible = false;
+                    }
+                });
+                const entityRoot = excludeEntityId && this.grid?.modules?.get('core.entities')?.api?.get?.(excludeEntityId)?.mesh;
+                if (entityRoot?.visible) { hidden.push(entityRoot); entityRoot.visible = false; }
+                renderer.setRenderTarget(linearTarget);
+                renderer.setViewport(0, 0, w, h);
+                renderer.setScissorTest(false);
+                renderer.autoClear = true;
+                renderer.render(this.scene, camera);
+                // Render targets contain linear HDR values. Apply the same
+                // exposure, tone mapping and output color conversion as the
+                // visible view before reading display-ready image bytes.
+                outputPass.render(renderer, target, linearTarget, 0, false);
+                const pixels = new Uint8Array(w * h * 4);
+                renderer.readRenderTargetPixels(target, 0, 0, w, h, pixels);
+                const canvas = document.createElement('canvas');
+                canvas.width = w; canvas.height = h;
+                const context = canvas.getContext('2d');
+                if (!context) return null;
+                const frame = context.createImageData(w, h);
+                for (let y = 0; y < h; y++) frame.data.set(pixels.subarray((h - y - 1) * w * 4, (h - y) * w * 4), y * w * 4);
+                context.putImageData(frame, 0, 0);
+                return canvas;
+            } finally {
+                for (const object of hidden) object.visible = true;
+                renderer.autoClear = autoClear;
+                renderer.setRenderTarget(previousTarget, previousFace, previousLevel);
+                renderer.setViewport(viewport);
+                renderer.setScissor(scissor);
+                renderer.setScissorTest(scissorTest);
+                target.dispose();
+                linearTarget.dispose();
+                outputPass.dispose();
+            }
+        },
+
         // Apply FOV immediately so sliders can preview without queuing a
         // storage write for every pixel. The UI persists once the gesture
         // commits by calling this again with the default persist option.
@@ -2926,6 +3409,7 @@ export default {
                 lighting.directionalPosition.z
             );
             fitKeyLightShadowCamera(this.directionalLight);
+            applyMoonLight(this.moonLight, value.moonLight);
             applySceneEnvironment(this, value);
             this._lightingOwner = ownerToken;
             return true;
@@ -2947,6 +3431,7 @@ export default {
                 lighting.directionalPosition.z
             );
             fitKeyLightShadowCamera(this.directionalLight);
+            applyMoonLight(this.moonLight, null);
             applySceneEnvironment(this, DEFAULT_SCENE_ENVIRONMENT);
             this._lightingOwner = null;
             return true;
@@ -2959,6 +3444,29 @@ export default {
         // Three's one-time cubemap conversion and sample the texture directly.
         // Still equirectangular sources may pass { environment: true } to
         // also drive image-based lighting through scene.environment.
+        renderAtmosphereTexture(generator, config, now) {
+            if (!this.renderer) throw new Error('Sky rendering is unavailable');
+            return generator.render(this.renderer, config, now);
+        },
+
+        applyAtmosphere(ownerToken, value = {}) {
+            if (ownerToken == null || !this.scene || !value.texture?.isTexture) return false;
+            const explicitOwner = this._backgroundOwner;
+            const oldAtmosphere = this._atmosphere;
+            this._atmosphere = { ownerToken, value };
+            if (explicitOwner == null || explicitOwner === oldAtmosphere?.ownerToken) {
+                return this.api.applyBackground(ownerToken, value);
+            }
+            return true;
+        },
+
+        resetAtmosphere(ownerToken) {
+            if (ownerToken == null || this._atmosphere?.ownerToken !== ownerToken) return false;
+            this._atmosphere = null;
+            if (this._backgroundOwner === ownerToken) this.api.resetBackground(ownerToken);
+            return true;
+        },
+
         applyBackground(ownerToken, value = {}) {
             if (ownerToken === null || ownerToken === undefined || !this.scene) return false;
             const directTexture = value?.isTexture ? value : null;
@@ -2972,6 +3480,22 @@ export default {
                 DEFAULT_SCENE_BACKGROUND_COLOR
             );
             const liveTexture = !!texture && value?.live === true;
+            const backgroundMaterial = this.liveEquirectangularBackground?.material;
+            const toneMapped = value?.dynamicEnvironment === true;
+            if (backgroundMaterial) {
+                const procedural = !!value?.proceduralUniforms;
+                const wasProcedural = backgroundMaterial.defines?.GRID_PROCEDURAL_SKY === 1;
+                if (procedural) {
+                    backgroundMaterial.defines ||= {};
+                    backgroundMaterial.defines.GRID_PROCEDURAL_SKY = 1;
+                    Object.assign(backgroundMaterial.uniforms,value.proceduralUniforms);
+                } else if (backgroundMaterial.defines) delete backgroundMaterial.defines.GRID_PROCEDURAL_SKY;
+                if (procedural !== wasProcedural) backgroundMaterial.needsUpdate = true;
+            }
+            if (backgroundMaterial && backgroundMaterial.toneMapped !== toneMapped) {
+                backgroundMaterial.toneMapped = toneMapped;
+                backgroundMaterial.needsUpdate = true;
+            }
             this._backgroundTexture = texture;
             this._backgroundLive = liveTexture;
             this._backgroundColor = backgroundColor;
@@ -2984,8 +3508,8 @@ export default {
             // Live textures never enter scene.environment: PMREM would freeze
             // a video/GIF on its first prefiltered frame, exactly like the
             // cached background cubemap conversion.
-            this.scene.environment = texture && !liveTexture && value?.environment === true
-                ? texture
+            this.scene.environment = texture && (!liveTexture || value?.dynamicEnvironment === true) && value?.environment === true
+                ? (value?.environmentTexture?.isTexture ? value.environmentTexture : texture)
                 : null;
             this.renderer?.setClearColor?.(backgroundColor.rgb, backgroundColor.alpha);
             this._backgroundOwner = ownerToken;
@@ -3005,6 +3529,7 @@ export default {
             this.scene.environment = null;
             this.renderer?.setClearColor?.(DEFAULT_SCENE_BACKGROUND_COLOR, 1);
             this._backgroundOwner = null;
+            if (this._atmosphere) this.api.applyBackground(this._atmosphere.ownerToken, this._atmosphere.value);
             return true;
         },
 
@@ -3012,6 +3537,10 @@ export default {
         // lend one texture, but the scene only assigns it to its material and
         // never disposes it. Independent visibility toggles support a hidden
         // floor, texture-only, texture-plus-lines, and solid-under-lines.
+        getGridFloorBounds() {
+            return { ...normalizeGridFloor(this._gridFloorBounds) };
+        },
+
         applyGridAppearance(ownerToken, value = {}) {
             if (ownerToken === null || ownerToken === undefined
                 || !this.gridHelper || !this.gridFloorBackground
@@ -3041,6 +3570,15 @@ export default {
             return this.gridFloorTexture?.material || null;
         },
 
+        // Viewer-local presentation only. Third person stays fully opaque;
+        // only the camera-mode handoff fades the avatar along with the rig.
+        getLocalAvatarOpacity() {
+            if (this.viewMode === 'flatland') return 1;
+            if (this.cameraMode !== 'third') return 0;
+            if (!this.avatarCameraKey?.startsWith('vrm:')) return 1;
+            return this._getCameraModeTransitionBlend();
+        },
+
         // Where the player "is" for presence, avatars, trigger volumes, and
         // other spatial features. Third person returns its stable avatar
         // root; first person converts its camera height back to that root.
@@ -3061,7 +3599,7 @@ export default {
                 const position = this.thirdPersonPlayerPosition;
                 return {
                     position: { x: position.x, y: position.y, z: position.z },
-                    rotation: { x: orientation.x, y: orientation.y, z: orientation.z }
+                    rotation: { x: orientation.x, y: this.spatialPlayerYaw ??= orientation.y, z: orientation.z }
                 };
             }
 
@@ -3069,12 +3607,12 @@ export default {
                 this.camera.quaternion,
                 'YXZ'
             );
-            const rotation = { x: orientation.x, y: orientation.y, z: orientation.z };
+            const rotation = { x: orientation.x, y: this.spatialPlayerYaw ??= orientation.y, z: orientation.z };
             const position = this.camera.position.clone();
-            // Both locomotion modes place the camera at the disc center.
+            // Decode the camera eye origin back into the stable player root.
             // Presence publishes the body root so a first/third-person
             // handoff cannot move peers to the name label.
-            position.y -= getFirstPersonCameraHeight(this.walkMode);
+            position.y -= getFirstPersonCameraHeight(this.walkMode, this);
             return {
                 position: { x: position.x, y: position.y, z: position.z },
                 rotation
@@ -3108,12 +3646,14 @@ export default {
     _groundFlatlandPlayer() {
         const position = this.flatlandPlayerPosition;
         if (!position) return false;
-        position.y = computeWalkGroundY(
+        const groundY = computeWalkGroundY(
             this.walkColliders?.values?.() || [],
             position.x,
             position.z,
-            position.y + WALK_STEP_HEIGHT
+            position.y + WALK_STEP_HEIGHT,
+            this._gridFloorBounds
         );
+        if (Number.isFinite(groundY)) position.y = groundY;
         return true;
     },
 
@@ -3166,9 +3706,10 @@ export default {
             this.thirdPersonPlayerPosition.copy(position);
         } else {
             this.camera.position.copy(position);
-            this.camera.position.y += getFirstPersonCameraHeight(this.walkMode);
+            this.camera.position.y += getFirstPersonCameraHeight(this.walkMode, this);
             this.camera.updateMatrixWorld?.(true);
         }
+        this.spatialPlayerYaw = this.flatlandPlayerYaw;
         this.viewMode = 'spatial';
         syncSceneBackgroundPresentation(this);
         this._setNavigationCamera(this.camera, 'flatland-exit');
@@ -3216,10 +3757,10 @@ export default {
                 this.flatlandPlayerYaw
             );
         }
-        const targetSpeed = this.moveSpeed
-            * (keys.sprint ? this.sprintMultiplier : 1);
+        const settings = getSceneMovementSettings(this);
+        const targetSpeed = keys.sprint ? settings.sprintSpeed : settings.movementSpeed;
         wish.multiplyScalar(targetSpeed);
-        const smoothing = 1 - Math.exp(-10 * deltaTime);
+        const smoothing = 1 - Math.exp(-settings.movementAcceleration * deltaTime);
         this.velocity.lerp(wish, smoothing);
         this.velocity.y = 0;
         if (wish.lengthSq() === 0 && this.velocity.lengthSq() < 0.0004) {
@@ -3290,7 +3831,7 @@ export default {
             }, { persist: persistDistance });
         }
         const playerPosition = this.camera.position.clone();
-        playerPosition.y -= getFirstPersonCameraHeight(this.walkMode);
+        playerPosition.y -= getFirstPersonCameraHeight(this.walkMode, this);
 
         const inverseOffset = this._thirdPersonOffsetQuaternion().invert();
         this.thirdPersonPlayerPosition = playerPosition;
@@ -3310,7 +3851,7 @@ export default {
             : null;
         if (this.thirdPersonPlayerPosition) {
             this.camera.position.copy(this.thirdPersonPlayerPosition);
-            this.camera.position.y += getFirstPersonCameraHeight(this.walkMode);
+            this.camera.position.y += getFirstPersonCameraHeight(this.walkMode, this);
         }
         if (handoffRotation) {
             this.camera.quaternion.copy(handoffRotation);
@@ -3345,12 +3886,12 @@ export default {
         // world-up and carries the camera with it. Walk Mode may change the
         // first-person eye height, but it must not move the avatar root or
         // detach a third-person orbit from the visible body.
-        const cameraOriginHeight = AVATAR_DISC_CENTER_HEIGHT;
-        const firstPersonOriginHeight = getFirstPersonCameraHeight(this.walkMode);
+        const cameraOriginHeight = getAvatarOrbitOriginHeight(this);
+        const firstPersonOriginHeight = getFirstPersonCameraHeight(this.walkMode, this);
         const cameraOffset = (this._thirdPersonCameraOffset || new THREE.Vector3())
             .set(offset.x, 0, offset.z)
             .applyQuaternion(this.thirdPersonPlayerQuaternion);
-        cameraOffset.y += cameraOriginHeight + offset.y;
+        cameraOffset.y += cameraOriginHeight + getAvatarCameraHeightOffset(this);
 
         // Presence, movement, and physics retain the grounded body root, while
         // the camera looks around the mode's stable viewing origin above it.
@@ -3358,7 +3899,7 @@ export default {
         // make the camera bob with it.
         const orbitTarget = (this._thirdPersonOrbitTarget || new THREE.Vector3())
             .copy(this.thirdPersonPlayerPosition);
-        orbitTarget.y += cameraOriginHeight + offset.y;
+        orbitTarget.y += cameraOriginHeight + getAvatarCameraHeightOffset(this);
         const thirdPersonCameraPosition = (
             this._thirdPersonCameraPosition || new THREE.Vector3()
         ).copy(this.thirdPersonPlayerPosition).add(cameraOffset);
@@ -3578,7 +4119,7 @@ export default {
         if (positionChanged) {
             this.thirdPersonPlayerPosition.copy(this.camera.position);
             if (this.walkMode) {
-                this.thirdPersonPlayerPosition.y -= getFirstPersonCameraHeight(true);
+                this.thirdPersonPlayerPosition.y -= getFirstPersonCameraHeight(true, this);
             }
         }
         if (rotationChanged) this._captureThirdPersonViewRotation();
@@ -3600,6 +4141,47 @@ export default {
         });
     },
 
+    _persistAvatarCameraHeight() {
+        this.avatarCameraHeightOffsets ||= {};
+        const key = this.avatarCameraKey || 'disc';
+        this.avatarCameraHeightOffsets[key] = this.thirdPersonPositionOffset.y;
+        const snapshot = { ...this.avatarCameraHeightOffsets };
+        const saved = this.grid.modules.get('core.storage')?.api?.setUserSetting?.('avatarCameraHeightOffsets', snapshot);
+        Promise.resolve(saved).catch(() => console.warn('[Camera] Avatar camera height could not be saved'));
+    },
+
+    _restoreAvatarCameraHeight(profile) {
+        const key = avatarCameraHeightKey(profile?.avatarModel);
+        const scale = normalizeAvatarModel(profile?.avatarModel).scale;
+        if (key === this.avatarCameraKey && scale === (this.avatarCameraScale ?? 1)) return false;
+        const oldHeight = getFirstPersonCameraHeight(this.walkMode, this);
+        this._persistAvatarCameraHeight();
+        this.avatarCameraKey = key;
+        this.avatarCameraScale = scale;
+        this.thirdPersonPositionOffset.y = this.avatarCameraHeightOffsets[key] ?? 0;
+        if (this.cameraMode === 'first' && this.camera) {
+            this.camera.position.y += getFirstPersonCameraHeight(this.walkMode, this) - oldHeight;
+            this.camera.updateMatrixWorld?.(true);
+        }
+        if (this.cameraMode === 'third') this._syncThirdPersonCamera();
+        this._emitThirdPersonOffsetsChanged();
+        return true;
+    },
+
+    _bindAvatarCameraProfile() {
+        const api = this.grid.modules.get('core.users')?.api;
+        if (!api?.on || api === this._avatarCameraUsersApi) return;
+        this._unbindAvatarCameraProfile();
+        this._avatarCameraUsersApi = api;
+        api.on('profile-updated', this._avatarProfileUpdatedHandler);
+        this._restoreAvatarCameraHeight(api.getCurrentUser?.());
+    },
+
+    _unbindAvatarCameraProfile() {
+        this._avatarCameraUsersApi?.off?.('profile-updated', this._avatarProfileUpdatedHandler);
+        this._avatarCameraUsersApi = null;
+    },
+
     _scheduleThirdPersonPositionOffsetPersist() {
         const ctx = this.grid?.ctx;
         if (this._thirdPersonOffsetPersistTimer) {
@@ -3608,6 +4190,7 @@ export default {
         }
         const persist = () => {
             this._thirdPersonOffsetPersistTimer = null;
+            this._persistAvatarCameraHeight?.();
             this.grid.modules.get('core.storage')?.api?.setUserSetting?.(
                 'thirdPersonPositionOffset',
                 { ...this.thirdPersonPositionOffset }
@@ -3701,6 +4284,7 @@ export default {
     },
 
     onUpdate(deltaTime) {
+        this._syncBrowserCameraDrag();
         // Flatland's billboard matrices live only between the final render
         // seam and this next simulation tick. Restore canonical/component
         // matrices before any module can read or advance shared world state.
@@ -3719,13 +4303,16 @@ export default {
         this.api.renderFrame(deltaTime);
     },
 
-    updateHover() {
+    updateHover({ force = false } = {}) {
         const interactionCamera = this.renderCamera || this.navigationCamera || this.camera;
-        if (!this._hoverDirty || !interactionCamera) return;
+        if ((!this._hoverDirty && !force) || !interactionCamera) return;
         this._hoverDirty = false;
 
         let entityId = null;
-        if (this._hoverOnCanvas) {
+        const onCanvas = this.freeLookActive || (this._hoverOnCanvas && (!force
+            || !document.elementFromPoint
+            || document.elementFromPoint(this._hoverX, this._hoverY) === this.renderer.domElement));
+        if (onCanvas) {
             // Free look hides the cursor and aims through the crosshair.
             if (this.freeLookActive) {
                 this.mouse.set(0, 0);
@@ -3744,8 +4331,8 @@ export default {
                 }
             });
 
-            const intersects = this.raycaster.intersectObjects(hoverables, false);
-            entityId = intersects.length > 0 ? intersects[0].object.userData.entityId : null;
+            const intersects = this._sortFlatlandIntersections(this.raycaster.intersectObjects(hoverables, false));
+            entityId = preferredEntityHit(intersects)?.object.userData.entityId || null;
         }
 
         if (entityId === this.hoveredEntityId) return;
@@ -3756,6 +4343,12 @@ export default {
         if (entityId) {
             this.grid.modules.emit('entity:hoverstart', { entityId });
         }
+    },
+
+    _sortFlatlandIntersections(hits) {
+        return isFlatlandObjectPresentationActive(this)
+            ? this.flatlandPresentationManager?.depth?.sortIntersections(hits) || hits
+            : hits;
     },
 
     _getWalkPhysicsApi() {
@@ -3864,14 +4457,14 @@ export default {
     },
 
     _walkPhysicsCenter(position) {
-        const cameraHeight = getFirstPersonCameraHeight(true);
+        const cameraHeight = getFirstPersonCameraHeight(true, this);
         const feetY = Number(position?.y) - (this.cameraMode === 'third'
             ? 0
             : cameraHeight);
         return {
             x: Number(position?.x) || 0,
             y: (Number.isFinite(feetY) ? feetY : 0)
-                + WALK_PLAYER_HALF_HEIGHT + WALK_PLAYER_RADIUS,
+                + walkBodyHeight(this) / 2,
             z: Number(position?.z) || 0
         };
     },
@@ -3898,7 +4491,7 @@ export default {
                 id: this._walkPhysicsControllerId,
                 position: this._walkPhysicsCenter(position),
                 radius: WALK_PLAYER_RADIUS,
-                halfHeight: WALK_PLAYER_HALF_HEIGHT,
+                halfHeight: walkBodyHeight(this) / 2 - WALK_PLAYER_RADIUS,
                 skinWidth: 0.02,
                 stepHeight: WALK_STEP_HEIGHT,
                 groundSnap: 0.2,
@@ -3983,7 +4576,7 @@ export default {
             ? Math.min(numericDelta, WALK_MAX_PHYSICS_DELTA)
             : 0;
         if (dt <= 0) return true;
-        if (!this.walkGrounded) this.walkVerticalVelocity += WALK_GRAVITY * dt;
+        if (!this.walkGrounded) this.walkVerticalVelocity -= getSceneMovementSettings(this).gravity * dt;
         else if (this.walkVerticalVelocity < 0) this.walkVerticalVelocity = 0;
         const desired = {
             x: (Number(horizontalVelocity?.x) || 0) * dt,
@@ -4016,10 +4609,10 @@ export default {
         position.x = Number(result.position.x) || 0;
         position.z = Number(result.position.z) || 0;
         const feetY = (Number(result.position.y) || 0)
-            - WALK_PLAYER_HALF_HEIGHT - WALK_PLAYER_RADIUS;
+            - walkBodyHeight(this) / 2;
         position.y = feetY + (this.cameraMode === 'third'
             ? 0
-            : getFirstPersonCameraHeight(true));
+            : getFirstPersonCameraHeight(true, this));
         const movement = result.movement || {};
         if (Math.abs(desired.x) > WALK_COLLISION_EPSILON
             && Math.abs(Number(movement.x) || 0) + WALK_COLLISION_EPSILON < Math.abs(desired.x)) {
@@ -4048,11 +4641,13 @@ export default {
             // navigation rig parked so releasing the camera restores the exact
             // user pose instead of revealing motion accumulated off-screen.
             input?.getMouseDelta?.();
+            if (this.leftCameraDelta) this.leftCameraDelta.x = this.leftCameraDelta.y = 0;
             this.velocity?.set?.(0, 0, 0);
             this.freeLookDelta.x = 0;
             this.freeLookDelta.y = 0;
             return;
         }
+        this._updateCrouch?.(deltaTime, input?.getKeys?.()?.down === true);
         if (!input) {
             if (this.viewMode === 'flatland') {
                 this.velocity?.set?.(0, 0, 0);
@@ -4065,6 +4660,7 @@ export default {
         }
 
         if (this.viewMode === 'flatland') {
+            if (this.leftCameraDelta) this.leftCameraDelta.x = this.leftCameraDelta.y = 0;
             this._handleFlatlandInput(input, deltaTime);
             return;
         }
@@ -4072,9 +4668,45 @@ export default {
         const keys = input.getKeys();
         const { sprint, rotateLeft, rotateRight, lookUp, lookDown } = keys;
 
+        // Resolve camera steering before movement so this frame uses its
+        // current heading. A steering gesture owns facing between samples too.
+        const touchCameraSteering = input.isTouchLooking?.() === true;
+        const mouseDelta = input.getMouseDelta();
+        const turningDisabled = this.avatarCameraKey?.startsWith('vrm:')
+            ? this.disableRightDragVrmTurning !== false : this.disableRightDragDiscTurning === true;
+        const rightCameraSteering = this.rightDown?.moved === true && !turningDisabled
+            && this.grid.modules.get?.('core.ui')?.api?.isRightDragCameraEnabled?.() !== false;
+        // Touch has no right mouse button. Its look gesture steers the avatar
+        // directly so the joystick follows the view in either movement mode.
+        const cameraSteering = rightCameraSteering || touchCameraSteering;
+        if (this.leftCameraDelta) {
+            mouseDelta.x += this.leftCameraDelta.x;
+            mouseDelta.y += this.leftCameraDelta.y;
+            this.leftCameraDelta.x = this.leftCameraDelta.y = 0;
+        }
+        if (mouseDelta.x !== 0 || mouseDelta.y !== 0) {
+            const yaw = -mouseDelta.x * this.lookSpeed;
+            const pitch = -mouseDelta.y * this.lookSpeed;
+            if (!this._rotateThirdPersonOrbitOnWorldY?.(yaw)) {
+                this.camera.rotateOnWorldAxis(new THREE.Vector3(0, 1, 0), yaw);
+            }
+            if (!this._rotateThirdPersonOrbitOnLocalX?.(pitch)) {
+                this._rotateFirstPersonPitch(pitch);
+            }
+        }
+
+        if (cameraSteering) {
+            const facing = this.cameraMode === 'third' ? this.thirdPersonPlayerQuaternion : this.camera.quaternion;
+            this.spatialPlayerYaw = new THREE.Euler().setFromQuaternion(facing, 'YXZ').y;
+        }
+
         // Get camera directions
         const direction = new THREE.Vector3();
         this.camera.getWorldDirection(direction);
+        if (this.directionalMovement === false || cameraSteering) {
+            const yaw = this.spatialPlayerYaw ?? 0;
+            direction.set(-Math.sin(yaw), 0, -Math.cos(yaw));
+        }
         direction.y = 0;
         direction.normalize();
 
@@ -4102,12 +4734,15 @@ export default {
             .addScaledVector(rightVec, movement.x);
         wish.y += movement.vertical;
 
-        const targetSpeed = this.moveSpeed * (sprint ? this.sprintMultiplier : 1);
+        const settings = getSceneMovementSettings(this);
+        const targetSpeed = this.walkMode
+            ? this.crouching ? settings.crouchSpeed : sprint ? settings.sprintSpeed : settings.movementSpeed
+            : sprint ? settings.flySprintSpeed : settings.flySpeed;
         wish.multiplyScalar(targetSpeed);
 
         // Smooth the velocity toward the target (frame-rate independent);
         // gives gentle acceleration and a short glide on release.
-        const smoothing = 1 - Math.exp(-10 * deltaTime);
+        const smoothing = 1 - Math.exp(-settings.movementAcceleration * deltaTime);
         this.velocity.lerp(wish, smoothing);
         if (this.walkMode) this.velocity.y = 0;
 
@@ -4118,6 +4753,9 @@ export default {
 
         const movementPosition = this._getMovementPosition?.() || this.camera.position;
         if (!movementPosition) return;
+        const previousX = movementPosition.x, previousZ = movementPosition.z;
+        this.spatialPlayerYaw ??= new THREE.Euler().setFromQuaternion(
+            this.thirdPersonPlayerQuaternion || this.camera.quaternion, 'YXZ').y;
         if (this.walkMode) {
             const usedPhysics = this._moveWalkWithPhysics(deltaTime, this.velocity);
             if (!usedPhysics) {
@@ -4126,9 +4764,10 @@ export default {
                 const resolved = resolveWalkHorizontalMovement({
                     previous: previousPosition,
                     desired: movementPosition,
+                    eyeHeight: walkBodyHeight(this),
                     feetY: this.cameraMode === 'third'
                         ? previousPosition.y
-                        : previousPosition.y - getFirstPersonCameraHeight(true)
+                        : previousPosition.y - getFirstPersonCameraHeight(true, this)
                 }, this.walkColliders?.values?.() || []);
                 movementPosition.x = resolved.x;
                 movementPosition.z = resolved.z;
@@ -4140,14 +4779,22 @@ export default {
             movementPosition.addScaledVector(this.velocity, deltaTime);
         }
 
-        if (rotateLeft) {
+        const movedX = movementPosition.x - previousX;
+        const movedZ = movementPosition.z - previousZ;
+        if (!cameraSteering && this.directionalMovement !== false && movedX * movedX + movedZ * movedZ > 1e-12) {
+            this.spatialPlayerYaw = flatlandYawFromMotion(movedX, movedZ, this.spatialPlayerYaw);
+        }
+
+        if (rotateLeft && !cameraSteering) {
             const angle = this.rotateSpeed * deltaTime;
+            this.spatialPlayerYaw += angle;
             if (!this._rotateThirdPersonOrbitOnWorldY?.(angle)) {
                 this.camera.rotateOnWorldAxis(new THREE.Vector3(0, 1, 0), angle);
             }
         }
-        if (rotateRight) {
+        if (rotateRight && !cameraSteering) {
             const angle = -this.rotateSpeed * deltaTime;
+            this.spatialPlayerYaw += angle;
             if (!this._rotateThirdPersonOrbitOnWorldY?.(angle)) {
                 this.camera.rotateOnWorldAxis(new THREE.Vector3(0, 1, 0), angle);
             }
@@ -4162,19 +4809,6 @@ export default {
             const angle = pitchInput * this.rotateSpeed * deltaTime;
             if (!this._rotateThirdPersonOrbitOnLocalX?.(angle)) {
                 this._rotateFirstPersonPitch(angle);
-            }
-        }
-
-        // Mouse Look
-        const mouseDelta = input.getMouseDelta();
-        if (mouseDelta.x !== 0 || mouseDelta.y !== 0) {
-            const yaw = -mouseDelta.x * this.lookSpeed;
-            const pitch = -mouseDelta.y * this.lookSpeed;
-            if (!this._rotateThirdPersonOrbitOnWorldY?.(yaw)) {
-                this.camera.rotateOnWorldAxis(new THREE.Vector3(0, 1, 0), yaw);
-            }
-            if (!this._rotateThirdPersonOrbitOnLocalX?.(pitch)) {
-                this._rotateFirstPersonPitch(pitch);
             }
         }
 
@@ -4202,6 +4836,7 @@ export default {
         if (!api?.on || !this._walkUpHandler || this._walkInputApi === api) return false;
         this._unbindWalkInput();
         api.on('up', this._walkUpHandler);
+        if (this._walkDownHandler) api.on('down', this._walkDownHandler);
         api.onSuppressedKeyDown?.(this._walkSuppressedHandler);
         this._walkInputApi = api;
         return true;
@@ -4214,6 +4849,7 @@ export default {
             return false;
         }
         this._walkInputApi.off?.('up', this._walkUpHandler);
+        if (this._walkDownHandler) this._walkInputApi.off?.('down', this._walkDownHandler);
         this._walkInputApi.offSuppressedKeyDown?.(this._walkSuppressedHandler);
         this._walkInputApi = null;
         this._resetWalkTapGesture();
@@ -4223,6 +4859,64 @@ export default {
     _resetWalkTapGesture() {
         this._lastWalkUpTapAt = null;
         this._lastWalkUpTapCode = null;
+    },
+
+    _onWalkDownAction(event) {
+        if (!this.crouchToggle || !this.walkMode || !this.walkGrounded || this.viewMode === 'flatland'
+            || this.cameraDirector?.isNavigationSuspended?.()
+            || event?.defaultPrevented || event?.isComposing || event?.repeat
+            || ((event?.ctrlKey || event?.metaKey || event?.altKey) && !/^(Control|Meta|Alt)(Left|Right)$/.test(event?.code || ''))
+            || keyboardEventTargetsInteractiveUI(event)) return;
+        this._crouchLatched = !this._crouchLatched;
+    },
+
+    _canStandFromCrouch() {
+        const position = this._getMovementPosition?.() || this.camera?.position;
+        if (!position) return false;
+        const feet = position.y - (this.cameraMode === 'third' ? 0 : getFirstPersonCameraHeight(true, this));
+        const api = this._ensureWalkPhysicsBridge?.();
+        if (api?.overlapCapsule) {
+            // Test only the space swept by the expanding upper hemisphere.
+            // The feet stay fixed, so the supporting floor cannot block standing.
+            return api.overlapCapsule({
+                a: { x: position.x, y: feet + WALK_CROUCH_HEIGHT - WALK_PLAYER_RADIUS + 0.02, z: position.z },
+                b: { x: position.x, y: feet + DEFAULT_WALK_EYE_HEIGHT - WALK_PLAYER_RADIUS, z: position.z },
+                radius: WALK_PLAYER_RADIUS - 0.01, triggers: 'exclude', maxResults: 1,
+                predicate: metadata => metadata?.oneWayWalkable !== true
+            }).length === 0;
+        }
+        return computeWalkCeilingY(this.walkColliders?.values?.() || [], position.x, position.z,
+            feet + WALK_CROUCH_HEIGHT, feet + DEFAULT_WALK_EYE_HEIGHT) === null;
+    },
+
+    _setCrouching(next, { force = false } = {}) {
+        if (next === (this.crouching === true)) return true;
+        if (!next && !force && !this._canStandFromCrouch()) return false;
+        this.crouching = next;
+        const position = this._getMovementPosition?.() || this.camera?.position;
+        const api = this._walkPhysicsControllerApi;
+        if (api && position) {
+            api.updateController?.(this._walkPhysicsControllerOwnerToken, this._walkPhysicsControllerId, {
+                halfHeight: walkBodyHeight(this) / 2 - WALK_PLAYER_RADIUS,
+                position: this._walkPhysicsCenter(position)
+            });
+        }
+        this.grid.modules.emit('player:crouch-changed', { crouching: next });
+        return true;
+    },
+
+    _updateCrouch(deltaTime, held = false) {
+        const grounded = this.walkMode && this.walkGrounded && this.viewMode !== 'flatland';
+        if (!grounded) this._crouchLatched = false;
+        this._setCrouching(!!grounded && (this.crouchToggle ? this._crouchLatched === true : held),
+            { force: !this.walkMode || this.viewMode === 'flatland' });
+        const oldHeight = getFirstPersonCameraHeight(this.walkMode, this);
+        const dt = Number.isFinite(deltaTime) ? THREE.MathUtils.clamp(deltaTime, 0, 0.1) : 0;
+        this.crouchAmount = THREE.MathUtils.damp(this.crouchAmount || 0, this.crouching ? 1 : 0, 16, dt);
+        if (Math.abs(this.crouchAmount - Number(this.crouching)) < 0.0001) this.crouchAmount = Number(this.crouching);
+        if (this.cameraMode !== 'third' && this.camera) {
+            this.camera.position.y += getFirstPersonCameraHeight(this.walkMode, this) - oldHeight;
+        }
     },
 
     _onWalkUpAction(event) {
@@ -4255,9 +4949,18 @@ export default {
         }
         this._lastWalkUpTapAt = now;
         this._lastWalkUpTapCode = code;
+        // Ground contact can remain true when a moving tabletop enters the
+        // capsule. Recover its higher walkable top before launching the jump.
+        if (this.walkMode && this.walkVerticalVelocity <= 0
+            && recoverWalkSupport(this, walkBodyHeight(this))) {
+            const position = this._getMovementPosition?.() || this.camera?.position;
+            this._teleportWalkPhysicsController?.(position);
+        }
         if (this.walkMode && this.walkGrounded) {
+            if (this.crouching && !this._setCrouching?.(false)) return 'blocked';
+            this._crouchLatched = false;
             this.walkGrounded = false;
-            this.walkVerticalVelocity = WALK_JUMP_SPEED;
+            this.walkVerticalVelocity = getSceneMovementSettings(this).jumpSpeed;
             return 'jump';
         }
         return 'tap';
@@ -4268,14 +4971,15 @@ export default {
         if (!this.walkMode || !position) return;
         if (usePhysics && this._moveWalkWithPhysics?.(deltaTime, { x: 0, z: 0 })) return;
         const isThirdPerson = this.cameraMode === 'third';
-        const cameraHeight = getFirstPersonCameraHeight(true);
+        const cameraHeight = getFirstPersonCameraHeight(true, this);
         const feetY = position.y - (isThirdPerson ? 0 : cameraHeight);
         const groundedCeiling = feetY + (this.walkGrounded ? WALK_STEP_HEIGHT : 0);
         const groundY = computeWalkGroundY(
             this.walkColliders?.values?.() || [],
             position.x,
             position.z,
-            groundedCeiling
+            groundedCeiling,
+            this._gridFloorBounds
         );
         const groundedPositionY = groundY + (isThirdPerson ? 0 : cameraHeight);
         if (this.walkGrounded && Math.abs(groundY - feetY) <= WALK_STEP_HEIGHT) {
@@ -4297,10 +5001,10 @@ export default {
             : 0;
         if (dt === 0) return;
         this.walkGrounded = false;
-        this.walkVerticalVelocity += WALK_GRAVITY * dt;
+        this.walkVerticalVelocity -= getSceneMovementSettings(this).gravity * dt;
         const headOffset = isThirdPerson
-            ? DEFAULT_WALK_EYE_HEIGHT
-            : DEFAULT_WALK_EYE_HEIGHT - cameraHeight;
+            ? walkBodyHeight(this)
+            : walkBodyHeight(this) - cameraHeight;
         const previousHeadY = position.y + headOffset;
         const nextHeadY = previousHeadY + this.walkVerticalVelocity * dt;
         const ceilingY = computeWalkCeilingY(
@@ -4324,20 +5028,66 @@ export default {
     },
 
     _getWalkGroundY(x, z, maxY = Infinity) {
-        return computeWalkGroundY(this.walkColliders?.values?.() || [], x, z, maxY);
+        return computeWalkGroundY(this.walkColliders?.values?.() || [], x, z, maxY, this._gridFloorBounds);
     },
 
     _getInteractionCamera() {
         return this.renderCamera || this.navigationCamera || this.camera || null;
     },
 
+    _cancelLeftCameraDrag() {
+        const active = this.leftCameraDown;
+        this.leftCameraDown = null;
+        if (this.leftCameraDelta) this.leftCameraDelta.x = this.leftCameraDelta.y = 0;
+        this._leftCameraClick = false;
+        this._suppressLeftCameraClick = !!active?.moved;
+        if (active && !this.freeLookActive && document.pointerLockElement === this.renderer.domElement) {
+            document.exitPointerLock?.();
+        }
+    },
+
     onCanvasMouseDown(event) {
         if (event.target !== this.renderer.domElement) return;
+        if (event.button === 0) {
+            this._leftCameraClick = false;
+            this._suppressLeftCameraClick = false;
+        } else if (this.leftCameraDown) {
+            this._cancelLeftCameraDrag();
+        }
+        const ui = this.grid.modules.get?.('core.ui')?.api;
+        const cameraLeft = event.button === 0 && ui?.isLeftDragCameraEnabled?.() === true;
+        const clickSelection = event.button === 0 && ui?.isPointerClickSelectionEnabled?.(0) === true;
+        // Click selection shares the stationary-click route with camera drag,
+        // while object presses still arm a carry that waits for movement.
+        if ((cameraLeft || clickSelection) && event.isTrusted !== false && event.sourceCapabilities?.firesTouchEvents !== true
+            && ui?.canBeginPointerCamera?.() !== false && !this.freeLookActive) {
+            this.leftCameraDown = { travel: 0, moved: false, selectionOnly: !cameraLeft };
+            this._leftCameraClick = false;
+            this._suppressLeftCameraClick = false;
+            if (cameraLeft) {
+                document.activeElement?.blur?.();
+                event.preventDefault();
+                return;
+            }
+        }
+        // TouchControls synthesizes mouse events for its existing edit route;
+        // mouse-button assignments must leave that route intact.
+        if (event.isTrusted !== false && event.sourceCapabilities?.firesTouchEvents !== true
+            && this.grid.modules.get?.('core.ui')?.api?.isPointerToolAssigned?.(event.button)
+            && !cameraLeft && !(event.button === 2 && this.grid.modules.get?.('core.ui')?.api?.isRightDragCameraEnabled?.() === true)) {
+            event.preventDefault();
+            event.stopPropagation();
+            return;
+        }
 
         // Right button: arm the menu; it opens on release unless the mouse
         // dragged in between (camera look).
         if (event.button === 2) {
             this.rightDown = { travel: 0, moved: false };
+            if (this.grid.modules.get?.('core.ui')?.api?.isRightDragCameraEnabled?.() === false) {
+                event.preventDefault();
+                event.stopPropagation(); // Do not arm InputController's camera delta collector.
+            }
             return;
         }
 
@@ -4371,7 +5121,8 @@ export default {
         const screenX = this.freeLookActive ? window.innerWidth / 2 : event.clientX;
         const screenY = this.freeLookActive ? window.innerHeight / 2 : event.clientY;
 
-        const hit = intersectEntityPickupTarget(this.raycaster, this.scene);
+        const hit = intersectEntityPickupTarget(this.raycaster, this.scene,
+            hits => this._sortFlatlandIntersections(hits), { selection: !event.shiftKey });
         if (hit) {
             this.grid.modules.emit('entity:mousedown', {
                 entityId: hit.object.userData.entityId
@@ -4380,20 +5131,34 @@ export default {
                 point: hit.point,
                 screenX,
                 screenY,
-                alt: event.altKey
+                alt: event.altKey,
+                shift: event.shiftKey === true,
+                clickSelection: this.leftCameraDown?.selectionOnly === true
             });
-        } else if (!this.freeLookActive) {
+        } else if (!this.freeLookActive && (!this.leftCameraDown?.selectionOnly
+            || ui?.isPointerDragSelectionEnabled?.(0) === true)) {
             // Empty space: modules use this for box selection (which needs
             // a movable cursor, so it's skipped while the pointer is locked).
             this.grid.modules.emit('world:mousedown', {
                 screenX: event.clientX,
                 screenY: event.clientY,
-                shift: event.shiftKey
+                shift: event.shiftKey,
+                clickSelection: this.leftCameraDown?.selectionOnly === true
             });
         }
     },
 
     onCanvasClick(event) {
+        if (this._suppressLeftCameraClick) {
+            this._suppressLeftCameraClick = false;
+            event.preventDefault?.();
+            event.stopPropagation?.();
+            return;
+        }
+        const cameraSelection = this._leftCameraClick === true;
+        this._leftCameraClick = false;
+        if (event.isTrusted !== false && event.sourceCapabilities?.firesTouchEvents !== true
+            && !cameraSelection && this.grid.modules.get?.('core.ui')?.api?.isPointerToolAssigned?.(event.button ?? 0)) return;
         // Ignore if clicking on UI elements
         if (event.target !== this.renderer.domElement) return;
 
@@ -4412,34 +5177,31 @@ export default {
             this._getInteractionCamera()
         );
 
-        // Get all clickable objects in the scene (skip hidden layers)
-        const clickableObjects = [];
-        this.scene.traverseVisible((object) => {
-            // Only check meshes that have an entity reference
-            if (object.isMesh && object.userData.entityId) {
-                clickableObjects.push(object);
-            }
-        });
+        const hit = intersectEntityPickupTarget(this.raycaster, this.scene,
+            hits => this._sortFlatlandIntersections(hits), { selection: false });
 
-        // Find intersections
-        const intersects = this.raycaster.intersectObjects(clickableObjects, false);
-
-        if (intersects.length > 0) {
-            const clickedObject = intersects[0].object;
+        if (hit) {
+            const clickedObject = hit.object;
             const entityId = clickedObject.userData.entityId;
 
             // Emit click event for other modules to handle
             this.grid.modules.emit('entity:clicked', {
+                cameraSelection, shift: event.shiftKey === true, alt: event.altKey === true,
+                clickCount: Number.isInteger(event.detail) ? Math.max(1, event.detail) : 1,
                 entityId,
                 object: clickedObject,
-                point: intersects[0].point,
+                point: hit.point,
                 screenX: this.freeLookActive ? window.innerWidth / 2 : event.clientX,
                 screenY: this.freeLookActive ? window.innerHeight / 2 : event.clientY
             });
+        } else {
+            this.grid.modules.emit('world:clicked', { cameraSelection, shift: event.shiftKey === true });
         }
     },
 
     onCanvasDoubleClick(event) {
+        if (event.isTrusted !== false && event.sourceCapabilities?.firesTouchEvents !== true
+            && this.grid.modules.get?.('core.ui')?.api?.isPointerToolAssigned?.(event.button ?? 0)) return;
         if (event.target !== this.renderer.domElement) return;
 
         // While free look is engaged the real cursor is hidden and frozen;
@@ -4456,32 +5218,28 @@ export default {
             this._getInteractionCamera()
         );
 
-        const clickableObjects = [];
-        this.scene.traverseVisible((object) => {
-            if (object.isMesh && object.userData.entityId) {
-                clickableObjects.push(object);
-            }
-        });
-
-        const intersects = this.raycaster.intersectObjects(clickableObjects, false);
-        if (intersects.length > 0) {
-            // Triggering an object keeps the lock; the cursor only comes
-            // back when a double-click lands on nothing.
-            this.grid.modules.emit('entity:dblclicked', {
-                entityId: intersects[0].object.userData.entityId,
-                object: intersects[0].object,
-                point: intersects[0].point,
+        const hit = intersectEntityPickupTarget(this.raycaster, this.scene,
+            hits => this._sortFlatlandIntersections(hits), { selection: false });
+        if (hit) {
+            // Object handlers claim only actual actions. Ordinary geometry,
+            // including locked objects, leaves the mouse-mode gesture available.
+            const interaction = {
+                entityId: hit.object.userData.entityId,
+                object: hit.object,
+                point: hit.point,
                 screenX: this.freeLookActive ? window.innerWidth / 2 : event.clientX,
-                screenY: this.freeLookActive ? window.innerHeight / 2 : event.clientY
-            });
-            return;
+                screenY: this.freeLookActive ? window.innerHeight / 2 : event.clientY,
+                handled: false
+            };
+            this.grid.modules.emit('entity:dblclicked', interaction);
+            if (interaction.handled) return;
         }
 
         // Flatland keeps the pointer available for canvas selection and
         // marquee gestures; empty-space double-click must not enter mouse look.
         if (this.viewMode === 'flatland') return;
 
-        // Double-click on empty space toggles free look (if enabled). On an
+        // An unclaimed double-click toggles free look (if enabled). On an
         // active touch layer the same gesture swaps between driving and
         // interact mode instead: pointer lock is meaningless without a hover
         // pointer, and this is its mobile counterpart.
@@ -4504,6 +5262,89 @@ export default {
         }
     },
 
+    _bindBrowserCameraDrag(ctx) {
+        const bridge = globalThis.window?.gridDesktop?.browserPanel;
+        this._browserCameraDragEnabled = null;
+        this._browserCameraDragActive = false;
+        this._disposeBrowserCameraDrag = null;
+        if (!bridge?.onCameraDrag) return;
+        const unsubscribe = bridge.onCameraDrag((gesture) => this.onBrowserCameraDrag(gesture));
+        let disposed = false;
+        const dispose = () => {
+            if (disposed) return;
+            disposed = true;
+            // InputController survives a scene reload. End our press and discard
+            // queued look before removing the only listener that can release it.
+            this._cancelBrowserCameraDrag();
+            bridge.setCameraDragEnabled?.(false);
+            unsubscribe();
+            this._browserCameraDragEnabled = false;
+            this._disposeBrowserCameraDrag = null;
+        };
+        this._disposeBrowserCameraDrag = dispose;
+        ctx.use(dispose);
+        this._syncBrowserCameraDrag();
+    },
+
+    _cancelBrowserCameraDrag() {
+        if (!this._browserCameraDragActive) return;
+        this._browserCameraDragActive = false;
+        const input = this.grid.modules.get?.('core.input')?.controller;
+        input?.onMouseUp({ button: 2 });
+        input?.getMouseDelta();
+        this.rightDown = null;
+        const canvas = this.renderer?.domElement;
+        if (canvas && !this.freeLookActive && document.pointerLockElement === canvas) {
+            document.exitPointerLock?.();
+        }
+    },
+
+    _canBrowserCameraDrag() {
+        const ui = this.grid.modules.get?.('core.ui')?.api;
+        return this.viewMode !== 'flatland' && !this.freeLookActive
+            && !this.renderer?.xr?.isPresenting
+            && !this.cameraDirector?.isNavigationSuspended?.()
+            && ui?.isRightDragCameraEnabled?.() !== false
+            && ui?.canBeginPointerCamera?.() !== false;
+    },
+
+    _syncBrowserCameraDrag() {
+        const bridge = globalThis.window?.gridDesktop?.browserPanel;
+        if (!bridge?.setCameraDragEnabled) return;
+        const enabled = this._canBrowserCameraDrag();
+        if (enabled === this._browserCameraDragEnabled) return;
+        this._browserCameraDragEnabled = enabled;
+        bridge.setCameraDragEnabled(enabled);
+    },
+
+    onBrowserCameraDrag(gesture) {
+        const input = this.grid.modules.get?.('core.input')?.controller;
+        if (!input) return;
+        if (gesture.type === 'end') {
+            this._browserCameraDragActive = false;
+            input.onMouseUp({ button: 2 });
+            this.onWindowMouseUp({ button: 2 });
+            return;
+        }
+        if (this._browserCameraDragEnabled === false || !this._canBrowserCameraDrag()) return;
+        if (gesture.type === 'start') {
+            this._browserCameraDragActive = true;
+            this.rightDown ||= { travel: 0, moved: false };
+            input.onMouseDown({ button: 2 });
+        }
+        // A native host mouseup may already have ended the drag after pointer
+        // lock succeeded. A queued guest sample must not restart it.
+        if (!this.rightDown || !input.isRightMouseDown) return;
+        const event = {
+            clientX: this._hoverX,
+            clientY: this._hoverY,
+            movementX: gesture.movementX,
+            movementY: gesture.movementY
+        };
+        input.onMouseMove(event);
+        this.onWindowMouseMove(event);
+    },
+
     onWindowMouseMove(event) {
         // Defer the hover raycast to the next frame; moving over UI
         // elements clears the hover instead of ray-testing through them.
@@ -4517,6 +5358,27 @@ export default {
             this.freeLookDelta.y += event.movementY || 0;
         }
 
+        const ld = this.leftCameraDown;
+        if (ld) {
+            const ui = this.grid.modules.get?.('core.ui')?.api;
+            if ((ld.selectionOnly ? ui?.isPointerClickSelectionEnabled?.(0) : ui?.isLeftDragCameraEnabled?.()) !== true) {
+                this._cancelLeftCameraDrag();
+                return;
+            }
+            const dx = event.movementX || 0, dy = event.movementY || 0;
+            ld.travel += Math.hypot(dx, dy);
+            if (!ld.moved && ld.travel > 5) {
+                ld.moved = true;
+                if (!ld.selectionOnly && this.viewMode !== 'flatland') {
+                    try { this.renderer.domElement.requestPointerLock?.()?.catch?.(() => {}); } catch { /* unlocked look still works */ }
+                }
+            }
+            if (ld.moved && !ld.selectionOnly && this.viewMode !== 'flatland' && !this.freeLookActive) {
+                this.leftCameraDelta ||= { x: 0, y: 0 };
+                this.leftCameraDelta.x += dx; this.leftCameraDelta.y += dy;
+            }
+        }
+
         const rd = this.rightDown;
         if (!rd || rd.moved) return;
 
@@ -4525,7 +5387,7 @@ export default {
         rd.travel += Math.hypot(event.movementX || 0, event.movementY || 0);
         if (rd.travel > 5) {
             rd.moved = true;
-            if (this.viewMode === 'flatland') return;
+            if (this.viewMode === 'flatland' || this.grid.modules.get?.('core.ui')?.api?.isRightDragCameraEnabled?.() === false) return;
             // Lock the pointer for the rest of the drag so the camera can
             // turn indefinitely without the cursor hitting the screen edge.
             // Pointer lock can be denied; camera look still works unlocked.
@@ -4536,10 +5398,19 @@ export default {
     },
 
     onWindowMouseUp(event) {
+        if (event.button === 0 && this.leftCameraDown) {
+            const { moved } = this.leftCameraDown;
+            this.leftCameraDown = null;
+            this._suppressLeftCameraClick = moved;
+            this._leftCameraClick = !moved && event.target === this.renderer.domElement;
+            if (!this.freeLookActive && document.pointerLockElement === this.renderer.domElement) document.exitPointerLock?.();
+            return;
+        }
         if (event.button !== 2 || !this.rightDown) return;
 
         const { moved } = this.rightDown;
         this.rightDown = null;
+        this._browserCameraDragActive = false;
 
         // Don't tear down an active free-look session on right-release.
         if (!this.freeLookActive && document.pointerLockElement === this.renderer.domElement) {
@@ -4551,6 +5422,7 @@ export default {
         // is engaged there's no cursor to use a menu with, so skip it.
         if (moved || this.freeLookActive || event.target !== this.renderer.domElement) return;
 
+        if (this.grid.modules.get?.('core.ui')?.api?.isPointerToolAssigned?.(2)) return;
         this.onCanvasRightClick(event);
     },
 
@@ -4566,27 +5438,17 @@ export default {
             this._getInteractionCamera()
         );
 
-        // Get all clickable objects in the scene (skip hidden layers)
-        const clickableObjects = [];
-        this.scene.traverseVisible((object) => {
-            // Only check meshes that have an entity reference
-            if (object.isMesh && object.userData.entityId) {
-                clickableObjects.push(object);
-            }
-        });
-
-        // Find intersections
-        const intersects = this.raycaster.intersectObjects(clickableObjects, false);
-
-        if (intersects.length > 0) {
-            const clickedObject = intersects[0].object;
-            const entityId = clickedObject.userData.entityId;
+        const hit = intersectEntityPickupTarget(this.raycaster, this.scene,
+            hits => this._sortFlatlandIntersections(hits));
+        if (hit) {
+            const clickedObject = hit.object;
+            const entityId = clickedObject.userData.entityId || clickedObject.userData.selectionEntityId;
 
             // Emit right-click event for other modules to handle
             this.grid.modules.emit('entity:rightclicked', {
                 entityId,
                 object: clickedObject,
-                point: intersects[0].point,
+                point: hit.point,
                 screenX: event.clientX,
                 screenY: event.clientY
             });

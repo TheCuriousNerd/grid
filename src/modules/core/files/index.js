@@ -31,6 +31,7 @@ const FILE_VISUAL_METHODS = [
     '_disposeMediaResources',
     '_disposeMedia',
     'togglePlayback',
+    'seekToFraction',
     'registerMediaPlaybackReplication',
     'unregisterMediaPlaybackReplication',
     'mediaPlaybackRuntime',
@@ -78,6 +79,7 @@ const MODEL_PREVIEW_METHODS = [
     '_parseModelBlob',
     '_meshFromGeometry',
     '_disposeModelObject',
+    '_setModelPreviewStatus',
     '_dispose3DModelPreview',
     'applyModelPreviewLimit',
     'applyModelVisibility'
@@ -114,6 +116,17 @@ export function refreshModelPreviewBehavior(entity) {
     for (const method of MODEL_PREVIEW_METHODS) {
         entity[method] = FileEntity.prototype[method];
     }
+    // Pre-feature FileEntity instances survive core.files reload and retain
+    // the old placeholder children, but the solid inner mesh was previously
+    // only a constructor-local variable. Recover it so status recoloring is
+    // complete without rebuilding or disrupting the live object.
+    if (!entity.modelPreviewInner && entity.placeholderGroup?.children) {
+        entity.modelPreviewInner = entity.placeholderGroup.children.find((child) =>
+            child?.userData?.gridModelPreviewPart === 'inner')
+            || entity.placeholderGroup.children.find((child) =>
+                child !== entity.modelPreview && child?.isMesh)
+            || null;
+    }
     return true;
 }
 
@@ -123,11 +136,17 @@ export const refreshAnimationLoopBehavior = refreshFileVisualBehavior;
 
 export function applyMediaSpawnOrientation(data, type, {
     spawnFlat = false,
+    viewMode = 'spatial',
     getRotation = null
 } = {}) {
-    if (!spawnFlat || type !== 'core:file' || data?.rotation !== undefined
-        || typeof getRotation !== 'function') return data;
+    if (type !== 'core:file' || data?.rotation !== undefined) return data;
     const mimeType = resolveMimeType(data?.mimeType, data?.name);
+    // Only new Flatland image placement authors this grid-aligned transform.
+    // Explicit rotations (restores, copies and deliberate edits) remain intact.
+    if (viewMode === 'flatland' && mimeType.startsWith('image/')) {
+        return { ...data, rotation: { x: -Math.PI / 2, y: 0, z: 0 } };
+    }
+    if (!spawnFlat || typeof getRotation !== 'function') return data;
     if (!mimeType.startsWith('image/') && mimeType !== 'application/pdf') return data;
     return {
         ...data,
@@ -139,20 +158,7 @@ export default {
     async onLoad(grid, ctx) {
         this.grid = grid;
         console.log('core.files loading...');
-
-        // This module owns the file entity types; registering them here
-        // (not in the Engine) means a hot reload refreshes the classes.
         const entities = grid.modules.get('core.entities');
-        entities?.api?.registerType?.('core:file', FileEntity, {
-            owner: grid.moduleId,
-            replace: true,
-            flatlandPresentation: 'camera-facing'
-        });
-        entities?.api?.registerType?.('core:directory', DirectoryEntity, {
-            owner: grid.moduleId,
-            replace: true,
-            flatlandPresentation: 'upright'
-        });
 
         const userSettings = await grid.modules.get('core.storage')?.api?.getUserSettings?.() || {};
         this.spawnImagesAndPdfsFlat = userSettings.spawnImagesAndPdfsFlat === true;
@@ -164,6 +170,7 @@ export default {
         grid.hooks?.register?.('entity:spawn', (data, type) =>
             applyMediaSpawnOrientation(data, type, {
                 spawnFlat: this.spawnImagesAndPdfsFlat,
+                viewMode: this.grid.modules.get('core.scene')?.api?.getViewMode?.(),
                 // Resolve core.entities live so its hot reload cannot leave
                 // this hook calling a stale module instance.
                 getRotation: (position, options) => this.grid.modules
@@ -257,6 +264,7 @@ export default {
         // available. Keep this manager-owned so live FileEntity instances can
         // survive a core.files reload and adopt the replacement behavior/API.
         this._autoplayTransferComplete = (snapshot = {}) => {
+            this.grid.modules.emit('files:transfer-complete', { hash: snapshot.hash });
             const fileIds = new Set(snapshot.fileIds || []);
             if (snapshot.fileId) fileIds.add(snapshot.fileId);
             for (const fileId of fileIds) {
@@ -305,7 +313,8 @@ export default {
         this._orientationChanged = ({ entity, reason } = {}) => {
             if (entity?.type !== 'core:file') return;
             applyModelOrientationToEntity(entity);
-            if (['pending-layer-membership', 'layer-membership'].includes(reason)) {
+            if (['pending-layer-membership', 'layer-membership', 'implementation-replaced']
+                .includes(reason) && !entity.isUnavailableType) {
                 this._registerMediaPlaybackEntity(entity, { force: true });
             }
         };
@@ -356,6 +365,7 @@ export default {
         // Bind API methods
         this.api.spawnFileEntity = this.api.spawnFileEntity.bind(this);
         this.api.storeFile = this.api.storeFile.bind(this);
+        this.api.listAssetReferences = this.api.listAssetReferences.bind(this);
         this.api.spawnDirectoryEntity = this.api.spawnDirectoryEntity.bind(this);
         this.api.getFileBlob = this.api.getFileBlob.bind(this);
         this.api.ensureBlob = this.api.ensureBlob.bind(this);
@@ -371,6 +381,7 @@ export default {
         this.api.removeFile = this.api.removeFile.bind(this);
         this.api.renameFile = this.api.renameFile.bind(this);
         this.api.requestTransfer = this.api.requestTransfer.bind(this);
+        this.api.requestAvatarTransfer = this.api.requestAvatarTransfer.bind(this);
         this.api.pauseTransfer = this.api.pauseTransfer.bind(this);
         this.api.resumeTransfer = this.api.resumeTransfer.bind(this);
         this.api.cancelTransfer = this.api.cancelTransfer.bind(this);
@@ -408,6 +419,20 @@ export default {
             this.api.getMediaPlaybackRuntime.bind(this);
         this.api.on = this.api.on.bind(this);
         this.api.off = this.api.off.bind(this);
+
+        // Register only after the manager, carried blobs and bound API are
+        // ready. Type replacement immediately constructs existing file entities,
+        // whose previews can ask for bytes before onLoad returns.
+        entities?.api?.registerType?.('core:file', FileEntity, {
+            owner: grid.moduleId,
+            replace: true,
+            flatlandPresentation: 'camera-facing'
+        });
+        entities?.api?.registerType?.('core:directory', DirectoryEntity, {
+            owner: grid.moduleId,
+            replace: true,
+            flatlandPresentation: 'upright'
+        });
     },
 
     onSpaceEnter() {
@@ -458,7 +483,7 @@ export default {
                     ...[...this.manager.transfersByHash.values()]
                         .filter((transfer) => transfer.state === 'starting')
                 ]
-                    .filter((transfer) => ['starting', 'queued', 'downloading', 'verifying']
+                    .filter((transfer) => !transfer.avatar && ['starting', 'queued', 'downloading', 'verifying']
                         .includes(transfer.state))
                     .map((transfer) => ({
                         fileId: transfer.fileId,
@@ -582,6 +607,16 @@ export default {
             return this.manager.registerAssetReference(referenceId, manifest);
         },
 
+        // Explicit module registrations only; this is not an enumeration of
+        // the machine-wide blob store or private native file references.
+        listAssetReferences() {
+            return [...(this.manager?.assetReferences?.values?.() || [])].map(asset => ({
+                hash: asset.hash, name: asset.name, mimeType: asset.mimeType, size: asset.size,
+                ...(asset.owner ? { owner: asset.owner } : {}),
+                ...(asset.shareCapability ? { shareCapability: JSON.parse(JSON.stringify(asset.shareCapability)) } : {})
+            }));
+        },
+
         unregisterAssetReference(referenceId) {
             return this.manager.unregisterAssetReference(referenceId);
         },
@@ -605,7 +640,9 @@ export default {
 
         // Remove file from tracking
         removeFile(fileId) {
-            this.manager.removeFile(fileId);
+            // Entity-type retirement can finish after onUnload released the
+            // manager, before the replacement finishes loading preferences.
+            this.manager?.removeFile(fileId);
         },
 
         // Rename a tracked file
@@ -614,6 +651,10 @@ export default {
         },
 
         // Request file transfer from peer
+        async requestAvatarTransfer(publicKey, selection) {
+            return this.manager.requestAvatarTransfer(publicKey, selection);
+        },
+
         async requestTransfer(fileId, fromPeerId, options = {}) {
             return await this.manager.requestTransfer(fileId, fromPeerId, options);
         },

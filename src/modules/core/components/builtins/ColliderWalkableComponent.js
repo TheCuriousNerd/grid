@@ -73,26 +73,36 @@ function helperMaterial(color, opacity = 0.84) {
     });
 }
 
+function boxWalkableFaces(collider) {
+    const rotation = new THREE.Quaternion().copy(collider.rotation || new THREE.Quaternion());
+    return [new THREE.Vector3(1, 0, 0), new THREE.Vector3(0, 1, 0), new THREE.Vector3(0, 0, 1)]
+        .flatMap((axis, index) => {
+            const worldY = axis.applyQuaternion(rotation).y;
+            return Math.abs(worldY) > 1e-5 ? [{ axis: index, sign: Math.sign(worldY) }] : [];
+        });
+}
+
 function createBoxWalkableSurfaceGizmo(collider, componentId) {
-    const halfX = collider.halfSize.x;
-    const halfY = collider.halfSize.y;
-    const halfZ = collider.halfSize.z;
-    // Perimeter plus diagonals makes the walkable face legible even when the
-    // collision shell is also visible in the same place.
-    const positions = [
-        -halfX, halfY, -halfZ, halfX, halfY, -halfZ,
-        halfX, halfY, -halfZ, halfX, halfY, halfZ,
-        halfX, halfY, halfZ, -halfX, halfY, halfZ,
-        -halfX, halfY, halfZ, -halfX, halfY, -halfZ,
-        -halfX, halfY, -halfZ, halfX, halfY, halfZ,
-        halfX, halfY, -halfZ, -halfX, halfY, halfZ
-    ];
+    const half = [collider.halfSize.x, collider.halfSize.y, collider.halfSize.z];
+    const positions = [];
+    // Mark the upward-facing hull, including the sloped faces of a rotated box.
+    for (const { axis, sign } of boxWalkableFaces(collider)) {
+        const u = (axis + 1) % 3;
+        const v = (axis + 2) % 3;
+        const corners = [[-1, -1], [1, -1], [1, 1], [-1, 1]].map(([a, b]) => {
+            const point = [0, 0, 0];
+            point[axis] = half[axis] * sign;
+            point[u] = half[u] * a;
+            point[v] = half[v] * b;
+            return point;
+        });
+        for (const [a, b] of [[0, 1], [1, 2], [2, 3], [3, 0], [0, 2], [1, 3]]) {
+            positions.push(...corners[a], ...corners[b]);
+        }
+    }
     const geometry = new THREE.BufferGeometry();
     geometry.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
-    const surface = new THREE.LineSegments(
-        geometry,
-        helperMaterial(WALKABLE_GIZMO_COLOR, 0.92)
-    );
+    const surface = new THREE.LineSegments(geometry, helperMaterial(WALKABLE_GIZMO_COLOR, 0.92));
     surface.userData.walkColliderGizmoRole = 'walkable-surface';
     return tagComponentGizmo(surface, componentId);
 }
@@ -155,15 +165,15 @@ export function createWalkColliderGizmo(collider, componentId = null) {
 }
 
 /**
- * Build a conservative world-space AABB (or scaled sphere) from the object's
- * current visual root. Rotated boxes remain deterministic by enclosing the
- * rotated local box. Optional editor visualization is built separately from
- * this renderer-free record and remains non-pickable.
+ * Build a world-space oriented box (or scaled sphere) from the object's
+ * current visual root. Dimensions stay in the box's rotated frame. Optional
+ * editor visualization is built separately and remains non-pickable.
  */
 export function computeObjectWalkCollider(object, component = {}) {
     const properties = localProperties(component);
     let matrix = fallbackObjectMatrix(object);
     if (object?.mesh?.matrixWorld?.isMatrix4) {
+        object.mesh.updateWorldMatrix?.(true, false);
         object.mesh.updateMatrixWorld?.(true);
         matrix = object.mesh.matrixWorld;
     }
@@ -192,22 +202,23 @@ export function computeObjectWalkCollider(object, component = {}) {
         };
     }
 
-    const localHalfX = properties.sizeX / 2;
-    const localHalfY = properties.sizeY / 2;
-    const localHalfZ = properties.sizeZ / 2;
+    const rotation = new THREE.Quaternion();
+    matrix.decompose(new THREE.Vector3(), rotation, new THREE.Vector3());
+    rotation.normalize();
+    const axes = [new THREE.Vector3(1, 0, 0), new THREE.Vector3(0, 1, 0), new THREE.Vector3(0, 0, 1)]
+        .map((axis) => axis.applyQuaternion(rotation));
+    const localHalf = [properties.sizeX / 2, properties.sizeY / 2, properties.sizeZ / 2];
+    // Project the transformed edges into the rotated frame. Ordinary TRS keeps
+    // exact dimensions; sheared parent transforms get a conservative enclosure.
+    const half = axes.map((axis) => localHalf.reduce((sum, size, index) => {
+        const offset = index * 4;
+        return sum + size * Math.abs(axis.x * elements[offset]
+            + axis.y * elements[offset + 1] + axis.z * elements[offset + 2]);
+    }, 0));
     return {
         ...base,
-        halfSize: {
-            x: Math.abs(elements[0]) * localHalfX
-                + Math.abs(elements[4]) * localHalfY
-                + Math.abs(elements[8]) * localHalfZ,
-            y: Math.abs(elements[1]) * localHalfX
-                + Math.abs(elements[5]) * localHalfY
-                + Math.abs(elements[9]) * localHalfZ,
-            z: Math.abs(elements[2]) * localHalfX
-                + Math.abs(elements[6]) * localHalfY
-                + Math.abs(elements[10]) * localHalfZ
-        }
+        rotation: { x: rotation.x, y: rotation.y, z: rotation.z, w: rotation.w },
+        halfSize: { x: half[0], y: half[1], z: half[2] }
     };
 }
 
@@ -225,6 +236,7 @@ export class ColliderWalkableComponentRuntime {
         this.colliderGizmo = null;
         this.lastGizmoSnapshot = null;
         this.gizmoPosition = new THREE.Vector3();
+        this.gizmoRotation = new THREE.Quaternion();
     }
 
     start() {
@@ -287,7 +299,8 @@ export class ColliderWalkableComponentRuntime {
             solid: collider.solid,
             walkable: collider.walkable,
             radius: collider.radius,
-            halfSize: collider.halfSize
+            halfSize: collider.halfSize,
+            walkableFaces: collider.shape === 'box' && collider.walkable ? boxWalkableFaces(collider) : null
         });
         if (geometrySnapshot === this.lastGizmoSnapshot) return;
         this.lastGizmoSnapshot = geometrySnapshot;
@@ -301,8 +314,10 @@ export class ColliderWalkableComponentRuntime {
     _syncGizmoWorldTransform(collider) {
         if (!this.colliderGizmo || !this.object?.mesh) return;
         this.gizmoPosition.set(collider.center.x, collider.center.y, collider.center.z);
+        this.gizmoRotation.copy(collider.rotation || new THREE.Quaternion());
         syncComponentGizmoWorldTransform(this.colliderGizmo, this.object.mesh, {
-            position: this.gizmoPosition
+            position: this.gizmoPosition,
+            quaternion: this.gizmoRotation
         });
     }
 

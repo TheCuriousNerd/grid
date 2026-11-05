@@ -1,10 +1,12 @@
 import * as THREE from 'three';
+import { createGridFloorShape, gridFloorKey, normalizeGridFloor } from '../scene/GridFloor.js';
 import {
     SPATIAL_QUERY_LIMITS,
     SpatialQueryService,
     normalizeSpatialShape
 } from './SpatialQueryService.js';
 import { PHYSICS_LIMITS, PhysicsWorld } from './PhysicsWorld.js';
+import { registerPhysicsLabConsoleCommand } from './PhysicsLab.js';
 import {
     CHARACTER_CONTROLLER_LIMITS,
     CapsuleCharacterController
@@ -14,6 +16,7 @@ import {
     setEntityPersistenceTransform
 } from '../entities/Entity.js';
 import { usesSharedPlayback } from '../components/SharedPlaybackReplication.js';
+import { REQUIRED_COMPONENT_CPU } from '../components/ComponentScheduler.js';
 
 const CONTROLLER_LIMIT = 128;
 const MAX_DIMENSION = 10000;
@@ -423,6 +426,7 @@ function bodyConfiguration(record, colliders, includeInitialState) {
         angularDamping: finite(properties.angularDamping, 0.05, 0, 100),
         friction: finite(properties.friction, 0.5, 0, 4),
         restitution: finite(properties.restitution, 0, 0, 1),
+        rollingFriction: finite(properties.rollingFriction, 0.002, 0, 1),
         canSleep: properties.canSleep !== false,
         sleepThreshold: finite(properties.sleepThreshold, 0.02, 0, 100),
         sleepDelay: finite(properties.sleepDelay, 0.5, 0, 100),
@@ -457,18 +461,37 @@ function componentReferenceId(value) {
 }
 
 function jointConfiguration(id, properties = {}, fallbackBodyA = null) {
-    return {
+    const type = ['fixed', 'distance', 'ball', 'hinge', 'prismatic'].includes(properties.jointType)
+        ? properties.jointType : 'fixed';
+    const restLength = finite(properties.restLength, 0, 0, MAX_DIMENSION);
+    const configuration = {
         id,
-        type: ['fixed', 'distance', 'ball', 'hinge', 'prismatic'].includes(properties.jointType)
-            ? properties.jointType : 'fixed',
+        type,
         bodyA: componentReferenceId(properties.bodyA) || fallbackBodyA,
         bodyB: componentReferenceId(properties.bodyB),
         anchorA: clonePlain(properties.anchorA, { x: 0, y: 0, z: 0 }),
         anchorB: clonePlain(properties.anchorB, { x: 0, y: 0, z: 0 }),
         axis: clonePlain(properties.axis, { x: 1, y: 0, z: 0 }),
-        restLength: finite(properties.restLength, 0, 0, MAX_DIMENSION),
-        stiffness: finite(properties.stiffness, 1, 0, 1)
+        stiffness: finite(properties.stiffness, 1, 0, 1),
+        damping: finite(properties.damping, 0, 0, 1000),
+        collideConnected: properties.collideConnected === true
     };
+    // A zero rest length keeps the anchors' distance at the moment the joint
+    // is created, which is what an author placing two bodies expects.
+    if (restLength > 0) configuration.restLength = restLength;
+    if (properties.limitEnabled === true) {
+        configuration.limits = {
+            lower: finite(properties.lowerLimit, 0, -MAX_DIMENSION, MAX_DIMENSION),
+            upper: finite(properties.upperLimit, 0, -MAX_DIMENSION, MAX_DIMENSION)
+        };
+    }
+    if (properties.motorEnabled === true) {
+        configuration.motor = {
+            speed: finite(properties.motorSpeed, 0, -100000, 100000),
+            maxForce: finite(properties.motorMaxForce, 0, 0, 1000000)
+        };
+    }
+    return configuration;
 }
 
 class PhysicsComponentRuntimeBase {
@@ -680,6 +703,7 @@ export class RigidBodyComponentRuntime extends PhysicsComponentRuntimeBase {
                 bodyProperties,
                 {
                     writeTransform: (state) => this._writePhysicsState(state),
+                    prepareTransform: () => this.preparePhysicsStep(),
                     layerId: authority.layerId
                 }
             );
@@ -692,7 +716,17 @@ export class RigidBodyComponentRuntime extends PhysicsComponentRuntimeBase {
         return true;
     }
 
+    preparePhysicsStep() {
+        // The scheduler runs fixed work before late-transform. Consume user
+        // input before that work can publish the previous simulated pose.
+        this._syncObjectTransform(false);
+    }
+
     updateFrame() {
+        this._syncObjectTransform(true);
+    }
+
+    _syncObjectTransform(writeState) {
         if (this.destroyed || !this._syncConfiguration(false)) return;
         const api = this.registeredApi;
         if (this.usesSharedSimulation()
@@ -700,7 +734,11 @@ export class RigidBodyComponentRuntime extends PhysicsComponentRuntimeBase {
         const visible = captureObjectTransform(this.object);
         const externallyMoved = this.lastAppliedTransform
             && !transformsMatch(visible, this.lastAppliedTransform);
+        // Resubmitting a stationary static/kinematic pose invalidates sleeping
+        // contact caches (and creates an unnecessary kinematic substep path).
+        if (this.bodyType !== 'dynamic' && !externallyMoved) return;
         if (this.bodyType === 'dynamic') {
+            api.setBodyEditing(this.ownerToken, this.context.component.id, this.object._userTransformEdit === true);
             if (externallyMoved) {
                 this.authoredTransform = cloneTransform(visible);
                 this.lastAppliedTransform = cloneTransform(visible);
@@ -713,6 +751,7 @@ export class RigidBodyComponentRuntime extends PhysicsComponentRuntimeBase {
                 );
                 return;
             }
+            if (!writeState) return;
             const state = api.getBodyState(this.ownerToken, this.context.component.id);
             if (!state) return;
             this._writePhysicsState(state);
@@ -737,6 +776,7 @@ export class RigidBodyComponentRuntime extends PhysicsComponentRuntimeBase {
         if (this.destroyed || !state || (state.type !== 'dynamic' && state.type !== 'kinematic')) {
             return false;
         }
+        if (this.object._userTransformEdit === true) return false;
         const visible = captureObjectTransform(this.object);
         const transform = {
             position: vector(state.position),
@@ -792,7 +832,7 @@ export class RigidBodyComponentRuntime extends PhysicsComponentRuntimeBase {
     }
 
     validateReplicatedCommand(name, args) {
-        if (name === 'wake') return true;
+        if (name === 'wake' || name === 'reset') return true;
         if (!['applyForce', 'applyImpulse'].includes(name)) return false;
         return finiteVectorRecord(args?.value || args);
     }
@@ -800,6 +840,7 @@ export class RigidBodyComponentRuntime extends PhysicsComponentRuntimeBase {
     executeReplicatedCommand(name, args = {}) {
         if (!this.validateReplicatedCommand(name, args)) return false;
         if (name === 'wake') return this._wakeLocal();
+        if (name === 'reset') return this._resetPoseLocal();
         const value = args?.value || args;
         return name === 'applyForce'
             ? this._applyForceLocal(value)
@@ -830,6 +871,20 @@ export class RigidBodyComponentRuntime extends PhysicsComponentRuntimeBase {
             this.ownerToken, this.context.component.id) === true;
     }
 
+    // Returns a dynamic body to its authored (persisted) pose at rest.
+    _resetPoseLocal() {
+        if (this.destroyed || this.bodyType !== 'dynamic' || !this.authoredTransform) return false;
+        const transform = cloneTransform(this.authoredTransform);
+        applyObjectTransform(this.object, transform);
+        this.lastAppliedTransform = cloneTransform(transform);
+        return this.registeredApi?.setBodyTransform?.(
+            this.ownerToken,
+            this.context.component.id,
+            transformRecord(transform),
+            { resetVelocity: true }
+        ) === true;
+    }
+
     applyForce(value) {
         return this.usesSharedSimulation()
             ? this._requestReplicatedCommand('applyForce', { value })
@@ -846,6 +901,12 @@ export class RigidBodyComponentRuntime extends PhysicsComponentRuntimeBase {
         return this.usesSharedSimulation()
             ? this._requestReplicatedCommand('wake')
             : this._wakeLocal();
+    }
+
+    resetPose() {
+        return this.usesSharedSimulation()
+            ? this._requestReplicatedCommand('reset')
+            : this._resetPoseLocal();
     }
 
     reconcilePersistenceTransform() {
@@ -1101,7 +1162,7 @@ export function createPhysicsColliderComponentDefinition() {
             shape: 'box',
             halfExtents: { x: 0.5, y: 0.5, z: 0.5 },
             radius: 0.5,
-            halfHeight: 0.5,
+            halfHeight: 0.3,
             vertices: [],
             indices: [],
             localOffset: { ...VECTOR_ZERO },
@@ -1165,6 +1226,7 @@ export function createRigidBodyComponentDefinition() {
             gravityScale: 1,
             friction: 0.5,
             restitution: 0,
+            rollingFriction: 0.002,
             linearDamping: 0.05,
             angularDamping: 0.05,
             canSleep: true,
@@ -1192,6 +1254,10 @@ export function createRigidBodyComponentDefinition() {
             gravityScale: { type: 'number', label: 'Gravity scale', min: -100, max: 100 },
             friction: { type: 'number', label: 'Friction', min: 0, max: 4 },
             restitution: { type: 'number', label: 'Restitution', min: 0, max: 1 },
+            rollingFriction: {
+                type: 'number', label: 'Rolling resistance', min: 0, max: 1,
+                description: 'Lever arm in meters that resists rolling and spinning in contact.'
+            },
             linearDamping: { type: 'number', label: 'Linear damping', min: 0, max: 100 },
             angularDamping: { type: 'number', label: 'Angular damping', min: 0, max: 100 },
             canSleep: { type: 'boolean', label: 'Can sleep' },
@@ -1210,7 +1276,8 @@ export function createRigidBodyComponentDefinition() {
         actions: {
             applyForce: impulseAction('Apply Force', 'applyForce'),
             applyImpulse: impulseAction('Apply Impulse', 'applyImpulse'),
-            wake: { displayName: 'Wake', execute: (runtime) => runtime.wake() }
+            wake: { displayName: 'Wake', execute: (runtime) => runtime.wake() },
+            reset: { displayName: 'Reset to Start Pose', execute: (runtime) => runtime.resetPose() }
         },
         replication: {
             version: 1,
@@ -1266,7 +1333,8 @@ export function createRigidBodyComponentDefinition() {
             commands: {
                 applyForce: { mode: 'owner-authored-command', allow: 'permitted' },
                 applyImpulse: { mode: 'owner-authored-command', allow: 'permitted' },
-                wake: { mode: 'owner-authored-command', allow: 'permitted' }
+                wake: { mode: 'owner-authored-command', allow: 'permitted' },
+                reset: { mode: 'owner-authored-command', allow: 'permitted' }
             }
         },
         createRuntime: (context) => new RigidBodyComponentRuntime(context)
@@ -1334,7 +1402,15 @@ export function createPhysicsJointComponentDefinition() {
             anchorB: { ...VECTOR_ZERO },
             axis: { x: 1, y: 0, z: 0 },
             restLength: 0,
-            stiffness: 1
+            stiffness: 1,
+            damping: 0,
+            collideConnected: false,
+            limitEnabled: false,
+            lowerLimit: -45,
+            upperLimit: 45,
+            motorEnabled: false,
+            motorSpeed: 90,
+            motorMaxForce: 50
         },
         propertySchema: {
             jointType: {
@@ -1342,15 +1418,38 @@ export function createPhysicsJointComponentDefinition() {
                 options: ['fixed', 'distance', 'ball', 'hinge', 'prismatic']
             },
             bodyA: {
-                type: 'componentRef', label: 'Body A', required: false,
+                type: 'componentRef', componentTypes: ['rigid-body'], label: 'Body A', required: false,
                 description: 'Leave empty to use the rigid body on this object.'
             },
-            bodyB: { type: 'componentRef', label: 'Body B', required: false },
+            bodyB: { type: 'componentRef', componentTypes: ['rigid-body'], label: 'Body B', required: false },
             anchorA: { type: 'vector3', label: 'Anchor A' },
             anchorB: { type: 'vector3', label: 'Anchor B' },
             axis: { type: 'vector3', label: 'Axis' },
-            restLength: { type: 'number', label: 'Rest length', min: 0, max: MAX_DIMENSION },
-            stiffness: { type: 'number', label: 'Stiffness', min: 0, max: 1 }
+            restLength: {
+                type: 'number', label: 'Rest length', min: 0, max: MAX_DIMENSION,
+                description: 'Distance joints only. 0 keeps the distance at creation.'
+            },
+            stiffness: {
+                type: 'number', label: 'Stiffness', min: 0, max: 1,
+                description: '1 is rigid; lower values make a spring.'
+            },
+            damping: { type: 'number', label: 'Spring damping', min: 0, max: 1000 },
+            collideConnected: { type: 'boolean', label: 'Bodies collide with each other' },
+            limitEnabled: { type: 'boolean', label: 'Limit motion' },
+            lowerLimit: {
+                type: 'number', label: 'Lower limit', min: -MAX_DIMENSION, max: MAX_DIMENSION,
+                description: 'Hinge: degrees. Prismatic and distance: meters.'
+            },
+            upperLimit: {
+                type: 'number', label: 'Upper limit', min: -MAX_DIMENSION, max: MAX_DIMENSION,
+                description: 'Hinge: degrees. Ball: swing cone in degrees. Prismatic and distance: meters.'
+            },
+            motorEnabled: { type: 'boolean', label: 'Motor' },
+            motorSpeed: {
+                type: 'number', label: 'Motor speed', min: -100000, max: 100000,
+                description: 'Hinge: degrees per second. Prismatic: meters per second.'
+            },
+            motorMaxForce: { type: 'number', label: 'Motor max force', min: 0, max: 1000000 }
         },
         createRuntime: (context) => new PhysicsJointComponentRuntime(context)
     };
@@ -1379,6 +1478,8 @@ export function createCorePhysicsModule() {
             this.world = new PhysicsWorld({
                 queryService: this.query,
                 queryCapability,
+                adaptiveQuality: true,
+                creationHoldSteps: 3,
                 ownerScopedEvents: true,
                 eventOwnerFilter: (ownerToken, event, participants) =>
                     this._canReceivePublicEvent(ownerToken, event, participants)
@@ -1398,25 +1499,8 @@ export function createCorePhysicsModule() {
             // Register cleanup before anything that can throw so a rejected
             // module load cannot strand a query proxy or a physics body.
             ctx.use(() => this._destroyServices());
-            this.world.createBody(this.systemOwnerToken, {
-                id: SYSTEM_GROUND_ID,
-                type: 'static',
-                position: { x: 0, y: -0.05, z: 0 },
-                colliders: [{
-                    id: 'ground',
-                    shape: {
-                        type: 'box',
-                        halfExtents: { x: 5000, y: 0.05, z: 5000 }
-                    },
-                    layers: MAX_LAYER_MASK,
-                    mask: MAX_LAYER_MASK,
-                    metadata: {
-                        system: true,
-                        walkable: true,
-                        spatialKind: 'implicit-ground'
-                    }
-                }]
-            });
+            this._systemGroundKey = null;
+            this._syncSystemGround();
             this.lastStep = this.world.step(0);
 
             for (const key of Object.keys(this.api)) {
@@ -1424,14 +1508,47 @@ export function createCorePhysicsModule() {
             }
 
             this._installComponentIntegration(true);
+            registerPhysicsLabConsoleCommand(this, ctx);
+            grid.modules.on('scene:grid-changed', () => this._syncSystemGround());
             grid.modules.on('module:before-unload', ({ id } = {}) => {
                 if (id === 'core.components') this._disposeComponentIntegration();
             });
             grid.modules.on('module:loaded', ({ id } = {}) => {
+                if (id === 'core.scene' && !this._destroyed) this._syncSystemGround();
                 if (id === 'core.components' && !this._destroyed) {
                     this._installComponentIntegration(true);
                 }
             });
+        },
+
+        _syncSystemGround() {
+            if (this._destroyed || !this.world) return false;
+            const floor = normalizeGridFloor(
+                this.grid?.modules?.get?.('core.scene')?.api?.getGridFloorBounds?.());
+            const key = `${floor.floorEnabled}:${gridFloorKey(floor)}`;
+            if (key === this._systemGroundKey) return false;
+            if (!floor.floorEnabled) {
+                this.world.removeBody(this.systemOwnerToken, SYSTEM_GROUND_ID);
+            } else {
+                this.world.createBody(this.systemOwnerToken, {
+                    id: SYSTEM_GROUND_ID,
+                    type: 'static',
+                    position: { x: 0, y: -0.05, z: 0 },
+                    colliders: [{
+                        id: 'ground',
+                        shape: createGridFloorShape(floor),
+                        layers: MAX_LAYER_MASK,
+                        mask: MAX_LAYER_MASK,
+                        metadata: { system: true, walkable: true, spatialKind: 'implicit-ground' }
+                    }]
+                });
+            }
+            this._systemGroundKey = key;
+            // A resized floor may no longer support a sleeping object.
+            for (const body of this.world.bodies.values()) {
+                if (body.type === 'dynamic') this.world.wakeBody(body.id);
+            }
+            return true;
         },
 
         _disposeComponentIntegration() {
@@ -1462,8 +1579,13 @@ export function createCorePhysicsModule() {
                 continuous: true,
                 dirty: true,
                 budgets: { cpuMs: 6, events: PHYSICS_LIMITS.maxEvents },
+                // The world simulation is core work like structural transforms:
+                // disabling it would freeze every body. The world bounds its
+                // own cost instead (adaptive substeps and catch-up).
+                [REQUIRED_COMPONENT_CPU]: true,
                 run: (frame) => {
                     if (!this._destroyed && this._enabled && this.world) {
+                        this._prepareComponentBodyTransforms();
                         this.lastStep = this.world.step(frame?.delta ?? this.world.fixedDelta);
                         this._writeComponentBodyTransforms();
                     }
@@ -1513,6 +1635,12 @@ export function createCorePhysicsModule() {
                 layerId: Number(layerId),
                 targetOwnerId: metadata?.ownerId || metadata?.owner || null
             }) === true;
+        },
+
+        _prepareComponentBodyTransforms() {
+            for (const record of this.componentBodies?.values?.() || []) {
+                record.prepareTransform?.();
+            }
         },
 
         _writeComponentBodyTransforms() {
@@ -1959,6 +2087,11 @@ export function createCorePhysicsModule() {
                 return this.world.setBodyTransform(id, { ...transform, ...options });
             },
 
+            setBodyEditing(ownerToken, id, editing) {
+                if (!this._ownsBody(ownerToken, id)) return false;
+                return this.world.setBodyEditing(id, editing);
+            },
+
             setKinematicTarget(ownerToken, id, target = {}) {
                 if (!this._ownsBody(ownerToken, id)) return false;
                 return this.world.setKinematicTarget(id, target);
@@ -2214,6 +2347,9 @@ export function createCorePhysicsModule() {
                     layerId: presentation?.layerId ?? object?.data?.layerId ?? null,
                     ownerId: object?.data?.owner || null,
                     targetAccess: clonePlain(object?.data?.mutationAccess, null),
+                    prepareTransform: typeof presentation?.prepareTransform === 'function'
+                        ? presentation.prepareTransform
+                        : existing?.prepareTransform || null,
                     writeTransform: typeof presentation?.writeTransform === 'function'
                         ? presentation.writeTransform
                         : existing?.writeTransform || null

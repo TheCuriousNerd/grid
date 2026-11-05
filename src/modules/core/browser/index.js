@@ -343,7 +343,10 @@ export default {
     _windowOptions(content) {
         this.panelContents.add(content);
         return {
+            captureReloadState: () => content._gridBrowserPanel?.captureSession?.(),
             title: 'Web Browser',
+            contentPadding: false,
+            guestResizeClearance: hasPanelBrowserBridge(),
             content,
             width: 720,
             height: 540,
@@ -408,6 +411,8 @@ export default {
         };
         return {
             title: 'Shared Browser',
+            contentPadding: false,
+            guestResizeClearance: owner && hasPanelBrowserBridge(),
             content,
             width: 720,
             height: 540,
@@ -577,8 +582,8 @@ export default {
             const entityId = context?.entity?.id || null;
             // A placed panel comes back with the pages it had open, not just the
             // one address its anchor recorded.
-            const stored = entityId ? readPlacedTabs(entityId) : null;
-            return this._windowOptions(buildBrowserPanelContent(params, globalThis.document, {
+            const stored = entityId ? readPlacedTabs(entityId) : context?.reloadState;
+            return this._windowOptions(buildBrowserPanelContent(context?.restoring && context.reloadState ? {} : params, globalThis.document, {
                 entityId,
                 restoreTabs: stored?.tabs,
                 restoreActiveIndex: stored?.activeIndex,

@@ -751,3 +751,63 @@ test('one faulting object cannot stop every object after it', async () => {
     assert.equal(updated.filter((id) => id === 'after').length, 14,
         'its neighbours never miss a frame throughout');
 });
+
+test('attachment updates refresh moved ancestors and own descendants without traversing unrelated scene branches', () => {
+    const scene = new THREE.Scene();
+    const container = new THREE.Group();
+    const unrelated = new THREE.Group();
+    const unrelatedLeaf = new THREE.Object3D();
+    unrelated.add(unrelatedLeaf);
+    scene.add(container);
+    container.add(unrelated);
+    const parent = makeObject('parent', { position: [5, 2, 0] });
+    const child = makeObject('child', {
+        attachment: { parentObjectId: 'parent', localX: 1 }
+    });
+    const descendant = new THREE.Object3D();
+    descendant.position.set(0.25, 0, 0);
+    child.mesh.add(descendant);
+    container.add(child.mesh);
+    const entities = new Map([[parent.id, parent], [child.id, child]]);
+    const runtime = new ParentAttachmentComponentRuntime({
+        object: child,
+        setStatus() {},
+        grid: { modules: { get(id) {
+            if (id === 'core.entities') return { api: { get: (key) => entities.get(key) || null } };
+            if (id === 'core.spaces') return { api: { getActiveEntityIds: () => new Set(entities.keys()) } };
+            return null;
+        } } }
+    });
+    scene.updateMatrixWorld(true);
+    let unrelatedUpdates = 0;
+    const updateUnrelated = unrelatedLeaf.updateMatrixWorld;
+    unrelatedLeaf.updateMatrixWorld = function (...args) {
+        unrelatedUpdates++;
+        return updateUnrelated.apply(this, args);
+    };
+
+    for (const offset of [1, 3]) {
+        // These local transforms are newer than their world matrices. Refresh
+        // the ancestry before converting the attachment's desired world pose.
+        scene.position.x = offset;
+        container.position.set(offset, 1, -1);
+        container.rotation.y = 0.2 * offset;
+        container.scale.set(1.5, 1, 2);
+        parent.position.x = 5 + offset;
+        runtime.updateFrame(1 / 60, { frameToken: {} });
+        const expected = resolveAttachmentWorldMatrix(child, { get: (id) => entities.get(id) }).matrix;
+        assert.ok(child.mesh.matrixWorld.elements.every((value, index) =>
+            Math.abs(value - expected.elements[index]) < 1e-9), 'moved ancestors are current this frame');
+        const expectedDescendant = expected.clone().multiply(new THREE.Matrix4().makeTranslation(0.25, 0, 0));
+        assert.ok(descendant.matrixWorld.elements.every((value, index) =>
+            Math.abs(value - expectedDescendant.elements[index]) < 1e-9),
+        'attached mesh descendants receive their world pose in the same frame');
+        assert.equal(unrelatedUpdates, 0, 'one attachment must not refresh unrelated scene branches');
+        const expectedContainer = new THREE.Matrix4().makeTranslation(offset, 0, 0)
+            .multiply(new THREE.Matrix4().compose(container.position, container.quaternion, container.scale));
+        assert.ok(container.matrixWorld.elements.every((value, index) =>
+            Math.abs(value - expectedContainer.elements[index]) < 1e-9),
+        'the render parent includes the current transform of every ancestor');
+    }
+    runtime.destroy();
+});

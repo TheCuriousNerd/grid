@@ -43,6 +43,7 @@ import crypto from 'crypto';
 import { isIP } from 'net';
 import { WebSocket, WebSocketServer } from 'ws';
 import forge from 'node-forge';
+import { publicPeerId } from './p2p.js';
 
 import {
     parsePeerEndpoint,
@@ -792,6 +793,10 @@ export class PublicMeshManager {
 
     // Post-handshake: register with P2PManager and track by server key.
     _admit(ws, { serverPublicKey, ownerPublicKey = null, generation = null, machineId, port, address, inbound }) {
+        if (this.p2p.pausedConnections?.has(publicPeerId(serverPublicKey))) {
+            closeWith(ws, CLOSE_REFUSED, 'Disconnected by this server');
+            throw new PublicMeshError('This connection is paused; use Connect to resume it', 423);
+        }
         this.authenticatedByKey.set(serverPublicKey, ws);
         this.ownerByServerKey.set(serverPublicKey, ownerPublicKey);
         ws.once('close', () => {
@@ -1202,6 +1207,9 @@ export class PublicMeshManager {
             throw new PublicMeshError(
                 `Could not save this server trust: ${error.message}`, 500);
         }
+        this.p2p.resumePeer?.(publicPeerId(result.summary.serverPublicKey));
+        // Record the dial address before admission records its retry route.
+        this.sessionTrust.set(result.summary.serverPublicKey, endpoint.input);
         this._admit(pending.ws, {
             serverPublicKey: result.summary.serverPublicKey,
             ownerPublicKey: result.summary.ownerPublicKey,

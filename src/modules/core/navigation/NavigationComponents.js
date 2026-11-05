@@ -297,6 +297,14 @@ export class NavigationObstacleComponentRuntime {
                 ? 'Waiting for core.navigation' : 'Choose a Navigation Mesh');
             return false;
         }
+        // Mesh construction is asynchronous at startup. Keep this runtime
+        // alive so its scheduled sync can register once the mesh is installed;
+        // throwing here would prevent that retry task from being registered.
+        if (typeof api.getMeshStatus === 'function' && !api.getMeshStatus(descriptor.meshId)) {
+            this.lastSnapshot = null;
+            this.context.setStatus('loading', 'Waiting for Navigation Mesh');
+            return false;
+        }
         const token = apiToken(api);
         const snapshot = JSON.stringify(descriptor);
         if (!force && snapshot === this.lastSnapshot
@@ -765,7 +773,7 @@ export function createNavigationObstacleComponentDefinition() {
             offsetX: 0, offsetY: 0, offsetZ: 0, padding: 0
         },
         propertySchema: {
-            navigationMesh: { type: 'componentRef', label: 'Navigation Mesh', required: false },
+            navigationMesh: { type: 'componentRef', componentTypes: ['navigation-mesh'], label: 'Navigation Mesh', required: false },
             enabled: { type: 'boolean', label: 'Enabled' },
             shape: { type: 'enum', label: 'Shape', options: [
                 { value: 'box', label: 'Box' }, { value: 'sphere', label: 'Sphere' }
@@ -799,7 +807,7 @@ export function createNavigationAgentComponentDefinition() {
             authorityMode: 'local', simulationId: '', authorityRevision: 0
         },
         propertySchema: {
-            navigationMesh: { type: 'componentRef', label: 'Navigation Mesh', required: false },
+            navigationMesh: { type: 'componentRef', componentTypes: ['navigation-mesh'], label: 'Navigation Mesh', required: false },
             enabled: { type: 'boolean', label: 'Enabled' },
             destinationMode: { type: 'enum', label: 'Destination', options: [
                 { value: 'none', label: 'None' }, { value: 'fixed', label: 'World point' },
@@ -920,7 +928,7 @@ export function createBehaviorTreeComponentDefinition() {
                     ]
                 }
             },
-            perceptionSensor: { type: 'componentRef', label: 'Perception sensor', required: false },
+            perceptionSensor: { type: 'componentRef', componentTypes: ['ai-perception'], label: 'Perception sensor', required: false },
             updateRateHz: { type: 'number', label: 'Tick rate', min: 1, max: 30 },
             cpuBudgetMs: { type: 'number', label: 'Scheduler CPU budget', min: 0.25, max: 20 },
             authorityMode: { type: 'enum', label: 'Simulation authority', options: [

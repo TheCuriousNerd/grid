@@ -10,9 +10,11 @@ import { promisify } from 'node:util';
 process.env.GRID_DISABLE_P2P = 'true';
 
 import {
+    classifySourceRemote,
     compareVersions,
     createUpdateService,
-    parseRepositorySlug
+    parseRepositorySlug,
+    verifyFetchedGitHubHead
 } from '../server/update.js';
 import { startServer } from '../server/server.js';
 import { resolveServerApiBase } from '../src/core/serverEndpoint.js';
@@ -237,6 +239,118 @@ test('a second apply while one runs is refused', async (t) => {
     assert.equal(finished.result.ok, true);
 });
 
+test('source remote policy only permits authenticated transports', () => {
+    assert.deepEqual(classifySourceRemote('/tmp/grid-origin.git'), {
+        allowed: true, transport: 'local', verification: null
+    });
+    assert.deepEqual(classifySourceRemote('file:///tmp/grid-origin.git'), {
+        allowed: true, transport: 'local', verification: null
+    });
+    assert.deepEqual(classifySourceRemote('dir/user@host:repo.git'), {
+        allowed: true, transport: 'local', verification: null
+    });
+    assert.deepEqual(classifySourceRemote('git@github.com:TheCuriousNerd/grid.git'), {
+        allowed: true, transport: 'ssh', verification: null
+    });
+    assert.deepEqual(classifySourceRemote('github-work:TheCuriousNerd/grid.git'), {
+        allowed: true, transport: 'ssh', verification: null
+    });
+    assert.deepEqual(classifySourceRemote('[::1]:TheCuriousNerd/grid.git'), {
+        allowed: true, transport: 'ssh', verification: null
+    });
+    assert.deepEqual(classifySourceRemote('ssh://git@github.com/TheCuriousNerd/grid.git'), {
+        allowed: true, transport: 'ssh', verification: null
+    });
+    assert.deepEqual(classifySourceRemote('ssh://git@github.com:22/TheCuriousNerd/grid.git'), {
+        allowed: true, transport: 'ssh', verification: null
+    });
+    assert.deepEqual(classifySourceRemote('https://github.com/TheCuriousNerd/grid.git'), {
+        allowed: true,
+        transport: 'https',
+        verification: 'github-api',
+        slug: { owner: 'TheCuriousNerd', repo: 'grid' }
+    });
+    assert.deepEqual(classifySourceRemote('https://user@github.com:443/owner/repo.git'), {
+        allowed: true,
+        transport: 'https',
+        verification: 'github-api',
+        slug: { owner: 'owner', repo: 'repo' }
+    });
+    assert.equal(classifySourceRemote('http://github.com/a/b.git').allowed, false);
+    assert.deepEqual(classifySourceRemote('http://user@host:80/repo.git'), {
+        allowed: false, reason: 'untrusted-source-remote'
+    });
+    assert.equal(classifySourceRemote('git://github.com/a/b.git').allowed, false);
+    assert.equal(classifySourceRemote('git://user@github.com:9418/a/b.git').allowed, false);
+    assert.equal(classifySourceRemote('https://gitlab.com/a/b.git').allowed, false);
+    assert.deepEqual(classifySourceRemote('https://user@gitlab.com:443/a/b.git'), {
+        allowed: false, reason: 'unverifiable-source-remote'
+    });
+    assert.deepEqual(classifySourceRemote('//user@github.com:443/owner/repo.git'), {
+        allowed: true, transport: 'local', verification: null
+    });
+    assert.deepEqual(classifySourceRemote('https:/user@github.com:443/owner/repo.git'), {
+        allowed: false, reason: 'unverifiable-source-remote'
+    });
+    assert.deepEqual(classifySourceRemote('HTTP:github.com/owner/repo.git'), {
+        allowed: false, reason: 'unverifiable-source-remote'
+    });
+    assert.deepEqual(classifySourceRemote('ext::sh -c true'), {
+        allowed: false, reason: 'unverifiable-source-remote'
+    });
+});
+
+test('GitHub API attests the exact fetched source branch head', async () => {
+    const fetchedHead = 'a'.repeat(40);
+    let request = null;
+    const verified = await verifyFetchedGitHubHead({
+        slug: { owner: 'TheCuriousNerd', repo: 'grid' },
+        ref: 'feature/security-fix',
+        fetchedHead,
+        token: 'test-token',
+        fetchImpl: async (url, options) => {
+            request = { url, options };
+            return { ok: true, status: 200, json: async () => ({ sha: fetchedHead }) };
+        }
+    });
+    assert.equal(verified.ok, true);
+    assert.match(request.url, /\/commits\/feature%2Fsecurity-fix$/);
+    assert.equal(request.options.headers.Authorization, 'Bearer test-token');
+
+    const mismatch = await verifyFetchedGitHubHead({
+        slug: { owner: 'TheCuriousNerd', repo: 'grid' },
+        ref: 'main',
+        fetchedHead,
+        fetchImpl: async () => ({
+            ok: true,
+            status: 200,
+            json: async () => ({ sha: 'b'.repeat(40) })
+        })
+    });
+    assert.deepEqual(mismatch, {
+        ok: false,
+        reason: 'source-head-mismatch',
+        detail: 'the fetched branch head does not match GitHub API'
+    });
+});
+
+test('source updates reject an unauthenticated HTTP remote before fetching', async (t) => {
+    const { workDir, installDir } = await makeRepos(t);
+    await pushCommit(workDir, 'README.md', 'fixture 2\n', 'upstream work');
+    const originalHead = await headOf(installDir);
+    await git(installDir, 'remote', 'set-url', 'origin', 'http://user@host:80/repo.git');
+
+    const update = service(installDir);
+    const checked = await update.check();
+    assert.equal(checked.reason, 'untrusted-source-remote');
+
+    const applied = await update.apply({ wait: true });
+    assert.equal(applied.result.ok, false);
+    assert.equal(applied.result.reason, 'untrusted-source-remote');
+    assert.equal(stepById(applied.job, 'fetch'), null);
+    assert.equal(await headOf(installDir), originalHead);
+});
+
 // --- HTTP routes -----------------------------------------------------------
 
 function request(port, pathname, { method = 'GET', headers = {} } = {}) {
@@ -428,7 +542,12 @@ test('a packaged install defaults to the release channel and detects a newer rel
                 published_at: '2026-07-01T00:00:00Z',
                 html_url: 'https://github.com/TheCuriousNerd/grid/releases/tag/v0.2.0',
                 body: 'notes',
-                assets: [{ name: 'Grid-0.2.0.dmg', size: 123, browser_download_url: 'https://example.com/grid.dmg' }]
+                assets: [{
+                    name: 'Grid-0.2.0.dmg',
+                    size: 123,
+                    url: 'https://api.github.com/repos/TheCuriousNerd/grid/releases/assets/1',
+                    browser_download_url: 'https://example.com/grid.dmg'
+                }]
             });
         }
     });
@@ -445,6 +564,10 @@ test('a packaged install defaults to the release channel and detects a newer rel
     assert.equal(checked.newer, true);
     assert.equal(checked.latest.tag, 'v0.2.0');
     assert.equal(checked.latest.assets.length, 1);
+    assert.equal(
+        checked.latest.assets[0].apiUrl,
+        'https://api.github.com/repos/TheCuriousNerd/grid/releases/assets/1'
+    );
     assert.match(requested[0], /repos\/TheCuriousNerd\/grid\/releases\/latest/);
 
     const after = await update.getStatus();

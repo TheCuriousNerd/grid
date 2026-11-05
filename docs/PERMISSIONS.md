@@ -655,22 +655,30 @@ In multiplayer scenarios, users may have different modules installed or differen
 
 When another user spawns an entity type you can't render:
 
+The current runtime preserves the entity's original identity and permission
+metadata; `isUnavailableType` is a private live marker, not serialized state.
+The install prompt and module registry flow described later in this section are
+still design material.
+
 ```javascript
 // What you see instead of the real entity
 PlaceholderEntity {
-  type: '__placeholder__',
-  originalType: 'fancy-lamp',           // What it actually is
-  originalData: { ... },                 // Serialized state
-  sourceModule: 'com.example.lamps',    // Module that provides it
-  ownerUserId: 'user-abc',              // Who created it
+  id: 'entity-uuid',
+  type: 'fancy-lamp',                    // Original type is unchanged
+  data: {                                // Original serialized state is retained
+    owner: 'user-abc',
+    mutationAccess: { mode: 'owner' },
+    fallbackPresentation: { version: 1, shape: 'box', color: '#f59e0b' }
+  },
+  isUnavailableType: true,               // Runtime-only marker
   
   // Visual representation
-  mesh: BoxGeometry with ? texture,
-  label: 'Unknown: fancy-lamp',
+  mesh: bounded shared primitive,
+  label: 'Unavailable: fancy-lamp',
   
   // Interactions
-  onClick: showInfoModal(),             // Install module, details, hide
-  onHover: showTooltip()                // Quick info
+  inspector: unavailable-provider notice,
+  customRenderingBehaviorAndComponents: paused
 }
 ```
 

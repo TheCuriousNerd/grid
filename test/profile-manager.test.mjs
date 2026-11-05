@@ -2,6 +2,17 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 
 import { ProfileManager, ProfileFiles } from '../src/profiles/ProfileManager.js';
+import { NetworkManager } from '../src/modules/core/network/NetworkManager.js';
+import { UserManager } from '../src/modules/core/users/UserManager.js';
+import usersModule from '../src/modules/core/users/index.js';
+import { DiscBuilderWindow } from '../src/modules/core/ui/DiscBuilderWindow.js';
+import { normalizeAvatarDisc } from '../src/core/avatarDisc.js';
+import {
+    composeAvatarDisc,
+    generateSignatureDesign,
+    generateSignatureMotion
+} from '../src/core/avatarDiscTemplates.js';
+import { ProfileReloadSessionStore } from '../electron/profile-reload-session.js';
 import {
     profileFileId,
     profileScopedFile,
@@ -14,6 +25,255 @@ const TEST_KDF = {
     parallelism: 1,
     hashLength: 32
 };
+
+test('a new native window reaches the profile picker without consuming another session or timed unlock', async () => {
+    const manager = makeManager(new MemoryTransport(), new MemoryStorage(), {
+        search: '?serverPort=312&profileAction=switch'
+    });
+    manager._tryReloadSession = () => assert.fail('a new window must not resume another session');
+    manager._tryTimedUnlock = () => assert.fail('a new window must not consume timed unlock');
+    let action;
+    manager.gate = { open: async options => { action = options.action; return 'picker'; } };
+    assert.equal(await manager.start(), 'picker');
+    assert.equal(action, 'switch');
+});
+
+test('a stale window preserves accounts and metadata added by another window', async () => {
+    const transport = new MemoryTransport();
+    const first = makeManager(transport);
+    await first._loadIndex();
+    const one = await first.createProfile({ name: 'One', password: 'first window password' });
+    const second = makeManager(transport);
+    await second._loadIndex();
+    await first.updateProfile({ name: 'One renamed' });
+    const two = await second.createProfile({ name: 'Two', password: 'second window password' });
+    const fresh = makeManager(transport);
+    await fresh._loadIndex();
+    assert.deepEqual(fresh.getProfiles().map(profile => profile.name), ['One renamed', 'Two']);
+    await first.unlockProfile(one.profileId, 'first window password');
+    await second.updateProfile({ name: 'Two renamed' });
+    await fresh._loadIndex();
+    assert.deepEqual(fresh.getProfiles().map(profile => profile.name), ['One renamed', 'Two renamed']);
+    assert.notEqual(one.profileId, two.profileId);
+});
+
+test('profile edits made during a pending index commit survive in the picker, backup, and vault', async t => {
+    for (const phase of ['load', 'save']) {
+        await t.test(`edit during index ${phase}`, async () => {
+            const transport = new MemoryTransport();
+            const manager = makeManager(transport);
+            await manager._loadIndex();
+            const session = await manager.createProfile({ name: 'Original', password: 'profile edit password' });
+            const entered = Promise.withResolvers();
+            const resume = Promise.withResolvers();
+            const original = transport[phase].bind(transport);
+            let paused = false;
+            transport[phase] = async (filename, ...args) => {
+                if (filename === ProfileFiles.INDEX_FILE && !paused) {
+                    paused = true;
+                    entered.resolve();
+                    await resume.promise;
+                }
+                return await original(filename, ...args);
+            };
+
+            const first = manager.updateProfile({ name: 'First edit' });
+            await entered.promise;
+            const second = manager.updateProfile({ name: 'Latest edit', color: '#123456' });
+            resume.resolve();
+            await Promise.all([first, second]);
+
+            const fresh = makeManager(transport);
+            await fresh._loadIndex();
+            const picker = fresh.getProfiles().find(profile => profile.id === session.profileId);
+            const backup = await manager.exportCurrentProfile();
+            const unlocked = await fresh.unlockProfile(session.profileId, 'profile edit password');
+            for (const profile of [picker, backup.profile, unlocked.profile]) {
+                assert.equal(profile.name, 'Latest edit');
+                assert.equal(profile.color, '#123456');
+            }
+        });
+    }
+});
+
+test('a guest upgrade queued behind an index commit updates the current descriptor and exports an importable backup', async t => {
+    for (const phase of ['load', 'save']) {
+        await t.test(`upgrade queued during index ${phase}`, async () => {
+            const transport = new MemoryTransport();
+            const manager = makeManager(transport);
+            await manager._loadIndex();
+            const guest = await manager.createGuestProfile();
+            const entered = Promise.withResolvers();
+            const resume = Promise.withResolvers();
+            const original = transport[phase].bind(transport);
+            let paused = false;
+            transport[phase] = async (filename, ...args) => {
+                if (filename === ProfileFiles.INDEX_FILE && !paused) {
+                    paused = true;
+                    entered.resolve();
+                    await resume.promise;
+                }
+                return await original(filename, ...args);
+            };
+
+            const edit = manager.updateProfile({ name: 'Secured guest', color: '#123456' });
+            await entered.promise;
+            const upgrade = manager.upgradeGuestProfile('upgraded guest password');
+            resume.resolve();
+            const [, upgraded] = await Promise.all([edit, upgrade]);
+
+            assert.equal(upgraded.profileId, guest.profileId);
+            assert.equal(upgraded.isGuest, false);
+            assert.equal(manager.getProfiles()[0].guest, false);
+            // Inspect the persisted index before startup reconciliation can
+            // repair the stale guest flag and conceal this ordering bug.
+            const stored = await transport.load(ProfileFiles.INDEX_FILE);
+            assert.equal(stored.profiles[0].guest, false);
+            const backup = await manager.exportCurrentProfile();
+            assert.equal(backup.profile.guest, false);
+            assert.equal(backup.vault.protection, 'password');
+            const destination = makeManager(new MemoryTransport());
+            await destination._loadIndex();
+            await destination.importProfile(backup);
+            const reopened = await destination.unlockProfile(guest.profileId, 'upgraded guest password');
+            assert.equal(reopened.isGuest, false);
+            assert.equal(reopened.profile.name, 'Secured guest');
+            assert.equal(reopened.profile.color, '#123456');
+        });
+    }
+});
+
+test('deleting in a stale window keeps other accounts and later stale writes cannot resurrect it', async () => {
+    const transport = new MemoryTransport();
+    const first = makeManager(transport);
+    await first._loadIndex();
+    const one = await first.createProfile({ name: 'One', password: 'first window password' });
+    const second = makeManager(transport);
+    await second._loadIndex();
+    const two = await second.createProfile({ name: 'Two', password: 'second window password' });
+    first.location.assign = () => {};
+    await first.deleteCurrentProfile('One');
+    await second.updateProfile({ name: 'Two renamed' });
+    const fresh = makeManager(transport);
+    await fresh._loadIndex();
+    assert.deepEqual(fresh.getProfiles().map(profile => profile.id), [two.profileId]);
+    assert.equal(fresh.getProfiles()[0].name, 'Two renamed');
+    assert.equal(transport.files.has(ProfileFiles.profileFile(one.profileId)), false);
+});
+
+test('simultaneous native-window account creation serializes the shared index commit', async t => {
+    const previous = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
+    let queue = Promise.resolve(), commits = 0;
+    const lockNames = [];
+    Object.defineProperty(globalThis, 'navigator', { configurable: true, value: { locks: {
+        request(name, work) {
+            lockNames.push(name);
+            const operation = queue.then(async () => {
+                commits++;
+                try { return await work(); } finally { commits--; }
+            });
+            queue = operation.catch(() => {});
+            return operation;
+        }
+    } } });
+    t.after(() => {
+        if (previous) Object.defineProperty(globalThis, 'navigator', previous);
+        else delete globalThis.navigator;
+    });
+    const transport = new MemoryTransport();
+    const save = transport.save.bind(transport);
+    transport.save = async (filename, content) => {
+        if (filename === ProfileFiles.INDEX_FILE) {
+            assert.equal(commits, 1, 'index writes must be inside the shared lock');
+            await new Promise(resolve => setImmediate(resolve));
+        }
+        return await save(filename, content);
+    };
+    const first = makeManager(transport), second = makeManager(transport);
+    await Promise.all([first._loadIndex(), second._loadIndex()]);
+    await Promise.all([
+        first.createProfile({ name: 'One', password: 'first window password' }),
+        second.createProfile({ name: 'Two', password: 'second window password' })
+    ]);
+    const fresh = makeManager(transport);
+    await fresh._loadIndex();
+    assert.deepEqual(fresh.getProfiles().map(profile => profile.name).sort(), ['One', 'Two']);
+    assert.equal(new Set(lockNames).size, 1);
+    assert.equal(lockNames.length, 2);
+});
+
+test('guest policy blocks creation and existing guest entry before writing, while full profiles still work', async () => {
+    const transport = new MemoryTransport();
+    let allowed = false;
+    transport.loadAppSettings = async () => ({ guestProfilesAllowed: allowed });
+    const manager = makeManager(transport); await manager._loadIndex();
+    await assert.rejects(manager.createGuestProfile(), /Guest profiles are disabled/);
+    assert.equal(transport.files.size, 0);
+    const full = await manager.createProfile({ name: 'Full', password: 'full profile password' });
+    assert.equal(full.isGuest, false);
+    allowed = true;
+    const guest = await manager.createGuestProfile();
+    const saved = structuredClone([...transport.files]);
+    allowed = false;
+    await assert.rejects(manager.unlockGuestProfile(guest.profileId), /Guest profiles are disabled/);
+    await assert.rejects(manager.enterGuestProfile(), /Guest profiles are disabled/);
+    assert.deepEqual([...transport.files], saved, 'refused entry cannot modify the stored guest');
+    const restarted = makeManager(transport, new MemoryStorage(), { search: '?guest=1' });
+    let notice = ''; restarted.gate = { setNotice: value => { notice = value; }, open: async () => 'picker' };
+    assert.equal(await restarted.start(), 'picker');
+    assert.match(notice, /Guest profiles are disabled/);
+    allowed = true;
+    assert.equal((await manager.unlockGuestProfile(guest.profileId)).profileId, guest.profileId);
+});
+
+test('an unlocked desktop profile resumes across reload with timed unlock disabled; explicit lock revokes it', async (t) => {
+    const priorWindow = globalThis.window;
+    const store = new ProfileReloadSessionStore();
+    const url = 'http://localhost:312/index.html';
+    const bridge = {
+        arm: async (id, key) => ({ armed: store.arm(1, url, id, key) }),
+        consume: async () => store.consume(1, url),
+        revoke: async () => store.revoke(1)
+    };
+    globalThis.window = { gridDesktop: { profileReloadSession: bridge } };
+    t.after(() => { globalThis.window = priorWindow; });
+    const transport = new MemoryTransport();
+    const first = makeManager(transport);
+    await first._loadIndex();
+    const original = await first.createProfile({ name: 'Reload', password: 'reload profile password' });
+    for (let i = 0; i < 2; i++) {
+        store.navigate(1, url);
+        const next = makeManager(transport);
+        next.gate.open = () => assert.fail('a same-window reload should not open the password gate');
+        assert.equal((await next.start()).profileId, original.profileId);
+    }
+    const last = makeManager(transport);
+    store.navigate(1, url);
+    await last.start();
+    last._navigateToPicker = () => {};
+    await last.exitSession('lock');
+    store.navigate(1, url);
+    assert.equal(store.consume(1, url), null);
+});
+
+test('invalid reload credentials fall back to the normal password gate without starting a session', async (t) => {
+    const previous = globalThis.window;
+    t.after(() => { globalThis.window = previous; });
+    const transport = new MemoryTransport();
+    const manager = makeManager(transport);
+    await manager._loadIndex();
+    const profile = await manager.createProfile({ name: 'Reload', password: 'reload profile password' });
+    let revoked = false;
+    globalThis.window = { gridDesktop: { profileReloadSession: {
+        consume: async () => ({ profileId: profile.profileId, vaultKey: Buffer.alloc(32, 1).toString('base64') }),
+        revoke: async () => { revoked = true; }
+    } } };
+    const next = makeManager(transport);
+    next.gate.open = async () => 'password-gate';
+    assert.equal(await next.start(), 'password-gate');
+    assert.equal(next.session, null);
+    assert.equal(revoked, true);
+});
 
 class MemoryTransport {
     constructor() {
@@ -74,6 +334,104 @@ function makeManager(transport, storage = new MemoryStorage(), { search = '' } =
     });
 }
 
+test('queued profile denial drains networking, clears the session, and reaches the picker', { timeout: 2000 }, async (t) => {
+    const previousWindow = globalThis.window;
+    t.after(() => { globalThis.window = previousWindow; });
+    for (const guest of [false, true]) {
+        const profileManager = makeManager(new MemoryTransport());
+        await profileManager._loadIndex();
+        if (guest) await profileManager.createGuestProfile();
+        else await profileManager.createProfile({ name: 'Denied', password: 'denied profile password' });
+        assert.ok(profileManager.session);
+        const net = new NetworkManager({ profileManager, modules: { get: () => null } });
+        t.after(() => net.destroy());
+        let navigations = 0;
+        let resolvePicker;
+        const picker = new Promise((resolve, reject) => {
+            const timeout = setTimeout(() => reject(new Error('Profile denial did not reach the picker')), 1000);
+            t.after(() => clearTimeout(timeout));
+            resolvePicker = () => { clearTimeout(timeout); resolve(); };
+        });
+        profileManager._navigateToPicker = action => {
+            assert.equal(action, 'lock');
+            assert.equal(profileManager.session, null);
+            navigations++;
+            resolvePicker();
+        };
+        const order = [];
+        globalThis.window = { grid: { shutdown: async () => {
+            order.push('shutdown');
+            await net.quiesce();
+            order.push('drained');
+            net.destroy();
+        } } };
+        // Match the promise chain used by ws.onmessage, including a second
+        // denial already queued before the first one stops incoming messages.
+        net._messageQueue = net._messageQueue
+            .then(() => net._handleMessage({ type: 'profile-access-denied' }))
+            .then(() => { order.push('queued'); return net._handleMessage({ type: 'profile-access-denied' }); });
+        await picker;
+        assert.ok(order.indexOf('queued') < order.indexOf('drained'));
+        assert.equal(navigations, 1);
+        assert.equal(net._acceptingMessages, false);
+        net._scheduleReconnect('close');
+        assert.equal(net.reconnectTimer, null);
+    }
+});
+
+test('builder retains its draft when either the encrypted vault or profile index fails, then retries durably', async () => {
+    for (const failedFile of ['vault', 'index']) {
+        const transport = new MemoryTransport();
+        const profileManager = makeManager(transport);
+        await profileManager._loadIndex();
+        const session = await profileManager.createProfile({ name: 'Builder', password: 'builder profile password' });
+        const original = structuredClone(session.profile);
+        const drafts = new Map();
+        const storage = {
+            get: (key, fallback = null) => drafts.has(key) ? structuredClone(drafts.get(key)) : fallback,
+            set: (key, value) => drafts.set(key, structuredClone(value)),
+            remove: key => drafts.delete(key)
+        };
+        const modules = new Map();
+        const grid = { profileManager, storage, modules: { get: id => modules.get(id) } };
+        const manager = new UserManager(grid);
+        await manager.init();
+        const api = Object.fromEntries(Object.entries(usersModule.api).map(([key, fn]) => [key, fn.bind({ manager })]));
+        modules.set('core.users', { api });
+        const builder = new DiscBuilderWindow(grid, null);
+        builder._profileHandler = value => builder._onProfileUpdated(value);
+        builder._bindUsers();
+        const model = builder._ensureModel();
+        model.updateClassic({ body: '#112233' });
+        const draft = structuredClone(model.publishable);
+        const events = [];
+        manager.on('profile-updated', profile => events.push(profile));
+        transport.failNextSave(failedFile === 'vault' ? ProfileFiles.profileFile(session.profileId) : ProfileFiles.INDEX_FILE);
+
+        assert.equal(await builder.apply(), false);
+        assert.match(builder.applyError, /Injected save failure/);
+        assert.equal(model.dirty, true);
+        assert.deepEqual(manager.get(), original, 'failed writes do not announce an applied in-memory profile');
+        assert.deepEqual(events, []);
+        assert.deepEqual(storage.get('discBuilderDraft').disc, draft);
+
+        const reopened = new DiscBuilderWindow(grid, null)._ensureModel();
+        assert.deepEqual(reopened.disc, draft);
+        assert.equal(reopened.dirty, true);
+        assert.equal(await builder.apply(), true);
+        assert.equal(model.dirty, false);
+        assert.equal(storage.get('discBuilderDraft', null), null);
+        assert.equal(events.length, 1);
+
+        const restarted = makeManager(transport);
+        await restarted._loadIndex();
+        const unlocked = await restarted.unlockProfile(session.profileId, 'builder profile password');
+        assert.deepEqual(unlocked.profile.avatarDisc, draft, 'success means the design survives a fresh unlock');
+        builder._unbindUsers();
+        manager.destroy();
+    }
+});
+
 // start() must never reach the picker on a guest launch, so the gate is
 // replaced with one that fails the test if it is opened.
 function refuseGate(manager) {
@@ -102,6 +460,71 @@ async function generateLegacyIdentity() {
         privateKeyJwk: await crypto.subtle.exportKey('jwk', keyPair.privateKey)
     };
 }
+
+test('new full and guest profiles persist a composed disc generated from their public key', async () => {
+    for (const guest of [false, true]) {
+        const transport = new MemoryTransport();
+        const manager = makeManager(transport);
+        await manager._loadIndex();
+        const session = guest
+            ? await manager.createGuestProfile({ color: '#123456' })
+            : await manager.createProfile({ name: 'New', password: 'new profile password' });
+        const { publicKey, color, avatarDisc } = session.profile;
+        assert.deepEqual(avatarDisc, composeAvatarDisc(null,
+            generateSignatureDesign(publicKey), color,
+            { motion: generateSignatureMotion(publicKey) }));
+        assert.equal(avatarDisc.v, 2);
+        assert.ok(avatarDisc.design.layers.length > 0);
+        assert.deepEqual(manager.getProfiles()[0].avatarDisc, avatarDisc);
+
+        const restarted = makeManager(transport);
+        await restarted._loadIndex();
+        const reopened = guest
+            ? await restarted.enterGuestProfile()
+            : await restarted.unlockProfile(session.profileId, 'new profile password');
+        assert.deepEqual(reopened.profile.avatarDisc, avatarDisc, 'unlock keeps the saved design');
+        if (guest) {
+            const upgraded = await restarted.upgradeGuestProfile('upgraded profile password');
+            assert.deepEqual(upgraded.profile.avatarDisc, avatarDisc, 'upgrade keeps the saved design');
+        }
+    }
+});
+
+test('opening and importing existing profiles preserves absent, classic, and composed discs', async () => {
+    const discs = [undefined, normalizeAvatarDisc({ style: 'orbit', body: '#123456' }),
+        composeAvatarDisc(null, { layers: [{ kind: 'ring', role: 'c2' }] }, '#336699')];
+    for (const avatarDisc of discs) {
+        const transport = new MemoryTransport();
+        const source = makeManager(transport);
+        await source._loadIndex();
+        const session = await source.createProfile({ name: 'Existing', password: 'existing profile password' });
+        // Model a stored profile from before this default, including one that
+        // has never saved a disc. Both the public descriptor and vault agree.
+        const descriptor = source.index.profiles[0];
+        const filename = ProfileFiles.profileFile(descriptor.id);
+        const { payload } = await source._decryptVault(await transport.load(filename), 'existing profile password');
+        if (avatarDisc === undefined) {
+            delete descriptor.avatarDisc;
+            delete payload.profile.avatarDisc;
+        } else {
+            descriptor.avatarDisc = structuredClone(avatarDisc);
+            payload.profile.avatarDisc = structuredClone(avatarDisc);
+        }
+        await transport.save(filename, (await source._encryptPayload(payload, 'existing profile password')).vault);
+        await source._saveIndex();
+
+        const reopened = makeManager(transport);
+        await reopened._loadIndex();
+        assert.deepEqual((await reopened.unlockProfile(session.profileId, 'existing profile password')).profile.avatarDisc,
+            avatarDisc);
+        assert.deepEqual(reopened.getProfiles()[0].avatarDisc, avatarDisc);
+        const destination = makeManager(new MemoryTransport());
+        await destination._loadIndex();
+        const imported = await destination.importProfile(await reopened.exportCurrentProfile());
+        assert.deepEqual((await destination.unlockProfile(imported.id, 'existing profile password')).profile.avatarDisc,
+            avatarDisc);
+    }
+});
 
 test('profile vault encrypts identity, rejects a wrong password, and rotates passwords', async () => {
     const transport = new MemoryTransport();
@@ -153,6 +576,190 @@ test('profile activation binds the desktop browser scope before the session retu
     });
     assert.deepEqual(bound, [session.profileId]);
     assert.equal(globalThis.window.gridProfileSession.profileId, session.profileId);
+});
+
+test('timed desktop unlock stores a derived vault key and reopens the full profile', async (t) => {
+    const priorWindow = globalThis.window;
+    const transport = new MemoryTransport();
+    let durationMs = 0;
+    let remembered = null;
+    let switchEligible = false;
+    let arms = 0;
+    const bridge = {
+        async status() {
+            return { available: true, durationMs, expiresAt: null };
+        },
+        async configure(profileId, nextDuration, vaultKey) {
+            durationMs = nextDuration;
+            remembered = { profileId, vaultKey };
+            return { available: true, durationMs, expiresAt: null };
+        },
+        async arm(profileId, vaultKey) {
+            arms++;
+            remembered = { profileId, vaultKey };
+            return { armed: true };
+        },
+        async consume(profileId) {
+            if (remembered?.profileId !== profileId) return null;
+            const result = remembered;
+            remembered = null;
+            return result;
+        },
+        async consumeSession(profileId) {
+            if (!switchEligible) return null;
+            switchEligible = false;
+            return await this.consume(profileId);
+        },
+        async authorizeSwitch(profileId) {
+            switchEligible = remembered?.profileId === profileId;
+            return { authorized: switchEligible };
+        },
+        async revoke() { remembered = null; return { revoked: true }; },
+        async disable() { durationMs = 0; remembered = null; return { disabled: true }; }
+    };
+    globalThis.window = {
+        gridDesktop: {
+            timedProfileUnlock: bridge,
+            browserPanel: { bindProfile: async () => true }
+        }
+    };
+    t.after(() => {
+        if (priorWindow === undefined) delete globalThis.window;
+        else globalThis.window = priorWindow;
+    });
+
+    const manager = makeManager(transport);
+    await manager._loadIndex();
+    const created = await manager.createProfile({
+        name: 'Remembered',
+        password: 'remember this profile password'
+    });
+    const configured = await manager.setTimedUnlockDuration(
+        60 * 60 * 1000,
+        'remember this profile password'
+    );
+    assert.equal(configured.durationMs, 60 * 60 * 1000);
+    assert.equal(remembered.profileId, created.profileId);
+    assert.equal(Buffer.from(remembered.vaultKey, 'base64').byteLength, 32);
+
+    const restarted = makeManager(transport);
+    restarted.gate = {
+        open: () => assert.fail('the password gate opened during a valid timed unlock'),
+        setNotice: () => {}
+    };
+    const reopened = await restarted.start();
+    assert.equal(reopened.profileId, created.profileId);
+    assert.equal(reopened.profile.name, 'Remembered');
+    assert.equal(reopened.isGuest, false);
+    assert.equal(arms, 1, 'a consumed key is re-armed only after successful vault activation');
+
+    await bridge.authorizeSwitch(created.profileId);
+    restarted._clearSession();
+    const switchedBack = await restarted.trySessionTimedUnlock(created.profileId);
+    assert.equal(switchedBack.profileId, created.profileId);
+    assert.equal(arms, 2, 'switching back re-arms the key after successful activation');
+});
+
+test('timed unlock configuration verifies the current password and explicit lock revokes it', async (t) => {
+    const priorWindow = globalThis.window;
+    const transport = new MemoryTransport();
+    const revoked = [];
+    let configured = 0;
+    let assigned = null;
+    globalThis.window = {
+        gridDesktop: {
+            timedProfileUnlock: {
+                status: async () => ({ available: true, durationMs: configured }),
+                configure: async (_profileId, durationMs) => {
+                    configured = durationMs;
+                    return { available: true, durationMs };
+                },
+                arm: async () => ({ armed: false }),
+                revoke: async (profileId) => { revoked.push(profileId); },
+                revokeSession: async () => { revoked.push('all'); },
+                disable: async () => {}
+            }
+        },
+        grid: { shutdown: async () => {} }
+    };
+    t.after(() => {
+        if (priorWindow === undefined) delete globalThis.window;
+        else globalThis.window = priorWindow;
+    });
+    const manager = new ProfileManager({
+        transport,
+        storage: new MemoryStorage(),
+        kdf: TEST_KDF,
+        documentRef: null,
+        locationRef: {
+            search: '',
+            href: 'http://localhost:312/',
+            assign(value) { assigned = value; }
+        },
+        historyRef: null
+    });
+    await manager._loadIndex();
+    const session = await manager.createProfile({
+        name: 'Locked',
+        password: 'locked profile password'
+    });
+    await assert.rejects(
+        manager.setTimedUnlockDuration(15 * 60 * 1000, 'wrong profile password'),
+        /Current password is incorrect/
+    );
+    assert.equal(configured, 0);
+
+    await manager.setTimedUnlockDuration(15 * 60 * 1000, 'locked profile password');
+    await manager.exitSession('lock');
+    assert.deepEqual(revoked, ['all']);
+    assert.ok(assigned);
+});
+
+test('switching profiles preserves timed unlock while explicit lock revokes it', async (t) => {
+    const priorWindow = globalThis.window;
+    const revoked = [];
+    const prepared = [];
+    let assigned = null;
+    globalThis.window = {
+        gridDesktop: { timedProfileUnlock: {
+            arm: async () => ({ armed: true }),
+            authorizeSwitch: async (profileId) => {
+                prepared.push(profileId);
+                return { authorized: true };
+            },
+            revoke: async (profileId) => { revoked.push(profileId); },
+            revokeSession: async () => { revoked.push('all'); }
+        } },
+        grid: { shutdown: async () => {} }
+    };
+    t.after(() => {
+        if (priorWindow === undefined) delete globalThis.window;
+        else globalThis.window = priorWindow;
+    });
+    const manager = new ProfileManager({
+        transport: new MemoryTransport(),
+        storage: new MemoryStorage(),
+        kdf: TEST_KDF,
+        documentRef: null,
+        locationRef: {
+            search: '', href: 'http://localhost:312/',
+            assign(value) { assigned = value; }
+        },
+        historyRef: null
+    });
+    await manager._loadIndex();
+    const session = await manager.createProfile({
+        name: 'Switchable', password: 'switchable profile password'
+    });
+
+    await manager.exitSession('switch');
+    assert.deepEqual(revoked, []);
+    assert.deepEqual(prepared, [session.profileId]);
+    assert.ok(assigned);
+
+    await manager.unlockProfile(session.profileId, 'switchable profile password');
+    await manager.exitSession('lock');
+    assert.deepEqual(revoked, ['all']);
 });
 
 test('guest profile opens without a password and upgrades in place', async () => {
@@ -267,6 +874,9 @@ test('encrypted profile backups import without exposing or changing the identity
         password: 'portable profile password'
     });
     await source.updateProfile({
+        avatarModel: { kind: 'vrm', hash: 'a'.repeat(64), size: 1000, name: 'User.vrm', height: 1.8, scale: 1.5, animate: false,
+            fallback: { kind: 'vrm', hash: 'b'.repeat(64), size: 500, name: 'Light.vrm', height: 1.8, animate: true } },
+        avatarNameLabel: { placement: 'below', distance: 0.4 },
         avatarDisc: {
             style: 'orbit',
             body: '#123456',
@@ -289,6 +899,9 @@ test('encrypted profile backups import without exposing or changing the identity
 
     assert.equal(backup.format, 'grid-profile');
     assert.equal(restored.profile.publicKey, original.profile.publicKey);
+    assert.deepEqual(restored.profile.avatarModel, { kind: 'vrm', hash: 'a'.repeat(64), size: 1000, name: 'User.vrm', height: 1.8, scale: 1.5, animate: false,
+            fallback: { kind: 'vrm', hash: 'b'.repeat(64), size: 500, name: 'Light.vrm', height: 1.8, scale: 1, animate: true } });
+    assert.deepEqual(restored.profile.avatarNameLabel, { placement: 'below', distance: 0.4 });
     assert.deepEqual(restored.profile.avatarDisc, {
         style: 'orbit',
         body: '#123456',
@@ -1144,4 +1757,15 @@ test('the discoverability parameter is spent once, so an in-session reload canno
     assert.equal(url.searchParams.get('guest'), '1');
     assert.equal(url.searchParams.get('serverPort'), '312');
     assert.equal(url.searchParams.get('discoverable'), null);
+});
+
+
+test('server-disabled profiles cannot activate even with valid vault credentials', async () => {
+    const transport = new MemoryTransport();
+    const manager = makeManager(transport); await manager._loadIndex();
+    const original = await manager.createProfile({ name: 'Blocked', password: 'blocked profile password' });
+    manager._clearSession();
+    transport.checkProfileAccess = async () => { throw new Error('This profile is disabled by the server administrator'); };
+    await assert.rejects(manager.unlockProfile(original.profileId, 'blocked profile password'), /disabled by the server/);
+    assert.equal(manager.getSession(), null);
 });

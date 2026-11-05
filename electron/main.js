@@ -1,11 +1,16 @@
 import crypto from 'crypto';
+import { ProfileReloadSessionStore } from './profile-reload-session.js';
 import {
     app,
     BrowserWindow,
     desktopCapturer,
     dialog,
     ipcMain,
+    Menu,
+    safeStorage,
     session,
+    shell,
+    systemPreferences,
     webContents
 } from 'electron';
 import fs from 'fs';
@@ -16,6 +21,7 @@ import { load as loadYaml } from 'js-yaml';
 
 import { startServer } from '../server/server.js';
 import { DEFAULT_GITHUB_TOKEN } from '../server/github-token.js';
+import { assertPatchedRuntime } from '../shared/runtime-security.js';
 import {
     createReleaseUpdater,
     githubReleaseFeedFromPackage,
@@ -28,9 +34,10 @@ import {
     releaseBrowserPanelsForWindow,
     setupBrowserPanels
 } from './browser-panels.js';
+import { configureDesktopAudio } from './desktop-audio.js';
 import { registerDesktopSharingIpc } from './desktop-sharing.js';
 import { createDisplayCaptureBroker } from './display-capture.js';
-import { normalizeBrowserProfileScope } from './browser-partitions.js';
+import { externalBrowserPartition, normalizeBrowserProfileScope } from './browser-partitions.js';
 import {
     createBrowsedSessionHardener,
     supportsBrowsedDisplayLoopback
@@ -52,6 +59,17 @@ import {
 import { resolveGridUserDataPath } from './data-paths.js';
 import { launchQueryParams, parseLaunchFlags, spendLaunchFlags } from './launch-flags.js';
 import { setupRustDeskIntegration } from './rustdesk.js';
+import { TimedProfileUnlockStore } from './timed-profile-unlock.js';
+import { registerSandboxNetworkIpc } from './sandbox-network.js';
+import { registerSandboxProcessIpc } from './sandbox-process.js';
+import { registerSystemPermissionsIpc } from './system-permissions.js';
+import { registerVMCIpc } from './vmc.js';
+import { createBroadcastOutputManager } from './broadcast-output.js';
+import { installMainWindowOpenHandler } from './main-window-open.js';
+import { gridApplicationMenuTemplate, registerGridWindowControls } from './grid-window-controls.js';
+
+assertPatchedRuntime();
+configureDesktopAudio(app);
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const releaseFeedConfig = (() => {
@@ -81,13 +99,19 @@ const isDevLocalData = process.env.DEV_LOCAL_DATA === 'true';
 const userDataPath = resolveGridUserDataPath({
     appDataPath: app.getPath('appData'),
     projectRoot: path.join(__dirname, '..'),
-    devLocalData: isDevLocalData
+    devLocalData: isDevLocalData,
+    userDataOverride: process.env.GRID_USER_DATA_DIR || ''
 });
-if (!isDevLocalData) {
+if (!isDevLocalData || process.env.GRID_USER_DATA_DIR) {
     fs.mkdirSync(userDataPath, { recursive: true });
     app.setPath('userData', userDataPath);
 }
 const dataDir = path.join(userDataPath, 'grid_data');
+const profileReloadSessions = new ProfileReloadSessionStore();
+const timedProfileUnlock = new TimedProfileUnlockStore({
+    filePath: path.join(dataDir, '.timed-profile-unlock.json'),
+    safeStorage
+});
 
 console.log(`Data directory: ${dataDir} (dev local: ${isDevLocalData})`);
 
@@ -223,6 +247,71 @@ const authorizedGridWindow = (event) => {
         return null;
     }
 };
+
+registerSandboxNetworkIpc({ ipcMain, auth: authorizedGridWindow });
+const gridWindowControls = registerGridWindowControls({
+    ipcMain,
+    auth: authorizedGridWindow,
+    windows: gridWindows,
+    createWindow: (options) => createWindow(options),
+    preferencesPath: path.join(dataDir, 'window-preferences.json')
+});
+const sandboxProcesses = registerSandboxProcessIpc({
+    ipcMain, BrowserWindowClass: BrowserWindow, session, app, webContentsModule: webContents, auth: authorizedGridWindow,
+    preloadPath: path.join(__dirname, 'sandbox-runner-preload.cjs')
+});
+
+registerSystemPermissionsIpc({ ipcMain, auth: authorizedGridWindow, systemPreferences, shell });
+const vmc = registerVMCIpc({ ipcMain, auth: authorizedGridWindow });
+const broadcastOutputs = createBroadcastOutputManager({
+    ipcMain, auth: authorizedGridWindow,
+    preloadPath: path.join(__dirname, 'broadcast-output-preload.cjs')
+});
+
+ipcMain.handle('grid:profile-reload-session', (event, payload = {}) => {
+    const win = authorizedGridWindow(event);
+    if (!win) throw new Error('Profile reload session is not authorized');
+    const url = event.senderFrame.url;
+    if (payload.action === 'arm') return { armed: profileReloadSessions.arm(win.id, url, payload.profileId, payload.vaultKey) };
+    if (payload.action === 'consume') return profileReloadSessions.consume(win.id, url);
+    if (payload.action === 'revoke') return { revoked: profileReloadSessions.revoke(win.id) };
+    throw new Error('Unknown profile reload session action');
+});
+
+// A narrow, host-only bridge for the optional timed profile unlock. The
+// renderer supplies only the already-derived vault key; main seals it with the
+// operating system and never stores the profile password. Every verb is bound
+// to a Grid window's own top-level frame by authorizedGridWindow().
+ipcMain.handle('grid:timed-profile-unlock', async (event, payload = {}) => {
+    if (!authorizedGridWindow(event)) throw new Error('Timed profile unlock is not authorized');
+    const profileId = payload.profileId;
+    switch (payload.action) {
+        case 'status':
+            return await timedProfileUnlock.status(profileId);
+        case 'configure':
+            return await timedProfileUnlock.configure(
+                profileId,
+                payload.durationMs,
+                payload.vaultKey
+            );
+        case 'arm':
+            return await timedProfileUnlock.arm(profileId, payload.vaultKey);
+        case 'consume':
+            return await timedProfileUnlock.consume(profileId);
+        case 'consume-session':
+            return await timedProfileUnlock.consumeSession(profileId);
+        case 'authorize-switch':
+            return { authorized: timedProfileUnlock.authorizeSwitch(profileId) };
+        case 'revoke':
+            return { revoked: timedProfileUnlock.revoke(profileId) };
+        case 'revoke-session':
+            return { revoked: timedProfileUnlock.revokeSessionCredentials() };
+        case 'disable':
+            return { disabled: timedProfileUnlock.revoke(profileId, { disable: true }) };
+        default:
+            throw new Error('Unknown timed profile unlock action');
+    }
+});
 
 // Resolve an embedder's webContents back to the Grid window that owns it, or
 // null. Deliberately the window's own top-level contents only — a webview
@@ -574,25 +663,27 @@ app.whenReady().then(async () => {
         auth: authorizedGridWindow,
         generation: gridWindowGeneration,
         broker: displayCaptureBroker,
-        // PipeWire's getSources call is itself a one-source portal picker.
-        // The macOS/Windows catalog + Grid confirmation + live recheck flow
-        // would prompt twice and cannot safely re-identify that portal source.
+        // PipeWire sources are single-use portal grants, never re-enumerated.
         pipeWirePortal,
         excludeSource: isGridOwnedWindowSource
     });
     setupRustDeskIntegration({ ipcMain, authorizedGridWindow });
 
+    Menu.setApplicationMenu(Menu.buildFromTemplate(gridApplicationMenuTemplate({
+        createWindow: (options) => createWindow(options)
+    })));
     createWindow();
 
     app.on('activate', () => {
-        if (BrowserWindow.getAllWindows().length === 0) {
+        if (gridWindows.size === 0) {
             createWindow();
         }
     });
 });
 
-const createWindow = () => {
+const createWindow = ({ pickProfile = false } = {}) => {
     const win = new BrowserWindow({
+        backgroundColor: '#10121a',
         width: 1200,
         height: 800,
         webPreferences: {
@@ -615,12 +706,41 @@ const createWindow = () => {
         },
     });
     gridWindows.add(win);
+    gridWindowControls.apply(win);
+    installMainWindowOpenHandler(win, {
+        broadcastOutputs,
+        preloadPath: path.join(__dirname, 'window-content-preload.cjs'),
+        createWebWindow: (options) => new BrowserWindow(options),
+        prepareWebSession: () => {
+            const scope = browserProfileForWindow(win);
+            if (!scope) return null;
+            // Same profile-scoped policy as the desktop browser: local IDE
+            // URLs work, while hardware access needs the existing site prompt.
+            const partition = externalBrowserPartition(scope);
+            hardenBrowsedSession(partition, {
+                allowFullscreen: true,
+                allowMicrophone: true,
+                allowCamera: true,
+                allowDisplayCapture: true,
+                permissionContext: 'desktop browser',
+                blockLoopback: false,
+                denyDownloads: false,
+                onDownload: onBrowsedDownload,
+                restrictSchemes: false
+            });
+            return partition;
+        }
+    });
     gridWindowGenerations.set(win, 0);
     win.webContents.on('did-start-navigation', (_event, _url, isInPlace, isMainFrame) => {
         // Profile startup spends one-shot query parameters with history.replaceState.
         // Electron reports that as a same-document navigation, but the renderer,
         // its profile binding, and its browser guests are all still the same.
+        if (isMainFrame) profileReloadSessions.navigate(win.id, _url, isInPlace);
         if (!isMainFrame || isInPlace) return;
+        broadcastOutputs.release(win);
+        sandboxProcesses.stopForOwner(win);
+        vmc.stopForOwner(win);
         retireWindowMissingFileSearches(win);
         gridWindowBrowserProfiles.delete(win);
         releaseExternalBrowsersForWindow(win);
@@ -629,13 +749,31 @@ const createWindow = () => {
         // window's cap until the window closed.
         releaseBrowserPanelGeneration(win, gridWindowGeneration(win));
     });
-    win.webContents.on('render-process-gone', () => {
+    win.webContents.on('did-fail-load', (_event, _code, _description, _url, isMainFrame) => {
+        if (isMainFrame) profileReloadSessions.revoke(win.id);
+    });
+    win.webContents.on('did-redirect-navigation', (_event, _url, _inPlace, isMainFrame) => {
+        if (isMainFrame) profileReloadSessions.revoke(win.id);
+    });
+    win.webContents.on('render-process-gone', (_event, details = {}) => {
+        broadcastOutputs.release(win);
+        sandboxProcesses.stopForOwner(win);
+        vmc.stopForOwner(win);
+        profileReloadSessions.revoke(win.id);
+        // A renderer crash is not a clean close and must never start a fresh
+        // no-password window on the next launch. Do not treat Chromium's
+        // ordinary clean exit during app shutdown as a crash.
+        if (details.reason !== 'clean-exit') timedProfileUnlock.revokeSessionCredentials();
         retireWindowMissingFileSearches(win);
         gridWindowBrowserProfiles.delete(win);
         releaseExternalBrowsersForWindow(win);
         releaseBrowserPanelGeneration(win, gridWindowGeneration(win));
     });
     win.once('closed', () => {
+        broadcastOutputs.release(win);
+        sandboxProcesses.stopForOwner(win);
+        vmc.stopForOwner(win);
+        profileReloadSessions.revoke(win.id);
         retireWindowMissingFileSearches(win);
         desktopSharing?.releaseOwner?.(win);
         releaseBrowserPanelsForWindow(win);
@@ -648,7 +786,7 @@ const createWindow = () => {
 
     const query = new URLSearchParams({
         serverPort: String(serverPort),
-        ...launchQueryParams(launchFlags)
+        ...(pickProfile ? { profileAction: 'switch' } : launchQueryParams(launchFlags))
     });
     launchFlags = spendLaunchFlags(launchFlags);
     const targetUrl = isViteRendererDev
@@ -667,4 +805,12 @@ app.on('window-all-closed', () => {
     if (process.platform !== 'darwin') {
         app.quit();
     }
+});
+
+// Commit the window only once Electron has completed window teardown and the
+// application can no longer cancel its quit. On macOS closing the red window
+// leaves the process running, so it intentionally does not count.
+app.on('quit', () => {
+    vmc.close();
+    timedProfileUnlock.markCleanQuit();
 });

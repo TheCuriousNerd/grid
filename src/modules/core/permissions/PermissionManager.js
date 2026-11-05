@@ -1,3 +1,5 @@
+import { getSpaceUserRestriction } from '../spaces/SpaceUserPolicy.js';
+
 // Permission levels
 export const PermissionLevel = {
     NONE: 0,
@@ -233,13 +235,11 @@ export class PermissionManager {
         // and a revoke (level 0) locks them out even if the layer is public.
         if (perms.users && perms.users[visitorPublicKey] !== undefined) {
             const level = perms.users[visitorPublicKey];
-            console.log(`[Permissions] User has explicit permission level ${level} for layer ${layerId}`);
             return level > PermissionLevel.NONE;
         }
 
         // Check if user is on the allowed whitelist
         if (perms.allowed?.includes(visitorPublicKey)) {
-            console.log(`[Permissions] User is on allowed list for layer ${layerId}`);
             return true;
         }
 
@@ -255,7 +255,6 @@ export class PermissionManager {
 
             case LayerVisibility.PRIVATE:
             default:
-                console.log(`[Permissions] Layer ${layerId} is private and user has no explicit permissions`);
                 return false;
         }
     }
@@ -265,34 +264,27 @@ export class PermissionManager {
         const perms = this.getLayerPermissions(layerId);
         const owner = this._getLayerOwner(layerId);
 
-        console.log(`[Permissions] getLevel(${publicKey?.slice(0, 8)}, ${layerId}): owner=${owner?.slice(0, 8)}`);
-
         // Owner always has OWNER level
         if (publicKey === owner) {
-            console.log(`[Permissions] User is owner, returning OWNER level (4)`);
             return PermissionLevel.OWNER;
         }
 
         // Check explicit user permissions
         if (perms.users && perms.users[publicKey] !== undefined) {
-            console.log(`[Permissions] Found explicit permission: ${perms.users[publicKey]}`);
             return perms.users[publicKey];
         }
 
         // Default level for allowed users
         if (this.canJoinLayer(publicKey, layerId)) {
-            console.log(`[Permissions] User can join, returning VIEWER level`);
             return PermissionLevel.VIEWER;
         }
 
         // Visit access (e.g. public visibility) still grants view-level rights,
         // so visitors on public layers can see and move their own entities.
         if (this.canUserVisitLayer(publicKey, layerId)) {
-            console.log(`[Permissions] User can visit layer, returning VIEWER level`);
             return PermissionLevel.VIEWER;
         }
 
-        console.log(`[Permissions] User cannot join layer, returning NONE`);
         return PermissionLevel.NONE;
     }
 
@@ -315,6 +307,7 @@ export class PermissionManager {
         const level = Number.isInteger(levelOverride)
             ? levelOverride
             : this.getLevel(publicKey, layerId);
+        if (getSpaceUserRestriction(this.grid, action, { ...options, level })) return false;
 
         const isObjectOwner = !!targetOwnerId && targetOwnerId === publicKey;
         const isLayerOwner = level >= PermissionLevel.OWNER;
@@ -541,7 +534,6 @@ export class PermissionManager {
 
         if (spaces?.api?.getLayerInfo) {
             const info = spaces.api.getLayerInfo(layerId);
-            console.log(`[Permissions] getLayerInfo(${layerId}):`, info);
 
             // If layer has an owner, return it
             if (info?.owner) {
@@ -550,7 +542,6 @@ export class PermissionManager {
 
             // If layer exists but has no owner, assume current user owns it
             // If layer doesn't exist at all (null/undefined), also assume current user owns it
-            console.log(`[Permissions] Layer ${layerId} has no explicit owner, defaulting to current user`);
             return currentUserKey || null;
         }
 

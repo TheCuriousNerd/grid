@@ -5,10 +5,16 @@ list registered commands or `help <command>` for usage, aliases, and examples.
 Command names are case-insensitive, quoted arguments are supported, and Tab
 completes top-level command names.
 
+The in-app **Help → Console Command Reference** shows every currently registered
+command with a filter, usage, aliases, and examples. It updates as modules load
+or unload. **Help → Broadcast & Display Capture** explains the camera output.
+
 ## Filtering output
 
-**Filters** in the console's title row controls what the active tab shows; each
-tab keeps its own selection, and hidden output is still captured.
+**Filters** in the console's title row control what each tab captures and
+shows. Each tab keeps its own selection. Messages unchecked in every tab are
+dropped before formatting or storage in Grid's console; the browser's native
+console still receives them. Enable a type before reproducing an issue.
 
 - The **Log types** section toggles `log`, `info`, `debug`, `warn`, and `error`.
   **All** / **None** apply to those five rows only.
@@ -17,6 +23,13 @@ tab keeps its own selection, and hidden output is still captured.
   While it is on, that output stays visible even with every log type hidden, so
   **None** leaves a clean command transcript behind. Switch it off and command
   output is filtered by its own log type like any other line.
+
+Retention keeps the newest 500 matching entries for each tab, storing shared
+entries once. A noisy tab cannot evict a commands-only tab's transcript. Changing
+filters, closing tabs, or clearing output releases entries no remaining tab
+needs. Enabling a type later does not recover discarded messages. Search only
+narrows the display and does not change capture or retention. Tab selections
+and retained output survive module reloads.
 
 Command output is drawn with an accent gutter, and its informational badges
 (`LOG`, `INFO`, `DEBUG`) are dropped so multi-line replies such as `help` read
@@ -38,7 +51,17 @@ still shown by its own log type and never disappears.
 | `clear` (`cls`) | Clear the active console tab. |
 | `echo [text...]` | Print text to the console. |
 | `reload` (`refresh`) | Reload the full page. |
+| `uptime` | Report this runtime's elapsed time. |
+| `status` (`sysinfo`) | Summarize the current runtime and loaded services. |
+| `memory` (`mem`) | Report available memory/resource counters; unsupported metrics remain unavailable. |
+| `errors [1-100\|summary]` (`error`) | Inspect bounded retained errors or their summary. |
+| `perf [status\|render\|physics\|components\|nav\|audio]` (`performance`) | Inspect live subsystem performance counters. |
+| `doctor [--verbose]` (`health`) | Run read-only runtime health checks. |
 | `mod ...` (`module`, `modules`) | Manage runtime modules — see [Modules](#modules) below. `mod ls` aliases `mod list`; `mod remove` aliases `mod uninstall`. |
+
+Diagnostics read the currently loaded services; they do not repair state or
+enable a missing subsystem. Keep output bounded and sanitized, and distinguish
+an unavailable measurement from a measured zero.
 
 ## Modules
 
@@ -99,13 +122,20 @@ colocated cannot be a `goto user` target; use `space visit` to enter their layer
 | `entity info <id\|name>` | Print an entity's type, transform, visibility, layer status, owner, and tags. |
 | `entity counts` | Count live entities by type. |
 | `unpack [objectId] [--preview] [--depth N]` | Replace an object holding a Model component with the graph of objects that model describes. Acts on the current selection when no ID is given. `--preview` reports the object count and warnings without changing anything; `--depth N` promotes only N levels and keeps the rest inside the deepest objects. See [Model Graph](./MODEL_GRAPH.md). |
+| `physics lab` / `physics lab list` | List the Physics Lab edge-case scenarios. |
+| `physics lab run [id\|all]` | Run scenarios headlessly against the live solver build and print each measured check against its expectation. Read-only. |
+| `physics lab spawn <id\|all> [x z]` | Place scenarios as ordinary objects with physics components, labels, and Reset/Go pads, at the given ground position or six meters ahead of the camera. See [Spatial Queries and Physics](./PHYSICS.md#physics-lab). |
+| `physics lab clear [id\|all]` | Remove placed Physics Lab objects (all, or one scenario's) from the active layer as one undo step. |
 
 `entities` is an alias for the entire `entity` command family.
 
-`unpack` is the one console command that creates many objects at once. It goes
-through the same permission-aware, atomic, single-undo-entry path as Prefab
-placement, and it refuses rather than partially building when a model would
-exceed the 256-object limit.
+`unpack` and `physics lab spawn` are the console commands that create many
+objects at once. Both go through the same permission-aware, atomic,
+single-undo-entry path as Prefab placement; `unpack` refuses rather than
+partially building when a model would exceed the 256-object limit, and
+`physics lab spawn` places at exact scale because its joints are calibrated in
+meters. `physics lab clear` removes only objects carrying Physics Lab data, through
+the same permission-checked, single-undo world path.
 
 The console intentionally does not expose raw delete, move, rename, or clone
 operations. Those mutations must remain permission-checked, undoable,
@@ -147,6 +177,7 @@ respectively.
 | `browse [panel\|window\|shared] [url]` | Open a private browser panel, external browser window, or owner-authoritative shared browser. |
 | `share [window\|screen\|rustdesk]` | Explicitly choose an OS source for a placeable Screen Share. `rustdesk` opens the panel and launches an allowlisted installed RustDesk client; choose its window once visible. Remote viewers are view-only. |
 | `screen-share` / `window-share` | Open Screen Share directly in display-only or application-window-only mode. |
+| `windows [list\|summary\|info <id\|title>]` | Inspect managed windows without changing placement, focus, or privacy. |
 
 Screen Share is available only in the Electron app. Its public world anchor
 contains opaque share identity only; OS source IDs, titles, and RustDesk state
@@ -175,6 +206,29 @@ stay local. See [Screen Sharing and RustDesk](./SCREEN_SHARING.md).
 | `update restart` | Relaunch the desktop app (or reload the page) to finish an applied update. |
 | `update auto on\|off` | Toggle the periodic background update check. |
 | `update channel auto\|commits\|releases` | Choose the update channel. Auto follows commits on a git checkout and releases on a packaged build. |
+| `update core status\|list` | Inspect running/configured core state and installed images. |
+| `update core latest` | Download and verify the latest core image; does not activate it. |
+| `update core install <github-url>` | Download and verify an allowed GitHub image URL; does not activate it. |
+| `update core activate <image-id>` | Select an installed image for the next boot. |
+| `update core bundled` | Select the bundled recovery core. |
+| `update core dev on\|off` | Change host-only Developer Mode for unsigned images. |
+| `update core reload` | Reload this renderer to boot the selected core without relaunching the Electron window/server. |
+
+Core image installation, selection, reload, and successful boot confirmation are
+separate outcomes. The clean reload refuses immersive XR and uses a bounded,
+one-shot, profile/URL-bound desktop handoff. It restores supported window
+presentation and ordinary browser tabs, not live guests, incognito/sign-in
+flows, unsaved forms, or privileges. Safe boot skips restoration. Use
+`update restart` for shell/backend updates: a core image cannot update those
+layers. See [Core Images](./CORE_IMAGES.md).
+
+`legacy migrate all` runs safe migrations sequentially and re-detects before
+writing. Model up-axis review is report-only: use Cyberdeck → Data → Legacy →
+Review Models and choose orientation explicitly.
+
+Module-owned read-only diagnostics also include `storage [status|blobs|missing]`
+for blob/reference state and `voice [status|peers|devices]` for voice runtime
+state. They do not delete/revalidate files or start capture.
 
 The backend performs the privileged commit-channel steps behind loopback-only
 routes, so only this machine's own renderer can trigger them. Replacing a

@@ -965,6 +965,7 @@ export function migrateComponentSchemaValue(schema, value, migrator, options = {
 /** One pass-oriented diagnostic bundle for inspectors and import tooling. */
 export function collectComponentSchemaDiagnostics(schema, value, options = {}) {
     const references = [];
+    const actionLists = [];
     const unknownPaths = new Set();
     visitComponentSchema(schema, value, {
         enter(event) {
@@ -976,12 +977,19 @@ export function collectComponentSchemaDiagnostics(schema, value, options = {}) {
                     reference: normalizeComponentReference(event.value, event.schema, options),
                     schema: event.schema
                 });
+            } else if (event.type === 'actions' && Array.isArray(event.value)) {
+                actionLists.push({
+                    path: event.path,
+                    pathSegments: [...event.pathSegments],
+                    actions: options.clone === false ? event.value : cloneValue(event.value)
+                });
             }
         }
     }, { ...options, includeUnknown: true, visitOpaque: true });
     return {
         errors: validateComponentSchema(schema, value, options),
         references,
+        actionLists,
         assets: collectComponentSchemaAssets(schema, value, options),
         unknownPaths: [...unknownPaths]
     };

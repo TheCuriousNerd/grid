@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import { createVRMImportedAnimation } from './VRMImportedAnimation.js';
 import { DRACOLoader } from 'three/examples/jsm/loaders/DRACOLoader.js';
 import { FBXLoader } from 'three/examples/jsm/loaders/FBXLoader.js';
 import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
@@ -9,6 +10,10 @@ import { STLLoader } from 'three/examples/jsm/loaders/STLLoader.js';
 import { MeshoptDecoder } from 'three/examples/jsm/libs/meshopt_decoder.module.js';
 import { clone as cloneSkeleton } from 'three/examples/jsm/utils/SkeletonUtils.js';
 import { VRMLoaderPlugin, VRMUtils } from '@pixiv/three-vrm';
+import { vrmNormalizedRotation } from './VRMPose.js';
+import { createVRMTrackingPoseMapper } from './VRMTrackingPose.js';
+import { VRMEmoteLayer, VRMAvatarPhysics } from './VRMAvatarControls.js';
+import { createVRMAvatarAnimations, createVRMThinkingEmote } from './VRMAvatarAnimations.js';
 import { resolveModelNodePath } from './ModelGraph.js';
 import {
     disposeGaussianSplatModels,
@@ -366,13 +371,88 @@ export function prepareModelGLTF(gltf) {
     if (!scene?.isObject3D) throw new Error('The glTF asset did not contain a scene');
 
     const vrm = gltf?.userData?.vrm;
+    let avatarClips = [];
     if (vrm && !scene[MODEL_ASSET_RUNTIME]) {
+        VRMUtils.removeUnnecessaryVertices(scene);
+        VRMUtils.combineSkeletons(scene);
+        // Combining morphs rewrites their indices. Preserve authored glTF
+        // animation bindings when the file already includes clips.
+        if (!gltf.animations?.length) VRMUtils.combineMorphs(vrm);
         // VRM 0.x faces the opposite direction from VRM 1.0. Normalize once at
         // import so both generations have the same local facing in Grid.
+        const mapVMCBoneRotation = createVRMTrackingPoseMapper(vrm);
         VRMUtils.rotateVRM0(vrm);
+        avatarClips = createVRMAvatarAnimations(vrm);
         let disposed = false;
+        let pose = 'authored';
+        let authoredPose = null;
+        const physics = new VRMAvatarPhysics(vrm);
+        let thinkingEmote = null;
         const runtime = {
             type: 'vrm',
+            mapVMCBoneRotation,
+            getBuiltinEmoteClip(id) { return !disposed && id === 'think' ? thinkingEmote ||= createVRMThinkingEmote(vrm) : null; },
+            createEmoteLayer() { return disposed ? null : new VRMEmoteLayer(vrm); },
+            createImportedAnimation(motion, name) { return disposed ? null : createVRMImportedAnimation(vrm, motion, name); },
+            setAvatarPhysics(value) { if (!disposed) physics.set(value); },
+            getAvatarPhysics() { return disposed ? null : physics.status(); },
+            resetAvatarPhysics() { if (!disposed) physics.reset(); },
+            getExpressionManager() { return disposed ? null : vrm.expressionManager; },
+            getHumanoidBones() {
+                if (disposed) return [];
+                return Object.keys(vrm.humanoid?.humanBones || {})
+                    .map(name => ({ name, node: vrm.humanoid.getRawBoneNode(name) }))
+                    .filter(entry => entry.node?.isObject3D);
+            },
+            getEyePosition(details = null) {
+                if (disposed) return null;
+                const bone = name => vrm.humanoid?.getRawBoneNode?.(name);
+                const left = bone('leftEye'), right = bone('rightEye');
+                if (left && right) {
+                    if (details) details.source = 'humanoid-eyes';
+                    left.updateWorldMatrix(true, false); right.updateWorldMatrix(true, false);
+                    return left.getWorldPosition(new THREE.Vector3()).add(right.getWorldPosition(new THREE.Vector3())).multiplyScalar(0.5);
+                }
+                const head = bone('head');
+                if (!head) return null;
+                if (details) details.source = 'humanoid-head';
+                head.updateWorldMatrix(true, false);
+                return head.getWorldPosition(new THREE.Vector3());
+            },
+            setPose(nextPose) {
+                if (disposed || !vrm.humanoid || !['authored', 'relaxed'].includes(nextPose)) return false;
+                if (nextPose === pose) return true;
+                if (nextPose === 'relaxed') {
+                    authoredPose = {
+                        normalized: vrm.humanoid.getNormalizedPose(),
+                        raw: vrm.humanoid.getRawPose()
+                    };
+                    const rotation = (x, y, z) => vrmNormalizedRotation(vrm, x, y, z);
+                    vrm.humanoid.setNormalizedPose({
+                        leftUpperArm: { rotation: rotation(0, 0, -1.12) },
+                        rightUpperArm: { rotation: rotation(0, 0, 1.12) },
+                        leftLowerArm: { rotation: rotation(0, -0.08, -0.06) },
+                        rightLowerArm: { rotation: rotation(0, 0.08, 0.06) }
+                    });
+                    // Transfer once. Keep per-frame raw-bone animation ownership
+                    // with Grid's AnimationMixer rather than resetting it.
+                    const autoUpdate = vrm.humanoid.autoUpdateHumanBones;
+                    try {
+                        vrm.humanoid.autoUpdateHumanBones = true;
+                        vrm.humanoid.update();
+                    } finally {
+                        vrm.humanoid.autoUpdateHumanBones = autoUpdate;
+                    }
+                } else if (authoredPose) {
+                    vrm.humanoid.setNormalizedPose(authoredPose.normalized);
+                    vrm.humanoid.setRawPose(authoredPose.raw);
+                    authoredPose = null;
+                }
+                pose = nextPose;
+                vrm.update(0);
+                scene.updateMatrixWorld(true);
+                return true;
+            },
             update(deltaTime) {
                 if (disposed) return false;
                 const numeric = Number(deltaTime);
@@ -383,6 +463,8 @@ export function prepareModelGLTF(gltf) {
                 return true;
             },
             dispose() {
+                physics.dispose();
+                thinkingEmote = null;
                 disposed = true;
             }
         };
@@ -395,9 +477,33 @@ export function prepareModelGLTF(gltf) {
     // GLTFLoader returns animation clips beside the scene. Preserve them on
     // the Object3D root so file entities, components, and model tools expose
     // the same animation source.
-    scene.animations = Array.isArray(gltf.animations) ? gltf.animations : [];
+    scene.animations = [...(Array.isArray(gltf.animations) ? gltf.animations : []),
+        ...(avatarClips.length ? avatarClips : scene.animations?.filter(clip => clip.name.startsWith('Grid Avatar / ')) || [])];
     markGltfMaterialConvention(scene);
     return scene;
+}
+
+export function getModelAssetExpressionManager(model) {
+    return model?.[MODEL_ASSET_RUNTIME]?.getExpressionManager?.() || null;
+}
+
+export function getModelAssetVMCMapper(model) {
+    return model?.[MODEL_ASSET_RUNTIME]?.mapVMCBoneRotation || null;
+}
+
+export function createModelAssetEmoteLayer(model) { return model?.[MODEL_ASSET_RUNTIME]?.createEmoteLayer?.() || null; }
+export function createModelAssetImportedAnimation(model, motion, name) {
+    const clip = model?.[MODEL_ASSET_RUNTIME]?.createImportedAnimation?.(motion, name);
+    if (!clip) throw new Error('Imported humanoid animations require a VRM model.');
+    return clip;
+}
+export function getModelAssetBuiltinEmoteClip(model, id) { return model?.[MODEL_ASSET_RUNTIME]?.getBuiltinEmoteClip?.(id) || null; }
+export function setModelAssetPhysics(model, value) { model?.[MODEL_ASSET_RUNTIME]?.setAvatarPhysics?.(value); }
+export function getModelAssetPhysics(model) { return model?.[MODEL_ASSET_RUNTIME]?.getAvatarPhysics?.() || null; }
+export function resetModelAssetPhysics(model) { model?.[MODEL_ASSET_RUNTIME]?.resetAvatarPhysics?.(); }
+
+export function getModelAssetHumanoidBones(model) {
+    return model?.[MODEL_ASSET_RUNTIME]?.getHumanoidBones?.() || [];
 }
 
 export function hasModelAssetRuntime(model) {
@@ -406,6 +512,17 @@ export function hasModelAssetRuntime(model) {
 
 export function updateModelAssetRuntime(model, deltaTime) {
     return model?.[MODEL_ASSET_RUNTIME]?.update?.(deltaTime) === true;
+}
+
+// Optional presentation for a humanoid avatar; ordinary models remain unchanged.
+export function setModelAssetPose(model, pose = 'authored') {
+    return model?.[MODEL_ASSET_RUNTIME]?.setPose?.(pose) === true;
+}
+
+export function getModelAssetEyePosition(model, details = null) {
+    let eye = null;
+    model?.traverse?.(node => { if (!eye) eye = node[MODEL_ASSET_RUNTIME]?.getEyePosition?.(details) || null; });
+    return eye;
 }
 
 function disposeModelAssetRuntime(model) {

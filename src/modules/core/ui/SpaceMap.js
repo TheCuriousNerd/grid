@@ -15,6 +15,7 @@
  * rebuilt after reload or adopted by peers.
  */
 import { MINIMAP_WIDGET_ID } from './Minimap.js';
+import { allowSpaceTeleport, getSpaceTeleportRestriction } from '../spaces/SpaceTeleportPolicy.js';
 import { ComponentEditor } from './ComponentEditor.js';
 import {
     WORLD_SAVE_DRAG_MIME,
@@ -286,9 +287,16 @@ export class SpaceMap {
         // every layer/presence event; without the offset the strip would jump
         // back to the left while the user is still reading it. A render that
         // changed section keeps `null` so the new section is revealed instead.
-        const previousTabOffset = root._smRenderedTab === root.dataset.tab
+        const sameTab = root._smRenderedTab === root.dataset.tab;
+        const previousTabOffset = sameTab
             ? captureTabStripOffset(root.querySelector?.('.sm-tabs'))
             : null;
+        const previousLayerOffsets = new Map();
+        if (sameTab) {
+            for (const list of root.querySelectorAll?.('[data-layer-list]') || []) {
+                previousLayerOffsets.set(list.dataset.layerList, list.scrollTop);
+            }
+        }
         root._smRenderedTab = root.dataset.tab;
         root.innerHTML = '';
 
@@ -335,6 +343,11 @@ export class SpaceMap {
             this._renderSavesTab(root, spacesModule);
         } else {
             this._renderMapTab(root, spacesModule);
+        }
+        for (const list of root.querySelectorAll?.('[data-layer-list]') || []) {
+            if (previousLayerOffsets.has(list.dataset.layerList)) {
+                list.scrollTop = previousLayerOffsets.get(list.dataset.layerList);
+            }
         }
     }
 
@@ -439,26 +452,33 @@ export class SpaceMap {
         spawnBtn.className = 'sm-btn sm-spawn-btn';
         appendIconLabel(spawnBtn, 'pin', 'Go to Layer Spawn', { size: 16 });
         spawnBtn.dataset.focusKey = 'go-to-layer-spawn';
-        spawnBtn.disabled = !spawnPoint || !components?.api?.invokeComponentAction;
-        spawnBtn.title = spawnPoint
+        spawnBtn.disabled = spawnPoint
+            ? !components?.api?.invokeComponentAction
+            : !this.grid.modules.get('core.ui')?.api?.teleportTo;
+        const spawnRestriction = getSpaceTeleportRestriction(this.grid, 'spawn');
+        spawnBtn.disabled ||= !!spawnRestriction;
+        spawnBtn.title = spawnRestriction || (spawnPoint
             ? 'Jump to the active layer’s spawn point'
-            : 'Add an enabled Spawn Point component to this layer first';
+            : 'Jump to the world origin (0, 0, 0)');
         spawnBtn.onclick = async () => {
             if (spawnBtn.disabled) return;
+            if (!allowSpaceTeleport(this.grid, 'spawn')) return;
             spawnBtn.disabled = true;
             try {
                 // Resolve both modules and the component again so this button
                 // survives a hot reload or component edit while the map is open.
                 const liveSpaces = this.grid.modules.get('core.spaces');
                 const liveSpawnPoint = getLayerSpawnPoint(liveSpaces);
-                const moved = liveSpawnPoint && await this.grid.modules
+                const moved = liveSpawnPoint ? await this.grid.modules
                     .get('core.components')?.api?.invokeComponentAction?.(
                         liveSpawnPoint.id,
                         'go-to-spawn'
+                    ) : this.grid.modules.get('core.ui')?.api?.teleportTo?.(
+                        { x: 0, y: 0, z: 0 }, { kind: 'spawn' }
                     );
-                if (!moved) throw new Error('The active layer has no available spawn point');
+                if (!moved) throw new Error('The layer spawn destination is unavailable');
                 this.grid.modules.get('core.ui')?.api?.showNotification?.(
-                    'Moved to layer spawn',
+                    liveSpawnPoint ? 'Moved to layer spawn' : 'Moved to world origin',
                     1800
                 );
             } catch (error) {
@@ -469,8 +489,10 @@ export class SpaceMap {
                 );
             } finally {
                 const liveSpaces = this.grid.modules.get('core.spaces');
-                spawnBtn.disabled = !getLayerSpawnPoint(liveSpaces)
-                    || !this.grid.modules.get('core.components')?.api?.invokeComponentAction;
+                spawnBtn.disabled = getLayerSpawnPoint(liveSpaces)
+                    ? !this.grid.modules.get('core.components')?.api?.invokeComponentAction
+                    : !this.grid.modules.get('core.ui')?.api?.teleportTo;
+                spawnBtn.disabled ||= !!getSpaceTeleportRestriction(this.grid, 'spawn');
             }
         };
         nav.appendChild(spawnBtn);
@@ -1056,7 +1078,7 @@ export class SpaceMap {
             const info = document.createElement('div');
             info.className = 'sm-layer-info';
 
-            const canEnter = layer.loaded && !layer.active;
+            const canEnter = !layer.active;
             const number = document.createElement(canEnter ? 'button' : 'span');
             number.className = canEnter
                 ? 'sm-layer-num sm-layer-enter'
@@ -1090,7 +1112,7 @@ export class SpaceMap {
                             : await liveSpaces?.api?.returnHome?.(layer.id);
                         if (!entered) this._notify('Could not enter this layer');
                     } catch (error) {
-                        console.warn('[SpaceMap] Could not enter loaded layer:', error);
+                        console.warn('[SpaceMap] Could not enter layer:', error);
                         this._notify('Could not enter this layer');
                     } finally {
                         this._refreshAll();
@@ -1213,9 +1235,10 @@ export class SpaceMap {
             await spacesModule.api.createLayer({});
             this._refreshAll();
         };
-        list.appendChild(addBtn);
-
-        root.appendChild(this._buildSection('All Layers', list));
+        const content = document.createElement('div');
+        content.className = 'sm-list';
+        content.append(list, addBtn);
+        root.appendChild(this._buildSection('All Layers', content));
     }
 
     // --- Access tab (owner-managed layer visibility and per-user roles) ---
@@ -2424,6 +2447,21 @@ export class SpaceMap {
                 flex-direction: column;
                 gap: 6px;
             }
+            .sm-layer-list,
+            .sm-network-layer-list {
+                /* About five rows before the list scrolls. */
+                max-height: 264px;
+                min-height: 0;
+                overflow-y: auto;
+                overscroll-behavior: contain;
+            }
+            .sm-layer-list.compact {
+                max-height: 204px;
+            }
+            .sm-layer-list > .sm-layer-item,
+            .sm-network-layer-list > .sm-layer-item {
+                flex-shrink: 0;
+            }
             .sm-layer-view-controls {
                 display: flex;
                 justify-content: flex-end;
@@ -2516,16 +2554,16 @@ export class SpaceMap {
                 opacity: 0;
                 transform: translateX(-2px);
             }
-            .sm-layer-enter:hover,
+            .sm-layer-item:hover .sm-layer-enter,
             .sm-layer-enter:focus-visible {
                 background: rgba(99,102,241,0.35);
                 color: #e0e7ff;
             }
-            .sm-layer-enter:hover .sm-layer-enter-number,
+            .sm-layer-item:hover .sm-layer-enter-number,
             .sm-layer-enter:focus-visible .sm-layer-enter-number {
                 opacity: 0;
             }
-            .sm-layer-enter:hover .sm-layer-enter-icon,
+            .sm-layer-item:hover .sm-layer-enter-icon,
             .sm-layer-enter:focus-visible .sm-layer-enter-icon {
                 opacity: 1;
                 transform: translateX(0);

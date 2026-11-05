@@ -1,6 +1,18 @@
+import { createAvatarLimitSettings } from '../src/modules/core/ui/AvatarLimitSettings.js';
+import { AvatarEmotesWindow } from '../src/modules/core/ui/AvatarEmotesWindow.js';
+import { AvatarEmotes } from '../src/modules/core/presence/AvatarEmotes.js';
+import { InputController } from '../src/modules/core/input/InputController.js';
+import { renderAvatarPhysicsSettings } from '../src/modules/core/ui/AvatarPhysicsSettings.js';
+import { BUILTIN_EMOTES, EMOTE_LIBRARY_LIMIT, normalizeAvatarPhysics, normalizeEmoteParameters } from '../shared/avatar-emotes.js';
+import { normalizeAvatarTracking } from '../shared/avatar-tracking.js';
+import { AVATAR_QUALITY_PRESETS, AVATAR_LIMITS_SETTING } from '../shared/avatar-limits.js';
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import * as THREE from 'three';
+import InventoryModule from '../src/modules/core/inventory/index.js';
+import { hiddenAvatarHashes, removeAvatarFromCyberdeck, setAvatarListed } from '../src/modules/core/ui/AvatarPickerState.js';
+import UpdateModule from '../src/modules/core/update/index.js';
+import { UpdateManager } from '../src/modules/core/update/UpdateManager.js';
 
 import {
     GRID_AUTHOR,
@@ -21,8 +33,10 @@ import {
     avatarDiscSignatureArchetypeLabel,
     buildAvatarDiscLayers,
     countAvatarDiscPrimitives,
+    isComposedAvatarDisc,
     normalizeAvatarDisc
 } from '../src/core/avatarDisc.js';
+import { DISC_DESIGN_TEMPLATES } from '../src/core/avatarDiscTemplates.js';
 import {
     CyberdeckWindow,
     INVENTORY_FILE_MIME,
@@ -38,8 +52,10 @@ import {
 import { ModuleEntity } from '../src/modules/core/ui/ModuleEntity.js';
 import { computeCodeIntegrity } from '../src/core/ModuleManager.js';
 import { MainMenu } from '../src/modules/core/ui/MainMenu.js';
+import { createPermissionsPane } from '../src/modules/core/ui/PermissionsSettings.js';
 import {
     createGeneralPane,
+    createGraphicsPane,
     createKeybindSection,
     createKeybindsPane,
     createModuleSettingsPane,
@@ -63,6 +79,7 @@ import {
     applyMediaElementVolume,
     setMediaVolume
 } from '../src/core/mediaVolume.js';
+import { WidgetManager } from '../src/modules/core/ui/WidgetManager.js';
 import { SettingsRegistry } from '../src/modules/core/ui/SettingsRegistry.js';
 import {
     MAXIMIZE_WINDOWS_EDGE_TO_EDGE_SETTING
@@ -77,6 +94,44 @@ import {
 } from '../src/modules/core/ui/ModuleActionsRegistry.js';
 import { AvatarEntity } from '../src/modules/core/presence/entities/AvatarEntity.js';
 import { PresenceManager } from '../src/modules/core/presence/PresenceManager.js';
+
+test('installed module updates open an inert review and install the exact checked bytes on approval', async t => {
+    const harness = createHarness(t);
+    const { cyberdeck, grid } = harness;
+    const previous = { id: 'ext.demo', version: '1.0.0', url: '/modules/demo.js' };
+    grid.modules.getInstalled = () => [previous];
+    const source = `export const manifest={id:'ext.demo',version:'2.0.0'};export default {};`;
+    const integrity = await computeCodeIntegrity(source);
+    const update = { entry: { id: previous.id, name: 'Demo', url: previous.url },
+        resolved: { id: previous.id, name: 'Demo', url: previous.url, source, integrity },
+        version: '2.0.0', currentVersion: previous.version,
+        expectedInstall: JSON.stringify(previous), updateSource: { url: previous.url } };
+    cyberdeck._moduleHub.updates.set(previous.id, update);
+    const row = cyberdeck._buildModuleRow({ id: previous.id, installed: true, state: 'active',
+        manifest: { version: '1.0.0' }, isCore: false });
+    const button = row.querySelector('.cyb-mod-update');
+    assert.equal(button.textContent, 'Update to v2.0.0');
+    let calls = 0, installed;
+    grid.modules.installFromCode = async (code, options) => { calls++; installed = { code, options }; return {}; };
+    cyberdeck._storeImportedModuleArtifact = async () => ({ hash: integrity.slice(7) });
+    cyberdeck._notify = () => {};
+    await cyberdeck._moduleHub.reviewUpdate(previous.id);
+    assert.equal(calls, 0);
+    const review = harness.windowManager.lastCreated.content;
+    assert.equal(review.querySelector('.cyb-mod-review-heading').textContent, 'Review module update');
+    assert.ok(review.querySelector('.cyb-mod-review-meta').querySelectorAll('dd')
+        .some(item => item.textContent === 'v1.0.0 → v2.0.0'));
+    assert.equal(review.querySelector('.cyb-mod-review-source').textContent, source);
+    const approve = review.querySelector('.cyb-mod-review-install');
+    assert.equal(approve.textContent, 'Update ext.demo to v2.0.0');
+    await approve.onclick();
+    assert.equal(calls, 1);
+    assert.equal(installed.code, source);
+    assert.equal(installed.options.integrity, integrity);
+    assert.equal(installed.options.update, true);
+    assert.equal(installed.options.expectedInstall, JSON.stringify(previous));
+    assert.deepEqual(installed.options.updateSource, { url: previous.url });
+});
 
 test('module chip drag-outs spawn three metres in front of the camera', () => {
     const camera = new THREE.PerspectiveCamera();
@@ -635,6 +690,12 @@ class FakeClassList {
     contains(name) {
         return this._classes().includes(name);
     }
+
+    toggle(name, force) {
+        const enabled = force ?? !this.contains(name);
+        if (enabled) this.add(name); else this.remove(name);
+        return enabled;
+    }
 }
 
 class FakeElement {
@@ -664,6 +725,15 @@ class FakeElement {
         for (const node of nodes) this.appendChild(node);
     }
 
+    replaceChildren(...nodes) {
+        for (const child of this.children) child.parentNode = null;
+        this.children = [];
+        this.append(...nodes);
+    }
+
+    get options() { return this.children.filter((child) => child.tagName === 'OPTION'); }
+    get parentElement() { return this.parentNode; }
+
     appendChild(node) {
         if (node.parentNode) node.parentNode.removeChild(node);
         this.children.push(node);
@@ -681,6 +751,8 @@ class FakeElement {
     remove() {
         this.parentNode?.removeChild(this);
     }
+
+    get isConnected() { return this.ownerDocument?.body?.contains(this) || false; }
 
     contains(node) {
         return this === node || this.children.some((child) => child.contains(node));
@@ -750,6 +822,10 @@ class FakeElement {
         return this.attributes.get(name) ?? null;
     }
 
+    removeAttribute(name) {
+        this.attributes.delete(name);
+    }
+
     addEventListener(type, listener) {
         if (!this.listeners.has(type)) this.listeners.set(type, []);
         this.listeners.get(type).push(listener);
@@ -817,6 +893,12 @@ class FakeDocument {
 
     createElement(tagName) {
         return new FakeElement(tagName, this);
+    }
+
+    createTextNode(value) {
+        const node = new FakeElement('#text', this);
+        node.textContent = value;
+        return node;
     }
 
     getElementById(id) {
@@ -1078,9 +1160,12 @@ test('Cyberdeck reloads pinned source through the integrity-aware code path', as
         source: `pinned:${integrity}`,
         installed: true
     });
-    const actions = row.children[2];
-
-    actions.children[1].onclick({ stopPropagation() {} });
+    let menu;
+    const originalGet = grid.modules.get.bind(grid.modules);
+    grid.modules.get = (id) => id === 'core.ui'
+        ? { api: { showContextMenu(_x, _y, items) { menu = items; } } } : originalGet(id);
+    row.dispatch('contextmenu', { clientX: 1, clientY: 2 });
+    menu.find((item) => item.label === 'Reload (hot swap)').action();
 
     assert.deepEqual(await called, {
         source: code,
@@ -1105,6 +1190,7 @@ test('right-clicking an external module exposes a confirmed related-data reset',
         if (id === 'core.ui') {
             return {
                 api: {
+                    confirm: async () => true,
                     showContextMenu(_x, _y, items) { menu = items; },
                     showNotification(text) { notifications.push(text); }
                 }
@@ -1139,7 +1225,7 @@ test('right-clicking an external module exposes a confirmed related-data reset',
     assert.ok(notifications.some((text) => /related data cleared/.test(text)));
 });
 
-test('module rows surface registered actions as a launch button and right-click entries', (t) => {
+test('module rows expose registered actions through one menu button and the same right-click menu', (t) => {
     const { cyberdeck, grid } = createHarness(t);
     let menu = null;
     const ran = [];
@@ -1149,6 +1235,7 @@ test('module rows surface registered actions as a launch button and right-click 
         if (id === 'core.ui') {
             return {
                 api: {
+                    confirm: async () => true,
                     showContextMenu(_x, _y, items) { menu = items; },
                     showNotification(text) { notifications.push(text); },
                     // The deck resolves the run through the live registry;
@@ -1184,24 +1271,25 @@ test('module rows surface registered actions as a launch button and right-click 
     };
     const row = cyberdeck._buildModuleRow(rowData, { moduleActions });
 
-    // Rows without a reorder handle are [dot, main, actions]; the launch
-    // button for the top (primary) action leads the action strip.
-    const launch = row.children[2].children[0];
-    assert.equal(launch.textContent, '🚀');
-    assert.equal(launch.title, 'Open Tool — The main window');
+    const more = row.children[2].children[0];
+    assert.equal(row.children[2].children.length, 1);
+    assert.equal(more.children[0].dataset.icon, 'more');
+    assert.equal(more.getAttribute('aria-label'), 'Module actions for ext.tool');
+    assert.equal(more.getAttribute('aria-haspopup'), 'menu');
     assert.match(row.dataset.searchText, /open tool/);
-    launch.onclick({ stopPropagation() {} });
-    assert.deepEqual(ran, ['ext.tool:open']);
-
+    more.onclick({ stopPropagation() {} });
+    const buttonMenu = menu;
     const event = row.dispatch('contextmenu', { clientX: 5, clientY: 6 });
     assert.equal(event.defaultPrevented, true);
+    assert.deepEqual(menu, buttonMenu, 'both entry points share every menu item and callback');
     assert.equal(menu[0].header, 'ext.tool');
     assert.equal(menu[1].label, 'Open Tool');
     assert.equal(menu[2].label, 'Old Action');
-    assert.equal(menu[3].separator, true);
-    assert.equal(menu[4].label, 'Rescan source');
-    assert.equal(menu[5].label, 'Stop now (keep installed)');
-    assert.match(menu[6].label, /Clear related data for ext\.tool/);
+    assert.ok(menu.some((item) => item.label === 'Rescan source'));
+    assert.ok(menu.some((item) => item.label === 'Stop now (keep installed)'));
+    assert.ok(menu.some((item) => /Clear related data for ext\.tool/.test(item.label || '')));
+    menu[1].action();
+    assert.deepEqual(ran, ['ext.tool:open']);
 
     // A stale entry reports instead of silently doing nothing.
     menu[2].action();
@@ -1223,23 +1311,22 @@ test('module rows surface registered actions as a launch button and right-click 
     // them: no launch button, and the menu falls back to maintenance only.
     const paused = cyberdeck._buildModuleRow(
         { ...rowData, state: 'disabled' }, { moduleActions });
-    assert.equal(paused.children[2].children[0].children[0].dataset.icon, 'play');
+    assert.equal(paused.children[2].children[0].children[0].dataset.icon, 'more');
     paused.dispatch('contextmenu', { clientX: 5, clientY: 6 });
     assert.equal(menu[0].header, 'ext.tool');
-    assert.equal(menu[1].label, 'Rescan source');
-    assert.equal(menu[2].label, 'Stop now (keep installed)');
-    assert.match(menu[3].label, /Clear related data/);
+    assert.ok(menu.some((item) => item.label === 'Enable'));
+    assert.ok(menu.some((item) => item.label === 'Rescan source'));
+    assert.ok(menu.some((item) => item.label === 'Stop now (keep installed)'));
+    assert.equal(menu.some((item) => item.label === 'Open Tool'), false);
 
-    // A core row with nothing registered keeps the browser's own menu.
     const bare = cyberdeck._buildModuleRow({
-        id: 'core.scene',
-        state: 'active',
-        manifest: {},
-        isCore: true,
-        installed: false
+        id: 'core.scene', state: 'active', manifest: {}, isCore: true, installed: false
     }, {});
     const bareEvent = bare.dispatch('contextmenu', { clientX: 5, clientY: 6 });
-    assert.equal(bareEvent.defaultPrevented, false);
+    assert.equal(bareEvent.defaultPrevented, true);
+    assert.ok(menu.some((item) => /Pause until restart/.test(item.label || '')));
+    assert.ok(menu.some((item) => item.label === 'Reload (hot swap)'));
+
 });
 
 test('installed external rows can rescan source and stop without uninstalling', async (t) => {
@@ -1253,6 +1340,7 @@ test('installed external rows can rescan source and stop without uninstalling', 
         if (id === 'core.ui') {
             return {
                 api: {
+                    confirm: async () => true,
                     showContextMenu(_x, _y, items) { menu = items; },
                     showNotification(text) { notifications.push(text); }
                 }
@@ -1300,8 +1388,9 @@ test('installed external rows can rescan source and stop without uninstalling', 
     // The rescan chain crosses a real crypto digest, whose completion can
     // land after any single tick; wait for the notification instead of
     // racing it.
-    for (let i = 0; i < 50 && !notifications.length; i++) {
-        await new Promise((resolve) => setImmediate(resolve));
+    const rescanDeadline = Date.now() + 2000;
+    while (!notifications.length && Date.now() < rescanDeadline) {
+        await new Promise((resolve) => setTimeout(resolve, 5));
     }
     assert.deepEqual(rescanned, ['ext.utility']);
     assert.ok(notifications.some((text) =>
@@ -1325,12 +1414,8 @@ test('installed external rows can rescan source and stop without uninstalling', 
     assert.equal(sourceViewer.dataset.activeLine, '2');
     assert.ok(sourceViewer.scrollTop > 0);
 
-    const stopButton = row.querySelectorAll('.cyb-btn-icon')
-        .find((button) => button.children[0]?.dataset?.icon === 'stop');
-    assert.ok(stopButton, 'the row has a visible stop button');
-    assert.match(stopButton.title, /fully unload this session/i);
-    assert.match(stopButton.title, /keep installed/i);
-    stopButton.onclick({ stopPropagation() {} });
+    assert.equal(row.querySelectorAll('.cyb-mod-menu').length, 1);
+    stop.action();
     await new Promise((resolve) => setImmediate(resolve));
     assert.deepEqual(unloaded, ['ext.utility']);
 });
@@ -2226,6 +2311,27 @@ test('Cyberdeck modules pane splits rows into Core, External load-order, and Dis
         'the enabled-externals section is wired as a drop target');
 });
 
+test('module rows mark current space requirements without replacing their runtime status', (t) => {
+    const harness = createHarness(t);
+    harness.grid.modules.list = () => [
+        { id: 'ext.game', state: 'active', manifest: { id: 'ext.game', type: 'user' } }
+    ];
+    harness.grid.modules.getInstalled = () => [{ id: 'ext.game', url: '/game.js' }];
+    let required = true;
+    harness.grid.modules.getSpaceModuleUsage = () => required ? { count: 1, keepEnabled: true } : null;
+    let row = moduleRowByName(renderModulesPane(harness), 'ext.game');
+    const dot = row.querySelector('.cyb-mod-dot');
+    assert.ok(dot.classList.contains('cyb-mod-dot-space-required'));
+    assert.match(dot.title, /required by the current space/);
+    assert.equal(row.querySelector('.cyb-mod-badge-space-required').textContent, 'space required');
+    const activeColor = dot.style.background;
+    required = false;
+    row = moduleRowByName(renderModulesPane(harness), 'ext.game');
+    assert.equal(row.querySelector('.cyb-mod-dot').style.background, activeColor);
+    assert.equal(row.querySelector('.cyb-mod-badge-space-required'), null);
+    assert.equal(row.querySelector('.cyb-mod-dot').classList.contains('cyb-mod-dot-space-required'), false);
+});
+
 test('module rows badge risky scan results but stay quiet for info-only scans', (t) => {
     const harness = createHarness(t);
     harness.grid.modules.list = () => [
@@ -2529,6 +2635,68 @@ test('Cyberdeck reorders the installed load order by drop midpoint and keyboard 
     assert.equal(orderCalls.length, callsBefore, 'ArrowUp on the first row is a no-op');
 });
 
+test('open Panels settings follow widgets created and removed after module load without rebuilding for visibility changes', (t) => {
+    const h = createHarness(t);
+    const baseline = { id: 'core.example:status', label: 'Baseline status', configurable: true, circular: false, visible: true, placement: 'top-right' };
+    const added = { id: 'ext.sandbox-workbench:sandbox-widget:counter', label: 'Sandbox counter', configurable: true, circular: false, visible: true, placement: 'bottom-left' };
+    let widgets = [baseline];
+    const get = h.grid.modules.get;
+    h.grid.modules.get = id => id === 'core.ui' ? { api: { listWidgets: () => widgets } } : get(id);
+    const root = h.document.createElement('div');
+    root.className = 'cyb-root';
+    root._cyb = { user: 'me', tab: 'settings', settingsTab: 'ui:panels', privateTabs: true };
+    h.document.body.appendChild(root);
+    h.cyberdeck._resolveUser = () => ({ isSelf: true, key: 'me', name: 'Me', profile: {}, presence: null, online: true });
+    h.cyberdeck._renderSettingsPane = pane => pane.appendChild(createWidgetsPane(h.grid, { category: 'panels' }));
+    h.cyberdeck._render(root);
+    const rows = () => root.querySelectorAll('.cyb-widget-visibility-toggle').map(box => box.dataset.widgetId);
+    assert.deepEqual(rows(), [baseline.id]);
+    root.querySelector('.cyb-pane').scrollTop = 128;
+
+    // The module is already loaded: only its subsequent widget creation tells
+    // the open pane that a new configurable instance exists.
+    widgets = [baseline, added];
+    h.grid.modules.emit('widget:created', { id: added.id, kind: added.id });
+    assert.equal(h.scheduledRefreshes.length, 1);
+    h.scheduledRefreshes.shift()();
+    assert.deepEqual(rows(), [baseline.id, added.id]);
+    assert.equal(root.querySelector('.cyb-pane').scrollTop, 128);
+
+    const checkbox = root.querySelectorAll('.cyb-widget-visibility-toggle').find(box => box.dataset.widgetId === added.id);
+    const pane = root.querySelector('.cyb-pane');
+    h.grid.modules.emit('widget:visibility-changed', { id: added.id, visible: false });
+    assert.equal(checkbox.checked, false);
+    assert.equal(root.querySelector('.cyb-pane'), pane);
+    assert.equal(h.scheduledRefreshes.length, 0, 'visibility remains an in-place update');
+
+    widgets = [baseline];
+    h.grid.modules.emit('widget:removed', { id: added.id, kind: added.id });
+    h.scheduledRefreshes.shift()();
+    assert.deepEqual(rows(), [baseline.id]);
+    assert.equal(root.querySelector('.cyb-pane').scrollTop, 128);
+});
+
+test('widget lifecycle refreshes preserve an active text edit and refresh unfocused deck copies', (t) => {
+    const h = createHarness(t);
+    const editing = h.document.createElement('div'); editing.className = 'cyb-root';
+    const draft = h.document.createElement('input'); draft.value = 'An unfinished settings draft'; editing.appendChild(draft);
+    const other = h.document.createElement('div'); other.className = 'cyb-root';
+    h.document.body.append(editing, other);
+    h.document.activeElement = draft;
+    const rendered = [];
+    h.cyberdeck._render = root => rendered.push(root);
+    h.grid.modules.emit('widget:created', { id: 'ext.demo:status' });
+    h.scheduledRefreshes.shift()();
+    assert.deepEqual(rendered, [other]);
+    assert.equal(draft.value, 'An unfinished settings draft');
+    assert.equal(h.document.activeElement, draft);
+    assert.equal(draft.parentNode, editing);
+    h.document.activeElement = h.document.body;
+    h.grid.modules.emit('widget:removed', { id: 'ext.demo:status' });
+    h.scheduledRefreshes.shift()();
+    assert.deepEqual(rendered, [other, editing, other]);
+});
+
 test('Cyberdeck defers refreshes while a module drag is in flight and flushes on dragend', (t) => {
     const harness = createHarness(t);
     let renders = 0;
@@ -2754,28 +2922,21 @@ test('Cyberdeck module rows open the manual pages their module registered', (t) 
     ];
 
     const pane = renderModulesPane(harness);
-    const manualBtn = (id) => moduleRowByName(pane, id)
-        .querySelectorAll('.cyb-btn-icon')
-        .find((btn) => btn.children[0]?.dataset?.icon === 'book') || null;
-
-    assert.equal(manualBtn('ext.quiet'), null, 'a module with no pages gets no button');
-    assert.equal(manualBtn('core.ui'), null,
-        'the built-in manual is the whole Help window, not a module row button');
-    assert.match(manualBtn('ext.solo').title, /Solo/);
-
-    manualBtn('ext.solo').click();
-    assert.deepEqual(opened, ['ext.solo:manual'], 'a single page opens straight into Help');
-    assert.deepEqual(menus, [], 'and needs no menu');
-
-    manualBtn('ext.multi').click();
-    assert.deepEqual(menus.at(-1).items.map((item) => item.label),
-        ['Help page: Multi', 'Help page: Tuning'],
-        'several pages are offered; an unlisted subpage is not an entry point');
-
-    menus.at(-1).items[1].action();
+    const manualItems = (id) => {
+        moduleRowByName(pane, id).dispatch('contextmenu', { clientX: 1, clientY: 2 });
+        return menus.at(-1).items.filter((item) => item.label?.startsWith('Help page:'));
+    };
+    assert.deepEqual(manualItems('ext.quiet'), []);
+    assert.deepEqual(manualItems('core.ui'), [], 'the built-in manual is the whole Help window');
+    const solo = manualItems('ext.solo');
+    assert.equal(solo[0].label, 'Help page: Solo');
+    solo[0].action();
+    assert.deepEqual(opened, ['ext.solo:manual']);
+    const multi = manualItems('ext.multi');
+    assert.deepEqual(multi.map((item) => item.label), ['Help page: Multi', 'Help page: Tuning']);
+    multi[1].action();
     assert.deepEqual(opened, ['ext.solo:manual', 'ext.multi:tuning']);
-    assert.ok(notifications.some((text) => /“Tuning” is no longer registered/.test(text)),
-        'a page that vanished between the render and the click is reported');
+    assert.ok(notifications.some((text) => /“Tuning” is no longer registered/.test(text)));
 
     moduleRowByName(pane, 'ext.solo')
         .dispatch('contextmenu', { clientX: 9, clientY: 10 });
@@ -2811,7 +2972,8 @@ test('Cyberdeck Walk Mode uses the live scene API and synchronizes every open co
         assert.equal(button.disabled, false);
     }
 
-    const hint = panes[0].querySelector('.cyb-hint');
+    const hint = panes[0].querySelectorAll('.cyb-hint')
+        .find((node) => /Walk Mode adds gravity/i.test(node.textContent));
     assert.ok(panes[0].querySelectorAll('.cyb-label')
         .some((label) => label.textContent === 'Camera & movement'));
     assert.match(hint.textContent, /Walk Mode adds gravity/i);
@@ -2877,8 +3039,8 @@ test('Cyberdeck exposes Flatland beside the spatial camera choices', (t) => {
     assert.deepEqual(labels, ['First Person', 'Third Person', 'Flatland']);
     const flatland = buttons[2];
     assert.equal(flatland.disabled, false);
-    assert.match(pane.querySelector('.cyb-hint').textContent,
-        /Flatland is a north-up orthographic canvas/);
+    assert.ok(pane.querySelectorAll('.cyb-hint').some((node) =>
+        /Flatland is a north-up orthographic canvas/.test(node.textContent)));
     flatland.click();
     assert.deepEqual(harness.getCameraSelectionCalls(), ['flatland']);
 });
@@ -2918,7 +3080,7 @@ test('Cyberdeck exposes live XYZ third-person position and rotation offsets', (t
     const cameraHint = pane.querySelectorAll('.cyb-hint').find((element) =>
         element.textContent.includes('Position X and Y are measured'));
     assert.match(cameraHint?.textContent || '',
-        /Position X and Y are measured from the avatar disc center in both Fly and Walk Mode; their reset value is 0/);
+        /for VRMs, Y is relative to the saved orbit origin. Their reset value is 0/);
 
     positionX.value = '2.5';
     positionX.dispatch('input');
@@ -3333,7 +3495,6 @@ function makePresenceSender(sent, statusRef = { value: 'connected' }) {
         speaking: false, audioLevel: 0.5555
     };
     manager._updateLocalPositionFromCamera = () => {};
-    manager._getLayerListSnapshot = () => [];
     return manager;
 }
 
@@ -3484,6 +3645,7 @@ test('a motion tick merges onto stored appearance instead of replacing it', () =
     manager._handlePresenceUpdate({
         publicKey: PEER_KEY, userId: 'peer', name: 'Peer', color: '#336699',
         avatarDisc: { style: 'signature', markerAlpha: 40 },
+        avatarNameLabel: { placement: 'below', distance: 0.35 },
         bio: 'about me', activity: { context: 'plaza' },
         position: { x: 0, y: 0.3, z: 0 }
     }, 'peer-1');
@@ -3507,6 +3669,7 @@ test('a motion tick merges onto stored appearance instead of replacing it', () =
     assert.equal(stored.color, '#336699');
     assert.equal(stored.avatarDisc.style, 'signature');
     assert.equal(stored.avatarDisc.markerAlpha, 40);
+    assert.deepEqual(stored.avatarNameLabel, { placement: 'below', distance: 0.35 });
     assert.equal(stored.bio, 'about me');
     assert.deepEqual(stored.activity, { context: 'plaza' });
     assert.equal(stored.position.x, 20, 'while motion still advances');
@@ -3781,6 +3944,258 @@ test('the signature variant control only appears for the identity pattern', (t) 
         'returning to variant 0 restores the arrangement the key produces alone');
 });
 
+test('the Cyberdeck disc stage uses the builder renderer and releases hidden or stale previews', async (t) => {
+    const harness = createHarness(t);
+    const stages = [];
+    harness.cyberdeck._commit = () => {};
+    harness.cyberdeck._createAvatarDiscStage = host => {
+        let ready;
+        const stage = {
+            host, colors: [], discs: [], disposed: false,
+            start(profile) { this.profile = profile; return new Promise(resolve => { ready = resolve; }); },
+            setColor(color) { this.colors.push(color); },
+            setDisc(disc) { this.discs.push(disc); },
+            setLabelVisible(value) { this.labelVisible = value; },
+            setFloorVisible(value) { this.floorVisible = value; },
+            dispose() { this.disposed = true; },
+            finish(started = true) { ready(started); }
+        };
+        stages.push(stage);
+        return stage;
+    };
+    const root = harness.document.createElement('div');
+    root.className = 'cyb-root';
+    root._cyb = { avatarTab: 'general' };
+    const pane = harness.document.createElement('div');
+    root.appendChild(pane);
+    const disc = normalizeAvatarDisc({ design: DISC_DESIGN_TEMPLATES[0].design }, '#33669980');
+    harness.cyberdeck._renderAvatarPane(pane, {
+        isSelf: true, name: 'Local User', key: '04abc123',
+        profile: { publicKey: '04abc123', color: '#33669980', avatarDisc: disc }
+    });
+    const tabs = pane.querySelectorAll('.cyb-subtab');
+    const fallback = pane.querySelector('.cyb-avatar');
+    assert.equal(stages.length, 0, 'General does not allocate a renderer');
+    tabs[1].dispatch('click');
+    assert.equal(stages.length, 1);
+    assert.equal(stages[0].profile.publicKey, '04abc123');
+    assert.equal(stages[0].profile.color, '#33669980');
+    assert.deepEqual(stages[0].profile.disc, disc, 'the full authored design reaches the real renderer');
+    stages[0].finish();
+    await flush();
+    assert.equal(fallback.hidden, true);
+    assert.equal(stages[0].labelVisible, false, 'the deck already labels the preview');
+    assert.equal(stages[0].floorVisible, false);
+    const accent = pane.querySelector('.cyb-disc-accent');
+    accent.value = '#ff8800'; accent.dispatch('change');
+    assert.equal(stages[0].discs.at(-1).accent, '#ff8800');
+    assert.equal(stages[0].colors.at(-1), '#33669980');
+    tabs[0].dispatch('click');
+    assert.equal(stages[0].disposed, true, 'leaving the disc tab releases its WebGL context');
+    tabs[1].dispatch('click');
+    stages[1].finish(false);
+    await flush();
+    assert.equal(stages[1].disposed, true, 'a failed WebGL startup releases its resources');
+    assert.equal(fallback.hidden, false);
+    tabs[0].dispatch('click');
+    tabs[1].dispatch('click');
+    pane._disposeAvatarView();
+    stages[2].finish();
+    await flush();
+    assert.equal(stages[2].disposed, true, 'closing during startup releases the pending renderer');
+    assert.equal(fallback.hidden, false, 'a stale startup cannot hide the fallback');
+});
+
+test('a custom design keeps the classic tab honest and one click from the builder', (t) => {
+    const harness = createHarness(t);
+    const commits = [];
+    harness.cyberdeck._commit = (value) => commits.push(value);
+    const store = new Map();
+    harness.cyberdeck.grid.storage = {
+        get: (key, fallback) => store.has(key) ? store.get(key) : fallback,
+        set: (key, value) => store.set(key, value),
+        remove: (key) => store.delete(key)
+    };
+    let opened = 0;
+    const lookup = harness.grid.modules.get;
+    harness.grid.modules.get = function get(id) {
+        return id === 'core.ui'
+            ? { api: { openDiscBuilder: () => { opened++; } } }
+            : lookup.call(this, id);
+    };
+
+    const custom = normalizeAvatarDisc({
+        style: 'orbit', body: '#112233', design: DISC_DESIGN_TEMPLATES[0].design
+    }, '#336699');
+    const pane = harness.document.createElement('div');
+    harness.cyberdeck._renderAvatarPane(pane, {
+        isSelf: true, name: 'Local User', key: '04abc123',
+        profile: { name: 'Local User', publicKey: '04abc123', color: '#336699', avatarDisc: custom }
+    });
+
+    assert.equal(pane.querySelector('.cyb-avatar').dataset.discFormat, 'composed');
+    assert.match(pane.querySelector('.cyb-avatar-stage-meta').textContent,
+        /^Custom design · \d+ layers$/);
+    pane.querySelector('.cyb-disc-open-builder').onclick();
+    assert.equal(opened, 1, 'the builder is one click away');
+    assert.equal(pane.querySelector('.cyb-disc-builder-copy'), null, 'builder guidance lives in Help');
+    const legacy = pane.querySelector('.cyb-disc-legacy');
+    assert.equal(legacy.querySelector('summary').textContent, 'Legacy disc settings');
+    for (const selector of ['.cyb-disc-patterns', '.cyb-disc-effect', '.cyb-disc-accent',
+        '.cyb-disc-presets', '.cyb-disc-variant-reset', '.cyb-disc-reset', '.cyb-color-alpha']) {
+        let parent = pane.querySelector(selector);
+        while (parent && parent !== legacy) parent = parent.parentNode;
+        assert.equal(parent, legacy, `${selector} belongs inside the legacy disclosure`);
+    }
+
+    // No classic pattern is "the current one" while a design is worn: its
+    // style is only what an older build falls back to.
+    assert.deepEqual(pane.querySelectorAll('.cyb-disc-pattern')
+        .filter((button) => button.className.includes('active')), []);
+    // The gallery still shows sixteen different patterns. Spreading the
+    // current disc into each tile would have drawn the design sixteen times.
+    const thumbs = new Set(pane.querySelectorAll('.cyb-disc-thumb').map((thumb) => thumb.innerHTML));
+    assert.equal(thumbs.size, AVATAR_DISC_STYLES.length);
+    // Controls that only shape a classic pattern say so instead of pretending.
+    assert.ok(pane.querySelectorAll('.cyb-disc-effect').every((chip) => chip.disabled));
+    assert.equal(pane.querySelector('.cyb-disc-glow').querySelector('input').disabled, true);
+    assert.equal(pane.querySelector('.cyb-disc-detail').querySelector('input').disabled, true);
+    assert.equal(pane.querySelector('.cyb-disc-signature').parentNode.hidden, true);
+    assert.equal(pane.querySelector('.cyb-disc-classic-note').hidden, false);
+
+    // Colours and motion are shared, and editing them keeps the design.
+    const accent = pane.querySelector('.cyb-disc-accent');
+    accent.value = '#ff8800';
+    accent.dispatch('change');
+    assert.equal(commits.at(-1).avatarDisc.accent, '#ff8800');
+    assert.deepEqual(commits.at(-1).avatarDisc.design, custom.design);
+    assert.equal(store.has('discPresets'), false, 'nothing is stashed by an edit that keeps it');
+
+    // Picking a classic pattern replaces the design — into the library.
+    pane.querySelectorAll('.cyb-disc-pattern')
+        .find((button) => button.dataset.discStyle === 'halo').onclick();
+    const classic = commits.at(-1).avatarDisc;
+    assert.equal(isComposedAvatarDisc(classic), false);
+    assert.equal(Object.keys(classic).length, 13, 'a classic disc is its scalars and nothing else');
+    assert.equal(classic.style, 'halo');
+    assert.equal(classic.accent, '#ff8800', 'the colours came along');
+    const [stash] = store.get('discPresets');
+    assert.equal(stash.name, CyberdeckWindow.CUSTOM_DISC_STASH);
+    assert.deepEqual(stash.disc.design, custom.design, 'the design is kept, not lost');
+    assert.equal(pane.querySelector('.cyb-avatar').dataset.discFormat, 'classic');
+    assert.equal(pane.querySelector('.cyb-disc-classic-note').hidden, true);
+    assert.ok(pane.querySelectorAll('.cyb-disc-effect').every((chip) => !chip.disabled));
+    assert.equal(pane.querySelector('.cyb-disc-detail').querySelector('input').disabled, false);
+
+    // The stash is an ordinary saved disc: one click wears the design again.
+    pane.querySelector('.cyb-disc-preset-apply').onclick();
+    assert.deepEqual(commits.at(-1).avatarDisc.design, custom.design);
+    // ...and a reset stashes too, replacing the previous stash by name.
+    pane.querySelector('.cyb-disc-reset').onclick();
+    assert.equal(isComposedAvatarDisc(commits.at(-1).avatarDisc), false);
+    assert.equal(store.get('discPresets').length, 1);
+});
+
+test('no Cyberdeck control replaces a custom design it could not keep', (t) => {
+    const harness = createHarness(t);
+    const commits = [];
+    harness.cyberdeck._commit = (value) => commits.push(value);
+    const notices = [];
+    harness.cyberdeck._notify = (text) => notices.push(text);
+    const store = new Map();
+    let failing = false;
+    harness.cyberdeck.grid.storage = {
+        get: (key, fallback) => store.has(key) ? store.get(key) : fallback,
+        set: (key, value) => {
+            if (failing) throw new Error('quota exceeded');
+            store.set(key, value);
+        },
+        remove: (key) => store.delete(key)
+    };
+    const classicPreset = normalizeAvatarDisc({ style: 'halo' }, '#336699');
+    const otherDesign = normalizeAvatarDisc({ design: DISC_DESIGN_TEMPLATES[1].design }, '#336699');
+    harness.cyberdeck._saveDiscPreset('Plain', classicPreset);
+    harness.cyberdeck._saveDiscPreset('Other', otherDesign);
+    const custom = normalizeAvatarDisc({ design: DISC_DESIGN_TEMPLATES[0].design }, '#336699');
+    const render = () => {
+        const pane = harness.document.createElement('div');
+        harness.cyberdeck._renderAvatarPane(pane, {
+            isSelf: true, name: 'Local User', key: '04abc123',
+            profile: { name: 'Local User', publicKey: '04abc123', color: '#336699', avatarDisc: custom }
+        });
+        return pane;
+    };
+    const preset = (pane, name) => pane.querySelectorAll('.cyb-disc-preset-apply')
+        .find((button) => button.title.includes(name));
+    const stashed = () => store.get('discPresets')
+        .find((entry) => entry.name === CyberdeckWindow.CUSTOM_DISC_STASH);
+
+    // The write fails: every path that would drop the design refuses, says
+    // so, and leaves the worn disc alone.
+    failing = true;
+    let pane = render();
+    preset(pane, 'Plain').onclick();
+    preset(pane, 'Other').onclick();
+    pane.querySelectorAll('.cyb-disc-pattern')
+        .find((button) => button.dataset.discStyle === 'halo').onclick();
+    pane.querySelector('.cyb-disc-reset').onclick();
+    assert.deepEqual(commits, [], 'nothing was replaced');
+    assert.equal(notices.length, 4);
+    assert.match(notices[0], /not\s+replaced/);
+    assert.equal(pane.querySelector('.cyb-avatar').dataset.discFormat, 'composed');
+    // No storage at all is the same failure, not a silent success.
+    harness.cyberdeck.grid.storage = null;
+    assert.equal(harness.cyberdeck._stashCustomDisc(custom), false);
+    assert.equal(harness.cyberdeck._preserveCustomDisc(custom), false);
+    harness.cyberdeck.grid.storage = {
+        get: (key, fallback) => store.has(key) ? store.get(key) : fallback,
+        set: (key, value) => store.set(key, value),
+        remove: (key) => store.delete(key)
+    };
+
+    // Applying a saved disc stashes an unsaved design first, whether the
+    // saved disc is classic or another design.
+    failing = false;
+    pane = render();
+    preset(pane, 'Other').onclick();
+    assert.deepEqual(commits.at(-1).avatarDisc.design, otherDesign.design);
+    assert.deepEqual(stashed().disc.design, custom.design);
+
+    // A design the library already holds is not stashed again: re-applying
+    // "Other" over itself, or over a disc saved under its own name, writes
+    // nothing — and so cannot fail.
+    failing = true;
+    notices.length = 0;
+    const before = commits.length;
+    preset(pane, 'Plain').onclick();
+    assert.equal(commits.length, before + 1, 'the worn design is in the library as "Other"');
+    assert.deepEqual(notices, []);
+});
+
+test('a classic disc is never stashed and never marked composed', (t) => {
+    const harness = createHarness(t);
+    const store = new Map();
+    harness.cyberdeck.grid.storage = {
+        get: (key, fallback) => store.has(key) ? store.get(key) : fallback,
+        set: (key, value) => store.set(key, value),
+        remove: (key) => store.delete(key)
+    };
+    harness.cyberdeck._commit = () => {};
+    const pane = harness.document.createElement('div');
+    harness.cyberdeck._renderAvatarPane(pane, {
+        isSelf: true, name: 'Local User', key: '04abc123',
+        profile: { name: 'Local User', publicKey: '04abc123', color: '#336699' }
+    });
+    assert.equal(pane.querySelector('.cyb-avatar').dataset.discFormat, 'classic');
+    assert.equal(pane.querySelector('.cyb-disc-builder-copy'), null, 'builder guidance lives in Help');
+    assert.equal(pane.querySelector('.cyb-disc-classic-note').hidden, true);
+    pane.querySelectorAll('.cyb-disc-pattern')
+        .find((button) => button.dataset.discStyle === 'orbit').onclick();
+    pane.querySelector('.cyb-disc-reset').onclick();
+    assert.equal(store.has('discPresets'), false);
+    assert.equal(harness.cyberdeck._stashCustomDisc(normalizeAvatarDisc(null, '#336699')), false);
+});
+
 test('avatar disc schema normalizes untrusted profile and presence values', () => {
     assert.deepEqual(normalizeAvatarDisc({
         style: 'unknown',
@@ -4038,7 +4453,6 @@ test('presence broadcasts and remote avatars keep one normalized disc palette', 
         audioLevel: 0
     };
     sender._updateLocalPositionFromCamera = () => {};
-    sender._getLayerListSnapshot = () => [];
     sender._broadcastPresence();
     assert.deepEqual(broadcast.payload.avatarDisc, authoredDisc);
 
@@ -4118,10 +4532,34 @@ test('presence broadcasts and remote avatars keep one normalized disc palette', 
     assert.equal(remoteAvatar.discBody.material.color.getHex(), 0x252936);
 });
 
-test('Cyberdeck profile security section exposes password rotation and encrypted backup', (t) => {
+test('Cyberdeck renders the local Profile pane with editable name and bio', (t) => {
     const harness = createHarness(t);
+    const pane = harness.document.createElement('div');
+    harness.cyberdeck._buildHeader = () => harness.document.createElement('div');
+    harness.cyberdeck._renderProfilePane(pane, {
+        isSelf: true,
+        key: 'local-user',
+        name: 'Local User',
+        profile: { name: 'Local User', bio: 'Hello Grid', publicKey: 'local-user' }
+    });
+
+    const form = pane.querySelector('.cyb-fields');
+    assert.ok(form);
+    assert.equal(form.querySelector('input').value, 'Local User');
+    assert.equal(form.querySelector('textarea').value, 'Hello Grid');
+});
+
+test('Cyberdeck profile security section exposes password, backup, and timed reopen controls', async (t) => {
+    const harness = createHarness(t);
+    const timedChanges = [];
     harness.grid.profileManager = {
         changePassword: async () => true,
+        getTimedUnlockStatus: async () => ({
+            available: true,
+            durationMs: 60 * 60 * 1000,
+            expiresAt: null
+        }),
+        setTimedUnlockDuration: async (...args) => { timedChanges.push(args); },
         exportCurrentProfile: async () => ({
             profile: { name: 'Local User' },
             vault: { ciphertext: 'encrypted' }
@@ -4129,15 +4567,68 @@ test('Cyberdeck profile security section exposes password rotation and encrypted
     };
 
     const section = harness.cyberdeck._buildSecuritySection();
+    await Promise.resolve();
     const buttons = section.querySelectorAll('button').map((button) => button.textContent);
     assert.deepEqual(buttons, [
         'Change password',
         'Export encrypted backup',
-        'Update password'
+        'Update password',
+        'Save reopen window'
     ]);
     assert.match(section.querySelector('.cyb-security-copy').textContent, /private identity key/i);
     assert.match(section.querySelector('.cyb-security-copy').textContent, /not worlds, messages, or files/i);
     assert.equal(section.querySelector('.cyb-password-form').hidden, true);
+    const timed = section.querySelector('.cyb-timed-unlock');
+    assert.match(timed.textContent + timed.querySelector('.cyb-timed-unlock-warning').textContent,
+        /timer starts when Grid fully quits/i);
+    const select = timed.querySelector('select');
+    assert.equal(select.value, String(60 * 60 * 1000));
+    assert.equal(select.disabled, false);
+    assert.deepEqual(
+        select.querySelectorAll('option').map((option) => option.textContent),
+        ['Every launch', '5 minutes', '15 minutes', '30 minutes', '1 hour',
+            '4 hours', '8 hours', '24 hours (maximum)']
+    );
+
+    select.value = String(4 * 60 * 60 * 1000);
+    const current = timed.querySelector('input');
+    current.value = 'current profile password';
+    timed.dispatch('submit');
+    await Promise.resolve();
+    assert.deepEqual(timedChanges, [[4 * 60 * 60 * 1000, 'current profile password']]);
+});
+
+test('Cyberdeck can disable timed reopen while secure storage is unavailable', async (t) => {
+    const harness = createHarness(t);
+    const timedChanges = [];
+    harness.grid.profileManager = {
+        getTimedUnlockStatus: async () => ({
+            available: false,
+            reason: 'Operating-system secure storage is unavailable.',
+            durationMs: 60 * 60 * 1000,
+            expiresAt: null
+        }),
+        setTimedUnlockDuration: async (...args) => { timedChanges.push(args); }
+    };
+
+    const section = harness.cyberdeck._buildSecuritySection();
+    await Promise.resolve();
+    const timed = section.querySelector('.cyb-timed-unlock');
+    const select = timed.querySelector('select');
+    const current = timed.querySelector('input');
+    const submit = timed.querySelector('button');
+    assert.equal(select.value, String(60 * 60 * 1000));
+    assert.equal(select.disabled, false);
+    assert.equal(current.disabled, true);
+    assert.equal(submit.disabled, true);
+    assert.match(timed.querySelector('.cyb-timed-unlock-warning').textContent, /choose Every launch/i);
+
+    select.value = '0';
+    select.dispatch('change');
+    assert.equal(submit.disabled, false);
+    timed.dispatch('submit');
+    await Promise.resolve();
+    assert.deepEqual(timedChanges, [[0, '']]);
 });
 
 test('Cyberdeck guest security section offers an in-place profile upgrade', (t) => {
@@ -4234,12 +4725,15 @@ function settingsHarness(t, {
     const bindingCalls = [];
     const notifications = [];
     const stored = { ...settings };
+    const moduleCache = new Map();
+    const confirmations = [];
     const voiceCalls = [];
     const mobileAccessCalls = [];
     const voiceListeners = new Map();
     let startup = startupPreference;
     let micOn = microphoneEnabled;
     let voiceUp = voiceLoaded;
+    let uiUp = true;
     let currentTouchMode = touchControlsMode;
     const currentDeviceMappings = new Map(Object.entries(deviceMappings)
         .map(([id, profile]) => [id, structuredClone(profile)]));
@@ -4308,8 +4802,10 @@ function settingsHarness(t, {
         },
         modules: {
             get(id) {
+                if (id === 'core.ui' && !uiUp) return null;
+                if (moduleCache.has(id)) return moduleCache.get(id);
                 if (id === 'core.storage') {
-                    return { api: {
+                    const module = { api: {
                         getUserSettings: async () => ({ ...stored }),
                         setUserSetting: async (key, value) => {
                             writes.push({ key, value });
@@ -4317,11 +4813,15 @@ function settingsHarness(t, {
                             return true;
                         }
                     } };
+                    moduleCache.set(id, module);
+                    return module;
                 }
                 if (id === 'core.ui') {
-                    return {
-                        settingsRegistry: grid._settingsRegistry || null,
+                    if (!uiUp) return null;
+                    const module = {
+                        get settingsRegistry() { return grid._settingsRegistry || null; },
                         api: {
+                            confirm: async (options) => { confirmations.push(options); return true; },
                             listWidgets: () => widgets.map((widget) => ({ ...widget })),
                             setWidgetVisible: (widgetId, visible) =>
                                 widgetCalls.push({ op: 'visible', widgetId, visible }),
@@ -4334,6 +4834,8 @@ function settingsHarness(t, {
                             showNotification: (message) => notifications.push(message)
                         }
                     };
+                    moduleCache.set(id, module);
+                    return module;
                 }
                 if (id === 'core.input') return { api: inputApi };
                 if (id === 'core.audio') {
@@ -4381,7 +4883,7 @@ function settingsHarness(t, {
     };
 
     return {
-        grid, document, writes, events, widgetCalls, bindingCalls, notifications,
+        grid, document, writes, events, widgetCalls, bindingCalls, notifications, confirmations,
         voiceCalls, mobileAccessCalls, inputApi, cameraCalls, cameraTracks,
         releaseCamera: () => cameraResolvers.shift()?.(),
         loadVoice: () => {
@@ -4395,6 +4897,7 @@ function settingsHarness(t, {
         // Stand in for a core.input hot reload: modules.get returns the new
         // instance from here on, exactly as it would after a swap.
         swapInput: (tag) => { inputApi = makeInputApi(tag); },
+        setUIAvailable: (available) => { uiUp = available === true; },
         getStartup: () => startup
     };
 }
@@ -4420,11 +4923,15 @@ test('Cyberdeck Settings persists custom shader consent and flat image/PDF place
     const pane = createGeneralPane(harness.grid);
     await pane._ready;
 
-    const inputs = pane.querySelectorAll('input');
+    harness.grid.ctx = { setTimeout: () => 0 };
+    const graphics = createGraphicsPane(harness.grid);
+    t.after(() => graphics._dispose());
+    await graphics._ready;
+    const inputs = [...pane.querySelectorAll('input'), ...graphics.querySelectorAll('input')];
     const toggles = inputs.filter((input) => input.type === 'checkbox');
-    const settingText = pane.querySelectorAll('div').map((element) => element.textContent);
+    const settingText = [...pane.querySelectorAll('div'), ...graphics.querySelectorAll('div')].map((element) => element.textContent);
     const toggleFor = (key) => toggles.find((input) => input.dataset.settingKey === key);
-    assert.equal(inputs.filter((input) => input.type === 'color').length, 2);
+    assert.equal(inputs.filter((input) => input.type === 'color').length, 0);
     assert.ok(settingText.includes('First-person targeting reticle'));
     assert.ok(settingText.includes('Offset third-person targeting reticle'));
     assert.equal(toggleFor('showTargetingReticle').checked, true);
@@ -4469,14 +4976,16 @@ test('Cyberdeck Settings persists custom shader consent and flat image/PDF place
     ]);
 });
 
-test('Cyberdeck General persists renderer and shadow quality independently', async (t) => {
+test('Cyberdeck Graphics persists renderer and shadow quality independently', async (t) => {
     const harness = settingsHarness(t, {
         settings: {
             [RENDER_QUALITY_SETTING]: 'balanced',
             [SHADOW_QUALITY_SETTING]: 'low'
         }
     });
-    const pane = createGeneralPane(harness.grid);
+    harness.grid.ctx = { setTimeout: () => 0 };
+    const pane = createGraphicsPane(harness.grid);
+    t.after(() => pane._dispose());
     await pane._ready;
 
     const selects = pane.querySelectorAll('select');
@@ -4516,11 +5025,11 @@ test('Cyberdeck General persists renderer and shadow quality independently', asy
     ]);
 });
 
-test('Cyberdeck General persists edge-to-edge maximized windows', async (t) => {
+test('Cyberdeck UI General persists edge-to-edge maximized windows', async (t) => {
     const harness = settingsHarness(t, {
         settings: { [MAXIMIZE_WINDOWS_EDGE_TO_EDGE_SETTING]: true }
     });
-    const pane = createGeneralPane(harness.grid);
+    const pane = createGeneralPane(harness.grid, { uiOnly: true });
     await pane._ready;
 
     const toggle = pane.querySelectorAll('input').find(
@@ -4566,106 +5075,12 @@ test('Cyberdeck General exposes the persisted touch-control mode', async (t) => 
     assert.equal(harness.notifications.at(-1), 'Touch controls: on');
 });
 
-test('Cyberdeck General exposes the machine-wide Mobile access switch', async (t) => {
-    const harness = settingsHarness(t, { mobileAccess: false, mobileAccessPort: 314 });
-    const pane = createGeneralPane(harness.grid, {
-        notify: (message) => harness.notifications.push(message)
-    });
+test('Mobile access is absent from General settings', async (t) => {
+    const harness = settingsHarness(t, { mobileAccess: true });
+    const pane = createGeneralPane(harness.grid);
     await pane._ready;
-
-    const box = pane.querySelector('.cyb-mobile-access-toggle');
-    assert.ok(box);
-    assert.equal(box.checked, false);
-    assert.equal(box.disabled, false);
-    assert.equal(pane.querySelector('.cyb-mobile-access-port').style.display, 'none');
-    assert.match(
-        pane.querySelector('.cyb-mobile-access-status').textContent,
-        /only this machine/i
-    );
-
-    box.checked = true;
-    box.dispatch('change');
-    await flush();
-
-    assert.deepEqual(harness.mobileAccessCalls, [true]);
-    assert.equal(box.checked, true);
-    assert.equal(box.getAttribute('aria-checked'), 'true');
-    assert.equal(
-        pane.querySelector('.cyb-mobile-access-port').textContent,
-        'HTTPS port 314'
-    );
-    assert.match(
-        pane.querySelector('.cyb-mobile-access-status').textContent,
-        /Mobile access is on/i
-    );
-    assert.equal(harness.notifications.at(-1), 'Mobile access: on');
-});
-
-test('Cyberdeck Mobile access stays synchronized across every open General pane', async (t) => {
-    const harness = settingsHarness(t, { mobileAccess: false });
-    const firstPane = createGeneralPane(harness.grid);
-    const secondPane = createGeneralPane(harness.grid);
-    await Promise.all([firstPane._ready, secondPane._ready]);
-
-    const firstBox = firstPane.querySelector('.cyb-mobile-access-toggle');
-    const secondBox = secondPane.querySelector('.cyb-mobile-access-toggle');
-    firstBox.checked = true;
-    firstBox.dispatch('change');
-    await flush();
-
-    assert.equal(firstBox.checked, true);
-    assert.equal(secondBox.checked, true,
-        'a placed or second desktop copy follows the confirmed machine-wide state');
-
-    secondBox.checked = false;
-    secondBox.dispatch('change');
-    await flush();
-
-    assert.deepEqual(harness.mobileAccessCalls, [true, false]);
-    assert.equal(firstBox.checked, false,
-        'the first copy follows a later change made in the second copy');
-    assert.equal(secondBox.checked, false);
-
-    firstPane._dispose();
-    secondBox.checked = true;
-    secondBox.dispatch('change');
-    await flush();
-    assert.equal(firstBox.checked, false,
-        'a pane releases its synchronization listener when it leaves');
-    assert.equal(secondBox.checked, true);
-});
-
-test('Cyberdeck Mobile access hides when unsupported and reverts refused writes', async (t) => {
-    const unsupported = settingsHarness(t);
-    const unsupportedPane = createGeneralPane(unsupported.grid);
-    await unsupportedPane._ready;
-    assert.equal(unsupportedPane.querySelector('.cyb-mobile-access-toggle'), null);
-
-    const refused = settingsHarness(t, {
-        mobileAccess: false,
-        mobileAccessError: 'App settings can only be changed on this machine'
-    });
-    const refusedPane = createGeneralPane(refused.grid, {
-        notify: (message) => refused.notifications.push(message)
-    });
-    await refusedPane._ready;
-
-    const box = refusedPane.querySelector('.cyb-mobile-access-toggle');
-    box.checked = true;
-    box.dispatch('change');
-    await flush();
-
-    assert.deepEqual(refused.mobileAccessCalls, [true]);
-    assert.equal(box.checked, false);
-    assert.equal(box.disabled, false);
-    assert.equal(
-        refusedPane.querySelector('.cyb-mobile-access-status').textContent,
-        'App settings can only be changed on this machine'
-    );
-    assert.equal(
-        refused.notifications.at(-1),
-        'App settings can only be changed on this machine'
-    );
+    assert.equal(pane.querySelector('.cyb-mobile-access-toggle'), null);
+    assert.deepEqual(harness.mobileAccessCalls, []);
 });
 
 test('Cyberdeck Settings owns the startup space that used to live in Spaces & Layers', async (t) => {
@@ -4941,7 +5356,7 @@ test('Cyberdeck Settings lists circle buttons as their groups, above the panels'
     const pane = createWidgetsPane(harness.grid);
     assert.deepEqual(
         pane.querySelectorAll('.cyb-settings-heading').map((el) => el.textContent),
-        ['Circle Buttons', 'Panels', 'Layout']
+        ['Buttons', 'Panels']
     );
     assert.deepEqual(
         pane.querySelectorAll('.cyb-widget-visibility-toggle').map((box) => box.dataset.widgetId),
@@ -4965,41 +5380,179 @@ test('Cyberdeck Settings lists circle buttons as their groups, above the panels'
     );
 });
 
-test('Cyberdeck Settings resets the widget layout and reports what stayed put', (t) => {
-    const harness = settingsHarness(t, {
-        widgets: [
-            { id: 'core.ui:fps', label: 'FPS', configurable: true, visible: true }
-        ],
-        widgetLayoutReset: {
-            restored: Array.from({ length: 12 }, (unused, index) => `widget:${index}`),
-            skipped: ['ext.notes:pinned'],
-            failed: ['ext.camera:launcher', 'ext.midi:pads']
-        }
+test('button settings use only visibility toggles and retain legacy layouts through reopen and UI reload', (t) => {
+    const harness = settingsHarness(t);
+    const clone = (value) => JSON.parse(JSON.stringify(value));
+    const placements = ['top-left', 'top-center', 'top-right', 'bottom-left', 'bottom-center', 'bottom-right'];
+    let saved = Object.fromEntries(placements.map((placement, index) => [`button-${index}`, {
+        visible: index % 2 === 0, placement, order: index,
+        ...(index === 1 ? { movementLocked: true } : {}),
+        ...(index === 0 ? { cornerSlot: { corner: 'top-left', axis: 'horizontal', index: 2 } } : {}),
+        ...(index === 1 ? { x: 260, y: 180 } : {}),
+        ...(index === 2 ? { groupLeadId: 'button-0' } : {})
+    }]));
+    const baseline = clone(saved);
+    const storage = harness.grid.modules.get('core.storage').api;
+    storage.get = () => clone(saved);
+    storage.set = (key, value) => { assert.equal(key, 'widgetLayout:v1'); saved = clone(value); };
+    const ui = harness.grid.modules.get('core.ui').api;
+    let manager;
+    const start = (state = null) => {
+        manager = new WidgetManager(harness.grid, {});
+        manager.init(state);
+        manager.layer._rect = { left: 0, top: 0, width: 1024, height: 768 };
+        manager.registerKind('test:button', () => ({ chrome: 'bare', cornerSnapping: true, width: 48 }),
+            { owner: 'ext.test' });
+        if (state) manager.restore();
+        else placements.forEach((_, index) => manager.create({ id: `button-${index}`, kind: 'test:button', title: `Button ${index}` }));
+        ui.listWidgets = () => manager.listSummaries();
+        ui.setWidgetVisible = (id, visible) => manager.setVisible(id, visible);
+        ui.setWidgetPlacement = () => assert.fail('button settings must never rewrite placement');
+    };
+    start();
+    t.after(() => {
+        const currentDocument = globalThis.document;
+        globalThis.document = harness.document;
+        try { manager.destroy(); } finally { globalThis.document = currentDocument; }
     });
-
-    const pane = createWidgetsPane(harness.grid);
-    const reset = pane.querySelector('.cyb-widget-reset');
-    assert.ok(reset, 'the reset lives with the widget list it undoes');
-
-    reset.dispatch('click');
-    assert.deepEqual(harness.widgetCalls, [{ op: 'reset' }]);
-    // Left in place and unavailable look different on screen — one is still
-    // sitting there, the other is gone — so a flat "reset" would claim more
-    // than the screen shows, and one shared count would hide which is which.
-    assert.deepEqual(harness.notifications,
-        ['Widget layout reset (12 restored, 1 left in place, 2 unavailable)']);
+    const pane = () => createWidgetsPane(harness.grid, { category: 'circles' });
+    const toggle = (view, index) => view.querySelector(`[data-widget-id="button-${index}"]`);
+    let view = pane();
+    assert.equal(view.querySelectorAll('select').length, 0, 'the Buttons pane has no corner dropdowns');
+    assert.equal(view.querySelectorAll('input').length, 6);
+    for (let index = 0; index < 6; index++) {
+        const box = toggle(view, index);
+        assert.equal(box.getAttribute('aria-label'), `Show Button ${index}`);
+        assert.equal(box.checked, baseline[`button-${index}`].visible);
+        for (const checked of [false, true]) {
+            box.checked = checked;
+            box.dispatch('change');
+            assert.equal(manager.get(`button-${index}`).visible, checked);
+            assert.equal(toggle(pane(), index).checked, checked, 'reopening reads the persisted visibility');
+        }
+        box.checked = index % 2 === 0;
+        box.dispatch('change');
+    }
+    for (const [id, layout] of Object.entries(baseline)) {
+        for (const [key, value] of Object.entries(layout)) {
+            if (key !== 'visible') assert.deepEqual(saved[id][key], value, `${id}: ${key}`);
+        }
+    }
+    // Both hot replacement (twice) and a clean restart use the actual manager
+    // and saved layout, not a settings-only fake of the visibility setter.
+    for (const hot of [true, true, false]) {
+        const state = hot ? manager.captureState() : null;
+        manager.destroy();
+        start(state);
+        view = pane();
+        assert.equal(view.querySelectorAll('select').length, 0);
+        for (let index = 0; index < 6; index++) assert.equal(toggle(view, index).checked, index % 2 === 0);
+        assert.equal(manager.get('button-1').x, 260);
+        assert.equal(manager.get('button-1').movementLocked, true);
+        assert.equal(manager.get('button-2').groupLeadId, 'button-0');
+        assert.deepEqual(manager.get('button-0').cornerSlot, baseline['button-0'].cornerSlot);
+    }
 });
 
-test('Cyberdeck Settings says plain "reset" when nothing was left behind', (t) => {
+test('UI Reset All confirms and restores only UI preferences, with partial widget reporting', async (t) => {
     const harness = settingsHarness(t, {
-        widgets: [
-            { id: 'core.ui:fps', label: 'FPS', configurable: true, visible: true }
-        ],
-        widgetLayoutReset: { restored: ['core.ui:fps'], skipped: [], failed: [] }
+        settings: { desktopFolderButtonGroups: true, autoHideButtons: true, maximizeWindowsEdgeToEdge: true, selectionDragColor: '#ff0000',
+            selectionHighlightColor: '#00ff00', highlightInteractableObjects: true,
+            inventoryCopyOnDragOut: false, allowCustomShaders: true },
+        widgetLayoutReset: { restored: ['button', 'panel'], skipped: ['inline'], failed: ['camera'] }
     });
+    const pane = createGeneralPane(harness.grid, { uiOnly: true });
+    await pane._ready;
+    const reset = pane.querySelector('.cyb-ui-reset');
+    assert.equal(reset.textContent, 'Reset All');
+    reset.dispatch('click');
+    reset.dispatch('click');
+    assert.equal(harness.widgetCalls.length, 0, 'nothing resets before asynchronous approval');
+    await flush();
+    assert.equal(harness.confirmations.length, 1, 'double clicks cannot duplicate approval');
+    assert.match(harness.confirmations[0].message, /panel visibility/);
+    assert.deepEqual(harness.writes, [
+        { key: 'desktopFolderButtonGroups', value: false },
+        { key: 'autoHideButtons', value: false },
+        { key: 'maximizeWindowsEdgeToEdge', value: false },
+        { key: 'highlightInteractableObjects', value: false },
+        { key: 'selectionDragColor', value: '#44aaff' },
+        { key: 'selectionHighlightColor', value: '#44aaff' }
+    ]);
+    assert.deepEqual(harness.widgetCalls, [{ op: 'reset' }]);
+    assert.deepEqual(harness.notifications, ['UI preferences reset; widgets: 2 restored, 1 left in place, 1 unavailable']);
+    const settings = await harness.grid.modules.get('core.storage').api.getUserSettings();
+    assert.equal(settings.desktopFolderButtonGroups, false);
+    assert.equal(pane.querySelector('[data-setting-key="desktopFolderButtonGroups"]').checked, false);
+    assert.equal(settings.autoHideButtons, false);
+    assert.equal(settings.highlightInteractableObjects, false);
+    assert.equal(pane.querySelector('[data-setting-key="autoHideButtons"]').checked, false);
+    assert.equal(settings.inventoryCopyOnDragOut, false);
+    assert.equal(settings.allowCustomShaders, true);
+    assert.equal(pane.querySelector('[data-setting-key="maximizeWindowsEdgeToEdge"]').checked, false);
+    assert.equal(pane.querySelector('[data-setting-key="selectionDragColor"]').value, '#44aaff');
+    const reopened = createGeneralPane(harness.grid, { uiOnly: true });
+    await reopened._ready;
+    assert.equal(reopened.querySelector('[data-setting-key="selectionHighlightColor"]').value, '#44aaff');
+    assert.equal(reopened.querySelector('[data-setting-key="highlightInteractableObjects"]').checked, false);
+    reset.dispatch('click');
+    await flush();
+    assert.equal(harness.widgetCalls.length, 2, 'repeat resets work');
+    assert.equal(reset.disabled, false);
+    pane._dispose(); reopened._dispose();
+    assert.equal(createWidgetsPane(harness.grid).querySelector('.cyb-ui-reset'), null);
+});
 
-    createWidgetsPane(harness.grid).querySelector('.cyb-widget-reset').dispatch('click');
-    assert.deepEqual(harness.notifications, ['Widget layout reset to defaults']);
+test('UI Reset All reports success when every widget is restored', async (t) => {
+    const harness = settingsHarness(t, { widgetLayoutReset: { restored: ['button'], skipped: [], failed: [] } });
+    const pane = createGeneralPane(harness.grid, { uiOnly: true });
+    await pane._ready;
+    pane.querySelector('.cyb-ui-reset').dispatch('click');
+    await flush();
+    assert.deepEqual(harness.notifications, ['UI reset to defaults']);
+    pane._dispose();
+});
+
+test('UI Reset All fails closed on cancellation, disposal, missing or replaced modules', async (t) => {
+    for (const mode of ['cancel', 'dispose', 'missing', 'replace', 'replace-storage', 'missing-confirm']) {
+        const harness = settingsHarness(t);
+        const api = harness.grid.modules.get('core.ui').api;
+        let approve;
+        api.confirm = () => new Promise((resolve) => { approve = resolve; });
+        const pane = createGeneralPane(harness.grid, { uiOnly: true });
+        await pane._ready;
+        if (mode === 'missing-confirm') delete api.confirm;
+        pane.querySelector('.cyb-ui-reset').dispatch('click');
+        if (mode === 'dispose') pane._dispose();
+        if (mode === 'missing') harness.setUIAvailable(false);
+        if (mode === 'replace-storage') {
+            const get = harness.grid.modules.get.bind(harness.grid.modules);
+            harness.grid.modules.get = (id) => id === 'core.storage' ? { api: { ...get(id).api } } : get(id);
+        }
+        if (mode === 'replace') {
+            const get = harness.grid.modules.get.bind(harness.grid.modules);
+            harness.grid.modules.get = (id) => id === 'core.ui' ? { api: { ...api } } : get(id);
+        }
+        approve?.(mode !== 'cancel');
+        await flush();
+        assert.deepEqual(harness.widgetCalls, [], mode);
+        assert.deepEqual(harness.writes, [], mode);
+        pane._dispose();
+    }
+});
+
+test('UI Reset All reports failed persistence without resetting widgets', async (t) => {
+    const harness = settingsHarness(t);
+    harness.grid.modules.get('core.storage').api.setUserSetting = async () => false;
+    const pane = createGeneralPane(harness.grid, { uiOnly: true });
+    await pane._ready;
+    const reset = pane.querySelector('.cyb-ui-reset');
+    reset.dispatch('click');
+    await flush();
+    assert.equal(reset.disabled, false);
+    assert.deepEqual(harness.widgetCalls, []);
+    assert.match(harness.notifications[0], /could not finish/);
+    pane._dispose();
 });
 
 test('Toggling a minimized deck restores it instead of closing it', () => {
@@ -5094,6 +5647,47 @@ test('Cyberdeck defaults to a useful content workspace while keeping compact min
         'new decks remember the Updates maintenance sub-tab by default');
 });
 
+test('Module Hub uses themed tabs with Installed / Runtime first and selected by default', (t) => {
+    const harness = createHarness(t);
+    harness.cyberdeck._render = () => {};
+    const root = harness.cyberdeck._buildOptions({ user: 'me', tab: 'modules' }).content;
+    assert.equal(root._cyb.moduleView, 'installed');
+    let browsed = 0;
+    harness.cyberdeck._moduleHub.render = (pane) => {
+        browsed++;
+        const catalog = harness.document.createElement('div');
+        catalog.textContent = 'catalog content';
+        pane.appendChild(catalog);
+    };
+    harness.cyberdeck._render = () => {
+        root.innerHTML = '';
+        const pane = harness.document.createElement('div');
+        root.appendChild(pane);
+        harness.cyberdeck._renderModulesPane(pane);
+    };
+    harness.cyberdeck._render(root);
+    let tabs = root.querySelectorAll('.cyb-subtab');
+    assert.deepEqual(tabs.map((tab) => tab.textContent), ['Installed / Runtime', 'Browse']);
+    assert.equal(root.querySelector('.cyb-subtabs').getAttribute('role'), 'tablist');
+    assert.equal(tabs[0].getAttribute('role'), 'tab');
+    assert.equal(tabs[0].getAttribute('aria-selected'), 'true');
+    assert.equal(tabs[0].classList.contains('active'), true);
+    assert.equal(browsed, 0, 'opening Modules does not switch to the catalog');
+    assert.ok(root.querySelector('.cyb-mod-toolbar'), 'installed import controls remain');
+    tabs[1].dispatch('click');
+    tabs = root.querySelectorAll('.cyb-subtab');
+    assert.equal(root._cyb.moduleView, 'browse');
+    assert.equal(tabs[1].getAttribute('aria-selected'), 'true');
+    assert.equal(browsed, 1);
+    tabs[0].dispatch('click');
+    assert.equal(root._cyb.moduleView, 'installed');
+    assert.ok(root.querySelector('.cyb-mod-toolbar'), 'installed controls return');
+    root.querySelectorAll('.cyb-subtab')[0].dispatch('keydown', { key: 'End' });
+    assert.equal(root._cyb.moduleView, 'browse', 'keyboard navigation reaches the second tab');
+    root.querySelectorAll('.cyb-subtab')[1].dispatch('keydown', { key: 'Home' });
+    assert.equal(root._cyb.moduleView, 'installed');
+});
+
 test('Reopening the deck restores it when it sits minimized in the dock', (t) => {
     const previousMouseEvent = globalThis.MouseEvent;
     if (previousMouseEvent === undefined) {
@@ -5168,13 +5762,13 @@ test('Cyberdeck Settings sub-tabs report the selection so a placed deck can rest
     });
     const tabs = view.querySelectorAll('.cyb-subtab');
     assert.deepEqual(tabs.map((tab) => tab.textContent),
-        ['General', 'Keybinds', 'Hardware', 'Widgets', 'Module Settings']);
+        ['General', 'Keybinds', 'Hardware', 'Permissions', 'UI', 'Module Settings', 'Graphics']);
     assert.deepEqual(seen, ['general'], 'the default selection is reported once');
     assert.equal(tabs[0].getAttribute('aria-selected'), 'true');
 
-    tabs[3].dispatch('click');
-    assert.deepEqual(seen, ['general', 'widgets']);
-    assert.equal(view.querySelectorAll('.cyb-subtab')[3].getAttribute('aria-selected'), 'true');
+    tabs[4].dispatch('click');
+    assert.deepEqual(seen, ['general', 'ui:general']);
+    assert.equal(view.querySelectorAll('.cyb-subtab')[4].getAttribute('aria-selected'), 'true');
 
     // An unknown stored sub-tab falls back rather than rendering nothing.
     const restored = createSettingsView(harness.grid, { initialTab: 'nope' });
@@ -5187,6 +5781,58 @@ test('Cyberdeck Settings sub-tabs report the selection so a placed deck can rest
     });
     assert.equal(oldSound.querySelectorAll('.cyb-subtab')[2].getAttribute('aria-selected'), 'true');
     assert.deepEqual(migrated, ['hardware']);
+});
+
+test('Permissions reflects denied access, opens the selected pane, and cleans up focus refresh', async (t) => {
+    settingsHarness(t);
+    const listeners = new Map();
+    const opened = [];
+    let camera = 'denied';
+    const host = {
+        gridDesktop: { systemPermissions: {
+            status: async () => ({ supported: true, permissions: { camera } }),
+            open: async (id) => opened.push(id)
+        } },
+        addEventListener: (event, handler) => listeners.set(event, handler),
+        removeEventListener: (event, handler) => {
+            if (listeners.get(event) === handler) listeners.delete(event);
+        }
+    };
+    const pane = createPermissionsPane({ host });
+    await pane._ready;
+    const sections = pane.querySelectorAll('section');
+    assert.equal(sections[0].children[2].textContent, 'Check in System Settings');
+    assert.equal(sections[2].children[2].textContent, 'Not allowed');
+    await sections[2].children[3].dispatch('click');
+    assert.deepEqual(opened, ['camera']);
+    camera = 'granted';
+    await listeners.get('focus')();
+    assert.equal(sections[2].children[2].textContent, 'Allowed');
+    pane._dispose();
+    assert.equal(listeners.size, 0);
+});
+
+test('Permissions does not update a disposed pane after an asynchronous check', async (t) => {
+    settingsHarness(t);
+    let resolve;
+    const pane = createPermissionsPane({ host: { gridDesktop: { systemPermissions: {
+        status: () => new Promise((done) => { resolve = done; })
+    } } } });
+    pane._dispose();
+    resolve({ supported: true, permissions: { camera: 'granted' } });
+    await pane._ready;
+    assert.equal(pane.querySelectorAll('section')[2].children[2].textContent, 'Checking…');
+});
+
+test('Permissions explains browser limitations without enabling native shortcuts', async (t) => {
+    settingsHarness(t);
+    const pane = createPermissionsPane({ host: {} });
+    await pane._ready;
+    for (const section of pane.querySelectorAll('section')) {
+        assert.equal(section.children[3].disabled, true);
+        assert.equal(section.children[2].textContent, 'Unavailable in this environment');
+    }
+    pane._dispose();
 });
 
 // --- Settings → Keybinds and Settings → Sound ---
@@ -5679,6 +6325,12 @@ test('System sections render in the System pane and stay out of Module Settings'
         label: 'Demo Options',
         render: (container) => { container.textContent = 'demo control'; }
     }, { owner: 'ext.demo' });
+    registry.registerSection({
+        id: 'core.legacy:migrations',
+        label: 'Legacy Data',
+        data: true,
+        render: (container) => { container.textContent = 'legacy controls'; }
+    }, { owner: 'core.legacy' });
 
     const systemPane = createSystemPane(harness.grid);
     const systemBodies = systemPane.querySelectorAll('.cyb-settings-module-body');
@@ -5868,7 +6520,12 @@ test('Settings sections survive a core.ui reload and leave with their module', (
 
     const registry = new SettingsRegistry(grid);
     registry.init();
-    const section = { id: 'ext.demo:options', label: 'Demo', render: () => {} };
+    const section = {
+        id: 'ext.demo:options',
+        label: 'Demo',
+        data: true,
+        render: () => {}
+    };
     registry.registerSection(section, { owner: 'ext.demo' });
     assert.deepEqual(emitted.at(-1), {
         event: 'settings:sections-changed',
@@ -5882,6 +6539,8 @@ test('Settings sections survive a core.ui reload and leave with their module', (
     const reloaded = new SettingsRegistry(grid);
     reloaded.init(carried);
     assert.deepEqual(reloaded.listSummaries().map((entry) => entry.id), ['ext.demo:options']);
+    assert.equal(reloaded.listSummaries()[0].data, true,
+        'public summaries preserve the Data-page classification');
 
     // The owning module unloading takes its section with it.
     for (const listener of unloadListeners) listener({ id: 'ext.demo' });
@@ -6138,7 +6797,7 @@ test('Escape menu exposes session actions and gates profile deletion on the exac
     assert.deepEqual(deletions, ['Local User']);
 });
 
-test('Escape menu keeps the profile session and nothing else', (t) => {
+test('Escape menu keeps the profile session and shortcuts', (t) => {
     const harness = createHarness(t);
     harness.grid.profileManager = { getSession: () => ({ profile: { name: 'Local User' } }) };
     const menu = new MainMenu(harness.grid);
@@ -6156,6 +6815,100 @@ test('Escape menu keeps the profile session and nothing else', (t) => {
     }
     assert.match(menu.container.querySelector('.mm-hint').textContent, /Cyberdeck/,
         'the menu says where the moved surfaces went');
+});
+
+test('Escape → New Window opens independently and keeps the menu open on failure', async t => {
+    const harness = createHarness(t);
+    const previousWindow = globalThis.window;
+    t.after(() => { globalThis.window = previousWindow; });
+    let creates = 0, fail = false;
+    globalThis.window = { gridDesktop: { windows: { create: async () => {
+        creates++;
+        if (fail) throw new Error('unavailable');
+        return { ok: true };
+    } } } };
+    const menu = new MainMenu(harness.grid);
+    menu.createInterface();
+    menu.toggle();
+    const button = menu.container.querySelector('[data-menu-action="new-window"]');
+    assert.equal(button.textContent, 'New Window');
+    await button.onclick();
+    assert.equal(creates, 1);
+    assert.equal(menu.visible, false);
+    menu.toggle();
+    fail = true;
+    await button.onclick();
+    assert.equal(menu.visible, true);
+    assert.equal(button.disabled, false);
+    globalThis.window = {};
+    const browserMenu = new MainMenu(harness.grid);
+    browserMenu.createInterface();
+    assert.equal(browserMenu.container.querySelector('[data-menu-action="new-window"]'), null);
+});
+
+test('Windows menu preference synchronizes Cyberdeck copies and disposes its listeners', async t => {
+    const h = settingsHarness(t);
+    const previousWindow = globalThis.window;
+    t.after(() => { globalThis.window = previousWindow; });
+    const listeners = new Set(), writes = [];
+    let hidden = false, fail = false;
+    const state = () => ({ canHideMenuBar: true, menuBarHidden: hidden });
+    globalThis.window = { gridDesktop: { windows: {
+        canHideMenuBar: true,
+        status: async () => state(),
+        setMenuBarHidden: async value => {
+            if (fail) throw new Error('disk full');
+            writes.push(value); hidden = value;
+            for (const listener of listeners) listener(state());
+            return state();
+        },
+        onPreferencesChanged: callback => {
+            listeners.add(callback);
+            return () => listeners.delete(callback);
+        }
+    } } };
+    const first = createGeneralPane(h.grid, { uiOnly: true });
+    const second = createGeneralPane(h.grid, { uiOnly: true });
+    await Promise.all([first._ready, second._ready]);
+    const box = first.querySelector('[data-window-preference="menuBarHidden"]');
+    const other = second.querySelector('[data-window-preference="menuBarHidden"]');
+    assert.equal(box.checked, false);
+    assert.equal(box.disabled, false);
+    box.checked = true;
+    await box.listeners.get('change')[0]();
+    assert.deepEqual(writes, [true]);
+    assert.equal(other.checked, true);
+    fail = true;
+    box.checked = false;
+    await box.listeners.get('change')[0]();
+    assert.equal(box.checked, true, 'failed saves restore the applied value');
+    first._dispose(); second._dispose();
+    assert.equal(listeners.size, 0);
+    globalThis.window.gridDesktop.windows.canHideMenuBar = false;
+    const unsupported = createGeneralPane(h.grid, { uiOnly: true });
+    await unsupported._ready;
+    assert.equal(unsupported.querySelector('[data-window-preference="menuBarHidden"]'), null);
+    unsupported._dispose();
+});
+
+test('closing UI preferences during its native status read releases the listener and ignores the result', async t => {
+    const h = settingsHarness(t), previousWindow = globalThis.window;
+    t.after(() => { globalThis.window = previousWindow; });
+    let resolveStatus, disposals = 0;
+    globalThis.window = { gridDesktop: { windows: {
+        canHideMenuBar: true,
+        status: () => new Promise(resolve => { resolveStatus = resolve; }),
+        onPreferencesChanged: () => () => { disposals++; }
+    } } };
+    const pane = createGeneralPane(h.grid, { uiOnly: true });
+    await new Promise(resolve => setImmediate(resolve));
+    const box = pane.querySelector('[data-window-preference="menuBarHidden"]');
+    pane._dispose();
+    resolveStatus({ canHideMenuBar: true, menuBarHidden: true });
+    await pane._ready;
+    assert.equal(disposals, 1);
+    assert.equal(box.disabled, true);
+    assert.equal(box.checked, undefined);
 });
 
 test('Escape menu refreshes its guest protection label after profile upgrade', (t) => {
@@ -6284,7 +7037,10 @@ test('AvatarEntity multiplies authored alpha through live, away, speaking, and b
     assert.deepEqual(avatar.position.toArray(), [4, 2, -3]);
     assert.deepEqual(avatar.targetPosition.toArray(), [4, 2, -3]);
     assert.deepEqual(avatar.mesh.position.toArray(), [4, 2, -3]);
-    assert.equal(avatar.discGroup.rotation.y, Math.PI / 3);
+    const discFacing = new THREE.Euler().setFromQuaternion(
+        avatar.discGroup.getWorldQuaternion(new THREE.Quaternion()), 'YXZ').y;
+    assert.ok(Math.abs(discFacing - Math.PI / 3) < 1e-9,
+        'the disc retains the presence heading when the avatar root owns rotation');
     assert.equal(avatar.data.avatarDisc.style, 'orbit');
     assert.equal(avatar.data.avatarDisc.body, '#123456');
     assert.equal(avatar.discBody.material.color.getHex(), 0x123456);
@@ -6386,4 +7142,1302 @@ test('local self avatar stays non-pickable after a live disc rebuild', async (t)
 
     assert.equal(findTaggedObject(), null,
         'pattern changes do not make the local avatar intercept world raycasts');
+});
+
+
+test('UI subtabs separate preferences, circle buttons, and panels and restore the selected category', async (t) => {
+    const harness = settingsHarness(t, { widgets: [
+        { id: 'circle', label: 'Circle sample', configurable: true, circular: true, visible: true, placement: 'top-left' },
+        { id: 'panel', label: 'Panel sample', configurable: true, circular: false, visible: true, placement: 'top-right' }
+    ] });
+    const seen = [];
+    const view = createSettingsView(harness.grid, { initialTab: 'widgets', onTabChange: (id) => seen.push(id) });
+    assert.equal(seen.at(-1), 'ui:general');
+    const legacy = createSettingsView(harness.grid, { initialTab: 'ui:all', onTabChange: (id) => seen.push(id) });
+    assert.equal(seen.at(-1), 'ui:general');
+    legacy._disposeSettingsView();
+    assert.deepEqual(
+        view.querySelectorAll('.cyb-widget-visibility-toggle').map((box) => box.dataset.widgetId).sort(),
+        []
+    );
+    assert.equal(view.querySelectorAll('button').some((button) => button.textContent === 'All Widgets'), false);
+    view.querySelectorAll('button').find((button) => button.textContent === 'Buttons').dispatch('click');
+    assert.equal(seen.at(-1), 'ui:circles');
+    assert.deepEqual(view.querySelectorAll('.cyb-widget-visibility-toggle').map((box) => box.dataset.widgetId), ['circle']);
+    view.querySelectorAll('button').find((button) => button.textContent === 'Panels').dispatch('click');
+    assert.equal(seen.at(-1), 'ui:panels');
+    assert.deepEqual(view.querySelectorAll('.cyb-widget-visibility-toggle').map((box) => box.dataset.widgetId), ['panel']);
+    const restored = createSettingsView(harness.grid, { initialTab: seen.at(-1) });
+    assert.deepEqual(restored.querySelectorAll('.cyb-widget-visibility-toggle').map((box) => box.dataset.widgetId), ['panel']);
+    const general = createGeneralPane(harness.grid);
+    const ui = createGeneralPane(harness.grid, { uiOnly: true });
+    await Promise.all([general._ready, ui._ready]);
+    assert.equal(general.querySelectorAll('input').filter((input) => input.type === 'color').length, 0);
+    assert.equal(ui.querySelectorAll('input').filter((input) => input.type === 'color').length, 2);
+    view._disposeSettingsView();
+    restored._disposeSettingsView();
+    general._dispose();
+    ui._dispose();
+});
+
+test('presence broadcasts omit layer catalogs, including state restored by hot reload', () => {
+    const sent = [];
+    const manager = makePresenceSender(sent);
+    manager.localPresence.layers = [{ id: 5, name: 'Private Lab' }];
+    manager._broadcastPresence();
+    manager._markAppearanceChanged();
+    manager._broadcastPresence();
+    assert.equal(sent.length, 2);
+    for (const payload of sent) assert.equal(Object.hasOwn(payload, 'layers'), false);
+    assert.equal(Object.hasOwn(manager.localPresence, 'layers'), false);
+});
+
+
+test('name placement defaults above and updates without rebuilding the avatar', async (t) => {
+    const harness = createHarness(t);
+    const avatar = new AvatarEntity('name-test', 'core:avatar', { name: 'Alex' }, { modules: { get: () => null } });
+    await avatar.onCreate();
+    const original = avatar.nameLabel;
+    assert.equal(original.visible, true);
+    assert.ok(original.position.y > avatar.discGroup.position.y);
+    avatar.setPresence({ avatarNameLabel: { placement: 'below', distance: 0.4 } });
+    assert.equal(avatar.nameLabel, original);
+    assert.ok(original.position.y < avatar.discGroup.position.y - 0.4);
+    avatar.setPresence({ avatarNameLabel: { placement: 'hidden', distance: 0.4 } });
+    assert.equal(original.visible, false);
+    avatar.setPresence({ avatarNameLabel: { placement: 'above', distance: Infinity } });
+    assert.equal(original.visible, true);
+    assert.deepEqual(avatar.data.avatarNameLabel, { placement: 'above', distance: 0.15 });
+    avatar.onDestroy?.();
+});
+
+test('player name controls save placement and bounded gap and preview hidden labels', t => {
+    const harness = createHarness(t);
+    const commits = [];
+    harness.cyberdeck._commit = value => commits.push(value);
+    const pane = harness.document.createElement('div');
+    harness.cyberdeck._renderAvatarPane(pane, { isSelf: true, name: 'Alex', profile: { name: 'Alex' } });
+    const placement = pane.querySelector('[aria-label="Player name placement"]');
+    const gap = pane.querySelector('[aria-label="Player name gap in meters"]');
+    assert.equal(placement.value, 'above');
+    placement.value = 'below';
+    gap.value = '0.45';
+    placement.onchange();
+    assert.deepEqual(commits.at(-1), { avatarNameLabel: { placement: 'below', distance: 0.45 } });
+    placement.value = 'hidden';
+    placement.onchange();
+    assert.equal(gap.disabled, true);
+    assert.equal(pane.querySelector('.cyb-avatar-stage-name').hidden, true);
+    placement.value = 'above';
+    gap.value = '99';
+    placement.onchange();
+    assert.equal(gap.value, '2');
+    assert.equal(pane.querySelector('.cyb-avatar-stage-name').style.order, '-1');
+});
+
+
+test('General settings default to directional movement and persist opting out', async (t) => {
+    const harness = settingsHarness(t);
+    const pane = createGeneralPane(harness.grid);
+    await pane._ready;
+    const toggle = pane.querySelector('[data-setting-key="directionalMovement"]');
+    assert.equal(toggle.checked, true, 'directional movement is the default');
+    toggle.checked = false;
+    toggle.dispatch('change');
+    await flush();
+    assert.deepEqual(harness.writes, [{ key: 'directionalMovement', value: false }]);
+    const reopened = createGeneralPane(harness.grid);
+    await reopened._ready;
+    assert.equal(reopened.querySelector('[data-setting-key="directionalMovement"]').checked, false);
+    pane._dispose(); reopened._dispose();
+});
+
+test('General settings keep independent right-drag turning preferences with avatar-specific defaults', async (t) => {
+    const harness = settingsHarness(t);
+    const pane = createGeneralPane(harness.grid);
+    await pane._ready;
+    const vrm = pane.querySelector('[data-setting-key="disableRightDragVrmTurning"]');
+    const disk = pane.querySelector('[data-setting-key="disableRightDragDiscTurning"]');
+    assert.equal(vrm.checked, true);
+    assert.equal(disk.checked, false);
+    vrm.checked = false; vrm.dispatch('change');
+    await flush();
+    disk.checked = true; disk.dispatch('change');
+    await flush();
+    assert.deepEqual(harness.writes, [
+        { key: 'disableRightDragVrmTurning', value: false },
+        { key: 'disableRightDragDiscTurning', value: true }
+    ]);
+    const reopened = createGeneralPane(harness.grid);
+    await reopened._ready;
+    assert.equal(reopened.querySelector('[data-setting-key="disableRightDragVrmTurning"]').checked, false);
+    assert.equal(reopened.querySelector('[data-setting-key="disableRightDragDiscTurning"]').checked, true);
+    pane._dispose(); reopened._dispose();
+});
+
+test('UI General desktop folder button groups defaults off and persists when toggled', async (t) => {
+    const harness = settingsHarness(t);
+    const pane = createGeneralPane(harness.grid, { uiOnly: true });
+    await pane._ready;
+    const toggle = pane.querySelector('[data-setting-key="desktopFolderButtonGroups"]');
+    assert.equal(toggle.checked, false);
+    assert.equal(toggle.getAttribute('aria-label'), 'Folder button groups on desktop');
+    toggle.checked = true;
+    toggle.dispatch('change');
+    await flush();
+    assert.deepEqual(harness.writes, [{ key: 'desktopFolderButtonGroups', value: true }]);
+    const reopened = createGeneralPane(harness.grid, { uiOnly: true });
+    await reopened._ready;
+    assert.equal(reopened.querySelector('[data-setting-key="desktopFolderButtonGroups"]').checked, true);
+    pane._dispose(); reopened._dispose();
+});
+
+test('UI interaction highlighting defaults off and persists when toggled', async (t) => {
+    const harness = settingsHarness(t);
+    const pane = createGeneralPane(harness.grid, { uiOnly: true });
+    await pane._ready;
+    const toggle = pane.querySelector('[data-setting-key="highlightInteractableObjects"]');
+    assert.equal(toggle.checked, false);
+    assert.equal(toggle.getAttribute('aria-label'), 'Highlight interactable objects');
+    toggle.checked = true;
+    toggle.dispatch('change');
+    await flush();
+    assert.deepEqual(harness.writes, [{ key: 'highlightInteractableObjects', value: true }]);
+    const reopened = createGeneralPane(harness.grid, { uiOnly: true });
+    await reopened._ready;
+    assert.equal(reopened.querySelector('[data-setting-key="highlightInteractableObjects"]').checked, true);
+    pane._dispose(); reopened._dispose();
+});
+
+test('UI General auto-hide buttons defaults off and persists when toggled', async (t) => {
+    const harness = settingsHarness(t);
+    const pane = createGeneralPane(harness.grid, { uiOnly: true });
+    await pane._ready;
+    const toggle = pane.querySelector('[data-setting-key="autoHideButtons"]');
+    assert.equal(toggle.checked, false);
+    assert.equal(toggle.getAttribute('aria-label'), 'Auto-hide buttons');
+    toggle.checked = true;
+    toggle.dispatch('change');
+    await flush();
+    assert.deepEqual(harness.writes, [{ key: 'autoHideButtons', value: true }]);
+    const reopened = createGeneralPane(harness.grid, { uiOnly: true });
+    await reopened._ready;
+    assert.equal(reopened.querySelector('[data-setting-key="autoHideButtons"]').checked, true);
+    pane._dispose(); reopened._dispose();
+});
+
+test('Avatar keeps selection above General, Identity Disk and VRM tabs and switches without changing settings', (t) => {
+    const h = createHarness(t);
+    const root = h.document.createElement('div'); root.className = 'cyb-root';
+    root._cyb = { avatarTab: 'general' }; root._paramsRef = { avatarTab: 'general' };
+    const pane = h.document.createElement('div'); root.append(pane); h.document.body.append(root);
+    const profile = { name: 'Alex', avatarModel: { kind: 'vrm', name: 'Chosen.vrm', hash: 'a'.repeat(64), size: 100, height: 1.8, animate: false }, avatarDisc: { style: 'relay' } };
+    h.cyberdeck._renderAvatarPane(pane, { isSelf: true, name: 'Alex', profile });
+    const tabs = pane.querySelectorAll('button').filter(button => button.getAttribute('role') === 'tab');
+    assert.deepEqual(tabs.map(tab => tab.textContent), ['General', 'Identity Disk', 'VRM']);
+    assert.ok(pane.children[0].querySelector('[aria-label="Avatar from inventory"]'), 'avatar selection stays before the tabs');
+    const panels = pane.querySelectorAll('.cyb-avatar-tab-pane');
+    const [general, disk, vrm] = panels;
+    assert.equal(general.hidden, false); assert.equal(disk.hidden, true); assert.equal(vrm.hidden, true);
+    assert.ok(general.querySelector('.cyb-cam-buttons')); assert.equal(disk.querySelector('.cyb-cam-buttons'), null);
+    assert.ok(disk.querySelector('.cyb-avatar-stage')); assert.equal(general.querySelector('.cyb-avatar-stage'), null);
+    assert.equal(vrm.querySelectorAll('input').find(input => input.type === 'number').value, '1.8');
+    assert.equal(vrm.querySelectorAll('input').find(input => input.type === 'checkbox').checked, false);
+    tabs[2].click(); assert.equal(vrm.hidden, false); assert.equal(general.hidden, true);
+    assert.equal(root._paramsRef.avatarTab, 'vrm');
+    tabs[1].click(); assert.equal(disk.hidden, false); assert.equal(vrm.hidden, true);
+    tabs[1].dispatch('keydown', { key: 'Home', preventDefault() {} });
+    assert.equal(general.hidden, false); assert.equal(root._paramsRef.avatarTab, 'general');
+    assert.equal(profile.avatarModel.height, 1.8); assert.equal(profile.avatarModel.animate, false);
+});
+
+
+test('VRM receiver controls validate ports, start and stop, and follow console changes while visible', async t => {
+    const h = createHarness(t);
+    const saved = new Map(); h.grid.storage = { get: key => saved.get(key), set: (key, value) => saved.set(key, value) };
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const previousWindow = globalThis.window;
+    let state = { supported: true, running: false }, reads = 0;
+    const starts = [];
+    globalThis.window = { gridDesktop: { vmc: {
+        async status() { reads++; return state; },
+        async start(port) { starts.push(port); return state = { supported: true, running: true, port }; },
+        async stop() { return state = { supported: true, running: false }; }
+    } } };
+    t.after(() => { globalThis.window = previousWindow; });
+    const pane = h.document.createElement('div'); h.document.body.append(pane);
+    h.cyberdeck._renderAvatarPane(pane, { isSelf: true, profile: {} });
+    const tabs = pane.querySelectorAll('[role="tab"]');
+    const controls = pane.querySelector('.cyb-vmc-settings');
+    const port = controls.querySelector('input');
+    const [start, stop] = controls.querySelectorAll('button');
+    const reset = controls.querySelectorAll('button').find(button => button.textContent === 'Reset port');
+    const status = controls.querySelector('[role="status"]'), error = controls.querySelector('[role="alert"]');
+    assert.equal(reads, 0, 'hidden VRM tab does not poll');
+    tabs[2].click(); await Promise.resolve();
+    assert.equal(status.textContent, 'Receiver stopped.');
+    assert.equal(port.value, '39539'); assert.equal(start.disabled, false); assert.equal(stop.disabled, true);
+    for (const invalid of ['', '1023', '65536', '39539.5']) {
+        port.value = invalid; start.click(); await Promise.resolve();
+        assert.match(error.textContent, /whole-number port/);
+    }
+    assert.deepEqual(starts, []);
+    port.value = '39540'; start.click();
+    assert.equal(start.disabled, true, 'pending start cannot be double-clicked');
+    await Promise.resolve();
+    assert.deepEqual(starts, [39540]); assert.match(status.textContent, /127\.0\.0\.1:39540/);
+    assert.equal(reset.disabled, true, 'reset cannot change a running receiver');
+    assert.equal(port.disabled, true); assert.equal(stop.disabled, false);
+    stop.click(); await Promise.resolve();
+    assert.equal(port.disabled, false); assert.equal(start.disabled, false);
+    reset.click(); assert.equal(port.value, '39539'); assert.equal(saved.get('vmcPort'), 39539);
+    assert.equal(state.running, false); assert.equal(starts.length, 1, 'reset never starts capture');
+    port.value = '39541';
+    t.mock.timers.tick(1000); await Promise.resolve();
+    assert.equal(port.value, '39541', 'status polling preserves the edited port while stopped');
+    state = { supported: true, running: true, port: 39542 };
+    t.mock.timers.tick(1000); await Promise.resolve();
+    assert.match(status.textContent, /:39542/); assert.equal(port.value, '39542');
+    tabs[0].click(); const pausedReads = reads;
+    t.mock.timers.tick(2000); await Promise.resolve();
+    assert.equal(reads, pausedReads);
+    tabs[2].click(); await Promise.resolve();
+    pane._disposeAvatarView(); const disposedReads = reads;
+    t.mock.timers.tick(2000); await Promise.resolve();
+    assert.equal(reads, disposedReads);
+    assert.equal(state.running, true, 'closing the view never stops the desktop receiver');
+});
+
+test('manual VMC port edits survive view recreation without starting capture or saving invalid ports', t => {
+    const h = createHarness(t), saved = new Map();
+    let starts = 0;
+    const previousWindow = globalThis.window;
+    globalThis.window = { gridDesktop: { vmc: {
+        async status() { return { supported: true, running: false }; },
+        async start() { starts++; }, async stop() {}
+    } } };
+    t.after(() => { globalThis.window = previousWindow; });
+    h.grid.storage = { get: key => saved.get(key), set: (key, value) => saved.set(key, value) };
+    const create = () => {
+        const pane = h.document.createElement('div'); h.document.body.append(pane);
+        h.cyberdeck._renderAvatarPane(pane, { isSelf: true, profile: {} });
+        return pane;
+    };
+    const first = create(), port = first.querySelector('[aria-label="OSC / VMC UDP port"]');
+    port.value = '39530'; port.dispatch('change');
+    assert.equal(saved.get('vmcPort'), 39530, 'editing alone persists the selected port');
+    first._disposeAvatarView(); first.remove();
+    const reopened = create(), restored = reopened.querySelector('[aria-label="OSC / VMC UDP port"]');
+    assert.equal(restored.value, '39530'); assert.equal(starts, 0);
+    for (const value of ['', '1023', '65536', '39530.5']) { restored.value = value; restored.dispatch('change'); }
+    assert.equal(saved.get('vmcPort'), 39530);
+    h.grid.storage.set = () => false;
+    restored.value = '39531'; restored.dispatch('change');
+    assert.match(reopened.querySelector('.cyb-vmc-settings').querySelector('[role="alert"]').textContent, /Could not remember/);
+    reopened._disposeAvatarView();
+    h.grid.storage = { get: () => undefined };
+    assert.equal(create().querySelector('[aria-label="OSC / VMC UDP port"]').value, '39539', 'a different profile keeps its own default');
+});
+
+test('tracking mix controls apply presets and independent regions through the live presence API and restore saved choices', t => {
+    const h = createHarness(t), get = h.grid.modules.get;
+    let settings = normalizeAvatarTracking(), owner = 'original';
+    const calls = [];
+    h.grid.modules.get = id => id === 'core.presence' ? { api: {
+        getTrackingSettings: () => settings,
+        setTrackingSettings(patch) { calls.push(owner); return settings = normalizeAvatarTracking({ ...settings, ...patch }); }
+    } } : get(id);
+    const create = () => {
+        const pane = h.document.createElement('div'); h.document.body.append(pane);
+        h.cyberdeck._renderAvatarPane(pane, { isSelf: true, profile: {} }); return pane;
+    };
+    const pane = create(), legs = pane.querySelector('[aria-label="Track legs & feet"]');
+    const share = pane.querySelector('[aria-label="Share tracking with people in this space"]');
+    assert.equal(share.checked, true);
+    share.checked = false; share.dispatch('change'); assert.equal(settings.share, false);
+    const boneSpace = pane.querySelector('[aria-label="Sender bone poses"]');
+    assert.equal(boneSpace.value, 'raw');
+    boneSpace.value = 'normalized'; boneSpace.dispatch('change');
+    assert.equal(settings.boneSpace, 'normalized');
+    assert.equal(legs.checked, false);
+    const planting = pane.querySelector('[aria-label="Foot planting IK"]');
+    assert.equal(planting.checked, true);
+    planting.checked = false; planting.dispatch('change'); assert.equal(settings.footPlanting, false);
+    legs.checked = true; legs.dispatch('change'); assert.equal(settings.legs, true);
+    assert.equal(pane.querySelector('[aria-label="Tracking preset"]').value, 'custom');
+    const preset = pane.querySelector('[aria-label="Tracking preset"]');
+    preset.value = 'faceOnly'; preset.dispatch('change');
+    assert.equal(settings.footPlanting, false, 'changing tracking presets preserves the independent foot planting choice');
+    assert.equal(settings.arms, false); assert.equal(settings.fingers, false); assert.equal(settings.face, true);
+    const strength = pane.querySelector('[aria-label="Tracking strength"]'); strength.value = '45'; strength.dispatch('input');
+    const smoothing = pane.querySelector('[aria-label="Body tracking smoothing"]'); smoothing.value = '40'; smoothing.dispatch('input');
+    const face = pane.querySelector('[aria-label="Face smoothing"]'); face.value = '0'; face.dispatch('input');
+    const locomotion = pane.querySelector('[aria-label="Locomotion smoothing"]'); locomotion.value = '75'; locomotion.dispatch('input');
+    assert.equal(settings.strength, 0.45); assert.equal(settings.smoothing, 0.12);
+    assert.equal(settings.faceSmoothing, 0); assert.equal(settings.locomotionSmoothing, 0.75);
+    preset.value = 'fullBody'; preset.dispatch('change');
+    assert.equal(settings.faceSmoothing, 0); assert.equal(settings.locomotionSmoothing, 0.75);
+    assert.equal(settings.smoothing, 0.12, 'presets leave all smoothing choices alone');
+    preset.value = 'faceOnly'; preset.dispatch('change');
+    pane._disposeAvatarView(); owner = 'replacement';
+    const restored = create();
+    assert.equal(restored.querySelector('[aria-label="Share tracking with people in this space"]').checked, false);
+    assert.equal(restored.querySelector('[aria-label="Sender bone poses"]').value, 'normalized');
+    assert.equal(restored.querySelector('[aria-label="Tracking preset"]').value, 'faceOnly');
+    assert.equal(restored.querySelector('[aria-label="Tracking strength"]').value, '45');
+    assert.equal(restored.querySelector('[aria-label="Foot planting IK"]').checked, false);
+    assert.equal(restored.querySelector('[aria-label="Body tracking smoothing"]').value, '40');
+    assert.equal(restored.querySelector('[aria-label="Face smoothing"]').value, '0');
+    assert.equal(restored.querySelector('[aria-label="Locomotion smoothing"]').value, '75');
+    const arms = restored.querySelector('[aria-label="Track arms & shoulders"]'); arms.checked = true; arms.dispatch('change');
+    assert.equal(calls.at(-1), 'replacement'); assert.equal(settings.arms, true);
+    restored.querySelectorAll('button').find(button => button.textContent === 'Turn off smoothing').click();
+    assert.equal(settings.faceSmoothing, 0); assert.equal(settings.smoothing, 0); assert.equal(settings.locomotionSmoothing, 0);
+    restored.querySelector('[aria-label="Reset body tracking smoothing"]').click();
+    assert.equal(settings.smoothing, 0.05); assert.equal(settings.faceSmoothing, 0); assert.equal(settings.locomotionSmoothing, 0);
+    restored.querySelector('[aria-label="Reset tracking strength"]').click(); assert.equal(settings.strength, 1);
+    const enabled = restored.querySelector('[aria-label="Apply incoming tracking"]'); enabled.checked = false; enabled.dispatch('change');
+    restored.querySelectorAll('button').find(button => button.textContent === 'Reset mix & smoothing').click();
+    assert.deepEqual(settings, { ...normalizeAvatarTracking(), enabled: false, share: false, boneSpace: 'normalized' });
+    assert.equal(restored.querySelector('[aria-label="Face smoothing"]').value, '17');
+    assert.equal(restored.querySelector('[aria-label="Tracking preset"]').value, 'upperBody');
+});
+
+test('physics multiplier resets affect only that multiplier and use the current Presence module', t => {
+    const h = createHarness(t), get = h.grid.modules.get;
+    let settings = normalizeAvatarPhysics({ enabled: false, collisions: false, stiffness: 2, gravity: 0, damping: 0.5 }), resets = 0, calls = [];
+    const api = { getAvatarPhysicsSettings: () => settings, getAvatarPhysicsStatus: () => ({ joints: 3, colliders: 2 }),
+        setAvatarPhysicsSettings(patch) { calls.push(patch); settings = normalizeAvatarPhysics({ ...settings, ...patch }); },
+        resetAvatarPhysics() { resets++; } };
+    h.grid.modules.get = id => id === 'core.presence' ? { api } : get(id);
+    const pane = h.document.createElement('div'); h.document.body.append(pane); renderAvatarPhysicsSettings(pane, h.grid);
+    pane.querySelector('[aria-label="Reset stiffness multiplier"]').click();
+    assert.deepEqual(calls.at(-1), { stiffness: 1 });
+    assert.deepEqual(settings, { enabled: false, collisions: false, stiffness: 1, gravity: 0, damping: 0.5 });
+    const replacement = { ...api, setAvatarPhysicsSettings: patch => { calls.push({ replacement: true, ...patch }); settings = normalizeAvatarPhysics({ ...settings, ...patch }); } };
+    h.grid.modules.get = id => id === 'core.presence' ? { api: replacement } : get(id);
+    pane.querySelector('[aria-label="Reset gravity multiplier"]').click(); assert.deepEqual(calls.at(-1), { replacement: true, gravity: 1 });
+    pane.querySelectorAll('button').find(button => button.textContent === 'Reset to avatar defaults').click();
+    assert.deepEqual(settings, normalizeAvatarPhysics()); assert.equal(resets, 1);
+});
+
+test('pointer emote playback releases button focus without breaking held movement or keyboard navigation', t => {
+    const h = createHarness(t), get = h.grid.modules.get;
+    const oldWindow = globalThis.window;
+    globalThis.window = { addEventListener() {}, removeEventListener() {} };
+    const input = new InputController();
+    const api = {
+        listEmotes: () => [{ id: 'wave', label: 'Wave', builtin: true }, { id: 'custom-roll', label: 'Roll' }],
+        getEmoteParameters: normalizeEmoteParameters,
+        getEmoteStatus: () => ({ playing: 'Wave' }),
+        playEmote() {}, stopEmote() {}
+    };
+    h.grid.modules.get = id => id === 'core.presence' ? { api } : get(id);
+    const emotesWindow = new AvatarEmotesWindow(h.grid, h.windowManager); emotesWindow.init();
+    const built = emotesWindow.build(), root = built.content; h.document.body.append(root);
+    t.after(() => {
+        built.onDispose(); emotesWindow.destroy(); input.dispose();
+        if (oldWindow === undefined) delete globalThis.window; else globalThis.window = oldWindow;
+    });
+    const button = label => root.querySelectorAll('button').find(node => node.textContent === label);
+    const focus = node => {
+        h.document.activeElement = node;
+        node.blur = () => { if (h.document.activeElement === node) h.document.activeElement = h.document.body; };
+    };
+    const key = code => ({ code, target: h.document.activeElement });
+    const checkPlayback = node => {
+        focus(h.document.body); input.onKeyDown(key('KeyW'));
+        focus(node); node.dispatch('click', { detail: 1 });
+        assert.equal(h.document.activeElement, h.document.body, node.textContent + ' returns pointer focus to the world');
+        assert.equal(input.keys.forward, true, 'a key held across the click keeps moving');
+        input.onKeyUp(key('KeyW')); assert.equal(input.keys.forward, false, 'release still stops movement');
+        input.onKeyDown(key('KeyW')); assert.equal(input.keys.forward, true, 'a new press works without clicking the canvas');
+        input.onKeyUp(key('KeyW'));
+        focus(node); node.dispatch('click', { detail: 0 });
+        assert.equal(h.document.activeElement, node, 'keyboard and assistive activation preserve focus');
+        input.onKeyDown(key('Space')); assert.equal(input.keys.up, false, 'keyboard button activation does not jump');
+        input.onKeyDown(key('KeyW')); assert.equal(input.keys.forward, false, 'keyboard navigation retains UI ownership');
+    };
+    for (const label of ['Wave', 'Roll', 'Stop emote']) checkPlayback(button(label));
+    const edit = root.querySelector('[aria-label="Edit Wave"]'); focus(edit); edit.dispatch('click', { detail: 1 });
+    assert.equal(h.document.activeElement, edit, 'editing does not opt into playback focus behavior');
+    checkPlayback(root.querySelector('[aria-label="Play edited emote"]'));
+    checkPlayback(root.querySelector('[aria-label="Preview edited emote locally"]'));
+    focus(root.querySelector('[aria-label="Playback speed"]'));
+    input.onKeyDown(key('KeyW')); assert.equal(input.keys.forward, false, 'editing an input still suppresses world movement');
+});
+
+test('emote Edit keeps Bow parameters separate, preserves active inputs, and renames only imports', t => {
+    const h = createHarness(t), hash = 'a'.repeat(64), id = 'custom-' + hash.slice(0, 16);
+    const records = new Map([['emoteLibrary', [{ id, hash, label: 'Imported greeting', duration: 2 }]]]);
+    h.grid.storage = { get: key => records.get(key), set: (key, value) => records.set(key, structuredClone(value)) };
+    const service = new AvatarEmotes(h.grid), played = [], get = h.grid.modules.get;
+    const api = Object.fromEntries([['listEmotes', 'list'], ['getEmoteStatus', 'status'], ['setEmoteOptions', 'setOptions'],
+        ['getEmoteParameters', 'getParameters'], ['setEmoteParameters', 'setParameters'], ['resetEmoteParameters', 'resetParameters'],
+        ['setEmoteCommand', 'setCommand'], ['resetEmoteCommand', 'resetCommand'], ['resetEmoteCommands', 'resetCommands'],
+        ['renameEmote', 'rename'], ['removeEmote', 'remove']].map(([name, method]) => [name, service[method].bind(service)]));
+    api.playEmote = (...args) => { played.push(args); };
+    h.grid.modules.get = name => name === 'core.presence' ? { api } : get(name);
+    const window = new AvatarEmotesWindow(h.grid, h.windowManager); window.init();
+    const built = window.build(), root = built.content; h.document.body.append(root);
+    const button = label => root.querySelectorAll('button').find(node => node.textContent === label);
+    assert.equal(root.querySelectorAll('input').find(input => input.getAttribute('aria-label') === 'Import VRMA, FBX, BVH or GLB animation').accept, '.vrma,.fbx,.bvh,.glb');
+    assert.ok(button('Import animations…'));
+    assert.equal(root.querySelector('[aria-label="Bow depth"]'), null, 'Bow depth is absent from global controls');
+    root.querySelector('[aria-label="Edit Bow"]').click();
+    assert.equal(root.querySelector('[aria-label="Emote name"]'), null, 'built-in names cannot be edited');
+    const bow = root.querySelector('[aria-label="Bow depth"]'); h.document.activeElement = bow;
+    bow.value = '70'; bow.dispatch('input');
+    assert.equal(service.getParameters('bow').bowDepth, 70);
+    assert.equal(root.querySelector('[aria-label="Bow depth"]'), bow, 'live refresh preserves the slider being dragged');
+    button('Back to emotes').click(); h.document.activeElement = null;
+    root.querySelector('[aria-label="Edit Wave"]').click();
+    assert.equal(root.querySelector('[aria-label="Bow depth"]'), null);
+    const speed = root.querySelector('[aria-label="Playback speed"]'); speed.value = '1.5'; speed.dispatch('change');
+    assert.equal(service.getParameters('wave').speed, 1.5); assert.equal(service.getParameters('bow').speed, 1);
+    const speedSlider = root.querySelector('[aria-label="Playback speed slider"]');
+    assert.equal(speedSlider.value, '1.5');
+    h.document.activeElement = speedSlider; speedSlider.value = '0.65'; speedSlider.dispatch('input');
+    assert.equal(service.getParameters('wave').speed, 0.65); assert.equal(speed.value, '0.65');
+    assert.equal(speedSlider.getAttribute('aria-valuetext'), '0.65 times normal speed');
+    assert.equal(root.querySelector('[aria-label="Playback speed slider"]'), speedSlider, 'live speed edits preserve the dragged slider');
+    h.document.activeElement = null;
+    const hold = root.querySelector('[aria-label="Hold last frame"]'); hold.checked = true; hold.dispatch('change');
+    assert.equal(service.getParameters('wave').holdLastFrame, true);
+    assert.equal(service.getParameters('bow').holdLastFrame, false);
+    const loop = root.querySelector('[aria-label="Loop emote"]'); loop.checked = true; loop.dispatch('change');
+    assert.equal(hold.disabled, true); assert.equal(hold.checked, true, 'loop preserves the saved hold choice');
+    loop.checked = false; loop.dispatch('change'); assert.equal(hold.disabled, false);
+    const locomotion = root.querySelector('[aria-label="Override locomotion"]'); locomotion.checked = true; locomotion.dispatch('change');
+    assert.equal(service.getParameters('wave').overrideLocomotion, true);
+    assert.equal(service.getParameters('bow').overrideLocomotion, false);
+    root.querySelector('[aria-label="Reset playback speed"]').click();
+    assert.equal(service.getParameters('wave').speed, 1); assert.equal(speed.value, '1'); assert.equal(speedSlider.value, '1');
+    assert.equal(service.getParameters('wave').holdLastFrame, true); assert.equal(service.getParameters('wave').overrideLocomotion, true);
+    speed.value = '1.5'; speed.dispatch('change');
+    const shortcut = root.querySelector('[aria-label="Slash command"]'); assert.equal(shortcut.value, '/wave');
+    shortcut.value = '/hello'; button('Save command').click(); assert.equal(service.getCommand('wave'), 'hello');
+    shortcut.value = '/me'; button('Save command').click(); assert.match(root.querySelector('[role="alert"]').textContent, /reserved/);
+    assert.equal(service.getCommand('wave'), 'hello');
+    button('Reset command').click(); assert.equal(shortcut.value, '/wave'); assert.equal(service.getParameters('wave').speed, 1.5);
+    assert.equal(root.querySelectorAll('input').filter(input => input.getAttribute('aria-label')?.startsWith('Emote controls ')).length, 8);
+    const head = root.querySelector('[aria-label="Emote controls Head & neck"]'); head.checked = false; head.dispatch('change');
+    const legs = root.querySelector('[aria-label="Emote controls Legs & feet"]'); legs.checked = true; legs.dispatch('change');
+    assert.equal(service.getParameters('wave').parts.head, false); assert.equal(service.getParameters('bow').parts.head, true);
+    assert.equal(service.getParameters('wave').body, 'full'); assert.equal(root.querySelector('[aria-label="Emote body"]').value, 'full');
+    assert.equal(root.querySelector('[aria-label="Emote controls Head & neck"]'), head, 'part edits keep the active editor intact');
+    const face = root.querySelector('[aria-label="Facial influence"]'); face.value = '25'; face.dispatch('input');
+    assert.equal(service.options.faceBlend, 0.25);
+    button('Back to emotes').click(); root.querySelector('[aria-label="Edit Imported greeting"]').click();
+    const name = root.querySelector('[aria-label="Emote name"]'); name.value = 'My greeting'; button('Save name').click();
+    assert.equal(service.list().at(-1).label, 'My greeting');
+    const importedCommand = root.querySelector('[aria-label="Slash command"]'); importedCommand.value = '/greet'; button('Save command').click();
+    assert.equal(service.getCommand(id), 'greet');
+    const importedLocomotion = root.querySelector('[aria-label="Override locomotion"]');
+    importedLocomotion.checked = true; importedLocomotion.dispatch('change');
+    assert.equal(service.getParameters(id).overrideLocomotion, true);
+    root.querySelector('[aria-label="Preview edited emote locally"]').click();
+    assert.deepEqual(played.at(-1), [id, { preview: true }]);
+    assert.equal(service.options.preview, false, 'Preview does not change the global playback preference');
+    button('Reset parameters').click(); assert.equal(service.list().at(-1).label, 'My greeting');
+    assert.equal(service.getParameters(id).overrideLocomotion, false); assert.equal(importedLocomotion.checked, false);
+    assert.equal(service.getCommand(id), 'greet', 'parameter resets keep the shortcut');
+    assert.equal(service.options.faceBlend, 0.25);
+    button('Back to emotes').click(); button('Reset all slash commands').click();
+    assert.equal(service.getCommand(id), ''); assert.equal(service.list().at(-1).label, 'My greeting');
+    service.setOptions({ preview: true }); root.querySelector('[aria-label="Reset facial influence"]').click();
+    assert.equal(service.options.faceBlend, 1); assert.equal(service.options.preview, true);
+    built.onDispose(); window.destroy(); service.destroy(); assert.equal(window.views.size, 0);
+});
+
+test('space emote restrictions disable only the affected playback and previews while preserving library editing', t => {
+    const h = createHarness(t), get = h.grid.modules.get, hash = 'b'.repeat(64), id = 'custom-' + hash.slice(0, 16);
+    const properties = {};
+    const records = new Map([['emoteLibrary', [{ id, hash, label: 'Imported dance', duration: 2 }]]]);
+    h.grid.storage = { get: key => records.get(key), set: (key, value) => records.set(key, structuredClone(value)) };
+    const service = new AvatarEmotes(h.grid);
+    const api = Object.fromEntries([['listEmotes', 'list'], ['getEmoteStatus', 'status'], ['getEmoteParameters', 'getParameters'],
+        ['setEmoteParameters', 'setParameters'], ['setEmoteCommand', 'setCommand'], ['resetEmoteCommands', 'resetCommands']]
+        .map(([name, method]) => [name, service[method].bind(service)]));
+    h.grid.modules.get = name => name === 'core.presence' ? { api } : name === 'core.spaces' ? { api: {
+        getActiveLayer: () => 2, getSpaceComponents: () => [{ type: 'space-users', properties }]
+    } } : get(name);
+    const window = new AvatarEmotesWindow(h.grid, h.windowManager); window.init();
+    const built = window.build(), root = built.content; h.document.body.append(root);
+    const button = label => root.querySelectorAll('button').find(node => node.textContent === label);
+    const refresh = () => { for (const view of window.views) view.refresh(); };
+    const policy = root.querySelector('[aria-label="Space emote restrictions"]');
+    assert.equal(policy.hidden, true);
+    properties.blockCustomAnimations = true; refresh();
+    assert.match(policy.textContent, /Custom animations are blocked/);
+    assert.equal(button('Imported dance').disabled, true); assert.equal(button('Wave').disabled, false);
+    assert.equal(button('Import animations…').disabled, false);
+    root.querySelector('[aria-label="Edit Imported dance"]').click();
+    assert.equal(root.querySelector('[aria-label="Play edited emote"]').disabled, true);
+    assert.equal(root.querySelector('[aria-label="Preview edited emote locally"]').disabled, true);
+    const input = root.querySelector('[aria-label="Slash command"]'); input.value = '/dance'; button('Save command').click();
+    assert.equal(service.getCommand(id), 'dance', 'editing stays available while playback is restricted');
+    properties.blockCustomAnimations = false; properties.blockBuiltinEmotes = true; refresh();
+    assert.equal(root.querySelector('[aria-label="Preview edited emote locally"]').disabled, false);
+    assert.equal(root.querySelector('[aria-label="Slash command"]'), input, 'policy updates preserve the editor');
+    button('Back to emotes').click(); assert.equal(button('Imported dance').disabled, false); assert.equal(button('Wave').disabled, true);
+    root.querySelector('[aria-label="Edit Wave"]').click();
+    assert.equal(root.querySelector('[aria-label="Play edited emote"]').disabled, true);
+    assert.equal(root.querySelector('[aria-label="Preview edited emote locally"]').disabled, true);
+    properties.blockBuiltinEmotes = false; refresh();
+    assert.equal(policy.hidden, true); assert.equal(root.querySelector('[aria-label="Play edited emote"]').disabled, false);
+    built.onDispose(); window.destroy(); service.destroy();
+});
+
+test('large emote libraries page and search every import while keeping built-ins and editor actions available', t => {
+    const h = createHarness(t), get = h.grid.modules.get, played = [];
+    let imports = Array.from({ length: EMOTE_LIBRARY_LIMIT }, (_, i) => ({ id: `import-${i}`, label: `Animation ${i + 1}` }));
+    const api = { listEmotes: () => [...BUILTIN_EMOTES.map(entry => ({ ...entry, builtin: true })), ...imports],
+        getEmoteParameters: normalizeEmoteParameters, playEmote: id => played.push(id) };
+    h.grid.modules.get = id => id === 'core.presence' ? { api } : get(id);
+    const window = new AvatarEmotesWindow(h.grid, h.windowManager); window.init();
+    const built = window.build(), root = built.content; h.document.body.append(root);
+    const library = root.querySelector('[aria-label="Imported animations"]');
+    const search = root.querySelector('[aria-label="Search imported animations"]');
+    const next = root.querySelector('[aria-label="Next animations page"]');
+    const previous = root.querySelector('[aria-label="Previous animations page"]');
+    const buttons = () => library.querySelectorAll('button');
+    assert.equal(buttons().length, 100, 'only 50 Play/Edit rows are mounted');
+    assert.equal(buttons()[0].textContent, 'Animation 1'); assert.equal(previous.disabled, true);
+    next.click(); assert.equal(buttons()[0].textContent, 'Animation 51'); assert.equal(previous.disabled, false);
+    const firstRow = buttons()[0]; window.views.values().next().value.refresh();
+    assert.equal(buttons()[0], firstRow, 'playback refresh does not rebuild an unchanged page');
+    search.value = `  ANIMATION ${EMOTE_LIBRARY_LIMIT}  `; search.dispatch('input');
+    assert.equal(buttons().length, 2, 'search finds the last entry beyond the current page');
+    buttons()[0].click(); assert.deepEqual(played, [`import-${EMOTE_LIBRARY_LIMIT - 1}`]);
+    assert.ok(root.querySelector('[aria-label="Edit Wave"]'), 'built-ins stay available during search');
+    buttons()[1].click(); assert.equal(root.querySelector('[aria-label="Emote name"]').value, `Animation ${EMOTE_LIBRARY_LIMIT}`);
+    root.querySelectorAll('button').find(button => button.textContent === 'Back to emotes').click();
+    assert.equal(search.value.trim(), `ANIMATION ${EMOTE_LIBRARY_LIMIT}`, 'editing preserves the search');
+    search.value = 'No such animation'; search.dispatch('input');
+    assert.equal(buttons().length, 0); assert.match(library.children[0].textContent, /No imported animations match/);
+    search.value = ''; search.dispatch('input'); next.click();
+    imports = imports.slice(0, 1); window.views.values().next().value.refresh();
+    assert.equal(buttons()[0].textContent, 'Animation 1', 'removal clamps an empty page back into range');
+    assert.equal(previous.disabled, true); assert.equal(next.disabled, true);
+    built.onDispose(); window.destroy();
+});
+
+test('animation import failures remain visible across refreshes and a retry can succeed', async t => {
+    const h = createHarness(t), get = h.grid.modules.get;
+    const api = { getEmoteParameters: () => ({}), listEmotes: () => [],
+        importEmote: async () => { throw new Error('Export a single Y-up animation without a mesh.'); } };
+    h.grid.modules.get = id => id === 'core.presence' ? { api } : get(id);
+    const window = new AvatarEmotesWindow(h.grid, h.windowManager); window.init();
+    const built = window.build(), root = built.content; h.document.body.append(root);
+    t.after(() => { built.onDispose(); window.destroy(); });
+    const input = root.querySelectorAll('input').find(input => input.type === 'file');
+    const error = root.querySelector('[role="alert"]');
+    input.files = [{ name: 'My motion.bvh' }]; input.dispatch('change'); await flush();
+    assert.equal(error.hidden, false); assert.match(error.textContent, /My motion.bvh.*single Y-up/);
+    h.grid.modules.emit('avatar:emotes-changed'); h.grid.modules.emit('module:loaded', { id: 'core.presence' });
+    assert.equal(error.hidden, false); assert.match(error.textContent, /single Y-up/);
+    assert.equal(root.querySelectorAll('button').find(b => b.textContent === 'Import animations…').disabled, false);
+    api.importEmote = async () => ({ label: 'My motion' });
+    input.dispatch('change'); await flush();
+    assert.equal(error.hidden, true); assert.match(root.querySelector('[role="status"]').textContent, /Imported My motion/);
+});
+
+for (const format of ['glb', 'fbx']) test(`${format} import asks for a clip before saving and ignores a late picker after disposal`, async t => {
+    const h = createHarness(t), get = h.grid.modules.get, saved = [];
+    const api = { getEmoteParameters: () => ({}), listEmotes: () => [],
+        inspectEmoteImport: async () => [{ index: 0, label: 'Nod' }, { index: 1, label: 'Dance' }],
+        importEmote: async (...args) => { saved.push(args); return { label: 'Dance' }; } };
+    h.grid.modules.get = id => id === 'core.presence' ? { api } : get(id);
+    const window = new AvatarEmotesWindow(h.grid, h.windowManager); window.init();
+    const built = window.build(), root = built.content; h.document.body.append(root);
+    t.after(() => { built.onDispose(); window.destroy(); });
+    const input = root.querySelectorAll('input').find(input => input.type === 'file');
+    const select = root.querySelector('[aria-label="Animation in library"]'), picker = select.parentElement.parentElement;
+    const button = label => root.querySelectorAll('button').find(b => b.textContent === label);
+    assert.equal(picker.hidden, true);
+    const file = { name: `Library.${format}` }; input.files = [file]; input.dispatch('change'); await flush();
+    assert.equal(saved.length, 0); assert.equal(picker.hidden, false);
+    assert.deepEqual(select.children.map(option => option.textContent), ['Nod', 'Dance']);
+    button('Cancel import').click(); assert.equal(picker.hidden, true); assert.equal(saved.length, 0);
+    input.dispatch('change'); await flush(); select.value = '1'; button('Import selected animation').click(); await flush();
+    assert.deepEqual(saved, [[file, { clipIndex: 1 }]]); assert.equal(picker.hidden, true);
+    delete api.inspectEmoteImport; input.dispatch('change'); await flush();
+    assert.match(root.querySelector('[role="alert"]').textContent, /updated Presence module/);
+    let finish; api.inspectEmoteImport = () => new Promise(resolve => { finish = resolve; });
+    input.dispatch('change'); built.onDispose(); finish([{ index: 0, label: 'Late clip' }]); await flush();
+    assert.equal(picker.hidden, true); assert.equal(saved.length, 1);
+});
+
+test('bulk import UI reports progress and partial results, supports stop, and aborts on close', async t => {
+    const h = createHarness(t), get = h.grid.modules.get; let operation;
+    const api = { getEmoteParameters: () => ({}), listEmotes: () => [],
+        inspectEmoteImport: async () => [{ index: 0, label: 'Dance' }, { index: 1, label: 'Walk' }],
+        importEmoteLibrary: (file, options) => new Promise(resolve => { operation = { file, ...options, resolve }; }) };
+    h.grid.modules.get = id => id === 'core.presence' ? { api } : get(id);
+    const window = new AvatarEmotesWindow(h.grid, h.windowManager); window.init();
+    const built = window.build(), root = built.content; h.document.body.append(root);
+    t.after(() => { built.onDispose(); window.destroy(); });
+    const input = root.querySelectorAll('input').find(input => input.type === 'file');
+    const button = label => root.querySelectorAll('button').find(b => b.textContent === label);
+    const status = root.querySelector('[role="status"]'), error = root.querySelector('[role="alert"]');
+    input.files = [{ name: 'All.glb' }]; input.dispatch('change'); await flush();
+    button('Import all animations').click();
+    assert.equal(button('Import selected animation').disabled, true); assert.equal(button('Import animations…').disabled, true);
+    operation.onProgress({ completed: 1, total: 2, label: 'Walk' }); h.grid.modules.emit('avatar:emotes-changed');
+    assert.match(status.textContent, /2 of 2: Walk/);
+    operation.resolve({ imported: [{}], skipped: [], errors: [{ label: 'Walk', message: 'Invalid keyframes.' }], cancelled: false }); await flush();
+    assert.match(status.textContent, /1 imported.*1 failed/); assert.match(error.textContent, /Walk: Invalid keyframes/);
+    h.grid.modules.emit('avatar:emotes-changed'); assert.equal(error.hidden, false);
+    button('Import all animations').click(); button('Stop import').click(); assert.equal(operation.signal.aborted, true);
+    operation.resolve({ imported: [], skipped: [{}], errors: [], cancelled: true }); await flush();
+    assert.match(status.textContent, /Import stopped.*1 already/); assert.equal(button('Import all animations').disabled, false);
+    button('Import all animations').click(); built.onDispose(); const text = status.textContent;
+    assert.equal(operation.signal.aborted, true); operation.onProgress({ completed: 0, total: 2, label: 'Late' });
+    operation.resolve({ imported: [], skipped: [], errors: [], cancelled: true }); await flush();
+    assert.equal(status.textContent, text); assert.equal(window.views.size, 0);
+});
+
+test('VRM receiver controls handle unavailable desktops, bind errors and stale status replies', async t => {
+    const h = createHarness(t);
+    const previousWindow = globalThis.window;
+    t.after(() => { globalThis.window = previousWindow; });
+    globalThis.window = {};
+    const pane = h.document.createElement('div'); h.document.body.append(pane);
+    h.cyberdeck._renderAvatarPane(pane, { isSelf: true, profile: {} });
+    const controls = pane.querySelector('.cyb-vmc-settings');
+    assert.ok(controls.querySelectorAll('button').every(button => button.disabled));
+    assert.match(controls.querySelector('[role="status"]').textContent, /requires the desktop app/);
+    pane._disposeAvatarView();
+
+    let resolveStatus, pending = false;
+    globalThis.window = { gridDesktop: { vmc: {
+        status: () => pending ? new Promise(resolve => { resolveStatus = resolve; }) : Promise.resolve({ supported: true, running: false }),
+        async start() { throw new Error('Port already in use'); },
+        async stop() { return { supported: true, running: false }; }
+    } } };
+    const second = h.document.createElement('div'); h.document.body.append(second);
+    h.cyberdeck._renderAvatarPane(second, { isSelf: true, profile: {} });
+    const tabs = second.querySelectorAll('[role="tab"]');
+    tabs[2].click(); await Promise.resolve();
+    const view = second.querySelector('.cyb-vmc-settings');
+    const start = view.querySelectorAll('button')[0];
+    start.click(); await Promise.resolve();
+    assert.match(view.querySelector('[role="alert"]').textContent, /Port already in use/);
+    assert.equal(start.disabled, false, 'bind failure allows retry');
+    tabs[0].click(); pending = true; tabs[2].click();
+    second._disposeAvatarView();
+    resolveStatus({ supported: true, running: true, port: 39539 }); await Promise.resolve();
+    assert.equal(view.querySelector('input').disabled, false, 'disposed view ignores late status responses');
+});
+
+test('VRM scale defaults to 1, persists with the avatar, restores on reopen and resets independently of base height', t => {
+    const h = createHarness(t);
+    const commits = [];
+    h.cyberdeck._commit = fields => commits.push(fields);
+    let model = { kind: 'vrm', hash: 'a'.repeat(64), name: 'A.vrm', size: 100, height: 1.8 };
+    const open = () => {
+        const pane = h.document.createElement('div'); h.document.body.append(pane);
+        h.cyberdeck._renderAvatarPane(pane, { isSelf: true, profile: { avatarModel: model } });
+        return pane;
+    };
+    const pane = open();
+    const scale = pane.querySelector('[aria-label="Avatar scale"]');
+    assert.equal(scale.value, '1'); assert.equal(scale.disabled, false);
+    for (const [typed, expected] of [['2', 2], ['0.1', 0.25], ['100', 4], ['1.5', 1.5]]) {
+        scale.value = typed; scale.dispatch('change');
+        assert.equal(commits.at(-1).avatarModel.scale, expected);
+        assert.equal(commits.at(-1).avatarModel.height, 1.8);
+        assert.equal(scale.value, String(expected));
+    }
+    const count = commits.length;
+    scale.value = ''; scale.dispatch('change');
+    assert.equal(commits.length, count); assert.equal(scale.value, '1.5');
+    model = commits.at(-1).avatarModel;
+    const reopened = open();
+    assert.equal(reopened.querySelector('[aria-label="Avatar scale"]').value, '1.5');
+    reopened.querySelectorAll('button').find(b => b.textContent === 'Reset to 1.0×').click();
+    assert.equal(commits.at(-1).avatarModel.scale, 1); assert.equal(commits.at(-1).avatarModel.height, 1.8);
+    const newScale = reopened.querySelector('[aria-label="Avatar scale"]'); newScale.value = '2'; newScale.dispatch('change');
+    reopened.querySelector('[aria-label="Reset base avatar height"]').click();
+    assert.equal(commits.at(-1).avatarModel.height, 1.7); assert.equal(commits.at(-1).avatarModel.scale, 2);
+    assert.equal(commits.at(-1).avatarModel.hash, model.hash);
+    pane._dispose?.(); reopened._dispose?.();
+});
+
+test('VRM orbit origin supports manual height and current-height capture using the live scene API', (t) => {
+    const h = createHarness(t);
+    const model = { kind: 'vrm', hash: 'a'.repeat(64), name: 'A.vrm', size: 100, height: 1.7 };
+    const get = h.grid.modules.get;
+    const calls = [];
+    let state = { avatarKey: `vrm:${model.hash}`, height: 0.3, currentHeight: 1.6, custom: false };
+    let owner = 'original';
+    h.grid.modules.get = id => id === 'core.scene' ? { api: {
+        ...get(id).api,
+        getAvatarOrbitOrigin: () => state,
+        captureAvatarOrbitOrigin(options) { return this.setAvatarOrbitOriginHeight(state.currentHeight, options); },
+        setAvatarOrbitOriginHeight(value, options) { calls.push({ value, options, owner }); state = { ...state, height: value, currentHeight: value, custom: true }; return state; }
+    } } : get(id);
+    const pane = h.document.createElement('div'); h.document.body.append(pane);
+    h.cyberdeck._renderAvatarPane(pane, { isSelf: true, profile: { avatarModel: model } });
+    const input = pane.querySelector('[aria-label="VRM orbit origin height"]');
+    assert.equal(input.disabled, false);
+    const capture = pane.querySelectorAll('button').find(button => button.textContent === 'Use current camera height');
+    capture.click();
+    assert.equal(calls[0].value, 1.6);
+    assert.equal(input.value, '1.6');
+    owner = 'replacement';
+    input.value = '1.75'; input.dispatch('change');
+    assert.deepEqual(calls[1], { value: 1.75, options: { avatarKey: `vrm:${model.hash}` }, owner: 'replacement' });
+    input.value = ''; input.dispatch('change');
+    assert.equal(calls.length, 2, 'blank input cannot reset the origin');
+    const disk = h.document.createElement('div'); h.document.body.append(disk);
+    h.cyberdeck._renderAvatarPane(disk, { isSelf: true, profile: {} });
+    assert.equal(disk.querySelector('[aria-label="VRM orbit origin height"]').disabled, true);
+});
+
+
+test('avatar dropdown shows a disc icon in its selection and menu', (t) => {
+    const h = createHarness(t);
+    const pane = h.document.createElement('div'); h.document.body.append(pane);
+    h.cyberdeck._renderAvatarPane(pane, { isSelf: true, profile: {} });
+    const trigger = pane.querySelector('[aria-label="Avatar from inventory"]');
+    const menu = pane.querySelector('[role="menu"]');
+    const disc = menu.querySelector('[role="menuitemradio"]');
+    assert.equal(trigger.children[0].children[0].dataset.icon, 'identityDisc');
+    assert.equal(trigger.children[0].children[1].textContent, 'Identity Disk');
+    assert.equal(disc.children[0].dataset.icon, 'identityDisc');
+    assert.equal(disc.children[1].textContent, 'Identity Disk');
+    let focused = false;
+    disc.focus = () => { focused = true; };
+    trigger.dispatch('keydown', { key: 'ArrowDown', preventDefault() {} });
+    assert.equal(focused, true, 'keyboard navigation focuses the disc entry');
+    disc.click();
+    assert.equal(menu.hidden, true);
+    assert.equal(trigger.children[0].children[0].dataset.icon, 'identityDisc');
+});
+
+test('avatar dropdown removes only Cyberdeck entries through the live UI API and remembers removal', async (t) => {
+    const h = createHarness(t);
+    const a = { cid: 'a', name: 'A.vrm', hash: 'a'.repeat(64), size: 100 };
+    const b = { cid: 'b', name: 'B.vrm', hash: 'b'.repeat(64), size: 100 };
+    const get = h.grid.modules.get;
+    const calls = [];
+    let owner = 'original'; let available = false;
+    let current = { ...a, kind: 'vrm', height: 1.7, fallback: { ...b, kind: 'vrm' } };
+    const saved = new Map();
+    h.grid.storage = { get: (key, fallback) => saved.get(key) ?? fallback, set: (key, value) => saved.set(key, value) };
+    h.grid.modules.get = id => id === 'core.inventory' ? { api: {
+        getItems: () => [a, { cid: 'folder', isDirectory: true, children: [b] }],
+        deleteAvatar() { assert.fail('Cyberdeck must not delete files'); }
+    } } : id === 'core.ui' ? { api: { removeAvatarFromCyberdeck(hash) {
+        calls.push({ hash, owner }); return available && removeAvatarFromCyberdeck(h.grid, hash);
+    } } } : id === 'core.users' ? { api: { getCurrentUser: () => ({ avatarModel: current }),
+        updateProfile: fields => { current = fields.avatarModel; } } } : get(id);
+    const pane = h.document.createElement('div'); h.document.body.append(pane);
+    h.cyberdeck._renderAvatarPane(pane, { isSelf: true, profile: { avatarModel: current } });
+    const menu = pane.querySelector('[role="menu"]');
+    assert.equal(menu.hidden, true);
+    assert.equal(menu.children[0].querySelectorAll('button').length, 1, 'Identity Disk has no remove action');
+    const trigger = pane.querySelector('[aria-label="Avatar from inventory"]');
+    assert.equal(trigger.querySelector('[data-icon="identityDisc"]'), null, 'a VRM selection keeps its own label');
+    trigger.click(); assert.equal(menu.hidden, false);
+    assert.equal(trigger.getAttribute('aria-expanded'), 'true');
+    let remove = pane.querySelector('[aria-label="Remove B.vrm from Cyberdeck"]');
+    assert.match(remove.style.cssText, /color:#f87171/);
+    h.document.activeElement = h.document.body;
+    menu.parentNode.dispatch('focusout', { relatedTarget: remove });
+    await flush();
+    assert.equal(menu.hidden, false, 'moving focus from the trigger to a menu action must not close it before the click');
+    owner = 'replacement'; remove.click(); await flush();
+    assert.deepEqual(calls[0], { hash: b.hash, owner: 'replacement' });
+    assert.ok(pane.querySelector('[aria-label="Remove B.vrm from Cyberdeck"]'), 'failed removal keeps the entry');
+    available = true; remove.click(); await flush();
+    assert.equal(pane.querySelector('[aria-label="Remove B.vrm from Cyberdeck"]'), null);
+    assert.equal(trigger.children[0].textContent, 'A.vrm', 'removing another avatar preserves the selection');
+    assert.equal(current.fallback, undefined, 'removing the fallback clears only that choice');
+    pane.querySelector('[aria-label="Remove A.vrm from Cyberdeck"]').click(); await flush();
+    assert.equal(trigger.children[0].children[1].textContent, 'Identity Disk');
+    assert.equal(trigger.children[0].children[0].dataset.icon, 'identityDisc', 'returning to the disc restores its icon');
+    assert.equal(pane.querySelectorAll('.cyb-avatar-delete').length, 0);
+    trigger.dispatch('keydown', { key: 'ArrowDown', preventDefault() {} });
+    assert.equal(menu.hidden, false);
+    menu.dispatch('keydown', { key: 'Escape', preventDefault() {} });
+    assert.equal(menu.hidden, true);
+    pane.remove();
+    const reopened = h.document.createElement('div'); h.document.body.append(reopened);
+    h.cyberdeck._renderAvatarPane(reopened, { isSelf: true, profile: { avatarModel: current } });
+    assert.equal(reopened.querySelectorAll('.cyb-avatar-delete').length, 0, 'kept inventory files do not reappear after reopening');
+    assert.equal(h.grid.modules.get('core.inventory').api.getItems()[0], a, 'source records remain intact');
+    assert.deepEqual([...hiddenAvatarHashes(h.grid)], [b.hash, a.hash]);
+});
+
+test('the legacy avatar removal API cannot delete inventory, world files or blobs', async () => {
+    const record = { cid: 'avatar', name: 'A.vrm', hash: 'a'.repeat(64), size: 100 };
+    const other = { cid: 'text', name: 'notes.txt', hash: 'b'.repeat(64) };
+    const folder = { children: [record, other] };
+    const world = [{ id: 'world-vrm', data: { ...record } }], before = structuredClone({ folder, world });
+    let current = { kind: 'vrm', hash: record.hash, size: 100, height: 1.9, scale: 1.2 };
+    const saved = new Map();
+    const module = { manager: { removeItems() { assert.fail('must keep Inventory records'); } }, grid: {
+        storage: { get: (key, fallback) => saved.get(key) ?? fallback, set: (key, value) => saved.set(key, value) },
+        modules: { get(id) {
+            if (id === 'core.ui') return { api: { removeAvatarFromCyberdeck: hash => removeAvatarFromCyberdeck(module.grid, hash) } };
+            if (id === 'core.users') return { api: { getCurrentUser: () => ({ avatarModel: current }), updateProfile: fields => { current = fields.avatarModel; } } };
+            assert.fail(`removal must not access ${id}`);
+        } }
+    } };
+    const remove = args => InventoryModule.api.deleteAvatar.call(module, args);
+    const target = { cid: record.cid, path: ['nested'], hash: record.hash };
+    assert.equal(await remove(target), true);
+    assert.equal(current.kind, 'disc'); assert.equal(current.height, 1.9); assert.equal(current.scale, 1.2);
+    assert.equal(await remove(target), true, 'repeated removal is harmless');
+    assert.equal(await remove({ hash: 'disc' }), false);
+    assert.deepEqual({ folder, world }, before);
+});
+
+
+test('Cyberdeck removal preserves selection on failed persistence and rolls back a failed profile change', () => {
+    const model = { kind: 'vrm', hash: 'a'.repeat(64), size: 100 };
+    let hidden = [], failStorage = true, updates = 0;
+    const grid = { storage: { get: () => hidden, set: (key, value) => { if (failStorage) return false; hidden = value; } },
+        modules: { get: () => ({ api: { getCurrentUser: () => ({ avatarModel: model }), updateProfile() { updates++; throw new Error('profile failed'); } } }) } };
+    assert.throws(() => removeAvatarFromCyberdeck(grid, model.hash), /Could not save/);
+    assert.equal(updates, 0); assert.deepEqual(hidden, []);
+    failStorage = false;
+    assert.throws(() => removeAvatarFromCyberdeck(grid, model.hash), /profile failed/);
+    assert.deepEqual(hidden, []); assert.equal(model.kind, 'vrm');
+    grid.ctx = { signal: AbortSignal.abort() };
+    assert.equal(removeAvatarFromCyberdeck(grid, model.hash), false);
+    assert.deepEqual(hidden, []);
+});
+
+test('VRM fallback picker lists inventory alternates, clears independently, and cancels stale reads', async (t) => {
+    const h = createHarness(t);
+    const primary = { kind: 'vrm', hash: 'a'.repeat(64), size: 100, name: 'Primary.vrm' };
+    const light = { kind: 'vrm', cid: 'light', hash: 'b'.repeat(64), size: 80, name: 'Light.vrm' };
+    const get = h.grid.modules.get;
+    const commits = []; const reads = [];
+    let completeRead;
+    h.cyberdeck._commit = fields => commits.push(fields);
+    h.grid.modules.get = id => id === 'core.inventory' ? { api: {
+        getItems: () => [primary, { cid: 'folder', isDirectory: true, children: [light] }],
+        readFiles(records) { reads.push(records); return new Promise(resolve => { completeRead = resolve; }); }
+    } } : get(id);
+    const pane = h.document.createElement('div'); h.document.body.append(pane);
+    h.cyberdeck._renderAvatarPane(pane, { isSelf: true, profile: { avatarModel: { ...primary, fallback: light } } });
+    const picker = pane.querySelector('[aria-label="Fallback VRM avatar"]');
+    assert.ok(picker, 'fallback control is in VRM settings');
+    assert.equal(picker.children.length, 2, 'primary is excluded and fallback is deduplicated');
+    assert.equal(picker.value, light.hash);
+    picker.value = ''; picker.dispatch('change');
+    assert.equal(commits.at(-1).avatarModel.hash, primary.hash);
+    assert.equal(commits.at(-1).avatarModel.fallback, undefined);
+    picker.value = light.hash; picker.dispatch('change');
+    assert.deepEqual(reads, [[{ cid: 'light', path: ['folder'] }]]);
+    picker.value = ''; picker.dispatch('change');
+    const count = commits.length;
+    completeRead([{ meta: light, blob: new Blob(['bad']) }]); await flush();
+    assert.equal(commits.length, count, 'late work cannot restore an alternate that was cleared');
+    picker.value = light.hash; picker.dispatch('change');
+    completeRead([{ meta: light, blob: new Blob(['bad']) }]); await flush();
+    assert.equal(commits.length, count, 'invalid VRMs cannot become the fallback');
+});
+
+test('removing a fallback VRM from Cyberdeck clears only the alternate and keeps its inventory file', () => {
+    const light = { cid: 'light', name: 'Light.vrm', hash: 'b'.repeat(64), size: 80 };
+    let current = { kind: 'vrm', hash: 'a'.repeat(64), size: 100, fallback: light };
+    const saved = new Map();
+    const grid = { storage: { get: (key, fallback) => saved.get(key) ?? fallback, set: (key, value) => saved.set(key, value) }, modules: { get(id) {
+        if (id === 'core.users') return { api: { getCurrentUser: () => ({ avatarModel: current }), updateProfile: fields => { current = fields.avatarModel; } } };
+        assert.fail(`must not access ${id}`);
+    } } };
+    assert.equal(removeAvatarFromCyberdeck(grid, light.hash), true);
+    assert.equal(current.hash, 'a'.repeat(64));
+    assert.equal(current.fallback, undefined);
+    assert.equal(hiddenAvatarHashes(grid).has(light.hash), true);
+    assert.equal(light.cid, 'light');
+});
+
+test('VRM world drop copies and validates one avatar without changing the world source', async t => {
+    const h = createHarness(t);
+    const previousNavigator = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
+    Object.defineProperty(globalThis, 'navigator', { configurable: true, value: { userAgent: 'Node test' } });
+    t.after(() => Object.defineProperty(globalThis, 'navigator', previousNavigator));
+    const { makeMinimalVRMBlob } = await import('./helpers/vrm-fixture.mjs');
+    const { AssetManager } = await import('../src/modules/core/assets/AssetManager.js');
+    globalThis.ProgressEvent ||= class { constructor(type, options) { this.type = type; Object.assign(this, options); } };
+    const assets = new AssetManager({ modules: { get: () => null } }); t.after(() => assets.destroy());
+    const blob = makeMinimalVRMBlob();
+    const hash = Buffer.from(await crypto.subtle.digest('SHA-256', await blob.arrayBuffer())).toString('hex');
+    const entity = { id: 'world-avatar', type: 'core:file', data: { hash, name: 'Drop.vrm', size: blob.size } };
+    const get = h.grid.modules.get; const preserved = [], writes = [], commits = [];
+    h.cyberdeck._commit = fields => commits.push(fields);
+    h.grid.modules.get = id => id === 'core.entities' ? { api: { get: key => key === entity.id ? entity : null } }
+        : id === 'core.files' ? { api: { ensureBlob: async key => { assert.equal(key, entity.id); return blob; } } }
+        : id === 'core.assets' ? { api: { acquireModelAsset: (...args) => assets.acquireModelAsset(...args) } }
+        : id === 'core.inventory' ? { api: { getItems: () => [], addFile: async file => { writes.push(file); return { ...entity.data, cid: 'copied' }; } } } : get(id);
+    const pane = h.document.createElement('div'); h.document.body.append(pane);
+    h.cyberdeck._renderAvatarPane(pane, { isSelf: true, profile: {} });
+    const target = pane.querySelector('.cyb-avatar-drop');
+    assert.equal(target.dataset.gridEntityDrop, 'core:file');
+    let response, consumed = false;
+    target.dispatch('grid:entity-drop', { detail: { entityIds: [entity.id],
+        preserveEntities: ids => preserved.push(...ids), respondWith: promise => { response = promise; } },
+        preventDefault() { consumed = true; }, stopPropagation() {} });
+    await response;
+    assert.equal(consumed, true); assert.deepEqual(preserved, [entity.id]);
+    assert.equal(writes.length, 1, pane.querySelector('[role="status"]').textContent);
+    assert.equal(writes[0].name, 'Drop.vrm', 'a world Blob must keep its VRM filename in inventory');
+    assert.deepEqual(await writes[0].arrayBuffer(), await blob.arrayBuffer());
+    assert.equal(commits.at(-1).avatarModel.hash, hash);
+    assert.deepEqual(entity.data, { hash, name: 'Drop.vrm', size: blob.size }, 'source metadata stays unchanged');
+    response = null;
+    target.dispatch('grid:entity-drop', { detail: { entityIds: ['not-a-file'] }, preventDefault() { throw new Error('must stay in world'); } });
+    assert.equal(response, null);
+});
+
+test('server settings show administrative controls only for the owner or appointed admins', async t => {
+    const h = createHarness(t);
+    const { ServerIdentitySettings } = await import('../src/modules/core/ui/ServerIdentitySettings.js');
+    let myKey = 'regular'; let reads = 0;
+    const state = { claim: { claim: { ownerPublicKey: 'owner', generation: 1 } }, administration: { mobileAccess: false, guestProfilesAllowed: true, admins: ['admin'], canManage: true } };
+    const guestChanges = [];
+    const grid = { modules: { get: id => id === 'core.crypto' ? { api: { getPublicKey: () => myKey } } : id === 'core.network' ? { api: {
+        getServerIdentity: async () => state,
+        setServerGuestProfilesAllowed: async allowed => { guestChanges.push(allowed); state.administration.guestProfilesAllowed = allowed; },
+        listServerProfiles: async () => { reads++; return { profiles: [
+            { id: 'owner-profile', name: 'Owner', publicKey: 'owner', role: 'owner', status: 'enabled' },
+            { id: 'user-profile', name: 'User', publicKey: 'user', role: 'user', status: 'enabled' }
+        ] }; }
+    } } : null } };
+    const pane = h.document.createElement('div'); h.document.body.append(pane);
+    const view = new ServerIdentitySettings(grid); view.render(pane); await flush();
+    assert.equal(pane.querySelector('[aria-label="Allow mobile access"]').disabled, true);
+    assert.equal(pane.querySelector('[aria-label="Allow guest profiles"]').disabled, true);
+    assert.equal(reads, 0);
+    myKey = 'admin'; await view.refresh(); await flush();
+    assert.equal(pane.querySelector('[aria-label="Allow mobile access"]').disabled, false);
+    const guests = pane.querySelector('[aria-label="Allow guest profiles"]');
+    assert.equal(guests.disabled, false); assert.equal(guests.checked, true);
+    guests.checked = false; await guests.onchange();
+    assert.deepEqual(guestChanges, [false]);
+    assert.equal(pane.querySelector('[aria-label="Allow guest profiles"]').checked, false);
+    assert.equal(pane.querySelectorAll('button').some(b => b.textContent === 'Make administrator'), false);
+    myKey = 'owner'; await view.refresh(); await flush();
+    assert.equal(pane.querySelectorAll('button').some(b => b.textContent === 'Make administrator'), true);
+    assert.equal(pane.querySelectorAll('button').filter(b => b.textContent === 'Delete profile and data…').length, 1, 'owner has no delete action');
+    state.administration.canManage = false; await view.refresh(); await flush();
+    assert.equal(pane.querySelector('[aria-label="Allow guest profiles"]').disabled, true, 'remote renderers cannot change guest policy');
+    state.administration.canManage = true; delete state.administration.guestProfilesAllowed;
+    await view.refresh(); await flush();
+    assert.equal(pane.querySelector('[aria-label="Allow guest profiles"]').disabled, true, 'older backends cannot gain policy support from a core image');
+});
+
+test('compact module menus retain all lifecycle, export, help, and removal options', async (t) => {
+    const { cyberdeck, grid } = createHarness(t);
+    let menu;
+    const calls = [];
+    const originalGet = grid.modules.get.bind(grid.modules);
+    grid.modules.get = (id) => id === 'core.ui'
+        ? { api: { showContextMenu(_x, _y, items) { menu = items; } } } : originalGet(id);
+    grid.modules.getSpaceModuleUsage = () => ({ count: 1 });
+    grid.modules.setEnabled = async (...args) => calls.push(['enabled', ...args]);
+    grid.modules.reloadFromCode = async (...args) => calls.push(['reload', ...args]);
+    grid.modules.enableInstalled = async (id) => calls.push(['load', id]);
+    grid.modules.uninstall = async (id) => calls.push(['uninstall', id]);
+    cyberdeck._moduleOp = async (fn) => fn();
+    const data = { id: 'ext.game', state: 'active', isCore: false, installed: true,
+        installKind: 'code', code: 'export default {};', integrity: 'sha256-' + 'a'.repeat(64),
+        disabledPersistent: true, manifest: { type: 'user' } };
+    const helpPages = Array.from({ length: 14 }, (_, index) => ({ id: `ext.game:p${index}`, title: `Page ${index}` }));
+    const row = cyberdeck._buildModuleRow(data, { helpPages });
+    row.querySelector('.cyb-mod-menu').onclick({ stopPropagation() {} });
+    const labels = menu.filter((item) => item.label).map((item) => item.label);
+    for (const label of ['Keep enabled outside this space', 'Disable (skipped at the next launch)',
+        'Reload (hot swap)', 'Stop now (keep installed)', 'Rescan source',
+        'Download exact pinned JavaScript', 'Download portable pinned descriptor',
+        'Clear related data for ext.game…', 'Uninstall ext.game…', 'Help page: Page 13']) {
+        assert.ok(labels.includes(label), `${label} stays reachable`);
+    }
+    assert.equal(row.querySelector('.cyb-mod-actions').children.length, 1);
+    await menu.find((item) => item.label === 'Reload (hot swap)').action();
+    assert.deepEqual(calls.map(([name]) => name), ['reload'], 'reloading does not personally enable a space module');
+    await menu.find((item) => item.label === 'Keep enabled outside this space').action();
+    assert.deepEqual(calls.at(-1), ['enabled', 'ext.game', true, { persist: true }]);
+    menu.find((item) => item.label === 'Uninstall ext.game…').action();
+    assert.equal(calls.some(([name]) => name === 'uninstall'), false);
+    await menu.find((item) => item.label === 'Uninstall ext.game').action();
+    assert.deepEqual(calls.at(-1), ['uninstall', 'ext.game']);
+
+    const unloaded = cyberdeck._buildModuleRow({ ...data, state: undefined });
+    unloaded.dispatch('contextmenu', { clientX: 1, clientY: 2 });
+    assert.ok(menu.some((item) => item.label === 'Enable and load now'));
+    assert.equal(menu.some((item) => item.label === 'Stop now (keep installed)'), false);
+    await menu.find((item) => item.label === 'Enable and load now').action();
+    assert.deepEqual(calls.at(-1), ['load', 'ext.game']);
+});
+
+async function coreImagesPane(t, snapshot) {
+    const priorDocument = globalThis.document;
+    globalThis.document = new FakeDocument();
+    t.after(() => { globalThis.document = priorDocument; });
+    const deleted = [];
+    let answer;
+    let confirmation;
+    const manager = {
+        getChannel: () => 'auto',
+        isAutoCheckEnabled: () => false,
+        getStatus: async () => ({}),
+        describeStatus: () => 'Ready',
+        isGithubTokenStored: async () => false,
+        getCoreImageStatus: async () => snapshot,
+        describeCoreImageStatus: () => 'Bundled core',
+        coreImageDeletionUnavailableReason: UpdateManager.prototype.coreImageDeletionUnavailableReason,
+        deleteCoreImage: async (id) => {
+            deleted.push(id);
+            snapshot.installed = snapshot.installed.filter((image) => image.imageId !== id);
+        }
+    };
+    const module = { manager, grid: { modules: { get: () => ({ api: {
+        confirm: (options) => {
+            confirmation = options;
+            return new Promise((resolve) => {
+                answer = resolve;
+                options.signal.addEventListener('abort', () => resolve(false), { once: true });
+            });
+        },
+        showNotification() {}
+    } }) } } };
+    const pane = document.createElement('div');
+    const dispose = UpdateModule._renderSettings.call(module, pane);
+    t.after(dispose);
+    const settle = () => new Promise((resolve) => setImmediate(resolve));
+    await settle();
+    return { pane, module, deleted, dispose, settle,
+        get confirmation() { return confirmation; },
+        answer: (value) => answer(value) };
+}
+
+const installedCoreFixture = () => ({
+    capabilities: { deleteInstalledImage: true },
+    activeImageId: 'active',
+    installed: [
+        { imageId: 'active', version: '1', channel: 'stable', active: true, deletionReason: 'Active image is protected.' },
+        { imageId: 'old', version: '1', channel: 'branch', deletionReason: null },
+        { imageId: 'unreadable', invalid: true, deletionReason: null }
+    ]
+});
+
+test('bulk core image deletion confirms exact targets and preserves protected and newly installed images', async (t) => {
+    const snapshot = installedCoreFixture();
+    const harness = await coreImagesPane(t, snapshot);
+    const button = harness.pane.querySelector('.cyb-core-images-delete-all');
+    button.click();
+    assert.deepEqual(harness.deleted, []);
+    assert.equal(button.disabled, true);
+    assert.match(harness.confirmation.message, /Image ID: old/);
+    assert.match(harness.confirmation.message, /Image ID: unreadable/);
+    assert.doesNotMatch(harness.confirmation.message, /Image ID: active/);
+    snapshot.installed.push({ imageId: 'new', deletionReason: null });
+    snapshot.installed.find((image) => image.imageId === 'old').deletionReason = 'Now pending';
+    harness.answer(true);
+    await harness.settle();
+    assert.deepEqual(harness.deleted, ['unreadable']);
+    assert.deepEqual(snapshot.installed.map((image) => image.imageId), ['active', 'old', 'new']);
+});
+
+test('bulk core image deletion handles cancellation, unload, and partial failures', async (t) => {
+    const harness = await coreImagesPane(t, installedCoreFixture());
+    const button = harness.pane.querySelector('.cyb-core-images-delete-all');
+    button.click();
+    harness.answer(false);
+    await harness.settle();
+    assert.deepEqual(harness.deleted, []);
+    const originalDelete = harness.module.manager.deleteCoreImage;
+    harness.module.manager.deleteCoreImage = async (id) => {
+        if (id === 'old') throw new Error('Now needed for rollback');
+        return originalDelete(id);
+    };
+    button.click();
+    harness.answer(true);
+    await harness.settle();
+    assert.deepEqual(harness.deleted, ['unreadable']);
+    assert.ok(harness.pane.querySelectorAll('.cyb-settings-description')
+        .some((element) => /Now needed for rollback/.test(element.textContent)));
+    button.click();
+    harness.dispose();
+    harness.answer(true);
+    await harness.settle();
+    assert.deepEqual(harness.deleted, ['unreadable']);
+});
+
+test('bulk core image deletion removes every unused image and disables when only protected images remain', async (t) => {
+    const harness = await coreImagesPane(t, installedCoreFixture());
+    const button = harness.pane.querySelector('.cyb-core-images-delete-all');
+    button.click();
+    harness.answer(true);
+    await harness.settle();
+    assert.deepEqual(harness.deleted, ['old', 'unreadable']);
+    assert.equal(button.disabled, true);
+    assert.equal(harness.pane.querySelectorAll('.cyb-core-image-row').length, 1);
+});
+
+test('bulk core image deletion is disabled when the host is too old', async (t) => {
+    const snapshot = installedCoreFixture();
+    snapshot.capabilities.deleteInstalledImage = false;
+    const harness = await coreImagesPane(t, snapshot);
+    assert.equal(harness.pane.querySelector('.cyb-core-images-delete-all').disabled, true);
+});
+
+test('Core runtime lists every image with its own delete control and protection reason', async (t) => {
+    const { pane } = await coreImagesPane(t, installedCoreFixture());
+    const rows = pane.querySelectorAll('.cyb-core-image-row');
+    assert.equal(rows.length, 3);
+    assert.equal(rows[0].querySelector('button').disabled, true);
+    assert.equal(rows[0].querySelector('.cyb-core-image-protection').textContent, 'Active image is protected.');
+    assert.equal(rows[1].querySelector('button').disabled, false);
+    assert.equal(rows[2].querySelector('button').disabled, false);
+    assert.match(rows[2].querySelector('.cyb-core-image-name').textContent, /Unreadable/);
+    assert.match(rows[2].querySelector('button').getAttribute('aria-label'), /unreadable/);
+});
+
+test('Core image deletion waits for confirmation and keeps the clicked identity when selection changes', async (t) => {
+    const harness = await coreImagesPane(t, installedCoreFixture());
+    harness.pane.querySelectorAll('.cyb-core-image-delete')[1].click();
+    assert.deepEqual(harness.deleted, []);
+    assert.match(harness.confirmation.message, /Image ID: old\n/);
+    harness.pane.querySelector('select').value = 'unreadable';
+    harness.answer(true);
+    await harness.settle();
+    assert.deepEqual(harness.deleted, ['old']);
+    assert.equal(harness.pane.querySelectorAll('.cyb-core-image-row').length, 2);
+});
+
+test('cancelled or disposed Core runtime confirmations never delete an image', async (t) => {
+    const harness = await coreImagesPane(t, installedCoreFixture());
+    harness.pane.querySelectorAll('.cyb-core-image-delete')[1].click();
+    harness.answer(false);
+    await harness.settle();
+    assert.deepEqual(harness.deleted, []);
+    harness.pane.querySelectorAll('.cyb-core-image-delete')[1].click();
+    harness.dispose();
+    harness.answer(true);
+    await harness.settle();
+    assert.deepEqual(harness.deleted, []);
+});
+
+test('Core runtime disables row deletion on older hosts', async (t) => {
+    const snapshot = installedCoreFixture();
+    snapshot.capabilities.deleteInstalledImage = false;
+    const harness = await coreImagesPane(t, snapshot);
+    for (const button of harness.pane.querySelectorAll('.cyb-core-image-delete')) assert.equal(button.disabled, true);
+    assert.match(harness.pane.querySelector('.cyb-core-image-protection').textContent, /full Grid app\/server/);
+});
+
+test('Core runtime retains a server refusal without removing the image row', async (t) => {
+    const supported = await coreImagesPane(t, installedCoreFixture());
+    supported.module.manager.deleteCoreImage = async () => { throw new Error('Image is now needed for rollback.'); };
+    supported.pane.querySelectorAll('.cyb-core-image-delete')[1].click();
+    supported.answer(true);
+    await supported.settle();
+    assert.ok(supported.pane.querySelectorAll('div').some((element) => /Could not delete core image: Image is now needed for rollback/.test(element.textContent)));
+    assert.equal(supported.pane.querySelectorAll('.cyb-core-image-row').length, 3);
+});
+
+
+test('avatar presets apply independently to both scopes, preserve custom values, and report write failures', async (t) => {
+    const custom = { ...AVATAR_QUALITY_PRESETS.medium, bytes: 27 * 1024 * 1024 };
+    const harness = settingsHarness(t, { settings: {
+        [AVATAR_LIMITS_SETTING]: { own: custom, remote: AVATAR_QUALITY_PRESETS.low }
+    } });
+    const pane = createAvatarLimitSettings(harness.grid);
+    await pane._ready;
+    const buttons = pane.querySelectorAll('button');
+    const preset = (scope, quality) => buttons.find(button =>
+        button.getAttribute('aria-label') === `${scope}: ${quality}`);
+    assert.equal(buttons.filter(button => ['Low', 'Medium', 'High'].includes(button.textContent)).length, 6);
+    assert.equal(preset('Your avatar', 'Medium').getAttribute('aria-pressed'), 'false', 'custom budget is retained');
+    assert.equal(preset('Other people’s avatars', 'Low').getAttribute('aria-pressed'), 'true');
+    preset('Other people’s avatars', 'Medium').dispatch('click');
+    await flush();
+    assert.deepEqual(harness.writes.at(-1).value, { own: custom, remote: AVATAR_QUALITY_PRESETS.medium });
+    assert.equal(preset('Other people’s avatars', 'Medium').getAttribute('aria-pressed'), 'true');
+    preset('Your avatar', 'High').dispatch('click');
+    await flush();
+    assert.deepEqual(harness.writes.at(-1).value, { own: AVATAR_QUALITY_PRESETS.high, remote: AVATAR_QUALITY_PRESETS.medium });
+    assert.equal(harness.events.at(-1).event, 'settings:changed');
+    const storage = harness.grid.modules.get('core.storage').api;
+    storage.setUserSetting = async () => false;
+    preset('Other people’s avatars', 'Low').dispatch('click');
+    await flush();
+    assert.equal(preset('Other people’s avatars', 'Medium').getAttribute('aria-pressed'), 'true', 'failed save retains current selection');
+    assert.equal(pane.querySelectorAll('p').at(-1).textContent, 'Avatar limits could not be saved');
+    pane._dispose();
+    assert.ok(buttons.every(button => button.disabled), 'disposed controls cannot write settings');
+});
+
+
+test('saved Data Previews Cyberdecks reopen under Settings Graphics', (t) => {
+    const { grid } = settingsHarness(t);
+    const deck = Object.create(CyberdeckWindow.prototype);
+    deck.grid = grid;
+    deck._render = root => { deck._syncParams(root); };
+    deck._resolveUser = () => ({ isSelf: true });
+    const params = { user: 'me', tab: 'data', dataTab: 'previews' };
+    const { content } = deck._buildOptions(params);
+    assert.equal(content._cyb.tab, 'settings');
+    assert.equal(content._cyb.settingsTab, 'graphics');
+    assert.equal(params.tab, 'settings');
+    assert.equal(params.settingsTab, 'graphics');
+    assert.equal(params.dataTab, 'overview');
+});
+
+
+test('crouch toggle preference survives reopening General settings', async t => {
+    const h = settingsHarness(t), pane = createGeneralPane(h.grid); await pane._ready;
+    const toggle = pane.querySelector('[data-setting-key="crouchToggle"]');
+    assert.equal(toggle.checked, false);
+    toggle.checked = true; toggle.dispatch('change'); await flush();
+    const reopened = createGeneralPane(h.grid); await reopened._ready;
+    assert.equal(reopened.querySelector('[data-setting-key="crouchToggle"]').checked, true);
+    pane._dispose(); reopened._dispose();
+});
+
+test('VRM disclosures preserve open state across view recreation without changing tracking', async t => {
+    const { createSettingsDisclosure } = await import('../src/modules/core/ui/SettingsDisclosure.js');
+    const h = createHarness(t), saved = new Map();
+    h.grid.storage = { get: key => saved.get(key), set: (key, value) => saved.set(key, value) };
+    const first = createSettingsDisclosure(h.grid, 'origin', 'Camera orbit origin');
+    h.document.body.append(first.section); assert.equal(first.section.open, false);
+    first.section.open = true; first.section.dispatch('toggle');
+    const reopened = createSettingsDisclosure(h.grid, 'origin', 'Camera orbit origin');
+    assert.equal(reopened.section.open, true);
+    assert.equal(createSettingsDisclosure(h.grid, 'vmc', 'OSC / VMC tracking').section.open, false);
+});
+
+
+test('emote file picker accepts mixed multi-selection and queues every file with visible file progress/errors', async t => {
+    const h = createHarness(t), get = h.grid.modules.get; let operation;
+    const api = { getEmoteParameters: () => ({}), listEmotes: () => [],
+        importEmoteFiles: (files, options) => new Promise(resolve => { operation = { files, ...options, resolve }; }) };
+    h.grid.modules.get = id => id === 'core.presence' ? { api } : get(id);
+    const window = new AvatarEmotesWindow(h.grid, h.windowManager); window.init();
+    const built = window.build(), root = built.content; h.document.body.append(root);
+    t.after(() => { built.onDispose(); window.destroy(); });
+    const input = root.querySelectorAll('input').find(input => input.type === 'file'); assert.equal(input.multiple, true);
+    const files = [{ name: 'First.fbx' }, { name: 'Other.bvh' }, { name: 'Face.vrma' }];
+    const button = label => root.querySelectorAll('button').find(b => b.textContent === label);
+    const status = root.querySelector('[role="status"]');
+    input.files = files; input.dispatch('change'); await flush();
+    assert.equal(button('Import selected animation').hidden, true);
+    assert.deepEqual(root.querySelector('[aria-label="Selected animation files"]').children.map(n => n.textContent), files.map(f => f.name));
+    assert.equal(operation, undefined); button('Import all animations').click(); assert.deepEqual(operation.files, files);
+    operation.onProgress({ fileIndex: 1, fileTotal: 3, file: 'Other.bvh', stage: 'reading', label: 'Other.bvh' });
+    assert.match(status.textContent, /File 2 of 3.*Reading Other.bvh/);
+    operation.resolve({ imported: [{}, {}], skipped: [{}], errors: [{ file: 'First.fbx', label: 'Bad take', message: 'Bake to one layer.' }], cancelled: false }); await flush();
+    assert.match(status.textContent, /2 imported.*1 already.*1 failed/);
+    assert.match(root.querySelector('[role="alert"]').textContent, /First.fbx \/ Bad take: Bake to one layer/);
+    button('Cancel import').click(); input.files = Array(65).fill(files[0]); input.dispatch('change'); await flush();
+    assert.match(root.querySelector('[role="alert"]').textContent, /64/);
 });

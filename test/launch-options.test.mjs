@@ -110,3 +110,12 @@ test('the flags open the first window and no later one', () => {
     assert.deepEqual(spendLaunchFlags(launched), { guest: false, discoverable: null, ignored: [] });
     assert.deepEqual(spendLaunchFlags(spendLaunchFlags(launched)), { guest: false, discoverable: null, ignored: [] });
 });
+
+test('explicit QA user data is isolated and never depends on the launch directory', () => {
+    const root = path.parse(process.cwd()).root;
+    const options = { appDataPath: path.join(root, 'app-data'), projectRoot: path.join(root, 'checkout') };
+    const isolated = path.join(root, 'qa-profile');
+    assert.equal(resolveGridUserDataPath({ ...options, userDataOverride: isolated }), isolated);
+    assert.equal(resolveGridUserDataPath({ ...options, devLocalData: true, userDataOverride: isolated }), isolated);
+    assert.throws(() => resolveGridUserDataPath({ ...options, userDataOverride: 'relative-profile' }), /absolute path/);
+});

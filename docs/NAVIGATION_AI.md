@@ -166,6 +166,11 @@ IDs derived from component IDs, and owner-scoped teardown. They re-register
 when the `core.navigation` registry token changes, so a navigation module reload
 does not leave a runtime attached to the old service.
 
+Obstacle components wait for asynchronous mesh construction without losing
+their scheduled retry. They report loading until the target mesh is available,
+then register normally; temporary mesh removal and rebuild use the same path.
+Authority, ownership, and obstacle-budget failures still report errors.
+
 ## Core integration contract
 
 The `core.navigation` module should be loaded after `core.physics`. Its scoped

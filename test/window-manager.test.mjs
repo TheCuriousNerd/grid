@@ -18,6 +18,7 @@ import {
 } from '../src/modules/core/inventory/LocalFileProperties.js';
 import {
     createDataManagerView,
+    createGraphicsResourcePane,
     createFileDataView
 } from '../src/modules/core/ui/FileDataView.js';
 import { PrefabPane } from '../src/modules/core/inventory/ObjectTemplatePane.js';
@@ -39,11 +40,99 @@ import {
     PRIVATE_WINDOW_ANCHOR_KIND,
     WindowManager
 } from '../src/modules/core/ui/WindowManager.js';
+import { registerWindowConsoleCommand } from '../src/modules/core/ui/index.js';
 import {
     MAXIMIZE_WINDOWS_EDGE_TO_EDGE_SETTING
 } from '../src/modules/core/ui/WindowPreferences.js';
 import { WorldInteractions } from '../src/modules/core/ui/WorldInteractions.js';
 import { WindowEntity, WINDOW_WORLD_SCALE } from '../src/modules/core/entities/default/WindowEntity.js';
+
+test('window diagnostics summarize lifecycle state and the console command inspects it read-only', () => {
+    const manager = new WindowManager({ modules: { get: () => null } });
+    manager.kinds.set('core.console:console', () => {});
+    manager.worldSurfaces.add({});
+    manager.windows.add({
+        title: 'Debug Console',
+        kind: 'core.console:console',
+        entityId: null,
+        minimized: false,
+        preMaximize: null,
+        privatePlacement: false,
+        placeable: true,
+        resizable: true,
+        el: { hidden: false }
+    });
+    manager.windows.add({
+        title: 'Private Browser',
+        kind: 'core.browser:browser',
+        entityId: 'window-entity',
+        minimized: false,
+        preMaximize: null,
+        privatePlacement: true,
+        placeable: true,
+        resizable: true,
+        el: { hidden: false }
+    });
+    const diagnostics = manager.getDiagnostics();
+    assert.deepEqual(diagnostics, {
+        registeredKinds: 1,
+        worldSurfaces: 1,
+        layerMode: 'behind',
+        windows: [
+            {
+                id: 'desktop-1',
+                title: 'Debug Console',
+                kind: 'core.console:console',
+                state: 'desktop',
+                entityId: null,
+                visible: true,
+                placeable: true,
+                resizable: true,
+                privatePlacement: false
+            },
+            {
+                id: 'window-entity',
+                title: 'Private Browser',
+                kind: 'core.browser:browser',
+                state: 'placed',
+                entityId: 'window-entity',
+                visible: true,
+                placeable: true,
+                resizable: true,
+                privatePlacement: true
+            }
+        ]
+    });
+
+    const logs = [];
+    let command = null;
+    const consoleApi = {
+        log: (message, color, level) => logs.push({ message, color, level }),
+        registerCommand: (name, callback, help, metadata) => {
+            command = { name, callback, help, metadata };
+            return () => true;
+        }
+    };
+    const uiApi = { getWindowDiagnostics: () => diagnostics };
+    const grid = {
+        moduleId: 'core.ui',
+        modules: {
+            get: (id) => ({
+                'core.console': { api: consoleApi },
+                'core.ui': { api: uiApi }
+            })[id] || null
+        }
+    };
+    assert.equal(registerWindowConsoleCommand({ grid, api: uiApi }), true);
+    command.callback(['summary']);
+    command.callback(['list']);
+    command.callback(['info', 'window-entity']);
+    assert.equal(command.name, 'windows');
+    assert.equal(command.metadata.owner, 'core.ui');
+    assert.ok(logs.some((entry) => entry.message.includes('2 total · 1 desktop · 1 placed')));
+    assert.ok(logs.some((entry) => entry.message.includes('desktop-1 · Debug Console')));
+    assert.ok(logs.some((entry) => entry.message.includes('kind core.browser:browser · placed')));
+});
 
 class FakeElement {
     constructor(tagName, document) {
@@ -447,7 +536,93 @@ test('managed window creation clamps click-positioned panels to the viewport', (
     assert.equal(win.el.style.top, '220px');
 });
 
-test('managed windows resize from their left, right, and bottom edges and bottom-left corner', (t) => {
+test('flush panels clip content separately from exterior grips and retain native resizing', (t) => {
+    const { manager } = createHarness(t);
+    const panel = manager.create({ contentPadding: false });
+    assert.match(panel.body.style.cssText, /padding:0;overflow:/);
+    assert.equal(panel.el.dataset.gridWindowExteriorResize, 'true');
+    assert.equal(panel.el.style.overflow, 'visible');
+    assert.equal(panel.el.style.resize, 'none', 'the placement host uses exterior grips');
+    assert.ok(panel.resizeHandles['bottom-right']);
+    assert.notEqual(panel.frame, panel.el);
+    assert.ok(panel.el.children.includes(panel.frame));
+    assert.ok(panel.frame.children.includes(panel.body));
+    assert.ok(!panel.el.children.includes(panel.body));
+    assert.match(panel.frame.style.cssText, /position:relative;overflow:hidden/);
+    assert.match(panel.frame.style.cssText, /border-radius:6px/);
+    assert.equal(panel.frame.style.resize, 'both');
+    panel.preMaximize = {};
+    manager._syncMaximizeChrome(panel);
+    assert.equal(panel.frame.style.resize, 'none');
+    panel.preMaximize = null;
+    manager._syncMaximizeChrome(panel);
+    assert.equal(panel.frame.style.resize, 'both');
+    const guest = manager.create({ contentPadding: false, guestResizeClearance: true });
+    assert.match(guest.body.style.cssText, /padding:0;overflow:/);
+    assert.equal(guest.el.dataset.gridWindowGuestClearance, 'true',
+        'guest clearance moves outside the frame, not into its content');
+    manager._syncMaximizeChrome(guest);
+    assert.equal(guest.el.style.resize, 'none', 'the placement host stays independent of the native frame');
+    const fixed = manager.create({ contentPadding: false, resizable: false });
+    assert.equal(fixed.el.dataset.gridWindowExteriorResize, 'false');
+    assert.deepEqual(Object.keys(fixed.resizeHandles), []);
+});
+
+test('native frame resizing synchronizes the host and resumes fill sizing', (t) => {
+    const { manager } = createHarness(t);
+    const win = manager.create({ contentPadding: false });
+    win.el.style.maxWidth = '500px';
+    win.el.style.maxHeight = '400px';
+    for (const entityId of [null, 'placed-window']) {
+        win.entityId = entityId;
+        win.frame.style.width = '450px';
+        win.frame.style.height = '350px';
+        manager._syncNativeFrameSize(win);
+        assert.equal(win.el.style.width, '450px');
+        assert.equal(win.el.style.height, '350px');
+        assert.equal(win.frame.style.width, '100%');
+        assert.equal(win.frame.style.height, '100%');
+    }
+    win.frame.style.width = '900px';
+    win.frame.style.height = '1px';
+    manager._syncNativeFrameSize(win);
+    assert.equal(win.el.style.width, '500px');
+    assert.equal(win.el.style.height, `${win.minHeight}px`);
+    win.preMaximize = {};
+    win.frame.style.width = '300px';
+    manager._syncNativeFrameSize(win);
+    assert.equal(win.el.style.width, '500px', 'a late native observation cannot resize a maximized host');
+    assert.equal(win.frame.style.width, '100%');
+});
+
+for (const guestResizeClearance of [false, true]) test(`placed panel hit testing includes exterior grips (guestResizeClearance=${guestResizeClearance})`, (t) => {
+    const { manager } = createHarness(t);
+    const win = manager.create({ contentPadding: false, guestResizeClearance });
+    const size = { width: 300, height: 200 };
+    const gap = guestResizeClearance ? 9 : 0;
+    assert.equal(manager._exteriorResizeEdge(win, -gap - 3, 100, size), 'left');
+    assert.equal(manager._exteriorResizeEdge(win, 303 + gap, 100, size), 'right');
+    assert.equal(manager._exteriorResizeEdge(win, 100, 203 + gap, size), 'bottom');
+    assert.equal(manager._exteriorResizeEdge(win, 309 + gap, 209 + gap, size), 'bottom-right');
+    assert.equal(manager._exteriorResizeEdge(win, -gap - 9, 209 + gap, size), 'bottom-left');
+    assert.equal(manager._exteriorResizeEdge(win, -gap - 9, -gap - 9, size), 'top-left');
+    assert.equal(manager._exteriorResizeEdge(win, 309 + gap, -gap - 9, size), 'top-right');
+    assert.equal(manager._exteriorResizeEdge(win, -gap - 17, -gap - 9, size), null);
+    assert.equal(manager._exteriorResizeEdge(win, 309 + gap, -gap - 17, size), null);
+    assert.equal(manager._exteriorResizeEdge(win, 100, -gap - 9, size), null);
+    if (guestResizeClearance) {
+        assert.equal(manager._exteriorResizeEdge(win, 304, 100, size), null);
+        assert.equal(manager._exteriorResizeEdge(win, -4, -4, size), null);
+        assert.equal(manager._exteriorResizeEdge(win, 304, -4, size), null);
+    }
+    assert.equal(manager._exteriorResizeEdge(win, 299, 100, size), null);
+    win.preMaximize = {};
+    assert.equal(manager._exteriorResizeEdge(win, 303 + gap, 100, size), null);
+    assert.equal(manager._exteriorResizeEdge(win, -gap - 9, -gap - 9, size), null);
+    assert.equal(manager._exteriorResizeEdge(win, 309 + gap, -gap - 9, size), null);
+});
+
+for (const contentPadding of [true, false]) test(`managed windows resize from every edge (contentPadding=${contentPadding})`, (t) => {
     const { document, manager } = createHarness(t);
     const listeners = new Map();
     window.addEventListener = (type, listener) => {
@@ -468,6 +643,7 @@ test('managed windows resize from their left, right, and bottom edges and bottom
 
     const win = manager.create({
         title: 'Resizable',
+        contentPadding,
         x: 120,
         y: 100,
         width: 300,
@@ -475,7 +651,9 @@ test('managed windows resize from their left, right, and bottom edges and bottom
         minWidth: 180,
         minHeight: 80
     });
-    assert.deepEqual(Object.keys(win.resizeHandles), ['left', 'right', 'bottom', 'bottom-left']);
+    assert.deepEqual(Object.keys(win.resizeHandles), contentPadding
+        ? ['left', 'right', 'bottom', 'top-left', 'top-right', 'bottom-left']
+        : ['left', 'right', 'bottom', 'top-left', 'top-right', 'bottom-left', 'bottom-right']);
     assert.equal(win.resizeHandles.left.getAttribute('aria-label'), 'Resize window from left edge');
     assert.equal(win.resizeHandles.right.getAttribute('aria-label'), 'Resize window from right edge');
     assert.equal(win.resizeHandles.bottom.getAttribute('aria-label'), 'Resize window from bottom edge');
@@ -491,12 +669,22 @@ test('managed windows resize from their left, right, and bottom edges and bottom
         'the corner is an L inside the frame the body reserves, so no pressable pixel of '
             + 'it sits within an Electron guest’s nine-pixel motion-routing clearance'
     );
-    assert.equal(win.el.style.resize, 'both', 'the native bottom-right corner remains available');
+    assert.equal(win.el.style.resize, contentPadding ? 'both' : 'none');
     assert.match(
         win.body.style.cssText,
-        /padding:10px 12px;margin:0 7px 7px/,
+        contentPadding ? /padding:10px 12px;margin:0 7px 7px/ : /padding:0;overflow:/,
         'the scrollport is inset behind the grips and guests retain at least nine pixels of clearance'
     );
+
+    if (!contentPadding) {
+        win.resizeHandles['bottom-right'].dispatch('mousedown', pointer(420, 300));
+        dispatchWindow('mousemove', pointer(460, 330));
+        assert.equal(win.el.style.width, '340px');
+        assert.equal(win.el.style.height, '230px');
+        dispatchWindow('mouseup', pointer(460, 330));
+        win.el.style.width = '300px';
+        win.el.style.height = '200px';
+    }
 
     win.resizeHandles.left.dispatch('mousedown', pointer(120));
     dispatchWindow('mousemove', pointer(80));
@@ -527,6 +715,46 @@ test('managed windows resize from their left, right, and bottom edges and bottom
     assert.equal(win.el.style.height, '240px', 'and grows on the vertical axis in the same drag');
     assert.equal(win.el.style.left, '80px', 'while the desktop right edge stays pinned');
     dispatchWindow('mouseup', pointer(80, 340));
+
+    for (const corner of ['top-left', 'top-right']) {
+        const left = corner === 'top-left';
+        const startX = left ? 120 : 420;
+        const handle = win.resizeHandles[corner];
+        assert.equal(handle.getAttribute('aria-label'), `Resize window from ${corner} corner`);
+        assert.equal(handle.getAttribute('aria-orientation'), null);
+        win.el.style.width = '300px';
+        win.el.style.height = '200px';
+        win.el.style.left = '120px';
+        win.el.style.top = '100px';
+        win.el.style.maxWidth = '360px';
+        win.el.style.maxHeight = '260px';
+        handle.dispatch('mousedown', pointer(startX, 100));
+        assert.equal(win.resizeShield.style.cursor, left ? 'nwse-resize' : 'nesw-resize');
+        dispatchWindow('mousemove', pointer(startX + (left ? -40 : 40), 60));
+        assert.equal(win.el.style.width, '340px');
+        assert.equal(win.el.style.height, '240px');
+        assert.equal(win.el.style.left, left ? '80px' : '120px');
+        assert.equal(win.el.style.top, '60px', 'top resizing keeps the desktop bottom edge fixed');
+
+        dispatchWindow('mousemove', pointer(startX + (left ? 500 : -500), 500));
+        assert.equal(win.el.style.width, '180px', 'inward drags respect the minimum width');
+        assert.equal(win.el.style.height, '80px', 'inward drags respect the minimum height');
+        assert.equal(win.el.style.left, left ? '240px' : '120px');
+        assert.equal(win.el.style.top, '220px', 'clamping still pins the opposite corner');
+
+        dispatchWindow('mousemove', pointer(startX + (left ? -500 : 500), -500));
+        assert.equal(win.el.style.width, '360px', 'outward drags respect the maximum width');
+        assert.equal(win.el.style.height, '260px', 'outward drags respect the maximum height');
+        assert.equal(win.el.style.left, left ? '60px' : '120px');
+        assert.equal(win.el.style.top, '40px');
+        dispatchWindow('mouseup', pointer(startX, 100));
+        assert.equal(win.resizeShield, null);
+
+        win.preMaximize = {};
+        handle.dispatch('mousedown', pointer(startX, 100));
+        assert.equal(win.resizeShield, null, 'maximized windows cannot begin a corner resize');
+        win.preMaximize = null;
+    }
 });
 
 test('placed windows translate edge drags through their CSS3D plane', (t) => {
@@ -564,6 +792,20 @@ test('placed windows translate edge drags through their CSS3D plane', (t) => {
     assert.equal(win.el.style.height, '250px',
         'the bottom edge uses local plane pixels instead of raw screen scale');
     dispatchWindow('mouseup', pointer(120, 125));
+
+    for (const corner of ['top-left', 'top-right']) {
+        win.el.style.width = '300px';
+        win.el.style.height = '200px';
+        const { left, top } = win.el.style;
+        const endX = corner === 'top-left' ? 80 : 120;
+        win.resizeHandles[corner].dispatch('mousedown', pointer(100, 100));
+        dispatchWindow('mousemove', pointer(endX, 85));
+        assert.equal(win.el.style.width, '340px');
+        assert.equal(win.el.style.height, '230px', 'top corners grow upward in local plane pixels');
+        assert.equal(win.el.style.left, left, 'placed windows keep their centered spatial anchor');
+        assert.equal(win.el.style.top, top);
+        dispatchWindow('mouseup', pointer(endX, 85));
+    }
 });
 
 test('managed window roots stay opaque for punch-through compositing', (t) => {
@@ -1989,6 +2231,35 @@ test('deleting a private anchor clears its local reconstruction record', (t) => 
     assert.equal(manager.windows.has(win), true, 'the owner keeps a desktop window');
     assert.equal(privateRecords['private-anchor'], undefined);
     assert.equal(manager.privatePlacementRecords.has('private-anchor'), false);
+});
+
+test('window anchors distinguish implementation replacement from deletion', (t) => {
+    const { grid, manager } = createHarness(t);
+    const win = manager.create({ title: 'Placed panel', kind: 'test-panel' });
+    win.entityId = 'window-anchor';
+    win.ownsEntity = true;
+    let adoptions = 0;
+    manager._maybeAdopt = () => { adoptions++; };
+
+    grid.modules.emit('entity:implementation-replaced', {
+        id: win.entityId,
+        entity: { id: win.entityId, type: 'core:window', data: {} }
+    });
+    assert.equal(win.entityId, 'window-anchor');
+    assert.equal(adoptions, 1);
+
+    grid.modules.emit('entity:implementation-replaced', {
+        id: win.entityId,
+        entity: {
+            id: win.entityId,
+            type: 'core:window',
+            data: {},
+            isUnavailableType: true
+        }
+    });
+    assert.equal(win.entityId, null,
+        'an unavailable window provider returns the owner surface to the desktop');
+    assert.equal(manager.windows.has(win), true);
 });
 
 test('window content is told when it stops being on screen', (t) => {
@@ -3575,7 +3846,7 @@ test('local file lookups distrust a stale Inventory pane before reporting a file
         'a pane that has the row still answers without the catalog');
 });
 
-test('Previews settings edit every preview budget and save them in one policy write', async (t) => {
+test('Graphics settings edit every preview budget and save them in one policy write', async (t) => {
     const { document, grid } = createHarness(t);
     grid.ctx = { setTimeout: () => 0 };
     let policy = {
@@ -3597,7 +3868,7 @@ test('Previews settings edit every preview budget and save them in one policy wr
         }
     } : null;
 
-    const view = createDataManagerView(grid, { initialTab: 'previews' });
+    const view = createGraphicsResourcePane(grid);
     document.body.appendChild(view);
     await new Promise((resolve) => setImmediate(resolve));
 
@@ -3608,7 +3879,7 @@ test('Previews settings edit every preview budget and save them in one policy wr
     };
     collect(view);
     const [modelLimit, modelVertices, imageLimit, imageDimension, animatedDimension] = inputs;
-    assert.equal(inputs.length, 5, 'models and images each carry their own budgets');
+    assert.equal(inputs.length, 5, 'model and image budgets remain separate from avatar presets');
     assert.deepEqual(inputs.map((input) => input.value),
         ['50', '2000000', '128', '2048', '1024'],
         'the saved policy is shown in MiB, vertices, and pixels');
@@ -3652,7 +3923,7 @@ test('Previews settings edit every preview budget and save them in one policy wr
         ['50', '2000000', '128', '2048', '1024']);
     assert.equal(saved.length, 2, 'restoring defaults fills the fields without writing them');
 
-    view._disposeFileDataView?.();
+    view._dispose?.();
 });
 
 test('Cyberdeck Data omits Space Files and restores its legacy tab to Overview', (t) => {
@@ -3666,9 +3937,52 @@ test('Cyberdeck Data omits Space Files and restores its legacy tab to Overview',
     document.body.appendChild(view);
 
     const labels = view.children[0].children.map((button) => button.textContent);
-    assert.deepEqual(labels, ['Overview', 'Previews', 'Storage Rules']);
+    assert.deepEqual(labels, ['Overview', 'Storage Rules']);
     assert.equal(selected, 'overview');
     assert.equal(view.textContent.includes('Space Files'), false);
+    view._disposeFileDataView?.();
+});
+
+test('Cyberdeck Data renders registered data sections as subtabs', (t) => {
+    const { document, grid } = createHarness(t);
+    assert.equal(document.getElementById('cyberdeck-settings-styles'), null);
+    let disposed = 0;
+    const legacySection = {
+        id: 'core.legacy:migrations',
+        label: 'Legacy Data',
+        description: 'Move old data forward',
+        icon: 'grid:archive',
+        owner: 'core.legacy',
+        data: true
+    };
+    const settingsRegistry = {
+        listSections: () => [legacySection],
+        renderSection: (id, container) => {
+            assert.equal(id, legacySection.id);
+            container.textContent = 'legacy controls';
+            return () => { disposed++; };
+        }
+    };
+    grid.modules.get = (id) => id === 'core.ui' ? { settingsRegistry } : null;
+
+    const selected = [];
+    const view = createDataManagerView(grid, {
+        initialTab: legacySection.id,
+        onTabChange: (id) => selected.push(id)
+    });
+    document.body.appendChild(view);
+
+    assert.ok(document.getElementById('cyberdeck-settings-styles'),
+        'opening Data first installs the shared settings-section styles');
+    const tabs = view.children[0].children;
+    assert.deepEqual(tabs.map((tab) => tab.textContent),
+        ['Overview', 'Storage Rules', 'Legacy Data']);
+    assert.equal(tabs[2].getAttribute('aria-selected'), 'true');
+    assert.equal(view.querySelector('.cyb-settings-module-body').textContent, 'legacy controls');
+    assert.deepEqual(selected, [legacySection.id]);
+
+    tabs[0].dispatch('click');
+    assert.equal(disposed, 1, 'leaving Legacy Data tears down its registered surface');
     view._disposeFileDataView?.();
 });
 
@@ -4184,6 +4498,53 @@ test('point renderers in front of punched DOM keep input with the world', (t) =>
     });
 });
 
+test('Gaussian sources occlude punched DOM input without raycasting the shared draw pass', (t) => {
+    const { grid, manager } = createHarness(t);
+    const parts = createPunchHarnessScene();
+    parts.scene.remove(parts.occluder);
+    installPunchHarness(grid, manager, parts);
+
+    const source = new THREE.Object3D();
+    source.userData.gridGaussianSplat = { format: 'spz' };
+    source.opacity = 1;
+    source.raycast = (raycaster, hits) => {
+        hits.push({
+            distance: 3,
+            point: raycaster.ray.at(3, new THREE.Vector3()),
+            object: source
+        });
+    };
+    parts.scene.add(source);
+
+    const sharedGeometry = new THREE.PlaneGeometry();
+    const sharedMaterial = new THREE.MeshBasicMaterial();
+    const sharedRenderer = new THREE.Mesh(sharedGeometry, sharedMaterial);
+    sharedRenderer.userData.gridGaussianSplatRenderer = true;
+    parts.scene.add(sharedRenderer);
+
+    const win = manager.create({ title: 'Splat-backed input' });
+    manager._attachTo3D(win, parts.entity);
+    manager.onUpdate(0.3);
+
+    assert.ok(manager.placedWindowOcclusionCandidates.includes(source));
+    assert.equal(manager.placedWindowOcclusionCandidates.includes(sharedRenderer), false,
+        'Spark\'s full-screen draw mesh is not itself world geometry');
+    const center = parts.project(new THREE.Vector3());
+    assert.equal(manager._hitTestPlacedWindowAtScreen(center.x, center.y), null,
+        'a raycastable splat in front of the window keeps input with the world');
+
+    source.opacity = 0;
+    assert.equal(manager._hitTestPlacedWindowAtScreen(center.x, center.y)?.win, win,
+        'a model-wide hidden splat leaves the punched DOM interactive');
+
+    t.after(() => {
+        sharedGeometry.dispose();
+        sharedMaterial.dispose();
+        parts.occluder.geometry.dispose();
+        parts.occluderMaterial.dispose();
+    });
+});
+
 test('the canvas yields native pointer events over visible window pixels only', (t) => {
     const { grid, manager } = createHarness(t);
     const parts = createPunchHarnessScene();
@@ -4335,15 +4696,19 @@ test('disabled, hidden, and detached targets clear active fallback routes immedi
         'retracting a window cannot retain a route to its former world DOM');
 });
 
-test('post-processing and XR stack the window layer above the canvas and back', (t) => {
+test('alpha-safe post-processing keeps window occlusion while legacy compositing and XR overlay', (t) => {
     const { grid, manager } = createHarness(t);
     const parts = createPunchHarnessScene();
     const { entity, project } = parts;
     let compositing = false;
+    let preservesAlpha = true;
     const xr = { isPresenting: false };
     parts.canvas.xr = undefined;
     installPunchHarness(grid, manager, parts, {
-        postProcessManager: { isCompositing: () => compositing }
+        postProcessManager: {
+            isCompositing: () => compositing,
+            preservesPlacedDomAlpha: () => preservesAlpha
+        }
     });
     const baseGet = grid.modules.get;
     grid.modules.get = (id) => {
@@ -4376,9 +4741,20 @@ test('post-processing and XR stack the window layer above the canvas and back', 
 
     compositing = true;
     manager.onUpdate(0.016);
+    assert.equal(manager.windowLayerMode, 'behind',
+        'the core composer advertises and preserves punched coverage');
+    assert.notEqual(manager.cssUnderlayRenderer.domElement.style.zIndex, '4',
+        'alpha-safe compositing never raises the DOM layer above WebGL');
+    assert.equal(win.punchMesh.visible, true);
+    assert.equal(surface.punchMesh.visible, true);
+    assert.equal(manager._hitTestPlacedWindowAtScreen(coveredPoint.x, coveredPoint.y), null,
+        'world geometry still occludes a placed window while effects are active');
+
+    preservesAlpha = false;
+    manager.onUpdate(0.016);
     assert.equal(manager.windowLayerMode, 'overlay');
     assert.equal(manager.cssUnderlayRenderer.domElement.style.zIndex, '4',
-        'while the composer owns the frame the shared window/surface layer rises above the canvas');
+        'an unknown or legacy composer keeps the conservative overlay fallback');
     assert.equal(win.punchMesh.visible, false,
         'no hole is punched while the composer may discard destination alpha');
     assert.equal(surface.punchMesh.visible, false,
@@ -5038,4 +5414,62 @@ test('manager teardown removes minimized chrome and its owned stylesheet', (t) =
     assert.equal(manager.minimizedDock, null);
     assert.equal(document.getElementById('grid-window-styles'), null);
     assert.equal(document.body.children.length, 0);
+});
+
+test('desktop core reload restores independent windows and layout but excludes placed and unavailable kinds', t => {
+    const { manager } = createHarness(t);
+    const restoredStates = [];
+    const create = manager.create.bind(manager);
+    manager.create = options => {
+        const win = create(options);
+        win.el.getBoundingClientRect = () => ({ width: parseFloat(win.el.style.width) || options.width || 260, height: parseFloat(win.el.style.height) || options.height || 200 });
+        return win;
+    };
+    manager.registerKind('test:resume', (params, context) => {
+        restoredStates.push(context.reloadState);
+        return { title: params.title };
+    });
+    const first = manager.create({ kind: 'test:resume', params: { title: 'one' }, x: 50, y: 60, width: 400, height: 300, captureReloadState: () => ({ tabs: ['https://example.com'] }) });
+    const second = manager.create({ kind: 'test:resume', params: { title: 'two' }, x: 100, y: 120, width: 300, height: 200 });
+    first.toggleMaximize();
+    second.minimize();
+    manager._applyFreeMinimizedPosition(second, { x: 420, y: 280 });
+    const placed = manager.create({ kind: 'test:resume', params: { title: 'placed' } });
+    placed.entityId = 'world-anchor';
+    manager.create({ title: 'Unknown', kind: 'missing' });
+    const session = manager.captureDesktopSession();
+    assert.equal(session.length, 2);
+    first.close(); second.close();
+    manager.restoreDesktopSession([...session, { ...session[0], kind: 'missing' }]);
+    const desktop = [...manager.windows].filter(win => win.kind === 'test:resume' && !win.entityId);
+    assert.equal(desktop.length, 2);
+    assert.deepEqual(restoredStates, [undefined, { tabs: ['https://example.com'] }]);
+    const one = desktop.find(win => win.params.title === 'one');
+    const two = desktop.find(win => win.params.title === 'two');
+    assert.equal(one.isMaximized(), true);
+    one.toggleMaximize();
+    assert.equal(one.el.style.left, '50px');
+    assert.equal(one.el.style.width, '400px');
+    assert.equal(two.minimized, true);
+    assert.deepEqual(two.minimizedFreePosition, { x: 420, y: 280 });
+    assert.equal(two.minimizedEl.style.left, '420px');
+    assert.equal(two.minimizedEl.style.top, '280px');
+    assert.equal(two.minimizedEl.classList.contains('grid-window-minimized--free'), true);
+    assert.equal([...manager.windows].filter(win => win.entityId === 'world-anchor').length, 1);
+    manager.restoreDesktopSession(session);
+    assert.equal([...manager.windows].filter(win => win.kind === 'test:resume' && !win.entityId).length, 2, 'already open boot windows are reused');
+    assert.deepEqual(two.minimizedFreePosition, { x: 420, y: 280 });
+    two.restore();
+    const visibleSession = manager.captureDesktopSession();
+    two.close();
+    manager.restoreDesktopSession(visibleSession);
+    const reopened = [...manager.windows].find(win => win.params?.title === 'two');
+    assert.equal(reopened.minimized, false);
+    reopened.minimize();
+    assert.deepEqual(reopened.minimizedFreePosition, { x: 420, y: 280 }, 'visible windows retain where their minimized box was parked');
+    for (const position of [undefined, null, { x: '420', y: 280 }, { x: 420, y: Infinity }]) {
+        manager.restoreDesktopSession([{ ...session.find(record => record.params.title === 'two'), minimizedFreePosition: position }]);
+        assert.equal(reopened.minimizedFreePosition, null, 'legacy or invalid positions return to the dock');
+        assert.equal(reopened.minimizedEl.classList.contains('grid-window-minimized--free'), false);
+    }
 });

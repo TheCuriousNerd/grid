@@ -1,3 +1,5 @@
+import { listSceneObjects, sceneObjectLabel } from '../ui/SceneTargetOptions.js';
+import { buildTargetPicker, TARGET_PICKER_STYLES } from '../ui/TargetPicker.js';
 import { normalizeCreatorGrants } from './CreatorRuntimeABI.js';
 import {
     analyzeVisualGraph,
@@ -837,8 +839,13 @@ export class VisualGraphSession {
     }
 
     _field(label, control, description = null) {
-        const field = el('label', 'vge-field');
+        const field = el('div', 'vge-field');
+        field.setAttribute('role', 'group');
+        field.setAttribute('aria-label', label);
         field.append(el('span', 'vge-field-label', label));
+        const input = control.querySelector?.('input, textarea, select') || control;
+        if (['INPUT', 'TEXTAREA', 'SELECT'].includes(input.tagName)
+            && !input.getAttribute?.('aria-label')) input.setAttribute('aria-label', label);
         field.append(control);
         if (description) field.append(el('span', 'vge-field-note', description));
         return field;
@@ -936,6 +943,8 @@ export class VisualGraphSession {
             wrap.append(this._jsonInput(value, onChange));
         } else if (kind === 'any') {
             wrap.append(this._anyEditor(value, onChange));
+        } else if (kind === 'object-id' || kind === 'object-label') {
+            wrap.append(this._objectPicker(value, onChange, { byLabel: kind === 'object-label' }));
         } else if (kind === 'component-id') {
             wrap.append(this._componentPicker(value, onChange));
         } else {
@@ -981,24 +990,44 @@ export class VisualGraphSession {
         return wrap;
     }
 
+    _objectPicker(value, onChange, { byLabel = false } = {}) {
+        const picker = buildTargetPicker({
+            value: value || '', label: byLabel ? 'Graph target object label' : 'Graph target object',
+            options: () => [
+                ...(!byLabel ? [{ value: '', label: 'This object' }] : []),
+                ...listSceneObjects(this.grid)
+                    .filter((entity) => !byLabel || entity.data?.displayLabel?.trim())
+                    .map((entity) => ({
+                        value: byLabel ? entity.data.displayLabel.trim() : entity.id,
+                        label: sceneObjectLabel(entity)
+                    }))
+            ],
+            allowCustom: true,
+            customLabel: byLabel ? 'Use label' : 'Use ID',
+            onChange: (next) => onChange(byLabel ? next : next || null)
+        });
+        return picker.root;
+    }
+
     _componentPicker(value, onChange) {
         const wrap = el('div', 'vge-component-pick');
-        const components = (this._api()?.getComponents?.(this.target) || [])
-            .filter((component) => component?.id && component.id !== this.componentId);
         const definitions = new Map(this._definitions()
             .map((definition) => [definition.type, definition]));
-        const select = el('select', 'vge-select');
-        select.append(new Option('Choose a component…', ''));
-        for (const component of components) {
-            const name = definitions.get(component.type)?.displayName || component.type;
-            select.append(new Option(
-                `${name} (${String(component.id).slice(0, 8)})`, component.id));
-        }
-        const known = components.some((component) => component.id === value);
-        if (value && !known) select.append(new Option(`${value} (missing)`, value));
-        select.value = value || '';
-        select.addEventListener('change', () => onChange(select.value));
-        wrap.append(select);
+        const picker = buildTargetPicker({
+            value: value || '', label: 'Graph target component',
+            placeholder: 'Search components…',
+            options: () => [
+                { value: '', label: 'Choose a component…' },
+                ...(this._api()?.getComponents?.(this.target) || [])
+                    .filter((component) => component?.id && component.id !== this.componentId)
+                    .map((component) => ({
+                        value: component.id,
+                        label: `${definitions.get(component.type)?.displayName || component.type} · ${String(component.id).slice(0, 8)}`
+                    }))
+            ],
+            onChange
+        });
+        wrap.append(picker.root);
         return wrap;
     }
 
@@ -1527,6 +1556,7 @@ export class VisualGraphEditorWindow {
         const style = document.createElement('style');
         style.id = STYLE_ID;
         style.textContent = `
+            ${TARGET_PICKER_STYLES}
             .vge-root { display:flex;flex-direction:column;height:100%;min-height:0;color:#e5e7eb;font:12px/1.4 Inter,system-ui,sans-serif;outline:none; }
             .vge-toolbar { display:flex;align-items:center;gap:10px;padding:8px 10px;border-bottom:1px solid rgba(255,255,255,.1);flex-wrap:wrap; }
             .vge-title { display:flex;flex-direction:column;min-width:0; }

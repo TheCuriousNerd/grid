@@ -13,10 +13,71 @@ import { WebSocket } from 'ws';
 import { P2PManager } from '../server/p2p.js';
 import { startServer } from '../server/server.js';
 import { StorageManager } from '../src/modules/core/storage/StorageManager.js';
+import {
+    formatStorageBytes,
+    registerStorageConsoleCommand
+} from '../src/modules/core/storage/index.js';
 
 
 const sha256 = (value) => createHash('sha256').update(value).digest('hex');
 process.env.GRID_DISABLE_P2P = 'true';
+
+test('storage diagnostics format sizes and report live blob/reference state', async () => {
+    assert.equal(formatStorageBytes(1536), '1.50 KiB');
+    assert.equal(formatStorageBytes(undefined), '--');
+
+    const logs = [];
+    const commands = new Map();
+    const requests = [];
+    const stats = {
+        count: 3,
+        totalBytes: 2048,
+        referencedBytes: 1024,
+        referenceCount: 2,
+        brokenReferenceCount: 1,
+        partialCount: 1,
+        partialBytes: 512,
+        remoteCacheBytes: 256,
+        byOrigin: {
+            owned: { count: 1, bytes: 1024 },
+            remote: { count: 1, bytes: 768 },
+            unknown: { count: 1, bytes: 256 }
+        },
+        references: [{ hash: 'abcdef0123456789', broken: true, reason: 'file missing' }]
+    };
+    const storageApi = {
+        getBlobStats: async (options) => {
+            requests.push(options);
+            return stats;
+        }
+    };
+    const consoleApi = {
+        log: (message, color, level) => logs.push({ message, color, level }),
+        registerCommand: (name, callback, help, metadata) => {
+            commands.set(name, { callback, help, metadata });
+            return () => true;
+        }
+    };
+    const grid = {
+        moduleId: 'core.storage',
+        modules: {
+            get: (id) => ({
+                'core.console': { api: consoleApi },
+                'core.storage': { api: storageApi }
+            })[id] || null
+        }
+    };
+    assert.equal(registerStorageConsoleCommand({ grid, api: storageApi }), true);
+
+    await commands.get('storage').callback(['status']);
+    await commands.get('storage').callback(['blobs']);
+    await commands.get('storage').callback(['missing']);
+    assert.equal(commands.get('storage').metadata.owner, 'core.storage');
+    assert.ok(logs.some((entry) => entry.message.includes('3 available blobs')));
+    assert.ok(logs.some((entry) => entry.message.includes('remote cache: 256 B')));
+    assert.ok(logs.some((entry) => entry.message.includes('abcdef012345 · file missing')));
+    assert.deepEqual(requests.at(-1), { details: true });
+});
 
 const partialHeaders = (session, extra = {}) => ({
     ...extra,
@@ -173,19 +234,6 @@ async function waitForRecoveryJob(base, jobId, timeoutMs = 10_000) {
     throw new Error(`Timed out waiting for missing-file search ${jobId}`);
 }
 
-async function waitForRecoveryProgress(base, jobId, predicate, timeoutMs = 10_000) {
-    const deadline = Date.now() + timeoutMs;
-    while (Date.now() < deadline) {
-        const status = await json(await fetch(`${base}/recovery/jobs/${jobId}`));
-        if (predicate(status)) return status;
-        if (['complete', 'failed', 'cancelled'].includes(status.state)) {
-            throw new Error(`Missing-file search ${jobId} ended before expected progress`);
-        }
-        await new Promise((resolve) => setTimeout(resolve, 10));
-    }
-    throw new Error(`Timed out waiting for missing-file search progress ${jobId}`);
-}
-
 async function createReference(started, base, sourcePath, options = {}) {
     const stat = await fs.stat(sourcePath);
     const prepared = started.createFileReferenceToken(sourcePath, {
@@ -285,6 +333,7 @@ test('the production preload derives file authority only from the File brand che
                 }
             };
         },
+        process: { platform: 'win32' },
         window: {
             addEventListener(type, listener) { listeners.set(type, listener); }
         },
@@ -468,6 +517,32 @@ test('blob reads bypass stale negative browser caches and direct URLs use the re
         assert.equal(manager.getBlobUrl(hash, { downloadName: 'sky box.png' }),
             `http://localhost:312/api/storage/blob/${hash}?gridBlob=3&download=sky+box.png`);
     });
+
+test('server-backed range reads reject oversized or ignored Range responses before buffering them', async (t) => {
+    const originalWindow = globalThis.window;
+    const originalFetch = globalThis.fetch;
+    t.after(() => {
+        if (originalWindow === undefined) delete globalThis.window;
+        else globalThis.window = originalWindow;
+        globalThis.fetch = originalFetch;
+    });
+    globalThis.window = { location: { search: '?serverPort=312' }, gridProfileSession: null };
+    const manager = new StorageManager('grid');
+    const hash = 'a'.repeat(64);
+    let cancelled = false;
+    globalThis.fetch = async () => new Response(new ReadableStream({
+        start(controller) { controller.enqueue(new Uint8Array([1, 2, 3, 4])); },
+        cancel() { cancelled = true; }
+    }), { status: 206 });
+    assert.equal(await manager.loadBlobRange(hash, 0, 3), null);
+    assert.equal(cancelled, true);
+
+    globalThis.fetch = async () => new Response(new Uint8Array([1, 2]), { status: 200 });
+    assert.equal(await manager.loadBlobRange(hash, 1, 3), null,
+        'a full response cannot answer a nonzero range');
+    const small = await manager.loadBlobRange(hash, 0, 3);
+    assert.equal(small.size, 2, 'a bounded full response can answer a zero-offset range');
+});
 
 test('storage catalogs are passive by default and profile-scope exact-hash deletion', async (t) => {
     const originalWindow = globalThis.window;
@@ -1790,27 +1865,34 @@ test('missing-file recovery validates scope, skips backend data, and cancels saf
         const movedRoot = path.join(container, 'swap-root-moved');
         await fs.mkdir(swapRoot);
         const swapBytes = Buffer.from('exact match staged before its parent is swapped');
-        await fs.writeFile(path.join(swapRoot, 'a-exact.bin'), swapBytes);
-        const slowSize = 512 * 1024 * 1024;
-        const slowHandle = await fs.open(path.join(swapRoot, 'z-slow.bin'), 'w');
-        await slowHandle.truncate(slowSize);
-        await slowHandle.close();
+        const exactPath = path.join(swapRoot, 'a-exact.bin');
+        await fs.writeFile(exactPath, swapBytes);
+        const canonicalExactPath = await fs.realpath(exactPath);
+        // Swap as soon as the bytes have been read, before the recovery job
+        // can validate and commit their reference. Directory iteration order
+        // and the time needed to hash another file must not decide this race.
+        let parentSwapped = false;
+        const createReadStream = syncFs.createReadStream;
+        const recoveryStream = t.mock.method(syncFs, 'createReadStream', (sourcePath, options) => {
+            const stream = createReadStream(sourcePath, options);
+            if (sourcePath === canonicalExactPath) stream.once('end', () => {
+                syncFs.renameSync(swapRoot, movedRoot);
+                syncFs.symlinkSync(movedRoot, swapRoot, 'dir');
+                parentSwapped = true;
+            });
+            return stream;
+        });
         const swapped = started.startMissingFileSearch(swapRoot, [{
             hash: sha256(swapBytes),
             size: swapBytes.length
-        }, {
-            hash: 'd'.repeat(64),
-            size: slowSize
         }]);
-        await waitForRecoveryProgress(base, swapped.jobId,
-            (status) => status.hashedFiles >= 1 && status.candidateFiles >= 2);
-        await fs.rename(swapRoot, movedRoot);
-        await fs.symlink(movedRoot, swapRoot, 'dir');
-        const cancelledSwap = await json(await fetch(
-            `${base}/recovery/jobs/${swapped.jobId}`, { method: 'DELETE' }));
-        assert.equal(cancelledSwap.status.state, 'cancelled');
-        assert.equal(cancelledSwap.status.matchedCount, 0);
-        assert.equal(cancelledSwap.status.remainingCount, 2);
+        const swappedStatus = await swapped.done;
+        recoveryStream.mock.restore();
+        assert.equal(parentSwapped, true, 'the parent changes before the catalog commit');
+        assert.equal(swappedStatus.state, 'complete');
+        assert.equal(swappedStatus.hashedFiles, 1, 'the real file was hashed before its reference was rejected');
+        assert.equal(swappedStatus.matchedCount, 0);
+        assert.equal(swappedStatus.remainingCount, 1);
         assert.equal((await json(await fetch(
             `${base}/blob/${sha256(swapBytes)}/status`))).available, false);
     }

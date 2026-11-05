@@ -1,5 +1,6 @@
 import { DEFAULT_FILE_DATA_POLICY } from '../files/FileManager.js';
 import { enableTabStripWheelScroll } from './TabStripScroll.js';
+import { createSystemSectionPane, ensureSettingsStyles } from './SettingsView.js';
 
 const KIB = 1024;
 const MIB = KIB * 1024;
@@ -262,7 +263,8 @@ function mibValue(bytes) {
     return String(Math.round((bytes / MIB) * 100) / 100);
 }
 
-function createPreviewSettingsPane(grid, notify) {
+export function createGraphicsResourcePane(grid, notify) {
+    ensureFileDataStyles();
     const pane = document.createElement('div');
     pane.className = 'file-data-manager-pane';
     pane._grid = grid;
@@ -354,6 +356,8 @@ function createPreviewSettingsPane(grid, notify) {
         });
     actions.append(save, restore);
     pane.append(models, images, actions, status);
+    const dispose = pane._dispose;
+    pane._dispose = () => { dispose?.(); pane._disposeFileDataView?.(); };
 
     for (const input of inputs) {
         for (const event of ['input', 'change']) {
@@ -1374,14 +1378,17 @@ export function createDataManagerView(grid, {
     notify = null
 } = {}) {
     ensureFileDataStyles();
+    ensureSettingsStyles();
     const root = document.createElement('div');
     root.className = 'file-data-manager';
+    const registry = grid.modules.get('core.ui')?.settingsRegistry || null;
+    const dataSections = (registry?.listSections?.() || []).filter((section) => section.data);
     const tabs = [
-        ['overview', 'Overview'],
-        ['previews', 'Previews'],
-        ['storage-rules', 'Storage Rules']
+        { id: 'overview', label: 'Overview' },
+        { id: 'storage-rules', label: 'Storage Rules' },
+        ...dataSections.map((section) => ({ id: section.id, label: section.label, section }))
     ];
-    let current = tabs.some(([id]) => id === initialTab) ? initialTab : 'overview';
+    let current = tabs.some((tab) => tab.id === initialTab) ? initialTab : 'overview';
 
     const strip = document.createElement('div');
     strip.className = 'file-data-subtabs';
@@ -1391,22 +1398,30 @@ export function createDataManagerView(grid, {
     const body = document.createElement('div');
     body.className = 'file-data-subtab-body';
     const buttons = new Map();
+    let activePane = null;
 
     const render = (id) => {
-        current = tabs.some(([tabId]) => tabId === id) ? id : 'overview';
+        current = tabs.some((tab) => tab.id === id) ? id : 'overview';
         for (const [tabId, tabButton] of buttons) {
             tabButton.classList.toggle('active', tabId === current);
             tabButton.setAttribute('aria-selected', String(tabId === current));
             tabButton.tabIndex = tabId === current ? 0 : -1;
         }
-        body.firstElementChild?._disposeFileDataView?.();
-        if (current === 'previews') body.replaceChildren(createPreviewSettingsPane(grid, notify));
-        else if (current === 'storage-rules') body.replaceChildren(createStorageRulesPane(grid, notify));
-        else body.replaceChildren(createOverviewPane(grid));
+        activePane?._disposeFileDataView?.();
+        activePane?._dispose?.();
+        const selected = tabs.find((tab) => tab.id === current);
+        if (selected?.section) {
+            activePane = createSystemSectionPane(grid, selected.section, { notify });
+        } else if (current === 'storage-rules') {
+            activePane = createStorageRulesPane(grid, notify);
+        } else {
+            activePane = createOverviewPane(grid);
+        }
+        body.replaceChildren(activePane);
         onTabChange?.(current);
     };
 
-    for (const [id, label] of tabs) {
+    for (const { id, label } of tabs) {
         const tab = document.createElement('button');
         tab.type = 'button';
         tab.className = 'file-data-subtab';
@@ -1416,11 +1431,11 @@ export function createDataManagerView(grid, {
         tab.addEventListener('keydown', (event) => {
             if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return;
             event.preventDefault();
-            const index = tabs.findIndex(([tabId]) => tabId === id);
+            const index = tabs.findIndex((tabItem) => tabItem.id === id);
             const nextIndex = event.key === 'Home' ? 0
                 : event.key === 'End' ? tabs.length - 1
                     : (index + (event.key === 'ArrowRight' ? 1 : -1) + tabs.length) % tabs.length;
-            const nextId = tabs[nextIndex][0];
+            const nextId = tabs[nextIndex].id;
             render(nextId);
             buttons.get(nextId)?.focus();
         });
@@ -1428,7 +1443,11 @@ export function createDataManagerView(grid, {
         strip.appendChild(tab);
     }
     root.append(strip, body);
-    root._disposeFileDataView = () => body.firstElementChild?._disposeFileDataView?.();
+    root._disposeFileDataView = () => {
+        activePane?._disposeFileDataView?.();
+        activePane?._dispose?.();
+        activePane = null;
+    };
     render(current);
     return root;
 }

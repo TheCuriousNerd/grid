@@ -1,3 +1,5 @@
+import { normalizeAvatarExemptUsers, MAX_AVATAR_EXEMPT_USERS } from '../../../../shared/avatar-role-levels.js';
+import { prepareSpaceModuleSources, MAX_SPACE_MODULES } from '../components/SpaceModuleSources.js';
 import {
     serializeColor,
     serializedColorToCSS,
@@ -25,7 +27,9 @@ import {
     normalizeComponentSchema
 } from '../components/ComponentSchema.js';
 import { validateCreatorGraph } from '../components/CreatorRuntimeABI.js';
-import { getEntityDisplayName } from '../console/CommandUtils.js';
+import { collectAnimationTargetFields } from './AnimationTargetFields.js';
+import { buildTargetPicker, TARGET_PICKER_STYLES } from './TargetPicker.js';
+import { listSceneObjects, sceneObjectLabel, listComponentHosts, referenceHostValue } from './SceneTargetOptions.js';
 import { describeSourceModelType, is3DModelType } from '../files/FileTypeSupport.js';
 import { captureScrollOffsets, focusWithoutScrolling } from './ScrollPreservation.js';
 import { renderIconValue, setGridIcon } from './icons/GridIcon.js';
@@ -71,6 +75,7 @@ function actionEditorValueIsComplete(action) {
         return false;
     }
     if (!['component', 'object'].includes(action.target.kind)) return false;
+    if (action.target.objectId === '') return false;
     if (action.type !== 'emit-message' && !action.target.componentId) return false;
     if (action.type === 'set-property') {
         return typeof action.property === 'string' && !!action.property.trim();
@@ -250,6 +255,7 @@ function optionEntries(schema = {}) {
 function fieldType(schema = {}, value) {
     if (schema.editor === 'direction3d' || schema.control === 'direction3d') return 'direction3d';
     if (schema.editor === 'range-number' || schema.control === 'range-number') return 'range-number';
+    if (schema.editor === 'animation-targets') return 'animation-targets';
     if (schema.editor === 'visual-graph' || schema.control === 'visual-graph') return 'visual-graph';
     if (schema.editor === 'json' || schema.control === 'json') return 'json';
     if (schema.editor === 'runtime-enum' || schema.control === 'runtime-enum') return 'runtime-enum';
@@ -260,6 +266,8 @@ function fieldType(schema = {}, value) {
     if (schema.editor === 'shader-uniforms') return 'shader-uniforms';
     if (schema.editor === 'behavior-properties') return 'behavior-properties';
     if (schema.editor === 'state-machine') return 'state-machine';
+    if (schema.editor === 'user-list') return 'user-list';
+    if (schema.editor === 'module-list') return 'module-list';
     if (schema.editor === 'waypoints') return 'waypoints';
     if (schema.type === 'actions' || schema.editor === 'actions' || schema.control === 'actions') return 'actions';
     if (schema.type === 'asset' || schema.format === 'asset' || schema.editor === 'asset' || schema.control === 'asset') return 'asset';
@@ -687,6 +695,7 @@ export class ComponentEditor {
             .ce-gradient-stop-row { display:flex;align-items:center;gap:6px;min-width:0; }
             .ce-gradient-stop-row .ce-color-control { flex:1;min-width:0; }
             .ce-gradient-hint { color:#64748b;font-size:9px; }
+            ${TARGET_PICKER_STYLES}
             .ce-ref-control { display:flex;flex-direction:column;gap:5px;min-width:0; }
             .ce-actions { grid-column:1 / -1;display:flex;flex-direction:column;gap:7px; }
             .ce-structured-field { grid-template-columns:1fr;align-items:stretch; }
@@ -702,8 +711,8 @@ export class ComponentEditor {
             .ce-action { border:1px solid rgba(255,255,255,.12);border-radius:7px;padding:7px;background:rgba(2,6,23,.55);display:flex;flex-direction:column;gap:6px; }
             .ce-action-head { display:flex;align-items:center;gap:6px; }
             .ce-action-head .ce-select { flex:1; }
-            .ce-action-grid { display:grid;grid-template-columns:86px 1fr;align-items:center;gap:5px 7px; }
-            .ce-action-label { color:#94a3b8;font-size:10px; }
+            .ce-action-grid { display:grid;grid-template-columns:86px 1fr;align-items:start;gap:5px 7px; }
+            .ce-action-label { color:#94a3b8;font-size:10px;padding-top:7px; }
             .ce-component-target.drop-ready { outline:2px solid rgba(129,140,248,.75);outline-offset:1px; }
             .component-editor.template-drop-ready { outline:2px solid rgba(74,222,128,.8);outline-offset:4px;border-radius:8px; }
             .ce-empty { color:#64748b;padding:10px;text-align:center;border:1px dashed rgba(255,255,255,.12);border-radius:7px; }
@@ -840,6 +849,7 @@ export class ComponentEditor {
     }
 
     _componentsForTarget(target) {
+        if (!target) return [];
         try {
             return asArray(this._api()?.getComponents?.(target));
         } catch {
@@ -1002,7 +1012,7 @@ export class ComponentEditor {
             const query = search.value.trim().toLocaleLowerCase();
             this.addQuery = search.value;
             resultButtons = [];
-            if (!query) {
+            if (!search.value) {
                 results.replaceChildren();
                 results.hidden = true;
                 return;
@@ -1726,7 +1736,13 @@ export class ComponentEditor {
         field.appendChild(heading);
 
         let control;
-        if (type === 'asset') {
+        if (type === 'module-list') {
+            field.classList.add('ce-structured-field');
+            control = this._buildModuleListControl(component, key, value);
+        } else if (type === 'user-list') {
+            field.classList.add('ce-structured-field');
+            control = this._buildUserListControl(component, key, value);
+        } else if (type === 'asset') {
             control = this._buildAssetControl(component, key, schema, value);
         } else if (type === 'actions') {
             field.classList.add('ce-actions-field');
@@ -1754,6 +1770,9 @@ export class ComponentEditor {
                     component
                 }
             );
+        } else if (type === 'animation-targets') {
+            field.classList.add('ce-structured-field');
+            control = this._buildAnimationTargetsControl(component, key, value);
         } else if (type === 'visual-graph') {
             field.classList.add('ce-structured-field');
             control = this._buildVisualGraphControl(component, key, value);
@@ -1849,7 +1868,7 @@ export class ComponentEditor {
         } else if (type === 'gradient') {
             control = this._buildGradientControl(component, key, value, (nextValue) => {
                 this._previewProperty(component, key, nextValue, { final: true });
-            });
+            }, schema);
         } else if (type === 'objectRef') {
             control = this._buildObjectRefControl(value, (nextValue) => {
                 this._setProperty(component, key, nextValue);
@@ -1868,7 +1887,7 @@ export class ComponentEditor {
         } else if (type === 'componentRef') {
             control = this._buildComponentRefControl(value, (nextValue) => {
                 this._setProperty(component, key, nextValue);
-            });
+            }, schema);
         } else if (type === 'object') {
             control = this._message('info', 'This structured property needs a specialized editor. Its saved value is preserved.');
         } else {
@@ -2062,7 +2081,7 @@ export class ComponentEditor {
 
     _buildReferenceControl(value, schema, onChange, readOnly) {
         if (schema.sourceType === 'objectRef') {
-            const control = this._buildObjectRefControl(value, onChange);
+            const control = this._buildObjectRefControl(value, onChange, schema);
             return readOnly ? this._disableSchemaControl(control) : control;
         }
         if (schema.sourceType === 'componentRef') {
@@ -2073,11 +2092,10 @@ export class ComponentEditor {
                     return;
                 }
                 const merged = { ...(saved || {}), ...nextValue };
-                if (!Object.prototype.hasOwnProperty.call(nextValue, 'objectId')) {
-                    delete merged.objectId;
-                }
+                if (!Object.prototype.hasOwnProperty.call(nextValue, 'objectId')) delete merged.objectId;
+                if (!Object.prototype.hasOwnProperty.call(nextValue, 'spaceId')) delete merged.spaceId;
                 onChange(merged);
-            });
+            }, schema);
             return readOnly ? this._disableSchemaControl(control) : control;
         }
 
@@ -2123,8 +2141,9 @@ export class ComponentEditor {
 
         if (reference.kind === 'component') {
             const target = this._buildComponentRefControl(reference, (nextValue) => {
-                emit(nextValue || { objectId: null, componentId: null });
-            });
+                emit({ objectId: null, spaceId: null,
+                    ...(nextValue || { componentId: null }) });
+            }, { ...schema, canonical: true });
             container.appendChild(target);
         } else if (reference.kind === 'space') {
             const target = document.createElement('input');
@@ -2274,6 +2293,16 @@ export class ComponentEditor {
                 ));
                 container.appendChild(card);
             });
+            // Required object-reference items must be selected before the list is saved.
+            // Saving a placeholder first is rejected by the component transaction.
+            if (schema.items?.type === 'reference' && schema.items.sourceType === 'objectRef') {
+                const addObject = this._buildObjectRefControl(null, (objectId) => {
+                    if (!readOnly && objectId && items.length < maxItems) emit([...items, objectId]);
+                }, { required: true, label: 'Add object' });
+                if (readOnly || items.length >= maxItems) this._disableSchemaControl(addObject);
+                container.appendChild(addObject);
+                return readOnly ? this._disableSchemaControl(container) : container;
+            }
             const add = document.createElement('button');
             add.type = 'button';
             add.className = 'ce-btn';
@@ -2515,11 +2544,11 @@ export class ComponentEditor {
             return readOnly ? this._disableSchemaControl(control) : control;
         }
         if (type === 'objectRef') {
-            const control = this._buildObjectRefControl(current, emit);
+            const control = this._buildObjectRefControl(current, emit, schema);
             return readOnly ? this._disableSchemaControl(control) : control;
         }
         if (type === 'componentRef') {
-            const control = this._buildComponentRefControl(current, emit);
+            const control = this._buildComponentRefControl(current, emit, schema);
             return readOnly ? this._disableSchemaControl(control) : control;
         }
         if (type === 'color') {
@@ -2555,6 +2584,164 @@ export class ComponentEditor {
         control.addEventListener('keydown', (event) => event.stopPropagation());
         control.addEventListener('change', () => emit(control.value));
         return control;
+    }
+
+    _buildModuleListControl(component, key, value) {
+        const container = document.createElement('div');
+        container.className = 'ce-structured-editor ce-module-list';
+        const selected = Array.isArray(value) ? value : [];
+        for (const entry of selected) {
+            const row = document.createElement('div');
+            row.className = 'ce-structured-head';
+            const label = document.createElement('span');
+            label.textContent = `${entry.moduleId} · ${entry.artifact?.hash ? 'shared peer-to-peer' : 'URL source'}`;
+            const remove = document.createElement('button');
+            remove.type = 'button';
+            remove.className = 'ce-btn';
+            remove.textContent = 'Remove';
+            remove.setAttribute('aria-label', `Remove required module ${entry.moduleId}`);
+            remove.disabled = this.readOnly;
+            remove.addEventListener('click', () => this._setProperty(component, key,
+                selected.filter((item) => item.moduleId !== entry.moduleId)));
+            row.append(label, remove);
+            container.appendChild(row);
+            const purposeLabel = document.createElement('label');
+            purposeLabel.className = 'ce-field-label';
+            const purposeText = document.createElement('span');
+            purposeText.textContent = 'Purpose shown to visitors';
+            const purpose = document.createElement('textarea');
+            purpose.className = 'ce-textarea';
+            purpose.rows = 3;
+            purpose.value = entry.purpose || '';
+            purpose.placeholder = 'Explain why this space needs the module and what it does.';
+            purpose.setAttribute('aria-label', `Purpose for ${entry.moduleId}`);
+            purpose.disabled = this.readOnly;
+            purpose.addEventListener('keydown', (event) => event.stopPropagation());
+            purpose.addEventListener('change', () => {
+                if (this.readOnly || this._destroyed) return;
+                this._setProperty(component, key, selected.map((item) => item.moduleId === entry.moduleId
+                    ? { ...item, purpose: purpose.value } : item));
+            });
+            purposeLabel.append(purposeText, purpose);
+            container.appendChild(purposeLabel);
+        }
+        const picker = document.createElement('select');
+        picker.className = 'ce-select';
+        picker.setAttribute('aria-label', 'Choose installed module to require');
+        const placeholder = document.createElement('option');
+        placeholder.value = '';
+        placeholder.textContent = 'Choose an installed module…';
+        picker.appendChild(placeholder);
+        for (const entry of this.grid.modules.getInstalled?.() || []) {
+            if (!entry.id?.startsWith('ext.') || selected.some((item) => item.moduleId === entry.id)) continue;
+            const option = document.createElement('option');
+            option.value = entry.id;
+            option.textContent = entry.id;
+            picker.appendChild(option);
+        }
+        picker.disabled = this.readOnly || selected.length >= MAX_SPACE_MODULES;
+        const add = document.createElement('button');
+        add.type = 'button';
+        add.className = 'ce-btn';
+        add.textContent = 'Add module';
+        add.disabled = picker.disabled;
+        const status = document.createElement('div');
+        status.setAttribute('role', 'status');
+        add.addEventListener('click', async () => {
+            if (this.readOnly || !picker.value || add.disabled) return;
+            add.disabled = true;
+            picker.disabled = true;
+            status.textContent = 'Preparing shared module source…';
+            const context = () => this.grid.modules.get('core.spaces')?.api?.getContext?.();
+            const initialContext = JSON.stringify(context());
+            const initialValue = JSON.stringify(value);
+            const isCurrent = () => !this._destroyed && initialContext === JSON.stringify(context())
+                && initialValue === JSON.stringify(this._api()?.getComponents?.(this.target)
+                    ?.find((item) => item.id === component.id)?.properties?.[key]);
+            try {
+                const entries = await prepareSpaceModuleSources(this.grid, picker.value, { isCurrent });
+                const next = [...selected, ...entries.filter((entry) => !selected.some((item) => item.moduleId === entry.moduleId))];
+                if (next.length > MAX_SPACE_MODULES) throw new Error('A space module list supports up to 16 modules');
+                if (isCurrent()) await this._setProperty(component, key, next);
+            } catch (error) {
+                status.textContent = error.message;
+            } finally {
+                if (!this._destroyed) { add.disabled = this.readOnly; picker.disabled = this.readOnly; }
+            }
+        });
+        container.append(picker, add, status);
+        return container;
+    }
+
+    _buildUserListControl(component, key, value) {
+        const container = document.createElement('div');
+        container.className = 'ce-structured-editor ce-user-list';
+        const selected = normalizeAvatarExemptUsers(value);
+        const users = this.grid.modules.get('core.users')?.api;
+        const identities = new Map();
+        const records = [users?.getCurrentUser?.(), ...(users?.getKnownPeers?.() || []),
+            ...(this.grid.modules.get('core.network')?.api?.getPeers?.() || []),
+            ...(this.grid.modules.get('core.presence')?.api?.getRemotePresences?.() || [])];
+        for (const record of records) {
+            const publicKey = normalizeAvatarExemptUsers([record?.publicKey])[0];
+            if (publicKey) identities.set(publicKey, record.name || identities.get(publicKey) || publicKey.slice(0, 14));
+        }
+        const labelFor = (publicKey) => `${identities.get(publicKey) || 'Unknown user'} · ${publicKey.slice(0, 14)}…`;
+        const update = (next) => this._setProperty(component, key, next);
+        if (!selected.length) container.appendChild(this._message('info', 'No specific users exempted.'));
+        for (const publicKey of selected) {
+            const row = document.createElement('div');
+            row.className = 'ce-structured-head';
+            const label = document.createElement('span');
+            label.textContent = labelFor(publicKey);
+            label.title = publicKey;
+            const remove = document.createElement('button');
+            remove.type = 'button';
+            remove.className = 'ce-btn';
+            remove.textContent = 'Remove';
+            remove.setAttribute('aria-label', `Remove exemption for ${labelFor(publicKey)}`);
+            remove.disabled = this.readOnly;
+            remove.addEventListener('click', () => update(selected.filter((entry) => entry !== publicKey)));
+            row.append(label, remove);
+            container.appendChild(row);
+        }
+        const known = document.createElement('select');
+        known.className = 'ce-select';
+        known.setAttribute('aria-label', 'Choose user to exempt');
+        const placeholder = document.createElement('option');
+        placeholder.value = '';
+        placeholder.textContent = 'Choose a known or connected user…';
+        known.appendChild(placeholder);
+        for (const [publicKey] of identities) {
+            if (selected.includes(publicKey)) continue;
+            const option = document.createElement('option');
+            option.value = publicKey;
+            option.textContent = labelFor(publicKey);
+            known.appendChild(option);
+        }
+        const input = document.createElement('input');
+        input.type = 'text';
+        input.className = 'ce-input';
+        input.placeholder = 'Or paste a public key';
+        input.maxLength = 132;
+        input.setAttribute('aria-label', 'Exempt user public key');
+        input.addEventListener('keydown', (event) => event.stopPropagation());
+        known.addEventListener('change', () => { input.value = known.value; });
+        const add = document.createElement('button');
+        add.type = 'button';
+        add.className = 'ce-btn';
+        add.textContent = 'Add user exemption';
+        known.disabled = input.disabled = add.disabled = this.readOnly || selected.length >= MAX_AVATAR_EXEMPT_USERS;
+        add.addEventListener('click', () => {
+            const publicKey = normalizeAvatarExemptUsers([input.value])[0];
+            if (!publicKey) {
+                this.grid.modules.get('core.ui')?.api?.showNotification?.('Choose a user or paste their complete public key.');
+                return;
+            }
+            if (!selected.includes(publicKey)) update([...selected, publicKey]);
+        });
+        container.append(known, input, add);
+        return container;
     }
 
     _buildWaypointsControl(component, key, value) {
@@ -3622,7 +3809,8 @@ export class ComponentEditor {
         return container;
     }
 
-    _buildGradientControl(component, key, value, onChange) {
+    _buildGradientControl(component, key, value, onChange, schema = {}) {
+        const colorSpace = schema.colorSpace === 'srgb-linear' ? 'srgb-linear' : 'srgb';
         const selectionKey = `${component.id}:${key}`;
         let stops = sanitizeGradient(value);
         if (!stops.length) stops = [{ t: 0, color: '#ffffff' }];
@@ -3652,7 +3840,7 @@ export class ComponentEditor {
         const refresh = () => {
             fill.style.background = stops.length === 1
                 ? serializedColorToCSS(stops[0].color)
-                : `linear-gradient(90deg, ${stops
+                : `linear-gradient(90deg${colorSpace === 'srgb-linear' ? ' in srgb-linear' : ''}, ${stops
                     .map((stop) => `${serializedColorToCSS(stop.color)} ${(stop.t * 100).toFixed(1)}%`)
                     .join(', ')})`;
             handles.forEach((handle, index) => {
@@ -3778,7 +3966,7 @@ export class ComponentEditor {
             if (stops.length >= GRADIENT_MAX_STOPS) return;
             const rect = bar.getBoundingClientRect();
             const t = Math.min(1, Math.max(0, (event.clientX - rect.left) / Math.max(1, rect.width)));
-            const stop = { t, color: evaluateGradient(stops, t) };
+            const stop = { t, color: evaluateGradient(stops, t, colorSpace) };
             commitStops([...stops, stop], stop);
         });
 
@@ -3788,19 +3976,11 @@ export class ComponentEditor {
     }
 
     _listSpaceEntities() {
-        const all = asArray(this.grid.modules.get('core.entities')?.api?.getAll?.());
-        const activeIds = this.grid.modules.get('core.spaces')?.api?.getActiveEntityIds?.();
-        const scoped = activeIds instanceof Set
-            ? all.filter((entity) => activeIds.has(entity?.id))
-            : all;
-        return scoped
-            .filter((entity) => typeof entity?.id === 'string' && entity.id)
-            .sort((a, b) => getEntityDisplayName(a).localeCompare(
-                getEntityDisplayName(b), undefined, { sensitivity: 'base', numeric: true }));
+        return listSceneObjects(this.grid);
     }
 
     _entityOptionLabel(entity) {
-        return `${getEntityDisplayName(entity)} · ${entity.type || 'unknown'} · ${String(entity.id).slice(0, 8)}`;
+        return sceneObjectLabel(entity);
     }
 
     /** The control a declared shader uniform's value should be edited with. */
@@ -4010,28 +4190,23 @@ export class ComponentEditor {
     _buildObjectRefControl(value, onChange, {
         selfValue = null,
         selfLabel = 'This object',
-        emptyValue = null
+        emptyValue = null, required = false, label = 'Referenced object'
     } = {}) {
         const container = document.createElement('span');
         container.className = 'ce-ref-control';
-        const control = document.createElement('select');
-        control.className = 'ce-select';
-        control.appendChild(new Option('(none)', ''));
-        if (selfValue) control.appendChild(new Option(selfLabel, selfValue));
-        const entities = this._listSpaceEntities();
-        for (const entity of entities) {
-            control.appendChild(new Option(this._entityOptionLabel(entity), entity.id));
-        }
-        const current = typeof value === 'string' ? value : '';
-        if (current && current !== selfValue
-            && !entities.some((entity) => entity.id === current)) {
-            control.appendChild(new Option(`${current.slice(0, 8)} (missing)`, current));
-        }
-        control.value = current;
-        control.disabled = this.readOnly;
-        // A string-typed field keeps committing '' for "no object" so adopting
-        // this control never rewrites how the property is stored.
-        control.addEventListener('change', () => onChange(control.value || emptyValue));
+        const control = buildTargetPicker({
+            value: typeof value === 'string' ? value : '',
+            label,
+            options: () => [
+                ...(!required ? [{ value: '', label: '(none)' }] : []),
+                ...(selfValue ? [{ value: selfValue, label: selfLabel }] : []),
+                ...this._listSpaceEntities().map((entity) => ({
+                    value: entity.id, label: this._entityOptionLabel(entity)
+                }))
+            ],
+            disabled: this.readOnly,
+            onChange: (objectId) => onChange(objectId || emptyValue)
+        });
         const pick = document.createElement('button');
         pick.type = 'button';
         pick.className = 'ce-btn';
@@ -4044,90 +4219,130 @@ export class ComponentEditor {
             const selected = await this.grid.modules.get('core.ui')?.api?.pickEntity?.();
             if (selected && !this._destroyed) onChange(selected);
         });
-        container.append(control, pick);
+        container.append(control.root, pick);
         return container;
     }
 
-    _buildComponentRefControl(value, onChange) {
+    _buildAnimationTargetsControl(component, key, value) {
+        const container = document.createElement('div');
+        container.className = 'ce-structured-editor ce-animation-targets';
+        const update = (path, nextValue) => {
+            if (this.readOnly) return;
+            const next = cloneJSON(value, {});
+            let record = next;
+            for (const segment of path.slice(0, -1)) {
+                if (!record[segment] || typeof record[segment] !== 'object') record[segment] = {};
+                record = record[segment];
+            }
+            record[path.at(-1)] = nextValue;
+            this._setProperty(component, key, next);
+        };
+        const fields = collectAnimationTargetFields(value, { sourceLibrary: key === 'sourceAssets' });
+        for (const field of fields) {
+            const card = document.createElement('section');
+            card.className = 'ce-structured-card';
+            const title = document.createElement('strong');
+            title.textContent = field.label;
+            card.appendChild(title);
+            const saved = isPlainRecord(field.value) ? field.value : {};
+            let control;
+            if (field.kind === 'actions') {
+                control = this._buildActionsControl(component,
+                    `${key}:${JSON.stringify(field.path)}`, field.value, this._components(),
+                    (next) => update(field.path, next));
+            } else if (field.kind === 'object') {
+                control = this._buildObjectRefControl(saved.objectId || 'self', (objectId) => {
+                    if (!objectId) return;
+                    update(field.path, { ...saved, kind: 'object', objectId,
+                        scope: objectId === 'self' ? 'self' : 'space', state: 'resolved' });
+                }, { selfValue: this.targetKind === 'object' ? 'self' : null, required: true });
+            } else {
+                control = this._buildComponentRefControl(field.kind === 'camera'
+                    ? { componentId: field.value } : saved, (next) => {
+                    if (!next) return;
+                    if (field.kind === 'camera') update(field.path, next.componentId);
+                    else update(field.path, { ...saved, kind: 'component',
+                        objectId: next.objectId || 'self', componentId: next.componentId,
+                        scope: next.objectId ? 'space' : 'self', state: 'resolved' });
+                }, { componentTypes: field.kind === 'camera' ? ['camera'] : field.componentTypes,
+                    allowSpace: false, required: true });
+            }
+            card.appendChild(control);
+            container.appendChild(card);
+        }
+        if (!fields.length) container.appendChild(this._message('info',
+            'No targets yet. Add tracks or cues in the timeline data below.'));
+        const advanced = document.createElement('details');
+        const summary = document.createElement('summary');
+        summary.textContent = 'Timeline data (JSON)';
+        advanced.append(summary, this._buildJSONControl(value,
+            (next) => this._setProperty(component, key, next), null, 12));
+        container.appendChild(advanced);
+        return container;
+    }
+
+    _buildComponentRefControl(value, onChange, {
+        componentTypes = null, allowSpace = true, canonical = false, required = false,
+        allowedScopes = null
+    } = {}) {
         const container = document.createElement('span');
         container.className = 'ce-ref-control';
-        const reference = value && typeof value === 'object' && !Array.isArray(value) ? value : null;
-
-        const objectSelect = document.createElement('select');
-        objectSelect.className = 'ce-select';
-        objectSelect.setAttribute('aria-label', 'Reference target object');
-        objectSelect.appendChild(new Option(
-            this.targetKind === 'space' ? 'This space' : 'This object', ''));
-        // The host is only offered as the canonical self form ('This object'):
-        // duplication remaps self references but cannot remap an explicit
-        // entity id, which would leave clones pointing at the source object.
-        const hostId = this.targetKind === 'object' && typeof this.target?.id === 'string'
-            ? this.target.id
-            : null;
-        const entities = this._listSpaceEntities()
-            .filter((entity) => entity.id !== hostId);
-        for (const entity of entities) {
-            objectSelect.appendChild(new Option(this._entityOptionLabel(entity), entity.id));
-        }
-        const currentObjectId = typeof reference?.objectId === 'string'
-            && reference.objectId !== 'self'
-            && reference.objectId !== hostId
-            ? reference.objectId
-            : '';
-        if (currentObjectId && !entities.some((entity) => entity.id === currentObjectId)) {
-            objectSelect.appendChild(new Option(`${currentObjectId.slice(0, 8)} (missing)`, currentObjectId));
-        }
-        objectSelect.value = currentObjectId;
-        objectSelect.disabled = this.readOnly;
-
-        const componentSelect = document.createElement('select');
-        componentSelect.className = 'ce-select';
-        componentSelect.setAttribute('aria-label', 'Referenced component');
-        componentSelect.disabled = this.readOnly;
-
-        const componentsFor = (objectId) => this._componentsForTarget(objectId
-            ? { kind: 'object', id: objectId }
-            : this.target);
-        const definitions = new Map(this._definitions(null)
-            .map((definition) => [definition.type, definition]));
-        const renderComponentOptions = () => {
-            const candidates = componentsFor(objectSelect.value).filter((candidate) =>
-                typeof candidate?.id === 'string' && candidate.id);
-            componentSelect.replaceChildren();
-            componentSelect.appendChild(new Option(
-                candidates.length ? '(none)' : 'No components on target', ''));
-            for (const candidate of candidates) {
-                const displayName = definitions.get(candidate.type)?.displayName
-                    || humanize(candidate.type);
-                componentSelect.appendChild(new Option(
-                    `${displayName} · ${String(candidate.id).slice(0, 8)}`, candidate.id));
-            }
-            const currentComponentId = typeof reference?.componentId === 'string'
-                ? reference.componentId
-                : '';
-            const matchesSavedTarget = objectSelect.value === currentObjectId;
-            if (matchesSavedTarget && currentComponentId
-                && !candidates.some((candidate) => candidate.id === currentComponentId)) {
-                componentSelect.appendChild(new Option(
-                    `${currentComponentId.slice(0, 8)} (missing)`, currentComponentId));
-            }
-            componentSelect.value = matchesSavedTarget ? currentComponentId : '';
-        };
-        renderComponentOptions();
-        objectSelect.addEventListener('change', renderComponentOptions);
-        componentSelect.addEventListener('change', () => {
-            if (!componentSelect.value) {
-                onChange(null);
-                return;
-            }
-            const objectId = objectSelect.value && objectSelect.value !== hostId
-                ? objectSelect.value
-                : null;
-            onChange(objectId
-                ? { objectId, componentId: componentSelect.value }
-                : { componentId: componentSelect.value });
+        const reference = isPlainRecord(value) ? value : null;
+        const hosts = () => listComponentHosts(this.grid, this.target, { allowSpace })
+            .filter((host) => !allowedScopes || allowedScopes.includes(host.value ? 'space' : 'self'));
+        const currentHost = referenceHostValue(reference, hosts(), (target) => this._componentsForTarget(target));
+        const objectSelect = buildTargetPicker({
+            value: currentHost,
+            label: 'Reference target object or space',
+            options: hosts,
+            disabled: this.readOnly,
+            onChange: () => componentSelect.setValue(objectSelect.value === currentHost
+                ? reference?.componentId || '' : '')
         });
-        container.append(objectSelect, componentSelect);
+        const selectedTarget = () => hosts().find((host) => host.value === objectSelect.value)?.target
+            || (objectSelect.value.startsWith('object:')
+                ? { kind: 'object', id: objectSelect.value.slice(7) } : null);
+        const componentOptions = () => {
+            const definitions = new Map(this._definitions(null)
+                .map((definition) => [definition.type, definition]));
+            const candidates = this._componentsForTarget(selectedTarget()).filter((candidate) =>
+                typeof candidate?.id === 'string' && candidate.id
+                && (!componentTypes || componentTypes.includes(candidate.type)));
+            return [
+                ...(!required ? [{ value: '', label: candidates.length ? '(none)' : 'No compatible components' }] : []),
+                ...candidates.map((candidate) => ({
+                    value: candidate.id,
+                    label: `${definitions.get(candidate.type)?.displayName || humanize(candidate.type)} · ${String(candidate.id).slice(0, 8)}`
+                }))
+            ];
+        };
+        const componentSelect = buildTargetPicker({
+            value: reference?.componentId || '',
+            label: 'Referenced component',
+            placeholder: 'Search components…',
+            options: componentOptions,
+            disabled: this.readOnly,
+            allowCustom: (componentId) => {
+                const known = this._componentsForTarget(selectedTarget())
+                    .find((candidate) => candidate.id === componentId);
+                return !known || !componentTypes || componentTypes.includes(known.type);
+            },
+            onChange: (componentId) => {
+                if (!componentId) { if (!required) onChange(null); return; }
+                const target = selectedTarget();
+                if (!target) return;
+                const self = !objectSelect.value;
+                onChange({
+                    componentId,
+                    ...(target.kind === 'object' && !self ? { objectId: target.id } : {}),
+                    ...(canonical ? {
+                        scope: self ? 'self' : 'space',
+                        ...(target.kind === 'space' && !self ? { spaceId: String(target.id) } : {})
+                    } : {})
+                });
+            }
+        });
+        container.append(objectSelect.root, componentSelect.root);
         return container;
     }
 
@@ -5050,24 +5265,28 @@ export class ComponentEditor {
         const replaceTarget = (patch) => replaceAction({
             target: { ...(action.target || {}), ...patch }
         });
-        const definitions = new Map(this._definitions()
+        const definitions = new Map(this._definitions(null)
             .map((definition) => [definition.type, definition]));
-        const candidatesForType = (actionType) => {
-            let candidates = components.filter((candidate) =>
-                typeof candidate?.id === 'string' && candidate.id);
-            if (AUDIO_ACTIONS.has(actionType)) {
-                candidates = candidates.filter((candidate) => candidate.type === 'audio-source');
-            } else if (actionType === 'set-property') {
-                candidates = candidates.filter((candidate) => descriptorEntries(
-                    definitions.get(candidate.type)).some(([, schema]) =>
+        const externalObjectId = action.target?.objectId && action.target.objectId !== 'self'
+            ? action.target.objectId : null;
+        const targetComponents = externalObjectId
+            ? this._componentsForTarget({ kind: 'object', id: externalObjectId })
+            : this._externalActionTargets.has(actionKey) ? [] : components;
+        const compatibleComponent = (candidate, actionType) => {
+            if (AUDIO_ACTIONS.has(actionType)) return candidate.type === 'audio-source';
+            if (actionType === 'set-property') {
+                return descriptorEntries(definitions.get(candidate.type)).some(([, schema]) =>
                     !['actions', 'asset', 'curve', 'gradient', 'vector2', 'vector3', 'componentRef']
-                        .includes(fieldType(schema))));
-            } else if (actionType === 'invoke-component-action') {
-                candidates = candidates.filter((candidate) =>
-                    Object.keys(definitions.get(candidate.type)?.actions || {}).length > 0);
+                        .includes(fieldType(schema)));
             }
-            return candidates;
+            if (actionType === 'invoke-component-action') {
+                return Object.keys(definitions.get(candidate.type)?.actions || {}).length > 0;
+            }
+            return true;
         };
+        const candidatesForType = (actionType) => targetComponents.filter((candidate) =>
+            typeof candidate?.id === 'string' && candidate.id
+            && compatibleComponent(candidate, actionType));
         const preferredTarget = (actionType) => {
             const candidates = candidatesForType(actionType);
             return candidates.find((candidate) => candidate.id === action.target?.componentId)
@@ -5192,7 +5411,7 @@ export class ComponentEditor {
         scope.className = 'ce-select';
         scope.append(
             new Option(this.targetKind === 'space' ? 'This space' : 'This object', 'self'),
-            new Option('Object ID', 'object')
+            new Option('Another object…', 'object')
         );
         const usesExternalTarget = this._externalActionTargets.has(actionKey) ||
             (!!action.target?.objectId && action.target.objectId !== 'self');
@@ -5201,120 +5420,106 @@ export class ComponentEditor {
         scope.addEventListener('change', () => {
             if (scope.value === 'self') this._externalActionTargets.delete(actionKey);
             else this._externalActionTargets.add(actionKey);
-            replaceTarget({ objectId: scope.value === 'self' ? 'self' : '' });
+            replaceTarget({ objectId: scope.value === 'self' ? 'self' : '', componentId: '' });
         });
         addRow('Target object', scope);
 
         if (scope.value === 'object') {
-            const objectId = document.createElement('input');
-            objectId.className = 'ce-input';
-            objectId.type = 'text';
-            objectId.placeholder = 'Stable object ID';
-            objectId.value = action.target?.objectId || '';
-            objectId.disabled = this.readOnly;
-            objectId.addEventListener('keydown', (event) => event.stopPropagation());
-            objectId.addEventListener('change', () => replaceTarget({ objectId: objectId.value.trim() }));
-            addRow('Object ID', objectId);
+            const object = buildTargetPicker({
+                value: action.target?.objectId || '',
+                label: 'Target object',
+                options: () => [
+                    { value: '', label: 'Choose an object' },
+                    ...this._listSpaceEntities().map((entity) => ({
+                        value: entity.id, label: this._entityOptionLabel(entity)
+                    }))
+                ],
+                disabled: this.readOnly,
+                allowCustom: true,
+                onChange: (objectId) => replaceTarget({ objectId, componentId: '' })
+            });
+            addRow('Object', object.root);
         }
 
         const usesComponent = COMPONENT_ACTIONS.has(action.type);
         let targetComponent = null;
         if (usesComponent) {
             const candidates = candidatesForType(action.type);
-            if (scope.value === 'self') {
-                const select = document.createElement('select');
-                select.className = 'ce-select ce-component-target';
-                const empty = document.createElement('option');
-                empty.value = '';
-                empty.textContent = candidates.length ? 'Choose a component' : 'No compatible component';
-                select.appendChild(empty);
-                for (const candidate of candidates) {
-                    const option = document.createElement('option');
-                    option.value = candidate.id;
-                    const displayName = definitions.get(candidate.type)?.displayName || humanize(candidate.type);
-                    option.textContent = `${displayName} · ${String(candidate.id).slice(0, 8)}`;
-                    select.appendChild(option);
+            const picker = buildTargetPicker({
+                value: action.target?.componentId || '',
+                label: 'Target component',
+                placeholder: 'Search components…',
+                options: [
+                    { value: '', label: candidates.length ? 'Choose a component' : 'No compatible components' },
+                    ...candidates.map((candidate) => ({
+                        value: candidate.id,
+                        label: `${definitions.get(candidate.type)?.displayName || humanize(candidate.type)} · ${String(candidate.id).slice(0, 8)}`
+                    }))
+                ],
+                disabled: this.readOnly,
+                allowCustom: (componentId) => {
+                    if (scope.value !== 'object') return false;
+                    const known = this._componentsForTarget({ kind: 'object', id: externalObjectId })
+                        .find((candidate) => candidate.id === componentId);
+                    return !known || compatibleComponent(known, action.type);
+                },
+                onChange: (componentId) => replaceTarget({ componentId })
+            });
+            const control = picker.root;
+            control.classList.add('ce-component-target');
+            control.title = 'Search by name, choose a component, or drop one here';
+            const compatibleDrop = (payload) => {
+                if (!payload) return false;
+                if (scope.value === 'self') {
+                    return (!payload.target || sameComponentTarget(payload.target, this.target))
+                        && candidates.some((candidate) => candidate.id === payload.componentId);
                 }
-                if (action.target?.componentId && !candidates.some((candidate) => candidate.id === action.target.componentId)) {
-                    const missing = document.createElement('option');
-                    missing.value = action.target.componentId;
-                    missing.textContent = `${action.target.componentId} (missing)`;
-                    select.appendChild(missing);
+                const dropTarget = payload.target?.kind === 'object'
+                    ? payload.target : { kind: 'object', id: externalObjectId };
+                const dropped = this._componentsForTarget(dropTarget)
+                    .find((candidate) => candidate.id === payload.componentId);
+                // Preserve IDs dropped from a target whose records are not available locally.
+                if (!dropped) return true;
+                return compatibleComponent(dropped, action.type);
+            };
+            control.addEventListener('dragover', (event) => {
+                const payload = componentDragPayload(event.dataTransfer, this._draggedComponentId);
+                if (this.readOnly || !payload) return;
+                event.preventDefault();
+                event.stopPropagation();
+                const compatible = compatibleDrop(payload);
+                if (event.dataTransfer) event.dataTransfer.dropEffect = compatible ? 'copy' : 'none';
+                control.classList.toggle('drop-ready', compatible);
+            });
+            control.addEventListener('dragleave', () => control.classList.remove('drop-ready'));
+            control.addEventListener('drop', (event) => {
+                const payload = componentDragPayload(event.dataTransfer, this._draggedComponentId);
+                if (this.readOnly || !payload) return;
+                event.preventDefault();
+                event.stopPropagation();
+                control.classList.remove('drop-ready');
+                if (!compatibleDrop(payload)) {
+                    this.grid.modules.get('core.ui')?.api?.showNotification?.(
+                        'That component is not compatible with this action.', 2200);
+                    return;
                 }
-                select.value = action.target?.componentId || '';
-                select.disabled = this.readOnly;
-                select.addEventListener('change', () => replaceTarget({ componentId: select.value }));
-                select.addEventListener('dragover', (event) => {
-                    const payload = componentDragPayload(event.dataTransfer, this._draggedComponentId);
-                    if (this.readOnly || !payload) return;
-                    event.preventDefault();
-                    event.stopPropagation();
-                    const compatible = candidates.some((candidate) =>
-                        candidate.id === payload.componentId);
-                    if (event.dataTransfer) event.dataTransfer.dropEffect = compatible ? 'copy' : 'none';
-                    select.classList.toggle('drop-ready', compatible);
+                replaceTarget({
+                    componentId: payload.componentId,
+                    ...(scope.value === 'object' && payload.target?.kind === 'object'
+                        ? { objectId: payload.target.id } : {})
                 });
-                select.addEventListener('dragleave', () => select.classList.remove('drop-ready'));
-                select.addEventListener('drop', (event) => {
-                    const payload = componentDragPayload(event.dataTransfer, this._draggedComponentId);
-                    if (this.readOnly || !payload) return;
-                    event.preventDefault();
-                    event.stopPropagation();
-                    select.classList.remove('drop-ready');
-                    if (!candidates.some((candidate) => candidate.id === payload.componentId)) {
-                        this.grid.modules.get('core.ui')?.api?.showNotification?.(
-                            'That component is not compatible with this action.',
-                            2200
-                        );
-                        return;
-                    }
-                    replaceTarget({ componentId: payload.componentId });
-                });
-                addRow('Component', select);
-                targetComponent = components.find((candidate) => candidate.id === select.value) || null;
-            } else {
-                const input = document.createElement('input');
-                input.className = 'ce-input ce-component-target';
-                input.type = 'text';
-                input.placeholder = 'Stable component ID or drop component';
-                input.title = 'Enter a stable component ID or drag a component here';
-                input.value = action.target?.componentId || '';
-                input.disabled = this.readOnly;
-                input.addEventListener('keydown', (event) => event.stopPropagation());
-                input.addEventListener('change', () => replaceTarget({ componentId: input.value.trim() }));
-                input.addEventListener('dragover', (event) => {
-                    const payload = componentDragPayload(event.dataTransfer);
-                    if (this.readOnly || !payload) return;
-                    event.preventDefault();
-                    event.stopPropagation();
-                    if (event.dataTransfer) event.dataTransfer.dropEffect = 'copy';
-                    input.classList.add('drop-ready');
-                });
-                input.addEventListener('dragleave', () => input.classList.remove('drop-ready'));
-                input.addEventListener('drop', (event) => {
-                    const payload = componentDragPayload(event.dataTransfer);
-                    if (this.readOnly || !payload) return;
-                    event.preventDefault();
-                    event.stopPropagation();
-                    input.classList.remove('drop-ready');
-                    replaceTarget({
-                        componentId: payload.componentId,
-                        ...(payload.target?.kind === 'object'
-                            ? { objectId: payload.target.id }
-                            : {})
-                    });
-                });
-                addRow('Component ID', input);
-            }
+            });
+            addRow('Component', control);
+            targetComponent = targetComponents.find((candidate) => candidate.id === picker.value) || null;
         }
 
         if (action.type === 'set-property') {
             const definition = targetComponent
-                ? this._definitions().find((candidate) => candidate.type === targetComponent.type)
+                ? definitions.get(targetComponent.type)
                 : null;
             const properties = descriptorEntries(definition);
             let propertyControl;
-            if (definition && scope.value === 'self') {
+            if (definition) {
                 propertyControl = document.createElement('select');
                 propertyControl.className = 'ce-select';
                 propertyControl.appendChild(new Option('Choose a property', ''));
@@ -5344,11 +5549,11 @@ export class ComponentEditor {
             addRow('Value', valueControl);
         } else if (action.type === 'invoke-component-action') {
             const definition = targetComponent
-                ? this._definitions().find((candidate) => candidate.type === targetComponent.type)
+                ? definitions.get(targetComponent.type)
                 : null;
             const availableActions = Object.entries(definition?.actions || {});
             let actionControl;
-            if (definition && scope.value === 'self') {
+            if (definition) {
                 actionControl = document.createElement('select');
                 actionControl.className = 'ce-select';
                 actionControl.appendChild(new Option(

@@ -1,4 +1,6 @@
 import express from 'express';
+import { normalizeAvatarNameLabel } from '../shared/avatar-name-label.js';
+import { assertPatchedRuntime } from '../shared/runtime-security.js';
 import http from 'http';
 import https from 'https';
 import cors from 'cors';
@@ -13,6 +15,7 @@ import crypto from 'crypto';
 import { Transform } from 'stream';
 import { pipeline } from 'stream/promises';
 import { createAddonHost, isExpectedGridBrowserRequest } from './addons.js';
+import { CoreImageError, createCoreImageService } from './core-images.js';
 import { createUpdateService, UPDATE_CHANNELS } from './update.js';
 import {
     createFeedbackRateLimiter,
@@ -25,7 +28,8 @@ import {
     collectLocalHttpsNames,
     ensureLocalHttpsIdentity
 } from './local-https.js';
-import { ServerIdentityService } from './server-identity.js';
+import { ServerIdentityService, isPublicKeyHex } from './server-identity.js';
+import { ProfileAdministration, PROFILE_ADMIN_FILE } from './profile-administration.js';
 import { PublicMeshManager } from './public-mesh.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -151,6 +155,7 @@ function normalizeMeshProfile(value) {
         bio: typeof value.bio === 'string' ? value.bio.slice(0, 200) : '',
         discoverable: value.discoverable !== false
     };
+    if (value.avatarNameLabel) profile.avatarNameLabel = normalizeAvatarNameLabel(value.avatarNameLabel);
     if (value.avatarDisc && typeof value.avatarDisc === 'object') {
         try {
             const serialized = JSON.stringify(value.avatarDisc);
@@ -601,6 +606,7 @@ export function startServer(
     staticDir = null,
     options = {}
 ) {
+    assertPatchedRuntime();
     const dataDir = resolveDataDirectory(customDataDir);
     const dataDirLock = acquireDataDirectoryLock(dataDir);
     try {
@@ -649,6 +655,7 @@ async function startServerLocked(
     const APP_SETTINGS_FILE = path.join(DATA_DIR, 'app_settings.json');
     const appSettings = {
         mobileAccess: false,
+        guestProfilesAllowed: true,
         githubToken: null,
         // The explicit opt-in for the public mesh listener. Disabled by
         // default; GRID_PUBLIC_P2P* environment variables override it for
@@ -691,11 +698,14 @@ async function startServerLocked(
             restrictAppSettingsFile();
             const raw = JSON.parse(fs.readFileSync(APP_SETTINGS_FILE, 'utf-8'));
             appSettings.mobileAccess = raw?.mobileAccess === true;
+            appSettings.guestProfilesAllowed = raw?.guestProfilesAllowed === undefined
+                ? true : raw.guestProfilesAllowed === true;
             appSettings.githubToken = normalizeGithubToken(raw?.githubToken);
             const publicMeshSettings = normalizePublicMeshSettings(raw?.publicMesh);
             if (publicMeshSettings) appSettings.publicMesh = publicMeshSettings;
         }
     } catch (error) {
+        appSettings.guestProfilesAllowed = false;
         console.warn(`[Grid] Ignoring unreadable app settings: ${error.message}`);
     }
     const mobileAccessEnabled = () => appSettings.mobileAccess === true;
@@ -742,6 +752,24 @@ async function startServerLocked(
         }
         return { ...appSettings.publicMesh };
     };
+
+    let shellVersion = '0.0.0';
+    try {
+        shellVersion = JSON.parse(
+            fs.readFileSync(path.join(__dirname, '..', 'package.json'), 'utf8')
+        ).version || shellVersion;
+    } catch (error) {
+        console.warn(`[CoreImages] Could not read the shell version: ${error.message}`);
+    }
+    const coreImageService = createCoreImageService({
+        dataDir: DATA_DIR,
+        shellVersion,
+        trustedKeys: options?.coreImages?.trustedKeys || null,
+        fetchImpl: options?.coreImages?.fetchImpl || globalThis.fetch,
+        now: options?.coreImages?.now,
+        sessionId: options?.coreImages?.sessionId,
+        logger: options?.coreImages?.logger || console
+    });
     if (mobileAccessEnabled()) {
         console.log('[Grid] Mobile access is enabled: LAN/tailnet clients may connect as renderers.');
     }
@@ -892,6 +920,10 @@ async function startServerLocked(
         if (isAuthorizedRendererHttpRequest(req)) return next();
         return res.status(403).json({ error: 'Local Grid feedback access only' });
     });
+    app.use('/api/core-images', (req, res, next) => {
+        if (isAuthorizedRendererHttpRequest(req)) return next();
+        return res.status(403).json({ error: 'Local Grid core-image access only' });
+    });
     // Feedback is a small text form. Parse it under a tight cap before the
     // general storage-oriented JSON parser below; body-parser marks the
     // request as parsed, so the later 50 MiB parser leaves it alone.
@@ -903,6 +935,20 @@ async function startServerLocked(
         }
         if (error instanceof SyntaxError) {
             return res.status(400).json({ error: 'Feedback must be valid JSON' });
+        }
+        return next(error);
+    });
+    // A .gridcore artifact is JSON containing base64 files. Its decoded image
+    // is capped at 48 MiB by the verifier; base64 expansion needs a slightly
+    // larger parser ceiling on this one host-authorized endpoint.
+    app.use('/api/core-images/install', bodyParser.json({ limit: '70mb' }));
+    app.use('/api/core-images/install', (error, _req, res, next) => {
+        if (!error) return next();
+        if (error?.type === 'entity.too.large') {
+            return res.status(413).json({ error: 'Core image artifact is too large' });
+        }
+        if (error instanceof SyntaxError) {
+            return res.status(400).json({ error: 'Core image artifact must be valid JSON' });
         }
         return next(error);
     });
@@ -930,6 +976,67 @@ async function startServerLocked(
     });
     app.use(bodyParser.json({ limit: '50mb' }));
 
+    const coreImageRouteError = (res, error, action) => {
+        const expected = error instanceof CoreImageError;
+        if (!expected) console.error(`[CoreImages] ${action} failed:`, error);
+        return res.status(expected ? error.status : 500).json({
+            error: expected ? error.message : `Core image ${action.toLowerCase()} failed`,
+            code: expected ? error.code : 'core-image-error'
+        });
+    };
+
+    // Boot is separate from passive status: asking to render the settings
+    // pane must never start the candidate's crash-detection clock.
+    app.post('/api/core-images/boot', (_req, res) => {
+        try {
+            res.set('Cache-Control', 'no-store');
+            return res.json(coreImageService.bootSelection());
+        } catch (error) {
+            return coreImageRouteError(res, error, 'Boot selection');
+        }
+    });
+    app.post('/api/core-images/boot-confirmed', (req, res) => {
+        try {
+            return res.json(coreImageService.confirmBoot(req.body));
+        } catch (error) {
+            return coreImageRouteError(res, error, 'Boot confirmation');
+        }
+    });
+    app.post('/api/core-images/boot-failed', (req, res) => {
+        try {
+            return res.json(coreImageService.reportBootFailure(req.body));
+        } catch (error) {
+            return coreImageRouteError(res, error, 'Boot rollback');
+        }
+    });
+    app.use('/api/core-images/active', (req, res) => {
+        if (req.method !== 'GET' && req.method !== 'HEAD') {
+            return res.status(405).set('Allow', 'GET, HEAD').end();
+        }
+        let requested = '';
+        try { requested = decodeURIComponent(req.path).replace(/^\/+/, ''); } catch {
+            return res.status(400).json({ error: 'Invalid core image path' });
+        }
+        const [imageId, ...pathParts] = requested.split('/');
+        const file = coreImageService.resolveImageFile(imageId, pathParts.join('/'));
+        if (!file) return res.status(404).json({ error: 'Core image file not found' });
+        const descriptor = file.manifest.files[file.relative];
+        res.set({
+            'Cache-Control': 'no-store',
+            'Content-Length': descriptor.size,
+            'X-Core-Image-Id': file.manifest.imageId
+        });
+        res.type(path.extname(file.relative) || 'application/octet-stream');
+        if (req.method === 'HEAD') return res.end();
+        const stream = fs.createReadStream(file.absolute);
+        stream.once('error', (error) => {
+            console.warn(`[CoreImages] Could not stream ${file.relative}: ${error.message}`);
+            if (!res.headersSent) res.status(500).end();
+            else res.destroy();
+        });
+        return stream.pipe(res);
+    });
+
     // Direct peer discovery is server-to-server only. It exposes only the
     // opaque machine id and listening port needed to establish a mesh socket;
     // browser Origins, forwarded requests, and public source/Host addresses
@@ -940,6 +1047,8 @@ async function startServerLocked(
     let p2pManager = null;
     let serverIdentity = null;
     let serverIdentityError = null;
+    const profileAdministration = new ProfileAdministration(DATA_DIR, () => serverIdentity,
+        { guestProfilesAllowed: () => appSettings.guestProfilesAllowed });
     let publicMesh = null;
     const ensurePublicMesh = async () => {
         if (publicMesh || !serverIdentity || !p2pManager) return publicMesh;
@@ -984,6 +1093,16 @@ async function startServerLocked(
         }
         res.set('Cache-Control', 'no-store');
         return res.json({ machineId, port: p2pManager.serverPort });
+    });
+    app.get('/api/network/discovery', (req, res) => {
+        if (!isHostMachineWriteRequest(req)) {
+            return res.status(403).json({ error: 'LAN diagnostics are only available on this machine' });
+        }
+        res.set('Cache-Control', 'no-store');
+        return res.json(p2pManager?.getDiscoveryStatus() || {
+            platform: process.platform,
+            state: process.env.GRID_DISABLE_P2P === 'true' ? 'disabled' : 'searching'
+        });
     });
 
     // Serve the built app (packaged Electron passes dist/). Loading over
@@ -1038,6 +1157,96 @@ async function startServerLocked(
         return !!(localBrowser || localTool);
     };
 
+    app.get('/api/core-images/status', (_req, res) => {
+        try {
+            res.set('Cache-Control', 'no-store');
+            return res.json(coreImageService.getStatus());
+        } catch (error) {
+            return coreImageRouteError(res, error, 'Status');
+        }
+    });
+    app.put('/api/core-images/developer-mode', (req, res) => {
+        if (!isHostMachineWriteRequest(req)) {
+            return res.status(403).json({
+                error: 'Core image Developer Mode can only be changed from this machine'
+            });
+        }
+        if (typeof req.body?.enabled !== 'boolean') {
+            return res.status(400).json({ error: 'enabled must be a boolean' });
+        }
+        try {
+            return res.json(coreImageService.setDeveloperMode(req.body.enabled));
+        } catch (error) {
+            return coreImageRouteError(res, error, 'Developer Mode change');
+        }
+    });
+    app.post('/api/core-images/install', async (req, res) => {
+        if (!isHostMachineWriteRequest(req)) {
+            return res.status(403).json({
+                error: 'Core images can only be installed from this machine'
+            });
+        }
+        try {
+            if (typeof req.body?.url === 'string') {
+                return res.json(await coreImageService.installFromUrl(req.body.url, {
+                    githubToken: appSettings.githubToken || process.env.GH_TOKEN ||
+                        process.env.GITHUB_TOKEN || DEFAULT_GITHUB_TOKEN
+                }));
+            }
+            const artifact = req.body?.artifact || req.body;
+            return res.json(coreImageService.installArtifact(artifact));
+        } catch (error) {
+            return coreImageRouteError(res, error, 'Install');
+        }
+    });
+    app.delete('/api/core-images/:imageId', (req, res) => {
+        if (!isHostMachineWriteRequest(req)) {
+            return res.status(403).json({ error: 'Core images can only be deleted from this machine' });
+        }
+        try {
+            return res.json(coreImageService.remove(req.params.imageId));
+        } catch (error) {
+            return coreImageRouteError(res, error, 'Delete');
+        }
+    });
+    app.post('/api/core-images/activate', (req, res) => {
+        if (!isHostMachineWriteRequest(req)) {
+            return res.status(403).json({
+                error: 'Core images can only be activated from this machine'
+            });
+        }
+        try {
+            if (req.body?.source === 'bundled') {
+                return res.json(coreImageService.useBundled());
+            }
+            return res.json(coreImageService.activate(req.body?.imageId));
+        } catch (error) {
+            return coreImageRouteError(res, error, 'Activation');
+        }
+    });
+
+    app.get('/api/network/connections', (req, res) => {
+        if (!isHostMachineWriteRequest(req)) {
+            return res.status(403).json({ error: 'Server connections can only be viewed from this machine' });
+        }
+        if (!p2pManager) return res.status(503).json({ error: 'Grid peer networking is still starting' });
+        res.set('Cache-Control', 'no-store');
+        return res.json({ connections: p2pManager.getConnections() });
+    });
+    app.post('/api/network/connections/disconnect', (req, res) => {
+        if (!isHostMachineWriteRequest(req)) {
+            return res.status(403).json({ error: 'Server connections can only be stopped from this machine' });
+        }
+        if (typeof req.body?.peerId !== 'string' || req.body.peerId.length > 512) {
+            return res.status(400).json({ error: 'Choose a server connection to disconnect' });
+        }
+        if (!p2pManager) return res.status(503).json({ error: 'Grid peer networking is still starting' });
+        if (!p2pManager.disconnectPeer(req.body.peerId)) {
+            return res.status(404).json({ error: 'That server connection is no longer available' });
+        }
+        return res.json({ disconnected: true, connections: p2pManager.getConnections() });
+    });
+
     app.post('/api/network/connections', async (req, res) => {
         if (!isHostMachineWriteRequest(req)) {
             return res.status(403).json({
@@ -1075,7 +1284,9 @@ async function startServerLocked(
                 ? 'Timed out while contacting that Grid peer'
                 : (error?.message || 'Could not connect to that Grid peer');
             console.warn(`[P2P] Direct connection to ${requested.target} failed: ${message}`);
-            return res.status(502).json({ error: message });
+            const code = error?.cause?.code || error?.code;
+            const lanAccessFailed = ['EPERM', 'EACCES', 'EHOSTUNREACH', 'ENETUNREACH'].includes(code);
+            return res.status(502).json({ error: message, lanAccessFailed });
         }
     });
 
@@ -1129,6 +1340,11 @@ async function startServerLocked(
         }
         return res.json({
             ...serverIdentity.describe(),
+            administration: { mobileAccess: mobileAccessEnabled(),
+                guestProfilesAllowed: appSettings.guestProfilesAllowed,
+                localHttpsPort: localHttpsState.port || null,
+                admins: Object.keys(profileAdministration.state.admins).filter(key => profileAdministration.role(key) === 'admin'),
+                canManage: canManage },
             publicMesh: publicMesh ? publicMesh.status() : null,
             publicMeshSettings,
             publicMeshEnvForced: process.env.GRID_PUBLIC_P2P === 'true',
@@ -1179,18 +1395,59 @@ async function startServerLocked(
         challenge: serverIdentity.issueChallenge(),
         serverPublicKey: serverIdentity.publicKeyHex
     })));
-    app.post('/api/server-identity/claim', identityMutation('Could not claim this server', async (req) => ({
-        record: await serverIdentity.applyClaim(req.body || {})
-    })));
+    app.get('/api/profile-administration/access/:id', (req, res) => {
+        if (!isAuthorizedRendererHttpRequest(req)) return res.status(403).json({ error: 'Local Grid access only' });
+        res.set('Cache-Control', 'no-store');
+        try { res.json(profileAdministration.access(req.params.id)); }
+        catch (error) { res.status(error.status || 500).json({ error: error.message }); }
+    });
+    app.post('/api/profile-administration/list', identityMutation('Could not list profiles', async req => {
+        await profileAdministration.authorize('profiles-list', null, req.body?.requestProof);
+        return { profiles: profileAdministration.list() };
+    }));
+    app.post('/api/profile-administration/guest-access', identityMutation('Could not change guest access', async req => {
+        const body = { guestProfilesAllowed: req.body?.guestProfilesAllowed };
+        if (typeof body.guestProfilesAllowed !== 'boolean') throw Object.assign(new Error('guestProfilesAllowed must be a boolean'), { status: 400 });
+        await profileAdministration.authorize('guest-access', body, req.body?.requestProof);
+        persistAppSettings({ ...appSettings, ...body });
+        if (!body.guestProfilesAllowed) {
+            for (const [socket, client] of clients) {
+                if (!profileAdministration.denied(client.user?.publicKey)) continue;
+                socket.send(JSON.stringify({ type: 'profile-access-denied' }));
+                socket.close(1008, 'Guest profiles disabled by the server administrator');
+            }
+        }
+        return body;
+    }));
+    app.post('/api/profile-administration/update', identityMutation('Could not update the profile', async req => {
+        const body = req.body?.operation;
+        if (!body || typeof body !== 'object') throw Object.assign(new Error('Missing profile operation'), { status: 400 });
+        const actor = await profileAdministration.authorize('profiles-update', body, req.body?.requestProof,
+            { ownerOnly: ['grant-admin', 'revoke-admin'].includes(body.action) });
+        const result = profileAdministration.update(actor, body);
+        if (['disable', 'delete'].includes(body.action)) {
+            for (const [socket, client] of clients) {
+                if (client.user?.publicKey !== body.publicKey) continue;
+                socket.send(JSON.stringify({ type: 'profile-access-denied' }));
+                socket.close(1008, 'Profile disabled by the server administrator');
+            }
+        }
+        return result;
+    }));
+    app.post('/api/server-identity/claim', identityMutation('Could not claim this server', async (req) => {
+        if (profileAdministration.denied(req.body?.claim?.ownerPublicKey)) throw Object.assign(new Error('Enable this profile before claiming the server'), { status: 403 });
+        return { record: await serverIdentity.applyClaim(req.body || {}) };
+    }));
     app.post('/api/server-identity/refresh', identityMutation('Could not refresh the claim', async (req) => ({
         record: await serverIdentity.applyClaim(req.body || {}, { action: 'refresh' })
     })));
     app.post('/api/server-identity/transfer', identityMutation('Could not start the transfer', async (req) => ({
         pendingTransfer: await serverIdentity.beginTransfer(req.body || {})
     })));
-    app.post('/api/server-identity/transfer-accept', identityMutation('Could not accept the transfer', async (req) => ({
-        record: await serverIdentity.acceptTransfer(req.body || {})
-    })));
+    app.post('/api/server-identity/transfer-accept', identityMutation('Could not accept the transfer', async (req) => {
+        if (profileAdministration.denied(req.body?.claim?.ownerPublicKey)) throw Object.assign(new Error('Enable this profile before accepting ownership'), { status: 403 });
+        return { record: await serverIdentity.acceptTransfer(req.body || {}) };
+    }));
     app.post('/api/server-identity/transfer-cancel', identityMutation(
         'Could not cancel the transfer', async (req) => {
             await serverIdentity.cancelTransfer(req.body || {});
@@ -1218,6 +1475,7 @@ async function startServerLocked(
             error.status = 400;
             throw error;
         }
+        if (serverIdentity.ownerPublicKey) await profileAdministration.authorize('reset', { confirm: req.body.confirm }, req.body.requestProof, { ownerOnly: true });
         const result = await serverIdentity.reset();
         publicMesh?.dropAuthenticatedPeers();
         challengeLocalProfiles();
@@ -1407,11 +1665,9 @@ async function startServerLocked(
         }
     });
 
-    // Machine-wide application settings, shared across every profile — today
-    // just the Mobile access switch the profile picker shows. Reading follows
-    // the ordinary renderer rules so a connected phone can display the state;
-    // writing uses the strict host-machine guard above — a remote client must
-    // not be able to widen, or slam shut, its own door.
+    // Machine-wide application settings. Reads follow ordinary renderer guards;
+    // writes remain host-local. Mobile access additionally requires a fresh
+    // signed request from the owner or an appointed administrator.
     app.get('/api/app-settings', (req, res) => {
         if (!isAuthorizedRendererHttpRequest(req)) {
             return res.status(403).json({ error: 'Local Grid access only' });
@@ -1426,6 +1682,7 @@ async function startServerLocked(
             : null;
         return res.json({
             mobileAccess: mobileAccessEnabled(),
+            guestProfilesAllowed: appSettings.guestProfilesAllowed,
             // Presence only — the token itself is never readable over HTTP.
             githubTokenConfigured: githubTokenConfigured(),
             localHttps,
@@ -1465,6 +1722,11 @@ async function startServerLocked(
         const hasPublicMesh = Object.prototype.hasOwnProperty.call(req.body || {}, 'publicMesh');
         if (!hasMobileAccess && !hasGithubToken && !hasPublicMesh) {
             return res.status(400).json({ error: 'Provide mobileAccess, githubToken, and/or publicMesh' });
+        }
+        if (hasMobileAccess) {
+            if (typeof req.body.mobileAccess !== 'boolean') return res.status(400).json({ error: 'mobileAccess must be a boolean' });
+            try { await profileAdministration.authorize('mobile-access', { mobileAccess: req.body.mobileAccess }, req.body.requestProof); }
+            catch (error) { return res.status(error.status || 500).json({ error: error.message }); }
         }
         let nextPublicMesh = null;
         const previousPublicMesh = { ...appSettings.publicMesh };
@@ -1515,7 +1777,7 @@ async function startServerLocked(
             return res.status(500).json({ error: `Could not persist app settings: ${error.message}` });
         }
         if (hasMobileAccess) {
-            console.log(`[Grid] Mobile access ${mobileAccessEnabled() ? 'enabled' : 'disabled'} from the profile picker/API`);
+            console.log(`[Grid] Mobile access ${mobileAccessEnabled() ? 'enabled' : 'disabled'} by a server administrator`);
         }
         if (hasGithubToken) {
             // The value never reaches the log; only the transition does.
@@ -1547,9 +1809,10 @@ async function startServerLocked(
     const RESERVED_STORAGE_FILES = new Set([
         'blob_metadata.json',
         'blob_references.json',
-        'app_settings.json'
+        'app_settings.json',
+        PROFILE_ADMIN_FILE
     ]);
-    const publicStorageName = (value) => {
+    const publicStorageName = (value, { includeBlocked = false } = {}) => {
         if (typeof value !== 'string' || value.length === 0 || value.length > 255) return null;
         const safeName = path.basename(value);
         if (safeName !== value || safeName.startsWith('.')) return null;
@@ -1557,6 +1820,7 @@ async function startServerLocked(
         for (const reserved of RESERVED_STORAGE_FILES) {
             if (normalized === reserved || normalized.startsWith(`${reserved}.`)) return null;
         }
+        if (!includeBlocked && profileAdministration.blockedFile(safeName)) return null;
         return safeName;
     };
 
@@ -1573,6 +1837,7 @@ async function startServerLocked(
         const tempPath = path.join(DATA_DIR, `.${safeName}.${crypto.randomUUID()}.tmp`);
 
         try {
+            profileAdministration.validateGuestWrite(safeName, content);
             const serialized = typeof content === 'object' ? JSON.stringify(content, null, 2) : content;
             fs.writeFileSync(tempPath, serialized, { mode: 0o600 });
             fs.renameSync(tempPath, filePath);
@@ -1581,7 +1846,7 @@ async function startServerLocked(
         } catch (err) {
             try { fs.unlinkSync(tempPath); } catch { /* best effort after failed atomic save */ }
             console.error('Save error:', err);
-            res.status(500).json({ error: err.message });
+            res.status(err.status || 500).json({ error: err.message });
         }
     });
 
@@ -1614,6 +1879,7 @@ async function startServerLocked(
         const filePath = path.join(DATA_DIR, safeName);
 
         try {
+            profileAdministration.validateGuestDelete(safeName);
             const stat = fs.lstatSync(filePath);
             if (!stat.isFile()) return res.status(404).json({ error: 'File not found' });
             fs.unlinkSync(filePath);
@@ -1624,7 +1890,7 @@ async function startServerLocked(
                 return res.status(404).json({ error: 'File not found' });
             }
             console.error('Delete error:', err);
-            return res.status(500).json({ error: err.message });
+            return res.status(err.status || 500).json({ error: err.message });
         }
     });
 
@@ -1816,7 +2082,8 @@ async function startServerLocked(
 
         for (const entry of fs.readdirSync(DATA_DIR, { withFileTypes: true })) {
             if (!entry.isFile()) continue;
-            const safeName = publicStorageName(entry.name);
+            // Disabled accounts retain their data, including blob references.
+            const safeName = publicStorageName(entry.name, { includeBlocked: true });
             if (!safeName || path.extname(safeName).toLowerCase() !== '.json') continue;
             try {
                 collect(JSON.parse(fs.readFileSync(path.join(DATA_DIR, safeName), 'utf8')), safeName);
@@ -4693,6 +4960,7 @@ async function startServerLocked(
             color: client.user?.color,
             bio: client.user?.bio,
             avatarDisc: client.user?.avatarDisc,
+            avatarNameLabel: client.user?.avatarNameLabel,
             discoverable: client.discoverable
         }) || {
             id: client.id,
@@ -5171,7 +5439,8 @@ async function startServerLocked(
                     startMissingFileSearch,
                     startKnownLocationMissingFileSearch,
                     cancelMissingFileSearch,
-                    updateService
+                    updateService,
+                    coreImageService
                 });
             });
         });
@@ -5202,6 +5471,7 @@ async function startServerLocked(
         const handleClientMessage = async (data, serverReceivedAt) => {
             try {
                 const msg = JSON.parse(data);
+                if (profileAdministration.denied(clients.get(ws)?.user?.publicKey)) { ws.close(1008, 'Profile disabled'); return; }
 
                 if (!clients.has(ws) && msg.type !== 'identify') {
                     console.warn(`[WebSocket] Client ${clientId} sent '${msg.type}' before identifying`);
@@ -5222,6 +5492,11 @@ async function startServerLocked(
                     );
                     const user = { ...msg.payload };
                     delete user.publicKeyVerified;
+                    if (profileAdministration.denied(user.publicKey)) {
+                        ws.send(JSON.stringify({ type: 'profile-access-denied' }));
+                        ws.close(1008, 'Profile disabled by the server administrator');
+                        return;
+                    }
 
                     // A client that is already identified is re-proving, not
                     // joining. Mesh announcements carry the stored proof, and a
@@ -5453,6 +5728,19 @@ async function startServerLocked(
                             data: msg.data
                         });
                     }
+                } else if (msg.type === 'reconnect-peer') {
+                    const client = clients.get(ws);
+                    if (!client || typeof msg.requestId !== 'string' || msg.requestId.length > 80) return;
+                    // Refresh one peer from the current roster. A reconnect
+                    // neither changes discoverability nor revives departed or
+                    // hidden people, and key fallback requires verified identity.
+                    let peer = null;
+                    if (client.discoverable !== false && isPublicKeyHex(msg.targetPublicKey)) {
+                        const local = findLocalTarget(null, msg.targetPublicKey);
+                        if (local && local.ws !== ws && local.discoverable !== false) peer = describeClient(local);
+                        if (!peer) peer = findRemoteTarget(null, msg.targetPublicKey)?.payload || null;
+                    }
+                    ws.send(JSON.stringify({ type: 'peer-reconnect-result', payload: { requestId: msg.requestId, peer } }));
                 } else if (msg.type === 'disconnect-peer') {
                     // Client wants to hide a specific peer from their view
                     // NOTE: This is NOT blocking - just removes them from this client's view
@@ -5569,9 +5857,10 @@ async function startServerLocked(
 
 // Auto-start if run directly
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
-    startServer(312).then(({ port }) => {
+    Promise.resolve().then(() => startServer(312)).then(({ port }) => {
         console.log(`Server started successfully on port ${port}`);
     }).catch(err => {
         console.error('Failed to start server:', err);
+        process.exitCode = 1;
     });
 }

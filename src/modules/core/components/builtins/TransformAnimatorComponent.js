@@ -303,7 +303,7 @@ export class TransformAnimatorComponentRuntime {
     }
 
     validateReplicatedCommand(name) {
-        return ['play', 'pause', 'reverse', 'reset', 'finish'].includes(String(name || ''));
+        return ['play', 'pause', 'reverse', 'toggle', 'reset', 'finish'].includes(String(name || ''));
     }
 
     executeReplicatedCommand(name) {
@@ -316,7 +316,7 @@ export class TransformAnimatorComponentRuntime {
     }
 
     async predictReplicatedCommand(name) {
-        if (!['play', 'pause', 'reverse'].includes(name)) return null;
+        if (!['play', 'pause', 'reverse', 'toggle'].includes(name)) return null;
         const previousState = this.captureReplicatedState();
         const accepted = await this.executeReplicatedCommand(name);
         return { accepted, previousState };
@@ -493,6 +493,20 @@ export class TransformAnimatorComponentRuntime {
             this.progress = 0;
             this._applyProgress(0);
         }
+        this.playing = true;
+        this.transportRevision++;
+        reanchorSharedPlaybackDelta(this.context, this.sharedClockTracker);
+        this._setStatus();
+        return true;
+    }
+
+    toggle() {
+        if (this.destroyed) return false;
+        // Unlike reverse, the first toggle starts at the authored base instead
+        // of jumping to the far endpoint before returning. Mid-flight toggles
+        // reverse smoothly from the current pose.
+        this.direction = this.playing ? -this.direction
+            : this.progress <= 0 ? 1 : this.progress >= 1 ? -1 : -this.direction;
         this.playing = true;
         this.transportRevision++;
         reanchorSharedPlaybackDelta(this.context, this.sharedClockTracker);
@@ -805,12 +819,13 @@ export function createTransformAnimatorComponentDefinition() {
             play: action('Play animation', 'play'),
             pause: action('Pause animation', 'pause'),
             reverse: action('Reverse animation', 'reverse'),
+            toggle: action('Toggle between endpoints', 'toggle'),
             reset: action('Reset to base transform', 'reset'),
             finish: action('Finish at the current endpoint', 'finish')
         },
         replication: createSharedPlaybackReplication({
-            commands: ['play', 'pause', 'reverse', 'reset', 'finish'],
-            predictedCommands: ['play', 'pause', 'reverse'],
+            commands: ['play', 'pause', 'reverse', 'toggle', 'reset', 'finish'],
+            predictedCommands: ['play', 'pause', 'reverse', 'toggle'],
             mode: 'predicted-presentation',
             snapshotHz: 2,
             validateState: (state) => !!deserializeTransform(state.base)

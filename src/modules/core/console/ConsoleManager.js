@@ -1,6 +1,7 @@
 import { ESSENTIAL_MODULES } from '../../../core/ModuleManager.js';
 import { fetchModuleText } from '../../../core/ModuleLoader.js';
 import { scanModuleSource, summarizeScanFindings } from '../../../core/ModuleScanner.js';
+import { GRID_PRODUCT_NAME, GRID_VERSION } from '../../../core/appInfo.js';
 import { setGridIcon } from '../ui/icons/GridIcon.js';
 import { enableTabStripWheelScroll } from '../ui/TabStripScroll.js';
 
@@ -25,6 +26,138 @@ const LEVELS = Object.freeze({
 const LEVEL_FILTERS = Object.freeze(['log', 'info', 'debug', 'warn', 'error']);
 const COMMAND_FILTER = 'command';
 const FILTER_LEVELS = Object.freeze([...LEVEL_FILTERS, COMMAND_FILTER]);
+
+export function formatDuration(milliseconds) {
+    const numeric = Number(milliseconds);
+    const totalSeconds = Number.isFinite(numeric)
+        ? Math.max(0, Math.floor(numeric / 1000))
+        : 0;
+    const units = [
+        ['d', 86400],
+        ['h', 3600],
+        ['m', 60],
+        ['s', 1]
+    ];
+    let remaining = totalSeconds;
+    const parts = [];
+    for (const [suffix, size] of units) {
+        const value = Math.floor(remaining / size);
+        remaining %= size;
+        if (value || (suffix === 's' && !parts.length)) parts.push(`${value}${suffix}`);
+    }
+    return parts.join(' ');
+}
+
+export function formatBytes(bytes) {
+    if (bytes == null) return 'unavailable';
+    const value = Number(bytes);
+    if (!Number.isFinite(value) || value < 0) return 'unavailable';
+    const units = ['B', 'KiB', 'MiB', 'GiB', 'TiB'];
+    let scaled = value;
+    let unit = 0;
+    while (scaled >= 1024 && unit < units.length - 1) {
+        scaled /= 1024;
+        unit++;
+    }
+    const digits = unit === 0 || scaled >= 100 ? 0 : scaled >= 10 ? 1 : 2;
+    return `${scaled.toFixed(digits)} ${units[unit]}`;
+}
+
+function safeRead(callback, fallback = null) {
+    try {
+        const value = callback();
+        return value == null ? fallback : value;
+    } catch {
+        return fallback;
+    }
+}
+
+export function collectRuntimeDiagnostics(grid, target = globalThis) {
+    const performanceRef = target?.performance;
+    const performanceNow = safeRead(() => performanceRef?.now?.());
+    const uptimeMs = Number.isFinite(performanceNow)
+        ? Math.max(0, performanceNow)
+        : 0;
+    const startedAt = Number.isFinite(performanceRef?.timeOrigin)
+        ? performanceRef.timeOrigin
+        : Date.now() - uptimeMs;
+    const modules = safeRead(() => grid?.modules?.list?.(), []);
+    const moduleStates = new Map();
+    for (const entry of Array.isArray(modules) ? modules : []) {
+        const state = String(entry?.state || 'unknown');
+        moduleStates.set(state, (moduleStates.get(state) || 0) + 1);
+    }
+
+    const spaces = safeRead(() => grid?.modules?.get?.('core.spaces')?.api);
+    const context = safeRead(() => spaces?.getContext?.(), { type: 'unavailable' });
+    const activeLayer = safeRead(() => spaces?.getActiveLayer?.());
+    const activeEntityIds = safeRead(() => spaces?.getActiveEntityIds?.());
+    const entities = safeRead(() => grid?.modules?.get?.('core.entities')?.api?.getAll?.());
+
+    const network = safeRead(() => grid?.modules?.get?.('core.network')?.api);
+    const connection = safeRead(() => network?.getConnectionStatus?.(), 'unavailable');
+    const peers = safeRead(() => network?.getPeers?.());
+    const metrics = safeRead(() => network?.getMetrics?.(), {});
+
+    return {
+        product: GRID_PRODUCT_NAME,
+        version: GRID_VERSION,
+        runtime: target?.gridDesktop || target?.window?.gridDesktop ? 'Electron' : 'Browser',
+        mode: target?.gridStandalone === true || target?.window?.gridStandalone === true
+            ? 'standalone'
+            : 'server-backed',
+        uptimeMs,
+        startedAt,
+        moduleStates,
+        space: {
+            type: String(context?.type || 'unavailable'),
+            activeLayer,
+            activeEntities: activeEntityIds instanceof Set ? activeEntityIds.size : null,
+            loadedEntities: Array.isArray(entities) ? entities.length : null
+        },
+        network: {
+            connection,
+            peers: Array.isArray(peers) ? peers.length : null,
+            health: metrics?.health || 'unknown'
+        }
+    };
+}
+
+export function collectMemoryDiagnostics(target = globalThis) {
+    const memory = target?.performance?.memory;
+    const deviceMemory = Number(target?.navigator?.deviceMemory);
+    return {
+        supported: !!memory && [memory.usedJSHeapSize, memory.totalJSHeapSize,
+            memory.jsHeapSizeLimit].some(Number.isFinite),
+        used: Number.isFinite(memory?.usedJSHeapSize) ? memory.usedJSHeapSize : null,
+        allocated: Number.isFinite(memory?.totalJSHeapSize) ? memory.totalJSHeapSize : null,
+        limit: Number.isFinite(memory?.jsHeapSizeLimit) ? memory.jsHeapSizeLimit : null,
+        deviceMemoryGiB: Number.isFinite(deviceMemory) && deviceMemory > 0 ? deviceMemory : null
+    };
+}
+
+export function collectPerformanceDiagnostics(grid) {
+    return {
+        render: safeRead(() => grid?.modules?.get?.('core.scene')?.api
+            ?.getPerformanceStatus?.()),
+        physics: safeRead(() => grid?.modules?.get?.('core.physics')?.api?.getStats?.()),
+        components: safeRead(() => grid?.modules?.get?.('core.components')?.api
+            ?.getComponentProfilerSnapshot?.()),
+        navigation: safeRead(() => grid?.modules?.get?.('core.navigation')?.api
+            ?.getDiagnostics?.()),
+        audio: safeRead(() => grid?.modules?.get?.('core.audio')?.api
+            ?.getMixerDiagnostics?.())
+    };
+}
+
+function metric(value, digits = 0, fallback = '--') {
+    const number = Number(value);
+    return Number.isFinite(number) ? number.toFixed(digits) : fallback;
+}
+
+function countBy(items, predicate) {
+    return Array.isArray(items) ? items.filter(predicate).length : 0;
+}
 
 export class ConsoleManager {
     // Live module lookups (never cached): hot-swapped modules are always current.
@@ -159,7 +292,7 @@ export class ConsoleManager {
 
     _restoreState(previousState) {
         const restoredEntries = Array.isArray(previousState?.entries)
-            ? previousState.entries.slice(-this.maxLines)
+            ? previousState.entries
             : [];
         this.entries = restoredEntries
             .filter((entry) => entry && typeof entry.message === 'string')
@@ -190,6 +323,7 @@ export class ConsoleManager {
         this.activeTabId = this.tabs.some((tab) => tab.id === previousState?.activeTabId)
             ? previousState.activeTabId
             : this.tabs[0].id;
+        this._trimEntries();
     }
 
     _sanitizeTab(tab) {
@@ -279,6 +413,7 @@ export class ConsoleManager {
         const root = this._buildContent();
         return {
             title: 'Developer Console',
+            contentPadding: false,
             content: root,
             width: 720,
             height: 420,
@@ -394,7 +529,7 @@ export class ConsoleManager {
         style.textContent = `
             .dev-console-root {
                 display:flex; flex-direction:column; position:relative;
-                height:calc(100% + 20px); min-height:180px; margin:-10px -12px;
+                height:100%; min-height:0; margin:0;
                 background:rgba(8,10,15,0.82); color:#d7dce5;
                 font:12px ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace;
             }
@@ -751,6 +886,7 @@ export class ConsoleManager {
         if (this.activeTabId === tabId) {
             this.activeTabId = this.tabs[Math.min(index, this.tabs.length - 1)].id;
         }
+        this._trimEntries();
         this._syncViews({ focusInput: true, scrollToBottom: true });
     }
 
@@ -966,6 +1102,7 @@ export class ConsoleManager {
         const toggle = (key) => {
             if (tab.filters.has(key)) tab.filters.delete(key);
             else tab.filters.add(key);
+            this._trimEntries();
             this._syncViews({ scrollToBottom: true, preserveFilterMenu: true });
         };
 
@@ -1012,6 +1149,7 @@ export class ConsoleManager {
                 const filters = new Set(levels);
                 if (tab.filters.has(COMMAND_FILTER)) filters.add(COMMAND_FILTER);
                 tab.filters = filters;
+                this._trimEntries();
                 this._syncViews({ scrollToBottom: true, preserveFilterMenu: true });
             });
             actions.appendChild(action);
@@ -1036,6 +1174,10 @@ export class ConsoleManager {
             ? 'Stays visible even when every log type above is hidden.'
             : 'Off: command output is filtered by its log type instead.';
         filterMenu.appendChild(hint);
+        const captureHint = document.createElement('div');
+        captureHint.className = 'dev-console-filter-hint';
+        captureHint.textContent = 'Only checked types are captured. Other tabs keep their own selections. Enable a type before reproducing an issue.';
+        filterMenu.appendChild(captureHint);
 
         filterMenu.hidden = wasHidden;
         filterButton.setAttribute('aria-expanded', String(!wasHidden));
@@ -1170,6 +1312,7 @@ export class ConsoleManager {
         const resolvedSource = source === undefined
             ? (this._commandDepth > 0 ? 'command' : null)
             : (source === 'command' ? 'command' : null);
+        if (!this._shouldCapture(level, resolvedSource)) return null;
         const entry = {
             id: this.nextEntryId++,
             level,
@@ -1180,8 +1323,7 @@ export class ConsoleManager {
         };
         this.entries.push(entry);
 
-        let removed = null;
-        if (this.entries.length > this.maxLines) removed = this.entries.shift();
+        const removed = this._trimEntries();
 
         this._pruneViews();
         const tab = this._activeTab();
@@ -1189,8 +1331,8 @@ export class ConsoleManager {
             const output = root._els.output;
             const nearBottom = output.scrollHeight - output.scrollTop - output.clientHeight < 36;
             output.querySelector('.dev-console-empty')?.remove();
-            if (removed) {
-                output.querySelector(`[data-entry-id="${removed.id}"]`)?.remove();
+            for (const oldEntry of removed) {
+                output.querySelector(`[data-entry-id="${oldEntry.id}"]`)?.remove();
             }
             if (this._entryVisible(entry, tab)) output.appendChild(this._createLine(entry));
 
@@ -1203,6 +1345,43 @@ export class ConsoleManager {
         return entry;
     }
 
+    _shouldCapture(level, source = this._commandDepth > 0 ? 'command' : null) {
+        return this.tabs.some((tab) => this._entryPassesFilters({ level, source }, tab));
+    }
+
+    _trimEntries() {
+        // Keep the newest bounded history requested by each tab. Search is
+        // deliberately excluded: clearing a search must reveal captured output.
+        // Shared entries are stored once, so the bound is maxLines * tab count.
+        const pending = this.tabs
+            .filter((tab) => tab.filters.size && this.maxLines > 0)
+            .map((tab) => ({ tab, count: 0 }));
+        const kept = [];
+        const removed = [];
+        for (let i = this.entries.length - 1; i >= 0; i--) {
+            // Entries are ordered oldest to newest. Once every tab is full
+            // or cleared, older entries need no further filter checks.
+            if (!pending.length) {
+                for (; i >= 0; i--) removed.push(this.entries[i]);
+                break;
+            }
+            const entry = this.entries[i];
+            let retain = false;
+            for (let index = pending.length - 1; index >= 0; index--) {
+                const state = pending[index];
+                if (entry.id <= state.tab.clearedThrough) {
+                    pending.splice(index, 1);
+                } else if (this._entryPassesFilters(entry, state.tab)) {
+                    retain = true;
+                    if (++state.count >= this.maxLines) pending.splice(index, 1);
+                }
+            }
+            (retain ? kept : removed).push(entry);
+        }
+        this.entries = kept.reverse();
+        return removed;
+    }
+
     clearActiveTab() {
         const tab = this._activeTab();
         if (!tab) return;
@@ -1212,7 +1391,8 @@ export class ConsoleManager {
     _clearTab(tabId) {
         const tab = this.tabs.find((candidate) => candidate.id === tabId);
         if (!tab) return false;
-        tab.clearedThrough = this.entries.at(-1)?.id || tab.clearedThrough;
+        tab.clearedThrough = this.nextEntryId - 1;
+        this._trimEntries();
         this._syncViews({ scrollToBottom: true });
         return true;
     }
@@ -1228,6 +1408,7 @@ export class ConsoleManager {
             this._originalConsole[level] = original;
             const wrapper = (...args) => {
                 original.apply(console, args);
+                if (!this._shouldCapture(level)) return;
                 this.log(
                     args.map((arg) => this._formatArg(arg)).join(' '),
                     LEVELS[level].color,
@@ -1313,6 +1494,363 @@ export class ConsoleManager {
             category: 'General'
         });
 
+        registerDefault('uptime', () => {
+            const diagnostics = collectRuntimeDiagnostics(this.grid);
+            this.log(`Session uptime: ${formatDuration(diagnostics.uptimeMs)}`, '#67d8ef', 'info');
+            this.log(`  started ${new Date(diagnostics.startedAt).toLocaleString()}`, '#91a0b5', 'info');
+        }, 'Show how long this Grid page has been running', {
+            owner: 'core.console',
+            usage: 'uptime',
+            category: 'Diagnostics'
+        });
+
+        registerDefault('status', () => {
+            const diagnostics = collectRuntimeDiagnostics(this.grid);
+            this.log(
+                `${diagnostics.product} ${diagnostics.version} · ${diagnostics.runtime}`
+                + ` · ${diagnostics.mode}`,
+                '#67d8ef',
+                'info'
+            );
+            this.log(`  uptime ${formatDuration(diagnostics.uptimeMs)}`, '#cbd5e1');
+
+            const moduleSummary = [...diagnostics.moduleStates]
+                .sort(([left], [right]) => left === 'active' ? -1 : right === 'active' ? 1
+                    : left.localeCompare(right))
+                .map(([state, count]) => `${count} ${state}`)
+                .join(' · ');
+            this.log(`  modules ${moduleSummary || 'unavailable'}`, '#cbd5e1');
+
+            const layer = diagnostics.space.activeLayer == null
+                ? ''
+                : ` · layer ${diagnostics.space.activeLayer}`;
+            const entityCounts = diagnostics.space.activeEntities == null
+                ? diagnostics.space.loadedEntities == null ? ''
+                    : ` · ${diagnostics.space.loadedEntities} loaded entities`
+                : ` · ${diagnostics.space.activeEntities} active / `
+                    + `${diagnostics.space.loadedEntities ?? '?'} loaded entities`;
+            this.log(`  space ${diagnostics.space.type}${layer}${entityCounts}`, '#cbd5e1');
+
+            const peerCount = diagnostics.network.peers == null
+                ? 'peers unavailable'
+                : `${diagnostics.network.peers} peer${diagnostics.network.peers === 1 ? '' : 's'}`;
+            this.log(
+                `  network ${diagnostics.network.connection} · ${peerCount}`
+                + ` · health ${diagnostics.network.health}`,
+                '#cbd5e1'
+            );
+            this.log(
+                '  details: net diagnostics · entity counts · space status · mod list',
+                '#91a0b5',
+                'info'
+            );
+        }, 'Summarize the current Grid runtime, world, and network', {
+            owner: 'core.console',
+            aliases: ['sysinfo'],
+            usage: 'status',
+            examples: ['status', 'sysinfo'],
+            category: 'Diagnostics'
+        });
+
+        registerDefault('memory', () => {
+            const diagnostics = collectMemoryDiagnostics();
+            if (diagnostics.supported) {
+                this.log(
+                    `JavaScript heap: ${formatBytes(diagnostics.used)} used`
+                    + ` · ${formatBytes(diagnostics.allocated)} allocated`
+                    + ` · ${formatBytes(diagnostics.limit)} limit`,
+                    '#67d8ef',
+                    'info'
+                );
+            } else {
+                this.log('JavaScript heap metrics are unavailable in this runtime.', '#ffbd66', 'warn');
+            }
+            if (diagnostics.deviceMemoryGiB != null) {
+                this.log(
+                    `  approximate device memory: ${diagnostics.deviceMemoryGiB} GiB`,
+                    '#91a0b5',
+                    'info'
+                );
+            }
+        }, 'Show JavaScript heap and device-memory information', {
+            owner: 'core.console',
+            aliases: ['mem'],
+            usage: 'memory',
+            category: 'Diagnostics'
+        });
+
+        registerDefault('errors', (args = []) => {
+            const requested = String(args[0] || '10').toLowerCase();
+            const errorEntries = this.entries.filter((entry) => entry.level === 'error');
+            if (requested === 'summary') {
+                const counts = new Map();
+                for (const entry of this.entries) {
+                    counts.set(entry.level, (counts.get(entry.level) || 0) + 1);
+                }
+                this.log(`Retained console entries: ${this.entries.length}`, '#67d8ef', 'info');
+                this.log(
+                    `  ${['error', 'warn', 'info', 'debug', 'log', 'command']
+                        .map((level) => `${level} ${counts.get(level) || 0}`)
+                        .join(' · ')}`,
+                    '#cbd5e1'
+                );
+                return;
+            }
+
+            const limit = Number(requested);
+            if (!Number.isSafeInteger(limit) || limit < 1 || limit > 100 || args.length > 1) {
+                this.log('Usage: errors [1-100|summary]', '#ff7272', 'error');
+                return;
+            }
+            if (!errorEntries.length) {
+                this.log('No errors in the retained console log.', '#5ee6a8', 'info');
+                return;
+            }
+            const recent = errorEntries.slice(-limit);
+            this.log(
+                `Recent errors (${recent.length} of ${errorEntries.length} retained):`,
+                '#67d8ef',
+                'info'
+            );
+            for (const entry of recent) {
+                const time = new Date(entry.timestamp).toLocaleTimeString();
+                const message = entry.message.length > 300
+                    ? `${entry.message.slice(0, 297)}...`
+                    : entry.message;
+                // Reprinting history must not manufacture a fresh retained
+                // error every time this read-only command runs.
+                this.log(`  ${time} · ${message}`, '#ff7272');
+            }
+        }, 'Show recent errors or summarize the retained console log', {
+            owner: 'core.console',
+            aliases: ['error'],
+            usage: 'errors [1-100|summary]',
+            examples: ['errors', 'errors 20', 'errors summary'],
+            category: 'Diagnostics'
+        });
+
+        registerDefault('perf', (args = []) => {
+            const sub = String(args[0] || 'status').toLowerCase();
+            if (args.length > 1 || !['status', 'render', 'physics', 'components', 'nav', 'audio']
+                .includes(sub)) {
+                this.log(
+                    'Usage: perf [status|render|physics|components|nav|audio]',
+                    '#ff7272',
+                    'error'
+                );
+                return;
+            }
+            const diagnostics = collectPerformanceDiagnostics(this.grid);
+            const printRender = (detail = false) => {
+                const value = diagnostics.render;
+                if (!value) {
+                    this.log('Render: unavailable', '#ffbd66', 'warn');
+                    return;
+                }
+                this.log(
+                    `Render: ${metric(value.estimatedFps, 1)} fps · `
+                    + `${metric(value.averageFrameMs, 1)} ms · `
+                    + `${value.renderQualityLabel || value.renderQuality || 'unknown'} · `
+                    + `pixel ratio ${metric(value.appliedPixelRatio ?? value.pixelRatio, 2)}`
+                    + `${value.pending ? ' · pending' : ''}`,
+                    '#67d8ef',
+                    'info'
+                );
+                if (detail) {
+                    const render = value.render || {};
+                    this.log(
+                        `  ${render.calls ?? '--'} calls · ${render.triangles ?? '--'} triangles`
+                        + ` · ${render.geometries ?? '--'} geometries · ${render.textures ?? '--'} textures`
+                        + ` · shadows ${value.effectiveShadowQualityLabel || value.effectiveShadowQuality || 'unknown'}`,
+                        '#cbd5e1'
+                    );
+                }
+            };
+            const printPhysics = () => {
+                const value = diagnostics.physics;
+                if (!value) {
+                    this.log('Physics: unavailable', '#ffbd66', 'warn');
+                    return;
+                }
+                this.log(
+                    `Physics: ${value.world?.bodyCount ?? '--'} bodies · `
+                    + `${value.world?.jointCount ?? '--'} joints · `
+                    + `${value.queries?.proxyCount ?? '--'} query proxies · `
+                    + `${value.controllers?.count ?? '--'} controllers · `
+                    + `${value.world?.steps ?? '--'} steps last frame`,
+                    '#67d8ef',
+                    'info'
+                );
+            };
+            const printComponents = () => {
+                const value = diagnostics.components;
+                if (!value) {
+                    this.log('Components: unavailable', '#ffbd66', 'warn');
+                    return;
+                }
+                const instances = value.instances || [];
+                this.log(
+                    `Components: ${instances.length} instances · `
+                    + `${countBy(instances, (entry) => entry.status === 'error')} errors · `
+                    + `${countBy(instances, (entry) => entry.status === 'throttled')} throttled · `
+                    + `${countBy(instances, (entry) => entry.sleeping)} sleeping · `
+                    + `${value.eventQueues?.queued ?? 0} queued events`,
+                    '#67d8ef',
+                    'info'
+                );
+            };
+            const printNavigation = () => {
+                const value = diagnostics.navigation;
+                if (!value) {
+                    this.log('Navigation: unavailable', '#ffbd66', 'warn');
+                    return;
+                }
+                this.log(
+                    `Navigation: ${value.navigation?.meshCount ?? '--'} meshes · `
+                    + `${value.navigation?.obstacleCount ?? '--'} obstacles · `
+                    + `${value.agents?.agentCount ?? '--'} agents · `
+                    + `${value.perception?.sensorCount ?? '--'} sensors · `
+                    + `${value.recent?.length ?? 0} recent diagnostics`,
+                    '#67d8ef',
+                    'info'
+                );
+            };
+            const printAudio = () => {
+                const value = diagnostics.audio;
+                if (!value) {
+                    this.log('Audio: unavailable', '#ffbd66', 'warn');
+                    return;
+                }
+                this.log(
+                    `Audio: ${value.context || 'unknown'} · ${value.voiceCount ?? '--'} voices · `
+                    + `${value.sources?.length ?? '--'} sources · ${value.buses?.length ?? '--'} buses · `
+                    + `${value.steals ?? 0} steals`,
+                    '#67d8ef',
+                    'info'
+                );
+            };
+
+            if (sub === 'status') {
+                printRender();
+                printPhysics();
+                printComponents();
+                printNavigation();
+                printAudio();
+            } else if (sub === 'render') printRender(true);
+            else if (sub === 'physics') printPhysics();
+            else if (sub === 'components') printComponents();
+            else if (sub === 'nav') printNavigation();
+            else printAudio();
+        }, 'Inspect rendering and subsystem performance counters', {
+            owner: 'core.console',
+            aliases: ['performance'],
+            usage: 'perf [status|render|physics|components|nav|audio]',
+            examples: ['perf', 'perf render', 'perf components'],
+            category: 'Diagnostics'
+        });
+
+        registerDefault('doctor', async (args = []) => {
+            const verbose = args.length === 1 && args[0] === '--verbose';
+            if (args.length && !verbose) {
+                this.log('Usage: doctor [--verbose]', '#ff7272', 'error');
+                return;
+            }
+            const checks = [];
+            const add = (status, name, detail, hint = '') =>
+                checks.push({ status, name, detail, hint });
+            const modules = safeRead(() => this.grid?.modules?.list?.(), []);
+            const nonActive = (modules || []).filter((entry) => entry?.state !== 'active');
+            const failed = nonActive.filter((entry) => ['error', 'failed'].includes(entry?.state));
+            add(
+                failed.length ? 'fail' : nonActive.length ? 'warn' : 'pass',
+                'Modules',
+                `${modules?.length || 0} loaded · ${nonActive.length} non-active`,
+                nonActive.map((entry) => `${entry.id} (${entry.state || 'unknown'})`).join(', ')
+            );
+
+            const runtime = collectRuntimeDiagnostics(this.grid);
+            add(
+                runtime.mode === 'standalone' || runtime.network.connection === 'connected'
+                    ? 'pass' : 'warn',
+                'Network',
+                runtime.mode === 'standalone'
+                    ? 'standalone runtime'
+                    : `${runtime.network.connection} · ${runtime.network.peers ?? 'unknown'} peers`,
+                'Run `net diagnostics` for connection history and latency.'
+            );
+
+            const storage = safeRead(() => this.grid?.modules?.get?.('core.storage')?.api);
+            let storageStats = null;
+            try {
+                storageStats = await storage?.getBlobStats?.();
+            } catch {
+                storageStats = null;
+            }
+            add(
+                !storageStats ? 'fail' : storageStats.brokenReferenceCount > 0 ? 'warn' : 'pass',
+                'Storage',
+                storageStats
+                    ? `${storageStats.count ?? 0} available blobs · `
+                        + `${storageStats.brokenReferenceCount ?? 0} missing references`
+                    : 'statistics unavailable',
+                'Run `storage missing` to list known missing references.'
+            );
+
+            const performanceDiagnostics = collectPerformanceDiagnostics(this.grid);
+            add(
+                !performanceDiagnostics.render ? 'warn'
+                    : performanceDiagnostics.render.pending ? 'warn' : 'pass',
+                'Rendering',
+                performanceDiagnostics.render
+                    ? `${metric(performanceDiagnostics.render.estimatedFps, 1)} fps · `
+                        + `${metric(performanceDiagnostics.render.averageFrameMs, 1)} ms`
+                    : 'metrics unavailable',
+                'Run `perf render` for renderer counters and quality state.'
+            );
+            add(
+                !performanceDiagnostics.audio ? 'warn'
+                    : performanceDiagnostics.audio.context === 'fallback' ? 'warn' : 'pass',
+                'Audio',
+                performanceDiagnostics.audio
+                    ? `${performanceDiagnostics.audio.context || 'unknown'} · `
+                        + `${performanceDiagnostics.audio.voiceCount ?? 0} voices`
+                    : 'mixer diagnostics unavailable',
+                'Run `perf audio` or `voice status` for more detail.'
+            );
+
+            const recentErrors = this.entries.filter((entry) => entry.level === 'error');
+            add(
+                recentErrors.length ? 'warn' : 'pass',
+                'Console',
+                `${recentErrors.length} errors in ${this.entries.length} retained entries`,
+                'Run `errors` to inspect the newest failures.'
+            );
+
+            const totals = { pass: 0, warn: 0, fail: 0 };
+            for (const check of checks) totals[check.status]++;
+            this.log(
+                `Doctor: ${totals.pass} passed · ${totals.warn} warnings · ${totals.fail} failed`,
+                totals.fail ? '#ff7272' : totals.warn ? '#ffbd66' : '#5ee6a8',
+                totals.fail ? 'error' : totals.warn ? 'warn' : 'info'
+            );
+            const icons = { pass: 'PASS', warn: 'WARN', fail: 'FAIL' };
+            const colors = { pass: '#5ee6a8', warn: '#ffbd66', fail: '#ff7272' };
+            for (const check of checks) {
+                this.log(
+                    `  [${icons[check.status]}] ${check.name}: ${check.detail}`,
+                    colors[check.status],
+                    check.status === 'fail' ? 'error' : check.status === 'warn' ? 'warn' : 'info'
+                );
+                if (verbose && check.hint) this.log(`    ${check.hint}`, '#91a0b5', 'info');
+            }
+        }, 'Run a read-only health check across core Grid systems', {
+            owner: 'core.console',
+            aliases: ['health'],
+            usage: 'doctor [--verbose]',
+            examples: ['doctor', 'doctor --verbose'],
+            category: 'Diagnostics'
+        });
+
         registerDefault('mod', async (args) => {
             const [rawSub, ...rest] = args;
             const subAliases = { ls: 'list', remove: 'uninstall' };
@@ -1353,9 +1891,9 @@ export class ConsoleManager {
             try {
                 switch (sub) {
                     case 'list': {
-                        for (const { id, state, manifest } of modules.list()) {
+                        for (const { id, state, manifest, executionMode, executionStatus } of modules.list()) {
                             const source = manifest?.source ? ` <- ${manifest.source}` : '';
-                            say(`  ${id} [${state}]${source}`, state === 'active' ? '#5ee6a8' : '#ffbd66');
+                            say(`  ${id} [${state}] [${executionMode || 'unrestricted'}${executionStatus ? ` · ${executionStatus}` : ''}]${source}`, state === 'active' ? '#5ee6a8' : '#ffbd66');
                         }
                         break;
                     }
@@ -1614,6 +2152,16 @@ export class ConsoleManager {
         }
     }
 
+    // Read-only metadata for Help and other command browsers; never expose callbacks.
+    listCommands() {
+        return [...this.commands.values()]
+            .map(({ name, help, usage, category, owner, aliases, examples }) => ({
+                name, help, usage, category, owner,
+                aliases: [...aliases], examples: [...examples]
+            }))
+            .sort((a, b) => a.category.localeCompare(b.category) || a.name.localeCompare(b.name));
+    }
+
     // Register a console command. Pass { owner: '<module id>' } so the
     // command is purged automatically when that module unloads. A command
     // owned by a different module is not silently overwritten.
@@ -1637,9 +2185,12 @@ export class ConsoleManager {
             }
         }
 
-        if (existing) this._removeCommand(normalized.name);
+        // Replacement is one registry change; notify only after the new aliases are installed.
+        if (existing) this._removeCommand(normalized.name, { notify: false });
         this.commands.set(normalized.name, normalized);
         for (const alias of normalized.aliases) this.aliases.set(alias, normalized.name);
+
+        this.grid.modules.emit?.('console:commands-changed');
 
         // A disposer from an older same-owner registration must not remove a
         // newer replacement that now occupies the canonical name.
@@ -1741,13 +2292,14 @@ export class ConsoleManager {
         );
     }
 
-    _removeCommand(canonical) {
+    _removeCommand(canonical, { notify = true } = {}) {
         const command = this.commands.get(canonical);
         if (!command) return false;
         this.commands.delete(canonical);
         for (const [alias, target] of [...this.aliases]) {
             if (target === canonical) this.aliases.delete(alias);
         }
+        if (notify) this.grid.modules.emit?.('console:commands-changed');
         return true;
     }
 

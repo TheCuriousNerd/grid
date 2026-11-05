@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
-import { HELP_PAGES } from '../src/modules/core/ui/HelpContent.js';
+import { HELP_PAGES, getHelpPage } from '../src/modules/core/ui/HelpContent.js';
 import { GRID_ICON_NAMES } from '../src/modules/core/ui/icons/IconManifest.js';
 import {
     HelpMenu,
@@ -947,4 +947,88 @@ test('every built-in related-topic link resolves', () => {
             .map((id) => `${pageDef.id} -> ${id}`)
     );
     assert.deepEqual(broken, []);
+});
+
+test('avatar guidance has its own page linked from Cyberdeck and movement', () => {
+    const avatars = getHelpPage('avatars');
+    assert.ok(avatars);
+    for (const heading of ['Compose an identity disc', 'Legacy disc settings', 'VRM files and resource limits', 'Camera and movement']) {
+        assert.ok(avatars.html.includes(`<h3>${heading}</h3>`));
+    }
+    assert.match(avatars.html, /Compose your own disc with layers, colors, and motion/);
+    const cyberdeck = getHelpPage('cyberdeck');
+    assert.match(cyberdeck.html, /href="#help\/avatars"/);
+    assert.doesNotMatch(cyberdeck.html, /Telemetry|Compose your own disc/);
+    assert.match(getHelpPage('movement').html, /href="#help\/avatars"/);
+});
+
+test('every built-in inline Help link resolves to a registered page', () => {
+    const links = HELP_PAGES.flatMap((pageDef) =>
+        [...(pageDef.html || '').matchAll(/href="#help\/([^"#]+)"/g)]
+            .map((match) => ({ from: pageDef.id, to: decodeURIComponent(match[1]) }))
+    );
+    assert.ok(links.length >= 10, 'articles contain contextual topic links');
+    for (const { from, to } of links) {
+        assert.ok(getHelpPage(to), `${from} -> ${to}`);
+    }
+});
+
+test('built-in topic module labels do not change lifecycle ownership', () => {
+    const harness = createHarness();
+    const registry = harness.init();
+    assert.deepEqual(registry.getPage('avatars').moduleIds, ['core.presence']);
+    assert.deepEqual(registry.getPage('inventory').moduleIds, ['core.inventory']);
+    assert.equal(registry.getPage('avatars').owner, 'core.ui');
+    assert.deepEqual(registry.getPage('about').moduleIds, []);
+    registry.registerPage(page('core.browser:manual', 'Browser'), { owner: 'core.browser' });
+    assert.deepEqual(registry.getPage('core.browser:manual').moduleIds, ['core.browser']);
+    assert.deepEqual(registry.listSummaries().find((entry) => entry.id === 'avatars').moduleIds, ['core.presence']);
+    harness.grid.modules.emit('module:unloaded', { id: 'core.presence' });
+    assert.ok(registry.getPage('avatars'), 'built-in guidance remains available when its subject unloads');
+    harness.grid.modules.emit('module:unloaded', { id: 'core.browser' });
+    assert.equal(registry.getPage('core.browser:manual'), null, 'module pages retain owner cleanup');
+});
+
+test('command reference filters metadata, follows console replacement, and releases listeners', t => {
+    const previousDocument = globalThis.document;
+    const doc = createFakeDocument();
+    const create = doc.createElement;
+    doc.createElement = tag => {
+        const el = create(tag);
+        el.listeners = new Map();
+        el.addEventListener = (event, handler) => el.listeners.set(event, handler);
+        el.removeEventListener = (event, handler) => {
+            if (el.listeners.get(event) === handler) el.listeners.delete(event);
+        };
+        el.replaceChildren = (...nodes) => { el.children = nodes; };
+        return el;
+    };
+    globalThis.document = doc;
+    t.after(() => { globalThis.document = previousDocument; });
+    const command = { name: 'sample', help: '<img src=x>', usage: 'sample [value]',
+        aliases: ['shortcut'], examples: ['sample one'], category: 'Examples', owner: 'ext.sample' };
+    const listeners = new Map();
+    let api = { listCommands: () => [command] };
+    const grid = { modules: {
+        get: () => ({ api }),
+        on: (event, handler) => listeners.set(event, handler),
+        off: (event, handler) => { assert.equal(listeners.get(event), handler); listeners.delete(event); }
+    } };
+    const view = getHelpPage('console-commands').build(grid);
+    const [, search, status, results] = view.content.children;
+    assert.equal(status.textContent, '1 of 1 commands');
+    assert.equal(collectNodes(results, node => node.textContent === '<img src=x>').length, 1);
+    search.value = 'shortcut'; search.listeners.get('input')();
+    assert.equal(status.textContent, '1 of 1 commands');
+    search.value = 'missing'; search.listeners.get('input')();
+    assert.equal(status.textContent, '0 of 1 commands');
+    api = { listCommands: () => [] };
+    listeners.get('console:commands-changed')();
+    assert.equal(status.textContent, '0 of 0 commands');
+    api = { listCommands: () => [command] };
+    search.value = ''; listeners.get('module:loaded')();
+    assert.equal(status.textContent, '1 of 1 commands');
+    view.dispose();
+    assert.equal(listeners.size, 0);
+    assert.equal(search.listeners.size, 0);
 });

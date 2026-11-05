@@ -155,6 +155,274 @@ test('chat tabs normalize layer, party, and whisper targets and persist unique t
     assert.equal(panel._moveTabNextTo('missing', 'party:party-1', true), false);
 });
 
+function layerChatFixture(saved = new Map()) {
+    let context = { type: 'personal', targetLayer: 1 };
+    let layers = [{ id: 1, name: 'Studio', loaded: true }];
+    const handlers = new Map();
+    const messages = new Map();
+    const renders = [];
+    const ui = { api: {}, windowManager: { windows: new Set(), create() {
+        assert.fail('joining a layer must not open a chat window');
+    } } };
+    const modules = new Map([
+        ['core.ui', ui],
+        ['core.users', { api: { getCurrentUser: () => ({ publicKey: 'owner' }) } }],
+        ['core.spaces', { api: {
+            getContext: () => context,
+            listLayers: () => layers,
+            getLayerInfo: (id) => layers.find((layer) => layer.id === id)
+        } }],
+        ['core.network', { api: { chat: eventBusApi({
+            getRoomState: (roomId) => ({ messages: messages.get(roomId) || [] })
+        }) } }],
+        ['core.storage', { api: {
+            get: (key, fallback) => structuredClone(saved.get(key) ?? fallback),
+            set: (key, value) => saved.set(key, structuredClone(value))
+        } }]
+    ]);
+    const grid = { modules: {
+        get: (id) => modules.get(id),
+        on: (event, callback) => handlers.set(event, callback)
+    } };
+    const createPanel = () => {
+        const panel = new ChatPanel(grid);
+        for (const method of ['_injectStyles', '_registerWindowKind', '_buildToggle']) panel[method] = () => {};
+        panel._renderAll = (options) => renders.push(options);
+        panel.init();
+        return panel;
+    };
+    let panel = createPanel();
+    return {
+        get panel() { return panel; },
+        grid, saved, messages, renders, handlers,
+        reload() {
+            panel._persistState();
+            panel = createPanel();
+            return panel;
+        },
+        change(nextContext, nextLayers = []) {
+            context = nextContext;
+            layers = nextLayers;
+            handlers.get('context:changed')();
+        }
+    };
+}
+
+test('layer joins add background chat tabs without opening the window or changing conversations', () => {
+    const { panel, change, renders, handlers } = layerChatFixture();
+    assert.equal(panel.activeTabId, 'layer:layer-owner-1');
+    assert.equal(panel.tabs[0].autoJoined, true);
+    panel._openTab({ type: 'dm', publicKey: 'friend', draft: 'still typing' });
+    renders.length = 0;
+
+    change({ type: 'visiting', owner: 'host', targetLayer: 3 }, [
+        { id: 2, name: 'Background', loaded: true },
+        { id: 4, name: 'Unloaded', loaded: false }
+    ]);
+    assert.equal(panel.activeTabId, 'dm:friend');
+    assert.equal(panel._activeTab().draft, 'still typing');
+    assert.ok(panel.tabs.some((tab) => tab.roomId === 'layer-host-3'));
+    assert.ok(panel.tabs.some((tab) => tab.roomId === 'layer-owner-2'));
+    assert.ok(!panel.tabs.some((tab) => tab.roomId === 'layer-owner-4'));
+    assert.ok(!panel.tabs.some((tab) => tab.roomId === 'layer-owner-1'), 'unused departed tab is removed');
+    handlers.get('layer:runtime-loaded')();
+    handlers.get('module:reloaded')({ id: 'core.network' });
+    assert.equal(panel.tabs.filter((tab) => tab.roomId === 'layer-host-3').length, 1);
+    assert.ok(renders.every((options) => !options?.focus && !options?.scroll));
+});
+
+test('leaving layers retains interacted tabs, drafts, unread messages, and history across UI reload', () => {
+    for (const reason of ['interaction', 'draft', 'unread', 'history', 'manual']) {
+        const { panel, change, messages, grid } = layerChatFixture();
+        const first = panel.tabs[0];
+        if (reason === 'interaction') panel._switchTab(first.id);
+        if (reason === 'draft') first.draft = 'unfinished';
+        if (reason === 'unread') panel._handleRoomUpdate({ roomId: first.roomId, remote: true });
+        if (reason === 'history') messages.set(first.roomId, [{ id: 'received', text: 'hello' }]);
+        if (reason === 'manual') panel._openTab(first);
+        change({ type: 'personal', targetLayer: 2 }, [{ id: 2, loaded: true }]);
+        assert.ok(panel.tabs.includes(first), `${reason} keeps its tab when leaving`);
+        if (reason === 'unread') {
+            assert.equal(panel.unread.get(first.id), 1, 'a closed window still counts incoming messages');
+        } else {
+            const restored = new ChatPanel(grid);
+            restored._loadState();
+            restored._syncLayerTabs();
+            assert.ok(restored.tabs.some((tab) => tab.id === first.id), `${reason} survives reload`);
+        }
+    }
+});
+
+test('manually closed layer tabs stay closed until rejoin or a new incoming message', () => {
+    const { panel, change, handlers } = layerChatFixture();
+    const first = panel.tabs[0];
+    panel._closeTab(first.id);
+    handlers.get('layer:renamed')();
+    assert.ok(!panel.tabs.some((tab) => tab.id === first.id));
+    panel._handleRoomUpdate({ roomId: first.roomId, remote: true });
+    assert.ok(panel.tabs.some((tab) => tab.id === first.id));
+    assert.equal(panel.unread.get(first.id), 1);
+    panel._closeTab(first.id);
+    change({ type: 'plaza' });
+    change({ type: 'personal', targetLayer: 1 }, [{ id: 1, loaded: true }]);
+    assert.ok(panel.tabs.some((tab) => tab.id === first.id));
+});
+
+test('automatic layer tabs preserve their cleanup state and respect the tab limit', () => {
+    const { panel, grid, change } = layerChatFixture();
+    const restored = new ChatPanel(grid);
+    restored._loadState();
+    assert.equal(restored.tabs[0].autoJoined, true);
+    change({ type: 'plaza' });
+    restored._syncLayerTabs();
+    assert.ok(!restored.tabs.some((tab) => tab.roomId === 'layer-owner-1'));
+    for (let i = panel.tabs.length; i < 32; i++) panel._openTab({ type: 'dm', publicKey: `friend-${i}` });
+    const active = panel.activeTabId;
+    change({ type: 'personal', targetLayer: 5 }, [{ id: 5, loaded: true }]);
+    assert.equal(panel.tabs.length, 32);
+    assert.equal(panel.activeTabId, active);
+});
+
+test('closed layer tabs remain closed across UI reload, including an empty tab strip', () => {
+    const fixture = layerChatFixture();
+    let { panel } = fixture;
+    const first = panel.tabs[0];
+    panel._closeTab(first.id);
+    panel = fixture.reload();
+    assert.ok(!panel.tabs.some((tab) => tab.id === first.id));
+    fixture.handlers.get('module:reloaded')({ id: 'core.spaces' });
+    assert.ok(!panel.tabs.some((tab) => tab.id === first.id));
+
+    for (const tab of [...panel.tabs]) panel._closeTab(tab.id);
+    assert.equal(panel.tabs.length, 0, 'closing the last tab does not recreate the current layer');
+    panel = fixture.reload();
+    assert.equal(panel.tabs.length, 0, 'default-tab initialization respects saved suppression');
+    panel._handleRoomUpdate({ roomId: first.roomId, remote: true });
+    assert.ok(panel.tabs.some((tab) => tab.id === first.id));
+    assert.equal(panel.unread.get(first.id), 1, 'an incoming message still restores the tab');
+    assert.equal(panel.activeTabId, first.id, 'the first restored tab can be selected from an empty strip');
+    panel._closeTab(first.id);
+    panel = fixture.reload();
+    fixture.change({ type: 'plaza' });
+    fixture.change({ type: 'personal', targetLayer: 1 }, [{ id: 1, loaded: true }]);
+    assert.ok(panel.tabs.some((tab) => tab.id === first.id), 'an actual rejoin restores the tab');
+});
+
+test('manual and incoming conversations evict only unused background tabs at capacity', () => {
+    for (const kind of ['manual-layer', 'manual-dm', 'incoming-dm', 'incoming-party', 'incoming-layer']) {
+        const fixture = layerChatFixture();
+        const { panel, messages } = fixture;
+        fixture.change({ type: 'personal', targetLayer: 1 },
+            Array.from({ length: 40 }, (_, i) => ({ id: i + 1, loaded: true })));
+        assert.equal(panel.tabs.length, 32);
+        const active = panel.activeTabId;
+        const protectedTabs = panel.tabs.slice(0, 5);
+        panel._retainTab(protectedTabs[1]);
+        protectedTabs[2].draft = 'unfinished';
+        panel.unread.set(protectedTabs[3].id, 1);
+        messages.set(protectedTabs[4].roomId, [{ id: 'history', text: 'keep me' }]);
+        const closed = panel.tabs.at(-1);
+        panel._closeTab(closed.id);
+        panel._openTab({ type: 'dm', publicKey: 'existing' }, { activate: false });
+        const evicted = panel.tabs.find((tab) => !protectedTabs.includes(tab) && tab.autoJoined);
+        fixture.renders.length = 0;
+
+        let targetId;
+        if (kind === 'manual-layer') {
+            targetId = panel._openTab({ type: 'layer', roomId: 'layer-owner-40' })?.id;
+        } else if (kind === 'manual-dm') {
+            targetId = panel._openTab({ type: 'dm', publicKey: 'new-friend' })?.id;
+        } else if (kind === 'incoming-dm') {
+            panel._handleDirectMessage({ publicKey: 'new-friend', message: { direction: 'in' } });
+            targetId = 'dm:new-friend';
+        } else if (kind === 'incoming-party') {
+            panel._handlePartyMessage({ partyId: 'party-1', message: { direction: 'in' } });
+            targetId = 'party:party-1';
+        } else {
+            panel._handleRoomUpdate({ roomId: closed.roomId, remote: true });
+            targetId = closed.id;
+        }
+
+        assert.ok(panel.tabs.some((tab) => tab.id === targetId), `${kind} is admitted`);
+        assert.equal(panel.tabs.length, 32);
+        assert.ok(!panel.tabs.includes(evicted), `${kind} evicts the first unused background tab`);
+        assert.ok(protectedTabs.every((tab) => panel.tabs.includes(tab)),
+            'selected, interacted, drafted, unread, and historical tabs are preserved');
+        if (kind.startsWith('incoming')) {
+            assert.equal(panel.activeTabId, active);
+            assert.equal(panel.unread.get(targetId), 1);
+            assert.ok(fixture.renders.every((options) => !options?.focus && !options?.scroll));
+        } else {
+            assert.equal(panel.activeTabId, targetId);
+        }
+        panel._syncLayerTabs();
+        assert.ok(!panel.tabs.some((tab) => tab.id === evicted.id), 'sync does not restore the evicted tab');
+        assert.ok(!fixture.reload().tabs.some((tab) => tab.id === evicted.id),
+            'reload does not restore the evicted tab');
+    }
+});
+
+test('the tab limit still protects conversations when no unused automatic tab can be evicted', () => {
+    const { panel, change } = layerChatFixture();
+    change({ type: 'personal', targetLayer: 1 },
+        Array.from({ length: 40 }, (_, i) => ({ id: i + 1, loaded: true })));
+    for (const tab of panel.tabs) panel._retainTab(tab);
+    const before = [...panel.tabs];
+    assert.equal(panel._openTab({ type: 'dm', publicKey: 'new-friend' }), null);
+    assert.deepEqual(panel.tabs, before);
+});
+
+test('joining a current layer at capacity replaces only an unused background tab', () => {
+    for (const type of ['personal', 'visiting']) {
+        const fixture = layerChatFixture();
+        const { panel, messages } = fixture;
+        const layers = Array.from({ length: 40 }, (_, i) => ({ id: i + 1, loaded: true }));
+        fixture.change({ type: 'personal', targetLayer: 1 }, layers);
+        const protectedTabs = panel.tabs.slice(0, 5);
+        panel._retainTab(protectedTabs[1]);
+        protectedTabs[2].draft = 'unfinished';
+        panel.unread.set(protectedTabs[3].id, 1);
+        messages.set(protectedTabs[4].roomId, [{ id: 'history' }]);
+        const selected = panel.activeTabId;
+        const evicted = panel.tabs[5];
+        fixture.renders.length = 0;
+
+        fixture.change({ type, owner: type === 'visiting' ? 'host' : 'owner', targetLayer: 41 },
+            type === 'personal' ? [...layers, { id: 41, loaded: true }] : layers);
+        const roomId = `layer-${type === 'visiting' ? 'host' : 'owner'}-41`;
+        assert.ok(panel.tabs.some((tab) => tab.roomId === roomId), `${type} layer gets its tab`);
+        assert.equal(panel.tabs.length, 32);
+        assert.equal(panel.activeTabId, selected);
+        assert.ok(protectedTabs.every((tab) => panel.tabs.includes(tab)));
+        assert.ok(!panel.tabs.includes(evicted));
+        assert.ok(fixture.renders.every((options) => !options?.focus && !options?.scroll));
+        panel._syncLayerTabs();
+        assert.equal(panel.tabs.filter((tab) => tab.roomId === roomId).length, 1);
+        assert.ok(!fixture.reload().tabs.some((tab) => tab.id === evicted.id));
+    }
+});
+
+test('capacity-skipped layers retry after reload and when closing a tab frees room', () => {
+    const fixture = layerChatFixture();
+    let { panel } = fixture;
+    for (const tab of panel.tabs) panel._retainTab(tab);
+    while (panel.tabs.length < 32) panel._openTab({ type: 'dm', publicKey: `friend-${panel.tabs.length}` });
+    const selected = panel.activeTabId;
+    fixture.change({ type: 'personal', targetLayer: 5 }, [{ id: 5, loaded: true }]);
+    assert.ok(!panel.tabs.some((tab) => tab.roomId === 'layer-owner-5'));
+    assert.ok(!panel._joinedLayerRooms.has('layer-owner-5'), 'a skipped room is not suppressed');
+    panel = fixture.reload();
+    assert.ok(!panel._joinedLayerRooms.has('layer-owner-5'));
+    panel._closeTab(panel.tabs[0].id);
+    const added = panel.tabs.find((tab) => tab.roomId === 'layer-owner-5');
+    assert.ok(added, 'the waiting current layer takes the freed slot');
+    assert.equal(panel.tabs.length, 32);
+    assert.equal(panel.activeTabId, selected);
+    panel._closeTab(added.id);
+    assert.ok(!fixture.reload().tabs.some((tab) => tab.id === added.id),
+        'closing the admitted tab is still respected across reload');
+});
+
 test('chat message authors expose standard user context menus', () => {
     const shownMenus = [];
     const peer = { id: 'peer-1', publicKey: 'peer-key', name: 'Peer' };
@@ -270,6 +538,23 @@ test('a new chat window opens clear of the launcher that opened it', () => {
 
     assert.deepEqual(placeClearOfWidgets(desired, []), { x: 692, y: 252 },
         'no widgets, no adjustment');
+});
+
+test('chat measures visible blockers across the panel and circular widget layers', () => {
+    const rects = [
+        { left: 20, top: 20, right: 340, bottom: 220, width: 320, height: 200 },
+        { left: 1132, top: 851, right: 1180, bottom: 899, width: 48, height: 48 }
+    ];
+    const widgetManager = {
+        list: () => rects.map((rect) => ({
+            el: { getBoundingClientRect: () => rect }
+        }))
+    };
+    const panel = new ChatPanel({
+        modules: { get: (id) => id === 'core.ui' ? { widgetManager } : null }
+    });
+
+    assert.deepEqual(panel._widgetRects(), rects);
 });
 
 test('chat launcher retracts a placed chat window back to the desktop', async () => {

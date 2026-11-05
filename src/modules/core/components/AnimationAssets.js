@@ -1610,6 +1610,20 @@ export const ANIMATION_BINDING_SCHEMA = Object.freeze({
     }
 });
 
+// Declare executable cue lists while retaining the kind-specific payloads as
+// opaque JSON. The shared schema walker can then discover every native action
+// without treating unrelated track/event metadata as executable configuration.
+const ACTION_CUE_SCHEMA = { type: 'struct', fields: { actions: { type: 'actions' } } };
+const TIMELINE_TRACKS_SCHEMA = {
+    type: 'list',
+    items: {
+        type: 'union', discriminator: 'kind',
+        variants: TIMELINE_TRACK_KINDS.map(kind => ({
+            tag: kind, schema: kind === 'action' ? ACTION_CUE_SCHEMA : { type: 'object' }
+        }))
+    }
+};
+
 export const ANIMATION_SOURCE_LIBRARY_SCHEMA = Object.freeze({
     type: 'struct',
     fields: {
@@ -1640,11 +1654,11 @@ export const ANIMATION_SOURCE_LIBRARY_SCHEMA = Object.freeze({
                         }
                     },
                     layers: { type: 'list', items: { type: 'object' } },
-                    events: { type: 'list', items: { type: 'object' } }
+                    events: { type: 'list', items: ACTION_CUE_SCHEMA }
                 }
             }
         },
-        timelines: { type: 'list', items: { type: 'object' } }
+        timelines: { type: 'list', items: { type: 'struct', fields: { tracks: TIMELINE_TRACKS_SCHEMA } } }
     }
 });
 
@@ -1655,7 +1669,7 @@ export const TIMELINE_ASSET_SCHEMA = Object.freeze({
         version: { type: 'integer', readOnly: true },
         name: { type: 'string' },
         duration: { type: 'number' },
-        tracks: { type: 'list', items: { type: 'object' } }
+        tracks: TIMELINE_TRACKS_SCHEMA
     }
 });
 

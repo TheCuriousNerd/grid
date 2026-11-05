@@ -336,7 +336,7 @@ export class ComponentTransactionCoordinator {
     }
 
     _assertActive(options, generation = options?.transactionGeneration) {
-        if (this.destroyed || generation !== this.generation || options?.signal?.aborted) {
+        if (this.destroyed || generation !== this.generation || options?.signal?.aborted || options?.isCurrent?.() === false) {
             throw new ComponentTransactionError('The component transaction was cancelled', {
                 code: 'COMPONENT_TRANSACTION_CANCELLED'
             });
@@ -659,6 +659,14 @@ export class ComponentTransactionCoordinator {
                 'Permission changed while reconciling the component runtime',
                 { includeObjectState }
             ));
+            this._assertActive(options, generation);
+
+            const beforeCommit = options.beforeCommit?.();
+            if (beforeCommit && typeof beforeCommit.then === 'function') {
+                throw new ComponentTransactionError('Commit preparation must be synchronous', {
+                    code: 'COMPONENT_TRANSACTION_ASYNC_COMMIT_PREPARATION'
+                });
+            }
             this._assertActive(options, generation);
 
             // Keep the final authority/revision check adjacent to the durable

@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import { allowSpaceTeleport } from '../../spaces/SpaceTeleportPolicy.js';
 import {
     createComponentGizmoController,
     createPoseMarkerGizmo,
@@ -249,8 +250,9 @@ export class PortalSpawnComponentRuntime {
         return await spaces?.api?.enterUserLayer?.(ownerPublicKey, layerId) === true;
     }
 
-    async _activateDestination(destination) {
+    async _activateDestination(destination, kind = 'general') {
         if (!destination || this.destroyed) return false;
+        if (!allowSpaceTeleport(this.context.grid, kind)) return false;
         const spaces = this.context.grid.modules.get('core.spaces');
         if (destination.ownerPublicKey) {
             const entered = await this._enterLayerDestination(
@@ -297,6 +299,7 @@ export class PortalSpawnComponentRuntime {
     }
 
     async returnToSpawn() {
+        if (!allowSpaceTeleport(this.context.grid, 'spawn')) return false;
         const storage = this.context.grid.modules.get('core.storage')?.api;
         if (!storage?.getUserSettings || this.destroyed) return false;
         const settings = await storage.getUserSettings();
@@ -314,7 +317,7 @@ export class PortalSpawnComponentRuntime {
             || !Object.values(destination.position).every(Number.isFinite)
             || !Number.isFinite(destination.yaw)
             || !isOwnedPortalLayer(this.context.grid, destination.layerId)) return false;
-        return await this._activateDestination(destination);
+        return await this._activateDestination(destination, 'spawn');
     }
 
     destroy() {

@@ -212,9 +212,9 @@ export class InputController {
 
         // Keyboard-only camera control, for anyone without a mouse to drag or
         // who would rather not hold a button to look around. The arrows are a
-        // second key on the yaw actions Q/E already drive rather than a
+        // second key on the yaw actions rather than a
         // parallel pair, so one row in the keybind editor owns turning left and
-        // one owns turning right; pitch has no Q/E equivalent, so it gets its
+        // one owns turning right; pitch gets its
         // own actions. Page Up/Page Down join the vertical movement actions for
         // the same reason: they are Space and Z under a different key.
         this.bind('ArrowLeft', 'rotateLeft');
@@ -305,6 +305,18 @@ export class InputController {
             this.suppressedKeyDownListeners = new Set(state.suppressedKeyDownListeners);
         }
         if (state.rightClickListeners) this.rightClickListeners = new Set(state.rightClickListeners);
+    }
+
+    setDirectionalMovement(enabled) {
+        const defaults = enabled
+            ? { KeyA: 'left', KeyD: 'right', KeyQ: 'rotateLeft', KeyE: 'rotateRight' }
+            : { KeyA: 'rotateLeft', KeyD: 'rotateRight', KeyQ: 'left', KeyE: 'right' };
+        this._releaseKeyboardAndPointerState();
+        for (const [code, action] of Object.entries(defaults)) {
+            this.defaultBindings.set(code, action);
+            // Explicit layouts remain owned by the keybind editor.
+            if (!this.customized) this.bindings.set(code, action);
+        }
     }
 
     bind(code, action) {
@@ -916,11 +928,18 @@ export class InputController {
         const targetsEditableUI = keyboardEventTargetsEditableUI(event);
         const isHeldWorldAction = !!action && action in this.keys;
         const isNativeActivationKey = ['Space', 'Enter', 'NumpadEnter'].includes(event?.code);
+        // Electron's macOS DevTools accelerator reaches the renderer before
+        // opening DevTools. Matching just KeyI also toggled Inventory behind
+        // it. Keep this native chord separate from Grid's Ctrl/Cmd+Shift+I
+        // browser-panel forwarding shortcut, which still belongs to Inventory.
+        const modifiedWorldKey = action === 'down' && (event?.ctrlKey || event?.metaKey || event?.altKey)
+            && !/^(Control|Meta|Alt)(Left|Right)$/.test(event?.code || '');
+        const opensNativeDevTools = event?.code === 'KeyI' && event.metaKey && event.altKey;
         // Editable controls keep every shortcut. Buttons, links, and ARIA
         // widgets only keep held world movement and their native activation
         // keys; window shortcuts such as Escape continue to work after a
         // button was clicked.
-        if (event?.defaultPrevented || event?.isComposing
+        if (event?.defaultPrevented || event?.isComposing || opensNativeDevTools || modifiedWorldKey
             || targetsEditableUI
             || (targetsInteractiveUI && (isHeldWorldAction || isNativeActivationKey))) {
             for (const callback of this.suppressedKeyDownListeners) {

@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import { isModelPoseManaged, registerModelAttachmentSource } from '../../assets/ModelAttachmentTargets.js';
 import {
     applyModelAssetOpacity,
     createModelGeometryMesh,
@@ -21,6 +22,7 @@ import {
     configureGifLoop,
     imageNeedsFrameUpdates,
     is3DModelType,
+    isGaussianSplatType,
     isGifType,
     isLoopableAnimationType,
     normalizeAnimationSpeed,
@@ -36,6 +38,10 @@ export const WORLD_ANIMATED_IMAGE_PREVIEW_MAX_DIMENSION = 1024;
 // Keeping the ordering on this one surface avoids forcing particles above
 // unrelated depth-write-free signs, name tags, and overlays.
 export const WORLD_IMAGE_RENDER_ORDER = -1;
+const MODEL_PLACEHOLDER_COLOR = 0x9966ff;
+const MODEL_PLACEHOLDER_INNER_COLOR = 0x6633cc;
+const MODEL_PLACEHOLDER_ERROR_COLOR = 0xffa726;
+const MODEL_PLACEHOLDER_ERROR_INNER_COLOR = 0x7a3212;
 
 export function resolveAnimatedFrameAtTime(
     rawDurations,
@@ -1544,7 +1550,13 @@ export class FileEntity extends Entity {
         this.grid?.modules?.get('core.spaces')?.api?.commitEntityTransform?.(this.id);
     }
 
-    async togglePlayback() {
+    async togglePlayback({ localOnly = false, assertAuthorized } = {}) {
+        // A sandbox playback command must never fall through to the normal
+        // user-initiated peer transfer when local bytes disappear mid-request.
+        if (localOnly && !(await this._ensureMedia({ localOnly: true }))) return false;
+        // A sandbox grant or world selection may be revoked while media setup
+        // awaits local storage. Recheck before starting any playback action.
+        assertAuthorized?.();
         // A deliberate Play/Pause action supersedes any pending automatic
         // attempt and clears its transient blocked/waiting state.
         this._cancelAutoplayAttempt();
@@ -1558,7 +1570,8 @@ export class FileEntity extends Entity {
             return true;
         }
 
-        if (!(await this._ensureMedia())) return false;
+        if (!(await this._ensureMedia({ localOnly }))) return false;
+        assertAuthorized?.();
 
         // Autoplay policy can leave the shared AudioContext suspended until
         // a user gesture — we're inside one right now, so resume it.
@@ -1566,6 +1579,7 @@ export class FileEntity extends Entity {
         if (context?.state === 'suspended') {
             try { await context.resume(); } catch (e) { /* keep going */ }
         }
+        assertAuthorized?.();
 
         try {
             await this._media.el.play();
@@ -1578,8 +1592,9 @@ export class FileEntity extends Entity {
         }
     }
 
-    async seekToFraction(fraction) {
-        if (!(await this._ensureMedia())) return;
+    async seekToFraction(fraction, { localOnly = false, assertAuthorized } = {}) {
+        if (!(await this._ensureMedia({ localOnly }))) return false;
+        assertAuthorized?.();
         const el = this._media.el;
 
         // Scrubbing an element that was just created: duration is unknown
@@ -1596,6 +1611,8 @@ export class FileEntity extends Entity {
             });
         }
 
+        // The metadata wait can outlive the sandbox grant or selected world.
+        assertAuthorized?.();
         if (this._media?.el === el && Number.isFinite(el.duration) && el.duration > 0) {
             const seconds = THREE.MathUtils.clamp(Number(fraction) || 0, 0, 1) * el.duration;
             this.registerMediaPlaybackReplication();
@@ -1679,9 +1696,17 @@ export class FileEntity extends Entity {
     // callers (every mousemove of a scrub drag on a not-yet-loaded file,
     // a rapid play/pause) share the one pending setup — dropping them
     // would apply only the first gesture and lose the rest.
-    async _ensureMedia({ automatic = false } = {}) {
+    async _ensureMedia({ automatic = false, localOnly = false } = {}) {
         if (this._destroyed) return false;
         if (this._media) return true;
+        // Never attach a local-only caller to a pending setup that may request
+        // a transfer. A normal user action may supersede a local-only setup.
+        if (localOnly && this._mediaPending && !this._mediaPendingLocalOnly) return false;
+        if (!localOnly && this._mediaPending && this._mediaPendingLocalOnly) {
+            this._mediaSetupId = (this._mediaSetupId || 0) + 1;
+            this._mediaPending = null;
+            this._mediaPendingLocalOnly = false;
+        }
         if (this._mediaPending && !automatic && this._mediaPendingAutomatic) {
             // A real click must not inherit a policy-limited automatic setup.
             // Retire that generation and start one user-initiated resolution;
@@ -1693,15 +1718,17 @@ export class FileEntity extends Entity {
         if (!this._mediaPending) {
             const setupId = (this._mediaSetupId || 0) + 1;
             this._mediaSetupId = setupId;
-            const pending = this._createMedia({ automatic, setupId });
+            const pending = this._createMedia({ automatic, localOnly, setupId });
             const tracked = pending.finally(() => {
                 if (this._mediaPending === tracked) {
                     this._mediaPending = null;
                     this._mediaPendingAutomatic = false;
+                    this._mediaPendingLocalOnly = false;
                 }
             });
             this._mediaPending = tracked;
             this._mediaPendingAutomatic = automatic;
+            this._mediaPendingLocalOnly = localOnly;
         }
         return this._mediaPending;
     }
@@ -1710,7 +1737,7 @@ export class FileEntity extends Entity {
     // scene: audio routes through a PositionalAudio attached to this mesh
     // (proximity falloff — walk away and it fades), video frames stream
     // onto the screen plane.
-    async _createMedia({ automatic = false, setupId = this._mediaSetupId } = {}) {
+    async _createMedia({ automatic = false, localOnly = false, setupId = this._mediaSetupId } = {}) {
         const resources = {
             el: null,
             url: null,
@@ -1752,6 +1779,7 @@ export class FileEntity extends Entity {
                 }
             }
             if (!url) {
+                if (localOnly) return false;
                 // Automatic playback participates in the normal automatic-
                 // download queue and policy. A deliberate Play remains a
                 // user-initiated transfer with its existing notification.
@@ -1984,7 +2012,7 @@ export class FileEntity extends Entity {
         // Placeholder cube that rotates
         const geometry = new THREE.IcosahedronGeometry(0.2, 0);
         const material = new THREE.MeshStandardMaterial({
-            color: 0x9966ff,
+            color: MODEL_PLACEHOLDER_COLOR,
             roughness: 0.3,
             metalness: 0.7,
             wireframe: true
@@ -1995,12 +2023,13 @@ export class FileEntity extends Entity {
         // Solid inner
         const innerGeometry = new THREE.IcosahedronGeometry(0.18, 0);
         const innerMaterial = new THREE.MeshStandardMaterial({
-            color: 0x6633cc,
+            color: MODEL_PLACEHOLDER_INNER_COLOR,
             roughness: 0.5,
             metalness: 0.5
         });
-        const inner = new THREE.Mesh(innerGeometry, innerMaterial);
-        this.placeholderGroup.add(inner);
+        this.modelPreviewInner = new THREE.Mesh(innerGeometry, innerMaterial);
+        this.modelPreviewInner.userData.gridModelPreviewPart = 'inner';
+        this.placeholderGroup.add(this.modelPreviewInner);
 
         group.add(this.placeholderGroup);
 
@@ -2020,15 +2049,23 @@ export class FileEntity extends Entity {
         if (!files || this._destroyed || this._modelLoaded || this._modelLoading) return;
         const generation = this._modelPreviewGeneration || 0;
         this._modelLoading = true;
+        this._setModelPreviewStatus();
         try {
             const authoritativeSize = await files.api.getAuthoritativeFileSize?.(this.id, this.data);
-            if (Number(authoritativeSize ?? this.data.size) > modelPreviewLimit(files)) return;
+            if (this._destroyed || generation !== (this._modelPreviewGeneration || 0)) return;
+            if (Number(authoritativeSize ?? this.data.size) > modelPreviewLimit(files)) {
+                if (isGaussianSplatType(this.data.mimeType, this.data.name)) {
+                    this._setModelPreviewStatus('too large for an in-world preview');
+                }
+                return;
+            }
             // ensureBlob restores bytes from the persistent store after a
             // restart (see _loadImagePreview).
             const blob = files.api.ensureBlob
                 ? await files.api.ensureBlob(this.id, { hash: this.data.hash, mimeType: this.data.mimeType })
                 : files.api.getFileBlob(this.id);
-            if (!blob || !this.modelGroup) return;
+            if (!blob || !this.modelGroup || this._destroyed
+                || generation !== (this._modelPreviewGeneration || 0)) return;
 
             const vertexLimit = previewLimits(files).modelMaxVertices;
             const model = await this._parseModelBlob(blob, vertexLimit);
@@ -2041,6 +2078,9 @@ export class FileEntity extends Entity {
             const complexity = getModelAssetComplexity(model);
             if (complexity.total > vertexLimit) {
                 this._disposeModelObject(model);
+                if (complexity.splats > 0) {
+                    this._setModelPreviewStatus('over the configured splat limit');
+                }
                 console.warn(
                     `[FileEntity] Skipping complex model preview `
                     + `(${complexity.total.toLocaleString()} ${complexity.unit})`
@@ -2082,6 +2122,25 @@ export class FileEntity extends Entity {
             });
             this.modelGroup.add(model);
             this._modelObject = model;
+            this._attachmentSourceDispose?.();
+            this._attachmentSourceDispose = registerModelAttachmentSource(this, model, model);
+
+            let splatDetails = null;
+            model.traverse?.((object) => {
+                splatDetails ||= object.userData?.gridGaussianSplat || null;
+            });
+            if (splatDetails?.mobileOptimized) {
+                const rendered = Number(splatDetails.renderedSplatCount || 0);
+                const source = Number(splatDetails.splatCount || rendered);
+                this._setModelPreviewStatus(
+                    splatDetails.lod
+                        ? `mobile LOD preview · ${source.toLocaleString()} source splats`
+                        : `mobile preview ${rendered.toLocaleString()} of ${source.toLocaleString()} splats`,
+                    { error: false }
+                );
+            } else {
+                this._setModelPreviewStatus();
+            }
 
             // Invisible box over the model's bounds so clicks register
             // anywhere on the object, not just where thin geometry happens
@@ -2103,6 +2162,11 @@ export class FileEntity extends Entity {
                 unavailable: 0.3
             }[this.data.state] ?? 1);
         } catch (e) {
+            if (isGaussianSplatType(this.data.mimeType, this.data.name)) {
+                this._setModelPreviewStatus(e?.code === 'GAUSSIAN_SPLAT_DEVICE_BUDGET'
+                    ? 'too large for this device'
+                    : 'splat preview unavailable');
+            }
             console.warn('[FileEntity] Failed to load 3D asset preview:', e);
         } finally {
             this._modelLoading = false;
@@ -2113,7 +2177,26 @@ export class FileEntity extends Entity {
         disposeModelAsset(object);
     }
 
+    _setModelPreviewStatus(label = '', { error = true } = {}) {
+        const status = String(label || '');
+        this._modelPreviewStatus = status;
+        const failed = !!status && error;
+        this.modelPreview?.material?.color?.setHex(
+            failed ? MODEL_PLACEHOLDER_ERROR_COLOR : MODEL_PLACEHOLDER_COLOR);
+        this.modelPreviewInner?.material?.color?.setHex(
+            failed ? MODEL_PLACEHOLDER_ERROR_INNER_COLOR : MODEL_PLACEHOLDER_INNER_COLOR);
+        if (this.modelPreview?.userData) {
+            this.modelPreview.userData.previewStatus = status || null;
+            this.modelPreview.userData.previewError = failed;
+        }
+        const name = this.data.name || 'File';
+        this.nameTag?.setName(status ? `${name} · ${status}` : name);
+        this.nameTag?.refreshBounds?.(this.mesh);
+    }
+
     _dispose3DModelPreview() {
+        this._attachmentSourceDispose?.();
+        this._attachmentSourceDispose = null;
         if (this.modelGroup) {
             for (const child of [...this.modelGroup.children]) this._disposeModelObject(child);
         }
@@ -2134,9 +2217,17 @@ export class FileEntity extends Entity {
         const vertexLimit = previewLimits(files).modelMaxVertices;
         const overVertexBudget = this._modelLoaded
             && Number(this._modelVertexCount || 0) > vertexLimit;
-        if (Number(authoritativeSize ?? this.data.size) > limit || overVertexBudget) {
+        const overSourceBudget = Number(authoritativeSize ?? this.data.size) > limit;
+        if (overSourceBudget || overVertexBudget) {
             this._modelPreviewGeneration = (this._modelPreviewGeneration || 0) + 1;
             this._dispose3DModelPreview();
+            this._setModelPreviewStatus(
+                isGaussianSplatType(this.data.mimeType, this.data.name)
+                    ? (overSourceBudget
+                        ? 'too large for an in-world preview'
+                        : 'over the configured splat limit')
+                    : ''
+            );
             this.applyModelVisibility();
             return false;
         }
@@ -2427,7 +2518,7 @@ export class FileEntity extends Entity {
         if (this.modelPreview) {
             this.modelPreview.rotation.y = (sharedElapsed * 0.5) % (Math.PI * 2);
         }
-        if (this.modelGroup?.visible) {
+        if (this.modelGroup?.visible && !isModelPoseManaged(this._modelObject)) {
             updateModelAssetRuntime(this._modelObject, deltaTime);
         }
 
@@ -2555,6 +2646,7 @@ export class FileEntity extends Entity {
         this._mediaSetupId = (this._mediaSetupId || 0) + 1;
         this._mediaPending = null;
         this._mediaPendingAutomatic = false;
+        this._mediaPendingLocalOnly = false;
         clearTimeout(this._autoDownloadTimer);
         this._autoDownloadTimer = null;
         this._previewReloadPending = false;

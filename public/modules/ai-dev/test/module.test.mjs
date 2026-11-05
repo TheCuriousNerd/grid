@@ -10,6 +10,8 @@ import {
 import { createTriggerComponentDefinition } from '../../../../src/modules/core/components/builtins/TriggerComponent.js';
 import { WorldInteractions } from '../../../../src/modules/core/ui/WorldInteractions.js';
 
+import { UpdateManager } from '../../../../src/modules/core/update/UpdateManager.js';
+
 import aiDev, {
     AI_DEV_INVENTORY_FILE_MIME,
     AI_DEV_WORKSPACE_FILE_MIME,
@@ -35,6 +37,56 @@ import aiDev, {
     workspaceFileType,
     workspaceReadBytes
 } from '../index.js';
+import { AgentHost, AI_DEV_LIMIT_RANGES, DEFAULT_AI_DEV_LIMITS } from '../server/index.js';
+
+test('AI Dev saves 4,000 world actions through the server and restores them on reconnect', async () => {
+    const stored = new Map();
+    const session = { limits: { ...DEFAULT_AI_DEV_LIMITS } };
+    const host = Object.assign(Object.create(AgentHost.prototype), {
+        adapterOperations: 0, adapterOperationWaiters: new Set()
+    });
+    const replies = [];
+    const socket = { aiSession: session, readyState: 1, send: raw => replies.push(JSON.parse(raw)) };
+    const instance = Object.assign({}, aiDev, {
+        grid: { storage: {
+            get: (key, fallback) => stored.get(key) ?? fallback,
+            set: (key, value) => stored.set(key, structuredClone(value))
+        } },
+        limits: { ...DEFAULT_AI_DEV_LIMITS }, limitsRevision: 0,
+        threads: new Map(), status: {},
+        _renderAll() {}, _notify() {}, _setDelegationState() {},
+        _resumeDelegationReload() {}, _syncThreadBusy() {},
+        async _request(type, payload) {
+            await host._handleMessage(socket, { type, payload, requestId: 'limits' });
+            const reply = replies.pop();
+            assert.equal(reply.ok, true);
+            return reply.value;
+        }
+    });
+    const view = {
+        approvalTimeout: { value: '180' }, turnTimeout: { value: '20' },
+        maxSpaceActions: { value: '4000' }, maxAttachments: { value: '8' },
+        maxAttachmentSize: { value: '20' }
+    };
+
+    await instance._saveLimits(view);
+    const expected = {
+        approvalTimeoutSeconds: 180, turnTimeoutMinutes: 20,
+        maxSpaceActionsPerTurn: 4000, maxAttachmentsPerTurn: 8, maxAttachmentSizeMb: 20
+    };
+    assert.deepEqual(session.limits, expected);
+    assert.deepEqual(stored.get('limits'), expected);
+
+    // A new server session starts with defaults; the profile preference must win.
+    session.limits = { ...DEFAULT_AI_DEV_LIMITS };
+    await instance._onSocketMessage(JSON.stringify({ type: 'session/ready', payload: {
+        limits: session.limits, limitRanges: AI_DEV_LIMIT_RANGES, threads: []
+    } }));
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(instance.limits, expected);
+    assert.deepEqual(session.limits, expected);
+    assert.deepEqual(stored.get('limits'), expected);
+});
 
 test('AI Dev package declares runtime on-demand server activation', async () => {
     const addon = JSON.parse(await readFile(new URL('../addon.json', import.meta.url), 'utf8'));
@@ -263,6 +315,7 @@ test('AI Dev factory reset clears its client cache after the server confirms pro
                 }
             }
         },
+        agentName: 'Aster', views: new Set(),
         socket: { close() { closed += 1; } },
         threads: new Map([['thread-1', {}]]),
         events: new Map([['thread-1', [{}]]]),
@@ -297,6 +350,7 @@ test('AI Dev factory reset clears its client cache after the server confirms pro
     assert.equal(instance.currentThreadId, null);
     assert.equal(instance.busy, false);
     assert.equal(closed, 1);
+    assert.equal(instance.agentName, '');
 });
 
 test('AI Dev embodiment components link an interact trigger to the custom launcher', () => {
@@ -308,7 +362,7 @@ test('AI Dev embodiment components link an interact trigger to the custom launch
     const launcher = components[1];
     const trigger = components[2];
     assert.equal(components[0].properties.backgroundOpacity, 0);
-    assert.equal(components[0].properties.offsetY, 0.85);
+    assert.ok(Math.abs(components[0].properties.offsetY - 0.99) < 1e-9);
     assert.equal(trigger.properties.event, 'interact');
     assert.equal(trigger.properties.prompt, 'Open DEV window');
     assert.equal(trigger.properties.audience, 'owner');
@@ -332,7 +386,7 @@ test('AI Dev embodiment components link an interact trigger to the custom launch
     delete trigger.properties.audience;
     assert.equal(ensureAiDevEmbodimentComponents(entity, () => 'unexpected-id'), true);
     assert.equal(components[0].properties.backgroundOpacity, 0);
-    assert.equal(components[0].properties.offsetY, 0.85);
+    assert.ok(Math.abs(components[0].properties.offsetY - 0.99) < 1e-9);
     assert.equal(trigger.properties.audience, 'owner',
         'existing capsules migrate to the owner-only interaction audience');
     assert.equal(entity.data.components.length, 3);
@@ -613,6 +667,7 @@ test('AI Dev registers an owned command and rejects foreign private-window adopt
     const listeners = [];
     const grid = {
         moduleId: 'ext.ai-dev',
+        storage: { get: (key, fallback) => key === 'spawnAvatar' ? true : fallback },
         modules: {
             get: (id) => modules.get(id),
             on: (event, handler) => listeners.push({ event, handler }),
@@ -631,6 +686,9 @@ test('AI Dev registers an owned command and rejects foreign private-window adopt
     instance.reviewSharedModule = async (entityId) => reviewedArtifacts.push(entityId);
     await instance.onLoad(grid, ctx);
 
+    assert.equal(instance.avatar, null, 'a fresh profile selects the capsule appearance');
+    assert.equal(instance.spawnAvatar, false, 'the old global preference cannot summon in a new space');
+    assert.equal(instance.showLauncher, false, 'the circular launcher is opt-in');
     assert.equal(registeredCommand.name, 'ai_dev');
     assert.equal(registeredCommand.metadata.owner, 'ext.ai-dev');
     assert.equal(registeredCommand.metadata.category, 'Development');
@@ -664,7 +722,7 @@ test('AI Dev managed windows request private 3D placement and dispose their view
     });
     const options = instance._buildWindowOptions({});
     assert.equal(options.privatePlacement, true);
-    assert.equal(options.title, 'Codex');
+    assert.equal(options.title, 'AI Dev');
     options.onDispose();
     await new Promise((resolve) => setImmediate(resolve));
     assert.equal(disposedView.root, options.content);
@@ -743,7 +801,7 @@ test('AI Dev syntax checks the reviewed workspace path and installs the exact ha
     assert.equal(instance.review.testOk, true);
 
     const previousWindow = globalThis.window;
-    globalThis.window = { confirm: () => true };
+    instance._confirmAction = async () => true;
     try {
         await instance._applyReview(false);
         await instance._applyReview(true);
@@ -833,7 +891,7 @@ test('AI Dev reports module:load vetoes without claiming a reviewed module loade
         _notify(message) { notifications.push(message); }
     });
     const previousWindow = globalThis.window;
-    globalThis.window = { confirm: () => true };
+    instance._confirmAction = async () => true;
     try {
         assert.equal(await instance._applyReview(false), null);
         assert.equal(await instance._applyReview(true), null);
@@ -991,12 +1049,12 @@ test('AI Dev deletes one confirmed workspace file and protects managed guidance'
 
     const previousWindow = globalThis.window;
     try {
-        globalThis.window = { confirm: () => false };
+        instance._confirmAction = async () => false;
         assert.equal(await instance._deleteWorkspaceFile('assets/notes.txt'), false);
         assert.deepEqual(requests, [], 'a declined confirmation deletes nothing');
         assert.equal(refreshes, 0);
 
-        globalThis.window = { confirm: () => true };
+        instance._confirmAction = async () => true;
         assert.equal(await instance._deleteWorkspaceFile('AGENTS.md'), false);
         assert.equal(await instance._deleteWorkspaceFile('../authorized-profiles.json'), false);
         assert.deepEqual(requests, [], 'managed and out-of-sandbox paths never reach the server');
@@ -1051,11 +1109,11 @@ test('AI Dev workspace reset clears cached bytes, review, and pending attachment
 
     const previousWindow = globalThis.window;
     try {
-        globalThis.window = { confirm: () => false };
+        instance._confirmAction = async () => false;
         assert.equal(await instance._resetWorkspace(), false);
         assert.deepEqual(requests, [], 'a declined confirmation resets nothing');
 
-        globalThis.window = { confirm: () => true };
+        instance._confirmAction = async () => true;
         assert.equal(await instance._resetWorkspace(), true);
     } finally {
         if (previousWindow === undefined) delete globalThis.window;
@@ -1100,7 +1158,7 @@ test('AI Dev drops the composer chip of a deleted pending import', async () => {
     });
 
     const previousWindow = globalThis.window;
-    globalThis.window = { confirm: () => true };
+    instance._confirmAction = async () => true;
     try {
         assert.equal(await instance._deleteWorkspaceFile('import-pending-1-notes.txt'), true);
     } finally {
@@ -1135,7 +1193,7 @@ test('AI Dev refuses to reset the workspace while a file transfer is in flight',
     });
 
     const previousWindow = globalThis.window;
-    globalThis.window = { confirm: () => true };
+    instance._confirmAction = async () => true;
     try {
         // An upload that completes after the reset would write a fresh import
         // into the rebuilt sandbox and re-arm its tray.
@@ -1178,7 +1236,7 @@ test('AI Dev surfaces a failed workspace reset without discarding local state', 
     });
 
     const previousWindow = globalThis.window;
-    globalThis.window = { confirm: () => true };
+    instance._confirmAction = async () => true;
     try {
         assert.equal(await instance._resetWorkspace(), false);
     } finally {
@@ -1372,12 +1430,12 @@ test('AI Dev projects lifecycle and tool events into a clean conversation', () =
         { kind: 'turn-completed', threadId: 't', turnId: '1', status: 'completed' }
     ]);
 
-    assert.deepEqual(items.map((item) => item.type), ['message', 'message', 'activity']);
-    assert.deepEqual(items.slice(0, 2).map((item) => [item.role, item.text]), [
+    assert.deepEqual(items.map((item) => item.type), ['activity', 'message', 'message']);
+    assert.deepEqual(items.filter(item=>item.type==='message').map((item) => [item.role, item.text]), [
         ['user', 'Build a clock'],
         ['assistant', 'I can do that.']
     ]);
-    assert.deepEqual(items[2].entries.map((entry) => [entry.label, entry.text]), [
+    assert.deepEqual(items[0].entries.map((entry) => [entry.label, entry.text]), [
         ['Command', 'node --check module.js'],
         ['Command output', 'one\ntwo\n']
     ]);
@@ -1398,6 +1456,8 @@ test('AI Dev keeps only unresolved interactions in the transcript', () => {
     assert.deepEqual(items.map((item) => item.type), ['question', 'error']);
     assert.equal(items[0].event.requestId, 'question-1');
     assert.match(items[1].text, /allowed workspace/);
+    assert.equal(items[1].title, 'Blocked by Grid policy');
+    assert.match(items[1].text, /No user rejection was recorded/);
 });
 
 test('AI Dev finds unresolved approvals across threads for the blocking popup', () => {
@@ -1473,15 +1533,15 @@ test('AI Dev executes allowlisted world tools through generic core.ui actions', 
         id: 'dev-self',
         type: 'core:capsule',
         position: { x: 1, y: 2, z: 3 },
-        data: { name: 'DEV' }
+        data: { name: 'DEV', owner: 'owner-key', aiDevAgent: true }
     };
-    const ui = {
+    const ui = { runWorldMutation: work => work(),
         inspectActiveWorld(options) {
-            assert.deepEqual(options, { limit: 100 });
+            assert.ok(options.limit === 25 || (options.limit === 1 && options.entityId === self.id));
             return {
                 context: { type: 'personal' },
                 total: 1,
-                entities: [{ id: self.id, type: self.type, name: 'DEV' }]
+                entities: [{ id: self.id, type: self.type, name: 'DEV', canModify: true }]
             };
         },
         transformEntity(id, patch, label) {
@@ -1505,11 +1565,16 @@ test('AI Dev executes allowlisted world tools through generic core.ui actions', 
         interactEntity(id, source) {
             calls.push(['interact', id, source]);
             return true;
+        },
+        removeEntity(id, label) {
+            calls.push(['remove', id, label]);
+            return id === 'created-1';
         }
     };
     const instance = Object.assign({}, aiDev, {
         sessionOwnerKey: 'owner-key',
         embodimentId: self.id,
+        spawnAvatar: true, avatarWalkMode: false,
         grid: {
             modules: {
                 get(id) {
@@ -1543,6 +1608,7 @@ test('AI Dev executes allowlisted world tools through generic core.ui actions', 
         'core:sphere',
         {
             position: { x: 4.5, y: 2, z: 2 },
+            rotation: { x: 0, y: 0, z: 0 },
             scale: { x: 1, y: 1, z: 1 },
             color: '#abcdef',
             name: 'Orb'
@@ -1563,6 +1629,89 @@ test('AI Dev executes allowlisted world tools through generic core.ui actions', 
     assert.ok(calls.some((call) => call[0] === 'transform' && call[1] === 'cube-1'));
     assert.ok(calls.some((call) => call[0] === 'rename' && call[2] === 'Workbench'));
     assert.ok(calls.some((call) => call[0] === 'interact' && call[2] === 'ai-dev'));
+    assert.deepEqual((await instance._executeSpaceTool('grid_remove_entity', {
+        entityId: 'created-1'
+    })).result, { entityId: 'created-1', removed: true });
+    assert.ok(calls.some((call) => call[0] === 'remove' && call[2] === 'DEV remove'));
+    await assert.rejects(instance._executeSpaceTool('grid_remove_entity', {
+        entityId: 'denied'
+    }), /did not allow/);
+    await assert.rejects(instance._executeSpaceTool('grid_remove_entity', {
+        entityId: self.id
+    }), /own presence/);
+});
+
+test('AI Dev inspection supports targeted verification and bounds large UTF-8 pages', async () => {
+    const calls = [];
+    const entities = Array.from({ length: 25 }, (_, i) => ({
+        id: `object-${String(i).padStart(2, '0')}`, name: '界'.repeat(512), owner: 'x'.repeat(4096)
+    }));
+    const instance = Object.assign({}, aiDev, {
+        sessionOwnerKey: 'owner', embodimentId: 'self',
+        grid: { modules: { get(id) {
+            if (id === 'core.users') return { api: { getCurrentUser: () => ({ publicKey: 'owner' }) } };
+            if (id === 'core.ui') return { api: { inspectActiveWorld(options) {
+                calls.push(options);
+                if (options.entityId === 'self') return { entities: [{ id: 'self' }] };
+                return { total: 25, matchedTotal: 25, truncated: false, nextCursor: null, entities };
+            } } };
+            throw new Error('Inspection must not read the raw entity registry');
+        } } }
+    });
+    const { result } = await instance._executeSpaceTool('grid_observe_space', {
+        query: 'cube', after: 'previous', limit: 25
+    });
+    assert.deepEqual(calls[0], { query: 'cube', after: 'previous', limit: 25 });
+    assert.equal(result.selfEntityId, 'self', 'self need not appear on the requested page');
+    assert.equal(result.truncated, true);
+    assert.equal(result.nextCursor, result.entities.at(-1).id);
+    assert.ok(result.entities.length > 0 && result.entities.length < 25);
+    assert.ok(Buffer.byteLength(JSON.stringify(result)) < 64 * 1024);
+    assert.equal(entities.length, 25, 'inspection must not mutate its source');
+    for (const args of [{ limit: 26 }, { limit: 1.5 }, { query: {} }, { after: '' },
+        { entityId: 'x'.repeat(161) }, { includePrivate: true }]) {
+        await assert.rejects(instance._executeSpaceTool('grid_observe_space', args));
+    }
+    instance.disposed = true;
+    await assert.rejects(instance._executeSpaceTool('grid_observe_space', {}), /no longer active/);
+});
+
+test('AI Dev module inspection reads live lifecycle state without exposing manifest internals', async () => {
+    let state = 'loaded';
+    const instance = Object.assign({}, aiDev, {
+        sessionOwnerKey: 'owner',
+        grid: { modules: {
+            get: () => ({ api: { getCurrentUser: () => ({ publicKey: 'owner' }) } }),
+            list: () => [{ id: 'ext.clock', state, manifest: {
+                name: 'Clock', version: '1.0.0', config: { secret: 'private-value' }
+            } }]
+        } }
+    });
+    const first = await instance._executeSpaceTool('grid_inspect_modules', { moduleId: 'ext.clock' });
+    assert.deepEqual(first.result.modules, [{
+        id: 'ext.clock', name: 'Clock', version: '1.0.0', state: 'loaded'
+    }]);
+    assert.doesNotMatch(JSON.stringify(first), /private-value|config/);
+    state = 'disabled';
+    assert.equal((await instance._executeSpaceTool('grid_inspect_modules', {}))
+        .result.modules[0].state, 'disabled');
+    assert.equal((await instance._executeSpaceTool('grid_inspect_modules', { moduleId: 'ext.missing' }))
+        .result.total, 0);
+    instance.grid.modules.list = () => Array.from({ length: 30 }, (_, index) => ({
+        id: `ext.module-${String(29 - index).padStart(2, '0')}`, state: 'active', manifest: {}
+    }));
+    const page = (await instance._executeSpaceTool('grid_inspect_modules', {})).result;
+    const next = (await instance._executeSpaceTool('grid_inspect_modules', { after: page.nextCursor })).result;
+    assert.equal(page.total, 30);
+    assert.equal(page.modules.length, 25);
+    assert.equal(page.truncated, true);
+    assert.equal(next.modules.length, 5);
+    assert.equal(next.nextCursor, null);
+    assert.equal(new Set([...page.modules, ...next.modules].map((entry) => entry.id)).size, 30);
+    await assert.rejects(instance._executeSpaceTool('grid_inspect_modules', { moduleId: '' }));
+    instance.sessionOwnerKey = 'different-owner';
+    await assert.rejects(instance._executeSpaceTool('grid_inspect_modules', {}), /no longer owns/);
+    await assert.rejects(instance._executeSpaceTool('grid_remove_entity', { entityId: 'cube' }), /no longer owns/);
 });
 
 test('AI Dev space tools fail closed after the active Grid profile changes', async () => {
@@ -1593,7 +1742,7 @@ test('AI Dev space tools fail closed after the active Grid profile changes', asy
     );
 });
 
-test('AI Dev removes its embodiment on space leave', async () => {
+test('AI Dev leaves its embodiment in the space for persistence and other visitors', async () => {
     const instance = Object.assign({}, aiDev, { embodimentId: 'agent-1' });
     const removed = [];
     instance.grid = {
@@ -1620,8 +1769,9 @@ test('AI Dev removes its embodiment on space leave', async () => {
 
     await instance.onSpaceLeave();
 
-    assert.deepEqual(removed, ['agent-1']);
+    assert.deepEqual(removed, []);
     assert.equal(instance.embodimentId, null);
+    assert.equal(instance.embodimentSpaceChanging, true);
 });
 
 test('AI Dev upgrades an existing embodiment once and persists its component pair', async () => {
@@ -1640,6 +1790,7 @@ test('AI Dev upgrades an existing embodiment once and persists its component pai
     const commits = [];
     const instance = Object.assign({}, aiDev, {
         embodimentId: null,
+        spawnAvatar: true,
         busy: false,
         _setEmbodimentBusy() {}
     });
@@ -1675,6 +1826,12 @@ test('AI Dev upgrades an existing embodiment once and persists its component pai
         }
     };
 
+    const resolveModule = instance.grid.modules.get;
+    const moduleCache = new Map();
+    instance.grid.modules.get = id => {
+        if (!moduleCache.has(id)) moduleCache.set(id, resolveModule(id));
+        return moduleCache.get(id);
+    };
     assert.equal(await instance._ensureEmbodiment(), entity);
     assert.deepEqual(entity.data.components.map((component) => component.type), [
         'text-sign', AI_DEV_LAUNCHER_COMPONENT_TYPE, 'trigger'
@@ -1691,15 +1848,563 @@ test('AI Dev upgrades an existing embodiment once and persists its component pai
     assert.equal(commits.length, 1);
 });
 
-test('AI Dev disable and enable remove and restore its embodiment', async () => {
+test('AI Dev disable removes its embodiment and enable only adopts the current space', async () => {
     const calls = [];
     const instance = Object.assign({}, aiDev, {
         _removeEmbodiment: async () => calls.push('remove'),
-        _ensureEmbodiment: async () => calls.push('ensure')
+        onSpaceEnter: async () => calls.push('adopt')
     });
 
     await instance.onDisable();
     await instance.onEnable();
 
-    assert.deepEqual(calls, ['remove', 'ensure']);
+    assert.deepEqual(calls, ['remove', 'adopt']);
+});
+
+test('delegation setup cannot overwrite a reloaded module and disabling revokes access', async () => {
+    let finish;
+    const calls = [];
+    const instance = Object.assign({}, aiDev, {
+        ctx: { signal: new AbortController().signal }, disposed: false,
+        delegation: { enabled: false }, delegationUpdating: false,
+        _request: () => new Promise((resolve) => { finish = resolve; }),
+        _renderAll: () => calls.push('render'), _notify: () => calls.push('notify')
+    });
+    const pending = instance._setDelegationEnabled(true);
+    instance.ctx = { signal: new AbortController().signal };
+    instance.delegationUpdating = false;
+    finish({ enabled: true });
+    await pending;
+    assert.equal(instance.delegation.enabled, false);
+    assert.deepEqual(calls, ['render']);
+    instance.socketReady = true;
+    instance._request = async (method, args) => calls.push([method, args]);
+    instance._removeEmbodiment = async () => calls.push('remove');
+    await instance.onDisable();
+    assert.deepEqual(calls.slice(1), [['delegation/set', { enabled: false }], 'remove']);
+});
+
+function inspectionHarness() {
+    const scene = {
+        renderer: { domElement: { width: 2400, height: 1800 }, xr: { isPresenting: false } },
+        api: {
+            getRenderCamera: () => ({ position: { x: 1, y: 2, z: 3 }, quaternion: { x: 0, y: 0, z: 0, w: 1 }, isPerspectiveCamera: true, fov: 60, aspect: 4 / 3 }),
+            captureCameraFrame: ({ width, height }) => ({ width, height, toDataURL: () => 'data:image/jpeg;base64,/9j/2Q==' }),
+            getPerformanceStatus: () => ({ renderQuality: 'auto', averageFrameMs: 10, estimatedFps: 100, render: { calls: 4, triangles: 12 }, secret: 'private-performance' })
+        }
+    };
+    const world = [{ id: 'visible', name: 'Cube' }];
+    const modules = new Map([
+        ['core.users', { api: { getCurrentUser: () => ({ publicKey: 'owner' }) } }],
+        ['core.scene', scene],
+        ['core.ui', { api: {
+            getSelectedObjectIds: () => ['visible', 'inactive'],
+            inspectActiveWorld: ({ entityId } = {}) => ({ entities: entityId ? world.filter(e => e.id === entityId) : world, total: 1 })
+        } }],
+        ['core.network', { api: { getDiagnostics: () => ({ connection: { status: 'connected', host: 'secret-host', clientId: 'private-user' }, latency: { last: 5 }, log: ['private-network-log'] }) } }]
+    ]);
+    const instance = Object.assign({}, aiDev, {
+        disposed: false, ctx: { signal: new AbortController().signal }, sessionOwnerKey: 'owner',
+        diagnosticStartedAt: 123, diagnosticErrors: Array.from({ length: 30 }, (_, index) => ({ sequence: index + 10, message: 'Failure' })),
+        inspectionInFlight: new Set(), delegation: { enabled: true, connectionId: 'current' },
+        grid: { modules: { get: id => modules.get(id), list: () => [{ id: 'core.scene', state: 'active', manifest: { name: 'Scene', version: '1', private: 'secret-module' } }] } }
+    });
+    return { instance, scene, modules };
+}
+
+test('direct Grid context filters inactive selections and diagnostics exclude private runtime fields', async () => {
+    const { instance, modules } = inspectionHarness();
+    const context = await instance._inspectGrid('context', {});
+    assert.deepEqual(context.selection.entityIds, ['visible']);
+    assert.deepEqual(context.camera.position, { x: 1, y: 2, z: 3 });
+    assert.equal(context.modules.modules[0].id, 'core.scene');
+    const diagnostics = await instance._inspectGrid('diagnostics', {});
+    assert.equal(diagnostics.errors.length, 25);
+    assert.equal(diagnostics.historyTruncated, true);
+    assert.equal(diagnostics.hasMore, true);
+    assert.equal(diagnostics.performance.estimatedFps, 100);
+    assert.equal(diagnostics.network.latency.last, 5);
+    assert.doesNotMatch(JSON.stringify([context, diagnostics]), /secret-|private-/);
+    const next = await instance._inspectGrid('diagnostics', { afterSequence: diagnostics.nextSequence });
+    assert.equal(next.errors.length, 5);
+    await assert.rejects(instance._inspectGrid('diagnostics', { afterSequence: -1 }), /cursor/);
+    await assert.rejects(instance._inspectGrid('context', { arbitrary: true }), /arguments/);
+    modules.set('core.users', { api: { getCurrentUser: () => ({ publicKey: 'other' }) } });
+    await assert.rejects(instance._inspectGrid('context', {}), /no longer owns/);
+});
+
+test('scene screenshots preserve aspect, bound bytes, and refuse XR or unavailable capture', async () => {
+    const { instance, scene } = inspectionHarness();
+    const image = await instance._inspectGrid('screenshot', {});
+    assert.equal(image.width, 960);
+    assert.equal(image.height, 720);
+    assert.equal(image.scope, '3d-scene-only');
+    assert.equal(image.mimeType, 'image/jpeg');
+    scene.renderer.xr.isPresenting = true;
+    await assert.rejects(instance._inspectGrid('screenshot', {}), /XR/);
+    scene.renderer.xr.isPresenting = false;
+    scene.api.captureCameraFrame = () => ({ toDataURL: () => 'data:image/jpeg;base64,' + 'A'.repeat(750001) });
+    await assert.rejects(instance._inspectGrid('screenshot', {}), /size limit/);
+    scene.api.captureCameraFrame = undefined;
+    await assert.rejects(instance._inspectGrid('screenshot', {}), /unavailable/);
+});
+
+test('inspection responses cannot survive profile changes or a revoked connection', async () => {
+    const { instance } = inspectionHarness();
+    const replies = [];
+    instance._request = async (...args) => replies.push(args);
+    let finish;
+    instance._inspectGrid = () => new Promise(resolve => { finish = resolve; });
+    await instance._handleInspectionRequest({ requestId: 'old', connectionId: 'old', method: 'context' });
+    assert.equal(instance.inspectionInFlight.size, 0);
+    const pending = instance._handleInspectionRequest({ requestId: 'live', connectionId: 'current', method: 'context' });
+    instance.delegation = { enabled: false };
+    finish({ privateResult: true });
+    await pending;
+    assert.deepEqual(replies, []);
+    assert.equal(instance.inspectionInFlight.size, 0);
+});
+
+test('concurrent delegated turns retain busy state and Stop targets remaining work', async () => {
+    const interrupted = [];
+    const instance = Object.assign({}, aiDev, {
+        threads: new Map(['a', 'b'].map(threadId => [threadId, { threadId }])),
+        events: new Map(), currentThreadId: 'a', views: [],
+        _renderAll() {}, _setEmbodimentBusy(value) { this.busy = value; },
+        async _request(method, args) { interrupted.push([method, args.threadId]); }
+    });
+    const event = (threadId, kind, turnId) => instance._onSocketMessage(JSON.stringify({
+        type: 'thread/event', payload: { threadId, kind, turnId }
+    }));
+    await event('a', 'turn-started', 'a1');
+    await event('b', 'turn-started', 'b1');
+    await event('a', 'turn-completed', 'a1');
+    assert.equal(instance.busy, true);
+    await instance._stopTurn();
+    assert.deepEqual(interrupted, [['turn/interrupt', 'b']]);
+    await event('b', 'turn-completed', 'old-turn');
+    assert.equal(instance.busy, true, 'stale completion cannot clear a newer turn');
+    await event('b', 'turn-completed', 'b1');
+    assert.equal(instance.busy, false);
+});
+
+test('filtered observation summary distinguishes matching and active totals', async () => {
+    const instance = Object.assign({}, aiDev, {
+        sessionOwnerKey: 'owner',
+        grid: { modules: { get(id) {
+            if (id === 'core.users') return { api: { getCurrentUser: () => ({ publicKey: 'owner' }) } };
+            if (id === 'core.ui') return { api: { inspectActiveWorld: () => ({
+                total: 100, matchedTotal: 3, entities: [{ id: 'match' }], truncated: true
+            }) } };
+        } } }
+    });
+    const value = await instance._executeSpaceTool('grid_observe_space', { query: 'cube', after: 'earlier' });
+    assert.equal(value.summary, 'Observed 1 of 3 matching Grid objects (100 active total)');
+});
+
+test('batch authoring validates before mutation and forwards authored rotation and lifecycle guard', async () => {
+    const calls = [];
+    const ui = { runWorldMutation: work => work(), async spawnEntityGraphFromData(records, label, options) {
+        calls.push({ records, label, options });
+        return records.map(r => ({ id: r.data.id, data: r.data, position: r.data.position }));
+    } };
+    const spaces = { getContext: () => ({ type: 'personal' }), getActiveLayer: () => 2 };
+    let owner = 'owner';
+    const instance = Object.assign({}, aiDev, { sessionOwnerKey: owner, ctx: { signal: new AbortController().signal },
+        grid: { modules: { get: id => id === 'core.ui' ? { api: ui } : id === 'core.spaces' ? { api: spaces }
+            : id === 'core.users' ? { api: { getCurrentUser: () => ({ publicKey: owner }) } } : null } } });
+    const item = { primitive: 'torus', position: { x: 1, y: 2, z: 3 }, rotation: { x: 0.4, y: 0, z: 0 }, torusTube: 0.02, torusRadius: 1.5 };
+    await assert.rejects(instance._executeSpaceTool('grid_create_batch', { objects: [item, { ...item, torusTube: -1 }] }));
+    assert.equal(calls.length, 0, 'invalid tail cannot partially place a batch');
+    await assert.rejects(instance._executeSpaceTool('grid_create_batch', { objects: Array(33).fill(item) }));
+    const result = await instance._executeSpaceTool('grid_create_batch', { objects: [item, { primitive: 'cube', position: item.position }] });
+    assert.equal(result.result.entities.length, 2);
+    assert.deepEqual(calls[0].records[0].data.rotation, item.rotation);
+    assert.equal(calls[0].records[0].data.torusTube, 0.02);
+    assert.deepEqual(calls[0].records[1].data.rotation, { x: 0, y: 0, z: 0 });
+    assert.notEqual(calls[0].records[0].data.id, calls[0].records[1].data.id);
+    assert.equal(calls[0].options.isCurrent(), true);
+    owner = 'other';
+    assert.equal(calls[0].options.isCurrent(), false);
+});
+
+test('authoring components enforce property allowlists, keep toggle actions local, and use revisioned undo', async () => {
+    let components = [], revision = 'before';
+    let owner = 'owner';
+    const transactions = [], history = [];
+    const api = {
+        getComponentsWithRevision: () => ({ components: structuredClone(components), revision }),
+        async applyComponentTransaction(target, operations, options) {
+            transactions.push({ target, operations, options });
+            components = operations.map(op => ({ id: op.id, type: op.type, enabled: op.enabled !== false, properties: op.properties }));
+            revision = 'after';
+            return { components: structuredClone(components), revision };
+        },
+        async restoreComponentsSnapshot(target, snapshot, options) {
+            assert.equal(options.expectedRevision, revision);
+            components = structuredClone(snapshot); revision += '-restored'; return true;
+        },
+        getComponentRevision: () => revision
+    };
+    const ui = { runWorldMutation: work => work(), inspectActiveWorld: () => ({ entities: [{ id: 'object', canModify: true }] }), registerUndo: entry => history.push(entry) };
+    const instance = Object.assign({}, aiDev, { sessionOwnerKey: 'owner',
+        grid: { modules: { get: id => id === 'core.components' ? { api } : id === 'core.ui' ? { api: ui }
+            : id === 'core.users' ? { api: { getCurrentUser: () => ({ publicKey: owner }) } } : null } } });
+    for (const properties of [{ intensity: 100 }, { url: 'https://example.com' }, { castShadow: true }]) {
+        await assert.rejects(instance._executeSpaceTool('grid_configure_component', { entityId: 'object', type: 'light', properties }));
+    }
+    assert.equal(transactions.length, 0);
+    for (const properties of [{ shaderFragmentBody: 'outgoingLight = vec3(1.);' }, { shaderPreset: 'custom' },
+        { shaderScale: 0 }, { shaderSpeed: 5 }, { shaderColorA: 'url(secret)' }]) {
+        await assert.rejects(instance._executeSpaceTool('grid_configure_component', { entityId: 'object', type: 'material-surface', properties }));
+    }
+    const value = await instance._executeSpaceTool('grid_configure_component', { entityId: 'object', type: 'light', properties: { intensity: 3, color: '#00ffff' }, toggleLabel: 'Toggle light' });
+    const trigger = transactions[0].operations[1];
+    assert.equal(trigger.properties.audience, 'owner');
+    assert.deepEqual(trigger.properties.actions, [{ type: 'toggle-component', target: { kind: 'component', componentId: value.result.componentId } }]);
+    assert.equal(transactions[0].options.expectedRevision, 'before');
+    await history[0].undo(); assert.equal(components.length, 0);
+    await history[0].redo(); assert.equal(components.length, 2);
+    assert.equal(transactions[0].options.isCurrent(), true);
+    owner = instance.sessionOwnerKey = 'replacement-owner';
+    assert.equal(transactions[0].options.isCurrent(), false, 'a replacement session must not inherit an in-flight edit');
+});
+
+test('named save returns only metadata and captures active-world cancellation', async () => {
+    let options, layer = 2;
+    const spaces = { getActiveLayer: () => layer, getContext: () => ({ type: 'personal' }),
+        async createWorldSave(name, preview, value) { options = value; return { id: 'save', name, snapshot: { secret: 'private' } }; } };
+    const instance = Object.assign({}, aiDev, { sessionOwnerKey: 'owner',
+        grid: { modules: { get: id => id === 'core.spaces' ? { api: spaces } : id === 'core.ui' ? { api: { runWorldMutation: work => work() } }
+            : id === 'core.users' ? { api: { getCurrentUser: () => ({ publicKey: 'owner' }) } } : null } } });
+    const result = await instance._executeSpaceTool('grid_save_space', { name: 'Orbit Garden' });
+    assert.deepEqual(result.result, { saveId: 'save', name: 'Orbit Garden' });
+    assert.equal(options.isCurrent(), true); layer = 3; assert.equal(options.isCurrent(), false);
+    await assert.rejects(instance._executeSpaceTool('grid_save_space', { name: 'x', overwrite: true }));
+});
+
+test('natural material authoring selects default palettes and explicit colors opt into customization', async () => {
+    const calls = [];
+    const api = {
+        getComponentsWithRevision: () => ({ components: [], revision: 'before' }),
+        async applyComponentTransaction(target, operations) {
+            calls.push(operations[0]);
+            return { revision: 'after', components: [{ ...operations[0], enabled: true }] };
+        }
+    };
+    const ui = { runWorldMutation: work => work(), inspectActiveWorld: () => ({ entities: [{ id: 'sample', canModify: true }] }), registerUndo() {} };
+    const instance = Object.assign({}, aiDev, { sessionOwnerKey: 'owner',
+        grid: { modules: { get: id => id === 'core.components' ? { api } : id === 'core.ui' ? { api: ui }
+            : id === 'core.users' ? { api: { getCurrentUser: () => ({ publicKey: 'owner' }) } } : null } } });
+    const configure = properties => instance._executeSpaceTool('grid_configure_component', {
+        entityId: 'sample', type: 'material-surface', properties
+    });
+    for (const shaderPreset of ['stone', 'dirt', 'grass', 'water', 'wood', 'floorboards']) {
+        const result = await configure({ mode: 'surface-shader', shaderPreset, shaderRotation: 90, shaderRelief: 0.7 });
+        assert.equal(result.result.properties.shaderUsePresetPalette, true);
+        assert.equal(result.result.properties.shaderRotation, 90);
+        assert.equal(result.result.properties.shaderRelief, 0.7);
+    }
+    await configure({ shaderPreset: 'water', shaderColorA: '#008877' });
+    assert.equal(calls.at(-1).properties.shaderUsePresetPalette, false);
+    await configure({ shaderPreset: 'water', shaderColorA: '#008877', shaderUsePresetPalette: true });
+    assert.equal(calls.at(-1).properties.shaderUsePresetPalette, true, 'explicit palette selection takes precedence');
+    for (const properties of [{ shaderRotation: 361 }, { shaderRelief: -0.1 }, { shaderUsePresetPalette: 'true' }]) {
+        await assert.rejects(configure(properties));
+    }
+});
+
+test('chat history retains early messages across thousands of streamed chunks', async () => {
+    const { createChatHistory, appendChatHistory } = await import('../index.js');
+    const history = createChatHistory();
+    let sequence = 1;
+    appendChatHistory(history, { kind: 'user-message', threadId: 'long', text: 'The first prompt', sequence: sequence++ });
+    for (let turn = 0; turn < 20; turn++) {
+        for (let chunk = 0; chunk < 600; chunk++) {
+            appendChatHistory(history, { kind: 'assistant-delta', threadId: 'long', turnId: String(turn),
+                itemId: 'reply', delta: `${chunk},`, sequence: sequence++ });
+        }
+    }
+    assert.equal(history.events.length, 21);
+    assert.equal(history.truncated, false);
+    const items = projectTranscriptEvents(history.events);
+    assert.equal(items[0].text, 'The first prompt');
+    assert.equal(items.length, 21);
+    assert.equal(items[1].text, Array.from({ length: 600 }, (_, i) => `${i},`).join(''));
+    assert.equal(items[1].event.firstSequence, 2);
+    const restored = createChatHistory(JSON.parse(JSON.stringify(history.events)));
+    assert.deepEqual(projectTranscriptEvents(restored.events), items);
+});
+
+test('chat retention reports its bound and does not merge different turns or activity into a reply', async () => {
+    const { createChatHistory, appendChatHistory, CHAT_HISTORY_LIMITS } = await import('../index.js');
+    const history = createChatHistory();
+    for (let i = 0; i <= CHAT_HISTORY_LIMITS.events; i++) {
+        appendChatHistory(history, { kind: 'user-message', text: `Message ${i}`, sequence: i + 1 });
+    }
+    assert.equal(history.truncated, true);
+    assert.equal(history.events.length, CHAT_HISTORY_LIMITS.events);
+    assert.ok(history.bytes <= CHAT_HISTORY_LIMITS.bytes);
+    const interleaved = createChatHistory([
+        { kind: 'assistant-delta', turnId: 'a', delta: 'One' },
+        { kind: 'command-output', turnId: 'a', delta: 'Log' },
+        { kind: 'assistant-delta', turnId: 'a', delta: 'Two' },
+        { kind: 'assistant-delta', turnId: 'b', delta: 'Three' }
+    ]);
+    assert.equal(interleaved.events.length, 4);
+    assert.equal(projectTranscriptEvents(interleaved.events)[0].text, 'OneTwo');
+});
+
+test('testing connection handoff is tab-local, owner-bound, expiring, and consumed once', async (t) => {
+    const saved = Object.fromEntries(['sessionStorage', 'location'].map(key => [key, Object.getOwnPropertyDescriptor(globalThis, key)]));
+    const records = new Map();
+    const storage = { getItem: key => records.get(key), setItem: (key, value) => records.set(key, value), removeItem: key => records.delete(key) };
+    for (const [key, value] of Object.entries({ sessionStorage: storage, location: { href: 'http://localhost:312/' } })) {
+        Object.defineProperty(globalThis, key, { configurable: true, value });
+    }
+    t.after(() => { for (const [key, descriptor] of Object.entries(saved)) {
+        if (descriptor) Object.defineProperty(globalThis, key, descriptor); else delete globalThis[key];
+    } });
+    const { instance } = inspectionHarness();
+    instance.socketReady = true;
+    instance.delegation.coreImagesEnabled = true;
+    instance._renderAll = () => {};
+    const calls = [];
+    instance._request = async (method, args) => {
+        calls.push(method);
+        if (method === 'delegation/reload-prepare') return { token: 'a'.repeat(64), expiresAt: Date.now() + 120_000 };
+        assert.equal(args.token, 'a'.repeat(64));
+        return { enabled: true, coreImagesEnabled: true, connectionId: 'current' };
+    };
+    await instance._prepareDelegationReload();
+    const [key, raw] = [...records][0];
+    const record = JSON.parse(raw);
+    for (const changes of [{ owner: 'someone-else' }, { href: 'http://localhost:999/' },
+        { expiresAt: Date.now() - 1 }, { expiresAt: Date.now() + 240_000 }, { token: 'bad' }]) {
+        records.set(key, JSON.stringify({ ...record, ...changes }));
+        await instance._resumeDelegationReload();
+        assert.equal(records.size, 0);
+        assert.deepEqual(calls, ['delegation/reload-prepare']);
+    }
+    records.set(key, raw);
+    instance._setDelegationState({ enabled: false });
+    await instance._resumeDelegationReload();
+    assert.equal(instance.delegation.enabled, true);
+    assert.equal(instance.delegation.coreImagesEnabled, true);
+    await instance._resumeDelegationReload();
+    assert.deepEqual(calls, ['delegation/reload-prepare', 'delegation/reload-resume']);
+    assert.equal(records.size, 0);
+    instance._setDelegationState({ enabled: false });
+    await instance._prepareDelegationReload();
+    assert.equal(records.size, 0, 'an ungranted connection never prepares a handoff');
+});
+
+test('core image testing uses the live verifier and selection manager with revocable reload', async (t) => {
+    const { instance, modules, scene } = inspectionHarness();
+    const calls = [];
+    let timer;
+    let reloads = 0;
+    const previousLocation = globalThis.location;
+    globalThis.location = { reload: () => reloads++ };
+    t.after(() => { globalThis.location = previousLocation; });
+    instance.ctx.setTimeout = callback => { timer = callback; };
+    const manager = {
+        coreImageAbortSupported: true,
+        getCoreImageStatus: async () => ({ pendingImageId: 'pending' }),
+        installCoreImageArtifact: async artifact => { calls.push(['install', artifact]); return { installed: true }; },
+        activateCoreImage: async id => { calls.push(['activate', id]); return { reloadRequired: true }; },
+        useBundledCore: async () => ({ source: 'bundled' })
+    };
+    modules.set('core.update', { manager });
+    await assert.rejects(instance._handleCoreImage({ action: 'status' }, () => true), /disabled/);
+    instance.delegation.coreImagesEnabled = true;
+    assert.equal((await instance._handleCoreImage({ action: 'status' }, () => true)).pendingImageId, 'pending');
+    await instance._handleCoreImage({ action: 'install', artifact: { example: true } }, () => true);
+    await instance._handleCoreImage({ action: 'activate', imageId: 'example' }, () => true);
+    assert.deepEqual(calls, [['install', { example: true }], ['activate', 'example']]);
+    manager.installCoreImageArtifact = async () => { throw new Error('unsigned image rejected'); };
+    await assert.rejects(instance._handleCoreImage({ action: 'install', artifact: {} }, () => true), /unsigned/);
+    await assert.rejects(instance._handleCoreImage({ action: 'bundled' }, () => false), /disconnected/);
+    await assert.rejects(instance._handleCoreImage({ action: 'developer-mode' }, () => true), /Invalid/);
+    await instance._handleCoreImage({ action: 'reload' }, () => true);
+    instance.delegation.coreImagesEnabled = false;
+    timer();
+    assert.equal(reloads, 0);
+    instance.delegation.coreImagesEnabled = true;
+    await instance._handleCoreImage({ action: 'reload' }, () => true);
+    timer();
+    assert.equal(reloads, 1);
+    let reloadGuard;
+    manager.reloadCore = async ({ canReload }) => { reloadGuard = canReload; };
+    await instance._handleCoreImage({ action: 'reload' }, () => true);
+    timer();
+    assert.equal(reloadGuard(), true, 'uses the graceful reload when available');
+    instance.delegation.coreImagesEnabled = false;
+    assert.equal(reloadGuard(), false, 'the graceful transition rechecks the original grant');
+    instance.delegation.coreImagesEnabled = true;
+    scene.renderer.xr.isPresenting = true;
+    await assert.rejects(instance._handleCoreImage({ action: 'reload' }, () => true), /XR/);
+    modules.set('core.update', { manager: { getCoreImageStatus: async () => ({ replacement: true }) } });
+    assert.equal((await instance._handleCoreImage({ action: 'status' }, () => true)).replacement, true);
+});
+
+
+for (const action of ['install', 'activate', 'bundled']) {
+    test(`revoking core image opt-in aborts pending ${action} HTTP requests`, async (t) => {
+        const { instance, modules } = inspectionHarness();
+        const oldFetch = globalThis.fetch;
+        t.after(() => { globalThis.fetch = oldFetch; });
+        const manager = Object.assign(Object.create(UpdateManager.prototype), {
+            ctx: { signal: new AbortController().signal }, coreImagesUrl: 'http://localhost/api/core-images'
+        });
+        modules.set('core.update', { manager });
+        const grant = { enabled: true, coreImagesEnabled: true, connectionId: 'current' };
+        instance._setDelegationState(grant);
+        let requestSignal;
+        let finish;
+        let committed = false;
+        globalThis.fetch = async (_url, { signal }) => {
+            requestSignal = signal;
+            await new Promise((resolve, reject) => {
+                finish = resolve;
+                signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+            });
+            signal.throwIfAborted();
+            committed = true;
+            return { ok: true, json: async () => ({ done: true }) };
+        };
+        const pending = instance._handleCoreImage({ action, ...(action === 'install' ? { artifact: {} } : action === 'activate' ? { imageId: 'example' } : {}) }, () => true);
+        assert.equal(requestSignal.aborted, false);
+        instance._setDelegationState({ ...grant, coreImagesEnabled: false });
+        assert.equal(requestSignal.aborted, true);
+        // A newly enabled grant must never revive requests from the old one.
+        instance._setDelegationState(grant);
+        finish();
+        await assert.rejects(pending, /revoked/);
+        assert.equal(committed, false);
+    });
+}
+
+test('grant changes and module cancellation revoke core image requests; old cores fail closed', async () => {
+    const { instance, modules } = inspectionHarness();
+    for (const next of [{ enabled: false }, { enabled: true, coreImagesEnabled: true, connectionId: 'other' }]) {
+        instance._setDelegationState({ enabled: true, coreImagesEnabled: true, connectionId: 'current' });
+        instance.coreImageGrant = new AbortController();
+        const old = instance.coreImageGrant.signal;
+        instance._setDelegationState(next);
+        assert.equal(old.aborted, true);
+    }
+    instance._setDelegationState({ enabled: true, coreImagesEnabled: true, connectionId: 'current' });
+    modules.set('core.update', { manager: { getCoreImageStatus() {}, installCoreImageArtifact() { assert.fail('old core must not mutate'); } } });
+    await assert.rejects(instance._handleCoreImage({ action: 'install', artifact: {} }, () => true), /Update the core runtime/);
+    const moduleController = new AbortController();
+    instance.ctx.signal = moduleController.signal;
+    let requestSignal;
+    modules.set('core.update', { manager: {
+        coreImageAbortSupported: true, getCoreImageStatus() {},
+        installCoreImageArtifact(_artifact, { signal }) {
+            requestSignal = signal;
+            return new Promise((resolve, reject) => signal.addEventListener('abort', () => reject(signal.reason), { once: true }));
+        }
+    } });
+    const pending = instance._handleCoreImage({ action: 'install', artifact: {} }, () => true);
+    moduleController.abort();
+    await assert.rejects(pending, /abort/i);
+    assert.equal(requestSignal.aborted, true);
+});
+
+test('core update requests preserve both caller and core-module cancellation', async (t) => {
+    const oldFetch = globalThis.fetch;
+    t.after(() => { globalThis.fetch = oldFetch; });
+    for (const abortOwner of ['caller', 'core']) {
+        const caller = new AbortController();
+        const core = new AbortController();
+        const manager = Object.assign(Object.create(UpdateManager.prototype), {
+            ctx: { signal: core.signal }, coreImagesUrl: 'http://localhost/api/core-images'
+        });
+        let requests = 0;
+        globalThis.fetch = async (_url, { signal }) => {
+            requests++;
+            return await new Promise((resolve, reject) => {
+                signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+            });
+        };
+        const pending = manager.activateCoreImage('example', { signal: caller.signal });
+        (abortOwner === 'caller' ? caller : core).abort();
+        await assert.rejects(pending, /abort/i);
+        await assert.rejects(manager.activateCoreImage('example', { signal: caller.signal }), /abort/i);
+        assert.equal(requests, 1, 'an already-revoked signal must not start another HTTP request');
+    }
+});
+
+
+test('AI Dev movement locks validate batches and resolve the current permission-aware UI API', async () => {
+    const calls = [];
+    let ui = { runWorldMutation: work => work(), setEntitiesMovementLocked: (ids, locked, label) => {
+        calls.push({ ids, locked, label });
+        return ids.map(id => ({ id, movementLocked: locked }));
+    } };
+    const instance = Object.assign({}, aiDev, { sessionOwnerKey: 'owner', grid: { modules: { get: id =>
+        id === 'core.users' ? { api: { getCurrentUser: () => ({ publicKey: 'owner' }) } } :
+        id === 'core.ui' ? { api: ui } : null } } });
+    const ids = ['support', 'button'];
+    const locked = await instance._executeSpaceTool('grid_set_movement_locked', { entityIds: ids, locked: true });
+    assert.deepEqual(locked.result.entities, ids.map(entityId => ({ entityId, movementLocked: true })));
+    await instance._executeSpaceTool('grid_set_movement_locked', { entityIds: ids, locked: false });
+    assert.deepEqual(calls, [
+        { ids, locked: true, label: 'DEV movement lock' },
+        { ids, locked: false, label: 'DEV movement lock' }
+    ]);
+    for (const args of [{ entityIds: [], locked: true }, { entityIds: ['a', 'a'], locked: true },
+        { entityIds: ['a'], locked: 'true' }, { entityIds: ['a'] }, { entityIds: [' '], locked: true },
+        { entityIds: ['a'], locked: true, recursive: true },
+        { entityIds: Array.from({ length: 33 }, (_, i) => String(i)), locked: true }]) {
+        await assert.rejects(instance._executeSpaceTool('grid_set_movement_locked', args));
+    }
+    assert.equal(calls.length, 2);
+    ui = { runWorldMutation: work => work() };
+    await assert.rejects(instance._executeSpaceTool('grid_set_movement_locked', { entityIds: ids, locked: true }), /running core.ui/);
+    ui = { runWorldMutation: work => work(), setEntitiesMovementLocked: () => null };
+    await assert.rejects(instance._executeSpaceTool('grid_set_movement_locked', { entityIds: ids, locked: true }), /no objects changed/);
+});
+
+test('AI Dev routes object Properties, visibility, inspected duplication and guarded history through live APIs', async () => {
+    let ui, owner = 'owner';
+    const calls = [];
+    const controller = new AbortController();
+    const instance = Object.assign({}, aiDev, { ctx: { signal: controller.signal }, sessionOwnerKey: owner,
+        grid: { modules: { get: id => id === 'core.users' ? { api: { getCurrentUser: () => ({ publicKey: owner }) } } :
+            id === 'core.ui' ? { api: ui } : null } } });
+    ui = { runWorldMutation: work => work(),
+        inspectEntityProperties: id => ({ entityId: id, schema: { visible: { type: 'boolean' } }, values: { visible: true } }),
+        setEntityProperties: (id, patch) => { calls.push(['properties', id, patch]); return { entityId: id, values: patch }; },
+        setEntitiesVisibility: (ids, visible) => ids.map(entityId => ({ entityId, visible })),
+        inspectDuplication: ids => ({ entityIds: [...ids, 'child'], total: 2, canDuplicate: true }),
+        duplicateEntities: async (ids, options, guard) => { assert.equal(guard.isCurrent(), true); assert.equal(guard.signal, controller.signal);
+            calls.push(['duplicate', ids, options]); return [{ id: 'copy', name: 'Copy' }]; },
+        inspectWorldHistory: () => ({ undo: { entryId: 'entry', entityIds: ['copy'], available: true, space: false } }),
+        applyWorldHistory: async (...args) => { calls.push(['history', ...args]); return { undo: null }; }
+    };
+    assert.equal((await instance._executeSpaceTool('grid_inspect_object_properties', { entityId: 'a' })).result.values.visible, true);
+    await instance._executeSpaceTool('grid_set_object_properties', { entityId: 'a', properties: { visible: false } });
+    assert.equal((await instance._executeSpaceTool('grid_set_visibility', { entityIds: ['a'], visible: false })).result.entities[0].visible, false);
+    const plan = (await instance._executeSpaceTool('grid_duplicate_entities', { action: 'inspect', entityIds: ['a'] })).result;
+    const copied = await instance._executeSpaceTool('grid_duplicate_entities', { action: 'apply', entityIds: ['a'], expectedEntityIds: plan.entityIds });
+    assert.equal(copied.result.entities[0].entityId, 'copy');
+    const history = (await instance._executeSpaceTool('grid_history', { action: 'inspect' })).result;
+    await instance._executeSpaceTool('grid_history', { action: 'undo', expectedEntryId: history.undo.entryId, entityIds: history.undo.entityIds });
+    assert.deepEqual(calls.at(-1), ['history', 'undo', 'entry', ['copy'], false]);
+    const count = calls.length;
+    for (const [tool, args] of [
+        ['grid_set_visibility', { entityIds: ['a','a'], visible: false }],
+        ['grid_set_object_properties', { entityId: 'a', properties: { opacity: .5 }, rawData: true }],
+        ['grid_duplicate_entities', { action: 'apply', entityIds: ['a'] }],
+        ['grid_duplicate_entities', { action: 'apply', entityIds: ['a'], expectedEntityIds: ['a'], offset: { x: Infinity, y: 0, z: 0 } }],
+        ['grid_history', { action: 'undo', expectedEntryId: 'entry', entityIds: ['copy','copy'] }]
+    ]) await assert.rejects(instance._executeSpaceTool(tool, args));
+    assert.equal(calls.length, count);
+    ui = { runWorldMutation: work => work() };
+    await assert.rejects(instance._executeSpaceTool('grid_history', { action: 'inspect' }), /Update the running core/);
+    await assert.rejects(instance._executeSpaceTool('grid_set_visibility', { entityIds: ['a'], visible: true }), /Update the running core/);
+    await assert.rejects(instance._executeSpaceTool('grid_inspect_object_properties', { entityId: 'a' }), /Update the running core/);
 });

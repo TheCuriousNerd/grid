@@ -33,6 +33,7 @@ export class TransformGestureManager {
             if (this.active) this.cancel(this.active.handle);
         };
         this.grid.modules.on?.('entity:removed', this._onEntityRemoved);
+        this.grid.modules.on?.('entity:implementation-replaced', this._onEntityRemoved);
         this.grid.modules.on?.('world:before-replace', this._onWorldBeforeReplace);
     }
 
@@ -40,6 +41,7 @@ export class TransformGestureManager {
         if (this.active) this.cancel(this.active.handle);
         if (this._onEntityRemoved) {
             this.grid.modules.off?.('entity:removed', this._onEntityRemoved);
+            this.grid.modules.off?.('entity:implementation-replaced', this._onEntityRemoved);
             this._onEntityRemoved = null;
         }
         if (this._onWorldBeforeReplace) {
@@ -66,7 +68,7 @@ export class TransformGestureManager {
     }
 
     _canTransform(entity) {
-        return !!entity && this.world?._canLocally?.(
+        return !!entity && this.world?._canSelectObjects?.() !== false && this.world?._canLocally?.(
             'entity:modify',
             entity.data?.owner,
             entity.data?.mutationAccess

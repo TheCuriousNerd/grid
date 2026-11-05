@@ -1,6 +1,7 @@
 import { getLayerChatRoomId } from '../network/RoomChatManager.js';
 import { setGridIcon } from './icons/GridIcon.js';
 import { enableTabStripWheelScroll } from './TabStripScroll.js';
+import { parseEmoteCommand } from '../../../../shared/avatar-emotes.js';
 
 const CHAT_WINDOW_KIND = 'chat';
 export const CHAT_TOGGLE_WIDGET_KIND = 'core.ui:chat-toggle';
@@ -17,13 +18,13 @@ const CHAT_BOTTOM_THRESHOLD = 24;
 const WINDOW_MARGIN = 28;
 const WINDOW_EDGE = 20;
 
-// The launcher outlives the window it opens, and the widget layer draws above
-// desktop windows, so chat's default corner would otherwise put its Send button
-// and resize corner under a circle. Open clear of the widgets in the way: above
-// them when there is headroom, otherwise beside them. Clearing only chat's own
-// button is not enough — it usually sits at the foot of a rail of them, so the
-// blockers are taken together and rechecked after each move. A window the user
-// has placed keeps its own coordinates; this is only where a new one opens.
+// The launcher outlives the window it opens. Although desktop windows draw
+// above the circular widget layer, opening clear of the launcher rail keeps
+// both the launchers and the new window controls separately reachable: above
+// the rail when there is headroom, otherwise beside it. Clearing only chat's
+// own button is not enough — it usually sits at the foot of a rail of them, so
+// the blockers are taken together and rechecked after each move. A window the
+// user has placed keeps its own coordinates; this is only where a new one opens.
 export function placeClearOfWidgets(desired, rects = []) {
     const { width, height } = desired;
     const blockers = rects.filter((rect) => rect?.width > 0 && rect?.height > 0);
@@ -60,7 +61,8 @@ export function normalizeChatTab(value) {
             type,
             roomId,
             title: cleanLabel(value.title, 'Layer'),
-            draft: String(value.draft || '').slice(0, 8000)
+            draft: String(value.draft || '').slice(0, 8000),
+            ...(value.autoJoined === true ? { autoJoined: true } : {})
         };
     }
     if (type === 'party') {
@@ -114,6 +116,7 @@ export class ChatPanel {
         this._toggleDragListeners = null;
         this._suppressToggleClick = false;
         this._disposeToggleKind = null;
+        this._joinedLayerRooms = new Set();
 
         this._onRoomUpdate = (detail = {}) => this._handleRoomUpdate(detail);
         this._onDirectMessage = (detail = {}) => this._handleDirectMessage(detail);
@@ -134,7 +137,7 @@ export class ChatPanel {
         this._bindForeignSources();
 
         const refreshLayers = () => {
-            this._refreshLayerTabTitles();
+            this._syncLayerTabs();
             this._ensureDefaultTab();
             this._renderAll();
         };
@@ -156,6 +159,7 @@ export class ChatPanel {
             refreshLayers();
         });
 
+        this._syncLayerTabs();
         this._ensureDefaultTab();
         this._syncToggle();
     }
@@ -386,13 +390,20 @@ export class ChatPanel {
         this.activeTabId = this.tabs.some((tab) => tab.id === saved.activeTabId)
             ? saved.activeTabId
             : this.tabs[0]?.id || null;
+        if (Array.isArray(saved.joinedLayerRooms)) {
+            this._joinedLayerRooms = new Set(saved.joinedLayerRooms.filter((roomId) =>
+                typeof roomId === 'string' && roomId.startsWith('layer-') && roomId.length <= 220));
+        }
     }
 
     _persistState() {
         this.storage?.api?.set?.(CHAT_STATE_KEY, {
             version: 1,
             tabs: this.tabs.slice(0, MAX_TABS).map((tab) => ({ ...tab })),
-            activeTabId: this.activeTabId
+            activeTabId: this.activeTabId,
+            // Remember which rooms were already joined even when their tabs
+            // were closed, so a UI reload does not act like a new layer join.
+            joinedLayerRooms: [...this._joinedLayerRooms]
         });
     }
 
@@ -407,6 +418,7 @@ export class ChatPanel {
         this._registerWindowKind();
         if (target) this._openTab(target, { activate: true });
         this._ensureDefaultTab();
+        this._retainTab(this._activeTab());
         const existing = this._findWindow();
         if (existing?.entityId) {
             // Chat lives in the world. Make the launcher useful by retracting
@@ -475,9 +487,9 @@ export class ChatPanel {
         // Measured rather than read off the layout model: a widget that is
         // hidden, collapsed, or folded into a group measures zero here and so
         // blocks nothing, whatever its saved placement says.
-        const layer = this.widgetManager?.layer;
-        return [...(layer?.querySelectorAll?.('.grid-widget') || [])]
-            .map((el) => el.getBoundingClientRect());
+        return (this.widgetManager?.list?.() || [])
+            .map((widget) => widget.el?.getBoundingClientRect?.())
+            .filter(Boolean);
     }
 
     _buildWindowOptions(params = {}, context = null) {
@@ -492,6 +504,7 @@ export class ChatPanel {
         const root = this._buildContent();
         return {
             title: 'Chat',
+            contentPadding: false,
             content: root,
             width: 560,
             height: 440,
@@ -568,7 +581,10 @@ export class ChatPanel {
         send.type = 'button';
         send.className = 'chat-send';
         send.textContent = 'Send';
-        footer.append(input, send);
+        const emotes = document.createElement('button'); emotes.type = 'button'; emotes.className = 'chat-send'; emotes.textContent = 'Emotes';
+        emotes.setAttribute('aria-label', 'Open Avatar Emotes');
+        emotes.addEventListener('click', () => this.ui?.api?.openAvatarEmotes?.());
+        footer.append(input, emotes, send);
         root.append(top, picker, messageArea, footer);
         root._els = {
             status, tabs, add, clear, picker, messageArea, messages, jumpToLatest, input, send
@@ -589,6 +605,7 @@ export class ChatPanel {
         input.addEventListener('input', () => {
             const tab = this._activeTab();
             if (!tab) return;
+            this._retainTab(tab);
             tab.draft = input.value;
             this._persistState();
         });
@@ -605,6 +622,7 @@ export class ChatPanel {
             }
         });
         root.addEventListener('pointerdown', (event) => {
+            this._retainTab(this._activeTab());
             if (!picker.hidden && !picker.contains(event.target) && event.target !== add) picker.hidden = true;
         });
 
@@ -628,15 +646,19 @@ export class ChatPanel {
             if (tab.title) existing.title = tab.title;
             tab = existing;
         } else {
-            if (this.tabs.length >= MAX_TABS) {
+            if (!this._makeTabRoom()) {
                 this.ui?.api?.showNotification?.(`Chat supports up to ${MAX_TABS} tabs`, 2500);
                 return null;
             }
             this.tabs.push(tab);
         }
+        if (tab.type === 'layer') this._joinedLayerRooms.add(tab.roomId);
         if (activate) {
+            this._retainTab(tab);
             this.activeTabId = tab.id;
             this.unread.delete(tab.id);
+        } else if (!this.tabs.some((candidate) => candidate.id === this.activeTabId)) {
+            this.activeTabId = tab.id;
         }
         this._persistState();
         this._renderAll({ focus: activate, scroll: activate });
@@ -651,6 +673,7 @@ export class ChatPanel {
         if (this.activeTabId === tabId) {
             this.activeTabId = this.tabs[Math.min(index, this.tabs.length - 1)]?.id || null;
         }
+        this._syncLayerTabs();
         this._ensureDefaultTab();
         this._persistState();
         this._renderAll({ focus: true, scroll: true });
@@ -659,6 +682,7 @@ export class ChatPanel {
     _switchTab(tabId) {
         const next = this.tabs.find((tab) => tab.id === tabId);
         if (!next) return;
+        this._retainTab(next);
         const active = this._activeTab();
         for (const root of this.views) {
             if (active && root._els?.input) active.draft = root._els.input.value;
@@ -676,6 +700,7 @@ export class ChatPanel {
             return false;
         }
         const moved = this.tabs.find((tab) => tab.id === tabId);
+        this._retainTab(moved);
         const reordered = this.tabs.filter((tab) => tab.id !== tabId);
         const targetIndex = reordered.findIndex((tab) => tab.id === targetId);
         reordered.splice(targetIndex + (after ? 1 : 0), 0, moved);
@@ -697,11 +722,14 @@ export class ChatPanel {
 
     _ensureDefaultTab() {
         if (this.tabs.length) {
-            if (!this._activeTab()) this.activeTabId = this.tabs[0].id;
+            if (!this.tabs.some((tab) => tab.id === this.activeTabId)) this.activeTabId = this.tabs[0].id;
             return;
         }
         const descriptor = this._currentLayerDescriptor();
-        if (descriptor) this._openTab(descriptor, { activate: true });
+        if (descriptor && !this._joinedLayerRooms.has(descriptor.roomId)) {
+            const tab = this._openTab({ ...descriptor, autoJoined: true }, { activate: false });
+            this.activeTabId = tab?.id || null;
+        }
     }
 
     _currentLayerDescriptor() {
@@ -755,12 +783,60 @@ export class ChatPanel {
         return channels;
     }
 
-    _refreshLayerTabTitles() {
+    _retainTab(tab) {
+        if (!tab?.autoJoined) return;
+        delete tab.autoJoined;
+        this._persistState();
+    }
+
+    _isUnusedAutoTab(tab) {
+        return tab.autoJoined === true && !tab.draft && !this.unread.get(tab.id)
+            && !this.roomChat?.getRoomState?.(tab.roomId)?.messages?.length;
+    }
+
+    _makeTabRoom() {
+        if (this.tabs.length < MAX_TABS) return true;
+        const activeId = this._activeTab()?.id;
+        const unusedIndex = this.tabs.findIndex((tab) =>
+            tab.id !== activeId && this._isUnusedAutoTab(tab));
+        if (unusedIndex < 0) return false;
+        // Manual opens, incoming conversations, and the newly joined current
+        // layer take priority over untouched, unselected background tabs.
+        this.tabs.splice(unusedIndex, 1);
+        return true;
+    }
+
+    _syncLayerTabs() {
+        // UI loads before spaces. A dependency being absent during boot/reload
+        // is not evidence that the user has left their layers.
+        if (!this.spaces?.api?.getContext?.()) return;
         const available = this._availableChannels().filter((channel) => channel.type === 'layer');
+        const joined = new Set(available.map((channel) => channel.roomId));
+        const handled = new Set([...this._joinedLayerRooms].filter((roomId) => joined.has(roomId)));
+        this.tabs = this.tabs.filter((tab) => joined.has(tab.roomId) || !this._isUnusedAutoTab(tab));
+
+        // Put the current layer first on a fresh profile, and never activate a
+        // new tab over an existing conversation or open/focus the chat window.
+        const current = this._currentLayerDescriptor();
+        for (const channel of [current, ...available]) {
+            if (!channel || handled.has(channel.roomId)) continue;
+            if (!this.tabs.some((tab) => tab.roomId === channel.roomId)) {
+                if (this.tabs.length >= MAX_TABS
+                    && (channel.roomId !== current?.roomId || !this._makeTabRoom())) continue;
+                this.tabs.push(normalizeChatTab({ ...channel, autoJoined: true }));
+            }
+            handled.add(channel.roomId);
+        }
+        // Capacity-skipped rooms remain eligible for a later refresh. Only
+        // handled rooms suppress restoration of closed or evicted tabs.
+        this._joinedLayerRooms = handled;
         for (const tab of this.tabs) {
             if (tab.type !== 'layer') continue;
             const match = available.find((channel) => channel.roomId === tab.roomId);
             if (match) tab.title = match.title;
+        }
+        if (!this.tabs.some((tab) => tab.id === this.activeTabId)) {
+            this.activeTabId = this.tabs[0]?.id || null;
         }
         this._persistState();
     }
@@ -784,7 +860,12 @@ export class ChatPanel {
     }
 
     _handleRoomUpdate({ roomId, remote = false } = {}) {
-        const tab = this.tabs.find((candidate) => candidate.type === 'layer' && candidate.roomId === roomId);
+        let tab = this.tabs.find((candidate) => candidate.type === 'layer' && candidate.roomId === roomId);
+        if (!tab && remote) {
+            const channel = this._availableChannels().find((candidate) =>
+                candidate.type === 'layer' && candidate.roomId === roomId);
+            if (channel) tab = this._openTab({ ...channel, autoJoined: true }, { activate: false });
+        }
         if (tab && remote) this._markUnread(tab.id);
         this._renderAll({ follow: true });
     }
@@ -1120,6 +1201,10 @@ export class ChatPanel {
         const text = document.createElement('div');
         text.className = 'chat-text';
         text.textContent = message.text || '';
+        if (/^\/me\s+/.test(message.text || '')) {
+            text.textContent = `* ${message.name || 'Unknown'} ${message.text.replace(/^\/me\s+/, '')}`;
+            text.style.fontStyle = 'italic';
+        }
         item.append(meta, text);
         return item;
     }
@@ -1220,11 +1305,31 @@ export class ChatPanel {
         const active = this._activeTab();
         const root = [...this.views].find((view) => view.isConnected);
         const input = root?._els?.input;
-        const text = String(input?.value || active?.draft || '').trim();
+        let text = String(input?.value || active?.draft || '').trim();
+        const submittedText = text;
         if (!active || !text) return;
+        this._retainTab(active);
 
-        let sent = null;
-        if (active.type === 'layer') {
+        const api = this.presence?.api;
+        const command = typeof api?.resolveEmoteCommand === 'function' ? api.resolveEmoteCommand(text) : parseEmoteCommand(text);
+        try {
+            if (command?.type === 'open') this.ui?.api?.openAvatarEmotes?.();
+            if (command?.type === 'stop') this.presence?.api?.stopEmote?.();
+            if (command?.type === 'action') {
+                if (!command.text) throw new Error('Use /me followed by an action.');
+                text = `/me ${command.text}`;
+            }
+            if (command?.type === 'play') {
+                if (active.type !== 'layer' || active.roomId !== this.roomChat?.getActiveRoomId?.()) throw new Error('Use animated emotes in the current space chat. /me works in any conversation.');
+                const entry = await this.presence?.api?.playEmote?.(command.id, { loop: false, preview: false });
+                if (!entry) return;
+                text = `/me ${entry.action || `performs ${entry.label}`}`;
+            }
+        } catch (error) { this.ui?.api?.showNotification?.(error.message); return; }
+
+        let sent = ['open', 'stop'].includes(command?.type) ? true : null;
+        if (sent) { /* Local commands do not create chat messages. */ }
+        else if (active.type === 'layer') {
             sent = this.roomChat?.sendMessage?.(text, { roomId: active.roomId }) || null;
         } else if (active.type === 'party') {
             sent = await this.party?.sendPartyMessage?.(text);
@@ -1232,15 +1337,18 @@ export class ChatPanel {
             sent = await this.directChat?.sendDirectMessage?.(active.publicKey, text);
         }
         if (!sent) return;
-        active.draft = '';
-        for (const view of this.views) if (view._els?.input) view._els.input.value = '';
+        if (String(active.draft || '').trim() === submittedText) active.draft = '';
+        if (active.id === this.activeTabId && !active.draft) {
+            for (const view of this.views) if (view._els?.input) view._els.input.value = '';
+        }
         this._persistState();
-        this._renderAll({ focus: true, scroll: true });
+        this._renderAll({ focus: active.id === this.activeTabId, scroll: active.id === this.activeTabId });
     }
 
     _clearActive() {
         const active = this._activeTab();
         if (!active) return;
+        this._retainTab(active);
         if (active.type === 'layer') this.roomChat?.clearRoom?.(active.roomId);
         if (active.type === 'party') this.party?.clearPartyMessages?.(active.partyId);
         if (active.type === 'dm') this.directChat?.clearThread?.(active.publicKey);
@@ -1287,7 +1395,7 @@ export class ChatPanel {
             .chat-toggle:hover{border-color:rgba(255,255,255,.34);transform:translateY(-1px)}
             .chat-unread,.chat-tab-unread{display:inline-grid;place-items:center;min-width:18px;height:18px;padding:0 4px;background:#ef4444;color:#fff;border-radius:999px;font-size:10px;font-weight:700;box-sizing:border-box}
             .chat-unread{position:absolute;top:-4px;right:-4px}.chat-unread[hidden]{display:none}
-            .chat-window-root{display:flex;flex-direction:column;position:relative;height:calc(100% + 20px);min-height:220px;margin:-10px -12px;background:rgba(11,14,21,.92);overflow:hidden}
+            .chat-window-root{display:flex;flex-direction:column;position:relative;height:100%;min-height:0;margin:0;background:rgba(11,14,21,.92);overflow:hidden}
             .chat-window-top{display:flex;align-items:center;gap:7px;flex:0 0 auto;min-height:39px;padding:0 8px;border-bottom:1px solid rgba(255,255,255,.1)}
             .chat-status-dot{width:8px;height:8px;flex:0 0 auto;border-radius:50%;background:#64748b}.chat-status-dot.connected{background:#4ade80;box-shadow:0 0 7px rgba(74,222,128,.5)}
             .chat-tabs{display:flex;align-items:stretch;gap:3px;min-width:0;flex:1;overflow-x:auto;scrollbar-width:thin}.chat-tab{display:flex;align-items:center;flex:0 0 auto;border-radius:6px 6px 0 0;background:rgba(255,255,255,.035);cursor:grab}.chat-tab:active{cursor:grabbing}.chat-tab.active{background:rgba(99,102,241,.2)}.chat-tab.dragging{opacity:.45}.chat-tab.drop-before{box-shadow:inset 3px 0 0 #818cf8}.chat-tab.drop-after{box-shadow:inset -3px 0 0 #818cf8}

@@ -153,6 +153,8 @@ function publicSelection(record) {
     return {
         selectionId: record.selectionId,
         descriptor: { ...record.descriptor },
+        shareComputerAudio: record.shareComputerAudio === true,
+        ...(record.portal ? { portal: true } : {}),
         mode: record.mode,
         source: {
             type: record.sourceType,
@@ -226,6 +228,8 @@ export function createDesktopSharingSelectionRegistry({
         ? {
             source: record.source,
             sourceType: record.sourceType,
+            shareComputerAudio: record.shareComputerAudio === true,
+            portal: record.portal === true,
             mode: record.mode,
             label: record.label,
             titleFingerprint: record.titleFingerprint,
@@ -244,6 +248,8 @@ export function createDesktopSharingSelectionRegistry({
             descriptor,
             mode,
             source,
+            shareComputerAudio = false,
+            portal = false,
             sourceType = desktopSharingSourceType(source),
             label = source?.name
         } = {}) {
@@ -259,8 +265,8 @@ export function createDesktopSharingSelectionRegistry({
                 || !SOURCE_TYPES.has(sourceType)
                 || !source || desktopSharingSourceType(source) !== sourceType
                 || titleFingerprint === null
-                || (sourceType === 'screen' && !displayId)
-                || (normalizedMode !== 'all' && normalizedMode !== sourceType)) {
+                || (sourceType === 'screen' && !displayId && portal !== true)
+                || (portal !== true && normalizedMode !== 'all' && normalizedMode !== sourceType)) {
                 return null;
             }
 
@@ -281,6 +287,8 @@ export function createDesktopSharingSelectionRegistry({
                 mode: normalizedMode,
                 source,
                 sourceType,
+                shareComputerAudio: shareComputerAudio === true,
+                portal: portal === true,
                 titleFingerprint,
                 displayId,
                 label: cleanSourceLabel(
@@ -313,7 +321,7 @@ export function createDesktopSharingSelectionRegistry({
             const record = exact(criteria);
             if (!record) return null;
             const resolved = resolvedSelection(record);
-            if (record.sourceType === 'window') drop(record);
+            if (record.sourceType === 'window' || record.portal) drop(record);
             return resolved;
         },
 

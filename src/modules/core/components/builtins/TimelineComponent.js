@@ -1277,16 +1277,16 @@ export function createTimelineComponentDefinition() {
             sourceAssets: {
                 ...ANIMATION_SOURCE_LIBRARY_SCHEMA,
                 label: 'Animation source assets',
-                editor: 'json',
+                editor: 'animation-targets',
                 rows: 12,
-                description: 'Versioned clip and nested-timeline source. The JSON editor is the safe fallback when the visual sequencer is unavailable.'
+                description: 'Choose clip and cue targets by name. Edit source tracks and keys in the timeline data below.'
             },
             timelineAsset: {
                 ...TIMELINE_ASSET_SCHEMA,
                 label: 'Timeline',
-                editor: 'json',
+                editor: 'animation-targets',
                 rows: 12,
-                description: 'Versioned sequencer tracks. Edits commit through the ordinary component transaction and validation boundary.'
+                description: 'Choose camera, model, audio, and action targets by name. Edit timing and other cue data below.'
             },
             autoplay: { type: 'boolean', label: 'Play automatically' },
             loopMode: {

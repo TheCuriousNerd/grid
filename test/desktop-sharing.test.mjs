@@ -1,8 +1,11 @@
+import { captureDesktopStream } from '../src/modules/core/desktops/captureDesktopStream.js';
+import { configureDesktopAudio, desktopAudioBackend, supportsDesktopAudio } from '../electron/desktop-audio.js';
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
 import {
     SharedBrowserManager,
+    buildSharedBrowserViewer,
     createSharedBrowserDescriptor,
     runSerializedDisplayCapture
 } from '../src/modules/core/browser/SharedBrowserManager.js';
@@ -88,6 +91,24 @@ test('desktop share panel makes native-owner control and explicit selection visi
     const allText = textTree(panel.element);
     assert.match(allText, /Owner control: use the original OS window/);
     assert.equal(panel.element.children[0].children[2].hidden, false);
+});
+
+test('desktop share notice dismisses after three seconds and cancels on teardown', (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const panel = buildDesktopSharePanel(fakeDocument());
+    const stage = panel.element.children.find(node => node.children.includes(panel.video));
+    const note = stage.children.find(node => node.textContent.startsWith('Owner control:'));
+    panel.setStream({});
+    assert.equal(note.hidden, false);
+    t.mock.timers.tick(2999);
+    assert.equal(note.hidden, false);
+    t.mock.timers.tick(1);
+    assert.equal(note.hidden, true);
+    panel.setStream({});
+    assert.equal(note.hidden, false);
+    panel.destroy();
+    t.mock.timers.tick(3000);
+    assert.equal(note.hidden, false, 'destroy cancels the pending DOM mutation');
 });
 
 test('desktop share panel treats picker cancellation as idle and reports live only with a stream', async () => {
@@ -914,7 +935,7 @@ test('a delayed current lookup cannot replace a newly chosen source', async (t) 
         oldSelection.selectionId,
         newSelection.selectionId
     ]);
-    assert.match(textTree(local.panel.element), /Choose the window again to resume/);
+    assert.match(textTree(local.panel.element), /Choose the source again to resume/);
 });
 
 test('a missing current capability makes a carried host inert', async (t) => {
@@ -1094,7 +1115,8 @@ test('module reload releases unplaced 2D selections and carries only live anchor
     globalThis.gridDesktop = previousDesktop;
 });
 
-test('module reload revokes a placed window source and carries an inert host', async () => {
+for (const portal of [false, true]) {
+test(`module reload revokes a placed ${portal ? 'portal screen' : 'window'} source and carries an inert host`, async () => {
     const descriptor = createSharedBrowserDescriptor(() =>
         '12345678-1234-1234-1234-123456789012');
     const calls = [];
@@ -1138,7 +1160,8 @@ test('module reload revokes a placed window source and carries an inert host', a
             selection: {
                 selected: true,
                 selectionId: 'selection_window_1234567890',
-                type: 'window'
+                type: portal ? 'screen' : 'window',
+                portal
             },
             mode: 'window',
             rustDesk: true,
@@ -1159,6 +1182,8 @@ test('module reload revokes a placed window source and carries an inert host', a
         && entry[1] === descriptor.shareId));
     globalThis.gridDesktop = previousDesktop;
 });
+
+}
 
 test('core.desktops opens a public safe descriptor and registers mode-specific commands', async (t) => {
     const windows = [];
@@ -1283,4 +1308,137 @@ test('core.desktops opens a public safe descriptor and registers mode-specific c
     const copied = kinds.get(DESKTOP_SHARE_WINDOW_KIND).options.duplicateParams(windows[0].params);
     assert.notEqual(copied.shareId, windows[0].params.shareId);
     assert.deepEqual(Object.keys(copied).sort(), ['generation', 'shareId', 'version']);
+});
+
+test('computer audio is opt-in, platform gated, and local preview remains muted', async () => {
+    for (const supported of [true, false]) {
+        const calls = [];
+        const panel = buildDesktopSharePanel(fakeDocument(), {
+            audioSupported: supported,
+            onChooseSource: async (...args) => { calls.push(args); }
+        });
+        const checkbox = panel.element.children[1].children[0];
+        assert.equal(checkbox.disabled, !supported);
+        await panel.chooseSource();
+        assert.equal(calls[0][1], false);
+        checkbox.checked = true;
+        await panel.chooseSource();
+        assert.equal(calls[1][1], supported);
+        assert.equal(panel.video.muted, true);
+        panel.destroy();
+    }
+});
+
+test('shared viewer exposes local mute and volume only for audio streams', async () => {
+    const viewer = buildSharedBrowserViewer(createSharedBrowserDescriptor(() => 'audio_share_1234567890'), fakeDocument());
+    const banner = viewer.element.children[0];
+    const mute = banner.children[3];
+    const volume = banner.children[4];
+    assert.equal(mute.hidden, true);
+    viewer.setStream({ getAudioTracks: () => [{}] });
+    assert.equal(mute.hidden, false);
+    await mute.dispatch('click');
+    assert.equal(viewer.video.muted, true);
+    await mute.dispatch('click');
+    assert.equal(viewer.video.muted, false);
+    volume.value = '0.4';
+    await volume.dispatch('input');
+    assert.equal(viewer.video.volume, 0.4);
+    viewer.setStream(null);
+    assert.equal(mute.hidden, true);
+    viewer.destroy();
+});
+
+test('desktop audio platform support and Linux flags preserve caller features', () => {
+    for (const version of ['13.0', '14.1', '14.2', '26.6.2']) assert.equal(supportsDesktopAudio('darwin', version), true);
+    for (const version of ['', 'unknown', '12.7.6', '13bad']) assert.equal(supportsDesktopAudio('darwin', version), false);
+    assert.equal(supportsDesktopAudio('linux'), true);
+    assert.equal(supportsDesktopAudio('win32'), true);
+    assert.equal(supportsDesktopAudio('freebsd'), false);
+    let features = 'ExistingFeature';
+    const app = { commandLine: {
+        getSwitchValue: () => features,
+        appendSwitch: (name, value) => { assert.equal(name, 'enable-features'); features = value; }
+    }};
+    configureDesktopAudio(app, 'linux');
+    configureDesktopAudio(app, 'linux');
+    assert.equal(features, 'ExistingFeature,PulseaudioLoopbackForScreenShare');
+    configureDesktopAudio(app, 'darwin');
+    assert.equal(features, 'ExistingFeature,PulseaudioLoopbackForScreenShare');
+});
+
+test('audio capture rejects missing/dead tracks and stops all acquired media', async () => {
+    for (const state of [null, 'ended', 'live']) {
+        let stopped = 0;
+        const stream = { getAudioTracks: () => state ? [{ readyState: state }] : [],
+            getTracks: () => [{ stop: () => stopped++ }] };
+        const mediaDevices = { getDisplayMedia: async (constraints) => {
+            assert.deepEqual(constraints.audio, { echoCancellation: false, noiseSuppression: false, autoGainControl: false });
+            return stream;
+        }};
+        if (state === 'live') {
+            assert.equal(await captureDesktopStream(mediaDevices, true), stream);
+            assert.equal(stopped, 0);
+        } else {
+            await assert.rejects(captureDesktopStream(mediaDevices, true), /Could not start computer audio/);
+            assert.equal(stopped, 1);
+        }
+    }
+    await assert.rejects(captureDesktopStream({ getDisplayMedia: async () => { throw new Error('denied'); } }, true), /recording permissions/);
+    const videoOnly = {};
+    assert.equal(await captureDesktopStream({ getDisplayMedia: async ({audio}) => {
+        assert.equal(audio, false); return videoOnly;
+    }}), videoOnly);
+});
+
+test('malformed audio-track lists produce the capture error and stop acquired video', async () => {
+    for (const result of [undefined, null, {}, 'audio', [null], [undefined]]) {
+        let stopped = 0;
+        const stream = {
+            getAudioTracks: () => result,
+            getTracks: () => [{ stop: () => stopped++ }]
+        };
+        await assert.rejects(captureDesktopStream({ getDisplayMedia: async () => stream }, true),
+            (error) => error.message.startsWith('Could not start computer audio.')
+                && error.cause?.message === 'The system did not provide a live audio track');
+        assert.equal(stopped, 1);
+    }
+    let stopped = 0;
+    const stream = { getTracks: () => [{ stop: () => stopped++ }] };
+    await assert.rejects(captureDesktopStream({ getDisplayMedia: async () => stream }, true),
+        /Could not start computer audio/);
+    assert.equal(stopped, 1);
+});
+
+test('older macOS automatically selects ScreenCaptureKit before audio capture', () => {
+    for (const version of ['13', '13.0', '13.6.9', '14', '14.0', '14.1', '14.1.2']) {
+        assert.equal(desktopAudioBackend('darwin', version), 'screencapturekit');
+        const switches = new Map([
+            ['enable-features', 'UserEnabledFeature'],
+            ['disable-features', 'UserDisabledFeature']
+        ]);
+        const app = { commandLine: {
+            getSwitchValue: (name) => switches.get(name),
+            appendSwitch: (name, value) => switches.set(name, value)
+        }};
+        configureDesktopAudio(app, 'darwin', version);
+        configureDesktopAudio(app, 'darwin', version);
+        assert.equal(switches.get('enable-features'), 'UserEnabledFeature');
+        assert.equal(switches.get('disable-features'),
+            'UserDisabledFeature,MacCatapLoopbackAudioForScreenShare');
+    }
+});
+
+test('modern macOS retains CoreAudio Tap and unsupported systems do not change flags', () => {
+    for (const version of ['14.2', '14.2.1', '14.7', '15.0', '26.6.2']) {
+        assert.equal(desktopAudioBackend('darwin', version), 'coreaudio-tap');
+        configureDesktopAudio({ commandLine: {
+            getSwitchValue: () => assert.fail('modern macOS must retain existing feature settings'),
+            appendSwitch: () => assert.fail('modern macOS must retain existing feature settings')
+        }}, 'darwin', version);
+    }
+    for (const version of ['12.7.6', '', 'unknown', undefined, null, 13]) {
+        assert.equal(desktopAudioBackend('darwin', version), null);
+        configureDesktopAudio({}, 'darwin', version);
+    }
 });

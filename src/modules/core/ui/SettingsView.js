@@ -1,14 +1,18 @@
+import { createGraphicsResourcePane } from './FileDataView.js';
+import { createAvatarLimitSettings } from './AvatarLimitSettings.js';
+import { AUTO_HIDE_BUTTONS_SETTING } from './ButtonAutoHide.js';
 /**
  * SettingsView - the Cyberdeck's Settings tab.
  *
- * Five sub-tabs behind one serializable id, mirroring the Data tab's shell in
+ * Seven sub-tabs behind one serializable id, mirroring the Data tab's shell in
  * FileDataView:
- *   general  — core preferences plus the machine-wide Mobile access switch
- *              (controls, visual effects, selection colors, placement,
- *              inventory, deletion, startup space)
+ *   general  — core preferences
+ *              (controls, placement, inventory, deletion, startup space)
+ *   graphics — avatar presets, rendering/shadows, model and image budgets
  *   keybinds — the key layout, one row per action
  *   hardware — controllers/peripherals, sound devices, voice, and camera testing
- *   widgets  — visibility and placement for managed screen widgets
+ *   permissions — operating-system permission status and settings shortcuts
+ *   ui       — interface preferences, buttons, and panels
  *   modules  — settings contributed by installed modules through
  *              core.ui's registerSettingsSection (sections flagged
  *              system:true render in the deck's System tab instead)
@@ -24,6 +28,7 @@
 
 import { formatKeyName } from './HelpContent.js';
 import { createHardwarePane } from './SoundSettings.js';
+import { createPermissionsPane } from './PermissionsSettings.js';
 import { appendIconLabel, isGridIconToken, renderIconValue, setGridIcon } from './icons/GridIcon.js';
 import { enableTabStripWheelScroll } from './TabStripScroll.js';
 import {
@@ -77,8 +82,10 @@ const SETTINGS_TABS = [
     ['general', 'General'],
     ['keybinds', 'Keybinds'],
     ['hardware', 'Hardware'],
-    ['widgets', 'Widgets'],
-    ['modules', 'Module Settings']
+    ['permissions', 'Permissions'],
+    ['ui', 'UI'],
+    ['modules', 'Module Settings'],
+    ['graphics', 'Graphics']
 ];
 
 const WIDGET_PLACEMENTS = [
@@ -106,9 +113,11 @@ export function createSettingsView(grid, {
     root.className = 'cyb-settings';
     // Older placed Cyberdecks serialized `sound`; treat it as the renamed tab
     // and report the canonical id so the next persistence pass migrates it.
-    const normalizeTab = (id) => id === 'sound'
+    const normalizeTab = (id) => id === 'previews' ? 'graphics' : id === 'sound'
         ? 'hardware'
-        : (SETTINGS_TABS.some(([tabId]) => tabId === id) ? id : 'general');
+        : ['widgets', 'ui:all'].includes(id) ? 'ui:general'
+            : ['ui:general', 'ui:circles', 'ui:panels'].includes(id) ? id
+                : (SETTINGS_TABS.some(([tabId]) => tabId === id) ? id : 'general');
     let current = normalizeTab(initialTab);
     let pane = null;
 
@@ -123,7 +132,7 @@ export function createSettingsView(grid, {
     const render = (id) => {
         current = normalizeTab(id);
         for (const [tabId, tabButton] of buttons) {
-            const active = tabId === current;
+            const active = tabId === current || (tabId === 'ui' && current.startsWith('ui:'));
             tabButton.className = 'cyb-subtab' + (active ? ' active' : '');
             tabButton.setAttribute('aria-selected', String(active));
             tabButton.tabIndex = active ? 0 : -1;
@@ -133,14 +142,23 @@ export function createSettingsView(grid, {
         // sub-tab the user already left.
         pane?._dispose?.();
         body.innerHTML = '';
-        pane = current === 'keybinds' ? createKeybindsPane(grid, { notify, onCaptureChange })
+        pane = current === 'graphics' ? createGraphicsPane(grid, { notify })
+            : current === 'keybinds' ? createKeybindsPane(grid, { notify, onCaptureChange })
             : current === 'hardware' ? createHardwarePane(grid, { notify })
-                : current === 'widgets' ? createWidgetsPane(grid)
+                : current === 'permissions' ? createPermissionsPane()
+                : (current === 'ui' || current.startsWith('ui:')) ? createUIPane(grid, {
+                    notify,
+                    initialTab: current.split(':')[1],
+                    onTabChange: (tab) => {
+                        current = `ui:${tab}`;
+                        onTabChange?.(current);
+                    }
+                })
                     : current === 'modules' ? createModuleSettingsPane(grid, { notify })
                         : createGeneralPane(grid, { notify });
         body.appendChild(pane);
         root._settingsReady = pane._ready || Promise.resolve();
-        onTabChange?.(current);
+        if (!(current === 'ui' || current.startsWith('ui:'))) onTabChange?.(current);
     };
 
     for (const [id, label] of SETTINGS_TABS) {
@@ -173,6 +191,24 @@ export function createSettingsView(grid, {
     return root;
 }
 
+// Keep rendering, avatar budgets, and content previews together. Each child
+// owns its async work and teardown when the tab or core.ui is replaced.
+export function createGraphicsPane(grid, { notify = null } = {}) {
+    const pane = document.createElement('div');
+    pane.className = 'cyb-settings-pane';
+    const avatars = createAvatarLimitSettings(grid);
+    const rendering = createGeneralPane(grid, { notify, graphicsOnly: true });
+    const resources = createGraphicsResourcePane(grid, notify);
+    pane.append(avatars, rendering, resources);
+    pane._ready = Promise.all([avatars._ready, rendering._ready]);
+    pane._dispose = () => {
+        avatars._dispose?.();
+        rendering._dispose?.();
+        resources._dispose?.();
+    };
+    return pane;
+}
+
 // --- General: preferences ---
 
 /**
@@ -180,7 +216,7 @@ export function createSettingsView(grid, {
  * render; each control writes through core.storage and announces itself on the
  * shared settings:changed event.
  */
-export function createGeneralPane(grid, { notify = null } = {}) {
+export function createGeneralPane(grid, { notify = null, uiOnly = false, graphicsOnly = false } = {}) {
     const pane = document.createElement('div');
     pane.className = 'cyb-settings-pane';
     const disposers = [];
@@ -194,12 +230,15 @@ export function createGeneralPane(grid, { notify = null } = {}) {
         disposed = true;
         for (const dispose of disposers.splice(0).reverse()) dispose();
     };
-    pane._ready = fillGeneralPane(grid, pane, { notify, use });
+    pane._ready = fillGeneralPane(grid, pane, { notify, use, uiOnly, graphicsOnly });
     return pane;
 }
 
-async function fillGeneralPane(grid, pane, { notify, use }) {
+async function fillGeneralPane(grid, pane, { notify, use, uiOnly, graphicsOnly }) {
+    const controller = new AbortController();
+    use(() => controller.abort());
     const settings = await grid.modules.get('core.storage')?.api?.getUserSettings?.() || {};
+    if (controller.signal.aborted) return;
     // Writes resolve the module at click time: these listeners outlive a
     // core.storage hot reload, and a captured module would write into the
     // dead instance.
@@ -273,6 +312,7 @@ async function fillGeneralPane(grid, pane, { notify, use }) {
         const picker = document.createElement('input');
         picker.type = 'color';
         picker.value = normalizeSelectionColor(settings[key], defaultValue);
+        picker.dataset.settingKey = key;
         picker.title = label;
         picker.className = 'cyb-settings-color';
         picker.setAttribute('aria-label', label);
@@ -297,265 +337,320 @@ async function fillGeneralPane(grid, pane, { notify, use }) {
     // Start the server-backed read without holding the rest of General behind
     // it. _ready still waits below so tests and callers can observe the final
     // supported/unsupported state.
-    const mobileAccessReady = appendMobileAccessSection(
-        grid,
-        makeSection('Mobile Access'),
-        { notify, use }
-    );
 
-    const controls = makeSection('Controls');
-    toggleRow(
-        controls,
-        'doubleClickMouseLook',
-        'Double-click mouse look',
-        'Double-click empty space to lock the mouse and steer the camera; Esc or double-click again to release.'
-    );
-    toggleRow(
-        controls,
-        'showTargetingReticle',
-        'First-person targeting reticle',
-        'Show the center targeting reticle while mouse look is locked in first person.'
-    );
-    toggleRow(
-        controls,
-        'showThirdPersonTargetingReticle',
-        'Offset third-person targeting reticle',
-        'Show the center targeting reticle while mouse look is locked in third person and the camera has an X/Y position offset or a rotation offset. Camera distance (position Z) alone does not count.'
-    );
-    const touchRow = settingRow(
-        'Touch controls',
-        'Auto enables the world joystick on coarse-pointer touch devices. Force it on for testing or paired-input setups, or off to leave every touch to the page.'
-    );
-    const touchSelect = document.createElement('select');
-    touchSelect.className = 'cyb-settings-select cyb-touch-controls-select';
-    touchSelect.title = 'Touch controls';
-    touchSelect.setAttribute('aria-label', 'Touch controls');
-    const touchState = grid.modules.get('core.input')?.api?.getTouchControls?.();
-    const touchMode = ['auto', 'on', 'off'].includes(touchState?.mode)
-        ? touchState.mode
-        : 'auto';
-    for (const [value, label] of [
-        ['auto', 'Auto'],
-        ['on', 'On'],
-        ['off', 'Off']
-    ]) {
-        const option = document.createElement('option');
-        option.value = value;
-        option.textContent = label;
-        option.selected = value === touchMode;
-        touchSelect.appendChild(option);
-    }
-    touchSelect.value = touchMode;
-    touchSelect.disabled = !grid.modules.get('core.input')?.api?.setTouchControls;
-    touchSelect.addEventListener('change', () => {
-        // Resolve live: a Settings window can outlive core.input during reload.
-        const result = grid.modules.get('core.input')?.api?.setTouchControls?.(
-            touchSelect.value
+    if (!uiOnly && !graphicsOnly) {
+        const controls = makeSection('Controls');
+        toggleRow(
+            controls,
+            'directionalMovement',
+            'Directional movement',
+            'Off: MMO controls — A/D turn, Q/E strafe, S backs up. On: A/D move sideways, Q/E turn, and the avatar faces its travel direction, including when pressing S. Left/right arrows turn in both modes. Custom keybindings take priority. On by default.',
+            { defaultValue: true }
         );
-        if (result?.mode) touchSelect.value = result.mode;
-        notify?.(`Touch controls: ${touchSelect.value}`);
-    });
-    touchRow.append(touchSelect);
-    controls.appendChild(touchRow);
-
-    const visualEffects = makeSection('Visual Effects');
-    selectRow(
-        visualEffects,
-        RENDER_QUALITY_SETTING,
-        'Rendering quality',
-        'Auto adjusts scene resolution after sustained frame-rate changes. Quality uses the display’s native scale; Balanced and Performance use progressively fewer pixels.',
-        RENDER_QUALITY_OPTIONS,
-        DEFAULT_RENDER_QUALITY
-    );
-    selectRow(
-        visualEffects,
-        SHADOW_QUALITY_SETTING,
-        'Shadow quality',
-        'Auto follows Rendering quality. This is a local display override and does not change which objects or lights the space author marked for shadows.',
-        SHADOW_QUALITY_OPTIONS,
-        DEFAULT_SHADOW_QUALITY
-    );
-    toggleRow(
-        visualEffects,
-        'allowSpaceCameraEffects',
-        'Space camera effects',
-        'Allow the active space to color and stylize the 3D world. Grid windows and controls remain unaffected.'
-    );
-    toggleRow(
-        visualEffects,
-        'allowAuthoredCameras',
-        'Authored cameras',
-        'Allow trusted spaces to switch from your navigation view to timeline and automatic cameras on this device.',
-        { defaultValue: false }
-    );
-    toggleRow(
-        visualEffects,
-        'allowCustomShaders',
-        'Custom shaders',
-        'Allow spaces to run authored material and camera GLSL on this device. Keep this off unless you trust the space.',
-        { defaultValue: false }
-    );
-
-    const windows = makeSection('Windows');
-    toggleRow(
-        windows,
-        MAXIMIZE_WINDOWS_EDGE_TO_EDGE_SETTING,
-        'Edge-to-edge maximized windows',
-        'Let maximized desktop windows cover the full screen instead of leaving a gap around the edges.',
-        { defaultValue: DEFAULT_MAXIMIZE_WINDOWS_EDGE_TO_EDGE }
-    );
-
-    const selectionAppearance = makeSection('Selection Appearance');
-    colorRow(
-        selectionAppearance,
-        SELECTION_DRAG_COLOR_SETTING,
-        'Box selection drag',
-        'Color of the marquee drawn while selecting objects by dragging.',
-        DEFAULT_SELECTION_DRAG_COLOR
-    );
-    colorRow(
-        selectionAppearance,
-        SELECTION_HIGHLIGHT_COLOR_SETTING,
-        'Selected object outline',
-        'Color used to highlight selected and hovered objects.',
-        DEFAULT_SELECTION_HIGHLIGHT_COLOR
-    );
-
-    const placement = makeSection('Placement');
-    toggleRow(
-        placement,
-        'spawnImagesAndPdfsFlat',
-        'Spawn images and PDFs flat',
-        'Lay newly placed images and PDFs face-up instead of standing them upright toward you.'
-    );
-
-    const inventory = makeSection('Inventory');
-    toggleRow(
-        inventory,
-        'inventoryCopyOnDragOut',
-        'Copy items in and out',
-        'Dragging an item into or out of Inventory makes a copy by default; hold Alt to move it instead. When off, dragging moves the item and Alt makes a copy.'
-    );
-
-    const deletion = makeSection('Object Deletion');
-    toggleRow(
-        deletion,
-        CONFIRM_SINGLE_OBJECT_DELETE_SETTING,
-        'Confirm deleting one object',
-        'Ask before deleting a single selected object or using its Delete menu action.',
-        { defaultValue: DEFAULT_CONFIRM_SINGLE_OBJECT_DELETE }
-    );
-    toggleRow(
-        deletion,
-        CONFIRM_GROUP_OBJECT_DELETE_SETTING,
-        'Confirm deleting multiple objects',
-        'Ask before deleting a group of selected objects.',
-        { defaultValue: DEFAULT_CONFIRM_GROUP_OBJECT_DELETE }
-    );
-
-    appendStartupSpaceSection(grid, makeSection('Startup Space'));
-    await mobileAccessReady;
-}
-
-// The profile gate exposes this setting before a profile is unlocked, but it
-// configures the server rather than the selected profile. Keep the same
-// machine-wide control reachable after entry from the Cyberdeck too. The
-// backend remains authoritative: remote renderers may read the state, while a
-// refused write repaints the last confirmed value.
-async function appendMobileAccessSection(grid, section, { notify, use }) {
-    const manager = grid.profileManager;
-    if (!manager?.readMobileAccess || !manager?.setMobileAccess) {
-        section.remove();
-        return;
-    }
-
-    const row = settingRow(
-        'Allow mobile access',
-        'Let phones and other devices on your local network or tailnet open this Grid while it runs. This setting is shared by every profile; enable it only on networks you trust.'
-    );
-    const box = document.createElement('input');
-    box.type = 'checkbox';
-    box.className = 'cyb-settings-toggle cyb-mobile-access-toggle';
-    box.title = 'Allow mobile access';
-    box.setAttribute('aria-label', 'Allow mobile access');
-    box.disabled = true;
-    row.appendChild(box);
-
-    const port = document.createElement('div');
-    port.className = 'cyb-mobile-access-port';
-    port.style.display = 'none';
-
-    const status = document.createElement('div');
-    status.className = 'cyb-settings-description cyb-mobile-access-status';
-    section.append(port, row, status);
-
-    let confirmed;
-    let httpsPort = null;
-    try {
-        const info = await manager.readMobileAccessInfo?.();
-        if (info) {
-            confirmed = info.mobileAccess === true;
-            httpsPort = Number.isInteger(info.localHttps?.port)
-                ? info.localHttps.port
-                : null;
-        } else {
-            confirmed = await manager.readMobileAccess();
+        toggleRow(
+            controls,
+            'crouchToggle',
+            'Toggle crouch',
+            'Off: hold Z (or your Move down binding) to crouch on the ground. On: press once to crouch and again to stand. Crouching slows movement; low ceilings keep you crouched until there is room to stand.',
+            { defaultValue: false }
+        );
+        toggleRow(
+            controls,
+            'disableRightDragVrmTurning',
+            'Disable VRM turning on right-drag',
+            'Orbit the camera without turning your VRM avatar. On by default.',
+            { defaultValue: true }
+        );
+        toggleRow(
+            controls,
+            'disableRightDragDiscTurning',
+            'Disable identity disk turning on right-drag',
+            'Orbit the camera without turning your identity disk. Off by default: right-drag turns the disk with the camera.',
+            { defaultValue: false }
+        );
+        toggleRow(
+            controls,
+            'doubleClickMouseLook',
+            'Double-click mouse look',
+            'Double-click empty space to lock the mouse and steer the camera; Esc or double-click again to release.'
+        );
+        toggleRow(
+            controls,
+            'showTargetingReticle',
+            'First-person targeting reticle',
+            'Show the center targeting reticle while mouse look is locked in first person.'
+        );
+        toggleRow(
+            controls,
+            'showThirdPersonTargetingReticle',
+            'Offset third-person targeting reticle',
+            'Show the center targeting reticle while mouse look is locked in third person and the camera has an X/Y position offset or a rotation offset. Camera distance (position Z) alone does not count.'
+        );
+        const touchRow = settingRow(
+            'Touch controls',
+            'Auto enables the world joystick on coarse-pointer touch devices. Force it on for testing or paired-input setups, or off to leave every touch to the page.'
+        );
+        const touchSelect = document.createElement('select');
+        touchSelect.className = 'cyb-settings-select cyb-touch-controls-select';
+        touchSelect.title = 'Touch controls';
+        touchSelect.setAttribute('aria-label', 'Touch controls');
+        const touchState = grid.modules.get('core.input')?.api?.getTouchControls?.();
+        const touchMode = ['auto', 'on', 'off'].includes(touchState?.mode)
+            ? touchState.mode
+            : 'auto';
+        for (const [value, label] of [
+            ['auto', 'Auto'],
+            ['on', 'On'],
+            ['off', 'Off']
+        ]) {
+            const option = document.createElement('option');
+            option.value = value;
+            option.textContent = label;
+            option.selected = value === touchMode;
+            touchSelect.appendChild(option);
         }
-    } catch {
-        confirmed = null;
+        touchSelect.value = touchMode;
+        touchSelect.disabled = !grid.modules.get('core.input')?.api?.setTouchControls;
+        touchSelect.addEventListener('change', () => {
+            // Resolve live: a Settings window can outlive core.input during reload.
+            const result = grid.modules.get('core.input')?.api?.setTouchControls?.(
+                touchSelect.value
+            );
+            if (result?.mode) touchSelect.value = result.mode;
+            notify?.(`Touch controls: ${touchSelect.value}`);
+        });
+        touchRow.append(touchSelect);
+        controls.appendChild(touchRow);
+
     }
-    if (confirmed === null || confirmed === undefined) {
-        section.remove();
-        return;
+
+    if (graphicsOnly) {
+        const visualEffects = makeSection('Visual Effects');
+        selectRow(
+            visualEffects,
+            RENDER_QUALITY_SETTING,
+            'Rendering quality',
+            'Auto adjusts scene resolution after sustained frame-rate changes. Quality uses the display’s native scale; Balanced and Performance use progressively fewer pixels.',
+            RENDER_QUALITY_OPTIONS,
+            DEFAULT_RENDER_QUALITY
+        );
+        selectRow(
+            visualEffects,
+            SHADOW_QUALITY_SETTING,
+            'Shadow quality',
+            'Auto follows Rendering quality. This is a local display override and does not change which objects or lights the space author marked for shadows.',
+            SHADOW_QUALITY_OPTIONS,
+            DEFAULT_SHADOW_QUALITY
+        );
+        toggleRow(
+            visualEffects,
+            'allowSpaceCameraEffects',
+            'Space camera effects',
+            'Allow the active space to color and stylize the 3D world. Grid windows and controls remain unaffected.'
+        );
+        toggleRow(
+            visualEffects,
+            'allowAuthoredCameras',
+            'Authored cameras',
+            'Allow trusted spaces to switch from your navigation view to timeline and automatic cameras on this device.',
+            { defaultValue: false }
+        );
+        toggleRow(
+            visualEffects,
+            'allowCustomShaders',
+            'Custom shaders',
+            'Allow spaces to run authored material and camera GLSL on this device. Keep this off unless you trust the space.',
+            { defaultValue: false }
+        );
+
     }
 
-    const paint = (value) => {
-        confirmed = value === true;
-        box.checked = confirmed;
-        box.setAttribute('aria-checked', String(confirmed));
-        port.textContent = confirmed && httpsPort
-            ? `HTTPS port ${httpsPort}`
-            : '';
-        port.style.display = port.textContent ? '' : 'none';
-        status.textContent = confirmed
-            ? 'Mobile access is on for this machine while Grid runs.'
-            : 'Mobile access is off; only this machine can open Grid.';
-    };
-    paint(confirmed);
-    box.disabled = false;
-
-    // A desktop Cyberdeck and one or more placed copies can all show General
-    // at once. Mobile access is machine-wide, so a confirmed write from any
-    // copy must repaint every mounted copy before another click can derive a
-    // request from stale UI. The pane owns this listener and releases it when
-    // its tab or window is replaced.
-    const syncMobileAccess = ({ enabled, port: nextPort } = {}) => {
-        if (Number.isInteger(nextPort)) httpsPort = nextPort;
-        paint(enabled === true);
-    };
-    grid.modules.on('mobile-access:changed', syncMobileAccess);
-    use(() => grid.modules.off('mobile-access:changed', syncMobileAccess));
-
-    box.addEventListener('change', async () => {
-        const requested = box.checked;
-        box.disabled = true;
-        status.textContent = 'Saving…';
-        try {
-            const saved = await manager.setMobileAccess(requested);
-            grid.modules.emit('mobile-access:changed', {
-                enabled: saved,
-                port: httpsPort
+    if (uiOnly) {
+        const desktopWindows = globalThis.window?.gridDesktop?.windows;
+        if (desktopWindows?.canHideMenuBar) {
+            const section = makeSection('Desktop window');
+            const row = settingRow('Hide menu bar',
+                'Hide File, Edit, and View in all Grid windows on this computer. Open a New Window from the Escape menu or with Ctrl+N.');
+            const box = document.createElement('input');
+            box.type = 'checkbox';
+            box.className = 'cyb-settings-toggle';
+            box.dataset.windowPreference = 'menuBarHidden';
+            box.setAttribute('aria-label', 'Hide menu bar');
+            box.disabled = true;
+            row.append(box);
+            section.appendChild(row);
+            let revision = 0;
+            let appliedHidden = false;
+            const paint = (state) => {
+                if (controller.signal.aborted) return;
+                appliedHidden = state.menuBarHidden === true;
+                box.checked = appliedHidden;
+                box.disabled = !state.canHideMenuBar;
+            };
+            use(desktopWindows.onPreferencesChanged((state) => {
+                revision++;
+                paint(state);
+            }));
+            box.addEventListener('change', async () => {
+                const requestedRevision = revision;
+                box.disabled = true;
+                try {
+                    const state = await desktopWindows.setMenuBarHidden(box.checked);
+                    if (revision === requestedRevision) paint(state);
+                } catch {
+                    if (controller.signal.aborted) return;
+                    box.checked = appliedHidden;
+                    box.disabled = false;
+                    notify?.('Could not save the menu bar preference');
+                }
             });
-            notify?.(`Mobile access: ${saved ? 'on' : 'off'}`);
-        } catch (error) {
-            paint(confirmed);
-            const message = error?.message || 'Mobile access could not be changed';
-            status.textContent = message;
-            notify?.(message, 4000);
-        } finally {
-            box.disabled = false;
+            try {
+                const state = await desktopWindows.status();
+                if (revision === 0) paint(state);
+            } catch {
+                if (!controller.signal.aborted) notify?.('Could not read the menu bar preference');
+            }
+            if (controller.signal.aborted) return;
         }
-    });
+        const buttons = makeSection('Buttons');
+        toggleRow(buttons, 'desktopFolderButtonGroups', 'Folder button groups on desktop',
+            'Expand groups into a folder and a list containing every action. Mobile always uses this layout.',
+            { defaultValue: false });
+        toggleRow(buttons, AUTO_HIDE_BUTTONS_SETTING, 'Auto-hide buttons',
+            'Tuck idle buttons into their nearest screen edge. Move over their usual position or toward that edge to reveal them. Buttons stay visible while hovered or focused with Tab, and on touch devices.',
+            { defaultValue: false });
+        const windows = makeSection('Windows');
+        toggleRow(
+            windows,
+            MAXIMIZE_WINDOWS_EDGE_TO_EDGE_SETTING,
+            'Edge-to-edge maximized windows',
+            'Let maximized desktop windows cover the full screen instead of leaving a gap around the edges.',
+            { defaultValue: DEFAULT_MAXIMIZE_WINDOWS_EDGE_TO_EDGE }
+        );
+
+        const selectionAppearance = makeSection('Selection Appearance');
+        toggleRow(selectionAppearance, 'highlightInteractableObjects', 'Highlight interactable objects',
+            'Outline objects with interactions when you hover over them or aim at them in mouse look. Spaces can disable this for everyone.',
+            { defaultValue: false });
+        toggleRow(selectionAppearance, 'selectionBoxDragInterior', 'Drag selection box interiors',
+            'Grab anywhere inside a selected object’s bounding box to move the selection. Hold Shift to add objects. Actual object surfaces keep priority.',
+            { defaultValue: false });
+        colorRow(
+            selectionAppearance,
+            SELECTION_DRAG_COLOR_SETTING,
+            'Box selection drag',
+            'Color of the marquee drawn while selecting objects by dragging.',
+            DEFAULT_SELECTION_DRAG_COLOR
+        );
+        colorRow(
+            selectionAppearance,
+            SELECTION_HIGHLIGHT_COLOR_SETTING,
+            'Selected object outline',
+            'Color used to highlight selected and hovered objects.',
+            DEFAULT_SELECTION_HIGHLIGHT_COLOR
+        );
+
+        const resetSection = makeSection('Reset UI');
+        const row = settingRow('Reset All',
+            'Restore UI preferences and every button and panel to their default placement, grouping, and visibility.');
+        const reset = document.createElement('button');
+        reset.type = 'button';
+        reset.className = 'cyb-btn cyb-btn-small cyb-ui-reset';
+        reset.textContent = 'Reset All';
+        reset.addEventListener('click', async () => {
+            if (reset.disabled || controller.signal.aborted) return;
+            const ui = grid.modules.get('core.ui')?.api;
+            const storage = grid.modules.get('core.storage')?.api;
+            if (!ui?.confirm || !ui.resetWidgetLayout || !storage?.setUserSetting) return;
+            reset.disabled = true;
+            const say = (message) => grid.modules.get('core.ui')?.api?.showNotification?.(message, 2500);
+            try {
+                const accepted = await ui.confirm({
+                    title: 'Reset all UI settings?',
+                    message: 'Restore UI preferences, widgets, buttons, and panel visibility to Grid’s defaults? Your UI arrangement will be discarded.\n\nWorlds, profile and account data, keybindings, and other settings are kept.',
+                    confirmLabel: 'Reset All',
+                    signal: controller.signal
+                });
+                if (!accepted || controller.signal.aborted) return;
+                // Approval belongs to the instances that showed the dialog.
+                if (grid.modules.get('core.ui')?.api !== ui
+                    || grid.modules.get('core.storage')?.api !== storage) return;
+                const defaults = [
+                    ['desktopFolderButtonGroups', false],
+                    [AUTO_HIDE_BUTTONS_SETTING, false],
+                    [MAXIMIZE_WINDOWS_EDGE_TO_EDGE_SETTING, DEFAULT_MAXIMIZE_WINDOWS_EDGE_TO_EDGE],
+                    ['highlightInteractableObjects', false],
+                    [SELECTION_DRAG_COLOR_SETTING, DEFAULT_SELECTION_DRAG_COLOR],
+                    [SELECTION_HIGHLIGHT_COLOR_SETTING, DEFAULT_SELECTION_HIGHLIGHT_COLOR]
+                ];
+                for (const [key, value] of defaults) {
+                    if (controller.signal.aborted || grid.modules.get('core.storage')?.api !== storage
+                        || grid.modules.get('core.ui')?.api !== ui) return;
+                    if (await storage.setUserSetting(key, value) === false) throw new Error('Setting write refused');
+                    grid.modules.emit('settings:changed', { key, value });
+                    const control = pane.querySelector(`[data-setting-key="${key}"]`);
+                    if (control) {
+                        if (control.type === 'checkbox') control.checked = value;
+                        else control.value = value;
+                    }
+                }
+                if (controller.signal.aborted || grid.modules.get('core.ui')?.api !== ui
+                    || grid.modules.get('core.storage')?.api !== storage) return;
+                const result = ui.resetWidgetLayout();
+                if (!result) throw new Error('Widget reset unavailable');
+                const { restored, skipped, failed } = result;
+                const notes = [
+                    skipped?.length ? `${skipped.length} left in place` : null,
+                    failed?.length ? `${failed.length} unavailable` : null
+                ].filter(Boolean);
+                say(notes.length
+                    ? `UI preferences reset; widgets: ${restored.length} restored, ${notes.join(', ')}`
+                    : 'UI reset to defaults');
+            } catch {
+                say('UI reset could not finish; some settings may have changed. Please try again.');
+            } finally {
+                reset.disabled = false;
+            }
+        });
+        row.appendChild(reset);
+        resetSection.appendChild(row);
+    }
+
+    if (!uiOnly && !graphicsOnly) {
+        const placement = makeSection('Placement');
+        toggleRow(
+            placement,
+            'spawnImagesAndPdfsFlat',
+            'Spawn images and PDFs flat',
+            'Lay newly placed images and PDFs face-up instead of standing them upright toward you.'
+        );
+
+        const inventory = makeSection('Inventory');
+        toggleRow(
+            inventory,
+            'inventoryCopyOnDragOut',
+            'Copy items in and out',
+            'Dragging an item into or out of Inventory makes a copy by default; hold Alt to move it instead. When off, dragging moves the item and Alt makes a copy.'
+        );
+
+        const deletion = makeSection('Object Deletion');
+        toggleRow(
+            deletion,
+            CONFIRM_SINGLE_OBJECT_DELETE_SETTING,
+            'Confirm deleting one object',
+            'Ask before deleting a single selected object or using its Delete menu action.',
+            { defaultValue: DEFAULT_CONFIRM_SINGLE_OBJECT_DELETE }
+        );
+        toggleRow(
+            deletion,
+            CONFIRM_GROUP_OBJECT_DELETE_SETTING,
+            'Confirm deleting multiple objects',
+            'Ask before deleting a group of selected objects.',
+            { defaultValue: DEFAULT_CONFIRM_GROUP_OBJECT_DELETE }
+        );
+
+        appendStartupSpaceSection(grid, makeSection('Startup Space'));
+    }
 }
 
 /** Label + description + control, the shape every settings row shares. */
@@ -920,12 +1015,68 @@ function orderCircularWidgets(circles) {
 }
 
 /** Visibility and screen placement for every configurable managed widget. */
-export function createWidgetsPane(grid) {
+export function createUIPane(grid, { notify = null, initialTab = 'general', onTabChange = null } = {}) {
+    const root = document.createElement('div');
+    const strip = document.createElement('div');
+    strip.className = 'cyb-subtabs';
+    strip.setAttribute('role', 'tablist');
+    strip.setAttribute('aria-label', 'UI settings');
+    const body = document.createElement('div');
+    body.style.paddingTop = '12px';
+    const tabs = [
+        ['general', 'General'],
+        ['circles', 'Buttons'],
+        ['panels', 'Panels']
+    ];
+    const buttons = new Map();
+    let pane;
+    const render = (id) => {
+        pane?._dispose?.();
+        body.innerHTML = '';
+        for (const [key, button] of buttons) {
+            button.className = 'cyb-subtab' + (key === id ? ' active' : '');
+            button.setAttribute('aria-selected', String(key === id));
+            button.tabIndex = key === id ? 0 : -1;
+        }
+        pane = id === 'general' ? createGeneralPane(grid, { notify, uiOnly: true })
+            : createWidgetsPane(grid, { category: id });
+        body.appendChild(pane);
+        root._ready = pane._ready || Promise.resolve();
+        onTabChange?.(id);
+    };
+    for (const [id, label] of tabs) {
+        const button = document.createElement('button');
+        button.type = 'button';
+        button.textContent = label;
+        button.setAttribute('role', 'tab');
+        button.addEventListener('click', () => render(id));
+        button.addEventListener('keydown', (event) => {
+            if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return;
+            event.preventDefault();
+            const index = tabs.findIndex(([key]) => key === id);
+            const next = event.key === 'Home' ? 0 : event.key === 'End' ? tabs.length - 1
+                : (index + (event.key === 'ArrowRight' ? 1 : -1) + tabs.length) % tabs.length;
+            render(tabs[next][0]);
+            buttons.get(tabs[next][0]).focus();
+        });
+        buttons.set(id, button);
+        strip.appendChild(button);
+    }
+    enableTabStripWheelScroll(strip);
+    root.append(strip, body);
+    root._dispose = () => pane?._dispose?.();
+    render(tabs.some(([id]) => id === initialTab) ? initialTab : 'general');
+    return root;
+}
+
+export function createWidgetsPane(grid, { category = null } = {}) {
     const pane = document.createElement('div');
     pane.className = 'cyb-settings-pane';
 
     const ui = grid.modules.get('core.ui')?.api;
-    const widgets = (ui?.listWidgets?.() || []).filter((widget) => widget.configurable);
+    const widgets = (ui?.listWidgets?.() || []).filter((widget) => widget.configurable
+        && (!category || category === 'all'
+            || (category === 'circles' ? widget.circular : !widget.circular)));
 
     const addRow = (section, widget, lead = null) => {
         const description = lead
@@ -934,20 +1085,25 @@ export function createWidgetsPane(grid) {
         const row = settingRow(widget.label, description);
         if (lead) row.classList.add('cyb-settings-row--grouped');
 
-        const placement = document.createElement('select');
-        placement.className = 'cyb-settings-select';
-        placement.title = `Placement for ${widget.label}`;
-        placement.setAttribute('aria-label', `Placement for ${widget.label}`);
-        for (const value of WIDGET_PLACEMENTS) {
-            const option = document.createElement('option');
-            option.value = value;
-            option.textContent = value.replace('-', ' ');
-            option.selected = value === widget.placement;
-            placement.appendChild(option);
+        // Buttons keep their saved docking/free position; only visibility is
+        // configurable here. Panels retain their region selector.
+        if (!widget.circular) {
+            const placement = document.createElement('select');
+            placement.className = 'cyb-settings-select';
+            placement.title = `Placement for ${widget.label}`;
+            placement.setAttribute('aria-label', `Placement for ${widget.label}`);
+            for (const value of WIDGET_PLACEMENTS) {
+                const option = document.createElement('option');
+                option.value = value;
+                option.textContent = value.replace('-', ' ');
+                option.selected = value === widget.placement;
+                placement.appendChild(option);
+            }
+            placement.addEventListener('change', () => {
+                grid.modules.get('core.ui')?.api?.setWidgetPlacement?.(widget.id, placement.value);
+            });
+            row.appendChild(placement);
         }
-        placement.addEventListener('change', () => {
-            grid.modules.get('core.ui')?.api?.setWidgetPlacement?.(widget.id, placement.value);
-        });
 
         const box = document.createElement('input');
         box.type = 'checkbox';
@@ -962,7 +1118,7 @@ export function createWidgetsPane(grid) {
             grid.modules.get('core.ui')?.api?.setWidgetVisible?.(widget.id, box.checked);
         });
 
-        row.append(placement, box);
+        row.appendChild(box);
         section.appendChild(row);
     };
 
@@ -995,7 +1151,7 @@ export function createWidgetsPane(grid) {
     const circles = orderCircularWidgets(widgets.filter((widget) => widget.circular));
     if (circles.length) {
         const section = addSection(
-            'Circle Buttons',
+            'Buttons',
             'Round launchers docked around the screen corners. '
             + 'Indented buttons are stacked behind the one above them.'
         );
@@ -1012,43 +1168,9 @@ export function createWidgetsPane(grid) {
         for (const widget of panels) addRow(section, widget);
     }
 
-    if (widgets.length && typeof ui?.resetWidgetLayout === 'function') {
-        const section = addSection(
-            'Layout',
-            'Positions, groups, and visibility are saved per profile as you arrange them.'
-        );
-        const row = settingRow(
-            'Reset widget layout',
-            'Puts every widget back where Grid ships it and discards your arrangement.'
-        );
-        const reset = document.createElement('button');
-        reset.type = 'button';
-        reset.className = 'cyb-btn cyb-btn-small cyb-widget-reset';
-        reset.textContent = 'Reset to Defaults';
-        reset.addEventListener('click', () => {
-            const { restored, skipped, failed } = ui.resetWidgetLayout();
-            // Two different kinds of not-reset, and they look different on
-            // screen: a skipped widget is still sitting where it was, while a
-            // failed one is gone until its owner rebuilds it. A flat "reset"
-            // would claim more than the screen shows in either case.
-            const notes = [
-                skipped?.length ? `${skipped.length} left in place` : null,
-                failed?.length ? `${failed.length} unavailable` : null
-            ].filter(Boolean);
-            grid.modules.get('core.ui')?.api?.showNotification?.(
-                notes.length
-                    ? `Widget layout reset (${restored.length} restored, ${notes.join(', ')})`
-                    : 'Widget layout reset to defaults',
-                2500
-            );
-        });
-        row.appendChild(reset);
-        section.appendChild(row);
-    }
-
     const hint = document.createElement('div');
     hint.className = 'cyb-hint';
-    hint.textContent = 'Drag a visible widget by its grip to place it freely; placement returns it to a screen corner. Drop one circular button onto another to group them.';
+    hint.textContent = 'Drag a visible button to move it; drop it onto another button to group them. Drag a panel by its grip, or choose its screen region.';
     pane.appendChild(hint);
     return pane;
 }
@@ -1131,7 +1253,8 @@ function createSectionsPane(grid, sections, { notify = null, emptyText, emptyHin
 /** Settings contributed by installed modules, one section per registration. */
 export function createModuleSettingsPane(grid, { notify = null } = {}) {
     const registry = grid.modules.get('core.ui')?.settingsRegistry || null;
-    const sections = (registry?.listSections?.() || []).filter((section) => !section.system);
+    const sections = (registry?.listSections?.() || [])
+        .filter((section) => !section.system && !section.data);
     return createSectionsPane(grid, sections, {
         notify,
         emptyText: 'No installed module has added settings.',
@@ -1179,7 +1302,7 @@ export function createSystemPane(grid, {
     const render = (id) => {
         current = tabs.some((tab) => tab.id === id) ? id : tabs[0].id;
         for (const [tabId, button] of buttons) {
-            const active = tabId === current;
+            const active = tabId === current || (tabId === 'ui' && current.startsWith('ui:'));
             button.className = 'cyb-subtab' + (active ? ' active' : '');
             button.setAttribute('aria-selected', String(active));
             button.tabIndex = active ? 0 : -1;
@@ -1269,7 +1392,7 @@ function createSystemAboutPane() {
  * surfaces rather than the mixed-owner list in Module Settings, so the active
  * section gets a compact task header and its controls get the full pane width.
  */
-function createSystemSectionPane(grid, section, { notify = null } = {}) {
+export function createSystemSectionPane(grid, section, { notify = null } = {}) {
     const pane = document.createElement('div');
     pane.className = 'cyb-settings-pane cyb-system-section';
     const registry = grid.modules.get('core.ui')?.settingsRegistry || null;
@@ -1419,6 +1542,27 @@ export function ensureSettingsStyles() {
         .cyb-system-switch input { cursor:pointer;accent-color:#6366f1; }
         .cyb-system-actions { display:flex;gap:8px;flex-wrap:wrap; }
         .cyb-system-actions .cyb-btn { flex:0 0 auto; }
+        .cyb-update-token-card > summary { cursor:pointer; }
+        .cyb-update-token-card[open] > summary { margin-bottom:12px; }
+        .cyb-core-image-list { display:flex;flex-direction:column;gap:8px; }
+        .cyb-core-image-row {
+            display:flex;flex-direction:column;gap:6px;padding:10px;min-width:0;
+            border:1px solid rgba(255,255,255,.12);border-radius:7px;
+        }
+        .cyb-core-image-row-header { display:flex;align-items:flex-start;gap:10px; }
+        .cyb-core-image-name { flex:1;min-width:0;font-size:11px;line-height:1.5;overflow-wrap:anywhere; }
+        .cyb-core-image-delete { flex:none;color:#ffb4b4; }
+        .cyb-core-image-row details { overflow-wrap:anywhere;white-space:pre-wrap; }
+        .cyb-core-image-row summary { cursor:pointer; }
+        .cyb-core-image-protection { color:var(--text-secondary,#aaa); }
+        .cyb-core-image-file { flex:1;min-width:180px;max-width:100%;padding:6px;color:var(--text-secondary,#aaa); }
+        .cyb-core-image-file::file-selector-button {
+            font:inherit;color:var(--text-primary,#eee);background:rgba(255,255,255,.08);
+            border:1px solid rgba(255,255,255,.16);border-radius:6px;
+            padding:7px 12px;margin-right:10px;cursor:pointer;
+        }
+        .cyb-core-image-file::file-selector-button:hover { background:rgba(255,255,255,.15); }
+        .cyb-core-image-file:focus-visible { outline:2px solid #70c8ff;outline-offset:2px; }
         .cyb-system-token-controls { display:flex;gap:8px;flex-wrap:wrap; }
         .cyb-system-token-input { min-width:0;flex:1 1 220px; }
         .cyb-system-log {
@@ -1439,6 +1583,11 @@ export function ensureSettingsStyles() {
             color:#c7d2fe;font:12px/1.5 ui-monospace,SFMono-Regular,Menlo,monospace;
         }
         .cyb-about-maker { color:rgba(255,255,255,0.58);font-size:12px; }
+        .cyb-legacy-actions { display:flex;flex-wrap:wrap;gap:8px;margin:8px 0; }
+        .cyb-legacy-actions [aria-pressed="true"] { border-color:var(--cyb-accent, #66b3ff); }
+        .cyb-legacy-models { display:flex;flex-direction:column;gap:8px;margin-left:32px; }
+        .cyb-legacy-model { display:flex;align-items:center;flex-wrap:wrap;gap:8px; }
+        .cyb-legacy-model > span { flex:1;min-width:120px;overflow-wrap:anywhere; }
         .cyb-legacy-list { display:flex;flex-direction:column;gap:8px; }
         .cyb-legacy-row { gap:7px; }
         .cyb-legacy-row-heading { display:flex;align-items:center;gap:8px;min-width:0; }
@@ -1504,7 +1653,7 @@ export function ensureSettingsStyles() {
 
         .cyb-keybind-list { display:flex;flex-direction:column;gap:6px; }
         .cyb-keybind-reset { align-self:flex-start; }
-        .cyb-widget-reset { flex:0 0 auto; }
+        .cyb-ui-reset { flex:0 0 auto; }
         .cyb-keybind-item {
             display:flex;align-items:center;gap:10px;padding:7px 10px;
             background:rgba(0,0,0,0.3);border-radius:8px;

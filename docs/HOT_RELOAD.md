@@ -1,5 +1,11 @@
 # Module Hot Loading & Hooks
 
+For coherent boot-time replacement of the complete built-in JavaScript core,
+including signed GitHub artifacts and last-known-good rollback, see
+[Core Images](./CORE_IMAGES.md). Core images and Vite HMR have different
+boundaries: an image is selected before a clean boot, while HMR is the live
+source-checkout iteration path described here.
+
 How Grid loads, unloads, reloads, and extends modules at runtime. This
 documents what is actually implemented (see `src/core/ModuleManager.js`,
 `src/core/ModuleContext.js`, `src/core/HookRegistry.js`,
@@ -57,7 +63,8 @@ mod safemode
 
 The manager emits on the module event bus: `module:loaded`,
 `module:before-unload`, `module:unloaded`, `module:reloaded`,
-`module:enabled`, `module:disabled`, `module:error`, `module:scan`
+`module:enabled`, `module:disabled`, `module:space-usage-changed`
+(temporary space activation or its personal enable choice changed), `module:error`, `module:scan`
 (an external module's source was risk-scanned; carries the id, the scan
 origin, and the advisory findings), `modules:ready`,
 `modules:order-changed` (the persisted external load order changed), and
@@ -84,6 +91,10 @@ module's contributions (entity types, console commands).
   by a `module:load` hook), the previous definition is restored.
 - **Failed loads are torn down**: if `onLoad` throws, everything the
   module registered up to that point is cleaned up.
+- **Reload preserves update order**: both the replacement and any rollback
+  occupy the original module's slot before load callbacks run. Reloading
+  scene/input dependencies cannot move camera motion behind local presence
+  and leave the visible avatar a frame behind its camera.
 - **Persistent disables never evaluate skipped code**: `setEnabled(id,
   false, { persist: true })` records the id under the `disabledModules`
   storage key — written *before* the runtime flip, so a failed write
@@ -365,6 +376,48 @@ Run these from the in-game console (backquote):
 | Errors from timers after unload | Callback dereferencing nulled fields | Rule 7 |
 | Behavior stacks up each reload (N log lines, N wrappers) | Irreversible global patch | Rule 8 |
 
+## Updating installed external modules
+
+Cyberdeck → Modules checks for newer versions when first opened and exposes
+**Check for updates** in Installed / Runtime and Browse. It reads the bundled
+modules, configured registries, and saved URL/GitHub sources without importing
+JavaScript. Module versions must be literal strings (or constant string bindings)
+in an exported `manifest`;
+numeric versions and SemVer prereleases are compared in order, while equal
+versions and build-label changes do not count as updates. A missing version,
+unavailable source, or failed registry is reported in the check status.
+Constant bindings may use JavaScript's semicolonless syntax. Saved absolute
+URLs on the current Grid origin are supported alongside root-relative sources;
+URLs on other origins must use HTTPS.
+
+**Update to v…** opens the source review with the installed and available
+versions. Approval installs the exact checked, scanned, integrity-pinned bytes.
+Grid retains the originating registry or repository/ref separately from a
+commit-pinned source URL so the next check can discover later versions. Update
+checks stay within that recorded registry, URL, or repository; another catalog
+with the same module ID cannot replace the update channel, even if its version
+is higher. Pending updates against a changed installation are discarded. A
+failed update restores the previous runtime and install record, preserving
+module data. Paused modules
+remain paused; stopped or boot-disabled modules store the update without
+evaluating it until enabled. Staged updates replace their dependency and load-order
+stamps from the new source before sorting the next boot. If those fields cannot
+be read as literals, load the existing module before updating it. Metadata
+inspection rejects escaped metadata strings and accessor, method, or prototype
+overrides without replacing the previous source. Staging also requires the
+manifest binding to appear only in its declaration: other references, including
+aliases, earlier closures, and template expressions, require loading the existing
+module before updating. This conservatively includes read-only references;
+direct `eval` and escaped identifiers also require a loaded update. Discovery
+still reads initializer metadata, and loaded updates validate the evaluated
+manifest. Rejected staging leaves the saved source, settings, and disable flags
+intact. An installation changed during
+the integrity digest is
+rejected before importing update code;
+the live scan changes only after the replacement succeeds. Server add-on files
+still need host provisioning;
+core images and application updates remain under System.
+
 ## Hooks — extending without conflicts
 
 Bus events are notifications; hooks are interception points with
@@ -397,7 +450,13 @@ Hook points wired into the core today:
   first registration wins; a different owner is refused with a warning
   unless it passes `replace: true`. Types are purged when their owner
   unloads. `registerType` returns an unregister function (feed it to
-  `ctx.use()`).
+  `ctx.use()`), and that disposer is token-aware so an old module instance
+  cannot remove its replacement's registration. Serialized live objects keep
+  their original type, ID, data, layer membership, and access metadata as
+  inert placeholders while the owner is disabled, unloaded, or unavailable;
+  they swap back to the registered implementation only after the provider has
+  completed loading. Provider construction failure leaves the safe placeholder
+  in place and keeps its component runtime paused.
 - **Console commands** (`console.api.registerCommand(name, cb, help, { owner })`):
   same first-wins rule, purged on owner unload.
 - **Help pages** (`ui.api.registerHelpPage(page, { owner })`): stable page ids,
@@ -542,3 +601,28 @@ presence only.
 - A `core.storage` reload leaves any in-flight save/load fetches
   un-aborted; they complete against the server harmlessly, but a reload
   in the middle of a large save can interleave with the next one.
+
+## Optional sandbox execution
+
+Unrestricted execution remains the default for everyone; existing installs are
+unchanged, and advisory scans do not select or block either execution mode.
+[MODULE_SANDBOX.md](MODULE_SANDBOX.md) documents explicit per-module opt-in,
+source-bound selective permission review/revocation, host-rendered text/forms,
+managed widgets with stable user layout, module-scoped storage, user-selected
+Grid text files and media playback, bounded owned-primitive world/component edits,
+and the Electron-only anonymous HTTPS capability. Failure never silently falls back to
+unrestricted execution.
+
+Sandbox lifecycle supports ready/update/space hooks and bounded JSON state
+restoration. Updates coalesce at nominal 10 Hz; unload/disable revoke host access
+before a 500 ms teardown callback, returning at most 8,192 serialized characters
+for the next runtime. Handles are never restored. Reloading `core.ui`,
+`core.storage`, `core.users`, `core.crypto`, `core.files`, `core.inventory` or
+`core.entities` stops sandbox runtimes; explicitly
+reload the sandbox after those dependencies are ready. Profile/grant changes
+also revoke authority. A two-second heartbeat watchdog stops unresponsive
+Workers, and immutable guards suppress child Workers; hard CPU/process-memory
+quotas are unavailable, so memory denial of service remains possible. Electron
+verifies a separate OS renderer process for each opted-in module; browser and
+standalone builds have no such process separation. See the sandbox guide for
+API quotas, practical limits, demo instructions and verified platforms.

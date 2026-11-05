@@ -1,5 +1,18 @@
 import * as THREE from 'three';
-import { normalizeAvatarDisc } from '../../../core/avatarDisc.js';
+import { normalizeAvatarPhysics } from '../../../../shared/avatar-emotes.js';
+import { ACTIVE_AVATAR, avatarEntityId, isActiveAvatar } from './AvatarEditing.js';
+import { spaceRequiresIdentityDiscs, getSpaceIdentityDiscPolicy } from './SpaceAvatarPolicy.js';
+import { normalizeAvatarModel, normalizeAvatarMotion, playerAvatarMotion } from '../../../../shared/avatar-model.js';
+import {
+    isComposedAvatarDisc,
+    normalizeAvatarDisc,
+    toClassicAvatarDisc
+} from '../../../core/avatarDisc.js';
+import {
+    AVATAR_DISC_DESIGN_VERSION,
+    avatarDiscDesignDigest
+} from '../../../core/avatarDiscDesign.js';
+import { normalizeAvatarNameLabel } from '../../../../shared/avatar-name-label.js';
 
 // Wire rounding. Non-finite values pass through untouched so a caller that
 // hands us a null gaze or a missing axis gets the same shape back.
@@ -22,6 +35,7 @@ export class PresenceManager {
     constructor(grid) {
         this.grid = grid;
         this.localPresence = null;
+        this.avatarBoneDisplays = grid.storage?.get?.('avatarBoneDisplays', {}) || {};
         this.remotePresences = new Map(); // publicKey -> presence data
         this.avatarEntities = new Map(); // publicKey -> entity instance
         this.selfAvatar = null; // own avatar entity, shown in third person or Flatland
@@ -36,6 +50,13 @@ export class PresenceManager {
         this._lastAppearanceAt = 0;
         this._wasConnected = false;
 
+        // Composed discs: the design each peer last sent in full, keyed by
+        // their public key, and when we last asked a peer for one.
+        this._discDesigns = new Map();
+        this._designRequests = new Map();
+        this._designRequested = false;
+        this._lastFullAppearanceAt = 0;
+
         this.eventListeners = new Map();
     }
 
@@ -49,6 +70,9 @@ export class PresenceManager {
             userId: currentUser?.id || null,
             publicKey: currentUser?.publicKey || null,
             name: currentUser?.name || 'Unknown',
+            avatarModel: normalizeAvatarModel(currentUser?.avatarModel),
+            motion: 'idle',
+            avatarNameLabel: normalizeAvatarNameLabel(currentUser?.avatarNameLabel),
             color,
             avatarDisc: currentUser?.avatarDisc
                 ? normalizeAvatarDisc(currentUser.avatarDisc, color)
@@ -84,14 +108,33 @@ export class PresenceManager {
 
         // Third person and Flatland show your own avatar disc at the player pose.
         // Module-bus registration: auto-removed when core.presence unloads.
-        this.grid.modules.on('camera:mode-changed', ({ mode }) => {
-            if (mode === 'third' || this._shouldShowSelfAvatar()) this._ensureSelfAvatar();
-            else this._removeSelfAvatar();
+        this.grid.modules.on('module:before-unload', ({ id }) => {
+            if (id === 'core.network') {
+                const api = this.grid.modules.get(id)?.api;
+                for (const [event, handler] of Object.entries(this._networkHandlers || {})) api?.off?.(event, handler);
+                this._networkHandlers = null;
+            }
+            if (id === 'core.users') this.grid.modules.get(id)?.api?.off?.('profile-updated', this._profileUpdatedHandler);
+            if (id === 'core.assets') {
+                for (const entity of [this.selfAvatar, ...this.avatarEntities.values()]) entity?.pauseAvatarModel?.(true);
+            }
         });
-        this.grid.modules.on('camera:view-mode-changed', () => {
-            if (this._shouldShowSelfAvatar()) this._ensureSelfAvatar();
-            else this._removeSelfAvatar();
+        this.grid.modules.on('module:loaded', ({ id }) => {
+            if (id === 'core.network') { this._setupNetworkListeners(); this._markAppearanceChanged(); }
+            if (id === 'core.users') this.grid.modules.get(id)?.api?.on?.('profile-updated', this._profileUpdatedHandler);
+            if (id === 'core.assets' && !this._paused && !this._destroyed) {
+                for (const entity of [this.selfAvatar, ...this.avatarEntities.values()]) entity?.pauseAvatarModel?.(false);
+            }
+            if (id === 'core.files') {
+                for (const entity of this.avatarEntities.values()) entity?.retryAvatarDownload?.();
+            }
         });
+        this.grid.modules.on('files:transfer-complete', ({ hash } = {}) => {
+            if (!hash || this._paused || this._destroyed) return;
+            for (const entity of [this.selfAvatar, ...this.avatarEntities.values()]) entity?.retryAvatarDownload?.(hash);
+        });
+        this.grid.modules.on('camera:mode-changed', () => this._syncSelfAvatarVisibility());
+        this.grid.modules.on('camera:view-mode-changed', () => this._syncSelfAvatarVisibility());
         // The scene may already need a self avatar (hot reload, persisted
         // setting restored before this module loaded).
         if (this._shouldShowSelfAvatar()) {
@@ -101,16 +144,38 @@ export class PresenceManager {
         console.log('[Presence] Initialized');
     }
 
+    _syncSpaceAvatarPolicy() {
+        const policy = getSpaceIdentityDiscPolicy(this.grid);
+        const required = spaceRequiresIdentityDiscs(this.grid, undefined, policy);
+        if (this._identityDiscsRequired !== required) {
+            this._identityDiscsRequired = required;
+            this._markAppearanceChanged();
+        }
+        for (const entity of [this.selfAvatar, ...this.avatarEntities.values()]) {
+            if (!entity) continue;
+            const forced = spaceRequiresIdentityDiscs(this.grid, entity.data?.localUser ? undefined : entity.data?.publicKey || null, policy);
+            if (entity._identityDiscPolicyRequired !== forced) entity.setAvatarModel?.(entity.data?.avatarModel);
+        }
+    }
+
+    _effectiveLocalAvatarModel() {
+        return spaceRequiresIdentityDiscs(this.grid)
+            ? normalizeAvatarModel({ kind: 'disc' })
+            : this.localPresence?.avatarModel;
+    }
+
     _onProfileUpdated(profile) {
         if (!profile || !this.localPresence) return;
         if (profile.name) this.localPresence.name = profile.name;
         if (profile.color) this.localPresence.color = profile.color;
+        if (profile.avatarNameLabel) this.localPresence.avatarNameLabel = normalizeAvatarNameLabel(profile.avatarNameLabel);
         if (profile.avatarDisc) {
             this.localPresence.avatarDisc = normalizeAvatarDisc(
                 profile.avatarDisc,
                 this.localPresence.color
             );
         }
+        if (Object.hasOwn(profile, 'avatarModel')) this.localPresence.avatarModel = normalizeAvatarModel(profile.avatarModel);
         if (profile.bio !== undefined) this.localPresence.bio = profile.bio;
         this.localPresence.lastUpdate = Date.now();
         this._markAppearanceChanged();
@@ -118,21 +183,35 @@ export class PresenceManager {
         // flag turns into a full one; the local self avatar updates now.
         this.selfAvatar?.setPresence?.({
             name: this.localPresence.name,
+            avatarNameLabel: this.localPresence.avatarNameLabel,
             color: this.localPresence.color,
+            avatarModel: this.localPresence.avatarModel,
             avatarDisc: this.localPresence.avatarDisc
         });
+        this._syncSelfAvatarVisibility();
     }
 
     // --- Viewer-local self avatar ---
 
     _shouldShowSelfAvatar() {
+        // Keep a stable attachment target even when first person hides the disc.
+        return !!this.localPresence;
+    }
+
+    _syncSelfAvatarVisibility() {
+        if (this._paused || this._destroyed) return;
         const sceneApi = this.grid.modules.get('core.scene')?.api;
-        return sceneApi?.getViewMode?.() === 'flatland'
-            || sceneApi?.getCameraMode?.() === 'third';
+        if (!sceneApi) return; // dependency may be between reload generations
+        if (!this._shouldShowSelfAvatar()) { this._removeSelfAvatar(); return; }
+        if (!this.selfAvatar) { this._ensureSelfAvatar(); return; }
+        const opacity = sceneApi?.getLocalAvatarOpacity?.()
+            ?? (sceneApi?.getViewMode?.() === 'flatland' || sceneApi?.getCameraMode?.() === 'third' ? 1 : 0);
+        this.selfAvatar[ACTIVE_AVATAR] = true;
+        this.selfAvatar.setLocalAvatarOpacity?.(opacity);
     }
 
     async _ensureSelfAvatar() {
-        if (this.selfAvatar || this._spawningSelfAvatar) return;
+        if (this._paused || this._destroyed || this.selfAvatar || this._spawningSelfAvatar) return;
         const entities = this.grid.modules.get('core.entities');
         if (!entities?.api?.spawn || !this.localPresence) return;
 
@@ -140,13 +219,16 @@ export class PresenceManager {
         this._spawningSelfAvatar = true;
         try {
             const entity = await entities.api.spawn('core:avatar', {
-                id: 'avatar-local-self',
+                id: avatarEntityId(this.localPresence.publicKey),
+                owner: this.localPresence.publicKey,
                 position: pose?.position || this.localPresence.position,
                 rotation: pose?.rotation || { y: 0 },
                 userId: this.localPresence.userId,
                 publicKey: this.localPresence.publicKey,
                 name: this.localPresence.name,
+                avatarNameLabel: this.localPresence.avatarNameLabel,
                 color: this.localPresence.color,
+                avatarModel: this.localPresence.avatarModel,
                 avatarDisc: this.localPresence.avatarDisc,
                 localUser: true
             });
@@ -163,6 +245,11 @@ export class PresenceManager {
                 });
             }
             this.selfAvatar = entity || null;
+            if (entity) {
+                entity[ACTIVE_AVATAR] = !this._paused && !this._destroyed;
+                entity.setBoneDisplay?.(this.avatarBoneDisplays[entity.data.publicKey] || 'hide');
+            }
+            this._syncSelfAvatarVisibility();
         } catch (e) {
             console.warn('[Presence] Failed to spawn self avatar:', e);
         } finally {
@@ -175,6 +262,11 @@ export class PresenceManager {
             (this._destroyed ||
              !this._shouldShowSelfAvatar())) {
             this._removeSelfAvatar();
+        } else if (this._paused && this.selfAvatar) {
+            // Disable can race the awaited spawn, before onDisable has an
+            // instance to pause. Retain it for enable, but stop its resources.
+            this.selfAvatar.pauseAvatarModel?.(true);
+            if (this.selfAvatar.mesh) this.selfAvatar.mesh.visible = false;
         }
     }
 
@@ -195,6 +287,8 @@ export class PresenceManager {
             'broadcast': (msg) => {
                 if (msg.data?.type === 'presence') {
                     this._handlePresenceUpdate(msg.data.payload, msg.from);
+                } else if (msg.data?.type === 'presence-design-request') {
+                    this._handleDesignRequest(msg.data.payload);
                 }
             },
             'peer-joined': (peer) => {
@@ -235,6 +329,7 @@ export class PresenceManager {
     _setupContextListeners() {
         if (this.grid.modules?.on) {
             this.grid.modules.on('context:changed', () => {
+                this._syncSpaceAvatarPolicy();
                 this._updateActivityFromContext();
                 // We moved to a different space/layer — re-evaluate which
                 // remote avatars should be visible from here.
@@ -288,6 +383,7 @@ export class PresenceManager {
     // Public colocation surface. `core.files` uses it to decide which peers may
     // be asked for a hash, and which requester may be handed one.
     isColocated(publicKey, options = {}) {
+        if (this._paused || this._destroyed) return false;
         if (typeof publicKey !== 'string' || !publicKey) return false;
         const presence = this.remotePresences.get(publicKey);
         if (!presence) return false;
@@ -306,7 +402,8 @@ export class PresenceManager {
         for (const [publicKey, entity] of this.avatarEntities) {
             if (!entity.mesh) continue;
             const presence = this.remotePresences.get(publicKey);
-            entity.mesh.visible = this._isColocated(presence);
+            entity[ACTIVE_AVATAR] = !this._paused && this._isColocated(presence);
+            entity.mesh.visible = entity[ACTIVE_AVATAR];
         }
     }
 
@@ -314,6 +411,25 @@ export class PresenceManager {
     // which keeps ticking while the window is hidden (worker-backed).
     update() {
         if (!this.localPresence) return;
+        this._syncSpaceAvatarPolicy();
+        // Entity-type reconciliation can rebuild instances during a producer
+        // or core.entities reload. Adopt by stable ID instead of retaining a
+        // destroyed avatar (and its released VRM lease).
+        const entities = this.grid.modules.get('core.entities')?.api;
+        if (typeof entities?.get === 'function') {
+            if (this.selfAvatar && entities.get(this.selfAvatar.id) !== this.selfAvatar) {
+                this.selfAvatar = entities.get(this.selfAvatar.id) || null;
+                this.selfAvatar?.setPresence?.(this.localPresence, { immediate: true });
+                this.selfAvatar?.setBoneDisplay?.(this.avatarBoneDisplays[this.localPresence.publicKey] || 'hide');
+            }
+            if (!this.selfAvatar && this._shouldShowSelfAvatar()) this._ensureSelfAvatar();
+            for (const [key, avatar] of this.avatarEntities) {
+                const live = entities.get(avatar.id);
+                if (live === avatar) continue;
+                if (live) { this.avatarEntities.set(key, live); live.setPresence?.(this.remotePresences.get(key) || {}); live.setBoneDisplay?.(this.avatarBoneDisplays[key] || 'hide'); live[ACTIVE_AVATAR] = !this._paused && this._isColocated(this.remotePresences.get(key)); }
+                else { this.avatarEntities.delete(key); const presence = this.remotePresences.get(key); if (presence) this._spawnAvatar(presence); }
+            }
+        }
 
         // The local third-person avatar is part of the camera/player rig, so
         // apply its pose immediately. Remote avatars still interpolate their
@@ -325,9 +441,17 @@ export class PresenceManager {
                     { position: pose.position, rotation: pose.rotation },
                     { immediate: true }
                 );
+                const key = [pose.position.x, pose.position.y, pose.position.z].join(',');
+                if (key !== this._lastEditorPose) {
+                    this._lastEditorPose = key;
+                    this.grid.modules.emit?.('avatar:pose-updated', { entityId: this.selfAvatar.id });
+                }
             }
         }
 
+        this._syncSelfAvatarVisibility();
+        this.localPresence.motion = playerAvatarMotion(this.grid.modules.get('core.scene'));
+        this.selfAvatar?.setPresence?.({ motion: this.localPresence.motion });
         const now = performance.now();
         if (now - this._lastBroadcastAt >= 1000 / this.broadcastRate) {
             this._lastBroadcastAt = now;
@@ -376,10 +500,21 @@ export class PresenceManager {
         this._updateLocalPositionFromCamera();
 
         const now = Date.now();
+        // A peer asked for our design body. Answer with a complete broadcast,
+        // but no more often than the resend floor: one room joining at once
+        // asks many times and needs one answer.
+        if (this._designRequested
+            && now - (this._lastFullAppearanceAt || 0) >= PresenceManager.DESIGN_RESEND_MIN_MS) {
+            this._designRequested = false;
+            this._appearanceDirty = true;
+        }
         const dueForHeartbeat = now - (this._lastAppearanceAt || 0)
             >= PresenceManager.APPEARANCE_HEARTBEAT_MS;
         if (this._appearanceDirty || dueForHeartbeat) {
-            this._broadcastAppearance(network, now);
+            // Something changed, or somebody new needs introducing: send the
+            // design itself. A bare heartbeat only has to prove nothing
+            // changed, and the digest does that.
+            this._broadcastAppearance(network, now, { full: this._appearanceDirty });
             return;
         }
 
@@ -410,6 +545,7 @@ export class PresenceManager {
             // speaking; the receive boundary zeroes the stored level on a
             // speaking:false payload, since the party HUD meters it without
             // consulting `speaking`.
+            motion: this.localPresence.motion,
             speaking: this.localPresence.speaking === true,
             ...(this.localPresence.speaking
                 ? { audioLevel: roundNumber(this.localPresence.audioLevel, 3) }
@@ -433,18 +569,122 @@ export class PresenceManager {
      * avatar. Sent on change, when a peer joins, and on a slow heartbeat —
      * never on the 10 Hz tick, which is what keeps appearance free to grow.
      */
-    _broadcastAppearance(network = this.grid.modules.get('core.network'), now = Date.now()) {
+    _broadcastAppearance(
+        network = this.grid.modules.get('core.network'), now = Date.now(), { full = true } = {}
+    ) {
         if (!network || network.api.getConnectionStatus() !== 'connected') return;
-        // Advertise our layer list so peers can build dynamic "Enter Layer"
-        // menus. Recomputed here rather than at init so it does not depend on
-        // spaces having loaded before presence.
-        this.localPresence.layers = this._getLayerListSnapshot();
+        // Layer discovery belongs to Spaces' signed, per-recipient catalog.
+        // Clear legacy state too: hot reload can restore an old presence object.
+        delete this.localPresence.layers;
         this._appearanceDirty = false;
         this._lastAppearanceAt = now;
+        const payload = { ...this.localPresence, avatarModel: this._effectiveLocalAvatarModel(), timestamp: now };
+        if (isComposedAvatarDisc(payload.avatarDisc)) {
+            payload.avatarDisc = this._wireDisc(payload.avatarDisc, full);
+            if (full) this._lastFullAppearanceAt = now;
+        }
+        network.api.broadcast({ type: 'presence', payload });
+    }
+
+    // --- Composed discs on the wire ---
+    //
+    // A composed disc's design is a kilobyte or two, which is fine to send
+    // when it changes and wasteful to repeat every heartbeat. So a complete
+    // broadcast carries the design plus its digest (`dh`), and a heartbeat
+    // carries the digest alone beside the classic fields. A receiver that
+    // already holds that design reattaches it; one that does not asks, and
+    // the owner answers with a complete broadcast.
+    //
+    // The classic fields ride every form, which is the whole compatibility
+    // story: a build that predates composed discs reads the fields it knows
+    // and draws the fallback, whichever form it was sent.
+
+    // How often an owner will resend its design on request.
+    static DESIGN_RESEND_MIN_MS = 1000;
+
+    // How often a receiver will ask the same peer again while still waiting.
+    static DESIGN_REQUEST_MIN_MS = 2500;
+
+    _localDesignDigest(disc) {
+        // Keyed on the design object: `normalizeAvatarDisc` builds a new one
+        // whenever the profile changes, so identity is exactly "unchanged".
+        if (this._localDigestDesign !== disc.design) {
+            this._localDigestDesign = disc.design;
+            this._localDigest = avatarDiscDesignDigest(disc.design);
+        }
+        return this._localDigest;
+    }
+
+    _wireDisc(disc, full) {
+        const dh = this._localDesignDigest(disc);
+        return full
+            ? { ...disc, dh }
+            : { ...toClassicAvatarDisc(disc), v: AVATAR_DISC_DESIGN_VERSION, dh };
+    }
+
+    _handleDesignRequest(request) {
+        const disc = this.localPresence?.avatarDisc;
+        if (!request || !isComposedAvatarDisc(disc)) return;
+        if (request.k !== PresenceManager.shortPresenceKey(this.localPresence.publicKey)) return;
+        // A request for a design we no longer wear is already answered: the
+        // change that replaced it went out in full.
+        if (request.dh !== this._localDesignDigest(disc)) return;
+        this._designRequested = true;
+    }
+
+    _requestDesign(publicKey, dh) {
+        const now = Date.now();
+        if (now - (this._designRequests.get(publicKey) || 0)
+            < PresenceManager.DESIGN_REQUEST_MIN_MS) return;
+        this._designRequests.set(publicKey, now);
+        const network = this.grid.modules.get('core.network');
+        if (!network || network.api.getConnectionStatus?.() !== 'connected') return;
         network.api.broadcast({
-            type: 'presence',
-            payload: { ...this.localPresence, timestamp: now }
+            type: 'presence-design-request',
+            payload: { k: PresenceManager.shortPresenceKey(publicKey), dh }
         });
+    }
+
+    /**
+     * Turn the disc a peer sent into the disc we store and render. `dh` never
+     * leaves this function: it is a wire detail, not part of anyone's disc.
+     */
+    _resolveIncomingDisc(publicKey, raw, color, previous) {
+        const { dh, ...body } = raw;
+        const claimed = typeof dh === 'string' && /^[0-9a-f]{16}$/.test(dh) ? dh : null;
+
+        if (body.design && typeof body.design === 'object') {
+            const disc = normalizeAvatarDisc(body, color);
+            if (isComposedAvatarDisc(disc)) {
+                // Stored under the SENDER's digest. Recomputing it here would
+                // disagree whenever the two builds normalize differently, and
+                // the mismatch would have us asking for this design forever.
+                this._discDesigns.set(publicKey, {
+                    dh: claimed || avatarDiscDesignDigest(disc.design),
+                    design: disc.design
+                });
+            } else {
+                this._discDesigns.delete(publicKey);
+            }
+            return disc;
+        }
+
+        if (claimed) {
+            const held = this._discDesigns.get(publicKey);
+            if (held?.dh === claimed) {
+                return normalizeAvatarDisc({ ...body, design: held.design }, color);
+            }
+            this._requestDesign(publicKey, claimed);
+            // Until the body arrives, keep whatever composed disc this peer
+            // already had rather than flashing through the classic fallback;
+            // a peer we have never seen composed gets the fallback.
+            return isComposedAvatarDisc(previous?.avatarDisc)
+                ? previous.avatarDisc
+                : normalizeAvatarDisc(body, color);
+        }
+
+        this._discDesigns.delete(publicKey);
+        return normalizeAvatarDisc(body, color);
     }
 
     // Anything a peer renders rather than interpolates. Marking it dirty makes
@@ -453,9 +693,9 @@ export class PresenceManager {
     // There is deliberately no revision number on the wire. A per-session
     // counter resets whenever this manager is rebuilt — a module reload is
     // enough — so a receiver cannot treat it as monotonic, and nothing reads
-    // it today. If appearance ever grows past what a heartbeat should carry
-    // (a user-composed disc would), the answer is a content hash plus a
-    // request for the body, not a counter.
+    // one. The part of appearance that did outgrow the heartbeat, a composed
+    // disc's design, is carried the other way: a content digest on every
+    // appearance packet and a request for the body (see `_wireDisc`).
     _markAppearanceChanged() {
         this._appearanceDirty = true;
     }
@@ -486,14 +726,6 @@ export class PresenceManager {
         this.localPresence.gaze.pitch = scene.api?.getViewMode?.() === 'flatland'
             ? 0
             : scene.camera.rotation.x;
-    }
-
-    // Lean {id, name} list of our personal layers, broadcast with presence.
-    _getLayerListSnapshot() {
-        const spaces = this.grid.modules.get('core.spaces');
-        const layers = spaces?.api?.listLayers?.();
-        if (!Array.isArray(layers)) return [];
-        return layers.map(l => ({ id: l.id, name: l.name }));
     }
 
     _getActivitySnapshot() {
@@ -530,6 +762,9 @@ export class PresenceManager {
 
     _handlePresenceUpdate(presence, fromPeerId) {
         if (!presence) return;
+        if (Object.hasOwn(presence, 'avatarPhysics')) presence = { ...presence, avatarPhysics: normalizeAvatarPhysics(presence.avatarPhysics) };
+        if (Object.hasOwn(presence, 'avatarModel')) presence = { ...presence, avatarModel: normalizeAvatarModel(presence.avatarModel) };
+        if (Object.hasOwn(presence, 'motion')) presence = { ...presence, motion: normalizeAvatarMotion(presence.motion) };
 
         // Motion ticks identify by short key; the full key arrived on an
         // appearance packet. A tick for a prefix we have not learned belongs
@@ -556,6 +791,9 @@ export class PresenceManager {
 
         const publicKey = presence.publicKey;
         const previous = this.remotePresences.get(publicKey);
+        if (Object.hasOwn(presence, 'avatarNameLabel')) {
+            presence = { ...presence, avatarNameLabel: normalizeAvatarNameLabel(presence.avatarNameLabel) };
+        }
         if (presence.avatarDisc && typeof presence.avatarDisc === 'object') {
             // Normalize once at the network boundary so the stored presence,
             // roster/profile preview, initial avatar spawn, and later updates
@@ -564,9 +802,11 @@ export class PresenceManager {
             // supplies defaults for older or partially authored peers.
             presence = {
                 ...presence,
-                avatarDisc: normalizeAvatarDisc(
+                avatarDisc: this._resolveIncomingDisc(
+                    publicKey,
                     presence.avatarDisc,
-                    presence.color || previous?.color || '#6366f1'
+                    presence.color || previous?.color || '#6366f1',
+                    previous
                 )
             };
         }
@@ -640,6 +880,7 @@ export class PresenceManager {
             if (known && (
                 (presence.name && known.name !== presence.name) ||
                 (presence.color && known.color !== presence.color) ||
+                (presence.avatarNameLabel && JSON.stringify(known.avatarNameLabel) !== JSON.stringify(presence.avatarNameLabel)) ||
                 (presence.avatarDisc && JSON.stringify(known.avatarDisc) !==
                     JSON.stringify(presence.avatarDisc)) ||
                 (presence.bio !== undefined && known.bio !== presence.bio))) {
@@ -648,6 +889,7 @@ export class PresenceManager {
                     name: presence.name || known.name,
                     color: presence.color || known.color,
                     avatarDisc: presence.avatarDisc || known.avatarDisc,
+                    avatarNameLabel: presence.avatarNameLabel || known.avatarNameLabel,
                     bio: presence.bio !== undefined ? presence.bio : known.bio
                 });
                 // The peer record feeds roster reconciliation on every
@@ -657,6 +899,7 @@ export class PresenceManager {
                     if (presence.name) peerRecord.name = presence.name;
                     if (presence.color) peerRecord.color = presence.color;
                     if (presence.avatarDisc) peerRecord.avatarDisc = presence.avatarDisc;
+                    if (presence.avatarNameLabel) peerRecord.avatarNameLabel = presence.avatarNameLabel;
                 }
             }
         }
@@ -681,6 +924,9 @@ export class PresenceManager {
         // re-introduces itself (reconnect marks appearance dirty), and a map
         // that only ever grows would leak a room's worth of departed peers.
         this._peerByShortKey?.delete(PresenceManager.shortPresenceKey(publicKey));
+        // The same goes for their design: a returning peer sends it again.
+        this._discDesigns.delete(publicKey);
+        this._designRequests.delete(publicKey);
 
         // Remove avatar entity
         this._despawnAvatar(publicKey);
@@ -696,6 +942,7 @@ export class PresenceManager {
     }
 
     async _spawnAvatar(presence) {
+        if (this._paused || this._destroyed) return;
         const entities = this.grid.modules.get('core.entities');
         if (!entities) return;
 
@@ -704,21 +951,35 @@ export class PresenceManager {
 
         try {
             const entity = await entities.api.spawn(avatarType, {
-                id: `avatar-${presence.publicKey}`,
+                id: avatarEntityId(presence.publicKey),
+                owner: presence.publicKey,
                 position: presence.position,
                 rotation: presence.rotation,
                 userId: presence.userId,
                 publicKey: presence.publicKey,
                 name: presence.name,
+                avatarNameLabel: presence.avatarNameLabel,
                 color: presence.color,
+                avatarModel: presence.avatarModel,
+                motion: presence.motion,
                 avatarDisc: presence.avatarDisc
             });
 
             if (entity) {
+                // An unload may finish while entity construction awaits. Do
+                // not adopt its result or remove a newer entity with that ID.
+                if (this._destroyed) {
+                    if (!entities.api.get || entities.api.get(entity.id) === entity) entities.api.remove(entity.id);
+                    else entity.onDestroy?.();
+                    return;
+                }
+                if (this._paused) entity.pauseAvatarModel?.(true);
                 this.avatarEntities.set(presence.publicKey, entity);
+                entity[ACTIVE_AVATAR] = !this._paused && this._isColocated(presence);
+                entity.setBoneDisplay?.(this.avatarBoneDisplays[presence.publicKey] || 'hide');
                 if (entity.mesh) {
                     // Only show avatars that are in the same space/layer as us.
-                    entity.mesh.visible = this._isColocated(presence);
+                    entity.mesh.visible = entity[ACTIVE_AVATAR];
                 }
                 console.log(`[Presence] Spawned avatar for ${presence.name}`);
             }
@@ -733,8 +994,11 @@ export class PresenceManager {
 
         // Track layer/space changes: hide avatars that moved elsewhere.
         if (entity.mesh) {
-            entity.mesh.visible = this._isColocated(presence);
+            entity[ACTIVE_AVATAR] = !this._paused && this._isColocated(presence);
+            entity.mesh.visible = entity[ACTIVE_AVATAR];
         }
+
+        entity[ACTIVE_AVATAR] = !this._paused && this._isColocated(presence);
 
         // Update entity position (will be interpolated by entity)
         if (entity.setPresence) {
@@ -752,6 +1016,7 @@ export class PresenceManager {
                 entity.rotation.y = presence.rotation.y || 0;
             }
         }
+        this.grid.modules.emit?.('avatar:pose-updated', { entityId: entity.id });
     }
 
     _despawnAvatar(publicKey) {
@@ -770,7 +1035,7 @@ export class PresenceManager {
     // Public API
 
     getLocalPresence() {
-        return { ...this.localPresence };
+        return { ...this.localPresence, avatarModel: this._effectiveLocalAvatarModel() };
     }
 
     setStatus(status) {
@@ -815,7 +1080,18 @@ export class PresenceManager {
     }
 
     getAvatarEntity(publicKey) {
-        return this.avatarEntities.get(publicKey) || null;
+        return this.localPresence?.publicKey === publicKey ? this.selfAvatar : this.avatarEntities.get(publicKey) || null;
+    }
+
+    setAvatarBoneDisplay(entityId, value) {
+        if (!['show', 'hide', 'authored'].includes(value)) return false;
+        const entity = this.grid.modules.get('core.entities')?.api?.get?.(entityId);
+        if (!isActiveAvatar(entity)) return false;
+        this.avatarBoneDisplays = { ...this.avatarBoneDisplays, [entity.data.publicKey]: value };
+        this.avatarBoneDisplays = Object.fromEntries(Object.entries(this.avatarBoneDisplays).slice(-64));
+        this.grid.storage?.set?.('avatarBoneDisplays', this.avatarBoneDisplays);
+        entity.setBoneDisplay?.(value);
+        return true;
     }
 
     setBroadcastRate(hz) {
@@ -863,6 +1139,7 @@ export class PresenceManager {
                 ui?.api?.showContextMenu?.(screenX, screenY, [
                     { header: `${this.localPresence?.name || 'You'} (you)` },
                     { separator: true },
+                    { label: 'Properties', icon: 'grid:settings', action: () => this.grid.modules.get('core.ui')?.api?.showEntityProperties?.(entityId) },
                     {
                         label: 'View Profile',
                         icon: 'grid:profile',
@@ -975,7 +1252,7 @@ export class PresenceManager {
         const peer = { publicKey, name };
         const result = network.api.buildPeerContextMenu(peer);
 
-        result.menuItems.splice(2, 0, {
+        result.menuItems.splice(2, 0, { label: 'Properties', icon: 'grid:settings', action: () => this.grid.modules.get('core.ui')?.api?.showEntityProperties?.(entity.id) }, {
             label: 'Go To',
             icon: 'grid:arrowRight',
             action: () => this.grid.modules.get('core.ui')?.api?.goToEntity?.(entity.id)

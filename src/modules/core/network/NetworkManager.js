@@ -1,5 +1,6 @@
 import { isStandaloneRuntime, resolveServerEndpoint } from '../../../core/serverEndpoint.js';
 import { NetworkPanel } from '../ui/NetworkPanel.js';
+import { MAX_SAVED_SERVERS, normalizeSavedServer, readSavedServers } from './SavedServers.js';
 import {
     TRUST_STATES,
     evaluateServerTrust,
@@ -192,11 +193,20 @@ export class NetworkManager {
         this.clientId = null;
         this.peers = []; // Array of { id, name, status, publicKey, etc }
         this.recentConnections = []; // Array of past peers { name, publicKey, lastSeen, ... }
+        this.disconnectedPeers = new Set();
+        this._peerReconnects = new Map();
+        this._peerReconnectSequence = 0;
         // Public Grid servers this profile has explicitly trusted, keyed by
         // the server's identity key rather than its address: a server that
         // moves, changes DNS name, or sits behind a new proxy is still the
         // same server, and an address that changes hands is not.
         this.trustedServers = [];
+        this.savedServers = readSavedServers(this.grid.storage?.get?.('savedServers'));
+        this.serverConnections = [];
+        this.serverConnectionsError = null;
+        this._connectionsController = null;
+        this._lastConnectionsCheckAt = 0;
+        this._connectionsRevision = 0;
         this.blockedPeers = new Set(); // Set of peer IDs we've disconnected from
         this.discoverable = true; // Whether this client is discoverable by others
         // Set when the stored preference could not be read, so this session is
@@ -258,6 +268,9 @@ export class NetworkManager {
         this.connectionEndpoint = null;
         this.connectedAt = null; // Start of the CURRENT socket session, if open
         this.sessionCount = 0; // Sockets opened since this manager was created
+        this.lanDiscovery = null;
+        this._lastLanCheckAt = 0;
+        this._lanCheckController = null;
         this.latencyHistory = []; // { at, ms } — ms is null for a lost probe
         this.traffic = createTrafficCounters();
 
@@ -298,6 +311,7 @@ export class NetworkManager {
         }
         this.panelUI = new NetworkPanel(this);
         this.panelUI.init();
+        if (!isStandaloneRuntime()) void this._refreshLanDiscovery();
         this._wireVoiceQuality();
         if (this.discoverabilityUnavailable) {
             this.ui?.api?.showNotification?.(
@@ -312,6 +326,7 @@ export class NetworkManager {
 
 
     _connect() {
+        if (this._profileAccessDenied || this._destroyed) return;
         this.connectionEndpoint = this._resolveServerEndpoint();
         this._setStatus(this.reconnectAttempts > 0 ? 'reconnecting' : 'connecting');
         this.ws = new WebSocket(this.connectionEndpoint.url);
@@ -412,6 +427,13 @@ export class NetworkManager {
         // unlock would otherwise leave the old manager finishing them while
         // the new one runs its own.
         this._destroyed = true;
+        this._lanCheckController?.abort();
+        this._connectionsController?.abort();
+        for (const pending of this._peerReconnects.values()) {
+            clearTimeout(pending.timer);
+            pending.resolve(false);
+        }
+        this._peerReconnects.clear();
         this._acceptingMessages = false;
         this.panelUI?.destroy?.();
         this.panelUI = null;
@@ -598,8 +620,13 @@ export class NetworkManager {
     // Send a signed payload through the existing targeted direct-message
     // route. The outer envelope is transport-only; type/payload/timestamp are
     // covered by the signature and re-emitted as a verified typed event.
-    async sendSignedToPeer(peerId, type, payload) {
+    async sendSignedToPeer(peerId, type, payload, { ephemeral = false, isCurrent = null } = {}) {
         if (!this.crypto || !peerId) return false;
+        const socket = this.ws;
+        const canSend = () => !ephemeral || (this.ws === socket && socket?.readyState === WebSocket.OPEN
+            && this._identifySent && this.connectionStatus === 'connected' && socket.bufferedAmount < 65536
+            && (!isCurrent || isCurrent()));
+        if (!canSend()) return false;
 
         const messageData = {
             type,
@@ -608,6 +635,7 @@ export class NetworkManager {
             clockId: this.getNetworkClockId()
         };
         const signed = await this.crypto.api.sign(messageData);
+        if (!canSend()) return false;
         this.sendMessage(peerId, {
             signed: true,
             data: signed.data,
@@ -782,6 +810,16 @@ export class NetworkManager {
         const ui = this.ui?.api;
 
         switch (msg.type) {
+            case 'profile-access-denied':
+                if (this._profileAccessDenied || this._destroyed) break;
+                this._profileAccessDenied = true;
+                this._acceptingMessages = false;
+                // Session shutdown quiesces this same message queue. Let the
+                // handler finish so teardown can drain it before clearing keys.
+                void Promise.resolve().then(() => {
+                    if (!this._destroyed) return this.grid.profileManager?.exitSession?.('lock');
+                }).catch(error => console.error('[Network] Could not lock rejected profile:', error));
+                break;
             case 'identify-challenge': {
                 const challenge = normalizeIdentifyChallenge(msg.payload?.challenge);
                 if (!challenge) break;
@@ -817,6 +855,7 @@ export class NetworkManager {
                 }
                 // Check if already exists to avoid dupes (though server shouldn't send dupes)
                 if (!this.peers.find(p => p.id === msg.payload.id)) {
+                    this.disconnectedPeers.delete(msg.payload.publicKey);
                     this.peers.push(msg.payload);
                     this._updateRemoteUsers();
                     this._renderPeerList();
@@ -828,6 +867,20 @@ export class NetworkManager {
                     this._emit('peer-joined', msg.payload);
                 }
                 break;
+
+            case 'peer-reconnect-result': {
+                const pending = this._peerReconnects.get(msg.payload?.requestId);
+                if (!pending) break;
+                this._peerReconnects.delete(msg.payload.requestId);
+                clearTimeout(pending.timer);
+                const peer = msg.payload.peer;
+                const matches = peer?.publicKey === pending.publicKey && peer?.publicKeyVerified === true;
+                if (matches && !this.blockedPeers.has(pending.publicKey)) {
+                    await this._handleMessage({ type: 'peer-joined', payload: peer });
+                    pending.resolve(true);
+                } else pending.resolve(false);
+                break;
+            }
 
             case 'peer-left':
                 const peer = this.peers.find(p => p.id === msg.payload.id);
@@ -870,6 +923,13 @@ export class NetworkManager {
                     if (!direct.verified || !this._validateSignerMatchesPeer(msg.from, direct.signer)) {
                         console.warn('[Network] Received direct message with invalid signature from', msg.from);
                         break;
+                    }
+                    // A local Disconnect hides presence, while DMs still use
+                    // the shared server route. Restore a known sender from the
+                    // server's current roster, never from stale cached details.
+                    if (direct.data?.type === 'direct-chat' && this.disconnectedPeers.has(direct.signer)
+                        && !this.blockedPeers.has(direct.signer)) {
+                        void this.reconnectPeer(direct.signer).catch(() => {});
                     }
 
                     const signedPayload = {
@@ -1216,6 +1276,7 @@ export class NetworkManager {
     }
 
     _scheduleReconnect(reason = 'unknown') {
+        if (this._profileAccessDenied || this._destroyed) return;
         if (isStandaloneRuntime()) {
             this._setStatus('standalone', { skipHealth: true });
             return;
@@ -1293,6 +1354,10 @@ export class NetworkManager {
         }
 
         if (!response.ok || payload?.connected !== true) {
+            if (!this._destroyed && payload?.lanAccessFailed === true) {
+                this.lanDiscovery = { ...this.lanDiscovery, state: 'access-failed' };
+                this._renderPeerList();
+            }
             const message = payload?.error || 'Could not connect to that Grid peer';
             this._logDiagnostic('direct-connect-failed', { message, address });
             throw new Error(message);
@@ -1302,7 +1367,96 @@ export class NetworkManager {
             message: `Connected directly to ${payload.target || address}`,
             peerId: payload.peerId || null
         });
+        void this.refreshServerConnections();
         return payload;
+    }
+
+    getSavedServers() { return this.savedServers.map(item => ({ ...item })); }
+
+    saveServer(address, name = '') {
+        const server = normalizeSavedServer(address, name);
+        const next = this.savedServers.filter(item => item.address !== server.address);
+        if (next.length >= MAX_SAVED_SERVERS) throw new Error(`You can save up to ${MAX_SAVED_SERVERS} servers.`);
+        next.push(server);
+        this._saveServerBookmarks(next);
+        return server;
+    }
+
+    removeSavedServer(address) {
+        this._saveServerBookmarks(this.savedServers.filter(item => item.address !== address));
+    }
+
+    _saveServerBookmarks(next) {
+        if (this._destroyed) throw new Error('Network is reloading; try again.');
+        if (!this.grid.storage?.set || this.grid.storage.set('savedServers', next) === false) {
+            throw new Error('Could not save your server list.');
+        }
+        this.savedServers = next;
+        this.panelUI?.renderSavedServers();
+    }
+
+    async refreshServerConnections() {
+        if (this._destroyed || this._connectionsController) return;
+        this._lastConnectionsCheckAt = Date.now();
+        const controller = this._connectionsController = new AbortController();
+        const revision = this._connectionsRevision;
+        const timer = setTimeout(() => controller.abort(), 4000);
+        try {
+            if (isStandaloneRuntime()) throw new Error('Server connections require the Grid app or server.');
+            const response = await fetch(this._localApiUrl('/api/network/connections'), { signal: controller.signal });
+            const payload = await response.json().catch(() => null);
+            if (!response.ok || !Array.isArray(payload?.connections)) {
+                throw new Error(payload?.error || 'Connection controls need an updated Grid server on this machine.');
+            }
+            if (this._destroyed || controller.signal.aborted || revision !== this._connectionsRevision) return;
+            this.serverConnections = payload.connections;
+            this.serverConnectionsError = null;
+        } catch (error) {
+            if (this._destroyed || revision !== this._connectionsRevision) return;
+            this.serverConnectionsError = controller.signal.aborted ? 'Could not refresh server connections.' : error.message;
+        } finally {
+            clearTimeout(timer);
+            if (this._connectionsController === controller) this._connectionsController = null;
+        }
+        if (!this._destroyed) this.panelUI?.renderServerConnections();
+    }
+
+    async disconnectServer(peerId) {
+        // A pending poll must not paint the pre-disconnect list over this result.
+        this._connectionsRevision++;
+        this._connectionsController?.abort();
+        const result = await this._postLocalApi('/api/network/connections/disconnect', { peerId },
+            { failure: 'Could not disconnect that server.' });
+        if (this._destroyed) return;
+        if (result.disconnected !== true || !Array.isArray(result.connections)) throw new Error('Could not disconnect that server.');
+        this.serverConnections = result.connections;
+        this.serverConnectionsError = null;
+        this.panelUI?.renderServerConnections();
+    }
+
+    async _refreshLanDiscovery() {
+        if (this._destroyed || this._lanCheckController || !this.connectionEndpoint) return;
+        this._lastLanCheckAt = Date.now();
+        const controller = this._lanCheckController = new AbortController();
+        const timer = setTimeout(() => controller.abort(), 3000);
+        try {
+            const url = new URL(this.connectionEndpoint.url);
+            url.protocol = this.connectionEndpoint.protocol === 'wss' ? 'https:' : 'http:';
+            url.pathname = '/api/network/discovery';
+            url.search = ''; url.hash = '';
+            const response = await fetch(url, { signal: controller.signal });
+            if (!response.ok) return; // Older and remote servers need no warning.
+            const status = await response.json();
+            if (this._destroyed || controller.signal.aborted) return;
+            if (!['searching', 'connected', 'no-peers', 'access-failed', 'error', 'disabled'].includes(status?.state)) return;
+            this.lanDiscovery = status;
+        } catch { /* Diagnostics must not interrupt the connection. */ }
+        finally {
+            clearTimeout(timer);
+            if (this._lanCheckController === controller) this._lanCheckController = null;
+            // Polling must not replace a healthy roster under keyboard focus.
+            if (!this._destroyed && !this.peers.length) this._renderPeerList();
+        }
     }
 
     // Build a URL on the local Grid server's own origin. Public connections
@@ -1433,6 +1587,7 @@ export class NetworkManager {
                 message: `Connected to ${result.target || 'a public Grid server'}`,
                 peerId: result.peerId || null
             });
+            void this.refreshServerConnections();
         }
         return result;
     }
@@ -1505,6 +1660,31 @@ export class NetworkManager {
         return await this._getLocalApi('/api/server-identity', {
             failure: 'Could not read this server\'s identity'
         });
+    }
+
+    async setServerMobileAccess(enabled) {
+        const body = { mobileAccess: enabled === true };
+        const requestProof = await this._signOwnershipRequest('mobile-access', body);
+        const manager = this.grid.profileManager;
+        if (!manager?.transport?.saveAppSettings) throw new Error('Server settings are unavailable');
+        return manager.transport.saveAppSettings({ ...body, requestProof });
+    }
+
+    async listServerProfiles() {
+        const requestProof = await this._signOwnershipRequest('profiles-list');
+        return this._postLocalApi('/api/profile-administration/list', { requestProof }, { failure: 'Could not list local profiles' });
+    }
+
+    async setServerGuestProfilesAllowed(allowed) {
+        const body = { guestProfilesAllowed: allowed === true };
+        const requestProof = await this._signOwnershipRequest('guest-access', body);
+        return this._postLocalApi('/api/profile-administration/guest-access', { ...body, requestProof },
+            { failure: 'Could not change guest profile access' });
+    }
+
+    async administerServerProfile(operation) {
+        const requestProof = await this._signOwnershipRequest('profiles-update', operation);
+        return this._postLocalApi('/api/profile-administration/update', { operation, requestProof }, { failure: 'Could not update the local profile' });
     }
 
     async recoverServerIdentity(confirm) {
@@ -1694,7 +1874,7 @@ export class NetworkManager {
 
     async resetServerIdentity(confirm) {
         return await this._postLocalApi('/api/server-identity/reset', {
-            confirm
+            confirm, requestProof: await this._signOwnershipRequest('reset', { confirm })
         }, { failure: 'Could not reset this server\'s identity' });
     }
 
@@ -1805,6 +1985,10 @@ export class NetworkManager {
 
     _sendLatencyPing() {
         if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return;
+        if (this.panelUI && Date.now() - this._lastLanCheckAt >= 10000) void this._refreshLanDiscovery();
+        if (this.panelUI?.hasConnectionPanels() && Date.now() - this._lastConnectionsCheckAt >= 5000) {
+            void this.refreshServerConnections();
+        }
 
         const id = `ping-${Date.now()}-${Math.random().toString(36).substr(2, 5)}`;
         const sentAt = Date.now();
@@ -2089,6 +2273,7 @@ export class NetworkManager {
 
         // Remove peer from local list immediately for responsive UI
         const peer = this.peers.find(p => p.id === peerId);
+        if (peer?.publicKey && !this.blockedPeers.has(peer.publicKey)) this.disconnectedPeers.add(peer.publicKey);
         this.peers = this.peers.filter(p => p.id !== peerId);
 
         // Remove from verified peers cache
@@ -2111,12 +2296,33 @@ export class NetworkManager {
         this._emit('peer-disconnected', peer || { id: peerId });
     }
 
+    async reconnectPeer(publicKey) {
+        if (this._destroyed || !this.discoverable) throw new Error('Turn on Discoverable before reconnecting to a peer.');
+        if (!publicKey || this.blockedPeers.has(publicKey)) throw new Error('Unblock this user before reconnecting.');
+        if (this.peers.some(peer => peer.publicKey === publicKey && peer.publicKeyVerified === true)) return true;
+        if (!this.ws || this.ws.readyState !== 1) throw new Error('Reconnect to your Grid server first.');
+        const existing = [...this._peerReconnects.values()].find(item => item.publicKey === publicKey);
+        if (existing) return existing.promise;
+        if (this._peerReconnects.size >= 20) throw new Error('Other reconnect requests are still waiting.');
+        const requestId = `reconnect-${++this._peerReconnectSequence}`;
+        let resolve;
+        const promise = new Promise(done => { resolve = done; });
+        const timer = setTimeout(() => {
+            this._peerReconnects.delete(requestId);
+            resolve(false);
+        }, 4000);
+        this._peerReconnects.set(requestId, { publicKey, promise, resolve, timer });
+        this.send({ type: 'reconnect-peer', requestId, targetPublicKey: publicKey });
+        return promise;
+    }
+
     // Block a peer permanently (uses publicKey for identity persistence)
     blockPeer(peer) {
         const publicKey = peer.publicKey || peer.id;
         if (!publicKey) return;
 
         this.blockedPeers.add(publicKey);
+        this.disconnectedPeers.delete(publicKey);
         console.log(`[Network] Blocked peer: ${publicKey}`);
         this._logDiagnostic('peer-blocked', {
             message: `Blocked ${peer.name || publicKey.slice(0, 12)}`
@@ -2313,9 +2519,18 @@ export class NetworkManager {
                 }
             },
             {
-                label: 'Disconnect',
+                label: this.peers.some(item => item.id === peer.id || item.publicKey === peer.publicKey) ? 'Disconnect' : 'Reconnect',
                 icon: 'grid:disconnect',
-                action: () => {
+                action: async () => {
+                    const active = this.peers.find(item => item.id === peer.id || item.publicKey === peer.publicKey);
+                    if (!active && peer.publicKey) {
+                        try {
+                            const connected = await this.reconnectPeer(peer.publicKey);
+                            ui?.showNotification?.(connected ? `Reconnected to ${peerName}` : `${peerName} is not currently discoverable on your connected servers.`, 3000);
+                        } catch (error) { ui?.showNotification?.(error.message, 3000); }
+                        onAction?.('reconnect');
+                        return;
+                    }
                     // Find peer by publicKey if we only have that
                     let targetPeer = peer;
                     if (!peer.id && peer.publicKey) {
@@ -2412,13 +2627,15 @@ export class NetworkManager {
         const spaces = this.grid.modules.get('core.spaces');
         const ui = this.ui?.api;
 
-        // Peers advertise their layer list via presence; fall back to probing
-        // the first few ids for peers that haven't reported one.
-        const presence = this.grid.modules.get('core.presence');
-        const advertised = presence?.api?.getPresence?.(publicKey)?.layers;
-        const layers = Array.isArray(advertised) && advertised.length > 0
-            ? advertised
-            : Array.from({ length: 5 }, (_, i) => ({ id: i, name: `Layer ${i}` }));
+        // Only the owner's signed, requester-filtered catalog supplies targets.
+        // Presence from older peers may include private layers; never use it or
+        // guess layer IDs when a catalog is empty or has not arrived yet.
+        spaces?.api?.refreshNetworkLayers?.();
+        const layers = (spaces?.api?.listNetworkLayers?.() || [])
+            .filter(layer => layer.ownerPublicKey === publicKey);
+        if (!layers.length) {
+            return [{ label: 'No accessible layers', disabled: true }];
+        }
 
         return layers.map(layer => {
             const layerName = layer.name || `Layer ${layer.id}`;

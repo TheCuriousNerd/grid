@@ -46,8 +46,10 @@ import { createTransformAnimatorComponentDefinition } from './builtins/Transform
 import { createColliderWalkableComponentDefinition } from './builtins/ColliderWalkableComponent.js';
 import { createPortalSpawnComponentDefinition } from './builtins/PortalSpawnComponent.js';
 import { createSpaceSpawnPointComponentDefinition } from './builtins/SpaceSpawnPointComponent.js';
+import { createSpaceRequiredModuleComponentDefinition, reviewRequiredSpaceModules } from './builtins/SpaceRequiredModuleComponent.js';
 import { createSpaceUsersComponentDefinition } from './builtins/SpaceUsersComponent.js';
 import { createSpaceCameraEffectsComponentDefinition } from './builtins/SpaceCameraEffectsComponent.js';
+import { createEmptyHelperComponentDefinition } from './builtins/EmptyHelperComponent.js';
 import { createParentAttachmentComponentDefinition } from './builtins/ParentAttachmentComponent.js';
 import { createModelAnimationComponentDefinition } from './builtins/ModelAnimationComponent.js';
 import { createTextSignComponentDefinition } from './builtins/TextSignComponent.js';
@@ -107,9 +109,11 @@ const BUILTIN_DEFINITIONS = [
     createColliderWalkableComponentDefinition,
     createPortalSpawnComponentDefinition,
     createSpaceSpawnPointComponentDefinition,
+    createSpaceRequiredModuleComponentDefinition,
     createSpaceUsersComponentDefinition,
     createSpaceCameraEffectsComponentDefinition,
     createParentAttachmentComponentDefinition,
+    createEmptyHelperComponentDefinition,
     createModelAnimationComponentDefinition,
     createTextSignComponentDefinition,
     createMaterialSurfaceComponentDefinition,
@@ -1314,6 +1318,12 @@ export default {
                 delete object.data?.[dataKey];
             }
         }
+        // An active presentation still owns the display pose. Adopt the
+        // transaction's authored transform before its revision is checked,
+        // then reapply those viewer-local contributions against the new base.
+        this.runtime?.animationBindings?.reconcilePersistenceTransform({
+            object, authoredTransform: state
+        });
         return true;
     },
 
@@ -1552,6 +1562,9 @@ export default {
     },
 
     api: {
+        reviewSpaceRequirements(components, options) {
+            return reviewRequiredSpaceModules(this.grid, components, options);
+        },
         /**
          * Authority-anchored phase for stateless visual presentation. Visitors
          * on another LAN server receive the owner's phase over signed
@@ -2455,8 +2468,8 @@ export default {
             return this.runtime.reconcileObject(objectOrId);
         },
 
-        dispatchObjectEvent(objectId, eventName, payload = {}) {
-            return this.runtime.dispatchObjectEvent(objectId, eventName, payload);
+        dispatchObjectEvent(objectId, eventName, payload = {}, options = {}) {
+            return this.runtime.dispatchObjectEvent(objectId, eventName, payload, options);
         },
 
         invokeComponentAction(componentId, actionName, args = {}) {

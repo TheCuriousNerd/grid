@@ -21,7 +21,11 @@ import {
     AI_DEV_PERMISSION_PROFILE,
     CodexAppServerAdapter,
     GRID_SPACE_DYNAMIC_TOOLS,
-    codexAppServerArgs
+    codexAppServerArgs,
+    codexBinaryCandidates,
+    minimalChildEnvironment,
+    spaceToolIsReadOnly,
+    spaceToolEditCost
 } from '../server/CodexAppServerAdapter.js';
 import { startServer } from '../../../../server/server.js';
 
@@ -208,11 +212,22 @@ test('Codex adapter uses a process-local restricted-read permission profile', as
         AI_DEV_DEFAULT_PERMISSION_CONFIG,
         `default_permissions="${AI_DEV_PERMISSION_PROFILE}"`
     );
-    assert.deepEqual(codexAppServerArgs(), [
+    const commonArgs = [
         '-c', AI_DEV_PERMISSION_CONFIG,
         '-c', AI_DEV_DEFAULT_PERMISSION_CONFIG,
+        '-c', 'features.multi_agent=true',
+        '-c', 'agents.max_threads=6',
+        '-c', 'mcp_servers.grid-dev={command="node",enabled=false}',
         'app-server', '--stdio'
-    ]);
+    ];
+    for (const platform of ['linux', 'darwin']) {
+        assert.deepEqual(codexAppServerArgs({ platform }), commonArgs);
+    }
+    const windowsArgs = [...commonArgs];
+    windowsArgs.splice(4, 0, '-c', 'features.prefer_mxc=true');
+    assert.deepEqual(codexAppServerArgs({ platform: 'win32' }), windowsArgs);
+    assert.deepEqual(codexAppServerArgs(), process.platform === 'win32' ? windowsArgs : commonArgs);
+    assert.doesNotMatch(AI_DEV_PERMISSION_CONFIG, /":root"/);
 
     const adapter = new CodexAppServerAdapter();
     adapter.permissionProfileId = AI_DEV_PERMISSION_PROFILE;
@@ -290,15 +305,25 @@ test('Codex adapter uses a process-local restricted-read permission profile', as
     assert.deepEqual(
         threadStart.dynamicTools.map((tool) => tool.name),
         [
-            'grid_observe_space',
+            'grid_conversations', 'grid_inspect_object_properties', 'grid_set_object_properties', 'grid_set_visibility', 'grid_duplicate_entities', 'grid_history',
+            'grid_component_catalog', 'grid_inspect_components', 'grid_edit_components', 'grid_component_action', 'grid_assets', 'grid_prefabs',
+            'grid_create_batch', 'grid_set_presentation', 'grid_configure_component',
+        'grid_frame_entities', 'grid_capture_scene', 'grid_save_space', 'grid_export_space',
+        'grid_observe_space',
+            'grid_inspect_modules',
+            'grid_remove_entity',
+            'grid_look_self', 'grid_capture_avatar_pov', 'grid_avatar_animations',
             'grid_move_self',
             'grid_spawn_primitive',
             'grid_transform_entity',
             'grid_rename_entity',
+            'grid_set_movement_locked',
             'grid_interact_entity'
         ]
     );
-    assert.match(threadStart.developerInstructions, /embodied as DEV/i);
+    assert.match(threadStart.developerInstructions, /world avatar is optional/i);
+    assert.match(threadStart.developerInstructions, /inspection, action, and verification/);
+    assert.equal(threadResume.developerInstructions, threadStart.developerInstructions);
     assert.match(
         threadStart.developerInstructions,
         /Workspace -> Review -> Syntax test -> Load for session/
@@ -309,6 +334,48 @@ test('Codex adapter uses a process-local restricted-read permission profile', as
     assert.doesNotMatch(threadStart.developerInstructions, /DEV window is open/i);
     assert.ok(requests.some((entry) => entry.method === 'thread/backgroundTerminals/clean'));
     assert.ok(requests.some((entry) => entry.method === 'thread/unsubscribe'));
+});
+
+test('Codex child environment preserves the Unicode MXC host path without inheriting secrets', () => {
+    const localAppData = 'C:\\Users\\Renée\\AppData\\Local';
+    const env = minimalChildEnvironment({
+        LOCALAPPDATA: localAppData,
+        USERPROFILE: 'C:\\Users\\Renée',
+        PATH: 'C:\\Windows\\System32',
+        OPENAI_API_KEY: 'must-not-inherit',
+        GITHUB_TOKEN: 'must-not-inherit',
+        UNRELATED_APP_SETTING: 'must-not-inherit'
+    });
+    assert.deepEqual(env, {
+        PATH: 'C:\\Windows\\System32',
+        USERPROFILE: 'C:\\Users\\Renée',
+        LOCALAPPDATA: localAppData,
+        NO_COLOR: '1',
+        GRID_AI_DEV_CHILD: '1'
+    });
+    assert.equal(minimalChildEnvironment({ LOCALAPPDATA: '' }).LOCALAPPDATA, undefined);
+});
+
+test('Codex adapter explains incompatible Windows sandboxes without granting root reads', async () => {
+    const adapter = new CodexAppServerAdapter();
+    const failure = new Promise((resolve) => {
+        adapter.pending.set('windows-error', {
+            timer: null,
+            reject: resolve
+        });
+    });
+    const original = 'error creating thread: failed to load AGENTS.md instructions for environment local: ' +
+        'fs sandbox helper failed with status exit code: 1: windows sandbox failed: ' +
+        'elevated Windows sandbox requires effective :root read access';
+    adapter._onMessage({ id: 'windows-error', error: { message: original, code: -32603, data: { test: true } } });
+    const error = await failure;
+    assert.match(error.message, /MXC-compatible Windows/);
+    assert.match(error.message, /WSL\/Linux/);
+    assert.ok(error.message.endsWith(original));
+    assert.equal(error.code, -32603);
+    assert.deepEqual(error.data, { test: true });
+    assert.equal(adapter.pending.size, 0);
+    assert.equal(adapter.permissionProfileId, null);
 });
 
 test('packaged Electron syntax checks run the child executable in Node mode', () => {
@@ -341,6 +408,9 @@ test('AI Dev limits are adjustable only inside server hard ceilings', () => {
         maxAttachmentSizeMb: 12
     });
     assert.deepEqual(normalizeAiDevLimits({}), DEFAULT_AI_DEV_LIMITS);
+    assert.equal(normalizeAiDevLimits({ maxSpaceActionsPerTurn: 4000 }).maxSpaceActionsPerTurn, 4000);
+    assert.equal(normalizeAiDevLimits({ maxSpaceActionsPerTurn: 10000 }).maxSpaceActionsPerTurn, 10000);
+    assert.equal(normalizeAiDevLimits({ maxSpaceActionsPerTurn: 10001 }).maxSpaceActionsPerTurn, 10000);
 });
 
 test('dropped files use the canonical workspace root and ignore replaceable imports links', async (t) => {
@@ -802,6 +872,14 @@ test('AI Dev resumes profile threads after host restart and clears them only on 
             kind: 'user-message',
             text: 'Keep this after restart'
         });
+        for (let chunk = 0; chunk < 1200; chunk++) {
+            firstHost._appendEvent(firstHost.threads.get(started.threadId), {
+                kind: 'assistant-delta', turnId: 'long-turn', itemId: 'answer', delta: `part-${chunk} `
+            });
+        }
+        const live = firstHost.threads.get(started.threadId);
+        assert.equal(live.events.length, 500, 'delegation keeps its bounded raw cursor log');
+        assert.ok(live.chatHistory.events.some(event => event.text === 'Keep this after restart'));
         firstHost._persistThreadStateNow();
         await firstHost.close();
         firstHost = null;
@@ -821,8 +899,11 @@ test('AI Dev resumes profile threads after host restart and clears them only on 
         assert.deepEqual([...secondSession.threads], [started.threadId]);
         const restored = secondHost.threads.get(started.threadId);
         assert.ok(restored);
-        assert.ok(restored.events.some((event) =>
+        assert.ok(restored.chatHistory.events.some((event) =>
             event.kind === 'user-message' && event.text === 'Keep this after restart'));
+        const answer = restored.chatHistory.events.find(event => event.kind === 'assistant-delta');
+        assert.equal(answer.delta, Array.from({ length: 1200 }, (_, i) => `part-${i} `).join(''));
+        assert.equal(restored.chatHistory.truncated, false);
         assert.equal(secondHost.persistedProfiles.has(ownerPublicKey), true);
 
         secondSession.deferredThreads.push({
@@ -898,6 +979,10 @@ test('AI Dev shares one durable capability session across same-profile connectio
         assert.deepEqual(secondReady.payload.threads.map((thread) => thread.threadId), [
             firstThread.value.threadId
         ]);
+        const emptySnapshot = await second.waitFor(message => message.type === 'thread/snapshot'
+            && message.payload.threadId === firstThread.value.threadId);
+        assert.deepEqual(emptySnapshot.payload.events, []);
+        assert.equal(emptySnapshot.payload.historyTruncated, false);
 
         const secondThread = await second.request('thread/start', { mode: 'module' });
         assert.equal(secondThread.ok, true);
@@ -917,6 +1002,11 @@ test('AI Dev shares one durable capability session across same-profile connectio
             restored.payload.threads.map((thread) => thread.threadId).sort(),
             [firstThread.value.threadId, secondThread.value.threadId].sort()
         );
+        for (const threadId of [firstThread.value.threadId, secondThread.value.threadId]) {
+            const snapshot = await third.waitFor(message => message.type === 'thread/snapshot'
+                && message.payload.threadId === threadId);
+            assert.deepEqual(snapshot.payload.events, [], 'persisted empty threads receive snapshots after restart');
+        }
 
         const cleared = await third.request('data/clear');
         assert.equal(cleared.ok, true);
@@ -979,7 +1069,7 @@ test('AI Dev factory reset keeps its index when Codex cannot delete a saved thre
     }
 });
 
-test('sandbox mode denies app-server permission expansion requests without prompting', async () => {
+test('sandbox mode presents expanded-access requests for an explicit turn-scoped user decision', async () => {
     const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'grid-ai-dev-permission-denial-'));
     const host = new AgentHost({ dataDir, enabled: true, adapterName: 'mock' });
     const session = createHostSession(host);
@@ -1003,17 +1093,21 @@ test('sandbox mode denies app-server permission expansion requests without promp
             }
         });
 
-        assert.deepEqual(responses, [{
-            id: 'permission-request-1',
-            result: { permissions: {}, scope: 'turn' }
-        }]);
-        assert.equal(host.pendingApprovals.size, 0);
+        assert.deepEqual(responses, [], 'no automatic user decision is fabricated');
+        assert.equal(host.pendingApprovals.size, 1);
         const thread = host.threads.get(started.threadId);
-        assert.ok(thread.events.some((event) =>
-            event.kind === 'approval-denied-policy' &&
-            event.turnId === 'turn-permission-1' &&
-            event.approvalType === 'permissions'));
-        assert.equal(thread.events.some((event) => event.kind === 'approval-requested'), false);
+        const event = thread.events.find(event => event.kind === 'approval-requested');
+        assert.equal(event.approvalType, 'permissions');
+        assert.equal(event.turnId, 'turn-permission-1');
+        assert.deepEqual(event.availableDecisions, ['accept', 'decline']);
+        assert.deepEqual(event.permissions, { filesystem: { write: ['/tmp/outside-module-workspace'] }, network: { enabled: true } });
+        await assert.rejects(host._respondApproval(session, { requestId: event.requestId, decision: 'acceptForSession' }), /not available/);
+        assert.equal(responses.length, 0);
+        await host._respondApproval(session, { requestId: event.requestId, decision: 'accept' });
+        assert.deepEqual(responses, [{ id: 'permission-request-1', result: {
+            permissions: event.permissions, scope: 'turn'
+        } }]);
+        assert.equal(host.pendingApprovals.size, 0);
     } finally {
         await host.close();
         await fs.rm(dataDir, { recursive: true, force: true });
@@ -1287,13 +1381,15 @@ test('workspace delete removes one sandbox file and reset restores the default s
             'AGENTS.md',
             'README.md',
             'module.js',
+            'references/API_QUICK_REFERENCE.md',
+            'references/NATIVE_AUTHORING.md',
             'references/hello-grid.js',
             'references/MODULE_SYSTEM.md',
             'references/HOT_RELOAD.md'
         ]) {
             assert.ok(restored.files.some((file) => file.path === expected), expected);
         }
-        assert.equal(restored.files.length, 6, 'reset leaves only the default scaffold');
+        assert.equal(restored.files.length, 8, 'reset leaves only the default scaffold');
         assert.match(
             await fs.readFile(path.join(workspace, 'module.js'), 'utf8'),
             /ext\.ai-dev-workspace/,
@@ -1355,6 +1451,7 @@ test('module workspace requests review, syntax-check, and integrity-pin source w
             file.size === largeAttachmentBytes.length &&
             file.category === 'import'));
         for (const reference of [
+            'references/API_QUICK_REFERENCE.md',
             'references/hello-grid.js',
             'references/MODULE_SYSTEM.md',
             'references/HOT_RELOAD.md'
@@ -1654,6 +1751,7 @@ test('AI Dev refreshes bounded versioned Workspace guidance without following sw
         const modulePath = path.join(workspace, 'module.js');
         const readmePath = path.join(workspace, 'README.md');
         for (const reference of [
+            'references/API_QUICK_REFERENCE.md',
             'references/hello-grid.js',
             'references/MODULE_SYSTEM.md',
             'references/HOT_RELOAD.md'
@@ -1661,7 +1759,7 @@ test('AI Dev refreshes bounded versioned Workspace guidance without following sw
             assert.equal(await fs.stat(path.join(workspace, reference)).then(() => true), true);
         }
         const initialAgents = await fs.readFile(agentsPath, 'utf8');
-        assert.match(initialAgents, /Managed guidance version: 2/);
+        assert.match(initialAgents, /Managed guidance version: 9/);
         assert.match(initialAgents, /Workspace -> Review -> Syntax test -> Load for session/);
         assert.match(initialAgents, /Load & install/);
         assert.match(initialAgents, /Never claim[\s\S]*loaded[\s\S]*installed/i);
@@ -1707,7 +1805,7 @@ test('AI Dev refreshes bounded versioned Workspace guidance without following sw
         assert.equal(session.workspace, cachedWorkspace);
 
         const refreshedAgents = await fs.readFile(agentsPath, 'utf8');
-        assert.match(refreshedAgents, /Managed guidance version: 2/);
+        assert.match(refreshedAgents, /Managed guidance version: 9/);
         assert.match(refreshedAgents, /Workspace -> Review -> Syntax test -> Load for session/);
         assert.match(refreshedAgents, /Load & install/);
         assert.match(refreshedAgents, /User-authored AGENTS note/);
@@ -1723,7 +1821,7 @@ test('AI Dev refreshes bounded versioned Workspace guidance without following sw
         assert.match(refreshedReadme, /User-authored README note/);
 
         const refreshedModule = await fs.readFile(modulePath, 'utf8');
-        assert.match(refreshedModule, /Starter code for the sandboxed AI Dev workspace/);
+        assert.match(refreshedModule, /A small, reload-safe window with profile-local state/);
         assert.match(refreshedModule, /user-authored change/);
 
         await fs.writeFile(
@@ -1807,4 +1905,97 @@ User-authored legacy AGENTS note.
         await host.close();
         await fs.rm(dataDir, { recursive: true, force: true });
     }
+});
+
+test('scene and avatar captures use native image content only for capture tools', async () => {
+    const host = Object.create(AgentHost.prototype);
+    const replies = [];
+    host.adapter = { respond: (id, response) => replies.push(response) };
+    const screenshot = { mimeType: 'image/jpeg', scope: '3d-scene-only', width: 640, height: 360, data: Buffer.from([255,216,255,0]).toString('base64') };
+    host._respondSpaceToolUpstream('image', true, screenshot, 'grid_capture_scene');
+    assert.deepEqual(replies[0].contentItems.map(i => i.type), ['inputText','inputImage']);
+    assert.equal(replies[0].contentItems[1].imageUrl, `data:image/jpeg;base64,${screenshot.data}`);
+    host._respondSpaceToolUpstream('pov', true, { ...screenshot, viewpoint: 'avatar' }, 'grid_capture_avatar_pov');
+    assert.equal(replies.at(-1).contentItems[1].imageUrl, `data:image/jpeg;base64,${screenshot.data}`);
+    assert.doesNotMatch(replies[0].contentItems[0].text, /"data"/);
+    host._respondSpaceToolUpstream('ordinary', true, screenshot, 'grid_observe_space');
+    assert.deepEqual(replies[2].contentItems.map(i => i.type), ['inputText']);
+    host._respondSpaceToolUpstream('bad', true, { ...screenshot, data: 'not-an-image' }, 'grid_capture_scene');
+    assert.equal(replies[3].success, false);
+});
+
+test('world-action enforcement honors a saved 4,000-action budget', (t) => {
+    const host = Object.create(AgentHost.prototype);
+    const responses = [], sent = [];
+    const session = { id: 's', limits: normalizeAiDevLimits({ maxSpaceActionsPerTurn: 4000 }), sockets: new Set() };
+    const socket = { readyState: 1, aiSession: session, send: raw => sent.push(JSON.parse(raw)) };
+    session.sockets.add(socket);
+    const thread = { id: 't', sessionId: 's', controllerSocket: socket, spaceToolCallsByTurn: new Map([['turn', 3999]]) };
+    Object.assign(host, {
+        threads: new Map([['t', thread]]), sessions: new Map([['s', session]]),
+        pendingSpaceTools: new Map(), adapter: { respond: (id, response) => responses.push(response) }
+    });
+    t.after(() => {
+        for (const pending of host.pendingSpaceTools.values()) clearTimeout(pending.timer);
+    });
+    const params = { threadId: 't', turnId: 'turn', tool: 'grid_spawn_primitive', arguments: { primitive: 'cube' } };
+    host._queueSpaceToolRequest({ id: 1, params });
+    assert.equal(sent.length, 1, 'the 4,000th action reaches the owning window');
+    assert.equal(thread.spaceToolCallsByTurn.get('turn'), 4000);
+    host._queueSpaceToolRequest({ id: 2, params });
+    assert.equal(sent.length, 1, 'the 4,001st action is blocked');
+    assert.equal(responses[0].success, false);
+    assert.match(responses[0].contentItems[0].text, /4000 world actions/);
+});
+
+test('batch creation and movement locks consume individual world-action allowances', async () => {
+    for (const [tool, args] of [
+        ['grid_create_batch', { objects: [{}, {}] }],
+        ['grid_set_movement_locked', { entityIds: ['a', 'b'], locked: true }],
+        ['grid_set_visibility', { entityIds: ['a', 'b'], visible: false }],
+        ['grid_duplicate_entities', { action: 'apply', entityIds: ['a'], expectedEntityIds: ['a','child'] }],
+        ['grid_history', { action: 'undo', entityIds: ['a'], space: true, expectedEntryId: 'entry' }]
+    ]) {
+        const host = Object.create(AgentHost.prototype);
+        const responses = [], sent = [];
+        const session = { id: 's', limits: { maxSpaceActionsPerTurn: 2 }, sockets: new Set() };
+        const socket = { readyState: 1, aiSession: session, send: raw => sent.push(JSON.parse(raw)) };
+        session.sockets.add(socket);
+        const thread = { id: 't', sessionId: 's', controllerSocket: socket, spaceToolCallsByTurn: new Map([['turn', 1]]) };
+        Object.assign(host, { threads: new Map([['t',thread]]), sessions: new Map([['s',session]]), adapter: { respond: (id,r) => responses.push(r) } });
+        host._queueSpaceToolRequest({ id: 1, params: { threadId: 't', turnId: 'turn', tool, arguments: args } });
+        assert.equal(sent.length, 0);
+        assert.equal(responses[0].success, false);
+        assert.match(responses[0].contentItems[0].text, /world actions/);
+    }
+});
+
+
+test('Codex discovery supports current and legacy macOS bundles without relying on shell PATH', () => {
+    const candidates = codexBinaryCandidates('/custom/codex', { platform: 'darwin', homeDir: '/Users/test' });
+    assert.deepEqual(candidates.slice(0, 2), ['/custom/codex', 'codex']);
+    assert.ok(candidates.includes('/Applications/Codex.app/Contents/Resources/codex-cli/bin/codex'));
+    assert.ok(candidates.includes('/Applications/Codex.app/Contents/Resources/codex'));
+    assert.ok(candidates.includes('/Users/test/Applications/Codex.app/Contents/Resources/codex-cli/bin/codex'));
+    assert.ok(candidates.includes('/opt/homebrew/bin/codex'));
+    assert.ok(candidates.includes('/usr/local/bin/codex'));
+    assert.equal(codexBinaryCandidates('codex', { platform: 'darwin', homeDir: '/Users/test' }).filter(value => value === 'codex').length, 1);
+    assert.deepEqual(codexBinaryCandidates('/custom/codex', { platform: 'linux' }), ['/custom/codex', 'codex']);
+});
+
+
+test('object inspection uses read allowances and mutations account for every inspected target', () => {
+    for (const [tool,args] of [
+        ['grid_inspect_object_properties',{entityId:'a'}],
+        ['grid_duplicate_entities',{action:'inspect',entityIds:['a']}],
+        ['grid_history',{action:'inspect'}]
+    ]) {
+        assert.equal(spaceToolIsReadOnly(tool,args),true);
+        assert.equal(spaceToolEditCost(tool,args),0);
+    }
+    assert.equal(spaceToolEditCost('grid_duplicate_entities',{action:'apply',entityIds:['root'],expectedEntityIds:['root','child']}),2);
+    assert.equal(spaceToolEditCost('grid_set_visibility',{entityIds:['a','b']}),2);
+    assert.equal(spaceToolEditCost('grid_history',{action:'undo',entityIds:['a','b'],space:true}),3);
+    assert.equal(spaceToolEditCost('grid_history',{action:'redo',entityIds:[],space:true}),1);
+    assert.equal(spaceToolEditCost('grid_set_object_properties',{entityId:'a',properties:{visible:false,opacity:.5}}),1);
 });

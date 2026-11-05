@@ -3,8 +3,12 @@ import test from 'node:test';
 import * as THREE from 'three';
 
 import { AVATAR_DISC_CENTER_HEIGHT } from '../src/core/avatarDisc.js';
+import { InputController } from '../src/modules/core/input/InputController.js';
 import SceneModule, {
     CAMERA_MODE_TRANSITION_DURATION,
+    avatarCameraHeightKey,
+    normalizeAvatarCameraHeightOffsets,
+    normalizeAvatarOrbitOrigins,
     DEFAULT_THIRD_PERSON_POSITION_OFFSET,
     DEFAULT_THIRD_PERSON_ROTATION_OFFSET,
     MAX_LOOK_PITCH,
@@ -144,6 +148,52 @@ function createHarness({ walkMode = false, input = null } = {}) {
     };
     return { scene, storageWrites, emitted, modules };
 }
+
+test('browser right-drags rotate the navigation camera and release through the normal input path', (t) => {
+    const previousWindow = globalThis.window;
+    const previousDocument = globalThis.document;
+    globalThis.window = { addEventListener() {}, removeEventListener() {} };
+    globalThis.document = { pointerLockElement: null };
+    const controller = new InputController();
+    t.after(() => {
+        controller.dispose();
+        globalThis.window = previousWindow;
+        globalThis.document = previousDocument;
+    });
+    const input = {
+        controller,
+        getKeys: () => controller.keys,
+        getMouseDelta: () => controller.getMouseDelta()
+    };
+    const { scene, modules } = createHarness({ input });
+    let locks = 0;
+    scene.renderer = { domElement: { requestPointerLock: () => { locks++; return Promise.resolve(); } } };
+    for (const method of ['_canBrowserCameraDrag', 'onBrowserCameraDrag', 'onWindowMouseMove', 'onWindowMouseUp']) {
+        scene[method] = SceneModule[method].bind(scene);
+    }
+    scene.onBrowserCameraDrag({ type: 'start', movementX: 12, movementY: 4 });
+    assert.equal(controller.isRightMouseDown, true);
+    assert.equal(scene.rightDown.moved, true);
+    assert.equal(locks, 1);
+    scene.handleInput(0.016);
+    assert.ok(Math.abs(cameraOrientation(scene.camera).y + 0.06) < 1e-8);
+    assert.ok(Math.abs(cameraOrientation(scene.camera).x + 0.02) < 1e-8);
+
+    scene.onBrowserCameraDrag({ type: 'move', movementX: -2, movementY: 0 });
+    scene.onBrowserCameraDrag({ type: 'end', movementX: 0, movementY: 0 });
+    assert.equal(controller.isRightMouseDown, false);
+    assert.equal(scene.rightDown, null);
+    scene.handleInput(0.016);
+    const released = scene.camera.quaternion.clone();
+    scene.onBrowserCameraDrag({ type: 'move', movementX: 100, movementY: 100 });
+    scene.handleInput(0.016);
+    assert.deepEqual(scene.camera.quaternion.toArray(), released.toArray(), 'late samples cannot restart a released drag');
+
+    modules.set('core.ui', { api: { isRightDragCameraEnabled: () => false } });
+    scene.onBrowserCameraDrag({ type: 'start', movementX: 30, movementY: 0 });
+    assert.equal(controller.isRightMouseDown, false, 'a reassigned right button remains with the page');
+    assert.equal(scene.rightDown, null);
+});
 
 test('third-person offset normalization clamps unsafe values and preserves defaults', () => {
     assert.deepEqual(normalizeThirdPersonPositionOffset(),
@@ -1028,4 +1078,532 @@ test('legacy direct camera teleports become player teleports in third person', (
         20 + AVATAR_DISC_CENTER_HEIGHT,
         34
     ]);
+});
+
+test('direct camera teleports in third-person Walk Mode use the active avatar eye height', () => {
+    for (const vrm of [false, true]) {
+        const { scene } = createHarness({ walkMode: true });
+        if (vrm) {
+            scene.avatarCameraKey = 'vrm:' + 'a'.repeat(64);
+            scene.avatarOrbitOrigins = { [scene.avatarCameraKey]: 1.5 };
+            scene.thirdPersonPositionOffset.y = 0.2;
+            scene.camera.position.y = getFirstPersonCameraHeight(true, scene);
+        }
+        scene.api.setCameraMode('third', { persist: false });
+        scene.camera.position.set(10, 20, 30);
+        scene.api.resetMovement();
+
+        const eyeHeight = getFirstPersonCameraHeight(true, scene);
+        assert.deepEqual(scene.api.getPlayerPose().position,
+            { x: 10, y: 20 - eyeHeight, z: 30 });
+        assert.ok(Math.abs(scene.camera.position.y - 20) < 1e-9,
+            'reapplying the orbit offset preserves the authored eye height');
+    }
+});
+
+
+test('stationary camera yaw/pitch and free look leave avatar facing unchanged, movement faces travel and mode handoffs retain it', () => {
+    const input = createLookInput();
+    let keys = { ...IDLE_KEYS };
+    input.getKeys = () => keys;
+    const { scene } = createHarness({ input });
+    const originalYaw = scene.api.getPlayerPose().rotation.y;
+    scene.api.setCameraMode('third');
+    const before = scene.camera.quaternion.clone();
+    input.look(45, 12); scene.handleInput(0.016);
+    assert.ok(before.angleTo(scene.camera.quaternion) > 0.1);
+    assert.equal(scene.api.getPlayerPose().rotation.y, originalYaw);
+    scene.leftCameraDelta = { x: 30, y: 0 }; scene.handleInput(0.016);
+    assert.equal(scene.api.getPlayerPose().rotation.y, originalYaw);
+    assert.deepEqual(scene.leftCameraDelta, { x: 0, y: 0 });
+    scene.freeLookDelta = { x: 25, y: 4 }; scene.handleInput(0.016);
+    assert.equal(scene.api.getPlayerPose().rotation.y, originalYaw);
+    const previous = scene.thirdPersonPlayerPosition.clone();
+    keys = { ...IDLE_KEYS, forward: true }; scene.handleInput(0.1);
+    const motion = scene.thirdPersonPlayerPosition.clone().sub(previous);
+    const facing = scene.api.getPlayerPose().rotation.y;
+    assert.ok(Math.abs(facing - Math.atan2(-motion.x, -motion.z)) < 1e-8);
+    scene.velocity.set(0, 0, 0); keys = { ...IDLE_KEYS };
+    scene.api.setCameraMode('first'); input.look(20, 0); scene.handleInput(0.016);
+    assert.equal(scene.api.getPlayerPose().rotation.y, facing);
+    scene.api.setCameraMode('third'); assert.equal(scene.api.getPlayerPose().rotation.y, facing);
+});
+
+
+test('MMO movement retains disk and VRM facing; directional movement restores facing travel', () => {
+    for (const mode of ['first', 'third']) for (const avatar of ['disc', 'vrm:' + 'a'.repeat(64)]) {
+        const input = createLookInput();
+        let keys = { ...IDLE_KEYS };
+        input.getKeys = () => keys;
+        const { scene } = createHarness({ input });
+        let enabled = true;
+        const get = scene.grid.modules.get;
+        scene.grid.modules.get = id => id === 'core.ui'
+            ? { api: { isRightDragCameraEnabled: () => enabled } } : get(id);
+        scene.avatarCameraKey = avatar;
+        scene.directionalMovement = false;
+        scene.api.setCameraMode(mode);
+        scene.spatialPlayerYaw = 0.35;
+        for (const key of ['left', 'right', 'backward', 'forward']) {
+            scene.velocity.set(0, 0, 0);
+            keys = { ...IDLE_KEYS, [key]: true };
+            const before = { ...scene.api.getPlayerPose().position };
+            scene.handleInput(0.1);
+            assert.notDeepEqual(scene.api.getPlayerPose().position, before);
+            assert.equal(scene.api.getPlayerPose().rotation.y, 0.35, `${avatar} ${mode} ${key} keeps facing`);
+        }
+        enabled = false;
+        scene.directionalMovement = true;
+        scene.velocity.set(0, 0, 0);
+        keys = { ...IDLE_KEYS, right: true };
+        scene.handleInput(0.1);
+        assert.ok(Math.abs(scene.api.getPlayerPose().rotation.y + Math.PI / 2) < 1e-8,
+            'directional movement faces along travel independently of camera drag');
+    }
+});
+
+test('MMO keyboard turns the body and forward/back movement follows its heading; directional S turns around', () => {
+    for (const mode of ['first', 'third']) {
+        const input = createLookInput();
+        let keys = { ...IDLE_KEYS };
+        input.getKeys = () => keys;
+        const { scene } = createHarness({ input });
+        scene.api.setCameraMode(mode);
+        scene.directionalMovement = false;
+        scene.spatialPlayerYaw = 0;
+        keys = { ...IDLE_KEYS, rotateLeft: true };
+        scene.handleInput(0.2);
+        assert.ok(Math.abs(scene.spatialPlayerYaw - 0.3) < 1e-8);
+        keys = { ...IDLE_KEYS, backward: true };
+        scene.velocity.set(0, 0, 0);
+        const before = scene.api.getPlayerPose().position;
+        scene.handleInput(0.1);
+        const after = scene.api.getPlayerPose();
+        assert.ok(after.position.x > before.x && after.position.z > before.z);
+        assert.ok(Math.abs(after.rotation.y - 0.3) < 1e-8, 'S backs up without turning');
+        scene.directionalMovement = true;
+        scene.velocity.set(0, 0, 0);
+        scene.handleInput(0.1);
+        assert.ok(Math.abs(Math.abs(scene.spatialPlayerYaw - 0.3) - Math.PI) < 1e-8,
+            'directional S faces the opposite camera direction');
+    }
+});
+
+test('right camera steering owns facing between mouse samples in both movement modes', () => {
+    for (const mode of ['first', 'third']) for (const directional of [false, true]) {
+        for (const avatar of ['disc', 'vrm:' + 'a'.repeat(64)]) {
+            const input = createLookInput();
+            let keys = { ...IDLE_KEYS };
+            input.getKeys = () => keys;
+            const { scene } = createHarness({ input });
+            scene.api.setCameraMode(mode);
+            scene.directionalMovement = directional;
+            scene.avatarCameraKey = avatar;
+            scene.disableRightDragVrmTurning = false;
+            scene.rightDown = { moved: true };
+            for (const key of ['left', 'right', 'forward', 'backward', 'rotateLeft', 'rotateRight']) {
+                keys = { ...IDLE_KEYS, [key]: true };
+                for (const delta of [30, 0, 0, -10, 0, 0]) {
+                    input.look(delta, 0);
+                    scene.handleInput(0.016);
+                    const orbit = mode === 'third' ? scene.thirdPersonPlayerQuaternion : scene.camera.quaternion;
+                    const yaw = new THREE.Euler().setFromQuaternion(orbit, 'YXZ').y;
+                    assert.ok(Math.abs(scene.api.getPlayerPose().rotation.y - yaw) < 1e-8,
+                        `${avatar} ${mode} directional=${directional} ${key} delta=${delta}`);
+                }
+            }
+            scene.rightDown = null;
+            scene.velocity.set(0, 0, 0);
+            keys = { ...IDLE_KEYS, backward: true };
+            const retained = scene.spatialPlayerYaw;
+            scene.handleInput(0.1);
+            if (directional) assert.ok(Math.abs(scene.spatialPlayerYaw - retained) > 1,
+                'directional travel regains facing after the drag ends');
+            else assert.equal(scene.spatialPlayerYaw, retained, 'MMO backing up retains facing');
+        }
+    }
+});
+
+test('right camera steering uses the new heading for movement in the same frame and honors avatar turning opt-out', () => {
+    for (const mode of ['first', 'third']) for (const directional of [false, true]) {
+        const input = createLookInput();
+        input.getKeys = () => ({ ...IDLE_KEYS, forward: true });
+        const { scene } = createHarness({ input });
+        scene.api.setCameraMode(mode);
+        scene.directionalMovement = directional;
+        scene.rightDown = { moved: true };
+        const before = scene.api.getPlayerPose().position;
+        input.look(100, 0);
+        scene.handleInput(0.1);
+        const after = scene.api.getPlayerPose();
+        const travelYaw = Math.atan2(-(after.position.x - before.x), -(after.position.z - before.z));
+        assert.ok(Math.abs(travelYaw - after.rotation.y) < 1e-8, 'no prior-heading movement frame');
+        scene.disableRightDragDiscTurning = true;
+        scene.directionalMovement = false;
+        const retained = scene.spatialPlayerYaw;
+        input.look(30, 0); scene.handleInput(0.1);
+        assert.equal(scene.spatialPlayerYaw, retained, 'orbit-only preference still keeps independent body facing');
+    }
+});
+
+test('right camera drag turns the identity disk by default and can be disabled', () => {
+    for (const mode of ['first', 'third']) {
+        const input = createLookInput();
+        const { scene } = createHarness({ input });
+        scene.api.setCameraMode(mode);
+        scene.rightDown = { moved: true };
+        const root = { ...scene.api.getPlayerPose().position };
+        input.look(45, 12); scene.handleInput(0.016);
+        const orbit = mode === 'third' ? scene.thirdPersonPlayerQuaternion : scene.camera.quaternion;
+        const yaw = new THREE.Euler().setFromQuaternion(orbit, 'YXZ').y;
+        assert.ok(Math.abs(scene.api.getPlayerPose().rotation.y - yaw) < 1e-8);
+        assert.notEqual(yaw, 0);
+        assert.deepEqual(scene.api.getPlayerPose().position, root, 'turning does not move the body');
+        scene.disableRightDragDiscTurning = true;
+        const view = scene.camera.quaternion.clone();
+        input.look(30, 0); scene.handleInput(0.016);
+        assert.ok(view.angleTo(scene.camera.quaternion) > 0.01);
+        assert.equal(scene.api.getPlayerPose().rotation.y, yaw);
+    }
+});
+
+test('touch look turns either avatar and drives forward along the new heading in the same frame', () => {
+    for (const mode of ['first', 'third']) for (const directional of [false, true]) {
+        for (const avatar of ['disc', 'vrm:' + 'a'.repeat(64)]) {
+            const input = createLookInput();
+            let looking = true;
+            let keys = { ...IDLE_KEYS };
+            input.isTouchLooking = () => looking;
+            input.getKeys = () => keys;
+            const { scene, modules } = createHarness({ input });
+            scene.api.setCameraMode(mode);
+            scene.directionalMovement = directional;
+            scene.avatarCameraKey = avatar;
+            // These are desktop mouse preferences, not touch navigation gates.
+            scene.disableRightDragDiscTurning = true;
+            scene.disableRightDragVrmTurning = true;
+            modules.set('core.ui', { api: { isRightDragCameraEnabled: () => false } });
+            const before = scene.api.getPlayerPose().position;
+            input.look(100, 12);
+            scene.handleInput(0.1);
+            const facing = scene.spatialPlayerYaw;
+            assert.ok(Math.abs(facing + 0.5) < 1e-8, `${avatar} ${mode} turns with touch`);
+            assert.deepEqual(scene.api.getPlayerPose().position, before, 'looking alone does not translate');
+
+            keys = { ...IDLE_KEYS, forward: true };
+            input.look(30, 0);
+            scene.handleInput(0.1);
+            const after = scene.api.getPlayerPose();
+            const travelYaw = Math.atan2(-(after.position.x - before.x), -(after.position.z - before.z));
+            assert.ok(Math.abs(travelYaw - after.rotation.y) < 1e-8, 'forward uses this frame\'s heading');
+            assert.ok(Math.abs(after.rotation.y + 0.65) < 1e-8);
+
+            keys = { ...IDLE_KEYS, right: true, rotateLeft: true };
+            scene.handleInput(0.1);
+            assert.ok(Math.abs(scene.spatialPlayerYaw + 0.65) < 1e-8, 'steering persists between samples');
+            looking = false;
+            scene.velocity.set(0, 0, 0);
+            keys = { ...IDLE_KEYS, backward: true };
+            scene.handleInput(0.1);
+            if (directional) assert.ok(Math.abs(scene.spatialPlayerYaw + 0.65) > 1,
+                'directional travel regains facing after release');
+            else assert.ok(Math.abs(scene.spatialPlayerYaw + 0.65) < 1e-8,
+                'MMO travel retains the new heading after release');
+        }
+    }
+});
+
+test('right-drag turning defaults off for VRMs and switches between independent avatar preferences', () => {
+    for (const mode of ['first', 'third']) {
+        const input = createLookInput();
+        const { scene } = createHarness({ input });
+        scene.api.setCameraMode(mode);
+        scene.rightDown = { moved: true };
+        scene.avatarCameraKey = 'vrm:' + 'a'.repeat(64);
+        const originalYaw = scene.api.getPlayerPose().rotation.y;
+        const originalView = scene.camera.quaternion.clone();
+        input.look(45, 0); scene.handleInput(0.016);
+        assert.equal(scene.api.getPlayerPose().rotation.y, originalYaw, 'VRM remains independent by default');
+        assert.ok(originalView.angleTo(scene.camera.quaternion) > 0.01, 'camera still orbits');
+        scene.disableRightDragVrmTurning = false;
+        scene.disableRightDragDiscTurning = true;
+        input.look(30, 0); scene.handleInput(0.016);
+        const vrmYaw = scene.api.getPlayerPose().rotation.y;
+        assert.notEqual(vrmYaw, originalYaw, 'VRM can opt into turning independently');
+        scene.avatarCameraKey = 'disc';
+        input.look(30, 0); scene.handleInput(0.016);
+        assert.equal(scene.api.getPlayerPose().rotation.y, vrmYaw, 'disk setting applies as soon as the avatar changes');
+        scene.disableRightDragDiscTurning = false;
+        input.look(30, 0); scene.handleInput(0.016);
+        assert.notEqual(scene.api.getPlayerPose().rotation.y, vrmYaw, 'disk can turn independently');
+    }
+});
+
+function avatarHeightHarness(options) {
+    const h = createHarness(options);
+    for (const name of ['_persistAvatarCameraHeight', '_restoreAvatarCameraHeight']) h.scene[name] = SceneModule[name].bind(h.scene);
+    h.scene.avatarCameraKey = 'disc'; h.scene.avatarCameraHeightOffsets = {}; h.scene.avatarOrbitOrigins = {};
+    for (const name of ['getAvatarOrbitOrigin', 'setAvatarOrbitOriginHeight', 'captureAvatarOrbitOrigin', 'resetAvatarOrbitOrigin']) h.scene.api[name] = SceneModule.api[name].bind(h.scene);
+    return h;
+}
+const avatarA = { kind: 'vrm', hash: 'a'.repeat(64), name: 'A.vrm', size: 100 };
+const avatarB = { kind: 'vrm', hash: 'b'.repeat(64), name: 'B.vrm', size: 100 };
+
+test('avatar scale moves the orbit and eye height without changing body, collision, distance or calibrated heights', () => {
+    for (const mode of ['first', 'third']) {
+        const { scene, storageWrites } = avatarHeightHarness({ walkMode: true });
+        scene._restoreAvatarCameraHeight({ avatarModel: avatarA });
+        scene.api.setAvatarOrbitOriginHeight(1.5);
+        scene.api.setThirdPersonPositionOffset({ x: 0.2, y: 0.1, z: 3 });
+        scene.api.setCameraMode(mode);
+        if (mode === 'third') { scene._rotateThirdPersonOrbitOnLocalX(0.4); scene._syncThirdPersonCamera(); }
+        const body = scene.api.getPlayerPose();
+        const camera = scene.camera.position.clone();
+        const view = scene.camera.quaternion.clone();
+        const capsule = SceneModule._walkPhysicsCenter.call(scene, scene._getMovementPosition());
+        for (const scale of [2, 0.25, 4, 1, 0.5, 1]) {
+            scene._restoreAvatarCameraHeight({ avatarModel: { ...avatarA, scale } });
+            assert.ok(Math.abs(scene.camera.position.y - camera.y - 1.6 * (scale - 1)) < 1e-8);
+            assert.equal(scene.camera.position.x, camera.x); assert.equal(scene.camera.position.z, camera.z);
+            assert.ok(view.angleTo(scene.camera.quaternion) < 1e-7);
+            const nextBody = scene.api.getPlayerPose();
+            assert.ok(new THREE.Vector3().copy(nextBody.position).distanceTo(body.position) < 1e-8);
+            assert.deepEqual(nextBody.rotation, body.rotation);
+            assert.ok(new THREE.Vector3().copy(SceneModule._walkPhysicsCenter.call(scene, scene._getMovementPosition())).distanceTo(capsule) < 1e-8);
+            assert.equal(scene.api.getAvatarOrbitOrigin().height, 1.5 * scale);
+            assert.equal(scene.api.getAvatarOrbitOrigin().currentHeight, 1.6 * scale);
+            assert.equal(scene.thirdPersonPositionOffset.y, 0.1);
+            assert.equal(scene.avatarOrbitOrigins[avatarCameraHeightKey(avatarA)], 1.5);
+        }
+        const restored = avatarHeightHarness().scene;
+        restored.avatarOrbitOrigins = normalizeAvatarOrbitOrigins(storageWrites.filter(w => w.key === 'avatarOrbitOrigins').at(-1).value);
+        restored.avatarCameraHeightOffsets = normalizeAvatarCameraHeightOffsets(storageWrites.filter(w => w.key === 'avatarCameraHeightOffsets').at(-1).value);
+        restored._restoreAvatarCameraHeight({ avatarModel: { ...avatarA, scale: 2 } });
+        assert.equal(restored.api.getAvatarOrbitOrigin().currentHeight, 3.2, 'saved heights are scaled once on restoration');
+        restored._restoreAvatarCameraHeight({ avatarModel: avatarB });
+        assert.equal(restored.api.getAvatarOrbitOrigin().currentHeight, AVATAR_DISC_CENTER_HEIGHT);
+        restored._restoreAvatarCameraHeight({ avatarModel: { ...avatarA, scale: 2 } });
+        assert.equal(restored.api.getAvatarOrbitOrigin().currentHeight, 3.2);
+    }
+});
+
+test('capturing and clearing a scaled orbit origin preserve framing and store the calibration at 1x', () => {
+    for (const scale of [0.25, 0.5, 2, 4]) for (const mode of ['first', 'third']) {
+        const { scene } = avatarHeightHarness();
+        scene._restoreAvatarCameraHeight({ avatarModel: { ...avatarA, scale } });
+        scene.api.setThirdPersonPositionOffset({ y: 1.3 });
+        scene.api.setCameraMode(mode);
+        const camera = scene.camera.position.clone();
+        assert.equal(scene.api.captureAvatarOrbitOrigin().height, 1.6 * scale);
+        assert.ok(camera.distanceTo(scene.camera.position) < 1e-9);
+        assert.equal(scene.avatarOrbitOrigins[avatarCameraHeightKey(avatarA)], 1.6);
+        scene.api.resetAvatarOrbitOrigin();
+        assert.ok(camera.distanceTo(scene.camera.position) < 1e-9);
+        scene.api.setAvatarOrbitOriginHeight(1.5 * scale);
+        assert.equal(scene.api.getAvatarOrbitOrigin().height, 1.5 * scale);
+        scene._restoreAvatarCameraHeight({ avatarModel: avatarA });
+        assert.equal(scene.api.getAvatarOrbitOrigin().height, 1.5);
+    }
+});
+
+test('crouched VRM calibration preserves the camera, feet and capsule across origin capture and reset', () => {
+    for (const scale of [0.25, 1, 4]) for (const mode of ['first', 'third']) {
+        const { scene } = avatarHeightHarness({ walkMode: true });
+        scene._restoreAvatarCameraHeight({ avatarModel: { ...avatarA, scale } });
+        scene.api.setThirdPersonPositionOffset({ y: 1.3 });
+        scene.api.setCameraMode(mode);
+        scene.crouching = true;
+        scene.crouchAmount = 1;
+        if (mode === 'first') scene.camera.position.y = getFirstPersonCameraHeight(true, scene);
+        else scene._syncThirdPersonCamera();
+        const camera = scene.camera.position.clone();
+        const feet = scene.api.getPlayerPose().position;
+        const capsule = SceneModule._walkPhysicsCenter.call(scene, scene._getMovementPosition());
+        for (const action of ['captureAvatarOrbitOrigin', 'resetAvatarOrbitOrigin']) {
+            scene.api[action]();
+            assert.ok(camera.distanceTo(scene.camera.position) < 1e-8, `${mode} ${action} preserves framing`);
+            assert.ok(new THREE.Vector3().copy(scene.api.getPlayerPose().position).distanceTo(feet) < 1e-8,
+                `${mode} ${action} preserves feet`);
+            assert.ok(new THREE.Vector3().copy(SceneModule._walkPhysicsCenter.call(scene, scene._getMovementPosition())).distanceTo(capsule) < 1e-8);
+        }
+        assert.ok(Math.abs(getFirstPersonCameraHeight(true, scene) - 1.6 * scale * 0.78) < 1e-8);
+    }
+});
+
+test('VRM orbit height remains the first-person eye origin during wheel handoff, without moving the body or capsule', () => {
+    const { scene } = avatarHeightHarness({ walkMode: true });
+    const root = scene.api.getPlayerPose().position;
+    scene._restoreAvatarCameraHeight({ avatarModel: avatarA });
+    scene.api.setCameraMode('third');
+    scene.api.setThirdPersonPositionOffset({ y: 1.5, z: 0.4 });
+    const capsule = SceneModule._walkPhysicsCenter.call(scene, scene.thirdPersonPlayerPosition);
+    scene._beginCameraModeTransition('first');
+    scene._updateCameraModeTransition(CAMERA_MODE_TRANSITION_DURATION);
+    assert.equal(scene.cameraMode, 'first');
+    assert.ok(Math.abs(scene.camera.position.y - (root.y + AVATAR_DISC_CENTER_HEIGHT + 1.5)) < 1e-9);
+    assert.deepEqual(scene.api.getPlayerPose().position, root);
+    assert.deepEqual(SceneModule._walkPhysicsCenter.call(scene, scene.camera.position), capsule);
+    scene._updateWalkVertical(0.016, { usePhysics: false });
+    assert.deepEqual(scene.api.getPlayerPose().position, root);
+    scene.api.setCameraMode('third');
+    assert.deepEqual(scene.api.getPlayerPose().position, root);
+});
+
+test('camera Y is stored separately for the disc and each stable VRM hash, restored on switches and persisted independently of filename', () => {
+    const { scene, storageWrites } = avatarHeightHarness();
+    const root = scene.api.getPlayerPose().position;
+    scene.api.setThirdPersonPositionOffset({ y: 0.4 });
+    scene._restoreAvatarCameraHeight({ avatarModel: avatarA });
+    assert.equal(scene.thirdPersonPositionOffset.y, 0);
+    scene.api.setThirdPersonPositionOffset({ y: 1.7 });
+    scene._restoreAvatarCameraHeight({ avatarModel: avatarB });
+    assert.equal(scene.thirdPersonPositionOffset.y, 0);
+    scene.api.setThirdPersonPositionOffset({ y: 2.1 });
+    scene._restoreAvatarCameraHeight({ avatarModel: { ...avatarA, name: 'Renamed.vrm' } });
+    assert.equal(scene.thirdPersonPositionOffset.y, 1.7);
+    assert.ok(Math.abs(scene.api.getPlayerPose().position.y - root.y) < 1e-9);
+    assert.equal(scene.api.getPlayerPose().position.x, root.x);
+    assert.equal(scene.api.getPlayerPose().position.z, root.z);
+    assert.ok(Math.abs(scene.camera.position.y - (root.y + AVATAR_DISC_CENTER_HEIGHT + 1.7)) < 1e-9);
+    scene._restoreAvatarCameraHeight({ avatarModel: { kind: 'disc' } });
+    assert.equal(scene.thirdPersonPositionOffset.y, 0.4);
+    assert.ok(Math.abs(scene.api.getPlayerPose().position.y - root.y) < 1e-9);
+    assert.equal(scene.api.getPlayerPose().position.x, root.x);
+    assert.equal(scene.api.getPlayerPose().position.z, root.z);
+    const saved = storageWrites.filter(({ key }) => key === 'avatarCameraHeightOffsets').at(-1).value;
+    assert.deepEqual(saved, { disc: 0.4, [avatarCameraHeightKey(avatarA)]: 1.7, [avatarCameraHeightKey(avatarB)]: 2.1 });
+    const restored = avatarHeightHarness().scene;
+    restored.avatarCameraHeightOffsets = normalizeAvatarCameraHeightOffsets(JSON.parse(JSON.stringify(saved)));
+    restored.thirdPersonPositionOffset.y = restored.avatarCameraHeightOffsets.disc;
+    restored._restoreAvatarCameraHeight({ avatarModel: avatarA });
+    assert.equal(restored.thirdPersonPositionOffset.y, 1.7, 'explicit VRM Y=1.7 is not a legacy disc default');
+    restored._restoreAvatarCameraHeight({ avatarModel: avatarB });
+    assert.equal(restored.thirdPersonPositionOffset.y, 2.1);
+});
+
+test('avatar camera height persistence drops invalid identities/values and clamps authored offsets', () => {
+    const key = avatarCameraHeightKey(avatarA);
+    assert.deepEqual(normalizeAvatarCameraHeightOffsets({ disc: 0.5, [key]: 100000, fake: 1, ['vrm:'+'c'.repeat(64)]: NaN }),
+        { disc: 0.5, [key]: MAX_THIRD_PERSON_POSITION_OFFSET });
+});
+
+
+test('capturing a VRM orbit origin preserves camera and body pose while making camera Y relative to the saved height', () => {
+    for (const mode of ['first', 'third']) {
+        const { scene, storageWrites } = avatarHeightHarness();
+        scene._restoreAvatarCameraHeight({ avatarModel: avatarA });
+        scene.api.setThirdPersonPositionOffset({ y: 1.3 });
+        scene.api.setCameraMode(mode);
+        if (mode === 'third') { scene._rotateThirdPersonOrbitOnLocalX(0.4); scene._syncThirdPersonCamera(); }
+        const camera = scene.camera.position.clone();
+        const view = scene.camera.quaternion.clone();
+        const body = scene.api.getPlayerPose();
+        const result = scene.api.captureAvatarOrbitOrigin();
+        assert.equal(result.height, 1.6);
+        assert.equal(scene.thirdPersonPositionOffset.y, 0);
+        assert.ok(camera.distanceTo(scene.camera.position) < 1e-9, 'capture does not move the camera even when pitched');
+        assert.ok(view.angleTo(scene.camera.quaternion) < 1e-7);
+        assert.deepEqual(scene.api.getPlayerPose(), body);
+        scene.api.setThirdPersonPositionOffset({ y: 0.2 });
+        assert.equal(scene.api.getAvatarOrbitOrigin().currentHeight, 1.8);
+        assert.equal(scene.api.getAvatarOrbitOrigin().height, 1.6);
+        assert.equal(storageWrites.filter(write => write.key === 'avatarOrbitOrigins').at(-1).value[avatarCameraHeightKey(avatarA)], 1.6);
+        const beforeClear = scene.camera.position.clone();
+        const cleared = scene.api.resetAvatarOrbitOrigin();
+        assert.equal(cleared.custom, false);
+        assert.equal(cleared.height, AVATAR_DISC_CENTER_HEIGHT);
+        assert.ok(beforeClear.distanceTo(scene.camera.position) < 1e-9);
+        assert.equal(storageWrites.filter(write => write.key === 'avatarOrbitOrigins').at(-1).value[avatarCameraHeightKey(avatarA)], undefined);
+    }
+});
+
+test('manual VRM origins persist by hash and restore across avatar switches without moving the player', () => {
+    const { scene, storageWrites } = avatarHeightHarness();
+    const root = scene.api.getPlayerPose().position;
+    scene._restoreAvatarCameraHeight({ avatarModel: avatarA });
+    scene.api.setThirdPersonPositionOffset({ y: -1 });
+    const belowFeet = scene.camera.position.clone();
+    assert.equal(scene.api.captureAvatarOrbitOrigin(), null, 'out-of-range capture cannot shift the view');
+    assert.ok(belowFeet.distanceTo(scene.camera.position) < 1e-9);
+    scene.api.setAvatarOrbitOriginHeight(1.55);
+    assert.equal(getFirstPersonCameraHeight(false, scene), 1.55);
+    scene._restoreAvatarCameraHeight({ avatarModel: avatarB });
+    assert.equal(scene.api.getAvatarOrbitOrigin().height, AVATAR_DISC_CENTER_HEIGHT);
+    scene.api.setAvatarOrbitOriginHeight(1.9);
+    assert.equal(scene.api.setAvatarOrbitOriginHeight(1.2, { avatarKey: avatarCameraHeightKey(avatarA) }), null, 'stale UI cannot change another avatar');
+    scene._restoreAvatarCameraHeight({ avatarModel: { ...avatarA, name: 'renamed.vrm' } });
+    assert.equal(scene.api.getAvatarOrbitOrigin().height, 1.55);
+    assert.ok(Math.abs(root.y - scene.api.getPlayerPose().position.y) < 1e-9);
+    const saved = storageWrites.filter(write => write.key === 'avatarOrbitOrigins').at(-1).value;
+    const restored = avatarHeightHarness().scene;
+    restored.avatarOrbitOrigins = normalizeAvatarOrbitOrigins(JSON.parse(JSON.stringify(saved)));
+    restored._restoreAvatarCameraHeight({ avatarModel: avatarB });
+    assert.equal(restored.api.getAvatarOrbitOrigin().height, 1.9);
+    restored._restoreAvatarCameraHeight({ avatarModel: { kind: 'disc' } });
+    assert.equal(restored.api.setAvatarOrbitOriginHeight(1.7), null);
+    assert.equal(getFirstPersonCameraHeight(false, restored), AVATAR_DISC_CENTER_HEIGHT);
+    assert.deepEqual(normalizeAvatarOrbitOrigins({ [avatarCameraHeightKey(avatarA)]: 100, disc: 2, invalid: 3, [avatarCameraHeightKey(avatarB)]: NaN }), { [avatarCameraHeightKey(avatarA)]: MAX_THIRD_PERSON_POSITION_OFFSET });
+});
+
+test('VRM fades only during camera mode handoff while zoom preserves body and capsule origins', () => {
+    const { scene } = createHarness({ walkMode: true });
+    scene.api.getLocalAvatarOpacity = SceneModule.api.getLocalAvatarOpacity.bind(scene);
+    scene.avatarCameraKey = 'vrm:' + 'a'.repeat(64);
+    scene.avatarOrbitOrigins = { [scene.avatarCameraKey]: 1.5 };
+    scene.camera.position.y = 1.5;
+    scene.api.setCameraMode('third', { persist: false });
+    const root = scene.api.getPlayerPose().position;
+    const center = () => SceneModule._walkPhysicsCenter.call(scene, scene._getMovementPosition());
+    const capsule = center();
+    const zoom = deltaY => scene.onCanvasWheel({ deltaY, preventDefault() {} });
+    for (const z of [1.1, 0.75, 0.4]) {
+        scene.api.setThirdPersonPositionOffset({ z }, { persist: false });
+        const alpha = scene.api.getLocalAvatarOpacity();
+        assert.equal(alpha, 1, 'even close third-person views stay fully opaque before handoff');
+        assert.deepEqual(scene.api.getPlayerPose().position, root);
+        assert.deepEqual(center(), capsule);
+    }
+    for (let cycle = 0; cycle < 3; cycle++) {
+        zoom(-240);
+        for (let frame = 0; frame < 20; frame++) {
+            scene._updateCameraModeTransition(0.01);
+            assert.deepEqual(scene.api.getPlayerPose().position, root);
+            assert.deepEqual(center(), capsule);
+            const expected = scene._getCameraModeTransitionBlend();
+            assert.equal(scene.api.getLocalAvatarOpacity(), expected);
+            if (frame === 9) assert.ok(Math.abs(expected - 0.5) < 1e-9);
+        }
+        assert.equal(scene.cameraMode, 'first');
+        assert.equal(scene.api.getLocalAvatarOpacity(), 0);
+        zoom(240);
+        assert.equal(scene.api.getLocalAvatarOpacity(), 0, 'reverse handoff starts hidden');
+        for (let frame = 0; frame < 20; frame++) {
+            scene._updateCameraModeTransition(0.01);
+            assert.deepEqual(scene.api.getPlayerPose().position, root);
+            assert.deepEqual(center(), capsule);
+        }
+        assert.equal(scene.api.getLocalAvatarOpacity(), 1, 'completed third-person entry restores full opacity');
+        scene.api.setThirdPersonPositionOffset({ z: 0.4 }, { persist: false });
+    }
+    scene.avatarCameraKey = 'disc';
+    assert.equal(scene.api.getLocalAvatarOpacity(), 1, 'third-person discs retain their presentation');
+    scene.viewMode = 'flatland';
+    assert.equal(scene.api.getLocalAvatarOpacity(), 1, 'Flatland avatars remain visible');
+});
+
+
+test('floor-authored third-person Walk spawns recover scaled VRM origins without scaling the capsule', () => {
+    const { scene } = createHarness({ walkMode: true });
+    scene.avatarCameraKey = 'vrm:' + 'b'.repeat(64);
+    scene.avatarOrbitOrigins = { [scene.avatarCameraKey]: 1.7 };
+    scene.avatarCameraScale = 2;
+    scene.walkColliders = new Map([['floor', { shape: 'box',
+        center: { x: 0, y: -0.1, z: 0 }, halfSize: { x: 20, y: 0.1, z: 20 },
+        solid: true, walkable: true }]]);
+    scene.api.setCameraMode('third', { persist: false });
+    scene.camera.position.set(-0.04773102176304242, 0.019947832832071355, 8.284120658752116);
+    scene.api.resetMovement();
+    assert.ok(Math.abs(scene.api.getPlayerPose().position.y) < 1e-9);
+    assert.ok(Math.abs(scene.camera.position.y - 3.4) < 1e-9);
+    assert.equal(scene.walkGrounded, true);
 });
