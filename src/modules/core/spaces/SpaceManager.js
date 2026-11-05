@@ -1,4 +1,7 @@
+import { normalizeAvatarRoleLevels } from '../../../../shared/avatar-role-levels.js';
+import { TransformPreview, normalizeTransformPreview } from './TransformPreview.js';
 import { normalizeAnimationSpeed } from '../files/FileTypeSupport.js';
+import { normalizeStrokeData } from '../entities/default/StrokeEntity.js';
 import { clampWindowPanelPixels } from '../entities/default/WindowEntity.js';
 import {
     getEntityPersistenceTransform,
@@ -95,6 +98,7 @@ const PLAZA_TOMBSTONE_TTL_MS = 30 * 24 * 60 * 60 * 1000;
 export class SpaceManager {
     constructor(grid) {
         this.grid = grid;
+        this.transformPreview = new TransformPreview(this);
         this.spaces = new Map();
         // id -> { id, definition, owner, builtIn }. Keep registration
         // ownership separate from the compatibility Map above so existing
@@ -193,6 +197,10 @@ export class SpaceManager {
         this._pendingLayerEntry = null;
         this._resyncPromise = null;
         this._resyncRequested = false;
+        this._lastRemapSkipped = 0;
+        this._lastSnapshotSkipped = 0;
+        this._lastSnapshotUnavailable = 0;
+        this._lastSnapshotUnavailableTypes = [];
         // Connected owners answer a targeted, signed catalog request with
         // only the personal layers the requester may actually visit.
         // Catalogs are ephemeral navigation data, never persistence authority.
@@ -367,6 +375,7 @@ export class SpaceManager {
             'layer:deleted',
             'layer:renamed',
             'permissions:changed',
+            'space:components-changed',
             'friends:changed'
         ]) {
             this.grid.modules.on?.(event, this._publishNetworkLayerCatalogs);
@@ -422,6 +431,7 @@ export class SpaceManager {
         // already mutating the shared entity/layer registries finish before a
         // hot-reload successor adopts those registries.
         this._acceptingWorldSaveOperations = false;
+        this._requiredModuleReview?.abort();
         for (const pending of this.pendingLayerRequests.values()) {
             clearTimeout(pending.timer);
             pending.reject(new Error('spaces module quiescing'));
@@ -437,6 +447,7 @@ export class SpaceManager {
     }
 
     destroy() {
+        this.transformPreview.destroy();
         // Flush pending debounced persists instead of dropping them.
         if (this.persistTimer) {
             clearTimeout(this.persistTimer);
@@ -485,6 +496,7 @@ export class SpaceManager {
             'layer:deleted',
             'layer:renamed',
             'permissions:changed',
+            'space:components-changed',
             'friends:changed'
         ]) {
             this.grid.modules.off?.(event, this._publishNetworkLayerCatalogs);
@@ -1187,6 +1199,62 @@ export class SpaceManager {
         return this.moveEntitiesToLayer([entityId], targetLayerId);
     }
 
+    // Module teardown is broader than an active-world edit: module-owned
+    // objects may have been parked in unloaded personal layers. Only the
+    // current profile's explicitly tagged objects are eligible. Named saves
+    // remain user-authored archives and are deliberately not rewritten.
+    removeOwnedEntitiesByTag(tag, ownerPublicKey) {
+        const owner = this.grid.modules.get('core.users')?.api?.getCurrentUser?.()?.publicKey;
+        if (!owner || ownerPublicKey !== owner || typeof tag !== 'string'
+            || !/^[a-zA-Z][a-zA-Z0-9_:-]{0,119}$/.test(tag)) return 0;
+        const matches = entity => entity?.data?.owner === owner
+            && Object.hasOwn(entity.data, tag) && entity.data[tag] === true;
+        const entities = this.grid.modules.get('core.entities')?.api;
+        const layers = new Set([
+            ...this.layerEntities.keys(),
+            ...Object.keys(this.persistedState?.layers || {}).map(Number),
+            PLAZA_LAYER
+        ]);
+        let removed = 0;
+        for (const layerId of layers) {
+            if (!Number.isSafeInteger(layerId)) continue;
+            const loaded = this.layerEntities.get(layerId);
+            const records = loaded
+                ? [...loaded].map(id => entities?.get?.(id))
+                : layerId === PLAZA_LAYER ? this.plazaState.entities
+                    : layerId >= 0 ? this._getPersistedLayerSnapshot(layerId)?.entities : [];
+            const targets = (records || []).filter(matches);
+            if (!targets.length) continue;
+            const context = this.getLayerContext(layerId);
+            for (const entity of targets) {
+                if (loaded) {
+                    this._syncSuspendDepth++;
+                    try {
+                        entities.remove(entity.id);
+                        // Entity removal normally emits this synchronously.
+                        // Keep membership correct even for an inert provider.
+                        if (loaded.has(entity.id)) this._onEntityRemoved({ id: entity.id });
+                    } finally {
+                        this._syncSuspendDepth--;
+                    }
+                } else if (layerId >= 0) {
+                    this._applyDeltaCold({ action: 'remove', entityId: entity.id }, layerId);
+                }
+                if (context?.type === 'visiting') {
+                    this._sendEntityRequest('remove', { entityId: entity.id }, context);
+                } else {
+                    this._broadcastEntityDelta('remove', { entityId: entity.id }, layerId === PLAZA_LAYER
+                        ? { context: 'plaza' }
+                        : { context: 'layer', ownerPublicKey: owner, layerId });
+                }
+                removed++;
+            }
+            if (loaded && layerId >= 0) this._stagePersistedLayerSnapshot(layerId);
+        }
+        if (removed) this._schedulePersist();
+        return removed;
+    }
+
     _cloneComponentRecords(value, fallback = []) {
         if (!Array.isArray(value)) return fallback;
         try {
@@ -1708,14 +1776,14 @@ export class SpaceManager {
 
     // Read-only capture is allowed in personal layers, visited layers, and the
     // plaza. Avatars/transient folder views are excluded by _snapshotLayer.
-    createWorldSave(name = '', preview = null) {
+    createWorldSave(name = '', preview = null, options = {}) {
         if (!this._acceptingWorldSaveOperations) return Promise.resolve(null);
         return this._queueWorldSaveMutation(async () => {
             const normalizedPreview = preview == null ? null : normalizeWorldSavePreview(preview);
             if (preview != null && !normalizedPreview) {
                 throw new Error('World save preview is invalid or too large');
             }
-            const save = await this._captureWorldSave(name, crypto.randomUUID(), normalizedPreview);
+            const save = await this._captureWorldSave(name, crypto.randomUUID(), normalizedPreview, options);
             if (!save) return null;
 
             this.worldSaves.push(save);
@@ -1782,7 +1850,7 @@ export class SpaceManager {
         });
     }
 
-    async _captureWorldSave(name = '', id = crypto.randomUUID(), preview = null) {
+    async _captureWorldSave(name = '', id = crypto.randomUUID(), preview = null, options = {}) {
         // A layer entry can discover a dropped revision while it drains
         // buffered messages and immediately require another signed snapshot.
         // Do not capture the intermediate, known-stale view.
@@ -1800,6 +1868,7 @@ export class SpaceManager {
             await this._worldRestoreQueue.catch(() => {});
             if (!this._acceptingWorldSaveOperations) return null;
 
+            if (options.signal?.aborted || options.isCurrent?.() === false) throw new Error('Space save was cancelled because the active world changed');
             const createdAt = Date.now();
             const current = this._snapshotLayer(this.activeLayer);
             const snapshot = {
@@ -3166,7 +3235,15 @@ export class SpaceManager {
             try {
                 for (const entityDef of definition.entities) {
                     // Spawn the entity
-                    const entity = await entitiesModule.api.spawn(entityDef.type, entityDef.data);
+                    const entityData = this._cloneJSON(entityDef.data || {});
+                    const entity = await entitiesModule.api.spawn(
+                        entityDef.type,
+                        entityData,
+                        {
+                            allowUnavailableType: true,
+                            ...(entityData.id ? { requiredId: entityData.id } : {})
+                        }
+                    );
 
                     if (entity) {
                         // Track it
@@ -3487,67 +3564,75 @@ export class SpaceManager {
 
         const targetContext = this.getLayerContext(targetLayer);
         if (!targetContext || targetContext.type === 'plaza') return false;
+        if (targetContext.type === 'visiting'
+            && !await this._reviewRequiredModulesForEntry(this.layerComponents.get(targetLayer), { owner: targetContext.owner, layerId: targetContext.targetLayer })) return false;
 
-        const previousLayer = this.activeLayer;
-        const previousContext = { ...this.context };
-        const targetIndex = this._reconcileOverlayOrder().indexOf(targetLayer);
-        await this._notifySpaceLeave(previousLayer, previousContext);
+        let entered = false;
+        try {
+            const previousLayer = this.activeLayer;
+            const previousContext = { ...this.context };
+            const targetIndex = this._reconcileOverlayOrder().indexOf(targetLayer);
+            await this._notifySpaceLeave(previousLayer, previousContext);
 
-        // Switching the primary layer is a role swap. The old primary remains
-        // visible at the promoted layer's former place in the stack.
-        if (previousLayer >= 0) {
-            this.backgroundLoadedLayers.add(previousLayer);
-            this._sessionBackgroundLayers.add(previousLayer);
-            this._stagePersistedLayerSnapshot(previousLayer);
-        }
-        const keepPrevious = previousLayer !== PLAZA_LAYER
-            && this.layerEntities.has(previousLayer);
-        if (keepPrevious) this.overlayLayers.add(previousLayer);
+            // Switching the primary layer is a role swap. The old primary remains
+            // visible at the promoted layer's former place in the stack.
+            if (previousLayer >= 0) {
+                this.backgroundLoadedLayers.add(previousLayer);
+                this._sessionBackgroundLayers.add(previousLayer);
+                this._stagePersistedLayerSnapshot(previousLayer);
+            }
+            const keepPrevious = previousLayer !== PLAZA_LAYER
+                && this.layerEntities.has(previousLayer);
+            if (keepPrevious) this.overlayLayers.add(previousLayer);
 
-        this.overlayLayers.delete(targetLayer);
-        this.overlayOrder = this.overlayOrder.filter((id) =>
-            id !== targetLayer && id !== previousLayer);
-        if (keepPrevious) {
-            const insertionIndex = targetIndex < 0
-                ? this.overlayOrder.length
-                : Math.min(targetIndex, this.overlayOrder.length);
-            this.overlayOrder.splice(insertionIndex, 0, previousLayer);
-        }
+            this.overlayLayers.delete(targetLayer);
+            this.overlayOrder = this.overlayOrder.filter((id) =>
+                id !== targetLayer && id !== previousLayer);
+            if (keepPrevious) {
+                const insertionIndex = targetIndex < 0
+                    ? this.overlayOrder.length
+                    : Math.min(targetIndex, this.overlayOrder.length);
+                this.overlayOrder.splice(insertionIndex, 0, previousLayer);
+            }
 
-        this.activeLayer = targetLayer;
-        this.context = targetContext;
-        if (targetContext.type === 'visiting') {
-            this.remoteEntityIdMap = this._remoteIdMapForRuntime(targetLayer);
-        }
+            this.activeLayer = targetLayer;
+            this.context = targetContext;
+            if (targetContext.type === 'visiting') {
+                this.remoteEntityIdMap = this._remoteIdMapForRuntime(targetLayer);
+            }
 
-        if (previousLayer === PLAZA_LAYER) {
-            await this.unloadLayer(PLAZA_LAYER);
-        }
-        this._refreshAllLayerVisibility();
-        this._refreshPendingEntityVisibility();
-        this._applyAllLayerRenderOrder();
-        this.grid.modules.emit('context:changed', this.context);
-        this.grid.modules.emit('layer:changed', {
-            from: previousLayer,
-            to: targetLayer,
-            spaceId: this.layers.get(targetLayer)
-        });
-        this.grid.modules.emit('layer:overlay-changed', {
-            layerId: targetLayer,
-            overlay: false,
-            promoted: true
-        });
-        if (keepPrevious) {
-            this.grid.modules.emit('layer:overlay-changed', {
-                layerId: previousLayer,
-                overlay: true,
-                demoted: true
+            if (previousLayer === PLAZA_LAYER) {
+                await this.unloadLayer(PLAZA_LAYER);
+            }
+            this._refreshAllLayerVisibility();
+            this._refreshPendingEntityVisibility();
+            this._applyAllLayerRenderOrder();
+            this.grid.modules.emit('context:changed', this.context);
+            this.grid.modules.emit('layer:changed', {
+                from: previousLayer,
+                to: targetLayer,
+                spaceId: this.layers.get(targetLayer)
             });
+            this.grid.modules.emit('layer:overlay-changed', {
+                layerId: targetLayer,
+                overlay: false,
+                promoted: true
+            });
+            if (keepPrevious) {
+                this.grid.modules.emit('layer:overlay-changed', {
+                    layerId: previousLayer,
+                    overlay: true,
+                    demoted: true
+                });
+            }
+            this._reassertHiddenLayerVisibility();
+            await this._notifySpaceEnter(targetLayer, this.context);
+            this._schedulePersist();
+            entered = true;
+            return true;
+        } finally {
+            await this.grid.modules.finalizeSpaceModuleJoin?.({ owner: targetContext.owner, layerId: targetContext.targetLayer }, entered);
         }
-        this._reassertHiddenLayerVisibility();
-        await this._notifySpaceEnter(targetLayer, this.context);
-        this._schedulePersist();
-        return true;
     }
 
     async restoreBackgroundLayers({ enabled = true } = {}) {
@@ -3753,6 +3838,68 @@ export class SpaceManager {
         });
     }
 
+    _avatarRolesForLayer(layerId) {
+        const enabled = this.getSpaceComponents(layerId).some((component) =>
+            component?.type === 'space-users' && component.enabled !== false
+            && component.properties?.forceIdentityDiscs === true
+            && (component.properties.exemptIdentityDiscAdmins === true
+                || component.properties.exemptIdentityDiscEditors === true));
+        if (!enabled) return null;
+        const permissions = this.grid.modules.get('core.permissions')?.api?.getLayerPermissions?.(layerId);
+        return normalizeAvatarRoleLevels(permissions?.users || {});
+    }
+
+    // Display policy only: remote role hints cannot authorize mutations.
+    getAvatarPermissionLevel(publicKey, runtimeLayerId = this.activeLayer) {
+        const context = this.getLayerContext(runtimeLayerId);
+        if (!context || !publicKey) return null;
+        if (publicKey === context.owner) return 4;
+        const permissions = this.grid.modules.get('core.permissions')?.api;
+        if (context.type === 'personal') {
+            const grants = permissions?.getLayerPermissions?.(runtimeLayerId)?.users;
+            return grants && Object.hasOwn(grants, publicKey) ? grants[publicKey] : 0;
+        }
+        if (context.type !== 'visiting') return 0;
+        const localKey = this.grid.modules.get('core.users')?.api?.getCurrentUser?.()?.publicKey;
+        if (publicKey === localKey) {
+            return permissions?.getLevel?.(publicKey, context.targetLayer, { ownerPublicKey: context.owner }) ?? 0;
+        }
+        const remote = this.remoteLayerRuntimes.get(runtimeLayerId);
+        const catalog = this.networkLayerCatalogs.get(context.owner)?.layers?.find((layer) =>
+            layer.id === context.targetLayer);
+        const roles = (catalog?.avatarRoleUpdatedAt || 0) >= (remote?.avatarRoleUpdatedAt || 0)
+            ? catalog?.avatarRoles ?? remote?.avatarRoles
+            : remote?.avatarRoles;
+        return roles && Object.hasOwn(roles, publicKey) ? roles[publicKey] : 0;
+    }
+
+    async _reviewRequiredModulesForEntry(components = [], space = null) {
+        if (!Array.isArray(components) || !components.some((component) => component?.type === 'space-required-module'
+            && component.enabled !== false && component.properties?.kickOnDecline === true)) return true;
+        if (this._requiredModuleReview) return false;
+        const controller = new AbortController();
+        this._requiredModuleReview = controller;
+        const sourceLayer = this.activeLayer;
+        const sourceContext = JSON.stringify(this.context);
+        const isCurrent = () => !controller.signal.aborted
+            && this._acceptingWorldSaveOperations
+            && this.activeLayer === sourceLayer && JSON.stringify(this.context) === sourceContext;
+        try {
+            const review = this.grid.modules.get('core.components')?.api?.reviewSpaceRequirements;
+            if (!review || await review(components, { signal: controller.signal, isCurrent, space }) !== true || !isCurrent()) {
+                await this.grid.modules.finalizeSpaceModuleJoin?.(space, false);
+                this.grid.modules.get('core.ui')?.api?.showNotification?.('Join cancelled: required modules were not accepted. You can try joining again to review and accept them.', 6000);
+                return false;
+            }
+            return isCurrent();
+        } catch (error) {
+            await this.grid.modules.finalizeSpaceModuleJoin?.(space, false);
+            throw error;
+        } finally {
+            this._requiredModuleReview = null;
+        }
+    }
+
     async _enterRemoteLayer(publicKey, layerId = 0, {
         asOverlay = false,
         runtimeLayerId = null
@@ -3851,8 +3998,14 @@ export class SpaceManager {
             return false;
         }
 
+        let entered = false;
         try {
-            return await this._queueRemoteLayerWork(() => this._queueWorldRestore(async () => {
+            if (!asOverlay && !await this._reviewRequiredModulesForEntry(response.snapshot?.components, { owner: publicKey, layerId })) {
+                // A declined join must not be retried by a queued resync.
+                entry.needsResync = false;
+                return false;
+            }
+            const joined = await this._queueRemoteLayerWork(() => this._queueWorldRestore(async () => {
                 if (!this._acceptingWorldSaveOperations) return false;
                 if (!Number.isSafeInteger(response.worldRevision) || response.worldRevision < 0) {
                     console.warn('[Spaces] Ignoring layer snapshot with an invalid revision');
@@ -3910,13 +4063,6 @@ export class SpaceManager {
                     }
                     this._setLayerVisibility(previousActiveLayer, false);
                     this.activeLayer = targetRuntimeLayer;
-                }
-                if (skippedEntities) {
-                    this.grid.modules.get('core.ui')?.api?.showNotification?.(
-                        `${skippedEntities} object${skippedEntities === 1 ? '' : 's'} in this layer `
-                        + 'could not be shown — you may be missing a module they need',
-                        4000
-                    );
                 }
                 const replaced = await this._replaceLayerTransaction(
                     normalized,
@@ -4008,7 +4154,9 @@ export class SpaceManager {
                     ownerName: catalogLayer?.ownerName || null,
                     layerId: Number(layerId),
                     name: catalogLayer?.name || `Remote Layer ${layerId}`,
-                    accessLevel
+                    accessLevel,
+                    avatarRoles: normalizeAvatarRoleLevels(response.avatarRoles),
+                    avatarRoleUpdatedAt: response.timestamp || 0
                 };
                 this.remoteLayerRuntimes.set(targetRuntimeLayer, remoteDescriptor);
                 this.remoteEntityIdMaps.set(targetRuntimeLayer, remapped.idMap);
@@ -4080,15 +4228,50 @@ export class SpaceManager {
                     });
                 }
 
+                // Report degraded content only after the layer transaction and
+                // lifecycle transition have both committed. A failed join must
+                // never leave behind a success-looking module warning.
+                const unavailableEntities = [...(this.layerEntities.get(targetRuntimeLayer) || [])]
+                    .reduce((count, id) => count + (
+                        this.grid.modules.get('core.entities')?.api?.get?.(id)
+                            ?.isUnavailableType === true ? 1 : 0
+                    ), 0);
+                if (unavailableEntities || skippedEntities) {
+                    const details = [];
+                    if (unavailableEntities) {
+                        details.push(
+                            `${unavailableEntities} unavailable object`
+                            + `${unavailableEntities === 1 ? '' : 's'} shown as `
+                            + `${unavailableEntities === 1 ? 'a safe placeholder' : 'safe placeholders'}`
+                        );
+                    }
+                    if (skippedEntities) {
+                        details.push(
+                            `${skippedEntities} invalid object`
+                            + `${skippedEntities === 1 ? '' : 's'} ignored`
+                        );
+                    }
+                    this.grid.modules.get('core.ui')?.api?.showNotification?.(
+                        `Layer loaded — ${details.join('; ')}`,
+                        5000
+                    );
+                }
+
                 return true;
             }));
+            entered = joined === true;
+            return joined;
         } finally {
-            const needsResync = entry.needsResync;
-            finishEntry();
-            // Start the mandatory follow-up before completion waiters resume,
-            // so Save cannot slip between a stale baseline and its resync.
-            if (needsResync) {
-                this._resyncRemoteLayer(publicKey, Number(layerId));
+            try {
+                await this.grid.modules.finalizeSpaceModuleJoin?.({ owner: publicKey, layerId }, entered);
+            } finally {
+                const needsResync = entry.needsResync;
+                finishEntry();
+                // Start the mandatory follow-up before completion waiters resume,
+                // so Save cannot slip between a stale baseline and its resync.
+                if (needsResync) {
+                    this._resyncRemoteLayer(publicKey, Number(layerId));
+                }
             }
         }
     }
@@ -4203,6 +4386,7 @@ export class SpaceManager {
 
     _onEntityRemoved({ id }) {
         if (!id) return;
+        this.transformPreview.clear(id);
 
         this.pendingLocalEntities.delete(id);
 
@@ -4374,7 +4558,7 @@ export class SpaceManager {
             && typeof properties.name === 'string') {
             const name = properties.name.trim().slice(0, 1024);
             entity.data.name = name;
-            entity.nameTag?.setName?.(name);
+            if (!entity.isUnavailableType) entity.nameTag?.setName?.(name);
             if (entity.type === 'core:file') {
                 this.grid.modules.get('core.files')?.api?.renameFile?.(entity.id, name);
             }
@@ -4391,7 +4575,7 @@ export class SpaceManager {
             && Array.isArray(properties.components)) {
             entity.data.components = this._cloneComponentRecords(properties.components, []);
             const live = this.grid.modules.get('core.entities')?.api?.get?.(entity.id);
-            if (live === entity) {
+            if (live === entity && !entity._deferComponentRuntime) {
                 this.grid.modules.get('core.components')?.api?.reconcileObject?.(entity.id);
             }
             applied = true;
@@ -4494,6 +4678,19 @@ export class SpaceManager {
                 applied = true;
             }
             return applied;
+        }
+
+        if (entity.type === 'core:stroke' && Object.prototype.hasOwnProperty.call(properties, 'strokePoints')) {
+            // Peer cuts use the existing permission-checked property delta.
+            // Validate geometry budgets before updating a live mesh or snapshot.
+            const shape = {strokePoints:properties.strokePoints, strokeBreaks:properties.strokeBreaks ?? []};
+            try {
+                normalizeStrokeData({...entity.data, ...shape});
+                const patch = JSON.parse(JSON.stringify(shape));
+                if (entity.setStrokeData) entity.setStrokeData(patch);
+                else Object.assign(entity.data, patch);
+                applied = true;
+            } catch { /* Invalid ink patches leave the current drawing intact. */ }
         }
 
         if (entity.type !== 'core:file') return applied;
@@ -4770,7 +4967,7 @@ export class SpaceManager {
         }
 
         return this._queueAuthoritativeBroadcast(async () => {
-            const revision = this._nextWorldRevision(scope.ownerPublicKey, scope.layerId);
+            const revision = action === 'preview' ? undefined : this._nextWorldRevision(scope.ownerPublicKey, scope.layerId);
             const liveNetwork = this.grid.modules.get('core.network');
             if (liveNetwork?.api?.getConnectionStatus?.() !== 'connected'
                 || !liveNetwork?.api?.broadcastSigned) {
@@ -4821,6 +5018,17 @@ export class SpaceManager {
         const targetRuntime = delta?.context === 'layer'
             ? this._resolveRemoteDeltaLayer(delta)
             : null;
+
+        if (delta?.action === 'preview') {
+            if (message?.verified !== true || delta.context !== 'layer'
+                || !message.signer || message.signer !== delta.ownerPublicKey || senderPublicKey !== message.signer
+                || !Number.isFinite(signedAt) || Math.abs(now-signedAt) > 5000 || targetRuntime === null) return false;
+            const preview = normalizeTransformPreview(delta.preview);
+            if (!preview) return false;
+            const ids = this._remoteIdMapForRuntime(targetRuntime);
+            preview.transforms = preview.transforms.map(record => ({...record, entityId:ids.get(record.entityId)}));
+            return this.transformPreview.receive(preview,targetRuntime);
+        }
 
         if (message?.verified !== true
             || delta?.context !== 'layer'
@@ -5001,6 +5209,7 @@ export class SpaceManager {
 
     // Apply a spawn/remove/move delta to a layer that is loaded in memory.
     async _applyDeltaLive(delta, layerId) {
+        if (delta.action === 'preview') return this.transformPreview.receive(delta.preview,layerId);
         if (delta.action === 'space-components') {
             if (layerId === PLAZA_LAYER) return false;
             const components = this._cloneComponentRecords(delta.components, null);
@@ -5027,6 +5236,10 @@ export class SpaceManager {
                     const entity = await entitiesModule.api.spawn(delta.entity.type, {
                         ...(delta.entity.data || {}),
                         id: delta.entity.id
+                    }, {
+                        allowUnavailableType: true,
+                        preserveSerializedData: true,
+                        requiredId: delta.entity.id
                     });
                     if (entity?.id === delta.entity.id) {
                         if (!this.layerEntities.has(layerId)) {
@@ -5053,6 +5266,7 @@ export class SpaceManager {
             } else if (delta.action === 'move' && delta.entityId) {
                 const entity = entitiesModule.api.get(delta.entityId);
                 if (entity && this.layerEntities.get(layerId)?.has(delta.entityId)) {
+                    this.transformPreview.clear(entity.id);
                     const visibilityBefore = entity.data?.visible !== false;
                     const accessChanged = Object.prototype.hasOwnProperty.call(
                         delta.properties || {}, 'mutationAccess');
@@ -5093,6 +5307,7 @@ export class SpaceManager {
     // (e.g. a visitor edits our layer 0 while we are in the plaza and the
     // layer is not currently loaded).
     _applyDeltaCold(delta, layerId) {
+        if (delta.action === 'preview') return true;
         if (!this.persistedState) {
             this.persistedState = { version: 1, savedAt: Date.now(), activeLayer: 0, layers: {} };
         }
@@ -5232,6 +5447,25 @@ export class SpaceManager {
         }
 
         const permissions = this.grid.modules.get('core.permissions');
+        if (action === 'preview') {
+            const preview = normalizeTransformPreview(data.preview);
+            if (!preview) return;
+            const loaded = this.layerEntities.get(layerId);
+            const coldRecords = loaded ? null : new Map(
+                (this._getPersistedLayerSnapshot(layerId)?.entities || []).map(record=>[record.id,record.data]));
+            const entities = this.grid.modules.get('core.entities')?.api;
+            preview.transforms = preview.transforms.filter(pose => {
+                const target = loaded?.has(pose.entityId)
+                    ? entities?.get?.(pose.entityId)?.data : coldRecords?.get(pose.entityId);
+                return target && permissions?.api?.canUser?.(requesterPublicKey,'entity:modify',{
+                    layerId,targetOwnerId:target.owner,targetAccess:target.mutationAccess
+                }) === true;
+            });
+            if (!preview.transforms.length) {deny('not permitted');return;}
+            if (this.layerEntities.has(layerId)) this.transformPreview.receive(preview,layerId);
+            await this._broadcastEntityDeltaNow('preview',{preview},{context:'layer',ownerPublicKey:myPublicKey,layerId});
+            return;
+        }
         const permAction = {
             spawn: 'entity:spawn',
             remove: 'entity:delete',
@@ -5277,7 +5511,8 @@ export class SpaceManager {
             ? permissions.api.canUser(requesterPublicKey, permAction, {
                 layerId,
                 targetOwnerId,
-                targetAccess
+                targetAccess,
+                ...(action === 'spawn' ? { entityType: data.entity?.type } : {})
             })
             : false;
 
@@ -5985,23 +6220,18 @@ export class SpaceManager {
         return remapped;
     }
 
-    // Validate before removing anything, and drop what cannot be represented
-    // rather than the world it came in. An entity is skipped when it is
-    // malformed, is an avatar or otherwise transient, names a type this client
-    // has no module for, or would collide with a live local entity outside the
-    // target layer — entities.spawn replaces its Map entry for a duplicate ID,
-    // so importing one would clobber local state.
+    // Validate before removing anything. Unavailable custom types are retained
+    // and instantiated as inert placeholders; only malformed/transient records
+    // and ID collisions are skipped in lenient remote snapshots.
     //
     // Rejecting the whole snapshot for any one of those made a peer's world
     // unreachable because of a single object: one entity from a module they
     // have and you do not is enough, and it lands hardest on the layer someone
     // has actually built in.
     //
-    // So `lenient` is for visiting somebody else's layer, where a partial view
-    // beats no view and nothing of yours is at stake. Loading your OWN saves
-    // and layers stays strict on purpose: dropping an entity there and then
-    // persisting the result would delete it from your world for good, which is
-    // exactly what refusing to load a layer with unavailable modules prevents.
+    // `lenient` remains a remote-only allowance for records that cannot safely
+    // be retained at all. Personal saves stay strict for those structural
+    // failures, while missing providers no longer force a destructive choice.
     _normalizeWorldSnapshot(rawSnapshot, targetLayerId, { lenient = false } = {}) {
         if (!rawSnapshot || rawSnapshot.version !== WORLD_SNAPSHOT_VERSION
             || !Array.isArray(rawSnapshot.entities)) {
@@ -6012,15 +6242,19 @@ export class SpaceManager {
         if (!entitiesModule?.api?.getTypes || !entitiesModule.api.get) return null;
 
         const registeredTypes = new Set(entitiesModule.api.getTypes());
+        const isTypeAvailable = typeof entitiesModule.api.isTypeAvailable === 'function'
+            ? (type) => entitiesModule.api.isTypeAvailable(type)
+            : (type) => registeredTypes.has(type);
         const targetIds = this.layerEntities.get(targetLayerId) || new Set();
         const seen = new Set();
         const entities = [];
-        const skipped = { malformed: 0, transient: 0, unknownType: 0, duplicateId: 0, idInUse: 0 };
-        const unknownTypes = new Set();
+        const skipped = { malformed: 0, transient: 0, duplicateId: 0, idInUse: 0 };
+        const unavailableTypes = new Set();
+        let unavailable = 0;
 
         for (const raw of rawSnapshot.entities) {
             try {
-                if (!raw || typeof raw.type !== 'string'
+                if (!raw || typeof raw.type !== 'string' || !raw.type
                     || !raw.data || typeof raw.data !== 'object' || Array.isArray(raw.data)) {
                     if (!lenient) return null;
                     skipped.malformed++;
@@ -6031,13 +6265,6 @@ export class SpaceManager {
                     skipped.transient++;
                     continue;
                 }
-                if (!registeredTypes.has(raw.type)) {
-                    if (!lenient) return null;
-                    skipped.unknownType++;
-                    unknownTypes.add(raw.type);
-                    continue;
-                }
-
                 const id = raw.id || raw.data.id;
                 if (typeof id !== 'string' || !id || seen.has(id)) {
                     if (!lenient) return null;
@@ -6056,6 +6283,10 @@ export class SpaceManager {
                 data.id = id;
                 seen.add(id);
                 entities.push({ id, type: raw.type, data });
+                if (!isTypeAvailable(raw.type)) {
+                    unavailable++;
+                    unavailableTypes.add(raw.type);
+                }
             } catch (e) {
                 if (!lenient) return null;
                 skipped.malformed++;
@@ -6066,13 +6297,21 @@ export class SpaceManager {
         if (skippedTotal) {
             console.warn(
                 `[Spaces] Skipped ${skippedTotal} of ${rawSnapshot.entities.length} entities in a world snapshot`,
-                { ...skipped, ...(unknownTypes.size ? { types: [...unknownTypes] } : {}) }
+                skipped
+            );
+        }
+        if (unavailable) {
+            console.info(
+                `[Spaces] Retained ${unavailable} unavailable entities as placeholders`,
+                { types: [...unavailableTypes] }
             );
         }
 
         // Off the returned object: this snapshot gets persisted, and a
         // diagnostic counter has no business in a saved world.
         this._lastSnapshotSkipped = skippedTotal;
+        this._lastSnapshotUnavailable = unavailable;
+        this._lastSnapshotUnavailableTypes = [...unavailableTypes];
         const components = this._cloneComponentRecords(rawSnapshot.components, []);
         return { version: WORLD_SNAPSHOT_VERSION, components, entities };
     }
@@ -6158,6 +6397,10 @@ export class SpaceManager {
                 const entity = await entitiesModule.api.spawn(entityDef.type, {
                     ...entityDef.data,
                     id: entityDef.id
+                }, {
+                    allowUnavailableType: true,
+                    preserveSerializedData: true,
+                    requiredId: entityDef.id
                 });
                 if (!entity || entity.id !== entityDef.id) {
                     if (entity?.id) {
@@ -6381,7 +6624,15 @@ export class SpaceManager {
         this._syncSuspendDepth++;
         try {
             for (const entityDef of snapshot?.entities || []) {
-                const entity = await entitiesModule?.api?.spawn?.(entityDef.type, entityDef.data || {});
+                const data = {
+                    ...(entityDef.data || {}),
+                    ...(entityDef.id ? { id: entityDef.id } : {})
+                };
+                const entity = await entitiesModule?.api?.spawn?.(entityDef.type, data, {
+                    allowUnavailableType: true,
+                    preserveSerializedData: true,
+                    ...(entityDef.id ? { requiredId: entityDef.id } : {})
+                });
                 if (!entity) continue;
 
                 this.layerEntities.get(layerId).add(entity.id);
@@ -6467,6 +6718,10 @@ export class SpaceManager {
                 const entity = await entitiesModule.api.spawn(def.type, {
                     ...(def.data || {}),
                     id: def.id
+                }, {
+                    allowUnavailableType: true,
+                    preserveSerializedData: true,
+                    requiredId: def.id
                 });
                 if (!entity) continue;
 
@@ -6569,7 +6824,7 @@ export class SpaceManager {
 
     listNetworkLayers() {
         const network = this.grid.modules.get('core.network');
-        if (network?.api?.getConnectionStatus?.() !== 'connected') return [];
+        if (!LIVE_NETWORK_STATUSES.has(network?.api?.getConnectionStatus?.())) return [];
 
         const peersByKey = new Map(
             (network.api.getPeers?.() || [])
@@ -6659,6 +6914,8 @@ export class SpaceManager {
                 name: String(layer.name || `Layer ${layer.id}`)
                     .trim()
                     .slice(0, NETWORK_LAYER_CATALOG_MAX_NAME_LENGTH),
+                ...(this._avatarRolesForLayer(layer.id) !== null
+                    ? { avatarRoles: this._avatarRolesForLayer(layer.id) } : {}),
                 accessLevel: Math.max(1, Math.min(
                     4,
                     permissions?.api?.getLevel?.(requesterPublicKey, layer.id) ?? 1
@@ -6731,7 +6988,16 @@ export class SpaceManager {
                 continue;
             }
             seen.add(id);
-            layers.push({ id, name, accessLevel });
+            const previous = this.networkLayerCatalogs.get(message.signer)?.layers?.find((layer) => layer.id === id);
+            const signedAt = Number(message.timestamp);
+            const roleDataIsFresh = Number.isFinite(signedAt)
+                && Math.abs(Date.now() - signedAt) <= 5 * 60 * 1000
+                && signedAt >= (previous?.avatarRoleUpdatedAt || 0);
+            const avatarRoles = roleDataIsFresh ? normalizeAvatarRoleLevels(raw.avatarRoles) : null;
+            layers.push({ id, name, accessLevel,
+                ...(avatarRoles !== null ? { avatarRoles, avatarRoleUpdatedAt: signedAt }
+                    : previous?.avatarRoles ? { avatarRoles: previous.avatarRoles, avatarRoleUpdatedAt: previous.avatarRoleUpdatedAt } : {})
+            });
         }
 
         this.networkLayerCatalogs.set(message.signer, {
@@ -7181,6 +7447,8 @@ export class SpaceManager {
             layerId,
             denied: false,
             accessLevel,
+            ...(this._avatarRolesForLayer(layerId) !== null
+                ? { avatarRoles: this._avatarRolesForLayer(layerId) } : {}),
             worldRevision: this._getWorldRevision(currentUser?.publicKey, layerId),
             snapshot
         });

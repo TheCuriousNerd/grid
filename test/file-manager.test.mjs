@@ -1,5 +1,9 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
+import { openAsBlob } from 'node:fs';
+import { mkdtemp, writeFile, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import test from 'node:test';
 import * as THREE from 'three';
 
@@ -12,11 +16,371 @@ import {
 import { DirectoryEntity } from '../src/modules/core/files/entities/DirectoryEntity.js';
 import { FileEntity } from '../src/modules/core/files/entities/FileEntity.js';
 import { Entity } from '../src/modules/core/entities/Entity.js';
-import CoreFiles, { refreshFileVisualBehavior } from '../src/modules/core/files/index.js';
+import CoreFiles, {
+    refreshFileVisualBehavior,
+    refreshModelPreviewBehavior
+} from '../src/modules/core/files/index.js';
 import { normalizeSpaceFile } from '../src/modules/core/ui/FileDataView.js';
+import { PresenceManager } from '../src/modules/core/presence/PresenceManager.js';
+import { safeFileOpenContentType } from '../src/modules/core/files/FileOpenContentType.js';
 
 const CHUNK_BYTES = 4 * 1024 * 1024;
 const MIB = 1024 * 1024;
+
+test('a retired model preview stops before reading the unloaded file manager after an await', async () => {
+    let finish;
+    const pending = new Promise(resolve => { finish = resolve; });
+    let limitsRead = false;
+    const entity = Object.assign(Object.create(FileEntity.prototype), {
+        id: 'retired-preview', data: { size: 3 }, _setModelPreviewStatus() {},
+        grid: { modules: { get: () => ({ api: {
+            getAuthoritativeFileSize: () => pending,
+            getPreviewLimits() { limitsRead = true; throw new Error('manager has unloaded'); }
+        } }) } }
+    });
+    const loading = entity._load3DModelPreview();
+    entity._destroyed = true;
+    finish(3);
+    await loading;
+    assert.equal(limitsRead, false);
+});
+
+test('file types activate only after their byte API is ready and cleanup tolerates the unload gap', async t => {
+    const previousDocument = globalThis.document;
+    globalThis.document = { addEventListener() {}, removeEventListener() {} };
+    const storage = makeStorage();
+    let finishSettings;
+    storage.api.getUserSettings = () => new Promise(resolve => { finishSettings = resolve; });
+    const grid = makeGrid({ network: new NetworkHub().add('reload', 'reload-key'), storage, userKey: 'reload-key' });
+    grid.modules.on = () => {};
+    grid.modules.emit = () => {};
+    const module = Object.assign(Object.create(CoreFiles), { api: { ...CoreFiles.api }, manager: null });
+    const activated = [];
+    grid.modules.get('core.entities').api.registerType = type => {
+        assert.ok(module.manager);
+        assert.doesNotThrow(() => module.api.getPreviewLimits());
+        activated.push(type);
+    };
+    t.after(() => { module.onUnload(grid); globalThis.document = previousDocument; });
+    const loading = module.onLoad(grid, {});
+    assert.deepEqual(activated, []);
+    finishSettings({});
+    await loading;
+    assert.deepEqual(activated, ['core:file', 'core:directory']);
+    module.onUnload(grid, { reloading: true });
+    assert.doesNotThrow(() => module.api.removeFile('retired-file'));
+});
+
+function avatarSharingPair(t, { bytes = new Uint8Array([1, 2, 3]), hostedByViewer = false } = {}) {
+    const hub = new NetworkHub();
+    const primary = { kind: 'vrm', hash: createHash('sha256').update(bytes).digest('hex'), size: bytes.length };
+    const lightBytes = new Uint8Array([4, 5]);
+    primary.fallback = { kind: 'vrm', hash: createHash('sha256').update(lightBytes).digest('hex'), size: lightBytes.length };
+    const ownerKey = 'avatar-owner', viewerKey = 'avatar-viewer';
+    const spaceOwner = hostedByViewer ? viewerKey : ownerKey;
+    const pair = { hub, primary, bytes, lightBytes, nodes: [] };
+    for (const key of [ownerKey, viewerKey]) {
+        const other = key === ownerKey ? viewerKey : ownerKey;
+        const context = { type: key === spaceOwner ? 'personal' : 'visiting', owner: spaceOwner, targetLayer: 2 };
+        const blocked = [];
+        const storage = makeStorage();
+        const network = hub.add(key, key);
+        const grid = makeGrid({ network, storage, userKey: key, context, blockedUsers: blocked });
+        const presence = Object.assign(Object.create(PresenceManager.prototype), {
+            grid, localPresence: { avatarModel: key === ownerKey ? primary : { kind: 'disc' } },
+            remotePresences: new Map([[other, {
+                avatarModel: other === ownerKey ? primary : { kind: 'disc' },
+                activity: { context: other === spaceOwner ? 'personal' : 'visiting', owner: spaceOwner, layerId: 2 }
+            }]])
+        });
+        const get = grid.modules.get;
+        grid.modules.get = id => id === 'core.presence' ? { api: {
+            getLocalPresence: () => presence.getLocalPresence(),
+            getPresence: key => presence.remotePresences.get(key),
+            isColocated: (key, options) => presence.isColocated(key, options),
+            getColocatedPublicKeys: options => presence.getColocatedPublicKeys(options)
+        } } : get(id);
+        const manager = new FileManager(grid);
+        manager._setupTransferHandlers();
+        const node = { key, other, grid, manager, presence, storage, network, context, blocked };
+        pair.nodes.push(node);
+        pair[key === ownerKey ? 'owner' : 'viewer'] = node;
+    }
+    pair.owner.manager.blobsByHash.set(primary.hash, new Blob([bytes]));
+    pair.owner.manager.blobsByHash.set(primary.fallback.hash, new Blob([lightBytes]));
+    t.after(() => pair.nodes.forEach(node => node.manager.destroy()));
+    return pair;
+}
+
+test('equipped primary and fallback transfer automatically without publishing inventory files', async t => {
+    for (const hostedByViewer of [false, true]) {
+        const { owner, viewer, hub, primary, bytes, lightBytes } = avatarSharingPair(t, { hostedByViewer });
+        for (const [model, content] of [[primary, bytes], [primary.fallback, lightBytes]]) {
+            const completed = waitFor(viewer.manager, 'transfer-complete');
+            assert.equal((await viewer.manager.requestAvatarTransfer(owner.key, model)).ok, true);
+            await completed;
+            assert.deepEqual(viewer.storage.blobs.get(model.hash), content);
+            assert.equal(viewer.manager.transfersByHash.get(model.hash).storageOrigin, 'remote');
+        }
+        await hub.flush();
+        assert.equal(owner.manager.files.size, 0);
+        assert.equal(viewer.manager.files.size, 0, 'avatar cache creates no shareable world manifest');
+        assert.ok(hub.messages.filter(m => m.type === 'file-fetch-request')
+            .every(m => m.signed && m.payload.purpose === 'avatar' && m.to === owner.key));
+        assert.equal(await viewer.manager._authorizeUploadHash(primary.hash, owner.key,
+            viewer.manager._getTransferSpaceBinding()), false, 'cache does not authorize ordinary re-seeding');
+        await viewer.manager.clearOldRemoteData();
+        assert.ok(viewer.storage.cleanupCalls.at(-1).keep.includes(primary.hash));
+        assert.ok(viewer.storage.cleanupCalls.at(-1).keep.includes(primary.fallback.hash));
+    }
+});
+
+test('avatar upload refuses private hashes, stale selections, other spaces, absent activity, blocks and denied visits', async t => {
+    const mutations = [
+        pair => { pair.request.hash = 'f'.repeat(64); },
+        pair => { pair.owner.presence.localPresence.avatarModel = { kind: 'disc' }; },
+        pair => { pair.request.space.layerId++; },
+        pair => { delete pair.owner.presence.remotePresences.get(pair.viewer.key).activity; },
+        pair => { pair.owner.blocked.push(pair.viewer.key); },
+        pair => { pair.owner.presence._paused = true; },
+        pair => { pair.owner.grid.modules.get('core.permissions').api.canUserVisitLayer = () => false; }
+    ];
+    for (const mutate of mutations) {
+        const pair = avatarSharingPair(t);
+        pair.request = { requestId: crypto.randomUUID(), hash: pair.primary.hash, purpose: 'avatar',
+            space: pair.owner.manager._getTransferSpaceBinding() };
+        mutate(pair);
+        await pair.viewer.network.sendSignedToPeer(pair.owner.key, 'file-fetch-request', pair.request);
+        await pair.hub.flush();
+        assert.equal(pair.owner.manager.activeUploads.size, 0);
+        assert.ok(pair.hub.messages.filter(m => m.type === 'file-fetch-response').every(m => m.payload.ok === false));
+    }
+});
+
+test('avatar authorization is checked again after reading each upload chunk', async t => {
+    for (const change of ['selection', 'space', 'blocked', 'disabled']) {
+        const { owner, viewer, hub, primary } = avatarSharingPair(t);
+        const read = owner.manager._readBlobChunk.bind(owner.manager);
+        owner.manager._readBlobChunk = async (...args) => {
+            const bytes = await read(...args);
+            if (change === 'selection') owner.presence.localPresence.avatarModel = { kind: 'disc' };
+            if (change === 'space') owner.context.targetLayer++;
+            if (change === 'blocked') owner.blocked.push(viewer.key);
+            if (change === 'disabled') owner.presence._paused = true;
+            return bytes;
+        };
+        await viewer.manager.requestAvatarTransfer(owner.key, primary);
+        await hub.flush();
+        assert.equal(hub.messages.filter(m => m.type === 'file-fetch-chunk').length, 0, change);
+        assert.equal(owner.manager.activeUploads.size, 0, change);
+        assert.equal(viewer.storage.blobs.size, 0);
+    }
+});
+
+test('leaving the space during an avatar chunk write prevents finalization', async t => {
+    const { owner, viewer, hub, primary } = avatarSharingPair(t);
+    const save = viewer.storage.api.savePartialChunk;
+    viewer.storage.api.savePartialChunk = async (...args) => {
+        const result = await save(...args);
+        viewer.context.targetLayer++;
+        return result;
+    };
+    const failed = waitFor(viewer.manager, 'transfer-failed');
+    await viewer.manager.requestAvatarTransfer(owner.key, primary);
+    assert.match((await failed).error, /no longer shared/);
+    await hub.flush();
+    assert.equal(viewer.storage.blobs.size, 0);
+    assert.equal(viewer.manager._providerWaits.size, 0, 'old profiles do not become background downloads');
+});
+
+test('avatar download budgets apply before requests and inconsistent size is rejected before chunks', async t => {
+    const { owner, viewer, hub, primary } = avatarSharingPair(t);
+    viewer.storage.api.getUserSettings = async () => ({ avatarResourceLimits: { remote: { bytes: 1 } } });
+    assert.equal((await viewer.manager.requestAvatarTransfer(owner.key, primary)).reason, 'avatar-size-limit');
+    assert.equal(hub.messages.length, 0);
+    viewer.storage.api.getUserSettings = async () => ({});
+    const send = owner.network.sendSignedToPeer;
+    owner.network.sendSignedToPeer = (peer, type, payload) => send(peer, type,
+        type === 'file-fetch-response' && payload.ok ? { ...payload, size: primary.size + 1 } : payload);
+    const failed = waitFor(viewer.manager, 'transfer-failed');
+    await viewer.manager.requestAvatarTransfer(owner.key, primary);
+    assert.match((await failed).error, /avatar size mismatch/);
+    await hub.flush();
+    assert.equal(hub.messages.filter(m => m.type === 'file-fetch-chunk-request').length, 0);
+});
+
+test('avatar download resumes verified partial bytes after both file managers reload', async t => {
+    const pair = avatarSharingPair(t, { bytes: new Uint8Array(CHUNK_BYTES + 7).fill(12) });
+    const { owner, viewer, hub, primary } = pair;
+    const fileId = `avatar:${owner.key}:${primary.hash}`;
+    viewer.manager.on('transfer-progress', state => {
+        if (state.state === 'downloading' && state.completedChunks === 1) void viewer.manager.pauseTransfer(fileId);
+    });
+    const paused = waitFor(viewer.manager, 'transfer-paused');
+    await viewer.manager.requestAvatarTransfer(owner.key, primary);
+    await paused;
+    await hub.flush();
+    for (const node of pair.nodes) {
+        const blobs = node.manager.blobsByHash;
+        node.manager.destroy();
+        assert.ok([...hub.nodesById.get(node.key).listeners.values()].every(list => list.size === 0));
+        node.manager = new FileManager(node.grid);
+        node.manager.blobsByHash = blobs;
+        node.manager._setupTransferHandlers();
+    }
+    const complete = waitFor(viewer.manager, 'transfer-complete');
+    await viewer.manager.requestAvatarTransfer(owner.key, primary);
+    await complete;
+    assert.deepEqual(viewer.storage.blobs.get(primary.hash), pair.bytes);
+    assert.deepEqual(hub.messages.filter(m => m.type === 'file-fetch-chunk-request').map(m => m.seq), [0, 1]);
+});
+
+async function placeAvatarAsWorldFile(pair, id = 'world-vrm') {
+    for (const node of pair.nodes) {
+        await node.grid.modules.get('core.entities').api.spawn('core:file', {
+            id, hash: pair.primary.hash, size: pair.primary.size, name: 'avatar.vrm',
+            mimeType: 'model/gltf-binary', owner: 'offline-original-uploader', state: 'remote'
+        });
+        node.grid.modules.get('core.spaces').manager.layerEntities.get(2).add(id);
+    }
+    return id;
+}
+
+function holdFirstCall(target, key) {
+    const original = target[key].bind(target);
+    let release, entered;
+    const ready = new Promise(resolve => { entered = resolve; });
+    const gate = new Promise(resolve => { release = resolve; });
+    let first = true;
+    target[key] = async (...args) => {
+        if (first) { first = false; entered(); await gate; }
+        return original(...args);
+    };
+    return { ready, release };
+}
+
+for (const phase of ['starting', 'queued', 'downloading', 'writing', 'verifying']) {
+    test(`world-file acquisition survives avatar deselection during ${phase}`, async t => {
+        const pair = avatarSharingPair(t);
+        const { viewer, owner, primary, hub, bytes } = pair;
+        const id = await placeAvatarAsWorldFile(pair);
+        const targets = {
+            starting: [viewer.manager, 'hasBlobFor'],
+            queued: [owner.manager, '_getBlobSize'],
+            downloading: [owner.manager, '_readBlobChunk'],
+            writing: [viewer.storage.api, 'savePartialChunk'],
+            verifying: [viewer.storage.api, 'finalizePartial']
+        };
+        const gate = holdFirstCall(...targets[phase]);
+        t.after(gate.release);
+        const avatarRequest = viewer.manager.requestAvatarTransfer(owner.key, primary);
+        await gate.ready;
+        const old = viewer.manager.transfersByHash.get(primary.hash);
+        assert.equal(old.state, phase === 'writing' ? 'downloading' : phase);
+        owner.presence.localPresence.avatarModel = { kind: 'disc' };
+        viewer.presence.remotePresences.get(owner.key).avatarModel = { kind: 'disc' };
+        const completed = waitFor(viewer.manager, 'transfer-complete');
+        const fileRequest = phase === 'downloading'
+            ? viewer.manager.maybeAutoDownload(id)
+            : viewer.manager.requestTransfer(id, 'offline-original-uploader');
+        gate.release();
+        await Promise.all([avatarRequest, fileRequest]);
+        await completed;
+        await hub.flush();
+        const transfer = viewer.manager.transfersByHash.get(primary.hash);
+        assert.equal(transfer.state, 'available');
+        assert.equal(transfer.avatar, null);
+        assert.equal(transfer.recordedProvider || transfer.provider, 'offline-original-uploader');
+        assert.equal(transfer.sourceSpace.ownerPublicKey, owner.key, 'normal host fallback is retained');
+        assert.deepEqual(viewer.storage.blobs.get(primary.hash), bytes);
+        assert.equal(viewer.grid.modules.get('core.entities').api.get(id).data.state, 'local');
+        assert.ok([...viewer.manager.files.keys()].every(key => key === id));
+        if (phase !== 'verifying') {
+            assert.ok(hub.messages.some(m => m.type === 'file-fetch-request' && m.payload.purpose !== 'avatar'));
+        }
+        assert.equal(viewer.manager._downloadReservations.size, 0);
+    });
+}
+
+test('a world download replacing an avatar download waits for the ordinary host to reconnect', async t => {
+    const pair = avatarSharingPair(t);
+    const { owner, viewer, hub, primary } = pair;
+    const id = await placeAvatarAsWorldFile(pair);
+    const gate = holdFirstCall(owner.manager, '_readBlobChunk');
+    t.after(gate.release);
+    await viewer.manager.requestAvatarTransfer(owner.key, primary);
+    await gate.ready;
+    const host = hub.nodesByKey.get(owner.key);
+    hub.nodesByKey.delete(owner.key); hub.nodesById.delete(owner.key);
+    const result = await viewer.manager.requestTransfer(id, 'offline-original-uploader', { automatic: true });
+    assert.equal(result.reason, 'provider-unreachable');
+    assert.deepEqual(viewer.manager._providerWaits.get(primary.hash).fileIds, [id]);
+    owner.presence.localPresence.avatarModel = { kind: 'disc' };
+    viewer.presence.remotePresences.get(owner.key).avatarModel = { kind: 'disc' };
+    gate.release(); await hub.flush();
+    const completed = waitFor(viewer.manager, 'transfer-complete');
+    hub.nodesByKey.set(owner.key, host); hub.nodesById.set(owner.key, host);
+    await hub.emit(viewer.key, 'peer-joined', { id: owner.key, publicKey: owner.key });
+    await completed; await hub.flush();
+    assert.deepEqual(viewer.storage.blobs.get(primary.hash), pair.bytes);
+});
+
+test('an avatar joining an ordinary file download creates no synthetic file records', async t => {
+    const pair = avatarSharingPair(t);
+    const { viewer, owner, primary, hub } = pair;
+    const id = await placeAvatarAsWorldFile(pair);
+    const gate = holdFirstCall(owner.manager, '_readBlobChunk');
+    t.after(gate.release);
+    const completed = waitFor(viewer.manager, 'transfer-complete');
+    await viewer.manager.requestTransfer(id, 'offline-original-uploader');
+    await gate.ready;
+    const result = await viewer.manager.requestAvatarTransfer(owner.key, primary);
+    assert.equal(result.shared, true);
+    gate.release(); await completed; await hub.flush();
+    assert.deepEqual([...viewer.manager.files.keys()], [id]);
+    assert.deepEqual(viewer.manager.transfersByHash.get(primary.hash).fileIds, [id]);
+});
+
+test('concurrent file and avatar consumers share one normal transfer after a pending avatar write settles', async t => {
+    const pair = avatarSharingPair(t);
+    const { viewer, owner, primary, hub } = pair;
+    const id = await placeAvatarAsWorldFile(pair);
+    const secondId = await placeAvatarAsWorldFile(pair, 'second-world-vrm');
+    const gate = holdFirstCall(viewer.storage.api, 'savePartialChunk');
+    t.after(gate.release);
+    await viewer.manager.requestAvatarTransfer(owner.key, primary);
+    await gate.ready;
+    const completed = waitFor(viewer.manager, 'transfer-complete');
+    const requests = [viewer.manager.requestTransfer(id), viewer.manager.requestTransfer(secondId),
+        viewer.manager.requestAvatarTransfer(owner.key, primary)];
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(hub.messages.filter(m => m.type === 'file-fetch-request').length, 1,
+        'no replacement writer starts while the retired avatar write is pending');
+    gate.release();
+    await Promise.all(requests); await completed; await hub.flush();
+    assert.deepEqual([...viewer.manager.files.keys()].sort(), [id, secondId].sort());
+    assert.equal(hub.messages.filter(m => m.type === 'file-fetch-request' && !m.payload.purpose).length, 1);
+    assert.equal(viewer.manager.transfers.size, 0);
+    assert.equal(viewer.manager.transferSessions.size, 0);
+    assert.equal(viewer.manager._downloadReservations.size, 0);
+});
+
+test('superseding an avatar download does not grant ordinary file upload authority', async t => {
+    const pair = avatarSharingPair(t);
+    const { viewer, owner, primary, hub } = pair;
+    const id = await placeAvatarAsWorldFile(pair);
+    owner.grid.modules.get('core.entities').api.remove(id);
+    const gate = holdFirstCall(owner.manager, '_readBlobChunk');
+    t.after(gate.release);
+    await viewer.manager.requestAvatarTransfer(owner.key, primary);
+    await gate.ready;
+    const failed = waitFor(viewer.manager, 'transfer-failed');
+    await viewer.manager.requestTransfer(id);
+    gate.release(); await failed; await hub.flush();
+    assert.equal(viewer.storage.blobs.size, 0);
+    assert.equal(viewer.manager._providerWaits.size, 0);
+    assert.equal(owner.manager.activeUploads.size, 0);
+});
 
 test('space file rows preserve a separate live Details target', () => {
     const normalized = normalizeSpaceFile({
@@ -111,7 +475,7 @@ test('generated portable files can be stored without spawning a world entity', a
         storageKind: 'copy',
         shareCapability: null
     });
-    assert.equal(manager.blobsByHash.get(hash), file);
+    assert.equal(manager.blobsByHash.has(hash), false, 'persisted imports must not cache their mutable source');
 });
 
 test('OS file drops spawn three metres in front of the camera', async () => {
@@ -568,6 +932,32 @@ test('file visual hot reload adopts video autoplay behavior without starting it'
     assert.notEqual(entity.applyAutoplay, staleApply);
     assert.equal(entity.applyAutoplay, FileEntity.prototype.applyAutoplay);
     assert.equal(entity.autoplayState, undefined, 'refresh alone does not create a new autoplay attempt');
+});
+
+test('model preview hot reload recovers the retained inner placeholder mesh', () => {
+    const outer = new THREE.Mesh(
+        new THREE.IcosahedronGeometry(0.2),
+        new THREE.MeshBasicMaterial({ color: 0x9966ff })
+    );
+    const legacyInner = new THREE.Mesh(
+        new THREE.IcosahedronGeometry(0.18),
+        new THREE.MeshBasicMaterial({ color: 0x6633cc })
+    );
+    const placeholderGroup = new THREE.Group();
+    placeholderGroup.add(outer, legacyInner);
+    const entity = {
+        type: 'core:file',
+        data: { name: 'legacy.spz', mimeType: 'model/vnd.spz' },
+        mesh: new THREE.Group(),
+        modelPreview: outer,
+        placeholderGroup
+    };
+
+    assert.equal(refreshModelPreviewBehavior(entity), true);
+    assert.equal(entity.modelPreviewInner, legacyInner);
+    entity._setModelPreviewStatus('too large for this device');
+    assert.equal(outer.material.color.getHex(), 0xffa726);
+    assert.equal(legacyInner.material.color.getHex(), 0x7a3212);
 });
 
 test('transfer-complete autoplay retry resolves the live entity registry after reload', async () => {
@@ -1862,7 +2252,9 @@ test('local deletion names every affected space and inventory item before removi
         }
     });
     const getModule = grid.modules.get;
-    grid.modules.get = (id) => id === 'core.inventory'
+    grid.modules.get = (id) => id === 'core.ui'
+        ? { api: { confirm: async ({ message }) => globalThis.confirm(message) } }
+        : id === 'core.inventory'
         ? { manager: { items: [{ cid: 'inventory-photo', name: 'Saved Photo', hash }] } }
         : getModule(id);
     const manager = new FileManager(grid);
@@ -2879,7 +3271,7 @@ test('desktop missing-file search publishes committed batches before reporting a
 test('local file opening preserves MIME types and streams very large files', async (t) => {
     const previousWindow = globalThis.window;
     const opened = [];
-    globalThis.window = { open: (url, target) => opened.push({ url, target }) };
+    globalThis.window = { open: (url, target, features) => opened.push({ url, target, features }) };
     t.after(() => {
         if (previousWindow === undefined) delete globalThis.window;
         else globalThis.window = previousWindow;
@@ -2905,12 +3297,171 @@ test('local file opening preserves MIME types and streams very large files', asy
     assert.equal(ensured.meta.mimeType, 'text/plain');
     assert.match(opened[0].url, /^blob:/);
     assert.equal(opened[0].target, '_blank');
+    assert.equal(opened[0].features, 'noopener');
 
     manager.getAuthoritativeFileSize = async () => 256 * MIB;
     manager.getBlobUrl = () => `/api/storage/blob/${hash}`;
     manager.ensureBlob = async () => assert.fail('large local files should stream directly');
     assert.equal(await manager.openLocalFile({ hash, name: 'huge.bin', size: 256 * MIB }), true);
-    assert.deepEqual(opened[1], { url: `/api/storage/blob/${hash}`, target: '_blank' });
+    assert.deepEqual(opened[1], { url: `/api/storage/blob/${hash}`, target: '_blank', features: 'noopener' });
+});
+
+test('file-window MIME policy normalizes known decoders and refuses unknown document types', () => {
+    for (const [input, expected] of [
+        [' IMAGE/PNG ; charset=binary', 'image/png'],
+        [' Application/PDF;version=1.7', 'application/pdf'],
+        ['Text/HTML; Charset=UTF-8', 'text/plain'],
+        ['image/svg+xml', 'text/plain'],
+        ['application/xhtml+xml', 'text/plain'],
+        ['application/vnd.grid.world-save+json', 'text/plain'],
+        ['text/x-python', 'text/plain'],
+        ['application/javascript', 'text/plain'],
+        ['application/x-ecmascript', 'text/plain'],
+        ['application/yaml', 'text/plain'],
+        ['image/unknown', 'application/octet-stream'],
+        ['video/unknown', 'application/octet-stream'],
+        ['application/zip', 'application/octet-stream'],
+        ['', 'application/octet-stream'],
+        [null, 'application/octet-stream'],
+        ['not a MIME type', 'application/octet-stream']
+    ]) {
+        assert.equal(safeFileOpenContentType(input), expected, String(input));
+    }
+});
+
+test('opening active file documents exposes inert source without changing cached bytes or MIME', async (t) => {
+    const previousWindow = globalThis.window;
+    const previousCreateObjectURL = URL.createObjectURL;
+    const created = [];
+    const opened = [];
+    URL.createObjectURL = (blob) => {
+        created.push(blob);
+        return `blob:http://localhost:312/file-${created.length}`;
+    };
+    globalThis.window = { open: (...args) => opened.push(args) };
+    t.after(() => {
+        URL.createObjectURL = previousCreateObjectURL;
+        if (previousWindow === undefined) delete globalThis.window;
+        else globalThis.window = previousWindow;
+    });
+
+    const manager = new FileManager({ modules: { get: () => null } });
+    const hash = 'f'.repeat(64);
+    const source = '<script>localStorage.setItem("file-open-probe", "executed")</script>'
+        + '<form action="/api/storage/document" method="post"><button>submit</button></form>'
+        + '<iframe src="/index.html"></iframe>';
+    manager.hasBlobFor = async () => true;
+    manager.getAuthoritativeFileSize = async () => source.length;
+
+    for (const type of [
+        'text/html', 'image/svg+xml', 'application/xhtml+xml', 'application/xml',
+        'text/xml', 'text/javascript', 'application/javascript', 'text/css',
+        'application/json', 'model/gltf+json'
+    ]) {
+        const cached = new Blob([source], { type });
+        manager.blobsByHash.set(hash, cached);
+        const meta = { hash, name: 'source', mimeType: type };
+        assert.equal(await manager.openLocalFile(meta), true, type);
+        assert.equal(created.at(-1).type, 'text/plain', type);
+        assert.equal(await created.at(-1).text(), source, 'source bytes are preserved');
+        assert.equal(manager.blobsByHash.get(hash), cached, 'opening must not replace the original cache');
+        assert.equal(cached.type, type);
+        assert.equal(meta.mimeType, type);
+        assert.deepEqual(opened.at(-1), [
+            `blob:http://localhost:312/file-${created.length}`, '_blank', 'noopener'
+        ]);
+    }
+});
+
+test('opening passive text, raster, media and PDF files retains native MIME while unknown bytes download safely', async (t) => {
+    const previousWindow = globalThis.window;
+    const previousCreateObjectURL = URL.createObjectURL;
+    let outgoing;
+    URL.createObjectURL = (blob) => { outgoing = blob; return 'blob:http://localhost:312/passive'; };
+    globalThis.window = { open() {} };
+    t.after(() => {
+        URL.createObjectURL = previousCreateObjectURL;
+        if (previousWindow === undefined) delete globalThis.window;
+        else globalThis.window = previousWindow;
+    });
+
+    const manager = new FileManager({ modules: { get: () => null } });
+    const hash = 'f'.repeat(64);
+    const bytes = new Uint8Array([0, 1, 2, 127, 255]);
+    manager.hasBlobFor = async () => true;
+    manager.getAuthoritativeFileSize = async () => bytes.length;
+    for (const type of [
+        'text/plain', 'image/png', 'image/jpeg', 'image/gif', 'image/webp',
+        'audio/mpeg', 'audio/ogg', 'video/mp4', 'video/webm', 'application/pdf',
+        'application/zip', 'image/unknown', ''
+    ]) {
+        const cached = new Blob([bytes], { type });
+        manager.blobsByHash.set(hash, cached);
+        assert.equal(await manager.openLocalFile({ hash, mimeType: type }), true);
+        assert.equal(outgoing.type, ['application/zip', 'image/unknown', ''].includes(type)
+            ? 'application/octet-stream' : type, type);
+        assert.deepEqual(new Uint8Array(await outgoing.arrayBuffer()), bytes);
+        assert.equal(manager.blobsByHash.get(hash), cached);
+    }
+});
+
+test('large-file opening passes only inert MIME hints to both server and standalone URL providers', async (t) => {
+    const previousWindow = globalThis.window;
+    globalThis.window = { open() {} };
+    t.after(() => {
+        if (previousWindow === undefined) delete globalThis.window;
+        else globalThis.window = previousWindow;
+    });
+    const manager = new FileManager({ modules: { get: () => null } });
+    const hash = 'f'.repeat(64);
+    let requested;
+    manager.hasBlobFor = async () => true;
+    manager.getAuthoritativeFileSize = async () => 256 * MIB;
+    manager.ensureBlob = async () => assert.fail('large files must not be materialized');
+    for (const directUrl of [`/api/storage/blob/${hash}`, 'blob:http://localhost:312/large']) {
+        manager.getBlobUrl = (_hash, options) => { requested = options; return directUrl; };
+        for (const [mimeType, expected] of [
+            ['text/html', 'text/plain'], ['image/svg+xml', 'text/plain'],
+            ['application/xhtml+xml', 'text/plain'], ['image/png', 'image/png'],
+            ['video/mp4', 'video/mp4'], ['application/pdf', 'application/pdf'],
+            ['', 'application/octet-stream']
+        ]) {
+            const meta = { hash, name: 'large', mimeType };
+            assert.equal(await manager.openLocalFile(meta), true);
+            assert.equal(requested.mimeType, expected, `${directUrl}: ${mimeType}`);
+            assert.equal(meta.mimeType, mimeType);
+        }
+    }
+});
+
+test('large-file opening cannot infer an active MIME again after its safe fallback is selected', async (t) => {
+    const previousWindow = globalThis.window;
+    globalThis.window = { open() {} };
+    t.after(() => {
+        if (previousWindow === undefined) delete globalThis.window;
+        else globalThis.window = previousWindow;
+    });
+    const hash = 'f'.repeat(64);
+    let storageOptions;
+    const storage = { api: { getBlobUrl: (_hash, options) => {
+        storageOptions = options;
+        return 'blob:http://localhost:312/large-standalone';
+    } } };
+    const manager = new FileManager({ modules: { get: (id) => id === 'core.storage' ? storage : null } });
+    manager.hasBlobFor = async () => true;
+    manager.getAuthoritativeFileSize = async () => 256 * MIB;
+    manager.ensureBlob = async () => assert.fail('large files must not be materialized');
+    for (const [mimeType, name, expected] of [
+        ['application/x-unknown', 'payload.html', 'application/octet-stream'],
+        ['image/unknown', 'payload.svg', 'application/octet-stream'],
+        ['application/octet-stream', 'payload.html', 'text/plain'],
+        ['', 'payload.svg', 'text/plain'],
+        ['application/octet-stream', 'photo.png', 'image/png']
+    ]) {
+        assert.equal(await manager.openLocalFile({ hash, mimeType, name }), true);
+        assert.equal(storageOptions.mimeType, expected, `${mimeType}: ${name}`);
+        assert.equal(storageOptions.name, undefined, 'do not pass a name that can re-infer an unsafe type');
+    }
 });
 
 test('file data policy persists model preview limits and refreshes live file entities', async () => {
@@ -3182,18 +3733,17 @@ test('geometry budget gates model previews independently of source size', async 
 
 test('a file preview initializes the shared renderer only after parsing splat content', async () => {
     let ensureCalls = 0;
+    let limits = {
+        modelMaxBytes: 1024,
+        modelMaxVertices: 100,
+        imageMaxBytes: 1024,
+        imageMaxDimension: 64,
+        animatedImageMaxDimension: 64
+    };
     const files = {
         api: {
             async getAuthoritativeFileSize() { return 128; },
-            getPreviewLimits() {
-                return {
-                    modelMaxBytes: 1024,
-                    modelMaxVertices: 100,
-                    imageMaxBytes: 1024,
-                    imageMaxDimension: 64,
-                    animatedImageMaxDimension: 64
-                };
-            },
+            getPreviewLimits() { return limits; },
             async ensureBlob() { return new Blob(['splat'], { type: 'model/vnd.spz' }); }
         }
     };
@@ -3203,7 +3753,13 @@ test('a file preview initializes the shared renderer only after parsing splat co
         }
     };
     const splat = new THREE.Object3D();
-    splat.userData.gridGaussianSplat = { format: 'spz', splatCount: 1 };
+    splat.userData.gridGaussianSplat = {
+        format: 'spz',
+        splatCount: 100,
+        renderedSplatCount: 50,
+        mobileOptimized: true,
+        lod: false
+    };
     splat.getBoundingBox = () => new THREE.Box3(
         new THREE.Vector3(-1, -1, -1),
         new THREE.Vector3(1, 1, 1)
@@ -3235,7 +3791,79 @@ test('a file preview initializes the shared renderer only after parsing splat co
     assert.equal(ensureCalls, 1);
     assert.equal(entity._modelLoaded, true);
     assert.equal(splat.parent, entity.modelGroup);
-    entity._dispose3DModelPreview();
+    assert.equal(entity._modelPreviewStatus, 'mobile preview 50 of 100 splats');
+
+    limits = { ...limits, modelMaxVertices: 99 };
+    assert.equal(await entity.applyModelPreviewLimit(), false);
+    assert.equal(entity._modelLoaded, false);
+    assert.equal(entity._modelPreviewStatus, 'over the configured splat limit',
+        'unloading the optimized preview replaces its stale success label');
+});
+
+test('a failed mobile splat preview leaves a visible, labelled error placeholder', async () => {
+    const files = {
+        api: {
+            async getAuthoritativeFileSize() { return 128; },
+            getPreviewLimits() {
+                return {
+                    modelMaxBytes: 1024,
+                    modelMaxVertices: 100,
+                    imageMaxBytes: 1024,
+                    imageMaxDimension: 64,
+                    animatedImageMaxDimension: 64
+                };
+            },
+            async ensureBlob() { return new Blob(['splat'], { type: 'model/vnd.spz' }); }
+        }
+    };
+    const labels = [];
+    const entity = Object.assign(Object.create(FileEntity.prototype), {
+        id: 'oversized-mobile-splat',
+        type: 'core:file',
+        data: {
+            name: 'room.spz',
+            mimeType: 'model/vnd.spz',
+            size: 128,
+            showModel: true
+        },
+        grid: { modules: { get: (id) => id === 'core.files' ? files : null } },
+        mesh: new THREE.Group(),
+        modelGroup: new THREE.Group(),
+        placeholderGroup: new THREE.Group(),
+        modelPreview: new THREE.Mesh(
+            new THREE.IcosahedronGeometry(0.2),
+            new THREE.MeshBasicMaterial({ color: 0x9966ff })
+        ),
+        modelPreviewInner: new THREE.Mesh(
+            new THREE.IcosahedronGeometry(0.18),
+            new THREE.MeshBasicMaterial({ color: 0x6633cc })
+        ),
+        nameTag: {
+            setName(label) { labels.push(label); },
+            refreshBounds() {}
+        },
+        async _parseModelBlob() {
+            const error = new Error('device splat budget');
+            error.code = 'GAUSSIAN_SPLAT_DEVICE_BUDGET';
+            throw error;
+        }
+    });
+    entity.placeholderGroup.add(entity.modelPreview, entity.modelPreviewInner);
+    entity.mesh.add(entity.placeholderGroup, entity.modelGroup);
+
+    const previousWarn = console.warn;
+    console.warn = () => {};
+    try {
+        await entity._load3DModelPreview();
+    } finally {
+        console.warn = previousWarn;
+    }
+
+    assert.equal(entity._modelPreviewStatus, 'too large for this device');
+    assert.equal(entity.modelPreview.userData.previewError, true);
+    assert.equal(entity.modelPreview.material.color.getHex(), 0xffa726);
+    assert.equal(entity.placeholderGroup.visible, true);
+    assert.equal(labels.at(-1), 'room.spz · too large for this device');
 });
 
 test('model preview limit skips, retries, and unloads an existing preview', async () => {
@@ -4364,7 +4992,86 @@ test('a reference request that deduplicates to a managed blob preserves copy mod
     Object.defineProperty(file, 'name', { value: 'already-managed.bin' });
     const stored = await manager._storeFileBlob(file, { referenceEligible: true });
     assert.equal(stored.storageKind, 'copy');
-    assert.equal(manager.blobsByHash.get(hash), file);
+    assert.equal(manager.blobsByHash.has(hash), false);
+});
+
+for (const mode of ['stream', 'legacy', 'reference-dedup']) {
+    test(`a ${mode} managed import survives changes to its original file`, async (t) => {
+        const directory = await mkdtemp(join(tmpdir(), 'grid-file-cache-'));
+        t.after(() => rm(directory, { recursive: true, force: true }));
+        const path = join(directory, 'apartment.glb');
+        const original = Buffer.from('original model bytes');
+        await writeFile(path, original);
+        const file = await openAsBlob(path);
+        Object.defineProperty(file, 'name', { value: 'apartment.glb' });
+        const hash = createHash('sha256').update(original).digest('hex');
+        const storage = makeStorage();
+        const persist = async () => {
+            // Match storage's independent copy rather than retaining the File.
+            storage.blobs.set(hash, new Uint8Array(await file.arrayBuffer()));
+            return { hash, size: file.size, storageKind: 'copy' };
+        };
+        storage.api.loadBlob = async () => new Blob([storage.blobs.get(hash)]);
+        if (mode === 'legacy') storage.api.saveBlob = async () => { await persist(); return true; };
+        else storage.api.storeBlob = persist;
+        if (mode === 'reference-dedup') {
+            storage.api.canReferenceLocalFile = () => true;
+            storage.api.referenceBlob = persist;
+        }
+        const entity = {
+            id: 'copied-model', type: 'core:file',
+            data: { name: file.name, state: 'transferring' },
+            updateVisualState(state) { this.data.state = state; }
+        };
+        const manager = new FileManager(makeGrid({
+            network: new NetworkHub().add('local-peer', 'local-key'),
+            storage, entity, userKey: 'local-key'
+        }));
+        t.after(() => manager.destroy());
+        manager.policy = normalizeFileDataPolicy({
+            referenceLargeLocalFiles: mode === 'reference-dedup', localReferenceThresholdBytes: 1
+        });
+        manager.files.set(entity.id, {
+            name: file.name, blob: file, preparing: true, referenceEligible: true
+        });
+        const completed = waitFor(manager, 'file-spawned');
+        manager._queueLocalIngest(entity.id, file);
+        await completed;
+        await writeFile(path, 'changed source with a different length');
+        await assert.rejects(file.arrayBuffer(), /could not be read|not readable|file/i);
+
+        assert.equal(manager.files.get(entity.id).blob, null);
+        assert.equal(await (await manager.ensureBlob(entity.id)).text(), original.toString());
+        assert.equal(await (await manager.ensureBlob(null, { hash })).text(), original.toString(),
+            'components resolve the saved copy by hash too');
+        assert.deepEqual(await manager._readBlobChunk(hash, 0, original.length, original.length),
+            new Uint8Array(original));
+    });
+}
+
+test('a stale File-backed Blob from an older session falls back to durable storage', async (t) => {
+    const directory = await mkdtemp(join(tmpdir(), 'grid-stale-blob-'));
+    t.after(() => rm(directory, { recursive: true, force: true }));
+    const path = join(directory, 'apartment.glb');
+    await writeFile(path, 'original model');
+    const stale = new Blob([await openAsBlob(path)]);
+    const hash = 'b'.repeat(64);
+    const storage = makeStorage();
+    let loads = 0;
+    storage.api.loadBlob = async () => { loads++; return new Blob(['original model']); };
+    const manager = new FileManager(makeGrid({
+        network: new NetworkHub().add('local-peer', 'local-key'), storage, userKey: 'local-key'
+    }));
+    t.after(() => manager.destroy());
+    manager.blobsByHash.set(hash, stale);
+    manager.files.set('old-file', { hash, blob: stale });
+    await writeFile(path, 'source edited after import');
+
+    assert.equal(await (await manager.ensureBlob('old-file')).text(), 'original model');
+    assert.equal(manager.files.get('old-file').blob, null);
+    assert.notEqual(manager.blobsByHash.get(hash), stale);
+    assert.equal(await (await manager.ensureBlob(null, { hash })).text(), 'original model');
+    assert.equal(loads, 1, 'the recovered stable Blob is shared');
 });
 
 test('a broken owned reference is unavailable and is never auto-downloaded as a peer file', async (t) => {
@@ -8046,4 +8753,19 @@ test('two drains share one concurrency count across queued and parked downloads'
         'neither drain admits work while the provider already has two');
     assert.equal(manager.autoDownloadQueue.size, 1);
     assert.equal(manager._providerWaits.size, 1);
+});
+
+test('component asset transfers use their granted space before entry and in background layers', (t) => {
+    const manager = new FileManager(makeGrid({ userKey: 'visitor', storage: makeStorage(), network: {},
+        context: { type: 'personal', owner: 'visitor', targetLayer: 0 } }));
+    t.after(() => manager.destroy());
+    const destination = { type: 'personal', ownerPublicKey: 'host', layerId: 7 };
+    const hash = 'a'.repeat(64);
+    manager.registerAssetReference('review-source', { hash, size: 10, owner: 'host',
+        shareCapability: { data: { type: 'grid-file-share-v1', hash, owner: 'host', space: destination } } });
+    assert.deepEqual(manager._transferSpaceBindingForFile('review-source'), destination);
+    assert.equal(manager._spaceKeyForFile('review-source'), manager._spaceKeyForTransferBinding(destination));
+    manager.unregisterAssetReference('review-source');
+    assert.deepEqual(manager._transferSpaceBindingForFile('review-source'),
+        { type: 'personal', ownerPublicKey: 'visitor', layerId: 0 });
 });

@@ -1,3 +1,5 @@
+import { registerModelAttachmentSource, listModelAttachmentTargets } from '../src/modules/core/assets/ModelAttachmentTargets.js';
+import { makeMinimalVRMBlob } from './helpers/vrm-fixture.mjs';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -5,8 +7,10 @@ import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import * as THREE from 'three';
 import createSpzModule from '@adobe/spz';
+import * as spark from '@sparkjsdev/spark';
 
 import { AssetManager } from '../src/modules/core/assets/AssetManager.js';
+import { VRM_AVATAR_CLIPS } from '../src/modules/core/assets/VRMAvatarAnimations.js';
 import {
     BASIS_TRANSCODER_PATH,
     DRACO_DECODER_PATH,
@@ -22,13 +26,23 @@ import {
     isGaussianSplatModel,
     markGltfMaterialConvention,
     parseModelAsset,
+    setModelAssetPose,
     updateModelAssetRuntime
 } from '../src/modules/core/assets/ModelAssetLoader.js';
 import {
     CURRENT_SPZ_VERSION,
+    GAUSSIAN_SPLAT_RENDER_ORDER,
+    createGaussianSplatRenderer,
     inspectGaussianSplatAsset,
-    inspectSpzHeader
+    inspectSpzHeader,
+    resolveDecodedNativeSplatState
 } from '../src/modules/core/assets/GaussianSplatSupport.js';
+import {
+    gaussianSplatRenderLimit,
+    isAppleMobileDevice,
+    reduceGaussianSplatCloud,
+    resolveGaussianSplatDevicePolicy
+} from '../src/modules/core/assets/GaussianSplatPolicy.js';
 import { ComponentRegistry } from '../src/modules/core/components/ComponentRegistry.js';
 import { createSharedPlaybackState } from '../src/modules/core/components/SharedPlaybackReplication.js';
 import {
@@ -146,23 +160,35 @@ let spzModulePromise = null;
 
 async function makeMinimalSpzBlob({
     shDegree = 4,
-    version = CURRENT_SPZ_VERSION
+    version = CURRENT_SPZ_VERSION,
+    numPoints = 1
 } = {}) {
     spzModulePromise ||= createSpzModule();
     const spz = await spzModulePromise;
     const shStride = (((shDegree + 1) ** 2) - 1) * 3;
-    const sh = new Float32Array(shStride);
-    if (shDegree >= 4) sh[45] = 0.75;
+    const positions = new Float32Array(numPoints * 3);
+    const scales = new Float32Array(numPoints * 3);
+    const rotations = new Float32Array(numPoints * 4);
+    const alphas = new Float32Array(numPoints);
+    const colors = new Float32Array(numPoints * 3);
+    const sh = new Float32Array(numPoints * shStride);
+    for (let index = 0; index < numPoints; index++) {
+        positions.set([1 + index, 2, 3], index * 3);
+        scales.set([Math.log(0.5), 0, Math.log(2)], index * 3);
+        rotations[index * 4 + 3] = 1;
+        colors.set([0.2, -0.1, 0.3], index * 3);
+        if (shDegree >= 4) sh[index * shStride + 45] = 0.75;
+    }
     const bytes = spz.saveSpzToBuffer({
-        numPoints: 1,
+        numPoints,
         shDegree,
         antialiased: true,
         extensions: [],
-        positions: new Float32Array([1, 2, 3]),
-        scales: new Float32Array([Math.log(0.5), 0, Math.log(2)]),
-        rotations: new Float32Array([0, 0, 0, 1]),
-        alphas: new Float32Array([0]),
-        colors: new Float32Array([0.2, -0.1, 0.3]),
+        positions,
+        scales,
+        rotations,
+        alphas,
+        colors,
         sh
     }, {
         version,
@@ -211,110 +237,6 @@ end_header
 0 1 0
 3 0 1 2
 `], { type: 'model/ply' });
-}
-
-const REQUIRED_VRM_HUMAN_BONES = [
-    'hips', 'spine', 'head',
-    'leftUpperLeg', 'leftLowerLeg', 'leftFoot',
-    'rightUpperLeg', 'rightLowerLeg', 'rightFoot',
-    'leftUpperArm', 'leftLowerArm', 'leftHand',
-    'rightUpperArm', 'rightLowerArm', 'rightHand'
-];
-
-/**
- * A complete, tiny VRM 1.0 fixture: one triangle, the required humanoid bones,
- * and one MToon material with a visible time-dependent UV scroll. Keeping this
- * synthetic avoids checking a large third-party avatar into the repository.
- */
-function makeMinimalVRMBlob() {
-    const binary = new ArrayBuffer(44);
-    new Float32Array(binary, 0, 9).set([
-        0, 0, 0,
-        1, 0, 0,
-        0, 1, 0
-    ]);
-    new Uint16Array(binary, 36, 3).set([0, 1, 2]);
-
-    const nodes = REQUIRED_VRM_HUMAN_BONES.map((name, index) => ({
-        name,
-        translation: [0, index * 0.01, 0]
-    }));
-    nodes[2].mesh = 0;
-
-    const json = {
-        asset: { version: '2.0' },
-        extensionsUsed: ['VRMC_vrm', 'VRMC_materials_mtoon'],
-        extensions: {
-            VRMC_vrm: {
-                specVersion: '1.0',
-                meta: {
-                    name: 'Grid Test Avatar',
-                    authors: ['Grid'],
-                    licenseUrl: 'https://vrm.dev/licenses/1.0/'
-                },
-                humanoid: {
-                    humanBones: Object.fromEntries(
-                        REQUIRED_VRM_HUMAN_BONES.map((name, node) => [name, { node }])
-                    )
-                }
-            }
-        },
-        scene: 0,
-        scenes: [{ nodes: REQUIRED_VRM_HUMAN_BONES.map((_name, index) => index) }],
-        nodes,
-        buffers: [{ byteLength: binary.byteLength }],
-        bufferViews: [
-            { buffer: 0, byteOffset: 0, byteLength: 36, target: 34962 },
-            { buffer: 0, byteOffset: 36, byteLength: 6, target: 34963 }
-        ],
-        accessors: [
-            {
-                bufferView: 0,
-                componentType: 5126,
-                count: 3,
-                type: 'VEC3',
-                min: [0, 0, 0],
-                max: [1, 1, 0]
-            },
-            { bufferView: 1, componentType: 5123, count: 3, type: 'SCALAR' }
-        ],
-        meshes: [{ primitives: [{ attributes: { POSITION: 0 }, indices: 1, material: 0 }] }],
-        materials: [{
-            name: 'Avatar MToon',
-            pbrMetallicRoughness: {
-                baseColorFactor: [0.2, 0.4, 0.8, 1],
-                metallicFactor: 0,
-                roughnessFactor: 1
-            },
-            extensions: {
-                VRMC_materials_mtoon: {
-                    specVersion: '1.0',
-                    uvAnimationScrollXSpeedFactor: 0.5
-                }
-            }
-        }]
-    };
-
-    const jsonBytes = new TextEncoder().encode(JSON.stringify(json));
-    const jsonLength = (jsonBytes.length + 3) & ~3;
-    const binaryLength = (binary.byteLength + 3) & ~3;
-    const buffer = new ArrayBuffer(12 + 8 + jsonLength + 8 + binaryLength);
-    const view = new DataView(buffer);
-    view.setUint32(0, 0x46546C67, true); // magic: 'glTF'
-    view.setUint32(4, 2, true);
-    view.setUint32(8, buffer.byteLength, true);
-    view.setUint32(12, jsonLength, true);
-    view.setUint32(16, 0x4E4F534A, true); // chunk type: 'JSON'
-
-    const jsonChunk = new Uint8Array(buffer, 20, jsonLength);
-    jsonChunk.set(jsonBytes);
-    jsonChunk.fill(0x20, jsonBytes.length);
-
-    const binaryHeader = 20 + jsonLength;
-    view.setUint32(binaryHeader, binaryLength, true);
-    view.setUint32(binaryHeader + 4, 0x004E4942, true); // chunk type: 'BIN\0'
-    new Uint8Array(buffer, binaryHeader + 8, binary.byteLength).set(new Uint8Array(binary));
-    return new Blob([buffer], { type: 'model/gltf-binary' });
 }
 
 function firstModelMaterial(model) {
@@ -442,6 +364,140 @@ test('PLY sniffing selects Gaussian data without stealing ordinary mesh PLY', as
     }
 });
 
+test('Apple mobile splat policy bounds retained work and reduces decoder output deterministically', () => {
+    assert.equal(isAppleMobileDevice({
+        userAgent: 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_6 like Mac OS X)',
+        platform: 'iPhone',
+        maxTouchPoints: 5
+    }), true);
+    assert.equal(isAppleMobileDevice({
+        userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15)',
+        platform: 'MacIntel',
+        maxTouchPoints: 5
+    }), true, 'desktop-mode iPadOS remains constrained');
+    assert.equal(isAppleMobileDevice({
+        userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15)',
+        platform: 'MacIntel',
+        maxTouchPoints: 0
+    }), false);
+
+    const policy = resolveGaussianSplatDevicePolicy({
+        constrained: true,
+        maxWorkingSetBytes: 1024
+    });
+    assert.equal(policy.accumExtSplats, false);
+    assert.equal(gaussianSplatRenderLimit(4, policy), 1);
+
+    const cloud = {
+        numPoints: 4,
+        shDegree: 1,
+        positions: new Float32Array([
+            0, 0, 0,
+            1, 0, 0,
+            2, 0, 0,
+            3, 0, 0
+        ]),
+        scales: new Float32Array(12),
+        rotations: new Float32Array(16),
+        alphas: new Float32Array([0, 1, 2, 3]),
+        colors: new Float32Array(12),
+        sh: new Float32Array(4 * 9)
+    };
+    const reduced = reduceGaussianSplatCloud(cloud, 2);
+    assert.equal(reduced.sourceNumPoints, 4);
+    assert.equal(reduced.numPoints, 2);
+    assert.deepEqual([...reduced.positions], [1, 0, 0, 3, 0, 0]);
+    assert.deepEqual([...reduced.alphas], [1, 3]);
+    assert.ok(reduced.scales[0] > 0, 'sampled kernels expand enough to close preview gaps');
+
+    const clampedZero = reduceGaussianSplatCloud(cloud, 0);
+    assert.equal(clampedZero.numPoints, 1,
+        'an explicit zero limit clamps to one instead of disabling reduction');
+});
+
+test('decoded mobile policy preserves existing LOD and uses actual SH for unknown counts', () => {
+    const devicePolicy = resolveGaussianSplatDevicePolicy({
+        constrained: true,
+        maxWorkingSetBytes: 8 * 192
+    });
+    const lowSh = resolveDecodedNativeSplatState({
+        splats: {
+            getNumSplats: () => 8,
+            getNumSh: () => 0
+        }
+    }, {
+        splatCount: null,
+        shDegree: null
+    }, devicePolicy);
+    assert.equal(lowSh.renderLimit, 8,
+        'the post-decode limit uses SH0 instead of the unknown-input SH4 fallback');
+    assert.equal(lowSh.sourceCount, 8,
+        'null inspection metadata does not override the decoded source count');
+    assert.equal(lowSh.exceedsDeviceBudget, false);
+
+    const intrinsicLod = resolveDecodedNativeSplatState({
+        splats: {
+            getNumSplats: () => 0,
+            getNumSh: () => 0,
+            lodSplats: {
+                getNumSplats: () => 11,
+                getNumSh: () => 0
+            }
+        }
+    }, {
+        splatCount: null,
+        shDegree: null
+    }, devicePolicy);
+    assert.equal(intrinsicLod.decodedCount, 11,
+        'LOD-only sources report their actual decoded source rather than a target cap');
+    assert.equal(intrinsicLod.sourceCount, 11);
+    assert.equal(intrinsicLod.hasDecodedLod, true);
+    assert.equal(intrinsicLod.exceedsDeviceBudget, false,
+        'a precomputed LOD source remains eligible even above the per-frame target');
+    assert.equal(intrinsicLod.mobileOptimized, true);
+});
+
+test('the shared Gaussian pass establishes depth before authorable transparent draws', async () => {
+    const renderer = await createGaussianSplatRenderer({}, {
+        transparent: false,
+        depthTest: false,
+        depthWrite: false
+    });
+    try {
+        assert.equal(renderer.material.transparent, true,
+            'caller options cannot move the shared pass into the opaque list');
+        assert.equal(renderer.material.depthTest, true,
+            'caller options cannot bypass existing opaque and punch depth');
+        assert.equal(renderer.material.depthWrite, true,
+            'caller options cannot remove the splat depth used by later transparent draws');
+        assert.equal(renderer.renderOrder, GAUSSIAN_SPLAT_RENDER_ORDER);
+        assert.ok(renderer.renderOrder < -10_000,
+            'the shared pass renders before the complete authorable render-order range');
+    } finally {
+        renderer.dispose();
+    }
+});
+
+test('the shared Gaussian pass uses compact accumulation and a bounded LOD target on iOS', async () => {
+    const renderer = await createGaussianSplatRenderer({}, {
+        devicePolicy: {
+            constrained: true,
+            maxWorkingSetBytes: 1024 * 1024
+        }
+    });
+    try {
+        assert.equal(renderer.accumExtSplats, false);
+        assert.equal(renderer.lodSplatCount, 2048);
+        assert.deepEqual(renderer.userData.gridGaussianSplatDevicePolicy, {
+            constrained: true,
+            accumExtSplats: false,
+            lodSplatCount: 2048
+        });
+    } finally {
+        renderer.dispose();
+    }
+});
+
 test('current SPZ v4 keeps degree-4 SH, bounds, opacity, and splat budgets', async () => {
     const blob = await makeMinimalSpzBlob();
     const bytes = new Uint8Array(await blob.arrayBuffer());
@@ -487,6 +543,28 @@ test('current SPZ v4 keeps degree-4 SH, bounds, opacity, and splat budgets', asy
         assert.equal(parsed.maxSh, 4);
         assert.notEqual(parsed.splats.extra.gridSh4A[0], 0,
             'degree-4 coefficients are retained in the shader-backed source');
+
+        const shaderCompilation = new spark.dyno.Compilation();
+        const shaderProbe = spark.dyno.dynoBlock(
+            { index: 'int', viewOrigin: 'vec3' },
+            { gsplat: spark.dyno.Gsplat },
+            ({ index, viewOrigin }) => ({
+                gsplat: parsed.splats.fetchSplat({ index, viewOrigin })
+            })
+        );
+        const shaderSteps = shaderProbe.compile({
+            inputs: { index: 'probeIndex', viewOrigin: 'probeViewOrigin' },
+            outputs: { gsplat: 'probeGsplat' },
+            compile: shaderCompilation
+        });
+        const shaderSource = [...shaderCompilation.globals, ...shaderSteps].join('\n');
+        assert.match(shaderSource,
+            /unpackSplatExt\(packed1, packed2, center, scales, quaternion, rgba\)/,
+            'Safari-safe shader decoding uses local out parameters');
+        assert.doesNotMatch(shaderSource,
+            /unpackSplatExt\([^;]*(?:\.center|\.scales|\.quaternion|\.rgba)/s,
+            'shader decoding never passes struct members through out parameters');
+
         assert.deepEqual(getModelAssetComplexity(parsed), {
             vertices: 0,
             splats: 1,
@@ -503,6 +581,29 @@ test('current SPZ v4 keeps degree-4 SH, bounds, opacity, and splat budgets', asy
         assert.equal(applyModelAssetOpacity(parsed, 0.25), 1);
         assert.equal(parsed.opacity, 0.25);
         assert.throws(() => cloneModelAsset(parsed), /independent renderer-backed instances/);
+    } finally {
+        disposeModelAsset(parsed);
+    }
+});
+
+test('current SPZ reduces before building its renderer-backed source on constrained devices', async () => {
+    const blob = await makeMinimalSpzBlob({ numPoints: 3 });
+    let parsed = null;
+    try {
+        parsed = await parseModelAsset(blob, {
+            name: 'mobile-radiance.spz',
+            mimeType: 'model/vnd.spz',
+            maxSplats: 3,
+            gaussianSplatDevicePolicy: {
+                constrained: true,
+                maxWorkingSetBytes: 704
+            }
+        });
+        assert.equal(parsed.splats.getNumSplats(), 1);
+        assert.equal(parsed.userData.gridGaussianSplat.splatCount, 3,
+            'source complexity still honors the authored/user budget');
+        assert.equal(parsed.userData.gridGaussianSplat.renderedSplatCount, 1);
+        assert.equal(parsed.userData.gridGaussianSplat.mobileOptimized, true);
     } finally {
         disposeModelAsset(parsed);
     }
@@ -607,6 +708,61 @@ test('parseModelAsset loads VRM 1.0 MToon and keeps its live runtime clone-safe'
         assert.equal(parsed.getObjectByName('head')?.name, 'head');
         assert.equal(material?.isMToonMaterial, true);
         assert.equal(hasModelAssetRuntime(parsed), true);
+        const upperArm = parsed.getObjectByName('leftUpperArm');
+        const authoredArm = upperArm.quaternion.clone();
+        assert.equal(setModelAssetPose(parsed, 'relaxed'), true);
+        assert.ok(upperArm.quaternion.angleTo(authoredArm) > 1,
+            'the real VRM humanoid lowers its arm');
+        const relaxedArm = upperArm.quaternion.clone();
+        assert.equal(setModelAssetPose(parsed, 'relaxed'), true);
+        assert.ok(upperArm.quaternion.angleTo(relaxedArm) < 1e-6,
+            'reapplying the pose does not accumulate rotation');
+        upperArm.rotation.x += 0.3;
+        const animatedArm = upperArm.quaternion.clone();
+        updateModelAssetRuntime(parsed, 0);
+        assert.ok(upperArm.quaternion.angleTo(animatedArm) < 1e-6,
+            'later raw-bone animation is not overwritten by humanoid updates');
+        assert.equal(setModelAssetPose(parsed, 'authored'), true);
+        assert.ok(upperArm.quaternion.angleTo(authoredArm) < 1e-6,
+            'restoring the authored pose preserves the imported rig');
+        assert.equal(setModelAssetPose(new THREE.Group(), 'relaxed'), false);
+
+        for (const name of Object.values(VRM_AVATAR_CLIPS)) {
+            assert.ok(parsed.animations.some(clip => clip.name === name));
+        }
+        const mixer = new THREE.AnimationMixer(parsed);
+        const idle = mixer.clipAction(THREE.AnimationClip.findByName(parsed.animations, VRM_AVATAR_CLIPS.idle));
+        idle.play();
+        mixer.update(0.5);
+        const head = parsed.getObjectByName('head');
+        const startHead = head.quaternion.clone();
+        assert.ok(parsed.getObjectByName('rightLowerLeg').quaternion.angleTo(new THREE.Quaternion()) > 0.05,
+            'the standing pose keeps a knee softly bent');
+        assert.ok(parsed.getObjectByName('leftLowerArm').quaternion.angleTo(new THREE.Quaternion()) > 0.15,
+            'the standing pose does not lock the elbows');
+        for (const track of idle.getClip().tracks.filter(track => track.name.endsWith('.quaternion'))) {
+            const first = new THREE.Quaternion().fromArray(track.values, 0);
+            const last = new THREE.Quaternion().fromArray(track.values, track.values.length - 4);
+            assert.ok(first.angleTo(last) < 0.001, 'the idle loop closes without a pose snap');
+        }
+        mixer.update(0.7);
+        assert.ok(head.quaternion.angleTo(startHead) > 0.005, 'idle moves the humanoid head');
+        const animatedHead = head.quaternion.clone();
+        updateModelAssetRuntime(parsed, 0);
+        // Float32 animation keys need not have exactly unit length; angleTo
+        // assumes unit inputs even when comparing a quaternion to itself.
+        assert.ok(head.quaternion.equals(animatedHead), 'VRM constraints keep the mixer pose exactly');
+        let face;
+        parsed.traverse(node => { if (node.isMesh && node.morphTargetDictionary?.blink !== undefined) face = node; });
+        assert.ok(face, 'optimized morphs remain bound to VRM expressions');
+        mixer.setTime(2.32);
+        updateModelAssetRuntime(parsed, 0);
+        assert.ok(face.morphTargetInfluences[face.morphTargetDictionary.blink] > 0.99, 'idle closes the eyes');
+        mixer.setTime(3);
+        updateModelAssetRuntime(parsed, 0);
+        assert.equal(face.morphTargetInfluences[face.morphTargetDictionary.blink], 0, 'eyes reopen');
+        mixer.stopAllAction();
+        mixer.uncacheRoot(parsed);
 
         const hiddenRuntimeSymbol = Object.getOwnPropertySymbols(parsed).find((symbol) => {
             const descriptor = Object.getOwnPropertyDescriptor(parsed, symbol);
@@ -766,6 +922,7 @@ test('getEditorState exposes the clips/activeClip/playing inspector contract', (
     assert.deepEqual(runtime.getEditorState(), {
         clips: ['MoveX', 'MoveFarther'],
         activeClip: 'MoveX',
+        playbackState: 'playing',
         playing: true
     });
     runtime.pause();
@@ -1315,6 +1472,28 @@ test('model runtime updates after attachment transforms and before pre-render ta
     assert.ok(runtime.updatePriority < 100, 'VRM remains before pre-render tasks');
 });
 
+test('bounding-box selection skips model triangles and restores exact picking without reloading', async () => {
+    const harness = makeModelRuntimeHarness({ properties: { picking: 'bounds' } });
+    const runtime = new ModelComponentRuntime(harness.context);
+    await runtime.start();
+    const imported = harness.leases[0].model;
+    let expensiveCalls = 0;
+    const saved = runtime.meshRaycasts.get(imported);
+    runtime.meshRaycasts.set(imported, (...args) => { expensiveCalls++; return saved.apply(imported, args); });
+    runtime.root.updateMatrixWorld(true);
+    const ray = new THREE.Raycaster(new THREE.Vector3(0, 0, 5), new THREE.Vector3(0, 0, -1));
+    const hits = ray.intersectObjects([imported, runtime.hitProxy], false);
+    assert.equal(expensiveCalls, 0);
+    assert.ok(hits.length > 0, 'the existing hit box remains selectable');
+    assert.equal(hits[0].object.userData.entityId, runtime.object.id);
+    const previous = harness.setProperties({ picking: 'geometry' });
+    await runtime.update(harness.component, JSON.stringify(previous));
+    ray.intersectObject(imported, false);
+    assert.equal(expensiveCalls, 1);
+    assert.equal(harness.leases.length, 1);
+    await runtime.destroy();
+});
+
 test('switching scale settings rebuilds the model while shadows use the fast path', async () => {
     const harness = makeModelRuntimeHarness();
     const runtime = new ModelComponentRuntime(harness.context);
@@ -1369,4 +1548,61 @@ test('markGltfMaterialConvention stamps every material so textureless imports ke
     multiA.dispose();
     multiB.dispose();
     multi.geometry.dispose();
+});
+
+
+test('Model component registers loaded bones and clears only its own source on teardown', async () => {
+    const model = new THREE.Group(), bone = new THREE.Bone(); bone.name = 'Hand'; model.add(bone);
+    const harness = makeModelRuntimeHarness({ importedModel: model });
+    const runtime = new ModelComponentRuntime(harness.context);
+    await runtime.start();
+    assert.equal(listModelAttachmentTargets(harness.object).length, 1);
+    await runtime.destroy();
+    assert.deepEqual(listModelAttachmentTargets(harness.object), []);
+    const next = new THREE.Group(); next.add(new THREE.Bone());
+    registerModelAttachmentSource(harness.object, next, next);
+    await runtime.destroy();
+    assert.equal(listModelAttachmentTargets(harness.object).length, 1, 'late old cleanup leaves replacement bones live');
+});
+
+
+test('Model Bones display follows the live skeleton without reacquiring assets or authoring the pose', async () => {
+    const model = new THREE.Group(), shoulder = new THREE.Bone(), hand = new THREE.Bone();
+    shoulder.name = 'Shoulder'; hand.name = 'Hand'; hand.position.x = 1;
+    shoulder.add(hand); model.add(shoulder);
+    const h = makeModelRuntimeHarness({ importedModel: model });
+    const sceneModule = h.context.grid.modules.get('core.scene'); sceneModule.scene = new THREE.Scene();
+    sceneModule.scene.add(h.object.mesh);
+    const runtime = new ModelComponentRuntime(h.context);
+    await runtime.start(); assert.equal(runtime.boneHelper, null);
+    const initial = JSON.stringify([shoulder.position, shoulder.quaternion, hand.position, hand.quaternion]);
+    let before = h.setProperties({ boneDisplay: 'show' });
+    await runtime.update(h.component, JSON.stringify(before));
+    const helper = runtime.boneHelper;
+    assert.ok(helper?.isSkeletonHelper);
+    assert.equal(helper.parent, sceneModule.scene);
+    assert.equal(helper.material.depthTest, false);
+    assert.equal(helper.raycast(), undefined, 'skeleton lines never steal entity picks');
+    sceneModule.scene.updateMatrixWorld(true);
+    const attr = helper.geometry.getAttribute('position');
+    const endpoint = new THREE.Vector3().fromBufferAttribute(attr, 0).applyMatrix4(helper.matrixWorld);
+    assert.ok(endpoint.distanceTo(hand.getWorldPosition(new THREE.Vector3())) < 1e-7);
+    shoulder.rotation.z = 0.4; sceneModule.scene.updateMatrixWorld(true);
+    const moved = new THREE.Vector3().fromBufferAttribute(attr, 0).applyMatrix4(helper.matrixWorld);
+    assert.ok(moved.distanceTo(hand.getWorldPosition(new THREE.Vector3())) < 1e-7);
+    shoulder.rotation.z = 0;
+    sceneModule.scene = new THREE.Scene(); runtime.updateFrame(0);
+    assert.equal(helper.parent, sceneModule.scene, 'helper reattaches to the replacement scene');
+    h.object.mesh.visible = false; runtime.updateFrame(0); assert.equal(helper.visible, false);
+    h.object.mesh.visible = true; runtime.updateFrame(0); assert.equal(helper.visible, true);
+    let disposed = 0; helper.geometry.addEventListener('dispose', () => disposed++);
+    before = h.setProperties({ boneDisplay: 'hide' }); await runtime.update(h.component, JSON.stringify(before));
+    assert.equal(runtime.boneHelper, null); assert.equal(helper.parent, null); assert.equal(disposed, 1);
+    assert.equal(h.leases.length, 1);
+    assert.equal(h.leases[0].released, 0);
+    assert.equal(JSON.stringify([shoulder.position, shoulder.quaternion, hand.position, hand.quaternion]), initial);
+    assert.equal(listModelAttachmentTargets(h.object).length, 2, 'hidden bones stay in the attachment API');
+    before = h.setProperties({ boneDisplay: 'show' }); await runtime.update(h.component, JSON.stringify(before));
+    const shown = runtime.boneHelper;
+    await runtime.destroy(); assert.equal(shown.parent, null); assert.equal(h.leases[0].released, 1);
 });

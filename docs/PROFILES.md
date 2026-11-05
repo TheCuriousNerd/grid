@@ -53,20 +53,45 @@ state it last left. Two places set it:
 A launch flag overrides the stored value for the profile it opens and is saved
 there, so the next launch without flags keeps that state.
 
-Above the Discoverable switch sits **Mobile access**, which is a different kind
-of setting: machine-wide rather than per profile. It tells the running server
-whether phones and other devices on this machine's own network or tailnet may
-connect as Grid renderers. Packaged/static launches provide direct HTTPS on a
-companion port: the phone's plain-HTTP warning screen downloads the
-installation's local CA and links to the exact secure address. Installing and
-trusting that CA is a one-time action for this Grid data directory; Tailscale
-Serve remains the alternative that uses a publicly trusted certificate. The
-setting is stored in `app_settings.json` beside the profile documents, shared
-by every profile, applied live without a restart, and only ever writable from
-the machine itself: a remotely connected picker can see the switch but the
-server refuses its writes in both directions. The switch appears only when the
-backend supports the setting. The trust model and exact guard behavior are
-documented in `AGENTS.md` → Remote access → Mobile access.
+**Mobile access** lives in **Cyberdeck → System → This Grid server → Server administration**.
+It is machine-wide rather than per profile: it lets phones and other devices on
+this machine's network or tailnet connect as Grid renderers. The server owner
+and appointed administrators can change it from the host machine, using a
+challenge-bound signed request. The profile picker and General settings do not
+expose this switch. An unclaimed server must be claimed before it can be changed.
+Existing saved access state is preserved.
+
+**Allow guest profiles**, in the same Server administration section, defaults
+to on for existing and new installations. The owner or an appointed administrator
+can turn it off through a host-local, challenge-bound signed request. Turning it
+off immediately disconnects local guest sessions, hides guest entry in the picker,
+and blocks guest creation, guest launch flags, and existing guest vault/scoped
+document access. Full profiles still work. Guest vaults, documents, and referenced
+blobs are retained; turning the setting back on restores guest access, subject to
+any separate per-profile disable. The policy persists across server restarts.
+
+Packaged/static launches provide direct HTTPS on a companion port. The phone's
+plain-HTTP warning screen downloads the installation's local CA and links to the
+secure address. Trusting that CA is a one-time action for this data directory;
+Tailscale Serve remains an alternative. The setting persists in `app_settings.json`
+and applies without restarting. Remote renderers cannot change it.
+
+The owner can grant or revoke **Admin** for other full local profiles. Admins can
+manage Mobile access and enable, disable, or delete regular local profiles. Only
+the owner can change admin roles or manage another admin; neither role can disable
+or delete its own active admin profile or the owner. Admin grants are bound to the
+current server identity, owner, and ownership generation, so an ownership transfer
+or identity reset does not silently carry them forward.
+
+Disabling a profile disconnects its sessions, denies profile entry, and blocks
+its vault and scoped documents. Re-enabling restores access. Deletion requires
+typing the profile name and removes the picker entry, encrypted vault, scoped
+documents, and identifiable legacy inventory/template/save records. A server-owned
+tombstone blocks stale clients from recreating deleted documents. Shared blobs,
+shared legacy documents, and browser preferences on other devices are retained;
+this operation does not remotely erase copies someone already downloaded. The
+owner must transfer ownership before that profile can be managed as a regular user.
+This is local server administration, separate from remote-server trust and space permissions.
 
 Hidden fails closed at every step. When the hidden setting cannot be written,
 Grid refuses to enter the profile rather than connecting more visibly than
@@ -74,6 +99,38 @@ asked, and when the settings document cannot be read back at connect time,
 `core.network` identifies as hidden instead of falling back to the discoverable
 default. The opposite direction only warns, because the Network panel can
 restore discoverability from inside the session.
+
+## Multiple desktop windows
+
+Use **File → New Window**, **Ctrl+N** (**Cmd+N** on macOS), or
+**Escape → New Window** to open another Grid Zero window. Each new window
+opens the profile picker so you can use a different account while the existing
+windows stay connected. All windows share the same running local server.
+Startup guest/discoverability flags and remembered unlock do not select an
+account for a window opened with New Window.
+Profile-list writes merge each window's edits and use a shared browser lock
+within the app, preserving accounts created or renamed in other windows and
+preventing stale lists from restoring deleted entries.
+
+On Windows, **Cyberdeck → Settings → UI → General → Hide menu bar** hides
+File, Edit, and View in all Grid windows. The preference persists on this
+computer across restarts. The Escape menu and Ctrl+N remain available; turn
+the setting off in the Cyberdeck to restore the menu. macOS keeps its system
+menu bar.
+
+## Avatar name labels
+
+**Cyberdeck → Avatar** includes name placement (above, below, hidden)
+and the gap from the disc (0–2 meters). Above with a 0.15 m gap is the default,
+including existing profiles without a saved preference. Changes update the
+local third-person/Flatland avatar immediately and travel in appearance
+presence messages to other users. Motion-only packets preserve the last saved
+appearance. The small normalized `avatarNameLabel` record is part of the
+public profile descriptor and included in profile backups, independently of
+the disc design.
+
+AI Dev has separate bot-label controls in its gear settings; changing those
+does not change the player's label.
 
 ## Where profile data lives
 
@@ -100,6 +157,7 @@ The important entries are:
 | `profile_<id>_<file>` | Profile-scoped spaces, settings, inventory manifests, signed message history, and other server documents | No |
 | `blobs/` | Content-addressed file bytes shared for machine-wide deduplication | No |
 | `plaza_state.json` | Machine-wide public Plaza state | No |
+| `profile_administration.json` | Server-owned admin roles, disabled profiles, and deletion tombstones | No |
 | `app_settings.json` | Machine-wide app settings (the Mobile access switch) | No |
 | `.grid-local-https/` | Host-only local CA/server keys and generated certificates for direct mobile HTTPS | No; private keys are protected by filesystem permissions |
 
@@ -133,6 +191,47 @@ platform equivalent) when the whole data directory needs protection.
   its password separately.
 - Guest profiles cannot be exported as encrypted identity backups until they
   are upgraded with a password.
+
+### Reloading an unlocked desktop window
+
+An ordinary renderer or core-image reload resumes the profile already unlocked
+in that same desktop window, even with **Every launch** selected. Electron keeps
+the derived vault key only in process memory. A same-address reload makes it
+available once, for up to 60 seconds; the new renderer still decrypts and
+validates the vault before starting Grid. No password or reload credential is
+written to browser storage or disk.
+
+Locking, switching profiles, deleting the profile, closing the window, a failed
+navigation, a redirect, or a renderer crash cancels the handoff. A full app
+restart still follows the separate reopen-window setting below. Older desktop
+shells, browser clients, and standalone pages continue to use the password gate.
+
+### Password-free reopen window
+
+The Electron desktop app can remember a full profile for a bounded window after
+Grid fully quits. Configure it under **Cyberdeck → Profile → Security &
+recovery → Password-free reopen window**. The choices range from five minutes
+to a maximum of 24 hours; **Every launch** disables it.
+
+The timer begins at a clean application quit, not when the setting is changed.
+Reopening within the window consumes the remembered credential before it
+unlocks the vault, then prepares a fresh window only after the profile opens
+successfully and Grid later quits cleanly again. An expired window, a backwards
+clock jump, a damaged credential, or a renderer crash fails closed and requires
+the password. **Lock Profile** and deleting the profile revoke its pending
+credential immediately. Switching profiles keeps the OS-sealed key available
+to that desktop process, so selecting the profile again does not ask for its
+password unless it was explicitly locked. On macOS, closing the last red window
+does not start the timer while the application remains running.
+
+Grid stores an operating-system-encrypted copy of the derived vault key, never
+the profile password. macOS uses Keychain, Windows uses DPAPI, and Linux uses an
+available secure keyring. Grid refuses the feature when Electron reports
+Linux's unprotected `basic_text` fallback. During a valid window, anyone who can
+use the signed-in operating-system account can reopen the profile without its
+password. This remains identity-vault protection only; it does not encrypt the
+other data listed above. Browser and standalone launches do not offer the
+feature.
 
 ## Switching, locking, and migration
 

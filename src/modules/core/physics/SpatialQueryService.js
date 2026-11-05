@@ -545,11 +545,17 @@ function capsuleShapeDistanceSq(capsule, shape) {
         return Math.max(0, distance) ** 2;
     }
     if (shape.type === 'box') return segmentBoxDistanceSq(capsule.a, capsule.b, shape);
+    const distanceSq = capsuleTrianglesDistanceSq(capsule, shapeTriangles(shape));
+    if (distanceSq === 0 || pointInsideMesh(capsule.a, shape) || pointInsideMesh(capsule.b, shape)) return 0;
+    return distanceSq;
+}
+
+function capsuleTrianglesDistanceSq(capsule, triangles) {
     let distanceSq = Infinity;
     const segment = new THREE.Line3(capsule.a, capsule.b);
     const point = new THREE.Vector3();
     const closest = new THREE.Vector3();
-    for (const [a, b, c] of shapeTriangles(shape)) {
+    for (const [a, b, c] of triangles) {
         const triangle = new THREE.Triangle(a, b, c);
         if (segmentIntersectsTriangle(capsule.a, capsule.b, triangle)) return 0;
         for (const endpoint of [capsule.a, capsule.b]) {
@@ -565,7 +571,6 @@ function capsuleShapeDistanceSq(capsule, shape) {
                 segmentSegmentDistanceSq(capsule.a, capsule.b, x, y));
         }
     }
-    if (pointInsideMesh(capsule.a, shape) || pointInsideMesh(capsule.b, shape)) return 0;
     return distanceSq;
 }
 
@@ -762,6 +767,53 @@ function translatedShape(shape, delta) {
     return { ...shape, vertices: shape.vertices.map((entry) => entry.clone().add(delta)) };
 }
 
+function sweepShapeHit(query, target, direction, distance, steps, {
+    escapeInitialOverlap = false, overlap = overlaps
+} = {}) {
+    let previousT = 0;
+    let foundT = overlap(query, target) ? 0 : null;
+    if (foundT === 0 && escapeInitialOverlap) {
+        const contact = approximateContact(query, target);
+        if (contact.normal.dot(direction) >= -EPSILON) return null;
+    }
+    for (let step = 1; foundT === null && step <= steps; step++) {
+        const currentT = distance * step / steps;
+        const moved = translatedShape(query, direction.clone().multiplyScalar(currentT));
+        if (overlap(moved, target)) {
+            let lo = previousT;
+            let hi = currentT;
+            for (let refine = 0; refine < SPATIAL_QUERY_LIMITS.castRefinementSteps; refine++) {
+                const mid = (lo + hi) / 2;
+                const sample = translatedShape(query, direction.clone().multiplyScalar(mid));
+                if (overlap(sample, target)) hi = mid;
+                else lo = mid;
+            }
+            foundT = hi;
+        }
+        previousT = currentT;
+    }
+    if (foundT === null) return null;
+    const moved = translatedShape(query, direction.clone().multiplyScalar(foundT));
+    return { distance: foundT, toi: foundT / distance, ...approximateContact(moved, target) };
+}
+
+function sweepEscapingCapsuleMesh(query, target, direction, distance, steps, sweptBounds) {
+    let best = null;
+    for (const vertices of shapeTriangles(target)) {
+        if (!sweptBounds.intersectsBox(new THREE.Box3().setFromPoints(vertices))) continue;
+        const surface = { type: 'mesh', vertices, triangles: [[0, 1, 2]] };
+        const hit = sweepShapeHit(query, surface, direction, distance, steps, {
+            escapeInitialOverlap: true,
+            // Each triangle is a surface, not a closed volume. Skip only its
+            // own escaping contact and keep sweeping the rest of this proxy.
+            overlap: capsule => capsuleTrianglesDistanceSq(capsule, [vertices])
+                <= capsule.radius * capsule.radius + EPSILON
+        });
+        if (hit && (!best || hit.distance < best.distance)) best = hit;
+    }
+    return best;
+}
+
 function proxyDescriptor(value) {
     const descriptor = value && typeof value === 'object' ? value : {};
     const id = typeof descriptor.id === 'string' ? descriptor.id.trim() : '';
@@ -860,6 +912,29 @@ export class SpatialQueryService {
             mask: patch.mask ?? existing.mask,
             metadata: patch.metadata ? { ...existing.metadata, ...patch.metadata } : existing.metadata
         });
+        return true;
+    }
+
+    // Solver fast path: move an owned proxy without re-normalizing its shape or
+    // cloning metadata. Only the transform-derived world shape and AABB change.
+    _moveProxy(ownerToken, id, transform) {
+        const proxy = this.proxies.get(String(id));
+        if (!proxy || proxy.ownerToken !== ownerToken) return false;
+        const scale = transform.scale || proxy.transform.scale;
+        const sx = Math.abs(scale.x) || 1;
+        const sy = Math.abs(scale.y) || 1;
+        const sz = Math.abs(scale.z) || 1;
+        // Static and sleeping bodies still synchronize each fixed step. Keep
+        // their world geometry (including mesh vertices) when nothing moved.
+        if (proxy.transform.position.equals(transform.position)
+            && proxy.transform.rotation.equals(transform.rotation)
+            && proxy.transform.scale.x === sx && proxy.transform.scale.y === sy
+            && proxy.transform.scale.z === sz) return true;
+        proxy.transform.position.copy(transform.position);
+        proxy.transform.rotation.copy(transform.rotation);
+        proxy.transform.scale.set(sx, sy, sz);
+        proxy.worldShape = worldShape(proxy.shape, proxy.transform);
+        proxy.aabb = shapeAABB(proxy.worldShape, proxy.aabb);
         return true;
     }
 
@@ -1050,34 +1125,18 @@ export class SpatialQueryService {
         const diagonal = queryBounds.getSize(new THREE.Vector3()).length();
         const resolution = Math.max(0.01, Math.min(1, diagonal / 4));
         const steps = Math.min(this.maxCastSteps, Math.max(1, Math.ceil(distance / resolution)));
+        const escapeInitialOverlap = options.initialOverlap === 'escape' && query.type === 'capsule';
+        const sweptBounds = queryBounds.clone().union(queryBounds.clone().translate(
+            direction.clone().multiplyScalar(distance)));
         const hits = [];
         for (const proxy of this.proxies.values()) {
             if (!this._filter(proxy, options)) continue;
-            const sweptBounds = queryBounds.clone().union(queryBounds.clone().translate(
-                direction.clone().multiplyScalar(distance)));
             if (!sweptBounds.intersectsBox(proxy.aabb)) continue;
-            let previousT = 0;
-            let foundT = overlaps(query, proxy.worldShape) ? 0 : null;
-            for (let step = 1; foundT === null && step <= steps; step++) {
-                const currentT = distance * step / steps;
-                const moved = translatedShape(query, direction.clone().multiplyScalar(currentT));
-                if (overlaps(moved, proxy.worldShape)) {
-                    let lo = previousT;
-                    let hi = currentT;
-                    for (let refine = 0; refine < SPATIAL_QUERY_LIMITS.castRefinementSteps; refine++) {
-                        const mid = (lo + hi) / 2;
-                        const sample = translatedShape(query, direction.clone().multiplyScalar(mid));
-                        if (overlaps(sample, proxy.worldShape)) hi = mid;
-                        else lo = mid;
-                    }
-                    foundT = hi;
-                }
-                previousT = currentT;
-            }
-            if (foundT === null) continue;
-            const moved = translatedShape(query, direction.clone().multiplyScalar(foundT));
-            const contact = approximateContact(moved, proxy.worldShape);
-            hits.push({ distance: foundT, toi: foundT / distance, ...contact, proxy });
+            const hit = escapeInitialOverlap && proxy.worldShape.type === 'mesh'
+                && overlaps(query, proxy.worldShape)
+                ? sweepEscapingCapsuleMesh(query, proxy.worldShape, direction, distance, steps, sweptBounds)
+                : sweepShapeHit(query, proxy.worldShape, direction, distance, steps, { escapeInitialOverlap });
+            if (hit) hits.push({ ...hit, proxy });
         }
         return this._writeResults(hits, options, out);
     }

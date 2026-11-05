@@ -23,7 +23,7 @@ launches an installed, allowlisted RustDesk application; once its native window
 is visible, the owner clicks **Choose source**. Grid does not inspect RustDesk
 credentials, connection IDs, address books, configuration, or traffic.
 
-This first version is video-only and remote viewers are always view-only. The
+Remote viewers are always view-only; Windows, macOS 13+, and Linux hosts can optionally share computer audio. The
 owner operates the original native application window. Electron desktop capture
 provides pixels, not a supported way to inject input into an arbitrary external
 OS window.
@@ -81,8 +81,9 @@ Each capture follows this path:
 5. Main rechecks the Grid window, renderer generation, descriptor, selection,
    and live source, then creates a five-second, one-use grant for that exact
    requesting frame.
-6. The shared broker consumes the grant and returns only the selected
-   `DesktopCapturerSource`. Requests without a live grant are denied.
+6. The shared broker consumes the grant and returns the selected
+   `DesktopCapturerSource`, plus loopback audio only when explicitly confirmed.
+   Requests without a live grant are denied.
 7. The resulting `MediaStream` stays in Grid's trusted renderer and is attached
    to peer connections; it never crosses `contextBridge`.
 
@@ -94,15 +95,18 @@ identity still matches. Neither identity is exposed in the public anchor or
 renderer signaling.
 
 Capture is bounded to an ideal 1280×720 at 20 fps, with maxima of 1920×1080 and
-30 fps. System audio is not requested. Audio capture is a separate privacy
-decision because platform support differs and loopback may include unrelated
-applications.
+30 fps. System audio is requested only after explicit opt-in and
+confirmation in the source picker. Loopback may include unrelated applications.
+Microphone speech filters are disabled to preserve computer audio.
+The audio grant is bound to the main-process source selection; a prepare request
+cannot add audio to a video-only grant.
 
-On Linux, Electron's PipeWire path supplies one portal-selected source for both
-screen and window capture. Grid disables this initial catalog-based flow on a
-Wayland/PipeWire session rather than opening redundant portal prompts or
-re-binding an unverifiable source. Linux/Wayland needs a dedicated single-portal
-flow before it is a supported production path.
+On Linux/Wayland, Grid enumerates through Electron's PipeWire portal once. Grid
+confirms that single selected source and the audio choice, then passes the exact
+source directly to capture without re-enumerating it. Portal grants are consumed
+once, including display grants: pause, capture loss, and module/UI reload require
+choosing the source again. The portal controls whether the selection is a screen
+or window; the dedicated shortcuts cannot constrain every portal implementation.
 
 ## Viewer authorization
 
@@ -156,3 +160,47 @@ paths are a separately configured RustDesk web client or a deliberately
 permissioned, platform-specific accessibility/input service. Either requires
 its own consent, focus, coordinate, keyboard, rate, lifecycle, and audit design;
 it must not be approximated by silently granting remote viewers control.
+
+## Computer audio
+
+Enable **Share computer audio** before choosing a source. The native
+confirmation explains that this captures system audio, including other apps, even
+when the selected picture is one window. Audio defaults to off and is bound to
+the confirmed source selection; changing it requires choosing a source again.
+The owner preview stays muted. Viewers with an audio stream have local Mute and
+volume controls; browser autoplay rules may require a click before playback.
+
+Audio uses Electron's native backends: CoreAudio Tap on macOS 14.2+,
+ScreenCaptureKit on macOS 13–14.1, and PulseAudio loopback on Linux (including
+PipeWire installations running pipewire-pulse). At startup Grid automatically
+selects ScreenCaptureKit on macOS 13–14.1 by disabling the CoreAudio Tap feature,
+and retains the default CoreAudio Tap path on macOS 14.2+. No user backend
+selection or version-specific setup is needed. Grid enables Chromium's
+`PulseaudioLoopbackForScreenShare` feature before app readiness. macOS 12 keeps
+video sharing but disables computer audio. No microphone fallback is used.
+
+The macOS package includes `NSAudioCaptureUsageDescription`; the OS may ask for
+recording permission. A denied request or a missing/already-ended audio track
+stops the acquired media and reports a recoverable error. Silence alone does not
+indicate failure: a live stream can legitimately be silent. Microphone voice
+remains separate from shared computer audio.
+
+### Platform verification
+
+On each supported platform, play audio, enable the checkbox, choose a screen and
+then a window, and confirm a second local peer receives both picture and sound.
+Check viewer mute/volume, pause, source replacement, OS stop-sharing, and module
+reload. Repeat with audio off and with recording permission denied. On Wayland,
+check portal prompts (some backends may ask again when restoring the OS grant) and that a paused/reloaded source
+requires a new choice. On Linux test PulseAudio and pipewire-pulse separately.
+
+On this macOS 26.6.2 host, Electron 43.2.0 / Chromium 150.0.7871.129 provided live
+video and audio through the implemented grant/capture path. A separate renderer
+received 402 audio packets through a local WebRTC connection and measured a
+non-zero decoded peak (0.0631) after media-element playback started.
+A second run using the automatic macOS 13 backend configuration selected
+ScreenCaptureKit on the same host: the separate renderer received 401 audio
+packets and a decoded peak of 0.0297. This exercises the older capture backend,
+not an actual macOS 13 installation.
+Linux and older macOS require device verification; mocked IPC tests verify their
+grant, cancellation, and lifecycle policy but cannot prove native audio output.

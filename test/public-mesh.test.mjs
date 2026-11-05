@@ -838,3 +838,36 @@ test('invalid replacement TLS settings leave the working listener online', async
     assert.equal(after.enabled, true);
     assert.equal(after.port, before.port);
 });
+
+test('public disconnect pauses retries and inbound admission until an explicit confirmed connect', async t => {
+    const { P2PManager, publicPeerId } = await import('../server/p2p.js');
+    const listener = await createMesh(t, { machineId: 'srv-pause-a', port: 3121 });
+    const dialer = await createMesh(t, { machineId: 'srv-pause-b', port: 3122 });
+    const p2p = new P2PManager('srv-pause-b', 3122, null);
+    t.after(() => p2p.stop());
+    dialer.mesh.p2p = p2p;
+    const { port } = await listener.mesh.configure({ enabled: true, port: 0 });
+    allowInbound(listener, dialer);
+    const first = await dialer.mesh.connect(`127.0.0.1:${port}`, { allowPrivate: true });
+    dialer.mesh.complete(first.pending, true);
+    const key = listener.identity.publicKeyHex, id = publicPeerId(key);
+    assert.equal(p2p.getConnections()[0].transport, 'public');
+    assert.equal(p2p.getConnections()[0].address, `127.0.0.1:${port}`);
+    assert.equal(p2p.disconnectPeer(id), true);
+    let retries = 0;
+    p2p.publicDialer = () => retries++;
+    for (const record of p2p.knownServers.values()) p2p._redialIfLinkLost(record);
+    assert.equal(retries, 0);
+    let refused = false;
+    assert.throws(() => dialer.mesh._admit({ readyState: 1, close() { refused = true; } }, {
+        serverPublicKey: key, machineId: 'srv-pause-a', port: 3121, address: '127.0.0.1', inbound: true
+    }), /paused/);
+    assert.equal(refused, true);
+    assert.equal(p2p.peers.size, 0);
+    await new Promise(resolve => setTimeout(resolve, 60));
+    const second = await dialer.mesh.connect(`127.0.0.1:${port}`, { allowPrivate: true });
+    dialer.mesh.complete(second.pending, true);
+    assert.equal(p2p.pausedConnections.size, 0);
+    assert.equal(p2p.getConnections()[0].status, 'connected');
+    assert.equal(dialer.identity.listTrustedServers().length, 1, 'disconnect preserved the existing trust pin');
+});

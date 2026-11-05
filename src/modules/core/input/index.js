@@ -24,6 +24,9 @@ export default {
         this.grid = grid;
         console.log('core.input loading...');
         this.controller = new InputController();
+        const settings = await grid.modules.get('core.storage')?.api?.getUserSettings?.();
+        const directionalMovement = settings?.directionalMovement !== false;
+        this.controller.setDirectionalMovement(directionalMovement);
 
         // Apply a user-customized layout saved from the Cyberdeck keybind editor.
         const layout = readSavedLayout(grid.modules.get('core.storage')?.api?.get?.('keybindings', null));
@@ -39,6 +42,10 @@ export default {
         if (previous) {
             this.controller.restoreState(previous);
         }
+        this.controller.setDirectionalMovement(directionalMovement);
+        grid.modules.on('settings:changed', ({ key, value }) => {
+            if (key === 'directionalMovement') this.controller.setDirectionalMovement(value !== false);
+        });
 
         // Browser gamepads and module-provided hardware adapters meet here.
         // Mappings are profile-local; live registrations and their listeners
@@ -93,6 +100,7 @@ export default {
         this.api.getMouseDelta = this.api.getMouseDelta.bind(this);
         this.api.getMoveAxis = this.api.getMoveAxis.bind(this);
         this.api.getKeyboardMoveAxis = this.api.getKeyboardMoveAxis.bind(this);
+        this.api.isTouchLooking = this.api.isTouchLooking.bind(this);
         this.api.setTouchControls = this.api.setTouchControls.bind(this);
         this.api.getTouchControls = this.api.getTouchControls.bind(this);
         this.api.setTouchInteractMode = this.api.setTouchInteractMode.bind(this);
@@ -183,7 +191,12 @@ export default {
     },
 
     getMouseDelta() {
+        this.touch?.consumeLook();
         return this.controller.getMouseDelta();
+    },
+
+    isTouchLooking() {
+        return this.touch?.isLooking() === true;
     },
 
     // API object for consistent access pattern
@@ -193,7 +206,12 @@ export default {
         },
 
         getMouseDelta() {
+            this.touch?.consumeLook();
             return this.controller.getMouseDelta();
+        },
+
+        isTouchLooking() {
+            return this.touch?.isLooking() === true;
         },
 
         // Analog movement, zero unless a stick-like device is driving.

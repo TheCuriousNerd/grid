@@ -1253,3 +1253,36 @@ test('start and destroy own transport, timers, authority signals, and queues', (
     assert.equal(manager.getDiagnostics().runtimes.length, 0);
     assert.throws(() => register(manager, runtimeState()), /destroyed/);
 });
+
+import { SpaceLightingComponentRuntime, createSpaceLightingComponentDefinition } from '../src/modules/core/components/builtins/SpaceLightingComponent.js';
+import { resolveMoon } from '../src/modules/core/components/builtins/skyTime.js';
+
+test('two sky clients converge through authority packets after delayed join and reconnect', async () => {
+    const network=createNetwork({now:1000000});
+    const owner=network.add('sky-owner','key-a'),visitor=network.add('sky-visitor','key-b');
+    const id=identity({targetKind:'space',targetId:'7',componentId:'sky-clock'});
+    const definition=createSpaceLightingComponentDefinition();
+    const component={version:2,properties:{skySunControl:'time',skyTimeOfDay:17,skyCycle:true,skyDayMinutes:1}};
+    function make(endpoint,authority){
+        const runtime=new SpaceLightingComponentRuntime({getComponent:()=>component,grid:{modules:{get(name){
+            if(name==='core.network')return {api:{getNetworkTime:()=>network.clock.value,getClockDiagnostics:()=>({synchronized:true,clockId:'clock-server-default'})}};
+            if(name==='core.spaces')return {api:{getContext:()=>({type:'personal'})}};
+            return {api:{applyLighting:()=>true,resetLighting(){}}};
+        }}},replication:{isEnabled:()=>true,isShared:()=>true,isAuthority:()=>authority,
+            publishBaseline:async()=>{}}});
+        runtime.start();register(endpoint.manager,runtime,{identity:id,definition,acquire:authority});return runtime;
+    }
+    const a=make(owner,true),b=make(visitor,false);
+    await owner.manager.publishBaseline(id,a.captureReplicatedState());
+    const packets=network.take();assert.ok(packets.length>0);
+    network.clock.value+=15000;
+    for(const packet of packets)await network.deliver(packet);
+    assert.ok(Math.abs(b.elapsed-15)<.02,'late visitor extrapolates owner timestamp');
+    assert.ok(Math.abs(resolveMoon(component.properties,b.elapsed).phase-resolveMoon(component.properties,15).phase)<1e-4);
+    a.elapsed=40;a.clockTracker={};
+    network.clock.value+=25000;
+    await owner.manager.publishBaseline(id,a.captureReplicatedState());
+    for(const packet of network.take())await network.deliver(packet);
+    assert.ok(Math.abs(b.elapsed-40)<.02,'reconnected visitor accepts current authority phase');
+    a.destroy();b.destroy();owner.manager.destroy();visitor.manager.destroy();
+});

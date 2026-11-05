@@ -64,6 +64,35 @@ function target(tagName, options = {}) {
     };
 }
 
+test('movement styles swap default turn/strafe keys, release held keys, and preserve explicit layouts', (t) => {
+    const previousWindow = globalThis.window;
+    globalThis.window = new FakeWindow();
+    const controller = new InputController();
+    t.after(() => {
+        controller.dispose();
+        if (previousWindow === undefined) delete globalThis.window;
+        else globalThis.window = previousWindow;
+    });
+    controller.setDirectionalMovement(false);
+    assert.equal(controller.bindings.get('KeyA'), 'rotateLeft');
+    assert.equal(controller.bindings.get('KeyD'), 'rotateRight');
+    assert.equal(controller.bindings.get('KeyQ'), 'left');
+    assert.equal(controller.bindings.get('KeyE'), 'right');
+    assert.equal(controller.bindings.get('ArrowLeft'), 'rotateLeft');
+    controller.onKeyDown({ code: 'KeyA' });
+    assert.equal(controller.keys.rotateLeft, true);
+    controller.setDirectionalMovement(true);
+    assert.equal(controller.keys.rotateLeft, false);
+    assert.equal(controller.bindings.get('KeyA'), 'left');
+    assert.equal(controller.bindings.get('KeyQ'), 'rotateLeft');
+    controller.applySavedBindings({ KeyJ: 'left', KeyL: 'right', KeyA: 'rotateLeft' });
+    const custom = [...controller.bindings];
+    controller.setDirectionalMovement(false);
+    assert.deepEqual([...controller.bindings], custom);
+    controller.resetToDefaults();
+    assert.equal(controller.bindings.get('KeyQ'), 'left');
+});
+
 test('movement defaults reserve Control for shortcuts while saved custom down bindings survive', (t) => {
     const previousWindow = globalThis.window;
     const previousDocument = globalThis.document;
@@ -560,6 +589,48 @@ test('an action can be run without a key, and reports whether anything answered'
     assert.equal(errors.length, 1);
 });
 
+for (const directionalMovement of [undefined, false, true]) {
+    test(`core.input applies movement preference ${directionalMovement} through two reloads`, async (t) => {
+        const previousWindow = globalThis.window;
+        const previousDocument = globalThis.document;
+        globalThis.window = new FakeWindow();
+        globalThis.document = { activeElement: target('BODY'), addEventListener() {}, removeEventListener() {} };
+        let settingsChanged;
+        const grid = { modules: {
+            get: id => id === 'core.storage' ? { api: {
+                get: () => null,
+                getUserSettings: async () => ({ directionalMovement })
+            } } : null,
+            on(event, handler) { if (event === 'settings:changed') settingsChanged = handler; },
+            off() {}, emit() {}
+        } };
+        t.after(() => {
+            inputModule.onUnload(grid, {});
+            if (previousWindow === undefined) delete globalThis.window;
+            else globalThis.window = previousWindow;
+            if (previousDocument === undefined) delete globalThis.document;
+            else globalThis.document = previousDocument;
+        });
+        await inputModule.onLoad(grid, {});
+        const assertLayout = (enabled) => {
+            assert.equal(inputModule.controller.bindings.get('KeyA'), enabled ? 'left' : 'rotateLeft');
+            assert.equal(inputModule.controller.bindings.get('KeyQ'), enabled ? 'rotateLeft' : 'left');
+        };
+        assertLayout(directionalMovement !== false);
+        for (let reload = 0; reload < 2; reload++) {
+            const previousState = inputModule.onUnload(grid, { reloading: true });
+            await inputModule.onLoad(grid, { previousState });
+            assertLayout(directionalMovement !== false);
+        }
+        settingsChanged({ key: 'directionalMovement', value: false });
+        assertLayout(false);
+        settingsChanged({ key: 'directionalMovement', value: true });
+        assertLayout(true);
+        settingsChanged({ key: 'directionalMovement', value: undefined });
+        assertLayout(true);
+    });
+}
+
 test('every core.input api method survives being called off the api object', async (t) => {
     const previousWindow = globalThis.window;
     const previousDocument = globalThis.document;
@@ -918,6 +989,29 @@ test('a chord replayed out of a panel reaches Grid only once focus has left it',
     assert.equal(controller.keys.forward, false);
 });
 
+test('macOS DevTools does not also open Inventory; plain keys, launchers and panel forwarding still work', (t) => {
+    const previousWindow = globalThis.window, previousDocument = globalThis.document;
+    const fakeWindow = new FakeWindow(), body = target('BODY');
+    globalThis.window = fakeWindow; globalThis.document = { activeElement: body };
+    const controller = new InputController();
+    t.after(() => { controller.dispose(); globalThis.window = previousWindow; globalThis.document = previousDocument; });
+    controller.bind('KeyI', 'toggleInventory');
+    let toggles = 0, prevented = 0;
+    controller.on('toggleInventory', () => toggles++);
+    fakeWindow.dispatch('keydown', { code: 'KeyI', metaKey: true, altKey: true, target: body,
+        preventDefault() { prevented++; } });
+    assert.equal(toggles, 0, 'Command+Option+I belongs to DevTools');
+    assert.equal(controller.heldKeys.has('toggleInventory'), false);
+    assert.equal(prevented, 0, 'the native accelerator must still reach Electron');
+    for (const modifiers of [{}, { ctrlKey: true, shiftKey: true }, { metaKey: true, shiftKey: true }]) {
+        fakeWindow.dispatch('keydown', { code: 'KeyI', ...modifiers, target: body });
+        fakeWindow.dispatch('keyup', { code: 'KeyI', ...modifiers, target: body });
+    }
+    assert.equal(toggles, 3, 'plain I and the documented panel chords remain available');
+    controller.triggerAction('toggleInventory'); assert.equal(toggles, 4, 'the widget uses the same action without a keyboard event');
+    assert.equal(controller.heldKeys.has('toggleInventory'), false);
+});
+
 test('a release stopped below the window still ends the press', (t) => {
     // The world context menu and the Objects list both stop keyup propagation
     // at the document/root to shield their own keystrokes, and the menu
@@ -1101,4 +1195,19 @@ test('InputController suppresses world actions in interactive UI and always rele
     assert.ok(fakeWindow.listenerCount() > 0);
     controller.dispose();
     assert.equal(fakeWindow.listenerCount(), 0);
+});
+
+
+test('undo/redo and modified Z chords do not hold the crouch/down action', t => {
+    const oldWindow = globalThis.window; globalThis.window = new FakeWindow();
+    const input = new InputController();
+    t.after(() => { input.dispose(); globalThis.window = oldWindow; });
+    for (const modifier of ['ctrlKey', 'metaKey', 'altKey']) {
+        input.onKeyDown({ code: 'KeyZ', [modifier]: true });
+        assert.equal(input.keys.down, false);
+    }
+    input.onKeyDown({ code: 'KeyZ', target: target('INPUT') });
+    assert.equal(input.keys.down, false);
+    input.onKeyDown({ code: 'KeyZ' }); assert.equal(input.keys.down, true);
+    input.onKeyUp({ code: 'KeyZ' }); assert.equal(input.keys.down, false);
 });

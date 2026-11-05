@@ -1726,17 +1726,26 @@ function makePrefab(id, name) {
     return { id, name, type: 'core:cube', updatedAt: 0, preview: { objectCount: 1 } };
 }
 
-test('Prefabs has search and an independent grid/list view toggle', (t) => {
+test('Prefabs has matching sort, search, and independent grid/list controls', (t) => {
     const harness = createHarness(t, {
         prefabs: [makePrefab('p1', 'Bench')]
     });
     harness.window._setTab(harness.root, 'templates');
     const pane = harness.root._templatePane;
-    const { search, view } = pane._templateToolbar;
+    const { search, sort, direction, view } = pane._templateToolbar;
 
     assert.equal(search.type, 'search');
+    assert.equal(sort.value, 'recent');
+    assert.equal(direction.dataset.direction, 'desc');
     assert.equal(pane._templateList.classList.contains('ginv-grid'), true);
     assert.equal(view.getAttribute('aria-label'), 'Switch to list view');
+
+    sort.value = 'name';
+    sort.dispatch('change');
+    assert.deepEqual(prefabCards(harness.root).map((card) => card.dataset.prefabId), ['p1']);
+    direction.dispatch('click');
+    assert.equal(pane._templateState.sortDirection, 'asc');
+    assert.equal(direction.dataset.direction, 'asc');
 
     view.dispatch('click');
     assert.equal(pane._templateState.view, 'list');
@@ -1744,6 +1753,23 @@ test('Prefabs has search and an independent grid/list view toggle', (t) => {
     assert.equal(view.getAttribute('aria-label'), 'Switch to grid view');
     assert.equal(harness.manager.prefs.view, 'grid',
         'the Prefabs toggle does not change the Inventory tab preference');
+});
+
+test('Local Files and Prefabs icon views share Inventory tile geometry', async (t) => {
+    const harness = createHarness(t, {
+        localFiles: [makeLocalFile('1', 'photo.png')],
+        prefabs: [makePrefab('p1', 'Bench')]
+    });
+    await openLocalTab(harness);
+    harness.root._localToolbar.view.dispatch('click');
+
+    const css = harness.document.getElementById('grid-inventory-styles').textContent;
+    assert.match(css,
+        /\.ginv-local-list\.ginv-grid \{[^}]*minmax\(74px, 1fr\)/s);
+    assert.match(css,
+        /\.ginv-local-list\.ginv-grid \.ginv-preview \{ width:64px; height:46px;/s);
+    assert.match(css,
+        /\.gtemplate-list\.ginv-grid \.gtemplate-actions \{ display:none;/s);
 });
 
 test('prefab cards select as a group and expose batch place and delete', async (t) => {
@@ -1928,4 +1954,26 @@ test('a prefab selection drops definitions the search hides', (t) => {
         'the filtered-out Prefab leaves the selection');
     assert.equal(pane._templateState.anchorId, null,
         'a range anchor the search hid cannot define the next Shift click');
+});
+
+test('VRM file menus import through the live Cyberdeck API and leave other file menus alone', async t => {
+    const h = createHarness(t, { items: [makeItem('vrm', 'Avatar.VRM'), makeItem('text', 'notes.txt')] });
+    const calls = [];
+    const ui = h.grid.modules.get('core.ui').api;
+    let owner = 'first';
+    ui.importVrmAvatar = source => calls.push({ source, owner });
+    const vrm = tiles(h.root).find(tile => tile.dataset.cid === 'vrm');
+    vrm.dispatch('contextmenu', { clientX: 1, clientY: 2 });
+    const action = h.contextMenus.at(-1).entries.find(item => item.label === 'Import VRM avatar');
+    assert.ok(action);
+    owner = 'replacement'; await action.action();
+    assert.deepEqual(calls, [{ source: { kind: 'inventory', record: { cid: 'vrm', path: [] } }, owner: 'replacement' }]);
+    tiles(h.root).find(tile => tile.dataset.cid === 'text').dispatch('contextmenu', { clientX: 1, clientY: 2 });
+    assert.equal(h.contextMenus.at(-1).entries.some(item => item.label === 'Import VRM avatar'), false);
+    const local = makeLocalFile('a', 'Local.vrm');
+    h.window._showLocalFileMenu({ clientX: 1, clientY: 2 }, local);
+    await h.contextMenus.at(-1).entries.find(item => item.label === 'Import VRM avatar').action();
+    assert.deepEqual(calls.at(-1).source, { kind: 'local', file: local });
+    h.window._showLocalFileMenu({ clientX: 1, clientY: 2 }, { ...local, available: false });
+    assert.equal(h.contextMenus.at(-1).entries.find(item => item.label === 'Import VRM avatar').disabled, true);
 });

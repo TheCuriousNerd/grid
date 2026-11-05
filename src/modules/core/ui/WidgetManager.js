@@ -1,3 +1,4 @@
+import { ButtonAutoHide } from './ButtonAutoHide.js';
 import { isGridIconToken, renderIconValue, setGridIcon } from './icons/GridIcon.js';
 
 const WIDGET_LAYOUT_KEY = 'widgetLayout:v1';
@@ -74,17 +75,23 @@ export class WidgetManager {
         this.kinds = new Map(); // kind -> { builder, owner, meta }
         this.widgets = new Map(); // id -> handle
         this.regions = new Map();
+        this.circularRegions = new Map();
         this.layout = {};
         this.pendingWidgets = [];
         this.sequence = 0;
         this.zCounter = 0;
         this.layer = null;
+        this.circularLayer = null;
         this._dragState = null;
         this._groupDropTarget = null;
         this._groupCloseTimer = null;
         this._openGroupLead = null;
         this._groupDisplacedWidgets = new Set();
+        this._groupReorderState = null;
         this._reloadingOwners = new Set();
+        this._desktopFolderButtonGroups = false;
+        this._folderButtonGroups = false;
+        this._groupStyleRevision = 0;
         this._destroyed = false;
     }
 
@@ -95,6 +102,7 @@ export class WidgetManager {
 
         const storage = this.grid.modules.get('core.storage');
         this.layout = storage?.api?.get?.(WIDGET_LAYOUT_KEY, {}) || {};
+        this._initGroupSettings(storage);
 
         for (const [kind, entry] of previousState?.kinds || []) {
             if (entry?.builder) this.kinds.set(kind, entry);
@@ -133,6 +141,18 @@ export class WidgetManager {
             }
         };
         globalThis.window?.addEventListener?.('resize', this._onWindowResize);
+        this._onCirclePointerMove = (event) => this._revealCircleAtPointer(event);
+        document.addEventListener?.('mousemove', this._onCirclePointerMove, true);
+        this._onGroupPointerDown = (event) => {
+            if (!this._openGroupLead) return;
+            const { items } = this._groupPresentation(this._openGroupLead);
+            if (!items.some((item) => item.el.contains(event.target))) {
+                this._closeGroup(this._openGroupLead);
+            }
+        };
+        document.addEventListener?.('pointerdown', this._onGroupPointerDown, true);
+        this.buttonAutoHide = new ButtonAutoHide(this);
+        this.buttonAutoHide.init();
     }
 
     /**
@@ -204,7 +224,14 @@ export class WidgetManager {
 
     destroy() {
         this._destroyed = true;
+        this.buttonAutoHide?.destroy();
+        this.buttonAutoHide = null;
+        document.removeEventListener?.('mousemove', this._onCirclePointerMove, true);
+        document.removeEventListener?.('pointerdown', this._onGroupPointerDown, true);
+        this._groupPointer?.removeEventListener?.('change', this._onGroupStyleChanged);
+        this.grid.modules.off?.('settings:changed', this._onGroupSettingChanged);
         this._clearGroupDropTarget();
+        this._clearGroupReorder({ restore: false });
         this._clearGroupDisplacements();
         clearTimeout(this._groupCloseTimer);
         this._groupCloseTimer = null;
@@ -214,8 +241,11 @@ export class WidgetManager {
         }
         this.pendingWidgets = [];
         this.regions.clear();
+        this.circularRegions.clear();
         this.layer?.remove();
+        this.circularLayer?.remove();
         this.layer = null;
+        this.circularLayer = null;
         globalThis.window?.removeEventListener?.('resize', this._onWindowResize);
         this._onWindowResize = null;
         document.getElementById('grid-widget-styles')?.remove();
@@ -539,10 +569,31 @@ export class WidgetManager {
             event.stopPropagation();
             this._showMovementMenu(handle, event.clientX, event.clientY);
         });
-        el.addEventListener('mouseenter', () => this._openGroupFor(handle));
-        el.addEventListener('mouseleave', () => this._scheduleGroupClose(handle));
-        el.addEventListener('focusin', () => this._openGroupFor(handle));
-        el.addEventListener('focusout', () => this._scheduleGroupClose(handle));
+        el.addEventListener('mouseenter', (event) => {
+            // Touch opens with a tap. Compatibility hover/focus must not open
+            // the group just before that same tap tries to toggle it closed.
+            if (event?.sourceCapabilities?.firesTouchEvents
+                || globalThis.window?.matchMedia?.('(pointer: coarse)')?.matches) return;
+            this._openGroupFor(handle);
+        });
+        el.addEventListener('mouseleave', () => {
+            this._scheduleGroupClose(handle);
+        });
+        el.addEventListener('focusin', (event) => {
+            if (event?.target !== handle._groupToggle) this._openGroupFor(handle);
+        });
+        el.addEventListener('focusout', () => {
+            this._scheduleGroupClose(handle);
+        });
+        el.addEventListener('keydown', (event) => {
+            if (event.key !== 'Escape') return;
+            const { root, lead } = this._groupPresentation(handle);
+            if (!root || this._openGroupLead !== root) return;
+            event.preventDefault();
+            event.stopPropagation();
+            this._closeGroup(root);
+            lead?._groupToggle?.focus();
+        });
 
         this._mount(handle);
         if (handle.cornerSlot && !this.setCornerSlot(id, handle.cornerSlot, {
@@ -737,6 +788,13 @@ export class WidgetManager {
     } = {}) {
         const widget = this.get(id);
         if (!widget || !Number.isFinite(x) || !Number.isFinite(y)) return false;
+        if (detachGroup && widget.groupLeadId
+            && widget.el.classList.contains('grid-widget--dragging')) {
+            if (this._updateGroupReorder(widget, x, y)) return true;
+            if (this._groupReorderState?.widget === widget) {
+                this._clearGroupReorder({ restore: true });
+            }
+        }
         const movementRoot = this._groupMovementRoot(widget);
         if (detachGroup && movementRoot !== widget) {
             return this.setPosition(movementRoot.id, x, y, {
@@ -828,6 +886,10 @@ export class WidgetManager {
         notify = true,
         grouping = false
     } = {}) {
+        if (this._groupReorderState?.widget?.id === id) {
+            this._finishGroupReorder({ persist, notify });
+            return true;
+        }
         let widget = this.get(id);
         const movementRoot = this._groupMovementRoot(widget);
         if (movementRoot && movementRoot !== widget) widget = movementRoot;
@@ -1006,6 +1068,12 @@ export class WidgetManager {
         if (!target || target === source) return false;
         const moving = [source, ...this._groupMembers(source)];
         if (moving.includes(target)) return false;
+        const retainedMembers = this._groupMembers(target)
+            .filter((widget) => !moving.includes(widget));
+        let nextOrder = retainedMembers.reduce(
+            (highest, widget) => Math.max(highest, widget.order),
+            -1
+        ) + 1;
 
         this._ensureGroupPosition(target);
 
@@ -1017,6 +1085,7 @@ export class WidgetManager {
         }
         for (const widget of moving) {
             widget.groupLeadId = target.id;
+            widget.order = nextOrder++;
             widget.groupPopoutDirection = 'auto';
             widget.cornerSlot = null;
             delete widget.el.dataset.cornerSlot;
@@ -1139,6 +1208,10 @@ export class WidgetManager {
         }
 
         this.layout = {};
+        // Pending reload descriptors also carry saved placement/visibility.
+        // Keep their identity, but let a returning kind resolve fresh defaults.
+        this.pendingWidgets = this.pendingWidgets.map(({ id, kind, params, owner }) =>
+            ({ id, kind, params, owner }));
         this.grid.modules.get('core.storage')?.api?.set?.(WIDGET_LAYOUT_KEY, this.layout);
         // A skipped widget is still on screen, so its entry has to be written
         // back rather than dropped with the rest. Storage describes the screen;
@@ -1212,8 +1285,11 @@ export class WidgetManager {
 
     _mount(widget) {
         const floating = Number.isFinite(widget.x) && Number.isFinite(widget.y);
+        const circular = this._isCircularControl(widget);
+        const layer = circular ? this.circularLayer : this.layer;
+        const regions = circular ? this.circularRegions : this.regions;
         if (floating) {
-            if (widget.el.parentElement !== this.layer) this.layer.appendChild(widget.el);
+            if (widget.el.parentElement !== layer) layer.appendChild(widget.el);
             widget.el.style.position = 'absolute';
             widget.el.style.left = `${widget.x}px`;
             widget.el.style.top = `${widget.y}px`;
@@ -1222,7 +1298,7 @@ export class WidgetManager {
             return;
         }
 
-        const region = this.regions.get(widget.placement);
+        const region = regions.get(widget.placement);
         if (!region) return;
         widget.el.style.position = '';
         widget.el.style.left = '';
@@ -1276,9 +1352,9 @@ export class WidgetManager {
 
     _groupMembers(lead) {
         if (!lead) return [];
-        return [...this.widgets.values()].filter((widget) =>
-            widget !== lead && widget.groupLeadId === lead.id
-        );
+        return [...this.widgets.values()]
+            .filter((widget) => widget !== lead && widget.groupLeadId === lead.id)
+            .sort((a, b) => a.order - b.order);
     }
 
     _groupPopoutLayout(widget) {
@@ -1342,6 +1418,33 @@ export class WidgetManager {
         }
     }
 
+    _initGroupSettings(storage) {
+        this._groupPointer = globalThis.window?.matchMedia?.('(pointer: coarse)');
+        this._onGroupStyleChanged = () => {
+            if (this._destroyed) return;
+            const enabled = this._groupPointer?.matches === true || this._desktopFolderButtonGroups;
+            if (this._folderButtonGroups === enabled) return;
+            this._closeGroup(this._openGroupLead);
+            this._folderButtonGroups = enabled;
+            this._syncGroups();
+        };
+        this._groupPointer?.addEventListener?.('change', this._onGroupStyleChanged);
+        this._onGroupSettingChanged = ({ key, value } = {}) => {
+            if (this._destroyed || key !== 'desktopFolderButtonGroups') return;
+            this._groupStyleRevision++;
+            this._desktopFolderButtonGroups = value === true;
+            this._onGroupStyleChanged();
+        };
+        this.grid.modules.on?.('settings:changed', this._onGroupSettingChanged);
+        this._onGroupStyleChanged();
+        const revision = this._groupStyleRevision;
+        Promise.resolve(storage?.api?.getUserSettings?.()).then((settings) => {
+            if (this._destroyed || this._groupStyleRevision !== revision) return;
+            this._desktopFolderButtonGroups = settings?.desktopFolderButtonGroups === true;
+            this._onGroupStyleChanged();
+        }).catch(() => {});
+    }
+
     _refreshGroupLead(widget) {
         const presentation = this._groupPresentation(widget);
         const { root, lead, members, items } = presentation;
@@ -1352,6 +1455,7 @@ export class WidgetManager {
         }
         if (!lead || !members.length) return;
         lead.el.classList.toggle('grid-widget--group-lead', true);
+        lead.el.classList.toggle('grid-widget--folder-group', this._folderButtonGroups);
         lead.el.setAttribute('aria-haspopup', 'true');
         lead.el.setAttribute('aria-expanded', 'false');
         this._layoutGroup(root);
@@ -1372,17 +1476,24 @@ export class WidgetManager {
             down: [0, 1]
         }[direction];
         const step = config.step;
+        const actionOffset = this._folderButtonGroups ? 1 : 0;
+        // The anchor is a folder while open. The original action is the first
+        // item in the lane, so it keeps its live DOM and all of its listeners.
+        lead.body.style.setProperty?.('--widget-group-x', `${vector[0] * step * actionOffset}px`);
+        lead.body.style.setProperty?.('--widget-group-y', `${vector[1] * step * actionOffset}px`);
+        lead.body.style['--widget-group-x'] = `${vector[0] * step * actionOffset}px`;
+        lead.body.style['--widget-group-y'] = `${vector[1] * step * actionOffset}px`;
         members.forEach((member, index) => {
             member.el.inert = !lead.el.classList.contains('grid-widget--group-open');
             member.el.classList.toggle('grid-widget--group-member', true);
             member.el.dataset.widgetGroup = root.id;
             member.el.dataset.groupDirection = direction;
-            member.el.style.setProperty?.('--widget-group-x', `${vector[0] * step * (index + 1)}px`);
-            member.el.style.setProperty?.('--widget-group-y', `${vector[1] * step * (index + 1)}px`);
+            member.el.style.setProperty?.('--widget-group-x', `${vector[0] * step * (index + 1 + actionOffset)}px`);
+            member.el.style.setProperty?.('--widget-group-y', `${vector[1] * step * (index + 1 + actionOffset)}px`);
             // The test DOM uses a plain style object; direct assignment keeps
             // the state inspectable there while setProperty serves browsers.
-            member.el.style['--widget-group-x'] = `${vector[0] * step * (index + 1)}px`;
-            member.el.style['--widget-group-y'] = `${vector[1] * step * (index + 1)}px`;
+            member.el.style['--widget-group-x'] = `${vector[0] * step * (index + 1 + actionOffset)}px`;
+            member.el.style['--widget-group-y'] = `${vector[1] * step * (index + 1 + actionOffset)}px`;
             if (Number.isFinite(root.x) && Number.isFinite(root.y)
                 && (member.x !== root.x || member.y !== root.y)) {
                 this.setPosition(member.id, root.x, root.y, {
@@ -1449,7 +1560,7 @@ export class WidgetManager {
         }
         const presentation = this._groupPresentation(lead);
         const groupItems = presentation.items;
-        const count = Math.max(1, presentation.members.length);
+        const count = Math.max(1, presentation.members.length + (this._folderButtonGroups ? 1 : 0));
         const config = this._cornerConfig(lead);
         const vector = {
             left: [-1, 0],
@@ -1548,6 +1659,59 @@ export class WidgetManager {
     }
 
     _renderGroupDecoration(lead) {
+        if (this._folderButtonGroups && !lead._groupToggle) {
+            const toggle = document.createElement('button');
+            toggle.type = 'button';
+            toggle.className = 'grid-widget__group-toggle';
+            setGridIcon(toggle, 'folder', { size: 22 });
+            let secondaryTap = null;
+            let suppressTouchClick = false;
+            const activate = () => {
+                if (lead._suppressGroupToggleClick) return;
+                if (lead.el.classList.contains('grid-widget--group-open')) this._closeGroup(lead);
+                else this._openGroupFor(lead);
+            };
+            toggle.addEventListener('pointerdown', (event) => {
+                suppressTouchClick = false;
+                secondaryTap = event.button === 0 && event.pointerType === 'touch' && event.isPrimary === false
+                    ? { id: event.pointerId, x: event.clientX, y: event.clientY, moved: false } : null;
+                if (event.button !== 0 || lead.movementLocked || lead._options.draggable === false) return;
+                this._startDrag(lead, event, { threshold: 5 });
+            });
+            toggle.addEventListener('pointermove', (event) => {
+                if (!secondaryTap || secondaryTap.id !== event.pointerId) return;
+                if (Math.hypot(event.clientX - secondaryTap.x, event.clientY - secondaryTap.y) >= 5) {
+                    secondaryTap.moved = true;
+                }
+            });
+            toggle.addEventListener('pointerup', (event) => {
+                if (!secondaryTap || secondaryTap.id !== event.pointerId) return;
+                const tap = secondaryTap;
+                secondaryTap = null;
+                if (tap.moved || this._dragState?.moved
+                    || Math.hypot(event.clientX - tap.x, event.clientY - tap.y) >= 5) return;
+                // A world-navigation finger suppresses compatibility clicks;
+                // the second finger still needs to activate this folder.
+                activate();
+                suppressTouchClick = true;
+            });
+            toggle.addEventListener('pointercancel', (event) => {
+                if (secondaryTap?.id === event.pointerId) secondaryTap = null;
+            });
+            toggle.addEventListener('contextmenu', () => { secondaryTap = null; });
+            toggle.addEventListener('click', (event) => {
+                if (suppressTouchClick && event?.detail !== 0) {
+                    suppressTouchClick = false;
+                    return;
+                }
+                activate();
+            });
+            lead.el.appendChild(toggle);
+            // After expansion, Tab proceeds from the folder to its first action.
+            lead.el.appendChild(lead.body);
+            lead._groupToggle = toggle;
+        }
+        this._setGroupExpanded(lead, false);
         if (!lead._groupPeek) {
             const peek = document.createElement('span');
             peek.className = 'grid-widget__group-peek';
@@ -1555,6 +1719,32 @@ export class WidgetManager {
             lead.el.appendChild(peek);
             lead._groupPeek = peek;
         }
+    }
+
+    _setGroupExpanded(lead, expanded) {
+        if (!lead?._groupToggle) return;
+        lead._groupToggle.setAttribute('aria-expanded', String(expanded));
+        const label = `${expanded ? 'Collapse' : 'Expand'} ${lead.label} group`;
+        lead._groupToggle.setAttribute('aria-label', label);
+        lead._groupToggle.title = label;
+        // The closed action is only a visual preview under the toggle.
+        lead.body.inert = !expanded;
+        lead.body.setAttribute('aria-hidden', String(!expanded));
+    }
+
+    // Use the browser's hit target, never geometry through a desktop window.
+    // The layer stays below windows even while a group fan is open, so covered
+    // pixels cannot receive hover, clicks or focus from a pointer.
+    _revealCircleAtPointer(event) {
+        if (this._destroyed || event.buttons || this._dragState || this._groupReorderState) return;
+        if (event.sourceCapabilities?.firesTouchEvents
+            || globalThis.window?.matchMedia?.('(pointer: coarse)')?.matches) return;
+        const hit = this.circularLayer?.contains?.(event.target) && [...this.widgets.values()].reverse().find((widget) =>
+            this._isCircularControl(widget) && widget.visible && !widget.el.hidden && !widget.el.inert
+                && !widget.el.classList.contains('grid-button-tucked') && widget.el.contains(event.target)
+        );
+        if (hit) this._openGroupFor(hit);
+        else if (this._openGroupLead && !this._groupCloseTimer) this._scheduleGroupClose(this._openGroupLead);
     }
 
     _openGroupFor(widget) {
@@ -1573,6 +1763,7 @@ export class WidgetManager {
         this._openGroupLead = root;
         lead.el.classList.toggle('grid-widget--group-open', true);
         lead.el.setAttribute('aria-expanded', 'true');
+        this._setGroupExpanded(lead, true);
         lead._groupPreviousZIndex = lead.el.style.zIndex;
         lead.el.style.zIndex = String(++this.zCounter + 1000);
         members.forEach((member, index) => {
@@ -1585,6 +1776,8 @@ export class WidgetManager {
     _scheduleGroupClose(widget) {
         clearTimeout(this._groupCloseTimer);
         const root = this._groupRoot(widget);
+        if (this._groupReorderState?.root === root) return;
+        if (this._dragState && this._groupRoot(this._dragState.widget) === root) return;
         const closeRoot = this._groupDisplacedWidgets.has(widget) && this._openGroupLead
             ? this._openGroupLead
             : root;
@@ -1610,6 +1803,7 @@ export class WidgetManager {
             }
         }
         if (lead && members.length) lead.el.setAttribute('aria-expanded', 'false');
+        this._setGroupExpanded(lead, false);
         for (const member of members) member.el.inert = true;
         if (lead) lead.el.inert = false;
         if (this._openGroupLead === root) this._openGroupLead = null;
@@ -1639,22 +1833,145 @@ export class WidgetManager {
     }
 
     _clearGroupPresentation(widget) {
+        if (this._groupReorderState?.widget === widget) {
+            this._clearGroupReorder({ restore: false });
+        }
         widget.el.inert = false;
         widget.el.classList.toggle('grid-widget--group-lead', false);
+        widget.el.classList.toggle('grid-widget--folder-group', false);
         widget.el.classList.toggle('grid-widget--group-member', false);
         widget.el.classList.toggle('grid-widget--group-open', false);
         widget.el.classList.toggle('grid-widget--group-displaced', false);
         widget.el.removeAttribute?.('aria-haspopup');
         widget.el.removeAttribute?.('aria-expanded');
+        widget._groupToggle?.remove();
+        widget._groupToggle = null;
+        widget.body.inert = false;
+        widget.body.removeAttribute?.('aria-hidden');
+        widget.body.style['--widget-group-x'] = '';
+        widget.body.style['--widget-group-y'] = '';
         widget._groupPeek?.remove();
         widget._groupPeek = null;
         delete widget.el.dataset.widgetGroup;
         delete widget.el.dataset.groupDirection;
         widget.el.style['--widget-group-x'] = '';
         widget.el.style['--widget-group-y'] = '';
+        widget.el.style['--widget-group-reorder-x'] = '';
+        widget.el.style['--widget-group-reorder-y'] = '';
         widget.el.style['--widget-group-shift-x'] = '';
         widget.el.style['--widget-group-shift-y'] = '';
         widget.el.style.zIndex = '';
+    }
+
+    /**
+     * Keep a dragged, expanded member inside its group while it follows the
+     * fan's lane. Moving across another member changes their persisted order;
+     * moving away from the lane falls through to the normal ungroup-and-move
+     * behavior.
+     */
+    _updateGroupReorder(widget, x, y) {
+        const root = this.get(widget?.groupLeadId);
+        const presentation = this._groupPresentation(root);
+        if (!root || presentation.lead === widget
+            || this._openGroupLead !== root
+            || !widget.el.classList.contains('grid-widget--group-open')) return false;
+
+        const direction = presentation.lead?.el.dataset.groupDirection
+            || this._groupDirection(root);
+        const vector = {
+            left: [-1, 0],
+            right: [1, 0],
+            up: [0, -1],
+            down: [0, 1]
+        }[direction];
+        const visibleMembers = presentation.members;
+        if (!vector || !visibleMembers.includes(widget)) return false;
+
+        const config = this._cornerConfig(root);
+        const actionOffset = this._folderButtonGroups ? 1 : 0;
+        const deltaX = x - root.x;
+        const deltaY = y - root.y;
+        const progress = deltaX * vector[0] + deltaY * vector[1];
+        const crossProgress = Math.abs(deltaX * vector[1] - deltaY * vector[0]);
+        const withinLane = crossProgress <= config.size * 0.75
+            && progress >= config.step * (0.5 + actionOffset)
+            && progress <= config.step * (visibleMembers.length + 0.5 + actionOffset);
+        if (!withinLane) return false;
+
+        if (!this._groupReorderState) {
+            clearTimeout(this._groupCloseTimer);
+            this._groupCloseTimer = null;
+            this._groupReorderState = {
+                root,
+                widget,
+                changed: false,
+                orders: new Map(this._groupMembers(root).map((member) => [member, member.order]))
+            };
+            widget.el.classList.add('grid-widget--group-reordering');
+        } else if (this._groupReorderState.root !== root
+            || this._groupReorderState.widget !== widget) {
+            return false;
+        }
+
+        widget.el.style.setProperty?.('--widget-group-reorder-x', `${deltaX}px`);
+        widget.el.style.setProperty?.('--widget-group-reorder-y', `${deltaY}px`);
+        widget.el.style['--widget-group-reorder-x'] = `${deltaX}px`;
+        widget.el.style['--widget-group-reorder-y'] = `${deltaY}px`;
+
+        const targetIndex = Math.min(
+            visibleMembers.length - 1,
+            Math.max(0, Math.round(progress / config.step) - 1 - actionOffset)
+        );
+        const currentIndex = visibleMembers.indexOf(widget);
+        if (targetIndex !== currentIndex) {
+            const reorderedVisible = [...visibleMembers];
+            reorderedVisible.splice(currentIndex, 1);
+            reorderedVisible.splice(targetIndex, 0, widget);
+
+            const visibleSet = new Set(visibleMembers);
+            let visibleIndex = 0;
+            const reorderedMembers = this._groupMembers(root).map((member) =>
+                visibleSet.has(member) ? reorderedVisible[visibleIndex++] : member
+            );
+            // Normalize the whole group so reloads have one unambiguous
+            // sequence, while hidden members retain their relative slots.
+            reorderedMembers.forEach((member, index) => {
+                member.order = index;
+            });
+            this._groupReorderState.changed = true;
+            this._layoutGroup(root);
+        }
+        return true;
+    }
+
+    _clearGroupReorder({ restore = false } = {}) {
+        const state = this._groupReorderState;
+        if (!state) return null;
+        this._groupReorderState = null;
+        if (restore) {
+            for (const [member, order] of state.orders) member.order = order;
+        }
+        state.widget.el.classList.remove('grid-widget--group-reordering');
+        state.widget.el.style['--widget-group-reorder-x'] = '';
+        state.widget.el.style['--widget-group-reorder-y'] = '';
+        this._layoutGroup(state.root);
+        return state;
+    }
+
+    _finishGroupReorder({ persist = true, notify = true } = {}) {
+        const state = this._clearGroupReorder({ restore: false });
+        if (!state) return false;
+        const members = this._groupMembers(state.root);
+        if (persist) {
+            for (const member of members) this._persist(member);
+        }
+        if (notify && state.changed) {
+            this.grid.modules.emit?.('widget:group-order-changed', {
+                groupLeadId: state.root.id,
+                members: members.map((member) => member.id)
+            });
+        }
+        return true;
     }
 
     _placeUngroupedWidget(widget, lead, offset) {
@@ -1832,7 +2149,7 @@ export class WidgetManager {
         });
     }
 
-    _startDrag(widget, event) {
+    _startDrag(widget, event, { threshold = 0 } = {}) {
         this._stopDrag({ persist: true, notify: false });
         this.grid.modules.get('core.ui')?.api?.hideContextMenu?.();
 
@@ -1840,16 +2157,25 @@ export class WidgetManager {
         const layerRect = this.layer.getBoundingClientRect();
         const offsetX = event.clientX - widgetRect.left;
         const offsetY = event.clientY - widgetRect.top;
-        this.setPosition(
-            widget.id,
-            widgetRect.left - layerRect.left,
-            widgetRect.top - layerRect.top,
-            { persist: false, notify: false }
-        );
-
-        widget.el.style.zIndex = String(++this.zCounter);
-        widget.el.classList.add('grid-widget--dragging');
+        const pointer = event.type === 'pointerdown';
+        const begin = () => {
+            widget.el.classList.add('grid-widget--dragging');
+            this.setPosition(
+                widget.id,
+                widgetRect.left - layerRect.left,
+                widgetRect.top - layerRect.top,
+                { persist: false, notify: false }
+            );
+            widget.el.style.zIndex = String(++this.zCounter);
+        };
         const move = (moveEvent) => {
+            if (pointer && moveEvent.pointerId !== event.pointerId) return;
+            if (!state.moved) {
+                if (Math.hypot(moveEvent.clientX - event.clientX,
+                    moveEvent.clientY - event.clientY) < threshold) return;
+                state.moved = true;
+                begin();
+            }
             this.setPosition(
                 widget.id,
                 moveEvent.clientX - layerRect.left - offsetX,
@@ -1857,19 +2183,38 @@ export class WidgetManager {
                 { persist: false, notify: false }
             );
         };
-        const up = () => this._stopDrag();
-        globalThis.window.addEventListener('mousemove', move);
-        globalThis.window.addEventListener('mouseup', up);
-        this._dragState = { widget, move, up };
+        const up = (upEvent) => {
+            if (pointer && upEvent && upEvent.type !== 'blur' && upEvent.pointerId !== event.pointerId) return;
+            this._stopDrag();
+        };
+        const state = {
+            widget, move, up, moved: threshold === 0,
+            suppressClick: threshold > 0,
+            moveType: pointer ? 'pointermove' : 'mousemove',
+            upType: pointer ? 'pointerup' : 'mouseup'
+        };
+        this._dragState = state;
+        if (state.moved) begin();
+        globalThis.window.addEventListener(state.moveType, move);
+        globalThis.window.addEventListener(state.upType, up);
+        if (pointer) globalThis.window.addEventListener('pointercancel', up);
+        globalThis.window.addEventListener('blur', up);
     }
 
     _stopDrag({ persist = true, notify = true } = {}) {
         const state = this._dragState;
         if (!state) return;
-        globalThis.window?.removeEventListener?.('mousemove', state.move);
-        globalThis.window?.removeEventListener?.('mouseup', state.up);
+        globalThis.window?.removeEventListener?.(state.moveType, state.move);
+        globalThis.window?.removeEventListener?.(state.upType, state.up);
+        globalThis.window?.removeEventListener?.('pointercancel', state.up);
+        globalThis.window?.removeEventListener?.('blur', state.up);
         state.widget.el.classList.remove('grid-widget--dragging');
         this._dragState = null;
+        if (state.moved === false) return;
+        if (state.suppressClick) {
+            state.widget._suppressGroupToggleClick = true;
+            setTimeout(() => { state.widget._suppressGroupToggleClick = false; }, 0);
+        }
         if (state.widget._options.cornerSnapping) {
             this.snapToCorner(state.widget.id, { persist, notify, grouping: true });
         }
@@ -2032,20 +2377,31 @@ export class WidgetManager {
     }
 
     _createRegions() {
-        this.layer = document.createElement('div');
-        this.layer.id = 'grid-widget-layer';
-        this.layer.setAttribute('aria-label', 'Widgets');
+        const createLayer = (id, label, regions) => {
+            const layer = document.createElement('div');
+            layer.id = id;
+            layer.className = 'grid-widget-layer';
+            layer.setAttribute('aria-label', label);
+            for (const placement of WIDGET_PLACEMENTS) {
+                const region = document.createElement('div');
+                region.className = `grid-widget-region grid-widget-region--${placement}`;
+                region.dataset.placement = placement;
+                layer.appendChild(region);
+                regions.set(placement, region);
+            }
+            return layer;
+        };
 
-        for (const placement of WIDGET_PLACEMENTS) {
-            const region = document.createElement('div');
-            region.className = `grid-widget-region grid-widget-region--${placement}`;
-            region.dataset.placement = placement;
-            this.layer.appendChild(region);
-            this.regions.set(placement, region);
-        }
-        // Desktop windows live directly under body with z-indices in the
-        // 9000 range. Keep launchers in their own sibling stacking context so
-        // an opened window cannot cover the control that remains for a group.
+        this.layer = createLayer('grid-widget-layer', 'Widgets', this.regions);
+        this.circularLayer = createLayer(
+            'grid-circular-widget-layer',
+            'Circular controls',
+            this.circularRegions
+        );
+        // Panel widgets retain their established above-window layer. Circular
+        // launchers and their expanded fans stay below desktop windows so native
+        // hit-testing keeps covered pixels inert and exposed portions usable.
+        document.body.appendChild(this.circularLayer);
         document.body.appendChild(this.layer);
     }
 
@@ -2054,7 +2410,31 @@ export class WidgetManager {
         const style = document.createElement('style');
         style.id = 'grid-widget-styles';
         style.textContent = `
-            #grid-widget-layer {
+            .grid-button-edges { position: fixed; inset: 0; pointer-events: none; z-index: 9000; }
+            /* Document mouse movement reveals edges without intercepting
+               scrollbars or resize handles. Targets remain keyboard reachable. */
+            .grid-button-edge { position: absolute; pointer-events: none; border: 0; padding: 0;
+                background: transparent; color: #818cf8; }
+            /* Edge targets are invisible hit areas, including on hover.
+               Override the shared menu button hover background. */
+            .grid-button-edge:hover, .grid-button-edge:active { background: transparent; }
+            .grid-button-edge[hidden] { display: none; }
+            .grid-button-edge[data-edge="left"] { left: 0; top: 12px; bottom: 12px; width: 8px; }
+            .grid-button-edge[data-edge="right"] { right: 0; top: 12px; bottom: 12px; width: 8px; }
+            .grid-button-edge[data-edge="top"] { top: 0; left: 12px; right: 12px; height: 8px; }
+            .grid-button-edge[data-edge="bottom"] { bottom: 0; left: 12px; right: 12px; height: 8px; }
+            .grid-button-edge:focus-visible { outline: 2px solid #818cf8; outline-offset: -2px; }
+            .grid-button-auto-hide { transition: opacity 220ms ease-out; }
+            .grid-button-auto-hide > .grid-widget__body { transition: translate 220ms cubic-bezier(.2,.8,.2,1); }
+            .grid-button-tucked { opacity: 0 !important; pointer-events: none !important; }
+            .grid-button-tucked * { pointer-events: none !important; }
+            .grid-button-tucked > .grid-widget__body {
+                translate: var(--button-hide-x, 0px) var(--button-hide-y, 0px);
+            }
+            @media (prefers-reduced-motion: reduce) {
+                .grid-button-auto-hide, .grid-button-auto-hide > .grid-widget__body { transition: none; }
+            }
+            .grid-widget-layer {
                 --widget-gap: 12px;
                 --widget-edge: 20px;
                 position: fixed;
@@ -2066,8 +2446,9 @@ export class WidgetManager {
                 padding: var(--widget-edge);
                 box-sizing: border-box;
                 pointer-events: none;
-                z-index: 9999;
             }
+            #grid-circular-widget-layer { z-index: 9000; }
+            #grid-widget-layer { z-index: 9999; }
 
             .grid-widget-region {
                 display: flex;
@@ -2123,9 +2504,8 @@ export class WidgetManager {
                 overflow: visible;
             }
 
-            /* Circular launcher groups keep the target widget as their face.
-               A small stacked disc communicates that more controls are behind
-               it without covering the primary icon. */
+            /* Closed groups preview their first action. Opening leaves a
+               folder at the anchor and reveals every action along the lane. */
             .grid-widget--group-lead {
                 isolation: isolate;
                 overflow: visible;
@@ -2133,6 +2513,38 @@ export class WidgetManager {
             .grid-widget--group-lead > .grid-widget__body {
                 position: relative;
                 z-index: 1;
+                transition: transform 170ms cubic-bezier(.2,.8,.2,1);
+            }
+            .grid-widget--folder-group.grid-widget--group-open > .grid-widget__body {
+                transform: translate3d(var(--widget-group-x, 0), var(--widget-group-y, 0), 0);
+            }
+            .grid-widget__group-toggle {
+                position: absolute;
+                inset: 0;
+                z-index: 2;
+                width: 100%;
+                height: 100%;
+                padding: 0;
+                box-sizing: border-box;
+                border: 1px solid transparent;
+                border-radius: 50%;
+                background: transparent;
+                color: transparent;
+                cursor: pointer;
+                touch-action: none;
+            }
+            .grid-widget__group-toggle:focus-visible {
+                outline: 2px solid #a5b4fc;
+                outline-offset: 3px;
+            }
+            .grid-widget--group-open > .grid-widget__group-toggle {
+                color: #e2e8f0;
+                border-color: rgba(255, 255, 255, 0.22);
+                background: rgba(37, 41, 55, 0.94);
+                box-shadow: 0 5px 16px rgba(0, 0, 0, 0.3);
+            }
+            .grid-widget--group-open > .grid-widget__group-peek {
+                opacity: 0;
             }
             .grid-widget__group-peek {
                 position: absolute;
@@ -2160,6 +2572,15 @@ export class WidgetManager {
                 pointer-events: auto;
                 transform: translate3d(var(--widget-group-x, 0), var(--widget-group-y, 0), 0) scale(1);
             }
+            .grid-widget--group-member.grid-widget--group-open.grid-widget--group-reordering {
+                opacity: 0.92;
+                transform: translate3d(
+                    var(--widget-group-reorder-x, 0),
+                    var(--widget-group-reorder-y, 0),
+                    0
+                ) scale(1.04);
+                transition: none;
+            }
             .grid-widget--group-displaced {
                 transform: translate3d(
                     var(--widget-group-shift-x, 0),
@@ -2179,6 +2600,7 @@ export class WidgetManager {
                 pointer-events: none;
             }
             @media (prefers-reduced-motion: reduce) {
+                .grid-widget--group-lead > .grid-widget__body,
                 .grid-widget--group-member,
                 .grid-widget--group-displaced { transition: none; }
             }
@@ -2273,7 +2695,7 @@ export class WidgetManager {
             }
 
             @media (max-width: 800px) {
-                #grid-widget-layer { --widget-gap: 8px; --widget-edge: 10px; }
+                .grid-widget-layer { --widget-gap: 8px; --widget-edge: 10px; }
                 .grid-widget__header { flex-wrap: wrap; }
                 .grid-widget__actions { order: 3; width: 100%; }
                 .grid-widget__body { max-height: 42vh; }

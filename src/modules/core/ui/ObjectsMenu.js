@@ -1,9 +1,13 @@
+import { isActiveAvatar } from '../presence/AvatarEditing.js';
 import * as THREE from 'three';
+import { getSpaceUserRestriction } from '../spaces/SpaceUserPolicy.js';
+import { getBoneObjectBinding } from '../assets/ModelBoneDisplay.js';
 import {
     attachmentPropertiesForLocalMatrix,
     resolveAttachmentWorldMatrix
 } from '../components/builtins/ParentAttachmentComponent.js';
 import { SelectionBoxHelper } from './SelectionBoxHelper.js';
+import { enableTabStripWheelScroll } from './TabStripScroll.js';
 import { captureScrollOffsets, focusWithoutScrolling } from './ScrollPreservation.js';
 import {
     DEFAULT_SELECTION_HIGHLIGHT_COLOR,
@@ -18,7 +22,7 @@ import {
     isTextEntryTarget,
     resolveListClickSelection
 } from './ListSelection.js';
-import { BASIC_OBJECT_LIBRARY_ITEMS } from './ObjectLibrary.js';
+import { emptyObjectHelperData, BASIC_OBJECT_LIBRARY_ITEMS } from './ObjectLibrary.js';
 import { renderIconValue, setGridIcon } from './icons/GridIcon.js';
 
 /**
@@ -37,6 +41,7 @@ export const OBJECTS_MENU_ENTITY_DRAG_MIME = 'application/x-grid-object-hierarch
 const PARENT_ATTACHMENT_TYPE = 'parent-attachment';
 const PARENT_ATTACHMENT_DEFAULTS = Object.freeze({
     parentObjectId: '',
+    parentBone: '',
     localX: 0,
     localY: 0,
     localZ: 0,
@@ -50,6 +55,8 @@ const PARENT_ATTACHMENT_DEFAULTS = Object.freeze({
 });
 
 const CORE_OBJECT_TYPES = new Set([
+    'core:group',
+    'core:stroke',
     'core:cube',
     'core:sphere',
     'core:pyramid',
@@ -87,6 +94,8 @@ const MEDIA_ACTIVITY_INTERVAL = 0.25;
 const ISSUE_STATUS_INTERVAL = 0.5;
 
 const TYPE_ICONS = {
+    'core:group': 'grid:move',
+    'core:stroke': 'grid:edit',
     'core:cube': 'grid:cube',
     'core:sphere': 'grid:sphere',
     'core:pyramid': 'grid:cone',
@@ -107,6 +116,7 @@ export const DEFAULT_OBJECTS_MENU_VIEW = Object.freeze({
     // Retain this persisted key so existing view preferences keep working.
     includePlayers: false,
     includeOtherEntities: true,
+    includeBones: true,
     issuesOnly: false,
     showTags: true,
     showMediaActivity: true,
@@ -137,6 +147,8 @@ function normalizeViewPreferences(value = {}) {
         includeOtherEntities: typeof value.includeOtherEntities === 'boolean'
             ? value.includeOtherEntities
             : DEFAULT_OBJECTS_MENU_VIEW.includeOtherEntities,
+        includeBones: typeof value.includeBones === 'boolean'
+            ? value.includeBones : DEFAULT_OBJECTS_MENU_VIEW.includeBones,
         issuesOnly: typeof value.issuesOnly === 'boolean'
             ? value.issuesOnly
             : DEFAULT_OBJECTS_MENU_VIEW.issuesOnly,
@@ -188,12 +200,57 @@ export function getEntityHierarchyParentId(entity) {
     return String(component?.properties?.parentObjectId || '').trim() || null;
 }
 
+// User filtering is a hierarchy scope: a user's attached objects keep their
+// place even when their own category is switched off. A matching user name
+// also carries its subtree through search; matching one child keeps its user
+// and intermediate parents for context. Explicit bone/problem filters remain
+// independent, and no registry or API visibility is changed.
+export function filterObjectMenuHierarchy(current, preferences, { query = '', annotations = false, hasIssues = () => true } = {}) {
+    const byId = new Map(current.map(entity => [String(entity.id), entity])), children = new Map();
+    for (const entity of current) {
+        const parent = getEntityHierarchyParentId(entity);
+        if (!parent || !byId.has(parent)) continue;
+        if (!children.has(parent)) children.set(parent, []);
+        children.get(parent).push(String(entity.id));
+    }
+    const subtree = roots => {
+        const result = new Set(roots), queue = [...result];
+        for (let i = 0; i < queue.length; i++) for (const id of children.get(queue[i]) || []) {
+            if (!result.has(id)) { result.add(id); queue.push(id); }
+        }
+        return result;
+    };
+    const users = !annotations && preferences.includePlayers
+        ? current.filter(entity => entity.type === 'core:avatar') : [];
+    const userTree = subtree(users.map(entity => String(entity.id)));
+    const matchingUserTree = subtree(users.filter(entity => matchesEntityQuery(entity, query)).map(entity => String(entity.id)));
+    const categoryEnabled = category => category === 'player' ? preferences.includePlayers
+        : category === 'file' ? preferences.includeFiles : category === 'other' ? preferences.includeOtherEntities : preferences.includeObjects;
+    const eligible = current.filter(entity => (annotations ? entity.type === 'core:stroke'
+        : categoryEnabled(getEntityCategory(entity)) || userTree.has(String(entity.id)))
+        && (preferences.includeBones || !getBoneObjectBinding(entity))
+        && (!preferences.issuesOnly || hasIssues(entity)));
+    const eligibleIds = new Set(eligible.map(entity => String(entity.id)));
+    const matching = new Set(eligible.filter(entity => matchingUserTree.has(String(entity.id)) || matchesEntityQuery(entity, query)).map(entity => String(entity.id)));
+    for (const id of [...matching]) {
+        if (!userTree.has(id)) continue;
+        let parent = getEntityHierarchyParentId(byId.get(id));
+        const visited = new Set([id]);
+        while (parent && !visited.has(parent) && userTree.has(parent)) {
+            visited.add(parent);
+            if (eligibleIds.has(parent)) matching.add(parent);
+            parent = getEntityHierarchyParentId(byId.get(parent));
+        }
+    }
+    return eligible.filter(entity => matching.has(String(entity.id)));
+}
+
 /**
  * Return a deterministic depth-first hierarchy without trusting malformed
  * attachment cycles. Search/filtering can remove a parent; its visible child
  * then becomes a root until that parent is visible again.
  */
-export function arrangeObjectMenuHierarchy(entities) {
+export function arrangeObjectMenuHierarchy(entities, { boneOrder = false, manualOrder = [] } = {}) {
     const ordered = [...entities];
     const byId = new Map(ordered.map((entity) => [String(entity.id), entity]));
     const parentById = new Map();
@@ -226,6 +283,33 @@ export function arrangeObjectMenuHierarchy(entities) {
         if (!parentId) continue;
         if (!children.has(parentId)) children.set(parentId, []);
         children.get(parentId).push(entity);
+    }
+
+    // Default/manual view keeps generated bone siblings in source rig order.
+    // Reorder only their own slots so props and explicitly ordered rows retain
+    // the viewer's choices. Name/type/size views keep their selected sort.
+    if (boneOrder) {
+        const ranked = new Set(manualOrder.map(String));
+        const reorder = siblings => {
+            const groups = new Map();
+            siblings.forEach((entity, index) => {
+                const origin = entity.data?.boneAnchorOrigin, binding = getBoneObjectBinding(entity);
+                if (ranked.has(String(entity.id)) || !binding || !Number.isSafeInteger(origin?.order)) return;
+                const key = JSON.stringify([binding.modelObjectId, origin.kind]);
+                if (!groups.has(key)) groups.set(key, []);
+                groups.get(key).push({ entity, index });
+            });
+            for (const group of groups.values()) {
+                const sorted = [...group].sort((a, b) => a.entity.data.boneAnchorOrigin.order - b.entity.data.boneAnchorOrigin.order);
+                group.forEach(({ index }, i) => { siblings[index] = sorted[i].entity; });
+            }
+        };
+        for (const siblings of children.values()) reorder(siblings);
+        // A filtered-out model root can leave several bone roots at top level.
+        const roots = ordered.filter(entity => !parentById.has(String(entity.id)));
+        reorder(roots);
+        let index = 0;
+        for (let i = 0; i < ordered.length; i++) if (!parentById.has(String(ordered[i].id))) ordered[i] = roots[index++];
     }
 
     const result = [];
@@ -335,12 +419,14 @@ function unquote(value) {
 
 export function getEntityLabel(entity) {
     const typeName = String(entity?.type || 'entity').split(':').pop() || 'entity';
+    const libraryLabel = BASIC_OBJECT_LIBRARY_ITEMS.find((item) => item.type === entity?.type)?.label;
     const displayLabel = typeof entity?.data?.displayLabel === 'string'
         ? entity.data.displayLabel.trim().slice(0, 128)
         : '';
     return displayLabel
         || entity?.data?.name
         || entity?.data?.title
+        || libraryLabel
         || typeName.charAt(0).toUpperCase() + typeName.slice(1);
 }
 
@@ -669,6 +755,8 @@ export class ObjectsMenu {
         this.grid.modules.on('space:loaded', this._refreshHandler);
         this.grid.modules.on('layer:changed', this._refreshHandler);
         this.grid.modules.on('context:changed', this._refreshHandler);
+        this.grid.modules.on('space:components-changed', this._refreshHandler);
+        this.grid.modules.on('permissions:changed', this._refreshHandler);
         this.grid.modules.on('module:loaded', ({ id }) => {
             if (id === 'core.presence') {
                 this._bindPresence();
@@ -704,37 +792,37 @@ export class ObjectsMenu {
                 height: 100%;
                 min-height: 0;
                 color: #e7e7ee;
+                font-size: 12px;
             }
             .objects-menu-tabs {
                 display: flex;
                 align-items: center;
-                gap: 4px;
+                gap: 2px;
+                padding: 5px 10px 0;
+                border-bottom: 1px solid #3a3a4a;
                 flex: 0 0 auto;
-                padding: 3px;
-                border: 1px solid rgba(255,255,255,0.09);
-                border-radius: 8px;
-                background: rgba(0,0,0,0.2);
+                overflow-x: auto;
+                scrollbar-width: thin;
+                scrollbar-color: #555 transparent;
             }
+            .objects-menu-tabs::-webkit-scrollbar { height: 4px; }
+            .objects-menu-tabs::-webkit-scrollbar-thumb { background: #555; border-radius: 2px; }
             .objects-menu-tab {
-                flex: 1 1 0;
-                min-width: 0;
-                height: 30px;
-                border: 0;
-                border-radius: 6px;
+                appearance: none;
                 background: transparent;
-                color: #9292a0;
+                color: #888;
+                border: 0;
+                flex: 0 0 auto;
+                white-space: nowrap;
+                border-bottom: 2px solid transparent;
+                font: inherit;
+                padding: 5px 9px 6px;
                 cursor: pointer;
-                font: 600 12px system-ui, sans-serif;
-                transition: color 120ms ease, background 120ms ease, box-shadow 120ms ease;
             }
-            .objects-menu-tab:hover {
-                color: #d8d8e0;
-                background: rgba(255,255,255,0.045);
-            }
+            .objects-menu-tab:hover { color: #ddd; }
             .objects-menu-tab[aria-selected="true"] {
                 color: #fff;
-                background: rgba(68,170,255,0.17);
-                box-shadow: inset 0 0 0 1px rgba(68,170,255,0.4);
+                border-bottom-color: #6366f1;
             }
             .objects-menu-tab:focus-visible {
                 outline: 2px solid rgba(68,170,255,0.72);
@@ -750,8 +838,7 @@ export class ObjectsMenu {
             .objects-menu-panel[hidden] { display: none; }
             .objects-menu-library {
                 overflow-y: auto;
-                margin: 0 -4px;
-                padding: 2px 4px 6px;
+                padding: 2px 12px 10px;
                 scrollbar-width: thin;
                 scrollbar-color: #555 transparent;
             }
@@ -896,6 +983,7 @@ export class ObjectsMenu {
                 align-items: center;
                 gap: 7px;
                 flex: 0 0 auto;
+                padding: 0 12px;
             }
             .objects-menu-search-wrap {
                 display: flex;
@@ -984,7 +1072,7 @@ export class ObjectsMenu {
                 align-items: center;
                 gap: 8px;
                 min-height: 16px;
-                padding: 0 2px;
+                padding: 0 12px;
                 color: #858594;
                 font: 10px system-ui, sans-serif;
                 letter-spacing: 0.02em;
@@ -1001,8 +1089,8 @@ export class ObjectsMenu {
                 min-height: 100px;
                 overflow-y: auto;
                 position: relative;
-                margin: 0 -4px;
-                padding: 1px 4px 4px;
+                /* Keep empty lanes beside rows for starting marquee selection. */
+                padding: 1px 16px 10px;
                 scrollbar-width: thin;
                 scrollbar-color: #555 transparent;
                 outline: 0;
@@ -1028,7 +1116,7 @@ export class ObjectsMenu {
             }
             .objects-menu-row {
                 display: grid;
-                grid-template-columns: 20px 20px 16px 22px minmax(0, 1fr) auto 22px;
+                grid-template-columns: 16px 20px 20px 22px minmax(0, 1fr) auto 22px;
                 align-items: center;
                 gap: 5px;
                 min-height: 43px;
@@ -1129,10 +1217,10 @@ export class ObjectsMenu {
             .objects-menu-row[data-depth]:not([data-depth="0"])::before {
                 content: '';
                 position: absolute;
-                width: 8px;
+                left: calc(var(--objects-tree-indent) - 4px);
+                top: calc(50% - 14px);
+                width: 4px;
                 height: 14px;
-                margin-left: -13px;
-                margin-top: -9px;
                 border-left: 1px solid rgba(148,163,184,0.3);
                 border-bottom: 1px solid rgba(148,163,184,0.3);
                 border-radius: 0 0 0 3px;
@@ -1418,6 +1506,7 @@ export class ObjectsMenu {
         const rootId = `objects-menu-${++this._rootSerial}`;
         const tabs = document.createElement('div');
         tabs.className = 'objects-menu-tabs';
+        enableTabStripWheelScroll(tabs);
         tabs.setAttribute('role', 'tablist');
         tabs.setAttribute('aria-label', 'Objects window sections');
 
@@ -1439,20 +1528,34 @@ export class ObjectsMenu {
         libraryTab.setAttribute('role', 'tab');
         libraryTab.setAttribute('aria-controls', `${rootId}-library-panel`);
 
+        const annotationsTab = document.createElement('button');
+        annotationsTab.className = 'objects-menu-tab';
+        annotationsTab.type = 'button';
+        annotationsTab.dataset.tab = 'annotations';
+        annotationsTab.textContent = 'Annotations';
+        annotationsTab.id = `${rootId}-annotations-tab`;
+        annotationsTab.setAttribute('role', 'tab');
+        annotationsTab.setAttribute('aria-controls', `${rootId}-objects-panel`);
+
         const selectTab = (tab, focus = false) => this._setActiveTab(root, tab, { focus });
         objectsTab.addEventListener('click', () => selectTab('objects'));
         libraryTab.addEventListener('click', () => selectTab('library'));
-        for (const tab of [objectsTab, libraryTab]) {
+        annotationsTab.addEventListener('click', () => selectTab('annotations'));
+        const sectionTabs = [objectsTab, libraryTab, annotationsTab];
+        for (const tab of sectionTabs) {
             tab.addEventListener('keydown', (event) => {
                 let next = null;
-                if (event.key === 'ArrowLeft' || event.key === 'Home') next = 'objects';
-                if (event.key === 'ArrowRight' || event.key === 'End') next = 'library';
+                const index = sectionTabs.indexOf(tab);
+                if (event.key === 'Home') next = 'objects';
+                if (event.key === 'End') next = 'annotations';
+                if (event.key === 'ArrowLeft') next = sectionTabs[(index + sectionTabs.length - 1) % sectionTabs.length].dataset.tab;
+                if (event.key === 'ArrowRight') next = sectionTabs[(index + 1) % sectionTabs.length].dataset.tab;
                 if (!next) return;
                 event.preventDefault();
                 selectTab(next, true);
             });
         }
-        tabs.append(objectsTab, libraryTab);
+        tabs.append(...sectionTabs);
 
         const objectsPanel = document.createElement('div');
         objectsPanel.className = 'objects-menu-panel objects-menu-objects-panel';
@@ -1558,19 +1661,26 @@ export class ObjectsMenu {
         // before any individual row has been focused.
         list.tabIndex = 0;
         list.title = 'Click to select, Shift or Ctrl/Cmd click to extend, Ctrl/Cmd+A for all. '
-            + 'Drag on empty list space to box-select rows. Drop selected objects here to unparent them.';
+            + 'Drag from an unselected row or empty space to box-select. '
+            + 'Drag selected rows to parent or reorder. Drop selected objects here to unparent them.';
         list.addEventListener('dragover', (event) => {
             if (event.target?.closest?.('.objects-menu-row')) return;
             const entityIds = this._readDraggedEntityIds(event.dataTransfer);
             if (!entityIds.length) return;
+            this._clearDropTargets();
+            list.classList.remove('drag-root-target');
+            const insertion = this._listInsertionAtY(list, event.clientY);
+            if (insertion && !this._canInsertEntityIds(entityIds, insertion.targetId)) return;
             event.preventDefault();
             event.stopPropagation();
             if (event.dataTransfer) event.dataTransfer.dropEffect = 'move';
-            list.classList.add('drag-root-target');
+            if (insertion) insertion.row.classList.add(`drag-target-${insertion.after ? 'after' : 'before'}`);
+            else list.classList.add('drag-root-target');
         });
         list.addEventListener('dragleave', (event) => {
             if (event.relatedTarget && list.contains(event.relatedTarget)) return;
             list.classList.remove('drag-root-target');
+            this._clearDropTargets();
         });
         list.addEventListener('drop', (event) => {
             if (event.target?.closest?.('.objects-menu-row')) return;
@@ -1579,12 +1689,23 @@ export class ObjectsMenu {
             event.preventDefault();
             event.stopPropagation();
             list.classList.remove('drag-root-target');
-            this._queueHierarchyDrop(entityIds, null);
+            const insertion = this._listInsertionAtY(list, event.clientY);
+            const parentId = insertion
+                ? getEntityHierarchyParentId(this._getEntity(insertion.targetId)) || null : null;
+            this._queueHierarchyDrop(entityIds, parentId, insertion);
         });
         list.addEventListener('pointerdown', (event) => {
-            if (event.button !== 0 || event.target?.closest?.('.objects-menu-row')) return;
+            // A completed box drag may produce a click; only the next press
+            // should restore ordinary row-click selection.
+            root._objectsMenuState.suppressSelectionClick = false;
+            // Touch pans belong to the scrolling list, including empty space.
+            // Starting a marquee here would compete with native scrolling.
+            if (event.pointerType === 'touch') return;
+            if (event.button !== 0 || event.target?.closest?.('button, input, select, textarea')) return;
+            const row = event.target?.closest?.('.objects-menu-row');
+            if (row && this._selectionMap().has(String(row.dataset.entityId))) return;
             list.focus?.();
-            this._startMarquee(event, list);
+            this._startMarquee(event, list, { clearOnClick: !row });
         });
         list.addEventListener('contextmenu', (event) => {
             if (event.target?.closest?.('.objects-menu-row')) return;
@@ -1593,7 +1714,19 @@ export class ObjectsMenu {
             this._showListMenu(event, root);
         });
 
-        objectsPanel.append(toolbar, summary, list);
+        const annotationTools = document.createElement('div');
+        annotationTools.dataset.annotationTools = '';
+        annotationTools.style.cssText = 'padding:0 12px;';
+        const pointerTools = document.createElement('button');
+        pointerTools.className = 'objects-menu-library-control';
+        pointerTools.type = 'button';
+        pointerTools.textContent = 'Pointer Tools';
+        pointerTools.addEventListener('click', () => this.grid.modules.get('core.ui')?.api?.openPointerTools?.());
+        const annotationHint = document.createElement('p');
+        annotationHint.textContent = 'Drawings are saved world objects. Assign Draw to a mouse button in Pointer Tools, then draw in the world.';
+        annotationHint.style.cssText = 'font:11px/1.5 system-ui;color:#aaa;margin:8px 0;';
+        annotationTools.append(pointerTools, annotationHint);
+        objectsPanel.append(annotationTools, toolbar, summary, list);
         const libraryPanel = this._buildLibraryPanel(root);
         libraryPanel.dataset.tab = 'library';
         libraryPanel.id = `${rootId}-library-panel`;
@@ -1616,6 +1749,7 @@ export class ObjectsMenu {
         return {
             title: 'Objects',
             content: root,
+            contentPadding: false,
             width: 390,
             height: 460,
             minWidth: 320,
@@ -1625,7 +1759,7 @@ export class ObjectsMenu {
 
     _setActiveTab(root, tab, { focus = false } = {}) {
         if (!root?._objectsMenuState) return false;
-        const activeTab = tab === 'library' ? 'library' : 'objects';
+        const activeTab = ['library', 'annotations'].includes(tab) ? tab : 'objects';
         root._objectsMenuState.activeTab = activeTab;
         for (const button of root.querySelectorAll('.objects-menu-tab')) {
             const active = button.dataset.tab === activeTab;
@@ -1634,11 +1768,18 @@ export class ObjectsMenu {
             if (active && focus) button.focus?.();
         }
         for (const panel of root.querySelectorAll('.objects-menu-panel')) {
-            const active = panel.dataset.tab === activeTab;
+            const active = panel.dataset.tab === activeTab
+                || (activeTab === 'annotations' && panel.dataset.tab === 'objects');
+            if (panel.dataset.tab === 'objects') {
+                panel.setAttribute('aria-labelledby', [...root.querySelectorAll('.objects-menu-tab')].find((button) => button.dataset.tab === (activeTab === 'annotations' ? 'annotations' : 'objects'))?.id || '');
+            }
             panel.hidden = !active;
             panel.setAttribute('aria-hidden', String(!active));
         }
+        const annotationTools = root.querySelector('[data-annotation-tools]');
+        if (annotationTools) annotationTools.hidden = activeTab !== 'annotations';
         if (activeTab === 'library') this._refreshLibraryState(root);
+        else this._renderRoot(root);
         return true;
     }
 
@@ -1651,7 +1792,7 @@ export class ObjectsMenu {
 
         const heading = document.createElement('div');
         heading.className = 'objects-menu-library-heading';
-        heading.textContent = 'Basic shapes';
+        heading.textContent = 'Basic objects';
 
         const sort = document.createElement('button');
         sort.className = 'objects-menu-library-control objects-menu-library-sort-button';
@@ -1781,6 +1922,7 @@ export class ObjectsMenu {
     }
 
     _canSpawnInActiveLayer() {
+        if (getSpaceUserRestriction(this.grid, 'entity:spawn')) return false;
         const permissions = this.grid.modules.get('core.permissions')?.api;
         if (!permissions?.can) return true;
         const layerId = this.grid.modules.get('core.spaces')?.api?.getActiveLayer?.() ?? 0;
@@ -1828,7 +1970,7 @@ export class ObjectsMenu {
         try {
             const entity = await this.grid.modules.get('core.ui')?.api?.spawnEntityFromData?.(
                 item.type,
-                { position: this._librarySpawnPosition() },
+                { ...(item.type === 'core:group' ? emptyObjectHelperData() : {}), position: this._librarySpawnPosition() },
                 `add ${item.label.toLowerCase()}`
             );
             if (entity) this._notify(`Added ${item.label}`);
@@ -2007,6 +2149,7 @@ export class ObjectsMenu {
             'includeFiles',
             'includePlayers',
             'includeOtherEntities',
+            'includeBones',
             'issuesOnly',
             'showTags',
             'showMediaActivity',
@@ -2114,6 +2257,13 @@ export class ObjectsMenu {
                 action: toggle('includeOtherEntities')
             },
             {
+                label: 'Bone objects',
+                icon: checked(this.preferences.includeBones),
+                role: 'menuitemcheckbox',
+                checked: this.preferences.includeBones,
+                action: toggle('includeBones')
+            },
+            {
                 label: `Problem Items (${issueCount})`,
                 icon: checked(this.preferences.issuesOnly),
                 role: 'menuitemcheckbox',
@@ -2205,6 +2355,7 @@ export class ObjectsMenu {
                         includeFiles: DEFAULT_OBJECTS_MENU_VIEW.includeFiles,
                         includePlayers: DEFAULT_OBJECTS_MENU_VIEW.includePlayers,
                         includeOtherEntities: DEFAULT_OBJECTS_MENU_VIEW.includeOtherEntities,
+                        includeBones: DEFAULT_OBJECTS_MENU_VIEW.includeBones,
                         issuesOnly: DEFAULT_OBJECTS_MENU_VIEW.issuesOnly,
                         showTags: DEFAULT_OBJECTS_MENU_VIEW.showTags,
                         showMediaActivity: DEFAULT_OBJECTS_MENU_VIEW.showMediaActivity,
@@ -2253,7 +2404,7 @@ export class ObjectsMenu {
         const current = all.filter((entity) => {
             // Avatars are transient rather than layer-tracked. Presence owns
             // their visibility and only reveals colocated remote users.
-            if (entity.type === 'core:avatar') return entity.mesh?.visible !== false;
+            if (entity.type === 'core:avatar') return isActiveAvatar(entity) || entity.mesh?.visible !== false;
 
             // Expanded-folder children are transient views of a tracked
             // directory. They may still be useful in the hierarchy while
@@ -2311,13 +2462,6 @@ export class ObjectsMenu {
         };
     }
 
-    _categoryEnabled(category) {
-        if (category === 'file') return this.preferences.includeFiles;
-        if (category === 'player') return this.preferences.includePlayers;
-        if (category === 'other') return this.preferences.includeOtherEntities;
-        return this.preferences.includeObjects;
-    }
-
     _renderRoot(root) {
         if (!root) return;
         root._objectsMenuState ||= {};
@@ -2355,12 +2499,10 @@ export class ObjectsMenu {
         root._objectsMenuState.issueSignature =
             this._issueSignature(current, currentById, issuesById);
         const filtered = sortObjectMenuEntities(
-            current.filter((entity) =>
-                this._categoryEnabled(getEntityCategory(entity))
-                && (!this.preferences.issuesOnly
-                    || issuesById.get(String(entity.id))?.length > 0)
-                && matchesEntityQuery(entity, query)
-            ),
+            filterObjectMenuHierarchy(current, this.preferences, {
+                query, annotations: root._objectsMenuState.activeTab === 'annotations',
+                hasIssues: entity => issuesById.get(String(entity.id))?.length > 0
+            }),
             { ...this.preferences, manualOrder: this.manualOrder }
         );
         root._objectsMenuState.listedEntityIds = new Set(
@@ -2380,9 +2522,10 @@ export class ObjectsMenu {
         const directionLabel = this.preferences.sortBy === 'manual'
             ? ''
             : ` ${this.preferences.sortDirection === 'asc' ? 'ascending' : 'descending'}`;
-        const issueLabel = this.preferences.issuesOnly ? ' · problem items' : '';
+        const issueLabel = (this.preferences.issuesOnly ? ' · problem items' : '')
+            + (!this.preferences.includeBones ? ' · bones hidden from list' : '');
         scope.textContent =
-            `${visibleKinds.join(' + ') || 'nothing'} · ${sortLabel}${directionLabel}${issueLabel}`;
+            `${root._objectsMenuState.activeTab === 'annotations' ? 'annotations' : visibleKinds.join(' + ') || 'nothing'} · ${sortLabel}${directionLabel}${issueLabel}`;
         scope.title = scope.textContent;
         viewButton?.classList.toggle('active', !this._isDefaultView());
         if (sortDirectionButton) {
@@ -2412,7 +2555,9 @@ export class ObjectsMenu {
             return;
         }
 
-        const hierarchy = arrangeObjectMenuHierarchy(filtered);
+        const hierarchy = arrangeObjectMenuHierarchy(filtered, {
+            boneOrder: this.preferences.sortBy === 'manual', manualOrder: this.manualOrder
+        });
         const parentIds = new Set(
             hierarchy.map(({ parentId }) => parentId).filter(Boolean)
         );
@@ -2487,6 +2632,7 @@ export class ObjectsMenu {
     }
 
     _renderEmptyState(list, spaceIsEmpty, hasQuery, issuesOnly = false) {
+        const annotations = list.closest?.('.objects-menu-root')?._objectsMenuState?.activeTab === 'annotations';
         const empty = document.createElement('div');
         empty.className = 'objects-menu-empty';
 
@@ -2496,11 +2642,13 @@ export class ObjectsMenu {
 
         const title = document.createElement('div');
         title.className = 'objects-menu-empty-title';
-        title.textContent = spaceIsEmpty ? 'No entities in this space' : 'No matching entities';
+        title.textContent = annotations && !hasQuery ? 'No drawings yet' : spaceIsEmpty ? 'No entities in this space' : 'No matching entities';
 
         const detail = document.createElement('div');
         detail.className = 'objects-menu-empty-detail';
-        detail.textContent = spaceIsEmpty
+        detail.textContent = annotations && !hasQuery && !issuesOnly
+            ? 'Assign Draw in Pointer Tools, then draw in the world.'
+            : spaceIsEmpty
             ? 'Placed objects and nearby users will appear here.'
             : hasQuery
                 ? 'Try another name, type, id, or tag.'
@@ -2522,7 +2670,9 @@ export class ObjectsMenu {
         row.dataset.entityId = String(entity.id);
         row.dataset.depth = String(depth);
         if (parentId) row.dataset.parentId = String(parentId);
-        row.style.paddingLeft = `${7 + Math.max(0, depth) * 18}px`;
+        const indent = `${7 + Math.max(0, depth) * 12}px`;
+        row.style.paddingLeft = indent;
+        row.style.setProperty('--objects-tree-indent', indent);
         row.tabIndex = 0;
         row.setAttribute('role', 'treeitem');
         row.setAttribute('aria-level', String(depth + 1));
@@ -2755,10 +2905,11 @@ export class ObjectsMenu {
         if (selectable) {
             row.addEventListener('click', (event) => {
                 if (event.target?.closest?.('button')) return;
+                if (root._objectsMenuState.suppressSelectionClick) return;
                 this._handleRowSelection(entity, row, root, event);
             });
         }
-        if (!entity.data?.listOnly && entity.type !== 'core:avatar') {
+        if (!entity.data?.listOnly) {
             row.addEventListener('dblclick', (event) => {
                 if (event.target?.closest?.('button')) return;
                 event.preventDefault();
@@ -2784,9 +2935,14 @@ export class ObjectsMenu {
         if (parentable) {
             row.draggable = true;
             row.title = 'Click to select; double-click to open Properties. '
-                + 'Drop near a row edge to reorder; drop in its center to parent; '
+                + 'Drag from an unselected row to box-select. '
+                + 'Drag selected rows: drop near a row edge to insert beside it at the same level; drop in its center to parent; '
                 + 'drop on empty space to unparent.';
             row.addEventListener('dragstart', (event) => {
+                if (this._listMarquee?.active) {
+                    event.preventDefault();
+                    return;
+                }
                 const entityIds = this._dragIdsForEntity(entity, root);
                 if (!entityIds.length) {
                     event.preventDefault();
@@ -2812,20 +2968,17 @@ export class ObjectsMenu {
         if (canHostChildren) {
             row.addEventListener('dragover', (event) => {
                 const entityIds = this._readDraggedEntityIds(event.dataTransfer);
+                this._clearDropTargets();
+                row.closest?.('.objects-menu-list')?.classList.remove('drag-root-target');
                 if (!entityIds.length || entityIds.includes(String(entity.id))) return;
-                const rect = row.getBoundingClientRect();
-                const relativeY = (event.clientY - rect.top) / Math.max(1, rect.height);
-                const reorderPosition = relativeY <= 0.28
-                    ? 'before'
-                    : relativeY >= 0.72 ? 'after' : null;
+                const reorderPosition = this._rowInsertionPosition(row, event.clientY);
                 const canReorder = reorderPosition
-                    && this._canReorderEntityIds(entityIds, entity.id);
+                    && this._canInsertEntityIds(entityIds, entity.id);
+                if (reorderPosition && !canReorder) return;
                 if (!canReorder && !this._canHostHierarchyChildren(entity)) return;
                 event.preventDefault();
                 event.stopPropagation();
                 if (event.dataTransfer) event.dataTransfer.dropEffect = 'move';
-                row.closest?.('.objects-menu-list')?.classList.remove('drag-root-target');
-                this._clearDropTargets();
                 if (canReorder) {
                     row.dataset.dropPosition = reorderPosition;
                     row.classList.add(`drag-target-${reorderPosition}`);
@@ -2843,18 +2996,19 @@ export class ObjectsMenu {
                 if (!entityIds.length) return;
                 event.preventDefault();
                 event.stopPropagation();
-                const dropPosition = row.dataset.dropPosition;
+                const dropPosition = this._rowInsertionPosition(row, event.clientY);
                 row.classList.remove('drag-target', 'drag-target-before', 'drag-target-after');
                 delete row.dataset.dropPosition;
                 if (dropPosition === 'before' || dropPosition === 'after') {
-                    this._reorderEntityIds(entityIds, entity.id, dropPosition === 'after');
+                    this._queueHierarchyDrop(entityIds, getEntityHierarchyParentId(entity) || null,
+                        { targetId: entity.id, after: dropPosition === 'after' });
                 } else {
                     this._queueHierarchyDrop(entityIds, entity.id);
                 }
             });
         }
 
-        row.append(visibility, movementLock, expander, icon, main, pos, action);
+        row.append(expander, visibility, movementLock, icon, main, pos, action);
         this._applyMediaIndicator(row, entity, media);
         return row;
     }
@@ -3019,6 +3173,7 @@ export class ObjectsMenu {
     }
 
     _isSelectableEntity(entity) {
+        if (getSpaceUserRestriction(this.grid, 'entity:select')) return false;
         if (!entity?.id || entity.type === 'core:avatar' || entity.data?.listOnly) return false;
         const interactions = this._worldInteractions();
         return interactions?._canLocally
@@ -3039,6 +3194,7 @@ export class ObjectsMenu {
     }
 
     _canHostHierarchyChildren(entity) {
+        if (isActiveAvatar(entity)) return true;
         return !!entity?.id
             && entity.type !== 'core:avatar'
             && entity.data?.listOnly !== true
@@ -3302,6 +3458,42 @@ export class ObjectsMenu {
             (getEntityHierarchyParentId(this._getEntity(id)) || null) === targetParentId);
     }
 
+    _canInsertEntityIds(rawEntityIds, rawTargetId) {
+        const targetId = String(rawTargetId);
+        const target = this._getEntity(targetId);
+        const currentIds = new Set(this._getCurrentEntities().map(entity => String(entity.id)));
+        if (!currentIds.has(targetId) || !this._canHostHierarchyChildren(target)
+            || rawEntityIds.map(String).includes(targetId)) return false;
+        const parentId = getEntityHierarchyParentId(target) || null;
+        if (parentId && (!currentIds.has(parentId)
+            || !this._canHostHierarchyChildren(this._getEntity(parentId)))) return false;
+        const roots = this._selectedHierarchyRoots([...new Set(rawEntityIds.map(String))]);
+        return roots.length > 0 && roots.every(id => currentIds.has(id)
+            && this._isParentableEntity(this._getEntity(id))
+            && (!parentId || !this._wouldCreateParentCycle(id, parentId)));
+    }
+
+    _listInsertionAtY(list, clientY) {
+        let nearest = null;
+        let distance = 6;
+        for (const row of list.querySelectorAll('.objects-menu-row')) {
+            const rect = row.getBoundingClientRect();
+            for (const after of [false, true]) {
+                const delta = Math.abs(clientY - (after ? rect.bottom : rect.top));
+                if (delta >= distance) continue;
+                distance = delta;
+                nearest = { row, targetId: row.dataset.entityId, after };
+            }
+        }
+        return nearest;
+    }
+
+    _rowInsertionPosition(row, clientY) {
+        const rect = row.getBoundingClientRect();
+        const relativeY = (clientY - rect.top) / Math.max(1, rect.height);
+        return relativeY <= 0.28 ? 'before' : relativeY >= 0.72 ? 'after' : null;
+    }
+
     _reorderEntityIds(rawEntityIds, rawTargetId, after = false) {
         const targetId = String(rawTargetId);
         if (!this._canReorderEntityIds(rawEntityIds, targetId)) {
@@ -3342,15 +3534,21 @@ export class ObjectsMenu {
                 className: 'objects-menu-marquee',
                 itemSelector: '.objects-menu-row',
                 idOf: (row) => row.dataset?.entityId ?? null,
-                onSelect: (ids) => this._setSelectedEntityIds(ids)
+                onSelect: (ids) => {
+                    for (const root of document.querySelectorAll('.objects-menu-root')) {
+                        if (root._objectsMenuState) root._objectsMenuState.suppressSelectionClick = true;
+                    }
+                    this._setSelectedEntityIds(ids);
+                }
             });
         }
         return this._listMarquee;
     }
 
-    _startMarquee(event, list) {
+    _startMarquee(event, list, { clearOnClick = true } = {}) {
         this._marquee().start(event, list, {
-            baseIds: [...this._selectionMap().keys()].map(String)
+            baseIds: [...this._selectionMap().keys()].map(String),
+            clearOnClick
         });
     }
 
@@ -3381,8 +3579,8 @@ export class ObjectsMenu {
         });
     }
 
-    _queueHierarchyDrop(entityIds, parentId) {
-        void this._handleHierarchyDrop(entityIds, parentId).catch((error) => {
+    _queueHierarchyDrop(entityIds, parentId, insertion = null) {
+        void this._handleHierarchyDrop(entityIds, parentId, insertion).catch((error) => {
             console.warn('[ObjectsMenu] Hierarchy drop failed:', error);
             this._notify(error?.message || 'Unable to change object parenting');
             this._clearDragClasses();
@@ -3435,7 +3633,7 @@ export class ObjectsMenu {
         const derived = attachmentPropertiesForLocalMatrix(
             parent.id,
             local,
-            attachment.properties
+            { ...attachment.properties, parentBone: '', boneModelObjectId: '', boneMode: 'follow', ikPoleObjectId: '' }
         );
         if (derived.error) throw new Error(derived.error);
         attachment.enabled = true;
@@ -3609,7 +3807,7 @@ export class ObjectsMenu {
         return true;
     }
 
-    async _handleHierarchyDrop(rawEntityIds, rawParentId) {
+    async _handleHierarchyDrop(rawEntityIds, rawParentId, insertion = null) {
         this._clearDragClasses();
         this._draggedEntityIds = [];
         const currentIds = new Set(this._getCurrentEntities().map((entity) => String(entity.id)));
@@ -3621,6 +3819,11 @@ export class ObjectsMenu {
             ? null
             : String(rawParentId);
         const parent = parentId ? this._getEntity(parentId) : null;
+        if (insertion && (!this._canInsertEntityIds(rawEntityIds, insertion.targetId)
+            || (getEntityHierarchyParentId(this._getEntity(String(insertion.targetId))) || null) !== parentId)) {
+            this._notify('That insertion position is unavailable');
+            return false;
+        }
         if (parentId && (!currentIds.has(parentId) || !this._canHostHierarchyChildren(parent))) {
             this._notify('That parent object is unavailable');
             return false;
@@ -3633,14 +3836,16 @@ export class ObjectsMenu {
         // Moving a hierarchy selection behaves like an outliner in a 3D
         // editor: selected descendants travel with their selected ancestor
         // instead of being flattened into siblings.
-        let entityIds = this._selectedHierarchyRoots(requestedIds);
-        entityIds = entityIds.filter((id) => {
+        const roots = this._selectedHierarchyRoots(requestedIds);
+        const entityIds = roots.filter((id) => {
             const entity = this._getEntity(id);
             const currentParentId = getEntityHierarchyParentId(entity);
             if (parentId) return currentParentId !== parentId;
             return !!findParentAttachment(entity);
         });
-        if (!entityIds.length) return false;
+        if (!entityIds.length && !insertion) return false;
+
+        const orderBefore = insertion ? { manualOrder: [...this.manualOrder], sortBy: this.preferences.sortBy } : null;
 
         if (parentId) {
             for (const childId of entityIds) {
@@ -3687,16 +3892,32 @@ export class ObjectsMenu {
         const committedAfter = entityIds.map(
             (id) => this._captureParentingSnapshot(this._getEntity(id))
         );
+        if (insertion && !this._reorderEntityIds(roots, insertion.targetId, insertion.after)) {
+            await this._applyParentingSnapshots(before);
+            return false;
+        }
+        const orderAfter = insertion ? { manualOrder: [...this.manualOrder], sortBy: this.preferences.sortBy } : null;
+        const restore = async (snapshots, order) => {
+            if (!await this._applyParentingSnapshots(snapshots)) return false;
+            if (order) {
+                this.manualOrder = [...order.manualOrder];
+                this.preferences = normalizeViewPreferences({ ...this.preferences, sortBy: order.sortBy });
+                this._saveManualOrder();
+                this._savePreferences();
+                this._refreshAll();
+            }
+            return true;
+        };
         const interactions = this._worldInteractions();
         interactions?.history?.push?.({
-            label: parentId
+            label: insertion ? 'insert objects' : parentId
                 ? `parent ${entityIds.length === 1 ? 'object' : 'objects'}`
                 : `unparent ${entityIds.length === 1 ? 'object' : 'objects'}`,
-            undo: () => this._applyParentingSnapshots(before),
-            redo: () => this._applyParentingSnapshots(committedAfter)
+            undo: () => restore(before, orderBefore),
+            redo: () => restore(committedAfter, orderAfter)
         });
         this._refreshAll();
-        this._notify(parentId
+        this._notify(insertion ? `Inserted ${roots.length} object${roots.length === 1 ? '' : 's'}` : parentId
             ? `Parented ${entityIds.length} object${entityIds.length === 1 ? '' : 's'} to ${getEntityLabel(parent)}`
             : `Moved ${entityIds.length} object${entityIds.length === 1 ? '' : 's'} to the hierarchy root`);
         return true;

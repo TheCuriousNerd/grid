@@ -600,8 +600,8 @@ test('timeline recording returns one authored patch and never writes during samp
     const definition = createTimelineComponentDefinition();
     assert.equal(definition.replication.runtime.mode, 'authoritative-state');
     assert.deepEqual(definition.targets, ['object', 'space']);
-    assert.equal(definition.propertySchema.sourceAssets.editor, 'json');
-    assert.equal(definition.propertySchema.timelineAsset.editor, 'json');
+    assert.equal(definition.propertySchema.sourceAssets.editor, 'animation-targets');
+    assert.equal(definition.propertySchema.timelineAsset.editor, 'animation-targets');
     assert.equal(definition.runtimeControls.some((entry) =>
         entry.type === 'time-progress' && entry.action === 'seek-preview'), true);
     assert.equal(definition.runtimeControls.some((entry) =>

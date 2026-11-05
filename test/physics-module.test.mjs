@@ -43,10 +43,11 @@ function createComponentsStub() {
     };
 }
 
-async function createHarness() {
+async function createHarness({ floor } = {}) {
     let components = createComponentsStub();
     const handlers = new Map();
     const modules = new Map();
+    if (floor) modules.set('core.scene', { api: { getGridFloorBounds: () => floor } });
     const grid = {
         moduleId: 'core.physics',
         modules: {
@@ -1134,8 +1135,10 @@ test('disabling core.physics gates fixed work and enabling resumes the same live
         canSleep: false, shape: { type: 'sphere', radius: 0.25 }
     });
     const task = harness.components.scheduled.get('core.physics:fixed-step');
-    task.run({ delta: 1 / 60 });
+    // New bodies wait out the creation hold (a few quiet steps) before moving.
+    for (let index = 0; index < 4; index++) task.run({ delta: 1 / 60 });
     const beforeDisable = physics.api.getBodyState(owner, 'moving');
+    assert.ok(beforeDisable.position.x > 0, 'the body moves once the creation hold releases');
     const tick = physics.world.tick;
 
     physics.onDisable();
@@ -1704,4 +1707,296 @@ test('physics exposes cloneable navigation inputs from explicit live collider re
     runtime.destroy();
     physics.onUnload();
     harness.disposeContext();
+});
+
+test('system ground follows the active grid footprint, edits, and scene replacement', async () => {
+    const floor = { size: 10, tileCount: 25, circular: false };
+    const h = await createHarness({ floor });
+    const ray = (x, z, y = 2) => h.physics.api.raycast({
+        origin: { x, y, z }, direction: { x: 0, y: -1, z: 0 }, distance: 5
+    });
+    assert.ok(Math.abs(ray(4, 4)[0]?.point.y) < 1e-8);
+    assert.equal(ray(5.1, 0).length, 0, 'square ground ends at half the side length');
+    floor.circular = true;
+    h.emit('scene:grid-changed');
+    assert.ok(Math.abs(ray(0, 0)[0]?.point.y) < 1e-8);
+    assert.equal(ray(4, 4).length, 0, 'square corners are outside the circular floor');
+    assert.ok(Math.abs(ray(4.9, 0)[0]?.point.y) < 1e-8);
+    assert.equal(ray(0, 0, -0.2).length, 0, 'space beneath the slab is empty');
+    floor.floorEnabled = false;
+    h.emit('scene:grid-changed');
+    assert.equal(ray(0, 0).length, 0, 'disabled grid has no ground collision');
+    assert.equal(h.physics.world.bodies.has('core.physics:ground'), false);
+    floor.floorEnabled = true;
+    h.emit('scene:grid-changed');
+    assert.ok(Math.abs(ray(0, 0)[0]?.point.y) < 1e-8, 're-enabling restores ground');
+    const firstGround = h.physics.world.bodies.get('core.physics:ground');
+    h.emit('scene:grid-changed');
+    assert.equal(h.physics.world.bodies.get('core.physics:ground'), firstGround,
+        'presentation-only edits do not rebuild the collider');
+    for (let index = 0; index < 2; index++) {
+        h.setModule('core.scene', { api: { getGridFloorBounds: () => ({ size: 4, circular: true }) } });
+        h.emit('module:loaded', { id: 'core.scene' });
+        assert.equal(ray(3, 0).length, 0);
+        assert.equal(h.physics.api.getStats().queries.proxyCount, 1);
+    }
+    h.disposeContext();
+    for (let index = 0; index < 2; index++) {
+        const reloaded = await createHarness({ floor });
+        assert.equal(reloaded.physics.api.raycast({ origin: { x: 4, y: 2, z: 4 },
+            direction: { x: 0, y: -1, z: 0 }, distance: 5 }).length, 0);
+        assert.equal(reloaded.physics.api.getStats().queries.proxyCount, 1);
+        reloaded.disposeContext();
+    }
+});
+
+test('capsules walk off square and circular grids and can land below zero', async () => {
+    for (const circular of [false, true]) {
+        const h = await createHarness({ floor: { size: 10, circular, tileCount: 24 } });
+        const { api } = h.physics;
+        const owner = Symbol('walker');
+        api.createBody(owner, { id: 'lower-platform', type: 'static',
+            position: { x: 7, y: -3.1, z: 0 },
+            colliders: [{ shape: { type: 'box', halfExtents: { x: 2, y: 0.1, z: 2 } } }] });
+        api.createController(owner, { id: 'walker', position: { x: 0, y: 0.92, z: 0 },
+            radius: 0.3, halfHeight: 0.6, groundSnap: 0.2 });
+        let result = api.moveController(owner, 'walker', { x: 0, y: -0.1, z: 0 }, 1 / 60);
+        assert.equal(result.grounded, true);
+        for (let index = 0; index < 70; index++) {
+            result = api.moveController(owner, 'walker', { x: 0.1, y: -0.04, z: 0 }, 1 / 60);
+        }
+        assert.ok(result.position.x > 6.5, 'the edge does not act as a wall');
+        assert.equal(result.grounded, false, 'the old infinite floor no longer supports the player');
+        for (let index = 0; index < 80; index++) {
+            result = api.moveController(owner, 'walker', { x: 0, y: -0.1, z: 0 }, 1 / 60);
+        }
+        assert.equal(result.grounded, true);
+        assert.ok(Math.abs(result.position.y - (-3 + 0.9)) < 0.06,
+            'the capsule lands on the lower authored platform');
+        h.disposeContext();
+    }
+});
+
+test('shrinking a grid wakes unsupported sleeping bodies and lets them fall', async () => {
+    const floor = { size: 30, circular: true };
+    const h = await createHarness({ floor });
+    const owner = Symbol('body');
+    h.physics.api.createBody(owner, { id: 'resting-body', type: 'dynamic', startSleeping: true,
+        position: { x: 8, y: 0.5, z: 0 }, colliders: [{ shape: { type: 'sphere', radius: 0.5 } }] });
+    floor.size = 10;
+    h.emit('scene:grid-changed');
+    for (let index = 0; index < 60; index++) h.physics.world.step(1 / 60);
+    assert.ok(h.physics.api.getBodyState(owner, 'resting-body').position.y < -1);
+    h.disposeContext();
+});
+
+test('joint components map limits, motors, springs and auto rest length; bodies reset to their start pose', async () => {
+    const harness = await createHarness();
+    const { physics } = harness;
+    const definitions = definitionsFor(harness);
+    const bodyDefaults = definitions['rigid-body'].defaultProperties;
+    const jointDefaults = definitions['physics-joint'].defaultProperties;
+    assert.equal(definitions['physics-collider'].defaultProperties.halfHeight, 0.3,
+        'the default capsule collider matches the core:capsule primitive');
+    assert.equal(typeof definitions['rigid-body'].actions.reset.execute, 'function');
+
+    const post = objectAt('post', { x: 0, y: 2, z: 0 });
+    const door = objectAt('door', { x: 1, y: 2, z: 0 });
+    const weight = objectAt('weight', { x: 0, y: 0.6, z: 3 });
+    const postBody = {
+        id: 'post-body', type: 'rigid-body', version: 1, enabled: true,
+        properties: { ...bodyDefaults, bodyType: 'static' }
+    };
+    const doorBody = {
+        id: 'door-body', type: 'rigid-body', version: 1, enabled: true,
+        properties: { ...bodyDefaults, bodyType: 'dynamic', rollingFriction: 0.01, canSleep: false }
+    };
+    const weightBody = {
+        id: 'weight-body', type: 'rigid-body', version: 1, enabled: true,
+        properties: { ...bodyDefaults, bodyType: 'dynamic' }
+    };
+    const hinge = {
+        id: 'door-hinge', type: 'physics-joint', version: 1, enabled: true,
+        properties: {
+            ...jointDefaults, jointType: 'hinge', bodyA: postBody.id, bodyB: doorBody.id,
+            axis: { x: 0, y: 1, z: 0 }, anchorB: { x: -1, y: 0, z: 0 },
+            limitEnabled: true, lowerLimit: -10, upperLimit: 90,
+            motorEnabled: true, motorSpeed: 120, motorMaxForce: 40
+        }
+    };
+    const rope = {
+        id: 'weight-rope', type: 'physics-joint', version: 1, enabled: true,
+        properties: {
+            ...jointDefaults, jointType: 'distance', bodyA: postBody.id, bodyB: weightBody.id,
+            restLength: 0, stiffness: 0.8, damping: 2
+        }
+    };
+    post.data.components = [postBody, hinge, rope];
+    door.data.components = [doorBody];
+    weight.data.components = [weightBody];
+    const runtimes = [
+        definitions['rigid-body'].createRuntime(componentContext(harness, postBody, post)),
+        definitions['rigid-body'].createRuntime(componentContext(harness, doorBody, door)),
+        definitions['rigid-body'].createRuntime(componentContext(harness, weightBody, weight)),
+        definitions['physics-joint'].createRuntime(componentContext(harness, hinge, post)),
+        definitions['physics-joint'].createRuntime(componentContext(harness, rope, post))
+    ];
+    for (const runtime of runtimes) runtime.start();
+
+    const worldHinge = physics.world.joints.get(hinge.id);
+    assert.ok(Math.abs(worldHinge.limits.lower + 10 * Math.PI / 180) < 1e-9);
+    assert.ok(Math.abs(worldHinge.limits.upper - Math.PI / 2) < 1e-9);
+    assert.ok(Math.abs(worldHinge.motor.speed - 120 * Math.PI / 180) < 1e-9);
+    assert.equal(worldHinge.motor.maxForce, 40);
+    assert.equal(worldHinge.collideConnected, false);
+    const worldRope = physics.world.joints.get(rope.id);
+    assert.ok(Math.abs(worldRope.restLength - Math.hypot(1.4, 3)) < 1e-9,
+        'a zero rest length keeps the authored distance');
+    assert.equal(worldRope.damping, 2);
+    assert.ok(worldRope.compliance > 0);
+    assert.equal(physics.world.bodies.get(doorBody.id).material.rollingFriction, 0.01);
+
+    const task = harness.components.scheduled.get('core.physics:fixed-step');
+    for (let index = 0; index < 90; index++) task.run({ delta: 1 / 60 });
+    assert.ok(door.position.distanceTo(new THREE.Vector3(1, 2, 0)) > 0.5, 'the motor swings the door');
+
+    assert.equal(definitions['rigid-body'].actions.reset.execute(runtimes[1]), true);
+    assert.ok(door.position.distanceTo(new THREE.Vector3(1, 2, 0)) < 1e-9);
+    const state = physics.api.getBodyState(runtimes[1].ownerToken, doorBody.id);
+    assert.deepEqual(state.velocity, { x: 0, y: 0, z: 0 });
+    assert.deepEqual(state.angularVelocity, { x: 0, y: 0, z: 0 });
+    assert.equal(definitions['rigid-body'].actions.reset.execute(runtimes[0]), false,
+        'static bodies have no simulated pose to reset');
+
+    for (const runtime of [...runtimes].reverse()) runtime.destroy();
+    physics.onUnload();
+    harness.disposeContext();
+});
+
+test('fixed physics consumes an external transform before publishing its simulated pose', async () => {
+    const harness = await createHarness();
+    const definition = definitionsFor(harness)['rigid-body'];
+    const object = objectAt('edited-body', { x: 0, y: 4, z: 0 });
+    const component = {
+        id: 'edited-rigid-body', type: 'rigid-body', version: 1, enabled: true,
+        properties: { ...definition.defaultProperties, bodyType: 'dynamic', gravityScale: 0 }
+    };
+    object.data.components = [component];
+    const runtime = definition.createRuntime(componentContext(harness, component, object));
+    runtime.start();
+    const task = harness.components.scheduled.get('core.physics:fixed-step');
+    task.run({ delta: 1 / 60 });
+    object.position.x = 3;
+    object.rotation.y = Math.PI / 2;
+    // Real scheduler order: fixed physics runs before the late-transform
+    // runtime, so it must not overwrite the user's input before reading it.
+    task.run({ delta: 1 / 60 });
+    runtime.updateFrame();
+    const state = harness.physics.api.getBodyState(runtime.ownerToken, component.id);
+    assert.equal(state.position.x, 3);
+    assert.equal(object.position.x, 3);
+    assert.ok(Math.abs(state.rotation.y - Math.SQRT1_2) < 1e-9);
+    runtime.destroy();
+    harness.physics.onUnload();
+    harness.disposeContext();
+});
+
+test('a user transform edit holds a dynamic body through fixed steps and resumes on release', async () => {
+    const harness = await createHarness();
+    const definition = definitionsFor(harness)['rigid-body'];
+    const object = objectAt('carried-body', { x: 0, y: 4, z: 0 });
+    const component = {
+        id: 'carried-rigid-body', type: 'rigid-body', version: 1, enabled: true,
+        properties: { ...definition.defaultProperties, bodyType: 'dynamic' }
+    };
+    object.data.components = [component];
+    const runtime = definition.createRuntime(componentContext(harness, component, object));
+    runtime.start();
+    const task = harness.components.scheduled.get('core.physics:fixed-step');
+    harness.physics.world.createBody(runtime.ownerToken, {
+        id: 'carried-payload', type: 'dynamic', position: { x: 2, y: 3, z: 0 },
+        shape: { type: 'sphere', radius: 0.1 }
+    });
+    harness.physics.world.createJoint(runtime.ownerToken, {
+        id: 'carried-rope', type: 'distance', bodyA: component.id, bodyB: 'carried-payload', restLength: 2
+    });
+    object._userTransformEdit = true;
+    object.position.x = 2;
+    object.position.y = 5;
+    for (let tick = 0; tick < 60; tick++) {
+        task.run({ delta: 1 / 60 });
+        runtime.updateFrame();
+        assert.equal(object.position.x, 2);
+        assert.equal(object.position.y, 5, 'physics must not pull a held object away from the pointer');
+    }
+    const state = harness.physics.api.getBodyState(runtime.ownerToken, component.id);
+    assert.equal(state.type, 'dynamic', 'the authored body type remains dynamic');
+    assert.deepEqual(state.velocity, { x: 0, y: 0, z: 0 });
+    assert.equal(harness.physics.api.setBodyEditing(Symbol('foreign'), component.id, false), false);
+    delete object._userTransformEdit;
+    for (let tick = 0; tick < 3; tick++) task.run({ delta: 1 / 60 });
+    assert.ok(object.position.y < 5, 'gravity resumes after release');
+    assert.equal(object.position.x, 2);
+    runtime.destroy();
+    harness.physics.onUnload();
+    harness.disposeContext();
+});
+
+
+test('preparing an unedited dynamic body preserves its authored launch velocity', async () => {
+    const harness = await createHarness();
+    const definition = definitionsFor(harness)['rigid-body'];
+    const object = objectAt('launched-body', { x: 0, y: 4, z: 0 });
+    const component = {
+        id: 'launched-rigid-body', type: 'rigid-body', version: 1, enabled: true,
+        properties: {
+            ...definition.defaultProperties, bodyType: 'dynamic', gravityScale: 0,
+            linearDamping: 0, angularDamping: 0,
+            initialVelocity: { x: 2, y: 0, z: 0 }, initialAngularVelocity: { x: 0, y: 1, z: 0 }
+        }
+    };
+    object.data.components = [component];
+    const runtime = definition.createRuntime(componentContext(harness, component, object));
+    runtime.start();
+    for (let tick = 0; tick < 4; tick++) {
+        harness.components.scheduled.get('core.physics:fixed-step').run({ delta: 1 / 60 });
+        runtime.updateFrame();
+    }
+    const state = harness.physics.api.getBodyState(runtime.ownerToken, component.id);
+    assert.ok(state.velocity.x > 1.99, 'an idle edit flag must not erase launch velocity');
+    assert.ok(state.angularVelocity.y > 0.99, 'an idle edit flag must not erase launch spin');
+    runtime.destroy();
+    harness.physics.onUnload();
+    harness.disposeContext();
+});
+
+for (const bodyType of ['static', 'kinematic']) test(`stationary ${bodyType} components retain sleeping contact caches and still consume edits`, async t => {
+    const harness = await createHarness();
+    const definition = definitionsFor(harness)['rigid-body'];
+    const object = objectAt('support', { x: 0, y: 3, z: 0 });
+    const component = { id: 'support-body', type: 'rigid-body', version: 1, enabled: true,
+        properties: { ...definition.defaultProperties, bodyType } };
+    object.data.components = [component];
+    const runtime = definition.createRuntime(componentContext(harness, component, object));
+    t.after(() => { runtime.destroy(); harness.physics.onUnload(); harness.disposeContext(); });
+    runtime.start();
+    const world = harness.physics.world;
+    world.createBody('sleeper', { id: 'resting', type: 'dynamic', startSleeping: true,
+        position: { x: 0, y: 4, z: 0 }, shape: { type: 'sphere', radius: 0.5 } });
+    const task = harness.components.scheduled.get('core.physics:fixed-step');
+    task.run({ delta: 1 / 60 }); runtime.updateFrame();
+    const cached = new Map(world.pairCache);
+    assert.ok(cached.size > 0, 'a sleeping contact is cached');
+    for (let tick = 0; tick < 6; tick++) {
+        task.run({ delta: 1 / 60 }); runtime.updateFrame();
+        assert.equal(world.getBodyState('resting').sleeping, true);
+        for (const [key, value] of cached) assert.equal(world.pairCache.get(key), value,
+            'an unchanged authored transform must reuse its contact manifold');
+    }
+    object.position.x = 2;
+    task.run({ delta: 1 / 60 }); runtime.updateFrame();
+    assert.equal(world.getBodyState(component.id).position.x, 2, 'user edits reach physics before it publishes a pose');
+    task.run({ delta: 1 / 60 }); runtime.updateFrame();
+    assert.deepEqual(world.getBodyState(component.id).velocity, { x: 0, y: 0, z: 0 },
+        'an unchanged kinematic target stops after the move');
 });

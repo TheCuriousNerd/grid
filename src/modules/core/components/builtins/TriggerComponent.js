@@ -152,6 +152,7 @@ export function createTriggerComponentDefinition() {
         defaultProperties: {
             event: 'interact',
             audience: 'everyone',
+            activation: 'double-click',
             actions: []
         },
         propertySchema: {
@@ -165,6 +166,12 @@ export function createTriggerComponentDefinition() {
                     { value: 'stay', label: 'Local player stays in a Trigger Volume' },
                     { value: 'exit', label: 'Local player exits a Trigger Volume' }
                 ]
+            },
+            activation: {
+                type: 'enum', label: 'Activate with',
+                options: [{ value: 'double-click', label: 'Double-click' }, { value: 'single-click', label: 'Single-click' }],
+                description: 'Click gesture for this object. Interaction Settings takes precedence when present; all Interact actions share the gesture.',
+                visibleWhen: { property: 'event', equals: 'interact' }
             },
             prompt: {
                 type: 'string',

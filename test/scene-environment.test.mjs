@@ -16,6 +16,7 @@ import SceneModule, {
     FLATLAND_SKYBOX_SIZE,
     flatlandBackgroundTextureAspect,
     getFirstPersonCameraHeight,
+    getSceneMovementSettings,
     normalizeSceneColor,
     normalizeSceneGrid,
     normalizeSceneLighting,
@@ -27,6 +28,8 @@ import SceneModule, {
     WALK_JUMP_SPEED,
     WALK_MAX_PHYSICS_DELTA
 } from '../src/modules/core/scene/index.js';
+
+import { SpaceSpawnPointComponentRuntime } from '../src/modules/core/components/builtins/SpaceSpawnPointComponent.js';
 
 const WALK_CAMERA_HEIGHT = getFirstPersonCameraHeight(true);
 
@@ -57,6 +60,7 @@ function createHarness() {
     const floorMaterials = createSceneGridFloorMaterials();
     const gridFloorBackground = new THREE.Mesh(floorGeometry, floorMaterials.background);
     const gridFloorTexture = new THREE.Mesh(floorGeometry, floorMaterials.texture);
+    const shadowCatcher = new THREE.Mesh(floorGeometry, new THREE.ShadowMaterial());
     gridFloorBackground.visible = false;
     gridFloorTexture.visible = false;
     const liveEquirectangularBackground = createLiveEquirectangularBackground();
@@ -80,6 +84,8 @@ function createHarness() {
         gridFloorGeometry: floorGeometry,
         gridFloorBackground,
         gridFloorTexture,
+        shadowCatcher,
+        _cancelLeftCameraDrag() {},
         liveEquirectangularBackground,
         flatlandBackgroundSurface,
         viewMode: 'spatial',
@@ -216,6 +222,7 @@ test('scene environment defaults preserve the legacy background and lights', () 
     });
     assert.deepEqual(normalizeSceneLighting(), DEFAULT_SCENE_LIGHTING);
     assert.deepEqual(DEFAULT_SCENE_GRID, {
+        floorEnabled: true,
         showGrid: true,
         centerLineColor: '#444444',
         gridLineColor: '#222222',
@@ -308,6 +315,7 @@ test('scene lighting normalization accepts safe inputs and contains invalid valu
         showBackground: true,
         backgroundColor: '#fedcba'
     }), {
+        floorEnabled: true,
         showGrid: false,
         centerLineColor: '#aabbcc',
         gridLineColor: '#123456',
@@ -633,6 +641,11 @@ test('grid ownership composes lines, underlay, and a borrowed texture and reject
     assert.equal(scene.gridFloorGeometry.type, 'CircleGeometry');
     assert.equal(scene.gridFloorGeometry.parameters.radius, 25,
         'circle diameter matches the authored square side length');
+    assert.equal(scene.shadowCatcher.geometry, scene.gridFloorGeometry,
+        'shadows stop at exactly the same edge as the visible floor');
+    assert.deepEqual(SceneModule.api.getGridFloorBounds.call(scene), {
+        floorEnabled: true, size: 50, tileCount: 10, circular: true
+    });
     assert.equal(scene.gridFloorTexture.visible, true);
     assert.equal(scene.gridFloorTexture.material.map, texture);
     assert.equal(gridVertexColor(scene.gridHelper, 0), '#abcdef');
@@ -726,6 +739,7 @@ test('circular floor geometry rebuilds when tile count changes segment density',
     assert.equal(scene.gridFloorGeometry.parameters.segments, 80);
     assert.equal(scene.gridFloorBackground.geometry, scene.gridFloorGeometry);
     assert.equal(scene.gridFloorTexture.geometry, scene.gridFloorGeometry);
+    assert.equal(scene.shadowCatcher.geometry, scene.gridFloorGeometry);
     assert.equal(firstDisposals, 1);
 });
 
@@ -748,6 +762,7 @@ test('scene teardown disposes owned environment surfaces but not borrowed textur
     gridHelper.geometry.addEventListener('dispose', () => disposed.push('grid-geometry'));
     gridHelper.material.addEventListener('dispose', () => disposed.push('grid-material'));
     floorGeometry.addEventListener('dispose', () => disposed.push('floor-geometry'));
+    scene.shadowCatcher.material.addEventListener('dispose', () => disposed.push('shadow-material'));
     backgroundMaterial.addEventListener('dispose', () => disposed.push('background-material'));
     textureMaterial.addEventListener('dispose', () => disposed.push('texture-material'));
     liveGeometry.addEventListener('dispose', () => disposed.push('live-background-geometry'));
@@ -771,6 +786,7 @@ test('scene teardown disposes owned environment surfaces but not borrowed textur
     scene.camera = new THREE.PerspectiveCamera();
     scene.camera.position.y = WALK_CAMERA_HEIGHT;
     scene.cameraMode = 'first';
+    scene.thirdPersonPositionOffset = { x: 0, y: 0, z: 0 };
     scene.walkMode = true;
     scene.walkVerticalVelocity = WALK_JUMP_SPEED;
 
@@ -789,6 +805,7 @@ test('scene teardown disposes owned environment surfaces but not borrowed textur
         'grid-material',
         'live-background-geometry',
         'live-background-material',
+        'shadow-material',
         'texture-material'
     ]);
     assert.equal(textureMaterial.map, null);
@@ -806,7 +823,7 @@ test('scene teardown disposes owned environment surfaces but not borrowed textur
     assert.equal(reloadState.camera.position.y, WALK_CAMERA_HEIGHT);
 });
 
-test('Walk Mode persists, falls naturally, ignores flight axes, and clamps below ground', () => {
+test('Walk Mode persists, falls naturally, and preserves a position beneath the floor', () => {
     const harness = createWalkHarness({ y: 6 });
     const { scene, keys, storageWrites, emitted } = harness;
     scene.velocity.set(1, 4, 1);
@@ -847,8 +864,10 @@ test('Walk Mode persists, falls naturally, ignores flight axes, and clamps below
 
     const belowGround = createWalkHarness({ y: -4 });
     belowGround.scene.api.setWalkMode(true, { persist: false });
-    assert.equal(belowGround.scene.camera.position.y, WALK_CAMERA_HEIGHT);
-    assert.equal(belowGround.scene.walkGrounded, true);
+    assert.equal(belowGround.scene.camera.position.y, -4);
+    assert.equal(belowGround.scene.walkGrounded, false);
+    belowGround.scene._updateWalkVertical(0.05);
+    assert.ok(belowGround.scene.camera.position.y < -4);
     assert.deepEqual(belowGround.storageWrites, []);
 });
 
@@ -973,6 +992,69 @@ test('Walk reload state preserves a jump launched at the camera origin', () => {
     assert.equal(belowFloor.walkVerticalVelocity, 0);
 });
 
+test('Walk reload retains below-floor falling and grounded state through two reloads', () => {
+    for (const grounded of [false, true]) {
+        const { scene } = createWalkHarness({ walkMode: true, y: -4 });
+        scene.camera.position.x = 80;
+        scene.walkGrounded = grounded;
+        scene.walkVerticalVelocity = grounded ? 0 : -3;
+        scene.thirdPersonPositionOffset = { x: 0, y: 0, z: 0 };
+        scene._cancelLeftCameraDrag = () => {};
+        scene.walkColliders = new Map(grounded ? [['platform', {
+            center: { x: 80, y: -5 - WALK_CAMERA_HEIGHT, z: 0 },
+            halfSize: { x: 2, y: 1, z: 2 }, walkable: true
+        }]] : []);
+        for (let reload = 0; reload < 2; reload++) {
+            const before = scene.camera.position.clone();
+            const velocity = scene.walkVerticalVelocity;
+            const state = SceneModule.onUnload.call(scene, scene.grid, { reloading: true });
+            const restored = resolveWalkRuntimeState(state, state.camera.position.y, { restoring: true });
+            Object.assign(scene, restored, { walkColliders: state.walkColliders });
+            scene.camera.position.y = restored.cameraY;
+            assert.deepEqual(scene.camera.position, before);
+            assert.equal(scene.walkVerticalVelocity, velocity);
+            assert.equal(scene.walkGrounded, grounded);
+            assert.equal(state.walkGrounded, grounded);
+            scene._updateWalkVertical(0.05);
+            if (grounded) {
+                assert.equal(scene.camera.position.y, before.y);
+            } else {
+                assert.ok(scene.camera.position.y < before.y);
+                assert.ok(scene.walkVerticalVelocity < velocity);
+            }
+        }
+    }
+});
+
+test('Walk reload preserves falling at zero-height crossing and recovers invalid heights', () => {
+    const state = { walkMode: true, walkGrounded: false, walkVerticalVelocity: -3 };
+    const grounded = resolveWalkRuntimeState({ ...state, walkGrounded: true, walkVerticalVelocity: 0 }, WALK_CAMERA_HEIGHT, { restoring: true });
+    assert.equal(grounded.cameraY, WALK_CAMERA_HEIGHT);
+    assert.equal(grounded.walkGrounded, true);
+    const jumping = resolveWalkRuntimeState({ ...state, walkVerticalVelocity: WALK_JUMP_SPEED }, WALK_CAMERA_HEIGHT, { restoring: true });
+    assert.equal(jumping.walkGrounded, false);
+    assert.equal(jumping.walkVerticalVelocity, WALK_JUMP_SPEED);
+    const crossing = resolveWalkRuntimeState(state, WALK_CAMERA_HEIGHT, { restoring: true });
+    assert.equal(crossing.walkGrounded, false);
+    assert.equal(crossing.walkVerticalVelocity, -3);
+    for (const cameraY of [NaN, Infinity, -Infinity, undefined]) {
+        const recovered = resolveWalkRuntimeState(state, cameraY, { restoring: true });
+        assert.equal(recovered.cameraY, WALK_CAMERA_HEIGHT);
+        assert.equal(recovered.walkVerticalVelocity, 0);
+        assert.equal(recovered.walkGrounded, true);
+    }
+    const invalidVelocity = resolveWalkRuntimeState({ ...state, walkVerticalVelocity: NaN }, -4, { restoring: true });
+    assert.equal(invalidVelocity.walkVerticalVelocity, 0);
+    assert.equal(invalidVelocity.cameraY, -4);
+    const fly = resolveWalkRuntimeState({ ...state, walkMode: false }, -4, { restoring: true });
+    assert.equal(fly.cameraY, -4);
+    assert.equal(fly.walkVerticalVelocity, 0);
+    assert.equal(fly.walkGrounded, false);
+    const spawn = resolveWalkRuntimeState({ walkMode: true }, -4);
+    assert.equal(spawn.cameraY, WALK_CAMERA_HEIGHT);
+    assert.equal(spawn.walkGrounded, true);
+});
+
 test('resetMovement clears walk physics, tap state, and recomputes the ground constraint', () => {
     const harness = createWalkHarness({ walkMode: true, y: 4 });
     const { scene } = harness;
@@ -989,8 +1071,8 @@ test('resetMovement clears walk physics, tap state, and recomputes the ground co
 
     scene.camera.position.y = -2;
     scene.api.resetMovement();
-    assert.equal(scene.camera.position.y, WALK_CAMERA_HEIGHT);
-    assert.equal(scene.walkGrounded, true);
+    assert.equal(scene.camera.position.y, -2);
+    assert.equal(scene.walkGrounded, false);
 });
 
 test('Walk Up action binding is single-owner and cleans up across input reloads', () => {
@@ -1021,4 +1103,278 @@ test('Walk Up action binding is single-owner and cleans up across input reloads'
     assert.equal(suppressedKeyDownListeners.size, 0);
     assert.equal(scene._lastWalkUpTapAt, null);
     assert.equal(scene._lastWalkUpTapCode, null);
+});
+
+test('procedural atmosphere defers to authored backgrounds and survives stale runtime cleanup', () => {
+    const scene = createHarness();
+    scene.api = {};
+    for (const name of ['applyBackground','resetBackground','applyAtmosphere','resetAtmosphere']) {
+        scene.api[name] = SceneModule.api[name].bind(scene);
+    }
+    const first=Symbol('sky'), replacement=Symbol('new sky'), media=Symbol('skybox');
+    const sky=new THREE.Texture(), next=new THREE.Texture(), image=new THREE.Texture();
+    scene.api.applyAtmosphere(first,{texture:sky,environment:true});
+    assert.equal(scene.scene.background,sky);assert.equal(scene.scene.environment,sky);
+    scene.api.applyBackground(media,{texture:image,environment:true});
+    scene.api.applyAtmosphere(replacement,{texture:next,environment:true});
+    assert.equal(scene.scene.background,image);
+    scene.api.resetAtmosphere(first);assert.equal(scene.scene.background,image);
+    scene.api.resetBackground(media);assert.equal(scene.scene.background,next);
+    scene.api.resetAtmosphere(replacement);assert.equal(scene.scene.environment,null);
+    sky.dispose();next.dispose();image.dispose();
+});
+
+test('HDR procedural backgrounds use tone mapping and their separate lighting texture', () => {
+    const scene=createHarness();const texture=new THREE.Texture(),environment=new THREE.Texture();
+    SceneModule.api.applyBackground.call(scene,Symbol('sky'),{texture,live:true,dynamicEnvironment:true,environment:true,environmentTexture:environment});
+    assert.equal(scene.liveEquirectangularBackground.material.toneMapped,true);
+    assert.equal(scene.scene.environment,environment);
+    SceneModule.api.applyBackground.call(scene,Symbol('video'),{texture,live:true,environment:true});
+    assert.equal(scene.liveEquirectangularBackground.material.toneMapped,false);
+    assert.equal(scene.scene.environment,null);
+    texture.dispose();environment.dispose();
+});
+
+test('screen-resolution procedural sky borrows current uniforms and detaches for media backgrounds', () => {
+    const scene=createHarness(),texture=new THREE.Texture();
+    const uniforms={moonSize:{value:.52}};
+    SceneModule.api.applyBackground.call(scene,Symbol('sky'),{texture,live:true,dynamicEnvironment:true,proceduralUniforms:uniforms});
+    assert.equal(scene.liveEquirectangularBackground.material.defines.GRID_PROCEDURAL_SKY,1);
+    assert.equal(scene.liveEquirectangularBackground.material.uniforms.moonSize,uniforms.moonSize);
+    SceneModule.api.applyBackground.call(scene,Symbol('media'),{texture,live:true});
+    assert.equal(scene.liveEquirectangularBackground.material.defines.GRID_PROCEDURAL_SKY,undefined);
+    texture.dispose();
+});
+
+test('moon light is directional, bounded, and clears independently of the sun', async () => {
+    const {applyMoonLight}=await import('../src/modules/core/scene/index.js');
+    const light=new THREE.DirectionalLight();
+    applyMoonLight(light,{intensity:.3,direction:[1,1,0]});
+    assert.equal(light.intensity,.3);assert.ok(Math.abs(light.position.length()-100)<1e-8);
+    assert.ok(light.position.x>0 && light.position.y>0);
+    applyMoonLight(light,null);assert.equal(light.intensity,0);
+    applyMoonLight(light,{intensity:NaN,direction:[NaN,Infinity,0]});
+    assert.equal(light.intensity,0);assert.ok(light.position.toArray().every(Number.isFinite));
+});
+
+test('moon shadows follow the moon and turn off when eclipsed or disabled', async () => {
+    const {applyMoonLight}=await import('../src/modules/core/scene/index.js');
+    const light=new THREE.DirectionalLight();
+    applyMoonLight(light,{intensity:.35,direction:[1,1,0]});
+    assert.equal(light.castShadow,true);
+    assert.ok(light.shadow.camera.far>light.position.length());
+    const before=light.position.clone();
+    applyMoonLight(light,{intensity:.1,direction:[-1,1,0]});
+    assert.ok(light.position.x<0 && before.x>0);
+    applyMoonLight(light,{intensity:.35,direction:[0,1,0],castShadow:false});
+    assert.equal(light.castShadow,false);
+    applyMoonLight(light,{intensity:0,direction:[0,1,0]});
+    assert.equal(light.castShadow,false);
+    applyMoonLight(light,null);assert.equal(light.castShadow,false);
+});
+
+test('fallback Walk Mode falls at grid edges and lands on authored platforms below zero', () => {
+    for (const circular of [false, true]) {
+        const { scene } = createWalkHarness({ walkMode: true });
+        scene._gridFloorBounds = { size: 10, tileCount: 24, circular };
+        scene.camera.position.set(0, WALK_CAMERA_HEIGHT, 0);
+        scene._updateWalkVertical(0.05);
+        assert.equal(scene.walkGrounded, true);
+        scene.camera.position.x = circular ? 4 : 6;
+        scene.camera.position.z = circular ? 4 : 0;
+        scene._updateWalkVertical(0.05);
+        assert.equal(scene.walkGrounded, false);
+        scene.walkColliders = new Map([['platform', {
+            shape: 'box', center: { x: scene.camera.position.x, y: -5.1, z: scene.camera.position.z },
+            halfSize: { x: 2, y: 0.1, z: 2 }, walkable: true
+        }]]);
+        for (let index = 0; index < 15; index++) scene._updateWalkVertical(0.05);
+        assert.ok(scene.camera.position.y < -1);
+        for (let index = 0; index < 40 && !scene.walkGrounded; index++) scene._updateWalkVertical(0.05);
+        assert.equal(scene.walkGrounded, true);
+        assert.ok(Math.abs(scene.camera.position.y - (-5 + WALK_CAMERA_HEIGHT)) < 1e-8);
+        scene.camera.position.set(0, -2, 0);
+        scene.api.resetMovement();
+        scene._updateWalkVertical(0.05);
+        assert.ok(scene.camera.position.y < -2, 'moving back under the grid does not teleport upward');
+    }
+});
+
+test('fallback Walk updates preserve restored falling poses just below the finite floor', () => {
+    for (const cameraMode of ['first', 'third']) {
+        for (const circular of [false, true]) {
+            const { scene } = createWalkHarness({ walkMode: true });
+            scene.cameraMode = cameraMode;
+            scene._gridFloorBounds = { size: 10, tileCount: 24, circular };
+            const restoredY = -0.2 + (cameraMode === 'first' ? WALK_CAMERA_HEIGHT : 0);
+            scene.camera.position.set(0, restoredY, 0);
+            scene.walkGrounded = false;
+            scene.walkVerticalVelocity = -1;
+            scene._updateWalkVertical(0.05);
+            assert.ok(scene.camera.position.y < restoredY,
+                `${cameraMode}/${circular}: a falling pose below the floor must keep falling`);
+            assert.equal(scene.walkGrounded, false);
+            assert.ok(scene.walkVerticalVelocity < -1);
+        }
+    }
+});
+
+
+function useWalkVrmOrigin(scene, eyeHeight = 1.7) {
+    scene.avatarCameraKey = 'vrm:' + 'a'.repeat(64);
+    scene.avatarOrbitOrigins = { [scene.avatarCameraKey]: eyeHeight };
+}
+
+test('a floor-level legacy Spawn Point safely recovers Walk feet without editing its coordinates', () => {
+    const { scene } = createWalkHarness({ walkMode: true, y: 5 });
+    useWalkVrmOrigin(scene);
+    const properties = { x: -0.04773102176304242, y: 0.019947832832071355,
+        z: 8.284120658752116, yaw: 178.2811266146058 };
+    const original = { ...properties };
+    scene.walkColliders = new Map([['floor', {
+        shape: 'box', center: { x: 0, y: -0.1, z: 0 },
+        halfSize: { x: 10, y: 0.1, z: 10 }, solid: true, walkable: true
+    }]]);
+    const runtime = new SpaceSpawnPointComponentRuntime({
+        grid: { modules: { get: id => id === 'core.scene' ? scene : null } },
+        getComponent: () => ({ properties })
+    });
+    assert.equal(runtime.handleEvent('space-enter'), true);
+    assert.equal(scene.camera.position.y, 1.7);
+    assert.equal(scene.api.getPlayerPose().position.y, 0);
+    assert.equal(scene.walkGrounded, true);
+    assert.deepEqual(properties, original);
+});
+
+test('Walk enable recovers a nearby floor while reset refuses to lift through a solid ceiling', () => {
+    const { scene } = createWalkHarness({ y: 0.02 });
+    useWalkVrmOrigin(scene);
+    scene.api.setWalkMode(true, { persist: false });
+    assert.equal(scene.camera.position.y, 1.7);
+    assert.equal(scene.walkGrounded, true);
+    scene.camera.position.y = 0.02;
+    scene.walkColliders = new Map([['ceiling', {
+        shape: 'box', center: { x: 0, y: 1.5, z: 0 },
+        halfSize: { x: 2, y: 0.1, z: 2 }, solid: true, walkable: true
+    }]]);
+    scene.api.resetMovement();
+    assert.equal(scene.camera.position.y, 0.02);
+    assert.equal(scene.walkGrounded, false);
+});
+
+test('jump escapes halfway through a walkable sofa but cannot create an air or wall jump', () => {
+    const target = { tagName: 'CANVAS', closest: () => null };
+    const sofa = { shape: 'box', center: { x: 0, y: 0.45, z: 0 },
+        halfSize: { x: 2, y: 0.45, z: 2 }, solid: true, walkable: true };
+    const make = (feet = 0.3, colliders = [sofa]) => {
+        const { scene } = createWalkHarness({ walkMode: true });
+        useWalkVrmOrigin(scene);
+        scene.camera.position.y = feet + 1.7;
+        scene.walkGrounded = false;
+        scene.walkColliders = new Map(colliders.map((collider, index) => [index, collider]));
+        return scene;
+    };
+    const embedded = make();
+    assert.equal(embedded._onWalkUpAction({ code: 'Space', timeStamp: 100, target }), 'jump');
+    assert.ok(Math.abs(embedded.api.getPlayerPose().position.y - 0.9) < 1e-9);
+    embedded._updateWalkVertical(0.1);
+    assert.ok(embedded.api.getPlayerPose().position.y > 0.9);
+    const air = make(2);
+    assert.equal(air._onWalkUpAction({ code: 'Space', timeStamp: 100, target }), 'tap');
+    assert.equal(air.walkVerticalVelocity, 0);
+    const wall = make(0.3, [{ ...sofa, walkable: false }]);
+    assert.equal(wall._onWalkUpAction({ code: 'Space', timeStamp: 100, target }), 'tap');
+    const ceiling = make(0.3, [sofa, { shape: 'box', center: { x: 0, y: 2.3, z: 0 },
+        halfSize: { x: 2, y: 0.1, z: 2 }, solid: true, walkable: true }]);
+    assert.equal(ceiling._onWalkUpAction({ code: 'Space', timeStamp: 100, target }), 'tap');
+    assert.equal(ceiling.camera.position.y, 2);
+    const oneWay = make(0.6, [{ ...sofa, solid: false }]);
+    assert.equal(oneWay._onWalkUpAction({ code: 'Space', timeStamp: 100, target }), 'tap');
+    oneWay._updateWalkVertical(0.05);
+    assert.ok(oneWay.api.getPlayerPose().position.y < 0.6,
+        'falling below a one-way top does not snap upward through it');
+    const rising = make();rising.walkVerticalVelocity = 2;
+    assert.equal(rising._onWalkUpAction({ code: 'Space', timeStamp: 100, target }), 'tap');
+});
+
+test('Scene consumes active space movement overrides without replacing saved viewer settings', () => {
+    const { scene, keys, handleInput } = createWalkHarness({ walkMode: false, y: 6 });
+    const originalGet = scene.grid.modules.get;
+    const properties = { customMovementEnabled: true, movementSpeed: 2, sprintSpeed: 4,
+        crouchSpeed: 1, flySpeed: 3, flySprintSpeed: 7, jumpSpeed: 8, gravity: 3,
+        movementAcceleration: 100 };
+    let enabled = true;
+    scene.grid.modules.get = id => id === 'core.spaces' ? { api: {
+        getActiveLayer: () => 2,
+        getSpaceComponents: () => [{ type: 'space-users', enabled, properties }]
+    } } : originalGet(id);
+    assert.equal(getSceneMovementSettings(scene).flySpeed, 3);
+    keys.forward = true;keys.sprint = true;handleInput(0.1);
+    assert.ok(Math.abs(scene.velocity.z + 7) < 0.001);
+    scene.walkMode = true;scene.walkGrounded = true;scene.velocity.set(0, 0, 0);
+    scene.camera.position.y = WALK_CAMERA_HEIGHT;handleInput(0.1);
+    assert.ok(Math.abs(scene.velocity.z + 4) < 0.001);
+    const target = { tagName: 'CANVAS', closest: () => null };
+    assert.equal(scene._onWalkUpAction({ code: 'Space', timeStamp: 100, target }), 'jump');
+    assert.equal(scene.walkVerticalVelocity, 8);
+    scene._updateWalkVertical(0.1);
+    assert.ok(Math.abs(scene.walkVerticalVelocity - 7.7) < 1e-9);
+    enabled = false;
+    assert.equal(getSceneMovementSettings(scene).movementSpeed, 6);
+    assert.equal(getSceneMovementSettings(scene).sprintSpeed, 15);
+    assert.equal(scene.moveSpeed, 6);assert.equal(scene.sprintMultiplier, 2.5);
+});
+
+
+test('a grounded player can jump out after a thin walkable tabletop moves into the capsule', () => {
+    const { scene } = createWalkHarness({ walkMode: true });
+    useWalkVrmOrigin(scene);
+    scene.camera.position.y = 1.7;
+    scene.walkGrounded = true;
+    scene.walkColliders = new Map([['tabletop', { shape: 'box',
+        center: { x: 0, y: 1.1, z: 0 }, halfSize: { x: 2, y: 0.025, z: 2 },
+        solid: true, walkable: true }]]);
+    const target = { tagName: 'CANVAS', closest: () => null };
+    assert.equal(scene._onWalkUpAction({ code: 'Space', timeStamp: 100, target }), 'jump');
+    assert.ok(Math.abs(scene.api.getPlayerPose().position.y - 1.125) < 1e-9,
+        'the higher overlapping top replaces stale floor support before jumping');
+    scene._updateWalkVertical(0.1);
+    assert.ok(scene.api.getPlayerPose().position.y > 1.125);
+});
+
+
+test('grid floor toggle removes every visual layer and Walk ground and preserves lighting policy', () => {
+    const scene = createHarness();
+    const owner = Symbol('grid');
+    const texture = new THREE.Texture();
+    const events = [];
+    scene.grid = { modules: { emit: (name, value) => events.push({ name, value }) } };
+    const appearance = { showGrid: true, showBackground: true, texture, surface: true };
+    for (let index = 0; index < 2; index++) {
+        SceneModule.api.applyGridAppearance.call(scene, owner, { ...appearance, floorEnabled: false });
+        for (const mesh of [scene.gridHelper, scene.gridFloorBackground, scene.gridFloorTexture, scene.shadowCatcher]) {
+            assert.equal(mesh.visible, false);
+        }
+        assert.equal(SceneModule.api.getGridFloorBounds.call(scene).floorEnabled, false);
+        SceneModule.api.applyLighting.call(scene, Symbol('lighting'), { shadowCatcher: true });
+        assert.equal(scene.shadowCatcher.visible, false, 'lighting edits cannot restore a disabled floor');
+        SceneModule.api.applyGridAppearance.call(scene, owner, appearance);
+        for (const mesh of [scene.gridHelper, scene.gridFloorBackground, scene.gridFloorTexture, scene.shadowCatcher]) {
+            assert.equal(mesh.visible, true);
+        }
+    }
+    assert.deepEqual(events.map(event => event.value.floorEnabled), [false, true, false, true]);
+    SceneModule.api.applyLighting.call(scene, Symbol('lighting'), { shadowCatcher: false });
+    SceneModule.api.applyGridAppearance.call(scene, owner, { floorEnabled: false });
+    SceneModule.api.applyGridAppearance.call(scene, owner, appearance);
+    assert.equal(scene.shadowCatcher.visible, false);
+    const { scene: walk } = createWalkHarness({ walkMode: true });
+    walk._gridFloorBounds = { floorEnabled: false };
+    walk.camera.position.set(0, WALK_CAMERA_HEIGHT, 0);
+    walk._updateWalkVertical(0.05);
+    assert.equal(walk.walkGrounded, false);
+    assert.ok(walk.camera.position.y < WALK_CAMERA_HEIGHT);
+    SceneModule.api.resetGridAppearance.call(scene, owner);
+    assert.equal(SceneModule.api.getGridFloorBounds.call(scene).floorEnabled, true);
+    texture.dispose();
 });

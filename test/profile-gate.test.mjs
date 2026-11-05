@@ -12,6 +12,23 @@ function makeGate() {
     return new ProfileGate(null, {});
 }
 
+test('disabled guest policy hides saved guests and guest entry on picker and creation screens', () => {
+    const document = new FakeDocument();
+    const guest = { ...makeProfile('guest1234', 'Guest'), guest: true };
+    const manager = makeManagerStub({ profiles: [makeProfile('full12345', 'Full'), guest] });
+    manager.guestProfilesAllowed = false;
+    const gate = new ProfileGate(manager, document);
+    gate.open();
+    assert.equal(findNode(document, node => node.getAttribute('aria-label') === 'Enter Guest without a password'), null);
+    assert.ok(findNode(document, node => node.getAttribute('aria-label') === 'Unlock Full'));
+    assert.equal(findNode(document, node => node.textContent === 'Continue as Guest'), null);
+    gate._renderCreate();
+    assert.equal(findNode(document, node => node.textContent === 'Continue as Guest'), null);
+    assert.ok(findNode(document, node => node.textContent.includes('Guest profiles are disabled')));
+    manager.guestProfilesAllowed = true; gate._renderPicker();
+    assert.ok(findNode(document, node => node.getAttribute('aria-label') === 'Enter Guest without a password'));
+});
+
 // Just enough DOM for the gate: it builds elements, nests them, and swaps the
 // panel's children. Nothing here needs layout or real events.
 class FakeElement {
@@ -132,6 +149,7 @@ function makeManagerStub({
         getProfiles: () => profiles.map((profile) => ({ ...profile })),
         getLegacyProfile: () => legacyProfile,
         getLastUsedProfileId: () => lastUsedId,
+        trySessionTimedUnlock: async () => null,
         getPendingDiscoverable() { return this.pending; },
         setPendingDiscoverable(value) {
             this.pending = value === null ? null : value === true;
@@ -402,97 +420,15 @@ test('securing a legacy profile shows the preference that install already saved'
     assert.equal(manager.reads.at(-1), 'legacy');
 });
 
-test('the mobile access switch appears only when the backend supports it', async () => {
-    // Old servers and in-memory transports have no app-settings surface; the
-    // switch must not render a control that cannot do anything.
-    const withoutSupport = new ProfileGate(makeManagerStub(), new FakeDocument());
-    withoutSupport.open({});
-    await settle();
-    assert.equal(withoutSupport.mobileRow.style.display, 'none');
-
-    const document = new FakeDocument();
+test('the profile picker cannot toggle machine-wide Mobile access', async () => {
     const manager = makeManagerStub();
-    manager.mobileAccess = false;
-    manager.writes = [];
-    manager.readMobileAccess = async () => manager.mobileAccess;
-    manager.readMobileAccessInfo = async () => ({
-        mobileAccess: manager.mobileAccess,
-        localHttps: { port: 314 }
-    });
-    manager.setMobileAccess = async (value) => {
-        manager.writes.push(value);
-        manager.mobileAccess = value === true;
-        return manager.mobileAccess;
-    };
-    const gate = new ProfileGate(manager, document);
-    gate.open({});
-    await settle();
-
-    assert.equal(gate.mobileRow.style.display, '');
-    assert.equal(gate.mobileSwitch.getAttribute('aria-checked'), 'false');
-    assert.equal(gate.mobilePort.style.display, 'none');
-
-    gate.mobileSwitch.onclick();
-    await settle();
-    assert.deepEqual(manager.writes, [true]);
-    assert.equal(gate.mobileSwitch.getAttribute('aria-checked'), 'true');
-    assert.equal(gate.mobilePort.textContent, 'HTTPS 314');
-    assert.match(gate.mobileSwitch.getAttribute('aria-label'), /HTTPS port 314/);
-    assert.ok(gate.switchNote.textContent.includes('Mobile access is on'));
-
-    gate.mobileSwitch.onclick();
-    await settle();
-    assert.deepEqual(manager.writes, [true, false]);
-    assert.equal(gate.mobileSwitch.getAttribute('aria-checked'), 'false');
-    assert.equal(gate.mobilePort.style.display, 'none');
-});
-
-test('the legacy mobile access fallback clears a previously reported HTTPS port', async () => {
-    const document = new FakeDocument();
-    const manager = makeManagerStub();
-    manager.readMobileAccessInfo = async () => ({
-        mobileAccess: true,
-        localHttps: { port: 314 }
-    });
     manager.readMobileAccess = async () => true;
-    manager.setMobileAccess = async (value) => value === true;
-    const gate = new ProfileGate(manager, document);
-    gate.open({});
-    await settle();
-
-    assert.equal(gate.mobilePort.textContent, 'HTTPS 314');
-    assert.match(gate.mobileSwitch.getAttribute('aria-label'), /HTTPS port 314/);
-
-    manager.readMobileAccessInfo = null;
-    await gate._syncMobileAccess();
-
-    assert.equal(gate.mobileSwitch.getAttribute('aria-checked'), 'true');
-    assert.equal(gate.mobilePort.textContent, '');
-    assert.equal(gate.mobilePort.style.display, 'none');
-    assert.doesNotMatch(gate.mobileSwitch.getAttribute('aria-label'), /HTTPS port/);
-});
-
-test('a refused mobile access write reverts the switch and says why', async () => {
+    manager.setMobileAccess = async () => { throw new Error('must not be called'); };
     const document = new FakeDocument();
-    const manager = makeManagerStub();
-    manager.readMobileAccess = async () => false;
-    manager.setMobileAccess = async () => {
-        throw new Error('App settings can only be changed on this machine');
-    };
     const gate = new ProfileGate(manager, document);
-    gate.open({});
-    await settle();
-
-    gate.mobileSwitch.onclick();
-    await settle();
-    // The server is the authority: a refused write leaves the display on the
-    // confirmed state and explains itself, which is exactly what a proxied
-    // phone tapping the switch should see.
-    assert.equal(gate.mobileSwitch.getAttribute('aria-checked'), 'false');
-    assert.equal(
-        gate.switchNote.textContent,
-        'App settings can only be changed on this machine'
-    );
+    gate.open({}); await settle();
+    assert.equal(findNode(document, node => node.className === 'profile-mobile'), null);
+    assert.equal(gate.mobileSwitch, null);
 });
 
 test('an insecure context explains the HTTPS path instead of a crypto failure', async () => {

@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import { registerModelAttachmentSource } from '../../assets/ModelAttachmentTargets.js';
 import {
     countModelVertices,
     resolveModelPreviewLimit,
@@ -138,6 +139,7 @@ export class ModelNodeComponentRuntime {
         root.add(nodeGroup);
 
         tagModelMeshes(node, { entityId: this.object.id, componentId: component.id });
+        this._attachmentSourceDispose = registerModelAttachmentSource(this.object, this, node, { priority: 10 });
 
         nodeGroup.updateMatrixWorld?.(true);
         const bounds = new THREE.Box3().setFromObject(nodeGroup);
@@ -228,6 +230,8 @@ export class ModelNodeComponentRuntime {
     }
 
     async _reset() {
+        this._attachmentSourceDispose?.();
+        this._attachmentSourceDispose = null;
         this.root?.removeFromParent?.();
         this.root = null;
         this.nodeGroup = null;

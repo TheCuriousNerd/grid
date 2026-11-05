@@ -28,6 +28,7 @@ import {
     restoreGuestScroll
 } from './browser-fullscreen.js';
 import { copyGuestText, showGuestContextMenu } from './browser-menu.js';
+import { createBrowserCameraDragRouter } from './browser-camera-drag.js';
 import { isMaterialPopupDisposition, takePopupToken } from './browser-popup-policy.js';
 import {
     classifyPanelKey,
@@ -51,6 +52,8 @@ import { sanitizeBrowserUrl, sanitizeGuestUrl } from './browser-urls.js';
 // Ordinary sessions persist per unlocked Grid profile. Incognito sessions
 // use a random, non-reusable epoch per profile.
 const SHARED_PANEL_PARTITION_PREFIX = 'grid-shared-browser-';
+const cameraDragOwners = new WeakMap();
+const cameraDragRouters = new WeakMap();
 const partitionFor = (record) => record?.partition || null;
 
 // ERR_PROXY_CONNECTION_FAILED and ERR_MANDATORY_PROXY_CONFIGURATION_FAILED. The
@@ -539,6 +542,28 @@ function popOutGuest(record, { url: requestedUrl = null } = {}) {
 }
 
 function wireGuest(record, guest) {
+    const cameraSurface = { record, guest };
+    const owner = record.ownerKey;
+    let cameraState = cameraDragRouters.get(owner);
+    if (!cameraState || cameraState.generation !== record.generation) {
+        cameraState = {
+            generation: record.generation,
+            router: createBrowserCameraDragRouter({
+                enabled: (surface) => !!surface && surface.record.shared !== true
+                    && surface.record.guest === surface.guest
+                    && cameraDragOwners.get(owner) === surface.record.generation,
+                send: (origin, gesture) => {
+                    if (owner.isDestroyed?.() || owner.webContents?.isDestroyed?.()) return;
+                    owner.webContents.send('grid:browser-surface-camera-drag', {
+                        surfaceId: origin.record.surfaceId,
+                        ...gesture
+                    });
+                }
+            })
+        };
+        cameraDragRouters.set(owner, cameraState);
+    }
+    const cameraDrag = cameraState.router;
     // Guest-initiated navigation may not reach the local machine. will-navigate
     // alone is not enough: it does not fire for server-side redirects, and it
     // does not fire at all for a programmatic `src` assignment.
@@ -767,11 +792,12 @@ function wireGuest(record, guest) {
         });
     });
 
-    // Mouse input inside a <webview> never bubbles into Grid's renderer. Send
-    // only the fact that a press happened — no coordinates or page data — so
-    // renderer-owned chrome such as the ⋯ menu can dismiss exactly as it does
-    // when the user clicks another 2D window.
-    guest.on('before-mouse-event', (_event, input) => {
+    // Mouse input inside a <webview> never bubbles into Grid's renderer.
+    // Right-drags can hand camera control back; ordinary presses only report
+    // activation so renderer-owned chrome such as the ⋯ menu can dismiss.
+    guest.on('before-mouse-event', (event, input) => {
+        if (record.guest !== guest) return;
+        cameraDrag.mouse(cameraSurface, event, input);
         if (input?.type !== 'mouseDown') return;
         const owner = record.ownerKey;
         if (!owner || owner.isDestroyed?.() || owner.webContents?.isDestroyed?.()) return;
@@ -782,7 +808,7 @@ function wireGuest(record, guest) {
 
     // Electron provides no default context menu for a webContents, so before
     // this a right-click inside a panel did nothing at all.
-    guest.on('context-menu', (_event, params) => {
+    const showPanelContextMenu = (params) => {
         const owner = record.ownerKey;
         if (!owner || owner.isDestroyed?.()) return;
         if (record.guest !== guest || guest.isDestroyed()) return;
@@ -844,6 +870,10 @@ function wireGuest(record, guest) {
                 }
             }
         });
+    };
+    guest.on('context-menu', (_event, params) => {
+        if (record.guest !== guest) return;
+        cameraDrag.menu(params, showPanelContextMenu);
     });
 
     // Ctrl/Cmd+wheel over a guest. Electron reports the intent and applies
@@ -866,11 +896,13 @@ function wireGuest(record, guest) {
     });
 
     guest.on('render-process-gone', () => {
+        cameraDrag.cancel(cameraSurface);
         record.lastError = 'The page crashed';
         pushState(record);
     });
 
     guest.once('destroyed', () => {
+        cameraDrag.cancel(cameraSurface);
         // A re-parent detaches and re-attaches within milliseconds, so this is
         // not necessarily a close. Start the grace window and let the sweep
         // decide.
@@ -932,6 +964,10 @@ export function setupBrowserPanels({
     // is monotonic across listeners on a single dispatch, so the deny would
     // always win and no panel guest would ever attach.
     const attach = (contents) => {
+        contents.on('before-mouse-event', (_event, input) => {
+            const owner = deps.gridWindowForContents(contents);
+            if (owner) cameraDragRouters.get(owner)?.router.hostMouse(input);
+        });
         contents.on('will-attach-webview', (event, webPreferences, params) => {
             // Only a real Grid window may embed a guest. Pop-out shells and
             // guests themselves never can.
@@ -1075,6 +1111,15 @@ export function registerBrowserPanelIpc({
     gridWindowGeneration,
     displayCaptureBroker
 }) {
+    ipcMain.on('grid:browser-camera-drag-enabled', (event, enabled) => {
+        const owner = authorizedGridWindow(event);
+        if (!owner) return;
+        if (enabled === true) cameraDragOwners.set(owner, gridWindowGeneration(owner));
+        else {
+            cameraDragOwners.delete(owner);
+            cameraDragRouters.get(owner)?.router.reset();
+        }
+    });
     const resolve = (event, surfaceId) => {
         const owner = authorizedGridWindow(event);
         if (!owner) throw new Error('Browser panel request is not authorized');

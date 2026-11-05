@@ -3,6 +3,7 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
+import { EventEmitter } from 'node:events';
 
 import { formatPeerWebSocketUrl, P2PManager } from '../server/p2p.js';
 import { startServer } from '../server/server.js';
@@ -32,6 +33,54 @@ test('mesh WebSocket URLs bracket IPv6 peer addresses', () => {
         formatPeerWebSocketUrl('192.168.1.42', 4312),
         'ws://192.168.1.42:4312'
     );
+});
+
+test('LAN discovery reports access failures, recovery, and an empty LAN without exposing endpoints', (t) => {
+    const previous = process.env.GRID_P2P_NO_UDP;
+    delete process.env.GRID_P2P_NO_UDP;
+    t.after(() => {
+        if (previous === undefined) delete process.env.GRID_P2P_NO_UDP;
+        else process.env.GRID_P2P_NO_UDP = previous;
+    });
+    t.mock.timers.enable({ apis: ['setInterval', 'Date'], now: 1000 });
+    const manager = new P2PManager('local', 312);
+    manager.udpSocket.close();
+    let sendError = { code: 'EHOSTUNREACH' };
+    let boundPort = 31200;
+    manager.udpSocket = Object.assign(new EventEmitter(), {
+        send(...args) { args.at(-1)(sendError); }, close() {}, bind() {}, setBroadcast() {},
+        address: () => ({ address: '0.0.0.0', port: boundPort })
+    });
+    t.after(() => manager.stop());
+    manager.discoveryStartedAt = Date.now();
+    manager._setupDiscovery();
+    manager._startBroadcasting();
+    t.mock.timers.tick(2000);
+    assert.equal(manager.getDiscoveryStatus().state, 'access-failed');
+    sendError = null;
+    t.mock.timers.tick(2000);
+    assert.equal(manager.getDiscoveryStatus().state, 'searching');
+    t.mock.timers.tick(15000);
+    assert.equal(manager.getDiscoveryStatus().state, 'no-peers');
+    manager.udpSocket.emit('error', { code: 'EADDRINUSE' });
+    t.mock.timers.tick(2000);
+    assert.equal(manager.getDiscoveryStatus().state, 'error', 'successful sends cannot hide a failed listener');
+    // After a failed explicit bind, send() can implicitly bind an ephemeral
+    // port and emit listening. It can send, but cannot receive LAN beacons.
+    boundPort = 49152;
+    manager.udpSocket.emit('listening');
+    t.mock.timers.tick(2000);
+    assert.equal(manager.getDiscoveryStatus().state, 'error', 'an implicit bind must not clear the discovery failure');
+    assert.equal(manager.getDiscoveryStatus().errorCode, 'EADDRINUSE');
+    boundPort = 31200;
+    manager.udpSocket.emit('listening');
+    assert.equal(manager.getDiscoveryStatus().state, 'no-peers');
+    manager.peers.set('remote', { ws: { readyState: 1, terminate() {} }, address: '192.168.1.50' });
+    const status = manager.getDiscoveryStatus();
+    assert.equal(status.state, 'connected');
+    assert.equal(JSON.stringify(status).includes('192.168'), false);
+    process.env.GRID_P2P_NO_UDP = 'true';
+    assert.equal(manager.getDiscoveryStatus().state, 'disabled');
 });
 
 test('a dropped mesh link is rebuilt while the peer keeps broadcasting', async (t) => {
@@ -68,6 +117,13 @@ test('a dropped mesh link is rebuilt while the peer keeps broadcasting', async (
     const p2pA = await waitFor(() => serverA.getP2P(), 'server A P2P manager did not start');
     const p2pB = await waitFor(() => serverB.getP2P(), 'server B P2P manager did not start');
 
+    const diagnosticsUrl = `http://127.0.0.1:${serverA.port}/api/network/discovery`;
+    const diagnostics = await fetch(diagnosticsUrl);
+    assert.equal(diagnostics.status, 200);
+    assert.equal((await diagnostics.json()).state, 'disabled');
+    assert.equal((await fetch(diagnosticsUrl, { headers: { Origin: 'https://example.com' } })).status, 403);
+    assert.equal((await fetch(diagnosticsUrl, { headers: { 'X-Forwarded-For': '192.168.1.50' } })).status, 403);
+
     // What a UDP beacon from B leaves behind on A.
     p2pA.knownServers.set(`127.0.0.1:${serverB.port}`, {
         lastSeen: Date.now(),
@@ -96,6 +152,32 @@ test('a dropped mesh link is rebuilt while the peer keeps broadcasting', async (
         () => p2pA.peers.size === 1 && p2pB.peers.size === 1,
         'mesh link was never rebuilt — the machines would stay unlinked until a restart'
     );
+
+    const connectionsUrl = `http://127.0.0.1:${serverA.port}/api/network/connections`;
+    const peerId = `${p2pB.machineId}:${serverB.port}`;
+    const before = await (await fetch(connectionsUrl)).json();
+    assert.ok(before.connections.some(peer => peer.peerId === peerId && peer.status === 'connected'));
+    for (const headers of [{ Origin: 'https://example.com' }, { 'X-Forwarded-For': '192.168.1.50' }]) {
+        assert.equal((await fetch(connectionsUrl, { headers })).status, 403);
+        assert.equal((await fetch(`${connectionsUrl}/disconnect`, { method: 'POST',
+            headers: { ...headers, 'Content-Type': 'application/json' }, body: JSON.stringify({ peerId }) })).status, 403);
+    }
+    const disconnected = await fetch(`${connectionsUrl}/disconnect`, { method: 'POST',
+        headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ peerId }) });
+    assert.equal(disconnected.status, 200);
+    assert.equal((await disconnected.json()).connections.find(row => row.peerId === peerId).status, 'disconnected');
+    await waitFor(() => p2pB.peers.size === 0, 'remote link did not close');
+    for (const record of p2pA.knownServers.values()) p2pA._redialIfLinkLost(record);
+    assert.equal(p2pA.peers.size, 0, 'discovery cannot undo an explicit disconnect');
+    const inbound = p2pB._connectToPeer('127.0.0.1', serverA.port, p2pA.machineId, { force: true });
+    await new Promise(resolve => inbound.ws.once('close', resolve));
+    assert.equal(p2pA.peers.size, 0, 'the other server cannot immediately reconnect either');
+    const reconnected = await fetch(connectionsUrl, { method: 'POST',
+        headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ address: `127.0.0.1:${serverB.port}` }) });
+    assert.equal(reconnected.status, 200);
+    assert.equal((await reconnected.json()).connected, true);
+    assert.equal(p2pA.pausedConnections.size, 0);
+    assert.equal(p2pA.getConnections().find(row => row.peerId === peerId).transport, 'direct');
 });
 
 test('a mesh peer that stops answering pings has its link dropped', async (t) => {

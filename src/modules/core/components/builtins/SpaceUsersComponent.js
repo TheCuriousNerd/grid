@@ -1,3 +1,10 @@
+import { spawnPointDestination } from './SpaceSpawnPointComponent.js';
+import { teleportSceneCamera } from './PortalSpawnComponent.js';
+import {
+    SPACE_USER_MOVEMENT_DEFAULTS,
+    SPACE_USER_MOVEMENT_LIMITS
+} from '../../spaces/SpaceUserPolicy.js';
+
 export class SpaceUsersComponentRuntime {
     constructor(context) {
         this.context = context;
@@ -45,8 +52,9 @@ export class SpaceUsersComponentRuntime {
 
     _syncEnforcement() {
         const enforcedMode = this._getEnforcedMode();
-        this.needsUpdate = enforcedMode !== 'none';
-        if (!this.needsUpdate) return this._restoreDisplacedMode();
+        this.needsUpdate = enforcedMode !== 'none'
+            || this.context.getComponent()?.properties?.fallResetEnabled === true;
+        if (enforcedMode === 'none') return this._restoreDisplacedMode();
 
         const scene = this.context.grid.modules.get('core.scene');
         if (!scene?.api?.getWalkMode) {
@@ -67,6 +75,30 @@ export class SpaceUsersComponentRuntime {
         return this._applyMode(enforcedMode, { enforced: true });
     }
 
+    _recoverFromFall() {
+        if (this.destroyed) return false;
+        const properties = this.context.getComponent()?.properties || {};
+        if (properties.fallResetEnabled !== true) return false;
+        const grid = this.context.grid;
+        const spaces = grid.modules.get('core.spaces')?.api;
+        const layer = spaces?.getActiveLayer?.();
+        // An overlay's Users component must never relocate the active player.
+        if (layer == null || String(layer) !== String(this.context.target.id)) return false;
+        const scene = grid.modules.get('core.scene');
+        if (scene?.api?.getWalkMode?.() !== true
+            || scene.api.getViewMode?.() === 'flatland'
+            || scene.walkGrounded === true || !(scene.walkVerticalVelocity < 0)) return false;
+        const depth = Number.isFinite(properties.fallResetDistance)
+            ? Math.max(1, Math.min(1000000, properties.fallResetDistance)) : 100;
+        const y = scene.api.getPlayerPose?.()?.position?.y;
+        if (!Number.isFinite(y) || y >= -depth) return false;
+        const spawn = (spaces.getSpaceComponents?.(layer) || []).find((component) =>
+            component.type === 'space-spawn-point' && component.enabled !== false);
+        // Like entry placement, automatic fall recovery is a space rule rather
+        // than a voluntary teleport, so teleport restrictions do not strand users.
+        return teleportSceneCamera(scene, spawnPointDestination(spawn?.properties));
+    }
+
     start() {
         if (this.context.target?.kind !== 'space') {
             throw new Error('Users requires a space host');
@@ -76,13 +108,14 @@ export class SpaceUsersComponentRuntime {
 
     update() {
         // Starting mode changes wait for the next entry. Enforce mode changes
-        // take effect immediately and opt this runtime into per-frame checks.
+        // and fall recovery changes take effect immediately.
         this._syncEnforcement();
     }
 
     updateFrame() {
         if (!this.needsUpdate || this.destroyed) return;
         this._syncEnforcement();
+        this._recoverFromFall();
     }
 
     handleEvent(eventName) {
@@ -101,17 +134,139 @@ export class SpaceUsersComponentRuntime {
 export function createSpaceUsersComponentDefinition() {
     return {
         type: 'space-users',
-        version: 3,
+        version: 8,
         displayName: 'Users',
-        description: 'Selects how users begin moving and can enforce a movement mode in this space.',
+        description: 'Sets movement, placement, selection, interaction highlighting, emote, teleport, and identity disc rules in this space.',
         category: 'Space',
         targets: ['space'],
         allowMultiple: false,
         defaultProperties: {
             startingMode: 'fly',
-            enforceMode: 'none'
+            enforceMode: 'none',
+            customMovementEnabled: false,
+            ...SPACE_USER_MOVEMENT_DEFAULTS,
+            fallResetEnabled: false,
+            fallResetDistance: 100,
+            disableTeleportToSpawn: false,
+            disableTeleportation: false,
+            blockFilePlacement: false,
+            blockObjectSpawning: false,
+            blockObjectSelection: false,
+            disableInteractionHighlight: false,
+            exemptInteractionAdmins: true,
+            blockCustomAnimations: false,
+            blockBuiltinEmotes: false,
+            forceIdentityDiscs: false,
+            exemptIdentityDiscAdmins: false,
+            exemptIdentityDiscEditors: false,
+            identityDiscExemptUsers: []
         },
         propertySchema: {
+            customMovementEnabled: {
+                type: 'boolean', label: 'Use custom movement physics', group: 'Movement physics',
+                description: 'Apply this space’s movement speeds, jumping, and gravity to everyone in the active space. Turn off to use normal viewer movement settings.'
+            },
+            movementSpeed: {
+                type: 'number', label: 'Run speed', group: 'Movement physics', step: 0.1,
+                ...SPACE_USER_MOVEMENT_LIMITS.movementSpeed,
+                description: 'Normal movement speed in Walk Mode and Flatland, in world units per second. Used when custom movement physics is enabled.'
+            },
+            sprintSpeed: {
+                type: 'number', label: 'Sprint speed', group: 'Movement physics', step: 0.1,
+                ...SPACE_USER_MOVEMENT_LIMITS.sprintSpeed,
+                description: 'Sprinting speed in Walk Mode and Flatland, in world units per second. Used when custom movement physics is enabled.'
+            },
+            crouchSpeed: {
+                type: 'number', label: 'Crouch speed', group: 'Movement physics', step: 0.1,
+                ...SPACE_USER_MOVEMENT_LIMITS.crouchSpeed,
+                description: 'Movement speed while crouching in Walk Mode, in world units per second. Used when custom movement physics is enabled.'
+            },
+            flySpeed: {
+                type: 'number', label: 'Fly speed', group: 'Movement physics', step: 0.1,
+                ...SPACE_USER_MOVEMENT_LIMITS.flySpeed,
+                description: 'Normal horizontal and vertical Fly Mode speed, in world units per second. Used when custom movement physics is enabled.'
+            },
+            flySprintSpeed: {
+                type: 'number', label: 'Fly sprint speed', group: 'Movement physics', step: 0.1,
+                ...SPACE_USER_MOVEMENT_LIMITS.flySprintSpeed,
+                description: 'Horizontal and vertical Fly Mode speed while sprinting, in world units per second. Used when custom movement physics is enabled.'
+            },
+            jumpSpeed: {
+                type: 'number', label: 'Jump speed', group: 'Movement physics', step: 0.1,
+                ...SPACE_USER_MOVEMENT_LIMITS.jumpSpeed,
+                description: 'Upward speed when jumping in Walk Mode, in world units per second. Zero disables upward jump motion. Used when custom movement physics is enabled.'
+            },
+            gravity: {
+                type: 'number', label: 'Gravity', group: 'Movement physics', step: 0.1,
+                ...SPACE_USER_MOVEMENT_LIMITS.gravity,
+                description: 'Downward Walk Mode acceleration, in world units per second squared. Zero adds no downward acceleration. Does not change world-object gravity. Used when custom movement physics is enabled.'
+            },
+            movementAcceleration: {
+                type: 'number', label: 'Movement acceleration', group: 'Movement physics', step: 0.1,
+                ...SPACE_USER_MOVEMENT_LIMITS.movementAcceleration,
+                description: 'Velocity response rate per second for movement and stopping. Higher values respond faster; 10 is the normal response. Used when custom movement physics is enabled.'
+            },
+            blockFilePlacement: {
+                type: 'boolean', label: 'Block placing files',
+                description: 'Prevent users from placing files and folders in the world, including file drops, Inventory, and copies. Stored files and existing world content are preserved.'
+            },
+            blockObjectSpawning: {
+                type: 'boolean', label: 'Block spawning objects',
+                description: 'Prevent users from creating world objects, including files, drawings, Prefabs, and duplicates. Existing objects and component-driven spawning still work.'
+            },
+            blockObjectSelection: {
+                type: 'boolean', label: 'Block selecting objects',
+                description: 'Prevent object selection and grabbing through clicks, box selection, and the Objects list. Normal interactions such as buttons and media playback still work.'
+            },
+            exemptInteractionAdmins: {
+                type: 'boolean', label: 'Exempt owner and admins from editing blocks',
+                description: 'Allow the space owner and admins to place, spawn, and select despite these blocks. Turn off to apply the blocks to everyone; space settings remain editable.'
+            },
+            disableInteractionHighlight: {
+                type: 'boolean', label: 'Disable interaction highlighting',
+                description: 'Disable hover outlines on interactable objects for everyone in this space, overriding personal settings. Useful for hidden-object games. Objects can still be interacted with.'
+            },
+            blockCustomAnimations: {
+                type: 'boolean', label: 'Block custom animations',
+                description: 'Prevent everyone from playing imported animations on their own avatar in this space, including local previews. Saved animations and world-model playback are preserved.'
+            },
+            blockBuiltinEmotes: {
+                type: 'boolean', label: 'Block built-in emotes',
+                description: 'Prevent everyone from playing built-in avatar gestures in this space, including local previews. Locomotion, tracking, and text-only chat actions still work.'
+            },
+            fallResetEnabled: {
+                type: 'boolean', label: 'Reset after falling',
+                description: 'Return falling Walk Mode users to the space spawn below the fall reset distance, even when voluntary teleportation is disabled.'
+            },
+            fallResetDistance: {
+                type: 'number', label: 'Fall reset distance', min: 1, max: 1000000, step: 1,
+                description: 'Distance below world ground (Y=0), in world units, before a falling user returns to spawn. Used only when Reset after falling is enabled.'
+            },
+            disableTeleportToSpawn: {
+                type: 'boolean', label: 'Disable teleport to spawn',
+                description: 'Block return-to-spawn actions, including the map’s world-origin fallback, for everyone except admins and the owner. Entry spawn placement still works.'
+            },
+            disableTeleportation: {
+                type: 'boolean', label: 'Disable teleportation',
+                description: 'Block Go To, console teleports, portals, and return-to-spawn actions for everyone except admins and the owner. Entry spawn placement still works.'
+            },
+            forceIdentityDiscs: {
+                type: 'boolean',
+                label: 'Force identity discs',
+                description: 'Show everyone as their identity disc while this space is active. VRM avatars resume when leaving or disabling this setting; saved avatar choices are preserved.'
+            },
+            exemptIdentityDiscAdmins: {
+                type: 'boolean', label: 'Exempt admins',
+                description: 'Allow space admins and the owner to use their selected avatars when identity discs are forced.'
+            },
+            exemptIdentityDiscEditors: {
+                type: 'boolean', label: 'Exempt editors',
+                description: 'Allow space editors to use their selected avatars when identity discs are forced. Does not exempt admins.'
+            },
+            identityDiscExemptUsers: {
+                type: 'array', editor: 'user-list', label: 'Exempt specific users',
+                description: 'These users may use their selected avatars when identity discs are forced, regardless of their role. Stored by public key.'
+            },
             startingMode: {
                 type: 'enum',
                 label: 'Starting mode',
@@ -133,6 +288,33 @@ export function createSpaceUsersComponentDefinition() {
             }
         },
         migrations: {
+            7(component) {
+                return { ...component, version: 8,
+                    properties: { ...(component.properties || {}),
+                        fallResetEnabled: false, fallResetDistance: 100 } };
+            },
+            6(component) {
+                return { ...component, version: 7,
+                    properties: { ...(component.properties || {}),
+                        disableTeleportToSpawn: false, disableTeleportation: false } };
+            },
+            5(component) {
+                return { ...component, version: 6,
+                    properties: { ...(component.properties || {}), identityDiscExemptUsers: [] } };
+            },
+            4(component) {
+                return {
+                    ...component, version: 5,
+                    properties: { ...(component.properties || {}),
+                        exemptIdentityDiscAdmins: false, exemptIdentityDiscEditors: false }
+                };
+            },
+            3(component) {
+                return {
+                    ...component, version: 4,
+                    properties: { ...(component.properties || {}), forceIdentityDiscs: false }
+                };
+            },
             1(component) {
                 const properties = { ...(component.properties || {}) };
                 properties.startingMode = properties.forceWalking === true ? 'walk' : 'fly';

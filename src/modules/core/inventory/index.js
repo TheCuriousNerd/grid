@@ -55,9 +55,11 @@ export default {
         this.api.open = this.api.open.bind(this);
         this.api.captureEntities = this.api.captureEntities.bind(this);
         this.api.addFile = this.api.addFile.bind(this);
+        this.api.importAssetFile = this.api.importAssetFile.bind(this);
         this.api.readFiles = this.api.readFiles.bind(this);
         this.api.placeInWorld = this.api.placeInWorld.bind(this);
         this.api.getItems = this.api.getItems.bind(this);
+        this.api.deleteAvatar = this.api.deleteAvatar.bind(this);
         this.api.search = this.api.search.bind(this);
         this.api.canCaptureEntity = this.api.canCaptureEntity.bind(this);
         for (const method of [
@@ -127,6 +129,7 @@ export default {
             ? {
                 items: this.manager.items,
                 prefs: this.manager.prefs,
+                saving: this.manager._saving,
                 prefabs,
                 // Older module definitions only know this state key. Keeping
                 // it also makes a failed reload safe to roll back.
@@ -174,8 +177,19 @@ export default {
             return await this.manager?.addFile(file, path);
         },
 
+        supportsGuardedAssetImport: true,
+        async importAssetFile(file, path = [], options = {}) {
+            return await this.manager?.importAssetFile(file, path, options);
+        },
+
         async readFiles(records = []) {
             return await this.manager?.readFiles(records) || [];
+        },
+
+        async deleteAvatar({ hash } = {}) {
+            // Compatibility for older picker callbacks across a core reload.
+            // Avatar removal has no file-deletion authority.
+            return this.grid.modules.get('core.ui')?.api?.removeAvatarFromCyberdeck?.(hash) ?? false;
         },
 
         // Spawn inventory items into the world; removes them from the
@@ -202,10 +216,14 @@ export default {
             return this.manager?.canCaptureEntity(entity, opts) ?? false;
         },
 
-        async createPrefab(entityId, name = null) {
+        supportsGuardedPrefabCapture: true,
+        supportsAuthorizedPrefabCapture: true,
+        supportsGuardedPrefabPlacement: true,
+
+        async createPrefab(entityId, name = null, options = {}) {
             const entity = this.grid.modules.get('core.entities')?.api?.get?.(entityId);
             if (!entity) throw new Error('That object is no longer available');
-            return await this.templateManager?.createFromEntity(entity, name);
+            return await this.templateManager?.createFromEntity(entity, name, options);
         },
 
         // Placeable records for a definition built on the fly rather than

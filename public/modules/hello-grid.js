@@ -81,6 +81,7 @@ function formatDuration(totalSeconds) {
 export const manifest = {
     id: MODULE_ID,
     name: 'Hello Grid',
+    icon: 'grid:cube',
     version: '2.0.0',
     description: 'Reference module with a launcher widget, managed window, settings, Help, storage, and world actions',
     dependencies: ['core.console', 'core.entities', 'core.scene', 'core.ui']
@@ -446,7 +447,7 @@ export default {
                 drag.offsetY = drag.startY - bounds.top;
                 drag.widget.el.classList.add('grid-widget--dragging');
             }
-            const layer = drag.widget.el.closest?.('#grid-widget-layer');
+            const layer = drag.widget.el.closest?.('.grid-widget-layer');
             const layerBounds = layer?.getBoundingClientRect?.() || { left: 0, top: 0 };
             drag.x = event.clientX - layerBounds.left - drag.offsetX;
             drag.y = event.clientY - layerBounds.top - drag.offsetY;

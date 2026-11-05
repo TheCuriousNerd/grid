@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import { allowSpaceTeleport } from '../../spaces/SpaceTeleportPolicy.js';
 import { teleportSceneCamera } from './PortalSpawnComponent.js';
 import {
     createComponentGizmoController,
@@ -103,10 +104,15 @@ export class SpaceSpawnPointComponentRuntime {
 
     handleEvent(eventName) {
         if (eventName !== 'space-enter' || this.destroyed) return false;
-        return this.goToSpawn();
+        return this._placeAtSpawn();
     }
 
     goToSpawn() {
+        if (!allowSpaceTeleport(this.context.grid, 'spawn')) return false;
+        return this._placeAtSpawn();
+    }
+
+    _placeAtSpawn() {
         if (this.destroyed) return false;
         const scene = this.context.grid.modules.get('core.scene');
         return teleportSceneCamera(

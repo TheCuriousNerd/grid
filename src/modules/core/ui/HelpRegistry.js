@@ -76,6 +76,8 @@ function normalizePage(page, owner) {
         searchText: cleanText(page.searchText, '', 12000),
         html: hasHtml ? page.html : null,
         build: hasBuilder ? page.build : null,
+        // Topic association is presentation metadata, separate from lifecycle ownership.
+        moduleIds: Object.freeze(owner === CORE_HELP_OWNER ? [...(page.moduleIds || [])] : [owner]),
         owner
     });
 }
@@ -205,10 +207,11 @@ export class HelpRegistry {
     }
 
     listSummaries() {
-        return this.listPages().map(({ id, title, icon, blurb, section, order, listed, keywords, related, owner }) => ({
+        return this.listPages().map(({ id, title, icon, blurb, section, order, listed, keywords, related, moduleIds, owner }) => ({
             id, title, icon, blurb, section, order, listed,
             keywords: [...keywords],
             related: [...related],
+            moduleIds: [...moduleIds],
             owner
         }));
     }

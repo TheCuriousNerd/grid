@@ -418,6 +418,35 @@ test('component editors expose an immediate search-and-add field', async (t) => 
     assert.equal(editor.addQuery, '');
 });
 
+test('quick add shows all definitions for whitespace and hides them when cleared', (t) => {
+    installMinimalDOM(t);
+    const { grid } = gridWithComponents();
+    const editor = new ComponentEditor(grid, {
+        target: { kind: 'object', id: 'object-1' },
+        targetKind: 'object'
+    });
+    const panel = editor._buildQuickAdd([
+        definition(),
+        definition({ type: 'test:other', displayName: 'Other' })
+    ], []);
+    const search = panel.querySelector('input');
+    const results = panel.querySelector('.ce-quick-results');
+    for (const query of [' ', '   ']) {
+        search.value = query;
+        search.dispatch('input');
+        assert.equal(results.hidden, false);
+        assert.equal(results.querySelectorAll('.ce-definition').length, 2);
+        assert.equal(editor.addQuery, query);
+    }
+    search.value = 'other';
+    search.dispatch('input');
+    assert.equal(results.querySelectorAll('.ce-definition').length, 1);
+    search.value = '';
+    search.dispatch('input');
+    assert.equal(results.hidden, true);
+    assert.equal(results.children.length, 0);
+});
+
 test('dropping a configured draft uses the normal paste boundary for a compatible target', async () => {
     const motion = definition();
     const component = {

@@ -52,6 +52,9 @@ export class P2PManager extends EventEmitter {
         this.dataDir = dataDir;
         this.peers = new Map(); // Map<peerId, { ws, machineId, address, port, queue }>
         this.knownServers = new Map(); // "ip:port" -> { lastSeen, info }
+        // Explicit disconnects last for this server session, including inbound
+        // reconnects and discovery retries. Only a user's Connect resumes one.
+        this.pausedConnections = new Map();
         // Set by PublicMeshManager: redials `publicEndpoint` records through
         // the authenticated TLS path instead of _connectToPeer.
         this.publicDialer = null;
@@ -73,6 +76,9 @@ export class P2PManager extends EventEmitter {
         this._exitHandler = null;
         this._started = false;
         this._stopped = false;
+        this.discoveryStartedAt = null;
+        this.discoverySocketErrorCode = null;
+        this.discoverySendErrorCode = null;
 
         // UDP Socket for Discovery
         try {
@@ -90,6 +96,7 @@ export class P2PManager extends EventEmitter {
         if (this._started) return;
         if (this._stopped) throw new Error('P2P manager has already been stopped');
         this._started = true;
+        this.discoveryStartedAt = Date.now();
         // File-based discovery still works with UDP off; used by local
         // multi-server testing to keep test meshes off the real LAN.
         if (process.env.GRID_P2P_NO_UDP === 'true') {
@@ -232,16 +239,21 @@ export class P2PManager extends EventEmitter {
         });
 
         this.udpSocket.on('listening', () => {
+            const address = this.udpSocket.address();
+            // send() can implicitly bind an ephemeral port after the explicit
+            // discovery bind fails. Sending works there, receiving beacons does not.
+            if (address.port === BROADCAST_PORT) this.discoverySocketErrorCode = null;
             this.udpSocket.setBroadcast(true);
             try {
                 // Try adding to multicast group for better local discovery if needed, 
                 // but broadcast 255.255.255.255 is usually enough for simple LAN.
             } catch (e) { }
-            const address = this.udpSocket.address();
-            console.log(`[P2P] Discovery listening on ${address.address}:${address.port}`);
+            const label = address.port === BROADCAST_PORT ? 'Discovery' : 'Broadcast socket';
+            console.log(`[P2P] ${label} listening on ${address.address}:${address.port}`);
         });
 
         this.udpSocket.on('error', (err) => {
+            this.discoverySocketErrorCode = err?.code || 'UNKNOWN';
             console.error(`[P2P] UDP Socket blocked or error:`, err);
             // If EADDRINUSE, we might need to fallback or just warn
         });
@@ -257,8 +269,27 @@ export class P2PManager extends EventEmitter {
                 timestamp: Date.now()
             });
 
-            this.udpSocket.send(message, 0, message.length, BROADCAST_PORT, '255.255.255.255');
+            this.udpSocket.send(message, 0, message.length, BROADCAST_PORT, '255.255.255.255', (error) => {
+                if (this._stopped) return;
+                this.discoverySendErrorCode = error?.code || null;
+            });
         }, BROADCAST_INTERVAL);
+    }
+
+    getDiscoveryStatus(now = Date.now()) {
+        const disabled = process.env.GRID_P2P_NO_UDP === 'true';
+        const errorCode = this.discoverySocketErrorCode || this.discoverySendErrorCode;
+        const accessFailure = ['EPERM', 'EACCES', 'EHOSTUNREACH', 'ENETUNREACH'].includes(errorCode);
+        const connected = [...this.peers.values()].some(peer => peer.ws.readyState === WebSocket.OPEN);
+        return {
+            platform: process.platform,
+            state: disabled ? 'disabled' : accessFailure ? 'access-failed'
+                : errorCode ? 'error' : connected ? 'connected'
+                    : now - (this.discoveryStartedAt ?? now) >= 15000 ? 'no-peers' : 'searching',
+            errorCode,
+            // Counts only: no peer addresses or identities in diagnostics.
+            discoveredServers: this.knownServers.size
+        };
     }
 
     _startPruning() {
@@ -302,6 +333,7 @@ export class P2PManager extends EventEmitter {
         // sweep opens a TLS connection every interval only to have it refused
         // as a duplicate.
         const peerId = record.publicEndpoint?.peerId || `${machineId}:${serverPort}`;
+        if (this.pausedConnections?.has(peerId)) return;
         const existing = this.peers.get(peerId);
         if (existing && (existing.ws.readyState === WebSocket.OPEN
             || existing.ws.readyState === WebSocket.CONNECTING)) {
@@ -396,6 +428,7 @@ export class P2PManager extends EventEmitter {
             throw new Error('That address belongs to this Grid server');
         }
 
+        this.resumePeer(`${remoteMachineId}:${port}`);
         const attempt = this._connectToPeer(address, port, remoteMachineId, { force: true });
         const ws = attempt?.ws;
         if (!ws) throw new Error('Could not start the peer connection');
@@ -446,6 +479,45 @@ export class P2PManager extends EventEmitter {
         });
     }
 
+    getConnections() {
+        const rows = new Map();
+        const target = (address, port) => address
+            ? `${address.includes(':') ? `[${address}]` : address}:${port}` : null;
+        for (const record of this.knownServers.values()) {
+            const { machineId, serverPort } = record.info || {};
+            if (!machineId || !serverPort) continue;
+            const peerId = record.publicEndpoint?.peerId || `${machineId}:${serverPort}`;
+            const address = record.publicEndpoint?.input || (!record.publicEndpoint ? target(record.address, serverPort) : null);
+            rows.set(peerId, { peerId, machineId, address, target: address || machineId,
+                transport: record.publicEndpoint ? 'public' : record.direct ? 'direct' : 'lan', status: 'reconnecting' });
+        }
+        for (const [peerId, peer] of this.peers) {
+            const previous = rows.get(peerId);
+            const address = previous?.address || (!peer.publicTransport ? target(peer.address, peer.port) : null);
+            rows.set(peerId, { peerId, machineId: peer.machineId, address, target: address || peer.machineId,
+                transport: peer.publicTransport ? 'public' : previous?.transport || 'lan',
+                status: peer.ws.readyState === WebSocket.OPEN ? 'connected' : 'connecting' });
+        }
+        for (const [peerId, row] of this.pausedConnections) rows.set(peerId, { ...row, status: 'disconnected' });
+        return [...rows.values()].sort((a, b) => a.target.localeCompare(b.target));
+    }
+
+    disconnectPeer(peerId) {
+        const row = this.getConnections().find(item => item.peerId === peerId);
+        if (!row) return false;
+        this.pausedConnections.set(peerId, row);
+        const peer = this.peers.get(peerId);
+        if (peer) {
+            // Remove its routing authority immediately, before the async close.
+            this.peers.delete(peerId);
+            this.emit('peer-disconnected', { peerId, machineId: peer.machineId });
+            peer.ws.terminate();
+        }
+        return true;
+    }
+
+    resumePeer(peerId) { this.pausedConnections.delete(peerId); }
+
     // Register a socket the public mesh already authenticated. The header
     // path never sees these; by the time a socket reaches here both sides
     // have proved possession of their identity keys, so it joins the same
@@ -461,7 +533,7 @@ export class P2PManager extends EventEmitter {
         const peerId = publicTransport && serverPublicKey
             ? publicPeerId(serverPublicKey)
             : `${machineId}:${port}`;
-        this._handlePeerSocket(ws, address, port, machineId, { peerId });
+        if (this._handlePeerSocket(ws, address, port, machineId, { peerId }) === false) return null;
         const record = this.peers.get(peerId);
         if (record) {
             record.publicTransport = publicTransport;
@@ -510,6 +582,9 @@ export class P2PManager extends EventEmitter {
 
         const remoteIdComposed = `${remoteMachineId}:${port}`;
         const localIdComposed = `${this.machineId}:${this.serverPort}`;
+        if (this.pausedConnections.has(remoteIdComposed)) {
+            return { status: 'disconnected', peerId: remoteIdComposed, ws: null };
+        }
 
         // `force` is the escape hatch for a one-way block: if the side that owns
         // the dial cannot reach us (a Windows firewall with no inbound rule, for
@@ -575,6 +650,10 @@ export class P2PManager extends EventEmitter {
     // proven identity instead of a self-asserted machine id.
     _handlePeerSocket(ws, address, port, remoteMachineId, { peerId: overridePeerId = null } = {}) {
         const peerId = overridePeerId || `${remoteMachineId}:${port}`;
+        if (this.pausedConnections.has(peerId)) {
+            ws.close(1000, 'Disconnected by this server');
+            return false;
+        }
 
         // Both sides may now dial (see the `force` path in _connectToPeer), so
         // two sockets can race for one peer. An established link always wins:
@@ -618,6 +697,7 @@ export class P2PManager extends EventEmitter {
         }
 
         ws.on('message', (data) => {
+            if (this.peers.get(peerId) !== peerRecord) return;
             try {
                 const raw = data.toString();
                 const msg = JSON.parse(raw);

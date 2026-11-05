@@ -34,6 +34,9 @@ Implemented today:
   and profiler API
 - `core.physics` bounded CPU scene queries, fixed-step bodies/joints, shared
   dynamic-body presentation, and local capsule controllers
+- data-preserving inert placeholders for unavailable custom entity types, with
+  bounded fallback presentation and stable-ID reconciliation when providers are
+  registered, enabled, disabled, unloaded, or unregistered
 
 Still specification/roadmap material:
 
@@ -41,10 +44,8 @@ Still specification/roadmap material:
 - optional dependency resolution, capability negotiation, conflicts, and API
   compatibility mapping
 - automatic replacement/remapping of a core module
-- multiplayer module mismatch UX and a generic placeholder renderer for custom
-  entity types whose provider is unavailable; authors should follow the
-  current [compatibility-first module guidance](./EXTENSION_API.md#compatibility-first-module-authoring)
-  in the meantime
+- broader multiplayer module negotiation, compatibility mapping, and guided
+  provider discovery/install UX around unavailable custom entity types
 - permission-enforced or sandboxed third-party modules
 - the proposed `grid:testing` framework and debug facade
 
@@ -880,83 +881,36 @@ When another user's actions require capabilities you don't have:
 
 ### Placeholder Entity
 
-When you receive an entity type you can't render:
+The placeholder renderer in this subsection is implemented. The surrounding
+capability announcements, registry lookup, and install prompts remain roadmap
+material.
+
+When a serialized or replicated entity's provider is unavailable, Grid creates
+an internal `UnavailableEntity` while deliberately keeping the public identity
+unchanged:
 
 ```javascript
-// Grid automatically creates a placeholder
-class PlaceholderEntity extends Entity {
-  static type = '__placeholder__';
-  
-  constructor(originalType, originalData, sourceModule) {
-    this.originalType = originalType;      // 'fancy-lamp'
-    this.originalData = originalData;      // Serialized state
-    this.sourceModule = sourceModule;      // 'com.example.custom'
-    this.ownerUserId = originalData.owner;
-  }
-  
-  async onCreate() {
-    // Render placeholder box
-    this.mesh = this.createPlaceholderMesh();
-    
-    // Show indicator
-    this.label = this.createLabel(`Unknown: ${this.originalType}`);
-  }
-  
-  onInteract(event) {
-    if (event.type === 'click') {
-      this.showInfoPanel();
-    }
-  }
-  
-  showInfoPanel() {
-    grid.ui.showModal({
-      title: 'Unknown Entity',
-      content: `
-        <div class="unknown-entity-info">
-          <p><strong>Type:</strong> ${this.originalType}</p>
-          <p><strong>Module:</strong> ${this.sourceModule}</p>
-          <p><strong>Owner:</strong> ${this.getOwnerName()}</p>
-          <p>You don't have the module that provides this entity.</p>
-        </div>
-      `,
-      buttons: [
-        { 
-          label: 'Install Module', 
-          action: 'install',
-          primary: true 
-        },
-        { label: 'Hide Entity', action: 'hide' },
-        { label: 'Details', action: 'details' }
-      ],
-      onAction: async (action) => {
-        if (action === 'install') {
-          await grid.modules.install(this.sourceModule);
-        } else if (action === 'hide') {
-          this.setVisible(false);
-        }
-      }
-    });
-  }
-  
-  // If user installs the module, placeholder is replaced
-  async upgradeToReal() {
-    const RealEntity = grid.entities.getType(this.originalType);
-    const realEntity = await grid.entities.spawn(this.originalType, {
-      ...this.originalData,
-      position: this.getPosition(),
-      rotation: this.getRotation()
-    });
-    
-    // Transfer ID to maintain references
-    realEntity.id = this.id;
-    
-    // Destroy placeholder
-    this.destroy();
-    
-    return realEntity;
-  }
+{
+  id: 'entity-uuid',
+  type: 'custom-entities:fancy-lamp', // never rewritten to __placeholder__
+  data: originalSerializedData,       // remains opaque and round-trippable
+  isUnavailableType: true,            // live-only marker, never serialized
+  unavailableReason: 'unregistered'   // live-only diagnostic
 }
 ```
+
+The fallback reads only `data.fallbackPresentation` version 1: a fixed primitive
+shape, six-digit RGB color, 96-character label, and three bounded dimensions.
+It never loads URLs, assets, HTML, scripts, or shaders, and it never starts the
+entity's component records. The inspector exposes the original type and an
+unavailable-provider notice rather than provider-specific property/component
+editors.
+
+Entity-type registrations are token-aware. When the matching provider becomes
+active, Grid constructs the real entity off-scene, then swaps implementations
+without changing the ID, data, transforms, layer membership, or reference
+targets. Provider failure leaves the placeholder intact. Disable, unload, and
+unregister perform the inverse transition.
 
 ### Permission Conflict Events
 
@@ -1173,8 +1127,8 @@ describe('MyModule', () => {
     
     // User 2 sees placeholder
     const placeholder = user2.entities.getById(entity.id);
-    expect(placeholder.type).toBe('__placeholder__');
-    expect(placeholder.originalType).toBe('my-entity');
+    expect(placeholder.type).toBe('my-entity');
+    expect(placeholder.isUnavailableType).toBe(true);
   });
 });
 ```

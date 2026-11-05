@@ -1314,6 +1314,8 @@ test('an unwritable active tab does not reshuffle which tab reopens', async (t) 
     // The nearest restorable tab before the incognito one — NOT index 0, which
     // would mean opening an incognito tab silently moved the user's place.
     assert.equal(session.activeIndex, 1);
+    assert.deepEqual(content._gridBrowserPanel.captureSession(), session,
+        'the core reload handoff uses the same incognito exclusion and active tab');
 
     await content._gridBrowserPanel.release();
 });
@@ -1489,6 +1491,9 @@ test('a panel restores the pages it had open instead of a blank address bar', as
     const hosts = content.findAll((node) => node.getAttribute('data-grid-browser-host'));
     // The tab the user was last looking at is the one shown.
     assert.deepEqual(hosts.map((node) => node.style.display), ['none', 'none', 'block']);
+    assert.deepEqual(content._gridBrowserPanel.captureSession(), {
+        tabs: ['https://one.example/', 'https://two.example/', 'https://three.example/'], activeIndex: 2
+    }, 'deferred background tabs are included in the reload handoff');
 
     // A background tab gets its first guest at the moment the user selects it.
     const chips = content.findAll((node) => node.getAttribute('role') === 'tab');

@@ -6,10 +6,22 @@ import { spawn } from 'child_process';
 import {
     CodexAppServerAdapter,
     GRID_SPACE_DYNAMIC_TOOLS,
+    GRID_TOOLSET_VERSION,
+    spaceToolIsReadOnly,
+    spaceToolEditCost,
     boundedText,
     minimalChildEnvironment
 } from './CodexAppServerAdapter.js';
+import { WORKSPACE_DEFAULTS, LEGACY_DEFAULT_HASHES, WORKSPACE_GUIDANCE_START, WORKSPACE_GUIDANCE_END, managedGuidance } from './workspaceDefaults.js';
 import { MockAgentAdapter } from './MockAgentAdapter.js';
+import { ensureLocalNodeRuntime } from './LocalRuntime.js';
+import { Conversations } from './Conversations.js';
+import { FollowupMessages } from './FollowupMessages.js';
+import { DelegationBridge } from './DelegationBridge.js';
+import { normalizeMessageBranches } from './MessageVersions.js';
+import { subagentFields, threadSummary, subagentHostMethods, MAX_TRACKED_THREADS, conversationFields } from './SubAgents.js';
+// Pure reducer exported by the self-contained client entry (no DOM on import).
+import { createChatHistory, appendChatHistory, inputLimitMessage } from '../index.js';
 
 const AGENT_PATH = '/api/addons/ai-dev';
 const MAX_SESSIONS = 16;
@@ -31,9 +43,10 @@ const MAX_ATTACHMENT_MESSAGE_BYTES = Math.ceil(MAX_ATTACHMENT_BYTES_HARD * 4 / 3
 const SESSION_IDLE_TTL_MS = 24 * 60 * 60 * 1000;
 const DISCONNECT_GRACE_MS = 15_000;
 const SPACE_TOOL_TIMEOUT_MS = 30_000;
-const MAX_SPACE_TOOL_ARGUMENT_BYTES = 16 * 1024;
-const MAX_SPACE_TOOL_RESULT_BYTES = 64 * 1024;
+const MAX_SPACE_TOOL_ARGUMENT_BYTES = 64 * 1024;
+const MAX_SPACE_TOOL_RESULT_BYTES = 256 * 1024;
 const MAX_SPACE_TOOL_CALLS_PER_TURN = 40;
+const MAX_SPACE_READ_CALLS_PER_TURN = 1000;
 const BOOTSTRAP_PURPOSE = 'grid-ai-dev-bootstrap-v1';
 const REPO_AUTH_PURPOSE = 'grid-ai-dev-repo-v1';
 const BOOTSTRAP_TTL_MS = 30_000;
@@ -59,7 +72,7 @@ export const DEFAULT_AI_DEV_LIMITS = Object.freeze({
 export const AI_DEV_LIMIT_RANGES = Object.freeze({
     approvalTimeoutSeconds: Object.freeze({ min: 30, max: 600 }),
     turnTimeoutMinutes: Object.freeze({ min: 0, max: 120 }),
-    maxSpaceActionsPerTurn: Object.freeze({ min: 1, max: 100 }),
+    maxSpaceActionsPerTurn: Object.freeze({ min: 1, max: 10000 }),
     maxAttachmentsPerTurn: Object.freeze({ min: 1, max: 10 }),
     maxAttachmentSizeMb: Object.freeze({ min: 1, max: 25 })
 });
@@ -136,148 +149,8 @@ const WORKSPACE_MIME_TYPES = new Map([
 // the whole sandbox instead.
 const WORKSPACE_MANAGED_FILES = new Set(['AGENTS.md', 'README.md']);
 
-const WORKSPACE_GUIDANCE_VERSION = 2;
-const WORKSPACE_GUIDANCE_START = '<!-- grid-ai-dev-managed-guidance:start -->';
-const WORKSPACE_GUIDANCE_END = '<!-- grid-ai-dev-managed-guidance:end -->';
-const WORKSPACE_MANAGED_GUIDANCE = `${WORKSPACE_GUIDANCE_START}
-Managed guidance version: ${WORKSPACE_GUIDANCE_VERSION}
-
-## Hand off generated modules through Grid
-
-- Use **Workspace -> Review -> Syntax test -> Load for session** for a temporary run, or choose **Load & install** after the syntax test to persist the exact reviewed module.
-- Review and syntax testing do not execute the module. Grid runs or persists generated code only after the user clicks the final action.
-- Never claim that a module is loaded, reloaded, or installed until Grid reports that result after the user's explicit click.
-- Never invent or refer to invisible controls. If the Workspace tab or one of those actions is unavailable, say that this Grid build needs to be updated or restarted instead of directing the user to a nonexistent DEV window.
-${WORKSPACE_GUIDANCE_END}`;
-
-const WORKSPACE_AGENTS = `# Grid AI Dev sandbox
-
-This directory is a dedicated coding sandbox for Grid's AI Dev.
-
-- Build, explain, and test self-contained Grid code. \`module.js\` is a starter, not a required workflow.
-- Read \`references/hello-grid.js\` and \`references/MODULE_SYSTEM.md\` before relying on an API.
-- Keep module state serializable and follow the hot-reload cleanup rules in the references.
-- Do not place secrets in module source, entity data, window params, or logs.
-- Do not install dependencies or access the network. External modules must be self-contained.
-- Use repository mode only when the user intentionally wants changes applied to the Grid checkout.
-
-${WORKSPACE_MANAGED_GUIDANCE}
-`;
-
-const WORKSPACE_README = `# Grid AI Dev sandbox
-
-Ask Codex to inspect, edit, and test files here. Use repository mode only when you intentionally want changes applied to the Grid checkout.
-
-${WORKSPACE_MANAGED_GUIDANCE}
-`;
-
-const STARTER_MODULE = `/**
- * Grid AI Dev sandbox starter.
- * Ask Codex to replace this starter with the module you want.
- */
-export const manifest = {
-    id: 'ext.ai-dev-workspace',
-    name: 'AI Dev Workspace Module',
-    version: '0.1.0',
-    description: 'Starter code for the sandboxed AI Dev workspace.'
-};
-
-export default {
-    onLoad(grid, ctx) {
-        this.grid = grid;
-        this.ctx = ctx;
-        console.log('AI Dev workspace module loaded');
-    },
-
-    onUnload() {
-        this.grid = null;
-        this.ctx = null;
-    }
-};
-`;
-
-// Packaged Grid builds do not contain the repository's docs tree. Keep a
-// compact, executable reference set inside the add-on so sandbox mode remains
-// useful when the macOS app is launched from Finder or /Applications.
-const WORKSPACE_HELLO_GRID = `export const manifest = {
-    id: 'ext.hello-workspace',
-    name: 'Hello Workspace',
-    version: '1.0.0',
-    dependencies: ['core.entities', 'core.console']
-};
-
-export default {
-    async onLoad(grid, ctx) {
-        this.grid = grid;
-        this.spawnedIds = new Set();
-        const consoleApi = grid.modules.get('core.console')?.api;
-        ctx.use(consoleApi?.registerCommand?.('hello_workspace', async () => {
-            const entity = await grid.modules.get('core.entities')?.api?.spawn?.('core:cube', {
-                position: { x: 0, y: 1, z: -3 }
-            });
-            if (entity) this.spawnedIds.add(entity.id);
-        }, 'Spawn a cube owned by this example', { owner: grid.moduleId }));
-    },
-
-    onUnload(grid) {
-        const entities = grid.modules.get('core.entities');
-        for (const id of this.spawnedIds || []) entities?.api?.remove?.(id);
-        this.spawnedIds?.clear?.();
-        this.grid = null;
-    }
-};
-`;
-
-const WORKSPACE_MODULE_SYSTEM = `# Grid external module reference
-
-External modules are native ES modules. Export a manifest with an ext.* id,
-version, and dependency ids, plus a default lifecycle definition.
-
-Supported lifecycle methods:
-- onLoad(grid, ctx)
-- onReady(grid)
-- onUpdate(deltaTime)
-- onUnload(grid, { reloading })
-- onEnable(grid) and onDisable(grid)
-- onSpaceEnter(space) and onSpaceLeave(space)
-
-The supplied grid facade is scoped to the module. Use grid.moduleId for
-ownership, grid.modules.get(id) to resolve live dependencies, grid.modules.on
-for owned bus listeners, and ctx.hooks for owned hooks.
-
-Useful current APIs:
-- core.entities: registerType, spawn, get, getAll, remove
-- core.ui: createWindow and windowManager.registerKind
-- core.console: registerCommand and log
-- core.input: registerAction and keybinding helpers
-- core.files: content-addressed file manifests and transfer helpers
-- core.spaces: active context, layer lifecycle, and persistence commits
-- core.storage: profile-scoped preferences and server-backed documents
-
-Keep entity data and window params JSON-serializable. Register a stable managed
-window kind for anything that can be placed or restored. Shared anchors must
-never contain secrets, transcripts, filesystem paths, or capability tokens.
-
-Generated source is trusted renderer JavaScript, so execute it only through an
-explicit Grid install or load action. Do not fetch dependencies or embed credentials.
-`;
-
-const WORKSPACE_HOT_RELOAD = `# Grid hot-reload checklist
-
-1. Make onLoad safe to run repeatedly.
-2. Register bus listeners with grid.modules.on.
-3. Register DOM listeners, timers, RAF, hooks, and cleanup through ctx.
-4. Store and remove handlers attached to foreign emitters.
-5. Resolve dependency modules live instead of caching their instances.
-6. Guard asynchronous completion with ctx.signal or a destroyed flag.
-7. Preserve reload state through onUnload(..., { reloading: true }) and
-   ctx.previousState; destroy resources on a real unload.
-8. Tag shared registrations with grid.moduleId and keep their unregister
-   disposer.
-9. Dispose geometry, materials, textures, media nodes, and DOM surfaces.
-10. Reload the module twice, then reload its core dependencies and test
-    disable, enable, and real unload for duplicates or stale references.
-`;
+const WORKSPACE_AGENTS = WORKSPACE_DEFAULTS.get('AGENTS.md');
+const WORKSPACE_README = WORKSPACE_DEFAULTS.get('README.md');
 
 function writeHttpRejection(socket, status, message) {
     if (!socket?.writable) return;
@@ -372,6 +245,8 @@ function sanitizeItem(item) {
         type: item.type || null,
         status: item.status || null
     };
+    if (item.type === 'subAgentActivity') result.text = `${item.kind === 'started' ? 'Started' : item.kind === 'completed' ? 'Completed' : item.kind === 'interrupted' ? 'Stopped' : 'Updated'} sub-agent ${boundedText(item.agentPath?.split('/').filter(Boolean).at(-1) || 'task', 80)}`;
+    if (item.type === 'collabAgentToolCall') result.text = `${({ spawnAgent: 'Delegate task', wait: 'Wait for agents', closeAgent: 'Close agent', interruptAgent: 'Stop agent', sendMessage: 'Message agent', followupTask: 'Follow up with agent', sendInput: 'Follow up with agent' })[item.tool] || 'Coordinate agents'} · ${item.status || 'working'}`;
     if (item.name) result.name = boundedText(item.name, 500);
     if (item.command) result.command = Array.isArray(item.command)
         ? item.command.slice(0, 50).map((part) => boundedText(String(part), 2_000))
@@ -382,6 +257,7 @@ function sanitizeItem(item) {
         typeof item.output === 'string' ? item.output : JSON.stringify(item.output)
     );
     if (item.text) result.text = boundedText(item.text);
+    if (item.type === 'reasoning' && Array.isArray(item.summary)) result.summary = item.summary.slice(0,100).map(text=>boundedText(String(text),16000));
     if (item.changes) {
         // Never truncate serialized JSON and then try to parse it: a large,
         // otherwise valid file-change item would turn the truncation marker
@@ -421,6 +297,10 @@ function normalizeNotification(method, params) {
                 itemId: params?.itemId || null,
                 delta: boundedText(params?.delta || '')
             };
+        case 'item/reasoning/summaryTextDelta':
+            return { ...base,kind:'reasoning-summary',itemId:params?.itemId||null,
+                summaryIndex:Number.isSafeInteger(params?.summaryIndex)&&params.summaryIndex>=0 ? Math.min(params.summaryIndex,100) : 0,
+                delta:boundedText(params?.delta||'',16000) };
         case 'item/commandExecution/outputDelta':
             return {
                 ...base,
@@ -640,6 +520,7 @@ function updateBoundedWorkspaceFile(filename, {
 }
 
 function refreshManagedGuidance(filename, fallback, replacements = []) {
+    const guidance = managedGuidance(fallback);
     updateBoundedWorkspaceFile(filename, {
         fallback,
         limit: MAX_MANAGED_GUIDANCE_BYTES,
@@ -651,7 +532,7 @@ function refreshManagedGuidance(filename, fallback, replacements = []) {
             const start = next.indexOf(WORKSPACE_GUIDANCE_START);
             const end = next.indexOf(WORKSPACE_GUIDANCE_END);
             if (start >= 0 && end >= start) {
-                next = `${next.slice(0, start)}${WORKSPACE_MANAGED_GUIDANCE}` +
+                next = `${next.slice(0, start)}${guidance}` +
                     `${next.slice(end + WORKSPACE_GUIDANCE_END.length)}`;
             } else {
                 // A partially edited marker must never make the server discard
@@ -667,7 +548,7 @@ function refreshManagedGuidance(filename, fallback, replacements = []) {
                         WORKSPACE_GUIDANCE_END,
                         '<!-- malformed grid-ai-dev guidance end preserved -->'
                     );
-                next = `${next.trimEnd()}\n\n${WORKSPACE_MANAGED_GUIDANCE}\n`;
+                next = `${next.trimEnd()}\n\n${guidance}\n`;
             }
             return next;
         }
@@ -789,14 +670,29 @@ export class AgentHost {
             : null;
         this.sessions = new Map();
         this.threads = new Map();
+        this.followups = new FollowupMessages(this);
+        this.conversations = new Conversations(this);
         this.pendingApprovals = new Map();
         this.pendingSpaceTools = new Map();
+        this.delegations = new Map();
         this.adapter = null;
         this.adapterReady = null;
+        this.adapterOperations = 0;
+        this.adapterOperationWaiters = new Set();
+        this.adapterUpdateCheck = null;
+        this.adapterRestartPromise = null;
+        this.codexUpdatePending = false;
+        this.lastCodexUpdateCheck = 0;
         this.closed = false;
         this.nextSequence = 1;
         this.sweepTimer = setInterval(() => this._sweepSessions(), 60_000);
         this.sweepTimer.unref?.();
+        this.codexUpdateTimer = setInterval(() => {
+            void this._checkCodexUpdate().catch(error => {
+                if (!this.closed) console.warn(`[AI Dev] Codex update check failed: ${error.message}`);
+            });
+        }, 30_000);
+        this.codexUpdateTimer.unref?.();
         if (this.enabled) {
             fs.mkdirSync(this.workspaceRoot, { recursive: true, mode: 0o700 });
             this._loadAuthorizedProfiles();
@@ -838,19 +734,20 @@ export class AgentHost {
             for (const profile of parsed.profiles) {
                 const ownerPublicKey = normalizedPublicKey(profile?.ownerPublicKey);
                 if (!ownerPublicKey || !Array.isArray(profile?.threads)) continue;
-                const threads = profile.threads.slice(0, MAX_THREADS_PER_SESSION)
+                const threads = profile.threads.slice(0, MAX_TRACKED_THREADS)
                     .map((thread) => this._normalizePersistedThread(thread))
                     .filter(Boolean);
-                if (!threads.length) continue;
+                if (!threads.length && !profile.chatAccess) continue;
                 this.persistedProfiles.set(ownerPublicKey, {
                     ownerPublicKey,
+                    chatAccess: profile.chatAccess === true,
                     profileId: typeof profile.profileId === 'string'
                         ? profile.profileId.slice(0, 128)
                         : null,
                     threads
                 });
                 for (const thread of threads) {
-                    for (const event of thread.events) {
+                    for (const event of [...thread.events,...(thread.chatHistory?.events||[]),...(thread.messageBranches?.branches||[]).flatMap(b=>b.history?.events||[])]) {
                         this.nextSequence = Math.max(
                             this.nextSequence,
                             Number(event.sequence || 0) + 1
@@ -890,22 +787,40 @@ export class AgentHost {
         }
         return {
             id: value.id,
+            providerResumePending: value.providerResumePending === true,
+            messageBranches: normalizeMessageBranches(value.messageBranches),
+            providerThreadId: typeof value.providerThreadId === 'string' ? value.providerThreadId.slice(0,160) : value.id,
+            ...subagentFields(value),
+            ...conversationFields(value),
+            delegated: value.delegated === true,
             mode,
+            toolsetVersion: Number.isSafeInteger(value.toolsetVersion) ? value.toolsetVersion : 1,
             model: typeof value.model === 'string' ? value.model.slice(0, 160) : null,
             effort: typeof value.effort === 'string' ? value.effort.slice(0, 40) : null,
+            serviceTier: value.serviceTier === 'priority' ? 'priority' : 'default',
             createdAt: Number.isFinite(value.createdAt) ? value.createdAt : Date.now(),
-            events: boundedEvents
+            events: boundedEvents,
+            chatHistory: createChatHistory(value.chatHistory?.events || events, value.chatHistory?.truncated === true)
         };
     }
 
     _serializeThread(thread) {
         return {
             id: thread.id,
+            providerResumePending: thread.providerResumePending === true,
+            providerThreadId: thread.providerThreadId || thread.id,
+            messageBranches: thread.messageBranches || null,
+            ...subagentFields(thread),
+            ...conversationFields(thread),
+            delegated: thread.delegated === true,
             mode: thread.mode,
+            toolsetVersion: thread.toolsetVersion || 1,
             model: thread.model || null,
             effort: thread.effort || null,
+            serviceTier: thread.serviceTier || 'default',
             createdAt: thread.createdAt || Date.now(),
-            events: thread.events || []
+            events: thread.events || [],
+            chatHistory: thread.chatHistory || createChatHistory(thread.events || [])
         };
     }
 
@@ -916,13 +831,14 @@ export class AgentHost {
             .filter(Boolean)
             .map((thread) => this._serializeThread(thread))
             .concat(Array.isArray(session.deferredThreads) ? session.deferredThreads : [])
-            .slice(0, MAX_THREADS_PER_SESSION);
-        if (!threads.length) {
+            .slice(0, MAX_TRACKED_THREADS);
+        if (!threads.length && !session.chatAccess) {
             this.persistedProfiles.delete(session.ownerPublicKey);
             return;
         }
         this.persistedProfiles.set(session.ownerPublicKey, {
             ownerPublicKey: session.ownerPublicKey,
+            chatAccess: session.chatAccess === true,
             profileId: session.profileId || null,
             threads
         });
@@ -958,12 +874,13 @@ export class AgentHost {
 
     async _restoreSessionThreads(session, controllerSocket = null) {
         const profile = this.persistedProfiles.get(session.ownerPublicKey);
+        session.chatAccess = profile?.chatAccess === true;
         session.deferredThreads = [];
         if (!profile?.threads?.length) return;
 
-        const adapter = await this._getAdapter();
-        let prunedMissingThread = false;
-        for (const saved of profile.threads.slice(0, MAX_THREADS_PER_SESSION)) {
+        // Archived history is local data, independent of provider availability.
+        let adapter;
+        for (const saved of profile.threads.slice(0, MAX_TRACKED_THREADS)) {
             const mode = saved.mode === 'repo' ? 'repo' : 'module';
             if (mode === 'repo' && !this.repoDir) {
                 session.deferredThreads.push(saved);
@@ -973,22 +890,32 @@ export class AgentHost {
             const attachmentRoot = this._ensureWorkspace(session);
             const runtimeWorkspaceRoots = [...new Set([cwd, attachmentRoot])];
             try {
-                const resumed = await adapter.resumeThread({
+                const resumed = saved.parentThreadId || saved.archived || saved.providerResumePending ? { threadId: saved.id, model: saved.model } : await this.conversations.resumeSaved(saved,{
                     threadId: saved.id,
+                    providerThreadId: saved.providerThreadId || saved.id,
                     cwd,
                     model: saved.model,
                     mode,
-                    runtimeWorkspaceRoots
-                });
+                    runtimeWorkspaceRoots,
+                    conversationContext:this.conversations.editContext(saved)
+                },adapter ||= await this._getAdapter());
                 const events = Array.isArray(saved.events) ? saved.events : [];
                 const thread = {
-                    id: resumed.threadId || saved.id,
+                    id: saved.id,
+                    providerResumePending: !saved.parentThreadId && (saved.archived === true || saved.providerResumePending === true),
+                    providerThreadId: saved.providerThreadId || saved.id,
+                    messageBranches:saved.messageBranches || null,
+                    ...subagentFields(saved),
+                    ...conversationFields(saved),
+                    delegated: saved.delegated === true,
+                    toolsetVersion: saved.toolsetVersion || 1,
                     sessionId: session.id,
                     mode,
                     cwd,
                     runtimeWorkspaceRoots,
                     model: resumed.model || saved.model || null,
-                    effort: resumed.effort || saved.effort || null,
+                    effort: saved.effort || resumed.effort || null,
+                    serviceTier: saved.serviceTier || 'default',
                     activeTurnId: null,
                     turnStarting: false,
                     completedTurnIds: new Set(),
@@ -996,6 +923,7 @@ export class AgentHost {
                     controllerSocket,
                     spaceToolCallsByTurn: new Map(),
                     events,
+                    chatHistory: saved.chatHistory || createChatHistory(events),
                     eventBytes: events.reduce((total, event) =>
                         total + Buffer.byteLength(JSON.stringify(event), 'utf8'), 0),
                     turnTimeout: null,
@@ -1003,11 +931,16 @@ export class AgentHost {
                 };
                 this.threads.set(thread.id, thread);
                 session.threads.add(thread.id);
-            } catch (error) {
-                if (isMissingCodexThreadError(error)) {
-                    prunedMissingThread = true;
-                    continue;
+                // Old pending input is history, never authority to resume work
+                // automatically in a new host session.
+                const pending = new Set((thread.chatHistory?.events || events)
+                    .filter(e => e.kind === 'user-message' && e.messageId && e.delivery === 'queued').map(e => e.messageId));
+                for (const e of thread.chatHistory?.events || events) {
+                    if (e.kind === 'message-delivery' && !['queued', 'sending'].includes(e.delivery)) pending.delete(e.messageId);
                 }
+                for (const messageId of pending) this._appendEvent(thread, { kind: 'message-delivery', messageId,
+                    delivery: 'cancelled', reason: 'Grid restarted; resend this message when ready' });
+            } catch (error) {
                 // Keep the record instead of converting a transient app-server
                 // failure into data loss. A later Grid restart can retry it.
                 session.deferredThreads.push(saved);
@@ -1016,13 +949,17 @@ export class AgentHost {
                 );
             }
         }
-        if (prunedMissingThread) {
-            this._syncSessionThreadState(session);
-            try {
-                this._persistThreadStateNow();
-            } catch (error) {
-                console.warn(`[AI Dev] Could not prune missing thread state: ${error.message}`);
+        for (const id of session.threads) {
+            const child = this.threads.get(id);
+            if (!child?.parentThreadId) continue;
+            const parent = this.threads.get(child.parentThreadId);
+            if (!parent || parent.sessionId !== session.id) {
+                const saved = profile.threads.find(thread => thread.id === id);
+                if (saved) session.deferredThreads.push(saved);
+                session.threads.delete(id); this.threads.delete(id);
+                continue;
             }
+            void this._watchSubagent(child);
         }
     }
 
@@ -1048,7 +985,7 @@ export class AgentHost {
                 ? await this.adapterFactory()
                 : this.adapterName === 'mock'
                     ? new MockAgentAdapter()
-                    : new CodexAppServerAdapter();
+                    : new CodexAppServerAdapter({ localRuntime: ensureLocalNodeRuntime(this.stateRoot) });
             startingAdapter = adapter;
             this.adapter = adapter;
             adapter.on('notification', (message) => this._onAdapterNotification(message));
@@ -1068,6 +1005,101 @@ export class AgentHost {
             if (this.adapter === startingAdapter) this.adapter = null;
             throw error;
         }
+    }
+
+    _codexConnectionIdle() {
+        return !this.closed && !this.adapterOperations &&
+            !this.adapter?.requestsInFlight && !this.adapter?.loginPending &&
+            !this.pendingApprovals.size && !this.pendingSpaceTools.size &&
+            ![...this.sessions.values()].some(session => session.restorePromise || session.pendingThreadStarts) &&
+            ![...this.threads.values()].some(thread => thread.activeTurnId || thread.turnStarting ||
+                thread.maintenance || thread.watching);
+    }
+
+    async _waitForAdapterOperations() {
+        if (this.adapterOperations) await new Promise(resolve => this.adapterOperationWaiters.add(resolve));
+    }
+
+    async _checkCodexUpdate({ force = false } = {}) {
+        if (this.closed) return false;
+        if (this.adapterUpdateCheck) return await this.adapterUpdateCheck;
+        const adapter = this.adapter;
+        if (!adapter?.hasRuntimeUpdate || !this.adapterReady) return false;
+        if (!this.codexUpdatePending && !force && Date.now() - this.lastCodexUpdateCheck < 30_000) return false;
+        this.adapterUpdateCheck = (async () => {
+            if (!this.codexUpdatePending) {
+                this.lastCodexUpdateCheck = Date.now();
+                const changed = await adapter.hasRuntimeUpdate();
+                if (this.closed || this.adapter !== adapter) return false;
+                this.codexUpdatePending = changed;
+            }
+            if (!this.codexUpdatePending || !this._codexConnectionIdle()) return false;
+            // Publish the gate synchronously before stopping the old child.
+            // New socket requests and adapter lookups wait for restoration.
+            const restart = this._restartCodexConnection(adapter);
+            this.adapterRestartPromise = restart;
+            this.adapterReady = restart;
+            try {
+                await restart;
+                this.codexUpdatePending = false;
+                this.lastCodexUpdateCheck = Date.now();
+                return true;
+            } catch (error) {
+                // Keep the same adapter/listeners and durable recovery gates.
+                // A later poll or explicit send can retry an incomplete update.
+                if (!this.closed) this._onAdapterError(new Error(`Codex updated, but reconnecting failed: ${error.message}`));
+                return false;
+            } finally {
+                if (this.adapterReady === restart) this.adapterReady = Promise.resolve(adapter);
+                this.adapterRestartPromise = null;
+                if (!this.closed) for (const session of this.sessions.values()) void this._pushStatus(session);
+            }
+        })();
+        try { return await this.adapterUpdateCheck; }
+        finally { this.adapterUpdateCheck = null; }
+    }
+
+    async _restartCodexConnection(adapter) {
+        const roots = [...this.threads.values()].filter(thread =>
+            !thread.parentThreadId && !thread.archived && !thread.providerResumePending);
+        for (const thread of roots) thread.providerResumePending = true;
+        try { this._persistThreadStateNow(); }
+        catch (error) {
+            for (const thread of roots) thread.providerResumePending = false;
+            throw error;
+        }
+        await adapter.stop();
+        try {
+            if (this.closed) throw new Error('Grid is shutting down');
+            await adapter.start();
+            if (this.closed) throw new Error('Grid is shutting down');
+        } catch (error) {
+            // Failed initialize/permission negotiation can leave a child alive.
+            // Stop it before a status read or later poll retries startup.
+            await adapter.stop().catch(() => {});
+            throw error;
+        }
+        for (const thread of roots) {
+            if (this.closed) throw new Error('Grid is shutting down');
+            if (this.threads.get(thread.id) !== thread || thread.archived) continue;
+            try {
+                await adapter.resumeThread({
+                    threadId: thread.id, providerThreadId: thread.providerThreadId || thread.id,
+                    cwd: thread.cwd, mode: thread.mode, model: thread.model,
+                    runtimeWorkspaceRoots: thread.runtimeWorkspaceRoots || [thread.cwd],
+                    conversationContext: this.conversations.editContext(thread)
+                });
+                thread.providerResumePending = false;
+            } catch {
+                // Keep the transcript and retry recovery on the next explicit
+                // send. Never recreate an archived chat or replay a prompt.
+            }
+        }
+        this._persistThreadStateNow();
+        for (const thread of this.threads.values()) {
+            if (thread.parentThreadId) void this._watchSubagent(thread);
+        }
+        return adapter;
     }
 
     attachSocket(ws) {
@@ -1098,7 +1130,8 @@ export class AgentHost {
                     ? MAX_MODULE_CHECK_MESSAGE_BYTES
                     : MAX_DEFAULT_MESSAGE_BYTES;
             if (raw.length > maxMessageBytes) {
-                ws.close(1009, 'Message is too large');
+                if (ws.aiSession) this._result(ws,message?.requestId,false,null,new Error(inputLimitMessage(raw.length,maxMessageBytes,'bytes','Request')));
+                ws.close(1009,'Message too large');
                 return;
             }
             if (!ws.aiSession) {
@@ -1130,11 +1163,16 @@ export class AgentHost {
             ws.aiPairingConfirmation = null;
             const session = ws.aiSession;
             if (!session) return;
+            const delegation = this.delegations.get(session.id);
+            if (delegation?.controllerSocket === ws && !delegation.detachForReload(ws)) this._revokeDelegation(session);
             this._failSpaceToolsForSocket(ws, 'The Grid window handling this action disconnected');
             session.sockets.delete(ws);
             for (const threadId of session.threads) {
                 const thread = this.threads.get(threadId);
-                if (thread?.controllerSocket === ws) thread.controllerSocket = null;
+                if (thread?.controllerSocket === ws) {
+                    this.followups.cancel(thread, 'The submitting Grid window disconnected');
+                    thread.controllerSocket = null;
+                }
             }
             if (session.sockets.size === 1) {
                 const replacement = session.sockets.values().next().value;
@@ -1315,27 +1353,27 @@ export class AgentHost {
                 ...(issuedSecret ? { sessionSecret: issuedSecret } : {}),
                 ownerPublicKey: session.ownerPublicKey,
                 adapter: this.adapterName,
+                followupMessages: true,
+                conversations: true, messageEditing: true, messageVersions: true, chatAccess: session.chatAccess === true,
                 repoAvailable: !!this.repoDir,
+                delegation: this.delegations.get(session.id)?.publicStatus() || { enabled: false },
                 limits: session.limits,
                 limitRanges: AI_DEV_LIMIT_RANGES,
                 threads: [...session.threads].map((id) => {
                     const thread = this.threads.get(id);
-                    return thread ? {
-                        threadId: thread.id,
-                        mode: thread.mode,
-                        model: thread.model,
-                        effort: thread.effort,
-                        activeTurnId: thread.activeTurnId
-                    } : null;
+                    return thread ? threadSummary(thread) : null;
                 }).filter(Boolean)
             }
         });
         for (const threadId of session.threads) {
             const thread = this.threads.get(threadId);
-            if (thread?.events?.length) {
+            // An empty snapshot completes history hydration too. Without it,
+            // restored threads that never started a turn stay unavailable to exports.
+            if (thread) {
                 this._send(ws, {
                     type: 'thread/snapshot',
-                    payload: { threadId, events: thread.events }
+                    payload: { threadId, events: thread.chatHistory?.events || thread.events || [],
+                        historyTruncated: thread.chatHistory?.truncated === true }
                 });
             }
         }
@@ -1343,12 +1381,67 @@ export class AgentHost {
     }
 
     async _handleMessage(ws, message) {
+        if (['thread/start', 'turn/start', 'message/send'].includes(message?.type)) {
+            await this._checkCodexUpdate({ force: true });
+        }
+        if (this.adapterRestartPromise) await this.adapterRestartPromise;
+        if (this.closed || !ws.aiSession || ws.readyState !== 1) {
+            throw new Error('AI Dev connection closed');
+        }
+        this.adapterOperations++;
+        try { return await this._dispatchMessage(ws, message); }
+        finally {
+            if (!--this.adapterOperations) {
+                for (const resolve of this.adapterOperationWaiters) resolve();
+                this.adapterOperationWaiters.clear();
+            }
+        }
+    }
+
+    async _dispatchMessage(ws, message) {
         const session = ws.aiSession;
         session.lastSeenAt = Date.now();
         const payload = message?.payload && typeof message.payload === 'object'
             ? message.payload
             : {};
         switch (message?.type) {
+            case 'delegation/reload-prepare': {
+                const bridge = this.delegations.get(session.id);
+                if (!bridge || bridge.controllerSocket !== ws) throw new Error('Enable delegation in this window first');
+                this._result(ws, message.requestId, true, bridge.prepareReload());
+                break;
+            }
+            case 'delegation/reload-resume': {
+                const bridge = this.delegations.get(session.id);
+                if (!bridge) throw new Error('Grid reload connection handoff is unavailable');
+                this._result(ws, message.requestId, true, bridge.resumeReload(ws, payload.token));
+                break;
+            }
+            case 'inspection/respond': {
+                const bridge = this.delegations.get(session.id);
+                if (!bridge) throw new Error('Grid delegation is disconnected');
+                this._result(ws, message.requestId, true, bridge.respondInspection(ws, payload));
+                break;
+            }
+            case 'delegation/core-images': {
+                const bridge = this.delegations.get(session.id);
+                if (!bridge || bridge.controllerSocket !== ws) throw new Error('Enable delegation in this window first');
+                bridge.assertActive();
+                if (typeof payload.enabled !== 'boolean') throw new Error('Choose whether to enable core image testing');
+                bridge.coreImagesEnabled = payload.enabled;
+                if (!payload.enabled) {
+                    for (const pending of bridge.inspections.values()) {
+                        if (pending.method === 'core_image') pending.finish(new Error('Core image testing disabled'));
+                    }
+                }
+                const status = bridge.publicStatus();
+                this._broadcastSession(session, { type: 'delegation/updated', payload: status });
+                this._result(ws, message.requestId, true, status);
+                break;
+            }
+            case 'delegation/set':
+                this._result(ws, message.requestId, true, await this._setDelegation(ws, payload));
+                break;
             case 'status/read':
                 this._result(ws, message.requestId, true, await this._status());
                 break;
@@ -1426,6 +1519,24 @@ export class AgentHost {
             case 'thread/start':
                 this._result(ws, message.requestId, true, await this._startThread(session, payload, ws));
                 break;
+            case 'conversations/access':
+                this._result(ws,message.requestId,true,this.conversations.setAccess(session,payload.enabled));
+                break;
+            case 'thread/archive':
+                this._result(ws,message.requestId,true,this.conversations.archive(session,payload.threadId,payload.archived));
+                break;
+            case 'thread/upgrade':
+                this._result(ws,message.requestId,true,await this.conversations.upgrade(session,payload.threadId,ws));
+                break;
+            case 'thread/edit':
+                this._result(ws,message.requestId,true,await this.conversations.edit(session,payload,ws));
+                break;
+            case 'thread/version':
+                this._result(ws,message.requestId,true,await this.conversations.selectVersion(session,payload,ws));
+                break;
+            case 'thread/settings':
+                this._result(ws, message.requestId, true, await this._updateThreadSettings(session, payload));
+                break;
             case 'repo/authorization/challenge':
                 this._result(ws, message.requestId, true, this._issueRepoAuthorization(session));
                 break;
@@ -1434,6 +1545,12 @@ export class AgentHost {
                 break;
             case 'turn/start':
                 this._result(ws, message.requestId, true, await this._startTurn(session, payload, ws));
+                break;
+            case 'message/send':
+                this._result(ws, message.requestId, true, await this.followups.send(session, payload, ws));
+                break;
+            case 'message/cancel':
+                this._result(ws, message.requestId, true, this.followups.remove(session, payload, ws));
                 break;
             case 'turn/interrupt':
                 this._result(ws, message.requestId, true, await this._interruptTurn(session, payload));
@@ -1465,6 +1582,42 @@ export class AgentHost {
                 error: boundedText(error.message || 'Codex is unavailable', 2_000)
             };
         }
+    }
+
+    async _setDelegation(ws, payload) {
+        const session = ws.aiSession;
+        if (typeof payload.enabled !== 'boolean') throw new Error('Choose whether to enable delegation');
+        if (!payload.enabled) {
+            this._revokeDelegation(session);
+            return { enabled: false };
+        }
+        const existing = this.delegations.get(session.id);
+        if (existing) {
+            if (existing.controllerSocket !== ws) throw new Error('Disconnect delegation in the other Grid window first');
+            await existing.starting;
+            return existing.publicStatus();
+        }
+        const bridge = new DelegationBridge(this, session, ws);
+        this.delegations.set(session.id, bridge);
+        bridge.starting = bridge.start();
+        try {
+            const status = await bridge.starting;
+            this._broadcastSession(session, { type: 'delegation/updated', payload: status });
+            return status;
+        } catch (error) {
+            if (this.delegations.get(session.id) === bridge) this._revokeDelegation(session);
+            throw error;
+        }
+    }
+
+    _revokeDelegation(session) {
+        for (const id of session.threads) {
+            const thread = this.threads.get(id);
+            if (thread?.delegation) this.followups.cancel(thread, 'Codex delegation was revoked');
+        }
+        this.delegations.get(session.id)?.close();
+        this.delegations.delete(session.id);
+        this._broadcastSession(session, { type: 'delegation/updated', payload: { enabled: false } });
     }
 
     async _pushStatus(session) {
@@ -1510,13 +1663,14 @@ export class AgentHost {
         const configuredBytes = session.limits.maxAttachmentSizeMb * 1024 * 1024;
         const allowedBytes = Math.min(configuredBytes, MAX_ATTACHMENT_BYTES_HARD);
         if (estimatedBytes > allowedBytes + 2) {
-            throw new Error(`Dropped files are limited to ${session.limits.maxAttachmentSizeMb} MB each`);
+            throw new Error(inputLimitMessage(Math.max(0,estimatedBytes-(encoded.endsWith('==')?2:encoded.endsWith('=')?1:0)),allowedBytes,'bytes','Attachment'));
         }
         const bytes = Buffer.from(encoded, 'base64');
         const declaredSize = Number(payload.size);
-        if (bytes.length > allowedBytes || bytes.toString('base64') !== encoded ||
+        if (bytes.length > allowedBytes) throw new Error(inputLimitMessage(bytes.length,allowedBytes,'bytes','Attachment'));
+        if (bytes.toString('base64') !== encoded ||
             !Number.isSafeInteger(declaredSize) || declaredSize !== bytes.length) {
-            throw new Error(`Dropped files are limited to ${session.limits.maxAttachmentSizeMb} MB each`);
+            throw new Error('Attachment bytes do not match the declared size or encoding');
         }
         const name = safeAttachmentName(payload.name);
         const mimeType = typeof payload.mimeType === 'string'
@@ -1606,13 +1760,13 @@ export class AgentHost {
         return { removed: true };
     }
 
-    _takeTurnAttachments(session, payload) {
+    _takeTurnAttachments(session, payload, { consume = true } = {}) {
         const ids = Array.isArray(payload.attachmentIds)
             ? payload.attachmentIds.filter((id) => typeof id === 'string')
             : [];
         session.limits = normalizeAiDevLimits(session.limits);
         if (ids.length > session.limits.maxAttachmentsPerTurn) {
-            throw new Error(`A turn can include at most ${session.limits.maxAttachmentsPerTurn} attachments`);
+            throw new Error(inputLimitMessage(ids.length,session.limits.maxAttachmentsPerTurn,'files','Attachments'));
         }
         if (new Set(ids).size !== ids.length) throw new Error('Duplicate AI Dev attachment');
         const attachments = ids.map((id) => session.attachments?.get(id));
@@ -1635,13 +1789,14 @@ export class AgentHost {
             }
             return { ...attachment, path: current.resolved };
         });
-        for (const attachment of verified) session.attachments.delete(attachment.id);
+        if (consume) for (const attachment of verified) session.attachments.delete(attachment.id);
         return verified;
     }
 
     async _startThread(session, payload, controllerSocket = null) {
-        if (session.threads.size + (session.pendingThreadStarts || 0) >= MAX_THREADS_PER_SESSION) {
-            throw new Error('Close an AI Dev thread before starting another');
+        if (!this.adapterOperations) await this._checkCodexUpdate({ force: true });
+        if ([...session.threads].filter(id => !this.threads.get(id)?.parentThreadId && !this.threads.get(id)?.archived).length + (session.pendingThreadStarts || 0) >= MAX_THREADS_PER_SESSION || session.threads.size + (session.pendingThreadStarts || 0) >= MAX_TRACKED_THREADS) {
+            throw new Error('Archive an AI Dev conversation before starting another, or remove a saved chat if storage capacity is reached');
         }
         session.pendingThreadStarts = (session.pendingThreadStarts || 0) + 1;
         try {
@@ -1654,21 +1809,25 @@ export class AgentHost {
             const attachmentRoot = this._ensureWorkspace(session);
             const runtimeWorkspaceRoots = [...new Set([cwd, attachmentRoot])];
             const adapter = await this._getAdapter();
+            const settings = payload.effort !== undefined || payload.serviceTier !== undefined
+                ? await this._validateThreadSettings(payload) : null;
             const started = await adapter.startThread({
                 cwd,
-                model: typeof payload.model === 'string' ? payload.model : null,
+                model: settings?.model || (typeof payload.model === 'string' ? payload.model : null),
                 mode,
                 runtimeWorkspaceRoots
             });
             if (!started?.threadId) throw new Error('Codex did not return a thread id');
             const thread = {
                 id: started.threadId,
+                toolsetVersion: GRID_TOOLSET_VERSION,
                 sessionId: session.id,
                 mode,
                 cwd,
                 runtimeWorkspaceRoots,
                 model: started.model || null,
-                effort: started.effort || null,
+                effort: settings?.effort || started.effort || null,
+                serviceTier: settings?.serviceTier || 'default',
                 activeTurnId: null,
                 turnStarting: false,
                 completedTurnIds: new Set(),
@@ -1676,6 +1835,7 @@ export class AgentHost {
                 controllerSocket,
                 spaceToolCallsByTurn: new Map(),
                 events: [],
+                chatHistory: createChatHistory(),
                 eventBytes: 0,
                 turnTimeout: null,
                 createdAt: Date.now()
@@ -1693,16 +1853,52 @@ export class AgentHost {
             return {
                 threadId: thread.id,
                 mode,
+                toolsetVersion: thread.toolsetVersion,
                 model: thread.model,
-                effort: thread.effort
+                effort: thread.effort,
+                serviceTier: thread.serviceTier
             };
         } finally {
             session.pendingThreadStarts = Math.max(0, (session.pendingThreadStarts || 1) - 1);
         }
     }
 
+    async _validateThreadSettings(payload) {
+        const models = await (await this._getAdapter()).listModels();
+        const model = payload.model || null;
+        if (model !== null && (typeof model !== 'string' || model.length > 160)) throw new Error('Invalid model');
+        const selected = model ? models.find(item => item.id === model) : models.find(item => item.isDefault);
+        if (model && !selected) throw new Error('That model is not available');
+        const effort = payload.effort || selected?.defaultReasoningEffort || null;
+        const allowed = selected?.supportedReasoningEfforts?.length ? selected.supportedReasoningEfforts
+            : ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'];
+        if (effort !== null && !allowed.includes(effort)) throw new Error('That reasoning level is not supported by this model');
+        const serviceTier = payload.serviceTier || 'default';
+        if (serviceTier !== 'default' && !(serviceTier === 'priority' && selected?.serviceTiers?.some(tier => tier.id === 'priority'))) {
+            throw new Error('Fast mode is not available for this model');
+        }
+        return { model: selected?.id || model, effort, serviceTier };
+    }
+
+    async _updateThreadSettings(session, payload) {
+        const thread = this._ownedThread(session, payload.threadId);
+        const settings = await this._validateThreadSettings(payload);
+        if (this._ownedThread(session, payload.threadId) !== thread) throw new Error('The thread changed');
+        const previous = { model: thread.model, effort: thread.effort, serviceTier: thread.serviceTier };
+        Object.assign(thread, settings);
+        try { this._persistThreadStateNow(); }
+        catch (error) { Object.assign(thread, previous); throw error; }
+        const result = { threadId: thread.id, ...settings };
+        this._broadcastSession(session, { type: 'thread/settings', payload: result });
+        return result;
+    }
+
     async _closeThread(session, payload) {
         const thread = this._ownedThread(session, payload.threadId);
+        this.followups.cancel(thread, 'The conversation was closed');
+        for (const id of [...session.threads]) {
+            if (this.threads.get(id)?.parentThreadId === thread.id) await this._closeThread(session, { threadId: id });
+        }
         this._clearTurnTimeout(thread);
         if (thread.activeTurnId) {
             const adapter = await this._getAdapter();
@@ -1711,7 +1907,7 @@ export class AgentHost {
         this._clearThreadApprovals(thread.id, 'cancel');
         this._clearThreadSpaceTools(thread.id, 'The Grid thread was closed');
         const adapter = await this._getAdapter();
-        if (adapter.deleteThread) await adapter.deleteThread(thread.id);
+        if (adapter.deleteThread) await this.conversations.deleteProviders(thread,adapter);
         else await adapter.closeThread?.(thread.id);
         session.threads.delete(thread.id);
         this.threads.delete(thread.id);
@@ -1722,6 +1918,7 @@ export class AgentHost {
     }
 
     async _clearProfileData(session) {
+        this._revokeDelegation(session);
         const adapter = await this._getAdapter();
         if (typeof adapter.deleteThread !== 'function') {
             throw new Error('The active Codex adapter cannot delete saved threads');
@@ -1734,6 +1931,7 @@ export class AgentHost {
         let deletedThreads = 0;
         for (const threadId of threadIds) {
             const thread = this.threads.get(threadId);
+            if (thread) this.followups.cancel(thread, 'AI Dev data was cleared');
             this._clearTurnTimeout(thread);
             if (thread?.activeTurnId) {
                 await adapter.interruptTurn?.(thread.id, thread.activeTurnId).catch(() => {});
@@ -1741,7 +1939,7 @@ export class AgentHost {
             this._clearThreadApprovals(threadId, 'cancel');
             this._clearThreadSpaceTools(threadId, 'AI Dev data was cleared');
             try {
-                await adapter.deleteThread(threadId);
+                await this.conversations.deleteProviders(thread || deferredById.get(threadId) || {id:threadId},adapter);
             } catch (error) {
                 if (!isMissingCodexThreadError(error)) {
                     failedThreadIds.add(threadId);
@@ -1793,6 +1991,7 @@ export class AgentHost {
         }
         session.workspace = null;
         session.limits = { ...DEFAULT_AI_DEV_LIMITS };
+        session.chatAccess = false;
         this.persistedProfiles.delete(session.ownerPublicKey);
         this.authorizedProfiles.delete(session.ownerPublicKey);
         this._persistAuthorizedProfiles();
@@ -1817,22 +2016,38 @@ export class AgentHost {
         session.sockets.clear();
     }
 
-    async _startTurn(session, payload, controllerSocket = null) {
+    async _startTurn(session, payload, controllerSocket = null, delegation = null, submission = null) {
+        // A follow-up can begin inside a tool-response notification. Let that
+        // request settle so its update preflight sees the actual idle boundary.
+        if (submission?.alreadyLogged) await this._waitForAdapterOperations();
+        if (!this.adapterOperations) await this._checkCodexUpdate({ force: true });
         const thread = this._ownedThread(session, payload.threadId);
+        if (thread.archived || thread.maintenance) throw new Error('Restore the conversation or wait for its tool upgrade before sending');
         if (thread.activeTurnId || thread.turnStarting) {
             throw new Error('That thread already has an active turn');
         }
         const prompt = typeof payload.prompt === 'string' ? payload.prompt.trim() : '';
         if (!prompt) throw new Error('Enter a prompt for Codex');
-        if (prompt.length > MAX_PROMPT_CHARS) throw new Error('Prompt is too large');
+        if (prompt.length > MAX_PROMPT_CHARS) throw new Error(inputLimitMessage(prompt.length,MAX_PROMPT_CHARS));
         const attachments = this._takeTurnAttachments(session, payload);
         // The Grid window that starts a turn owns its world-action callbacks.
         // This safely recovers a thread after its original window disconnects,
         // even when other same-profile windows remain connected, without ever
         // broadcasting a tool request across tabs.
         if (controllerSocket) thread.controllerSocket = controllerSocket;
-        this._appendEvent(thread, {
+        thread.delegation = delegation;
+        const recoveryHistory = thread.providerResumePending ? structuredClone(thread.chatHistory) : null;
+        if (recoveryHistory && submission?.alreadyLogged) {
+            const inputIndex = recoveryHistory.events.findIndex(event => event.kind === 'user-message' && event.messageId === submission.messageId);
+            if (inputIndex < 0) throw new Error('The pending message is no longer in the saved history');
+            recoveryHistory.events = recoveryHistory.events.slice(0, inputIndex);
+        }
+        // Track direct inputs while recovery can still fail before provider submission.
+        const recoveryMessageId = recoveryHistory && !submission?.alreadyLogged ? crypto.randomUUID() : null;
+        let providerSubmissionStarted = false;
+        if (!submission?.alreadyLogged) this._appendEvent(thread, {
             kind: 'user-message',
+            ...(recoveryMessageId ? { messageId: recoveryMessageId, delivery: 'sending' } : {}),
             text: prompt,
             attachments: attachments.map(publicAttachment)
         });
@@ -1840,17 +2055,46 @@ export class AgentHost {
         thread.completedUnknownTurnWhileStarting = false;
         try {
             const adapter = await this._getAdapter();
+            if (submission?.isCurrent?.() === false) throw new Error('The pending message was cancelled');
+            delegation?.assertActive();
+            if (thread.providerResumePending) {
+                // Recover only on an explicit send, using history from before
+                // this prompt so it is not supplied twice to the provider.
+                const saved = { ...thread, chatHistory: recoveryHistory };
+                await this.conversations.resumeSaved(saved, {
+                    threadId: thread.id, providerThreadId: thread.providerThreadId || thread.id,
+                    cwd: thread.cwd, mode: thread.mode, model: thread.model,
+                    runtimeWorkspaceRoots: thread.runtimeWorkspaceRoots || [thread.cwd],
+                    conversationContext: this.conversations.editContext(saved)
+                }, adapter);
+                Object.assign(thread, { providerThreadId: saved.providerThreadId || thread.id,
+                    editedFrom: saved.editedFrom, editContextSequence: saved.editContextSequence });
+                thread.providerResumePending = false;
+                try { this._persistThreadStateNow(); }
+                catch (error) { thread.providerResumePending = true; throw error; }
+                if (submission?.isCurrent?.() === false) throw new Error('The pending message was cancelled');
+                delegation?.assertActive();
+            }
+            providerSubmissionStarted = true;
+            if (recoveryMessageId) this._appendEvent(thread, {
+                kind: 'message-delivery', messageId: recoveryMessageId, delivery: 'sent'
+            });
             const started = await adapter.startTurn({
                 threadId: thread.id,
                 prompt,
                 cwd: thread.cwd,
                 mode: thread.mode,
                 model: typeof payload.model === 'string' ? payload.model : thread.model,
-                effort: typeof payload.effort === 'string' ? payload.effort : null,
+                effort: typeof payload.effort === 'string' ? payload.effort : thread.effort,
+                serviceTier: thread.serviceTier || 'default',
                 attachments,
                 runtimeWorkspaceRoots: thread.runtimeWorkspaceRoots || [thread.cwd]
             });
             if (!started?.turnId) throw new Error('Codex did not return a turn id');
+            if (submission?.isCurrent?.() === false) {
+                await adapter.interruptTurn(thread.id, started.turnId);
+                throw new Error('The pending message was cancelled');
+            }
 
             // App-server notifications can arrive before the request response.
             // A very fast turn may already have emitted turn/completed here;
@@ -1863,6 +2107,10 @@ export class AgentHost {
             }
             return { threadId: thread.id, turnId: started.turnId, status: started.status };
         } catch (error) {
+            if (recoveryMessageId && !providerSubmissionStarted) this._appendEvent(thread, {
+                kind: 'message-delivery', messageId: recoveryMessageId, delivery: 'failed',
+                reason: boundedText(error?.message || 'Provider recovery failed', 2000)
+            });
             if (!(session.attachments instanceof Map)) session.attachments = new Map();
             for (const attachment of attachments) {
                 if (fs.existsSync(attachment.path)) session.attachments.set(attachment.id, attachment);
@@ -1871,15 +2119,29 @@ export class AgentHost {
         } finally {
             thread.turnStarting = false;
             thread.completedUnknownTurnWhileStarting = false;
+            this.followups?.drain(thread);
         }
     }
 
     async _interruptTurn(session, payload) {
         const thread = this._ownedThread(session, payload.threadId);
+        const pending = thread.followupSending || thread.followupQueue?.length;
+        this.followups.cancel(thread, 'The user stopped the response');
+        let stoppedChild = false;
+        for (const id of session.threads) {
+            const child = this.threads.get(id);
+            if (child?.parentThreadId === thread.id) {
+                await this._interruptTurn(session, { threadId: id }).then(() => { stoppedChild = true; }).catch(error => {
+                    if (!/No active turn/.test(error.message)) throw error;
+                });
+            }
+        }
         const turnId = payload.turnId || thread.activeTurnId;
+        if (!turnId && (stoppedChild || pending)) return { interrupted: true };
         if (!turnId) throw new Error('No active turn to stop');
         this._clearTurnTimeout(thread);
         this._clearThreadSpaceTools(thread.id, 'The user stopped the Codex turn');
+        this._clearThreadApprovals(thread.id, 'cancel');
         const adapter = await this._getAdapter();
         return await adapter.interruptTurn(thread.id, turnId);
     }
@@ -1896,7 +2158,7 @@ export class AgentHost {
                 turnId,
                 reason: `Turn stopped after the configured ${minutes} minute limit`
             });
-            void this.adapter?.interruptTurn?.(thread.id, turnId).catch((error) => {
+            void this._interruptTurn(this.sessions.get(thread.sessionId), { threadId: thread.id, turnId }).catch((error) => {
                 this._appendEvent(thread, {
                     kind: 'turn-completed',
                     turnId,
@@ -1990,14 +2252,16 @@ export class AgentHost {
         clearTimeout(pending.timer);
         const success = payload.success === true;
         const safeResult = success
-            ? boundedJson(payload.result ?? {}, MAX_SPACE_TOOL_RESULT_BYTES)
+            ? boundedJson(payload.result ?? {}, ['grid_capture_scene', 'grid_capture_avatar_pov'].includes(pending.tool) ? 800_000 : MAX_SPACE_TOOL_RESULT_BYTES)
             : {
                 error: boundedText(
                     typeof payload.error === 'string' ? payload.error : 'Grid could not complete the action',
                     4_000
                 )
             };
-        this._respondSpaceToolUpstream(pending.upstreamId, success, safeResult);
+        this._respondSpaceToolUpstream(pending.upstreamId, success, { ...safeResult, budget: this._spaceToolBudget(
+            this._rootThread(this.threads.get(pending.threadId)), session, pending.budgetTurnId
+        ) }, pending.tool);
         if (success) {
             this._appendEvent(this.threads.get(pending.threadId), {
                 kind: 'space-action',
@@ -2015,7 +2279,7 @@ export class AgentHost {
         return thread;
     }
 
-    _refreshWorkspaceGuidance(workspace) {
+    _refreshWorkspaceGuidance(workspace, { seedMissing = false } = {}) {
         refreshManagedGuidance(path.join(workspace, 'AGENTS.md'), WORKSPACE_AGENTS, [
             ['# Grid external-module workspace', '# Grid AI Dev sandbox'],
             ["This directory is a dedicated, sandboxed workspace for Grid's ai_dev module.",
@@ -2030,18 +2294,26 @@ export class AgentHost {
             '# Grid AI Dev sandbox\n\n' +
             'Ask Codex to inspect, edit, and test files here. Use repository mode only when you intentionally want changes applied to the Grid checkout.\n'
         ]]);
-        updateBoundedWorkspaceFile(path.join(workspace, 'module.js'), {
-            limit: MAX_WORKSPACE_REVIEW_BYTES,
-            label: 'AI Dev module.js',
-            skipInvalidUtf8: true,
-            skipOversized: true,
-            transform(current) {
-                return current.replace(
-                    "description: 'Generated in Grid and loaded only after review.'",
-                    "description: 'Starter code for the sandboxed AI Dev workspace.'"
-                );
-            }
-        });
+        const references = path.join(workspace, 'references');
+        fs.mkdirSync(references, { recursive: true, mode: 0o700 });
+        const stat = fs.lstatSync(references);
+        if (stat.isSymbolicLink() || !stat.isDirectory()
+            || !fs.realpathSync(references).startsWith(`${workspace}${path.sep}`)) {
+            throw new Error('AI Dev references must be a regular workspace directory');
+        }
+        for (const [name, contents] of WORKSPACE_DEFAULTS) {
+            if (WORKSPACE_MANAGED_FILES.has(name)) continue;
+            updateBoundedWorkspaceFile(path.join(workspace, name), {
+                fallback: seedMissing ? contents : null, limit: MAX_WORKSPACE_REVIEW_BYTES,
+                label: 'AI Dev workspace default', skipInvalidUtf8: true, skipOversized: true,
+                transform(current) {
+                    const previous = LEGACY_DEFAULT_HASHES[name] || [];
+                    if (!previous.length || current === contents) return current;
+                    const digest = crypto.createHash('sha256').update(current).digest('hex');
+                    return previous.includes(digest) ? contents : current;
+                }
+            });
+        }
     }
 
     _ensureWorkspace(session) {
@@ -2076,52 +2348,7 @@ export class AgentHost {
             !workspace.startsWith(`${root}${path.sep}`)) {
             throw new Error('AI Dev workspace must be a regular private directory');
         }
-        const references = path.join(workspace, 'references');
-        fs.mkdirSync(references, { recursive: true, mode: 0o700 });
-        const referencesStat = fs.lstatSync(references);
-        if (referencesStat.isSymbolicLink() || !referencesStat.isDirectory() ||
-            !fs.realpathSync(references).startsWith(`${workspace}${path.sep}`)) {
-            throw new Error('AI Dev references must be a regular workspace directory');
-        }
-        const writeOnce = (filename, value) => {
-            try {
-                const stat = fs.lstatSync(filename);
-                if (stat.isSymbolicLink() || !stat.isFile()) {
-                    throw new Error('AI Dev workspace entries must be regular files');
-                }
-                return;
-            } catch (error) {
-                if (error?.code !== 'ENOENT') throw error;
-            }
-            fs.writeFileSync(filename, value, { flag: 'wx', mode: 0o600 });
-        };
-        const agentsPath = path.join(workspace, 'AGENTS.md');
-        const modulePath = path.join(workspace, 'module.js');
-        const readmePath = path.join(workspace, 'README.md');
-        writeOnce(agentsPath, WORKSPACE_AGENTS);
-        writeOnce(modulePath, STARTER_MODULE);
-        writeOnce(readmePath, WORKSPACE_README);
-        this._refreshWorkspaceGuidance(workspace);
-        if (this.repoDir) {
-            const referenceFiles = [
-                ['public/modules/hello-grid.js', 'hello-grid.js'],
-                ['docs/MODULE_SYSTEM.md', 'MODULE_SYSTEM.md'],
-                ['docs/HOT_RELOAD.md', 'HOT_RELOAD.md']
-            ];
-            for (const [source, target] of referenceFiles) {
-                const sourcePath = path.join(this.repoDir, source);
-                const targetPath = path.join(references, target);
-                if (fs.existsSync(sourcePath)) writeOnce(targetPath, fs.readFileSync(sourcePath));
-            }
-        }
-        const bundledReferences = [
-            ['hello-grid.js', WORKSPACE_HELLO_GRID],
-            ['MODULE_SYSTEM.md', WORKSPACE_MODULE_SYSTEM],
-            ['HOT_RELOAD.md', WORKSPACE_HOT_RELOAD]
-        ];
-        for (const [target, contents] of bundledReferences) {
-            writeOnce(path.join(references, target), contents);
-        }
+        this._refreshWorkspaceGuidance(workspace, { seedMissing: true });
         session.workspace = fs.realpathSync(workspace);
         return session.workspace;
     }
@@ -2324,7 +2551,7 @@ export class AgentHost {
     _hasActiveTurn(session) {
         for (const threadId of session.threads) {
             const thread = this.threads.get(threadId);
-            if (thread?.activeTurnId || thread?.turnStarting) return true;
+            if (thread?.activeTurnId || thread?.turnStarting || thread?.followupSending || thread?.followupQueue?.length) return true;
         }
         return false;
     }
@@ -2410,6 +2637,7 @@ export class AgentHost {
     }
 
     _onAdapterNotification({ method, params }) {
+        this._observeSubagents(method, params);
         if (method.startsWith('account/')) {
             for (const session of this.sessions.values()) void this._pushStatus(session);
             return;
@@ -2418,13 +2646,23 @@ export class AgentHost {
         if (!event?.threadId) return;
         const thread = this.threads.get(event.threadId);
         if (!thread) return;
-        if (event.kind === 'turn-started' && event.turnId) thread.activeTurnId = event.turnId;
+        const completedCurrent = event.kind === 'turn-completed' && (!event.turnId ||
+            thread.activeTurnId === event.turnId || (!thread.activeTurnId && thread.turnStarting &&
+                !thread.completedTurnIds.has(event.turnId)));
+        if (event.kind === 'turn-started' && event.turnId) {
+            thread.activeTurnId = event.turnId;
+            thread.lastTurnId = event.turnId;
+            if (thread.parentThreadId) this._scheduleTurnTimeout(thread, event.turnId, this.sessions.get(thread.sessionId)?.limits);
+        }
         if (event.kind === 'turn-completed' && (!event.turnId || thread.activeTurnId === event.turnId)) {
             this._clearTurnTimeout(thread);
             thread.activeTurnId = null;
             this._clearThreadApprovals(thread.id, 'cancel');
             this._clearThreadSpaceTools(thread.id, 'The Codex turn ended before Grid completed the action');
-            if (event.turnId) thread.spaceToolCallsByTurn?.delete(event.turnId);
+            if (event.turnId) {
+                thread.spaceToolCallsByTurn?.delete(event.turnId);
+                thread.spaceReadCallsByTurn?.delete(event.turnId);
+            }
         }
         if (event.kind === 'turn-completed') {
             if (event.turnId) {
@@ -2436,7 +2674,17 @@ export class AgentHost {
                 thread.completedUnknownTurnWhileStarting = true;
             }
         }
+        if (thread.parentThreadId) {
+            if (event.kind === 'turn-started') thread.agentStatus = 'running';
+            if (event.kind === 'turn-completed') thread.agentStatus = event.error ? 'errored' : event.status === 'interrupted' ? 'interrupted' : 'completed';
+            this._publishSubagent(thread);
+        }
         this._appendEvent(thread, event);
+        if (completedCurrent && !thread.activeTurnId) {
+            if (event.error || ['failed', 'error', 'interrupted', 'cancelled'].includes(String(event.status).toLowerCase())) {
+                this.followups.cancel(thread, 'The response stopped; resend pending messages when ready');
+            } else this.followups.drain(thread);
+        }
     }
 
     _onAdapterRequest(request) {
@@ -2454,8 +2702,8 @@ export class AgentHost {
         const threadId = request.params?.threadId;
         const thread = this.threads.get(threadId);
         const session = thread && this.sessions.get(thread.sessionId);
-        if (!thread || !session) {
-            this._denyUpstreamRequest(request);
+        if (!thread || !session || this._rootThread(thread).delegation?.closed) {
+            this._denyUpstreamRequest(request, 'decline', 'The owning Grid conversation or permission grant is no longer available.');
             return;
         }
         if (request.method === USER_INPUT_METHOD) {
@@ -2470,17 +2718,6 @@ export class AgentHost {
             (Array.isArray(request.params?.proposedNetworkPolicyAmendments) &&
                 request.params.proposedNetworkPolicyAmendments.length)
         );
-        if (thread.mode === 'module' && asksForExpandedAuthority) {
-            this._denyUpstreamRequest(request);
-            this._appendEvent(thread, {
-                kind: 'approval-denied-policy',
-                turnId: request.params?.turnId || null,
-                itemId: request.params?.itemId || null,
-                approvalType: request.method.includes('file') ? 'file-change' : 'permissions',
-                reason: 'Sandbox mode cannot expand filesystem, execution, or network authority.'
-            });
-            return;
-        }
         const publicId = crypto.randomUUID();
         const pending = {
             publicId,
@@ -2498,7 +2735,7 @@ export class AgentHost {
         pending.timer = setTimeout(() => {
             if (!this.pendingApprovals.has(publicId)) return;
             this.pendingApprovals.delete(publicId);
-            this._denyUpstreamRequest(request);
+            this._denyUpstreamRequest(request, 'decline', 'The approval expired before the user answered.');
             this._appendEvent(thread, { kind: 'approval-expired', requestId: publicId });
         }, normalizeAiDevLimits(session.limits).approvalTimeoutSeconds * 1000);
         pending.timer.unref?.();
@@ -2540,6 +2777,7 @@ export class AgentHost {
                 'accept', ...(asksForExpandedAuthority ? [] : ['acceptForSession']), 'decline', 'cancel'
             ]
         };
+        pending.publicRequest = approval;
         this._appendEvent(thread, approval);
     }
 
@@ -2578,8 +2816,9 @@ export class AgentHost {
             });
             return;
         }
-        const controllerSocket = thread.controllerSocket;
-        if (!controllerSocket || controllerSocket.readyState !== 1 ||
+        const authority = this._rootThread(thread);
+        const controllerSocket = authority.controllerSocket;
+        if (authority.delegation?.closed || !controllerSocket || controllerSocket.readyState !== 1 ||
             controllerSocket.aiSession !== session || !session.sockets.has(controllerSocket)) {
             this._respondSpaceToolUpstream(request.id, false, {
                 error: 'Open the owning DEV window before asking Codex to act in Grid'
@@ -2587,16 +2826,38 @@ export class AgentHost {
             return;
         }
         const turnId = request.params?.turnId || thread.activeTurnId || 'unknown';
-        const used = thread.spaceToolCallsByTurn?.get(turnId) || 0;
+        const budgetTurnId = authority.activeTurnId || authority.lastTurnId || turnId;
+        const used = authority.spaceToolCallsByTurn?.get(budgetTurnId) || 0;
         const maxActions = normalizeAiDevLimits(session.limits).maxSpaceActionsPerTurn;
-        if (used >= maxActions) {
+        const cost = spaceToolEditCost(tool, args);
+        const readOnly = spaceToolIsReadOnly(tool, args);
+        const reads = authority.spaceReadCallsByTurn?.get(budgetTurnId) || 0;
+        if (readOnly && reads >= MAX_SPACE_READ_CALLS_PER_TURN) {
+            this._respondSpaceToolUpstream(request.id, false, { error: 'Grid reached the bounded inspection allowance for this turn',
+                budget: this._spaceToolBudget(authority, session, budgetTurnId) });
+            return;
+        }
+        if (!readOnly && used + cost > maxActions) {
             this._respondSpaceToolUpstream(request.id, false, {
-                error: `Grid stopped this turn after ${maxActions} world actions`
+                error: `Grid stopped this turn after ${maxActions} world actions. Inspection and dry-run validation remain available.`,
+                budget: this._spaceToolBudget(authority, session, budgetTurnId)
             });
             return;
         }
-        if (!thread.spaceToolCallsByTurn) thread.spaceToolCallsByTurn = new Map();
-        thread.spaceToolCallsByTurn.set(turnId, used + 1);
+        if (!authority.spaceToolCallsByTurn) authority.spaceToolCallsByTurn = new Map();
+        authority.spaceToolCallsByTurn.set(budgetTurnId, used + cost);
+        if (readOnly) {
+            authority.spaceReadCallsByTurn ||= new Map();
+            authority.spaceReadCallsByTurn.set(budgetTurnId, reads + 1);
+        }
+
+        if (tool === 'grid_conversations') {
+            try {
+                const result = this.conversations.tool(session, thread, args);
+                this._respondSpaceToolUpstream(request.id, true, { ...result, budget: this._spaceToolBudget(authority, session, budgetTurnId) });
+            } catch (error) { this._respondSpaceToolUpstream(request.id, false, { error: error.message }); }
+            return;
+        }
 
         const publicId = crypto.randomUUID();
         const pending = {
@@ -2605,6 +2866,7 @@ export class AgentHost {
             sessionId: session.id,
             threadId: thread.id,
             turnId,
+            budgetTurnId,
             tool,
             controllerSocket,
             timer: null
@@ -2613,7 +2875,8 @@ export class AgentHost {
             if (!this.pendingSpaceTools.has(publicId)) return;
             this.pendingSpaceTools.delete(publicId);
             this._respondSpaceToolUpstream(request.id, false, {
-                error: 'Grid timed out while completing the space action'
+                error: 'Grid timed out while completing the space action',
+                budget: this._spaceToolBudget(authority, session, budgetTurnId)
             });
         }, SPACE_TOOL_TIMEOUT_MS);
         pending.timer.unref?.();
@@ -2630,7 +2893,30 @@ export class AgentHost {
         });
     }
 
-    _respondSpaceToolUpstream(upstreamId, success, value) {
+    _spaceToolBudget(thread, session, turnId) {
+        const maxEdits = normalizeAiDevLimits(session?.limits).maxSpaceActionsPerTurn;
+        return {
+            remainingEdits: Math.max(0, maxEdits - (thread?.spaceToolCallsByTurn?.get(turnId) || 0)),
+            remainingReads: Math.max(0, MAX_SPACE_READ_CALLS_PER_TURN - (thread?.spaceReadCallsByTurn?.get(turnId) || 0)),
+            maxEdits, maxReads: MAX_SPACE_READ_CALLS_PER_TURN
+        };
+    }
+
+    _respondSpaceToolUpstream(upstreamId, success, value, tool = null) {
+        if (success && ['grid_capture_scene', 'grid_capture_avatar_pov'].includes(tool)) {
+            const data = value?.data;
+            if (value?.mimeType !== 'image/jpeg' || value?.scope !== '3d-scene-only' ||
+                typeof data !== 'string' || data.length > 750_000 || !/^[A-Za-z0-9+/]+={0,2}$/.test(data) ||
+                !Buffer.from(data, 'base64').subarray(0, 3).equals(Buffer.from([255, 216, 255]))) {
+                return this._respondSpaceToolUpstream(upstreamId, false, { error: 'Invalid scene capture' });
+            }
+            const { data: _, ...metadata } = value;
+            this.adapter?.respond(upstreamId, { success: true, contentItems: [
+                { type: 'inputText', text: JSON.stringify(metadata) },
+                { type: 'inputImage', imageUrl: `data:image/jpeg;base64,${data}` }
+            ] });
+            return;
+        }
         const safeValue = boundedJson(value, MAX_SPACE_TOOL_RESULT_BYTES) || {};
         this.adapter?.respond(upstreamId, {
             contentItems: [{
@@ -2685,18 +2971,26 @@ export class AgentHost {
         }, timeoutMs);
         pending.timer.unref?.();
         this.pendingApprovals.set(publicId, pending);
-        this._appendEvent(thread, {
+        const questionRequest = {
             kind: 'user-input-requested',
             requestId: publicId,
             turnId: request.params?.turnId || null,
             itemId: request.params?.itemId || null,
             questions
-        });
+        };
+        pending.publicRequest = questionRequest;
+        this._appendEvent(thread, questionRequest);
     }
 
-    _denyUpstreamRequest(request, decision = 'decline') {
+    _denyUpstreamRequest(request, decision = 'decline', reason = 'Grid could not authorize this request.') {
         if (request.method === USER_INPUT_METHOD) {
             this.adapter?.respond(request.id, { answers: {} });
+        } else if (decision === 'decline') {
+            // A host policy/timeout is not a user decline. Preserve that
+            // distinction on the wire rather than fabricating a decision.
+            this.adapter?.respond(request.id, null, {
+                code: -32003, message: `${reason} No user approval decision was made.`
+            });
         } else if (request.method === 'item/permissions/requestApproval') {
             this.adapter?.respond(request.id, { permissions: {}, scope: 'turn' });
         } else if (request.method === 'execCommandApproval' || request.method === 'applyPatchApproval') {
@@ -2707,6 +3001,7 @@ export class AgentHost {
     }
 
     _onAdapterError(error) {
+        for (const thread of this.threads.values()) this.followups.cancel(thread, 'Codex stopped unexpectedly');
         for (const threadId of this.threads.keys()) {
             this._clearThreadSpaceTools(threadId, 'Codex stopped before Grid completed the action');
         }
@@ -2725,6 +3020,9 @@ export class AgentHost {
             sequence: this.nextSequence++,
             at: Date.now()
         };
+        const versionChanged=this.conversations.recordVersionMessage(thread,entry);
+        thread.chatHistory ||= createChatHistory(thread.events || []);
+        appendChatHistory(thread.chatHistory, entry);
         const bytes = Buffer.byteLength(JSON.stringify(entry), 'utf8');
         thread.events.push(entry);
         thread.eventBytes += bytes;
@@ -2735,6 +3033,8 @@ export class AgentHost {
         }
         const session = this.sessions.get(thread.sessionId);
         if (session) this._broadcastSession(session, { type: 'thread/event', payload: entry });
+        if (session && versionChanged) this.conversations.publish(session,thread);
+        if (session) this.delegations.get(session.id)?.emit('progress', thread.id);
         this._scheduleThreadStatePersist();
     }
 
@@ -2743,6 +3043,11 @@ export class AgentHost {
             if (pending.threadId !== threadId) continue;
             this.pendingApprovals.delete(pending.publicId);
             clearTimeout(pending.timer);
+            this._appendEvent(this.threads.get(threadId), {
+                kind: pending.method === USER_INPUT_METHOD ? 'user-input-expired' : 'approval-expired',
+                requestId: pending.publicId,
+                reason: 'The response ended or was stopped'
+            });
             this._denyUpstreamRequest({
                 id: pending.upstreamId,
                 method: pending.method,
@@ -2803,6 +3108,7 @@ export class AgentHost {
     }
 
     _removeSession(session) {
+        this._revokeDelegation(session);
         clearTimeout(session.disconnectTimer);
         this._syncSessionThreadState(session);
         try {
@@ -2811,6 +3117,8 @@ export class AgentHost {
             console.warn(`[AI Dev] Could not persist threads before session cleanup: ${error.message}`);
         }
         for (const threadId of session.threads) {
+            const thread = this.threads.get(threadId);
+            if (thread) this.followups.cancel(thread, 'The Grid session ended');
             this._clearTurnTimeout(this.threads.get(threadId));
             this._clearThreadApprovals(threadId, 'cancel');
             this._clearThreadSpaceTools(threadId, 'The Grid session ended');
@@ -2850,6 +3158,12 @@ export class AgentHost {
     async close() {
         if (this.closed) return;
         this.closed = true;
+        clearInterval(this.codexUpdateTimer);
+        for (const resolve of this.adapterOperationWaiters) resolve();
+        this.adapterOperationWaiters.clear();
+        await this.adapterUpdateCheck?.catch(() => {});
+        for (const thread of this.threads.values()) this.followups.cancel(thread, 'Grid is shutting down');
+        for (const session of this.sessions.values()) this._revokeDelegation(session);
         clearInterval(this.sweepTimer);
         for (const pending of [...this.pendingApprovals.values()]) {
             clearTimeout(pending.timer);
@@ -2891,6 +3205,8 @@ export class AgentHost {
         await this.adapter?.stop?.();
     }
 }
+
+Object.assign(AgentHost.prototype, subagentHostMethods);
 
 export function createAgentHost(options) {
     const host = new AgentHost(options);

@@ -1,7 +1,14 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
-import { ConsoleManager } from '../src/modules/core/console/ConsoleManager.js';
+import {
+    collectMemoryDiagnostics,
+    collectPerformanceDiagnostics,
+    collectRuntimeDiagnostics,
+    ConsoleManager,
+    formatBytes,
+    formatDuration
+} from '../src/modules/core/console/ConsoleManager.js';
 
 const CONSOLE_LEVELS = ['log', 'info', 'debug', 'warn', 'error', 'command'];
 
@@ -20,6 +27,118 @@ function createManager(previousState = null) {
     manager._restoreState(previousState);
     return manager;
 }
+
+test('diagnostic formatters keep uptime and byte counts compact', () => {
+    assert.equal(formatDuration(0), '0s');
+    assert.equal(formatDuration(90061_000), '1d 1h 1m 1s');
+    assert.equal(formatDuration(-1000), '0s');
+    assert.equal(formatDuration(Infinity), '0s');
+    assert.equal(formatBytes(0), '0 B');
+    assert.equal(formatBytes(1536), '1.50 KiB');
+    assert.equal(formatBytes(5 * 1024 ** 3), '5.00 GiB');
+    assert.equal(formatBytes(null), 'unavailable');
+    assert.equal(formatBytes(undefined), 'unavailable');
+});
+
+test('runtime diagnostics summarize live module, space, entity, and network APIs', () => {
+    const apis = {
+        'core.spaces': {
+            getContext: () => ({ type: 'personal' }),
+            getActiveLayer: () => 2,
+            getActiveEntityIds: () => new Set(['one', 'two'])
+        },
+        'core.entities': { getAll: () => [{ id: 'one' }, { id: 'two' }, { id: 'three' }] },
+        'core.network': {
+            getConnectionStatus: () => 'connected',
+            getPeers: () => [{ id: 'peer' }],
+            getMetrics: () => ({ health: 'good' })
+        }
+    };
+    const grid = {
+        modules: {
+            list: () => [
+                { id: 'core.console', state: 'active' },
+                { id: 'core.network', state: 'active' },
+                { id: 'ext.paused', state: 'disabled' }
+            ],
+            get: (id) => apis[id] ? { api: apis[id] } : null
+        }
+    };
+    const diagnostics = collectRuntimeDiagnostics(grid, {
+        performance: { now: () => 65000, timeOrigin: 1000 },
+        gridDesktop: {},
+        gridStandalone: true
+    });
+
+    assert.equal(diagnostics.runtime, 'Electron');
+    assert.equal(diagnostics.mode, 'standalone');
+    assert.equal(diagnostics.uptimeMs, 65000);
+    assert.deepEqual([...diagnostics.moduleStates], [['active', 2], ['disabled', 1]]);
+    assert.deepEqual(diagnostics.space, {
+        type: 'personal', activeLayer: 2, activeEntities: 2, loadedEntities: 3
+    });
+    assert.deepEqual(diagnostics.network, {
+        connection: 'connected', peers: 1, health: 'good'
+    });
+});
+
+test('runtime diagnostics distinguish missing dependencies from healthy empty APIs', async () => {
+    const missingGrid = { modules: { list: () => [], get: () => null } };
+    const missing = collectRuntimeDiagnostics(
+        missingGrid,
+        { performance: { now: () => 0, timeOrigin: 0 } }
+    );
+    assert.equal(missing.space.loadedEntities, null);
+    assert.equal(missing.network.peers, null);
+
+    const manager = new ConsoleManager(missingGrid);
+    manager._restoreState();
+    manager._registerDefaultCommands();
+    await manager.executeCommand('status');
+    assert.ok(manager.entries.some((entry) => entry.message === '  space unavailable'));
+    assert.ok(manager.entries.some(
+        (entry) => entry.message === '  network unavailable · peers unavailable · health unknown'
+    ));
+
+    const emptyApis = {
+        'core.entities': { getAll: () => [] },
+        'core.network': { getPeers: () => [] }
+    };
+    const healthyEmpty = collectRuntimeDiagnostics({
+        modules: {
+            list: () => [],
+            get: (id) => emptyApis[id] ? { api: emptyApis[id] } : null
+        }
+    }, { performance: { now: () => 0, timeOrigin: 0 } });
+    assert.equal(healthyEmpty.space.loadedEntities, 0);
+    assert.equal(healthyEmpty.network.peers, 0);
+});
+
+test('memory diagnostics report supported heap values and safe unavailable fallbacks', () => {
+    assert.deepEqual(collectMemoryDiagnostics({
+        performance: {
+            memory: {
+                usedJSHeapSize: 10,
+                totalJSHeapSize: 20,
+                jsHeapSizeLimit: 30
+            }
+        },
+        navigator: { deviceMemory: 8 }
+    }), {
+        supported: true,
+        used: 10,
+        allocated: 20,
+        limit: 30,
+        deviceMemoryGiB: 8
+    });
+    assert.deepEqual(collectMemoryDiagnostics({}), {
+        supported: false,
+        used: null,
+        allocated: null,
+        limit: null,
+        deviceMemoryGiB: null
+    });
+});
 
 test('log records typed entries and evicts the oldest entries at the bound', () => {
     const manager = createManager();
@@ -249,7 +368,7 @@ test('captureState snapshots and restores entries, tabs, and id counters', () =>
     assert.deepEqual(restored.tabs[1].history, ['second']);
     assert.equal(restored.tabs[1].draft, 'second draft');
 
-    assert.equal(restored.log('next').id, 3);
+    assert.equal(restored.log('next', null, 'info').id, 3);
     restored._openTab();
     assert.equal(restored.activeTabId, 'console-3');
 });
@@ -435,8 +554,10 @@ test('help lists commands by category and resolves detailed alias help', async (
     const listing = manager.entries.map((entry) => entry.message);
     assert.equal(
         listing[0],
-        "6 commands in 3 categories · 'help <name>' for details · Tab completes names"
+        "12 commands in 4 categories · 'help <name>' for details · Tab completes names"
     );
+    assert.ok(listing.indexOf('General') < listing.indexOf('Diagnostics'));
+    assert.ok(listing.indexOf('Diagnostics') < listing.indexOf('Modules'));
     assert.ok(listing.indexOf('General') < listing.indexOf('Modules'));
     assert.ok(listing.indexOf('Modules') < listing.indexOf('World'));
 
@@ -651,6 +772,143 @@ test('default aliases and mod subcommand aliases are case-insensitive and valida
     await manager.executeCommand('mod unknown');
     assert.equal(manager.entries.at(-2).message, "Unknown mod subcommand: 'unknown'.");
     assert.deepEqual(calls, [['list'], ['uninstall', 'ext.example']]);
+});
+
+test('built-in diagnostic commands print useful summaries through live APIs', async () => {
+    const apis = {
+        'core.spaces': {
+            getContext: () => ({ type: 'plaza' }),
+            getActiveLayer: () => 0,
+            getActiveEntityIds: () => new Set(['entity'])
+        },
+        'core.entities': { getAll: () => [{ id: 'entity' }] },
+        'core.network': {
+            getConnectionStatus: () => 'connected',
+            getPeers: () => [],
+            getMetrics: () => ({ health: 'good' })
+        }
+    };
+    const grid = {
+        modules: {
+            list: () => [{ id: 'core.console', state: 'active' }],
+            get: (id) => apis[id] ? { api: apis[id] } : null
+        }
+    };
+    const manager = new ConsoleManager(grid);
+    manager._restoreState();
+    manager._registerDefaultCommands();
+
+    await manager.executeCommand('sysinfo');
+    assert.match(manager.entries[0].message, /^Grid Zero \S+ · (Browser|Electron) · (server-backed|standalone)$/);
+    assert.equal(manager.entries[2].message, '  modules 1 active');
+    assert.equal(manager.entries[3].message, '  space plaza · layer 0 · 1 active / 1 loaded entities');
+    assert.equal(manager.entries[4].message, '  network connected · 0 peers · health good');
+    assert.equal(
+        manager.entries[5].message,
+        '  details: net diagnostics · entity counts · space status · mod list'
+    );
+
+    manager.entries = [];
+    await manager.executeCommand('uptime');
+    assert.match(manager.entries[0].message, /^Session uptime: /);
+    assert.match(manager.entries[1].message, /^  started /);
+
+    manager.entries = [];
+    await manager.executeCommand('mem');
+    assert.match(manager.entries[0].message, /^(JavaScript heap:|JavaScript heap metrics are unavailable)/);
+});
+
+test('performance, error, and doctor commands use live read-only diagnostics', async () => {
+    const apis = {
+        'core.scene': {
+            getPerformanceStatus: () => ({
+                estimatedFps: 60,
+                averageFrameMs: 16.67,
+                renderQualityLabel: 'High',
+                appliedPixelRatio: 2,
+                pending: false,
+                render: { calls: 8, triangles: 1200, geometries: 4, textures: 6 }
+            })
+        },
+        'core.physics': {
+            getStats: () => ({
+                world: { bodyCount: 3, jointCount: 1, steps: 1 },
+                queries: { proxyCount: 4 },
+                controllers: { count: 1 }
+            })
+        },
+        'core.components': {
+            getComponentProfilerSnapshot: () => ({
+                instances: [
+                    { status: 'ready', sleeping: false },
+                    { status: 'error', sleeping: true }
+                ],
+                eventQueues: { queued: 2 }
+            })
+        },
+        'core.navigation': {
+            getDiagnostics: () => ({
+                navigation: { meshCount: 1, obstacleCount: 2 },
+                agents: { agentCount: 3 },
+                perception: { sensorCount: 4 },
+                recent: []
+            })
+        },
+        'core.audio': {
+            getMixerDiagnostics: () => ({
+                context: 'web-audio', voiceCount: 2, sources: [{}, {}], buses: [{}], steals: 0
+            })
+        },
+        'core.storage': {
+            getBlobStats: async () => ({
+                count: 5, brokenReferenceCount: 0
+            })
+        },
+        'core.network': {
+            getConnectionStatus: () => 'connected',
+            getPeers: () => [],
+            getMetrics: () => ({ health: 'good' })
+        }
+    };
+    const grid = {
+        modules: {
+            list: () => Object.keys(apis).map((id) => ({ id, state: 'active' })),
+            get: (id) => apis[id] ? { api: apis[id] } : null
+        }
+    };
+    const snapshot = collectPerformanceDiagnostics(grid);
+    assert.equal(snapshot.render.estimatedFps, 60);
+    assert.equal(snapshot.physics.world.bodyCount, 3);
+    assert.equal(snapshot.components.instances.length, 2);
+
+    const manager = new ConsoleManager(grid);
+    manager._restoreState();
+    manager._registerDefaultCommands();
+
+    await manager.executeCommand('perf');
+    assert.ok(manager.entries.some((entry) => entry.message.startsWith('Render: 60.0 fps')));
+    assert.ok(manager.entries.some((entry) => entry.message.includes('Components: 2 instances')));
+
+    manager.entries = [];
+    manager.log('original failure', '#ff7272', 'error');
+    await manager.executeCommand('errors 1');
+    assert.ok(manager.entries.some((entry) => entry.message.endsWith('original failure')));
+    assert.equal(manager.entries.filter((entry) => entry.level === 'error').length, 1);
+
+    manager.entries = [];
+    manager.log('> errors summary', null, 'command');
+    await manager.executeCommand('errors summary');
+    assert.equal(manager.entries[1].message, 'Retained console entries: 1');
+    assert.equal(
+        manager.entries[2].message,
+        '  error 0 · warn 0 · info 0 · debug 0 · log 0 · command 1'
+    );
+
+    manager.entries = [];
+    await manager.executeCommand('doctor --verbose');
+    assert.equal(manager.entries[0].message, 'Doctor: 6 passed · 0 warnings · 0 failed');
+    assert.ok(manager.entries.some((entry) => entry.message.includes('[PASS] Storage')));
+    assert.ok(manager.entries.some((entry) => entry.message.includes('Run `perf render`')));
 });
 
 test('mod order prints the installed load order with violation warnings', async () => {
@@ -916,4 +1174,155 @@ test('console interception forwards, formats, is idempotent, and restores origin
 
     manager.restoreConsole();
     for (const level of levels) assert.equal(console[level], standIns.get(level));
+});
+
+
+test('unchecked spam is dropped before formatting and cannot evict help', async () => {
+    const manager = createManager();
+    manager._activeTab().filters = new Set(['command']);
+    manager._registerDefaultCommands();
+    await manager.executeCommand('help');
+    const transcript = [...manager.entries];
+    assert.ok(transcript.length > 0);
+    let formatted = 0;
+    const message = { toString() { formatted++; return 'spam'; } };
+    for (let i = 0; i < 1000; i++) {
+        for (const level of CONSOLE_LEVELS.slice(0, -1)) {
+            assert.equal(manager.log(message, null, level), null);
+        }
+    }
+    assert.equal(formatted, 0);
+    assert.deepEqual(manager.entries, transcript);
+    manager._activeTab().filters.add('debug');
+    assert.equal(manager.log('new debug', null, 'debug').message, 'new debug');
+    assert.equal(manager.entries.length, transcript.length + 1);
+});
+
+test('a noisy second tab preserves the bounded command transcript across reload', async () => {
+    const manager = createManager();
+    manager._activeTab().filters = new Set(['command']);
+    manager.log('help result', null, 'info', 'command');
+    manager._openTab();
+    manager._activeTab().filters = new Set(['debug']);
+    manager._activeTab().searchQuery = 'not present';
+    for (let i = 0; i < 1000; i++) manager.log(`debug ${i}`, null, 'debug');
+    assert.equal(manager.entries.length, manager.maxLines + 1);
+    assert.equal(manager.entries[0].message, 'help result');
+    const restored = createManager(manager.captureState());
+    assert.deepEqual(restored.entries, manager.entries);
+    restored._closeTab(restored.tabs[1].id);
+    assert.deepEqual(restored.entries.map((entry) => entry.message), ['help result']);
+});
+
+test('interception forwards unchecked messages without serializing them', (t) => {
+    const original = console.debug;
+    const forwarded = [];
+    console.debug = (...args) => forwarded.push(args);
+    const manager = createManager();
+    manager._activeTab().filters = new Set(['command']);
+    t.after(() => { manager.restoreConsole(); console.debug = original; });
+    manager.interceptConsole();
+    let formatted = 0;
+    const value = { toJSON() { formatted++; return 'detail'; } };
+    console.debug(value);
+    assert.deepEqual(forwarded, [[value]]);
+    assert.equal(formatted, 0);
+    assert.equal(manager.entries.length, 0);
+});
+
+
+test('retention stops checking full or cleared tabs before scanning older history', () => {
+    const manager = createManager();
+    manager.maxLines = 2;
+    manager._activeTab().filters = new Set(['log']);
+    manager._openTab();
+    manager._activeTab().filters = new Set(['error']);
+    manager._activeTab().clearedThrough = 1001;
+    manager._openTab();
+    manager._activeTab().filters = new Set(['info']);
+    manager._activeTab().clearedThrough = 1001;
+    manager.entries = Array.from({ length: 1004 }, (_, index) => ({
+        id: index + 1,
+        level: index === 1001 ? 'info' : index >= 1002 ? 'log' : 'error',
+        message: `entry ${index + 1}`
+    }));
+    const checks = new Map();
+    const passesFilters = manager._entryPassesFilters.bind(manager);
+    manager._entryPassesFilters = (entry, tab) => {
+        checks.set(tab.id, (checks.get(tab.id) || 0) + 1);
+        return passesFilters(entry, tab);
+    };
+
+    const removed = manager._trimEntries();
+    assert.deepEqual(manager.entries.map((entry) => entry.id), [1002, 1003, 1004]);
+    assert.equal(removed.length, 1001);
+    assert.deepEqual(removed.map((entry) => entry.id),
+        Array.from({ length: 1001 }, (_, index) => 1001 - index));
+    assert.equal(checks.get(manager.tabs[0].id), 2, 'full tab stops after two matches');
+    assert.equal(checks.get(manager.tabs[1].id), 3, 'cleared tab checks only newer entries');
+    assert.equal(checks.get(manager.tabs[2].id), 3, 'partially full tab stops at clear boundary');
+});
+
+test('command reference metadata is detached and follows owner removal', () => {
+    const manager = createManager();
+    const events = [];
+    manager.grid.modules.emit = event => events.push(event);
+    const dispose = manager.registerCommand('sample', () => {}, 'Example command', {
+        owner: 'ext.sample', category: 'Samples', aliases: ['sample-alias'], examples: ['sample one']
+    });
+    const reference = manager.listCommands().find(command => command.name === 'sample');
+    assert.equal(reference.callback, undefined);
+    reference.aliases.push('unregistered');
+    reference.examples.length = 0;
+    const fresh = manager.listCommands().find(command => command.name === 'sample');
+    assert.deepEqual(fresh.aliases, ['sample-alias']);
+    assert.deepEqual(fresh.examples, ['sample one']);
+    manager.purgeCommandsByOwner('ext.sample');
+    assert.equal(manager.listCommands().some(command => command.name === 'sample'), false);
+    assert.equal(dispose(), false);
+    assert.deepEqual(events, ['console:commands-changed', 'console:commands-changed']);
+});
+
+test('console module exposes command metadata through its public API', async t => {
+    const { default: definition } = await import('../src/modules/core/console/index.js');
+    t.mock.method(ConsoleManager.prototype, 'init', () => {});
+    const instance = { ...definition, api: { ...definition.api } };
+    const grid = { modules: { has: () => false, on() {}, get: () => null } };
+    await instance.onLoad(grid, {});
+    instance.manager.registerCommand('sample', () => {}, 'Sample');
+    const api = instance.api;
+    assert.equal(api.listCommands()[0].name, 'sample');
+    assert.equal(api.listCommands()[0].callback, undefined);
+});
+
+test('same-owner replacement notifies once with final metadata and aliases', () => {
+    const manager = createManager();
+    const observed = [];
+    manager.grid.modules.emit = event => {
+        assert.equal(event, 'console:commands-changed');
+        observed.push({
+            commands: manager.listCommands(),
+            oldAlias: manager._resolveCommand('old-alias')?.command.help,
+            newAlias: manager._resolveCommand('new-alias')?.command.help
+        });
+    };
+    const oldDispose = manager.registerCommand('sample', () => {}, 'Old help', {
+        owner: 'ext.sample', aliases: ['old-alias']
+    });
+    assert.equal(observed.length, 1);
+    observed.length = 0;
+    const newDispose = manager.registerCommand('sample', () => {}, 'New help', {
+        owner: 'ext.sample', aliases: ['new-alias']
+    });
+    assert.equal(observed.length, 1, 'replacement emits exactly once');
+    assert.equal(observed[0].commands.length, 1, 'observers never see the command missing');
+    assert.equal(observed[0].commands[0].help, 'New help');
+    assert.equal(observed[0].oldAlias, undefined);
+    assert.equal(observed[0].newAlias, 'New help');
+    assert.equal(oldDispose(), false);
+    assert.equal(observed.length, 1, 'stale disposer emits nothing');
+    assert.equal(newDispose(), true);
+    assert.equal(observed.length, 2, 'actual removal still emits once');
+    assert.deepEqual(observed[1].commands, []);
+    assert.equal(observed[1].newAlias, undefined);
 });

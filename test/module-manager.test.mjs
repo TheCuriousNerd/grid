@@ -48,6 +48,448 @@ function installedWrites(writes) {
     return writes.filter((write) => write.key === 'installedModules');
 }
 
+const updateCode = version => `export const manifest={id:'ext.updatable',version:'${version}'};export default {};`;
+
+test('reviewed updates preserve paused state, disable flags, saved data and the runtime slot', async () => {
+    const oldCode = updateCode('1.0.0');
+    const code = updateCode('1.10.0');
+    const integrity = await computeCodeIntegrity(code);
+    const oldEntry = { id: 'ext.updatable', kind: 'code', code: oldCode, version: '1.0.0',
+        integrity: await computeCodeIntegrity(oldCode), updateSource: { url: 'https://example.com/module.js' } };
+    for (const paused of [false, true]) {
+        const { manager, getStored } = managerWithStorage([oldEntry], paused ? ['ext.updatable'] : []);
+        await manager.loadModule('ext.before', {});
+        await manager.loadModule('ext.updatable', { generation: 1 }, { version: '1.0.0' });
+        await manager.loadModule('ext.after', {});
+        if (paused) await manager.setEnabled('ext.updatable', false);
+        manager.get('core.storage').api.set('ext.updatable:settings', { keep: true });
+        manager._prepareCode = async () => ({ id: 'ext.updatable', def: { generation: 2 }, integrity,
+            manifest: { id: 'ext.updatable', version: '1.10.0', source: 'inline', integrity } });
+        await manager.installFromCode(code, { id: 'ext.updatable', integrity, update: true,
+            expectedInstall: JSON.stringify(manager.getInstalled()[0]), updateSource: oldEntry.updateSource });
+        assert.equal(manager.get('ext.updatable').generation, 2);
+        assert.equal(manager.getState('ext.updatable'), paused ? 'disabled' : 'active');
+        assert.deepEqual(manager.getDisabledIds(), paused ? ['ext.updatable'] : []);
+        assert.deepEqual(manager.loadOrder, ['ext.before', 'ext.updatable', 'ext.after']);
+        assert.equal(getStored()[0].version, '1.10.0');
+        assert.equal(getStored()[0].code, code);
+        assert.deepEqual(getStored()[0].updateSource, oldEntry.updateSource);
+        assert.deepEqual(manager.get('core.storage').api.get('ext.updatable:settings'), { keep: true });
+    }
+});
+
+test('stopped and boot-disabled updates persist new bytes without evaluating or starting the module', async () => {
+    const code = updateCode('2.0.0');
+    for (const disabled of [false, true]) {
+        const previous = { id: 'ext.updatable', url: '/modules/module.js', version: '1.0.0',
+            dependencies: ['ext.base'], loadAfter: ['ext.base'], dataLifecycle: true };
+        const { manager, getStored } = managerWithStorage([previous], disabled ? ['ext.updatable'] : []);
+        manager._prepareCode = () => assert.fail('a stopped update must not import the code');
+        await manager.installFromCode(code, { id: 'ext.updatable', integrity: await computeCodeIntegrity(code),
+            update: true, expectedInstall: JSON.stringify(previous), updateSource: { url: previous.url } });
+        assert.equal(manager.has('ext.updatable'), false);
+        assert.equal(getStored()[0].version, '2.0.0');
+        assert.equal(getStored()[0].code, code);
+        assert.equal(getStored()[0].loadAfter, undefined, 'removed ordering hints must not carry over from the old source');
+        assert.equal(getStored()[0].dependencies, undefined);
+        assert.equal(getStored()[0].dataLifecycle, undefined);
+        assert.deepEqual(manager.getDisabledIds(), disabled ? ['ext.updatable'] : []);
+    }
+});
+
+test('staged updates read literal dependency arrays and constant string values without importing source', async () => {
+    const previous = { id: 'ext.updatable', version: '1.0.0', url: '/old.js' };
+    const { manager, getStored } = managerWithStorage([previous,
+        { id: 'ext.base', version: '1.0.0', url: '/base.js' }]);
+    const code = `const BASE='ext.base'\nexport const manifest={id:'ext.updatable',version:'2.0.0',
+        dependencies:[BASE,],loadAfter:[BASE,],dataLifecycle:true};export default {};`;
+    await manager.installFromCode(code, { id: previous.id, update: true,
+        integrity: await computeCodeIntegrity(code), expectedInstall: JSON.stringify(previous) });
+    assert.deepEqual(getStored().map(entry => entry.id), ['ext.base', 'ext.updatable']);
+    const staged = getStored()[1];
+    assert.deepEqual(staged.dependencies, ['ext.base']);
+    assert.deepEqual(staged.loadAfter, ['ext.base']);
+    assert.equal(staged.dataLifecycle, true);
+    assert.equal(manager.has(previous.id), false);
+});
+
+test('staged updates replace dependency metadata and sort the new source before its next boot', async () => {
+    const code = `export const manifest={id:'ext.updatable',version:'2.0.0',
+        dependencies:{'ext.new-base':'^1.0.0'},loadAfter:['ext.after'],dataLifecycle:false};export default {};`;
+    const integrity = await computeCodeIntegrity(code);
+    for (const disabled of [false, true]) {
+        const previous = { id: 'ext.updatable', version: '1.0.0', url: '/old.js',
+            dependencies: ['ext.old-base'], loadAfter: ['ext.old-base'], dataLifecycle: true };
+        const { manager, getStored } = managerWithStorage([previous,
+            { id: 'ext.new-base', version: '1.0.0', url: '/new.js' },
+            { id: 'ext.after', version: '1.0.0', url: '/after.js' },
+            { id: 'ext.old-base', version: '1.0.0', url: '/old-base.js' }
+        ], disabled ? ['ext.updatable'] : []);
+        manager._prepareCode = () => assert.fail('staging must not import source');
+        await manager.installFromCode(code, { id: previous.id, integrity, update: true,
+            expectedInstall: JSON.stringify(previous) });
+        const installed = getStored();
+        const staged = installed.find(entry => entry.id === previous.id);
+        assert.deepEqual(staged.dependencies, { 'ext.new-base': '^1.0.0' });
+        assert.deepEqual(staged.loadAfter, ['ext.after']);
+        assert.equal(staged.dataLifecycle, undefined);
+        const order = installed.map(entry => entry.id);
+        for (const dependency of ['ext.new-base', 'ext.after']) {
+            assert.ok(order.indexOf(dependency) < order.indexOf(previous.id));
+        }
+        const reboot = managerWithStorage(installed, disabled ? ['ext.updatable'] : []).manager;
+        reboot._loadInstalledEntry = async entry => reboot.loadModule(entry.id, {}, {
+            version: entry.version, dependencies: entry.dependencies, loadAfter: entry.loadAfter
+        });
+        await reboot.loadInstalled();
+        assert.equal(reboot.getState(previous.id), disabled ? undefined : 'active');
+    }
+});
+
+test('unreadable staged constraints leave the existing install intact until it can be updated while loaded', async () => {
+    for (const field of ["dependencies:dependencies()", "dependencies:'null'", 'loadAfter:ORDER', 'dataLifecycle:customData']) {
+        const previous = { id: 'ext.updatable', version: '1.0.0', url: '/old.js' };
+        const { manager, getStored, writes } = managerWithStorage([previous]);
+        const code = `export const manifest={id:'ext.updatable',version:'2.0.0',${field}};export default {};`;
+        await assert.rejects(manager.installFromCode(code, { id: previous.id, update: true,
+            integrity: await computeCodeIntegrity(code), expectedInstall: JSON.stringify(previous) }), /load the module before updating/);
+        assert.deepEqual(getStored(), [previous]);
+        assert.equal(writes.length, 0);
+    }
+});
+
+test('stopped and boot-disabled updates reject accessor overrides without discarding the working source', async t => {
+    t.after(() => { delete globalThis.__stagedAccessorEvaluated; });
+    const oldCode = updateCode('1.0.0');
+    const previous = { id: 'ext.updatable', version: '1.0.0', kind: 'code', code: oldCode,
+        integrity: await computeCodeIntegrity(oldCode), updateSource: { url: '/modules/updatable.js' } };
+    const imports = sourceImportHarness(t, oldCode);
+    for (const disabled of [false, true]) {
+        for (const override of ["get id(){globalThis.__stagedAccessorEvaluated=true;return 'ext.other'}",
+            "get version(){return '9.0.0'}", 'get dependencies(){return missingDependency}',
+            'get loadAfter(){return missingOrder}', 'get dataLifecycle(){return true}',
+            "id(){return 'ext.other'}"]) {
+            const { manager, getStored, writes } = managerWithStorage([previous], disabled ? [previous.id] : []);
+            const beforeImports = imports.imports();
+            const code = `export const manifest={id:'ext.updatable',version:'2.0.0',${override}};export default {};`;
+            await assert.rejects(manager.installFromCode(code, { id: previous.id, update: true,
+                integrity: await computeCodeIntegrity(code), expectedInstall: JSON.stringify(previous) }),
+            /matching external module id|load the module before updating/);
+            assert.deepEqual(getStored(), [previous]);
+            assert.equal(writes.length, 0);
+            assert.equal(manager.has(previous.id), false);
+            assert.deepEqual(manager.getDisabledIds(), disabled ? [previous.id] : []);
+            assert.equal(globalThis.__stagedAccessorEvaluated, undefined);
+            assert.equal(imports.imports(), beforeImports);
+            await manager.enableInstalled(previous.id);
+            assert.equal(manager.getState(previous.id), 'active');
+            assert.equal(manager.manifests.get(previous.id).version, '1.0.0', 'the working source can still be enabled');
+        }
+    }
+});
+
+test('escaped staged metadata cannot discard the working source or introduce incorrect dependency stamps', async t => {
+    const oldCode = "export const manifest={id:'ext.updatable',version:'1.0.0',dependencies:['ext.original-base']};export default {};";
+    const previous = { id: 'ext.updatable', version: '1.0.0', kind: 'code', code: oldCode,
+        integrity: await computeCodeIntegrity(oldCode), dependencies: ['ext.original-base'] };
+    const imports = sourceImportHarness(t, oldCode);
+    t.after(() => { delete globalThis.__escapedMetadataRan; });
+    const fixtures = [
+        ['', String.raw`type:'\x63ore'`],
+        ['', String.raw`'t\u0079pe':'core'`],
+        [String.raw`const TYPE='\u{63}ore';`, 'type:TYPE'],
+        ['', String.raw`dependencies:['ext.\x62ase']`],
+        ['', String.raw`dependencies:{'ext.\u0062ase':'^1.0.0'}`],
+        ['', String.raw`dependencies:{'ext.base':'\x5e1.0.0'}`],
+        [String.raw`const BASE='ext.\u0062ase';`, 'loadAfter:[BASE]']
+    ];
+    for (const disabled of [false, true]) {
+        for (const [prefix, field] of fixtures) {
+            const { manager, getStored, writes } = managerWithStorage([previous], disabled ? [previous.id] : []);
+            await manager.loadModule('ext.original-base', {}, { version: '1.0.0' });
+            const beforeImports = imports.imports();
+            const code = `${prefix}globalThis.__escapedMetadataRan=true;
+                export const manifest={id:'ext.updatable',version:'2.0.0',${field}};export default {};`;
+            await assert.rejects(manager.installFromCode(code, { id: previous.id, update: true,
+                integrity: await computeCodeIntegrity(code), expectedInstall: JSON.stringify(previous) }),
+            /matching external module id|load the module before updating/);
+            assert.deepEqual(getStored(), [previous]);
+            assert.equal(writes.length, 0);
+            assert.equal(imports.imports(), beforeImports);
+            assert.equal(globalThis.__escapedMetadataRan, undefined);
+            assert.deepEqual(manager.getDisabledIds(), disabled ? [previous.id] : []);
+            await manager.enableInstalled(previous.id);
+            assert.equal(manager.getState(previous.id), 'active');
+            assert.equal(manager.manifests.get(previous.id).version, '1.0.0');
+        }
+    }
+});
+
+test('manifest mutations cannot discard a stopped or boot-disabled module\'s working source', async t => {
+    const oldCode = `export const manifest={id:'ext.updatable',version:'1.0.0',
+        dependencies:['ext.base'],loadAfter:['ext.base'],dataLifecycle:true};export default {};`;
+    const previous = { id: 'ext.updatable', version: '1.0.0', kind: 'code', code: oldCode,
+        integrity: await computeCodeIntegrity(oldCode), dependencies: ['ext.base'], loadAfter: ['ext.base'],
+        dataLifecycle: true, updateSource: { url: '/modules/updatable.js' } };
+    const fixtures = [
+        ['id', '', "manifest.id='ext.other';"],
+        ['version', '', "manifest.version='9.0.0';"],
+        ['type', '', "manifest.type='core';"],
+        ['dependency array', '', "manifest.dependencies.push('ext.missing');"],
+        ['dependency map', '', "manifest.dependencies={'ext.missing':'^1.0.0'};"],
+        ['load order', '', "manifest.loadAfter[0]='ext.missing';"],
+        ['data lifecycle', '', 'manifest.dataLifecycle=true;'],
+        ['alias', '', "const alias=manifest;Object.assign(alias,{id:'ext.other'});"],
+        ['nested alias', '', "const deps=manifest.dependencies;deps.push('ext.missing');"],
+        ['earlier closure', "function mutate(){manifest.id='ext.other';}", 'mutate();'],
+        ['template interpolation', '', "`${`${manifest.id='ext.other'}`}`;"],
+        ['escaped identifier', '', String.raw`m\u0061nifest.id='ext.other';`],
+        ['direct eval', '', `eval("mani"+"fest.id='ext.other'");`]
+    ];
+    for (const disabled of [false, true]) {
+        for (const [name, prefix, suffix] of fixtures) {
+            await t.test(`${disabled ? 'boot-disabled' : 'stopped'}: ${name}`, async t => {
+                const imports = sourceImportHarness(t, oldCode);
+                const { manager, getStored, writes } = managerWithStorage([previous], disabled ? [previous.id] : []);
+                await manager.loadModule('ext.base', {}, { version: '1.0.0' });
+                manager.get('core.storage').api.set('ext.updatable:settings', { keep: true });
+                writes.length = 0;
+                manager._recordScan(previous.id, [], 'load');
+                const scan = manager.getScanResult(previous.id);
+                const sourceScans = [];
+                manager.on('module:source-scan', result => sourceScans.push(result));
+                const code = `${prefix}export const manifest={id:'ext.updatable',version:'2.0.0',
+                    dependencies:['ext.base'],loadAfter:['ext.base'],dataLifecycle:false};${suffix}export default {};`;
+                await assert.rejects(manager.installFromCode(code, { id: previous.id, update: true,
+                    integrity: await computeCodeIntegrity(code), expectedInstall: JSON.stringify(previous) }),
+                /load the module before updating/);
+                assert.deepEqual(getStored(), [previous]);
+                assert.equal(writes.length, 0, 'validation must precede every persistence write');
+                assert.equal(imports.imports(), 0, 'the candidate must remain unevaluated');
+                assert.equal(manager.has(previous.id), false);
+                assert.deepEqual(manager.getDisabledIds(), disabled ? [previous.id] : []);
+                assert.deepEqual(manager.getScanResult(previous.id), scan);
+                assert.deepEqual(sourceScans, []);
+                assert.deepEqual(manager.get('core.storage').api.get('ext.updatable:settings'), { keep: true });
+                await manager.enableInstalled(previous.id);
+                assert.equal(manager.getState(previous.id), 'active');
+                assert.equal(manager.manifests.get(previous.id).version, '1.0.0');
+                assert.deepEqual(manager.manifests.get(previous.id).dependencies, ['ext.base']);
+            });
+        }
+    }
+});
+
+test('literal staged updates preserve settings and disable flags through persistence failure and later enable', async t => {
+    const code = `const BASE='ext.base';export const manifest={id:'ext.updatable',version:'2.0.0',
+        dependencies:[BASE],loadAfter:[BASE],dataLifecycle:true};
+        // References inside comments and strings do not mutate anything.
+        export default {note:"manifest.id='ext.other'"};`;
+    sourceImportHarness(t, code);
+    const integrity = await computeCodeIntegrity(code);
+    for (const disabled of [false, true]) {
+        for (const failure of [true, false]) {
+            const previous = { id: 'ext.updatable', version: '1.0.0', url: '/old.js',
+                updateSource: { url: '/modules/updatable.js' } };
+            const { manager, getStored, failWrites } = managerWithStorage([previous], disabled ? [previous.id] : []);
+            await manager.loadModule('ext.base', {}, { version: '1.0.0' });
+            manager.get('core.storage').api.set('ext.updatable:settings', { keep: true });
+            if (failure) failWrites.add('installedModules');
+            const operation = manager.installFromCode(code, { id: previous.id, integrity, update: true,
+                expectedInstall: JSON.stringify(previous) });
+            if (failure) {
+                await assert.rejects(operation, /Could not persist/);
+                assert.deepEqual(getStored(), [previous]);
+                assert.equal(manager.installedSourceScanResults.has(previous.id), false);
+            } else {
+                await operation;
+                const saved = getStored()[0];
+                assert.equal(saved.code, code);
+                assert.equal(saved.integrity, integrity);
+                assert.equal(saved.version, '2.0.0');
+                assert.deepEqual(saved.updateSource, previous.updateSource);
+                assert.deepEqual(saved.dependencies, ['ext.base']);
+                assert.deepEqual(saved.loadAfter, ['ext.base']);
+                assert.equal(saved.dataLifecycle, true);
+            }
+            assert.equal(manager.has(previous.id), false);
+            assert.deepEqual(manager.getDisabledIds(), disabled ? [previous.id] : []);
+            assert.deepEqual(manager.get('core.storage').api.get('ext.updatable:settings'), { keep: true });
+            if (!failure) {
+                await manager.enableInstalled(previous.id);
+                assert.equal(manager.getState(previous.id), 'active');
+                assert.equal(manager.manifests.get(previous.id).version, '2.0.0');
+                assert.deepEqual(manager.getDisabledIds(), []);
+                assert.equal(manager.getScanResult(previous.id).origin, 'enable');
+            }
+        }
+    }
+});
+
+test('loaded updates validate mutated metadata and retain paused state and rollback', async t => {
+    const code = `export const manifest={id:'ext.updatable',version:'2.0.0',dependencies:[]};
+        manifest.dependencies.push('ext.base');export default {generation:2,
+            onLoad(){if(globalThis.__failManifestUpdate)throw new Error('rejected replacement');}};`;
+    sourceImportHarness(t, code);
+    t.after(() => { delete globalThis.__failManifestUpdate; });
+    const integrity = await computeCodeIntegrity(code);
+    for (const paused of [false, true]) {
+        for (const failure of [false, true]) {
+            const previous = { id: 'ext.updatable', version: '1.0.0', url: '/old.js' };
+            const { manager, getStored } = managerWithStorage([previous], paused ? [previous.id] : []);
+            const original = { generation: 1 };
+            await manager.loadModule('ext.base', {}, { version: '1.0.0' });
+            await manager.loadModule(previous.id, original, { version: '1.0.0' });
+            await manager.loadModule('ext.after', {});
+            if (paused) await manager.setEnabled(previous.id, false);
+            globalThis.__failManifestUpdate = failure;
+            const operation = manager.installFromCode(code, { id: previous.id, integrity, update: true,
+                expectedInstall: JSON.stringify(previous) });
+            if (failure) {
+                await assert.rejects(operation, /rejected replacement/);
+                assert.deepEqual(getStored(), [previous]);
+                assert.equal(manager.get(previous.id), original);
+            } else {
+                await operation;
+                assert.equal(manager.get(previous.id).generation, 2);
+                assert.equal(getStored()[0].code, code);
+                assert.deepEqual(getStored()[0].dependencies, ['ext.base'], 'runtime metadata supplies the stamps');
+            }
+            assert.equal(manager.getState(previous.id), paused ? 'disabled' : 'active');
+            assert.deepEqual(manager.getDisabledIds(), paused ? [previous.id] : []);
+            assert.deepEqual(manager.loadOrder, ['ext.base', previous.id, 'ext.after']);
+        }
+    }
+});
+
+function sourceImportHarness(t, code) {
+    const create = URL.createObjectURL, revoke = URL.revokeObjectURL;
+    let imports = 0;
+    // Node cannot import blob URLs. Preserve the production prepare/import
+    // path, using fresh data URLs for this fixture's real module evaluation.
+    URL.createObjectURL = () => `data:text/javascript;base64,${Buffer.from(code).toString('base64')}#${++imports}`;
+    URL.revokeObjectURL = () => {};
+    t.after(() => { URL.createObjectURL = create; URL.revokeObjectURL = revoke; });
+    return { imports: () => imports };
+}
+
+test('candidate scans become live only after an update succeeds', async t => {
+    const code = `export const manifest={id:'ext.updatable',version:'2.0.0'};
+        export default {onLoad(){if(globalThis.__rejectScanUpdate)throw new Error('broken update');},
+        onUpdate(){eval('1+1');}};`;
+    const integrity = await computeCodeIntegrity(code);
+    sourceImportHarness(t, code);
+    t.after(() => { delete globalThis.__rejectScanUpdate; });
+    for (const outcome of ['persist-failure', 'reload-failure', 'success']) {
+        const previous = { id: 'ext.updatable', version: '1.0.0', url: '/old.js' };
+        const { manager, getStored, failWrites } = managerWithStorage([previous]);
+        await manager.loadModule(previous.id, {}, { version: '1.0.0' });
+        manager._recordScan(previous.id, [], 'load');
+        const oldScan = manager.getScanResult(previous.id);
+        const events = [];
+        manager.on('module:scan', scan => events.push(scan));
+        if (outcome === 'persist-failure') failWrites.add('installedModules');
+        globalThis.__rejectScanUpdate = outcome === 'reload-failure';
+        const operation = manager.installFromCode(code, { id: previous.id, integrity, update: true,
+            expectedInstall: JSON.stringify(previous) });
+        if (outcome === 'success') {
+            await operation;
+            assert.equal(manager.getScanResult(previous.id).origin, 'update');
+            assert.ok(manager.getScanResult(previous.id).findings.some(item => item.severity === 'high'));
+            assert.equal(events.length, 1);
+        } else {
+            await assert.rejects(operation, outcome === 'persist-failure' ? /Could not persist/ : /broken update/);
+            assert.deepEqual(manager.getScanResult(previous.id), oldScan);
+            assert.deepEqual(getStored(), [previous]);
+            assert.equal(events.length, 0, 'rejected source must not change live scan badges or console results');
+        }
+    }
+});
+
+test('an install changed during the awaited update digest is rejected before any source is imported', async t => {
+    const code = `globalThis.__staleUpdateExecuted = true;
+        export const manifest={id:'ext.updatable',version:'2.0.0'};export default {};`;
+    const integrity = await computeCodeIntegrity(code);
+    const imports = sourceImportHarness(t, code);
+    const subtle = globalThis.crypto.subtle, digest = subtle.digest;
+    t.after(() => { subtle.digest = digest; delete globalThis.__staleUpdateExecuted; });
+    for (const change of ['uninstall', 'replace-record', 'replace-runtime', 'safe-mode']) {
+        let releaseDigest, digestStarted;
+        const started = new Promise(resolve => { digestStarted = resolve; });
+        const resume = new Promise(resolve => { releaseDigest = resolve; });
+        subtle.digest = async (...args) => {
+            const result = await digest.apply(subtle, args);
+            digestStarted();
+            await resume;
+            return result;
+        };
+        const previous = { id: 'ext.updatable', version: '1.0.0', url: '/old.js' };
+        const { manager } = managerWithStorage([previous]);
+        await manager.loadModule(previous.id, {}, { version: '1.0.0' });
+        manager._recordScan(previous.id, [], 'load');
+        const operation = manager.installFromCode(code, { id: previous.id, integrity, update: true,
+            expectedInstall: JSON.stringify(previous) });
+        await started;
+        if (change === 'uninstall') await manager.uninstall(previous.id);
+        if (change === 'replace-record') manager.get('core.storage').api.set('installedModules', [{ ...previous, url: '/replacement.js' }]);
+        if (change === 'replace-runtime') await manager.reloadModule(previous.id, {}, { version: '1.0.0' });
+        if (change === 'safe-mode') await manager.enterSafeMode();
+        releaseDigest();
+        await assert.rejects(operation, /changed since|no longer available/);
+        assert.equal(imports.imports(), 0);
+        assert.equal(globalThis.__staleUpdateExecuted, undefined);
+    }
+});
+
+test('failed updates restore both the installed source and the previous paused runtime', async () => {
+    const previous = { id: 'ext.updatable', version: '1.0.0', url: '/old.js' };
+    const { manager, getStored } = managerWithStorage([previous], ['ext.updatable']);
+    const original = { generation: 1 };
+    await manager.loadModule('ext.updatable', original, { version: '1.0.0' });
+    await manager.setEnabled('ext.updatable', false);
+    const code = updateCode('2.0.0');
+    const integrity = await computeCodeIntegrity(code);
+    manager._prepareCode = async () => ({ id: 'ext.updatable', integrity,
+        manifest: { id: 'ext.updatable', version: '2.0.0' },
+        def: { onLoad() { throw new Error('broken update'); } } });
+    await assert.rejects(manager.installFromCode(code, { id: 'ext.updatable', integrity, update: true,
+        expectedInstall: JSON.stringify(previous) }), /broken update/);
+    assert.equal(manager.get('ext.updatable'), original);
+    assert.equal(manager.getState('ext.updatable'), 'disabled');
+    assert.deepEqual(manager.getDisabledIds(), ['ext.updatable']);
+    assert.deepEqual(getStored(), [previous]);
+});
+
+test('stale, same-version and downgraded updates cannot replace an installed module', async () => {
+    const previous = { id: 'ext.updatable', version: '2.0.0', url: '/old.js' };
+    const { manager, getStored, writes } = managerWithStorage([previous]);
+    manager._prepareCode = () => assert.fail('invalid updates must be rejected before import');
+    for (const version of ['1.0.0', '2.0.0', '2.0.0+build']) {
+        await assert.rejects(manager.installFromCode(updateCode(version), { id: 'ext.updatable', update: true,
+            expectedInstall: JSON.stringify(previous) }), /not a newer/);
+    }
+    await assert.rejects(manager.installFromCode(updateCode('3.0.0'), { id: 'ext.updatable', update: true,
+        expectedInstall: JSON.stringify({ ...previous, url: '/different.js' }) }), /changed since/);
+    assert.deepEqual(getStored(), [previous]);
+    assert.equal(writes.length, 0);
+});
+
+test('update persistence failure keeps the current runtime and install record intact', async () => {
+    const previous = { id: 'ext.updatable', version: '1.0.0', url: '/old.js' };
+    const { manager, getStored, failWrites } = managerWithStorage([previous]);
+    const original = {};
+    await manager.loadModule('ext.updatable', original, { version: '1.0.0' });
+    const code = updateCode('2.0.0');
+    const integrity = await computeCodeIntegrity(code);
+    manager._prepareCode = async () => ({ id: 'ext.updatable', def: {}, integrity,
+        manifest: { id: 'ext.updatable', version: '2.0.0' } });
+    failWrites.add('installedModules');
+    await assert.rejects(manager.installFromCode(code, { id: 'ext.updatable', integrity, update: true,
+        expectedInstall: JSON.stringify(previous) }), /Could not persist/);
+    assert.equal(manager.get('ext.updatable'), original);
+    assert.deepEqual(getStored(), [previous]);
+});
+
 test('source module integrity uses deterministic SHA-256 pins', async () => {
     assert.equal(
         await computeCodeIntegrity('hello'),
@@ -103,6 +545,40 @@ test('reload lifecycle events identify transient unloads', async () => {
         ['before', { id: 'ext.reload-events', reloading: true }],
         ['after', { id: 'ext.reload-events', reloading: true }]
     ]);
+});
+
+test('reloading camera and presence modules preserves same-frame avatar updates', async () => {
+    const manager = new ModuleManager({ profileManager: null });
+    let playerPosition = 0;
+    let avatarPosition = 0;
+    const order = ['core.input', 'core.scene', 'core.entities', 'core.presence'];
+    await manager.loadModule('core.input', {});
+    await manager.loadModule('core.scene', { onUpdate() { playerPosition++; } });
+    await manager.loadModule('core.entities', {});
+    await manager.loadModule('core.presence', { onUpdate() { avatarPosition = playerPosition; } });
+    const loadedOrders = [];
+    manager.on('module:loaded', () => loadedOrders.push([...manager.loadOrder]));
+    for (const id of ['core.scene', 'core.presence', 'core.entities', 'core.scene']) {
+        await manager.reloadModule(id);
+        manager.update(1 / 60);
+        assert.equal(avatarPosition, playerPosition, 'the avatar follows this frame, not the previous frame');
+        assert.deepEqual(manager.loadOrder, order);
+    }
+    assert.ok(loadedOrders.every(value => JSON.stringify(value) === JSON.stringify(order)),
+        'dependency callbacks also observe the preserved order');
+});
+
+test('failed reload restores the original update slot along with the old module', async () => {
+    const manager = new ModuleManager({ profileManager: null });
+    const calls = [];
+    for (const id of ['first', 'middle', 'last']) {
+        await manager.loadModule(id, { onUpdate() { calls.push(id); } });
+    }
+    await assert.rejects(manager.reloadModule('middle', {
+        onLoad() { throw new Error('reload probe failed'); }
+    }), /reload probe failed/);
+    manager.update(1 / 60);
+    assert.deepEqual(calls, ['first', 'middle', 'last']);
 });
 
 test('external source rejects a core target before evaluating top-level code', async () => {
@@ -1365,4 +1841,288 @@ test('the scoped module facade exposes scan management used by the Cyberdeck', a
     assert.deepEqual(await scoped.modules.rescanInstalled('ext.seen'),
         { id: 'ext.seen', origin: 'rescan', findings: [] });
     context.dispose();
+});
+
+function spaceModuleFixture() {
+    const fixture = managerWithStorage();
+    const { manager } = fixture;
+    const events = [];
+    const id = 'ext.space-game';
+    let context = { type: 'visiting', owner: 'host', targetLayer: 7 };
+    let components = [{ id: 'game', type: 'space-required-module', enabled: true,
+        properties: { moduleId: id, forceEnable: true } }];
+    manager.modules.set('core.spaces', { api: {
+        getContext: () => ({ ...context }), getActiveLayer: () => -2,
+        getSpaceComponents: () => components
+    } });
+    const definition = {
+        onLoad() { events.push(['load', manager.getDisabledIds().includes(id)]); },
+        onEnable() { events.push(['enable']); }, onDisable() { events.push(['disable']); }
+    };
+    manager._prepareCode = async (code) => ({ id, def: definition,
+        integrity: await computeCodeIntegrity(code), manifest: { id, type: 'user' } });
+    manager._loadInstalledEntry = async () => manager.loadModule(id, definition, { id, type: 'user' });
+    const options = { id, space: { owner: 'host', layerId: 7 }, componentId: 'game', code: 'reviewed-source' };
+    const leave = async () => {
+        context = { type: 'personal', owner: 'me', targetLayer: 0 };
+        components = [];
+        manager.emit('context:changed', context);
+        await manager.spaceModuleUsage.queue;
+    };
+    return { ...fixture, events, id, definition, options, leave,
+        setComponents: (next) => { components = next; } };
+}
+
+test('space downloads are retained disabled at launch, activated temporarily, and disabled on departure', async () => {
+    const f = spaceModuleFixture();
+    assert.equal(await f.manager.acquireSpaceModule(f.options), true);
+    assert.equal(f.manager.getState(f.id), 'active');
+    assert.deepEqual(f.events[0], ['load', true], 'off-at-launch is persisted before any module onLoad code runs');
+    assert.equal(f.getStored()[0].code, 'reviewed-source');
+    assert.ok(f.manager.getDisabledIds().includes(f.id));
+    assert.equal(f.manager.getSpaceModuleUsage(f.id).count, 1);
+    await f.leave();
+    assert.equal(f.manager.has(f.id), false);
+    assert.equal(f.getStored()[0].code, 'reviewed-source', 'leaving does not uninstall the received source');
+    const restart = managerWithStorage(f.getStored(), f.manager.getDisabledIds()).manager;
+    restart._loadInstalledEntry = () => assert.fail('received modules must not evaluate on the next boot');
+    await restart.loadInstalled();
+    assert.equal(restart.has(f.id), false);
+});
+
+test('force-enable off retains the reviewed module without activating it for the space', async () => {
+    const f = spaceModuleFixture();
+    assert.equal(await f.manager.acquireSpaceModule({ ...f.options, forceEnable: false }), true);
+    assert.equal(f.manager.has(f.id), false);
+    assert.deepEqual(f.events, [], 'force-enable off never imports or initializes the source');
+    assert.ok(f.manager.getDisabledIds().includes(f.id));
+    assert.equal(f.manager.getSpaceModuleUsage(f.id), null);
+    assert.equal(f.getStored()[0].code, 'reviewed-source');
+});
+
+test('space use preserves an already personally enabled module', async () => {
+    const f = spaceModuleFixture();
+    await f.manager.loadModule(f.id, f.definition);
+    await f.manager.acquireSpaceModule({ ...f.options, code: undefined });
+    await f.leave();
+    assert.equal(f.manager.getState(f.id), 'active');
+    assert.equal(f.events.some(([event]) => event === 'disable'), false);
+});
+
+for (const stopped of ['unloaded', 'paused']) {
+    test(`space use preserves the saved enabled preference of a personally ${stopped} install`, async () => {
+        const f = spaceModuleFixture();
+        await f.manager.installFromCode(f.options.code, { id: f.id });
+        if (stopped === 'unloaded') await f.manager.unloadModule(f.id); // Cyberdeck Stop now
+        else await f.manager.setEnabled(f.id, false); // Session-only pause
+        assert.equal(f.manager.getDisabledIds().includes(f.id), false);
+        await f.manager.acquireSpaceModule({ ...f.options, code: undefined });
+        assert.equal(f.manager.getSpaceModuleUsage(f.id).keepEnabled, true);
+        assert.equal(f.manager.getDisabledIds().includes(f.id), false);
+        await f.leave();
+        assert.equal(f.manager.getState(f.id), 'active');
+        assert.equal(f.manager.getDisabledIds().includes(f.id), false);
+        const restart = managerWithStorage(f.getStored(), f.manager.getDisabledIds()).manager;
+        let bootLoads = 0;
+        restart._loadInstalledEntry = async (entry) => {
+            bootLoads++;
+            return restart.loadModule(entry.id, f.definition);
+        };
+        await restart.loadInstalled();
+        assert.equal(bootLoads, 1, 'personally enabled install is still loaded on next boot');
+        assert.equal(restart.getState(f.id), 'active');
+    });
+}
+
+test('disabling a required space module warns, can be cancelled, and an explicit re-enable makes it personal', async () => {
+    const f = spaceModuleFixture();
+    let accept = false;
+    const prompts = [];
+    f.manager.modules.set('core.ui', { api: { confirm: async (options) => {
+        prompts.push(options); return accept;
+    } } });
+    await f.manager.acquireSpaceModule(f.options);
+    assert.equal(await f.manager.setEnabled(f.id, false, { persist: true }), false);
+    assert.equal(f.manager.getState(f.id), 'active');
+    assert.match(prompts[0].message, /may break its game mode/);
+    accept = true;
+    await f.manager.setEnabled(f.id, false, { persist: true });
+    assert.equal(f.manager.has(f.id), false);
+    await f.manager.acquireSpaceModule(f.options);
+    assert.equal(f.manager.has(f.id), false, 'a confirmed manual override survives component reconciliation');
+    await f.manager.enableInstalled(f.id);
+    assert.equal(f.manager.getDisabledIds().includes(f.id), false);
+    await f.leave();
+    assert.equal(f.manager.getState(f.id), 'active', 'explicit off/on keeps the module enabled elsewhere');
+});
+
+test('keeping an already space-enabled module enabled does not require toggling it off first', async () => {
+    const f = spaceModuleFixture();
+    await f.manager.acquireSpaceModule(f.options);
+    await f.manager.setEnabled(f.id, true, { persist: true });
+    await f.leave();
+    assert.equal(f.manager.getState(f.id), 'active');
+    assert.equal(f.manager.getDisabledIds().includes(f.id), false);
+});
+
+test('failed joins release pending activation while retaining source disabled; a later join can reuse it', async () => {
+    const f = spaceModuleFixture();
+    await f.manager.acquireSpaceModule({ ...f.options, pending: true });
+    assert.equal(f.manager.getSpaceModuleUsage(f.id), null, 'preflight is not yet a current-space requirement');
+    await f.manager.finalizeSpaceModuleJoin(f.options.space, false);
+    assert.equal(f.manager.has(f.id), false);
+    await f.manager.acquireSpaceModule({ ...f.options, code: undefined, pending: true });
+    await f.manager.finalizeSpaceModuleJoin(f.options.space, true);
+    assert.equal(f.manager.getState(f.id), 'active');
+    assert.equal(f.manager.getSpaceModuleUsage(f.id).count, 1);
+    assert.equal(f.events.filter(([event]) => event === 'load').length, 2, 'retry initializes the retained reviewed source again');
+    await f.leave();
+    assert.equal(f.manager.has(f.id), false);
+});
+
+test('shared requirements and component reloads do not double-own or prematurely disable a module', async () => {
+    const f = spaceModuleFixture();
+    const second = { ...f.options, componentId: 'second' };
+    f.setComponents(['game', 'second'].map((id) => ({ id, type: 'space-required-module',
+        properties: { moduleId: f.id, forceEnable: true } })));
+    await f.manager.acquireSpaceModule(f.options);
+    await f.manager.acquireSpaceModule(f.options);
+    await f.manager.acquireSpaceModule(second);
+    assert.equal(f.manager.getSpaceModuleUsage(f.id).count, 2);
+    f.setComponents([{ id: 'second', type: 'space-required-module', properties: { moduleId: f.id } }]);
+    await f.manager.spaceModuleUsage.sync();
+    assert.equal(f.manager.getState(f.id), 'active');
+    assert.equal(f.manager.getSpaceModuleUsage(f.id).count, 1);
+    await f.leave();
+    assert.equal(f.events.filter(([event]) => event === 'disable').length, 1);
+});
+
+test('a cancelled in-flight receive cannot leave an enabled module or an activation claim behind', async () => {
+    const f = spaceModuleFixture();
+    let current = true;
+    let resume;
+    f.definition.onLoad = () => new Promise((resolve) => { resume = resolve; });
+    const receive = f.manager.acquireSpaceModule({ ...f.options, isCurrent: () => current });
+    while (!resume) await new Promise((resolve) => setImmediate(resolve));
+    current = false;
+    resume();
+    assert.equal(await receive, false);
+    assert.equal(f.manager.has(f.id), false);
+    assert.equal(f.manager.getSpaceModuleUsage(f.id), null);
+    assert.ok(f.manager.getDisabledIds().includes(f.id));
+});
+
+test('a failed receive restores profile install/disable records before reporting failure', async () => {
+    const f = spaceModuleFixture();
+    f.definition.onLoad = () => { throw new Error('bad game module'); };
+    await assert.rejects(f.manager.acquireSpaceModule(f.options), /bad game module/);
+    assert.deepEqual(f.getStored(), []);
+    assert.deepEqual(f.manager.getDisabledIds(), []);
+    assert.equal(f.manager.spaceModuleUsage.records.size, 0);
+    assert.equal(f.manager.spaceModuleUsage.claims.size, 0);
+});
+
+test('hot reload is not a personal enable choice for a borrowed space module', async () => {
+    const f = spaceModuleFixture();
+    await f.manager.acquireSpaceModule(f.options);
+    await f.manager.reloadModule(f.id, f.definition, { id: f.id, type: 'user' });
+    assert.ok(f.manager.getDisabledIds().includes(f.id));
+    await f.leave();
+    assert.equal(f.manager.has(f.id), false);
+});
+
+test('space cleanup unloads modules even when they implement no disable hook', async () => {
+    const f = spaceModuleFixture();
+    delete f.definition.onDisable;
+    let cleaned = 0;
+    f.definition.onLoad = (_grid, ctx) => ctx.use(() => { cleaned++; });
+    await f.manager.acquireSpaceModule(f.options);
+    await f.leave();
+    assert.equal(cleaned, 1);
+    assert.equal(f.manager.has(f.id), false);
+});
+
+test('safe mode during an inactive receive cannot persist newly enabled source afterward', async () => {
+    const f = spaceModuleFixture();
+    const retain = f.manager._retainSpaceModuleSource.bind(f.manager);
+    let resume;
+    f.manager._retainSpaceModuleSource = async (...args) => {
+        await new Promise((resolve) => { resume = resolve; });
+        return retain(...args);
+    };
+    const receive = f.manager.acquireSpaceModule({ ...f.options, forceEnable: false });
+    while (!resume) await new Promise((resolve) => setImmediate(resolve));
+    await f.manager.enterSafeMode();
+    resume();
+    await assert.rejects(receive, /blocked/);
+    assert.equal(f.manager.has(f.id), false);
+    assert.deepEqual(f.getStored(), []);
+});
+
+test('a cached space load completing after safe mode cannot reactivate an external module', async () => {
+    const f = spaceModuleFixture();
+    await f.manager.acquireSpaceModule({ ...f.options, forceEnable: false });
+    let resume;
+    f.definition.onLoad = () => new Promise((resolve) => { resume = resolve; });
+    const enable = f.manager.acquireSpaceModule({ ...f.options, code: undefined });
+    while (!resume) await new Promise((resolve) => setImmediate(resolve));
+    await f.manager.enterSafeMode();
+    resume();
+    assert.equal(await enable, false);
+    assert.equal(f.manager.has(f.id), false);
+    assert.ok(f.manager.getDisabledIds().includes(f.id));
+});
+
+test('failed joins clean up prepared dependent modules before their dependencies', async () => {
+    const f = spaceModuleFixture();
+    const dependentId = 'ext.space-mode';
+    const unloaded = [];
+    f.manager._prepareCode = async (code, options) => ({ id: options.id,
+        def: { onUnload() { unloaded.push(options.id); } },
+        integrity: await computeCodeIntegrity(code),
+        manifest: { id: options.id, type: 'user',
+            ...(options.id === dependentId ? { dependencies: [f.id] } : {}) }
+    });
+    await f.manager.acquireSpaceModule({ ...f.options, pending: true });
+    await f.manager.acquireSpaceModule({ ...f.options, id: dependentId, componentId: 'mode', pending: true, code: 'mode-source' });
+    await f.manager.finalizeSpaceModuleJoin(f.options.space, false);
+    assert.deepEqual(unloaded, [dependentId, f.id]);
+    assert.equal(f.manager.has(f.id), false);
+    assert.equal(f.manager.has(dependentId), false);
+    assert.equal(f.manager.spaceModuleUsage.claims.size, 0);
+    assert.equal(f.manager.spaceModuleUsage.records.size, 0);
+    assert.ok(f.manager.getDisabledIds().includes(f.id));
+    assert.ok(f.manager.getDisabledIds().includes(dependentId));
+});
+
+test('one component can claim several modules and release a removed list entry independently', async () => {
+    const f = spaceModuleFixture();
+    const secondId = 'ext.second-game';
+    f.setComponents([{ id: 'game', type: 'space-required-module', properties: {
+        modules: [{ moduleId: f.id }, { moduleId: secondId }], forceEnable: true
+    } }]);
+    await f.manager.acquireSpaceModule(f.options);
+    f.manager._prepareCode = async () => ({ id: secondId, def: f.definition,
+        integrity: await computeCodeIntegrity('second'), manifest: { id: secondId, type: 'user' } });
+    await f.manager.acquireSpaceModule({ ...f.options, id: secondId, code: 'second' });
+    assert.equal(f.manager.getSpaceModuleUsage(f.id).count, 1);
+    assert.equal(f.manager.getSpaceModuleUsage(secondId).count, 1);
+    f.setComponents([{ id: 'game', type: 'space-required-module', properties: {
+        modules: [{ moduleId: secondId }], forceEnable: true
+    } }]);
+    await f.manager.spaceModuleUsage.sync();
+    assert.equal(f.manager.has(f.id), false);
+    assert.equal(f.manager.getState(secondId), 'active');
+    await f.leave();
+    assert.equal(f.manager.has(secondId), false);
+});
+
+test('a force-off requirement cannot disable a module still required by another card', async () => {
+    const f = spaceModuleFixture();
+    await f.manager.acquireSpaceModule(f.options);
+    await f.manager.acquireSpaceModule({ ...f.options, componentId: 'optional', forceEnable: false });
+    assert.equal(f.manager.getState(f.id), 'active');
+    assert.equal(f.manager.getSpaceModuleUsage(f.id).count, 1);
+    await f.leave();
+    assert.equal(f.manager.has(f.id), false);
 });

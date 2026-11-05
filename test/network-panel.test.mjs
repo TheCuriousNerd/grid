@@ -575,7 +575,7 @@ test('the saved servers list shows an empty state when nothing is pinned', (t) =
     const { panel } = createHarness(t);
     const root = panel._buildNetworkOptions().content;
     assert.equal(root.querySelector('.gn-trusted-list .gn-empty-state').textContent,
-        'No saved servers yet.');
+        'No trusted public servers yet.');
     assert.equal(root.querySelector('.gn-trusted-section .gn-section-count').textContent, '');
 });
 
@@ -641,6 +641,46 @@ test('discoverability changes refresh the empty nearby copy in every open window
     assert.equal(firstToggle.checked, true);
     assert.match(nearbyText(first), /Scanning for nearby peers/);
     assert.match(nearbyText(second), /Scanning for nearby peers/);
+});
+
+test('LAN failures explain the macOS permission refresh and recovery restores the peer list', (t) => {
+    const { panel, net, document } = createHarness(t, {
+        peers: [], lanDiscovery: { platform: 'darwin', state: 'access-failed' }
+    });
+    const root = panel._buildNetworkOptions().content;
+    document.body.append(root);
+    const text = () => root.querySelector('.gn-nearby-list').textContent;
+    assert.match(text(), /could not access the local network/);
+    assert.match(text(), /Switch Grid Zero off and back on/);
+    net.lanDiscovery.state = 'no-peers';
+    panel.renderPeerList();
+    assert.match(text(), /No discoverable peers found/);
+    net.peers = [{ id: 'friend', name: 'Friend' }];
+    panel.renderPeerList();
+    assert.match(text(), /Friend/);
+    assert.doesNotMatch(text(), /System Settings/);
+});
+
+test('an empty LAN stops claiming it is scanning, including on older servers', (t) => {
+    const { panel } = createHarness(t, { peers: [], connectedAt: Date.now() - 16000 });
+    assert.match(panel._buildNetworkOptions().content.querySelector('.gn-nearby-list').textContent,
+        /No discoverable peers found/);
+});
+
+test('the macOS recovery action opens only Local Network settings', async (t) => {
+    const previousWindow = globalThis.window;
+    const opened = [];
+    globalThis.window = { gridDesktop: { systemPermissions: { open: async id => opened.push(id) } } };
+    t.after(() => {
+        if (previousWindow === undefined) delete globalThis.window;
+        else globalThis.window = previousWindow;
+    });
+    const { panel } = createHarness(t, { peers: [], lanDiscovery: { platform: 'darwin', state: 'no-peers' } });
+    const root = panel._buildNetworkOptions().content;
+    const button = root.querySelector('.gn-nearby-list').querySelector('button');
+    assert.equal(button.textContent, 'Open Local Network Settings');
+    await button.onclick();
+    assert.deepEqual(opened, ['local-network']);
 });
 
 test('nearby and recent peers expose keyboard-focusable More actions', (t) => {
@@ -762,4 +802,93 @@ test('teardown uses kind disposers instead of closing placed Network windows', (
         ['dispose-diagnostics-kind'],
         ['dispose-network-kind']
     ]);
+});
+
+test('Connections lists live links, pauses one, and saves an address without dialing or granting trust', async t => {
+    const h = createHarness(t, {
+        serverConnections: [{ peerId: 'remote:312', machineId: 'remote', target: '192.168.1.8:312', address: '192.168.1.8:312', transport: 'direct', status: 'connected' }],
+        saved: [], getSavedServers() { return this.saved; },
+        saveServer(address, name) { const entry = { address, name }; this.saved.push(entry); h.panel.renderSavedServers(); return entry; },
+        removeSavedServer(address) { this.saved = this.saved.filter(s => s.address !== address); h.panel.renderSavedServers(); },
+        async disconnectServer(peerId) { h.calls.push(['disconnect-server', peerId]); this.serverConnections[0].status = 'disconnected'; h.panel.renderServerConnections(); },
+        async refreshServerConnections() { h.calls.push(['refresh-servers']); }
+    });
+    const root = h.panel._buildNetworkOptions().content;
+    h.document.body.appendChild(root);
+    await root.querySelectorAll('.gn-tab')[1].onclick();
+    assert.ok(root.querySelector('.gn-server-links').textContent.includes('Direct · Connected'));
+    await root.querySelector('.gn-server-disconnect').onclick();
+    assert.deepEqual(h.calls, [['refresh-servers'], ['disconnect-server', 'remote:312']]);
+    assert.ok(root.querySelector('.gn-server-links').textContent.includes('Disconnected (paused)'));
+    const address = root.querySelector('.gn-saved-address'); address.value = 'grid.example.com:4312';
+    root.querySelector('.gn-saved-name').value = '<b>My server</b>';
+    root.querySelector('.gn-saved-form').onsubmit({ preventDefault() {} });
+    assert.equal(h.net.saved.length, 1);
+    assert.equal(h.net.trustedServers.length, 0);
+    assert.ok(root.querySelector('.gn-saved-servers').textContent.includes('<b>My server</b>'));
+    assert.equal(h.calls.length, 2, 'Save does not connect');
+    await root.querySelector('.gn-saved-remove').onclick();
+    assert.equal(h.net.saved.length, 0);
+    await root.querySelector('.gn-server-connect').onclick();
+    assert.deepEqual(h.calls.at(-1), ['connect-direct', '192.168.1.8:312']);
+});
+
+test('recent peers keep a reconnect control and explain local disconnect while the server stays connected', async t => {
+    const h = createHarness(t, { disconnectedPeers: new Set(['public-c']), async reconnectPeer(key) { h.calls.push(['reconnect', key]); return true; } });
+    const root = h.panel._buildNetworkOptions().content;
+    assert.ok(root.querySelector('.gn-recent-list').textContent.includes('Disconnected locally · messages still enabled'));
+    await root.querySelector('.gn-peer-reconnect').onclick();
+    assert.deepEqual(h.calls, [['reconnect', 'public-c']]);
+});
+
+test('server bookmarks persist by profile, validate addresses, deduplicate, and survive a manager replacement', async t => {
+    const { NetworkManager } = await import('../src/modules/core/network/NetworkManager.js');
+    const { normalizeSavedServer } = await import('../src/modules/core/network/SavedServers.js');
+    const data = new Map();
+    const grid = { modules: { get: () => null }, storage: { get: key => data.get(key), set: (key, value) => data.set(key, structuredClone(value)) } };
+    const first = new NetworkManager(grid);
+    first.saveServer('GRID.Example.com:4312', 'Studio');
+    first.saveServer('grid.example.com:4312', 'Home');
+    first.saveServer('[fd7a:115c:a1e0::8]:312', 'LAN');
+    const second = new NetworkManager(grid);
+    assert.equal(second.getSavedServers().length, 2);
+    assert.equal(second.getSavedServers()[0].name, 'Home');
+    assert.deepEqual(second.getTrustedServers(), []);
+    for (const bad of ['https://grid.example.com', 'grid.example.com:0', 'grid.example.com:65536', 'user:password@grid.example.com', 'grid.example.com?token=secret', '127.1', 'grid.example.com/path']) {
+        assert.throws(() => normalizeSavedServer(bad));
+    }
+    grid.storage.set = () => false;
+    assert.throws(() => second.removeSavedServer('grid.example.com:4312'), /Could not save/);
+    assert.equal(second.getSavedServers().length, 2, 'failed write leaves in-memory state intact');
+    assert.deepEqual(new NetworkManager({ modules: grid.modules, storage: { get() {} } }).getSavedServers(), [], 'another profile has no bookmarks');
+});
+
+test('peer reconnect restores only a fresh verified server reply; a signed DM requests that refresh and teardown settles requests', async t => {
+    const { NetworkManager } = await import('../src/modules/core/network/NetworkManager.js');
+    const manager = new NetworkManager({ modules: { get: () => null } });
+    t.after(() => manager.destroy());
+    const sent = [];
+    manager.ws = { readyState: 1, close() {} };
+    manager.send = msg => sent.push(msg);
+    manager._renderPeerList = () => {};
+    manager._updateRemoteUsers = () => {};
+    const waiting = manager.reconnectPeer('alice');
+    await manager._handleMessage({ type: 'peer-reconnect-result', payload: { requestId: sent.at(-1).requestId,
+        peer: { id: 'new-id', publicKey: 'alice', publicKeyVerified: true, name: 'Alice' } } });
+    assert.equal(await waiting, true);
+    assert.equal(manager.peers[0].id, 'new-id');
+    manager._saveRecentConnections = () => {};
+    manager.disconnectPeer('new-id');
+    assert.equal(manager.peers.length, 0);
+    assert.ok(manager.disconnectedPeers.has('alice'));
+    manager._verifySignedMessage = async () => ({ verified: true, signer: 'alice', data: { type: 'avatar-emote' } });
+    manager._validateSignerMatchesPeer = () => true;
+    await manager._handleMessage({ type: 'direct-message', from: 'new-id', data: { signed: true } });
+    assert.equal(manager._peerReconnects.size, 0, 'background avatar traffic does not undo local disconnect');
+    manager._verifySignedMessage = async () => ({ verified: true, signer: 'alice', data: { type: 'direct-chat' } });
+    await manager._handleMessage({ type: 'direct-message', from: 'new-id', data: { signed: true } });
+    assert.equal(sent.at(-1).type, 'reconnect-peer', 'verified contact restores presence through a fresh roster request');
+    const pending = [...manager._peerReconnects.values()][0].promise;
+    manager.destroy();
+    assert.equal(await pending, false);
 });

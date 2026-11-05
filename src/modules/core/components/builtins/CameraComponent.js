@@ -400,6 +400,20 @@ export class CameraComponentRuntime {
         return released;
     }
 
+    broadcast() {
+        if (this.destroyed || !this.registration) return false;
+        const api = sceneFor(this.context)?.api;
+        const state = api?.getBroadcastState?.();
+        // Authored interactions can cut only a locally armed, already-running
+        // output. They never open windows or change the editor's camera.
+        if (state?.running !== true || state.allowAuthoredSwitches !== true) return false;
+        const selected = api?.selectBroadcastCamera?.(
+            this.context.getComponent()?.id, { source: 'authored' }
+        ) === true;
+        if (selected) this._setStatus('Selected for local broadcast');
+        return selected;
+    }
+
     preview(args = {}, source = null) {
         if (this.destroyed || !this.registration) return false;
         this._endPreview();
@@ -579,6 +593,7 @@ export function createCameraComponentDefinition() {
             preview: cameraAction('Preview camera locally', 'preview'),
             'end-preview': cameraAction('End camera preview', 'endPreview'),
             activate: cameraAction('Activate camera locally', 'activate'),
+            broadcast: cameraAction('Select for armed local broadcast', 'broadcast'),
             release: cameraAction('Return to navigation camera', 'release')
         },
         // Camera activation is deliberately never replicated. Authored camera

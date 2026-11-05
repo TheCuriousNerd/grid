@@ -1814,3 +1814,26 @@ test('a placement redo that cannot reclaim its id fails without stranding record
     assert.deepEqual(placed.map((entity) => entity.id).filter((id) => entities.has(id)),
         placed.map((entity) => entity.id));
 });
+
+test('Flatland image placement grid-aligns independently of the spatial flat preference', () => {
+    const image = { name: 'photo.png', mimeType: 'application/octet-stream', position: { x: 3, y: 2, z: 4 } };
+    for (const spawnFlat of [false, true]) {
+        const placed = applyMediaSpawnOrientation(image, 'core:file', {
+            viewMode: 'flatland', spawnFlat,
+            getRotation: () => assert.fail('Flatland must not apply face-user yaw')
+        });
+        assert.deepEqual(placed.rotation, { x: -Math.PI / 2, y: 0, z: 0 });
+        const restored = JSON.parse(JSON.stringify(placed));
+        for (const viewMode of ['spatial', 'flatland']) {
+            assert.equal(applyMediaSpawnOrientation(restored, 'core:file', { viewMode, spawnFlat }), restored);
+        }
+    }
+    const authored = { ...image, rotation: { x: .1, y: .7, z: .3 } };
+    assert.equal(applyMediaSpawnOrientation(authored, 'core:file', { viewMode: 'flatland' }), authored);
+    assert.equal(applyMediaSpawnOrientation(image, 'core:file', { viewMode: 'spatial' }), image);
+    for (const name of ['scan.pdf', 'clip.mp4', 'model.glb']) {
+        const other = { name };
+        assert.equal(applyMediaSpawnOrientation(other, 'core:file', { viewMode: 'flatland' }), other);
+    }
+    assert.equal(applyMediaSpawnOrientation(image, 'core:cube', { viewMode: 'flatland' }), image);
+});

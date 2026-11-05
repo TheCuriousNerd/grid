@@ -1,3 +1,4 @@
+import { registerModelAttachmentSource, listModelAttachmentTargets } from '../src/modules/core/assets/ModelAttachmentTargets.js';
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import * as THREE from 'three';
@@ -6,6 +7,7 @@ import { cloneComponentInstances } from '../src/modules/core/components/Componen
 import {
     PREFAB_STORE_VERSION,
     PREFAB_DEFINITION_VERSION,
+    PREFAB_MAX_OBJECTS,
     PREFAB_THUMBNAIL_HEIGHT,
     PREFAB_THUMBNAIL_MAX_BYTES,
     PREFAB_THUMBNAIL_WIDTH,
@@ -27,6 +29,7 @@ import {
 } from '../src/modules/core/inventory/ObjectTemplatePane.js';
 import { snapshotPrefabRevision } from '../src/modules/core/inventory/PrefabLinks.js';
 import CoreInventory from '../src/modules/core/inventory/index.js';
+import { WorldInteractions } from '../src/modules/core/ui/WorldInteractions.js';
 import {
     Entity,
     normalizeObjectRotationSpeed
@@ -241,6 +244,137 @@ test('Prefab manager persists per user and instantiates through the undoable UI 
     assert.equal(calls.prepared.length, 1);
     assert.equal(manager.get(template.id).data.components[0].id, 'audio',
         'instantiation does not mutate the stored archetype');
+});
+
+test('Prefab capture cancels after a profile change or manager reload while making its thumbnail', async () => {
+    for (const change of ['profile', 'reload', 'caller']) {
+        const { grid, calls, modules } = managerHarness();
+        const manager = new PrefabManager(grid);
+        await manager.init();
+        let current = true;
+        manager._captureThumbnail = async () => {
+            if (change === 'profile') modules.set('core.users', { api: { getCurrentUser: () => ({ publicKey: 'other-user' }) } });
+            else if (change === 'reload') manager.destroy();
+            else current = false;
+            return null;
+        };
+        await assert.rejects(manager.createFromEntity(entity(), 'Cancelled capture', { isCurrent: () => current }), /cancelled/);
+        assert.equal(calls.saved.length, 0);
+        assert.equal(manager.list().length, 0);
+    }
+});
+
+test('a queued Prefab capture cannot save into a different profile and removes only its own insertion', async () => {
+    const { grid, calls, modules } = managerHarness();
+    const manager = new PrefabManager(grid);
+    await manager.init();
+    let release;
+    manager._saving = new Promise(resolve => { release = resolve; });
+    manager._captureThumbnail = async () => null;
+    const capture = manager.createFromEntity(entity(), 'Queued capture');
+    await new Promise(resolve => setImmediate(resolve));
+    manager.templates.push({ id: 'later-edit', version: 1, name: 'Keep this edit', type: 'core:cube', data: {} });
+    modules.set('core.users', { api: { getCurrentUser: () => ({ publicKey: 'other-user' }) } });
+    release();
+    await assert.rejects(capture, /cancelled/);
+    assert.equal(calls.saved.length, 0);
+    assert.deepEqual(manager.list().map(item => item.id), ['later-edit']);
+});
+
+test('a later queued library edit never persists a cancelled capture', async () => {
+    const { grid, calls } = managerHarness();
+    const manager = new PrefabManager(grid);
+    await manager.init();
+    let release, current = true;
+    manager._saving = new Promise(resolve => { release = resolve; });
+    manager._captureThumbnail = async () => null;
+    const capture = manager.createFromEntity(entity(), 'Cancelled capture', { isCurrent: () => current });
+    await new Promise(resolve => setImmediate(resolve));
+    manager.templates.push({ id: 'later-edit', version: 1, name: 'Keep', type: 'core:cube', data: {} });
+    const rename = manager.rename('later-edit', 'Keep renamed');
+    current = false;
+    release();
+    await assert.rejects(capture, /cancelled/);
+    await rename;
+    assert.deepEqual(calls.saved.at(-1).value.templates.map(item => item.name), ['Keep renamed']);
+});
+
+test('Prefab capture rejects storage failures, removes only its insertion, and permits a later retry', async t => {
+    for (const failure of ['error', 'false', 'unsuccessful', 'empty', 'missing-api', 'missing-method', 'throw']) {
+        await t.test(failure, async () => {
+            const { grid, calls, modules } = managerHarness();
+            const manager = new PrefabManager(grid);
+            await manager.init();
+            manager._captureThumbnail = async () => null;
+            const storage = modules.get('core.storage');
+            const save = storage.api.saveFile;
+            const existing = await manager.createFromEntity(entity(), 'Keep this Prefab');
+            if (failure === 'missing-api') modules.delete('core.storage');
+            else if (failure === 'missing-method') delete storage.api.saveFile;
+            else storage.api.saveFile = async () => {
+                if (failure === 'throw') throw new Error('Backend unavailable');
+                return failure === 'error' ? { error: 'Disk full' }
+                    : failure === 'false' ? false
+                    : failure === 'unsuccessful' ? { success: false } : undefined;
+            };
+            await assert.rejects(manager.createFromEntity(entity(), 'Failed capture'),
+                /storage is unavailable|rejected the Prefab save|Backend unavailable/);
+            assert.deepEqual(manager.list().map(item => item.id), [existing.id]);
+            assert.equal(calls.saved.length, 1);
+            modules.set('core.storage', storage);
+            storage.api.saveFile = async (...args) => { await save(...args); return { success: true }; };
+            const retry = await manager.createFromEntity(entity(), 'Retry');
+            assert.deepEqual(manager.list().map(item => item.id), [retry.id, existing.id]);
+            const reloaded = new PrefabManager(grid);
+            storage.api.readFile = async () => calls.saved.at(-1).value;
+            await reloaded.init();
+            assert.deepEqual(reloaded.list().map(item => item.name).sort(), ['Keep this Prefab', 'Retry']);
+        });
+    }
+});
+
+test('legacy and graph Prefab placement cancel after manifest preparation changes the world', async () => {
+    for (const kind of ['legacy', 'graph']) {
+        const { grid, calls, modules } = managerHarness();
+        const manager = new PrefabManager(grid);
+        await manager.init();
+        manager._captureThumbnail = async () => null;
+        const definition = kind === 'legacy' ? await manager.createFromEntity(entity()) : prefabDefinition('graph', 'Graph');
+        manager.templates = [definition];
+        let layer = 0;
+        Object.assign(modules.get('core.spaces').api, { getContext: () => ({ type: 'personal' }), getActiveLayer: () => layer });
+        modules.get('core.files').api.prepareManifestForCurrentSpace = async data => {
+            layer = 1;
+            return data;
+        };
+        await assert.rejects(manager.instantiate(definition.id), /cancelled/);
+        assert.equal(calls.spawned.length + calls.graphs.length, 0);
+    }
+});
+
+test('legacy and graph Prefab placement forward revocation to the final spawn API', async () => {
+    for (const kind of ['legacy', 'graph']) {
+        const { grid, modules } = managerHarness();
+        const manager = new PrefabManager(grid);
+        await manager.init();
+        manager._captureThumbnail = async () => null;
+        const definition = kind === 'legacy' ? await manager.createFromEntity(entity()) : prefabDefinition('graph', 'Graph');
+        manager.templates = [definition];
+        let current = true;
+        const controller = new AbortController();
+        const spawn = async options => {
+            await Promise.resolve();
+            current = false;
+            assert.equal(options?.signal, controller.signal);
+            if (options?.isCurrent?.() === false) throw new Error('Placement was cancelled');
+            throw new Error('Spawn received no cancellation boundary');
+        };
+        modules.get('core.ui').api.spawnEntityFromData = async (_type, _data, _label, options) => spawn(options);
+        modules.get('core.ui').api.spawnEntityGraphFromData = async (_records, _label, options) => spawn(options);
+        await assert.rejects(manager.instantiate(definition.id, null, {
+            signal: controller.signal, isCurrent: () => current
+        }), /cancelled/);
+    }
 });
 
 test('Prefab placement uses the viewer-local scene placement pose', () => {
@@ -1709,4 +1843,139 @@ test('Update Preview renders a live instance, or a stand-in of the same type', a
     assert.deepEqual(rendered, [['linked-1']],
         'the Prefab’s own instance outranks a selected stand-in');
     await assert.rejects(manager.captureThumbnail('missing-prefab'), /no longer available/);
+});
+
+
+test('large deep Prefabs capture, reload, expand, and place at the shared object limit', async () => {
+    const harness = managerHarness();
+    const objects = Array.from({ length: PREFAB_MAX_OBJECTS }, (_, index) =>
+        hierarchyEntity(`part-${index}`, `Part ${index}`, {
+            components: index === 0 ? [] : [{
+                id: `attach-${index}`, type: 'parent-attachment', version: 1, enabled: true,
+                properties: { parentObjectId: `part-${index - 1}`, localX: 0.01 }
+            }]
+        }));
+    const live = new Map(objects.map((object) => [object.id, object]));
+    const api = {
+        getTypes: () => ['core:cube'],
+        get: (id) => live.get(id) || null,
+        getAll: () => [...live.values()]
+    };
+    harness.modules.set('core.entities', { api });
+    for (const object of objects) harness.activeIds.add(object.id);
+    const manager = new PrefabManager(harness.grid);
+    await manager.init();
+    manager._captureThumbnail = async () => null;
+    const definition = await manager.createFromEntity(objects[0]);
+    assert.equal(definition.nodes.length, PREFAB_MAX_OBJECTS);
+    assert.equal(definition.nodes.at(-1).parentNodeId, `node-${PREFAB_MAX_OBJECTS - 1}`);
+    assert.equal(manager._attachedSubtree(objects[0]).length, PREFAB_MAX_OBJECTS);
+    const stored = structuredClone(harness.calls.saved.at(-1).value);
+    const loadedHarness = managerHarness(stored);
+    const loaded = new PrefabManager(loadedHarness.grid);
+    await loaded.init();
+    assert.equal(loaded.get(definition.id).nodes.length, PREFAB_MAX_OBJECTS);
+    await loaded.instantiateLinked(definition.id, { x: 1, y: 2, z: 3 });
+    const records = loadedHarness.calls.graphs[0].records;
+    assert.equal(records.length, PREFAB_MAX_OBJECTS);
+    assert.equal(new Set(records.map((record) => record.data.id)).size, PREFAB_MAX_OBJECTS);
+    assert.equal(records.at(-1).data.components[0].properties.parentObjectId,
+        records.at(-2).data.id);
+    WorldInteractions.prototype._validateGraphRecords.call({ grid: loadedHarness.grid }, records);
+
+    const extra = hierarchyEntity('extra', 'Extra', {
+        components: [{ id: 'attach-extra', type: 'parent-attachment', enabled: true,
+            properties: { parentObjectId: objects.at(-1).id } }]
+    });
+    live.set(extra.id, extra);
+    harness.activeIds.add(extra.id);
+    await assert.rejects(manager.createFromEntity(objects[0]),
+        new RegExp(`at most ${PREFAB_MAX_OBJECTS} objects`));
+    assert.equal(harness.calls.saved.length, 1, 'oversized captures never persist a partial graph');
+    assert.throws(() => WorldInteractions.prototype._validateGraphRecords.call(
+        { grid: loadedHarness.grid }, [...records, records[0]]
+    ), new RegExp(`between 1 and ${PREFAB_MAX_OBJECTS}`));
+
+    const oversized = structuredClone(definition);
+    oversized.nodes.push({ ...structuredClone(definition.nodes.at(-1)), id: 'extra-node' });
+    assert.equal(normalizePrefabDefinition(oversized), null);
+    const parent = prefabDefinition('large-parent', 'Parent', {
+        nestedPrefabs: [{ id: 'large-mount', definitionId: definition.id,
+            definitionRevision: 1, mountNodeId: 'root' }]
+    });
+    loaded.templates.push(parent);
+    await assert.rejects(loaded.instantiate(parent.id),
+        new RegExp(`exceeds ${PREFAB_MAX_OBJECTS} objects`));
+    assert.equal(loadedHarness.calls.graphs.length, 1, 'expansion fails before spawning');
+});
+
+
+test('Prefab capture and placement preserve bone-local offsets while remapping the model reference', async () => {
+    const root = hierarchyEntity('model-source', 'Rig');
+    root.mesh = new THREE.Group();
+    const model = new THREE.Group(), bone = new THREE.Bone();
+    bone.name = 'Hand'; bone.position.set(1, 2, 3); model.add(bone); root.mesh.add(model);
+    registerModelAttachmentSource(root, model, model);
+    const key = listModelAttachmentTargets(root)[0].value;
+    const child = hierarchyEntity('anchor-source', 'Hand anchor', { components: [{
+        id: 'bone-attachment', type: 'parent-attachment', version: 1, enabled: true,
+        properties: { parentObjectId: root.id, parentBone: key, localX: 0.25, localY: 0, localZ: 0,
+            localRotationX: 0, localRotationY: 10, localRotationZ: 0,
+            localScaleX: 1, localScaleY: 1, localScaleZ: 1 }
+    }] });
+    child.type = 'core:group';
+    const { grid, calls, activeIds, modules } = managerHarness();
+    const live = new Map([[root.id, root], [child.id, child]]);
+    for (const id of live.keys()) activeIds.add(id);
+    modules.set('core.entities', { api: { getTypes: () => ['core:cube', 'core:group'], get: id => live.get(id), getAll: () => [...live.values()] } });
+    const manager = new PrefabManager(grid); await manager.init();
+    const definition = await manager.createFromEntity(root);
+    assert.equal(definition.nodes[1].transform.position.x, 1.25, 'fallback is relative to the object');
+    assert.equal(definition.nodes[1].data.components[0].properties.localX, 0.25, 'offset remains relative to the bone');
+    await manager.instantiate(definition.id, { x: 10, y: 0, z: 0 });
+    const [placedRoot, placedChild] = calls.graphs.at(-1).records;
+    const attachment = placedChild.data.components[0].properties;
+    assert.equal(attachment.parentObjectId, placedRoot.data.id);
+    assert.equal(attachment.parentBone, key);
+    assert.equal(attachment.localX, 0.25, 'placement must not apply the bone origin twice');
+    assert.equal(attachment.localRotationY, 10);
+});
+
+
+test('nested pose-rig prefabs and duplicated controls remap model and IK pole references without changing bone offsets', async () => {
+    const root = hierarchyEntity('rig-model', 'Rig'), upper = hierarchyEntity('rig-upper', 'Upper'), pole = hierarchyEntity('rig-pole', 'Pole');
+    const attachment = (parent, bone, extras = {}) => ({ id: `attach-${bone}`, type: 'parent-attachment', version: 1, enabled: true,
+        properties: { parentObjectId: parent, boneModelObjectId: root.id, parentBone: `humanoid:${bone}`, boneMode: 'pose',
+            localX: 0, localY: 0, localZ: 0, localRotationX: 0, localRotationY: 0, localRotationZ: 25,
+            localScaleX: 1, localScaleY: 1, localScaleZ: 1, ...extras } });
+    root.mesh = new THREE.Group();
+    const model = new THREE.Group(), upperBone = new THREE.Bone(), handBone = new THREE.Bone();
+    upperBone.name = 'leftUpperArm'; handBone.name = 'leftHand'; handBone.position.x = 1;
+    model.add(upperBone); upperBone.add(handBone); root.mesh.add(model);
+    registerModelAttachmentSource(root, model, model);
+    const key = name => listModelAttachmentTargets(root).find(target => target.label === name).value;
+    upper.data.components = [attachment(root.id, 'leftUpperArm', { parentBone: key('leftUpperArm') })];
+    pole.data.components = [{ id: 'pole-parent', type: 'parent-attachment', version: 1, enabled: true, properties: { parentObjectId: root.id } }];
+    const hand = hierarchyEntity('rig-hand', 'Hand', { components: [attachment(upper.id, 'leftHand', { parentBone: key('leftHand'), boneMode: 'ik', ikPoleObjectId: pole.id, localX: 0.2 })] });
+    for (const object of [root, upper, pole, hand]) object.type = 'core:group';
+    const { grid, calls, activeIds, modules } = managerHarness();
+    const live = new Map([root, upper, pole, hand].map(object => [object.id, object]));
+    for (const id of live.keys()) activeIds.add(id);
+    modules.set('core.entities', { api: { getTypes: () => ['core:group'], get: id => live.get(id), getAll: () => [...live.values()] } });
+    const manager = new PrefabManager(grid); await manager.init();
+    const definition = await manager.createFromEntity(root);
+    await manager.instantiate(definition.id, { x: 10, y: 2, z: 3 });
+    const records = calls.graphs.at(-1).records;
+    const byName = new Map(records.map(record => [record.data.name, record]));
+    const props = byName.get('Hand').data.components[0].properties;
+    assert.equal(props.parentObjectId, byName.get('Upper').data.id);
+    assert.equal(props.boneModelObjectId, byName.get('Rig').data.id);
+    assert.equal(props.ikPoleObjectId, byName.get('Pole').data.id);
+    assert.equal(props.boneMode, 'ik'); assert.equal(props.localX, 0.2); assert.equal(props.localRotationZ, 25);
+    const copy = structuredClone(hand.data.components), world = Object.create(WorldInteractions.prototype);
+    world._remapDirectComponentObjectIds(copy, new Map([[upper.id, 'copy-upper'], [root.id, 'copy-model'], [pole.id, 'copy-pole']]));
+    assert.equal(copy[0].properties.parentObjectId, 'copy-upper');
+    assert.equal(copy[0].properties.boneModelObjectId, 'copy-model');
+    assert.equal(copy[0].properties.ikPoleObjectId, 'copy-pole');
+    assert.equal(hand.data.components[0].properties.boneModelObjectId, root.id, 'source stays untouched');
 });

@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import { getSpaceUserRestriction, allowSpaceUserAction } from '../spaces/SpaceUserPolicy.js';
 import {
     getDefaultModelUpAxis,
     getPortableModelUpAxis,
@@ -59,6 +60,9 @@ export class InventoryManager {
             // Hot reload: adopt the carried store instead of re-reading disk.
             this.items = previousState.items;
             this.prefs = { ...this.prefs, ...previousState.prefs };
+            // A replacement must not overtake cleanup of a cancelled import
+            // that is still persisting through the previous manager.
+            this._saving = previousState.saving || this._saving;
             this.loaded = true;
             return;
         }
@@ -73,7 +77,8 @@ export class InventoryManager {
     }
 
     destroy() {
-        // Last mutation already awaited its save; nothing pending to flush.
+        // Revoke pending imports. Reload carries their save/cleanup queue so
+        // the replacement cannot overtake a write already in flight.
         this.loaded = false;
     }
 
@@ -174,6 +179,71 @@ export class InventoryManager {
         };
         const added = await this.addItems([meta], path);
         return added ? meta : null;
+    }
+
+    // Guarded import for asynchronous authoring clients. Bytes may finish
+    // storing after cancellation, but an old session cannot add them to a
+    // replacement profile's Inventory. Queue the final check with persistence.
+    async importAssetFile(file, path = [], { signal, isCurrent } = {}) {
+        const users = () => this.grid.modules.get('core.users')?.api;
+        const owner = users()?.getCurrentUser?.()?.publicKey;
+        const storage = this.grid.modules.get('core.storage')?.api;
+        const saveFile = storage?.saveFile;
+        const files = this.grid.modules.get('core.files')?.api;
+        const items = this.items, filename = this._storeFilename();
+        const current = () => !!owner && this.loaded && this.items === items && !signal?.aborted &&
+            users()?.getCurrentUser?.()?.publicKey === owner &&
+            this.grid.modules.get('core.storage')?.api === storage && this.grid.modules.get('core.files')?.api === files &&
+            storage?.saveFile === saveFile &&
+            (!isCurrent || isCurrent() === true);
+        const check = () => { if (!current()) throw new Error('Asset import context changed'); };
+        if (!Array.isArray(path) || path.length > 32 || path.some(id => typeof id !== 'string' || !id)) throw new Error('Invalid Inventory folder path');
+        check();
+        if (typeof files?.storeFile !== 'function' || typeof saveFile !== 'function') throw new Error('Asset import storage is unavailable');
+        const stored = await files.storeFile(file);
+        check();
+        if (!stored?.hash) throw new Error('Asset import did not store a file');
+        const meta = { ...stored, cid: crypto.randomUUID(), isDirectory: false, addedAt: Date.now() };
+        const operation = this._saving.catch(() => {}).then(async () => {
+            check();
+            const folder = this.resolveFolder(path);
+            if (!folder) throw new Error('The Inventory folder no longer exists');
+            const snapshot = () => JSON.parse(JSON.stringify({ version: 1, prefs: this.prefs, items }));
+            const failed = result => result == null || result === false || result.error || result.success === false;
+            let committed = false;
+            try {
+                // Keep the candidate out of live state until its write and
+                // context checks finish, including across Inventory reloads.
+                const candidate = snapshot();
+                let children = candidate.items;
+                for (const cid of path) children = children.find(item => item.cid === cid).children;
+                children.push(meta);
+                check();
+                const saved = await saveFile.call(storage, filename, candidate);
+                if (failed(saved)) throw new Error('Asset import could not save Inventory');
+                committed = true;
+                check();
+                if (this.resolveFolder(path)?.children !== folder.children) throw new Error('The Inventory folder no longer exists');
+            } catch (error) {
+                if (committed) {
+                    try {
+                        // The successful write may have outlived its authority.
+                        // Restore the original document before releasing the
+                        // save queue, preserving unrelated in-memory edits.
+                        const restored = await saveFile.call(storage, filename, snapshot());
+                        if (failed(restored)) throw new Error('Inventory restore was rejected');
+                    } catch (cause) {
+                        throw new Error('Asset import could not restore Inventory after cancellation', { cause });
+                    }
+                }
+                throw error;
+            }
+            folder.children.push(meta);
+            this.grid.modules.emit('inventory:changed', {});
+            return meta;
+        });
+        this._saving = operation.catch(() => {});
+        return await operation;
     }
 
     // Resolve HTML drag payload records to local file bytes without exposing
@@ -449,6 +519,7 @@ export class InventoryManager {
     }
 
     _canLocally(action, targetOwnerId, targetAccess) {
+        if (getSpaceUserRestriction(this.grid, action)) return false;
         // While visiting, the layer owner enforces permissions authoritatively.
         if (this._isVisiting()) return true;
         const permissions = this.grid.modules.get('core.permissions');
@@ -613,7 +684,14 @@ export class InventoryManager {
                     }
                 } else if (op.snapshot && !entities.api.get(op.snapshot.id)) {
                     const entity = await entities.api.spawn(
-                        op.snapshot.type, JSON.parse(JSON.stringify(op.snapshot.data)));
+                        op.snapshot.type,
+                        JSON.parse(JSON.stringify(op.snapshot.data)),
+                        {
+                            allowUnavailableType: true,
+                            preserveSerializedData: true,
+                            requiredId: op.snapshot.id
+                        }
+                    );
                     if (entity && op.snapshot.children && typeof entity.setChildren === 'function') {
                         entity.setChildren(JSON.parse(JSON.stringify(op.snapshot.children)));
                     }
@@ -703,7 +781,12 @@ export class InventoryManager {
                         const entity = await live()?.api?.spawn?.(
                             snapshot.type,
                             JSON.parse(JSON.stringify(snapshot.data)),
-                            { requiredId: snapshot.id }
+                            {
+                                allowUnavailableType: true,
+                                preserveSerializedData: true,
+                                requiredId: snapshot.id,
+                                userInitiated: true
+                            }
                         );
                         if (!entity) {
                             for (const id of respawned) live()?.api?.remove?.(id);
@@ -838,6 +921,9 @@ export class InventoryManager {
     }
 
     async _spawnManifest(meta, position) {
+        const entityType = meta?.itemType === 'module' ? 'core:module'
+            : meta?.isDirectory ? 'core:directory' : 'core:file';
+        if (!allowSpaceUserAction(this.grid, 'entity:spawn', { entityType })) return null;
         const entities = this.grid.modules.get('core.entities');
         const spaces = this.grid.modules.get('core.spaces');
         if (!entities?.api?.spawn) return null;

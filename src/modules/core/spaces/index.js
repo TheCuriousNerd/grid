@@ -622,8 +622,10 @@ export default {
         this.api.getEntityLayerId = this.api.getEntityLayerId.bind(this);
         this.api.moveEntitiesToLayer = this.api.moveEntitiesToLayer.bind(this);
         this.api.moveEntityToLayer = this.api.moveEntityToLayer.bind(this);
+        this.api.removeOwnedEntitiesByTag = this.api.removeOwnedEntitiesByTag.bind(this);
         this.api.getLayerContext = this.api.getLayerContext.bind(this);
         this.api.getRemoteWireEntityId = this.api.getRemoteWireEntityId.bind(this);
+        this.api.getAvatarPermissionLevel = this.api.getAvatarPermissionLevel.bind(this);
         this.api.getSpaceComponents = this.api.getSpaceComponents.bind(this);
         this.api.commitSpaceComponents = this.api.commitSpaceComponents.bind(this);
         this.api.refreshEntityVisibility = this.api.refreshEntityVisibility.bind(this);
@@ -686,6 +688,9 @@ export default {
         this.api.returnToPlaza = this.api.returnToPlaza.bind(this);
         this.api.returnHome = this.api.returnHome.bind(this);
         this.api.getContext = this.api.getContext.bind(this);
+        this.api.beginTransformPreview = this.api.beginTransformPreview.bind(this);
+        this.api.updateTransformPreview = this.api.updateTransformPreview.bind(this);
+        this.api.endTransformPreview = this.api.endTransformPreview.bind(this);
         this.api.commitEntityTransform = this.api.commitEntityTransform.bind(this);
         this.api.getStartupPreference = this.api.getStartupPreference.bind(this);
         this.api.setStartupPreference = this.api.setStartupPreference.bind(this);
@@ -729,7 +734,14 @@ export default {
         if (state) return state;
     },
 
+    onUpdate() {
+        this.manager?.transformPreview.updateOutgoing();
+    },
+
     api: {
+        getAvatarPermissionLevel(publicKey, layerId) {
+            return this.manager.getAvatarPermissionLevel(publicKey, layerId);
+        },
         async load(id, layer = 0) {
             return await this.manager.load(id, layer);
         },
@@ -806,6 +818,12 @@ export default {
 
         moveEntityToLayer(entityId, targetLayerId) {
             return this.manager.moveEntityToLayer(entityId, targetLayerId);
+        },
+
+        // Lifecycle cleanup across loaded worlds and unloaded personal layers.
+        // Requires an exact boolean data tag and the current profile's key.
+        removeOwnedEntitiesByTag(tag, ownerPublicKey) {
+            return this.manager.removeOwnedEntitiesByTag(tag, ownerPublicKey);
         },
 
         getLayerContext(layerId) {
@@ -904,8 +922,8 @@ export default {
             return this.manager.listWorldEntries();
         },
 
-        async createWorldSave(name, preview = null) {
-            return await this.manager.createWorldSave(name, preview);
+        async createWorldSave(name, preview = null, options = {}) {
+            return await this.manager.createWorldSave(name, preview, options);
         },
 
         exportWorldSave(saveId) {
@@ -1081,6 +1099,18 @@ export default {
         // Get current context (plaza, personal, or visiting)
         getContext() {
             return this.manager.getContext();
+        },
+
+        beginTransformPreview(entityIds) {
+            return this.manager.transformPreview.begin(entityIds);
+        },
+
+        updateTransformPreview(token) {
+            this.manager.transformPreview.send(token);
+        },
+
+        endTransformPreview(token) {
+            this.manager.transformPreview.send(token,true);
         },
 
         // Persist + sync an entity transform changed locally (move tool)

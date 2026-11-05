@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import { supportsDesktopAudio } from './desktop-audio.js';
 
 import { displayCaptureFrameKey } from './display-capture.js';
 import {
@@ -11,6 +12,7 @@ import {
 } from './desktop-sharing-policy.js';
 
 export const DESKTOP_SHARING_IPC = Object.freeze({
+    capabilities: 'grid:desktop-sharing-capabilities',
     choose: 'grid:desktop-sharing-choose',
     cancelPicker: 'grid:desktop-sharing-cancel-picker',
     current: 'grid:desktop-sharing-current',
@@ -41,6 +43,8 @@ function rendererSelection(selection, {
         selectionId: selection.selectionId,
         name: selection.source.label,
         type: selection.source.type,
+        shareComputerAudio: selection.shareComputerAudio === true,
+        ...(selection.portal ? { portal: true } : {}),
         mode: selection.mode
     };
 }
@@ -64,7 +68,9 @@ export function registerDesktopSharingIpc({
     excludeSource = null,
     pipeWirePortal = false,
     createSelectionId = () => crypto.randomBytes(24).toString('base64url'),
-    registry = null
+    registry = null,
+    platform = process.platform,
+    systemVersion = process.getSystemVersion?.() || ''
 } = {}) {
     if (typeof ipcMain?.handle !== 'function'
         || typeof desktopCapturer?.getSources !== 'function'
@@ -76,6 +82,7 @@ export function registerDesktopSharingIpc({
         || typeof broker?.release !== 'function') {
         throw new TypeError('Desktop sharing IPC dependencies are incomplete');
     }
+    const audioSupported = supportsDesktopAudio(platform, systemVersion);
     const selections = registry || createDesktopSharingSelectionRegistry({
         createSelectionId
     });
@@ -131,12 +138,17 @@ export function registerDesktopSharingIpc({
         }
     };
 
+    ipcMain.handle(DESKTOP_SHARING_IPC.capabilities, (event, payload = {}) => {
+        contextFor(event, payload);
+        return { audioSupported };
+    });
+
     ipcMain.handle(DESKTOP_SHARING_IPC.choose, async (event, payload = {}) => {
         const context = contextFor(event, payload);
-        if (pipeWirePortal === true) {
+        if (payload.shareComputerAudio === true && !audioSupported) {
             return rendererSelection(null, {
-                reason: 'unsupported',
-                message: 'Linux PipeWire sharing needs Grid’s dedicated portal flow'
+                reason: 'audio-unsupported',
+                message: 'Computer audio sharing requires macOS 13 or later, Windows, or Linux with PulseAudio.'
             });
         }
         const chooseTask = async (pickerSignal) => {
@@ -145,7 +157,8 @@ export function registerDesktopSharingIpc({
             }
             const expectedSelectionId = selections.current(context)?.selectionId || null;
             const mode = normalizeDesktopSharingMode(payload.mode, 'all');
-            const types = desktopSharingSourceTypes(mode);
+            const types = pipeWirePortal ? ['screen', 'window'] : desktopSharingSourceTypes(mode);
+            const shareComputerAudio = audioSupported && payload.shareComputerAudio === true;
             let entries;
             try {
                 const sources = await desktopCapturer.getSources({
@@ -157,7 +170,8 @@ export function registerDesktopSharingIpc({
                     return rendererSelection(null, { cancelled: true, reason: 'stale' });
                 }
                 entries = filterDesktopSharingSources(sources, {
-                    mode,
+                    mode: pipeWirePortal ? 'all' : mode,
+                    requireDisplayId: !pipeWirePortal,
                     excludeSource: typeof excludeSource === 'function'
                         ? (source, details) => excludeSource(source, {
                             ...details,
@@ -171,7 +185,7 @@ export function registerDesktopSharingIpc({
                 }
                 throw new Error('Could not enumerate shareable screens and windows');
             }
-            if (!entries.length) {
+            if (!entries.length || (pipeWirePortal && entries.length !== 1)) {
                 return rendererSelection(null, {
                     reason: 'unavailable',
                     message: 'No capturable screens or windows are available'
@@ -184,6 +198,7 @@ export function registerDesktopSharingIpc({
                     parent: context.owner,
                     sources: entries.map((entry) => entry.source),
                     target: 'Grid',
+                    shareComputerAudio,
                     privacyMessage: 'Everything visible inside the selected source can be shared with authorized viewers.',
                     signal: pickerSignal
                 });
@@ -203,6 +218,15 @@ export function registerDesktopSharingIpc({
             const currentSelectionId = selections.current(context)?.selectionId || null;
             if (currentSelectionId !== expectedSelectionId) {
                 return rendererSelection(null, { cancelled: true, reason: 'stale' });
+            }
+
+            if (pipeWirePortal) {
+                const selection = selections.select({
+                    ...context, mode, source: entry.source, sourceType: entry.type,
+                    label: entry.label, shareComputerAudio, portal: true
+                });
+                if (!selection) throw new Error('Too many desktop shares are selected');
+                return rendererSelection(selection);
             }
 
             // The picker may stay open while windows close, rename, or reuse an
@@ -255,6 +279,7 @@ export function registerDesktopSharingIpc({
             const selection = selections.select({
                 ...context,
                 mode,
+                shareComputerAudio,
                 source: liveEntry.source,
                 sourceType: liveEntry.type,
                 label: liveEntry.label
@@ -295,9 +320,6 @@ export function registerDesktopSharingIpc({
 
     ipcMain.handle(DESKTOP_SHARING_IPC.prepare, async (event, payload = {}) => {
         const context = contextFor(event, payload);
-        if (pipeWirePortal === true) {
-            return { prepared: false, reason: 'unsupported' };
-        }
         const selectionId = payload.selectionId;
         if (!isDesktopSharingOpaqueId(selectionId)) {
             throw new Error('Desktop sharing selection is invalid');
@@ -316,20 +338,27 @@ export function registerDesktopSharingIpc({
 
         let entries;
         try {
-            const sources = await desktopCapturer.getSources({
-                types: [selected.sourceType],
-                thumbnailSize: { width: 0, height: 0 },
-                fetchWindowIcons: false
-            });
-            entries = filterDesktopSharingSources(sources, {
-                mode: selected.mode,
-                excludeSource: typeof excludeSource === 'function'
-                    ? (source, details) => excludeSource(source, {
-                        ...details,
-                        owner: context.owner
-                    })
-                    : null
-            });
+            if (selected.portal) {
+                // The OS portal already authorized this exact object. Reopening
+                // it would ask again and could silently select a different source.
+                entries = [{ source: selected.source, type: selected.sourceType,
+                    titleFingerprint: selected.titleFingerprint, displayId: selected.displayId }];
+            } else {
+                const sources = await desktopCapturer.getSources({
+                    types: [selected.sourceType],
+                    thumbnailSize: { width: 0, height: 0 },
+                    fetchWindowIcons: false
+                });
+                entries = filterDesktopSharingSources(sources, {
+                    mode: selected.mode,
+                    excludeSource: typeof excludeSource === 'function'
+                        ? (source, details) => excludeSource(source, {
+                            ...details,
+                            owner: context.owner
+                        })
+                        : null
+                });
+            }
         } catch {
             return { prepared: false, reason: 'source-unavailable' };
         }
@@ -363,13 +392,15 @@ export function registerDesktopSharingIpc({
                     if (!ownerStillCurrent(context)) return null;
                     const authorized = selections.consumeForCapture(criteria);
                     if (!authorized) return null;
-                    return { video: liveEntry.source };
+                    return { video: liveEntry.source,
+                        ...(authorized.shareComputerAudio && audioSupported
+                            ? { audio: 'loopback' } : {}) };
                 }
             });
         } catch {
             return { prepared: false, reason: 'busy' };
         }
-        return { prepared: true };
+        return { prepared: true, shareComputerAudio: selected.shareComputerAudio === true };
     });
 
     ipcMain.handle(DESKTOP_SHARING_IPC.release, (event, payload = {}) => {

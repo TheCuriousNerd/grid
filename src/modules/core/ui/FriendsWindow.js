@@ -48,6 +48,7 @@ export class FriendsWindow {
 
     constructor(grid) {
         this.grid = grid;
+        this._confirmationLifetime = new AbortController();
         this.windowManager = null;
         // Root element -> the params object WindowManager holds for its window,
         // so a re-render triggered from outside can still record tab changes.
@@ -104,6 +105,7 @@ export class FriendsWindow {
     }
 
     destroy() {
+        this._confirmationLifetime.abort();
         this._cancelQueuedRender();
         const input = this.grid.modules.get('core.input');
         if (input?.api && this._toggleHandler) {
@@ -192,6 +194,7 @@ export class FriendsWindow {
         return {
             title: 'Friends',
             content: root,
+            contentPadding: false,
             width: 400,
             height: 500,
             minWidth: 280,
@@ -397,7 +400,7 @@ export class FriendsWindow {
             ));
             actions.appendChild(this._buildAction(
                 'More',
-                () => this._showContext(friend, presence, name),
+                (event) => this._showContext(event, friend, presence, name),
                 '',
                 `Show more actions for ${name}`
             ));
@@ -723,9 +726,9 @@ export class FriendsWindow {
     }
 
     async _removeFriend(friend, name) {
-        if (!this._confirm(
+        if (!await this._confirm(
             `Are you sure you want to remove ${name} as a friend? ` +
-            'You will need to send a new friend request to reconnect.'
+            'You will need to send a new friend request to reconnect.', 'Remove friend'
         )) return;
 
         // The row is also the only visible hang-up control. Resolve and end
@@ -746,21 +749,20 @@ export class FriendsWindow {
         this._renderAll();
     }
 
-    _blockUser(publicKey, name) {
-        if (!this._confirm(
-            `Block ${name}? They are removed from your friends and cannot reach you.`
+    async _blockUser(publicKey, name) {
+        if (!await this._confirm(
+            `Block ${name}? They are removed from your friends and cannot reach you.`, 'Block user'
         )) return;
         this.users?.api?.blockUser?.(publicKey);
         this._renderAll();
     }
 
-    // Removing and blocking cannot be undone from the other side's view, so
-    // they ask first — same mechanism object deletion uses. Where there is no
-    // dialog at all (headless), the action proceeds rather than silently
-    // doing nothing.
-    _confirm(message) {
-        if (typeof globalThis.confirm !== 'function') return true;
-        return globalThis.confirm(message) === true;
+    async _confirm(message, confirmLabel = 'Confirm') {
+        const signal = this._confirmationLifetime.signal;
+        const confirmed = await this.grid.modules.get('core.ui')?.api?.confirm?.({
+            title: confirmLabel === 'Block user' ? 'Block user?' : 'Remove friend?', message, signal, confirmLabel
+        });
+        return confirmed === true && !signal.aborted;
     }
 
     _joinFriend(friend, presence) {
@@ -862,7 +864,7 @@ export class FriendsWindow {
         this.ui?.api?.showNotification?.('Screen share request sent', 2500);
     }
 
-    _showContext(friend, presence, name) {
+    _showContext(event, friend, presence, name) {
         const network = this.network;
         const ui = this.ui;
         if (!ui?.api?.showContextMenu) return;
@@ -879,7 +881,13 @@ export class FriendsWindow {
                 action: () => this._removeFriend(friend, name)
             }
         );
-        ui.api.showContextMenu(window.innerWidth - 180, 150, menuItems, { friend, presence });
+        const rect = event?.currentTarget?.getBoundingClientRect?.();
+        const hasPointerPosition = Number.isFinite(event?.clientX)
+            && Number.isFinite(event?.clientY)
+            && (event.clientX !== 0 || event.clientY !== 0);
+        const x = hasPointerPosition ? event.clientX : rect?.right ?? 0;
+        const y = hasPointerPosition ? event.clientY : rect?.bottom ?? 0;
+        ui.api.showContextMenu(x, y, menuItems, { friend, presence });
     }
 
     _injectStyles() {
@@ -897,7 +905,7 @@ export class FriendsWindow {
             .friends-tabs {
                 display: flex;
                 gap: 4px;
-                padding-bottom: 8px;
+                padding: 10px 12px 8px;
                 border-bottom: 1px solid rgba(255,255,255,0.08);
                 flex: 0 0 auto;
                 overflow-x: auto;
@@ -929,7 +937,7 @@ export class FriendsWindow {
                 flex: 1 1 auto;
                 min-height: 0;
                 overflow-y: auto;
-                padding-top: 8px;
+                padding: 8px 12px 10px;
             }
             .friends-section-label {
                 font-size: 11px;

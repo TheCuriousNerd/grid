@@ -1,4 +1,9 @@
 import * as THREE from 'three';
+import {
+    gaussianSplatRenderLimit,
+    reduceGaussianSplatCloud,
+    resolveGaussianSplatDevicePolicy
+} from './GaussianSplatPolicy.js';
 
 export const GAUSSIAN_SPLAT_FORMATS = Object.freeze([
     'ply', 'spz', 'splat', 'ksplat', 'sog', 'rad'
@@ -6,6 +11,13 @@ export const GAUSSIAN_SPLAT_FORMATS = Object.freeze([
 
 export const CURRENT_SPZ_VERSION = 4;
 export const MAX_GAUSSIAN_SPLAT_SH_DEGREE = 4;
+// Spark draws every Gaussian asset through one transparent renderer at the
+// scene root. Its object-space center therefore cannot participate in Three's
+// ordinary transparent-object distance sort. Draw the internally sorted
+// splats before authorable transparent surfaces (whose renderOrder bottoms
+// out at -10,000), then let the shared depth buffer order media, particles,
+// DOM punches, and other scene fragments per pixel.
+export const GAUSSIAN_SPLAT_RENDER_ORDER = -10_001;
 
 const GAUSSIAN_SPLAT_FORMAT_SET = new Set(GAUSSIAN_SPLAT_FORMATS);
 const EXPLICIT_SPLAT_FORMAT_SET = new Set(['spz', 'splat', 'ksplat', 'sog', 'rad']);
@@ -70,6 +82,7 @@ function metadataFormat(blob, meta = {}) {
 }
 
 function finiteCount(value) {
+    if (value === null || value === undefined || value === '') return null;
     const number = Number(value);
     return Number.isSafeInteger(number) && number >= 0 ? number : null;
 }
@@ -189,7 +202,7 @@ export async function inspectGaussianSplatAsset(blob, meta = {}) {
         splatCount: format === 'splat' && size !== null && size % 32 === 0
             ? size / 32
             : null,
-        shDegree: null
+        shDegree: format === 'splat' ? 0 : null
     };
 }
 
@@ -211,6 +224,26 @@ function enforceSplatBudget(name, count, configuredLimit) {
     }
 }
 
+function splatDevicePolicy(meta = {}) {
+    const configured = meta.gaussianSplatDevicePolicy || {};
+    return resolveGaussianSplatDevicePolicy({
+        ...configured,
+        navigatorRef: configured.navigatorRef ?? meta.navigatorRef
+    });
+}
+
+function deviceBudgetError(name, count, limit) {
+    const error = new Error(
+        `${name || 'This Gaussian splat'} has ${count.toLocaleString()} splats, `
+        + `which is too large for a safe preview on this device without LOD; `
+        + `use a precomputed-LOD asset or reduce it below ${limit.toLocaleString()} splats`
+    );
+    error.code = 'GAUSSIAN_SPLAT_DEVICE_BUDGET';
+    error.splatCount = count;
+    error.renderLimit = limit;
+    return error;
+}
+
 function abortError() {
     if (typeof DOMException === 'function') return new DOMException('Gaussian splat loading was cancelled', 'AbortError');
     const error = new Error('Gaussian splat loading was cancelled');
@@ -218,15 +251,20 @@ function abortError() {
     return error;
 }
 
-async function decodeSpzOnMain(bytes) {
+async function decodeSpzOnMain(bytes, devicePolicy) {
     const spz = await loadSpz();
     if (Number(spz.LATEST_SPZ_HEADER_VERSION) < CURRENT_SPZ_VERSION) {
         throw new Error('The installed SPZ decoder does not support current SPZ files');
     }
-    return spz.loadSpzFromBuffer(bytes, { to: spz.CoordinateSystem.RUB });
+    let cloud = spz.loadSpzFromBuffer(bytes, { to: spz.CoordinateSystem.RUB });
+    const renderLimit = gaussianSplatRenderLimit(cloud?.shDegree, devicePolicy);
+    if (Number.isFinite(renderLimit) && Number(cloud?.numPoints) > renderLimit) {
+        cloud = reduceGaussianSplatCloud(cloud, renderLimit);
+    }
+    return cloud;
 }
 
-function decodeSpzInWorker(buffer, signal) {
+function decodeSpzInWorker(buffer, signal, devicePolicy) {
     return new Promise((resolve, reject) => {
         const worker = new Worker(new URL('./GaussianSpzWorker.js', import.meta.url), {
             type: 'module',
@@ -259,19 +297,25 @@ function decodeSpzInWorker(buffer, signal) {
             onAbort();
             return;
         }
-        worker.postMessage({ bytes: buffer }, [buffer]);
+        worker.postMessage({
+            bytes: buffer,
+            devicePolicy: {
+                constrained: devicePolicy.constrained,
+                maxWorkingSetBytes: devicePolicy.maxWorkingSetBytes
+            }
+        }, [buffer]);
     });
 }
 
-async function decodeSpz(bytes, signal) {
+async function decodeSpz(bytes, signal, devicePolicy) {
     if (signal?.aborted) throw abortError();
     if (typeof Worker === 'function') {
         const buffer = bytes.byteOffset === 0 && bytes.byteLength === bytes.buffer.byteLength
             ? bytes.buffer
             : bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength);
-        return await decodeSpzInWorker(buffer, signal);
+        return await decodeSpzInWorker(buffer, signal, devicePolicy);
     }
-    return await decodeSpzOnMain(bytes);
+    return await decodeSpzOnMain(bytes, devicePolicy);
 }
 
 function validateSpzCloud(cloud) {
@@ -348,6 +392,44 @@ vec3 gridEvaluateExtSH4(uvec4 packedA, uvec4 packedB, uvec4 packedC, vec3 viewDi
 }
 `;
 
+function applySafariSafeExtSplatRead(dyno, gsplat) {
+    const pending = [gsplat];
+    const visited = new Set();
+    while (pending.length) {
+        const value = pending.pop();
+        const node = value?.dyno || value;
+        if (!node || typeof node !== 'object' || visited.has(node)) continue;
+        visited.add(node);
+        if (node instanceof dyno.ReadExtSplat) {
+            node.globals = () => [dyno.defineGsplat, dyno.defineExtSplats];
+            node.statements = ({ inputs, outputs }) => [
+                `${outputs.gsplat}.flags = 0u;`,
+                `if ((${inputs.index} >= 0) && (${inputs.index} < ${inputs.extSplats}.numSplats)) {`,
+                `    ivec3 coord = splatTexCoord(${inputs.index});`,
+                `    uvec4 packed1 = texelFetch(${inputs.extSplats}.textureArray1, coord, 0);`,
+                `    uvec4 packed2 = texelFetch(${inputs.extSplats}.textureArray2, coord, 0);`,
+                '    vec3 center;',
+                '    vec3 scales;',
+                '    vec4 quaternion;',
+                '    vec4 rgba;',
+                '    unpackSplatExt(packed1, packed2, center, scales, quaternion, rgba);',
+                `    ${outputs.gsplat}.center = center;`,
+                `    ${outputs.gsplat}.scales = scales;`,
+                `    ${outputs.gsplat}.quaternion = quaternion;`,
+                `    ${outputs.gsplat}.rgba = rgba;`,
+                `    ${outputs.gsplat}.flags = all(equal(scales, vec3(0.0))) ? 0u : GSPLAT_FLAG_ACTIVE;`,
+                `    ${outputs.gsplat}.index = ${inputs.index};`,
+                '}'
+            ];
+            return true;
+        }
+        for (const input of Object.values(node.inputs || {})) {
+            if (input && typeof input === 'object') pending.push(input);
+        }
+    }
+    return false;
+}
+
 function createSpzExtSplatsClass(spark) {
     const { ExtSplats, dyno, utils } = spark;
     return class GridSpzExtSplats extends ExtSplats {
@@ -379,6 +461,11 @@ function createSpzExtSplatsClass(spark) {
 
         fetchSplat({ index, viewOrigin }) {
             let gsplat = super.fetchSplat({ index, viewOrigin });
+            // Safari 27 beta's ANGLE/Metal translator rejects multiple out
+            // parameters aimed directly at members of a struct. Decode into
+            // locals first, then assign the fields until WebKit 319298 reaches
+            // every supported Safari build.
+            applySafariSafeExtSplatRead(dyno, gsplat);
             if (!viewOrigin || this.maxSh < 4 || this.getNumSh() < 4) return gsplat;
             const center = dyno.splitGsplat(gsplat).outputs.center;
             const viewDir = dyno.normalize(dyno.sub(center, viewOrigin));
@@ -419,7 +506,8 @@ function createSpzExtSplatsClass(spark) {
 async function createSpzSplatMesh(cloud, info, meta) {
     const spark = await loadSpark();
     const { count, shDegree, shStride } = validateSpzCloud(cloud);
-    enforceSplatBudget(assetName(null, meta), count, meta.maxSplats);
+    const sourceCount = finiteCount(cloud.sourceNumPoints) || count;
+    enforceSplatBudget(assetName(null, meta), sourceCount, meta.maxSplats);
 
     const { maxSplats } = spark.utils.getTextureSize(count);
     const extArrays = [
@@ -501,7 +589,9 @@ async function createSpzSplatMesh(cloud, info, meta) {
         mesh.updateGenerator();
         return markGaussianSplatModel(mesh, {
             format: 'spz',
-            splatCount: count,
+            splatCount: sourceCount,
+            renderedSplatCount: count,
+            mobileOptimized: count < sourceCount,
             shDegree,
             antialiased: cloud.antialiased === true,
             spzVersion: info.spzVersion,
@@ -518,6 +608,11 @@ function markGaussianSplatModel(model, details, meta = {}) {
     model.userData.gridGaussianSplat = {
         format: details.format,
         splatCount: finiteCount(details.splatCount) || 0,
+        renderedSplatCount: finiteCount(details.renderedSplatCount)
+            ?? finiteCount(details.splatCount)
+            ?? 0,
+        mobileOptimized: details.mobileOptimized === true,
+        lod: details.lod === true,
         shDegree: finiteCount(details.shDegree) || 0,
         antialiased: details.antialiased === true,
         spzVersion: finiteCount(details.spzVersion),
@@ -527,25 +622,88 @@ function markGaussianSplatModel(model, details, meta = {}) {
     return model;
 }
 
+export function resolveDecodedNativeSplatState(
+    mesh,
+    info = {},
+    devicePolicy = {},
+    { requestedMobileLod = false } = {}
+) {
+    const sourceCountFromHeader = finiteCount(info.splatCount);
+    const lodSplats = mesh?.splats?.lodSplats;
+    const baseCount = finiteCount(mesh?.splats?.getNumSplats?.() ?? mesh?.numSplats) || 0;
+    // LOD-only formats intentionally leave their non-LOD source empty. The
+    // LOD source is the actual decoded/renderable data in that case.
+    const decodedCount = baseCount
+        || finiteCount(lodSplats?.getNumSplats?.())
+        || 0;
+    const sourceCount = sourceCountFromHeader ?? decodedCount;
+    const shDegree = finiteCount(info.shDegree)
+        ?? finiteCount(lodSplats?.getNumSh?.())
+        ?? finiteCount(mesh?.splats?.getNumSh?.())
+        ?? 0;
+    const renderLimit = gaussianSplatRenderLimit(shDegree, devicePolicy);
+    const hasDecodedLod = !!lodSplats;
+    return {
+        sourceCountFromHeader,
+        sourceCount,
+        decodedCount,
+        shDegree,
+        renderLimit,
+        hasDecodedLod,
+        exceedsDeviceBudget: devicePolicy.constrained
+            && sourceCountFromHeader === null
+            && !hasDecodedLod
+            && sourceCount > renderLimit,
+        mobileOptimized: devicePolicy.constrained
+            && (requestedMobileLod || hasDecodedLod)
+    };
+}
+
 async function createNativeSplatMesh(blob, info, meta) {
     const spark = await loadSpark();
+    const devicePolicy = splatDevicePolicy(meta);
+    const sourceCountFromHeader = finiteCount(info.splatCount);
+    const renderLimit = gaussianSplatRenderLimit(info.shDegree ?? 4, devicePolicy);
+    const useMobileLod = devicePolicy.constrained
+        && sourceCountFromHeader !== null
+        && sourceCountFromHeader > renderLimit;
     const bytes = new Uint8Array(await blob.arrayBuffer());
     if (meta.signal?.aborted) throw abortError();
     const mesh = new spark.SplatMesh({
         fileBytes: bytes,
         fileName: assetName(blob, meta) || `model.${info.format}`,
         editable: false,
-        raycastable: true
+        raycastable: true,
+        // Build compact LOD in Spark's decoder worker for known oversized
+        // mobile sources. Keeping nonLod false avoids retaining a second full
+        // source beside the LOD tree on the main thread.
+        lod: useMobileLod ? true : undefined,
+        nonLod: useMobileLod ? false : undefined,
+        lodAbove: useMobileLod ? renderLimit : undefined,
+        enableLod: useMobileLod ? true : undefined
     });
     try {
         await mesh.initialized;
-        const count = finiteCount(mesh.splats?.getNumSplats?.() ?? mesh.numSplats) || 0;
-        if (!count) throw new Error('The file contains no Gaussian splats');
-        enforceSplatBudget(assetName(blob, meta), count, meta.maxSplats);
+        const decoded = resolveDecodedNativeSplatState(
+            mesh,
+            info,
+            devicePolicy,
+            { requestedMobileLod: useMobileLod }
+        );
+        const { sourceCount, decodedCount, shDegree } = decoded;
+        if (!sourceCount) throw new Error('The file contains no Gaussian splats');
+        enforceSplatBudget(assetName(blob, meta), sourceCount, meta.maxSplats);
+        if (decoded.exceedsDeviceBudget) {
+            throw deviceBudgetError(
+                assetName(blob, meta), sourceCount, decoded.renderLimit);
+        }
         return markGaussianSplatModel(mesh, {
             format: info.format,
-            splatCount: count,
-            shDegree: finiteCount(mesh.splats?.getNumSh?.()) || 0,
+            splatCount: sourceCount,
+            renderedSplatCount: decodedCount,
+            mobileOptimized: decoded.mobileOptimized,
+            lod: decoded.hasDecodedLod,
+            shDegree,
             antialiased: false,
             coordinateSystem: info.format === 'ply' ? 'RDF' : null
         }, meta);
@@ -564,8 +722,9 @@ export async function parseGaussianSplatAsset(blob, meta = {}, inspection = null
     enforceSplatBudget(assetName(blob, meta), info.splatCount, meta.maxSplats);
 
     if (info.format === 'spz') {
+        const devicePolicy = splatDevicePolicy(meta);
         const bytes = new Uint8Array(await blob.arrayBuffer());
-        const cloud = await decodeSpz(bytes, meta.signal);
+        const cloud = await decodeSpz(bytes, meta.signal, devicePolicy);
         return await createSpzSplatMesh(cloud, info, meta);
     }
     return await createNativeSplatMesh(blob, info, meta);
@@ -617,13 +776,49 @@ export function disposeGaussianSplatModels(root) {
 export async function createGaussianSplatRenderer(renderer, options = {}) {
     if (!renderer) throw new TypeError('A Three.js renderer is required');
     const { SparkRenderer } = await loadSpark();
-    return new SparkRenderer({
-        renderer,
+    const {
+        renderOrder = GAUSSIAN_SPLAT_RENDER_ORDER,
+        devicePolicy: configuredDevicePolicy = {},
+        navigatorRef,
+        ...sparkOptions
+    } = options;
+    const devicePolicy = resolveGaussianSplatDevicePolicy({
+        ...configuredDevicePolicy,
+        navigatorRef: configuredDevicePolicy.navigatorRef ?? navigatorRef
+    });
+    // SH3 is the common high-quality case and gives the shared mobile LOD
+    // target enough headroom for decoder/source memory around the accumulator.
+    const mobileLodSplatCount = gaussianSplatRenderLimit(3, devicePolicy);
+    const splatRenderer = new SparkRenderer({
         // Preserve large-coordinate and HDR splats through the shared
-        // accumulator instead of quantizing them to Spark's compact format.
-        accumExtSplats: true,
+        // accumulator on desktop. iOS uses Spark's compact accumulator to
+        // avoid retaining the considerably larger extended render target.
+        accumExtSplats: devicePolicy.accumExtSplats,
         enable2DGS: true,
         enableLod: true,
-        ...options
+        lodSplatCount: devicePolicy.constrained ? mobileLodSplatCount : undefined,
+        ...sparkOptions,
+        // Spark defaults to depth testing without writing. That leaves every
+        // later transparent draw (particles, alpha media, labels) unable to
+        // tell whether it is in front of or behind the radiance field. The
+        // shared pass is rendered first and writes its surviving fragments so
+        // those later draws use the same per-pixel Z contract as opaque scene
+        // geometry and placed-window punches. Keep this contract after caller
+        // options so an incidental Spark tuning change cannot disable it.
+        renderer,
+        transparent: true,
+        depthTest: true,
+        depthWrite: true
     });
+    splatRenderer.renderOrder = Number.isFinite(Number(renderOrder))
+        ? Number(renderOrder)
+        : GAUSSIAN_SPLAT_RENDER_ORDER;
+    splatRenderer.userData.gridGaussianSplatDevicePolicy = {
+        constrained: devicePolicy.constrained,
+        accumExtSplats: splatRenderer.accumExtSplats,
+        lodSplatCount: devicePolicy.constrained
+            ? splatRenderer.lodSplatCount
+            : null
+    };
+    return splatRenderer;
 }

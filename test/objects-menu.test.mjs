@@ -1,5 +1,9 @@
+import { buildAvatarProperties } from '../src/modules/core/ui/AvatarProperties.js';
+import { ACTIVE_AVATAR } from '../src/modules/core/presence/AvatarEditing.js';
+import { registerModelAttachmentSource, listModelAttachmentTargets } from '../src/modules/core/assets/ModelAttachmentTargets.js';
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { XRInteractionManager } from '../src/modules/core/webxr/XRInteractionManager.js';
 import * as THREE from 'three';
 
 import {
@@ -7,6 +11,7 @@ import {
     OBJECTS_MENU_ENTITY_DRAG_MIME,
     ObjectsMenu,
     arrangeObjectMenuHierarchy,
+    filterObjectMenuHierarchy,
     describeEntityIssues,
     describeEntityMedia,
     formatFileSize,
@@ -35,13 +40,14 @@ import {
     isMarkdownFile,
     renderMarkdown
 } from '../src/modules/core/ui/MarkdownRenderer.js';
+import CoreLegacy from '../src/modules/core/legacy/index.js';
 import CoreUI, { bindUiApi } from '../src/modules/core/ui/index.js';
 import CoreScene, {
     intersectEntityPickupTarget
 } from '../src/modules/core/scene/index.js';
 import { PresenceManager } from '../src/modules/core/presence/PresenceManager.js';
 import { SpaceManager } from '../src/modules/core/spaces/SpaceManager.js';
-import { Entity } from '../src/modules/core/entities/Entity.js';
+import { Entity, setEntityPersistenceTransform } from '../src/modules/core/entities/Entity.js';
 import { FileEntity } from '../src/modules/core/files/entities/FileEntity.js';
 import { DirectoryEntity } from '../src/modules/core/files/entities/DirectoryEntity.js';
 import {
@@ -55,10 +61,14 @@ import {
     yawPitchFromDirection
 } from '../src/modules/core/ui/ComponentEditor.js';
 import { createTriggerComponentDefinition } from '../src/modules/core/components/builtins/TriggerComponent.js';
+import { createInteractionComponentDefinition } from '../src/modules/core/components/builtins/InteractionComponent.js';
+import { ComponentRegistry } from '../src/modules/core/components/ComponentRegistry.js';
+import { resolveObjectInteraction } from '../src/modules/core/components/ComponentRuntimeManager.js';
 import { createSpaceSpawnPointComponentDefinition } from '../src/modules/core/components/builtins/SpaceSpawnPointComponent.js';
 import { createStateMachineComponentDefinition } from '../src/modules/core/components/builtins/StateMachineComponent.js';
 import { createBehaviorComponentDefinition } from '../src/modules/core/components/builtins/BehaviorComponent.js';
-import { resolveAttachmentWorldMatrix } from '../src/modules/core/components/builtins/ParentAttachmentComponent.js';
+import { resolveAttachmentWorldMatrix, createParentAttachmentComponentDefinition, ParentAttachmentComponentRuntime } from '../src/modules/core/components/builtins/ParentAttachmentComponent.js';
+import { ModelBonePoseManager } from '../src/modules/core/assets/ModelBonePose.js';
 import {
     SELECTION_BOX_LINE_WIDTH,
     SelectionBoxHelper
@@ -277,6 +287,8 @@ test('object delete warnings cancel or allow deletion according to single and gr
                 if (id === 'core.storage') return {
                     api: { getUserSettings: async () => ({ ...settings }) }
                 };
+                if (id === 'core.ui') return { api: { confirm: async ({ message }) => globalThis.confirm(message) } };
+                if (id === 'core.entities') return { api: { get: (id) => [first, second].find((entity) => entity.id === id) } };
                 return null;
             }
         }
@@ -369,6 +381,125 @@ test('selection appearance ignores a settings load that finishes after UI teardo
     await loading;
 
     assert.equal(applied, 0);
+});
+
+test('world interaction hover follows visible picking, live settings, moving targets and component eligibility', (t) => {
+    const h = createHarness(t);
+    const canvas = {};
+    const scene = Object.assign(Object.create(CoreScene), {
+        scene: new THREE.Scene(), camera: new THREE.PerspectiveCamera(75, 1.6, 0.1, 1000),
+        renderer: { domElement: canvas }, raycaster: new THREE.Raycaster(), mouse: new THREE.Vector2(),
+        grid: h.grid, _hoverOnCanvas: true, _hoverX: 640, _hoverY: 400, _hoverDirty: false
+    });
+    h.document.elementFromPoint = () => canvas;
+    const registry = new ComponentRegistry();
+    registry.register(createInteractionComponentDefinition());
+    registry.register(createTriggerComponentDefinition());
+    const entity = { id: 'interactive', data: { components: [{ id: 'interaction', type: 'interaction', version: 1 }] },
+        mesh: new THREE.Mesh(new THREE.BoxGeometry(), new THREE.MeshBasicMaterial()) };
+    entity.mesh.position.z = -5;
+    entity.mesh.userData.entityId = entity.id;
+    scene.scene.add(entity.mesh);
+    scene.scene.updateMatrixWorld(true);
+    h.modulesById.set('core.scene', scene);
+    h.modulesById.get('core.entities').api.get = id => id === entity.id ? entity : null;
+    h.modulesById.set('core.components', { api: { getInteraction: () =>
+        resolveObjectInteraction(entity.data.components, registry) } });
+    const world = new WorldInteractions(h.grid, h.windowManager);
+    world.init();
+    const render = () => h.grid.modules.emit('scene:before-render');
+    render();
+    assert.equal(world._interactionHoverHighlight, null, 'opt in by default');
+    h.grid.modules.emit('settings:changed', { key: 'highlightInteractableObjects', value: true });
+    render();
+    assert.equal(scene.hoveredEntityId, entity.id);
+    assert.ok(world._getInteraction(entity.id));
+    let helper = world._interactionHoverHighlight.helper;
+    assert.equal(helper.parent, scene.scene);
+    assert.equal(helper.userData.selectionEntityId, undefined);
+    assert.deepEqual(scene.raycaster.intersectObject(helper), [], 'hover chrome never steals input');
+    const foreground = new THREE.Mesh(new THREE.BoxGeometry(), new THREE.MeshBasicMaterial());
+    foreground.position.z = -2; foreground.userData.entityId = 'noninteractive';
+    scene.scene.add(foreground); foreground.updateMatrixWorld(true); render();
+    assert.equal(world._interactionHoverHighlight, null, 'foreground objects occlude interactions behind them');
+    foreground.removeFromParent(); foreground.geometry.dispose(); foreground.material.dispose();
+    render();
+    helper = world._interactionHoverHighlight.helper;
+    h.grid.modules.emit('settings:changed', { key: 'selectionHighlightColor', value: '#ff00aa' });
+    assert.equal(helper.material.color.getHex(), 0xff00aa);
+    let disposed = 0;
+    helper.geometry.addEventListener('dispose', () => disposed++);
+    entity.mesh.position.x = 20; entity.mesh.updateMatrixWorld(true); render();
+    assert.equal(world._interactionHoverHighlight, null, 'moving away clears without mouse movement');
+    assert.equal(disposed, 1);
+    entity.mesh.position.x = 0; entity.mesh.updateMatrixWorld(true); render();
+    assert.ok(world._interactionHoverHighlight);
+    h.document.elementFromPoint = () => ({}); render();
+    assert.equal(world._interactionHoverHighlight, null, 'windows block hover through the canvas');
+    h.document.elementFromPoint = () => canvas;
+    entity.data.components[0].enabled = false; render();
+    assert.equal(world._interactionHoverHighlight, null);
+    entity.data.components = [{ id: 'trigger', type: 'trigger', version: 1, properties: { event: 'interact' } }];
+    render(); assert.ok(world._interactionHoverHighlight, 'interact triggers need no Interaction component');
+    entity.data.components[0].properties.event = 'space-enter'; render();
+    assert.equal(world._interactionHoverHighlight, null, 'unrelated triggers are not interactable');
+    entity.data.components[0].properties.event = 'interact';
+    const parent = new THREE.Group(); scene.scene.add(parent); parent.add(entity.mesh);
+    parent.visible = false; render();
+    assert.equal(world._interactionHoverHighlight, null, 'hidden roots stay hidden');
+    parent.visible = true;
+    scene.freeLookActive = true; scene._hoverOnCanvas = false;
+    scene._hoverX = 0; scene._hoverY = 0;
+    render(); assert.ok(world._interactionHoverHighlight, 'mouse look targets the center');
+    h.grid.modules.emit('settings:changed', { key: 'highlightInteractableObjects', value: false });
+    assert.equal(world._interactionHoverHighlight, null, 'turning off clears immediately');
+    h.grid.modules.emit('settings:changed', { key: 'highlightInteractableObjects', value: true });
+    render(); assert.ok(world._interactionHoverHighlight);
+    h.grid.modules.emit('module:before-unload', { id: 'core.components' });
+    assert.equal(world._interactionHoverHighlight, null, 'dependency unload clears synchronously');
+    h.grid.modules.getState = () => 'disabled'; render();
+    assert.equal(world._interactionHoverHighlight, null, 'disabled components provide no hover affordance');
+    world.destroy();
+    entity.mesh.geometry.dispose(); entity.mesh.material.dispose();
+});
+
+test('active-space highlight override applies to everyone and survives policy edits, leaving, reloads and teardown', (t) => {
+    const h = createHarness(t);
+    const scene = { scene: new THREE.Scene(), hoveredEntityId: 'interactive' };
+    const entity = { id: 'interactive', mesh: new THREE.Mesh(new THREE.BoxGeometry(), new THREE.MeshBasicMaterial()) };
+    scene.scene.add(entity.mesh);
+    h.modulesById.set('core.scene', scene);
+    h.modulesById.get('core.entities').api.get = () => entity;
+    h.modulesById.set('core.components', { api: { getInteraction: () => ({ label: 'Interact' }) } });
+    const rule = { type: 'space-users', properties: { disableInteractionHighlight: true, exemptInteractionAdmins: true } };
+    let layer = 2;
+    h.modulesById.set('core.spaces', { api: {
+        getActiveLayer: () => layer, getSpaceComponents: id => id === 2 ? [rule] : []
+    } });
+    for (let reload = 0; reload < 3; reload++) {
+        const world = new WorldInteractions(h.grid);
+        world._applySelectionAppearance({ highlightInteractableObjects: true });
+        world._updateInteractionHoverHighlight();
+        assert.equal(world._interactionHoverHighlight, null);
+        assert.equal(world.highlightInteractableObjects, true, 'space policy preserves the personal preference');
+        layer = 3; world._updateInteractionHoverHighlight();
+        assert.ok(world._interactionHoverHighlight, 'leaving restores personal highlighting');
+        layer = 2; world._updateInteractionHoverHighlight();
+        assert.equal(world._interactionHoverHighlight, null);
+        rule.enabled = false; world._updateInteractionHoverHighlight();
+        assert.ok(world._interactionHoverHighlight, 'disabled Users component has no override');
+        rule.enabled = true; rule.properties.disableInteractionHighlight = false;
+        world._updateInteractionHoverHighlight(); assert.ok(world._interactionHoverHighlight);
+        scene.renderer = { xr: { isPresenting: true } }; world._updateInteractionHoverHighlight();
+        assert.equal(world._interactionHoverHighlight, null, 'desktop hover does not leak into XR');
+        scene.renderer.xr.isPresenting = false; world._updateInteractionHoverHighlight();
+        const helper = world._interactionHoverHighlight.helper;
+        world.destroy();
+        assert.equal(helper.parent, null);
+        assert.equal(world._interactionHoverHighlight, null);
+        rule.properties.disableInteractionHighlight = true;
+    }
+    entity.mesh.geometry.dispose(); entity.mesh.material.dispose();
 });
 
 test('module chips with stable ids are eligible for inventory storage', () => {
@@ -554,7 +685,7 @@ class FakeElement {
         this.ownerDocument = document;
         this.parentNode = null;
         this.children = [];
-        this.style = {};
+        this.style = { setProperty(name, value) { this[name] = value; } };
         this.dataset = {};
         this.attributes = new Map();
         this.listeners = new Map();
@@ -954,6 +1085,7 @@ function createHarness(t, { entities = [], activeIds = [], currentUser = null, l
         emitted,
         listeners,
         window: fakeWindow,
+        windowListeners,
         windowManager,
         modulesById
     };
@@ -1113,6 +1245,108 @@ test('disposing object Properties releases the active component editor', (t) => 
     assert.equal(harness.listeners.get('entity:changed')?.size || 0, beforeEntity);
 });
 
+test('unavailable objects expose a safe Info inspector without provider editors', (t) => {
+    const object = {
+        id: 'missing-provider-object',
+        type: 'ext.missing:artifact',
+        data: {
+            owner: 'remote-user',
+            components: [{ id: 'opaque', type: 'ext.missing:behavior' }],
+            providerState: { color: '<not interpreted>' }
+        },
+        position: new THREE.Vector3(1, 2, 3),
+        rotation: new THREE.Euler(),
+        scale: new THREE.Vector3(1, 1, 1),
+        mesh: new THREE.Group(),
+        isUnavailableType: true,
+        unavailableReason: 'unregistered',
+        presentation: { label: 'Preserved artifact' }
+    };
+    const harness = createHarness(t, {
+        entities: [object],
+        activeIds: [object.id]
+    });
+    harness.modulesById.get('core.entities').api.get = (id) =>
+        id === object.id ? object : null;
+    const interactions = new WorldInteractions(harness.grid, harness.windowManager);
+
+    const options = interactions._buildPropertiesOptions(
+        object.id,
+        'Components',
+        { entityId: object.id, tab: 'Components' }
+    );
+    harness.document.body.appendChild(options.content);
+    const tabLabels = options.content.querySelectorAll('button')
+        .map((button) => button.textContent)
+        .filter((label) => ['Properties', 'Access', 'Components', 'Info', 'Data'].includes(label));
+
+    assert.equal(options.title, 'Properties — Unavailable ext.missing:artifact');
+    assert.deepEqual(tabLabels, ['Info', 'Access']);
+    assert.equal(options.content.querySelector('strong')?.textContent,
+        'Object provider unavailable');
+    assert.ok(options.content.querySelectorAll('span').some((span) =>
+        span.textContent.includes('custom rendering, behavior, interactions, and components are paused')));
+    assert.equal(options.content.querySelector('.component-editor'), null);
+    assert.deepEqual(interactions._getMultiPropertyTargets([object.id]), [],
+        'bulk property editors do not expose opaque provider fields either');
+    options.content.remove();
+    options.onDispose();
+});
+
+test('same-ID implementation replacement retargets an existing selection', (t) => {
+    const original = makeEntity('selected-provider-object', 'ext.provider:artifact');
+    original.mesh = new THREE.Mesh(
+        new THREE.BoxGeometry(1, 1, 1),
+        new THREE.MeshBasicMaterial()
+    );
+    const replacement = makeEntity(original.id, original.type);
+    replacement.isUnavailableType = true;
+    replacement.mesh = new THREE.Group();
+    replacement.mesh.add(new THREE.Mesh(
+        new THREE.BoxGeometry(0.5, 0.5, 0.5),
+        new THREE.MeshBasicMaterial()
+    ));
+    const harness = createHarness(t, {
+        entities: [original],
+        activeIds: [original.id]
+    });
+    const scene = new THREE.Scene();
+    harness.modulesById.set('core.scene', { scene });
+    harness.modulesById.get('core.entities').api.get = (id) =>
+        harness.state.entities.find((entity) => entity.id === id) || null;
+    const interactions = new WorldInteractions(harness.grid, harness.windowManager);
+    interactions.init();
+    const oldHelper = new SelectionBoxHelper(original.mesh, 0x44aaff, {
+        entityId: original.id
+    });
+    scene.add(oldHelper);
+    interactions.selection.set(original.id, { entity: original, helper: oldHelper });
+    interactions.freeTransform = { entity: null };
+
+    harness.state.entities = [replacement];
+    assert.doesNotThrow(() => {
+        harness.grid.modules.emit('entity:implementation-replaced', {
+            id: replacement.id,
+            type: replacement.type,
+            entity: replacement,
+            previousEntity: original,
+            unavailable: true
+        });
+    }, 'a cleared free-transform target does not crash implementation replacement');
+
+    const selected = interactions.selection.get(original.id);
+    assert.equal(selected?.entity, replacement);
+    assert.notEqual(selected?.helper, oldHelper);
+    assert.equal(oldHelper.parent, null);
+    assert.equal(selected?.helper?.parent, scene);
+
+    interactions.destroy();
+    original.mesh.geometry.dispose();
+    original.mesh.material.dispose();
+    replacement.mesh.children[0].geometry.dispose();
+    replacement.mesh.children[0].material.dispose();
+});
+
 test('Properties refreshes preserve expanded component editor sections', (t) => {
     const object = makeEntity('refreshing-component-host', 'core:cube', {
         name: 'Refreshing Component Host',
@@ -1195,7 +1429,7 @@ test('the empty-world menu can teleport to its point and groups primitive shapes
     assert.equal(context.point, point);
     assert.deepEqual(
         items.filter((item) => item.label).map((item) => item.label),
-        ['Go To', 'Shapes', 'New Folder', 'Paste From Clipboard', 'Prefabs…']
+        ['Go To', 'Shapes', 'Empty Object', 'New Folder', 'Paste From Clipboard', 'Prefabs…']
     );
     items.find((item) => item.label === 'Go To').action();
     assert.deepEqual(teleportCalls, [{ x: 1, y: 1.55, z: 3 }]);
@@ -1209,6 +1443,8 @@ test('the empty-world menu can teleport to its point and groups primitive shapes
     );
     shapes.submenu.at(-1).action();
     assert.deepEqual(spawnCalls, [{ type: 'core:torus', target: point }]);
+    items.find((item) => item.label === 'Empty Object').action();
+    assert.deepEqual(spawnCalls.at(-1), { type: 'core:group', target: point });
 
     harness.modulesById.set('core.permissions', { api: { can: () => false } });
     interactions._onWorldRightClick({ point, screenX: 80, screenY: 100 });
@@ -1216,6 +1452,8 @@ test('the empty-world menu can teleport to its point and groups primitive shapes
         .find((item) => item.label === 'Shapes');
     assert.equal(deniedShapes.disabled, true);
     assert.ok(deniedShapes.submenu.every((item) => item.disabled));
+    assert.equal(harness.contextMenus.at(-1).items
+        .find((item) => item.label === 'Empty Object').disabled, true);
 });
 
 test('the paste hotkey places copied files in front of the camera and ignores companion text', async (t) => {
@@ -1540,7 +1778,7 @@ test('Properties windows stay pinned per object and reuse only the same object',
     assert.equal(harness.windowManager.windows.has(secondWindow), true);
 });
 
-test('open Properties windows refresh movement lock changes from menus and peers', (t) => {
+test('open Properties windows refresh movement lock changes from menus, history, and peers', async (t) => {
     const object = makeEntity('lockable-object', 'core:cube', { name: 'Lockable' });
     object.position = new THREE.Vector3();
     object.rotation = new THREE.Euler();
@@ -1573,6 +1811,29 @@ test('open Properties windows refresh movement lock changes from menus and peers
     edit.submenu.find((item) => item.label === 'Lock Drag Movement').action();
     assert.equal(lockInput()?.checked, true);
     assert.equal(commits, 1);
+    assert.equal(interactions.history.undoStack.length, 1);
+
+    await interactions.history.undo();
+    assert.equal(Object.hasOwn(object.data, 'movementLocked'), false);
+    assert.equal(lockInput()?.checked, false);
+    assert.equal(commits, 2);
+
+    await interactions.history.redo();
+    assert.equal(object.data.movementLocked, true);
+    assert.equal(lockInput()?.checked, true);
+    assert.equal(commits, 3);
+
+    lockInput().checked = false;
+    lockInput().dispatch('change');
+    assert.equal(object.data.movementLocked, false);
+    assert.equal(interactions.history.undoStack.length, 2,
+        'unlocking from Properties is a separate history entry');
+    await interactions.history.undo();
+    assert.equal(object.data.movementLocked, true);
+    assert.equal(lockInput()?.checked, true);
+    await interactions.history.redo();
+    assert.equal(object.data.movementLocked, false);
+    assert.equal(lockInput()?.checked, false);
 
     object.data.movementLocked = false;
     harness.grid.modules.emit('entity:changed', {
@@ -1908,6 +2169,33 @@ test('an owned placed Properties window persists its selected tab on the anchor'
     object.mesh.material.dispose();
 });
 
+test('visitors can identify an AI Dev avatar without the add-on or private-window access', (t) => {
+    const bot = makeEntity('shared-bot', 'core:capsule', { owner: 'alice-public-key', displayLabel: 'Aster' });
+    bot.data.aiDevAgent = true;
+    bot.mesh = new THREE.Group();
+    const harness = createHarness(t, { entities: [bot], activeIds: [bot.id], currentUser: { publicKey: 'visitor' } });
+    harness.modulesById.get('core.entities').api.get = id => id === bot.id ? bot : null;
+    harness.modulesById.get('core.users').api.getRemoteUser = key => key === bot.data.owner ? { name: 'Alice' } : null;
+    assert.equal(harness.modulesById.has('ext.ai-dev'), false);
+    const interactions = new WorldInteractions(harness.grid, harness.windowManager);
+    let opened;
+    interactions._showProperties = (entity, x, y, tab) => { opened = { entity, tab }; };
+    interactions._onEntityRightClick({ entityId: bot.id, screenX: 20, screenY: 30, source: 'world' });
+    const menu = harness.contextMenus.at(-1).items;
+    assert.equal(menu[0].header, 'AI Dev avatar');
+    assert.ok(menu.some(item => item.label === 'Owner: Alice' && item.disabled));
+    assert.equal(menu.some(item => item.label === 'Open DEV window'), false);
+    menu.find(item => item.label === 'About this avatar').action();
+    assert.deepEqual(opened, { entity: bot, tab: 'Info' });
+    const pane = interactions._buildInfoPane(bot);
+    const rows = new Map(pane.children.filter(child => child.children.length === 2)
+        .map(child => child.children.map(node => node.textContent)));
+    assert.equal(rows.get('Origin'), 'AI Dev module');
+    assert.match(rows.get('Role'), /placed in this space by its owner/);
+    assert.match(rows.get('Privacy'), /conversations and workspace are private/);
+    assert.equal(rows.get('Owner'), 'Alice');
+});
+
 test('multi-selection context menu opens an undoable shared-toggle inspector', async (t) => {
     const first = makeEntity('first-object', 'core:cube', { name: 'First' });
     const second = makeEntity('second-object', 'core:sphere', { name: 'Second' });
@@ -2061,6 +2349,51 @@ test('trigger-only interactions supply the context label and own double-click', 
         [object.id, 'interact', { source: 'context-menu' }],
         [object.id, 'interact', { source: 'double-click' }]
     ]);
+});
+
+test('single-click interactions activate once for a native double-click and preserve editing gestures', t => {
+    let wi; t.after(() => wi?.destroy());
+    const object = makeEntity('click-button', 'core:cube', { name: 'Button' });
+    const h = createHarness(t, { entities: [object], activeIds: [object.id] });
+    h.modulesById.get('core.entities').api.get = id => id === object.id ? object : null;
+    const calls = [];
+    let activation = 'single-click';
+    h.modulesById.set('core.components', { api: {
+        getInteraction: () => ({ label: 'Press', activation }),
+        dispatchObjectEvent: (...args) => calls.push(args)
+    } });
+    wi = new WorldInteractions(h.grid, h.windowManager);
+    const scene = Object.assign(Object.create(CoreScene), { grid: h.grid,
+        renderer: { domElement: {} }, mouse: new THREE.Vector2(), raycaster: new THREE.Raycaster(),
+        scene: new THREE.Scene(), _getInteractionCamera: () => camera, _sortFlatlandIntersections: hits => hits });
+    const mesh = new THREE.Mesh(new THREE.BoxGeometry(), new THREE.MeshBasicMaterial());
+    mesh.userData.entityId = object.id; scene.scene.add(mesh);
+    const camera = new THREE.PerspectiveCamera(); camera.position.z = 5; camera.updateMatrixWorld(true);
+    scene.scene.updateMatrixWorld(true);
+    h.grid.modules.on('entity:clicked', data => wi._onEntityClick(data));
+    const event = { target: scene.renderer.domElement, button: 0,
+        clientX: window.innerWidth / 2, clientY: window.innerHeight / 2 };
+    scene.onCanvasClick({ ...event, detail: 1 });
+    scene.onCanvasClick({ ...event, detail: 2 });
+    const double = { entityId: object.id };
+    wi._onEntityDoubleClick(double);
+    assert.equal(double.handled, true);
+    assert.deepEqual(calls, [[object.id, 'interact', { source: 'single-click' }]]);
+    scene.onCanvasClick({ ...event, detail: 1, shiftKey: true });
+    scene.onCanvasClick({ ...event, detail: 1, altKey: true });
+    wi.dragState = { active: true };
+    scene.onCanvasClick({ ...event, detail: 1 });
+    wi.dragState = null;
+    wi._onEntityClick({ entityId: object.id, object: { userData: { mediaAction: 'play' } } });
+    assert.equal(calls.length, 1, 'selection modifiers, active drags and transport buttons do not activate actions');
+    activation = 'double-click';
+    scene.onCanvasClick({ ...event, detail: 1 });
+    assert.equal(calls.length, 1, 'ordinary interactions keep the old single-click behavior');
+    wi._onEntityDoubleClick({ entityId: object.id });
+    assert.equal(calls.at(-1)[2].source, 'double-click');
+    wi.interactEntity(object.id, 'external-module');
+    assert.equal(calls.at(-1)[2].source, 'external-module');
+    mesh.geometry.dispose(); mesh.material.dispose();
 });
 
 test('object editing actions live in a keyboard-navigable Edit submenu', (t) => {
@@ -2939,7 +3272,7 @@ test('external trigger targets accept cross-object component drops without local
     control = editor._buildActionsControl(owner, 'actions', actions, components, update);
     const inputs = control.querySelector('.ce-action-grid').querySelectorAll('input');
     assert.equal(actions[0].type, 'wait');
-    inputs[1].dispatch('drop', { dataTransfer: {
+    control.querySelector('.ce-component-target').dispatch('drop', { dataTransfer: {
         getData(mime) {
             if (mime !== COMPONENT_TARGET_DRAG_MIME) return '';
             return JSON.stringify({
@@ -3439,7 +3772,7 @@ test('component fields reset defaults, accept asset drops, pick world objects, a
     assert.equal(changes.at(-1).value.hash, file.hash);
 
     const objectRef = editor._buildObjectRefControl(null, (value) => changes.push({ key: 'target', value }));
-    objectRef.querySelector('button').dispatch('click');
+    objectRef.querySelectorAll('button').find((button) => button.textContent === 'Pick').dispatch('click');
     await new Promise((resolve) => setImmediate(resolve));
     assert.deepEqual(changes.at(-1), { key: 'target', value: 'picked-object' });
     editor.destroy();
@@ -3671,6 +4004,9 @@ test('entity metadata supports core, player, extension, and normalized tags', ()
     assert.equal(getEntityLabel(titled), 'Sprint plan');
     assert.equal(getEntityCategory(titled), 'other');
     assert.equal(getEntityCategory(makeEntity('cube', 'core:cube')), 'object');
+    assert.equal(getEntityCategory(makeEntity('empty', 'core:group')), 'object');
+    assert.equal(getEntityLabel(makeEntity('empty', 'core:group')), 'Empty Object');
+    assert.equal(getEntityLabel(makeEntity('named-group', 'core:group', { name: 'Rig' })), 'Rig');
     assert.equal(getEntityCategory(makeEntity('file', 'core:file')), 'file');
     assert.equal(getEntityCategory(makeEntity('folder', 'core:directory')), 'file');
     assert.equal(getEntityCategory(makeEntity('avatar', 'core:avatar')), 'player');
@@ -3795,14 +4131,14 @@ test('sorting is stable and deterministic by name or type in both directions', (
 test('Library sorting preserves catalog order by default and supports name direction', () => {
     assert.deepEqual(
         sortObjectLibraryItems(BASIC_OBJECT_LIBRARY_ITEMS).map((item) => item.label),
-        ['Cube', 'Sphere', 'Pyramid', 'Cylinder', 'Plane', 'Capsule', 'Torus']
+        ['Cube', 'Sphere', 'Pyramid', 'Cylinder', 'Plane', 'Capsule', 'Torus', 'Empty Object']
     );
     assert.deepEqual(
         sortObjectLibraryItems(BASIC_OBJECT_LIBRARY_ITEMS, {
             sortBy: 'name',
             sortDirection: 'desc'
         }).map((item) => item.label),
-        ['Torus', 'Sphere', 'Pyramid', 'Plane', 'Cylinder', 'Cube', 'Capsule']
+        ['Torus', 'Sphere', 'Pyramid', 'Plane', 'Empty Object', 'Cylinder', 'Cube', 'Capsule']
     );
 });
 
@@ -3845,6 +4181,33 @@ test('sort direction is directly toggleable from the Objects toolbar', (t) => {
         'Sort direction unavailable for manual order');
 });
 
+test('Objects tab strip scrolls overflowing tabs with the wheel and marks placed-window routing', (t) => {
+    const harness = createHarness(t);
+    const root = harness.menu._buildOptions().content;
+    const strip = root.querySelector('.objects-menu-tabs');
+    assert.equal(strip.getAttribute('data-grid-tab-strip'), 'true');
+    strip.clientWidth = 100;
+    strip.scrollWidth = 240;
+    strip.scrollLeft = 0;
+    let consumed = 0;
+    const wheel = {
+        deltaY: 60,
+        preventDefault() { consumed++; },
+        stopPropagation() {}
+    };
+    strip.dispatch('wheel', wheel);
+    assert.equal(strip.scrollLeft, 60);
+    assert.equal(consumed, 1);
+
+    strip.scrollLeft = 140;
+    strip.dispatch('wheel', wheel);
+    assert.equal(consumed, 1, 'wheel falls through at the end of the strip');
+    strip.scrollWidth = 100;
+    strip.scrollLeft = 0;
+    strip.dispatch('wheel', wheel);
+    assert.equal(consumed, 1, 'fitting tabs do not consume the wheel');
+});
+
 test('Objects window separates the hierarchy and spawn library into accessible tabs', (t) => {
     const harness = createHarness(t);
     const root = harness.menu._buildOptions().content;
@@ -3852,7 +4215,7 @@ test('Objects window separates the hierarchy and spawn library into accessible t
 
     const tabs = root.querySelectorAll('.objects-menu-tab');
     const panels = root.querySelectorAll('.objects-menu-panel');
-    assert.deepEqual(tabs.map((tab) => tab.textContent), ['Objects', 'Library']);
+    assert.deepEqual(tabs.map((tab) => tab.textContent), ['Objects', 'Library', 'Annotations']);
     assert.equal(tabs[0].getAttribute('role'), 'tab');
     assert.equal(tabs[0].getAttribute('aria-selected'), 'true');
     assert.equal(tabs[1].getAttribute('aria-selected'), 'false');
@@ -3867,7 +4230,7 @@ test('Objects window separates the hierarchy and spawn library into accessible t
     assert.equal(panels[1].hidden, false);
     assert.deepEqual(
         root.querySelectorAll('.objects-menu-library-name').map((item) => item.textContent),
-        ['Cube', 'Sphere', 'Pyramid', 'Cylinder', 'Plane', 'Capsule', 'Torus']
+        ['Cube', 'Sphere', 'Pyramid', 'Cylinder', 'Plane', 'Capsule', 'Torus', 'Empty Object']
     );
     assert.deepEqual(
         root.querySelectorAll('.objects-menu-library-item')
@@ -3879,7 +4242,8 @@ test('Objects window separates the hierarchy and spawn library into accessible t
             'core:cylinder',
             'core:plane',
             'core:capsule',
-            'core:torus'
+            'core:torus',
+            'core:group'
         ]
     );
 
@@ -3996,7 +4360,7 @@ test('Library has persistent sort and grid/list controls', (t) => {
     harness.contextMenus.at(-1).items.find((item) => item.label === 'Descending').action();
     assert.deepEqual(
         root.querySelectorAll('.objects-menu-library-name').map((item) => item.textContent),
-        ['Torus', 'Sphere', 'Pyramid', 'Plane', 'Cylinder', 'Cube', 'Capsule']
+        ['Torus', 'Sphere', 'Pyramid', 'Plane', 'Empty Object', 'Cylinder', 'Cube', 'Capsule']
     );
 
     view.dispatch('click');
@@ -4027,7 +4391,7 @@ test('Objects toolbar opens the Component List through the live components modul
     assert.equal(opens, 1);
 });
 
-test('Objects library places primitives three metres in front through the undoable UI API',
+test('Objects library places empty objects three metres in front through the undoable UI API',
     async (t) => {
         const harness = createHarness(t);
         const spawnCalls = [];
@@ -4042,26 +4406,31 @@ test('Objects library places primitives three metres in front through the undoab
         harness.modulesById.get('core.ui').api.spawnEntityFromData =
             async (type, data, historyLabel) => {
                 spawnCalls.push({ type, data, historyLabel });
-                return { id: 'spawned-shape', type };
+                return { id: 'spawned-empty', type };
             };
         const root = harness.menu._buildOptions().content;
         harness.document.body.appendChild(root);
-        const sphere = root.querySelectorAll('.objects-menu-library-item')[1];
+        const emptyItem = BASIC_OBJECT_LIBRARY_ITEMS.find((item) => item.type === 'core:group');
+        const emptyButton = root.querySelectorAll('.objects-menu-library-item')
+            .find((item) => item.dataset.objectType === 'core:group');
 
         const entity = await harness.menu._spawnLibraryItem(
-            BASIC_OBJECT_LIBRARY_ITEMS[1],
-            sphere,
+            emptyItem,
+            emptyButton,
             root
         );
 
-        assert.equal(entity.id, 'spawned-shape');
-        assert.deepEqual(spawnCalls, [{
-            type: 'core:sphere',
-            data: { position: { x: 1, y: 2, z: 0 } },
-            historyLabel: 'add sphere'
-        }]);
-        assert.equal(sphere.disabled, false);
-        assert.equal(sphere.classList.contains('busy'), false);
+        assert.equal(entity.id, 'spawned-empty');
+        assert.equal(spawnCalls.length, 1);
+        assert.equal(spawnCalls[0].type, 'core:group');
+        assert.deepEqual(spawnCalls[0].data.position, { x: 1, y: 2, z: 0 });
+        assert.equal(spawnCalls[0].historyLabel, 'add empty object');
+        const helper = spawnCalls[0].data.components[0];
+        assert.ok(helper.id);
+        assert.equal(helper.type, 'empty-helper');
+        assert.equal(helper.properties.showGizmo, true);
+        assert.equal(emptyButton.disabled, false);
+        assert.equal(emptyButton.classList.contains('busy'), false);
     });
 
 test('Objects library spawn position preserves the full three-metre camera ray', (t) => {
@@ -4320,6 +4689,53 @@ test('object rows synchronize click, modifier, shift-range, marquee, and drag se
     harness.menu._finishMarquee({ preventDefault() {} });
     assert.deepEqual([...selection.keys()].sort(), ['a', 'b', 'c']);
 
+    // Starting on a populated row must box-select without handing the
+    // gesture to native hierarchy dragging or collapsing on the final click.
+    harness.menu._setSelectedEntityIds([]);
+    list.dispatch('pointerdown', { button: 0, target: rows[0], clientY: 10 });
+    assert.equal(harness.menu._listMarquee.active, true);
+    let blockedDrag = false;
+    rows[0].dispatch('dragstart', { preventDefault() { blockedDrag = true; } });
+    assert.equal(blockedDrag, true);
+    harness.menu._updateMarquee({ clientY: 40 });
+    harness.menu._finishMarquee({});
+    rows[0].dispatch('click');
+    assert.deepEqual([...selection.keys()].sort(), ['a', 'b', 'c']);
+
+    // A fresh press on a selected row retains the hierarchy drag path.
+    list.dispatch('pointerdown', { button: 0, target: rows[0], clientY: 10 });
+    assert.equal(harness.menu._listMarquee.active, false);
+    // A stationary press on an unselected row leaves selection to click.
+    harness.menu._setSelectedEntityIds(['c']);
+    let stationaryPrevented = 0;
+    list.dispatch('pointerdown', {
+        button: 0, target: rows[0], clientY: 10,
+        preventDefault() { stationaryPrevented++; }
+    });
+    harness.menu._finishMarquee({ preventDefault() { stationaryPrevented++; } });
+    assert.equal(stationaryPrevented, 0,
+        'stationary row presses must leave browser click synthesis intact');
+    assert.deepEqual([...selection.keys()], ['c']);
+    rows[0].dispatch('click');
+    assert.deepEqual([...selection.keys()], ['a']);
+
+    // Native touch scrolling must not start a marquee or change selection,
+    // whether the pan starts on an unselected row or below the rows.
+    for (const target of [rows[1], list]) {
+        let touchPrevented = false;
+        const moveListeners = harness.windowListeners.get('pointermove')?.length ?? 0;
+        list.dispatch('pointerdown', {
+            button: 0, pointerType: 'touch', target, clientY: 10,
+            preventDefault() { touchPrevented = true; }
+        });
+        assert.equal(harness.menu._listMarquee.active, false);
+        assert.equal(touchPrevented, false);
+        assert.equal(harness.windowListeners.get('pointermove')?.length ?? 0, moveListeners);
+        harness.window.dispatch('pointermove', { pointerType: 'touch', clientY: 40 });
+        harness.window.dispatch('pointercancel', { pointerType: 'touch' });
+        assert.deepEqual([...selection.keys()], ['a']);
+    }
+
     // Select All / Deselect All, both by keyboard and from the list menu.
     harness.menu._setSelectedEntityIds([]);
     let prevented = 0;
@@ -4483,6 +4899,10 @@ test('parent rows collapse and restore their full descendant subtree per Objects
         .find((row) => row.dataset.entityId === parent.id);
     const parentExpander = firstParent.querySelector('.objects-menu-row-expander');
     assert.ok(parentExpander, 'a row with children gets a disclosure triangle');
+    assert.equal(firstParent.children[0], parentExpander, 'disclosure leads the row beside the nesting guide');
+    const nestedRows = first.querySelectorAll('.objects-menu-row').slice(0, 3);
+    assert.deepEqual(nestedRows.map(row => row.style.paddingLeft), ['7px', '19px', '31px'],
+        'each hierarchy level uses a compact 12px inset');
     assert.equal(firstParent.getAttribute('aria-expanded'), 'true');
     assert.equal(parentExpander.getAttribute('aria-expanded'), 'true');
     assert.equal(
@@ -4634,7 +5054,7 @@ test('reparent snapshots preserve world pose under a sheared nested parent', (t)
     ));
 });
 
-test('batch hierarchy drops preserve world transforms and are undoable', async (t) => {
+test('batch hierarchy drops and cross-parent insertions preserve world transforms and undo order with parenting', async (t) => {
     const makeObject = (id, name, x) => {
         const entity = makeEntity(id, 'core:cube', { name });
         entity.position = new THREE.Vector3(x, 0, 0);
@@ -4758,6 +5178,109 @@ test('batch hierarchy drops preserve world transforms and are undoable', async (
     ], attachmentIds);
     await history[1].redo();
     assert.ok(commits.length >= 6, 'component changes commit persistence/sync boundaries');
+
+    await harness.menu._handleHierarchyDrop([first.id, second.id], parent.id);
+    const previousOrder = [...harness.menu.manualOrder];
+    const previousSort = harness.menu.preferences.sortBy;
+    const rowIds = () => root.querySelectorAll('.objects-menu-row').map(row => row.dataset.entityId);
+    assert.equal(harness.menu._canReorderEntityIds([first.id], parent.id), false);
+    assert.equal(harness.menu._canInsertEntityIds([first.id], parent.id), true);
+    assert.equal(await harness.menu._handleHierarchyDrop([first.id], null,
+        { targetId: parent.id, after: false }), true);
+    assert.deepEqual(rowIds(), ['first', 'parent', 'second']);
+    assert.equal(first.data.components.length, 0, 'inserting beside a root detaches the child');
+    assert.ok(Math.abs(first.position.x - 22) < 1e-9, 'detaching keeps the world pose');
+    assert.equal(history.length, 4, 'insertion adds one undo entry');
+    await history[3].undo();
+    assert.equal(first.data.components[0].properties.parentObjectId, parent.id);
+    assert.deepEqual(harness.menu.manualOrder, previousOrder);
+    assert.equal(harness.menu.preferences.sortBy, previousSort);
+    await history[3].redo();
+    assert.deepEqual(rowIds(), ['first', 'parent', 'second']);
+
+    assert.equal(await harness.menu._handleHierarchyDrop([first.id], parent.id,
+        { targetId: second.id, after: true }), true);
+    assert.deepEqual(rowIds(), ['parent', 'second', 'first']);
+    assert.equal(first.data.components[0].properties.parentObjectId, parent.id,
+        'inserting beside a child adopts that child’s parent');
+    await history[4].undo();
+    assert.deepEqual(rowIds(), ['first', 'parent', 'second']);
+    assert.equal(first.data.components.length, 0);
+    await history[4].redo();
+    const componentId = first.data.components[0].id;
+    await harness.menu._handleHierarchyDrop([first.id], parent.id, { targetId: second.id, after: false });
+    assert.deepEqual(rowIds(), ['parent', 'first', 'second']);
+    assert.equal(first.data.components[0].id, componentId, 'same-parent insertion retains its attachment');
+    await history[5].undo();
+    assert.deepEqual(rowIds(), ['parent', 'second', 'first']);
+
+    const orderBeforeFailure = [...harness.menu.manualOrder];
+    harness.modulesById.get('core.components').api.removeComponent = () => false;
+    assert.equal(await harness.menu._handleHierarchyDrop([first.id], null,
+        { targetId: parent.id, after: true }), false);
+    assert.deepEqual(harness.menu.manualOrder, orderBeforeFailure, 'a failed detach cannot reorder the list');
+    assert.equal(first.data.components[0].properties.parentObjectId, parent.id);
+    assert.equal(history.length, 6);
+
+    harness.modulesById.get('core.components').api.removeComponent = (target, componentId) => {
+        const object = byId.get(target.id);
+        object.data.components = object.data.components.filter(item => item.id !== componentId);
+        return true;
+    };
+    await harness.menu._handleHierarchyDrop([first.id], null);
+    assert.equal(await harness.menu._handleHierarchyDrop([first.id, second.id], null,
+        { targetId: parent.id, after: false }), true);
+    assert.deepEqual(rowIds(), ['second', 'first', 'parent'], 'a mixed-parent selection inserts as one ordered group');
+    assert.equal(first.data.components.length, 0);
+    assert.equal(second.data.components.length, 0);
+    await history.at(-1).undo();
+    assert.equal(first.data.components.length, 0);
+    assert.equal(second.data.components[0].properties.parentObjectId, parent.id);
+});
+
+test('row edges and inter-row gaps insert across parents while the center still parents', (t) => {
+    const parent = makeEntity('parent', 'core:cube', { name: 'Parent' });
+    const child = makeEntity('child', 'core:cube', { name: 'Child' });
+    child.data.components = [{
+        id: 'attachment', type: 'parent-attachment', enabled: true, properties: { parentObjectId: parent.id }
+    }];
+    const target = makeEntity('target', 'core:cube', { name: 'Target' });
+    const entities = [parent, child, target];
+    const h = createHarness(t, { entities, activeIds: entities.map(entity => entity.id) });
+    const root = h.menu._buildOptions().content; h.document.body.append(root);
+    const row = root.querySelectorAll('.objects-menu-row').find(row => row.dataset.entityId === target.id);
+    const list = root.querySelector('.objects-menu-list');
+    const drops = [];
+    h.menu._queueHierarchyDrop = (...args) => drops.push(args);
+    h.menu._draggedEntityIds = [child.id];
+    row.dispatch('dragover', { clientY: 21 });
+    assert.equal(row.classList.contains('drag-target-before'), true);
+    assert.equal(row.classList.contains('drag-target'), false, 'edge drops cannot silently become parenting');
+    row.dispatch('drop', { clientY: 21 });
+    assert.deepEqual(drops.pop(), [[child.id], null, { targetId: target.id, after: false }]);
+    row.dispatch('dragover', { clientY: 51 });
+    assert.equal(row.classList.contains('drag-target-after'), true);
+    row.dispatch('drop', { clientY: 51 });
+    assert.deepEqual(drops.pop(), [[child.id], null, { targetId: target.id, after: true }]);
+    row.dispatch('dragover', { clientY: 36 });
+    assert.equal(row.classList.contains('drag-target'), true);
+    row.dispatch('drop', { clientY: 36 });
+    assert.deepEqual(drops.pop(), [[child.id], target.id]);
+    row.getBoundingClientRect = () => ({ top: 70, bottom: 102, height: 32 });
+    list.dispatch('dragover', { clientY: 69 });
+    assert.equal(row.classList.contains('drag-target-before'), true);
+    list.dispatch('drop', { clientY: 69 });
+    const [ids, parentId, insertion] = drops.pop();
+    assert.deepEqual(ids, [child.id]); assert.equal(parentId, null);
+    assert.equal(insertion.targetId, target.id); assert.equal(insertion.after, false);
+    h.menu._draggedEntityIds = [parent.id];
+    const childRow = root.querySelectorAll('.objects-menu-row').find(row => row.dataset.entityId === child.id);
+    childRow.dispatch('dragover', { clientY: 21 });
+    assert.equal(childRow.classList.contains('drag-target-before'), false, 'insertion cannot create a parent cycle');
+    assert.equal(childRow.classList.contains('drag-target'), false);
+    h.modulesById.get('core.ui').worldInteractions = { _canLocally: () => false };
+    assert.equal(h.menu._canInsertEntityIds([child.id], target.id), false, 'insertion checks modification permission');
+    assert.equal(h.menu._canInsertEntityIds([child.id], 'removed'), false, 'removed targets cannot accept insertions');
 });
 
 test('group parenting preserves selected subtrees and rejects descendant cycles', async (t) => {
@@ -5240,14 +5763,14 @@ test('object rows expose a leading movement padlock that uses the shared commit 
     const secondLock = second.querySelector('.objects-menu-row-lock');
 
     assert.equal(
-        firstRow.children[0].classList.contains('objects-menu-row-visibility'), true,
+        firstRow.children[1].classList.contains('objects-menu-row-visibility'), true,
         'the eye sits left of the padlock');
-    assert.equal(firstRow.children[1], firstLock,
+    assert.equal(firstRow.children[2], firstLock,
         'the padlock follows the eye');
-    assert.equal(firstRow.children[2].className, 'objects-menu-row-expander-spacer',
-        'a disclosure slot follows the padlock for stable row alignment');
+    assert.equal(firstRow.children[0].className, 'objects-menu-row-expander-spacer',
+        'a leading disclosure slot keeps leaf rows aligned with parents');
     assert.equal(firstRow.children[3].classList.contains('objects-menu-row-icon'), true,
-        'the type icon follows the disclosure slot');
+        'the type icon follows the visibility and lock controls');
     assert.equal(firstLock.dataset.locked, 'false');
     assert.equal(firstLock.getAttribute('aria-pressed'), 'false');
     assert.equal(firstLock.getAttribute('aria-label'),
@@ -5340,15 +5863,15 @@ test('object rows hide and show through an eye left of the padlock', async (t) =
 
     assert.match(
         harness.document.getElementById('objects-menu-styles').textContent,
-        /grid-template-columns:\s*20px 20px 16px 22px minmax\(0, 1fr\) auto 22px/,
-        'the new leading eye has its own grid track'
+        /grid-template-columns:\s*16px 20px 20px 22px minmax\(0, 1fr\) auto 22px/,
+        'disclosure, eye and lock each have their own leading grid track'
     );
-    assert.equal(objectRow.children[0], firstEye,
-        'the eye is the first row control');
-    assert.equal(objectRow.children[1].classList.contains('objects-menu-row-lock'), true,
+    assert.equal(objectRow.children[1], firstEye,
+        'the eye follows the disclosure slot');
+    assert.equal(objectRow.children[2].classList.contains('objects-menu-row-lock'), true,
         'the padlock sits immediately right of the eye');
     assert.equal(
-        rowFor(first, meshless.id).children[0].className,
+        rowFor(first, meshless.id).children[1].className,
         'objects-menu-row-visibility-spacer',
         'rows with nothing in the scene keep the slot without a control'
     );
@@ -5911,7 +6434,7 @@ test('Properties keeps legacy Spinner separate from per-axis authored rotation',
     assert.equal(commits, 5);
 });
 
-test('movement lock persists through transient folder metadata', (t) => {
+test('movement lock persists and undoes through transient folder metadata', async (t) => {
     const childMeta = { cid: 'child-file', name: 'notes.txt' };
     let rootCommits = 0;
     const parent = {
@@ -5949,6 +6472,105 @@ test('movement lock persists through transient folder metadata', (t) => {
         harness.emitted.filter(({ event }) => event === 'entity:changed').length,
         2
     );
+
+    await interactions.history.undo();
+    assert.equal(child.data.movementLocked, true);
+    assert.equal(childMeta.movementLocked, true);
+    await interactions.history.undo();
+    assert.equal(Object.hasOwn(child.data, 'movementLocked'), false);
+    assert.equal(Object.hasOwn(childMeta, 'movementLocked'), false);
+    await interactions.history.redo();
+    assert.equal(child.data.movementLocked, true);
+    assert.equal(childMeta.movementLocked, true);
+    await interactions.history.redo();
+    assert.equal(child.data.movementLocked, false);
+    assert.equal(childMeta.movementLocked, false);
+    assert.equal(rootCommits, 6, 'each undo and redo commits the durable folder once');
+});
+
+test('folder-child lock history survives collapse and new child IDs on re-expansion', async (t) => {
+    for (const nested of [false, true]) {
+        for (const initiallyLocked of [false, true]) {
+            await t.test(`${nested ? 'nested' : 'direct'} child, ${initiallyLocked ? 'unlock' : 'lock'}`, async (t) => {
+                const meta = {
+                    cid: 'file-record', name: 'notes.txt',
+                    ...(initiallyLocked ? { movementLocked: true } : {})
+                };
+                const children = nested
+                    ? [{ cid: 'folder-record', name: 'Nested', isDirectory: true, children: [meta] }]
+                    : [meta];
+                const harness = createHarness(t);
+                const live = new Map();
+                const commits = [];
+                let nextId = 0;
+                const makeDirectory = (id, data) => Object.assign(Object.create(DirectoryEntity.prototype), {
+                    id, type: 'core:directory', grid: harness.grid, data,
+                    position: new THREE.Vector3(), rotation: new THREE.Euler(),
+                    scale: new THREE.Vector3(1, 1, 1), mesh: new THREE.Group(),
+                    children: data.children, childEntities: [], childContainer: new THREE.Group(),
+                    _expandGeneration: 0, _destroyed: false
+                });
+                const entities = harness.modulesById.get('core.entities').api;
+                entities.get = (id) => live.get(id);
+                entities.getAll = () => [...live.values()];
+                entities.spawn = async (type, data) => {
+                    const id = `folder-view-${++nextId}`;
+                    const entity = type === 'core:directory'
+                        ? makeDirectory(id, data)
+                        : makePropertyEditObject(id, data);
+                    live.set(id, entity);
+                    return entity;
+                };
+                entities.remove = (id) => {
+                    live.get(id)?.despawnChildren?.();
+                    live.delete(id);
+                };
+                harness.modulesById.get('core.spaces').api.commitEntityTransform = (id) => {
+                    commits.push({ id, children: structuredClone(live.get(id).children) });
+                };
+                const root = makeDirectory('tracked-folder', { children, owner: 'local-user' });
+                live.set(root.id, root);
+                const expand = async () => {
+                    await root.expand();
+                    let parent = root;
+                    if (nested) {
+                        parent = live.get(root.childEntities[0]);
+                        await parent.expand();
+                    }
+                    return live.get(parent.childEntities[0]);
+                };
+                const child = await expand();
+                const interactions = new WorldInteractions(harness.grid, harness.windowManager);
+                interactions._setEntityMovementLocked(child, !initiallyLocked);
+                meta.volume = 0.25;
+                root.collapse();
+                assert.equal(live.has(child.id), false, 'collapse removes the original transient view');
+
+                await interactions.history.undo();
+                assert.equal(meta.movementLocked === true, initiallyLocked);
+                if (!initiallyLocked) assert.equal(Object.hasOwn(meta, 'movementLocked'), false);
+                assert.equal(commits.length, 2);
+                await interactions.history.redo();
+                assert.equal(meta.movementLocked, !initiallyLocked);
+                assert.equal(commits.length, 3);
+
+                const replacement = await expand();
+                assert.notEqual(replacement.id, child.id);
+                assert.equal(replacement.data.movementLocked, !initiallyLocked);
+                const win = interactions._showProperties(replacement, 20, 30);
+                await interactions.history.undo();
+                assert.equal(replacement.data.movementLocked === true, initiallyLocked);
+                assert.equal(win.content.querySelector('.entity-properties-movement-lock-toggle').checked,
+                    initiallyLocked, 'the inspector for the new child ID follows history');
+                await interactions.history.redo();
+                assert.equal(replacement.data.movementLocked, !initiallyLocked);
+                assert.equal(meta.movementLocked, !initiallyLocked);
+                assert.equal(meta.volume, 0.25, 'undo only changes the edited property');
+                assert.equal(commits.length, 5);
+                assert.ok(commits.every(({ id }) => id === root.id), 'only the tracked root is committed');
+            });
+        }
+    }
 });
 
 test('per-axis rotation round-trips through transient folder metadata', async (t) => {
@@ -6131,6 +6753,185 @@ test('movement lock and permissions keep ineligible selection members out of dir
     );
     interactions._cancelDrag();
     interactions._clearSelection();
+});
+
+test('clicking an animated attached shutter leaves its visible pose untouched until double-click dispatch', async (t) => {
+    const { parent, child, harness } = makeAttachedPair(t, 'animated-shutter');
+    const root = makePropertyEditObject('temple-root');
+    parent.data.components = [{
+        id: 'hinge-attachment', type: 'parent-attachment', enabled: true,
+        properties: { parentObjectId: root.id }
+    }];
+    harness.state.entities.push(root);
+    harness.state.activeIds.add(root.id);
+    harness.modulesById.get('core.entities').api.get = (id) =>
+        harness.state.entities.find((entity) => entity.id === id);
+    harness.modulesById.get('core.spaces').api.getActiveEntityIds = () =>
+        new Set(harness.state.activeIds);
+    const camera = new THREE.PerspectiveCamera(75, 1, 0.1, 1000);
+    camera.position.set(0, 2, 8);
+    camera.updateMatrixWorld(true);
+    harness.modulesById.set('core.scene', { camera, scene: new THREE.Scene() });
+    const previews = [];
+    harness.modulesById.get('core.spaces').api.beginTransformPreview = (ids) => {
+        previews.push(ids);
+        return {};
+    };
+    let reconciles = 0;
+    harness.modulesById.set('core.components', { api: {
+        reconcileObject: () => reconciles++
+    } });
+    const interactions = new WorldInteractions(harness.grid, harness.windowManager);
+    setEntityPersistenceTransform(parent, {}, interactions._plainTransform(parent));
+    parent.rotation.y = Math.PI / 2;
+    const openPose = resolveAttachmentWorldMatrix(
+        child, harness.modulesById.get('core.entities').api, { presentation: true }
+    ).matrix;
+    openPose.decompose(child.mesh.position, child.mesh.quaternion, child.mesh.scale);
+    child.mesh.updateMatrixWorld(true);
+    const before = child.mesh.matrixWorld.clone();
+    const fallback = interactions._plainTransform(child);
+    const attachment = structuredClone(child.data.components);
+    let interactionsDispatched = 0;
+    interactions._getInteraction = () => ({});
+    interactions._dispatchObjectInteraction = () => interactionsDispatched++;
+
+    for (let click = 0; click < 2; click++) {
+        await interactions._onEntityMouseDown({
+            entityId: child.id, point: child.mesh.position.clone(),
+            screenX: 50, screenY: 50, alt: false
+        });
+        assert.deepEqual(child.mesh.matrixWorld, before,
+            'mouse-down must not replace the open pose with the authored closed pose');
+        assert.equal(child._suspendParentAttachment, undefined);
+        assert.equal(child._parentAttachmentTransformEdit, undefined);
+        interactions._onDragMouseMove({ clientX: 51, clientY: 51 });
+        await interactions._onDragMouseUp({ button: 0 });
+        assert.deepEqual(child.mesh.matrixWorld, before);
+        assert.deepEqual(interactions._plainTransform(child), fallback);
+        assert.deepEqual(child.data.components, attachment);
+        assert.equal(interactionsDispatched, 0);
+    }
+    interactions._onEntityDoubleClick({ entityId: child.id });
+    assert.equal(interactionsDispatched, 1, 'only the completed double-click runs the action');
+    assert.deepEqual(previews, [], 'plain clicks never start a network transform preview');
+    assert.equal(reconciles, 0, 'plain clicks never reconcile the animation or attachment');
+    assert.equal(interactions.history.undoStack.length, 0);
+});
+
+test('a click released during animation does not restore its earlier mouse-down pose', async (t) => {
+    const entity = makePropertyEditObject('moving-click-target');
+    const harness = createHarness(t, { entities: [entity], activeIds: [entity.id] });
+    harness.modulesById.get('core.entities').api.get = () => entity;
+    const camera = new THREE.PerspectiveCamera();
+    camera.position.z = 8;
+    camera.updateMatrixWorld(true);
+    harness.modulesById.set('core.scene', { camera });
+    const interactions = new WorldInteractions(harness.grid, harness.windowManager);
+    await interactions._onEntityMouseDown({
+        entityId: entity.id, point: new THREE.Vector3(),
+        screenX: 50, screenY: 50, alt: false
+    });
+    entity.position.x = 0.5;
+    await interactions._onDragMouseUp({ button: 0 });
+    assert.equal(entity.position.x, 0.5,
+        'animation can advance between mouse-down and mouse-up without being rolled back');
+    assert.equal(interactions.history.undoStack.length, 0);
+});
+
+test('pickup activates one transform preview only after a drag, wheel, or rotation gesture and still cancels cleanly', async (t) => {
+    for (const gesture of ['move', 'free-look', 'wheel', 'rotate']) {
+        await t.test(gesture, async (t) => {
+            const { child, harness } = makeAttachedPair(t, `pickup-${gesture}`);
+            const camera = new THREE.PerspectiveCamera();
+            camera.position.z = 8;
+            camera.updateMatrixWorld(true);
+            harness.modulesById.set('core.scene', {
+                camera, freeLookActive: gesture === 'free-look'
+            });
+            const previewEvents = [];
+            harness.modulesById.get('core.spaces').api.beginTransformPreview = () => {
+                previewEvents.push('begin');
+                return {};
+            };
+            harness.modulesById.get('core.spaces').api.endTransformPreview = () => previewEvents.push('end');
+            const interactions = new WorldInteractions(harness.grid, harness.windowManager);
+            interactions._mouseRay = () => new THREE.Ray(camera.position.clone(), new THREE.Vector3(0, 0, -1));
+            interactions._updateDropTargetHighlight = () => {};
+            interactions._updateDomDropHover = () => {};
+            const original = interactions._plainTransform(child);
+            await interactions._onEntityMouseDown({
+                entityId: child.id, point: new THREE.Vector3(1, 0, 0),
+                screenX: 50, screenY: 50, alt: false
+            });
+            assert.deepEqual(previewEvents, []);
+            assert.equal(child._suspendParentAttachment, undefined);
+            if (gesture === 'wheel') {
+                interactions._onDragWheel({ deltaY: 30, preventDefault() {} });
+            } else if (gesture === 'rotate') {
+                interactions._onDragMouseDown({ button: 1, preventDefault() {}, stopPropagation() {} });
+            } else {
+                const move = (distance) => interactions._onDragMouseMove({
+                    clientX: 50 + distance, clientY: 50,
+                    movementX: distance, movementY: 0
+                });
+                move(1);
+                assert.deepEqual(previewEvents, [], 'sub-threshold movement remains a click');
+                move(5);
+                move(6);
+            }
+            assert.equal(interactions.dragState.active, true);
+            assert.equal(child._suspendParentAttachment, true);
+            assert.deepEqual(previewEvents, ['begin'], `${gesture} starts exactly one preview`);
+            interactions._cancelDrag();
+            assert.deepEqual(previewEvents, ['begin', 'end']);
+            assert.equal(interactions.dragState, null);
+            assert.equal(child._suspendParentAttachment, undefined);
+            assert.deepEqual(interactions._plainTransform(child), original);
+            assert.equal(interactions.history.undoStack.length, 0);
+        });
+    }
+});
+
+test('an activated attached-object pickup still commits once and remains undoable', async (t) => {
+    const { child, harness } = makeAttachedPair(t, 'committed-pickup');
+    const camera = new THREE.PerspectiveCamera();
+    camera.position.set(1, 0, 8);
+    camera.updateMatrixWorld(true);
+    harness.modulesById.set('core.scene', { camera });
+    const commits = [];
+    const previews = [];
+    Object.assign(harness.modulesById.get('core.spaces').api, {
+        beginTransformPreview() { previews.push('begin'); return {}; },
+        endTransformPreview() { previews.push('end'); },
+        commitEntityTransform: (id) => commits.push(id)
+    });
+    const interactions = new WorldInteractions(harness.grid, harness.windowManager);
+    interactions._mouseRay = () => new THREE.Ray(
+        new THREE.Vector3(2, 0, 8), new THREE.Vector3(0, 0, -1)
+    );
+    interactions._updateDropTargetHighlight = () => {};
+    interactions._updateDomDropHover = () => {};
+    interactions._handleDomDrop = async () => false;
+    interactions._handleFolderDrop = async () => {};
+    await interactions._onEntityMouseDown({
+        entityId: child.id, point: new THREE.Vector3(1, 0, 0),
+        screenX: 50, screenY: 50, alt: false
+    });
+    interactions._onDragMouseMove({ clientX: 55, clientY: 50 });
+    await interactions._onDragMouseUp({ button: 0 });
+    assert.deepEqual(commits, [child.id]);
+    assert.deepEqual(previews, ['begin', 'end']);
+    assert.equal(child.data.components[0].properties.localX, 2);
+    assert.equal(child._suspendParentAttachment, undefined);
+    assert.equal(interactions.history.undoStack.length, 1);
+    await interactions.history.undo();
+    assert.equal(child.data.components[0].properties.localX, 1);
+    await interactions.history.redo();
+    assert.equal(child.data.components[0].properties.localX, 2);
+    // Let the gesture's one-click suppression remove its temporary listener
+    // before the harness releases the fake window.
+    await new Promise((resolve) => setTimeout(resolve, 0));
 });
 
 test('camera-follow drag yaw stays on world Y for tilted objects', (t) => {
@@ -7437,6 +8238,7 @@ test('default hierarchy view preserves the prior objects-and-extensions listing'
         includeFiles: true,
         includePlayers: false,
         includeOtherEntities: true,
+        includeBones: true,
         issuesOnly: false,
         showTags: true,
         showMediaActivity: true,
@@ -7471,7 +8273,7 @@ function propertyRow(pane, label) {
     return pane.children.find((row) => row.children[0]?.textContent === label);
 }
 
-test('transform fields preview while they are edited and commit once', (t) => {
+test('transform fields preview while they are edited and commit once', async (t) => {
     const object = makePropertyEditObject('preview-cube');
     const harness = createHarness(t, { entities: [object], activeIds: [object.id] });
     harness.modulesById.get('core.entities').api.get = (id) =>
@@ -7502,6 +8304,136 @@ test('transform fields preview while they are edited and commit once', (t) => {
     assert.equal(commits.length, 1, 'the whole edit commits once');
     assert.equal(interactions.history.undoStack.length, 1,
         'a run of previews collapses into a single undo entry');
+
+    await interactions.history.undo();
+    assert.equal(object.position.x, 0);
+    assert.equal(posX.value, '0');
+    await interactions.history.redo();
+    assert.equal(object.position.x, 4);
+    assert.equal(posX.value, '4');
+    assert.equal(commits.length, 3);
+});
+
+test('locking and Properties transforms share Control-Z history in edit order', async (t) => {
+    let interactions;
+    t.after(() => interactions?.destroy());
+    const object = makePropertyEditObject('history-cube');
+    const harness = createHarness(t, { entities: [object], activeIds: [object.id] });
+    harness.modulesById.get('core.entities').api.get = (id) => id === object.id ? object : null;
+    interactions = new WorldInteractions(harness.grid, harness.windowManager);
+    interactions.init();
+    const pane = interactions._buildPropertiesPane(object);
+    const rotationY = propertyRow(pane, 'Rotation °').children[2];
+    rotationY.value = '90';
+    rotationY.dispatch('change');
+    interactions._setEntityMovementLocked(object, true);
+    const scaleZ = propertyRow(pane, 'Scale').children[3];
+    scaleZ.value = '2';
+    scaleZ.dispatch('change');
+    assert.equal(interactions.history.undoStack.length, 3);
+
+    const chord = async (shiftKey = false) => {
+        const event = harness.window.dispatch('keydown', {
+            code: 'KeyZ', key: 'z', ctrlKey: true, shiftKey,
+            target: harness.document.body
+        });
+        assert.equal(event.defaultPrevented, true);
+        await Promise.resolve();
+    };
+    await chord();
+    assert.equal(object.scale.z, 1);
+    assert.equal(object.data.movementLocked, true);
+    await chord();
+    assert.equal(Object.hasOwn(object.data, 'movementLocked'), false);
+    assert.equal(object.rotation.y, Math.PI / 2);
+    await chord();
+    assert.equal(object.rotation.y, 0);
+    await chord(true);
+    assert.equal(object.rotation.y, Math.PI / 2);
+    await chord(true);
+    assert.equal(object.data.movementLocked, true);
+    await chord(true);
+    assert.equal(object.scale.z, 2);
+});
+
+test('movement lock history restores the live object by ID and persists the implicit default', async (t) => {
+    const original = makePropertyEditObject('respawned-lock');
+    const harness = createHarness(t, { entities: [original], activeIds: [original.id] });
+    let live = original;
+    harness.modulesById.get('core.entities').api.get = (id) => id === live.id ? live : null;
+    const commits = [];
+    harness.modulesById.get('core.spaces').api.commitEntityTransform = (id, options) => {
+        commits.push({ id, options });
+    };
+    const interactions = new WorldInteractions(harness.grid, harness.windowManager);
+    interactions._setEntityMovementLocked(original, true);
+    interactions._setEntityMovementLocked(original, true);
+    assert.equal(interactions.history.undoStack.length, 1, 'setting the same lock is a no-op');
+    live = makePropertyEditObject(original.id, { movementLocked: true });
+
+    await interactions.history.undo();
+    assert.equal(Object.hasOwn(live.data, 'movementLocked'), false);
+    assert.equal(original.data.movementLocked, true, 'history does not mutate a stale instance');
+    assert.deepEqual(commits.at(-1), {
+        id: live.id, options: { propertyOverrides: { movementLocked: false } }
+    });
+    await interactions.history.redo();
+    assert.equal(live.data.movementLocked, true);
+
+    interactions._canLocally = () => false;
+    assert.equal(interactions._setEntityMovementLocked(live, false), false);
+    assert.equal(live.data.movementLocked, true);
+    assert.equal(interactions.history.undoStack.length, 1);
+    assert.equal(commits.length, 3, 'denied and unchanged locks do not persist');
+});
+
+test('open Properties transform fields follow live drag and free-transform previews', (t) => {
+    const object = makePropertyEditObject('live-transform-cube');
+    const harness = createHarness(t, { entities: [object], activeIds: [object.id] });
+    harness.modulesById.get('core.entities').api.get = (id) =>
+        id === object.id ? object : null;
+
+    const interactions = new WorldInteractions(harness.grid, harness.windowManager);
+    const pane = interactions._buildPropertiesPane(object);
+    const fields = (label) => propertyRow(pane, label).children.slice(1);
+    const position = fields('Position');
+    const rotation = fields('Rotation °');
+    const scale = fields('Scale');
+
+    interactions.freeTransform = { entity: object };
+    object.position.set(1.25, -2.5, 3.75);
+    object.rotation.set(Math.PI / 2, -Math.PI / 2, Math.PI * 2);
+    object.scale.set(1.5, 0.75, 2.25);
+    interactions.onUpdate();
+
+    assert.deepEqual(position.map((input) => input.value), ['1.25', '-2.5', '3.75']);
+    assert.deepEqual(rotation.map((input) => input.value), ['90', '270', '0']);
+    assert.deepEqual(scale.map((input) => input.value), ['1.5', '0.75', '2.25']);
+
+    interactions.freeTransform = null;
+    interactions.dragState = { active: true, members: [{ entity: object }] };
+    interactions._updateDragPosition = () => {
+        object.position.set(4, 5, 6);
+        object.rotation.set(Math.PI, Math.PI / 4, -Math.PI / 4);
+    };
+    interactions.onUpdate();
+
+    assert.deepEqual(position.map((input) => input.value), ['4', '5', '6']);
+    assert.deepEqual(rotation.map((input) => input.value), ['180', '45', '315']);
+
+    // A live preview must not overwrite an incomplete value in the field the
+    // user is editing; sibling axes should keep following the world.
+    interactions._updateDragPosition = () => {};
+    position[0].focus();
+    position[0].value = '';
+    object.position.set(7, 8, 9);
+    interactions.onUpdate();
+    assert.equal(position[0].value, '');
+    assert.deepEqual(position.slice(1).map((input) => input.value), ['8', '9']);
+
+    pane._disposePropertyEdits();
+    assert.equal(interactions._propertyTransformSyncs.has(object.id), false,
+        'closing or switching the pane releases its live transform subscription');
 });
 
 test('appearance edits collapse into one undo entry and restore the effective colour', async (t) => {
@@ -7666,6 +8598,21 @@ function makeAttachedPair(t, childId) {
     harness.modulesById.get('core.spaces').api.getActiveEntityIds = () => new Set(byId.keys());
     return { parent, child, harness };
 }
+
+test('releasing an attached transform keeps Properties on the visible world pose', (t) => {
+    const { child, harness } = makeAttachedPair(t, 'released-transform-cube');
+    const interactions = new WorldInteractions(harness.grid, harness.windowManager);
+    const pane = interactions._buildPropertiesPane(child);
+    const posX = propertyRow(pane, 'Position').children[1];
+    assert.equal(posX.value, 1, 'the attached child starts at its resolved world position');
+
+    interactions._beginTransformEdit([child]);
+    interactions._releaseTransformEdit(child);
+
+    assert.equal(child.position.x, 0, 'the authored fallback remains attachment-local');
+    assert.equal(posX.value, '1',
+        'the inspector resyncs after suspension clears and shows the visible world position');
+});
 
 test('a transform field that loses focus without changing releases its edit', (t) => {
     const { child, harness } = makeAttachedPair(t, 'reverted-cube');
@@ -8157,22 +9104,69 @@ test('generic world inspection is active-only, bounded, and omits arbitrary enti
         id: 'active-a',
         type: 'core:cube',
         name: 'Private control surface',
+        bone: null,
+        components: [],
+        appearance: { color: null, opacity: 1, wireframe: false },
+        motion: { rotate: false, rotateX: false, rotateZ: false, bob: false, rotationSpeed: 60 },
+        geometry: null,
         position: { x: 1, y: 2, z: 3 },
         rotation: { x: 0, y: 0, z: 0 },
         scale: { x: 1, y: 1, z: 1 },
         visible: true,
+        movementLocked: false,
         owner: 'owner-key',
         canModify: true,
         canDelete: false,
         canInteract: true,
-        interaction: { label: 'Activate' }
+        interaction: { label: 'Activate', activation: 'double-click' }
     });
     assert.equal(Object.hasOwn(snapshot.entities[0], 'data'), false);
     assert.doesNotMatch(JSON.stringify(snapshot), /must-not-leak|inactive-secret/);
+    assert.equal(snapshot.matchedTotal, 2);
+    assert.equal(snapshot.nextCursor, first.id);
+    const nextPage = interactions.inspectActiveWorld({ limit: 1, after: snapshot.nextCursor });
+    assert.deepEqual(nextPage.entities.map((entity) => entity.id), [second.id]);
+    assert.equal(nextPage.truncated, false);
+    assert.equal(nextPage.nextCursor, null);
+    const found = interactions.inspectActiveWorld({ query: 'SECOND' });
+    assert.equal(found.total, 2);
+    assert.equal(found.matchedTotal, 1);
+    assert.deepEqual(found.entities.map((entity) => entity.id), [second.id]);
+    assert.deepEqual(interactions.inspectActiveWorld({ entityId: second.id }).entities, nextPage.entities);
+    assert.equal(interactions.inspectActiveWorld({ entityId: inactive.id }).matchedTotal, 0);
+    assert.equal(interactions.inspectActiveWorld({ query: 'must-not-leak' }).matchedTotal, 0);
+    assert.equal(interactions.inspectActiveWorld({ query: 'inactive-secret' }).matchedTotal, 0);
+    assert.equal(interactions.inspectActiveWorld({ query: 'core:cube', after: second.id }).entities.length, 0);
     assert.ok(permissionCalls.some(({ action, options }) =>
         action === 'entity:modify' && options.layerId === 7 &&
         options.targetOwnerId === 'owner-key' &&
         options.targetAccess?.mode === 'owner'));
+});
+
+test('bone hierarchy filtering leaves hidden joints discoverable and editable through world APIs', t => {
+    const bone = makeWorldActionEntity('hidden-joint', { type: 'core:group', entityData: {
+        visible: false, components: [{ id: 'joint-binding', type: 'parent-attachment', enabled: true,
+            properties: { parentObjectId: 'rig', boneModelObjectId: 'rig', parentBone: 'humanoid:leftHand', boneMode: 'pose' } }] } });
+    bone.mesh.visible = false;
+    const rig = makeWorldActionEntity('rig', { name: 'Rig' });
+    const h = createHarness(t, { entities: [bone, rig], activeIds: [bone.id, rig.id] });
+    h.modulesById.get('core.entities').api.get = id => [bone, rig].find(e => e.id === id);
+    const menu = h.menu;
+    menu.preferences.includeBones = false;
+    const root = menu._buildOptions().content;
+    const ids = root._objectsMenuState.listedEntityIds;
+    assert.equal(ids.has(bone.id), false);
+    assert.equal(ids.has(rig.id), true);
+    const wi = new WorldInteractions(h.grid, h.windowManager);
+    const result = wi.inspectActiveWorld({ query: 'humanoid:leftHand' });
+    assert.deepEqual(result.entities.map(e => e.id), [bone.id]);
+    assert.deepEqual(result.entities[0].bone, { modelObjectId: rig.id, key: 'humanoid:leftHand', mode: 'pose' });
+    assert.equal(result.entities[0].visible, false);
+    assert.equal(result.entities[0].canModify, true);
+    assert.equal(wi.inspectActiveWorld({ entityId: bone.id }).matchedTotal, 1);
+    assert.equal(wi.inspectActiveWorld({ query: 'rig' }).matchedTotal, 2);
+    menu._updatePreferences({ includeBones: true }); menu._renderRoot(root);
+    assert.equal(root._objectsMenuState.listedEntityIds.has(bone.id), true);
 });
 
 test('generic transform is permission-aware, active-only, committed, and undoable', async () => {
@@ -8315,6 +9309,47 @@ test('generic rename and remove reuse permission, persistence, and undo history'
     assert.equal(entity, null);
 });
 
+test('batch remove deletes active objects as one undoable step', async () => {
+    const live = new Map(['lab-a', 'lab-b', 'other-layer'].map((id) =>
+        [id, makeWorldActionEntity(id, { entityData: { physicsLab: { scenario: 'chain' } } })]));
+    const activeIds = new Set(['lab-a', 'lab-b']);
+    const entitiesApi = {
+        get: (id) => live.get(id) || null,
+        getAll: () => [...live.values()],
+        remove: (id) => { live.delete(id); },
+        spawn: async (type, data) => {
+            const entity = makeWorldActionEntity(data.id, { type, entityData: data });
+            live.set(data.id, entity);
+            return entity;
+        }
+    };
+    const modules = new Map([
+        ['core.entities', { api: entitiesApi }],
+        ['core.spaces', { api: {
+            getActiveEntityIds: () => new Set(activeIds),
+            getActiveLayer: () => 5,
+            commitEntityTransform() {}
+        } }],
+        ['core.permissions', { api: { can: () => true } }],
+        ['core.ui', { api: { showNotification() {} } }]
+    ]);
+    const interactions = new WorldInteractions({
+        modules: { get: (id) => modules.get(id) || null }
+    });
+
+    assert.equal(interactions.removeEntities('lab-a'), false, 'requires an id list');
+    assert.equal(interactions.removeEntities(['missing']), false);
+    assert.equal(interactions.removeEntities(['lab-a', 'lab-b', 'lab-a', 'other-layer'], 'Clear lab'), true);
+    assert.deepEqual([...live.keys()], ['other-layer'], 'only active-layer objects are removed');
+    assert.equal(interactions.history.undoStack.length, 1);
+    assert.equal(interactions.history.undoStack.at(-1).label, 'Clear lab');
+
+    await interactions.history.undo();
+    assert.ok(live.has('lab-a') && live.has('lab-b'), 'one undo restores the whole batch');
+    await interactions.history.redo();
+    assert.deepEqual([...live.keys()], ['other-layer']);
+});
+
 test('missing-file removal is active-only, permission-aware, committed, and undoable', async () => {
     const file = makeWorldActionEntity('missing-file', {
         type: 'core:file',
@@ -8401,7 +9436,7 @@ test('missing-file removal is active-only, permission-aware, committed, and undo
     assert.equal(entities.has(inactive.id), true);
 });
 
-test('generic interaction dispatches only an existing interaction on an active entity', () => {
+test('generic interaction dispatches only an existing interaction on an active entity', async () => {
     const entity = makeWorldActionEntity('interactive-target');
     const activeIds = new Set([entity.id]);
     const calls = [];
@@ -8424,6 +9459,20 @@ test('generic interaction dispatches only an existing interaction on an active e
     assert.equal(interactions.interactEntity(entity.id, 'external-module'), true);
     assert.deepEqual(calls, [[entity.id, 'interact', { source: 'external-module' }]]);
 
+    const emitted = [];
+    const xr = {
+        _activeEntity: () => entity,
+        grid: { modules: {
+            get: () => ({ api: { interactEntity: (...args) =>
+                CoreUI.api.interactEntity.call({ worldInteractions: interactions }, ...args) } }),
+            emit: name => emitted.push(name)
+        } }
+    };
+    assert.equal(XRInteractionManager.prototype._activateEntity.call(xr, entity.id), true);
+    assert.equal(calls.length, 2, 'XR dispatches exactly one additional interaction');
+    assert.equal(emitted.includes('entity:dblclicked'), false, 'XR must not activate the fallback too');
+    calls.pop();
+
     activeIds.clear();
     assert.equal(interactions.interactEntity(entity.id, 'external-module'), false);
     activeIds.add(entity.id);
@@ -8439,6 +9488,7 @@ test('core.ui exposes the generic world-action delegates', () => {
         pickEntity: (...args) => { calls.push(['pick', ...args]); return 'picked'; },
         inspectActiveWorld: (...args) => { calls.push(['inspect', ...args]); return 'snapshot'; },
         transformEntity: (...args) => { calls.push(['transform', ...args]); return 'transformed'; },
+        setEntitiesMovementLocked: (...args) => { calls.push(['lock', ...args]); return 'locked'; },
         renameEntity: (...args) => { calls.push(['rename', ...args]); return 'renamed'; },
         removeEntity: (...args) => { calls.push(['remove', ...args]); return true; },
         removeFileReferences: (...args) => { calls.push(['remove-files', ...args]); return 2; },
@@ -8454,6 +9504,7 @@ test('core.ui exposes the generic world-action delegates', () => {
         receiver, 'entity-1', { position: { x: 1 } }, 'move'
     ), 'transformed');
     assert.equal(CoreUI.api.renameEntity.call(receiver, 'entity-1', 'Name', 'rename'), 'renamed');
+    assert.equal(CoreUI.api.setEntitiesMovementLocked.call(receiver, ['entity-1'], true, 'lock'), 'locked');
     assert.equal(CoreUI.api.removeEntity.call(receiver, 'entity-1', 'delete'), true);
     assert.equal(CoreUI.api.removeFileReferences.call(
         receiver, ['a'.repeat(64)], 'forget missing file'
@@ -8465,6 +9516,7 @@ test('core.ui exposes the generic world-action delegates', () => {
         ['inspect', { limit: 4 }],
         ['transform', 'entity-1', { position: { x: 1 } }, 'move'],
         ['rename', 'entity-1', 'Name', 'rename'],
+        ['lock', ['entity-1'], true, 'lock'],
         ['remove', 'entity-1', 'delete'],
         ['remove-files', ['a'.repeat(64)], 'forget missing file'],
         ['interact', 'entity-1', 'module']
@@ -8494,4 +9546,1156 @@ test('core.ui binds static API delegates without replacing runtime-installed del
     const removeFileReferences = module.api.removeFileReferences;
     assert.equal(removeFileReferences(['a'.repeat(64)], 'forget missing file'), 2);
     assert.deepEqual(calls, [[['a'.repeat(64)], 'forget missing file']]);
+});
+
+test('world deletion lists targets and rejects changed objects while the Grid dialog is open', async () => {
+    let approve;
+    let dialog;
+    let deleted = false;
+    const first = { id: 'cube-one', type: 'core:cube', data: { name: 'Red cube' } };
+    const second = { id: 'cube-two', type: 'core:cube', data: { name: 'Blue cube' } };
+    const registry = new Map([[first.id, first], [second.id, second]]);
+    const interactions = Object.assign(Object.create(WorldInteractions.prototype), {
+        _confirmationLifetime: new AbortController(),
+        _canLocally: () => true,
+        _deleteEntities: () => { deleted = true; return true; },
+        grid: { modules: { get: (id) => ({
+            'core.storage': { api: { getUserSettings: async () => ({}) } },
+            'core.entities': { api: { get: (id) => registry.get(id) } },
+            'core.ui': { api: { confirm: (options) => {
+                dialog = options;
+                return new Promise((resolve) => { approve = resolve; });
+            }, showNotification() {} } }
+        })[id] } }
+    });
+    const result = interactions._confirmAndDeleteEntities([first, second]);
+    await Promise.resolve();
+    assert.match(dialog.title, /2 objects/);
+    assert.match(dialog.message, /Red cube/);
+    assert.match(dialog.message, /Blue cube/);
+    assert.match(dialog.message, /undo/);
+    assert.equal(deleted, false);
+    registry.delete(second.id);
+    approve(true);
+    assert.equal(await result, false);
+    assert.equal(deleted, false);
+});
+
+
+test('Properties API resolves the current entity and opens the existing Properties tab', (t) => {
+    const previousWindow = Object.getOwnPropertyDescriptor(globalThis, 'window');
+    globalThis.window = { innerWidth: 1000, innerHeight: 800 };
+    t.after(() => {
+        if (previousWindow) Object.defineProperty(globalThis, 'window', previousWindow);
+        else delete globalThis.window;
+    });
+    let entity = { id: 'model' };
+    const calls = [];
+    let activeIds = new Set(['model']);
+    const module = {
+        grid: { modules: { get: (id) => id === 'core.spaces'
+            ? { api: { getActiveEntityIds: () => activeIds } }
+            : { api: { get: () => entity } } } },
+        worldInteractions: { _showProperties: (...args) => { calls.push(args); return {}; } },
+        api: { showEntityProperties: CoreUI.api.showEntityProperties }
+    };
+    bindUiApi(module);
+    assert.equal(module.api.showEntityProperties('model'), true);
+    assert.deepEqual(calls[0], [entity, 330, 160, 'Properties']);
+    entity = { id: 'model', replacement: true };
+    assert.equal(module.api.showEntityProperties('model'), true);
+    assert.equal(calls[1][0], entity);
+    activeIds = new Set();
+    assert.equal(module.api.showEntityProperties('model'), false, 'hidden background entity cannot open');
+    activeIds = undefined;
+    assert.equal(module.api.showEntityProperties('model'), false, 'missing spaces API fails closed');
+    activeIds = ['model'];
+    delete globalThis.window;
+    assert.equal(module.api.showEntityProperties('model'), false, 'no browser window fails closed');
+    globalThis.window = { innerWidth: 1000, innerHeight: 800 };
+    entity = null;
+    assert.equal(module.api.showEntityProperties('model'), false);
+    assert.equal(calls.length, 2);
+});
+
+
+test('Legacy Data serializes review scans and migrations in both directions', async (t) => {
+    const previous = Object.getOwnPropertyDescriptor(globalThis, 'document');
+    globalThis.document = new FakeDocument();
+    t.after(() => {
+        if (previous) Object.defineProperty(globalThis, 'document', previous);
+        else delete globalThis.document;
+    });
+    const container = document.createElement('div');
+    let finishScan;
+    let finishMigration;
+    let scans = 0;
+    let migrations = 0;
+    const manager = {
+        list: () => [
+            { id: 'core.legacy:model-up-axis', title: 'Models', lastResult: { present: true } },
+            { id: 'test:auto', title: 'Automatic', actionable: true, lastResult: { present: true } }
+        ],
+        scan: () => {
+            scans++;
+            return scans === 2 ? new Promise(resolve => { finishScan = resolve; }) : Promise.resolve();
+        },
+        migrateAll: () => {
+            migrations++;
+            return new Promise(resolve => { finishMigration = resolve; });
+        }
+    };
+    const dispose = CoreLegacy._renderSettings.call({ manager, grid: { modules: { get: () => null } } }, container);
+    t.after(dispose);
+    await Promise.resolve();
+    const buttons = () => container.querySelectorAll('button');
+    const review = () => buttons().find(button => /^(Review|Refresh) Models$/.test(button.textContent));
+    const migrateButton = buttons().find(button => button.textContent.startsWith('Migrate All'));
+    const migrate = () => migrateButton;
+    const click = button => button.listeners.get('click')[0]();
+    const scanning = click(review());
+    assert.equal(review().disabled, true);
+    await click(migrate());
+    assert.equal(migrations, 0);
+    finishScan();
+    await scanning;
+    const migrating = click(migrate());
+    assert.equal(review().disabled, true);
+    await click(review());
+    assert.equal(scans, 2, 'review cannot scan during migration');
+    finishMigration([]);
+    await migrating;
+    assert.equal(scans, 3, 'migration performs its own final scan');
+    assert.equal(review().disabled, false);
+});
+
+test('presentation edits enforce active-object permissions and restore authored values through undo', async () => {
+    const entity = { id: 'styled', type: 'core:cube', data: { owner: 'owner', color: '#112233' },
+        position: new THREE.Vector3(), rotation: new THREE.Euler(), scale: new THREE.Vector3(1,1,1),
+        mesh: new THREE.Mesh(new THREE.BoxGeometry(), new THREE.MeshBasicMaterial()), applyStoredAppearance() { return true; } };
+    let allowed = true;
+    const modules = new Map([
+        ['core.entities', { api: { get: id => id === entity.id ? entity : null } }],
+        ['core.permissions', { api: { can: () => allowed } }],
+        ['core.spaces', { api: { getActiveEntityIds: () => new Set([entity.id]), commitEntityTransform() {} } }]
+    ]);
+    const interactions = new WorldInteractions({ modules: { get: id => modules.get(id), emit() {} } });
+    assert.throws(() => interactions.setEntityPresentation(entity.id, { owner: 'other' }), /Invalid presentation/);
+    assert.throws(() => interactions.setEntityPresentation(entity.id, { color: '#ffffff', rotationSpeed: Infinity }), /Invalid presentation/);
+    assert.equal(entity.data.color, '#112233');
+    const result = interactions.setEntityPresentation(entity.id, { color: '#abcdef', rotate: true, rotationSpeed: 20 });
+    assert.equal(result.appearance.color, '#abcdef');
+    assert.equal(result.motion.rotationSpeed, 20);
+    await interactions.history.undo();
+    assert.equal(entity.data.color, '#112233');
+    assert.equal(entity.data.rotate, undefined);
+    await interactions.history.redo();
+    assert.equal(entity.data.rotate, true);
+    allowed = false;
+    assert.equal(interactions.setEntityPresentation(entity.id, { color: '#000000' }), null);
+    assert.equal(interactions.setEntityPresentation('inactive', { color: '#000000' }), null);
+});
+
+test('camera framing contains active bounds and refuses XR and inactive targets', () => {
+    const camera = new THREE.PerspectiveCamera(55, 0.7, .1, 1000);
+    camera.zoom = 2;
+    camera.updateProjectionMatrix();
+    camera.position.set(0, 5, 10); camera.lookAt(0,0,0);
+    const mesh = new THREE.Mesh(new THREE.BoxGeometry(6, 3, 2));
+    mesh.position.set(2,2,0); mesh.updateMatrixWorld(true);
+    const entity = { id: 'visible', mesh };
+    const scene = { camera, renderer: { xr: { isPresenting: false } }, api: { getRenderCamera: () => camera, resetMovement() {} } };
+    const modules = new Map([
+        ['core.scene', scene], ['core.entities', { api: { get: id => id === entity.id ? entity : null } }],
+        ['core.spaces', { api: { getActiveEntityIds: () => new Set([entity.id]) } }]
+    ]);
+    const interactions = new WorldInteractions({ modules: { get: id => modules.get(id) } });
+    const pose = interactions.frameEntities([entity.id]);
+    assert.equal(pose.target.x, 2);
+    camera.updateMatrixWorld(true);
+    const frustum = new THREE.Frustum().setFromProjectionMatrix(new THREE.Matrix4().multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse));
+    const bounds = new THREE.Box3().setFromObject(mesh);
+    for (const x of [bounds.min.x,bounds.max.x]) for (const y of [bounds.min.y,bounds.max.y]) for (const z of [bounds.min.z,bounds.max.z]) assert.ok(frustum.containsPoint(new THREE.Vector3(x,y,z)));
+    assert.throws(() => interactions.frameEntities(['inactive']), /active objects/);
+    scene.renderer.xr.isPresenting = true;
+    assert.throws(() => interactions.frameEntities([entity.id]), /outside XR/);
+});
+
+test('batch cancellation after an awaited spawn rolls back all created objects before attaching runtimes', async () => {
+    const live = new Map(); let current = true, attached = 0;
+    const interactions = new WorldInteractions({ modules: { get: id => id === 'core.entities' ? { api: {
+        getTypes: () => ['core:cube'], get: key => live.get(key),
+        async spawn(type,data) { const e = { id: data.id }; live.set(e.id,e); current = false; return e; },
+        remove: id => live.delete(id)
+    } } : id === 'core.components' ? { api: { attachObject: () => attached++ } } : null } });
+    await assert.rejects(interactions.spawnEntityGraphFromData([{ type: 'core:cube', data: { id: 'new', position: { x: 0, y: 0, z: 0 } } }], 'batch', { isCurrent: () => current }), /cancelled/);
+    assert.equal(live.size, 0); assert.equal(attached, 0); assert.equal(interactions.history.undoStack.length, 0);
+});
+
+test('torus authored dimensions produce thin geometry', async () => {
+    const { PrimitiveEntity } = await import('../src/modules/core/entities/default/PrimitiveEntity.js');
+    const entity = new PrimitiveEntity('thin-ring', 'core:torus', { torusRadius: 1.5, torusTube: .025 });
+    await entity.onCreate();
+    assert.equal(entity.mesh.geometry.parameters.radius, 1.5);
+    assert.equal(entity.mesh.geometry.parameters.tube, .025);
+    assert.equal(entity.data.torusRadius, 1.5);
+    entity.mesh.geometry.dispose(); entity.mesh.material.dispose();
+});
+
+test('Annotations tab lists saved drawings and opens Pointer Tools inside existing Objects flow', (t) => {
+    const entities = [makeEntity('cube', 'core:cube', { name: 'Cube' }), makeEntity('ink', 'core:stroke', { name: 'Drawing' })];
+    const harness = createHarness(t, { entities, activeIds: entities.map((entity) => entity.id) });
+    let opened = 0;
+    harness.menu.grid.modules.get('core.ui').api.openPointerTools = () => opened++;
+    const root = harness.menu._buildOptions().content;
+    harness.document.body.appendChild(root);
+    const tabs = root.querySelectorAll('.objects-menu-tab');
+    tabs[2].dispatch('click');
+    assert.equal(root._objectsMenuState.activeTab, 'annotations');
+    assert.equal(root.querySelector('.objects-menu-objects-panel').hidden, false);
+    assert.deepEqual(root.querySelectorAll('.objects-menu-row').map((row) => row.dataset.entityId), ['ink']);
+    const button = root.querySelectorAll('button').find((button) => button.textContent === 'Pointer Tools');
+    button.dispatch('click');
+    assert.equal(opened, 1);
+    tabs[0].dispatch('click');
+    assert.deepEqual(root.querySelectorAll('.objects-menu-row').map((row) => row.dataset.entityId), ['cube', 'ink']);
+    tabs[0].dispatch('keydown', { key: 'ArrowLeft' });
+    assert.equal(root._objectsMenuState.activeTab, 'annotations');
+    assert.equal(harness.document.activeElement, tabs[2]);
+});
+
+test('Flatland rotate mode changes only the canvas angle and snaps the delta', () => {
+    const interactions = Object.create(WorldInteractions.prototype);
+    const entity = {rotation:new THREE.Euler(.2,.3,-.4)};
+    const initial=entity.rotation.clone();
+    interactions.rotateState={entity,raw:initial.clone(),originalRotation:initial,flatland:true,planarAngle:0};
+    interactions._onRotateMouseMove({movementX:20,movementY:70,altKey:true,shiftKey:false});
+    const expected=new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0,1,0),.2)
+        .multiply(new THREE.Quaternion().setFromEuler(initial));
+    assert.ok(1-Math.abs(new THREE.Quaternion().setFromEuler(entity.rotation).dot(expected))<1e-12);
+    interactions._onRotateMouseMove({movementX:0,movementY:70,altKey:false,shiftKey:true});
+    expected.setFromAxisAngle(new THREE.Vector3(0,1,0),Math.PI/12)
+        .multiply(new THREE.Quaternion().setFromEuler(initial));
+    assert.ok(1-Math.abs(new THREE.Quaternion().setFromEuler(entity.rotation).dot(expected))<1e-12);
+    assert.deepEqual(initial.toArray(),[.2,.3,-.4,'XYZ']);
+});
+
+test('Flatland rotation ring follows the dragged angle despite near-parallel camera roundoff', async () => {
+    const {TransformControls} = await import('three/examples/jsm/controls/TransformControls.js');
+    const camera = new THREE.OrthographicCamera(-5,5,5,-5,.1,25000);
+    camera.position.set(0,250,0);camera.up.set(0,0,-1);camera.lookAt(0,0,0);camera.updateMatrixWorld(true);
+    const world = new THREE.Scene(), proxy=new THREE.Object3D();world.add(proxy);
+    const controls=new TransformControls(camera);
+    controls.attach(proxy);controls.setMode('rotate');controls.setSpace('world');world.add(controls.getHelper());
+    const interactions=Object.create(WorldInteractions.prototype);
+    interactions._configureFlatlandRotationMath(controls);
+    world.updateMatrixWorld(true);
+    assert.ok(Math.abs(controls.eye.z)>0 && Math.abs(controls.eye.z)<1e-12, 'fixture exposes actual quaternion roundoff');
+    const pointer=(x,z,button)=>{const p=new THREE.Vector3(x,0,z).project(camera);return{x:p.x,y:p.y,button}};
+    controls.axis='Y';controls.pointerDown(pointer(0,1.5,0));
+    controls.pointerMove(pointer(1.5*Math.sin(.6),1.5*Math.cos(.6),-1));
+    assert.ok(Math.abs(controls.rotationAngle-.6)<1e-10);
+    assert.ok(1-Math.abs(proxy.quaternion.dot(new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0,1,0),.6)))<1e-12);
+    controls.pointerUp({button:0});
+    controls.getHelper().removeFromParent();
+});
+
+test('a world VRM context menu imports to Cyberdeck through the current UI module', async t => {
+    const file = makeEntity('avatar-file', 'core:file', { name: 'Avatar.vrm' });
+    Object.assign(file.data, { name: 'Avatar.vrm', mimeType: 'model/vrm', hash: 'a'.repeat(64), state: 'local' });
+    const h = createHarness(t, { entities: [file], activeIds: [file.id] });
+    h.modulesById.get('core.entities').api.get = id => id === file.id ? file : null;
+    const interactions = new WorldInteractions(h.grid, h.windowManager);
+    interactions._onEntityRightClick({ entityId: file.id, screenX: 1, screenY: 2, source: 'world' });
+    const action = h.contextMenus.at(-1).items.find(item => item.label === 'Import VRM avatar');
+    assert.ok(action);
+    const calls = [];
+    h.modulesById.get('core.ui').api.importVrmAvatar = source => calls.push(source);
+    await action.action();
+    assert.deepEqual(calls, [{ kind: 'world', entityId: file.id }]);
+    file.data.name = 'model.glb';
+    interactions._onEntityRightClick({ entityId: file.id, screenX: 1, screenY: 2, source: 'world' });
+    assert.equal(h.contextMenus.at(-1).items.some(item => item.label === 'Import VRM avatar'), false);
+});
+
+function jointTransformHarness(t, { flatland = false } = {}) {
+    let wi, poses;
+    const runtimes = [];
+    t.after(async () => {
+        wi?.destroy();
+        for (const runtime of runtimes) runtime.destroy();
+        poses?.destroy();
+        await new Promise(resolve => setTimeout(resolve, 0));
+    });
+    const h = createHarness(t);
+    const make = (id, properties = null) => ({ id, type: 'core:group', data: { name: id,
+        components: properties ? [{ id: `${id}-attachment`, type: 'parent-attachment', version: 1, enabled: true,
+            properties: { ...createParentAttachmentComponentDefinition().defaultProperties, ...properties } }] : [] },
+        position: new THREE.Vector3(), rotation: new THREE.Euler(), scale: new THREE.Vector3(1, 1, 1), mesh: new THREE.Group() });
+    const model = make('rig');
+    model.position.set(2, 1, -4); model.mesh.position.copy(model.position);
+    model.rotation.y = 0.4; model.mesh.rotation.copy(model.rotation);
+    const root = new THREE.Bone(); root.name = 'UpperArm'; root.position.y = 1;
+    const elbow = new THREE.Bone(); elbow.name = 'Forearm'; elbow.position.x = 1;
+    const hand = new THREE.Bone(); hand.name = 'Hand'; hand.position.x = 1;
+    root.add(elbow); elbow.add(hand); model.mesh.add(root);
+    registerModelAttachmentSource(model, model, model.mesh);
+    const key = name => listModelAttachmentTargets(model).find(target => target.label === name).value;
+    const fk = make('FK joint', { parentObjectId: model.id, parentBone: key('UpperArm'), boneMode: 'pose' });
+    const ik = make('IK hand', { parentObjectId: model.id, parentBone: key('Hand'), boneMode: 'ik', poseWeight: 0 });
+    h.state.entities.push(model, fk, ik);
+    for (const entity of h.state.entities) h.state.activeIds.add(entity.id);
+    h.modulesById.get('core.entities').api.get = id => h.state.entities.find(entity => entity.id === id);
+    const canvas = { style: {}, addEventListener() {}, removeEventListener() {},
+        ownerDocument: { addEventListener() {}, removeEventListener() {} } };
+    const scene = { camera: new THREE.PerspectiveCamera(), scene: new THREE.Scene(), renderer: { domElement: canvas },
+        api: { isFlatlandPresentationActive: () => flatland, refreshFlatlandPresentation() {} } };
+    scene.scene.add(model.mesh, fk.mesh, ik.mesh);
+    h.modulesById.set('core.scene', scene);
+    let allowed = true, previews = 0, ended = 0;
+    h.modulesById.set('core.permissions', { api: { can: () => allowed } });
+    const commits = [];
+    Object.assign(h.modulesById.get('core.spaces').api, {
+        getActiveLayer: () => 0, getEntityLayerId: () => 0,
+        commitEntityTransform: (...args) => commits.push(args),
+        beginTransformPreview: () => ({}), updateTransformPreview: () => previews++, endTransformPreview: () => ended++
+    });
+    poses = new ModelBonePoseManager(h.grid);
+    h.modulesById.set('core.assets', { api: { getBonePoseGeneration: () => poses.generation,
+        registerBonePoseControl: (owner, context) => poses.register(owner, context) } });
+    runtimes.push(...[fk, ik].map(object => new ParentAttachmentComponentRuntime({ object, grid: h.grid,
+        host: { layerId: 0 }, getComponent: () => object.data.components[0], setStatus() {} })));
+    for (const runtime of runtimes) runtime.start();
+    h.modulesById.set('core.components', { api: { reconcileObject(id) {
+        runtimes.find(runtime => runtime.object.id === id)?.updateFrame();
+    } } });
+    wi = new WorldInteractions(h.grid, h.windowManager);
+    wi.init();
+    const frame = () => {
+        poses.beginFrame();
+        poses.applyFrame();
+        for (const runtime of runtimes) runtime.updateFrame();
+        h.grid.modules.emit('scene:before-render', {});
+    };
+    frame();
+    return { ...h, model, root, hand, fk, ik, scene, wi, frame, commits,
+        set allowed(value) { allowed = value; }, get previews() { return previews; }, get ended() { return ended; } };
+}
+
+test('clicking FK and IK joints opens in-scene controls without freezing or authoring the idle pose', t => {
+    const h = jointTransformHarness(t);
+    const { wi, fk, ik } = h;
+    const authored = JSON.stringify(fk.data);
+    h.grid.modules.emit('entity:clicked', { entityId: fk.id });
+    const first = wi.freeTransform;
+    assert.equal(first.controls.mode, 'rotate');
+    assert.equal(first.controls.space, 'local');
+    assert.ok(first.hud.el.children.some(child => child.textContent === 'Move'));
+    assert.ok(first.hud.el.children.some(child => child.textContent === 'Rotate'));
+    assert.equal(fk._suspendParentAttachment, undefined);
+    assert.equal(h.commits.length, 0);
+    h.root.position.y += 0.4;
+    h.frame();
+    const live = h.root.getWorldPosition(new THREE.Vector3());
+    assert.ok(first.jointProxy.position.distanceTo(live) < 1e-8, 'idle handles follow the final rendered joint');
+    assert.equal(JSON.stringify(fk.data), authored);
+
+    h.grid.modules.emit('entity:clicked', { entityId: ik.id, cameraSelection: true });
+    assert.equal(first.jointProxy.parent, null);
+    assert.equal(first.controls.object, undefined);
+    assert.equal(wi.freeTransform.controls.mode, 'translate');
+    assert.equal(wi.freeTransform.controls.space, 'world');
+    h.grid.modules.emit('world:clicked', { cameraSelection: false });
+    assert.equal(wi.freeTransform, null);
+    assert.equal(wi.selection.size, 0);
+    assert.equal(wi.history.undoStack.length, 0);
+});
+
+function overlappingRigControls(t, options) {
+    const h = jointTransformHarness(t, options);
+    const geometry = new THREE.BoxGeometry(0.12, 0.12, 0.12);
+    const material = new THREE.MeshBasicMaterial();
+    t.after(() => { geometry.dispose(); material.dispose(); });
+    const addPole = (id, x) => {
+        const mesh = new THREE.Group(); mesh.position.x = x;
+        const proxy = new THREE.Mesh(geometry, material);
+        proxy.userData = { entityId: id, emptyHelperPick: true };
+        mesh.add(proxy); h.scene.scene.add(mesh);
+        const object = { id, type: 'core:group', mesh, pickProxy: proxy,
+            position: mesh.position.clone(), rotation: mesh.rotation.clone(), scale: mesh.scale.clone(),
+            data: { name: id, components: [{ id: `${id}-helper`, type: 'empty-helper', enabled: true }] } };
+        h.state.entities.push(object); h.state.activeIds.add(id);
+        return object;
+    };
+    const elbow = addPole('elbow pole', 0), knee = addPole('knee pole', 0.45);
+    const camera = h.scene.camera;
+    camera.position.set(0, 0, 5); camera.lookAt(0, 0, 0); camera.updateMatrixWorld(true);
+    const pointer = x => {
+        const ndc = new THREE.Vector3(x, 0, 0).project(camera);
+        return { x: ndc.x, y: ndc.y, button: 0 };
+    };
+    h.grid.modules.emit('entity:clicked', { entityId: elbow.id });
+    const controls = h.wi.freeTransform.controls;
+    h.scene.scene.updateMatrixWorld(true);
+    return Object.assign(h, { elbow, knee, controls, pointer });
+}
+
+for (const flatland of [false, true]) {
+    test(`overlapping rig controls switch on click without starting the old gizmo (${flatland ? 'Flatland' : '3D'})`, t => {
+        const h = overlappingRigControls(t, { flatland });
+        const { controls, knee, pointer, wi } = h;
+        const before = JSON.stringify(h.state.entities.map(e => e.data));
+        controls.pointerHover(pointer(0.45));
+        assert.equal(controls.axis, null, 'the knee cube takes priority over the elbow X handle');
+        controls.pointerDown(pointer(0.45));
+        assert.equal(controls.dragging, false, 'a selection click never opens a transform preview');
+        controls.pointerUp(pointer(0.45));
+        Object.assign(h.scene, { grid: h.grid, mouse: new THREE.Vector2(), raycaster: new THREE.Raycaster(),
+            _getInteractionCamera: () => h.scene.camera, _sortFlatlandIntersections: hits => hits });
+        const p = pointer(0.45);
+        CoreScene.onCanvasClick.call(h.scene, { target: h.scene.renderer.domElement, button: 0,
+            clientX: (p.x + 1) * window.innerWidth / 2, clientY: (1 - p.y) * window.innerHeight / 2 });
+        assert.equal(wi.freeTransform.entity.id, knee.id);
+        assert.equal(wi.freeTransform.controls.mode, 'translate');
+        assert.equal(controls.object, undefined, 'the old gizmo was detached');
+        assert.equal(wi.history.undoStack.length, 0);
+        assert.equal(h.commits.length, 0);
+        assert.equal(JSON.stringify(h.state.entities.map(e => e.data)), before);
+    });
+}
+
+test('rig gizmos keep ordinary handles and held drags while ignoring unavailable control targets', async t => {
+    const h = overlappingRigControls(t);
+    const { controls, knee, elbow, pointer, wi } = h;
+    knee.mesh.visible = false;
+    controls.pointerHover(pointer(0.45));
+    assert.equal(controls.axis, 'X', 'hidden controls do not take pointer priority');
+    knee.mesh.visible = true;
+    h.state.activeIds.delete(knee.id);
+    controls.pointerHover(pointer(0.45));
+    assert.equal(controls.axis, 'X', 'other layers do not take pointer priority');
+    h.state.activeIds.add(knee.id);
+    h.allowed = false;
+    controls.pointerHover(pointer(0.45));
+    assert.equal(controls.axis, 'X', 'uneditable controls do not block the current handle');
+    h.allowed = true;
+    knee.type = 'core:cube';
+    controls.pointerHover(pointer(0.45));
+    assert.equal(controls.axis, 'X', 'ordinary world geometry does not block the handle');
+    knee.type = 'core:group';
+    controls.pointerHover(pointer(-0.45));
+    assert.equal(controls.axis, 'X', 'the uncovered part of the handle still works');
+    controls.pointerDown(pointer(-0.45));
+    assert.equal(controls.dragging, true);
+    controls.pointerHover(pointer(0.45));
+    assert.equal(controls.axis, 'X', 'crossing a control during a held drag keeps the original axis');
+    controls.pointerMove({ ...pointer(-0.35), button: -1 });
+    controls.pointerUp(pointer(-0.35));
+    assert.equal(wi.freeTransform.entity.id, elbow.id);
+    assert.ok(elbow.position.x > 0.09, 'the actual TransformControls drag moved the elbow');
+    assert.equal(wi.history.undoStack.length, 1);
+    assert.equal(h.commits.length, 1);
+    await wi.history.undo();
+    assert.ok(Math.abs(elbow.position.x) < 1e-8);
+});
+
+test('joint rotation and movement preview live, commit once per handle release, and undo and redo', async t => {
+    const h = jointTransformHarness(t);
+    const { wi, fk } = h;
+    h.grid.modules.emit('entity:clicked', { entityId: fk.id });
+    const { controls, jointProxy } = wi.freeTransform;
+    const start = h.root.quaternion.clone();
+    controls.dragging = true;
+    let undoWhileHeld = 0;
+    const undo = wi.history.undo;
+    wi.history.undo = () => { undoWhileHeld++; };
+    wi._onGlobalKeyDown({ ctrlKey: true, key: 'z' });
+    wi.history.undo = undo;
+    assert.equal(undoWhileHeld, 0, 'held handles own their transaction until release or cancellation');
+    jointProxy.rotateZ(Math.PI / 4);
+    controls.dispatchEvent({ type: 'objectChange' });
+    h.frame();
+    assert.ok(h.root.quaternion.angleTo(start) > 0.7, 'the skeleton follows the held rotation handle');
+    assert.equal(h.commits.length, 0, 'a preview is not a durable write');
+    assert.equal(h.previews, 1);
+    controls.dragging = false;
+    h.frame();
+    assert.equal(h.commits.length, 1);
+    assert.equal(wi.history.undoStack.length, 1);
+    assert.equal(h.ended, 1);
+    assert.equal(fk._suspendParentAttachment, undefined);
+    assert.ok(Math.abs(fk.data.components[0].properties.localRotationZ - 45) < 1e-7);
+    await wi.history.undo(); h.frame();
+    assert.ok(h.root.quaternion.angleTo(start) < 1e-7);
+    await wi.history.redo(); h.frame();
+    assert.ok(h.root.quaternion.angleTo(start) > 0.7);
+    const beforeMove = h.root.getWorldPosition(new THREE.Vector3());
+    wi._onFreeTransformKeyDown({ key: '1', stopPropagation() {} });
+    assert.equal(controls.mode, 'translate');
+    controls.dragging = true;
+    jointProxy.position.y += 0.25;
+    controls.dispatchEvent({ type: 'objectChange' });
+    controls.dragging = false;
+    h.frame();
+    assert.ok(Math.abs(h.root.getWorldPosition(new THREE.Vector3()).y - beforeMove.y - 0.25) < 1e-7);
+    assert.equal(wi.history.undoStack.length, 2);
+});
+
+test('joint selection respects permissions and modifiers and cancels previews on Escape or dependency unload', t => {
+    const h = jointTransformHarness(t);
+    const { wi, fk, ik } = h;
+    h.allowed = false;
+    h.grid.modules.emit('entity:clicked', { entityId: fk.id });
+    assert.equal(wi.freeTransform, null);
+    h.allowed = true;
+    h.grid.modules.emit('entity:clicked', { entityId: fk.id });
+    h.grid.modules.emit('entity:clicked', { entityId: ik.id, shift: true });
+    assert.equal(wi.selection.size, 2);
+    assert.equal(wi.freeTransform, null, 'Shift extends the selection without starting a single-joint edit');
+    h.grid.modules.emit('entity:clicked', { entityId: fk.id });
+    const session = wi.freeTransform;
+    session.controls.dragging = true;
+    session.jointProxy.position.y += 0.5;
+    session.controls.dispatchEvent({ type: 'objectChange' });
+    wi._onFreeTransformKeyDown({ key: 'Escape', stopPropagation() {} });
+    h.frame();
+    assert.equal(wi.freeTransform, null);
+    assert.equal(fk.data.components[0].properties.localY, 0);
+    assert.equal(h.commits.length, 0);
+    h.grid.modules.emit('entity:clicked', { entityId: fk.id });
+    const proxy = wi.freeTransform.jointProxy;
+    h.grid.modules.emit('module:before-unload', { id: 'core.assets' });
+    assert.equal(wi.freeTransform, null);
+    assert.equal(proxy.parent, null);
+    assert.equal(fk._userTransformEdit, undefined);
+});
+
+test('joint handles retain Flatland axes and cancel an active preview when editing authority is revoked', t => {
+    const h = jointTransformHarness(t, { flatland: true });
+    const { wi, fk } = h;
+    h.grid.modules.emit('entity:clicked', { entityId: fk.id });
+    const session = wi.freeTransform;
+    assert.equal(session.controls.mode, 'rotate');
+    assert.equal(session.controls.showX, false);
+    assert.equal(session.controls.showY, true);
+    wi._onFreeTransformKeyDown({ key: '1', stopPropagation() {} });
+    assert.equal(session.controls.showX, true);
+    assert.equal(session.controls.showY, false);
+    assert.equal(session.controls.showZ, true);
+    session.controls.dragging = true;
+    session.jointProxy.position.x += 0.2;
+    session.controls.dispatchEvent({ type: 'objectChange' });
+    assert.equal(h.commits.length, 0);
+    h.allowed = false;
+    h.frame();
+    assert.equal(wi.freeTransform, null);
+    assert.equal(fk.data.components[0].properties.localX, 0);
+    assert.equal(wi.history.undoStack.length, 0);
+    assert.equal(h.ended, 1);
+});
+
+test('Free Transform and Move preserve negative object heights through release and snap', t => {
+    createHarness(t);
+    const camera = new THREE.PerspectiveCamera();
+    const scene = { camera, scene: new THREE.Scene(), renderer: { domElement: {
+        style: {}, addEventListener() {}, removeEventListener() {},
+        ownerDocument: { addEventListener() {}, removeEventListener() {} }
+    } }, api: {} };
+    const entity = { id: 'below-grid', mesh: new THREE.Object3D(),
+        position: new THREE.Vector3(1, 2, 3), rotation: new THREE.Euler(),
+        scale: new THREE.Vector3(1, 1, 1), data: {} };
+    const interactions = Object.create(WorldInteractions.prototype);
+    interactions.grid = { modules: { get: id => id === 'core.scene' ? scene : null } };
+    interactions._endFreeTransform = () => {};
+    interactions._beginTransformEdit = () => [];
+    interactions._buildGizmoHud = () => null;
+    interactions._snapshotTransforms = () => [{ position: entity.position.clone() }];
+    let committed = null;
+    interactions._pushTransformUndo = (_label, before) => { committed = before; };
+    assert.equal(interactions._beginFreeTransform(entity), true);
+    const controls = interactions.freeTransform.controls;
+    controls.dispatchEvent({ type: 'dragging-changed', value: true });
+    entity.mesh.position.y = -2.25;
+    controls.dispatchEvent({ type: 'objectChange' });
+    assert.equal(entity.position.y, -2.25);
+    controls.dispatchEvent({ type: 'dragging-changed', value: false });
+    assert.equal(committed[0].position.y, 2, 'the undo snapshot retains the starting height');
+    controls.dispose();
+    controls.getHelper().removeFromParent();
+
+    scene.api.isFlatlandPresentationActive = () => true;
+    scene.api.getFlatlandPresentationMatrix = (_entity, matrix) => matrix;
+    interactions._syncPreviewMesh = () => {};
+    assert.equal(interactions._beginFreeTransform(entity), true);
+    const flatland = interactions.freeTransform;
+    flatland.transformObject.position.y -= 1;
+    flatland.controls.dispatchEvent({ type: 'objectChange' });
+    assert.equal(entity.position.y, -3.25, 'Flatland edits preserve an authored negative height');
+    flatland.controls.dispose();
+    flatland.controls.getHelper().removeFromParent();
+    flatland.flatlandAdapter.proxy.removeFromParent();
+
+    interactions._previewTransformEdit = () => {};
+    interactions._raycastHeightPlane = () => new THREE.Vector3(1, -2.26, 3);
+    interactions.moveState = { entity, stage: 'vertical', snap: false, undoBefore: [] };
+    interactions._applyMovePosition();
+    assert.equal(entity.position.y, -2.26);
+    interactions.moveState.snap = true;
+    interactions._applyMovePosition();
+    assert.equal(entity.position.y, -2.5);
+});
+
+
+test('movement-lock batches preflight all targets, persist, undo together and preserve components', async () => {
+    const make = (id, data = {}) => ({ id, type: 'core:cube',
+        data: { owner: id === 'denied' ? 'other' : 'owner', ...data },
+        position: new THREE.Vector3(), rotation: new THREE.Euler(), scale: new THREE.Vector3(1, 1, 1) });
+    const support = make('support');
+    const control = make('control', { movementLocked: false, bob: true,
+        components: [{ id: 'button', type: 'trigger', properties: { event: 'interact' } }] });
+    const denied = make('denied');
+    const childMeta = { cid: 'child-file' };
+    const child = make('child', { parentDir: 'folder', childId: childMeta.cid });
+    let rootCommits = 0;
+    const folder = { id: 'folder', children: [childMeta], _commitRoot() { rootCommits++; } };
+    const entities = new Map([support, control, denied, child, folder].map(e => [e.id, e]));
+    const active = new Set(entities.keys());
+    const commits = [];
+    const modules = new Map([
+        ['core.entities', { api: { get: id => entities.get(id), getAll: () => [...entities.values()] } }],
+        ['core.permissions', { api: { can: (action, options) => options.targetOwnerId !== 'other' } }],
+        ['core.spaces', { api: { getActiveEntityIds: () => active,
+            commitEntityTransform: (...args) => commits.push(args) } }],
+        ['core.components', { api: { getInteraction: id => id === control.id ? { label: 'Kick' } : null } }]
+    ]);
+    const interactions = new WorldInteractions({ modules: { get: id => modules.get(id), emit() {} } });
+    const beforeControl = structuredClone(control.data);
+    for (const ids of [['support', 'denied'], ['support', 'missing']]) {
+        assert.equal(interactions.setEntitiesMovementLocked(ids, true), null);
+        assert.equal(support.data.movementLocked, undefined);
+    }
+    active.delete(control.id);
+    assert.equal(interactions.setEntitiesMovementLocked(['support', 'control'], true), null);
+    active.add(control.id);
+    for (const [ids, locked] of [[[], true], [['support', 'support'], true], [['support'], 'true'],
+        [Array.from({ length: 33 }, (_, i) => String(i)), true], [[' '], true]]) {
+        assert.throws(() => interactions.setEntitiesMovementLocked(ids, locked));
+    }
+    assert.equal(commits.length, 0);
+    const ids = ['support', 'control', 'child'];
+    const result = interactions.setEntitiesMovementLocked(ids, true, 'lock demo');
+    assert.ok(result.every(e => e.movementLocked));
+    assert.equal(result[1].canInteract, true);
+    assert.equal(control.data.bob, true);
+    assert.deepEqual(control.data.components, beforeControl.components);
+    assert.equal(childMeta.movementLocked, true);
+    assert.equal(rootCommits, 1);
+    assert.equal(interactions.history.undoStack.length, 1);
+    interactions.setEntitiesMovementLocked(ids, true);
+    assert.equal(interactions.history.undoStack.length, 1, 'idempotent calls have no history or commits');
+    assert.equal(commits.length, 2);
+    await interactions.history.undo();
+    assert.equal(Object.hasOwn(support.data, 'movementLocked'), false);
+    assert.equal(control.data.movementLocked, false);
+    assert.equal(Object.hasOwn(childMeta, 'movementLocked'), false);
+    assert.deepEqual(commits.at(-2), ['support', { propertyOverrides: { movementLocked: false } }]);
+    await interactions.history.redo();
+    assert.equal(childMeta.movementLocked, true);
+    assert.ok(interactions.inspectActiveWorld({ entityId: support.id }).entities[0].movementLocked);
+    assert.ok(interactions.setEntitiesMovementLocked(ids, false).every(e => !e.movementLocked));
+});
+
+function objectToolsHarness() {
+    const live = new Map(), commits = [], attached = [];
+    const state = { owner: 'me', layer: 'personal', allowed: true, spawnCount: 0, failAt: 0, afterSpawn: null };
+    const make = (id, data = {}, type = 'core:cube') => {
+        const e = { id, type, data: { id, owner: 'me', name: id, ...structuredClone(data) },
+            position: new THREE.Vector3(), rotation: new THREE.Euler(), scale: new THREE.Vector3(1,1,1), mesh: new THREE.Group() };
+        if (data.position) e.position.copy(data.position);
+        if (data.rotation) e.rotation.set(data.rotation.x, data.rotation.y, data.rotation.z);
+        if (data.scale) e.scale.copy(data.scale);
+        live.set(id, e); return e;
+    };
+    const modules = new Map([
+        ['core.entities', { api: { get: id => live.get(id), getAll: () => [...live.values()],
+            remove: id => live.delete(id), async spawn(type, data, options) {
+                state.spawnCount++;
+                if (state.spawnCount === state.failAt) return null;
+                const e = make(options?.requiredId || data.id, data, type);
+                e._deferComponentRuntime = options?.deferComponentRuntime;
+                state.afterSpawn?.(e); return e;
+            } } }],
+        ['core.users', { api: { getCurrentUser: () => ({ publicKey: state.owner }) } }],
+        ['core.permissions', { api: { can: (_action, options) => state.allowed && options.targetOwnerId !== 'denied' } }],
+        ['core.spaces', { api: { getActiveEntityIds: () => new Set(live.keys()), getActiveLayer: () => state.layer,
+            getContext: () => 'personal', commitEntityTransform: (...args) => commits.push(args) } }]
+    ]);
+    const grid = { modules: { get: id => modules.get(id), emit() {} } };
+    const ui = new WorldInteractions(grid);
+    return { live, commits, attached, state, make, modules, grid, ui };
+}
+
+test('visibility batches preflight, update meshes, persist, and undo/redo one guarded entry', async () => {
+    const h = objectToolsHarness(), a = h.make('a'), b = h.make('b');
+    h.make('denied', { owner: 'denied' });
+    assert.equal(h.ui.setEntitiesVisibility(['a','denied'], false), null);
+    assert.equal(a.mesh.visible, true);
+    assert.equal(h.commits.length, 0);
+    h.ui.setEntitiesVisibility(['a','b'], false);
+    assert.equal(a.mesh.visible, false); assert.equal(b.mesh.visible, false);
+    assert.equal(h.commits.length, 2);
+    h.ui.setEntitiesVisibility(['a','b'], false);
+    assert.equal(h.ui.history.undoStack.length, 1);
+    const undo = h.ui.inspectWorldHistory().undo;
+    await h.ui.applyWorldHistory('undo', undo.entryId, undo.entityIds);
+    assert.equal(a.mesh.visible, true); assert.equal(Object.hasOwn(a.data, 'visible'), false);
+    assert.equal(h.commits.at(-1)[1].propertyOverrides.visible, true);
+    const redo = h.ui.inspectWorldHistory().redo;
+    await h.ui.applyWorldHistory('redo', redo.entryId, redo.entityIds);
+    assert.equal(b.mesh.visible, false);
+});
+
+test('Properties expose only applicable scalars and validate the complete patch before writing', async () => {
+    const h = objectToolsHarness(), a = h.make('a', { secretPath: '/private/file', owner: 'me', color: '#123456' });
+    a.applyWireframe = () => {}; a.nameTag = { update() {} };
+    const inspected = h.ui.inspectEntityProperties('a');
+    assert.equal(inspected.schema.showNameTag.type, 'boolean');
+    assert.equal(inspected.values.color, '#123456');
+    assert.equal(inspected.schema.volume, undefined);
+    assert.ok(!JSON.stringify(inspected).includes('secretPath'));
+    for (const patch of [{ color: '#ffffff', owner: 'other' }, { opacity: NaN }, { visible: 'false' }, { opacity: 2 }, { color: '#abc' }]) {
+        assert.throws(() => h.ui.setEntityProperties('a', patch), /unsupported/);
+    }
+    assert.equal(h.commits.length, 0); assert.equal(a.data.color, '#123456');
+    h.ui.setEntityProperties('a', { color: '#abcdef', visible: false, showNameTag: false, movementLocked: true });
+    assert.equal(a.mesh.visible, false); assert.equal(a.data.movementLocked, true);
+    await h.ui.history.undo();
+    assert.equal(a.data.color, '#123456'); assert.equal(a.data.showNameTag, undefined);
+    assert.equal(a.mesh.visible, true);
+    const video = h.make('video', { name: 'clip.mp4', mimeType: 'video/mp4' }, 'core:file');
+    const schema = h.ui.inspectEntityProperties(video.id).schema;
+    assert.equal(schema.volume.maximum, 5); assert.equal(schema.playbackRate.minimum, .1);
+    assert.equal(schema.autoplay.type, 'boolean'); assert.equal(schema.showBezel.type, 'boolean');
+    h.ui.setEntityProperties(video.id, { volume: 2, autoplay: true, playbackRate: .5 });
+    assert.equal(video.data.volume, 2);
+    h.state.allowed = false;
+    assert.equal(h.ui.setEntityProperties('a', { visible: false }), null);
+});
+
+test('guarded history rejects stale entries, mismatched scope, opaque entries, changed permission and layer', async () => {
+    const h = objectToolsHarness(); h.make('a');
+    h.ui.setEntitiesVisibility(['a'], false);
+    const old = h.ui.inspectWorldHistory().undo;
+    h.ui.setEntityProperties('a', { opacity: .5 });
+    await assert.rejects(h.ui.applyWorldHistory('undo', old.entryId, old.entityIds), /inspect history/);
+    const current = h.ui.inspectWorldHistory().undo;
+    await assert.rejects(h.ui.applyWorldHistory('undo', current.entryId, [], false), /inspect history/);
+    await assert.rejects(h.ui.applyWorldHistory('undo', current.entryId, current.entityIds, true), /inspect history/);
+    h.state.allowed = false;
+    assert.equal(h.ui.inspectWorldHistory().undo.available, false);
+    await assert.rejects(h.ui.applyWorldHistory('undo', current.entryId, current.entityIds), /permissions/);
+    h.state.allowed = true; h.state.layer = 'other';
+    await assert.rejects(h.ui.applyWorldHistory('undo', current.entryId, current.entityIds), /permissions/);
+    h.state.layer = 'personal'; h.state.owner = 'other-profile';
+    await assert.rejects(h.ui.applyWorldHistory('undo', current.entryId, current.entityIds), /permissions/);
+    h.ui.history.push({ label: 'private module action', undo() {}, redo() {} });
+    assert.equal(h.ui.inspectWorldHistory().undo.available, false);
+    assert.equal(h.ui.inspectWorldHistory().undo.entryId, undefined);
+});
+
+test('history serializes asynchronous callbacks and exposes space targets for budget accounting', async () => {
+    const h = objectToolsHarness(); h.make('a');
+    let finish, count = 0;
+    h.ui.registerWorldUndo({ label: 'components', undo: () => new Promise(resolve => { finish = resolve; count++; }), redo() {} }, { entityIds: ['a'], space: true });
+    const entry = h.ui.inspectWorldHistory().undo;
+    assert.equal(entry.space, true);
+    const pending = h.ui.applyWorldHistory('undo', entry.entryId, entry.entityIds, true);
+    assert.equal(h.ui.inspectWorldHistory().busy, true);
+    assert.equal(await h.ui.history.undo(), false);
+    assert.equal(await h.ui.history.redo(), false);
+    assert.equal(h.ui.setEntitiesVisibility(['a'], false), null);
+    finish(); await pending; assert.equal(count, 1);
+    assert.equal(h.ui.inspectWorldHistory().busy, false);
+});
+
+test('assembly inspection includes descendants and complete linked Prefabs, refuses oversized or denied graphs', async () => {
+    const h = objectToolsHarness();
+    h.make('root', { prefabInstance: { instanceId: 'p', structural: { addedObjectIds: ['added'] } } });
+    h.make('member', { prefabLink: { instanceId: 'p' } }); h.make('added');
+    h.make('child', { components: [{ id: 'attach', type: 'parent-attachment', properties: { parentObjectId: 'added' } }] });
+    assert.deepEqual(h.ui.inspectDuplication(['member']).entityIds, ['added','child','member','root']);
+    assert.deepEqual(h.ui.inspectDuplication(['member'], { includeChildren: false }).entityIds, ['added','member','root']);
+    h.live.get('child').data.owner = 'denied';
+    assert.equal(h.ui.inspectDuplication(['member']).canDuplicate, false);
+    await assert.rejects(h.ui.duplicateEntities(['member'], { expectedEntityIds: ['member'] }), /cannot be duplicated/);
+    h.live.delete('child');
+    await assert.rejects(h.ui.duplicateEntities(['member'], { expectedEntityIds: ['member'] }), /plan changed/);
+    for (let i = 0; i < 33; i++) h.make(`child-${i}`, { prefabLink: { instanceId: 'p' } });
+    const plan = h.ui.inspectDuplication(['root']);
+    assert.equal(plan.canDuplicate, false); assert.equal(plan.limitExceeded, true); assert.ok(plan.entityIds.length <= 32);
+});
+
+test('atomic copies remap typed object/component links and preserve external links, then undo/redo the graph', async () => {
+    const { ComponentRegistry, cloneComponentInstances } = await import('../src/modules/core/components/ComponentRegistry.js');
+    const registry = new ComponentRegistry();
+    registry.register({ type: 'linked', version: 1, targets: ['object'], propertySchema: {
+        target: { type: 'componentRef', required: false }, external: { type: 'componentRef', required: false }
+    } });
+    const h = objectToolsHarness();
+    h.modules.set('core.components', { api: { listDefinitions: () => registry.list(),
+        cloneComponents: list => cloneComponentInstances(list, undefined, registry),
+        mapComponentReferences: (c, mapper) => registry.mapReferences(c, mapper),
+        getSchemaDiagnostics: (c, options) => registry.diagnostics(c, options),
+        attachObject: e => { assert.ok(h.live.size >= 4); h.attached.push(e.id); } } });
+    const target = { kind: 'component', scope: 'space', objectId: 'b', componentId: 'b-c', state: 'resolved' };
+    h.make('a', { components: [{ id: 'a-c', type: 'linked', properties: { target, external: { ...target, scope: 'external' } } }] });
+    h.make('b', { components: [{ id: 'b-c', type: 'linked', properties: {} }] });
+    const expectedEntityIds = h.ui.inspectDuplication(['a','b']).entityIds;
+    const copies = await h.ui.duplicateEntities(['a','b'], { expectedEntityIds, offset: { x: 2, y: 0, z: 0 } });
+    const a = h.live.get(copies.find(e => e.name === 'a').id), b = h.live.get(copies.find(e => e.name === 'b').id);
+    assert.notEqual(a.data.components[0].id, 'a-c');
+    assert.equal(a.data.components[0].properties.target.objectId, b.id);
+    assert.equal(a.data.components[0].properties.target.componentId, b.data.components[0].id);
+    assert.equal(a.data.components[0].properties.external.objectId, 'b');
+    assert.equal(a.data.components[0].properties.external.componentId, 'b-c');
+    assert.equal(a.position.x, 2); assert.equal(h.attached.length, 2);
+    const original = structuredClone(a.data);
+    const undo = h.ui.inspectWorldHistory().undo;
+    await h.ui.applyWorldHistory('undo', undo.entryId, undo.entityIds); assert.equal(h.live.size, 2);
+    const redo = h.ui.inspectWorldHistory().redo;
+    await h.ui.applyWorldHistory('redo', redo.entryId, redo.entityIds); assert.equal(h.live.size, 4);
+    assert.deepEqual(h.live.get(a.id).data, original);
+});
+
+for (const scenario of ['spawn failure', 'permission change', 'cancelled']) test(`duplication rolls back all copies on ${scenario}`, async () => {
+    const h = objectToolsHarness(); h.make('a'); h.make('b');
+    const controller = new AbortController();
+    if (scenario === 'spawn failure') h.state.failAt = 2;
+    else h.state.afterSpawn = () => { if (scenario === 'cancelled') controller.abort(); else h.state.allowed = false; };
+    await assert.rejects(h.ui.duplicateEntities(['a','b'], { expectedEntityIds: ['a','b'] }, { signal: controller.signal }), /copied|changed/);
+    assert.deepEqual([...h.live.keys()], ['a','b']); assert.equal(h.ui.history.undoStack.length, 0);
+});
+
+test('duplicating attached objects preserves local poses and remaps built-in trigger targets', async () => {
+    const { ComponentRegistry, cloneComponentInstances } = await import('../src/modules/core/components/ComponentRegistry.js');
+    const { createParentAttachmentComponentDefinition } = await import('../src/modules/core/components/builtins/ParentAttachmentComponent.js');
+    const registry = new ComponentRegistry();
+    registry.register(createParentAttachmentComponentDefinition()); registry.register(createTriggerComponentDefinition());
+    const h = objectToolsHarness();
+    h.modules.set('core.components', { api: { listDefinitions: () => registry.list(), cloneComponents: c => cloneComponentInstances(c, undefined, registry),
+        mapComponentReferences: (c, mapper) => registry.mapReferences(c, mapper),
+        getSchemaDiagnostics: (c, options) => registry.diagnostics(c, options), attachObject() {} } });
+    h.make('parent', { position: { x: 5, y: 0, z: 0 }, components: [registry.create('trigger', { actions: [{
+        id: 'action', type: 'toggle-component', target: { kind: 'component', scope: 'space', objectId: 'child', componentId: 'child-trigger' }
+    }] }, { id: 'parent-trigger' })] });
+    h.make('child', { components: [registry.create('parent-attachment', { parentObjectId: 'parent', localY: 2 }, { id: 'attachment' }),
+        registry.create('trigger', {}, { id: 'child-trigger' })] });
+    const plan = h.ui.inspectDuplication(['parent']);
+    const results = await h.ui.duplicateEntities(['parent'], { expectedEntityIds: plan.entityIds, offset: { x: 2, y: 0, z: 0 } });
+    const p = h.live.get(results.find(e => e.name === 'parent').id), c = h.live.get(results.find(e => e.name === 'child').id);
+    assert.equal(c.data.components[0].properties.parentObjectId, p.id);
+    assert.equal(c.data.components[0].properties.localY, 2);
+    assert.equal(c.position.x, 7); assert.equal(c.position.y, 2);
+    const target = p.data.components[0].properties.actions[0].target;
+    assert.equal(target.objectId, c.id); assert.equal(target.componentId, c.data.components[1].id);
+    assert.notEqual(p.data.components[0].properties.actions[0].id, 'action');
+    // A child copied alone retains its external parent, with a local offset that
+    // keeps the requested world translation after the attachment runtime starts.
+    const alone = await h.ui.duplicateEntities(['child'], { includeChildren: false, expectedEntityIds: ['child'], offset: { x: 3, y: 0, z: 0 } });
+    const child = h.live.get(alone[0].id);
+    assert.equal(child.data.components[0].properties.parentObjectId, 'parent');
+    assert.equal(child.data.components[0].properties.localX, 3);
+});
+
+test('model orientation Properties use the native conversion and guarded undo', async () => {
+    const h = objectToolsHarness();
+    const model = h.make('model', { name: 'legacy.stl', mimeType: 'model/stl' }, 'core:file');
+    model.rotation.x = -Math.PI / 2;
+    assert.ok(h.ui.inspectEntityProperties('model').schema.modelUpAxis.separateEdit);
+    assert.throws(() => h.ui.setEntityProperties('model', { modelUpAxis: 'z-up', visible: false }), /separately/);
+    h.ui.setEntityProperties('model', { modelUpAxis: 'z-up' });
+    assert.equal(model.data.modelUpAxis, 'z-up'); assert.equal(model.rotation.x, 0);
+    const undo = h.ui.inspectWorldHistory().undo;
+    await h.ui.applyWorldHistory('undo', undo.entryId, undo.entityIds);
+    assert.equal(model.data.modelUpAxis, undefined); assert.equal(model.rotation.x, -Math.PI / 2);
+});
+
+test('Properties labels normalize through native label persistence and guarded history', async () => {
+    const h = objectToolsHarness(); const a = h.make('a');
+    const schema = h.ui.inspectEntityProperties('a').schema;
+    assert.equal(schema.displayLabel.maxLength, 128); assert.equal(schema.rotationSpeed.maximum, 1440);
+    assert.throws(() => h.ui.setEntityProperties('a', { displayLabel: 'x'.repeat(129) }), /unsupported/);
+    assert.throws(() => h.ui.setEntityProperties('a', { displayLabel: 'A', opacity: .5 }), /separately/);
+    h.ui.setEntityProperties('a', { displayLabel: '  Label  ' }); assert.equal(a.data.displayLabel, 'Label');
+    const undo = h.ui.inspectWorldHistory().undo;
+    assert.equal(undo.available, true);
+    await h.ui.applyWorldHistory('undo', undo.entryId, undo.entityIds); assert.equal(a.data.displayLabel, undefined);
+});
+
+test('graph redo rolls back when the active layer changes during asynchronous restoration', async () => {
+    const h = objectToolsHarness(); h.make('a');
+    const [copy] = await h.ui.duplicateEntities(['a'], { expectedEntityIds: ['a'] });
+    const undo = h.ui.inspectWorldHistory().undo;
+    await h.ui.applyWorldHistory('undo', undo.entryId, undo.entityIds);
+    h.state.afterSpawn = () => { h.state.layer = 'other'; };
+    const redo = h.ui.inspectWorldHistory().redo;
+    await assert.rejects(h.ui.applyWorldHistory('redo', redo.entryId, redo.entityIds), /could not apply/);
+    assert.equal(h.live.has(copy.id), false);
+    assert.equal(h.ui.history.redoStack.length, 1);
+    assert.equal(h.ui.history.busy, false);
+});
+
+test('directory copies preserve content metadata and start collapsed', async () => {
+    const h = objectToolsHarness();
+    const folder = h.make('folder', { expanded: true, children: [{ cid: 'file', name: 'file.txt', hash: 'stored' }] }, 'core:directory');
+    const [copied] = await h.ui.duplicateEntities(['folder'], { expectedEntityIds: ['folder'] });
+    const data = h.live.get(copied.id).data;
+    assert.equal(data.expanded, false); assert.deepEqual(data.children, folder.data.children);
+    assert.notEqual(data.children, folder.data.children);
+});
+
+test('Properties inspection separates serialized color alpha into schema-compatible scalars', () => {
+    const h = objectToolsHarness(); h.make('a', { color: '#11223380' });
+    const result = h.ui.inspectEntityProperties('a');
+    assert.equal(result.values.color, '#112233'); assert.equal(result.values.opacity, 128/255);
+    h.live.get('a').data.opacity = .25;
+    assert.equal(h.ui.inspectEntityProperties('a').values.opacity, .25);
+});
+
+test('graph history restoration removes partial objects when runtime attachment fails', async () => {
+    const h = objectToolsHarness();
+    h.modules.set('core.components', { api: { attachObject() { throw new Error('Attachment failed'); } } });
+    const snapshots = ['a','b'].map(id => ({ id, type:'core:cube', data:{ id, position:{x:0,y:0,z:0} } }));
+    await assert.rejects(h.ui._respawnGraphSnapshots(snapshots), /Attachment failed/);
+    assert.equal(h.live.size, 0);
+});
+
+for (const direction of ['undo', 'redo']) test(`world mutations refuse overlapping async ${direction} before changing state`, async () => {
+    const h = objectToolsHarness(), a = h.make('a');
+    let finish;
+    const entry = { label: 'async edit', undo() {}, redo() {} };
+    entry[direction] = () => new Promise(resolve => { finish = resolve; });
+    h.ui.registerWorldUndo(entry, { entityIds: ['a'] });
+    if (direction === 'redo') { h.ui.history.undoStack.pop(); h.ui.history.redoStack.push(entry); }
+    const pending = h.ui.applyWorldHistory(direction, entry.worldAction.id, ['a']);
+    try {
+        assert.equal(h.ui.setEntityPresentation('a', { opacity: .5 }), null);
+        assert.equal(h.ui.transformEntity('a', { position: { x: 3 } }), null);
+        assert.equal(h.ui.renameEntity('a', 'changed'), null);
+        assert.equal(h.ui.setEntitiesMovementLocked(['a'], true), null);
+        assert.equal(h.ui.removeEntity('a'), false);
+        assert.equal(await h.ui.spawnEntityFromData('core:cube', { position: { x: 0, y: 0, z: 0 } }), null);
+        await assert.rejects(h.ui.spawnEntityGraphFromData([]), /progress/);
+        await assert.rejects(h.ui.history.runMutation(() => h.ui.setEntityPresentation('a', { opacity: .5 })), /progress/);
+        assert.equal(a.data.name, 'a');
+        assert.equal(a.data.opacity, undefined);
+        assert.equal(a.position.x, 0);
+        assert.equal(h.commits.length, 0);
+    } finally { finish(); await pending; }
+    assert.equal(h.ui.history[direction === 'undo' ? 'redoStack' : 'undoStack'].at(-1), entry);
+    h.ui.setEntityPresentation('a', { opacity: .25 });
+    assert.equal(a.data.opacity, .25);
+    assert.equal(h.ui.history.redoStack.length, 0);
+});
+
+test('async world tool transaction excludes history and concurrent tools, releases after rejection', async () => {
+    const { default: aiDev } = await import('../public/modules/ai-dev/index.js');
+    const h = objectToolsHarness(); h.make('a');
+    h.ui.setEntitiesVisibility(['a'], false);
+    h.modules.set('core.ui', { api: {
+        runWorldMutation: work => h.ui.history.runMutation(work),
+        inspectWorldHistory: () => h.ui.inspectWorldHistory(),
+        applyWorldHistory: (...args) => h.ui.applyWorldHistory(...args)
+    } });
+    const instance = Object.assign({}, aiDev, { grid: h.grid, sessionOwnerKey: 'me' });
+    let finish, entered = 0;
+    instance._nativeComponentAction = async () => { entered++; await new Promise(resolve => { finish = resolve; }); throw Error('fixture failure'); };
+    const pending = instance._executeSpaceTool('grid_component_action', {});
+    const rejected = assert.rejects(pending, /fixture failure/);
+    try {
+        const entry = h.ui.inspectWorldHistory().undo;
+        await assert.rejects(instance._executeSpaceTool('grid_history', { action: 'undo', expectedEntryId: entry.entryId, entityIds: ['a'] }), /history|History|progress/);
+        assert.equal(await h.ui.history.undo(), false, 'native undo also waits for tool completion');
+        const otherInstance = Object.assign({}, instance);
+        await assert.rejects(otherInstance._executeSpaceTool('grid_component_action', {}), /progress/);
+        assert.equal(entered, 1);
+    } finally { finish(); await rejected; }
+    assert.equal(await h.ui.history.undo(), true, 'rejected operation releases its lease');
+});
+
+test('successful async mutation commits once before history can undo it', async () => {
+    const h = objectToolsHarness(), a = h.make('a');
+    h.ui.setEntityPresentation('a', { opacity: .8 });
+    let finish;
+    const pending = h.ui.history.runMutation(async () => {
+        await new Promise(resolve => { finish = resolve; });
+        return h.ui.setEntityPresentation('a', { opacity: .4 });
+    });
+    const before = h.ui.inspectWorldHistory().undo;
+    assert.equal(before.available, false);
+    await assert.rejects(h.ui.applyWorldHistory('undo', before.entryId, before.entityIds), /inspect history/);
+    finish(); await pending;
+    assert.equal(a.data.opacity, .4);
+    assert.equal(h.ui.history.undoStack.length, 2);
+    assert.equal(h.ui.history.redoStack.length, 0);
+    await h.ui.history.undo(); assert.equal(a.data.opacity, .8);
+    await h.ui.history.undo(); assert.equal(a.data.opacity, undefined);
+    await h.ui.history.redo(); assert.equal(a.data.opacity, .8);
+    await h.ui.history.redo(); assert.equal(a.data.opacity, .4);
+});
+
+for (const fails of [false, true]) test(`interaction tool holds history lease until asynchronous completion (fails=${fails})`, async () => {
+    const { default: aiDev } = await import('../public/modules/ai-dev/index.js');
+    const h = objectToolsHarness(); h.make('a');
+    let finish;
+    h.modules.set('core.components', { api: { getInteraction: () => ({ label: 'Interact' }),
+        dispatchObjectEvent: () => new Promise((resolve, reject) => { finish = () => {
+            h.ui.setEntityPresentation('a', { opacity: .4 });
+            if (fails) { h.ui.setEntityPresentation('a', { opacity: 1 }); reject(Error('action rolled back')); }
+            else resolve(true);
+        }; }) } });
+    h.modules.set('core.ui', { api: { runWorldMutation: work => h.ui.history.runMutation(work),
+        interactEntity: (...args) => h.ui.interactEntity(...args), inspectActiveWorld: () => ({ entities: [{ id: 'a', canModify: true }] }) } });
+    const instance = Object.assign({}, aiDev, { grid: h.grid, sessionOwnerKey: 'me' });
+    const pending = instance._executeSpaceTool('grid_interact_entity', { entityId: 'a' });
+    const outcome = pending.then(() => 'ok', () => 'failed');
+    await new Promise(resolve => setImmediate(resolve));
+    try {
+        assert.equal(h.ui.history.mutating, true);
+        assert.equal(await h.ui.history.undo(), false);
+        await assert.rejects(h.ui.history.runMutation(() => {}), /progress/);
+    } finally { finish(); await outcome; }
+    assert.equal(await outcome, fails ? 'failed' : 'ok');
+    assert.equal(h.ui.history.mutating, false);
+    assert.equal(h.live.get('a').data.opacity, fails ? 1 : .4);
+});
+
+
+test('user transform edit state is released on finish, cancel, and tool teardown', (t) => {
+    const object = makePropertyEditObject('physics-drag-lifetime');
+    const harness = createHarness(t, { entities: [object], activeIds: [object.id] });
+    harness.modulesById.get('core.entities').api.get = (id) => id === object.id ? object : null;
+    const interactions = new WorldInteractions(harness.grid, harness.windowManager);
+    const original = object.position.clone();
+    const before = interactions._beginTransformEdit([object]);
+    assert.equal(object._userTransformEdit, true);
+    object.position.x += 2;
+    interactions._cancelTransformEdit(before);
+    assert.equal(object._userTransformEdit, undefined);
+    assert.ok(object.position.equals(original), 'cancel restores the starting pose');
+
+    const next = interactions._beginTransformEdit([object]);
+    object.position.x += 3;
+    interactions._finishTransformEdit(next, { commit: false });
+    assert.equal(object._userTransformEdit, undefined);
+    assert.equal(object.position.x, original.x + 3, 'finish preserves the edited pose');
+
+    interactions._beginTransformEdit([object]);
+    interactions._releaseTransformEdit(object);
+    assert.equal(object._userTransformEdit, undefined, 'detaching a tool unpins a plain entity too');
+});
+
+
+test('hierarchy reparenting detaches a bone binding and preserves its world position', t => {
+    const host = makeEntity('model', 'core:group'), child = makeEntity('anchor', 'core:group'), next = makeEntity('next', 'core:group');
+    for (const entity of [host, child, next]) {
+        entity.position = new THREE.Vector3(); entity.rotation = new THREE.Euler(); entity.scale = new THREE.Vector3(1, 1, 1); entity.mesh = new THREE.Group();
+    }
+    const model = new THREE.Group(), hand = new THREE.Bone(); hand.name = 'Hand'; hand.position.set(2, 3, 4); model.add(hand); host.mesh.add(model);
+    registerModelAttachmentSource(host, model, model);
+    child.data.components = [{ id: 'binding', type: 'parent-attachment', version: 1, enabled: true,
+        properties: { parentObjectId: host.id, parentBone: listModelAttachmentTargets(host)[0].value, localX: 0.5,
+            localY: 0, localZ: 0, localRotationX: 0, localRotationY: 0, localRotationZ: 0, localScaleX: 1, localScaleY: 1, localScaleZ: 1 } }];
+    const entities = [host, child, next], byId = new Map(entities.map(entity => [entity.id, entity]));
+    const harness = createHarness(t, { entities, activeIds: entities.map(entity => entity.id) });
+    harness.modulesById.get('core.entities').api.get = id => byId.get(id);
+    const after = harness.menu._snapshotWithParent(child, next, harness.menu._captureParentingSnapshot(child));
+    assert.equal(after.attachment.properties.parentBone, '');
+    assert.equal(after.attachment.properties.localX, 2.5);
+    assert.equal(after.attachment.properties.localY, 3);
+    assert.notEqual(child.data.components[0].properties.parentBone, '', 'undo snapshot retains the original binding');
+});
+
+
+test('avatar coordinate drafts survive focus changes and live player updates until Apply', t => {
+    const entity = makeWorldActionEntity('avatar-self', { type: 'core:avatar', owner: 'self', entityData: { localUser: true, publicKey: 'self' } });
+    entity[ACTIVE_AVATAR] = true;
+    const h = createHarness(t, { entities: [entity], currentUser: { publicKey: 'self' } });
+    h.modulesById.get('core.entities').api.get = () => entity;
+    let applied;
+    const pane = buildAvatarProperties({ grid: h.grid, _canLocally: () => true,
+        transformEntity(id, patch) { applied = patch; entity.position.copy(patch.position); return {}; } }, entity, 'Properties');
+    const fields = pane.querySelectorAll('input'), apply = pane.querySelectorAll('button')[0];
+    fields[0].value = '9'; fields[0].dispatch('input');
+    fields[1].value = '8'; fields[1].dispatch('input');
+    entity.position.set(3, 4, 5);
+    h.grid.modules.emit('avatar:pose-updated', { entityId: entity.id });
+    assert.equal(fields[0].value, '9'); assert.equal(fields[1].value, '8'); assert.equal(fields[2].value, '5');
+    apply.dispatch('click'); assert.deepEqual(applied, { position: { x: 9, y: 8, z: 5 } });
+    entity.position.x = 6; h.grid.modules.emit('avatar:pose-updated', { entityId: entity.id });
+    assert.equal(fields[0].value, '6');
+    pane._disposePropertyEdits(); entity.position.x = 7;
+    h.grid.modules.emit('avatar:pose-updated', { entityId: entity.id }); assert.equal(fields[0].value, '6');
+});
+
+
+test('Users view retains child objects and bone hierarchy across categories and user-name searches', t => {
+    const user = makeEntity('avatar-self', 'core:avatar', { name: 'Alex' });
+    const makeChild = (id, type, parent, bone = '') => {
+        const child = makeEntity(id, type, { name: id });
+        child.data.components = [{ type: 'parent-attachment', properties: { parentObjectId: parent,
+            ...(bone ? { parentBone: bone, boneModelObjectId: user.id, boneMode: 'pose' } : {}) } }];
+        return child;
+    };
+    const hips = makeChild('hips', 'core:group', user.id, 'humanoid:hips');
+    const finger = makeChild('Index joint', 'core:group', hips.id, 'humanoid:leftIndexProximal');
+    const prop = makeChild('Watch.glb', 'core:file', finger.id);
+    const unrelated = makeEntity('unrelated', 'core:cube');
+    const inactive = makeChild('inactive', 'core:group', user.id);
+    const h = createHarness(t, { entities: [prop, finger, hips, user, unrelated, inactive], activeIds: [prop.id, finger.id, hips.id, unrelated.id] });
+    h.modulesById.get('core.entities').api.get = id => h.state.entities.find(e => e.id === id);
+    h.menu._updatePreferences({ includePlayers: true, includeObjects: false, includeFiles: false, includeOtherEntities: false, includeBones: true });
+    const root = h.menu._buildOptions().content; h.document.body.appendChild(root);
+    const rows = () => root.querySelectorAll('.objects-menu-row');
+    assert.deepEqual(rows().map(row => [row.dataset.entityId, row.dataset.depth]), [[user.id, '0'], [hips.id, '1'], [finger.id, '2'], [prop.id, '3']]);
+    const search = root.querySelector('.objects-menu-search'); search.value = 'Alex'; search.dispatch('input');
+    assert.equal(rows().length, 4, 'a user-name search keeps descendants with different names');
+    search.value = 'Index'; search.dispatch('input');
+    assert.deepEqual(rows().map(row => row.dataset.entityId), [user.id, hips.id, finger.id], 'a matching joint retains its user and parent context');
+    search.value = ''; search.dispatch('input');
+    rows()[0].querySelector('.objects-menu-row-expander').dispatch('click');
+    assert.deepEqual(rows().map(row => row.dataset.entityId), [user.id]);
+    rows()[0].querySelector('.objects-menu-row-expander').dispatch('click'); assert.equal(rows().length, 4);
+    h.menu._updatePreferences({ includeBones: false });
+    assert.deepEqual(new Set(rows().map(row => row.dataset.entityId)), new Set([user.id, prop.id]));
+    assert.equal(h.state.entities.includes(finger), true, 'display filtering never removes API targets');
+});
+
+test('user descendant filtering is cycle-safe and excludes annotations and disabled categories outside user trees', () => {
+    const user = makeEntity('user', 'core:avatar', { name: 'User' }), child = makeEntity('child', 'core:group');
+    user.data.components = [{ type: 'parent-attachment', properties: { parentObjectId: child.id } }];
+    child.data.components = [{ type: 'parent-attachment', properties: { parentObjectId: user.id } }];
+    const prefs = { includePlayers: true, includeBones: true };
+    assert.equal(filterObjectMenuHierarchy([user, child], prefs).length, 2);
+    assert.equal(filterObjectMenuHierarchy([user, child], prefs, { annotations: true }).length, 0);
+});
+
+
+test('manual hierarchy uses source bone sibling order while preserving explicit order and unrelated prop slots', () => {
+    const user = makeEntity('rig-user', 'core:avatar');
+    const helper = (id, order) => {
+        const entity = makeEntity(id, 'core:group');
+        entity.data.components = [{ type: 'parent-attachment', properties: { parentObjectId: user.id,
+            boneModelObjectId: user.id, parentBone: id } }];
+        entity.data.boneAnchorOrigin = { kind: 'anchor', order };
+        return entity;
+    };
+    const arm = helper('Arm', 3), spine = helper('Spine', 1), leg = helper('Leg', 5);
+    const prop = makeEntity('prop', 'core:cube');
+    prop.data.components = [{ type: 'parent-attachment', properties: { parentObjectId: user.id } }];
+    const entities = [user, arm, prop, leg, spine];
+    const ids = options => arrangeObjectMenuHierarchy(entities, options).map(row => row.entity.id);
+    assert.deepEqual(ids({ boneOrder: true }), [user.id, spine.id, prop.id, arm.id, leg.id]);
+    assert.deepEqual(ids({ boneOrder: false }), entities.map(entity => entity.id));
+    assert.deepEqual(ids({ boneOrder: true, manualOrder: [arm.id] }), [user.id, arm.id, prop.id, spine.id, leg.id]);
 });

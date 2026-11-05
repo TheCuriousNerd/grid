@@ -1,3 +1,4 @@
+import { makeSigningProfile, signedRequest, claimServerOwner } from './helpers/server-owner.mjs';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { X509Certificate } from 'node:crypto';
@@ -761,10 +762,11 @@ test('the mobile access switch relaxes the guards at runtime and persists', {
     // the ts.net Host and no Origin; upgrades and mutations carry the Origin.
     const phoneGet = { Host: 'mac.tailnet.ts.net', 'Sec-Fetch-Site': 'same-origin' };
     const phoneOrigin = { Host: 'mac.tailnet.ts.net', Origin: 'https://mac.tailnet.ts.net' };
-    const putSettings = (port, value, headers) => request(port, '/api/app-settings', {
+    const owner = await makeSigningProfile();
+    const putSettings = async (port, value, headers) => request(port, '/api/app-settings', {
         'Content-Type': 'application/json',
         ...headers
-    }, { method: 'PUT', body: JSON.stringify({ mobileAccess: value }) });
+    }, { method: 'PUT', body: JSON.stringify({ mobileAccess: value, requestProof: await signedRequest(port, owner, 'mobile-access', { mobileAccess: value }) }) });
 
     let started;
     let restarted;
@@ -772,6 +774,7 @@ test('the mobile access switch relaxes the guards at runtime and persists', {
     try {
         started = await startBuiltServer({ port: 0, dataDir, staticDir });
         const port = started.port;
+        assert.equal((await claimServerOwner(port, owner)).status, 200);
         const localOrigin = { Host: `127.0.0.1:${port}`, Origin: `http://127.0.0.1:${port}` };
 
         // Off by default: without GRID_TRUSTED_ORIGINS the proxied names are
@@ -900,6 +903,7 @@ test('the mobile access switch relaxes the guards at runtime and persists', {
         assert.deepEqual(persisted, {
             mobileAccess: true,
             githubToken: null,
+            guestProfilesAllowed: true,
             // Written alongside, and still off: enabling Mobile access must
             // never enable the Internet-facing listener as a side effect.
             publicMesh: { enabled: false, port: 4312, certPath: null, keyPath: null }

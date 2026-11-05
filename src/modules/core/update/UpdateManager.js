@@ -1,4 +1,5 @@
 import { isStandaloneRuntime, resolveServerApiBase } from '../../../core/serverEndpoint.js';
+import { reloadCoreRenderer } from '../../../core/CoreReload.js';
 
 // How long after boot the first automatic check waits. Boot competes for the
 // network with space restore and presence; an update check is never urgent.
@@ -35,6 +36,7 @@ export class UpdateManager {
         this.ctx = ctx;
         this.apiBase = resolveServerApiBase('/api/update');
         this.appSettingsUrl = resolveServerApiBase('/api/app-settings');
+        this.coreImagesUrl = resolveServerApiBase('/api/core-images');
         this.lastCheck = null;
         this.applying = false;
         this._autoTimer = 0;
@@ -134,6 +136,115 @@ export class UpdateManager {
             throw new Error(payload?.error || `Could not store the token (${response.status})`);
         }
         return payload?.githubTokenConfigured === true;
+    }
+
+    get coreImageAbortSupported() { return true; }
+
+    async _fetchCoreImages(path, init = {}) {
+        if (isStandaloneRuntime()) {
+            throw new Error('A standalone page uses the bundled core supplied by its host site');
+        }
+        const signal = init.signal
+            ? AbortSignal.any([this.ctx.signal, init.signal]) : this.ctx.signal;
+        signal.throwIfAborted();
+        const response = await fetch(`${this.coreImagesUrl}${path}`, { ...init, signal });
+        let payload = null;
+        try { payload = await response.json(); } catch { /* status below */ }
+        if (!response.ok) {
+            if (init.method === 'DELETE' && response.status === 404 && !payload?.error) {
+                throw new Error('This running Grid app/server does not support core image deletion. Update the full app/server and restart Grid; installing or reloading a core image does not update the server.');
+            }
+            throw new Error(payload?.error || `Core image API failed (${response.status})`);
+        }
+        return payload;
+    }
+
+    async getCoreImageStatus() {
+        if (isStandaloneRuntime()) {
+            return {
+                unsupported: true,
+                reason: 'standalone',
+                shellVersion: null,
+                developerMode: false,
+                installed: []
+            };
+        }
+        return await this._fetchCoreImages('/status');
+    }
+
+    async setCoreImageDeveloperMode(enabled) {
+        return await this._fetchCoreImages('/developer-mode', {
+            method: 'PUT',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ enabled: enabled === true })
+        });
+    }
+
+    async installCoreImageArtifact(artifact, { signal } = {}) {
+        return await this._fetchCoreImages('/install', {
+            method: 'POST',
+            signal,
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ artifact })
+        });
+    }
+
+    async installCoreImageUrl(url) {
+        return await this._fetchCoreImages('/install', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ url })
+        });
+    }
+
+    async installLatestCoreImage() {
+        const release = await this.check('releases');
+        if (!release?.supported || release.reason) {
+            throw new Error(release?.detail || release?.reason || 'GitHub release lookup is unavailable');
+        }
+        const asset = release.latest?.assets?.find((candidate) =>
+            typeof candidate?.name === 'string' && candidate.name.toLowerCase().endsWith('.gridcore'));
+        if (!asset) {
+            throw new Error(`Release ${release.latest?.tag || 'latest'} has no .gridcore asset`);
+        }
+        const installed = await this.installCoreImageUrl(asset.apiUrl || asset.url);
+        return { ...installed, release: release.latest, asset };
+    }
+
+    coreImageDeletionUnavailableReason(snapshot) {
+        if (snapshot?.reason === 'standalone') {
+            return 'This standalone page uses its bundled core and has no server-managed core images to delete.';
+        }
+        if (snapshot?.unsupported === true) {
+            return 'Core image deletion is unavailable in this runtime.';
+        }
+        // Deletion-capable servers before the capability flag included this
+        // field even for deletable images (null). Older shells omitted it.
+        const supported = snapshot?.capabilities?.deleteInstalledImage ??
+            snapshot?.installed?.some((image) => Object.hasOwn(image, 'deletionReason'));
+        return supported ? null : 'Update the full Grid app/server and restart Grid to delete core images. Installing or reloading a core image does not update the server.';
+    }
+
+    async deleteCoreImage(imageId) {
+        return await this._fetchCoreImages(`/${encodeURIComponent(imageId)}`, { method: 'DELETE' });
+    }
+
+    async activateCoreImage(imageId, { signal } = {}) {
+        return await this._fetchCoreImages('/activate', {
+            method: 'POST',
+            signal,
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ imageId })
+        });
+    }
+
+    async useBundledCore({ signal } = {}) {
+        return await this._fetchCoreImages('/activate', {
+            method: 'POST',
+            signal,
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ source: 'bundled' })
+        });
     }
 
     async check(channel = this.getChannel()) {
@@ -431,6 +542,26 @@ export class UpdateManager {
         return 'The release update did not report a result.';
     }
 
+    describeCoreImageStatus(status, runtime = globalThis.gridCoreRuntime) {
+        if (status?.unsupported) return 'Standalone Grid uses the core bundled by its host page.';
+        const shell = runtime?.shellVersion || status?.shellVersion || 'unknown';
+        const running = runtime?.source === 'overlay' && runtime.image
+            ? `${runtime.image.version || 'unknown'} (${runtime.image.imageId.slice(0, 19)}…)`
+            : `bundled with shell ${shell}`;
+        const lines = [`Shell ${shell}; running core ${running}.`];
+        if (status?.pendingImageId) {
+            const pending = status.installed?.find((image) => image.imageId === status.pendingImageId);
+            lines.push(`Next boot will try ${pending?.version || status.pendingImageId} and promote it only after startup succeeds.`);
+        } else if (status?.activeImageId) {
+            const active = status.installed?.find((image) => image.imageId === status.activeImageId);
+            lines.push(`Configured core: ${active?.version || status.activeImageId}.`);
+        } else {
+            lines.push('Configured core: bundled recovery image.');
+        }
+        if (runtime?.fallbackReason) lines.push(`This boot fell back: ${runtime.fallbackReason}.`);
+        return lines.join('\n');
+    }
+
     describeResult(job) {
         const result = job?.result;
         if (!result) return 'The update did not report a result.';
@@ -461,5 +592,11 @@ export class UpdateManager {
         }
         globalThis.location?.reload?.();
         return 'reloading';
+    }
+
+    async reloadCore({ canReload = () => true } = {}) {
+        return reloadCoreRenderer(this.grid, {
+            canReload: () => !this.ctx.signal.aborted && canReload()
+        });
     }
 }

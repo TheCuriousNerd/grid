@@ -1,6 +1,13 @@
 import { argon2id } from 'hash-wasm';
 
+import { normalizeAvatarModel } from '../../shared/avatar-model.js';
 import { normalizeAvatarDisc } from '../core/avatarDisc.js';
+import {
+    composeAvatarDisc,
+    generateSignatureDesign,
+    generateSignatureMotion
+} from '../core/avatarDiscTemplates.js';
+import { normalizeAvatarNameLabel } from '../../shared/avatar-name-label.js';
 import { resolveStorageApiBase } from '../core/serverEndpoint.js';
 import { parseLaunchOptions, stripLaunchParams } from '../core/launchOptions.js';
 import {
@@ -9,6 +16,7 @@ import {
     profileScopedFile
 } from '../modules/core/storage/StorageManager.js';
 import { ProfileGate } from './ProfileGate.js';
+import { mergeProfileIndex } from './ProfileIndex.js';
 
 const INDEX_FILE = 'profiles_index.json';
 // core.storage owns this document once the engine runs. The gate only ever
@@ -88,9 +96,19 @@ function profileFromDescriptor(descriptor) {
         name: descriptor.name,
         color: descriptor.color,
         ...(descriptor.avatarDisc ? { avatarDisc: clone(descriptor.avatarDisc) } : {}),
+        avatarModel: normalizeAvatarModel(descriptor.avatarModel),
+        avatarNameLabel: normalizeAvatarNameLabel(descriptor.avatarNameLabel),
         bio: descriptor.bio || '',
         created: descriptor.created
     };
+}
+
+// Creation only: loading, importing, and upgrading an existing identity must
+// preserve its saved disc (or the classic fallback when none was saved).
+function initialAvatarDisc(publicKey, color) {
+    return composeAvatarDisc(null, generateSignatureDesign(publicKey),
+        normalizeColor(color, colorFromPublicKey(publicKey)),
+        { motion: generateSignatureMotion(publicKey) });
 }
 
 function normalizeLegacyNamespace(value) {
@@ -121,6 +139,8 @@ function normalizeDescriptor(raw) {
         publicKey,
         name,
         color,
+        avatarModel: normalizeAvatarModel(raw.avatarModel),
+        avatarNameLabel: normalizeAvatarNameLabel(raw.avatarNameLabel),
         ...(raw.avatarDisc && typeof raw.avatarDisc === 'object'
             ? { avatarDisc: normalizeAvatarDisc(raw.avatarDisc, color) }
             : {}),
@@ -158,8 +178,17 @@ export class HttpProfileTransport {
 
     async loadAppSettings() {
         const response = await fetch(this.appSettingsUrl);
+        if (response.status === 404) return null;
         if (!response.ok) throw new Error(`App settings returned ${response.status}`);
         return await response.json();
+    }
+
+    async checkProfileAccess(id) {
+        const base = this.apiBase.replace(/\/api\/storage$/, '');
+        const response = await fetch(`${base}/api/profile-administration/access/${encodeURIComponent(id)}`, { cache: 'no-store' });
+        if (response.status === 404) return; // older servers have no administration surface
+        const result = await response.json();
+        if (!response.ok || result.allowed !== true) throw new Error(result.error || 'This profile is disabled by the server administrator');
     }
 
     async saveAppSettings(settings) {
@@ -237,6 +266,7 @@ export class ProfileManager {
         this.location = locationRef;
         this.history = historyRef;
         this.index = { version: INDEX_VERSION, lastUsedId: null, profiles: [] };
+        this._savedIndex = clone(this.index);
         this.session = null;
         this._legacy = null;
         // Set only when a launch flag or the gate's switch asked for a specific
@@ -245,16 +275,30 @@ export class ProfileManager {
         // can never change another one's.
         this._pendingDiscoverable = null;
         this._discoverableAppliedTo = null;
+        this.guestProfilesAllowed = true;
         this.gate = new ProfileGate(this, documentRef);
     }
 
     async start() {
         await this._loadIndex();
+        await this.readGuestProfilesAllowed().catch(() => {});
         this._legacy = this._readLegacyProfile();
         const params = new URLSearchParams(this.location?.search || '');
         const action = params.get('profileAction');
         const launch = parseLaunchOptions(this.location?.search || '');
         if (launch.discoverable !== null) this.setPendingDiscoverable(launch.discoverable);
+
+        // Timed unlock is desktop-only and never overrides an explicit picker
+        // action or request to enter the guest. Main consumes the OS-sealed
+        // key before returning it, so any failure below falls back to the
+        // ordinary password gate on the next launch too.
+        if (!launch.guest && !action) {
+            const timedSession = await this._tryReloadSession() || await this._tryTimedUnlock();
+            if (timedSession) {
+                this._clearActionFromUrl();
+                return timedSession;
+            }
+        }
 
         // An explicit "make a new profile" exit still wins over a stale guest
         // parameter, so Switch Profile → Make New Profile cannot loop back into
@@ -291,7 +335,63 @@ export class ProfileManager {
         return this.index.lastUsedId || null;
     }
 
+    async getTimedUnlockStatus() {
+        const profileId = this.session?.profileId;
+        const bridge = globalThis.window?.gridDesktop?.timedProfileUnlock;
+        if (!profileId || !bridge?.status) {
+            return {
+                available: false,
+                reason: 'Timed unlock is available only in the desktop app.',
+                durationMs: 0,
+                expiresAt: null
+            };
+        }
+        return await bridge.status(profileId);
+    }
+
+    async setTimedUnlockDuration(durationMs, currentPassword = '') {
+        if (!this.session || !this.#vaultPayload || this.session.isGuest) {
+            throw new Error('Unlock a full profile before changing timed unlock');
+        }
+        const bridge = globalThis.window?.gridDesktop?.timedProfileUnlock;
+        if (!bridge?.configure || !bridge?.disable) {
+            throw new Error('Timed unlock is available only in the desktop app');
+        }
+        if (durationMs === 0) {
+            await bridge.disable(this.session.profileId);
+            return await this.getTimedUnlockStatus();
+        }
+
+        await this.#vaultWriteQueue;
+        const vault = await this.transport.load(profileFile(this.session.profileId));
+        let verified;
+        try {
+            verified = await this._decryptVault(vault, currentPassword);
+        } catch {
+            throw new Error('Current password is incorrect');
+        }
+        if (verified.payload?.identity?.publicKeyHex !== this.session.profile.publicKey) {
+            throw new Error('Profile vault does not match this identity');
+        }
+        return await bridge.configure(
+            this.session.profileId,
+            durationMs,
+            bytesToBase64(verified.keyBytes)
+        );
+    }
+
     // --- Machine-wide app settings ---
+
+    async readGuestProfilesAllowed() {
+        if (typeof this.transport?.loadAppSettings !== 'function') return this.guestProfilesAllowed;
+        const settings = await this.transport.loadAppSettings();
+        this.guestProfilesAllowed = settings?.guestProfilesAllowed !== false;
+        return this.guestProfilesAllowed;
+    }
+
+    async _requireGuestAccess() {
+        if (!await this.readGuestProfilesAllowed()) throw new Error('Guest profiles are disabled by the server administrator');
+    }
     //
     // Mobile access configures the running server itself — whether phones on
     // the user's own network or tailnet may connect while Grid runs — so it is
@@ -345,15 +445,11 @@ export class ProfileManager {
         }
     }
 
-    // Throws when the backend refuses — a remote client may read the switch
-    // but only the host machine's own renderer may flip it.
+    // Compatibility entry point: host-local administrator signing happens in core.network.
     async setMobileAccess(enabled) {
-        if (typeof this.transport?.saveAppSettings !== 'function') {
-            throw new Error('App settings are unavailable');
-        }
-        const result = await this.transport.saveAppSettings({
-            mobileAccess: enabled === true
-        });
+        const network = globalThis.window?.grid?.modules?.get?.('core.network')?.api;
+        if (!network?.setServerMobileAccess) throw new Error('Open System → This Grid server with an administrator profile');
+        const result = await network.setServerMobileAccess(enabled);
         return result?.mobileAccess === true;
     }
 
@@ -459,6 +555,102 @@ export class ProfileManager {
         };
     }
 
+    async trySessionTimedUnlock(profileId) {
+        return await this._tryTimedUnlock(profileId, { sessionOnly: true });
+    }
+
+    async _tryTimedUnlock(
+        profileId = this.getLastUsedProfileId(),
+        { sessionOnly = false } = {}
+    ) {
+        const descriptor = this.index.profiles.find((profile) => profile.id === profileId);
+        const bridge = globalThis.window?.gridDesktop?.timedProfileUnlock;
+        const consume = sessionOnly ? bridge?.consumeSession : bridge?.consume;
+        if (!descriptor || descriptor.guest || typeof consume !== 'function') return null;
+
+        let remembered;
+        try {
+            remembered = await consume.call(bridge, profileId);
+        } catch (error) {
+            console.warn('[Profiles] Timed unlock is unavailable:', error?.message || error);
+            return null;
+        }
+        if (!remembered?.vaultKey) return null;
+
+        try {
+            const vault = await this.transport.load(profileFile(profileId));
+            const decrypted = await this._decryptVaultWithKeyBytes(
+                vault,
+                base64ToBytes(remembered.vaultKey)
+            );
+            if (decrypted.payload?.identity?.publicKeyHex !== descriptor.publicKey) {
+                throw new Error('Profile vault does not match this identity');
+            }
+            descriptor.lastUsed = Date.now();
+            this.index.lastUsedId = descriptor.id;
+            await this._saveIndex();
+            const session = await this._activate(
+                descriptor,
+                decrypted.payload,
+                decrypted.key,
+                decrypted.runtimeIdentity
+            );
+            await this._armTimedUnlock(decrypted.keyBytes);
+            return session;
+        } catch (error) {
+            try { await bridge.revoke?.(profileId); } catch { /* already consumed */ }
+            console.warn('[Profiles] Timed unlock failed; password required:', error?.message || error);
+            this.gate.setNotice('Timed unlock could not open this profile. Enter its password.');
+            return null;
+        }
+    }
+
+    async _tryReloadSession() {
+        const bridge = globalThis.window?.gridDesktop?.profileReloadSession;
+        if (!bridge?.consume) return null;
+        try {
+            const remembered = await bridge.consume();
+            if (!remembered) return null;
+            const descriptor = this.index.profiles.find(profile => profile.id === remembered.profileId);
+            if (!descriptor || descriptor.guest) return null;
+            const vault = await this.transport.load(profileFile(descriptor.id));
+            const decrypted = await this._decryptVaultWithKeyBytes(vault, base64ToBytes(remembered.vaultKey));
+            if (decrypted.payload?.identity?.publicKeyHex !== descriptor.publicKey) throw new Error('Profile identity mismatch');
+            const session = await this._activate(descriptor, decrypted.payload, decrypted.key, decrypted.runtimeIdentity);
+            await this._armTimedUnlock(decrypted.keyBytes);
+            return session;
+        } catch {
+            await bridge.revoke?.().catch(() => {});
+            this.gate.setNotice('This session could not resume. Enter your profile password.');
+            return null;
+        }
+    }
+
+    async _armReloadSession(vaultKeyBytes) {
+        if (!this.session || this.session.isGuest || !vaultKeyBytes) return;
+        const bridge = globalThis.window?.gridDesktop?.profileReloadSession;
+        if (!bridge?.arm) return;
+        this._clearActionFromUrl();
+        try { await bridge.arm(this.session.profileId, bytesToBase64(vaultKeyBytes)); }
+        catch { /* Unsupported shell or unavailable bridge: ordinary password gate. */ }
+    }
+
+    async _armTimedUnlock(vaultKeyBytes) {
+        await this._armReloadSession(vaultKeyBytes);
+        const bridge = globalThis.window?.gridDesktop?.timedProfileUnlock;
+        if (!this.session || this.session.isGuest || !vaultKeyBytes || !bridge?.arm) return false;
+        try {
+            const result = await bridge.arm(
+                this.session.profileId,
+                bytesToBase64(vaultKeyBytes)
+            );
+            return result?.armed === true;
+        } catch (error) {
+            console.warn('[Profiles] Could not prepare timed unlock:', error?.message || error);
+            return false;
+        }
+    }
+
     async createProfile({ name, password, color = null }) {
         const cleanName = String(name || '').trim().slice(0, 32);
         this._validatePassword(password);
@@ -475,7 +667,8 @@ export class ProfileManager {
             created: now,
             lastUsed: now,
             legacyFiles: false,
-            guest: false
+            guest: false,
+            avatarDisc: initialAvatarDisc(identity.publicKeyHex, color)
         });
         // Before anything is committed. A refusal here must not leave an
         // identity in the index that the first-run form has no way back to.
@@ -487,7 +680,9 @@ export class ProfileManager {
         this.index.profiles.push(descriptor);
         this.index.lastUsedId = descriptor.id;
         await this._saveIndex();
-        return await this._activate(descriptor, payload, encrypted.key);
+        const session = await this._activate(descriptor, payload, encrypted.key);
+        await this._armReloadSession(encrypted.keyBytes);
+        return session;
     }
 
     async enterGuestProfile() {
@@ -498,6 +693,7 @@ export class ProfileManager {
     }
 
     async createGuestProfile({ name = 'Guest', color = null } = {}) {
+        await this._requireGuestAccess();
         const existing = this.index.profiles.find((profile) => profile.guest);
         if (existing) return await this.unlockGuestProfile(existing.id);
 
@@ -513,7 +709,8 @@ export class ProfileManager {
             created: now,
             lastUsed: now,
             legacyFiles: false,
-            guest: true
+            guest: true,
+            avatarDisc: initialAvatarDisc(identity.publicKeyHex, color)
         });
         await this._applyPendingDiscoverable(descriptor);
         const payload = { profile: profileFromDescriptor(descriptor), identity };
@@ -566,13 +763,19 @@ export class ProfileManager {
         const verified = await this._decryptVault(encrypted.vault, password);
         this._removeLegacySecrets();
         this._legacy = null;
-        return await this._activate(descriptor, payload, encrypted.key, verified.runtimeIdentity);
+        return await this._activate(
+            descriptor,
+            payload,
+            encrypted.key,
+            verified.runtimeIdentity
+        );
     }
 
     async unlockProfile(id, password) {
         const descriptor = this.index.profiles.find((profile) => profile.id === id);
         if (!descriptor) throw new Error('Profile not found');
         if (descriptor.guest) return await this.unlockGuestProfile(id);
+        await this.transport.checkProfileAccess?.(id);
         const vault = await this.transport.load(profileFile(id));
         if (!validateVault(vault)) throw new Error('Profile vault is missing or damaged');
         if (vault.protection === 'guest') throw new Error('This guest profile does not require a password');
@@ -590,17 +793,21 @@ export class ProfileManager {
         descriptor.lastUsed = Date.now();
         this.index.lastUsedId = descriptor.id;
         await this._saveIndex();
-        return await this._activate(
+        const session = await this._activate(
             descriptor,
             decrypted.payload,
             decrypted.key,
             decrypted.runtimeIdentity
         );
+        await this._armTimedUnlock(decrypted.keyBytes);
+        return session;
     }
 
     async unlockGuestProfile(id) {
+        await this._requireGuestAccess();
         const descriptor = this.index.profiles.find((profile) => profile.id === id);
         if (!descriptor?.guest) throw new Error('Guest profile not found');
+        await this.transport.checkProfileAccess?.(id);
         const vault = await this.transport.load(profileFile(id));
         if (!validateVault(vault)) throw new Error('Guest profile vault is missing or damaged');
         if (vault.protection !== 'guest') {
@@ -655,6 +862,10 @@ export class ProfileManager {
                 allowed.color || this.session.profile.color
             );
         }
+        if (Object.hasOwn(fields, 'avatarModel')) allowed.avatarModel = normalizeAvatarModel(fields.avatarModel);
+        if (Object.hasOwn(fields, 'avatarNameLabel')) {
+            allowed.avatarNameLabel = normalizeAvatarNameLabel(fields.avatarNameLabel);
+        }
         const descriptor = this.index.profiles.find((profile) => profile.id === this.session.profileId);
         if (!descriptor) return null;
 
@@ -672,6 +883,7 @@ export class ProfileManager {
         if (!this.session || !this.#vaultPayload) throw new Error('No profile is unlocked');
         if (this.session.isGuest) throw new Error('Turn the guest into a full profile before changing its password');
         this._validatePassword(newPassword);
+        let nextVaultKeyBytes = null;
         await this._queueVaultWrite(async () => {
             const currentVault = await this.transport.load(profileFile(this.session.profileId));
             try {
@@ -682,18 +894,21 @@ export class ProfileManager {
             const encrypted = await this._encryptPayload(this.#vaultPayload, newPassword);
             await this.transport.save(profileFile(this.session.profileId), encrypted.vault);
             this.#vaultKey = encrypted.key;
+            nextVaultKeyBytes = encrypted.keyBytes;
         });
+        await this._armTimedUnlock(nextVaultKeyBytes);
         return true;
     }
 
     async upgradeGuestProfile(newPassword) {
         if (!this.session || !this.#vaultPayload) throw new Error('No profile is unlocked');
-        const descriptor = this.index.profiles.find((profile) => profile.id === this.session.profileId);
-        if (!descriptor?.guest || !this.session.isGuest) throw new Error('The active profile is not a guest');
+        const profileId = this.session.profileId;
+        if (!this.index.profiles.some((profile) => profile.id === profileId && profile.guest)
+            || !this.session.isGuest) throw new Error('The active profile is not a guest');
         this._validatePassword(newPassword);
 
         await this._queueVaultWrite(async () => {
-            const currentVault = await this.transport.load(profileFile(this.session.profileId));
+            const currentVault = await this.transport.load(profileFile(profileId));
             if (!validateVault(currentVault) || currentVault.protection !== 'guest') {
                 throw new Error('Guest profile vault is unavailable');
             }
@@ -704,15 +919,20 @@ export class ProfileManager {
             }
 
             const encrypted = await this._encryptPayload(this.#vaultPayload, newPassword);
-            await this.transport.save(profileFile(this.session.profileId), encrypted.vault);
+            await this.transport.save(profileFile(profileId), encrypted.vault);
             this.#vaultKey = encrypted.key;
-            descriptor.guest = false;
             this.session.isGuest = false;
             if (globalThis.window) globalThis.window.gridProfileSession = clone(this.session);
             // The protected vault is the durable source of truth. If this
             // secondary metadata write fails, startup reconciliation restores
             // the password prompt instead of treating the identity as a guest.
             try {
+                // Earlier commits can replace the index while this upgrade is
+                // queued or awaiting storage. Resolve its live descriptor only
+                // when applying the metadata change, after the vault is secured.
+                const descriptor = this.index.profiles.find((profile) => profile.id === profileId);
+                if (!descriptor) throw new Error('The active profile is not in the local profile index');
+                descriptor.guest = false;
                 await this._saveIndex();
             } catch (error) {
                 console.warn('[Profiles] Secured the guest vault; index repair deferred:', error);
@@ -799,6 +1019,8 @@ export class ProfileManager {
         }
 
         await this.#vaultWriteQueue;
+        await globalThis.window?.gridDesktop?.profileReloadSession?.revoke?.();
+        await this._revokeTimedUnlock({ disable: true });
         // Verify the storage enumeration path before shutting down a healthy
         // session. Shutdown then flushes every module-owned document; the
         // second listing below is the authoritative deletion set.
@@ -837,8 +1059,7 @@ export class ProfileManager {
             // Remove the picker entry first. From this commit onward the deleted
             // identity cannot be selected again even if a best-effort cleanup of
             // an already-orphaned document is interrupted.
-            await this.transport.save(INDEX_FILE, nextIndex);
-            this.index = nextIndex;
+            await this._saveIndex(nextIndex);
 
             const cleanupFailures = [];
             for (const filename of targets) {
@@ -878,9 +1099,12 @@ export class ProfileManager {
 
     async exitSession(action = 'switch') {
         await this.#vaultWriteQueue;
+        await globalThis.window?.gridDesktop?.profileReloadSession?.revoke?.();
+        if (action === 'lock') await this._revokeTimedUnlock({ allSession: true });
         if (globalThis.window?.grid?.shutdown) {
             await globalThis.window.grid.shutdown();
         }
+        if (action !== 'lock') await this._authorizeTimedUnlockSwitch();
         this._clearSession();
         this._navigateToPicker(action);
     }
@@ -934,6 +1158,26 @@ export class ProfileManager {
         }
     }
 
+    async _authorizeTimedUnlockSwitch() {
+        const profileId = this.session?.profileId;
+        const bridge = globalThis.window?.gridDesktop?.timedProfileUnlock;
+        if (!profileId || typeof bridge?.authorizeSwitch !== 'function') return false;
+        const result = await bridge.authorizeSwitch(profileId);
+        return result?.authorized === true;
+    }
+
+    async _revokeTimedUnlock({ disable = false, allSession = false } = {}) {
+        const profileId = this.session?.profileId;
+        const bridge = globalThis.window?.gridDesktop?.timedProfileUnlock;
+        if (!profileId || !bridge) return false;
+        const operation = disable
+            ? bridge.disable
+            : allSession ? bridge.revokeSession : bridge.revoke;
+        if (typeof operation !== 'function') return false;
+        await operation.call(bridge, profileId);
+        return true;
+    }
+
     _navigateToPicker(action = 'switch') {
         const url = new URL(this.location.href);
         url.searchParams.delete('profileAction');
@@ -956,11 +1200,39 @@ export class ProfileManager {
                 : null,
             profiles
         };
+        this._savedIndex = clone(this.index);
         await this._reconcileProfileProtection();
     }
 
-    async _saveIndex() {
-        await this.transport.save(INDEX_FILE, this.index);
+    async _saveIndex(proposed = this.index) {
+        const liveSnapshot = clone(this.index);
+        const desired = clone(proposed);
+        const baseline = clone(this._savedIndex);
+        const save = async () => {
+            const saved = await this.transport.load(INDEX_FILE);
+            const latest = {
+                version: INDEX_VERSION,
+                lastUsedId: saved?.lastUsedId || null,
+                profiles: Array.isArray(saved?.profiles)
+                    ? saved.profiles.map(normalizeDescriptor).filter(Boolean) : []
+            };
+            const merged = mergeProfileIndex(baseline, desired, latest);
+            await this.transport.save(INDEX_FILE, merged);
+            // updateProfile can mutate the live descriptors while storage is
+            // pending. Reapply those newer edits without treating them as saved;
+            // the queued commit must still see and persist them. The live
+            // snapshot also keeps an explicit deletion out of this edit delta.
+            this.index = mergeProfileIndex(liveSnapshot, this.index, merged);
+            this._savedIndex = clone(merged);
+        };
+        // Grid's native windows use the same origin and browser session. The
+        // lock covers read/merge/write so simultaneous account creation cannot
+        // race. Serverless tabs receive the same protection for their local store.
+        const locks = globalThis.navigator?.locks;
+        if (locks?.request) {
+            return await locks.request(`grid:profile-index:${this.transport.apiBase || 'local'}`, save);
+        }
+        return await save();
     }
 
     async _reconcileProfileProtection() {
@@ -1028,8 +1300,8 @@ export class ProfileManager {
         };
     }
 
-    async _deriveVaultKey(password, kdf) {
-        const raw = await argon2id({
+    async _deriveVaultKeyBytes(password, kdf) {
+        return await argon2id({
             password,
             salt: base64ToBytes(kdf.salt),
             iterations: kdf.iterations,
@@ -1038,18 +1310,29 @@ export class ProfileManager {
             hashLength: kdf.hashLength,
             outputType: 'binary'
         });
-        return await crypto.subtle.importKey('raw', raw, { name: 'AES-GCM' }, false, ['encrypt', 'decrypt']);
+    }
+
+    async _importVaultKey(raw) {
+        return await crypto.subtle.importKey(
+            'raw',
+            raw,
+            { name: 'AES-GCM' },
+            false,
+            ['encrypt', 'decrypt']
+        );
     }
 
     async _encryptPayload(payload, password, { protection = 'password' } = {}) {
         const salt = randomBytes(16);
         const iv = randomBytes(12);
         const kdf = { ...this.kdf, salt: bytesToBase64(salt) };
-        const key = await this._deriveVaultKey(password, kdf);
+        const keyBytes = await this._deriveVaultKeyBytes(password, kdf);
+        const key = await this._importVaultKey(keyBytes);
         const plaintext = new TextEncoder().encode(JSON.stringify(payload));
         const ciphertext = await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, key, plaintext);
         return {
             key,
+            keyBytes,
             vault: {
                 version: VAULT_VERSION,
                 protection,
@@ -1063,7 +1346,16 @@ export class ProfileManager {
 
     async _decryptVault(vault, password) {
         if (!validateVault(vault)) throw new Error('Invalid profile vault');
-        const key = await this._deriveVaultKey(password, vault.kdf);
+        const keyBytes = await this._deriveVaultKeyBytes(password, vault.kdf);
+        return await this._decryptVaultWithKeyBytes(vault, keyBytes);
+    }
+
+    async _decryptVaultWithKeyBytes(vault, keyBytes) {
+        if (!validateVault(vault)) throw new Error('Invalid profile vault');
+        if (!(keyBytes instanceof Uint8Array) || keyBytes.byteLength !== vault.kdf.hashLength) {
+            throw new Error('Invalid profile vault key');
+        }
+        const key = await this._importVaultKey(keyBytes);
         const plaintext = await crypto.subtle.decrypt(
             { name: 'AES-GCM', iv: base64ToBytes(vault.iv) },
             key,
@@ -1078,7 +1370,7 @@ export class ProfileManager {
             throw new Error('Profile does not match its identity');
         }
         const runtimeIdentity = await this._validateIdentityPair(payload.identity);
-        return { key, payload, runtimeIdentity };
+        return { key, keyBytes: new Uint8Array(keyBytes), payload, runtimeIdentity };
     }
 
     async _validateIdentityPair(identity) {
@@ -1121,6 +1413,7 @@ export class ProfileManager {
     }
 
     async _activate(descriptor, payload, key, runtimeIdentity = null) {
+        await this.transport.checkProfileAccess?.(descriptor.id);
         // Before the session exists, so core.network's first identify frame
         // already carries the discoverability the user asked for.
         await this._applyPendingDiscoverable(descriptor);

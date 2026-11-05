@@ -1,6 +1,8 @@
+import { BUNDLED_CORE_MODULES } from '../src/core/coreImageDefinitions.js';
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import * as THREE from 'three';
+import aiDev from '../public/modules/ai-dev/index.js';
 
 import { Engine } from '../src/core/Engine.js';
 import {
@@ -13,6 +15,8 @@ import { NetworkManager } from '../src/modules/core/network/NetworkManager.js';
 import { RenderFeatureManager } from '../src/modules/core/scene/RenderFeatureManager.js';
 import spacesModuleDefinition from '../src/modules/core/spaces/index.js';
 import { SpaceManager } from '../src/modules/core/spaces/SpaceManager.js';
+import { PermissionManager } from '../src/modules/core/permissions/PermissionManager.js';
+import { reviewRequiredSpaceModules } from '../src/modules/core/components/builtins/SpaceRequiredModuleComponent.js';
 import { createWorldSavePreview } from '../src/modules/core/ui/WorldSavePreview.js';
 import {
     WORLD_SAVE_FILE_FORMAT,
@@ -193,11 +197,21 @@ function createHarness({
             getTypes() {
                 return [...knownTypes];
             },
-            async spawn(type, data = {}) {
-                if (!knownTypes.has(type)) return null;
+            isTypeAvailable(type) {
+                return knownTypes.has(type);
+            },
+            async spawn(type, data = {}, options = {}) {
+                const unavailable = !knownTypes.has(type);
+                if (unavailable && options.allowUnavailableType !== true) return null;
+                if (options.requiredId && data.id !== options.requiredId) return null;
                 const id = data.id || `generated-${entities.size + 1}`;
                 if (entities.has(id)) return null;
                 const entity = makeEntity(id, type, data);
+                if (unavailable) {
+                    entity.isUnavailableType = true;
+                    entity.unavailableReason = 'unregistered';
+                    entity._deferComponentRuntime = true;
+                }
                 entities.set(id, entity);
                 return entity;
             },
@@ -341,6 +355,7 @@ function createHarness({
         directMessages,
         networkListeners,
         networkApi,
+        knownTypes,
         addEntity
     };
 }
@@ -348,6 +363,206 @@ function createHarness({
 function storedSave(manager, id) {
     return manager.worldSaves.find((save) => save.id === id) || null;
 }
+
+test('AI Dev capsules and VRMs retain independent placements across layer unload, return, and module reload', async () => {
+    const h = createHarness();
+    h.knownTypes.add('core:capsule');
+    const spaces = h.manager;
+    h.modulesById.set('core.spaces', { api: {
+        getActiveEntityIds: () => spaces.getActiveEntityIds(),
+        commitEntityTransform: (...args) => spaces.commitEntityTransform(...args)
+    } });
+    let spawns = 0;
+    h.modulesById.get('core.ui').api.spawnEntityFromData = async (type, data) => {
+        const entity = await h.entityModule.api.spawn(type, { ...data, id: `dev-${++spawns}` });
+        spaces._onEntitySpawned({ entity });
+        return entity;
+    };
+    h.modulesById.set('core.scene', { camera: {
+        position: new THREE.Vector3(0, 2, 0), getWorldDirection: v => v.set(0, 0, -1)
+    } });
+    const instance = () => Object.assign({}, aiDev, {
+        grid: h.grid, ctx: { signal: new AbortController().signal },
+        embodimentOwner: OWNER_KEY, embodimentId: null, embodimentGeneration: 0,
+        spawnAvatar: true, disposed: false, avatarDisabled: false, busy: false,
+        _renderAll() {}, _notify() {}, _restoreAvatar: async () => {}
+    });
+    let dev = instance();
+    h.grid.engine = { modules: {
+        notifySpaceLeave: space => dev.onSpaceLeave(space),
+        notifySpaceEnter: space => dev.onSpaceEnter(space)
+    } };
+    const previousWindow = globalThis.window;
+    globalThis.window = { THREE };
+    try {
+        await dev.onSpaceEnter();
+        assert.equal(dev._ownedEmbodiment(), null);
+        assert.equal(spawns, 0, 'entry does not create an avatar');
+        await dev._setSpawnAvatar(true);
+        const capsule = dev._ownedEmbodiment();
+        capsule.position.set(12, 3, -8);
+        capsule.rotation.set(0.1, 1.2, -0.2);
+        capsule.scale.set(0.8, 0.9, 0.7);
+        spaces.commitEntityTransform(capsule.id);
+        const capsuleRecord = spaces._serializeEntity(capsule);
+
+        const otherLayer = PERSONAL_LAYER + 1;
+        spaces.layerInfo.set(otherLayer, { id: otherLayer, name: 'Other space', owner: OWNER_KEY, spaceId: 'home' });
+        spaces.persistedState = { version: 1, layers: { [otherLayer]: { spaceId: 'home', entities: [], components: [] } } };
+        await spaces.switchLayer(otherLayer);
+        assert.equal(h.entities.has(capsule.id), false, 'the previous layer runtime was unloaded');
+        assert.deepEqual(spaces._getPersistedLayerSnapshot(PERSONAL_LAYER).entities, [capsuleRecord]);
+
+        assert.equal(dev._ownedEmbodiment(), null, 'the next layer also requires a summon');
+        assert.equal(spawns, 1);
+        await dev._setSpawnAvatar(true);
+        const vrm = dev._ownedEmbodiment();
+        vrm.position.set(-4, 1.5, 9);
+        vrm.rotation.set(0, -0.7, 0);
+        vrm.scale.set(0.6, 0.6, 0.6);
+        vrm.data.components.push({
+            id: `ai-dev-avatar-${vrm.id}`, type: 'model', version: 1, enabled: true,
+            properties: { asset: { hash: 'a'.repeat(64), name: 'agent.vrm' } }
+        });
+        dev._setEmbodimentBusy(false);
+        spaces.commitEntityTransform(vrm.id, { components: true });
+        const vrmRecord = spaces._serializeEntity(vrm);
+
+        await spaces.switchLayer(PERSONAL_LAYER);
+        assert.equal(dev.embodimentId, capsule.id);
+        assert.deepEqual(spaces._serializeEntity(dev._ownedEmbodiment()), capsuleRecord);
+        await spaces.switchLayer(otherLayer);
+        assert.equal(dev.embodimentId, vrm.id);
+        assert.deepEqual(spaces._serializeEntity(dev._ownedEmbodiment()), vrmRecord);
+        for (let reload = 0; reload < 2; reload++) {
+            dev = instance();
+            await dev.onSpaceEnter();
+            assert.equal(dev.embodimentId, vrm.id);
+            assert.deepEqual(spaces._serializeEntity(dev._ownedEmbodiment()), vrmRecord);
+        }
+        assert.equal(spawns, 2, 'each layer spawns once and then restores its saved agent');
+    } finally {
+        globalThis.window = previousWindow;
+    }
+});
+
+for (const action of ['dismiss here', 'disable', 'unload']) {
+    test(`AI Dev ${action} removes ${action === 'dismiss here' ? 'only the active placement' : 'owned agents from every layer'}`, async () => {
+        const h = createHarness();
+        const spaces = h.manager;
+        const coldLayer = PERSONAL_LAYER + 1;
+        const backgroundLayer = PERSONAL_LAYER + 2;
+        const owned = id => makeEntity(id, 'core:capsule', { owner: OWNER_KEY, aiDevAgent: true });
+        const peer = makeEntity('peer-agent', 'core:capsule', { owner: VISITOR_KEY, aiDevAgent: true });
+        const ordinary = makeEntity('ordinary', 'core:cube', { owner: OWNER_KEY });
+        h.addEntity(owned('active-agent'));
+        h.addEntity(peer);
+        h.addEntity(ordinary);
+        h.entities.set('background-agent', owned('background-agent'));
+        spaces.layers.set(backgroundLayer, 'home');
+        spaces.layerEntities.set(backgroundLayer, new Set(['background-agent']));
+        spaces.backgroundLoadedLayers.add(backgroundLayer);
+        for (const layer of [coldLayer, backgroundLayer]) {
+            spaces.layerInfo.set(layer, { id: layer, owner: OWNER_KEY, name: `Layer ${layer}`, spaceId: 'home' });
+        }
+        const coldRecords = [spaces._serializeEntity(owned('cold-agent')),
+            spaces._serializeEntity(peer), spaces._serializeEntity(ordinary)];
+        spaces.persistedState = { version: 1, layers: { [coldLayer]: { spaceId: 'home', entities: clone(coldRecords) } } };
+        spaces.worldSaves = [makeSave('archive', coldRecords)];
+        const archive = clone(spaces.worldSaves);
+        h.modulesById.set('core.spaces', { api: {
+            getActiveEntityIds: () => spaces.getActiveEntityIds(),
+            removeOwnedEntitiesByTag: (...args) => spaces.removeOwnedEntitiesByTag(...args)
+        } });
+        h.modulesById.get('core.ui').api.removeEntity = id => {
+            assert.ok(spaces.getActiveEntityIds().has(id));
+            h.entityModule.api.remove(id);
+            spaces._onEntityRemoved({ id });
+            return true;
+        };
+        const dev = Object.assign({}, aiDev, {
+            grid: h.grid, embodimentOwner: OWNER_KEY, embodimentId: 'active-agent',
+            spawnAvatar: true,
+            views: new Set(), viewDisposals: new Set(),
+            _renderAll() {}, _closeSocket() {}
+        });
+        if (action === 'dismiss here') await dev._setSpawnAvatar(false);
+        else if (action === 'disable') await dev.onDisable();
+        else await dev.onUnload(h.grid, { reloading: false });
+
+        const dismissed = action === 'dismiss here';
+        assert.deepEqual([...h.entities.keys()], ['peer-agent', 'ordinary', ...(dismissed ? ['background-agent'] : [])]);
+        assert.deepEqual(spaces._getPersistedLayerSnapshot(coldLayer).entities,
+            dismissed ? coldRecords : coldRecords.filter(record => record.id !== 'cold-agent'));
+        assert.equal(spaces.layerEntities.get(backgroundLayer)?.has('background-agent') === true, dismissed);
+        assert.deepEqual(spaces.worldSaves, archive, 'named saves remain unchanged');
+        assert.equal(spaces.layerEntities.has(coldLayer), false, 'cleanup never materializes the cold layer');
+        assert.equal(dev.embodimentId, null);
+        await spaces._persistState();
+        const saved = h.storageWrites.at(-1).content;
+        assert.equal(Object.values(saved.layers).flatMap(layer => layer.entities)
+            .some(record => record.data.owner === OWNER_KEY && record.data.aiDevAgent), dismissed);
+        await spaces._authoritativeBroadcastQueue;
+        assert.deepEqual(h.signedBroadcasts.filter(entry => entry.type === 'layer-entity')
+            .map(entry => [entry.payload.layerId, entry.payload.entityId]).sort(),
+        [[PERSONAL_LAYER, 'active-agent'], ...(dismissed ? [] : [[coldLayer, 'cold-agent'], [backgroundLayer, 'background-agent']])]);
+        await spaces.switchLayer(coldLayer);
+        assert.equal(h.entities.has('cold-agent'), dismissed, 'dismissal preserves other placements; module teardown removes them');
+    });
+}
+
+test('module entity cleanup refuses another profile and preserves peers in the saved plaza', () => {
+    const h = createHarness();
+    const own = makeSavedEntity('own', 'core:capsule', { owner: OWNER_KEY, aiDevAgent: true });
+    const peer = makeSavedEntity('peer', 'core:capsule', { owner: VISITOR_KEY, aiDevAgent: true });
+    h.manager.plazaState.entities = [own, peer];
+    assert.equal(h.manager.removeOwnedEntitiesByTag('aiDevAgent', VISITOR_KEY), 0);
+    assert.equal(h.manager.removeOwnedEntitiesByTag('__proto__', OWNER_KEY), 0);
+    assert.deepEqual(h.manager.plazaState.entities, [own, peer]);
+    assert.equal(h.manager.removeOwnedEntitiesByTag('aiDevAgent', OWNER_KEY), 1);
+    assert.deepEqual(h.manager.plazaState.entities, [peer]);
+    assert.ok(h.manager.plazaState.removed.own, 'plaza removal creates a replication tombstone');
+});
+
+test('module teardown sends visitor removals to the correct owner using wire IDs', () => {
+    const h = createHarness({ currentUserKey: VISITOR_KEY, activeLayer: VISITING_LAYER,
+        context: { type: 'visiting', owner: OWNER_KEY, targetLayer: 7 } });
+    const requests = [];
+    h.networkApi.sendToPublicKey = (owner, request) => { requests.push({ owner, request }); return true; };
+    h.manager.remoteEntityIdMap.set('wire-agent', 'local-agent');
+    h.addEntity(makeEntity('local-agent', 'core:capsule', { owner: VISITOR_KEY, aiDevAgent: true }));
+    h.addEntity(makeEntity('peer-agent', 'core:capsule', { owner: OWNER_KEY, aiDevAgent: true }));
+    assert.equal(h.manager.removeOwnedEntitiesByTag('aiDevAgent', VISITOR_KEY), 1);
+    assert.deepEqual([...h.entities.keys()], ['peer-agent']);
+    assert.deepEqual(requests, [{ owner: OWNER_KEY, request: {
+        type: 'layer-entity-request', ownerPublicKey: OWNER_KEY, layerId: 7,
+        action: 'remove', entityId: 'wire-agent'
+    } }]);
+    assert.deepEqual(h.signedBroadcasts, [], 'visitors never broadcast owner-authoritative removals');
+});
+
+test('an in-flight world write cannot resurrect a cleaned cold-layer agent', async () => {
+    const h = createHarness();
+    const coldLayer = PERSONAL_LAYER + 1;
+    h.manager.layerInfo.set(coldLayer, { id: coldLayer, owner: OWNER_KEY, name: 'Cold layer', spaceId: 'home' });
+    h.manager.persistedState = { version: 1, layers: { [coldLayer]: { spaceId: 'home', entities: [
+        makeSavedEntity('saved-agent', 'core:capsule', { owner: OWNER_KEY, aiDevAgent: true })
+    ] } } };
+    const storage = h.modulesById.get('core.storage').api;
+    const saveFile = storage.saveFile.bind(storage);
+    let release, started;
+    const gate = new Promise(resolve => { release = resolve; });
+    const writing = new Promise(resolve => { started = resolve; });
+    storage.saveFile = async (...args) => { started(); await gate; return saveFile(...args); };
+    const oldWrite = h.manager._persistState();
+    await writing;
+    assert.equal(h.manager.removeOwnedEntitiesByTag('aiDevAgent', OWNER_KEY), 1);
+    release();
+    await oldWrite;
+    assert.deepEqual(h.manager._getPersistedLayerSnapshot(coldLayer).entities, []);
+    await h.manager._persistState();
+    assert.deepEqual(h.storageWrites.at(-1).content.layers[coldLayer].entities, []);
+});
 
 function replacementPayload(snapshot, {
     revision = Date.now(),
@@ -528,6 +743,44 @@ test('network layer catalogs survive a health dip and refresh when it recovers',
         event: 'network-layers:changed',
         payload: { connected: true, requested: 1 }
     });
+});
+
+test('signed layer targets remain listed during degradation but disappear on disconnect', () => {
+    const harness = createHarness({ currentUserKey: VISITOR_KEY });
+    const ownerPeer = harness.networkApi.getPeerById('owner-peer');
+    harness.networkApi.getPeers = () => [ownerPeer];
+    let status = 'connected';
+    harness.networkApi.getConnectionStatus = () => status;
+    harness.manager._onNetworkLayerCatalogResponse({
+        verified: true,
+        signer: OWNER_KEY,
+        fromPeerId: ownerPeer.id,
+        payload: {
+            ownerPublicKey: OWNER_KEY,
+            layers: [{ id: PERSONAL_LAYER, name: 'Shared Gallery', accessLevel: 1 }]
+        }
+    });
+    const network = new NetworkManager({ modules: { get(id) {
+        return id === 'core.spaces' ? { api: {
+            listNetworkLayers: () => harness.manager.listNetworkLayers(),
+            refreshNetworkLayers: () => harness.manager.refreshNetworkLayers()
+        } } : null;
+    } } });
+    for (status of ['connected', 'unstable', 'connected']) {
+        harness.manager._onNetworkStatusChanged({ status });
+        assert.deepEqual(harness.manager.listNetworkLayers().map(layer => layer.name),
+            ['Shared Gallery'], `${status} retains reachable catalog targets`);
+        assert.deepEqual(network._buildEnterLayerSubmenu(OWNER_KEY).map(item => item.label),
+            ['Shared Gallery'], `${status} retains the Enter Layer option`);
+    }
+    status = 'disconnected';
+    assert.deepEqual(harness.manager.listNetworkLayers(), [],
+        'the listing fails closed even before disconnect cleanup runs');
+    assert.deepEqual(network._buildEnterLayerSubmenu(OWNER_KEY), [
+        { label: 'No accessible layers', disabled: true }
+    ]);
+    harness.manager._onNetworkStatusChanged({ status });
+    assert.equal(harness.manager.networkLayerCatalogs.size, 0);
 });
 
 test('a flapping health grade cannot become a catalog request storm', () => {
@@ -1052,6 +1305,50 @@ test('accepted visitor directory spawns are stamped to the authenticated request
     assert.equal(harness.events.some(({ event }) =>
         event === 'space:visitor-spawn-accepted'), false,
     'the file-custody event is not published for non-file spawns');
+});
+
+test('Users placement policy is enforced by the owner for loaded and cold visitor layers', async () => {
+    for (const cold of [false, true]) {
+        const h = createHarness();
+        const layerId = cold ? PERSONAL_LAYER + 1 : PERSONAL_LAYER;
+        const properties = { blockFilePlacement: true };
+        const components = [{ type: 'space-users', enabled: true, properties }];
+        h.modulesById.set('core.spaces', { api: {
+            getActiveLayer: () => h.manager.activeLayer,
+            getSpaceComponents: id => h.manager.getSpaceComponents(id)
+        } });
+        const permissions = new PermissionManager(h.grid);
+        let level = 2;
+        permissions.getLevel = () => level;
+        h.grid.modules.get('core.permissions').api.canUser = permissions.canUser.bind(permissions);
+        if (cold) {
+            h.manager.layerInfo.set(layerId, { id: layerId, owner: OWNER_KEY, spaceId: 'cold-policy' });
+            h.manager.persistedState = { version: 1, activeLayer: PERSONAL_LAYER, layers: {
+                [layerId]: { spaceId: 'cold-policy', layerInfo: clone(h.manager.layerInfo.get(layerId)),
+                    components, entities: [] }
+            } };
+        } else h.manager.layerComponents.set(layerId, components);
+        const request = async (id, type) => h.manager._processLayerEntityRequest({
+            type: 'layer-entity-request', action: 'spawn', fromPeerId: 'visitor-peer',
+            ownerPublicKey: OWNER_KEY, layerId,
+            entity: makeSavedEntity(id, type, { owner: VISITOR_KEY, name: 'file.bin', hash: 'a'.repeat(64) })
+        });
+        for (const type of ['core:file', 'core:directory']) {
+            await request(`blocked-${type}`, type);
+            assert.equal(h.directMessages.at(-1)?.payload?.reason, 'not permitted');
+            assert.equal(h.signedBroadcasts.length, 0);
+        }
+        await request('permitted-cube', 'core:cube');
+        assert.equal(h.signedBroadcasts.at(-1)?.payload?.entity?.id, 'permitted-cube');
+        level = 3;
+        await request('admin-file', 'core:file');
+        assert.equal(h.signedBroadcasts.at(-1)?.payload?.entity?.id, 'admin-file');
+        properties.exemptInteractionAdmins = false;
+        const before = h.signedBroadcasts.length;
+        await request('blocked-admin-file', 'core:file');
+        assert.equal(h.signedBroadcasts.length, before);
+        assert.equal(h.directMessages.at(-1)?.payload?.reason, 'not permitted');
+    }
 });
 
 test('accepted visitor file spawns publish custody metadata for an unloaded owned layer', async () => {
@@ -2766,6 +3063,7 @@ test('engine startup restores marked background layers after the active layer is
         }
     };
     const engine = Object.create(Engine.prototype);
+    engine.coreModules = BUNDLED_CORE_MODULES;
     engine.modules = {
         async loadModule(id) {
             return id === 'core.spaces' ? spacesModule : null;
@@ -3013,7 +3311,7 @@ test('a save from another layer remaps global entity ids and nested references',
     assert.equal(harness.entities.get(restoredId).data.linkedEntityId, restoredId);
 });
 
-test('malformed, colliding, and unknown-type saves are rejected without changing the world', async (t) => {
+test('malformed and colliding saves are rejected without changing the world', async (t) => {
     const cases = [
         {
             name: 'malformed snapshot',
@@ -3022,10 +3320,6 @@ test('malformed, colliding, and unknown-type saves are rejected without changing
         {
             name: 'entity id collides with an untracked avatar',
             save: makeSave('bad-collision', [makeSavedEntity('avatar-1', 'core:cube')])
-        },
-        {
-            name: 'unknown entity type',
-            save: makeSave('bad-type', [makeSavedEntity('mystery-1', 'ext.missing:thing')])
         }
     ];
 
@@ -3042,6 +3336,45 @@ test('malformed, colliding, and unknown-type saves are rejected without changing
             assert.equal(harness.signedBroadcasts.length, 0);
         });
     }
+});
+
+test('an unavailable custom object survives personal restore and save round trips', async () => {
+    const harness = createHarness();
+    harness.addEntity(makeEntity('old-cube', 'core:cube'));
+    const opaqueData = {
+        owner: 'custom-object-owner',
+        mutationAccess: { mode: 'allow', users: [VISITOR_KEY] },
+        providerState: { nested: ['untouched', { value: 7 }] },
+        fallbackPresentation: {
+            version: 1,
+            shape: 'sphere',
+            color: '#336699',
+            label: 'Mystery orb',
+            bounds: { x: 2, y: 3, z: 4 }
+        },
+        position: { x: 4, y: 5, z: 6 },
+        rotation: { x: 0.1, y: 0.2, z: 0.3 },
+        scale: { x: 1.5, y: 2, z: 2.5 }
+    };
+    const save = makeSave('missing-provider', [
+        makeSavedEntity('mystery-1', 'ext.missing:thing', opaqueData)
+    ]);
+    harness.manager.worldSaves.push(save);
+
+    assert.equal(await harness.manager.restoreWorldSave(save.id), true);
+    const placeholder = harness.entities.get('mystery-1');
+    assert.equal(placeholder?.isUnavailableType, true);
+    assert.equal(placeholder.type, 'ext.missing:thing');
+    assert.deepEqual(placeholder.data.providerState, opaqueData.providerState);
+    assert.deepEqual(placeholder.data.mutationAccess, opaqueData.mutationAccess);
+
+    const roundTrip = await harness.manager.createWorldSave('Still safe');
+    const stored = harness.manager.worldSaves.find((entry) => entry.id === roundTrip.id);
+    const retained = stored.snapshot.entities[0];
+    assert.equal(retained.type, 'ext.missing:thing');
+    assert.equal(retained.id, 'mystery-1');
+    assert.deepEqual(retained.data.providerState, opaqueData.providerState);
+    assert.deepEqual(retained.data.mutationAccess, opaqueData.mutationAccess);
 });
 
 test('a restore rolls back when a spawn hook changes an entity id', async () => {
@@ -3251,7 +3584,7 @@ test('signed layer requests authenticate by signer and answer by stable public k
     assert.equal(responses[0].payload.denied, false);
 });
 
-test('remote layer entry sends a signed request addressed by owner public key', async () => {
+test('remote layer entry keeps unavailable objects and reports success after joining', async () => {
     const harness = createHarness({
         currentUserKey: VISITOR_KEY,
         context: { type: 'visiting', owner: OWNER_KEY, targetLayer: 7 },
@@ -3275,7 +3608,12 @@ test('remote layer entry sends a signed request addressed by owner public key', 
                 worldRevision: 6,
                 snapshot: {
                     spaceId: 'remote-space',
-                    entities: [makeSavedEntity('fresh-remote', 'core:sphere')]
+                    entities: [
+                        makeSavedEntity('fresh-remote', 'core:sphere'),
+                        makeSavedEntity('missing-remote', 'ext.missing:artifact', {
+                            providerState: { preserved: true }
+                        })
+                    ]
                 }
             },
             timestamp: Date.now(),
@@ -3292,8 +3630,15 @@ test('remote layer entry sends a signed request addressed by owner public key', 
     assert.equal(requests[0].type, 'space-layer-request');
     assert.deepEqual(
         [...harness.manager.layerEntities.get(VISITING_LAYER)],
-        ['fresh-remote']
+        ['fresh-remote', 'missing-remote']
     );
+    assert.equal(harness.entities.get('missing-remote')?.isUnavailableType, true);
+    assert.deepEqual(harness.entities.get('missing-remote')?.data.providerState, {
+        preserved: true
+    });
+    assert.deepEqual(harness.notifications, [
+        'Layer loaded — 1 unavailable object shown as a safe placeholder'
+    ]);
 });
 
 test('signed deltas received during layer entry apply after the signed snapshot', async () => {
@@ -3467,7 +3812,10 @@ test('a failed personal-layer release rolls remote entry back to the live person
                 worldRevision: 10,
                 snapshot: {
                     spaceId: 'remote-space',
-                    entities: [makeSavedEntity('remote-base', 'core:sphere')]
+                    entities: [
+                        makeSavedEntity('remote-base', 'core:sphere'),
+                        makeSavedEntity('remote-missing', 'ext.missing:thing')
+                    ]
                 }
             },
             timestamp: Date.now(),
@@ -3490,6 +3838,9 @@ test('a failed personal-layer release rolls remote entry back to the live person
     assert.equal(personal.mesh.visible, true);
     assert.equal(harness.manager.layerEntities.has(VISITING_LAYER), false);
     assert.equal(harness.entities.has('remote-base'), false);
+    assert.equal(harness.entities.has('remote-missing'), false);
+    assert.deepEqual(harness.notifications, [],
+        'a rolled-back join must not report placeholder success');
     assert.deepEqual(
         harness.manager._getPersistedLayerSnapshot(PERSONAL_LAYER).entities
             .map((entity) => entity.id),
@@ -4087,6 +4438,43 @@ test('a failed signed delta does not advance the accepted revision', async () =>
     assert.equal(resyncs, 1);
 });
 
+test('a signed spawn for an unavailable type materializes a placeholder without resync', async () => {
+    const harness = createHarness({
+        currentUserKey: VISITOR_KEY,
+        context: { type: 'visiting', owner: OWNER_KEY, targetLayer: 7 },
+        activeLayer: VISITING_LAYER,
+        layerOwner: OWNER_KEY
+    });
+    let resyncs = 0;
+    harness.manager._resyncVisitingLayer = () => { resyncs++; };
+
+    await deliverSignedDelta(harness, {
+        revision: 1,
+        delta: {
+            context: 'layer',
+            ownerPublicKey: OWNER_KEY,
+            layerId: 7,
+            action: 'spawn',
+            entity: makeSavedEntity('live-mystery', 'ext.missing:live', {
+                owner: OWNER_KEY,
+                mutationAccess: { mode: 'allow', users: [VISITOR_KEY] },
+                opaque: { counter: 12 }
+            })
+        }
+    });
+
+    const placeholder = harness.entities.get('live-mystery');
+    assert.equal(placeholder?.isUnavailableType, true);
+    assert.equal(placeholder.type, 'ext.missing:live');
+    assert.deepEqual(placeholder.data.opaque, { counter: 12 });
+    assert.deepEqual(placeholder.data.mutationAccess, {
+        mode: 'allow', users: [VISITOR_KEY]
+    });
+    assert.equal(harness.manager.layerEntities.get(VISITING_LAYER).has(placeholder.id), true);
+    assert.equal(harness.manager._getWorldRevision(OWNER_KEY, 7), 1);
+    assert.equal(resyncs, 0);
+});
+
 test('network quiescence waits for async verified typed listeners', async () => {
     const grid = {
         modules: {
@@ -4131,11 +4519,7 @@ test('network quiescence waits for async verified typed listeners', async () => 
     assert.equal(quiesced, true);
 });
 
-test('visiting a peer keeps the objects it can show and drops the rest', () => {
-    // One entity of a type this client has no module for used to reject the
-    // entire snapshot, which made a peer's layer unreachable because of a
-    // single object — and it lands hardest on whichever layer they have
-    // actually built in.
+test('visiting a peer retains unavailable objects and skips only invalid records', () => {
     const harness = createHarness({ currentUserKey: VISITOR_KEY });
     const raw = {
         version: 1,
@@ -4149,9 +4533,15 @@ test('visiting a peer keeps the objects it can show and drops the rest', () => {
     };
 
     const visiting = harness.manager._normalizeWorldSnapshot(raw, -2, { lenient: true });
-    assert.ok(visiting, 'a peer layer is not refused over objects it cannot show');
-    assert.deepEqual(visiting.entities.map((e) => e.id), ['shown', 'also-shown']);
-    assert.equal(harness.manager._lastSnapshotSkipped, 2);
+    assert.ok(visiting, 'a peer layer is not refused over unavailable objects');
+    assert.deepEqual(visiting.entities.map((e) => e.id), [
+        'shown', 'exotic', 'also-shown'
+    ]);
+    assert.equal(harness.manager._lastSnapshotSkipped, 1);
+    assert.equal(harness.manager._lastSnapshotUnavailable, 1);
+    assert.deepEqual(harness.manager._lastSnapshotUnavailableTypes, [
+        'addon:not-installed-here'
+    ]);
 
     // Reported out of band: this snapshot gets persisted, and a diagnostic
     // counter has no business in a saved world.
@@ -4183,10 +4573,7 @@ test('id problems are skipped during remapping, not fatal to the layer', () => {
     assert.equal(harness.manager._remapRemoteSnapshot(raw), null);
 });
 
-test('loading your own world stays strict, so nothing is silently deleted', () => {
-    // Dropping an entity here and then persisting the result would remove it
-    // from the user's own world permanently — which is exactly what refusing
-    // to load a layer with unavailable modules prevents.
+test('loading your own world retains unavailable records without weakening structural validation', () => {
     const harness = createHarness();
     const raw = {
         version: 1,
@@ -4197,8 +4584,10 @@ test('loading your own world stays strict, so nothing is silently deleted', () =
         ]
     };
 
-    assert.equal(harness.manager._normalizeWorldSnapshot(raw, 0), null,
-        'an own-world load with unavailable modules must still be refused whole');
+    const retained = harness.manager._normalizeWorldSnapshot(raw, 0);
+    assert.deepEqual(retained.entities.map((e) => e.id), ['keep', 'exotic']);
+    assert.equal(harness.manager._lastSnapshotSkipped, 0);
+    assert.equal(harness.manager._lastSnapshotUnavailable, 1);
 
     const clean = harness.manager._normalizeWorldSnapshot({
         ...raw,
@@ -4348,4 +4737,177 @@ test('remote replacements and deltas reject replays, stale signatures, and unsig
         timestamp: Date.now() - 10 * 60 * 1000
     });
     assert.equal(harness.entities.has('after-delta'), true, 'stale signed replacement must be ignored');
+});
+
+test('world saves reject cancelled authoring contexts at snapshot time', async () => {
+    const harness = createHarness();
+    await assert.rejects(harness.manager.createWorldSave('Wrong layer', null, { isCurrent: () => false }), /cancelled/);
+    const controller = new AbortController(); controller.abort();
+    await assert.rejects(harness.manager.createWorldSave('Cancelled', null, { signal: controller.signal }), /cancelled/);
+    assert.equal(harness.manager.listWorldSaves().length, 0);
+});
+
+test('declined required modules fail a remote join without leaving the source space', async () => {
+    const requirement = { id: 'required-tool', type: 'space-required-module', enabled: true,
+        properties: { moduleId: 'ext.tool', url: 'https://example.com/tool.js', kickOnDecline: true } };
+    for (const source of [
+        { activeLayer: PLAZA_LAYER, context: { type: 'plaza', owner: null, targetLayer: PLAZA_LAYER } },
+        { activeLayer: PERSONAL_LAYER, context: { type: 'personal', owner: VISITOR_KEY, targetLayer: PERSONAL_LAYER } },
+        { activeLayer: VISITING_LAYER, context: { type: 'visiting', owner: 'previous-host', targetLayer: 9 } }
+    ]) {
+        const h = createHarness({ ...source, currentUserKey: VISITOR_KEY });
+        const original = h.addEntity(makeEntity('source-object'));
+        let resolveReview;
+        h.modulesById.set('core.components', { api: {
+            reviewSpaceRequirements: async (components) => {
+                assert.deepEqual(components, [requirement]);
+                return new Promise((resolve) => { resolveReview = resolve; });
+            }
+        } });
+        h.networkApi.sendSignedToPublicKey = async (_publicKey, _type, payload) => {
+            queueMicrotask(() => h.manager._onLayerResponse({
+                type: 'space-layer-response', verified: true, signer: OWNER_KEY,
+                fromPeerId: 'owner-peer', timestamp: Date.now(),
+                payload: { requestId: payload.requestId, ownerPublicKey: OWNER_KEY,
+                    layerId: 7, worldRevision: 6, denied: false,
+                    snapshot: { entities: [makeSavedEntity('destination-object')], components: [requirement] } }
+            }));
+            return true;
+        };
+        h.manager._notifySpaceLeave = () => assert.fail('must not leave source before accepting requirements');
+        h.manager._replaceLayerTransaction = () => assert.fail('must not construct destination on decline');
+        h.manager._resyncRemoteLayer = () => assert.fail('declined joins must not retry through resync');
+        const join = h.manager.enterUserLayer(OWNER_KEY, 7);
+        while (!resolveReview) await new Promise((resolve) => setImmediate(resolve));
+        assert.equal(h.manager.activeLayer, source.activeLayer);
+        assert.deepEqual(h.manager.context, source.context);
+        h.manager._pendingLayerEntry.needsResync = true;
+        resolveReview(false);
+        assert.equal(await join, false);
+        assert.equal(h.manager.activeLayer, source.activeLayer);
+        assert.deepEqual(h.manager.context, source.context);
+        assert.equal(h.entities.get('source-object'), original);
+        assert.equal(h.entities.has('destination-object'), false);
+        assert.equal(h.manager._pendingLayerEntry, null);
+        assert.equal(h.events.some(({ event }) => ['layer:visiting', 'context:changed'].includes(event)), false);
+    }
+});
+
+test('declining requirements during remote overlay promotion preserves the composition', async () => {
+    const h = createHarness({ currentUserKey: VISITOR_KEY });
+    const targetLayer = -3;
+    h.manager.remoteLayerRuntimes.set(targetLayer, { ownerPublicKey: OWNER_KEY, layerId: 7 });
+    h.manager.layerEntities.set(targetLayer, new Set());
+    h.manager.overlayLayers.add(targetLayer);
+    h.manager.overlayOrder.push(targetLayer);
+    h.manager.layerComponents.set(targetLayer, [{ type: 'space-required-module', properties: { kickOnDecline: true } }]);
+    h.modulesById.set('core.components', { api: { reviewSpaceRequirements: async () => false } });
+    h.manager._notifySpaceLeave = () => assert.fail('declining must not leave the primary layer');
+    const order = [...h.manager.overlayOrder];
+    assert.equal(await h.manager.activateLayerComposition(targetLayer), false);
+    assert.equal(h.manager.activeLayer, PERSONAL_LAYER);
+    assert.deepEqual(h.manager.overlayOrder, order);
+    assert.equal(h.manager.overlayLayers.has(targetLayer), true);
+});
+
+
+test('a visitor can decline a join, retry the same space, and accept its required module', async (t) => {
+    const h = createHarness({ currentUserKey: VISITOR_KEY });
+    h.addEntity(makeEntity('source-object'));
+    const requirement = { id: 'required-tool', type: 'space-required-module', enabled: true,
+        properties: { moduleId: 'ext.tool', url: 'https://example.com/tool.js', kickOnDecline: true } };
+    const loaded = new Set();
+    let reviews = 0;
+    let fetches = 0;
+    let loads = 0;
+    const requestIds = [];
+    t.mock.method(globalThis, 'fetch', async () => {
+        fetches++;
+        return new Response('export default { onLoad() {} };');
+    });
+    Object.assign(h.grid.modules, {
+        has: (id) => loaded.has(id),
+        getState: (id) => loaded.has(id) ? 'active' : null,
+        getInstalled: () => [],
+        acquireSpaceModule: async ({ id }) => { loads++; loaded.add(id); return true; }
+    });
+    h.modulesById.get('core.ui').api.confirm = async () => ++reviews > 1;
+    h.modulesById.set('core.components', { api: {
+        reviewSpaceRequirements: (components, options) => reviewRequiredSpaceModules(h.grid, components, options)
+    } });
+    h.networkApi.sendSignedToPublicKey = async (_publicKey, _type, payload) => {
+        requestIds.push(payload.requestId);
+        queueMicrotask(() => h.manager._onLayerResponse({
+            type: 'space-layer-response', verified: true, signer: OWNER_KEY,
+            fromPeerId: 'owner-peer', timestamp: Date.now(),
+            payload: { requestId: payload.requestId, ownerPublicKey: OWNER_KEY,
+                layerId: 7, worldRevision: 6, denied: false,
+                snapshot: { spaceId: 'destination-space', entities: [makeSavedEntity('destination-object')], components: [requirement] } }
+        }));
+        return true;
+    };
+
+    assert.equal(await h.manager.enterUserLayer(OWNER_KEY, 7), false);
+    assert.equal(reviews, 1);
+    assert.equal(loads, 0);
+    assert.equal(h.manager.activeLayer, PERSONAL_LAYER);
+    assert.equal(h.manager._pendingLayerEntry, null);
+    assert.equal(h.manager._requiredModuleReview, null);
+
+    assert.equal(await h.manager.enterUserLayer(OWNER_KEY, 7), true);
+    assert.equal(reviews, 2, 'retry presents a new review instead of remembering rejection');
+    assert.equal(fetches, 2, 'retry reviews freshly fetched source');
+    assert.equal(loads, 1, 'only the accepted attempt loads code');
+    assert.notEqual(requestIds[0], requestIds[1]);
+    assert.deepEqual(h.manager.context, { type: 'visiting', owner: OWNER_KEY, targetLayer: 7 });
+    assert.equal(h.manager.layers.get(h.manager.activeLayer), 'destination-space');
+    assert.equal(h.entities.has('destination-object'), true);
+});
+
+test('avatar exemption roles use the correct owner and only owner-authenticated remote role hints', () => {
+    const h = createHarness({ currentUserKey: VISITOR_KEY, activeLayer: VISITING_LAYER,
+        context: { type: 'visiting', owner: OWNER_KEY, targetLayer: 7 } });
+    const now = Date.now();
+    h.manager.remoteLayerRuntimes.set(VISITING_LAYER, { ownerPublicKey: OWNER_KEY, layerId: 7,
+        avatarRoles: { editor: 2, admin: 3 }, avatarRoleUpdatedAt: now - 1000 });
+    h.modulesById.get('core.permissions').api.getLevel = (key, layer, options) => {
+        assert.equal(key, VISITOR_KEY);
+        assert.equal(layer, 7);
+        assert.deepEqual(options, { ownerPublicKey: OWNER_KEY });
+        return 2;
+    };
+    assert.equal(h.manager.getAvatarPermissionLevel(OWNER_KEY), 4);
+    assert.equal(h.manager.getAvatarPermissionLevel(VISITOR_KEY), 2);
+    assert.equal(h.manager.getAvatarPermissionLevel('editor'), 2);
+    assert.equal(h.manager.getAvatarPermissionLevel('unknown'), 0);
+    const catalog = (signer, timestamp, avatarRoles) => ({
+        verified: true, signer, fromPeerId: 'owner-peer', timestamp,
+        payload: { ownerPublicKey: signer, layers: [{ id: 7, name: 'Gallery', accessLevel: 2, avatarRoles }] }
+    });
+    h.manager._onNetworkLayerCatalogResponse(catalog('impostor', now, { unknown: 3 }));
+    assert.equal(h.manager.getAvatarPermissionLevel('unknown'), 0);
+    h.manager._onNetworkLayerCatalogResponse(catalog(OWNER_KEY, now, { editor: 1, admin: 3, unknown: 4 }));
+    assert.equal(h.manager.getAvatarPermissionLevel('editor'), 0, 'revocation replaces snapshot role hints');
+    assert.equal(h.manager.getAvatarPermissionLevel('admin'), 3);
+    assert.equal(h.manager.getAvatarPermissionLevel('unknown'), 0, 'remote hints cannot forge owner level');
+    h.manager._onNetworkLayerCatalogResponse(catalog(OWNER_KEY, now - 500, { editor: 2 }));
+    assert.equal(h.manager.getAvatarPermissionLevel('editor'), 0, 'an older catalog cannot undo a revocation');
+    h.manager._onNetworkLayerCatalogResponse(catalog(OWNER_KEY, now - 10 * 60 * 1000, { editor: 2 }));
+    assert.equal(h.manager.getAvatarPermissionLevel('editor'), 0);
+});
+
+test('owner advertises only bounded editor/admin presentation roles when disc exemptions are enabled', () => {
+    const h = createHarness();
+    const properties = { forceIdentityDiscs: true, exemptIdentityDiscAdmins: true, exemptIdentityDiscEditors: false };
+    h.manager.layerComponents.set(PERSONAL_LAYER, [{ type: 'space-users', properties }]);
+    h.modulesById.get('core.permissions').api.getLayerPermissions = () => ({
+        users: { editor: 2, admin: 3, viewer: 1, invalidOwner: 4 }
+    });
+    assert.deepEqual(h.manager._avatarRolesForLayer(PERSONAL_LAYER), { editor: 2, admin: 3 });
+    assert.equal(h.manager.getAvatarPermissionLevel(OWNER_KEY), 4);
+    assert.equal(h.manager.getAvatarPermissionLevel('admin'), 3);
+    const catalog = h.manager._networkLayerCatalogFor(VISITOR_KEY);
+    assert.deepEqual(catalog.find((layer) => layer.id === PERSONAL_LAYER).avatarRoles, { editor: 2, admin: 3 });
+    properties.exemptIdentityDiscAdmins = false;
+    assert.equal(h.manager._avatarRolesForLayer(PERSONAL_LAYER), null);
 });

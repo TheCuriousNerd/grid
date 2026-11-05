@@ -1,10 +1,22 @@
+import { modelAttachmentSourceToken } from '../assets/ModelAttachmentTargets.js';
+import { planBoneHelperRemoval, planBoneHelperAdoption } from '../assets/ModelBoneRemoval.js';
+import { isActiveAvatar, isOwnAvatar } from '../presence/AvatarEditing.js';
+import { buildAvatarProperties } from './AvatarProperties.js';
 import * as THREE from 'three';
+import { assertBonePoseEditAllowed, boneModelObjectId, drivesModelBone } from '../assets/ModelBonePose.js';
+import { createRigPinControls } from './RigPinControls.js';
+import { getBoneObjectBinding } from '../assets/ModelBoneDisplay.js';
+import { PREFAB_MAX_OBJECTS } from '../inventory/PrefabLinks.js';
+import { allowSpaceTeleport } from '../spaces/SpaceTeleportPolicy.js';
+import { getSpaceUserRestriction, isSpaceInteractionHighlightDisabled } from '../spaces/SpaceUserPolicy.js';
+import { PointerTools } from './PointerTools.js';
 import { serializeColor, splitSerializedColor } from '../../../core/color.js';
 import { FlatlandTransformAdapter } from '../../../core/FlatlandPresentation.js';
 import { TransformControls } from 'three/examples/jsm/controls/TransformControls.js';
 import { UndoHistory } from './UndoHistory.js';
 import { createFileDataView } from './FileDataView.js';
 import { ComponentEditor } from './ComponentEditor.js';
+import { GroupTransformAdapter } from './GroupTransformAdapter.js';
 import { SelectionBoxHelper } from './SelectionBoxHelper.js';
 import {
     DEFAULT_SELECTION_DRAG_COLOR,
@@ -56,7 +68,8 @@ import {
     ObjectMutationMode,
     normalizeObjectMutationAccess
 } from '../permissions/PermissionManager.js';
-import { getFirstPersonCameraHeight } from '../scene/index.js';
+import { getFirstPersonCameraHeight, intersectEntityPickupTarget } from '../scene/index.js';
+import { setLayerAwareRaycasterFromCamera } from '../scene/CameraDirector.js';
 import {
     MODEL_UP_AXES,
     applyModelOrientationToEntity,
@@ -75,7 +88,7 @@ import {
     readClipboardPayload,
     snapshotClipboardData
 } from '../files/ClipboardIngest.js';
-import { BASIC_OBJECT_LIBRARY_ITEMS } from './ObjectLibrary.js';
+import { emptyObjectHelperData, EMPTY_OBJECT_LIBRARY_ITEM, SHAPE_OBJECT_LIBRARY_ITEMS } from './ObjectLibrary.js';
 
 const SNAP_POSITION = 0.5;
 const SNAP_ROTATION = 15; // degrees
@@ -411,10 +424,15 @@ export class WorldInteractions {
         this.selectionDragColor = DEFAULT_SELECTION_DRAG_COLOR;
         this.selectionHighlightColor = DEFAULT_SELECTION_HIGHLIGHT_COLOR;
         this._selectionSettingsRevision = 0;
+        this.selectionBoxDragInterior = false;
+        this.highlightInteractableObjects = false;
+        this._interactionHoverHighlight = null;
         this._destroyed = false;
         this._deleteConfirmationPending = false;
+        this._confirmationLifetime = new AbortController();
         this.transformClipboard = null; // { position, rotation, scale } plain objects
         this.freeTransform = null; // { entity, controls, hud }
+        this._propertyTransformSyncs = new Map(); // entityId -> Set<sync callback>
         this.entityPick = null; // { resolve, excludeIds }
         this._renamePopup = null;
         this.history = new UndoHistory(grid);
@@ -446,14 +464,25 @@ export class WorldInteractions {
     }
 
     init() {
+        this.pointerTools = new PointerTools(this.grid, this.windowManager, this);
+        this.pointerTools.init();
         this.grid.modules.on('world:rightclicked', (data) => this._onWorldRightClick(data));
         this.grid.modules.on('entity:rightclicked', (data) => this._onEntityRightClick(data));
         this.grid.modules.on('entity:dblclicked', (data) => this._onEntityDoubleClick(data));
+        this.grid.modules.on('entity:clicked', (data) => this._onEntityClick(data));
+        this.grid.modules.on('world:clicked', (data) => {
+            if (!data.shift && !this._gizmoBusy()
+                && (data.cameraSelection || this.freeTransform?.selectionDriven)) this._clearSelection();
+        });
         this.grid.modules.on('entity:mousedown', (data) => this._onEntityMouseDown(data));
         this.grid.modules.on('world:mousedown', (data) => this._onWorldMouseDown(data));
+        for (const event of ['space:components-changed', 'permissions:changed', 'context:changed',
+            'layer:changed', 'module:loaded', 'module:enabled']) {
+            this.grid.modules.on(event, () => this._enforceSelectionPolicy());
+        }
         this.grid.modules.on('entity:removed', ({ id }) => {
             this._deselect(id);
-            if (this.freeTransform?.entity.id === id) this._endFreeTransform();
+            if (this.freeTransform?.entity?.id === id || this.freeTransform?.targets?.some(entity => entity.id === id)) this._endFreeTransform({ cancelActive: true });
             this._refreshPropertiesWindows(id);
             this._refreshMultiPropertiesWindows(id);
         });
@@ -462,6 +491,30 @@ export class WorldInteractions {
                 this._refreshPropertiesWindows(entity.id);
                 this._refreshMultiPropertiesWindows(entity.id);
             }
+        });
+        this.grid.modules.on('entity:implementation-replaced', ({ id, entity }) => {
+            if (!id || !entity) return;
+            this._selectionGroupKey = null;
+            const selected = this.selection.get(id);
+            if (selected) {
+                selected.helper?.removeFromParent?.();
+                selected.helper?.dispose?.();
+                const scene = this.grid.modules.get('core.scene');
+                if (entity.mesh && scene?.scene) {
+                    const helper = new SelectionBoxHelper(
+                        entity.mesh,
+                        this._selectionHighlightNumber(),
+                        { entityId: entity.id }
+                    );
+                    scene.scene.add(helper);
+                    this.selection.set(id, { entity, helper });
+                } else {
+                    this.selection.delete(id);
+                }
+            }
+            if (this.freeTransform?.entity?.id === id || this.freeTransform?.targets?.some(entity => entity.id === id)) this._endFreeTransform({ cancelActive: true });
+            this._refreshPropertiesWindows(id);
+            this._refreshMultiPropertiesWindows(id);
         });
         this.grid.modules.on('entity:changed', ({ id, entity, reason }) => {
             if (id) this._syncPropertiesWindowTitles(id, entity);
@@ -488,11 +541,19 @@ export class WorldInteractions {
                 this._endResizeIfCapabilityChanged(target.id);
             }
         });
-        this.grid.modules.on('module:before-unload', ({ id } = {}) => {
+        const endDependentTransform = ({ id } = {}) => {
+            if (['core.scene', 'core.entities', 'core.components', 'core.spaces'].includes(id)) {
+                this._clearInteractionHoverHighlight();
+            }
             if (id === 'core.components' && this.freeTransform?.resizeOnly) {
                 this._endFreeTransform({ cancelActive: true });
             }
-        });
+            if (this.freeTransform?.selectionDriven && [
+                'core.scene', 'core.entities', 'core.components', 'core.assets', 'core.input', 'core.spaces'
+            ].includes(id)) this._endFreeTransform({ cancelActive: true });
+        };
+        this.grid.modules.on('module:before-unload', endDependentTransform);
+        this.grid.modules.on('module:disabled', endDependentTransform);
         this.grid.modules.on('camera:view-mode-changed', () => {
             // TransformControls retains the camera object it was constructed
             // with. End an active handle session when Flatland swaps between
@@ -504,8 +565,10 @@ export class WorldInteractions {
             // Flatland presentation is applied at this final seam. Refresh
             // world-space helpers afterward so outlines and their raycasts
             // describe the same viewer-local pose as the rendered object.
+            this._syncJointTransform();
             for (const { helper } of this.selection.values()) helper?.update?.();
             this._dropTarget?.helper?.update?.();
+            this._updateInteractionHoverHighlight();
         });
         this.grid.modules.on('file:autoplay-state-changed', ({ entityId }) => {
             if (entityId) this._refreshPropertiesWindows(entityId);
@@ -513,7 +576,8 @@ export class WorldInteractions {
         this.grid.modules.on('world:before-replace', () => this._prepareForWorldReplacement());
         this.grid.modules.on('settings:changed', ({ key, value } = {}) => {
             if (key === SELECTION_DRAG_COLOR_SETTING ||
-                key === SELECTION_HIGHLIGHT_COLOR_SETTING) {
+                key === SELECTION_HIGHLIGHT_COLOR_SETTING || key === 'selectionBoxDragInterior'
+                || key === 'highlightInteractableObjects') {
                 this._selectionSettingsRevision++;
                 this._applySelectionAppearance({ [key]: value });
             }
@@ -549,7 +613,9 @@ export class WorldInteractions {
     }
 
     destroy() {
+        this.pointerTools?.destroy();
         this._destroyed = true;
+        this._confirmationLifetime.abort();
 
         // End any active gesture so its capture-phase window listeners and
         // scene-graph helpers (gizmos, outlines) don't outlive the module.
@@ -561,6 +627,7 @@ export class WorldInteractions {
             () => this._endBoxSelect(),
             () => this._finishEntityPick(null),
             () => this._clearDropTargetHighlight?.(),
+            () => this._clearInteractionHoverHighlight(),
             () => this._clearSelection(),
             () => this._renamePopup?.close?.(),
         ];
@@ -576,10 +643,12 @@ export class WorldInteractions {
         );
         this._modeChip?.remove();
         this._modeChip = null;
+        this._propertyTransformSyncs.clear();
         ComponentEditor.removeStyles();
     }
 
     _prepareForWorldReplacement() {
+        this._clearInteractionHoverHighlight();
         // A restore is a new world boundary: finish/cancel every gesture before
         // SpaceManager snapshots the rollback state, and prevent old history
         // closures from resurrecting objects that the restore replaced.
@@ -612,7 +681,63 @@ export class WorldInteractions {
     onUpdate() {
         if (this.dragState?.active) this._updateDragPosition();
         if (this.moveState && this.moveState.lastX !== undefined) this._applyMovePosition();
-        for (const { helper } of this.selection.values()) helper.update();
+        if (this._propertyTransformSyncs.size) {
+            const transformPreviewIds = new Set();
+            if (this.dragState?.active) {
+                for (const member of this.dragState.members || []) {
+                    if (member.entity?.id) transformPreviewIds.add(String(member.entity.id));
+                }
+            }
+            if (this.moveState?.entity?.id) transformPreviewIds.add(String(this.moveState.entity.id));
+            if (this.rotateState?.entity?.id) transformPreviewIds.add(String(this.rotateState.entity.id));
+            for (const target of this.freeTransform?.targets || [this.freeTransform?.entity]) {
+                if (target?.id) transformPreviewIds.add(String(target.id));
+            }
+            this._syncPropertiesTransformFields(transformPreviewIds);
+        }
+        for (const { helper } of this.selection.values()) {
+            helper.dragInterior = this.selectionBoxDragInterior;
+            helper.update();
+        }
+        this._updateSelectionGroupHelper();
+    }
+
+    _updateSelectionGroupHelper() {
+        if (!this.selectionBoxDragInterior || this.selection.size < 2) {
+            this._selectionGroupHelper?.removeFromParent();
+            this._selectionGroupHelper?.dispose();
+            this._selectionGroupHelper = null;
+            return;
+        }
+        const entries = [...this.selection.values()];
+        const key = entries.map(({ entity }) => `${entity.id}:${entity.data?.movementLocked === true}`).join('|');
+        if (key !== this._selectionGroupKey) {
+            this._selectionGroupKey = key;
+            this._selectionGroupAnchor = entries.find(({ entity }) => entity.data?.movementLocked !== true
+                && this._canLocally('entity:modify', entity.data?.owner, entity.data?.mutationAccess))?.entity;
+        }
+        // Permission is checked again at pickup; checking it every render frame
+        // is expensive and can flood diagnostics in a populated selection.
+        const anchor = this._selectionGroupAnchor;
+        if (!anchor) {
+            this._selectionGroupHelper?.removeFromParent();
+            this._selectionGroupHelper?.dispose();
+            this._selectionGroupHelper = null;
+            return;
+        }
+        if (!this._selectionGroupHelper) {
+            this._selectionGroupHelper = new SelectionBoxHelper(anchor.mesh, this._selectionHighlightNumber(), {
+                entityId: anchor.id, dragInterior: true,
+                getBounds: box => {
+                    box.makeEmpty();
+                    for (const { helper } of this.selection.values()) if (helper.visible) box.union(helper.box);
+                }
+            });
+            this.grid.modules.get('core.scene')?.scene?.add(this._selectionGroupHelper);
+        }
+        this._selectionGroupHelper.userData.selectionEntityId = anchor.id;
+        this._selectionGroupHelper.material.color.set(this.selectionHighlightColor);
+        this._selectionGroupHelper.update();
     }
 
     async _loadSelectionAppearance() {
@@ -631,6 +756,14 @@ export class WorldInteractions {
 
     _applySelectionAppearance(settings = {}) {
         if (this._destroyed) return;
+        if (Object.hasOwn(settings, 'highlightInteractableObjects')) {
+            this.highlightInteractableObjects = settings.highlightInteractableObjects === true;
+            if (!this.highlightInteractableObjects) this._clearInteractionHoverHighlight();
+        }
+        if (Object.hasOwn(settings, 'selectionBoxDragInterior')) {
+            this.selectionBoxDragInterior = settings.selectionBoxDragInterior === true;
+            this._selectionGroupKey = null;
+        }
         if (Object.prototype.hasOwnProperty.call(settings, SELECTION_DRAG_COLOR_SETTING)) {
             this.selectionDragColor = normalizeSelectionColor(
                 settings[SELECTION_DRAG_COLOR_SETTING],
@@ -651,7 +784,50 @@ export class WorldInteractions {
         if (this.boxState?.el) this._styleBoxSelectionElement(this.boxState.el);
         for (const { helper } of this.selection.values()) {
             helper.material?.color?.set?.(this.selectionHighlightColor);
+            helper.dragInterior = this.selectionBoxDragInterior;
         }
+        this._interactionHoverHighlight?.helper.material.color.set(this.selectionHighlightColor);
+    }
+
+    _clearInteractionHoverHighlight() {
+        this._interactionHoverHighlight?.helper.removeFromParent();
+        this._interactionHoverHighlight?.helper.dispose();
+        this._interactionHoverHighlight = null;
+    }
+
+    _updateInteractionHoverHighlight() {
+        const scene = this.grid.modules.get('core.scene');
+        if (this._destroyed || !this.highlightInteractableObjects || !scene?.scene
+            || ['disabled', 'unloading', 'error'].includes(this.grid.modules.getState?.('core.components'))
+            || scene.renderer?.xr?.isPresenting || this.moveState || this.dragState
+            || this.rotateState || this.boxState || this.freeTransform || this.entityPick
+            || isSpaceInteractionHighlightDisabled(this.grid)) {
+            this._clearInteractionHoverHighlight();
+            return;
+        }
+        // Reuse the visible-world picker, including Flatland and free look.
+        // Refresh even with a stationary mouse: objects and cameras can move.
+        scene.updateHover?.({ force: true });
+        const entity = scene.hoveredEntityId
+            && this.grid.modules.get('core.entities')?.api?.get?.(scene.hoveredEntityId);
+        let visible = !!entity?.mesh;
+        for (let object = entity?.mesh; object; object = object.parent) {
+            if (object.visible === false) visible = false;
+        }
+        if (!visible || this.selection.has(entity.id) || !this._getInteraction(entity.id)) {
+            this._clearInteractionHoverHighlight();
+            return;
+        }
+        if (this._interactionHoverHighlight?.entity !== entity
+            || this._interactionHoverHighlight.helper.object !== entity.mesh
+            || this._interactionHoverHighlight.helper.parent !== scene.scene) {
+            this._clearInteractionHoverHighlight();
+            // No entityId marker: the outline cannot intercept clicks or grabs.
+            const helper = new SelectionBoxHelper(entity.mesh, this._selectionHighlightNumber());
+            scene.scene.add(helper);
+            this._interactionHoverHighlight = { entity, helper };
+        }
+        this._interactionHoverHighlight.helper.update();
     }
 
     _styleBoxSelectionElement(element) {
@@ -672,12 +848,25 @@ export class WorldInteractions {
     }
 
     // --- Permission helpers ---
-    _canLocally(action, targetOwnerId, targetAccess = null) {
+    _canLocally(action, targetOwnerId, targetAccess = null, entityType = null) {
+        if (getSpaceUserRestriction(this.grid, action, { entityType })) return false;
         const permissions = this.grid.modules.get('core.permissions');
         if (!permissions?.api?.can) return true;
 
         const layerId = this.grid.modules.get('core.spaces')?.api?.getActiveLayer?.() ?? 0;
-        return permissions.api.can(action, { layerId, targetOwnerId, targetAccess });
+        return permissions.api.can(action, { layerId, targetOwnerId, targetAccess, ...(entityType ? { entityType } : {}) });
+    }
+
+    _canSelectObjects() {
+        return !getSpaceUserRestriction(this.grid, 'entity:select');
+    }
+
+    _enforceSelectionPolicy() {
+        if (this._canSelectObjects()) return;
+        if (this.boxState) this._endBoxSelect();
+        if (this.dragState) this._cancelDrag();
+        if (this.freeTransform?.selectionDriven) this._endFreeTransform({ cancelActive: true });
+        this._clearSelection();
     }
 
     _attachmentLayerMovePlan(entityIds) {
@@ -898,6 +1087,269 @@ export class WorldInteractions {
         return value.trim().slice(0, 80) || fallback;
     }
 
+    inspectEntityProperties(entityId) {
+        const entity = this._getActiveEntity(entityId);
+        if (!entity) return null;
+        const boolean = { type: 'boolean' };
+        const schema = Object.fromEntries(['visible', 'movementLocked', 'animate', 'rotate', 'rotateX', 'rotateZ', 'bob']
+            .map(key => [key, { ...boolean, default: AUTHORED_PROPERTY_DEFAULTS[key] }]));
+        Object.assign(schema, {
+            displayLabel: { type: 'string', maxLength: DISPLAY_LABEL_MAX_LENGTH, default: '', separateEdit: true },
+            color: { type: 'string', pattern: '^#[0-9a-fA-F]{6}$' },
+            opacity: { type: 'number', minimum: 0, maximum: 1, default: 1 },
+            rotationSpeed: { type: 'number', minimum: 0, maximum: 1440, default: DEFAULT_OBJECT_ROTATION_SPEED }
+        });
+        if (typeof entity.applyWireframe === 'function') schema.wireframe = { ...boolean, default: false };
+        if (entity.nameTag) schema.showNameTag = { ...boolean, default: true };
+        if (entity.data?.showModel !== undefined) schema.showModel = { ...boolean, default: true };
+        if (entity.type === 'core:file') {
+            const mime = resolveMimeType(entity.data?.mimeType, entity.data?.name);
+            schema.dblClickAction = { type: 'string', enum: getFileDoubleClickActions(entity), default: getDefaultFileDoubleClickAction(entity) };
+            if (entity.isMediaFile?.() || /^(audio|video)\//.test(mime)) {
+                schema.volume = { type: 'number', minimum: 0, maximum: 5, default: 1 };
+                schema.playbackRate = { type: 'number', minimum: 0.1, maximum: 4, default: 1 };
+            }
+            if (isGifType(entity.data?.mimeType, entity.data?.name)) schema.animationSpeed = { type: 'number', minimum: 0.1, maximum: 8, default: 1 };
+            if (isLoopableAnimationType(entity.data?.mimeType, entity.data?.name)) schema.loopAnimation = { ...boolean, default: false };
+            if (mime.startsWith('video/')) schema.autoplay = { ...boolean, default: false };
+            if (/^(image|video)\//.test(mime)) schema.showBezel = { ...boolean, default: false };
+            if (is3DModelFileEntity(entity) && entity.data?.transient !== true) schema.modelUpAxis = {
+                type: 'string', enum: ['legacy', 'auto', 'y-up', 'z-up'], default: 'legacy', separateEdit: true
+            };
+        }
+        const values = {};
+        for (const [key, definition] of Object.entries(schema)) {
+            let value = entity.data?.[key] ?? definition.default;
+            if (key === 'color') {
+                const serialized = this._activeEntitySummary(entity)?.appearance?.color;
+                value = serialized ? splitSerializedColor(serialized).rgb : undefined;
+            }
+            if (key === 'opacity' && entity.data?.opacity == null && typeof entity.data?.color === 'string') {
+                value = splitSerializedColor(entity.data.color).alpha;
+            }
+            if (key === 'dblClickAction') value = getFileDoubleClickAction(entity);
+            if (key === 'loopAnimation' && entity.animationLoops) value = entity.animationLoops();
+            if (typeof value !== definition.type || definition.enum && !definition.enum.includes(value)) value = definition.default;
+            // Read only declared scalar values, never arbitrary entity data.
+            if ((typeof value === 'boolean' || typeof value === 'number' && Number.isFinite(value) ||
+                typeof value === 'string' && value.length <= (definition.maxLength || 80))) values[key] = value;
+        }
+        return { entityId: entity.id, canModify: this._canLocally('entity:modify', entity.data?.owner, entity.data?.mutationAccess),
+            schema, values };
+    }
+
+    setEntityProperties(entityId, patch) {
+        const inspected = this.inspectEntityProperties(entityId);
+        if (!inspected?.canModify || this.history.busy) return null;
+        if (!patch || typeof patch !== 'object' || Array.isArray(patch) || !Object.keys(patch).length) throw new Error('Choose object properties');
+        for (const [key, value] of Object.entries(patch)) {
+            const field = inspected.schema[key];
+            if (!field || typeof value !== field.type || field.enum && !field.enum.includes(value) ||
+                field.type === 'number' && (!Number.isFinite(value) || value < field.minimum || value > field.maximum) ||
+                field.maxLength && value.length > field.maxLength ||
+                field.pattern && !new RegExp(field.pattern).test(value)) throw new Error(`Invalid or unsupported object property: ${key}`);
+        }
+        for (const key of Object.keys(patch)) if (inspected.schema[key].separateEdit && Object.keys(patch).length !== 1) {
+            throw new Error(`Edit ${key} separately from other properties`);
+        }
+        const entity = this._getActiveEntity(entityId);
+        if ('modelUpAxis' in patch) this._setModelUpAxis(entity, patch.modelUpAxis);
+        else if ('displayLabel' in patch) this._setEntityDisplayLabel(entity, patch.displayLabel);
+        else {
+            const keys = Object.keys(patch);
+            const before = this._captureAuthoredProperties([entity], keys);
+            this._writeAuthoredProperties(entity, keys.map(key => ({ key, hasValue: true, value: patch[key] })));
+            this._pushAuthoredPropertyUndo('edit object properties', before);
+            this._refreshAuthoredPropertyInspectors([entity.id], { allTabs: 'visible' in patch });
+        }
+        return this.inspectEntityProperties(entityId);
+    }
+
+    registerWorldUndo(entry, { entityIds = [], space = false, undo = 'modify', redo = 'modify' } = {}) {
+        if (!entry || typeof entry.undo !== 'function' || typeof entry.redo !== 'function' ||
+            !Array.isArray(entityIds) || entityIds.length > 64 || !entityIds.length && !space || typeof space !== 'boolean' ||
+            entityIds.some(id => typeof id !== 'string' || !id || id.length > 160) ||
+            !['modify', 'delete', 'spawn'].includes(undo) || !['modify', 'delete', 'spawn'].includes(redo)) return false;
+        const modules = this.grid.modules;
+        const owner = modules.get('core.users')?.api?.getCurrentUser?.()?.publicKey;
+        const world = () => JSON.stringify([modules.get('core.spaces')?.api?.getContext?.(), modules.get('core.spaces')?.api?.getActiveLayer?.()]);
+        const context = world();
+        const ids = [...new Set(entityIds)];
+        entry.worldAction = { id: crypto.randomUUID(), entityIds: ids, space,
+            allowed: direction => {
+                if (this._destroyed || world() !== context || modules.get('core.users')?.api?.getCurrentUser?.()?.publicKey !== owner) return false;
+                if (space && !this._canLocally('space:modify')) return false;
+                const mode = direction === 'undo' ? undo : redo;
+                if (mode === 'spawn') return this._canLocally('entity:spawn') && ids.every(id => !modules.get('core.entities')?.api?.get?.(id));
+                return ids.every(id => {
+                    const candidate = modules.get('core.entities')?.api?.get?.(id);
+                    const entity = this._getActiveEntity(id) || (mode === 'modify' && isOwnAvatar(this.grid, candidate) ? candidate : null);
+                    return !!entity && this._canLocally(`entity:${mode}`, entity.data?.owner, entity.data?.mutationAccess);
+                });
+            } };
+        this.history.push(entry);
+        return true;
+    }
+
+    _pushWorldUndo(entry, options) {
+        if (!this.registerWorldUndo(entry, options)) this.history.push(entry);
+    }
+
+    inspectWorldHistory() {
+        const summarize = (entry, direction) => entry?.worldAction ? {
+            entryId: entry.worldAction.id, label: this._worldActionLabel(entry.label, 'world edit'),
+            entityIds: [...entry.worldAction.entityIds], space: entry.worldAction.space,
+            available: !this.history.busy && !this.history.mutating && entry.worldAction.allowed(direction)
+        } : entry ? { available: false, reason: 'This history entry is not exposed to world tools; use native undo/redo' } : null;
+        return { busy: this.history.busy === true || this.history.mutating === true,
+            undo: summarize(this.history.undoStack.at(-1), 'undo'), redo: summarize(this.history.redoStack.at(-1), 'redo') };
+    }
+
+    async applyWorldHistory(action, expectedEntryId, entityIds, space = false) {
+        if (!['undo', 'redo'].includes(action)) throw new Error('Choose undo or redo');
+        const entry = this.history[`${action}Stack`].at(-1);
+        const descriptor = entry?.worldAction;
+        if (!descriptor || descriptor.id !== expectedEntryId || descriptor.space !== space || this.history.busy || this.history.mutating || !descriptor.allowed(action) ||
+            !Array.isArray(entityIds) || JSON.stringify([...entityIds].sort()) !== JSON.stringify([...descriptor.entityIds].sort())) {
+            throw new Error('History or permissions changed; inspect history again');
+        }
+        if (!await this.history[action]()) throw new Error('Grid could not apply that history entry');
+        return this.inspectWorldHistory();
+    }
+
+    inspectDuplication(entityIds, { includeChildren = true } = {}) {
+        if (!Array.isArray(entityIds) || !entityIds.length || entityIds.length > 32 || new Set(entityIds).size !== entityIds.length ||
+            entityIds.some(id => typeof id !== 'string' || !id || id.length > 160) ||
+            typeof includeChildren !== 'boolean') throw new Error('Choose 1–32 active objects');
+        const targets = new Map(entityIds.map(id => [id, this._getActiveEntity(id)]));
+        if ([...targets.values()].some(e => !e)) throw new Error('Choose active objects to duplicate');
+        const active = (this.grid.modules.get('core.entities')?.api?.getAll?.() || []).filter(e => this._activeEntityIds().has(e.id));
+        {
+            let changed = true;
+            while (changed) {
+                changed = false;
+                const instances = new Set([...targets.values()].map(e => e.data?.prefabLink?.instanceId || e.data?.prefabInstance?.instanceId).filter(Boolean));
+                const structural = new Set([...targets.values()].flatMap(e => e.data?.prefabInstance?.structural?.addedObjectIds || []));
+                for (const entity of active) {
+                    const parent = getParentAttachmentComponent(entity)?.properties?.parentObjectId;
+                    const instance = entity.data?.prefabLink?.instanceId || entity.data?.prefabInstance?.instanceId;
+                    if (!targets.has(entity.id) && (includeChildren && parent && targets.has(parent) ||
+                        instance && instances.has(instance) || structural.has(entity.id))) {
+                        targets.set(entity.id, entity); changed = true;
+                        if (targets.size > 32) return { entityIds: [...targets.keys()].slice(0, 32), total: targets.size, limitExceeded: true, canDuplicate: false };
+                    }
+                }
+            }
+        }
+        return { entityIds: [...targets.keys()].sort(), total: targets.size,
+            canDuplicate: targets.size <= 32 && !this.history.busy && this._canLocally('entity:spawn') && [...targets.values()].every(e =>
+                !e.data?.private && !e.data?.generated && !e.data?.aiDevAgent && e.type !== 'core:avatar' &&
+                this._canLocally('entity:duplicate', e.data?.owner, e.data?.mutationAccess)) };
+    }
+
+    async duplicateEntities(entityIds, { offset = { x: 0.75, y: 0, z: 0.75 }, includeChildren = true, expectedEntityIds } = {}, guard = {}) {
+        if (!this._plainFiniteVector(offset) || Object.values(offset).some(v => Math.abs(v) > 10000)) throw new Error('Choose a finite duplication offset');
+        const plan = this.inspectDuplication(entityIds, { includeChildren });
+        if (!plan.canDuplicate) throw new Error('The full assembly cannot be duplicated');
+        if (expectedEntityIds && JSON.stringify([...expectedEntityIds].sort()) !== JSON.stringify(plan.entityIds)) throw new Error('The duplication plan changed; inspect again');
+        const targets = new Map(plan.entityIds.map(id => [id, this._getActiveEntity(id)]));
+        const copied = await this._duplicateEntities([...targets.values()], offset, { ...guard, atomic: true, maxEntities: 32 });
+        this._pushGraphSpawnUndo('duplicate objects', copied);
+        return copied.map(e => this._activeEntitySummary(e));
+    }
+
+    setEntityPresentation(entityId, patch) {
+        if (this.history.busy) return null;
+        const entity = this._getActiveEntity(entityId);
+        if (!entity || !this._canLocally('entity:modify', entity.data?.owner, entity.data?.mutationAccess)) return null;
+        if (!patch || typeof patch !== 'object' || Array.isArray(patch)) throw new Error('Invalid presentation patch');
+        const keys = Object.keys(patch);
+        if (!keys.length) throw new Error('Choose a presentation property');
+        for (const key of keys) {
+            const value = patch[key];
+            const valid = key === 'color' ? typeof value === 'string' && /^#[0-9a-f]{6}$/i.test(value)
+                : key === 'opacity' ? typeof value === 'number' && Number.isFinite(value) && value >= 0 && value <= 1
+                : key === 'rotationSpeed' ? typeof value === 'number' && Number.isFinite(value) && value >= 0 && value <= 360
+                : ['rotate', 'rotateX', 'rotateZ', 'bob', 'wireframe'].includes(key) && typeof value === 'boolean';
+            if (!valid) throw new Error(`Invalid presentation property: ${key}`);
+        }
+        const before = this._captureAuthoredProperties([entity], keys);
+        this._writeAuthoredProperties(entity, keys.map(key => ({ key, hasValue: true, value: patch[key] })));
+        this._pushAuthoredPropertyUndo('edit presentation', before);
+        this._refreshAuthoredPropertyInspectors([entity.id]);
+        return this._activeEntitySummary(entity);
+    }
+
+    setEntitiesMovementLocked(entityIds, locked, historyLabel = 'lock movement') {
+        if (this.history.busy) return null;
+        if (!Array.isArray(entityIds) || !entityIds.length || entityIds.length > 32 ||
+            entityIds.some(id => typeof id !== 'string' || !id.trim() || id.length > 160) ||
+            new Set(entityIds).size !== entityIds.length || typeof locked !== 'boolean') {
+            throw new Error('Choose 1–32 distinct active objects and a boolean movement lock');
+        }
+        // Preflight every target before writing: a denied or stale ID must not
+        // silently leave only part of an assembly locked.
+        const targets = entityIds.map(id => this._getActiveEntity(id));
+        if (targets.some(entity => !entity?.data || !this._canLocally(
+            'entity:modify', entity.data.owner, entity.data.mutationAccess))) return null;
+        const changed = targets.filter(entity => (entity.data.movementLocked === true) !== locked);
+        if (changed.length) {
+            const before = this._captureAuthoredProperties(changed, ['movementLocked']);
+            for (const entity of changed) this._writeAuthoredProperties(entity, [
+                { key: 'movementLocked', hasValue: true, value: locked }
+            ], { reason: 'movement-lock' });
+            this._pushAuthoredPropertyUndo(this._worldActionLabel(historyLabel, 'lock movement'), before);
+            this._refreshAuthoredPropertyInspectors(changed.map(entity => entity.id));
+        }
+        return targets.map(entity => this._activeEntitySummary(entity));
+    }
+
+    setEntitiesVisibility(entityIds, visible) {
+        if (!Array.isArray(entityIds) || !entityIds.length || entityIds.length > 32 ||
+            entityIds.some(id => typeof id !== 'string' || !id || id.length > 160) ||
+            new Set(entityIds).size !== entityIds.length || typeof visible !== 'boolean') throw new Error('Choose 1–32 objects and boolean visibility');
+        const targets = entityIds.map(id => this._getActiveEntity(id));
+        if (this.history.busy || targets.some(e => !e || !this._canLocally('entity:modify', e.data?.owner, e.data?.mutationAccess))) return null;
+        const changed = targets.filter(e => (e.data?.visible !== false) !== visible);
+        if (changed.length) {
+            const before = this._captureAuthoredProperties(changed, ['visible']);
+            for (const entity of changed) this._writeAuthoredProperties(entity, [{ key: 'visible', hasValue: true, value: visible }]);
+            this._pushAuthoredPropertyUndo(visible ? 'show objects' : 'hide objects', before);
+            this._refreshAuthoredPropertyInspectors(changed.map(e => e.id), { allTabs: true });
+        }
+        return targets.map(e => ({ entityId: e.id, visible: e.data?.visible !== false }));
+    }
+
+    frameEntities(entityIds) {
+        if (!Array.isArray(entityIds) || !entityIds.length || entityIds.length > 64 ||
+            new Set(entityIds).size !== entityIds.length) throw new Error('Choose 1–64 distinct active objects');
+        const scene = this.grid.modules.get('core.scene');
+        const camera = scene?.api?.getRenderCamera?.() || scene?.camera;
+        if (scene?.renderer?.xr?.isPresenting || !camera?.isPerspectiveCamera || camera !== scene?.camera) {
+            throw new Error('Framing requires the normal perspective navigation camera, outside XR or cinematic control');
+        }
+        const box = new THREE.Box3();
+        for (const id of entityIds) {
+            const entity = this._getActiveEntity(id);
+            if (!entity?.mesh || entity.mesh.visible === false) throw new Error('Only visible active objects can be framed');
+            entity.mesh.updateWorldMatrix?.(true, true);
+            box.expandByObject(entity.mesh);
+        }
+        if (box.isEmpty()) throw new Error('The objects have no visible bounds');
+        const center = box.getCenter(new THREE.Vector3());
+        const radius = Math.max(0.5, box.getSize(new THREE.Vector3()).length() / 2);
+        const vertical = THREE.MathUtils.degToRad(camera.getEffectiveFOV()) / 2;
+        const angle = Math.min(vertical, Math.atan(Math.tan(vertical) * camera.aspect));
+        const distance = radius / Math.sin(angle) * 1.2;
+        const direction = camera.getWorldDirection(new THREE.Vector3());
+        const position = center.clone().addScaledVector(direction, -distance);
+        if (![...position.toArray(), distance].every(Number.isFinite) || distance > camera.far * 0.8) {
+            throw new Error('These objects are too spread out to frame');
+        }
+        if (!this.teleportTo(position, { lookAt: center })) throw new Error('Camera framing failed');
+        return { position: this._plainFiniteVector(position), target: this._plainFiniteVector(center), entityIds };
+    }
+
     _plainFiniteVector(value) {
         const vector = {
             x: value?.x,
@@ -909,7 +1361,7 @@ export class WorldInteractions {
     }
 
     _activeEntitySummary(entity) {
-        if (!entity || !this._activeEntityIds().has(entity.id)) return null;
+        if (!entity || (!this._activeEntityIds().has(entity.id) && !isActiveAvatar(entity))) return null;
         const interaction = this._getInteraction(entity.id);
         const interactionLabel = typeof interaction === 'string'
             ? interaction
@@ -919,6 +1371,7 @@ export class WorldInteractions {
             ? entity.data.owner.slice(0, 4096)
             : null;
         const targetAccess = entity.data?.mutationAccess ?? null;
+        const bone = getBoneObjectBinding(entity);
         const name = entity.data?.name || entity.data?.title ||
             String(entity.type || 'entity').split(':').pop() || 'entity';
         return {
@@ -928,13 +1381,42 @@ export class WorldInteractions {
             position: this._plainFiniteVector(entity.position),
             rotation: this._plainFiniteVector(entity.rotation),
             scale: this._plainFiniteVector(entity.scale),
+            bone: bone ? { modelObjectId: bone.modelObjectId.slice(0, 160),
+                key: bone.key.slice(0, 512), mode: bone.mode } : null,
+            components: (Array.isArray(entity.data?.components) ? entity.data.components : [])
+                .filter(c => ['light', 'material-surface'].includes(c?.type)).slice(0, 16).map(c => ({
+                    id: String(c.id || '').slice(0, 160), type: c.type, enabled: c.enabled !== false,
+                    properties: Object.fromEntries(Object.entries(c.properties || {}).filter(([key, value]) =>
+                        ['lightType', 'color', 'intensity', 'distance', 'angle', 'penumbra', 'tint', 'emissive',
+                            'emissiveIntensity', 'roughness', 'metalness', 'opacity', 'wireframe',
+                            'mode', 'shaderPreset', 'shaderIntensity', 'shaderScale', 'shaderSpeed', 'shaderColorA', 'shaderColorB', 'syncTime',
+                            'shaderRotation', 'shaderRelief', 'shaderUsePresetPalette',
+                            'overrideBaseColor', 'overrideEmissive', 'overrideRoughness', 'overrideMetalness'].includes(key) &&
+                        (typeof value === 'boolean' || typeof value === 'number' && Number.isFinite(value) ||
+                            typeof value === 'string' && value.length <= 20)))
+                })),
+            appearance: {
+                color: typeof entity.data?.color === 'string' ? entity.data.color.slice(0, 9)
+                    : Number.isInteger(entity.data?.color) ? `#${(entity.data.color >>> 0).toString(16).padStart(6, '0').slice(-6)}` : null,
+                opacity: typeof entity.data?.opacity === 'number' ? entity.data.opacity : 1,
+                wireframe: entity.data?.wireframe === true
+            },
+            motion: { rotate: entity.data?.rotate === true, rotateX: entity.data?.rotateX === true,
+                rotateZ: entity.data?.rotateZ === true, bob: entity.data?.bob === true,
+                rotationSpeed: Number.isFinite(entity.data?.rotationSpeed) ? entity.data.rotationSpeed : DEFAULT_OBJECT_ROTATION_SPEED },
+            geometry: entity.type === 'core:torus' ? {
+                torusRadius: Number.isFinite(entity.data?.torusRadius) ? entity.data.torusRadius : 0.45,
+                torusTube: Number.isFinite(entity.data?.torusTube) ? entity.data.torusTube : 0.18
+            } : null,
             visible: entity.mesh?.visible !== false && entity.data?.visible !== false,
+            movementLocked: entity.data?.movementLocked === true,
             owner,
-            canModify: this._canLocally('entity:modify', owner, targetAccess),
-            canDelete: this._canLocally('entity:delete', owner, targetAccess),
+            canModify: (entity.type !== 'core:avatar' || isOwnAvatar(this.grid, entity)) && this._canLocally('entity:modify', owner, targetAccess),
+            canDelete: entity.type !== 'core:avatar' && this._canLocally('entity:delete', owner, targetAccess),
             canInteract: !!interaction,
             interaction: interaction ? {
-                label: String(interactionLabel || 'Interact').slice(0, 512)
+                label: String(interactionLabel || 'Interact').slice(0, 512),
+                activation: interaction.activation === 'single-click' ? 'single-click' : 'double-click'
             } : null
         };
     }
@@ -948,8 +1430,28 @@ export class WorldInteractions {
             ? Math.max(1, Math.min(500, requestedLimit))
             : 100;
         const active = Array.from(entitiesApi?.getAll?.() || [])
-            .filter((entity) => entity?.id && activeIds.has(entity.id))
+            .filter((entity) => entity?.id && (activeIds.has(entity.id) || isActiveAvatar(entity)))
             .sort((left, right) => String(left.id).localeCompare(String(right.id)));
+        // Search only fields already exposed by _activeEntitySummary. Never
+        // search arbitrary data: even a match count could reveal private data.
+        const query = typeof options?.query === 'string'
+            ? options.query.slice(0, 120).trim().toLowerCase() : '';
+        const entityId = typeof options?.entityId === 'string' ? options.entityId : null;
+        const after = typeof options?.after === 'string' ? options.after : null;
+        const matching = active.filter((entity) => {
+            if (entityId !== null && entity.id !== entityId) return false;
+            const name = entity.data?.name || entity.data?.title ||
+                String(entity.type || 'entity').split(':').pop() || 'entity';
+            const bone = getBoneObjectBinding(entity);
+            return !query || [String(entity.id).slice(0, 512),
+                String(entity.type || 'unknown').slice(0, 256), String(name).slice(0, 512),
+                bone?.key.slice(0, 512) || '', bone?.modelObjectId.slice(0, 160) || '']
+                .some((value) => value.toLowerCase().includes(query));
+        });
+        const remaining = after === null ? matching
+            : matching.filter((entity) => String(entity.id).localeCompare(after) > 0);
+        const page = remaining.slice(0, limit)
+            .map((entity) => this._activeEntitySummary(entity)).filter(Boolean);
         const rawContext = spacesApi?.getContext?.() || {};
         const context = {
             type: typeof rawContext.type === 'string'
@@ -967,10 +1469,10 @@ export class WorldInteractions {
             context,
             activeLayer: Number.isSafeInteger(activeLayer) ? activeLayer : null,
             total: active.length,
-            truncated: active.length > limit,
-            entities: active.slice(0, limit)
-                .map((entity) => this._activeEntitySummary(entity))
-                .filter(Boolean)
+            matchedTotal: matching.length,
+            truncated: remaining.length > limit,
+            nextCursor: remaining.length > limit ? page.at(-1)?.id || null : null,
+            entities: page
         };
     }
 
@@ -996,6 +1498,9 @@ export class WorldInteractions {
     }
 
     transformEntity(entityId, patch, historyLabel = 'transform') {
+        if (this.history.busy) return null;
+        const avatar = this.grid.modules.get('core.entities')?.api?.get?.(entityId);
+        if (avatar?.type === 'core:avatar') return this._transformAvatarPosition(avatar, patch, historyLabel);
         const entity = this._getActiveEntity(entityId);
         if (!entity || !this._canLocally(
             'entity:modify', entity.data?.owner, entity.data?.mutationAccess
@@ -1019,7 +1524,42 @@ export class WorldInteractions {
         return this._activeEntitySummary(entity);
     }
 
+    _transformAvatarPosition(entity, patch, label) {
+        const normalized = this._normalizeTransformPatch(patch);
+        const allowed = () => isOwnAvatar(this.grid, entity)
+            && this.grid.modules.get('core.entities')?.api?.get?.(entity.id) === entity
+            && this._canLocally('entity:modify', entity.data.owner, entity.data.mutationAccess)
+            && allowSpaceTeleport(this.grid, 'general');
+        if (!normalized?.position || Object.keys(normalized).length !== 1 || !allowed()
+            || this.grid.modules.get('core.scene')?.renderer?.xr?.isPresenting) return null;
+        const scene = this.grid.modules.get('core.scene')?.api;
+        const before = scene?.getPlayerPose?.()?.position;
+        if (!before) return null;
+        const next = { ...before, ...normalized.position };
+        if (Object.values(next).some(value => Math.abs(value) > 1e6)) return null;
+        const apply = position => {
+            const current = this.grid.modules.get('core.entities')?.api?.get?.(entity.id);
+            if (!isOwnAvatar(this.grid, current) || !this._canLocally('entity:modify', current.data.owner, current.data.mutationAccess)
+                || !allowSpaceTeleport(this.grid, 'general')
+                || this.grid.modules.get('core.scene')?.renderer?.xr?.isPresenting) return false;
+            const api = this.grid.modules.get('core.scene')?.api;
+            if (!api?.setPlayerPosition?.(position)) return false;
+            current.setPresence?.(api.getPlayerPose(), { immediate: true });
+            this.grid.modules.emit('avatar:pose-updated', { entityId: current.id });
+            return true;
+        };
+        if (!apply(next)) return null;
+        const after = this.grid.modules.get('core.scene').api.getPlayerPose().position;
+        if (JSON.stringify(before) !== JSON.stringify(after)) this._pushWorldUndo({
+            label: this._worldActionLabel(label, 'move user'),
+            undo: () => { if (!apply(before)) throw new Error('Your player cannot be moved in the current context'); },
+            redo: () => { if (!apply(after)) throw new Error('Your player cannot be moved in the current context'); }
+        }, { entityIds: [entity.id] });
+        return this._activeEntitySummary(entity);
+    }
+
     renameEntity(entityId, name, historyLabel = 'rename') {
+        if (this.history.busy) return null;
         const entity = this._getActiveEntity(entityId);
         if (!entity || !this._canLocally(
             'entity:modify', entity.data?.owner, entity.data?.mutationAccess
@@ -1033,12 +1573,160 @@ export class WorldInteractions {
     }
 
     removeEntity(entityId, historyLabel = 'delete') {
+        if (this.history.busy) return false;
         const entity = this._getActiveEntity(entityId);
         if (!entity) return false;
         return this._deleteEntities(
             [entity],
             this._worldActionLabel(historyLabel, 'delete')
         ) === true;
+    }
+
+    // Delete many active-layer objects as one undo step (no confirmation:
+    // callers such as `physics lab clear` name exactly what they remove).
+    removeEntities(entityIds, historyLabel = 'delete', options = {}) {
+        if (this.history.busy || !Array.isArray(entityIds)) return false;
+        const ids = [...new Set(entityIds)];
+        const list = ids.map((id) => this._getActiveEntity(id)).filter(Boolean);
+        if (!list.length) return false;
+        const label = this._worldActionLabel(historyLabel, 'delete');
+        if (options.preserveBoneAttachments === true) {
+            if (list.length !== ids.length) return false;
+            return this._removeBoneHelpers(list, label);
+        }
+        return this._deleteEntities(list, label) === true;
+    }
+
+    _assertBoneAttachmentChanges(changes, direction) {
+        const expected = direction === 'after' ? 'before' : 'after';
+        for (const change of changes) {
+            const entity = this._getActiveEntity(change.entityId);
+            const record = entity?.data?.components?.find(component => component.id === change.componentId);
+            if (!entity || !this._canLocally('entity:modify', entity.data.owner, entity.data.mutationAccess)
+                || JSON.stringify(record) !== JSON.stringify(change[expected])) {
+                throw new Error('An attached object or its edit permission changed; retry the operation');
+            }
+            assertBonePoseEditAllowed({ grid: this.grid, component: change[direction] });
+        }
+    }
+
+    _applyBoneAttachmentChanges(changes, direction) {
+        this._assertBoneAttachmentChanges(changes, direction);
+        const applied = [], previous = direction === 'after' ? 'before' : 'after';
+        const write = (change, side) => {
+            const entity = this._getActiveEntity(change.entityId);
+            const index = entity?.data?.components?.findIndex(component => component.id === change.componentId);
+            if (!entity || index < 0) throw new Error('An attached object is unavailable');
+            entity.data.components[index] = JSON.parse(JSON.stringify(change[side]));
+            this.grid.modules.get('core.components')?.api?.reconcileObject?.(entity.id);
+            if (this.grid.modules.get('core.spaces')?.api?.commitEntityTransform?.(entity.id, { components: true }) === false) {
+                throw new Error('Grid could not save the new bone attachment');
+            }
+            this.grid.modules.emit?.('component:changed', { target: { kind: 'object', id: entity.id } });
+        };
+        try {
+            for (const change of changes) {
+                this._assertBoneAttachmentChanges([change], direction);
+                applied.push(change);
+                write(change, direction);
+            }
+        } catch (error) {
+            for (const change of applied.reverse()) {
+                try { write(change, previous); } catch (rollbackError) { console.warn('[WorldInteractions] Bone attachment rollback failed:', rollbackError); }
+            }
+            throw error;
+        }
+    }
+
+    _removeBoneHelpers(list, label) {
+        if (list.length > 2048 || list.some(entity => entity.type !== 'core:group'
+            || !entity.data?.components?.some(component => component.type === 'empty-helper')
+            || !entity.data.components.some(component => component.type === 'parent-attachment' && component.properties?.parentBone)
+            || !this._canLocally('entity:delete', entity.data.owner, entity.data.mutationAccess))) {
+            throw new Error('Choose bone helpers you have permission to remove');
+        }
+        for (const entity of list) for (const component of entity.data.components) {
+            if (component.type === 'parent-attachment') assertBonePoseEditAllowed({ grid: this.grid, component });
+        }
+        const ids = list.map(entity => entity.id);
+        const changes = planBoneHelperRemoval(this.grid.modules.get('core.entities').api, this._activeEntityIds(), ids);
+        if (!changes.length) return this._deleteEntities(list, label) === true;
+        const snapshots = list.map(entity => this._serializeEntity(entity));
+        const owner = this.grid.modules.get('core.users')?.api?.getCurrentUser?.()?.publicKey;
+        const context = () => JSON.stringify([this.grid.modules.get('core.spaces')?.api?.getContext?.(),
+            this.grid.modules.get('core.spaces')?.api?.getActiveLayer?.()]);
+        const initialContext = context();
+        const assertCurrent = () => {
+            if (this._destroyed || context() !== initialContext
+                || this.grid.modules.get('core.users')?.api?.getCurrentUser?.()?.publicKey !== owner) {
+                throw new Error('The active world changed; return to this rig before using Undo');
+            }
+        };
+        const remove = () => {
+            assertCurrent();
+            for (const snapshot of snapshots) {
+                const entity = this._getActiveEntity(snapshot.id);
+                if (!entity || !this._canLocally('entity:delete', entity.data.owner, entity.data.mutationAccess)
+                    || JSON.stringify(this._serializeEntity(entity)) !== JSON.stringify(snapshot)) {
+                    throw new Error('A bone helper or its permission changed; retry the operation');
+                }
+            }
+            this._applyBoneAttachmentChanges(changes, 'after');
+            this._removeByIds(ids);
+        };
+        remove();
+        this.history.push({ label,
+            undo: async () => {
+                assertCurrent();
+                this._assertBoneAttachmentChanges(changes, 'before');
+                const spawned = await this._respawnGraphSnapshots(snapshots);
+                try {
+                    assertCurrent();
+                    this._applyBoneAttachmentChanges(changes, 'before');
+                } catch (error) {
+                    for (const entity of spawned) if (this.grid.modules.get('core.entities')?.api?.get?.(entity.id) === entity) {
+                        this.grid.modules.get('core.entities').api.remove(entity.id);
+                    }
+                    throw error;
+                }
+            },
+            redo: remove
+        });
+        return true;
+    }
+
+    _applyStrokeShape(id, shape) {
+        const entity=this.grid.modules.get('core.entities')?.api?.get?.(id);
+        if(entity?.type !== 'core:stroke' || typeof entity.setStrokeData !== 'function') return false;
+        const patch=JSON.parse(JSON.stringify({strokePoints:shape.strokePoints,strokeBreaks:shape.strokeBreaks || []}));
+        entity.setStrokeData(patch);
+        this.grid.modules.get('core.spaces')?.api?.commitEntityTransform?.(id, {propertyOverrides:patch});
+        return true;
+    }
+
+    applyDrawingEraseEdits(edits) {
+        if(this._destroyed || !Array.isArray(edits))return false;
+        const removed=[],before=[],after=[];
+        for(const edit of edits.slice(0,128)) {
+            const entity=this._getActiveEntity(edit.id);
+            if(entity?.type !== 'core:stroke' || entity.data?.parentDir)continue;
+            const shape={strokePoints:entity.data.strokePoints,strokeBreaks:entity.data.strokeBreaks || []};
+            if(JSON.stringify(shape)!==JSON.stringify(edit.before))continue;
+            if(!this._canLocally(edit.after ? 'entity:modify' : 'entity:delete',entity.data.owner,entity.data.mutationAccess))continue;
+            if(!edit.after)removed.push(this._serializeEntity(entity));
+            else if(this._applyStrokeShape(entity.id,edit.after)) {
+                before.push({id:entity.id,shape:JSON.parse(JSON.stringify(shape))});
+                after.push({id:entity.id,shape:{strokePoints:edit.after.strokePoints,strokeBreaks:edit.after.strokeBreaks || []}});
+            }
+        }
+        if(!removed.length && !before.length)return false;
+        const ids=removed.map(record=>record.id);
+        this._removeByIds(ids);
+        this.history.push({label:'erase drawings',
+            undo:async()=>{await this._respawnSnapshots(removed);for(const edit of before)this._applyStrokeShape(edit.id,edit.shape);},
+            redo:()=>{this._removeByIds(ids);for(const edit of after)this._applyStrokeShape(edit.id,edit.shape);}
+        });
+        return true;
     }
 
     removeFileReferences(hashes, historyLabel = 'forget missing file') {
@@ -1112,18 +1800,19 @@ export class WorldInteractions {
         return removed;
     }
 
-    interactEntity(entityId, source = 'module') {
+    interactEntity(entityId, source = 'module', { waitForCompletion = false } = {}) {
+        if (this.history.busy) return false;
         const entity = this._getActiveEntity(entityId);
         if (!entity || !this._getInteraction(entity.id)) return false;
         const safeSource = typeof source === 'string'
             ? source.trim().slice(0, 80) || 'module'
             : 'module';
-        return this._dispatchObjectInteraction(entity.id, safeSource);
+        return this._dispatchObjectInteraction(entity.id, safeSource, { waitForCompletion });
     }
 
     // --- Global shortcuts ---
     _onDeleteSelection(event) {
-        if (this.moveState || this.dragState || this.rotateState || this.boxState) return;
+        if (this.moveState || this.dragState || this.rotateState || this.boxState || this._gizmoUndoBefore) return;
         const targets = [...this.selection.values()].map(({ entity }) => entity);
         if (!targets.length) return;
 
@@ -1132,9 +1821,20 @@ export class WorldInteractions {
     }
 
     _onGlobalKeyDown(event) {
+        // Selection owns the first Escape. Gesture handlers keep their own
+        // cancellation path, and focused controls keep their native Escape.
+        if (event.key === 'Escape' && !keyboardEventTargetsInteractiveUI(event)
+            && !this.moveState && !this.dragState && !this.rotateState
+            && !this.boxState && !this.freeTransform && !this.entityPick
+            && (this.selection.size > 0 || event.repeat)) {
+            event.preventDefault();
+            event.stopImmediatePropagation();
+            this._clearSelection();
+            return;
+        }
         if (!(event.ctrlKey || event.metaKey)) return;
         // Not while mid-gesture — the gesture owns its own undo entry.
-        if (this.moveState || this.dragState || this.rotateState || this.boxState) return;
+        if (this.moveState || this.dragState || this.rotateState || this.boxState || this._gizmoUndoBefore) return;
 
         const key = event.key.toLowerCase();
         // Undo and redo are the history's wherever the user is in Grid: the
@@ -1204,6 +1904,7 @@ export class WorldInteractions {
         entity.position.set(transform.position.x, transform.position.y, transform.position.z);
         entity.rotation.set(transform.rotation.x, transform.rotation.y, transform.rotation.z);
         entity.scale.set(transform.scale.x, transform.scale.y, transform.scale.z);
+        this._syncPropertiesTransformFields([entity.id]);
     }
 
     _transformsMatch(first, second, epsilon = 1e-9) {
@@ -1277,14 +1978,19 @@ export class WorldInteractions {
         entity.nameTag?.update?.(entity);
     }
 
-    _beginTransformEdit(targets) {
+    _beginTransformEdit(targets, { live = false } = {}) {
+        for (const object of targets) {
+            const component = getParentAttachmentComponent(object);
+            if (drivesModelBone(component?.properties)) assertBonePoseEditAllowed({ grid: this.grid, component });
+        }
         const before = this._snapshotTransforms(targets);
         const entities = this.grid.modules.get('core.entities');
         for (const snapshot of before) {
-            if (!snapshot.attachment) continue;
             const entity = entities?.api?.get?.(snapshot.id)
                 || targets.find((candidate) => candidate.id === snapshot.id);
             if (!entity) continue;
+            entity._userTransformEdit = true;
+            if (!snapshot.attachment) continue;
             if (!entity._parentAttachmentTransformEdit) {
                 entity._parentAttachmentTransformEdit = {
                     authored: JSON.parse(JSON.stringify(snapshot.authored))
@@ -1294,10 +2000,27 @@ export class WorldInteractions {
             this._applyPlainTransform(entity, snapshot);
             this._syncPreviewMesh(entity, snapshot);
         }
+        const preview = live && this.grid.modules.get('core.spaces')?.api?.beginTransformPreview?.(before.map(record=>record.id));
+        if (preview) {
+            this._transformPreviews ??= new WeakMap();
+            this._transformPreviews.set(before,preview);
+        }
         return before;
     }
 
+    _previewTransformEdit(before) {
+        const token=this._transformPreviews?.get(before);
+        if (token) this.grid.modules.get('core.spaces')?.api?.updateTransformPreview?.(token);
+    }
+
+    _endTransformPreview(before) {
+        const token=this._transformPreviews?.get(before);
+        if (token) this.grid.modules.get('core.spaces')?.api?.endTransformPreview?.(token);
+        this._transformPreviews?.delete(before);
+    }
+
     _releaseTransformEdit(entity) {
+        if (entity) delete entity._userTransformEdit;
         const state = entity?._parentAttachmentTransformEdit;
         if (!state) return;
         this._applyPlainTransform(entity, state.authored);
@@ -1306,6 +2029,7 @@ export class WorldInteractions {
 
         const visible = this._visibleTransform(entity);
         this._syncPreviewMesh(entity, visible);
+        this._syncPropertiesTransformFields([entity.id]);
     }
 
     _commitTransformSnapshots(snapshots) {
@@ -1342,6 +2066,13 @@ export class WorldInteractions {
         for (const { before: snapshot, entity } of live) {
             const attachment = getParentAttachmentComponent(entity);
             if (!snapshot.attachment || !attachment || attachment.id !== snapshot.attachment.id) continue;
+            try {
+                if (drivesModelBone(attachment.properties)) assertBonePoseEditAllowed({ grid: this.grid, component: attachment });
+            } catch (error) {
+                this._cancelTransformEdit(before);
+                this.grid.modules.get('core.ui')?.api?.showNotification?.(error.message, 3000);
+                return before;
+            }
             if (!changedWorldIds.has(String(entity.id))) continue;
             const result = attachmentPropertiesForWorldMatrix(
                 entity,
@@ -1390,16 +2121,27 @@ export class WorldInteractions {
         for (const { before: snapshot, entity } of live) {
             if (snapshot.attachment) {
                 components?.reconcileObject?.(entity.id);
-                if (!keepSuspended) this._releaseTransformEdit(entity);
             }
+            if (!keepSuspended) this._releaseTransformEdit(entity);
         }
-        if (commit) this._commitTransformSnapshots(changed);
+        this._syncPropertiesTransformFields(live.map(({ entity }) => entity.id));
+        if (commit) {
+            this._commitTransformSnapshots(changed);
+            if (!keepSuspended) this._endTransformPreview(before);
+        }
         return after;
     }
 
     _applyTransformSnapshots(snapshots, { commit = true } = {}) {
         const entities = this.grid.modules.get('core.entities');
         const components = this.grid.modules.get('core.components')?.api;
+        // History must recheck the model as well as the control. Cancellation
+        // still restores its local preview even if permission was revoked.
+        if (commit) for (const snap of snapshots) {
+            if (drivesModelBone(snap.attachment?.properties)) {
+                assertBonePoseEditAllowed({ grid: this.grid, component: { properties: snap.attachment.properties } });
+            }
+        }
         for (const snap of snapshots) {
             const entity = entities?.api?.get?.(snap.id);
             if (!entity) continue;
@@ -1411,24 +2153,27 @@ export class WorldInteractions {
             } else {
                 this._applyPlainTransform(entity, snap);
             }
+            delete entity._userTransformEdit;
             delete entity._parentAttachmentTransformEdit;
             delete entity._suspendParentAttachment;
             this._syncPreviewMesh(entity, snap);
+            this._syncPropertiesTransformFields([entity.id]);
         }
         if (commit) this._commitTransformSnapshots(snapshots);
     }
 
     _cancelTransformEdit(before) {
         this._applyTransformSnapshots(before, { commit: false });
+        this._endTransformPreview(before);
     }
 
     _recordTransformUndo(label, before, after) {
         if (JSON.stringify(before) === JSON.stringify(after)) return false;
-        this.history.push({
+        this._pushWorldUndo({
             label,
             undo: () => this._applyTransformSnapshots(before),
             redo: () => this._applyTransformSnapshots(after)
-        });
+        }, { entityIds: before.map(s => s.id) });
         return true;
     }
 
@@ -1468,7 +2213,15 @@ export class WorldInteractions {
             // mesh in the scene.
             if (entities?.api?.get?.(snap.id)) continue;
 
-            const entity = await entities?.api?.spawn?.(snap.type, JSON.parse(JSON.stringify(snap.data)));
+            const entity = await entities?.api?.spawn?.(
+                snap.type,
+                JSON.parse(JSON.stringify(snap.data)),
+                {
+                    allowUnavailableType: true,
+                    preserveSerializedData: true,
+                    requiredId: snap.id
+                }
+            );
             if (!entity) continue;
             if (snap.children && typeof entity.setChildren === 'function') {
                 entity.setChildren(JSON.parse(JSON.stringify(snap.children)));
@@ -1479,22 +2232,48 @@ export class WorldInteractions {
 
     async _respawnGraphSnapshots(snapshots) {
         const entities = this.grid.modules.get('core.entities');
+        const components = this.grid.modules.get('core.components');
+        const owner = this.grid.modules.get('core.users')?.api?.getCurrentUser?.()?.publicKey;
+        const context = () => JSON.stringify([this.grid.modules.get('core.spaces')?.api?.getContext?.(),
+            this.grid.modules.get('core.spaces')?.api?.getActiveLayer?.()]);
+        const initialContext = context();
+        const assertCurrent = () => {
+            if (this._destroyed || context() !== initialContext || !this._canLocally('entity:spawn') ||
+                this.grid.modules.get('core.entities') !== entities || this.grid.modules.get('core.components') !== components ||
+                this.grid.modules.get('core.users')?.api?.getCurrentUser?.()?.publicKey !== owner) {
+                throw new Error('World or permissions changed during history restoration');
+            }
+        };
+        assertCurrent();
         if (snapshots.some((snapshot) => entities?.api?.get?.(snapshot.id))) {
             throw new Error('Cannot restore the Prefab because one of its object IDs is already in use');
         }
         const spawned = [];
         try {
             for (const snapshot of snapshots) {
+                assertCurrent();
                 const entity = await entities?.api?.spawn?.(
                     snapshot.type,
                     JSON.parse(JSON.stringify(snapshot.data)),
-                    { requiredId: snapshot.id, deferComponentRuntime: true }
+                    {
+                        allowUnavailableType: true,
+                        preserveSerializedData: true,
+                        requiredId: snapshot.id,
+                        deferComponentRuntime: true,
+                        userInitiated: true
+                    }
                 );
                 if (!entity) throw new Error(`Could not restore '${snapshot.type}'`);
+                spawned.push(entity);
+                assertCurrent();
                 if (snapshot.children && typeof entity.setChildren === 'function') {
                     entity.setChildren(JSON.parse(JSON.stringify(snapshot.children)));
                 }
-                spawned.push(entity);
+            }
+            for (const entity of spawned) {
+                if (entity.isUnavailableType) continue;
+                delete entity._deferComponentRuntime;
+                components?.api?.attachObject?.(entity);
             }
         } catch (error) {
             for (const entity of [...spawned].reverse()) {
@@ -1502,11 +2281,6 @@ export class WorldInteractions {
                 entities?.api?.remove?.(entity.id, { reason: 'prefab-redo-rollback' });
             }
             throw error;
-        }
-        const components = this.grid.modules.get('core.components')?.api;
-        for (const entity of spawned) {
-            delete entity._deferComponentRuntime;
-            components?.attachObject?.(entity);
         }
         return spawned;
     }
@@ -1520,21 +2294,21 @@ export class WorldInteractions {
     _pushSpawnUndo(label, spawned) {
         const snapshots = spawned.map((e) => this._serializeEntity(e));
         const ids = snapshots.map((s) => s.id);
-        this.history.push({
+        this._pushWorldUndo({
             label,
             undo: () => this._removeByIds(ids),
-            redo: () => this._respawnSnapshots(snapshots)
-        });
+            redo: () => this._respawnGraphSnapshots(snapshots)
+        }, { entityIds: ids, undo: 'delete', redo: 'spawn' });
     }
 
     _pushGraphSpawnUndo(label, spawned) {
         const snapshots = spawned.map((entity) => this._serializeEntity(entity));
         const ids = snapshots.map((snapshot) => snapshot.id);
-        this.history.push({
+        this._pushWorldUndo({
             label,
             undo: () => this._removeByIds(ids),
             redo: () => this._respawnGraphSnapshots(snapshots)
-        });
+        }, { entityIds: ids, undo: 'delete', redo: 'spawn' });
     }
 
     // Delete entities (permission-checked) with an undo entry.
@@ -1546,6 +2320,7 @@ export class WorldInteractions {
             entity.data?.mutationAccess
         ));
         if (!allowed.length) return false;
+        const activeLayer = this.grid.modules.get('core.spaces')?.api?.getActiveLayer?.();
 
         try {
             this._deleteConfirmationPending = true;
@@ -1562,12 +2337,44 @@ export class WorldInteractions {
                 const description = allowed.length === 1
                     ? 'this object'
                     : `these ${allowed.length} objects`;
-                const confirmed = globalThis.confirm?.(
-                    `Are you sure you want to delete ${description}? You can undo this action.`
-                ) === true;
+                const objects = allowed.map((entity) => {
+                    const name = entity.data?.name || entity.data?.title || entity.type || 'Object';
+                    return `• ${name} (${entity.type || 'object'} · ${entity.id})`;
+                });
+                const skipped = list.length - allowed.length;
+                const confirmed = await this.grid.modules.get('core.ui')?.api?.confirm?.({
+                    title: allowed.length === 1 ? 'Delete object?' : `Delete ${allowed.length} objects?`,
+                    message: [`Are you sure you want to delete ${description}?`, '', ...objects, '',
+                        'This removes these objects from the world. You can undo this action.',
+                        'Original files outside Grid are not deleted.',
+                        ...(skipped ? [`${skipped} selected object(s) cannot be deleted with your current permissions and will stay.`] : [])
+                    ].join('\n'),
+                    blocks: [
+                        { type: 'paragraph', text: `Are you sure you want to delete ${description}?` },
+                        ...allowed.map((entity) => ({
+                            type: 'code',
+                            label: entity.data?.name || entity.data?.title || entity.type || 'Object',
+                            text: entity.data?.name || entity.data?.title
+                                ? `${entity.type || 'object'}\n${entity.id}` : String(entity.id)
+                        })),
+                        { type: 'paragraph', text: 'This removes these objects from the world. You can undo this action.\nOriginal files outside Grid are not deleted.' },
+                        ...(skipped ? [{ type: 'paragraph', text: `${skipped} selected object(s) cannot be deleted with your current permissions and will stay.` }] : [])
+                    ],
+                    confirmLabel: allowed.length === 1 ? 'Delete object' : `Delete ${allowed.length} objects`,
+                    signal: this._confirmationLifetime?.signal
+                });
                 if (!confirmed) return false;
             }
 
+            if (this._destroyed) return false;
+            const entities = this.grid.modules.get('core.entities')?.api;
+            if (activeLayer !== this.grid.modules.get('core.spaces')?.api?.getActiveLayer?.() ||
+                allowed.some((entity) => entities?.get?.(entity.id) !== entity ||
+                    !this._canLocally('entity:delete', entity.data?.owner, entity.data?.mutationAccess))) {
+                this.grid.modules.get('core.ui')?.api?.showNotification?.(
+                    'The objects or permissions changed. Review the deletion again.', 4000);
+                return false;
+            }
             return this._deleteEntities(allowed, label);
         } finally {
             this._deleteConfirmationPending = false;
@@ -1627,17 +2434,20 @@ export class WorldInteractions {
                 parent._commitRoot?.();
             }
         };
-        this.history.push({
+        const deletionEntry = {
             label,
-            undo: () => {
-                this._respawnSnapshots(snapshots);
+            undo: async () => {
+                if (folderRemovals.length) await this._respawnSnapshots(snapshots);
+                else await this._respawnGraphSnapshots(snapshots);
                 applyFolderRemovals(true);
             },
             redo: () => {
                 this._removeByIds(ids);
                 applyFolderRemovals(false);
             }
-        });
+        };
+        if (folderRemovals.length) this.history.push(deletionEntry);
+        else this._pushWorldUndo(deletionEntry, { entityIds: ids, undo: 'spawn', redo: 'delete' });
         return true;
     }
 
@@ -1647,16 +2457,15 @@ export class WorldInteractions {
         let changed = false;
         for (const component of components) {
             if (!component?.properties) continue;
-            const key = component.type === 'parent-attachment'
-                ? 'parentObjectId'
-                : component.type === 'portal-spawn'
-                    ? 'targetObjectId'
-                    : null;
-            if (!key) continue;
-            const objectId = String(component.properties[key] || '').trim();
-            if (!objectId || objectId === 'self' || !entityIdMap.has(objectId)) continue;
-            component.properties[key] = entityIdMap.get(objectId);
-            changed = true;
+            const keys = component.type === 'parent-attachment'
+                ? ['parentObjectId', 'boneModelObjectId', 'ikPoleObjectId']
+                : component.type === 'portal-spawn' ? ['targetObjectId'] : [];
+            for (const key of keys) {
+                const objectId = String(component.properties[key] || '').trim();
+                if (!objectId || objectId === 'self' || !entityIdMap.has(objectId)) continue;
+                component.properties[key] = entityIdMap.get(objectId);
+                changed = true;
+            }
         }
         return changed;
     }
@@ -1700,7 +2509,7 @@ export class WorldInteractions {
         return data;
     }
 
-    async _duplicateEntities(targets, offset, { onCopy = null } = {}) {
+    async _duplicateEntities(targets, offset, { onCopy = null, atomic = false, maxEntities = Infinity, isCurrent = () => true, signal = null } = {}) {
         const entities = this.grid.modules.get('core.entities');
         const spaces = this.grid.modules.get('core.spaces');
         const components = this.grid.modules.get('core.components');
@@ -1734,6 +2543,23 @@ export class WorldInteractions {
             }
         }
         targets = [...expandedTargets.values()];
+        if (atomic && (targets.length > maxEntities || targets.some(t => t.data?.generated || t.data?.private ||
+            t.type === 'core:avatar' || t.data?.aiDevAgent || !this._canLocally('entity:duplicate', t.data?.owner, t.data?.mutationAccess)))) {
+            throw new Error('The complete duplicate exceeds its limit or includes an object that cannot be copied');
+        }
+        const owner = this.grid.modules.get('core.users')?.api?.getCurrentUser?.()?.publicKey;
+        const context = JSON.stringify([spaces?.api?.getContext?.(), spaces?.api?.getActiveLayer?.()]);
+        const snapshots = new Map(targets.map(t => [t.id, JSON.stringify(t.data)]));
+        const assertCurrent = () => {
+            if (!atomic) return;
+            if (this._destroyed || signal?.aborted || !isCurrent() || !this._canLocally('entity:spawn') ||
+                this.grid.modules.get('core.components') !== components ||
+                owner !== this.grid.modules.get('core.users')?.api?.getCurrentUser?.()?.publicKey ||
+                context !== JSON.stringify([spaces?.api?.getContext?.(), spaces?.api?.getActiveLayer?.()]) ||
+                targets.some(t => this._getActiveEntity(t.id) !== t || JSON.stringify(t.data) !== snapshots.get(t.id) ||
+                    !this._canLocally('entity:duplicate', t.data?.owner, t.data?.mutationAccess))) throw new Error('Duplication context or permissions changed');
+        };
+        assertCurrent();
         // Generated views (module-chip info files) have memory-only bytes;
         // a copy would be a permanently unopenable husk.
         targets = targets.filter((t) => !t.data?.generated && this._canLocally(
@@ -1753,6 +2579,21 @@ export class WorldInteractions {
             source: target,
             data: this._cloneData(target, offset, plannedIdBySource)
         })).filter(({ data }) => data !== null);
+        if (atomic && plannedRecords.length !== targets.length) throw new Error('An object refused duplication');
+        if (atomic && targets.some(t => t.data?.components?.length)) {
+            if (!components?.api?.cloneComponents || !components.api.mapComponentReferences || !components.api.listDefinitions || !components.api.getSchemaDiagnostics) throw new Error('Component graph duplication is unavailable');
+            const registered = new Set(components.api.listDefinitions('object').map(definition => definition.type));
+            if (targets.some(t => t.data?.components?.some(component => !registered.has(component.type)))) {
+                throw new Error('Register missing component definitions before duplicating their links');
+            }
+            const cloned = components.api.cloneComponents(targets.flatMap(t => t.data?.components || []));
+            let index = 0;
+            for (const record of plannedRecords) {
+                const count = record.source.data?.components?.length || 0;
+                record.data.components = cloned.slice(index, index + count); index += count;
+                this._remapDirectComponentObjectIds(record.data.components, plannedIdBySource);
+            }
+        }
         const componentIdBySourceId = new Map();
         for (const { source, data } of plannedRecords) {
             const sourceComponents = source.data?.components || [];
@@ -1767,6 +2608,47 @@ export class WorldInteractions {
         }
         const copiedInstanceId = new Map();
         for (const { source, data } of plannedRecords) {
+            // Folder expansion spawns transient views asynchronously. Start a
+            // tool-created folder collapsed so placement owns only its planned
+            // authored objects and rollback cannot race an expansion loop.
+            if (atomic && source.type === 'core:directory') data.expanded = false;
+            if (atomic) data.components = (data.components || []).map(component => components?.api?.mapComponentReferences?.(component,
+                (reference, event) => {
+                    if (!reference.objectId || !plannedIdBySource.has(reference.objectId) || reference.scope === 'external' || reference.kind === 'space') return undefined;
+                    const objectId = plannedIdBySource.get(reference.objectId);
+                    if (typeof event.value === 'string') return objectId;
+                    return { ...event.value, objectId,
+                        ...(reference.componentId && componentIdBySourceId.has(reference.componentId)
+                            ? { componentId: componentIdBySourceId.get(reference.componentId) } : {}) };
+                }) || component);
+            if (atomic) for (const component of data.components || []) {
+                // Native action lists use their own target contract rather than
+                // reference fields. Walk only schema-declared action lists so
+                // unrelated user JSON with an objectId is never rewritten.
+                const diagnostics = components.api.getSchemaDiagnostics(component, { clone: false });
+                for (const { actions } of diagnostics.actionLists || []) for (const action of actions) {
+                    const target = action?.target;
+                    if (!target || target.scope === 'external' || !plannedIdBySource.has(target.objectId)) continue;
+                    target.objectId = plannedIdBySource.get(target.objectId);
+                    if (componentIdBySourceId.has(target.componentId)) target.componentId = componentIdBySourceId.get(target.componentId);
+                }
+            }
+            if (atomic && getParentAttachmentComponent(source)) {
+                const resolved = resolveAttachmentWorldMatrix(source, entities.api);
+                if (resolved.error) throw new Error(resolved.error);
+                const world = resolved.matrix.clone().premultiply(new THREE.Matrix4().makeTranslation(offset.x, offset.y, offset.z));
+                const position = new THREE.Vector3(), rotation = new THREE.Quaternion(), scale = new THREE.Vector3();
+                world.decompose(position, rotation, scale);
+                const euler = new THREE.Euler().setFromQuaternion(rotation);
+                data.position = this._plainFiniteVector(position); data.rotation = this._plainFiniteVector(euler); data.scale = this._plainFiniteVector(scale);
+                const attachment = getParentAttachmentComponent(source);
+                if (!plannedIdBySource.has(attachment.properties.parentObjectId)) {
+                    const adjusted = attachmentPropertiesForWorldMatrix(source, world, entities.api);
+                    if (adjusted.error) throw new Error(adjusted.error);
+                    const copiedAttachment = data.components.find(c => c.id === componentIdBySourceId.get(attachment.id));
+                    copiedAttachment.properties = adjusted.properties;
+                }
+            }
             const sourceInstanceId = source.data?.prefabLink?.instanceId
                 || source.data?.prefabInstance?.instanceId;
             if (!sourceInstanceId) continue;
@@ -1800,12 +2682,20 @@ export class WorldInteractions {
         }
 
         const records = [];
+        try {
         for (const { source, data } of plannedRecords) {
+            assertCurrent();
             data.id = plannedIdBySource.get(source.id);
-            const copy = await entities?.api?.spawn?.(source.type, data);
+            const copy = await entities?.api?.spawn?.(source.type, data, {
+                allowUnavailableType: source.isUnavailableType === true,
+                userInitiated: true,
+                ...(atomic ? { requiredId: data.id, deferComponentRuntime: true } : {})
+            });
             if (copy) {
                 records.push({ sourceId: source.id, copy });
             }
+            if (atomic && !copy) throw new Error('An object could not be copied');
+            assertCurrent();
         }
 
         // Spawn hooks are allowed to rewrite data.id, and an individual spawn
@@ -1843,7 +2733,19 @@ export class WorldInteractions {
             spaces?.api?.commitEntityTransform?.(copy.id);
         }
         for (const { sourceId, copy } of records) onCopy?.(sourceId, copy);
+        assertCurrent();
+        if (atomic) for (const { copy } of records) {
+            delete copy._deferComponentRuntime;
+            components?.api?.attachObject?.(copy);
+        }
         return records.map(({ copy }) => copy);
+        } catch (error) {
+            if (atomic) for (const { copy } of [...records].reverse()) {
+                delete copy._deferComponentRuntime;
+                entities?.api?.remove?.(copy.id, { reason: 'duplicate-rollback' });
+            }
+            throw error;
+        }
     }
 
     async _duplicateSelection() {
@@ -1862,6 +2764,7 @@ export class WorldInteractions {
         this._clearSelection();
         const scene = this.grid.modules.get('core.scene');
         for (const copy of spawned) {
+            if (!this._canSelectObjects()) break;
             if (!copy.mesh || !scene?.scene) continue;
             const helper = new SelectionBoxHelper(copy.mesh, this._selectionHighlightNumber(), {
                 entityId: copy.id
@@ -1893,12 +2796,18 @@ export class WorldInteractions {
                 label: 'Shapes',
                 icon: 'grid:cube',
                 disabled: !canSpawn,
-                submenu: BASIC_OBJECT_LIBRARY_ITEMS.map(({ label, icon, type }) => ({
+                submenu: SHAPE_OBJECT_LIBRARY_ITEMS.map(({ label, icon, type }) => ({
                     label,
                     icon,
                     disabled: !canSpawn,
                     action: () => this._spawn(type, point)
                 }))
+            },
+            {
+                label: EMPTY_OBJECT_LIBRARY_ITEM.label,
+                icon: EMPTY_OBJECT_LIBRARY_ITEM.icon,
+                disabled: !canSpawn,
+                action: () => this._spawn(EMPTY_OBJECT_LIBRARY_ITEM.type, point)
             },
             { separator: true },
             {
@@ -2098,8 +3007,15 @@ export class WorldInteractions {
 
         const typeName = entity.type.split(':')[1] || entity.type;
         const items = [
-            { header: typeName.charAt(0).toUpperCase() + typeName.slice(1) }
+            { header: entity.data?.aiDevAgent === true ? 'AI Dev avatar' : typeName.charAt(0).toUpperCase() + typeName.slice(1) }
         ];
+        // This information belongs to the shared object UI, so visitors can
+        // identify a bot even without installing its owner's AI Dev add-on.
+        if (entity.data?.aiDevAgent === true) items.push(
+            { label: `Owner: ${this._describeOwner(owner)}`, disabled: true },
+            { label: 'About this avatar', icon: 'grid:info',
+                action: () => this._showProperties(entity, screenX, screenY, 'Info') }
+        );
 
         // Surfaces that name an object away from the pointer (the Objects menu
         // list, the minimap) need a way to reach it; a world right-click is
@@ -2127,6 +3043,10 @@ export class WorldInteractions {
         if (entity.type === 'core:file') {
             // data.state is upgraded asynchronously when bytes exist in the
             // persistent store, so it survives restarts (memory blobs don't).
+            if (/\.vrm$/i.test(entity.data?.name || '')) items.push({
+                label: 'Import VRM avatar', icon: 'grid:model',
+                action: () => this.grid.modules.get('core.ui')?.api?.importVrmAvatar?.({ kind: 'world', entityId: entity.id })
+            });
             const isLocal = entity.data?.state === 'local';
             const canPreview = getFileDoubleClickActions(entity).includes('viewer');
             if (isLocal && entity.isMediaFile?.()) {
@@ -2165,6 +3085,24 @@ export class WorldInteractions {
                     label: isLocal ? 'Open Externally' : 'Download & Open Externally',
                     icon: isLocal ? 'grid:worldWeb' : 'grid:download',
                     action: () => entity.open?.()
+                });
+            }
+        }
+
+        if (this.grid.modules.get('core.assets')?.api?.listModelBones?.(entity.id)?.length) {
+            for (const [label, pose] of [['Create Bone Anchors', false], ['Create Pose Rig', true]]) {
+                items.push({
+                    label, icon: 'grid:move', disabled: !canModify || !canSpawn,
+                    action: async () => {
+                        try {
+                            const result = await this.grid.modules.get('core.assets')?.api?.createModelBoneAnchors?.(entity.id, { pose });
+                            if (!result) throw new Error('Rig creation is unavailable');
+                            this.grid.modules.get('core.ui')?.api?.showNotification?.(
+                                result.objectCount ? `Created ${result.objectCount} ${pose ? 'joint controls' : 'bone anchors'}` : 'These bone objects already exist', 3000);
+                        } catch (error) {
+                            this.grid.modules.get('core.ui')?.api?.showNotification?.(error?.message || 'Could not create rig objects', 3000);
+                        }
+                    }
                 });
             }
         }
@@ -2449,16 +3387,21 @@ export class WorldInteractions {
         this._endFreeTransform({ cancelActive: true });
     }
 
-    _dispatchObjectInteraction(objectId, source = 'world') {
+    _dispatchObjectInteraction(objectId, source = 'world', { waitForCompletion = false } = {}) {
         const api = this.grid.modules.get('core.components')?.api;
         if (!api?.dispatchObjectEvent) return false;
         try {
-            const result = api.dispatchObjectEvent(objectId, 'interact', { source });
-            Promise.resolve(result).catch((error) => {
+            const result = waitForCompletion
+                ? api.dispatchObjectEvent(objectId, 'interact', { source }, { waitForCompletion: true })
+                : api.dispatchObjectEvent(objectId, 'interact', { source });
+            const failed = (error) => {
                 console.error('[WorldInteractions] Object interaction failed:', error);
                 this.grid.modules.get('core.ui')?.api?.showNotification?.(
                     error?.message || 'Interaction failed', 3000);
-            });
+                return false;
+            };
+            if (waitForCompletion) return Promise.resolve(result).then(value => value !== false, failed);
+            Promise.resolve(result).catch(failed);
             return true;
         } catch (error) {
             console.error('[WorldInteractions] Object interaction failed:', error);
@@ -2468,29 +3411,48 @@ export class WorldInteractions {
         }
     }
 
-    _onEntityDoubleClick({ entityId, object }) {
-        if (this.moveState || this.dragState || this.rotateState) return;
+    _onEntityDoubleClick(data) {
+        const { entityId, object } = data;
+        if (this.moveState || this.dragState || this.rotateState) {
+            data.handled = true;
+            return;
+        }
         // Double-clicking a media control is two button presses, already
         // handled at mousedown — don't also fire the default interaction.
-        if (object?.userData?.mediaAction) return;
+        if (object?.userData?.mediaAction) {
+            data.handled = true;
+            return;
+        }
 
         const entity = this.grid.modules.get('core.entities')?.api?.get?.(entityId);
         if (!entity || entity.type === 'core:avatar') return;
         // An enabled Interaction Settings component or interact Trigger owns
         // double-click before any legacy object/file default, so no-code
         // actions behave consistently without a separate input layer.
-        if (this._getInteraction(entity.id)) {
-            this._dispatchObjectInteraction(entity.id, 'double-click');
+        const interaction = this._getInteraction(entity.id);
+        if (interaction) {
+            data.handled = true;
+            // The first click already activated a single-click object. Claim
+            // the double-click so it cannot also open a file or toggle free look.
+            if (interaction.activation !== 'single-click') this._dispatchObjectInteraction(entity.id, 'double-click');
+            return;
+        }
+        if (this._isJointTransformTarget(entity)) {
+            data.handled = true;
             return;
         }
         // Resolve file behavior here instead of through FileEntity.onInteract:
         // live file instances survive core.files reloads and may retain the old
         // defaults that played media or opened generic files automatically.
         if (entity.type === 'core:file') {
+            if (getFileDoubleClickAction(entity) !== 'none') data.handled = true;
             this._onFileDoubleClick(entity);
             return;
         }
-        entity.onInteract?.({ type: 'dblclick' });
+        if (typeof entity.onInteract === 'function') {
+            data.handled = true;
+            entity.onInteract({ type: 'dblclick' });
+        }
     }
 
     _onFileDoubleClick(entity) {
@@ -2562,7 +3524,8 @@ export class WorldInteractions {
     // Move the local camera to an exact finite position. Coordinate
     // teleports preserve the current view direction unless an explicit,
     // distinct lookAt target is supplied (Go To supplies the entity center).
-    teleportTo(position, { lookAt = null } = {}) {
+    teleportTo(position, { lookAt = null, kind = 'general' } = {}) {
+        if (!allowSpaceTeleport(this.grid, kind)) return false;
         const scene = this.grid.modules.get('core.scene');
         const camera = scene?.camera;
         const coordinates = [position?.x, position?.y, position?.z];
@@ -2598,19 +3561,19 @@ export class WorldInteractions {
     }
 
     async _spawn(type, point) {
-        return await this.spawnEntity(type, {
-            x: point.x,
-            y: point.y + 0.5,
-            z: point.z
-        });
+        const position = { x: point.x, y: point.y + 0.5, z: point.z };
+        if (type === 'core:group') return this.spawnEntityFromData(type, { ...emptyObjectHelperData(), position });
+        return await this.spawnEntity(type, position);
     }
 
     async spawnEntity(type, position) {
         return await this.spawnEntityFromData(type, { position }, 'spawn');
     }
 
-    async spawnEntityFromData(type, data, historyLabel = 'spawn') {
-        if (!this._canLocally('entity:spawn')) {
+    async spawnEntityFromData(type, data, historyLabel = 'spawn', options = {}) {
+        if (this.history.busy) return null;
+        if (options.signal?.aborted || options.isCurrent?.() === false) return null;
+        if (!this._canLocally('entity:spawn', null, null, type)) {
             this.grid.modules.get('core.ui')?.api?.showNotification?.(
                 'You do not have permission to spawn entities here', 2500);
             return null;
@@ -2626,24 +3589,142 @@ export class WorldInteractions {
         const entities = this.grid.modules.get('core.entities');
         if (!entities?.api?.spawn) return null;
 
-        const entity = await entities.api.spawn(type, data, { placement: true });
+        const entity = await entities.api.spawn(type, data, {
+            placement: options.placement !== false, userInitiated: true
+        });
 
         if (!entity) {
             this.grid.modules.get('core.ui')?.api?.showNotification?.(`Could not spawn ${type}`, 2500);
+            return null;
+        }
+        if (options.signal?.aborted || options.isCurrent?.() === false || !this._canLocally('entity:spawn', null, null, type)) {
+            entities.api.remove(entity.id, { reason: 'placement-cancelled' });
             return null;
         }
         this._pushSpawnUndo(historyLabel, [entity]);
         return entity;
     }
 
-    async spawnEntityGraphFromData(records, historyLabel = 'spawn graph') {
+    async spawnEntityGraphFromData(records, historyLabel = 'spawn graph', options = {}) {
+        if (this.history.busy) throw new Error('A history operation is in progress');
         if (!this._canLocally('entity:spawn')) {
             throw new Error('You do not have permission to spawn entities here');
         }
         this._validateGraphRecords(records);
-        const spawned = await this._spawnGraphRecords(records);
+        const spawned = await this._spawnGraphRecords(records, options);
         this._pushGraphSpawnUndo(historyLabel, spawned);
         return spawned;
+    }
+
+    // Bone creation and prop parenting share one history entry. Preparation
+    // uses draft helpers, then recomputes against the current pose after the
+    // asynchronous spawn so animation cannot be baked into a prop's offsets.
+    async spawnBoneAnchorGraph(records, modelId, helperIds, options = {}) {
+        const historyLabel = options.pose === true ? 'create joint controls' : 'create bone anchors';
+        if (this.history.busy) throw new Error('A history operation is in progress');
+        if (!Array.isArray(records)) throw new Error('Choose a bone helper graph');
+        if (records.length) this._validateGraphRecords(records);
+        const entities = this.grid.modules.get('core.entities')?.api;
+        const source = entities?.get?.(modelId), token = modelAttachmentSourceToken(source);
+        const owner = this.grid.modules.get('core.users')?.api?.getCurrentUser?.()?.publicKey;
+        const context = () => JSON.stringify([this.grid.modules.get('core.spaces')?.api?.getContext?.(),
+            this.grid.modules.get('core.spaces')?.api?.getActiveLayer?.()]);
+        const initialContext = context();
+        const assertWorld = () => {
+            const current = this.grid.modules.get('core.entities')?.api?.get?.(modelId);
+            if (this._destroyed || context() !== initialContext
+                || this.grid.modules.get('core.users')?.api?.getCurrentUser?.()?.publicKey !== owner
+                || !current || (!this._activeEntityIds().has(modelId) && !isActiveAvatar(current))
+                || !this._canLocally('entity:modify', current.data.owner, current.data.mutationAccess)) {
+                throw new Error('The active rig or edit permission changed');
+            }
+        };
+        const assertPlacement = () => {
+            assertWorld();
+            if (!token || options.signal?.aborted || options.isCurrent?.() === false
+                || this.grid.modules.get('core.entities')?.api !== entities
+                || modelAttachmentSourceToken(entities.get(modelId)) !== token
+                || !this._canLocally('entity:spawn')) throw new Error('Bone helper creation was cancelled');
+        };
+        assertPlacement();
+        const draft = new Map(records.map(record => [record.data.id, { id: record.data.id,
+            type: record.type, data: record.data, position: record.data.position,
+            rotation: record.data.rotation, scale: record.data.scale }]));
+        if (!Array.isArray(helperIds) || records.some(record => !helperIds.includes(record.data.id))) {
+            throw new Error('The graph contains an unrelated object');
+        }
+        const preview = { get: id => draft.get(id) || entities.get(id), getAll: () => [...entities.getAll(), ...draft.values()] };
+        this._assertBoneAttachmentChanges(planBoneHelperAdoption(preview,
+            new Set([...this._activeEntityIds(), ...draft.keys()]), modelId, helperIds, options), 'after');
+        const rollback = spawned => {
+            for (const entity of [...spawned].reverse()) if (this.grid.modules.get('core.entities')?.api?.get?.(entity.id) === entity) {
+                this.grid.modules.get('core.entities').api.remove(entity.id, { reason: 'bone-helper-rollback' });
+            }
+        };
+        let spawned = [], changes = [], applied = false;
+        try {
+            spawned = await this._spawnGraphRecords(records, { ...options,
+                isCurrent: () => { try { assertPlacement(); return true; } catch { return false; } } });
+            assertPlacement();
+            changes = planBoneHelperAdoption(entities, this._activeEntityIds(), modelId, helperIds, options);
+            this._applyBoneAttachmentChanges(changes, 'after');
+            applied = true;
+            if (!changes.length) {
+                if (spawned.length) this._pushGraphSpawnUndo(historyLabel, spawned);
+                return { spawned, reattachedCount: 0 };
+            }
+            const snapshots = spawned.map(entity => this._serializeEntity(entity)), ids = snapshots.map(snapshot => snapshot.id);
+            const created = new Set(ids), changedIds = new Set(changes.map(change => change.entityId));
+            // Undo also depends on the helpers props came from when switching
+            // sets. Do not restore an attachment onto a changed/deleted helper.
+            const dependencies = new Set([...helperIds, ...changes.map(change => change.before.properties.parentObjectId)]);
+            dependencies.delete(modelId);
+            const existing = [...dependencies].filter(id => !created.has(id)).map(id => ({ id,
+                attachment: JSON.stringify(entities.get(id).data.components.find(c => c.type === 'parent-attachment')) }));
+            const assertExisting = () => {
+                assertWorld();
+                for (const saved of existing) {
+                    const helper = this._getActiveEntity(saved.id);
+                    if (!helper || JSON.stringify(helper.data.components.find(c => c.type === 'parent-attachment')) !== saved.attachment) {
+                        throw new Error('An existing bone helper changed; retry the operation');
+                    }
+                }
+            };
+            this.history.push({ label: historyLabel,
+                undo: () => {
+                    assertExisting();
+                    for (const snapshot of snapshots) {
+                        const entity = this._getActiveEntity(snapshot.id);
+                        if (!entity || !this._canLocally('entity:delete', entity.data.owner, entity.data.mutationAccess)
+                            || JSON.stringify(this._serializeEntity(entity)) !== JSON.stringify(snapshot)) {
+                            throw new Error('A bone helper or its delete permission changed');
+                        }
+                    }
+                    const activeIds = this._activeEntityIds();
+                    for (const entity of this.grid.modules.get('core.entities').api.getAll()) {
+                        if (!activeIds.has(entity.id) || created.has(entity.id) || changedIds.has(entity.id)) continue;
+                        if (entity.data?.components?.some(c => c.type === 'parent-attachment'
+                            && ['parentObjectId', 'boneModelObjectId', 'ikPoleObjectId'].some(key => created.has(c.properties?.[key])))) {
+                            throw new Error('Another object now uses these bone helpers; undo its attachment first');
+                        }
+                    }
+                    this._applyBoneAttachmentChanges(changes, 'before');
+                    this._removeByIds(ids);
+                },
+                redo: async () => {
+                    assertExisting();
+                    this._assertBoneAttachmentChanges(changes, 'after');
+                    const restored = snapshots.length ? await this._respawnGraphSnapshots(snapshots) : [];
+                    try { assertExisting(); this._applyBoneAttachmentChanges(changes, 'after'); }
+                    catch (error) { rollback(restored); throw error; }
+                }
+            });
+            return { spawned, reattachedCount: changes.length };
+        } catch (error) {
+            if (applied) this._applyBoneAttachmentChanges(changes, 'before');
+            rollback(spawned);
+            throw error;
+        }
     }
 
     /**
@@ -2652,8 +3733,8 @@ export class WorldInteractions {
      * object reuse its ID in the replacement graph.
      */
     _validateGraphRecords(records, { ignoreExistingId = null } = {}) {
-        if (!Array.isArray(records) || !records.length || records.length > 256) {
-            throw new Error('Prefab graphs must contain between 1 and 256 objects');
+        if (!Array.isArray(records) || !records.length || records.length > PREFAB_MAX_OBJECTS) {
+            throw new Error(`Prefab graphs must contain between 1 and ${PREFAB_MAX_OBJECTS} objects`);
         }
         const entities = this.grid.modules.get('core.entities');
         const types = new Set(entities?.api?.getTypes?.() || []);
@@ -2681,19 +3762,26 @@ export class WorldInteractions {
      * until every object exists, removing everything already created if any
      * child fails.
      */
-    async _spawnGraphRecords(records) {
+    async _spawnGraphRecords(records, options = {}) {
         const entities = this.grid.modules.get('core.entities');
         const scene = this.grid.modules.get('core.scene');
-        records = scene?.api?.preparePlacementGraph?.(records) || records;
+        // Flatland enlarges placements so they read from overhead. Graphs
+        // calibrated in world meters (joint anchors, rest lengths) opt out.
+        if (options.exactScale !== true) {
+            records = scene?.api?.preparePlacementGraph?.(records) || records;
+        }
         const spawned = [];
         try {
             for (const record of records) {
+                if (options.signal?.aborted || options.isCurrent?.() === false || !this._canLocally('entity:spawn')) throw new Error('Placement was cancelled');
                 const entity = await entities.api.spawn(record.type, record.data, {
                     requiredId: record.data.id,
-                    deferComponentRuntime: true
+                    deferComponentRuntime: true,
+                    userInitiated: true
                 });
                 if (!entity) throw new Error(`Could not create '${record.type}'`);
                 spawned.push(entity);
+                if (options.signal?.aborted || options.isCurrent?.() === false || !this._canLocally('entity:spawn')) throw new Error('Placement was cancelled');
             }
         } catch (error) {
             for (const entity of [...spawned].reverse()) {
@@ -2722,6 +3810,7 @@ export class WorldInteractions {
      * holding neither the original object nor a complete graph.
      */
     async replaceEntityWithGraph(sourceEntityId, records, historyLabel = 'unpack') {
+        if (this.history.busy) throw new Error('A history operation is in progress');
         const entities = this.grid.modules.get('core.entities');
         const source = entities?.api?.get?.(sourceEntityId);
         if (!source) throw new Error('That object is no longer in this space');
@@ -2770,6 +3859,7 @@ export class WorldInteractions {
     // Grid-native folder: contents exist only in the space (blob store),
     // unlike imported OS folders. Spawns empty and immediately renamable.
     async _spawnFolder(point, screenX, screenY) {
+        if (!this._canLocally('entity:spawn', null, null, 'core:directory')) return;
         const entities = this.grid.modules.get('core.entities');
         if (!entities?.api?.spawn) return;
 
@@ -2779,7 +3869,7 @@ export class WorldInteractions {
             origin: 'grid',
             children: [],
             expanded: false
-        });
+        }, { userInitiated: true });
         if (!entity) return;
 
         this._pushSpawnUndo('new folder', [entity]);
@@ -2818,7 +3908,7 @@ export class WorldInteractions {
 
         const entities = this.grid.modules.get('core.entities');
         const id = entity.id;
-        this.history.push({
+        this._pushWorldUndo({
             label: historyLabel,
             undo: () => {
                 const e = entities?.api?.get?.(id);
@@ -2828,7 +3918,7 @@ export class WorldInteractions {
                 const e = entities?.api?.get?.(id);
                 if (e) this._applyRename(e, name);
             }
-        });
+        }, { entityIds: [id] });
         return true;
     }
 
@@ -2892,7 +3982,7 @@ export class WorldInteractions {
 
         const entities = this.grid.modules.get('core.entities');
         const id = entity.id;
-        this.history.push({
+        this._pushWorldUndo({
             label: historyLabel,
             undo: () => {
                 const current = entities?.api?.get?.(id);
@@ -2902,7 +3992,7 @@ export class WorldInteractions {
                 const current = entities?.api?.get?.(id);
                 if (current) this._applyDisplayLabel(current, after);
             }
-        });
+        }, { entityIds: [id] });
         return true;
     }
 
@@ -3004,6 +4094,13 @@ export class WorldInteractions {
 
         const items = [
             { header: `${n} objects selected` },
+            ...[['Move All', 'translate', 'grid:move'], ['Rotate All', 'rotate', 'grid:rotate'],
+                ['Transform All', 'scale', 'grid:ruler']].map(([label, mode, icon]) => ({
+                label, icon,
+                disabled: !targets.some(target => this._canLocally(
+                    'entity:modify', target.data?.owner, target.data?.mutationAccess)),
+                action: () => this._beginGroupTransform(targets, mode)
+            })),
             {
                 label: 'Clone All',
                 icon: 'grid:copy',
@@ -3225,6 +4322,183 @@ export class WorldInteractions {
     }
 
     // --- Free transform: drag gizmos for move / rotate / per-axis scale ---
+    _isJointTransformTarget(entity) {
+        return entity?.type === 'core:group' && !!entity.mesh
+            && (entity.data?.components?.some(component => component.enabled !== false
+                && component.type === 'empty-helper')
+                || !!getParentAttachmentComponent(entity)?.properties?.parentBone);
+    }
+
+    _onEntityClick(data) {
+        if (this.entityPick || this.moveState || this.dragState || this.rotateState
+            || this.boxState || this._gizmoBusy() || data.alt) return;
+        const entity = this._getActiveEntity(data.entityId);
+        if (entity && !data.shift && !data.object?.userData?.mediaAction
+            && this._getInteraction(entity.id)?.activation === 'single-click') {
+            if (this.freeTransform?.selectionDriven) this._endFreeTransform();
+            // Native dblclick includes click(detail=1), click(detail=2), then
+            // dblclick. Run a single-click interaction only on the first one.
+            if ((data.clickCount || 1) === 1) this._dispatchObjectInteraction(entity.id, 'single-click');
+            return;
+        }
+        if (!this._isJointTransformTarget(entity)) {
+            if (this.freeTransform?.selectionDriven) this._endFreeTransform();
+            if (data.cameraSelection) this._onCameraSelectionClick(data);
+            return;
+        }
+        if (!this._canLocally('entity:modify', entity.data?.owner, entity.data?.mutationAccess)) return;
+        if (!data.shift && this.freeTransform?.selectionDriven
+            && this.freeTransform.entity.id === entity.id) return;
+        this._onCameraSelectionClick(data);
+        if (data.shift) {
+            if (this.freeTransform?.selectionDriven) this._endFreeTransform();
+            return;
+        }
+        try {
+            this._beginJointTransform(entity);
+        } catch (error) {
+            this.grid.modules.get('core.ui')?.api?.showNotification?.(error.message, 3000);
+        }
+    }
+
+    _syncJointTransform() {
+        const session = this.freeTransform;
+        if (!session?.selectionDriven) return;
+        const { entity, controls, jointProxy } = session;
+        const scene = this.grid.modules.get('core.scene');
+        if (this._getActiveEntity(entity.id) !== entity || !this._isJointTransformTarget(entity)
+            || !entity.mesh.visible || controls.camera !== interactionCamera(scene)
+            || !this._canLocally('entity:modify', entity.data?.owner, entity.data?.mutationAccess)) {
+            this._endFreeTransform({ cancelActive: true });
+            return;
+        }
+        try { assertBonePoseEditAllowed({ grid: this.grid, component: getParentAttachmentComponent(entity) }); }
+        catch { this._endFreeTransform({ cancelActive: true }); return; }
+        if (controls.dragging || this._gizmoUndoBefore) return;
+        entity.mesh.updateWorldMatrix(true, false);
+        entity.mesh.matrixWorld.decompose(jointProxy.position, jointProxy.quaternion, jointProxy.scale);
+        jointProxy.updateMatrixWorld(true);
+    }
+
+    _prioritizeJointControlPicking(controls) {
+        const world = this, pointerHover = controls.pointerHover;
+        const raycaster = new THREE.Raycaster();
+        // A visible control wins where it overlaps another control's gizmo.
+        // Clearing the hovered axis lets the normal world click/pick route
+        // select it, without beginning or committing a transform on the old one.
+        controls.pointerHover = function(pointer) {
+            pointerHover.call(this, pointer);
+            const session = world.freeTransform;
+            if (!pointer || this.dragging || !this.axis || !session?.selectionDriven
+                || session.controls !== this) return;
+            const scene = world.grid.modules.get('core.scene');
+            setLayerAwareRaycasterFromCamera(raycaster, pointer, this.camera);
+            const hit = intersectEntityPickupTarget(raycaster, scene?.scene,
+                hits => scene?._sortFlatlandIntersections?.(hits) || hits, { selection: false });
+            const target = world._getActiveEntity(hit?.object.userData.entityId);
+            if (!target || target.id === session.entity.id || !world._isJointTransformTarget(target)
+                || !world._canLocally('entity:modify', target.data?.owner, target.data?.mutationAccess)) return;
+            try { assertBonePoseEditAllowed({ grid: world.grid, component: getParentAttachmentComponent(target) }); }
+            catch { return; }
+            this.axis = null;
+        };
+        return () => { controls.pointerHover = pointerHover; };
+    }
+
+    _beginJointTransform(entity) {
+        this._endFreeTransform();
+        assertBonePoseEditAllowed({ grid: this.grid, component: getParentAttachmentComponent(entity) });
+        const scene = this.grid.modules.get('core.scene');
+        const camera = interactionCamera(scene);
+        if (!camera || !scene?.renderer || !scene.scene || scene.renderer.xr?.isPresenting) return false;
+        // An idle selection follows the rendered bone without taking ownership
+        // of its pose. Only a handle drag materializes and edits the world TRS.
+        const jointProxy = new THREE.Object3D();
+        scene.scene.add(jointProxy);
+        const flatland = scene.api?.isFlatlandPresentationActive?.() === true;
+        const controls = new TransformControls(camera, scene.renderer.domElement);
+        if (flatland) this._configureFlatlandRotationMath(controls);
+        controls.setSize(0.8);
+        const pose = getParentAttachmentComponent(entity)?.properties?.boneMode === 'pose';
+        controls.setMode(pose ? 'rotate' : 'translate');
+        controls.setSpace(pose ? 'local' : 'world');
+        const releaseControlPicking = this._prioritizeJointControlPicking(controls);
+        const configure = () => this._configureFreeTransformControls(controls, { flatland });
+        configure();
+        controls.attach(jointProxy);
+        const helper = controls.getHelper();
+        helper.traverse(node => { node.renderOrder = 1_000_000; });
+        scene.scene.add(helper);
+        const session = this.freeTransform = {
+            entity, controls, transformObject: jointProxy, jointProxy, selectionDriven: true, flatland, releaseControlPicking,
+            flatlandAdapter: null,
+            hud: this._buildGizmoHud(controls, {
+                flatland, jointName: entity.data?.name || 'Joint', onModeChange: configure,
+                rigModelId: boneModelObjectId(getParentAttachmentComponent(entity)?.properties)
+            })
+        };
+        controls.addEventListener('dragging-changed', event => {
+            if (event.value) {
+                try {
+                    if (!this._canLocally('entity:modify', entity.data?.owner, entity.data?.mutationAccess)) {
+                        throw new Error('You do not have permission to edit this joint');
+                    }
+                    this._gizmoUndoBefore = this._beginTransformEdit([entity], { live: true });
+                    entity._suspendAmbientMotion = true;
+                    if (flatland) {
+                        jointProxy.updateMatrixWorld(true);
+                        session.flatlandAdapter = new FlatlandTransformAdapter(entity, jointProxy.matrixWorld);
+                        session.flatlandAdapter.proxy = jointProxy;
+                    }
+                } catch (error) {
+                    this._endFreeTransform({ cancelActive: true });
+                    this.grid.modules.get('core.ui')?.api?.showNotification?.(error.message, 3000);
+                }
+            } else if (this._gizmoUndoBefore) {
+                const before = this._gizmoUndoBefore;
+                this._gizmoUndoBefore = null;
+                try { this._pushTransformUndo('joint transform', before); }
+                finally {
+                    session.flatlandAdapter = null;
+                    entity._suspendAmbientMotion = false;
+                }
+                // The handle release also generates a canvas click. It must
+                // not select whichever bone is now underneath that handle.
+                const suppress = event => { event.stopPropagation(); event.preventDefault(); };
+                window.addEventListener('click', suppress, { capture: true, once: true });
+                setTimeout(() => window.removeEventListener('click', suppress, true), 0);
+            }
+        });
+        controls.addEventListener('objectChange', () => {
+            if (!this._gizmoUndoBefore || this.freeTransform !== session) return;
+            if (session.flatlandAdapter) session.flatlandAdapter.apply({ minY: -Infinity });
+            else {
+                entity.position.copy(jointProxy.position);
+                entity.rotation.copy(jointProxy.rotation);
+                entity.scale.copy(jointProxy.scale);
+            }
+            this._syncPreviewMesh(entity, this._plainTransform(entity));
+            scene.api?.refreshFlatlandPresentation?.(entity);
+            this._previewTransformEdit(this._gizmoUndoBefore);
+        });
+        this._syncJointTransform();
+        window.addEventListener('keydown', this._onFreeTransformKeyDown, true);
+        window.addEventListener('keyup', this._onFreeTransformKeyUp, true);
+        return true;
+    }
+
+    _configureFlatlandRotationMath(controls) {
+        const pointerMove = controls.pointerMove;
+        controls.pointerMove = function(pointer) {
+            // Three selects its planar-ring math only for an EXACTLY
+            // parallel eye/axis. The overhead camera quaternion leaves a
+            // ~2e-16 Z component, which otherwise selects perspective
+            // rotation speed tied to the 250-unit camera altitude.
+            if (this.mode === 'rotate' && this.axis === 'Y') this.eye.set(0, 1, 0);
+            return pointerMove.call(this, pointer);
+        };
+    }
+
     _configureFreeTransformControls(controls, {
         flatland = false,
         resizeOnly = false
@@ -3257,6 +4531,72 @@ export class WorldInteractions {
             controls.showY = true;
             controls.showZ = false;
         }
+    }
+
+    _beginGroupTransform(targets, mode = 'translate') {
+        this._endFreeTransform();
+        this._cancelMove();
+        this._cancelRotate();
+        targets = targets.filter(entity => entity?.mesh && this._canLocally(
+            'entity:modify', entity.data?.owner, entity.data?.mutationAccess));
+        const scene = this.grid.modules.get('core.scene');
+        const camera = interactionCamera(scene);
+        if (!targets.length || !camera || !scene?.renderer || !scene.scene) return false;
+        this._beginTransformEdit(targets);
+        const flatland = scene.api?.isFlatlandPresentationActive?.() === true;
+        for (const entity of targets) {
+            entity._suspendAmbientMotion = true;
+            this._syncPreviewMesh(entity, this._plainTransform(entity));
+            scene.api?.refreshFlatlandPresentation?.(entity);
+        }
+        let adapter;
+        const rebase = () => {
+            adapter = new GroupTransformAdapter(targets, entity => flatland
+                ? scene.api?.getFlatlandPresentationMatrix?.(entity,
+                    this._matrixFromTransform(this._plainTransform(entity)), new THREE.Matrix4())
+                : null);
+            if (this.freeTransform?.transformObject) {
+                adapter.proxy = this.freeTransform.transformObject;
+                adapter.proxy.position.copy(adapter.center);
+                adapter.proxy.quaternion.identity();
+                adapter.proxy.scale.setScalar(1);
+            }
+        };
+        rebase();
+        const proxy = adapter.proxy;
+        scene.scene.add(proxy);
+        const controls = new TransformControls(camera, scene.renderer.domElement);
+        if (flatland) this._configureFlatlandRotationMath(controls);
+        controls.setMode(mode);
+        const configure = () => this._configureFreeTransformControls(controls, { flatland });
+        configure();
+        controls.attach(proxy);
+        const helper = controls.getHelper();
+        helper.traverse(node => { node.renderOrder = 1_000_000; });
+        scene.scene.add(helper);
+        controls.addEventListener('dragging-changed', event => {
+            if (event.value) {
+                this._gizmoUndoBefore = this._beginTransformEdit(targets, { live: true });
+            } else if (this._gizmoUndoBefore) {
+                this._pushTransformUndo('group transform', this._gizmoUndoBefore, { keepSuspended: true });
+                this._gizmoUndoBefore = null;
+                rebase();
+            }
+        });
+        controls.addEventListener('objectChange', () => {
+            adapter.apply();
+            for (const entity of targets) {
+                this._syncPreviewMesh(entity, this._plainTransform(entity));
+                scene.api?.refreshFlatlandPresentation?.(entity);
+            }
+            this._previewTransformEdit(this._gizmoUndoBefore);
+        });
+        this.freeTransform = { entity: targets[0], targets, controls, transformObject: proxy,
+            groupProxy: proxy, flatlandAdapter: flatland ? adapter : null,
+            hud: this._buildGizmoHud(controls, { flatland, onModeChange: configure }) };
+        window.addEventListener('keydown', this._onFreeTransformKeyDown, true);
+        window.addEventListener('keyup', this._onFreeTransformKeyUp, true);
+        return true;
     }
 
     _beginFreeTransform(entity, { resizeOnly = false, resizePolicy = null } = {}) {
@@ -3295,13 +4635,16 @@ export class WorldInteractions {
         const transformObject = flatlandAdapter?.proxy || entity.mesh;
 
         const controls = new TransformControls(activeCamera, scene.renderer.domElement);
+        if (flatlandAdapter) this._configureFlatlandRotationMath(controls);
         controls.setMode('scale');
         this._configureFreeTransformControls(controls, {
             flatland: !!flatlandAdapter,
             resizeOnly
         });
         controls.attach(transformObject);
-        scene.scene.add(controls);
+        const helper = controls.getHelper();
+        helper.traverse(node => { node.renderOrder = 1_000_000; });
+        scene.scene.add(helper);
 
         // Spatial mode drives the mesh directly. Flatland drives a presented
         // proxy and maps its canvas-aligned deltas back to canonical state.
@@ -3317,11 +4660,10 @@ export class WorldInteractions {
                 transformObject.scale.set(constrained.x, constrained.y, constrained.z);
             }
             if (flatlandAdapter) {
-                flatlandAdapter.apply({ minY: 0 });
+                flatlandAdapter.apply({ minY: -Infinity });
                 this._syncPreviewMesh(entity, this._plainTransform(entity));
                 scene.api?.refreshFlatlandPresentation?.(entity);
             } else {
-                if (entity.mesh.position.y < 0) entity.mesh.position.y = 0;
                 entity.position.copy(entity.mesh.position);
                 entity.rotation.copy(entity.mesh.rotation);
                 entity.scale.copy(entity.mesh.scale);
@@ -3385,7 +4727,7 @@ export class WorldInteractions {
         if (mode && !this.freeTransform.resizeOnly) {
             this.freeTransform.controls.setMode(mode);
             this._configureFreeTransformControls(this.freeTransform.controls, {
-                flatland: !!this.freeTransform.flatlandAdapter,
+                flatland: this.freeTransform.flatland === true || !!this.freeTransform.flatlandAdapter,
                 resizeOnly: false
             });
             this.freeTransform.hud?.sync();
@@ -3393,8 +4735,9 @@ export class WorldInteractions {
             return;
         }
         if (event.key === 'Escape' || event.key === 'Enter') {
+            event.preventDefault?.();
             event.stopPropagation();
-            this._endFreeTransform();
+            this._endFreeTransform({ cancelActive: event.key === 'Escape' && this.freeTransform.selectionDriven });
         }
     }
 
@@ -3416,9 +4759,13 @@ export class WorldInteractions {
         resizeOnly = false,
         resizePolicy = null,
         flatland = false,
-        onModeChange = null
+        onModeChange = null,
+        jointName = null,
+        rigModelId = null
     } = {}) {
         const hud = document.createElement('div');
+        hud.setAttribute('role', 'toolbar');
+        hud.setAttribute('aria-label', jointName ? 'Joint transform controls' : 'Transform controls');
         hud.style.cssText =
             'position:fixed;left:50%;bottom:24px;transform:translateX(-50%);display:flex;gap:6px;' +
             'align-items:center;background:rgba(20,20,30,0.95);border:1px solid rgba(255,255,255,0.15);' +
@@ -3436,6 +4783,13 @@ export class WorldInteractions {
             hud.appendChild(btn);
             return btn;
         };
+
+        if (jointName) {
+            const label = document.createElement('span');
+            label.textContent = String(jointName).slice(0, 128);
+            label.style.cssText = 'color:#eee;max-width:220px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;padding:0 6px;';
+            hud.appendChild(label);
+        }
 
         const modeButtons = (resizeOnly ? [
             ['Resize', 'scale', 'Drag the local width and height handles']
@@ -3478,18 +4832,32 @@ export class WorldInteractions {
         doneBtn.style.color = '#fff';
         doneBtn.style.background = 'rgba(99,102,241,0.5)';
 
+        const pins = rigModelId ? createRigPinControls(this, rigModelId, controls) : null;
+        if (pins) {
+            const actions = document.createElement('div');
+            actions.style.cssText = 'display:flex;flex-wrap:wrap;align-items:center;justify-content:center;gap:6px;';
+            while (hud.firstChild) actions.appendChild(hud.firstChild);
+            hud.style.flexDirection = 'column';
+            hud.style.borderRadius = '16px';
+            hud.style.maxWidth = 'calc(100vw - 32px)';
+            hud.appendChild(pins.el);
+            hud.appendChild(actions);
+        }
+
         const sync = () => {
             for (const [mode, btn] of modeButtons) {
                 const active = controls.mode === mode;
+                btn.setAttribute('aria-pressed', String(active));
                 btn.style.color = active ? '#fff' : '#bbb';
                 btn.style.background = active ? 'rgba(99,102,241,0.5)' : 'none';
             }
             if (spaceBtn) spaceBtn.textContent = controls.space === 'world' ? 'World' : 'Local';
+            pins?.sync();
         };
         sync();
 
         document.body.appendChild(hud);
-        return { el: hud, sync };
+        return { el: hud, sync, destroy: () => pins?.destroy() };
     }
 
     _endFreeTransform({ cancelActive = false } = {}) {
@@ -3499,7 +4867,12 @@ export class WorldInteractions {
             controls,
             hud,
             resizeOnly,
-            flatlandAdapter
+            flatlandAdapter,
+            targets = [entity],
+            groupProxy,
+            jointProxy,
+            selectionDriven,
+            releaseControlPicking
         } = this.freeTransform;
         this.freeTransform = null;
 
@@ -3507,23 +4880,28 @@ export class WorldInteractions {
             if (cancelActive) {
                 this._cancelTransformEdit(this._gizmoUndoBefore);
             } else {
-                this._pushTransformUndo(resizeOnly ? 'resize' : 'transform', this._gizmoUndoBefore, {
-                    keepSuspended: true
+                this._pushTransformUndo(selectionDriven ? 'joint transform' : resizeOnly ? 'resize' : 'transform', this._gizmoUndoBefore, {
+                    keepSuspended: !selectionDriven
                 });
             }
             this._gizmoUndoBefore = null;
         }
         this._gizmoResizeStart = null;
-        this._releaseTransformEdit(entity);
-
-        entity._suspendAmbientMotion = false;
+        for (const target of targets) {
+            this._releaseTransformEdit(target);
+            target._suspendAmbientMotion = false;
+        }
+        hud?.destroy?.();
         hud?.el?.remove();
+        releaseControlPicking?.();
         controls.detach();
-        controls.removeFromParent();
+        controls.getHelper().removeFromParent();
         controls.dispose();
         flatlandAdapter?.proxy?.removeFromParent?.();
+        groupProxy?.removeFromParent();
+        jointProxy?.removeFromParent();
         const scene = this.grid.modules.get('core.scene');
-        if (flatlandAdapter) {
+        if (flatlandAdapter && !groupProxy) {
             this._syncPreviewMesh(entity, this._visibleTransform(entity));
             scene?.api?.refreshFlatlandPresentation?.(entity);
         }
@@ -3609,7 +4987,9 @@ export class WorldInteractions {
         const entities = this.grid.modules.get('core.entities');
         return this._normalizeMultiEntityIds(entityIds)
             .map((id) => entities?.api?.get?.(id))
-            .filter((entity) => entity && entity.type !== 'core:avatar');
+            .filter((entity) => entity
+                && entity.type !== 'core:avatar'
+                && !entity.isUnavailableType);
     }
 
     _buildMultiPropertiesOptions(entityIds, paramsRef = null) {
@@ -3753,9 +5133,44 @@ export class WorldInteractions {
     // The properties pane writes straight onto entity.data. History records the
     // keys an edit touched, so undo can put them back the same way the pane
     // wrote them: live value, folder-child metadata, runtime hook, commit.
+    _captureFolderChildReference(entity) {
+        const entities = this.grid.modules.get('core.entities');
+        const path = [];
+        const seen = new Set();
+        let current = entity;
+        while (current.data?.parentDir) {
+            if (seen.has(current.id)) return null;
+            seen.add(current.id);
+            const parent = entities?.api?.get?.(current.data.parentDir);
+            if (!parent?.children?.some?.((child) => child.cid === current.data.childId)) return null;
+            path.unshift(current.data.childId);
+            current = parent;
+        }
+        return path.length ? { rootId: current.id, path } : null;
+    }
+
+    _resolveFolderChildReference(reference) {
+        if (!reference) return null;
+        const entities = this.grid.modules.get('core.entities');
+        const root = entities?.api?.get?.(reference.rootId);
+        let children = root?.children;
+        let entity = root;
+        let meta;
+        for (const cid of reference.path) {
+            meta = children?.find?.((child) => child.cid === cid);
+            if (!meta) return null;
+            const parentId = entity?.id;
+            entity = entity?.childEntities?.map((id) => entities.api.get(id)).find((child) =>
+                child?.data?.parentDir === parentId && child.data.childId === cid);
+            children = meta.children;
+        }
+        return { root, meta, entity };
+    }
+
     _captureAuthoredProperties(entities, keys) {
         return entities.map((entity) => ({
             id: entity.id,
+            folderChild: this._captureFolderChildReference(entity),
             values: keys.map((key) => ({
                 key,
                 hasValue: Object.prototype.hasOwnProperty.call(entity.data || {}, key),
@@ -3766,17 +5181,39 @@ export class WorldInteractions {
 
     _applyAuthoredProperties(snapshots) {
         const entities = this.grid.modules.get('core.entities');
+        const refreshIds = new Set(snapshots.map(({ id }) => id));
         this._applyingSharedToggle = (this._applyingSharedToggle || 0) + 1;
         try {
             for (const snapshot of snapshots) {
-                const entity = entities?.api?.get?.(snapshot.id);
-                if (entity) this._writeAuthoredProperties(entity, snapshot.values);
+                let entity = entities?.api?.get?.(snapshot.id);
+                if (!entity) {
+                    // Collapse destroys transient IDs, including nested folders.
+                    // Resolve the durable CID path from the tracked root, then
+                    // update its current view if the folder has reopened.
+                    const target = this._resolveFolderChildReference(snapshot.folderChild);
+                    if (!target) continue;
+                    entity = target.entity;
+                    if (!entity) {
+                        for (const { key, hasValue, value } of snapshot.values) {
+                            if (hasValue) target.meta[key] = cloneAuthoredValue(value);
+                            else delete target.meta[key];
+                        }
+                        if (snapshot.values.some(({ key }) => PRESENTATION_MOTION_KEYS.has(key))) {
+                            target.meta[PRESENTATION_EPOCH_FIELD] = this._presentationEpochNow();
+                        }
+                        target.root._commitRoot?.();
+                        refreshIds.add(target.root.id);
+                        continue;
+                    }
+                }
+                this._writeAuthoredProperties(entity, snapshot.values);
+                refreshIds.add(entity.id);
             }
         } finally {
             this._applyingSharedToggle--;
         }
         this._refreshAuthoredPropertyInspectors(
-            snapshots.map(({ id }) => id),
+            [...refreshIds],
             {
                 allTabs: snapshots.some(({ values }) =>
                     values.some(({ key }) => key === 'visible'))
@@ -3796,11 +5233,11 @@ export class WorldInteractions {
         const after = this._captureAuthoredProperties(
             live, before[0]?.values.map(({ key }) => key) || []);
         if (JSON.stringify(before) === JSON.stringify(after)) return false;
-        this.history.push({
+        this._pushWorldUndo({
             label,
             undo: () => this._applyAuthoredProperties(before),
             redo: () => this._applyAuthoredProperties(after)
-        });
+        }, { entityIds: before.map(s => s.id) });
         return true;
     }
 
@@ -4056,11 +5493,44 @@ export class WorldInteractions {
     _propertiesWindowTitle(entity) {
         if (!entity) return 'Properties — Unavailable object';
         const rawType = String(entity.type || 'object');
+        if (entity.isUnavailableType) {
+            return `Properties — Unavailable ${rawType.slice(0, 96)}`;
+        }
         const typeName = rawType.split(':')[1] || rawType;
         const fallback = typeName.charAt(0).toUpperCase() + typeName.slice(1);
         const name = this._normalizeDisplayLabel(entity.data?.displayLabel)
             || String(entity.data?.name || entity.data?.title || '').trim();
         return `Properties — ${name || fallback}`;
+    }
+
+    _registerPropertiesTransformSync(entityId, sync) {
+        if (!entityId || typeof sync !== 'function') return () => {};
+        if (!this._propertyTransformSyncs) this._propertyTransformSyncs = new Map();
+        const id = String(entityId);
+        let syncs = this._propertyTransformSyncs.get(id);
+        if (!syncs) {
+            syncs = new Set();
+            this._propertyTransformSyncs.set(id, syncs);
+        }
+        syncs.add(sync);
+        return () => {
+            syncs.delete(sync);
+            if (!syncs.size) this._propertyTransformSyncs.delete(id);
+        };
+    }
+
+    _syncPropertiesTransformFields(entityIds) {
+        if (!this._propertyTransformSyncs?.size || entityIds === null || entityIds === undefined) {
+            return;
+        }
+        const ids = typeof entityIds === 'string' || typeof entityIds === 'number'
+            ? [entityIds]
+            : entityIds;
+        for (const rawId of ids || []) {
+            const syncs = this._propertyTransformSyncs.get(String(rawId));
+            if (!syncs) continue;
+            for (const sync of [...syncs]) sync();
+        }
     }
 
     _refreshPropertiesWindows(entityId, tab = null) {
@@ -4182,21 +5652,30 @@ export class WorldInteractions {
             const movementLockLabel = document.createElement('span');
             movementLockLabel.textContent = 'Lock movement';
             movementLockControl.append(movementLockBox, movementLockLabel);
-            tools.append(visibilityButton, movementLockControl);
+            if (entity.type !== 'core:avatar') tools.append(visibilityButton, movementLockControl);
 
             const tabBar = document.createElement('div');
             tabBar.style.cssText = 'display:flex;gap:2px;margin-bottom:10px;border-bottom:1px solid #444;';
             const pane = document.createElement('div');
             content.append(tools, tabBar, pane);
-            const panes = {
-                Properties: () => this._buildPropertiesPane(entity)
-            };
-            if (!entity.data?.transient) {
+            const avatar = entity.type === 'core:avatar';
+            const panes = avatar ? {
+                Properties: () => buildAvatarProperties(this, entity, 'Properties'),
+                Avatar: () => buildAvatarProperties(this, entity, 'Avatar'),
+                Profile: () => buildAvatarProperties(this, entity, 'Profile')
+            } : entity.isUnavailableType
+                ? { Info: () => this._buildInfoPane(entity) }
+                : { Properties: () => this._buildPropertiesPane(entity) };
+            if (!avatar && !entity.data?.transient) {
                 panes.Access = () => this._buildObjectAccessPane(entity);
             }
-            panes.Components = () => this._buildComponentsPane(entity, componentViewState);
-            panes.Info = () => this._buildInfoPane(entity);
-            if (entity.type === 'core:file') panes.Data = () => createFileDataView(this.grid, entity.id);
+            if (!avatar && !entity.isUnavailableType) {
+                panes.Components = () => this._buildComponentsPane(entity, componentViewState);
+                panes.Info = () => this._buildInfoPane(entity);
+                if (entity.type === 'core:file') {
+                    panes.Data = () => createFileDataView(this.grid, entity.id);
+                }
+            }
 
             disposeCurrentPane = () => {
                 const current = pane.firstElementChild;
@@ -4219,8 +5698,9 @@ export class WorldInteractions {
                 anchor.data.params.tab = params.tab;
                 this.grid.modules.get('core.spaces')?.api?.commitEntityTransform?.(anchor.id);
             };
+            const defaultPane = entity.isUnavailableType ? 'Info' : 'Properties';
             const select = (name, { persist = false } = {}) => {
-                const selected = panes[name] ? name : 'Properties';
+                const selected = panes[name] ? name : defaultPane;
                 for (const [tabName, btn] of tabs) {
                     const active = tabName === selected;
                     btn.style.color = active ? '#fff' : '#999';
@@ -4242,7 +5722,7 @@ export class WorldInteractions {
                 tabs.set(name, btn);
                 tabBar.appendChild(btn);
             }
-            select(panes[params.tab] ? params.tab : (panes[initialTab] ? initialTab : 'Properties'));
+            select(panes[params.tab] ? params.tab : (panes[initialTab] ? initialTab : defaultPane));
         };
         render();
 
@@ -4551,11 +6031,11 @@ export class WorldInteractions {
         const after = this._captureModelOrientationState(
             this.grid.modules.get('core.entities')?.api?.get?.(entity.id) || entity);
         if (JSON.stringify(before) === JSON.stringify(after)) return;
-        this.history.push({
+        this._pushWorldUndo({
             label: 'model orientation',
             undo: () => this._applyModelOrientationState(entity.id, before),
             redo: () => this._applyModelOrientationState(entity.id, after)
-        });
+        }, { entityIds: [entity.id] });
     }
 
     _setEntityMovementLocked(entity, locked, { refresh = true } = {}) {
@@ -4566,6 +6046,7 @@ export class WorldInteractions {
 
         const next = locked === true;
         if ((entity.data.movementLocked === true) === next) return true;
+        const before = this._captureAuthoredProperties([entity], ['movementLocked']);
         entity.data.movementLocked = next;
 
         // Expanded-folder children are transient views. Mirror the lock into
@@ -4585,11 +6066,13 @@ export class WorldInteractions {
                 entity,
                 reason: 'movement-lock'
             });
+            this._pushAuthoredPropertyUndo(next ? 'lock movement' : 'unlock movement', before);
             if (refresh) this._refreshPropertiesWindows(entity.id);
             return true;
         }
 
         this.grid.modules.get('core.spaces')?.api?.commitEntityTransform?.(entity.id);
+        this._pushAuthoredPropertyUndo(next ? 'lock movement' : 'unlock movement', before);
         if (refresh) this._refreshPropertiesWindows(entity.id);
         return true;
     }
@@ -4657,7 +6140,10 @@ export class WorldInteractions {
         // suspend it holds — so settlement is also registered with the pane's
         // disposal path (tab switch, window refresh, close, core.ui reload).
         const pendingFieldEdits = new Set();
+        let disposeTransformSync = () => {};
         content._disposePropertyEdits = () => {
+            disposeTransformSync();
+            disposeTransformSync = () => {};
             for (const settle of [...pendingFieldEdits]) settle();
         };
 
@@ -4720,7 +6206,13 @@ export class WorldInteractions {
             return row;
         };
 
-        const numberInput = (value, step, title, onChange) => {
+        const transformFields = [];
+        const formatTransformField = (group, value) => {
+            if (group !== 'rotation') return String(+Number(value).toFixed(2));
+            const degrees = Math.round(THREE.MathUtils.radToDeg(value));
+            return String(((degrees % 360) + 360) % 360);
+        };
+        const numberInput = (value, step, title, onChange, transformField = null) => {
             const input = document.createElement('input');
             input.type = 'number';
             input.step = step;
@@ -4735,6 +6227,7 @@ export class WorldInteractions {
             // taken at the first preview and released when the field commits,
             // so a run of arrow-key steps stays one undo entry.
             let pendingBefore = null;
+            let previewing = false;
             const settle = () => {
                 if (!pendingBefore) return;
                 const before = pendingBefore;
@@ -4747,11 +6240,16 @@ export class WorldInteractions {
             const preview = () => {
                 const v = parseFloat(input.value);
                 if (Number.isNaN(v)) return;
-                if (!pendingBefore) {
-                    pendingBefore = this._beginTransformEdit([entity]);
-                    pendingFieldEdits.add(settle);
+                previewing = true;
+                try {
+                    if (!pendingBefore) {
+                        pendingBefore = this._beginTransformEdit([entity]);
+                        pendingFieldEdits.add(settle);
+                    }
+                    onChange(v);
+                } finally {
+                    previewing = false;
                 }
-                onChange(v);
             };
             input.addEventListener('input', preview);
             input.addEventListener('change', () => {
@@ -4761,6 +6259,16 @@ export class WorldInteractions {
             // Losing focus without a change event (the value was typed back to
             // what it was) must still release the edit the preview opened.
             input.addEventListener('blur', settle);
+            if (transformField) {
+                input.className = 'entity-properties-transform-input';
+                input.dataset.transformGroup = transformField.group;
+                input.dataset.transformAxis = transformField.axis;
+                transformFields.push({
+                    input,
+                    ...transformField,
+                    isEditing: () => previewing || !!pendingBefore
+                });
+            }
             return input;
         };
 
@@ -4796,7 +6304,7 @@ export class WorldInteractions {
         addRow('Position', ...['x', 'y', 'z'].map((axis) =>
             numberInput(+displayedTransform.position[axis].toFixed(2), 0.5, axis.toUpperCase(), (v) => {
                 entity.position[axis] = v;
-            })
+            }, { group: 'position', axis })
         ));
 
         // Rotation (degrees, shown normalized to 0-360)
@@ -4804,15 +6312,28 @@ export class WorldInteractions {
             const deg = Math.round(THREE.MathUtils.radToDeg(displayedTransform.rotation[axis]));
             return numberInput(((deg % 360) + 360) % 360, 15, axis.toUpperCase(), (v) => {
                 entity.rotation[axis] = THREE.MathUtils.degToRad(v);
-            });
+            }, { group: 'rotation', axis });
         }));
 
         // Scale (per-axis; gizmo scaling can make it non-uniform)
         addRow('Scale', ...['x', 'y', 'z'].map((axis) =>
             numberInput(+displayedTransform.scale[axis].toFixed(2), 0.1, axis.toUpperCase(), (v) => {
                 if (v > 0) entity.scale[axis] = v;
-            })
+            }, { group: 'scale', axis })
         ));
+
+        const syncTransformFields = () => {
+            const transform = this._visibleTransform(entity);
+            for (const { input, group, axis, isEditing } of transformFields) {
+                if (isEditing() || document.activeElement === input) continue;
+                const value = formatTransformField(group, transform[group][axis]);
+                if (input.value !== value) input.value = value;
+            }
+        };
+        disposeTransformSync = this._registerPropertiesTransformSync(
+            entity.id,
+            syncTransformFields
+        );
 
         // Color (entities with a color in data or on their material)
         let meshColor = null;
@@ -5534,6 +7055,23 @@ export class WorldInteractions {
         const commit = () => this.grid.modules.get('core.spaces')?.api?.commitEntityTransform?.(entity.id);
         const updaters = [];
 
+        if (entity.isUnavailableType) {
+            const notice = document.createElement('div');
+            notice.setAttribute('role', 'status');
+            notice.style.cssText =
+                'margin-bottom:10px;padding:9px 10px;border:1px solid #b45309;border-radius:6px;' +
+                'background:rgba(180,83,9,.14);color:#fde68a;line-height:1.4;';
+            const title = document.createElement('strong');
+            title.textContent = 'Object provider unavailable';
+            title.style.cssText = 'display:block;margin-bottom:3px;color:#fef3c7;';
+            const detail = document.createElement('span');
+            detail.textContent =
+                'Grid is preserving this object as a safe placeholder. Its custom rendering, ' +
+                'behavior, interactions, and components are paused until its module is available.';
+            notice.append(title, detail);
+            pane.appendChild(notice);
+        }
+
         this._buildInfoPreview(entity, pane);
 
         // Values passed as functions are re-read every refresh tick.
@@ -5561,13 +7099,20 @@ export class WorldInteractions {
         };
 
         // Name: editable in place (like Get Info) for named objects.
-        if (entity.nameTag) {
+        if (entity.isUnavailableType) {
+            row('Label', entity.presentation?.label);
+        } else if (entity.nameTag) {
             this._buildRenameRow(entity, pane, canModify, commit);
         } else {
             row('Name', data.name);
         }
 
         row('Kind', () => this._describeKind(entity));
+        if (data.aiDevAgent === true) {
+            row('Origin', 'AI Dev module');
+            row('Role', 'AI assistant avatar placed in this space by its owner.');
+            row('Privacy', 'The owner’s conversations and workspace are private. This avatar does not grant access to them.');
+        }
         if (isFile) {
             row('Size', () => Number.isFinite(data.size) ? this._formatSize(data.size) : null);
         }
@@ -5870,6 +7415,9 @@ export class WorldInteractions {
     }
 
     _describeKind(entity) {
+        if (entity.isUnavailableType) {
+            return `Unavailable ${String(entity.type || 'unknown').slice(0, 96)} object`;
+        }
         if (entity.type === 'core:directory') return 'Folder';
         if (entity.type !== 'core:file') {
             const typeName = entity.type.split(':')[1] || entity.type;
@@ -6808,7 +8356,7 @@ export class WorldInteractions {
     _beginMove(entity) {
         this._cancelMove();
 
-        const undoBefore = this._beginTransformEdit([entity]);
+        const undoBefore = this._beginTransformEdit([entity], { live: true });
 
         this.moveState = {
             entity,
@@ -6844,8 +8392,9 @@ export class WorldInteractions {
         } else {
             const point = this._raycastHeightPlane(lastX, lastY, entity.position);
             if (!point) return;
-            entity.position.y = Math.max(0, grid(point.y));
+            entity.position.y = grid(point.y);
         }
+        this._previewTransformEdit(this.moveState.undoBefore);
     }
 
     _onMoveClick(event) {
@@ -6887,7 +8436,7 @@ export class WorldInteractions {
     }
 
     // --- Drag mode: left-click-hold carries the entity at a fixed distance ---
-    async _onEntityMouseDown({ entityId, object, point, screenX, screenY, alt }) {
+    async _onEntityMouseDown({ entityId, object, point, screenX, screenY, alt, shift = false, clickSelection = false }) {
         if (this.entityPick) {
             if (!this.entityPick.excludeIds.has(String(entityId))) {
                 this._finishEntityPick(String(entityId));
@@ -6898,6 +8447,7 @@ export class WorldInteractions {
 
         let entity = this.grid.modules.get('core.entities')?.api?.get?.(entityId);
         if (!entity || entity.type === 'core:avatar') return;
+        if (shift && this._isJointTransformTarget(entity)) return;
 
         // Presses on media control meshes operate transport instead of grabbing
         // the object. Shared transport is a Viewer-level runtime permission;
@@ -6905,6 +8455,9 @@ export class WorldInteractions {
         // are checked again by the authority.
         const mediaAction = object?.userData?.mediaAction;
         if (mediaAction) {
+            // Selection clicks dispatch media actions on release. Do not also
+            // activate them on press or let a control turn into an object drag.
+            if (clickSelection) return;
             const changesAuthoredVolume = mediaAction.startsWith('volume');
             const changesSharedTransport = entity.mediaPlaybackRuntime?.()
                 ?.usesSharedPlayback?.() === true;
@@ -6918,11 +8471,11 @@ export class WorldInteractions {
             if (entity.mediaControls?.handleMouseDown(object, point)) return;
         }
 
-        if (!this._canLocally(
+        if (!this._canSelectObjects() || !this._canLocally(
             'entity:modify', entity.data?.owner, entity.data?.mutationAccess)) {
             // No drag rights, but the control bar is view state — like
             // play/scrub above, a plain click still toggles it.
-            if (entity.type === 'core:file' && entity.isMediaFile?.()) {
+            if (!clickSelection && entity.type === 'core:file' && entity.isMediaFile?.()) {
                 this._watchMediaToggleClick(entity, screenX, screenY);
             }
             return;
@@ -6934,7 +8487,7 @@ export class WorldInteractions {
         let group = [entity];
         if (this.selection.has(entity.id) && this.selection.size > 1) {
             group = [...this.selection.values()].map(s => s.entity);
-        } else {
+        } else if (!clickSelection && !(this.freeTransform?.selectionDriven && this.freeTransform.entity.id === entity.id)) {
             this._clearSelection();
         }
 
@@ -6942,7 +8495,7 @@ export class WorldInteractions {
         // but not explicit Move/Transform tools. In a mixed selection, locked
         // members stay anchored while the unlocked members can still move.
         if (entity.data?.movementLocked === true) {
-            if (entity.type === 'core:file' && entity.isMediaFile?.()) {
+            if (!clickSelection && entity.type === 'core:file' && entity.isMediaFile?.()) {
                 this._watchMediaToggleClick(entity, screenX, screenY);
             }
             return;
@@ -6981,7 +8534,11 @@ export class WorldInteractions {
             }
         }
 
-        const undoBefore = this._beginTransformEdit(group);
+        // A policy may have changed while Alt-drag awaited duplicate creation.
+        if (!this._canSelectObjects()) {
+            if (duplicated) this._removeByIds(group.map(member => member.id));
+            return;
+        }
 
         // Anchor the drag to the point actually grabbed (raycast hit), not
         // the object's center, so the object doesn't jump under the cursor.
@@ -6994,23 +8551,25 @@ export class WorldInteractions {
             grabPoint = new THREE.Vector3(point.x, point.y, point.z);
         } else {
             const ray = this._mouseRay(screenX, screenY);
-            const depth = ray ? entity.position.clone().sub(ray.origin).dot(ray.direction) : 0;
+            const position = this._visibleTransform(entity).position;
+            const worldPosition = new THREE.Vector3(position.x, position.y, position.z);
+            const depth = ray ? worldPosition.clone().sub(ray.origin).dot(ray.direction) : 0;
             grabPoint = (ray && depth > 0)
                 ? ray.origin.clone().addScaledVector(ray.direction, depth)
-                : entity.position.clone();
+                : worldPosition;
         }
 
         this.dragState = {
             entity,
             members: group.map(member => ({
                 entity: member,
-                sourceEntityId: duplicateSourceByCopyId.get(member.id) || member.id,
-                offset: member.position.clone().sub(grabPoint),
-                original: member.position.clone(),
-                originalRotation: member.rotation.clone()
+                sourceEntityId: duplicateSourceByCopyId.get(member.id) || member.id
             })),
             duplicated,
-            undoBefore,
+            clickSelection,
+            clearSelection: clickSelection && !this.selection.has(entity.id),
+            grabPoint,
+            undoBefore: null,
             rotating: false,
             distance: activeCamera.position.distanceTo(grabPoint),
             camYaw: this._cameraYaw(activeCamera),
@@ -7028,6 +8587,28 @@ export class WorldInteractions {
         window.addEventListener('mouseup', this._onDragMouseUp, true);
         window.addEventListener('wheel', this._onDragWheel, { passive: false });
         window.addEventListener('keydown', this._onDragKeyDown, true);
+    }
+
+    _activateDrag() {
+        const drag = this.dragState;
+        if (!drag || drag.active) return;
+        // A selection press may still be a Shift-click toggle. Retain the
+        // highlights until movement starts dragging a different object.
+        if (drag.clearSelection) this._clearSelection();
+        if (this.freeTransform?.selectionDriven) this._endFreeTransform();
+        // A pending pickup is still just a click. Materializing attachment
+        // transforms or restoring a snapshot on release would flash an open
+        // door back to its authored pose and interrupt ongoing animation.
+        // Start the edit and its network preview only once a drag is intended.
+        drag.undoBefore = this._beginTransformEdit(
+            drag.members.map(({ entity }) => entity), { live: true }
+        );
+        for (const member of drag.members) {
+            member.offset = member.entity.position.clone().sub(drag.grabPoint);
+            member.original = member.entity.position.clone();
+            member.originalRotation = member.entity.rotation.clone();
+        }
+        drag.active = true;
     }
 
     // Fires the media-controls toggle on mouseup if the press stayed put
@@ -7055,8 +8636,8 @@ export class WorldInteractions {
         if (event.button !== 1 || !this.dragState) return;
         event.preventDefault(); // no middle-click autoscroll
         event.stopPropagation();
+        this._activateDrag(); // rotation alone still counts as a drag
         this.dragState.rotating = true;
-        this.dragState.active = true; // rotation alone still counts as a drag
 
         // Lock the pointer so the cursor doesn't travel during rotation —
         // otherwise the object would jump to the new cursor ray on release.
@@ -7073,6 +8654,7 @@ export class WorldInteractions {
         if (drag.rotating) {
             // Rotate while the cursor stays put (lastX/lastY frozen).
             this._rotateEntities(drag.members.map(m => m.entity), event.movementX, event.movementY, event.altKey);
+            this._previewTransformEdit(drag.undoBefore);
             return;
         }
 
@@ -7084,7 +8666,7 @@ export class WorldInteractions {
             if (!drag.active) {
                 drag.travel = (drag.travel || 0) + Math.hypot(event.movementX || 0, event.movementY || 0);
                 if (drag.travel < 4) return;
-                drag.active = true;
+                this._activateDrag();
             }
             drag.lastX = window.innerWidth / 2;
             drag.lastY = window.innerHeight / 2;
@@ -7098,7 +8680,7 @@ export class WorldInteractions {
 
         if (!drag.active) {
             if (Math.hypot(event.clientX - drag.startX, event.clientY - drag.startY) < 4) return;
-            drag.active = true;
+            this._activateDrag();
         }
 
         this._updateDragPosition();
@@ -7109,7 +8691,7 @@ export class WorldInteractions {
         if (!drag) return;
         event.preventDefault();
 
-        drag.active = true;
+        this._activateDrag();
         // Scroll up pushes the object away, scroll down pulls it closer.
         drag.distance = Math.min(60, Math.max(1, drag.distance * Math.exp(-event.deltaY * 0.001)));
         this._updateDragPosition();
@@ -7158,9 +8740,9 @@ export class WorldInteractions {
                     Math.round(member.entity.position.z / SNAP_POSITION) * SNAP_POSITION
                 );
             }
-            if (member.entity.position.y < 0) member.entity.position.y = 0;
         }
 
+        this._previewTransformEdit(drag.undoBefore);
         this._updateDropTargetHighlight();
         this._updateDomDropHover();
     }
@@ -7183,11 +8765,10 @@ export class WorldInteractions {
         if (event.button !== 0) return;
         this._exitPointerLock();
 
-        const { entity: grabbed, members, active, duplicated, undoBefore } = this.dragState;
+        const { entity: grabbed, members, active, duplicated, undoBefore, clickSelection } = this.dragState;
         this._endDragMode();
 
         if (!active) {
-            this._cancelTransformEdit(undoBefore);
             // Plain click. If Alt+click spawned copies that never got
             // dragged anywhere, take them back.
             if (duplicated) {
@@ -7196,7 +8777,7 @@ export class WorldInteractions {
             }
             // Clicking a media object's body (control presses never reach
             // here — they're consumed at mousedown) toggles its control bar.
-            if (grabbed.type === 'core:file' && grabbed.isMediaFile?.()) {
+            if (!clickSelection && grabbed.type === 'core:file' && grabbed.isMediaFile?.()) {
                 grabbed.toggleMediaControls?.();
             }
             return;
@@ -7208,31 +8789,35 @@ export class WorldInteractions {
         window.addEventListener('click', suppress, { capture: true, once: true });
         setTimeout(() => window.removeEventListener('click', suppress, true), 0);
 
-        // Fold attached objects' desired world poses into component-local
-        // fields before any DOM/folder drop serializes or removes them.
-        const after = this._finishTransformEdit(undoBefore, { commit: false });
+        try {
+            // Fold attached objects' desired world poses into component-local
+            // fields before any DOM/folder drop serializes or removes them.
+            const after = this._finishTransformEdit(undoBefore, { commit: false });
 
-        // Released over a DOM drop target (e.g. an inventory window)?
-        // A listener that consumes the event takes the dragged entities.
-        if (await this._handleDomDrop(event, members, duplicated, undoBefore)) return;
+            // Released over a DOM drop target (e.g. an inventory window)?
+            // A listener that consumes the event takes the dragged entities.
+            if (await this._handleDomDrop(event, members, duplicated, undoBefore)) return;
 
-        // Files/folders released over a folder move into it; folder
-        // children released elsewhere move out. Members consumed by a
-        // folder are gone afterwards — commit only the survivors.
-        await this._handleFolderDrop(grabbed, members);
+            // Files/folders released over a folder move into it; folder
+            // children released elsewhere move out. Members consumed by a
+            // folder are gone afterwards — commit only the survivors.
+            await this._handleFolderDrop(grabbed, members);
 
-        const entities = this.grid.modules.get('core.entities');
-        const survivors = members.filter((m) => entities?.api?.get?.(m.entity.id));
-        const survivorIds = new Set(survivors.map((member) => member.entity.id));
-        const survivorBefore = undoBefore.filter((snapshot) => survivorIds.has(snapshot.id));
-        const survivorAfter = after.filter((snapshot) => survivorIds.has(snapshot.id));
-        this._commitTransformSnapshots(survivorAfter.filter((snapshot, index) =>
-            JSON.stringify(snapshot) !== JSON.stringify(survivorBefore[index])));
+            const entities = this.grid.modules.get('core.entities');
+            const survivors = members.filter((m) => entities?.api?.get?.(m.entity.id));
+            const survivorIds = new Set(survivors.map((member) => member.entity.id));
+            const survivorBefore = undoBefore.filter((snapshot) => survivorIds.has(snapshot.id));
+            const survivorAfter = after.filter((snapshot) => survivorIds.has(snapshot.id));
+            this._commitTransformSnapshots(survivorAfter.filter((snapshot, index) =>
+                JSON.stringify(snapshot) !== JSON.stringify(survivorBefore[index])));
 
-        if (duplicated) {
-            if (survivors.length) this._pushSpawnUndo('duplicate', survivors.map(m => m.entity));
-        } else {
-            this._recordTransformUndo('move', survivorBefore, survivorAfter);
+            if (duplicated) {
+                if (survivors.length) this._pushSpawnUndo('duplicate', survivors.map(m => m.entity));
+            } else {
+                this._recordTransformUndo('move', survivorBefore, survivorAfter);
+            }
+        } finally {
+            this._endTransformPreview(undoBefore);
         }
     }
 
@@ -7245,12 +8830,12 @@ export class WorldInteractions {
 
     _cancelDrag() {
         if (!this.dragState) return;
-        if (this.dragState.duplicated) {
+        if (this.dragState.undoBefore) {
             this._cancelTransformEdit(this.dragState.undoBefore);
+        }
+        if (this.dragState.duplicated) {
             // Cancelling an Alt+drag removes the copies entirely.
             this._removeByIds(this.dragState.members.map(m => m.entity.id));
-        } else {
-            this._cancelTransformEdit(this.dragState.undoBefore);
         }
         this._exitPointerLock();
         this._endDragMode();
@@ -7620,6 +9205,7 @@ export class WorldInteractions {
         const operations = [];
 
         for (const entity of outbound) {
+            if (!this._canLocally('entity:spawn', null, null, entity.type)) continue;
             const parent = entities?.api?.get?.(entity.data.parentDir);
             if (parent && !this._canLocally(
                 'entity:modify', parent.data?.owner, parent.data?.mutationAccess)) continue;
@@ -7638,8 +9224,11 @@ export class WorldInteractions {
             parent?._commitRoot?.();
             if (entities?.api?.get?.(entity.id)) entities.api.remove(entity.id);
 
-            const spawned = await entities?.api?.spawn?.(entity.type, data);
-            if (!spawned) continue;
+            const spawned = await entities?.api?.spawn?.(entity.type, data, { userInitiated: true });
+            if (!spawned) {
+                if (removed) { parent?.addChild?.(removed); parent?._commitRoot?.(); }
+                continue;
+            }
             spaces?.api?.commitEntityTransform?.(spawned.id);
 
             operations.push({
@@ -7722,7 +9311,12 @@ export class WorldInteractions {
     // remaps horizontal movement to roll (the otherwise unreachable axis).
     _rotateEntities(entityList, movementX, movementY, alt = false) {
         const speed = 0.01; // rad/px
+        const flatland = this.grid.modules.get('core.scene')?.api?.isFlatlandPresentationActive?.() === true;
         for (const entity of entityList) {
+            if (flatland) {
+                this._rotateFlatlandEntity(entity, (movementX || 0) * speed);
+                continue;
+            }
             if (alt) {
                 entity.rotation.z += (movementX || 0) * speed;
             } else {
@@ -7730,6 +9324,13 @@ export class WorldInteractions {
             }
             entity.rotation.x += (movementY || 0) * speed;
         }
+    }
+
+    _rotateFlatlandEntity(entity, angle, start = entity.rotation) {
+        const quaternion = new THREE.Quaternion().setFromEuler(start);
+        quaternion.premultiply(new THREE.Quaternion().setFromAxisAngle(
+            new THREE.Vector3(0, 1, 0), angle));
+        entity.rotation.setFromQuaternion(quaternion, entity.rotation.order);
     }
 
     // --- Rotate mode (context menu): mouse rotates, click locks in ---
@@ -7744,6 +9345,8 @@ export class WorldInteractions {
             // Unsnapped accumulator: Shift quantizes the displayed rotation
             // to 15° steps without freezing the mouse input.
             raw: entity.rotation.clone(),
+            flatland: this.grid.modules.get('core.scene')?.api?.isFlatlandPresentationActive?.() === true,
+            planarAngle: 0,
             undoBefore
         };
 
@@ -7751,13 +9354,25 @@ export class WorldInteractions {
         window.addEventListener('mousedown', this._onRotateMouseDown, true);
         window.addEventListener('keydown', this._onRotateKeyDown, true);
 
-        this._showModeChip('Rotating — hold Alt for roll, Shift to snap · click to lock in · Esc to cancel');
+        this._showModeChip(this.rotateState.flatland
+            ? 'Rotating in Flatland — move horizontally, Shift to snap · click to lock in · Esc to cancel'
+            : 'Rotating — hold Alt for roll, Shift to snap · click to lock in · Esc to cancel');
     }
 
     _onRotateMouseMove(event) {
         if (!this.rotateState) return;
         const { entity, raw } = this.rotateState;
         const speed = 0.01; // rad/px
+
+        if (this.rotateState.flatland) {
+            this.rotateState.planarAngle += (event.movementX || 0) * speed;
+            const step = THREE.MathUtils.degToRad(SNAP_ROTATION);
+            const angle = event.shiftKey
+                ? Math.round(this.rotateState.planarAngle / step) * step
+                : this.rotateState.planarAngle;
+            this._rotateFlatlandEntity(entity, angle, this.rotateState.originalRotation);
+            return;
+        }
 
         if (event.altKey) {
             raw.z += (event.movementX || 0) * speed;
@@ -7817,13 +9432,16 @@ export class WorldInteractions {
         window.removeEventListener('keydown', this._onRotateKeyDown, true);
     }
 
-    // --- Box selection: left-drag on empty space selects entities ---
-    _onWorldMouseDown({ screenX, screenY, shift = false }) {
+    // --- Box selection: configured mouse drag selects entities ---
+    _onWorldMouseDown({ screenX, screenY, shift = false, button = 0, clickSelection = false }) {
+        if (button !== 0) return;
+        if (!this._canSelectObjects()) return;
         if (this.entityPick) {
             this._finishEntityPick(null);
             return;
         }
         if (this.moveState || this.dragState || this.boxState || this.rotateState || this._gizmoBusy()) return;
+        if (this.pointerTools?.isDragSelectionEnabled(button) === false) return;
 
         this.boxState = {
             startX: screenX,
@@ -7832,7 +9450,9 @@ export class WorldInteractions {
             lastY: screenY,
             active: false,
             el: null,
-            toggle: shift
+            toggle: shift,
+            clickSelection,
+            button
         };
 
         window.addEventListener('mousemove', this._onBoxMouseMove);
@@ -7865,7 +9485,7 @@ export class WorldInteractions {
     }
 
     _onBoxMouseUp(event) {
-        if (event.button !== 0 || !this.boxState) return;
+        if (!this.boxState || event.button !== (this.boxState.button ?? 0)) return;
 
         const box = this.boxState;
         this._endBoxSelect();
@@ -7874,7 +9494,8 @@ export class WorldInteractions {
         if (!box.active) {
             // Plain click on empty space drops the current selection; a
             // Shift-click preserves it when a marquee never activates.
-            if (!toggle) this._clearSelection();
+            // Combined mode lets the canvas click resolve the hit first.
+            if (event.button === 0 && !toggle && !box.clickSelection) this._clearSelection();
             return;
         }
 
@@ -7893,8 +9514,10 @@ export class WorldInteractions {
 
     _onBoxKeyDown(event) {
         if (!this.boxState || event.key !== 'Escape') return;
-        event.stopPropagation();
+        event.preventDefault();
+        event.stopImmediatePropagation();
         this._endBoxSelect();
+        this._clearSelection();
     }
 
     _endBoxSelect() {
@@ -7906,6 +9529,7 @@ export class WorldInteractions {
     }
 
     _selectInRect(minX, minY, maxX, maxY, { toggle = false } = {}) {
+        if (!this._canSelectObjects()) { this._clearSelection(); return; }
         if (!toggle) this._clearSelection();
 
         const scene = this.grid.modules.get('core.scene');
@@ -7959,7 +9583,29 @@ export class WorldInteractions {
         }
     }
 
+    _onCameraSelectionClick({ entityId, object, point, shift = false }) {
+        const entity = this.grid.modules.get('core.entities')?.api?.get?.(entityId);
+        if (!entity || entity.type === 'core:avatar') return;
+        const mediaAction = object?.userData?.mediaAction;
+        if (mediaAction) {
+            const requiredAction = mediaAction.startsWith('volume') ? 'entity:modify'
+                : entity.mediaPlaybackRuntime?.()?.usesSharedPlayback?.() ? 'entity:media-control' : null;
+            if (requiredAction && !this._canLocally(requiredAction, entity.data?.owner, entity.data?.mutationAccess)) return;
+            if (entity.mediaControls?.handleMouseDown?.(object, point)) return;
+        }
+        if (entity.type === 'core:file' && entity.isMediaFile?.()) entity.toggleMediaControls?.();
+        if (!this._canSelectObjects()) return;
+        if (!this._canLocally('entity:modify', entity.data?.owner, entity.data?.mutationAccess)) return;
+        if (shift && this.selection.has(entityId)) { this._deselect(entityId); return; }
+        if (!shift) this._clearSelection();
+        if (this.selection.has(entityId) || !entity.mesh) return;
+        const helper = new SelectionBoxHelper(entity.mesh, this._selectionHighlightNumber(), { entityId });
+        this.grid.modules.get('core.scene')?.scene?.add(helper);
+        this.selection.set(entityId, { entity, helper });
+    }
+
     _deselect(id) {
+        if (this.freeTransform?.selectionDriven && this.freeTransform.entity.id === id) this._endFreeTransform();
         const entry = this.selection.get(id);
         if (!entry) return;
         entry.helper.removeFromParent();
@@ -7968,6 +9614,10 @@ export class WorldInteractions {
     }
 
     _clearSelection() {
+        this._selectionGroupKey = null;
+        this._selectionGroupHelper?.removeFromParent();
+        this._selectionGroupHelper?.dispose();
+        this._selectionGroupHelper = null;
         for (const id of [...this.selection.keys()]) this._deselect(id);
     }
 

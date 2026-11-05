@@ -72,12 +72,14 @@ test('getUserSettings upgrades missing defaults without replacing saved or unkno
     assert.equal(settings.inventoryCopyOnDragOut, true);
     assert.equal(settings.spawnImagesAndPdfsFlat, false);
     assert.equal(settings.maximizeWindowsEdgeToEdge, false);
+    assert.equal(settings.desktopFolderButtonGroups, false);
     assert.equal(settings.confirmSingleObjectDelete, false);
     assert.equal(settings.confirmGroupObjectDelete, true);
     assert.equal(settings.allowAuthoredCameras, false);
     assert.equal(settings.allowCustomShaders, false);
     assert.equal(settings.selectionDragColor, '#44aaff');
     assert.equal(settings.selectionHighlightColor, '#44aaff');
+    assert.equal(settings.highlightInteractableObjects, false);
     assert.equal(settings.extensionPreference, 'kept');
     assert.equal(writes.length, 1);
     assert.deepEqual(writes[0], settings);

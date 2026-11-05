@@ -418,3 +418,32 @@ test('access-policy revalidation ejects only unauthorized colocated visitors', (
     assert.deepEqual(sent.map(({ publicKey }) => publicKey), [STRANGER]);
     assert.equal(sent[0].payload.type, 'layer-kick');
 });
+
+
+test('layer discovery follows private, friends, public and explicit access changes', async () => {
+    const { grid, friends } = createPermissionHarness();
+    const permissions = new PermissionManager(grid);
+    await permissions.init();
+    const originalGet = grid.modules.get;
+    grid.modules.get = (id) => id === 'core.permissions' ? { api: permissions } : originalGet(id);
+    const spaces = new SpaceManager(grid);
+    spaces.listLayers = () => [
+        { id: 2, name: 'Private Lab', owner: OWNER },
+        { id: 3, name: 'Friends Room', owner: OWNER },
+        { id: 4, name: 'Public Gallery', owner: OWNER }
+    ];
+    permissions.setLayerVisibility(3, LayerVisibility.FRIENDS);
+    permissions.setLayerVisibility(4, LayerVisibility.PUBLIC);
+    const names = (key) => spaces._networkLayerCatalogFor(key).map(layer => layer.name);
+    assert.deepEqual(names(STRANGER), ['Public Gallery']);
+    assert.deepEqual(names(FRIEND), ['Friends Room', 'Public Gallery']);
+    assert.deepEqual(names(OWNER), ['Private Lab', 'Friends Room', 'Public Gallery']);
+    permissions.grant(FRIEND, PermissionLevel.VIEWER, 2);
+    assert.deepEqual(names(FRIEND), ['Private Lab', 'Friends Room', 'Public Gallery']);
+    permissions.revoke(FRIEND, 2);
+    friends.delete(FRIEND);
+    assert.deepEqual(names(FRIEND), ['Public Gallery']);
+    permissions.setLayerVisibility(4, LayerVisibility.PRIVATE);
+    assert.deepEqual(names(FRIEND), []);
+    assert.deepEqual(names(STRANGER), []);
+});

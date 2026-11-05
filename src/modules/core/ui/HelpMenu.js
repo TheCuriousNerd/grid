@@ -212,6 +212,7 @@ export class HelpMenu {
         return {
             title: 'Help',
             content: root,
+            contentPadding: false,
             width: 620,
             height: 580,
             onDispose: () => {
@@ -596,8 +597,9 @@ export class HelpMenu {
 
         const meta = document.createElement('div');
         meta.className = 'help-page-meta';
-        meta.textContent = pageDef.owner && pageDef.owner !== 'core.ui'
-            ? `${pageDef.section} · Provided by ${pageDef.owner}`
+        const moduleLabel = (pageDef.moduleIds || []).join(', ');
+        meta.textContent = moduleLabel
+            ? `${pageDef.section} · ${moduleLabel}`
             : pageDef.section;
         article.appendChild(meta);
 
@@ -776,10 +778,10 @@ export class HelpMenu {
                 blurb.textContent = pageDef.blurb;
 
                 card.append(icon, name, blurb);
-                if (pageDef.owner && pageDef.owner !== 'core.ui') {
+                if (pageDef.moduleIds?.length) {
                     const owner = document.createElement('span');
                     owner.className = 'help-topic-owner';
-                    owner.textContent = pageDef.owner;
+                    owner.textContent = pageDef.moduleIds.join(', ');
                     card.appendChild(owner);
                 }
                 card.onclick = () => this._navigate(root, pageDef.id);
@@ -926,6 +928,7 @@ export class HelpMenu {
                 gap: 8px;
                 align-items: center;
                 flex-shrink: 0;
+                padding: 10px 12px 0;
             }
             .help-nav-btn {
                 background: rgba(255,255,255,0.06);
@@ -999,7 +1002,7 @@ export class HelpMenu {
                 align-items: center;
                 flex-shrink: 0;
                 border-bottom: 1px solid rgba(255,255,255,0.1);
-                padding-bottom: 6px;
+                padding: 0 12px 6px;
                 overflow-x: auto;
                 scrollbar-width: thin;
                 scrollbar-color: #555 transparent;
@@ -1063,7 +1066,7 @@ export class HelpMenu {
                 overflow-y: auto;
                 scrollbar-width: thin;
                 scrollbar-color: #555 transparent;
-                padding-right: 4px;
+                padding: 0 12px 10px;
             }
             .help-page::-webkit-scrollbar { width: 5px; }
             .help-page::-webkit-scrollbar-track { background: transparent; }

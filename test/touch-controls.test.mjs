@@ -301,6 +301,41 @@ test('joystick and look drags coexist and keep their roles', () => {
     assert.deepEqual(controller.getMouseDelta(), { x: 20, y: 0 });
 });
 
+test('touch look owns steering between samples and releases on end, cancellation, mode change and disable', () => {
+    for (const finish of ['touchend', 'touchcancel', 'interact', 'disable']) {
+        const { controller, document, touch } = setup();
+        const input = { controller, touch };
+        const looking = () => CoreInput.isTouchLooking.call(input);
+        const consume = () => CoreInput.getMouseDelta.call(input);
+        assert.equal(looking(), false);
+        document.dispatch('touchstart', touchEvent(canvas, point(2, 600, 300)));
+        assert.equal(looking(), false, 'a tap in the look zone does not steer');
+        document.dispatch('touchmove', touchEvent(canvas, point(2, 640, 310)));
+        assert.equal(looking(), true);
+        assert.equal(CoreInput.api.isTouchLooking.call(input), true, 'the module and public API agree');
+        assert.deepEqual(consume(), { x: 40, y: 10 });
+        assert.equal(looking(), true, 'a still finger retains steering after its delta is consumed');
+        assert.deepEqual(consume(), { x: 0, y: 0 });
+        if (finish === 'interact') touch.setInteractMode(true);
+        else if (finish === 'disable') touch.disable();
+        else document.dispatch(finish, touchEvent(canvas, point(2, 640, 310)));
+        assert.equal(looking(), false, `${finish} releases steering`);
+        touch.dispose();
+    }
+});
+
+test('a swipe ending before the next frame keeps its final look sample steering', () => {
+    const { controller, document, touch } = setup();
+    const input = { controller, touch };
+    document.dispatch('touchstart', touchEvent(canvas, point(2, 600, 300)));
+    document.dispatch('touchmove', touchEvent(canvas, point(2, 650, 300)));
+    document.dispatch('touchend', touchEvent(canvas, point(2, 650, 300)));
+    assert.equal(CoreInput.isTouchLooking.call(input), true);
+    assert.deepEqual(CoreInput.api.getMouseDelta.call(input), { x: 50, y: 0 });
+    assert.equal(CoreInput.isTouchLooking.call(input), false);
+    touch.dispose();
+});
+
 test('an edge drag holds up or down past the deadzone only', () => {
     const { controller, document } = setup();
     document.dispatch('touchstart', touchEvent(canvas, point(1, 4, 300)));

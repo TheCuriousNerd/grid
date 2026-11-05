@@ -253,8 +253,8 @@ input plus the standard color+alpha control; the last stop cannot be
 removed.
 
 **`objectRef`** is `null` or a non-empty stable object ID string (at most 128
-characters). The editor lists the entities in the active space by display
-name, type, and shortened ID; `(none)` commits `null`, and a saved ID that no
+characters). The editor offers a searchable dropdown of objects in the active
+space by display name, type, and shortened ID; `(none)` commits `null`, and a saved ID that no
 longer resolves stays selectable marked `(missing)`.
 
 **`componentRef`** is `null` or an object addressing a component:
@@ -266,8 +266,13 @@ longer resolves stays selectable marked `(missing)`.
 
 `componentId` is required and non-empty; `objectId` is optional and omitted
 when the reference targets the record's own object or space. The editor pairs
-an object dropdown (starting with "This object"/"This space") with a
-component dropdown populated from the chosen target's attached components.
+a searchable object/space dropdown (starting with "This object"/"This space")
+with a searchable component dropdown populated from that target's attachments.
+Object components can select **This space** to reference space attachments such
+as Navigation Mesh. Physics Joint body references, navigation mesh references,
+and Behavior Tree perception references show compatible component types.
+Type part of a name to filter, use the arrow keys and Enter to choose, or
+press Escape to cancel the search. Typing alone does not change a reference.
 
 **`behavior`** is `null` or a behavior type string (the empty string means
 "no behavior chosen"). The editor lists the registered built-in behaviors and
@@ -474,7 +479,7 @@ object with these hooks:
   elapsed and duration values; this state is read-only and never persisted
 
 Scheduled work uses the fixed order `fixed`, `update`, `late-transform`,
-`pre-render`, the renderer call, `render-adjacent`, and `events`. A definition or
+`rig-pose`, `pre-render`, the renderer call, `render-adjacent`, and `events`. A definition or
 runtime may provide declarative `schedule.tasks`; each task names its phase,
 method, stable ID, and optional `before`/`after` edges. Cycles and
 phase-contradicting edges reject registration with an actionable error. Legacy
@@ -509,6 +514,13 @@ Legacy `handleEvent` delivery remains immediate for compatibility and does not
 silently change semantics. Per-instance, per-type, per-space, and global CPU,
 declared or runtime-reported GPU-unit, scheduled-event, and queue budgets bound
 scheduled work.
+
+Core parent attachments must update their structural poses every frame, so they
+are exempt from CPU deferral and CPU strikes. Their measured CPU time remains in
+profiler timings and instance usage, but does not consume the shared type, space,
+or global CPU pools: those pools budget work the scheduler can defer. This keeps
+required transforms from starving later sky, render, and event updates. GPU,
+event, and queue limits still apply.
 
 Only the **per-instance** budget measures a task's own appetite. Type, space and
 global are pools shared with every other component in the scene, and being
@@ -563,6 +575,12 @@ manager releases unresolved failures immediately and retains a teardown
 backstop for disable, removal, reload, and object deletion; it does not discard
 references before an in-place `update()`, so lightweight visibility or settings
 changes can keep parsed models and media alive.
+
+Shared component assets use the space named in their signed file grant when
+requesting peer-to-peer transfers, including before entry and for background
+layers. The provider still checks that grant and the visitor's access to the
+space. Shared files and component configuration do not require public URLs;
+external JavaScript requires the separate module review described below.
 
 ## Built-in vertical slice
 
@@ -755,6 +773,111 @@ the source's fade-in; a later shared play edge still applies the authored fade.
 
 ### Space Lighting
 
+Select **Sky → Procedural atmosphere** to generate a seamless linear-HDR sky
+without an asset. Its visible sun follows the existing directional light (the
+opposite of the ray-travel vector). Sun height blends daylight, sunset and night;
+haze, brightness, cloud coverage/detail and sun diameter are editable. Enable
+**Sky reflections and ambient light** to also use it as the PBR environment.
+Ambient hemisphere intensity/color remain independently editable. Clouds use an animated procedural volume approximation; direct
+sun intensity remains authored separately from sky brightness. The GPU-generated HDR panorama is cached until its sky settings change. While
+cycling, the sky updates at up to 30 Hz and a smaller PBR lighting panorama is
+refreshed once per second to bound reflection-filtering cost.
+
+Select **Sun position → Time of day** for a 0–24 hour slider (6 sunrise,
+12 noon, 18 sunset). **Animate day / night** advances from that starting time;
+**Full day length (minutes)** controls the complete 24-hour loop. The sun path
+can rotate around the horizon. Direct sunlight fades out below the horizon and
+ambient fill falls to a small night floor. The sky adds twilight, a moon and
+stars. The layer owner publishes a timestamped sky-clock baseline at 2 Hz. Visitors
+extrapolate using Grid's shared network clock, including late join and reconnect;
+backgrounded owners publish the age of their last presented phase. Authored
+clock edits reset the baseline and stale configurations are rejected. Existing
+replication authority and provenance rules apply. Restored runtime baselines
+preserve phase where available; a fresh owner runtime starts at the authored
+time. Plaza has no fixed owner and retains local playback. Manual sun direction
+remains available in Manual mode.
+
+The moon has its own synodic cycle (default 29.53 game days), starting lunar age,
+orbit inclination, ascending-node rotation, angular diameter, and visibility.
+Its changing elongation shifts moonrise relative to sunrise. Illumination comes
+from the relative sun/moon directions, producing crescent, quarter, gibbous and
+full phases; the moon can be visible in daylight. The perspective sky shades the
+moon at screen resolution, with procedural maria, crater relief, and a curved
+terminator. Its texture frame follows the orbit continuously through the zenith.
+Sun and moon discs fade per pixel through the same below-horizon band as the
+atmosphere, rather than being clipped at the geometric horizon.
+Sun and moon diameter sliders cover the common range up to 5 degrees; number
+fields accept up to 179 degrees for oversized skies. No image assets are required.
+
+**Simulate eclipses** enables disc-overlap solar eclipses (partial, total, or
+annular), a corona near totality, and matching sunlight/ambient dimming. Near
+full moon, an Earth-shadow approximation adds a soft penumbra and reddish umbra.
+Starting day of year and year length move the lunar node alignment through
+eclipse seasons. These effects use the shared sky clock and authored angular
+diameters. This is an artistic orbital model with an approximate Earth shadow,
+not a date/location astronomical ephemeris.
+
+The procedural atmosphere supplies a separate cool directional moon light.
+**Moon shadows** enables a separate lunar shadow map, respecting the viewer
+shadow quality setting. Shadow contrast fades with the available moonlight,
+including on the ground shadow catcher. **Full moon light intensity** is scaled by illuminated phase, horizon visibility,
+and lunar eclipse shadow. **Night visibility floor** supplies faint indirect
+fill and sky-reflection radiance even at new moon; set it to zero for darker
+nights. These are artistic exposure controls rather than physical illuminance.
+Cloud coverage reduces direct sun/moon light and ambient fill according to
+**Cloud light attenuation**. The moving cloud field also occludes the visible
+sun and samples density toward the sun and moon to reduce their direct light.
+Cloud optical thickness controls exponential absorption through a bounded,
+three-sample procedural cloud volume. Sun and phase/eclipsed moon lighting use
+light-facing density probes for self-shading and forward-scattered edge light;
+Cloud backlighting adjusts its strength. The same optical-depth calculation
+attenuates direct scene lights. Dense clouds hide the HDR celestial discs.
+This is a lightweight sky-volume approximation, not a weather simulation or a
+camera-traversable cloud volume. This does not project spatially varying
+cloud shadows onto the ground. **Animate clouds**, **Cloud speed**, and **Cloud wind
+direction** move the cloud field using the shared clock, including with the
+day/night cycle paused. **Cloud evolution speed** changes the relative motion of
+noise octaves so formations billow and dissolve independently of wind. It defaults
+to 0.015 per real second; zero keeps fixed shapes. Turning off **Animate clouds**
+stops both wind and evolution. Evolution, visible absorption, and direct-light
+occlusion all sample the same field at the shared clock position, including when
+wind speed and day/night cycling are zero. Editing animation settings restarts
+the shared preview clock.
+
+An enabled Space Skybox, including its fallback color, takes precedence. Disable
+that component to show the atmosphere; its media and settings are retained.
+With **Sky colors → Custom sky gradient**, the gradient editor colors the visible
+atmosphere: the left edge is the horizon and the right edge is overhead. Add or
+remove color stops, drag their positions, and use stop alpha to reveal the natural
+day/night atmosphere underneath. **Gradient height °** sets the elevation where
+the final color is reached, allowing narrow horizon bands as well as broad sky
+gradients. Colors interpolate in linear light and are affected by sky brightness,
+exposure, and eclipse dimming. Opaque stops keep their authored colors through
+the day/night cycle; clouds, the sun, moon, and stars retain their own shading.
+
+**Full 360° sky** continues the upper atmosphere and cloud field into the lower
+hemisphere instead of fading to dark ground. The atmosphere mirrors across the
+horizon; celestial bodies keep their actual directions and can be seen below
+the horizon. This is a background presentation option, not a change to physical
+sun/moon light direction or intensity. **Lower-half color overlay** works in
+either mode: choose a color, opacity, and angular edge softness. Opacity zero
+reveals the sky and one covers it, including clouds and celestial bodies. Zero
+edge softness produces a sharp horizon. The overlay only blends below the horizon.
+
+These controls also affect the generated reflection/environment texture when
+**Sky reflections and ambient light** is enabled; they do not overwrite the
+separate **Ambient sky color**, **Ambient ground color**, or **Sun color** settings.
+Existing atmospheres retain natural colors, hemisphere coverage, and no overlay.
+**Cloud colors → Custom cloud colors** adds independent **Lit cloud color** and
+**Cloud shadow color** pickers. They color illuminated faces/backlit edges and
+ambient cloud interiors respectively, while retaining cloud density, absorption,
+sun/moon illumination, and day/night/eclipse dimming. These choices do not recolor
+the atmosphere or change the scene light colors. Natural cloud lighting remains
+the default.
+Turning off/removing Space Lighting releases its generated texture, and stale
+runtime cleanup cannot remove a replacement sky. Existing spaces default to
+**Background / authored skybox** so this feature does not replace saved looks.
+
 The `space-lighting` component is the space's world-lighting panel. Its ambient
 sky and ground colors provide orientation-aware fill, while its directional sun
 illuminates the whole space from one authorable yaw/pitch direction. Ambient
@@ -790,6 +913,14 @@ a texture-only floor, draw lines over a texture, draw lines over a solid color,
 or hide the ground presentation entirely. When all three are enabled, the
 underlay remains visible through transparent parts of the image and the grid
 stays above both layers.
+
+The footprint also bounds Walk Mode and physics collision and the ground shadow
+catcher. Walking beyond a square edge or the circular rim starts a fall; authored
+platforms below zero can catch the player. Shadows stop at the same edge as the
+floor layers. Hiding grid lines or media does not remove collision, and floor
+shaders do not deform the collider. Without a Grid component, the default floor
+is a 100-unit square. Object Move, dragging, and Free Transform allow negative
+heights, with the usual snap and undo behavior.
 
 The floor accepts still images, animated GIF/APNG, and video, all tiled by the
 same repeat control. Video floors carry the shared media transport used by
@@ -921,13 +1052,30 @@ optional `interaction` component, shown as **Interaction Settings** in the
 editor, remains useful when an object needs shared interaction configuration
 without a trigger of its own. Both use an **Interaction label** such as “Turn
 radio on/off”; no public editor field asks authors to understand the internal
-term “prompt.” The label appears in the object's context menu, and a
-double-click dispatches the same interaction event through GRID's existing
-hit-testing. Neither component installs a competing global pointer handler.
+term “prompt.” The label appears in the object's context menu. **Activate
+with** chooses **Single-click** or **Double-click** (the existing default).
+Interaction Settings overrides the gesture of the primary labelled Trigger;
+all Interact actions on that object share it. The first click activates a
+single-click object once, and the remaining native double-click events do not
+activate it again or open the object's legacy default. Dragging, media buttons
+and Shift/Alt selection retain their editing behavior. Context-menu, API and
+XR interactions continue to dispatch the same event independently of the click
+choice. Both components use GRID's existing hit-testing, without a competing
+global pointer handler.
 An interact Trigger's **Available to** setting is serialized as
 `audience: "everyone" | "owner"`. Owner-only triggers are filtered before the
 context menu or double-click affordance is exposed, so synchronized private
 controls do not appear as inert actions for visitors.
+
+**Cyberdeck → Settings → UI → General → Selection Appearance → Highlight
+interactable objects** is an optional local preference, off by default. It
+outlines the object under the pointer, or under the center crosshair in mouse
+look, using the selected-object outline color. Enabled Interaction components,
+interact Triggers available to the viewer, and interactable portals qualify.
+The active space's Users component can force these hover outlines off with
+**Disable interaction highlighting**. This applies to everyone, including the
+owner and admins, without changing personal preferences or interaction behavior.
+Disabling the rule or leaving the space restores the viewer's preference.
 
 ### Trigger / Actions
 
@@ -1029,7 +1177,12 @@ scale from its authored base through an optional ordered waypoint path. Each
 waypoint has position, rotation, scale, duration, and easing; an empty path
 retains the compatible single relative/absolute target. It supports
 linear/ease-in/ease-out/ease-in-out timing, looping, ping-pong, autoplay, and
-`play`, `pause`, `reverse`, `reset`, and `finish` actions. Per-frame animation
+`play`, `pause`, `reverse`, `toggle`, `reset`, and `finish` actions. `toggle`
+starts toward the target from the authored base on first use, returns toward
+the base from the target, and reverses smoothly from the current pose while
+moving. This is suitable for native door/window triggers without a custom
+module. Use a Parent / Attachment hierarchy rooted at the hinge to move the
+leaf, handle and trim together. Per-frame animation
 does not create persistence or network churn. Deliberate reset and finish
 actions commit once through the existing transform path; automatic endpoints
 stay local so a relative autoplay animation cannot accumulate its offset after
@@ -1042,7 +1195,7 @@ sends the chainable `transform-animation-complete` component message.
 
 **Synchronize playback** is enabled by default. The layer owner sends sparse
 play state, phase, direction, cycle, and transport revision rather than per-frame
-transforms. Followers predict play, pause, and reverse for presentation and
+transforms. Followers predict play, pause, reverse, and toggle for presentation and
 reconcile to authority samples; reset, finish, and completion action lists remain
 authority-owned. Turning synchronization off keeps the animator local.
 
@@ -1054,7 +1207,11 @@ top, or do both.
 Walking slides along blocked axes, steps onto low surfaces, lands on authored
 platforms, and retains the legacy y=0 floor when no collider is underneath.
 Collider records are numeric transient scene data, follow live object
-transforms, and never enter raycasting or serialized snapshots.
+transforms, and never enter raycasting or serialized snapshots. Box dimensions
+are measured in the object's rotated frame; ground, ceiling, physics queries,
+and optional helpers follow that orientation, including sloped surfaces.
+Nonuniform scale and local offsets are applied before rotation. Sheared parent
+transforms use a conservative enclosure in the rotated frame.
 
 ### Portal / Spawn Point
 
@@ -1090,6 +1247,207 @@ next entry rather than changing the mode of users already in the space.
 take effect immediately and keep every local user in that mode while they
 remain in the space; None leaves movement switching unrestricted.
 
+**Use custom movement physics** is off by default, so existing spaces keep the
+viewer’s normal movement settings. Enable it to apply these settings to every
+user in the active space, including the owner and admins. Changes apply during
+movement immediately; disabling the toggle, disabling the component, or leaving
+the space restores normal movement without changing saved viewer preferences.
+Overlay spaces do not contribute movement settings.
+
+| Setting | Default | Allowed range | Applies to |
+| --- | ---: | ---: | --- |
+| Run speed | 6 | 0–100 | Walk Mode and Flatland |
+| Sprint speed | 15 | 0–100 | Walk Mode and Flatland |
+| Crouch speed | 2.4 | 0–100 | Walk Mode |
+| Fly speed | 6 | 0–1,000 | Fly Mode, horizontal and vertical |
+| Fly sprint speed | 15 | 0–1,000 | Fly Mode, horizontal and vertical |
+| Jump speed | 5.5 | 0–100 | Walk Mode, upward launch speed |
+| Gravity | 16 | 0–1,000 | Walk Mode, downward acceleration |
+| Movement acceleration | 10 | 0.1–100 | Movement and stopping response rate |
+
+Speeds use world units per second. Gravity is a positive downward magnitude in
+world units per second squared; zero adds no falling acceleration. Jump speed
+zero removes upward jump motion. Movement acceleration is the velocity response
+rate per second: higher values reach the target speed and stop faster. These
+settings control user locomotion, while world-object gravity remains under the
+physics settings. Walk Mode uses the same gravity and jump settings with the
+native capsule controller and its fallback collision path. Fly Mode and Flatland
+do not gain gravity or jumping from these settings.
+
+**Reset after falling** is off by default. When enabled, a falling Walk Mode
+user whose feet pass below **Fall reset distance** beneath world ground (Y=0)
+returns to the active space’s enabled Spawn Point, or the default entry position
+(0, 5, 10) if none exists. The distance defaults to 100 world units and can be
+edited from 1 to 1,000,000. Grounded users on below-floor platforms, Fly Mode,
+Flatland, and overlay spaces do not trigger recovery. Recovery clears movement
+and keeps the current movement mode; like entry placement, it still works when
+voluntary teleportation is disabled. Disabling the toggle stops recovery checks.
+
+**Disable teleport to spawn** blocks manual return-to-spawn actions, including
+the map's world-origin fallback. **Disable teleportation** also blocks Go To,
+`goto` / `go` / `teleport` / `tp` commands, and portal actions. Admins and the
+space owner bypass both settings. Automatic spawn placement on space entry
+still works. Both settings default to off and apply only from the active
+layer's enabled Users component, with role and policy checked on each action.
+
+**Block placing files** prevents user placement of files and folders, including
+OS drops, clipboard paste, Inventory placement, and copies. **Block spawning
+objects** prevents all user-created world objects, including files, drawings,
+Prefabs, and duplicates. **Block selecting objects** disables click and box
+selection, selection in Objects, pickup dragging, and XR grabs. Buttons, media playback,
+existing objects, world loading, and component-driven spawning still work.
+All three blocks default to off. **Exempt owner and admins from editing blocks**
+defaults to on; turn it off to apply these rules to everyone. Space settings
+remain accessible so the owner/admin can undo the policy. These rules do not
+delete files from Inventory or storage. The layer owner also checks placement
+requests from visitors, including when that layer is not currently loaded.
+
+**Block custom animations** and **Block built-in emotes** independently prevent
+users from playing imported animations or Grid's built-in gestures on their own
+avatars in the active space. Both default to off and apply to everyone, including
+the owner and admins; the editing-block exemption above does not exempt emotes.
+Buttons, slash commands and local previews obey the rules. Enabling a block stops
+matching playback and cancels pending loads; it never removes saved animations,
+changes their parameters, or prevents imports and library editing. Locomotion,
+live tracking, text-only `/me` actions and animations on world models (including
+AI Dev avatars) are unaffected. Space modules forcing animation on players is a
+separate capability and is not provided by these settings.
+
+### Empty helpers and bone anchors
+
+New **Empty Object** placements include **Empty Helper**, with local axes, box
+or sphere markers, a world-unit size, and a visibility toggle. Existing saved
+empties are unchanged; add Empty Helper from their Components tab if needed.
+Helpers do not add geometry to object bounds or create collision surfaces.
+Use empties as pivots, prop sockets, light/effect origins, trigger hosts, or
+parents for an assembly.
+
+For a placed VRM or skinned model, choose **Create bone anchors** on its Model
+component or object context menu. This creates one ordinary empty per loaded
+bone (up to 512) in one undo operation, skips existing anchors, and leaves the
+imported skeleton and skin together. Model-file previews support the context
+menu too. `bones list [objectId]` lists loaded targets; `bones create [objectId]`
+creates the same anchors for a selected or named model. Anchors nest under the
+nearest imported parent bone, with skeleton roots under the model/user. Their
+**Rig model** keeps the original source, so hierarchy nesting does not apply
+bone transforms twice. The default/manual Objects view preserves imported
+sibling order; explicit manual ordering and other sort modes remain available.
+
+Creating or recreating bone anchors or joint controls places direct bone-following
+props under the matching helpers in Objects. Choosing **Create bone anchors**
+also moves props from joint controls to their matching anchors; **Create joint
+controls** moves them back to matching controls. Both helper sets stay available,
+and existing helpers are reused. This works when some destination helpers are
+missing, and repeating the same Create adds no duplicates or history.
+
+Switching preserves exact position, rotation, scale, component IDs, and prop
+subtrees. Creation and prop parenting share one Undo step. Disabled prop
+bindings remain disabled. Props under other authored parents and pose/IK drivers
+keep their hierarchy. Props restored under joint controls keep their bone
+binding, so they follow the final posed bone even when a blended FK control or
+unreachable IK target has a different gizmo position or rotation.
+
+The Model component's **Bones** dropdown offers **As authored**, **Show all**
+and **Hide all**. Show all draws the loaded skeleton and reveals created FK/IK
+joint helpers; Hide all hides those helpers and their pick targets without
+pausing the rig or changing its pose. Create a pose rig first when a model has
+no editable joint objects. As authored keeps each helper's individual display
+setting. Opening a specific helper's component card can still reveal it for
+inspection. Prop sockets and bend poles retain their own display settings.
+
+The Objects window has a separate **View → Bone objects** filter. It changes
+only that viewer's hierarchy listing. Hidden or filtered bone entities remain
+in `core.entities` and `core.ui.inspectActiveWorld()` with the same IDs,
+permissions, component bindings and transforms. Modules and AI Dev can still
+inspect or edit them. World inspection exposes bounded `bone` metadata
+(`modelObjectId`, stable `key`, and `mode`) and can search by bone key or model
+ID as well as name/type/ID. Neither display option is an access restriction.
+
+In **Parent / Attachment**, select the model as **Parent object** and choose a
+**Parent bone**. Blank follows the object origin. VRM humanoid references use
+stable names such as `humanoid:leftHand`; extra skin bones and other glTF rigs
+use node paths so duplicate bone names stay distinct. Position, rotation and
+scale fields are offsets inside that bone's current frame. Parent props, lights
+or effects to the anchor through the ordinary hierarchy. These anchors follow
+the rendered pose after skeletal controls and VRM constraints. Dynamic rigid
+bodies still own their own simulation and should not also be treated as visual
+bone followers.
+
+**Create pose rig** on the same Model component or object context menu creates
+another set of empties, nested like the imported joint hierarchy. `bones rig
+[objectId]` does the same. Existing followers and controls are counted separately,
+so creating either set again skips its existing bones. Each control keeps the
+original model in **Rig model** even when its hierarchy parent is another control;
+this avoids applying the imported joint hierarchy twice.
+
+The same Model component offers **Remove bone anchors** and **Remove joint
+controls**. Each removes only the corresponding generated set as one undoable
+operation, including helpers created by earlier Grid versions. Undo restores
+their IDs, offsets, component settings, and original prop parenting. Attached
+props are rebound directly to the same bones with exact local transforms,
+including offsets from a transformed anchor. Their descendants keep following
+those props. Every affected prop must be editable; failed rebinding leaves the
+helpers and attachments intact. A helper used as another control's rig model
+or IK pole still requires choosing a different source/pole before removal. Imported bones, the model asset, and the other helper set remain.
+
+Select a joint control and use ordinary Move/Rotate/Scale tools or Properties.
+**Bone behavior → Pose joint (FK)** applies its local position, rotation and scale
+offset over the current animation pose. **Pose blend** blends that offset from
+zero to one. Children of the joint move with the skeleton, including separate
+attachment anchors and props. **Reset bone offset** restores zero translation and
+rotation, unit scale, with one undo entry. Transform gestures preview the rig,
+support cancellation, and commit one undoable edit.
+
+For a hand or foot control, choose **IK target (two joints)** and move the empty.
+The solver rotates its two parent joints toward that target, preserves limb
+segment lengths, and uses the target rotation for the end joint. **IK pole object**
+can reference another empty to choose elbow or knee bend direction; otherwise
+use the rig-space **IK bend direction**. Out-of-reach targets clamp to limb reach
+and report that state. Overlapping IK chains and duplicate controls on one joint
+report a conflict rather than combining nondeterministically. IK is applied after
+FK and can override rotations of those two parent joints.
+
+**IK target space → Model space (planted)** measures the target offsets from the
+placed model origin, independently of its posed or animated bones. Set the foot
+targets at the desired stance, then lower the hips with Move: the feet stay at
+those targets while the knees bend toward their pole controls. Moving the whole
+model carries its targets with it. **Bone offset (follows pose)** keeps the
+existing joint-relative behavior. Switching spaces changes the meaning of Local
+position/rotation; place the target in the new space before posing.
+
+While a rig joint is selected, the gizmo toolbar shows **Pins** for the left and
+right hands and feet that have enabled humanoid IK controls. Click a limb to
+toggle **Pinned** (stays at its target while hips move) or **Free** (follows the
+body). Each toggle preserves the current target position, rotation and scale,
+commits one undoable edit, and retains the existing pose blend and knee/elbow
+pole. The buttons update after undo/redo and other component edits.
+
+**Set Start** saves the whole rig’s current authored pose, including FK joints,
+IK targets, blend weights, pin states and referenced empty bend controls.
+**Reset Pose** restores that starting pose as one undoable action. Both commands
+use the existing component edit/permission path; an interrupted reset rolls
+back its accepted edits when their revisions and permissions still match.
+The starting pose persists on a rig control and addresses members by bone key,
+so it travels with a complete rig in saves and prefabs. Object placement,
+model bindings, helper appearance and bone-following attachments keep their
+current configuration. Set Start again after adding or removing rig controls.
+
+Posing requires permission to modify both the control and its model. It runs
+after animation, before VRM constraints/springs and before attachment followers;
+VRM runtime time advances once per frame. Disabling or removing controls restores
+the animation pose. Controls bind to placed models, including skinned islands
+kept together by Unpack. A placed-model source stays independent of presence;
+a user avatar can explicitly expose its own rig through its Avatar properties tab.
+This implements FK and two-joint IK, not a full DCC constraint stack, automatic
+ragdolls, or animation baking. Bone controls require TRS transforms; a world edit
+that would require shear is rejected so its helper cannot disagree with the rig.
+
+Bindings and offsets persist as component data and survive model reloads and
+prefab placement. A loading model reports a waiting attachment; missing bones
+use the object's saved fallback rather than a different joint. Moving an
+anchor to a different object in the hierarchy removes its bone binding and
+preserves its world position. No animated bone matrices are saved each frame.
+
 ### Parent / Attachment
 
 `parent-attachment` visually composes one object's mesh from another object's
@@ -1109,6 +1467,10 @@ instead of a lossy decomposition, so a nested child no longer wobbles or breathe
 as the ancestor turns. Ordinary poses keep using automatic matrix composition,
 and reclaiming the pose (component removal, an editor gesture, an unparent)
 restores it.
+
+Each update refreshes the render-parent ancestry and the child's own subtree.
+Unrelated scene branches are left for the normal render pass, keeping large
+assemblies inexpensive while updating attached descendants in the same frame.
 
 An attached object still animates itself. Ambient Spinner and Rotate spin,
 behaviors, the Transform Animator, and the scripting transform API all move an
@@ -1400,11 +1762,16 @@ that service:
 - **Physics Collider**: box, sphere, capsule, convex, or bounded static triangle
   mesh; layer/mask, trigger/walkable, enabled state, and live transform
 - **Rigid Body**: static, kinematic, or dynamic body with mass, gravity scale,
-  damping, translation/rotation locks, sleep, and material controls
+  damping, translation/rotation locks, sleep, friction, restitution, and
+  rolling resistance; actions Apply Force, Apply Impulse, Wake, and Reset to
+  Start Pose (the persisted authored transform, at rest)
 - **Character Controller**: kinematic capsule movement with slope filtering,
   steps, grounding/snap, moving-platform deltas, sliding, and teleport reset
 - **Physics Joint**: bounded fixed, distance, ball, hinge, or prismatic
-  constraints between stable body identities
+  constraints between stable body identities, with spring stiffness and
+  damping, optional limits (hinge degrees, ball swing cone, prismatic/distance
+  meters), motors, and opt-in collision between the jointed bodies. A zero
+  distance rest length keeps the distance at creation
 
 The query service provides ray and segment casts, sphere/capsule/box sweeps,
 and sphere/capsule/box overlaps. Queries apply 16-bit layer/mask pairs, trigger
@@ -1414,9 +1781,10 @@ proxy counts are capped. Proxies carry cloneable object/component/owner/layer
 metadata and are registered, updated, and removed by an owner token so module
 or component teardown cannot remove another owner's proxy.
 
-The rigid-body world advances static, kinematic, and dynamic bodies at the
-shared fixed phase, bounds catch-up, sorts identities before solving, sleeps
-inactive dynamics, and bounds collision/trigger queues. Only authored component
+The rigid-body world is a substepped XPBD solver with shape-accurate contact
+manifolds, real inertia, angular joint constraints, and island sleeping. It
+advances at the shared fixed phase, bounds catch-up and its own step cost, sorts
+identities before solving, and bounds collision/trigger queues. Only authored component
 configuration is persisted. Position/velocity caches, contact pairs, event
 queues, controller grounding, and other solver state are transient local state.
 See [PHYSICS.md](./PHYSICS.md) for the complete contract and limitations.
@@ -1590,7 +1958,7 @@ component, and action IDs; remaps internal object/component references; and then
 spawns the parent-first graph. Component runtimes are deferred until every object
 exists. A failed child spawn removes everything already created. Placement and
 its whole-graph removal/restore use one undo/redo entry. Definitions and placement
-are bounded to 256 objects. Recorded paths provide the fallback for references
+are bounded to 4,096 objects. Recorded paths provide the fallback for references
 whose component definition is temporarily unavailable; ordinary strings are never
 treated as references merely because they equal a definition-local node ID.
 
@@ -1630,7 +1998,7 @@ ordinary owner-authoritative entity changes. Other profiles receive the reconcil
 world revision; they do not gain authority to mutate the owner's local definition.
 Each definition-driven pass emits `prefab:reconciled` with the affected object
 total, instance count, elapsed time, successes, and failures; per-instance graphs
-remain capped at 256 objects. An individual failure also emits
+remain capped at 4,096 objects. An individual failure also emits
 `prefab:reconcile-error` without stopping unrelated instances.
 
 A definition may contain linked child Prefabs at stable mount IDs. Each mount has
@@ -1640,7 +2008,7 @@ validated patches; current base revisions flow into the variant while historical
 instances can still resolve their recorded base revision. Expansion preserves
 per-node definition, revision, base, and mount-path provenance instead of flattening
 it back into storage. Direct/indirect cycles, more than eight nested levels, more
-than 256 expanded objects, missing definitions, invalid mounts, and unavailable
+than 4,096 expanded objects, missing definitions, invalid mounts, and unavailable
 revisions fail before spawning and report the dependency path. Deletion is blocked
 while definitions depend on the source; `rebasePrefabDependency()` validates and
 reconciles a replacement first.
@@ -1880,9 +2248,23 @@ Trusted behavior types use `components.api.registerBehavior(definition,
   surface, including transparent/depth-write-free visuals such as particles.
   Exact per-pixel clipping of a DOM iframe against WebGL geometry would still
   require a compositor-level depth bridge or a noninteractive snapshot.
-- Cross-object targets use stable IDs but the editor currently emphasizes
-  components on `self`; richer object and space target pickers can be added
-  without changing the action record shape.
+- Cross-object action targets use searchable scene-object and compatible-component
+  pickers while retaining stable IDs in the action record. Choose **Another object…**
+  under Target object, then search by name. Component drops remain supported;
+  **Use ID** explicitly accepts a pasted ID for a target unavailable locally.
+  Incomplete object/component choices stay in the editor until a complete target
+  can be saved. Property and callable-action menus use the chosen component's
+  definition for both local and cross-object targets.
+- Visual Graph uses searchable literal object and component arguments. Object
+  queries store IDs; label queries store explicit display labels. Component
+  operations remain limited to sibling components on the graph's host, as
+  required by the creator runtime. Bound arguments retain their dynamic source.
+- Timeline / Sequencer exposes named target controls for clip bindings, camera
+  cuts, audio/model cues, clip events, and action cues in the main and nested
+  timelines. Target edits preserve keys, timing, payloads, and extension data;
+  the full source remains available under **Timeline data (JSON)**.
+- Navigation Mesh source lists add a selected object directly, without first
+  trying to save an empty required reference.
 - Plugin registration is available to trusted installed modules. Distribution,
   permission review, and any future safe script-asset host remain separate
   concerns.
@@ -1893,3 +2275,85 @@ Some existing source filenames, class names, event names, permission strings,
 and wire fields still use the historical term `Entity`. They remain for storage
 and network compatibility. New user-facing UI, documentation, component APIs,
 and product concepts should say **Object**.
+
+## Required space modules
+
+Add **Required Module** to a space in its component editor (category **Modules**).
+Use **Required modules** to select installed external modules (`ext.*`). One card
+holds up to 16 modules, including their external dependencies. The editor stores
+the selected source as signed, content-addressed file assets shared peer-to-peer
+with authorized visitors; no hosted module URL is needed. Source is capped at
+1 MiB per module. Existing single-module URL cards migrate into the list and
+retain their source URLs and settings. Legacy cross-origin URLs still need CORS.
+
+New source is shown for review before evaluation: ID, shared file or URL, author-supplied
+purpose, SHA-256 fingerprint, and advisory scan findings. Accepting keeps the
+exact reviewed source in the visitor's module library, disabled at launch by
+default. **Force enable in this space** defaults to on. It temporarily activates
+accepted modules while that space is active. Leaving, removing/disabling the
+requirement, or switching the setting off disables borrowed modules while
+retaining their source. Their space-only runtime is unloaded to clean up
+listeners and UI as well as updates. Modules already personally enabled remain enabled.
+With force-enable off, new source is retained without importing or initializing
+it. Known installed modules reuse their previously reviewed source.
+
+Cyberdeck marks current space requirements with a yellow ring around the runtime
+status dot and a **space required** label. Routine activation and reconciliation
+do not add progress or success toasts. Modules may still display their own notices.
+Each module row has one three-dot actions button. It opens the same complete
+menu as right-click, including module actions, help, lifecycle controls, source
+scanning and downloads, and data/removal operations. Long menus scroll.
+
+In Cyberdeck, **Keep enabled outside this space** explicitly makes temporary
+activation a personal enable choice. Disabling and then explicitly enabling
+also keeps it enabled elsewhere and at future launches. Disabling a current
+space requirement first warns that its game mode or other features may break.
+Cancel leaves it running; confirming leaves it off without a re-enable loop.
+A later join may activate it temporarily again. This does not install arbitrary
+unlisted dependencies; the editor includes installed external dependencies in
+load order when sharing a module.
+
+**Kick visitors who decline** defaults to off. When enabled, review happens
+before joining. Declining or failing to prepare a mandatory module fails the
+join, preserving the source space, camera, and composition. This also applies
+to promoting remote overlays. Failed joins release any modules prepared during
+that attempt. Visitors can retry and accept later; no rejection or ban is saved.
+The component's **Review / retry loading** action retries a failed request.
+
+Peer-shared source is always checked against its content hash. An optional `sha256-` pin followed by 64 lowercase hexadecimal characters rejects
+changed freshly downloaded source before review. Previously installed modules
+with the requested ID are reused. Sources are limited to 1 MiB; leaving or
+changing a requirement invalidates pending consent. Scanning is advisory and
+modules retain their ordinary JavaScript authority. This is a client-side join
+and activation policy, not server-enforced module attestation.
+
+## Space Users: identity discs
+
+Enable **Force identity discs** in the space's **Users** component to show local
+and remote users as their configured identity discs while that layer is active.
+The setting defaults to off. It suppresses VRM acquisition before downloading,
+releases existing VRM visuals, and advertises your effective disc appearance to
+peers. It also applies to avatars that join later and to incoming profile changes.
+Turning it off, disabling/removing Users, disabling Components, or leaving the
+space restores the latest selected avatar. Profile avatar choices and customized
+disc designs are preserved. Users components in overlay layers do not impose
+this setting on the active space.
+
+
+**Exempt admins** and **Exempt editors** are independent Users toggles, both off
+by default. Admins includes the space owner; exempting editors does not exempt
+admins. They affect only forced identity discs. Exempt users keep their selected
+avatars, subject to each viewer's avatar limits. Role changes take effect while
+in the space. Remote avatars use presentation-only role hints sent by the space
+owner in authenticated layer snapshots and catalogs; these do not grant editing
+or administration rights. Unknown roles remain subject to the disc rule.
+
+
+**Exempt specific users** adds individual exceptions independently of role.
+Choose a known/connected user or paste their full public key, then select
+**Add user exemption**. Use **Remove** on a row to revoke that exception.
+The list starts empty, stores up to 256 distinct identities, and follows users
+across display-name changes. It grants no space access or editing rights.
+Adding/removing someone applies while they are in the space; their selected
+avatar remains subject to each viewer's resource limits. The list travels with
+the space's Users component and affects only the active layer.

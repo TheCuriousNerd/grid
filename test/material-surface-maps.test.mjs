@@ -13,6 +13,178 @@ import { ComponentRegistry } from '../src/modules/core/components/ComponentRegis
 const definition = createMaterialSurfaceComponentDefinition();
 const defaults = definition.defaultProperties;
 
+for (const preset of ['marble', 'contours', 'energy-grid', 'plasma', 'stone', 'dirt', 'grass', 'water', 'wood', 'floorboards']) {
+    test(`procedural ${preset} works without assets or custom-source permission and restores materials`, async () => {
+        const original = new THREE.MeshStandardMaterial();
+        const mesh = new THREE.Mesh(new THREE.SphereGeometry(), original);
+        const component = makeComponent({ mode: 'surface-shader', shaderPreset: preset });
+        const harness = makeContext(component, { id: 'procedural', mesh }, { allowCustomShaders: false });
+        const runtime = new MaterialSurfaceComponentRuntime(harness.context);
+        await runtime.start();
+        const shader = {
+            uniforms: {}, vertexShader: THREE.ShaderLib.standard.vertexShader,
+            fragmentShader: THREE.ShaderLib.standard.fragmentShader
+        };
+        mesh.material.onBeforeCompile(shader, {});
+        const recipe = MATERIAL_SURFACE_SHADER_PRESETS[preset];
+        assert.ok(shader.fragmentShader.includes(recipe.surfaceBody || recipe.body));
+        if (recipe.surfaceBody) {
+            assert.ok(shader.fragmentShader.indexOf(recipe.surfaceBody) < shader.fragmentShader.indexOf('#include <lights_physical_fragment>'));
+            assert.match(shader.fragmentShader, recipe.analyticGradient
+                ? /normal = gridNaturalNormalGradient\(/ : /normal = gridNaturalNormal\(/);
+        }
+        assert.equal(harness.resolutions.length, 0);
+        assert.equal(harness.statuses.at(-1).state, 'ready');
+        assert.equal(shader.uniforms.gridScale.value, 1);
+        assert.ok(shader.uniforms.gridColorA.value.equals(new THREE.Color(recipe.palette?.[0] || '#18c7ff')));
+        assert.ok(shader.fragmentShader.indexOf(MATERIAL_SURFACE_SHADER_PRESETS[preset].body)
+            < shader.fragmentShader.indexOf('#include <tonemapping_fragment>'));
+        await runtime.destroy();
+        assert.equal(mesh.material, original);
+        mesh.geometry.dispose(); original.dispose();
+    });
+}
+
+test('natural palettes, relief and direction are live uniforms; unlit materials retain color-only fallback', async () => {
+    for (const lit of [true, false]) {
+        const original = lit ? new THREE.MeshStandardMaterial() : new THREE.MeshBasicMaterial();
+        const mesh = new THREE.Mesh(new THREE.PlaneGeometry(), original);
+        const component = makeComponent({ mode: 'surface-shader', shaderPreset: 'wood' });
+        const harness = makeContext(component, { id: 'wood', mesh }, { allowCustomShaders: false });
+        const runtime = new MaterialSurfaceComponentRuntime(harness.context);
+        await runtime.start();
+        const source = lit ? THREE.ShaderLib.standard : THREE.ShaderLib.basic;
+        const shader = { uniforms: {}, vertexShader: source.vertexShader, fragmentShader: source.fragmentShader };
+        mesh.material.onBeforeCompile(shader, {});
+        const version = mesh.material.version, key = mesh.material.customProgramCacheKey();
+        assert.equal(shader.uniforms.gridMapping.value, 1, 'natural surfaces default to constant density');
+        for (const [shaderMapping, expected] of [['world', 2], ['object', 0], ['sized', 1]]) {
+            harness.setComponent(makeComponent({ ...component.properties, shaderMapping }));
+            await runtime.update();
+            assert.equal(shader.uniforms.gridMapping.value, expected);
+            assert.equal(mesh.material.version, version, 'coordinate changes do not rebuild materials');
+            assert.equal(mesh.material.customProgramCacheKey(), key);
+        }
+        if (!lit) {
+            assert.match(shader.fragmentShader, /outgoingLight \*= mix\(vec3\(1.0\), gridSurfaceColor/);
+            assert.doesNotMatch(shader.fragmentShader, /normal = gridNaturalNormal\(/);
+        }
+        harness.setComponent(makeComponent({ ...component.properties, shaderUsePresetPalette: false,
+            shaderColorA: '#ffeebb', shaderRotation: 90, shaderRelief: 0 }));
+        await runtime.update();
+        assert.equal(mesh.material.version, version);
+        assert.equal(mesh.material.customProgramCacheKey(), key);
+        assert.ok(shader.uniforms.gridColorA.value.equals(new THREE.Color('#ffeebb')));
+        assert.equal(shader.uniforms.gridRotation.value, Math.PI / 2);
+        assert.equal(shader.uniforms.gridRelief.value, 0);
+        await runtime.destroy(); mesh.geometry.dispose(); original.dispose();
+    }
+});
+
+test('mineral relief uses explicit gradients without differentiating filtered noise', async () => {
+    for (const preset of ['stone', 'dirt']) {
+        for (const lit of [true, false]) {
+            const original = lit ? new THREE.MeshStandardMaterial() : new THREE.MeshBasicMaterial();
+            const mesh = new THREE.Mesh(new THREE.BoxGeometry(), original);
+            const component = makeComponent({ mode: 'surface-shader', shaderPreset: preset });
+            const harness = makeContext(component, { id: preset, mesh }, { allowCustomShaders: false });
+            const runtime = new MaterialSurfaceComponentRuntime(harness.context);
+            await runtime.start();
+            const source = THREE.ShaderLib[lit ? 'standard' : 'basic'];
+            const shader = { uniforms: {}, vertexShader: source.vertexShader, fragmentShader: source.fragmentShader };
+            mesh.material.onBeforeCompile(shader, {});
+            const main = shader.fragmentShader.slice(shader.fragmentShader.indexOf('void main()'));
+            assert.doesNotMatch(main, /gridNaturalNormal\(/, 'filtered noise must never enter the screen-differentiated height path');
+            if (lit) assert.match(main, /dot\(gridSurfaceGradient, dFdx\(gridLocalPosition\)\)/);
+            else assert.doesNotMatch(main, /gridNaturalNormalGradient\(/, 'unlit fallback has no normal perturbation');
+            const version = mesh.material.version;
+            harness.setComponent(makeComponent({ ...component.properties, shaderRelief: 0, shaderRotation: 90, shaderScale: 4 }));
+            await runtime.update();
+            assert.equal(mesh.material.version, version, 'relief and coordinate changes stay uniform-only');
+            assert.equal(shader.uniforms.gridRelief.value, 0);
+            assert.equal(shader.uniforms.gridScale.value, 4);
+            assert.equal(shader.uniforms.gridRotation.value, Math.PI / 2);
+            runtime.destroy();
+            assert.equal(mesh.material, original);
+            mesh.geometry.dispose(); original.dispose();
+        }
+    }
+});
+
+test('water sheen runs after lighting only on lit materials and is removed when changing presets', async () => {
+    for (const [Material, library] of [
+        [THREE.MeshStandardMaterial, 'standard'], [THREE.MeshPhysicalMaterial, 'physical'],
+        [THREE.MeshPhongMaterial, 'phong'], [THREE.MeshLambertMaterial, 'lambert'],
+        [THREE.MeshBasicMaterial, 'basic']
+    ]) {
+        const original = new Material();
+        const mesh = new THREE.Mesh(new THREE.PlaneGeometry(), original);
+        const component = makeComponent({ mode: 'surface-shader', shaderPreset: 'water' });
+        const harness = makeContext(component, { id: 'water', mesh }, { allowCustomShaders: false });
+        const runtime = new MaterialSurfaceComponentRuntime(harness.context);
+        await runtime.start();
+        const compile = () => {
+            const source = THREE.ShaderLib[library];
+            const shader = { uniforms: {}, vertexShader: source.vertexShader, fragmentShader: source.fragmentShader };
+            mesh.material.onBeforeCompile(shader, {});
+            return shader;
+        };
+        const shader = compile();
+        const sheen = MATERIAL_SURFACE_SHADER_PRESETS.water.lightingBody;
+        if (library === 'basic') {
+            assert.ok(!shader.fragmentShader.includes(sheen), 'unlit shader cannot reference lit-only view/normal variables');
+            assert.match(shader.fragmentShader, /outgoingLight \*= mix/);
+        } else {
+            const position = shader.fragmentShader.indexOf(sheen);
+            assert.ok(position > shader.fragmentShader.indexOf('#include <lights_fragment_end>'));
+            assert.ok(position < shader.fragmentShader.indexOf('#include <opaque_fragment>'));
+        }
+        const waterKey = mesh.material.customProgramCacheKey();
+        assert.ok(waterKey.includes('waterView'), 'lighting source participates in the program key');
+        harness.setComponent(makeComponent({ ...component.properties, shaderPreset: 'wood' }));
+        await runtime.update();
+        assert.notEqual(mesh.material.customProgramCacheKey(), waterKey);
+        assert.ok(!compile().fragmentShader.includes(sheen));
+        runtime.destroy();
+        assert.equal(mesh.material, original);
+        mesh.geometry.dispose(); original.dispose();
+    }
+});
+
+test('procedural palette, scale, speed and intensity update uniforms without program churn', async () => {
+    const original = new THREE.MeshStandardMaterial();
+    const mesh = new THREE.Mesh(new THREE.BoxGeometry(), original);
+    const component = makeComponent({ mode: 'surface-shader', shaderPreset: 'plasma' });
+    const harness = makeContext(component, { id: 'tunable', mesh }, { allowCustomShaders: false });
+    const runtime = new MaterialSurfaceComponentRuntime(harness.context);
+    await runtime.start();
+    const material = mesh.material;
+    const shader = { uniforms: {}, vertexShader: THREE.ShaderLib.standard.vertexShader,
+        fragmentShader: THREE.ShaderLib.standard.fragmentShader };
+    material.onBeforeCompile(shader, {});
+    const hook = material.onBeforeCompile, key = material.customProgramCacheKey(), version = material.version;
+    harness.setComponent(makeComponent({ ...component.properties, shaderScale: 3, shaderSpeed: 2,
+        shaderColorA: '#ff4400', shaderColorB: '#ffdd88', shaderIntensity: 0.6 }));
+    await runtime.update();
+    runtime.updateFrame(0.125);
+    assert.equal(material.onBeforeCompile, hook);
+    assert.equal(material.customProgramCacheKey(), key);
+    assert.equal(material.version, version);
+    assert.deepEqual([shader.uniforms.gridScale.value, shader.uniforms.gridIntensity.value,
+        shader.uniforms.gridTime.value, shader.uniforms.gridDeltaTime.value], [3, 0.6, 0.25, 0.25]);
+    assert.ok(shader.uniforms.gridColorA.value.equals(new THREE.Color('#ff4400')));
+    harness.setComponent(makeComponent({ ...harness.context.getComponent().properties, shaderSpeed: 0 }));
+    await runtime.update(); runtime.updateFrame(0.125);
+    assert.equal(shader.uniforms.gridTime.value, 0);
+    assert.equal(shader.uniforms.gridDeltaTime.value, 0);
+    // Preset changes do need a new program, unlike the controls above.
+    harness.setComponent(makeComponent({ ...component.properties, shaderPreset: 'marble' }));
+    await runtime.update();
+    assert.notEqual(material.customProgramCacheKey(), key);
+    assert.ok(material.version > version);
+    await runtime.destroy(); mesh.geometry.dispose(); original.dispose();
+});
+
 function makeComponent(properties, id = 'material-surface-1') {
     return {
         id,
@@ -257,7 +429,7 @@ void main() {
         [0, 0, 1.5]
     );
     const firstCacheKey = override.customProgramCacheKey();
-    assert.match(firstCacheKey, /^\["grid-material-surface-v2","authored-key","pulse",/);
+    assert.match(firstCacheKey, /^\["grid-material-surface-v7","authored-key","pulse",/);
 
     runtime.updateFrame(0.125);
     assert.deepEqual(
@@ -414,7 +586,7 @@ test('surface shader reaches late meshes and teardown restores exact material po
 
     const firstOverride = first.material;
     assert.notEqual(firstOverride, original);
-    assert.match(firstOverride.customProgramCacheKey(), /grid-material-surface-v2/);
+    assert.match(firstOverride.customProgramCacheKey(), /grid-material-surface-v7/);
     assert.match(firstOverride.customProgramCacheKey(), /hologram/);
 
     const lateOriginal = new THREE.MeshBasicMaterial();
@@ -422,7 +594,7 @@ test('surface shader reaches late meshes and teardown restores exact material po
     root.add(late);
     runtime.updateFrame(0.016);
     assert.notEqual(late.material, lateOriginal);
-    assert.match(late.material.customProgramCacheKey(), /grid-material-surface-v2/);
+    assert.match(late.material.customProgramCacheKey(), /grid-material-surface-v7/);
     assert.match(late.material.customProgramCacheKey(), /hologram/);
 
     let firstDisposals = 0;

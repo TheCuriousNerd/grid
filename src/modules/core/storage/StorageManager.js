@@ -842,8 +842,29 @@ export class StorageManager {
                 cache: 'no-store',
                 headers: { Range: `bytes=${start}-${end - 1}` }
             });
-            if (!response.ok) return null;
-            return await response.blob();
+            if (!response.ok || (response.status !== 206 &&
+                !(response.status === 200 && start === 0))) return null;
+            const maximum = end - start;
+            const length = Number(response.headers.get('content-length'));
+            if (Number.isSafeInteger(length) && length > maximum) {
+                await response.body?.cancel?.();
+                return null;
+            }
+            const reader = response.body?.getReader?.();
+            if (!reader) return null;
+            const chunks = [];
+            let received = 0;
+            while (true) {
+                const { done, value } = await reader.read();
+                if (done) break;
+                received += value.byteLength;
+                if (received > maximum) {
+                    await reader.cancel();
+                    return null;
+                }
+                chunks.push(value);
+            }
+            return new Blob(chunks);
         } catch (e) {
             console.error('Blob range load error:', e);
             return null;
@@ -1067,10 +1088,13 @@ export class StorageManager {
             inventoryCopyOnDragOut: true,
             spawnImagesAndPdfsFlat: false,
             maximizeWindowsEdgeToEdge: false,
+            autoHideButtons: false,
+            desktopFolderButtonGroups: false,
             confirmSingleObjectDelete: false,
             confirmGroupObjectDelete: true,
             selectionDragColor: '#44aaff',
             selectionHighlightColor: '#44aaff',
+            highlightInteractableObjects: false,
             friends: [],
             friendRequests: {
                 incoming: {},

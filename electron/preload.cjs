@@ -51,6 +51,8 @@ const panelSurfaces = new Map();   // surfaceId -> { partition, element, host }
 const panelStateListeners = new Map(); // surfaceId -> Set<callback>
 const panelOpenTabListeners = new Map(); // surfaceId -> Set<callback>
 const panelPageActivatedListeners = new Map(); // surfaceId -> Set<callback>
+const panelCameraDragListeners = new Set();
+let panelCameraDragSurfaceId = null;
 // A closed shadow root is unreachable by design — `host.shadowRoot` is always
 // null, even to the code that created it — so a host can never be asked
 // whether it already has one. attachShadow() throws on a second call, which
@@ -139,6 +141,34 @@ ipcRenderer.on('grid:browser-surface-page-activated', (_event, payload = {}) => 
     }
 });
 
+ipcRenderer.on('grid:browser-surface-camera-drag', (_event, payload = {}) => {
+    const surface = panelSurfaces.get(payload.surfaceId);
+    if (!['start', 'move', 'end'].includes(payload.type)
+        || !Number.isFinite(payload.movementX) || !Number.isFinite(payload.movementY)) return;
+    if (payload.type === 'start') {
+        if (!surface?.element || surface.shared === true) return;
+        panelCameraDragSurfaceId = payload.surfaceId;
+        // As with Escape, focus must leave both the guest and its shadow host
+        // so the same drag can resume keyboard movement in the world.
+        try {
+            surface.element.blur();
+            if (document.activeElement === surface.host) surface.host?.blur?.();
+        } catch { /* the guest may be detaching during placement */ }
+    }
+    // Main keeps the start surface as this window-wide gesture's identity,
+    // including samples and release from any other guest it crosses.
+    if (panelCameraDragSurfaceId !== payload.surfaceId) return;
+    if (payload.type === 'end') panelCameraDragSurfaceId = null;
+    const gesture = {
+        type: payload.type,
+        movementX: payload.movementX,
+        movementY: payload.movementY
+    };
+    for (const callback of panelCameraDragListeners) {
+        try { callback(gesture); } catch { /* a stale listener cannot break input */ }
+    }
+});
+
 // Focus containment for a guest.
 //
 // `before-input-event` + preventDefault on Tab is the wrong tool and would be a
@@ -217,7 +247,133 @@ function findPanelHost(hostId) {
     });
 }
 
+// Only Grid's top-level renderer gets this bridge. Main rechecks the sender,
+// owner and session on every call; a sandbox Worker receives none of it.
+const sandboxProcessListeners = new Map();
+ipcRenderer.on('grid:sandbox-process-message', (_event, payload = {}) => {
+    const listeners = sandboxProcessListeners.get(payload.sessionId);
+    if (!listeners) return;
+    for (const callback of listeners) {
+        try { callback(payload); } catch { /* A listener cannot break the bridge. */ }
+    }
+});
+
 contextBridge.exposeInMainWorld('gridDesktop', Object.freeze({
+    windows: Object.freeze({
+        create: () => ipcRenderer.invoke('grid:new-window'),
+        canHideMenuBar: process.platform === 'win32',
+        status: () => ipcRenderer.invoke('grid:window-preferences', { action: 'status' }),
+        setMenuBarHidden: hidden => ipcRenderer.invoke('grid:window-preferences', {
+            action: 'set-menu-bar-hidden', hidden
+        }),
+        onPreferencesChanged(callback) {
+            if (typeof callback !== 'function') return () => {};
+            const handler = (_event, state) => callback(state);
+            ipcRenderer.on('grid:window-preferences-changed', handler);
+            return () => ipcRenderer.removeListener('grid:window-preferences-changed', handler);
+        }
+    }),
+    broadcastOutput: (options = {}) => ipcRenderer.invoke('grid:broadcast-output', options),
+    sandboxProcess: Object.freeze({
+        start: moduleId => ipcRenderer.invoke('grid:sandbox-process-start', { moduleId }),
+        activate: (sessionId, code, previousState, permissions) =>
+            ipcRenderer.invoke('grid:sandbox-process-activate', { sessionId, code, previousState, permissions }),
+        send: (sessionId, message) => ipcRenderer.invoke('grid:sandbox-process-send', { sessionId, message }),
+        stop: sessionId => ipcRenderer.invoke('grid:sandbox-process-stop', { sessionId }),
+        onMessage(sessionId, callback) {
+            if (typeof sessionId !== 'string' || typeof callback !== 'function') throw new Error('Invalid sandbox process listener');
+            if (!sandboxProcessListeners.has(sessionId)) sandboxProcessListeners.set(sessionId, new Set());
+            const listeners = sandboxProcessListeners.get(sessionId);
+            listeners.add(callback);
+            return () => {
+                listeners.delete(callback);
+                if (!listeners.size) sandboxProcessListeners.delete(sessionId);
+            };
+        }
+    }),
+    sandboxNetwork: Object.freeze({
+        request: (requestId, request, networkOrigins) => ipcRenderer.invoke('grid:sandbox-network-request', { requestId, request, networkOrigins }),
+        cancel: requestId => ipcRenderer.invoke('grid:sandbox-network-cancel', { requestId })
+    }),
+    vmc: Object.freeze({
+        start: port => ipcRenderer.invoke('grid:vmc', { action: 'start', port }),
+        stop: () => ipcRenderer.invoke('grid:vmc', { action: 'stop' }),
+        status: () => ipcRenderer.invoke('grid:vmc', { action: 'status' }),
+        onFrame(callback) {
+            if (typeof callback !== 'function') return () => {};
+            const handler = (_event, frame) => callback(frame);
+            ipcRenderer.on('grid:vmc-frame', handler);
+            return () => ipcRenderer.removeListener('grid:vmc-frame', handler);
+        }
+    }),
+    systemPermissions: Object.freeze({
+        status: () => ipcRenderer.invoke('grid:system-permissions-status'),
+        open: (id) => ipcRenderer.invoke('grid:system-permissions-open', id)
+    }),
+    // Profile timed unlock. Main owns OS secure storage and validates the
+    // calling top-level Grid window; the renderer never receives a filesystem
+    // path or a general encryption primitive.
+    profileReloadSession: Object.freeze({
+        arm: (profileId, vaultKey) => ipcRenderer.invoke('grid:profile-reload-session', { action: 'arm', profileId, vaultKey }),
+        consume: () => ipcRenderer.invoke('grid:profile-reload-session', { action: 'consume' }),
+        revoke: () => ipcRenderer.invoke('grid:profile-reload-session', { action: 'revoke' })
+    }),
+    timedProfileUnlock: Object.freeze({
+        async status(profileId) {
+            return await ipcRenderer.invoke('grid:timed-profile-unlock', {
+                action: 'status', profileId
+            });
+        },
+
+        async configure(profileId, durationMs, vaultKey) {
+            return await ipcRenderer.invoke('grid:timed-profile-unlock', {
+                action: 'configure', profileId, durationMs, vaultKey
+            });
+        },
+
+        async arm(profileId, vaultKey) {
+            return await ipcRenderer.invoke('grid:timed-profile-unlock', {
+                action: 'arm', profileId, vaultKey
+            });
+        },
+
+        async consume(profileId) {
+            return await ipcRenderer.invoke('grid:timed-profile-unlock', {
+                action: 'consume', profileId
+            });
+        },
+
+        async consumeSession(profileId) {
+            return await ipcRenderer.invoke('grid:timed-profile-unlock', {
+                action: 'consume-session', profileId
+            });
+        },
+
+        async authorizeSwitch(profileId) {
+            return await ipcRenderer.invoke('grid:timed-profile-unlock', {
+                action: 'authorize-switch', profileId
+            });
+        },
+
+        async revoke(profileId) {
+            return await ipcRenderer.invoke('grid:timed-profile-unlock', {
+                action: 'revoke', profileId
+            });
+        },
+
+        async revokeSession() {
+            return await ipcRenderer.invoke('grid:timed-profile-unlock', {
+                action: 'revoke-session'
+            });
+        },
+
+        async disable(profileId) {
+            return await ipcRenderer.invoke('grid:timed-profile-unlock', {
+                action: 'disable', profileId
+            });
+        }
+    }),
+
     // Spawn a real desktop browser window (core.browser). The URL
     // is validated in the main process; only http(s) pages can be opened and
     // the content runs in an isolated session with no bridge of its own.
@@ -237,11 +393,15 @@ contextBridge.exposeInMainWorld('gridDesktop', Object.freeze({
     // the MediaStream remains in this trusted renderer.
     desktopShare: Object.freeze({
         available: true,
+        async capabilities(descriptor) {
+            return await ipcRenderer.invoke('grid:desktop-sharing-capabilities', { descriptor });
+        },
 
-        async choose(descriptor, mode = 'all') {
+        async choose(descriptor, mode = 'all', shareComputerAudio = false) {
             return await ipcRenderer.invoke('grid:desktop-sharing-choose', {
                 descriptor,
-                mode
+                mode,
+                shareComputerAudio: shareComputerAudio === true
             });
         },
 
@@ -290,6 +450,19 @@ contextBridge.exposeInMainWorld('gridDesktop', Object.freeze({
     browserPanel: Object.freeze({
         available: true,
 
+        setCameraDragEnabled(enabled) {
+            ipcRenderer.send('grid:browser-camera-drag-enabled', enabled === true);
+        },
+
+        onCameraDrag(callback) {
+            if (typeof callback !== 'function') return () => {};
+            panelCameraDragListeners.add(callback);
+            return () => {
+                panelCameraDragListeners.delete(callback);
+                if (!panelCameraDragListeners.size) panelCameraDragSurfaceId = null;
+            };
+        },
+
         async bindProfile(profileId) {
             return await ipcRenderer.invoke('grid:browser-profile-bind', { profileId });
         },
@@ -308,6 +481,7 @@ contextBridge.exposeInMainWorld('gridDesktop', Object.freeze({
             panelSurfaces.set(surface.surfaceId, {
                 partition: surface.partition,
                 url: surface.url || null,
+                shared: surface.shared === true,
                 element: null,
                 host: null
             });

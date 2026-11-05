@@ -1,3 +1,4 @@
+import { Color, SRGBColorSpace } from 'three';
 import {
     isSerializedColor,
     serializeColor,
@@ -175,7 +176,7 @@ function colorChannels(serialized) {
     };
 }
 
-export function evaluateGradient(stops, t) {
+export function evaluateGradient(stops, t, colorSpace = 'srgb') {
     const sorted = sanitizeGradient(stops);
     if (!sorted.length) return '#000000';
     const time = clamp01(finiteNumber(t, 0));
@@ -199,8 +200,14 @@ export function evaluateGradient(stops, t) {
     const a = colorChannels(from.color);
     const b = colorChannels(to.color);
     const mix = (channelA, channelB) => Math.round(channelA + (channelB - channelA) * u);
-    const rgb = `#${[mix(a.r, b.r), mix(a.g, b.g), mix(a.b, b.b)]
+    let rgb = `#${[mix(a.r, b.r), mix(a.g, b.g), mix(a.b, b.b)]
         .map((channel) => channel.toString(16).padStart(2, '0'))
         .join('')}`;
+    if (colorSpace === 'srgb-linear') {
+        // Serialized stops are sRGB; interpolate their decoded linear radiance.
+        const fromColor = new Color().setRGB(a.r / 255, a.g / 255, a.b / 255, SRGBColorSpace);
+        const toColor = new Color().setRGB(b.r / 255, b.g / 255, b.b / 255, SRGBColorSpace);
+        rgb = `#${fromColor.lerp(toColor, u).getHexString(SRGBColorSpace)}`;
+    }
     return serializeColor(rgb, a.alpha + (b.alpha - a.alpha) * u);
 }

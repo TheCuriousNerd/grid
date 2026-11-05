@@ -89,6 +89,22 @@ Grid already has two pieces this work builds on directly:
   full rollback on any child failure (`src/modules/core/ui/WorldInteractions.js:2572`).
   A decomposed model is exactly that shape.
 
+## Bone attachment empties
+
+Placed VRMs and skinned models now expose loaded bone targets through
+**Parent / Attachment → Parent bone**. **Create bone anchors** on the Model
+card or object context menu creates ordinary `core:group` children with editable
+bone-local offsets and optional **Empty Helper** markers. The `bones list` and
+`bones create` console commands accept an object ID or the current selection.
+The rig remains one imported skeleton; anchors follow its final rendered pose
+without cloning the model per joint or serializing animated transforms.
+**Create pose rig** (or `bones rig`) adds nested empty controls that drive those
+same joints through the ordinary transform tools. Parent / Attachment selects
+FK joint offsets or two-joint IK targets, optional pole empties, and animation
+blend weight. Controls persist offsets and references. Posing placed models
+does not edit the player's presence avatar or create a ragdoll.
+See [Object Components](OBJECT_COMPONENTS.md#empty-helpers-and-bone-anchors).
+
 ## The missing primitive
 
 Nothing in Grid could reference *part* of a model asset. The `model` component's `asset`
@@ -212,7 +228,7 @@ one `model` component, and that stays the default.
 
 Decomposition is an explicit action — **Unpack model into objects** — for three reasons:
 
-1. Placement is hard-capped at **256 objects** in four separate places (prefab capture,
+1. Placement is hard-capped at **4,096 objects** in four separate places (prefab capture,
    normalize, nested expansion, and `spawnEntityGraphFromData`). Real Blender exports
    routinely exceed that. Unpack must therefore be scoped and bounded, not automatic.
 2. Every promoted node becomes a persisted, replicated world object with its own
@@ -239,7 +255,7 @@ These are limits of the approach, not bugs to fix later:
 - **The prefab format discards unknown fields.** `normalizePrefabDefinition` is a
   whitelist, so per-node model provenance has to ride inside node `data` (opaque JSON)
   rather than as a new definition field.
-- **256 objects is a hard ceiling.** It is enforced in four separate places. Unpacking a
+- **4,096 objects is a hard ceiling.** It is enforced in four separate places. Unpacking a
   large scene means unpacking part of it, or limiting depth.
 
 ## Phases

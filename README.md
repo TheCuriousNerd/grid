@@ -33,16 +33,25 @@ current source; planned work is kept separate under [What is next?](#what-is-nex
   SHA-256 verification and re-seeding.
 - **Use isolated local profiles** — create a passwordless guest or a full profile,
   encrypt the signing identity with a password, switch or lock profiles, and
-  export/import encrypted identity backups.
+  export/import encrypted identity backups. Electron can optionally remember a
+  full profile in operating-system secure storage for a bounded password-free
+  reopen window after a clean quit.
+- **Inspect and manage local data** — use the Cyberdeck Data page to review local
+  traffic and storage, tune preview limits, clear caches, and access legacy-data
+  utilities without mixing those controls into general settings.
 - **Extend the runtime** — hot-load ES modules, register entity/component/window/
   widget kinds, use owned hooks and lifecycle cleanup, and reload modules without
   restarting the world.
+- **Test a complete core runtime overlay** — build or install a verified
+  `.gridcore` image that replaces the full JavaScript core on the next reload,
+  with compatibility checks, signature policy, boot confirmation, and automatic
+  rollback to a previously confirmed image or the bundled recovery core.
 
 ## Tech stack
 
 | Area | Technology |
 |---|---|
-| Runtime | Node.js 22.13+, native ES modules |
+| Runtime | Patched Node.js 22.23.4+, 24.22.1+, or 26.12.1+; native ES modules |
 | 3D | Three.js 0.180, Spark 2.1 Gaussian splats |
 | Desktop | Electron 43 (Chromium 150, Node 24) |
 | Build | Vite 5 |
@@ -64,7 +73,7 @@ in-panel remote-desktop input is not implemented yet.
 ### Prerequisites
 
 ```text
-Node.js >= 22.13
+Node.js >= 22.23.4 < 23, >= 24.22.1 < 25, or >= 26.12.1 < 27
 npm >= 9
 ```
 
@@ -88,6 +97,9 @@ npm run dev:full
 # Packaged/static HTTP path with repo-local grid_data
 npm run build
 npm run mvp
+
+# Hosted dist/ plus a self-contained offline dist/grid.html
+npm run build:web
 ```
 
 Useful lower-level commands:
@@ -97,10 +109,13 @@ npm run dev          # Vite renderer only, http://localhost:5173
 npm run server       # Backend only, starts at port 312
 npm run serve:remote # Build + serve one proxy-ready renderer/API/WS origin
 npm run preview      # Preview dist/; start the backend for full features
+npm run build:web    # Hosted dist/ + self-contained offline dist/grid.html
+npm run build:core-image # Complete portable core overlay in dist-core-image/
 npm run build:mac:unsigned # Unpacked, unsigned macOS app for local development
 npm run build:mac    # Signed + notarized macOS package in dist-electron/
 npm run build:mac:local # Signed local-only macOS test package (not notarized)
 npm run build:win    # Windows installer + portable builds (x64 + 32-bit) in dist-electron/
+npm run build:linux  # Linux AppImage for the host architecture in dist-electron/
 ```
 
 For routine local macOS packaging, use `npm run build:mac:unsigned`. It creates
@@ -127,8 +142,26 @@ query parameters. A `profile` query parameter isolates browser preferences for
 local multi-client testing.
 
 `npm run mvp` sets `DEV_LOCAL_DATA=true`, so it writes to this checkout's
-`grid_data/`. Do not commit that directory. Production Electron uses its normal
-application data directory.
+`grid_data/`. In the current implementation it starts the development command
+chain but Electron serves the previously built `dist/` renderer, so run
+`npm run build` first. Do not commit that directory. Production Electron uses
+its normal application data directory.
+
+### Core runtime images
+
+`npm run build:core-image` emits an unpacked image and portable `.gridcore`
+artifact under `dist-core-image/`. A core image is a coherent, all-or-nothing
+overlay for the JavaScript `core.*` modules; it does not replace Electron
+main/preload, the backend, native integrations, the verifier, or the packaged-app
+updater. Installation and activation are separate, and activation takes effect
+only on the next reload.
+
+Normal packaged use requires an Ed25519 signature from a key trusted by the
+installed recovery runtime. Unsigned local or branch images require the
+host-only **Developer Mode** switch. Manage images under **Cyberdeck → System →
+Updates → Core runtime** or with the `update core …` console commands. See
+[Core Images](./docs/CORE_IMAGES.md) for building, signing, GitHub installation,
+rollback, and verification.
 
 ### Private phone or tablet access
 
@@ -266,6 +299,10 @@ Important runtime boundaries:
   Workers, blobs, PDF workers, WASM, and font assets keep working.
 - Electron renderer isolation is enabled (`sandbox`, `contextIsolation`, and a
   narrow preload bridge; Node integration is disabled).
+- Before `Engine` loads any `core.*` module, the recovery runtime may select one
+  complete verified core image. A pending image is confirmed only after module
+  readiness and startup-space restoration; import, initialization, or process
+  failure rolls back without replacing the bundled recovery core.
 - External runtime modules are trusted JavaScript today. The large capability
   catalog in `docs/PERMISSIONS.md` is a design specification, not a module
   sandbox that is currently enforced.
@@ -288,10 +325,14 @@ For space content that should remain useful to people who do not have the
 module installed, compose registered `core:*` entity types with built-in
 components and create them through `core.ui`'s permission-aware active-world
 actions. A missing optional component can then degrade to the recognizable base
-object while its serialized record is preserved. A custom entity type currently
-cannot be instantiated at all on a client that lacks its provider, so reserve
-custom types for cases that cannot be represented through core objects,
-components, assets, Prefabs, and behaviors. See
+object while its serialized record is preserved. A custom entity type whose
+provider is missing, disabled, broken, or unloaded is retained under its original
+type and stable ID as an inert core-rendered placeholder. Its opaque data and
+permission metadata continue to round-trip, and Grid activates the real entity
+automatically when the provider returns. Custom rendering, behavior,
+interactions, and components remain paused in the meantime, so reserve custom
+types for cases that cannot be represented through core objects, components,
+assets, Prefabs, and behaviors. See
 [Compatibility-first module authoring](./docs/EXTENSION_API.md#compatibility-first-module-authoring)
 for the decision order, examples, and multiplayer checklist.
 
@@ -310,8 +351,9 @@ src/
     └── files/ components/ physics/ navigation/ inventory/ browser/ desktops/ voice/ console/
 electron/                      Sandboxed desktop shell and preload bridge
 server/                        HTTP storage, WebSocket routing, P2P mesh
+shared/                        Contracts shared by renderer and backend
 public/                        Static assets and example external module
-scripts/                       Deterministic smoke test
+scripts/                       Builds, packaging, and deterministic smoke tests
 test/                          Focused Node test suites
 docs/                          Runtime references, specs, and roadmaps
 ```
@@ -343,6 +385,7 @@ npm run test:webxr
 npm run test:profiles
 npm run test:prefabs
 npm run test:modules
+npm run test:core-images
 npm run test:addons
 npm run test:inventory
 npm run test:browser
@@ -361,12 +404,14 @@ specifications and intentionally describe more than the current runtime.
 | Document | Status | Purpose |
 |---|---|---|
 | [Local Profiles and Data](./docs/PROFILES.md) | Current runtime | Profile vaults, guests, data boundaries, backups, migration, signed chat |
+| [Core Images](./docs/CORE_IMAGES.md) | Current runtime | Complete verified core overlays, signing, activation, boot confirmation, and rollback |
 | [Public Peer Connections](./docs/PUBLIC_PEERS.md) | Current runtime | Internet-facing peer connections: server identity, profile ownership claims, TLS-only transport, trust states, operator setup |
 | [Objects and Components](./docs/OBJECT_COMPONENTS.md) | Current runtime | Object/space components, editor, behaviors, Prefabs, persistence |
 | [Model Graph](./docs/MODEL_GRAPH.md) | Partly implemented | Component-native 3D model import: node addressing, unpack planning, export |
 | [Layer & Prefab Source Control](./docs/LAYER_SOURCE_CONTROL.md) | Current runtime | Layer and Prefab commit history: attribution, semantic diffs, selective apply, revert, branches, forks, signed packages, three-way merge/review, and Prefab publish/pull |
 | [WebXR](./docs/WEBXR.md) | Initial runtime slice | Vision Pro gaze-and-pinch, Quest hands/controllers, session lifecycle, object grabbing, current limits |
 | [Flatland Mode](./docs/FLATLAND.md) | Initial runtime slice | Viewer-local orthographic navigation, grounded presence, presentation policy, and staged implementation |
+| [Identity Discs](./docs/IDENTITY_DISCS.md) | Current runtime | Classic (legacy) and composed disc formats, the Identity Disk Builder, wire and compatibility rules |
 | [VFX and Shader Architecture](./docs/VFX_AND_SHADERS.md) | Current runtime | Particle, material-shader, and camera-effect contracts and safety boundaries |
 | [Widget System](./docs/WIDGET_SYSTEM.md) | Current runtime | Managed widgets, persistence, movement locking, hot reload |
 | [Shared Browser](./docs/SHARED_BROWSER.md) | Current runtime | Owner-authoritative shared web sessions, WebRTC, input and privacy boundaries |

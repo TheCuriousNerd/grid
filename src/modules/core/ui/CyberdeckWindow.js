@@ -1,3 +1,12 @@
+import { SANDBOX_PERMISSION_LABELS } from '../../../core/sandbox/Permissions.js';
+import { importVrmAvatarFile } from './AvatarImport.js';
+import { renderAvatarModelSettings } from './AvatarModelSettings.js';
+import { createVMCSettings } from './VMCSettings.js';
+import { DiscPreview3D } from './DiscPreview3D.js';
+import { ModuleHubView } from './ModuleHubView.js';
+import { fetchCatalogSource, moduleUpdateSource } from './ModuleCatalog.js';
+import { inspectModuleMetadata } from '../../../core/ModuleVersion.js';
+import { normalizeAvatarNameLabel } from '../../../../shared/avatar-name-label.js';
 import { ModuleEntity } from './ModuleEntity.js';
 import {
     ESSENTIAL_MODULES,
@@ -12,18 +21,23 @@ import {
     AVATAR_DISC_EFFECTS,
     AVATAR_DISC_MOTION_STYLES,
     AVATAR_DISC_STYLES,
-    AVATAR_DISC_SWAY_AMPLITUDE,
-    AVATAR_DISC_TICK_STEP,
     MAX_AVATAR_DISC_VARIANT,
-    sampleAvatarDiscMotionCurve,
     avatarDiscSignatureArchetype,
     avatarDiscSignatureArchetypeLabel,
-    buildAvatarDiscLayers,
     getAvatarDiscEffect,
     getAvatarDiscStyle,
-    normalizeAvatarDisc
+    isComposedAvatarDisc,
+    normalizeAvatarDisc,
+    toClassicAvatarDisc
 } from '../../../core/avatarDisc.js';
 import { serializeColor, splitSerializedColor } from '../../../core/color.js';
+import { AVATAR_DISC_SVG, avatarDiscSvgMarkup } from '../../../core/avatarDiscSvg.js';
+import {
+    MAX_DISC_PRESETS,
+    deleteDiscPreset,
+    readDiscPresets,
+    saveDiscPreset
+} from './DiscPresets.js';
 import {
     createDataManagerView,
     removeFileDataStyles
@@ -31,6 +45,7 @@ import {
 import {
     createSettingsView,
     createSystemPane,
+    ensureSettingsStyles,
     removeSettingsStyles
 } from './SettingsView.js';
 import { appendIconLabel, renderIconValue, setGridIcon } from './icons/GridIcon.js';
@@ -708,10 +723,10 @@ async function candidateFromModuleDrop(snapshot) {
  *   into the space as core:module "chips" (ModuleEntity) that behave like
  *   regular objects; drag a chip back onto the tab to reclaim it.
  * - Data: local-only traffic and storage, model preview limits, cache cleanup,
- *   and automatic download/storage-cap settings.
- * - System: host maintenance — the update controls (commits/releases channels,
- *   the stored GitHub token) and legacy-data migrations, rendered from
- *   settings sections registered with system:true.
+ *   automatic download/storage-cap settings, and legacy-data migrations.
+ * - System: host maintenance — the update controls (commits/releases channels
+ *   and the stored GitHub token), rendered from settings sections registered
+ *   with system:true.
  *
  * Opened for another user (View Profile anywhere) it shows their profile
  * read-only, built from the roster and live presence.
@@ -747,7 +762,10 @@ const MODULE_STATE_META = {
 export class CyberdeckWindow {
     constructor(grid, windowManager) {
         this.grid = grid;
+        this._confirmationLifetime = new AbortController();
         this.windowManager = windowManager;
+        this._moduleHub = new ModuleHubView(grid, (entry, signal, update) => this._reviewCatalogModule(entry, signal, update));
+        this._moduleHub.listeners.add(() => this._refreshAll());
         this._moduleErrors = new Map(); // moduleId -> last error message
         // Live module-row drag (dataTransfer is unreadable during dragover,
         // so validity checks ride instance state instead).
@@ -834,6 +852,12 @@ export class CyberdeckWindow {
         // Modules tab: launcher buttons and right-click entries follow the
         // module-action registry the same way.
         this.grid.modules.on('module-actions:changed', this._refreshHandler);
+        // UI settings list live instances, so a module may create/remove a
+        // widget after its own load event. Refresh only on widget lifecycle;
+        // content updates keep the current controls, focus and scroll intact.
+        for (const event of ['widget:created', 'widget:removed']) {
+            this.grid.modules.on(event, this._refreshHandler);
+        }
         this.grid.modules.on('widget:visibility-changed', ({ id, visible } = {}) =>
             this._syncWidgetVisibility(id, visible));
         // A reset moves every widget, regroups them, and flips visibility, so
@@ -843,8 +867,8 @@ export class CyberdeckWindow {
 
         // Modules tab live refresh + error capture (bus, auto-cleaned).
         for (const event of ['module:loaded', 'module:unloaded', 'module:reloaded',
-            'module:enabled', 'module:disabled', 'modules:ready',
-            'modules:order-changed', 'modules:safe-mode', 'module:data-cleared']) {
+            'module:enabled', 'module:disabled', 'module:space-usage-changed', 'modules:ready',
+            'modules:order-changed', 'modules:safe-mode', 'module:data-cleared', 'module:sandbox-status', 'module:sandbox-permissions']) {
             this.grid.modules.on(event, this._refreshHandler);
         }
         this.grid.modules.on('module:error', ({ id, error, phase }) => {
@@ -905,7 +929,9 @@ export class CyberdeckWindow {
     }
 
     destroy() {
+        this._confirmationLifetime.abort();
         this._destroyed = true;
+        this._moduleHub?.destroy();
         const input = this.grid.modules.get('core.input');
         if (input?.api && this._toggleHandler) {
             input.api.off('toggleCyberdeck', this._toggleHandler);
@@ -938,6 +964,9 @@ export class CyberdeckWindow {
         // not outlive the module that owns the API they poll.
         for (const view of document.querySelectorAll('.cyb-system')) {
             view._disposeSystemView?.();
+        }
+        for (const view of document.querySelectorAll('.cyb-avatar-view')) {
+            view._disposeAvatarView?.();
         }
         this._keyCapture = false;
         document.getElementById('cyberdeck-styles')?.remove();
@@ -983,6 +1012,25 @@ export class CyberdeckWindow {
     // Open the deck: own (all tabs) by default, or any user's read-only
     // profile by public key (falls back to user id for peers without one).
     // tab is one of 'profile'|'avatar'|'settings'|'modules'|'data'|'system'.
+    async importVrmAvatar(source) {
+        if (this._avatarImportBusy || this._destroyed) return null;
+        const key = this.grid.modules.get('core.users')?.api?.getCurrentUser?.()?.publicKey;
+        if (!key) return null;
+        const isCurrent = () => !this._destroyed
+            && this.grid.modules.get('core.users')?.api?.getCurrentUser?.()?.publicKey === key;
+        this._avatarImportBusy = true;
+        try {
+            const result = await importVrmAvatarFile(this.grid, source, { isCurrent });
+            if (!result || !isCurrent()) return null;
+            this.open(null, 'avatar');
+            this._notify(`Added ${result.meta.name} to your avatar list`);
+            return result.meta;
+        } catch (error) {
+            if (isCurrent()) this._notify(`Avatar import failed: ${error.message}`, 5000);
+            return null;
+        } finally { this._avatarImportBusy = false; }
+    }
+
     open(userKey = null, tab = null) {
         const me = this.grid.modules.get('core.users')?.api?.getCurrentUser?.();
         const key = userKey || me?.publicKey || me?.id || null;
@@ -1038,12 +1086,14 @@ export class CyberdeckWindow {
         root.className = 'cyb-root';
         root._cyb = {
             user: params.user || null,
-            tab: params.tab || 'profile',
-            dataTab: params.dataTab || 'overview',
-            settingsTab: params.settingsTab || 'general',
+            tab: params.tab === 'data' && params.dataTab === 'previews' ? 'settings' : params.tab || 'profile',
+            dataTab: params.dataTab === 'previews' ? 'overview' : params.dataTab || 'overview',
+            settingsTab: params.tab === 'data' && params.dataTab === 'previews' ? 'graphics' : params.settingsTab || 'general',
+            avatarTab: ['general', 'disc', 'vrm'].includes(params.avatarTab) ? params.avatarTab : 'general',
             systemTab: params.systemTab || 'core.update:updates',
             moduleCoreExpanded: false,
             moduleFilter: '',
+            moduleView: 'installed',
             privateTabs
         };
         // Read-only peer adoptions never rewrite the serialized owner view.
@@ -1054,6 +1104,7 @@ export class CyberdeckWindow {
         return {
             title: info.isSelf && privateTabs ? 'Cyberdeck' : `Profile — ${info.name}`,
             content: root,
+            contentPadding: false,
             // Closing the window is a terminal path that never re-renders, so
             // it is the only place a pane's own teardown can still run: the
             // Data view's polling and a pending Settings keybind capture both
@@ -1063,6 +1114,7 @@ export class CyberdeckWindow {
                 root.querySelector('.file-data-manager')?._disposeFileDataView?.();
                 root.querySelector('.cyb-settings')?._disposeSettingsView?.();
                 root.querySelector('.cyb-system')?._disposeSystemView?.();
+                root.querySelector('.cyb-avatar-view')?._disposeAvatarView?.();
             },
             // The default gives content-heavy panes useful working room while
             // the minimum still lets a user keep a compact deck.
@@ -1192,6 +1244,7 @@ export class CyberdeckWindow {
         root.querySelector('.file-data-manager')?._disposeFileDataView?.();
         root.querySelector('.cyb-settings')?._disposeSettingsView?.();
         root.querySelector('.cyb-system')?._disposeSystemView?.();
+        root.querySelector('.cyb-avatar-view')?._disposeAvatarView?.();
         // Six tabs outgrow a narrow deck, and the strip is rebuilt here like
         // everything else; keep where the user scrolled it to, unless this
         // render switched tabs — a tab opened from outside the strip (a param,
@@ -1331,8 +1384,8 @@ export class CyberdeckWindow {
     // --- System tab ---
 
     // Host maintenance, built from settings sections registered with
-    // system:true (core.update's channels/token controls, core.legacy's
-    // migrations). The pane exposes its disposer under a deck-owned name so
+    // system:true (core.update's channels/token controls). The pane exposes
+    // its disposer under a deck-owned name so
     // every teardown path (re-render, window close, core.ui unload) can stop
     // its status poller.
     _renderSystemPane(pane, root) {
@@ -1447,6 +1500,7 @@ export class CyberdeckWindow {
         wrap.style.height = `${size}px`;
         wrap.dataset.discStyle = appearance.style;
         wrap.dataset.discEffect = appearance.effect;
+        wrap.dataset.discFormat = isComposedAvatarDisc(appearance) ? 'composed' : 'classic';
         wrap.innerHTML = `<svg viewBox="0 0 120 120" width="${size}" height="${size}" ` +
             'aria-hidden="true">' +
             this._avatarPreviewMarkup(appearance, safe, options) +
@@ -1455,203 +1509,21 @@ export class CyberdeckWindow {
     }
 
     // Projection of the horizontal disc: a radius fraction of 1 is the rim.
-    static PREVIEW_CX = 60;
-    static PREVIEW_CY = 66;
-    static PREVIEW_RX = 49;
-    static PREVIEW_RY = 20;
+    static PREVIEW_CX = AVATAR_DISC_SVG.CX;
+    static PREVIEW_CY = AVATAR_DISC_SVG.CY;
+    static PREVIEW_RX = AVATAR_DISC_SVG.RX;
+    static PREVIEW_RY = AVATAR_DISC_SVG.RY;
 
+    // The drawing itself lives in core/avatarDiscSvg.js so the Identity Disk
+    // Builder, the roster, and this window all show one likeness.
     _avatarPreviewMarkup(appearance, safe, options = {}) {
-        const CX = CyberdeckWindow.PREVIEW_CX;
-        const CY = CyberdeckWindow.PREVIEW_CY;
-        const RX = CyberdeckWindow.PREVIEW_RX;
-        const RY = CyberdeckWindow.PREVIEW_RY;
-        const layers = buildAvatarDiscLayers(appearance, { seed: options.seed || '' });
-        const animated = options.animated === true;
-        const colors = { primary: safe, accent: appearance.accent };
-        const round = (value) => Math.round(value * 100) / 100;
-
-        // The projection of a horizontal circle of radius r is an ellipse with
-        // semi-axes (r·RX, r·RY), and the projection of a circular arc is an
-        // elliptical arc on it. That makes every mark exactly drawable, which
-        // matters now that patterns place marks individually — a dash pattern
-        // could only ever approximate evenly spaced ones.
-        const point = (r, angle, ox, oy) =>
-            `${round(CX + ox + Math.cos(angle) * r * RX)} ` +
-            `${round(CY + oy - Math.sin(angle) * r * RY)}`;
-
-        // An annulus band between two radii over an angular span. SVG sweeps
-        // clockwise on screen, and increasing disc-angle runs counter-clockwise
-        // there, so the outward leg takes sweep-flag 0 and the return leg 1.
-        const band = (inner, outer, start, sweep, ox, oy) => {
-            const rxi = round(inner * RX), ryi = round(inner * RY);
-            const rxo = round(outer * RX), ryo = round(outer * RY);
-            if (sweep >= Math.PI * 2 - 0.01) {
-                // A full annulus cannot be one arc; two half-turns plus the
-                // even-odd rule punches the hole.
-                const half = (r, rx, ry) =>
-                    `M ${point(r, 0, ox, oy)} A ${rx} ${ry} 0 1 0 ${point(r, Math.PI, ox, oy)} ` +
-                    `A ${rx} ${ry} 0 1 0 ${point(r, 0, ox, oy)} Z`;
-                return `${half(outer, rxo, ryo)} ${half(inner, rxi, ryi)}`;
-            }
-            const large = sweep > Math.PI ? 1 : 0;
-            const end = start + sweep;
-            return `M ${point(outer, start, ox, oy)} ` +
-                `A ${rxo} ${ryo} 0 ${large} 0 ${point(outer, end, ox, oy)} ` +
-                `L ${point(inner, end, ox, oy)} ` +
-                `A ${rxi} ${ryi} 0 ${large} 1 ${point(inner, start, ox, oy)} Z`;
-        };
-
-        // Seconds per revolution, matching the world disc's `motion * spin`
-        // rate. Capped because a 1% motion setting is meant to read as almost
-        // still, not to schedule a two-hour SMIL animation. The preview turns
-        // the layer in the projected plane, which is a likeness of the world
-        // rotation rather than a reprojection of it.
-        const spinFor = (layer) => animated && appearance.motion > 0 && layer.spin
-            ? Math.min(90, Math.abs(28 / (layer.spin * appearance.motion / 100)))
-            : 0;
-
-        // The preview animates the same five motion styles the world disc does.
-        // Drift and surge take their pacing AND their duration scaling from
-        // `sampleAvatarDiscMotionCurve`, which integrates the same rate
-        // function the entity uses — hand-authored keyframes drifted out of
-        // step, most visibly for drift, whose mean rate is 0.55 rather than 1.
-        const motionCurve = sampleAvatarDiscMotionCurve(appearance.motionStyle);
-        const motionFrames = (turn) => {
-            const style = appearance.motionStyle;
-            if (style === 'sway') {
-                const swing = round(turn * AVATAR_DISC_SWAY_AMPLITUDE / (Math.PI * 2) * 360);
-                return { values: [0, swing, 0, -swing, 0], keyTimes: null, calcMode: null };
-            }
-            if (style === 'tick') {
-                const steps = Math.max(2, Math.round(Math.abs(turn) / AVATAR_DISC_TICK_STEP));
-                const values = Array.from({ length: steps + 1 },
-                    (_, i) => round(turn * 360 / (Math.PI * 2) * i / steps));
-                return { values, keyTimes: null, calcMode: 'discrete' };
-            }
-            const full = turn * 360 / (Math.PI * 2);
-            if (motionCurve) {
-                return {
-                    values: motionCurve.values.map((value) => round(value * full)),
-                    keyTimes: motionCurve.keyTimes.map((t) => round(t)).join(';'),
-                    calcMode: null
-                };
-            }
-            return { values: [0, round(full)], keyTimes: null, calcMode: null };
-        };
-
-        const spinWrap = (layer, body, ox, oy) => {
-            // A cycle that averages a 0.55 multiplier takes 1/0.55 as long to
-            // come round, so the preview has to stretch to match.
-            const duration = spinFor(layer) / (motionCurve?.meanRate || 1);
-            if (!duration) return body;
-            const direction = (layer.spin > 0 ? 1 : -1) * (appearance.reverse ? -1 : 1);
-            const frames = motionFrames(direction * Math.PI * 2);
-            const pivot = `${round(CX + ox)} ${round(CY + oy)}`;
-            return `<g><animateTransform attributeName="transform" type="rotate" ` +
-                `values="${frames.values.map((v) => `${v} ${pivot}`).join(';')}" ` +
-                (frames.keyTimes ? `keyTimes="${frames.keyTimes}" ` : '') +
-                (frames.calcMode ? `calcMode="${frames.calcMode}" ` : '') +
-                `dur="${round(duration)}s" repeatCount="indefinite"/>${body}</g>`;
-        };
-
-        const layerMarkup = (layer) => {
-            const ox = (layer.cx || 0) * RX;
-            const oy = -(layer.cz || 0) * RY;
-            let body = '';
-            if (layer.kind === 'disc') {
-                body = `<ellipse cx="${round(CX + ox)}" cy="${round(CY + oy)}" ` +
-                    `rx="${round(layer.outer * RX)}" ry="${round(layer.outer * RY)}" ` +
-                    `fill="${colors[layer.role]}" opacity="${layer.opacity}"/>`;
-            } else if (layer.kind === 'polygon') {
-                const ring = (r) => Array.from({ length: layer.sides }, (_, i) =>
-                    point(r, layer.rotation + i * (Math.PI * 2 / layer.sides), ox, oy)
-                ).join(' L ');
-                body = `<path d="M ${ring(layer.outer)} Z M ${ring(layer.inner)} Z" ` +
-                    `fill="${colors[layer.role]}" fill-rule="evenodd" ` +
-                    `opacity="${layer.opacity}"/>`;
-            } else if (layer.kind === 'dots') {
-                body = layer.marks.map((mark) =>
-                    `<ellipse cx="${round(CX + ox + Math.cos(mark.angle) * mark.radius * RX)}" ` +
-                    `cy="${round(CY + oy - Math.sin(mark.angle) * mark.radius * RY)}" ` +
-                    `rx="${round(Math.max(0.7, mark.size * RX))}" ` +
-                    `ry="${round(Math.max(0.5, mark.size * RY))}" ` +
-                    `fill="${colors[mark.role]}" opacity="${mark.opacity}"/>`).join('');
-            } else if (layer.kind === 'arcs') {
-                body = layer.marks.map((mark) =>
-                    `<path d="${band(mark.inner, mark.outer, mark.start, mark.sweep, ox, oy)}" ` +
-                    `fill="${colors[mark.role]}" fill-rule="evenodd" ` +
-                    `opacity="${mark.opacity}"/>`).join('');
-            }
-            return spinWrap(layer, body, ox, oy);
-        };
-
-        const pattern = layers.map(layerMarkup).join('');
-
-        return this._avatarPreviewEffect(appearance, colors, 'under', animated) +
-            `<ellipse cx="${CX}" cy="${CY}" rx="${RX}" ry="${RY}" ` +
-            `fill="${appearance.body}" opacity="0.96"/>` +
-            `<ellipse cx="${CX}" cy="${CY}" rx="${round(RX * 0.88)}" ` +
-            `ry="${round(RY * 0.83)}" fill="#090b18" opacity="0.88"/>` +
-            (appearance.effect === 'pulse' && animated
-                ? `<g opacity="1"><animate attributeName="opacity" values="1;${round(1 - 0.45 * appearance.glow / 100)};1" dur="2.6s" repeatCount="indefinite"/>${pattern}</g>`
-                : appearance.effect === 'flicker' && animated
-                    ? `<g opacity="1"><animate attributeName="opacity" values="1;0.55;0.95;0.4;1;0.8;1" dur="1.1s" repeatCount="indefinite"/>${pattern}</g>`
-                    : pattern) +
-            `<circle cx="${CX}" cy="${CY - 18}" r="4.5" fill="${appearance.marker}" ` +
-            `opacity="${round(appearance.markerAlpha / 100)}"/>` +
-            this._avatarPreviewEffect(appearance, colors, 'over', animated);
+        return avatarDiscSvgMarkup(appearance, safe, options);
     }
 
-    // Effects are approximations here: the preview cannot show a volume, but a
-    // halo, beam, sweep, or orbiting mote all read at thumbnail size.
-    _avatarPreviewEffect(appearance, colors, pass, animated) {
-        const intensity = appearance.glow / 100;
-        if (appearance.effect === 'none' || intensity <= 0) return '';
-        const CX = CyberdeckWindow.PREVIEW_CX;
-        const CY = CyberdeckWindow.PREVIEW_CY;
-        const RX = CyberdeckWindow.PREVIEW_RX;
-        const RY = CyberdeckWindow.PREVIEW_RY;
-        const round = (value) => Math.round(value * 100) / 100;
-
-        if (appearance.effect === 'bloom' && pass === 'under') {
-            return `<ellipse cx="${CX}" cy="${CY}" rx="${round(RX * 1.34)}" ` +
-                `ry="${round(RY * 1.34)}" fill="none" stroke="${colors.accent}" ` +
-                `stroke-width="${round(6 + 12 * intensity)}" ` +
-                `opacity="${round(0.08 + 0.16 * intensity)}"/>`;
-        }
-        if (appearance.effect === 'echo' && pass === 'under') {
-            return `<ellipse cx="${CX}" cy="${CY}" rx="${RX}" ry="${RY}" fill="none" ` +
-                `stroke="${colors.primary}" stroke-width="2.5" ` +
-                `opacity="${round(0.2 + 0.5 * intensity)}">` +
-                (animated
-                    ? '<animate attributeName="rx" values="' + RX + ';' + round(RX * 1.5) + '" dur="2.2s" repeatCount="indefinite"/>' +
-                        '<animate attributeName="ry" values="' + RY + ';' + round(RY * 1.5) + '" dur="2.2s" repeatCount="indefinite"/>' +
-                        `<animate attributeName="opacity" values="${round(0.2 + 0.5 * intensity)};0" dur="2.2s" repeatCount="indefinite"/>`
-                    : '') +
-                '</ellipse>';
-        }
-        if (appearance.effect === 'column' && pass === 'over') {
-            return `<path d="M${round(CX - RX * 0.16)} ${CY} L${round(CX - RX * 0.3)} ` +
-                `${round(CY - 52)} L${round(CX + RX * 0.3)} ${round(CY - 52)} ` +
-                `L${round(CX + RX * 0.16)} ${CY} Z" fill="${colors.primary}" ` +
-                `opacity="${round(0.08 + 0.2 * intensity)}"/>`;
-        }
-        if (appearance.effect === 'scan' && pass === 'over') {
-            const reach = 0.94;
-            const angle = 0.55;
-            const point = (a) => `${round(CX + Math.cos(a) * RX * reach)} ` +
-                `${round(CY - Math.sin(a) * RY * reach)}`;
-            return `<path d="M${CX} ${CY} L${point(0.7)} L${point(0.7 + angle)} Z" ` +
-                `fill="${colors.accent}" opacity="${round(0.15 + 0.4 * intensity)}"/>`;
-        }
-        if (appearance.effect === 'satellites' && pass === 'over') {
-            return [0, 2.1, 4.2].map((angle) =>
-                `<circle cx="${round(CX + Math.cos(angle) * RX * 1.28)}" ` +
-                `cy="${round(CY - Math.sin(angle) * RY * 1.28)}" r="3" ` +
-                `fill="${colors.accent}" opacity="${round(0.35 + 0.55 * intensity)}"/>`
-            ).join('');
-        }
-        return '';
+    _createAvatarDiscStage(host) {
+        if (typeof globalThis.WebGLRenderingContext !== 'function'
+            && typeof globalThis.WebGL2RenderingContext !== 'function') return null;
+        return new DiscPreview3D(host);
     }
 
     _buildNameField(info) {
@@ -1774,6 +1646,7 @@ export class CyberdeckWindow {
         const changeForm = isGuest
             ? this._buildGuestUpgradeForm(status, changeButton)
             : this._buildPasswordChangeForm(status, changeButton);
+        const timedUnlock = isGuest ? null : this._buildTimedUnlockForm(status);
         changeButton.onclick = () => {
             const opening = changeForm.hidden;
             changeForm.hidden = !opening;
@@ -1787,8 +1660,121 @@ export class CyberdeckWindow {
 
         actions.append(changeButton);
         if (!isGuest) actions.append(exportButton);
-        section.append(heading, copy, actions, changeForm, status);
+        section.append(heading, copy, actions, changeForm);
+        if (timedUnlock) section.append(timedUnlock);
+        section.append(status);
         return section;
+    }
+
+    _buildTimedUnlockForm(status) {
+        const form = document.createElement('form');
+        form.className = 'cyb-timed-unlock';
+
+        const heading = document.createElement('div');
+        heading.className = 'cyb-security-heading';
+        heading.textContent = 'Password-free reopen window';
+
+        const warning = document.createElement('div');
+        warning.className = 'cyb-security-copy cyb-timed-unlock-warning';
+        warning.textContent = 'The timer starts when Grid fully quits. During the selected window, '
+            + 'anyone who can use your signed-in computer account can reopen this profile without '
+            + 'its password. Lock Profile cancels the window immediately.';
+
+        const fields = document.createElement('div');
+        fields.className = 'cyb-timed-unlock-fields';
+
+        const durationLabel = document.createElement('label');
+        durationLabel.className = 'cyb-password-field';
+        const durationText = document.createElement('span');
+        durationText.textContent = 'Require password after Grid has been closed for';
+        const duration = document.createElement('select');
+        duration.className = 'cyb-input';
+        duration.disabled = true;
+        const durations = [
+            [0, 'Every launch'],
+            [5 * 60 * 1000, '5 minutes'],
+            [15 * 60 * 1000, '15 minutes'],
+            [30 * 60 * 1000, '30 minutes'],
+            [60 * 60 * 1000, '1 hour'],
+            [4 * 60 * 60 * 1000, '4 hours'],
+            [8 * 60 * 60 * 1000, '8 hours'],
+            [24 * 60 * 60 * 1000, '24 hours (maximum)']
+        ];
+        for (const [value, label] of durations) {
+            const option = document.createElement('option');
+            option.value = String(value);
+            option.textContent = label;
+            duration.appendChild(option);
+        }
+        durationLabel.append(durationText, duration);
+
+        const current = this._passwordInput('Current password', 'current-password');
+        current.input.placeholder = 'Required when enabling or changing the window';
+
+        const submit = document.createElement('button');
+        submit.type = 'submit';
+        submit.className = 'cyb-btn cyb-btn-primary';
+        submit.textContent = 'Save reopen window';
+        submit.disabled = true;
+
+        fields.append(durationLabel, current.row, submit);
+        form.append(heading, warning, fields);
+
+        let secureStorageAvailable = false;
+        const updateControls = () => {
+            const disabling = Number(duration.value) === 0;
+            duration.disabled = false;
+            current.input.disabled = !secureStorageAvailable || disabling;
+            current.input.required = secureStorageAvailable && !disabling;
+            submit.disabled = !secureStorageAvailable && !disabling;
+        };
+        duration.addEventListener('change', () => {
+            updateControls();
+        });
+        form.addEventListener('submit', async (event) => {
+            event.preventDefault();
+            event.stopPropagation();
+            const durationMs = Number(duration.value);
+            submit.disabled = true;
+            status.textContent = durationMs === 0
+                ? 'Disabling password-free reopen…'
+                : 'Protecting the timed unlock with operating-system secure storage…';
+            status.dataset.tone = '';
+            try {
+                await this.grid.profileManager?.setTimedUnlockDuration?.(
+                    durationMs,
+                    current.input.value
+                );
+                current.input.value = '';
+                status.textContent = durationMs === 0
+                    ? 'A password will be required on every launch.'
+                    : `Password-free reopen set to ${duration.selectedOptions?.[0]?.textContent || 'the selected window'}.`;
+                status.dataset.tone = 'success';
+            } catch (error) {
+                status.textContent = error?.message || 'Could not update the reopen window.';
+                status.dataset.tone = 'error';
+            } finally {
+                updateControls();
+            }
+        });
+        form.addEventListener('keydown', (event) => event.stopPropagation());
+
+        Promise.resolve(this.grid.profileManager?.getTimedUnlockStatus?.()).then((state) => {
+            duration.value = String(state?.durationMs || 0);
+            secureStorageAvailable = state?.available === true;
+            if (!state?.available) {
+                warning.textContent = `${state?.reason || 'Timed unlock is unavailable on this system.'} `
+                    + 'You can still choose Every launch to remove the saved preference.';
+                updateControls();
+                return;
+            }
+            updateControls();
+        }).catch((error) => {
+            warning.textContent = error?.message || 'Timed unlock is unavailable on this system.';
+            updateControls();
+        });
+
+        return form;
     }
 
     _buildGuestUpgradeForm(status, toggleButton) {
@@ -1936,50 +1922,53 @@ export class CyberdeckWindow {
 
     // --- Saved disc configurations ---
     //
-    // These live in core.ui's profile-scoped module storage, not in the
-    // profile itself: a saved disc is a personal library, so it costs nothing
-    // on the presence payload and nothing is published until one is applied.
+    // The list itself lives in DiscPresets.js, because the Identity Disk
+    // Builder keeps the same library. These wrappers stay so everything in
+    // this window reads it one way.
 
-    static MAX_DISC_PRESETS = 24;
+    static MAX_DISC_PRESETS = MAX_DISC_PRESETS;
 
     _discPresets() {
-        const saved = this.grid.storage?.get?.('discPresets', []);
-        if (!Array.isArray(saved)) return [];
-        return saved
-            .filter((entry) => entry && typeof entry.name === 'string' && entry.disc)
-            .slice(0, CyberdeckWindow.MAX_DISC_PRESETS)
-            .map((entry) => ({
-                name: entry.name.slice(0, 32),
-                // Re-normalize on read: storage is durable, so a preset saved
-                // before a schema field existed has to come back complete.
-                disc: normalizeAvatarDisc(entry.disc, entry.disc?.marker || '#6366f1')
-            }));
+        return readDiscPresets(this.grid.storage);
     }
 
     _saveDiscPreset(name, disc) {
-        const trimmed = String(name || '').trim().slice(0, 32);
-        if (!trimmed) return false;
-        const presets = this._discPresets()
-            .filter((entry) => entry.name.toLowerCase() !== trimmed.toLowerCase());
-        presets.unshift({ name: trimmed, disc: { ...disc } });
-        try {
-            this.grid.storage?.set?.('discPresets',
-                presets.slice(0, CyberdeckWindow.MAX_DISC_PRESETS));
-            return true;
-        } catch {
-            return false;
-        }
+        return saveDiscPreset(this.grid.storage, name, disc);
     }
 
     _deleteDiscPreset(name) {
-        const presets = this._discPresets().filter((entry) => entry.name !== name);
-        try {
-            if (presets.length) this.grid.storage?.set?.('discPresets', presets);
-            else this.grid.storage?.remove?.('discPresets');
+        return deleteDiscPreset(this.grid.storage, name);
+    }
+
+    // The name a custom design is kept under when a classic control replaces
+    // it. Picking a classic pattern is a one-click action in a gallery, so it
+    // must never be the click that loses an hour in the builder.
+    static CUSTOM_DISC_STASH = 'Last custom design';
+
+    _stashCustomDisc(disc) {
+        if (!isComposedAvatarDisc(disc)) return false;
+        return this._saveDiscPreset(CyberdeckWindow.CUSTOM_DISC_STASH, disc);
+    }
+
+    /**
+     * Whether `disc` may be replaced by `next` without losing a design. True
+     * when there is no design to lose, when `next` carries the same one, when
+     * the library already holds it, or when it was stashed just now. False
+     * means the stash could not be written, and the caller must not replace
+     * the disc: the note beside these controls promises the design is kept.
+     */
+    _preserveCustomDisc(disc, next = null) {
+        if (!isComposedAvatarDisc(disc)) return true;
+        const design = JSON.stringify(disc.design);
+        if (isComposedAvatarDisc(next) && JSON.stringify(next.design) === design) return true;
+        if (this._discPresets().some((entry) =>
+            isComposedAvatarDisc(entry.disc) && JSON.stringify(entry.disc.design) === design)) {
             return true;
-        } catch {
-            return false;
         }
+        if (this._stashCustomDisc(disc)) return true;
+        this._notify('Could not keep your custom design in Saved discs, so it was not ' +
+            'replaced. Save it from the Identity Disk Builder first.', 5000);
+        return false;
     }
 
     // Percent slider shared by detail, motion, and effect intensity. `set()`
@@ -2019,6 +2008,60 @@ export class CyberdeckWindow {
     }
 
     _renderAvatarPane(pane, info) {
+        ensureSettingsStyles();
+        const root = pane.closest?.('.cyb-root');
+        const state = root?._cyb || { avatarTab: 'general' };
+        const tabs = document.createElement('div');
+        tabs.className = 'cyb-subtabs';
+        tabs.setAttribute('role', 'tablist');
+        tabs.setAttribute('aria-label', 'Avatar settings');
+        const panels = new Map();
+        const buttons = [];
+        const definitions = [['general', 'General'], ['disc', 'Identity Disk'], ['vrm', 'VRM']];
+        let syncDiscStage = () => {};
+        const vmcControls = createVMCSettings(this.grid);
+        const select = id => {
+            state.avatarTab = id;
+            if (root?._paramsRef) root._paramsRef.avatarTab = id;
+            for (const [index, [key]] of definitions.entries()) {
+                const active = key === id;
+                buttons[index].className = 'cyb-subtab' + (active ? ' active' : '');
+                buttons[index].setAttribute('aria-selected', String(active));
+                buttons[index].tabIndex = active ? 0 : -1;
+                panels.get(key).hidden = !active;
+                panels.get(key).style.display = active ? '' : 'none';
+            }
+            syncDiscStage();
+            vmcControls.setActive(id === 'vrm');
+        };
+        for (const [id, label] of definitions) {
+            const button = document.createElement('button');
+            button.type = 'button'; button.textContent = label;
+            button.setAttribute('role', 'tab');
+            button.addEventListener('click', () => select(id));
+            button.addEventListener('keydown', event => {
+                if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return;
+                event.preventDefault();
+                const index = definitions.findIndex(([key]) => key === id);
+                const next = event.key === 'Home' ? 0 : event.key === 'End' ? 2
+                    : (index + (event.key === 'ArrowRight' ? 1 : 2)) % 3;
+                select(definitions[next][0]); buttons[next].focus();
+            });
+            buttons.push(button); tabs.append(button);
+            const panel = document.createElement('section');
+            panel.className = 'cyb-avatar-tab-pane'; panel.dataset.avatarTab = id;
+            panel.setAttribute('role', 'tabpanel'); panel.setAttribute('aria-label', label);
+            panels.set(id, panel);
+        }
+        renderAvatarModelSettings(pane, this.grid, info.profile, fields => this._commit(fields),
+            { controlsPane: panels.get('vrm') });
+        panels.get('vrm').append(vmcControls.section);
+        pane.append(tabs, ...panels.values());
+        enableTabStripWheelScroll(tabs);
+        select(panels.has(state.avatarTab) ? state.avatarTab : 'general');
+        const generalForm = document.createElement('div'); generalForm.className = 'cyb-fields';
+        panels.get('general').append(generalForm);
+        const diskPane = panels.get('disc');
         const color = splitSerializedColor(this._color(info), '#6366f1');
         const seed = info.key || info.profile?.publicKey || '';
         let currentRgb = color.rgb;
@@ -2048,24 +2091,86 @@ export class CyberdeckWindow {
         // real frame time to say something a static shape already says.
         const preview = document.createElement('div');
         preview.className = 'cyb-avatar-stage';
+        const previewViewport = document.createElement('div');
+        previewViewport.className = 'cyb-avatar-stage-viewport';
         const previewAvatar = this._avatarPreview(color.serialized, 112, currentDisc,
             { seed, animated: true });
-        preview.appendChild(previewAvatar);
+        previewViewport.appendChild(previewAvatar);
+        preview.appendChild(previewViewport);
         const previewName = document.createElement('div');
         previewName.className = 'cyb-avatar-stage-name';
         previewName.textContent = info.name;
         const previewMeta = document.createElement('div');
         previewMeta.className = 'cyb-avatar-stage-meta';
         preview.append(previewName, previewMeta);
-        pane.appendChild(preview);
+        const overview = document.createElement('div');
+        overview.className = 'cyb-disc-overview';
+        overview.appendChild(preview);
+        diskPane.appendChild(overview);
+
+        // Match the builder/world with a real AvatarEntity. Only this large
+        // preview owns a WebGL context; small gallery tiles stay static SVGs.
+        let discStage = null;
+        let stageDisposed = false;
+        const stopDiscStage = () => {
+            discStage?.dispose();
+            discStage = null;
+            previewAvatar.hidden = false;
+        };
+        pane.classList.add('cyb-avatar-view');
+        pane._disposeAvatarView = () => {
+            stageDisposed = true;
+            stopDiscStage();
+            vmcControls.dispose();
+        };
+        syncDiscStage = () => {
+            if (stageDisposed || state.avatarTab !== 'disc') { stopDiscStage(); return; }
+            if (discStage) return;
+            const stage = this._createAvatarDiscStage(previewViewport);
+            if (!stage) return;
+            discStage = stage;
+            void stage.start({ name: info.name, color: serializeColor(currentRgb, currentAlpha),
+                publicKey: seed, disc: currentDisc }).then(started => {
+                if (stageDisposed || discStage !== stage) { stage.dispose(); return; }
+                if (!started) { stopDiscStage(); return; }
+                stage.setLabelVisible(false);
+                stage.setFloorVisible(false);
+                previewAvatar.hidden = true;
+            }).catch(error => {
+                if (discStage === stage) stopDiscStage();
+                console.warn('[Cyberdeck] 3D disc preview unavailable:', error?.message || error);
+            });
+        };
+        syncDiscStage();
 
         const updateStageMeta = () => {
+            if (isComposedAvatarDisc(currentDisc)) {
+                const count = currentDisc.design.layers.length;
+                previewMeta.textContent =
+                    `Custom design · ${count} ${count === 1 ? 'layer' : 'layers'}`;
+                return;
+            }
             const style = getAvatarDiscStyle(currentDisc.style);
             const effect = getAvatarDiscEffect(currentDisc.effect);
             previewMeta.textContent = effect.id === 'none'
                 ? style.label
                 : `${style.label} · ${effect.label} ${currentDisc.glow}%`;
         };
+
+        // The builder is where a disc is composed; this tab stays the quick
+        // editor for classic patterns and for the colours and motion both
+        // formats share.
+        const builderCard = document.createElement('div');
+        builderCard.className = 'cyb-disc-builder-card';
+        const openBuilder = document.createElement('button');
+        openBuilder.type = 'button';
+        openBuilder.className = 'cyb-btn cyb-btn-primary cyb-disc-open-builder';
+        appendIconLabel(openBuilder, 'layers', 'Open Identity Disk Builder', { size: 16 });
+        // Live lookup: this window outlives a core.ui reload's builder.
+        openBuilder.onclick = () =>
+            this.grid.modules.get('core.ui')?.api?.openDiscBuilder?.();
+        builderCard.append(openBuilder, this._buildNameField(info));
+        overview.appendChild(builderCard);
 
         const repaint = (value) => {
             const resolved = splitSerializedColor(value, '#6366f1');
@@ -2076,6 +2181,9 @@ export class CyberdeckWindow {
             previewAvatar.innerHTML = refreshed.innerHTML;
             previewAvatar.dataset.discStyle = refreshed.dataset.discStyle;
             previewAvatar.dataset.discEffect = refreshed.dataset.discEffect;
+            previewAvatar.dataset.discFormat = refreshed.dataset.discFormat;
+            discStage?.setColor(resolved.serialized);
+            discStage?.setDisc(currentDisc);
             updateDefaultCopy();
             updateStageMeta();
         };
@@ -2104,18 +2212,73 @@ export class CyberdeckWindow {
         const form = document.createElement('div');
         form.className = 'cyb-fields';
 
-        form.appendChild(this._buildNameField(info));
+        let currentNameLabel = normalizeAvatarNameLabel(info.profile?.avatarNameLabel);
+        const nameLabelRow = this._fieldRow('Name label');
+        const namePlacement = document.createElement('select');
+        namePlacement.className = 'cyb-input';
+        namePlacement.setAttribute('aria-label', 'Player name placement');
+        for (const [value, text] of [['above', 'Above avatar'], ['below', 'Below avatar'], ['hidden', 'Hidden']]) {
+            const option = document.createElement('option');
+            option.value = value;
+            option.textContent = text;
+            namePlacement.appendChild(option);
+        }
+        const nameDistance = document.createElement('input');
+        nameDistance.type = 'number';
+        nameDistance.className = 'cyb-input';
+        nameDistance.min = '0';
+        nameDistance.max = '2';
+        nameDistance.step = '0.05';
+        nameDistance.setAttribute('aria-label', 'Player name gap in meters');
+        const distanceLabel = document.createElement('label');
+        distanceLabel.textContent = 'Gap from avatar (m)';
+        distanceLabel.appendChild(nameDistance);
+        const syncNameLabel = () => {
+            namePlacement.value = currentNameLabel.placement;
+            nameDistance.value = String(currentNameLabel.distance);
+            nameDistance.disabled = currentNameLabel.placement === 'hidden';
+            previewName.hidden = currentNameLabel.placement === 'hidden';
+            previewName.style.order = currentNameLabel.placement === 'above' ? '-1' : '0';
+            previewName.style.margin = currentNameLabel.placement === 'above'
+                ? `0 0 ${currentNameLabel.distance * 24}px` : `${currentNameLabel.distance * 24}px 0 0`;
+        };
+        const commitNameLabel = () => {
+            currentNameLabel = normalizeAvatarNameLabel({ placement: namePlacement.value, distance: nameDistance.value === '' ? undefined : Number(nameDistance.value) });
+            syncNameLabel();
+            this._commit({ avatarNameLabel: currentNameLabel });
+        };
+        namePlacement.onchange = commitNameLabel;
+        nameDistance.onchange = commitNameLabel;
+        nameDistance.onkeydown = event => event.stopPropagation();
+        nameLabelRow.append(namePlacement, distanceLabel);
+        generalForm.appendChild(nameLabelRow);
+        syncNameLabel();
 
         // Pattern gallery. Every tile renders the real layer descriptors in
         // the user's own colors, so choosing is a matter of looking rather
         // than reading four adjectives.
-        const patternRow = this._fieldRow('Disc pattern');
+        const legacyPatterns = document.createElement('details');
+        legacyPatterns.className = 'cyb-disc-legacy';
+        const legacySummary = document.createElement('summary');
+        legacySummary.textContent = 'Legacy disc settings';
+        legacyPatterns.appendChild(legacySummary);
+        const patternRow = document.createElement('div');
+        patternRow.className = 'cyb-field';
         const patternHelp = document.createElement('div');
         patternHelp.className = 'cyb-disc-explainer';
         patternHelp.textContent = 'Each pattern is a starting point — colors, detail, ' +
             'motion, and effects stay adjustable afterwards. Signature is generated from ' +
             'your public key, so no other identity can produce it.';
         patternRow.appendChild(patternHelp);
+        const classicNote = document.createElement('div');
+        classicNote.className = 'cyb-disc-explainer cyb-disc-classic-note';
+        classicNote.textContent = 'Picking a classic pattern replaces your custom design. ' +
+            `It is kept under Saved discs as “${CyberdeckWindow.CUSTOM_DISC_STASH}”, so you ` +
+            'can come back to it.';
+        patternRow.appendChild(classicNote);
+        refreshers.push(() => {
+            classicNote.hidden = !isComposedAvatarDisc(currentDisc);
+        });
 
         const patterns = document.createElement('div');
         patterns.className = 'cyb-disc-patterns';
@@ -2140,25 +2303,33 @@ export class CyberdeckWindow {
             const title = document.createElement('strong');
             title.textContent = style.label;
             button.append(thumb, title);
-            button.onclick = () => commitDisc({
-                ...currentDisc,
-                style: style.id,
-                detail: style.detail,
-                motion: style.motion
-            });
+            button.onclick = () => {
+                // A classic disc is its scalars and nothing else, so the
+                // design goes — into the library, not away.
+                if (!this._preserveCustomDisc(currentDisc)) return;
+                commitDisc({
+                    ...toClassicAvatarDisc(currentDisc),
+                    style: style.id,
+                    detail: style.detail,
+                    motion: style.motion
+                });
+            };
             patterns.appendChild(button);
             patternTiles.push({ style, button, thumb });
         }
         refreshers.push(() => {
+            // While a custom design is worn no classic pattern is the active
+            // one; its `style` is only what an older build falls back to.
+            const composed = isComposedAvatarDisc(currentDisc);
             for (const tile of patternTiles) {
-                const active = tile.style.id === currentDisc.style;
+                const active = !composed && tile.style.id === currentDisc.style;
                 tile.button.className = 'cyb-disc-pattern' + (active ? ' active' : '');
                 // Tiles show each pattern at ITS defaults, not the current
                 // detail: the gallery is a menu, not sixteen views of one dial.
                 const shape = this._avatarPreview(
                     serializeColor(currentRgb, currentAlpha), 46,
                     {
-                        ...currentDisc,
+                        ...toClassicAvatarDisc(currentDisc),
                         style: tile.style.id,
                         detail: tile.style.detail,
                         effect: 'none',
@@ -2169,7 +2340,8 @@ export class CyberdeckWindow {
             }
         });
         patternRow.appendChild(patterns);
-        form.appendChild(patternRow);
+        legacyPatterns.appendChild(patternRow);
+        form.appendChild(legacyPatterns);
 
         // Identity pattern: the only control that changes the layout itself,
         // and it is deliberately a reroll rather than a free editor — the disc
@@ -2202,7 +2374,8 @@ export class CyberdeckWindow {
         signatureLine.append(signatureValue, reroll, resetVariant);
         signatureRow.append(signatureHelp, signatureLine);
         refreshers.push(() => {
-            const identity = getAvatarDiscStyle(currentDisc.style).identity === true;
+            const identity = !isComposedAvatarDisc(currentDisc)
+                && getAvatarDiscStyle(currentDisc.style).identity === true;
             signatureRow.hidden = !identity;
             // Naming the structure turns a reroll into a readable outcome
             // rather than "the disc changed somehow".
@@ -2212,7 +2385,7 @@ export class CyberdeckWindow {
                 `Variant ${currentDisc.variant} · ${archetype}`;
             resetVariant.disabled = currentDisc.variant === 0;
         });
-        form.appendChild(signatureRow);
+        legacyPatterns.appendChild(signatureRow);
 
         // Ambient effects sit on top of whatever pattern is selected.
         const effectRow = this._fieldRow('Ambient effect');
@@ -2247,14 +2420,24 @@ export class CyberdeckWindow {
             (glow) => commitDisc({ ...currentDisc, glow }));
         effectRow.appendChild(glowControl.control);
         refreshers.push(() => {
+            // A custom design stacks its own effects in the builder; the
+            // classic `effect` beside it is only the fallback, and offering
+            // it here would look like a control that does nothing.
+            const composed = isComposedAvatarDisc(currentDisc);
             for (const entry of effectChips) {
                 entry.chip.className = 'cyb-disc-chip cyb-disc-effect' +
-                    (entry.effect.id === currentDisc.effect ? ' active' : '');
+                    (!composed && entry.effect.id === currentDisc.effect ? ' active' : '');
+                entry.chip.disabled = composed;
             }
             glowControl.set(currentDisc.glow);
-            glowControl.range.disabled = currentDisc.effect === 'none';
+            glowControl.range.disabled = composed || currentDisc.effect === 'none';
+            effectHelp.textContent = composed
+                ? 'Your custom design carries its own effects — up to three at once. ' +
+                    'Edit them in the Identity Disk Builder.'
+                : 'Effects run on their own clock, so a frozen pattern ' +
+                    'with a live effect is a valid combination. Intensity scales all of them.';
         });
-        form.appendChild(effectRow);
+        legacyPatterns.appendChild(effectRow);
 
         const designRow = this._fieldRow('Disc materials & signal');
         const designHelp = document.createElement('div');
@@ -2322,7 +2505,10 @@ export class CyberdeckWindow {
         appendIconLabel(resetDisc, 'reset', 'Reset disc signature', { size: 16 });
         resetDisc.title = 'Restore Relay, graphite shell, identity-derived secondary glow, ' +
             'an Identity-glow forward marker, 76% detail, and 34% motion';
-        resetDisc.onclick = () => commitDisc(null);
+        resetDisc.onclick = () => {
+            if (!this._preserveCustomDisc(currentDisc)) return;
+            commitDisc(null);
+        };
 
         designGrid.append(
             bodyControl,
@@ -2338,13 +2524,16 @@ export class CyberdeckWindow {
         defaultCopy.className = 'cyb-disc-default-copy';
         updateDefaultCopy();
         designRow.appendChild(defaultCopy);
-        form.appendChild(designRow);
+        legacyPatterns.appendChild(designRow);
 
         // A pattern pick rewrites detail and motion, so the sliders have to
         // follow the gallery rather than only drive it.
         refreshers.push(() => {
             detailControl.set(currentDisc.detail);
             motionControl.set(currentDisc.motion);
+            // Detail is a dial on a classic pattern; a custom design has a
+            // count on every layer instead.
+            detailControl.range.disabled = isComposedAvatarDisc(currentDisc);
         });
 
         // Saved configurations.
@@ -2408,7 +2597,12 @@ export class CyberdeckWindow {
                 const label = document.createElement('span');
                 label.textContent = preset.name;
                 apply.append(thumb, label);
-                apply.onclick = () => commitDisc(preset.disc);
+                apply.onclick = () => {
+                    // A saved disc replaces the one being worn like any
+                    // other pick, so an unsaved design is kept first.
+                    if (!this._preserveCustomDisc(currentDisc, preset.disc)) return;
+                    commitDisc(preset.disc);
+                };
                 const remove = document.createElement('button');
                 remove.type = 'button';
                 remove.className = 'cyb-btn cyb-btn-icon cyb-disc-preset-remove';
@@ -2422,7 +2616,7 @@ export class CyberdeckWindow {
                 presetList.appendChild(entry);
             }
         });
-        form.appendChild(presetRow);
+        legacyPatterns.appendChild(presetRow);
 
         // Motion: how fast is the slider above; this is in what manner.
         const motionRow = this._fieldRow('Animation');
@@ -2476,7 +2670,7 @@ export class CyberdeckWindow {
             reverseButton.disabled = currentDisc.motion === 0;
             bobControl.set(currentDisc.bob);
         });
-        form.appendChild(motionRow);
+        legacyPatterns.appendChild(motionRow);
 
         refreshControls();
         updateStageMeta();
@@ -2582,7 +2776,7 @@ export class CyberdeckWindow {
 
         pickerLine.append(picker, alphaRange, alphaNumber, alphaUnit, reset);
         colorRow.appendChild(pickerLine);
-        form.appendChild(colorRow);
+        legacyPatterns.appendChild(colorRow);
 
         // Camera: first/third-person spatial views or Flatland, Walk/Fly
         // movement, plus a live FOV preview that only writes settings when the
@@ -2712,15 +2906,16 @@ export class CyberdeckWindow {
             'the world to move the camera closer or farther away, including smooth first-person ' +
             'handoffs at the near limit; scroll back to pull out into third person. Hold Ctrl while ' +
             'scrolling to raise or lower it. Position X and Y are measured from the avatar disc ' +
-            'center in both Fly and Walk Mode; their reset value is 0. ' +
+            'center in both Fly and Walk Mode; for VRMs, Y is relative to the saved orbit origin. Their reset value is 0. Camera height (Position Y) ' +
+            'is saved separately for each avatar. VRM Y offsets use metres at 1× and follow avatar scale. VRM first person keeps that height as the eye location. ' +
             'Walk Mode adds gravity: press your Jump/Fly Up key once to jump, or double-press ' +
             'it to switch between Walk and Fly (Space by default). Flatland is a north-up ' +
             'orthographic canvas; scroll over the world to zoom it. FOV changes only the ' +
             'spatial first- and third-person views.';
         camRow.appendChild(camHint);
-        form.appendChild(camRow);
+        generalForm.appendChild(camRow);
 
-        pane.appendChild(form);
+        diskPane.appendChild(form);
     }
 
     _buildThirdPersonOffsetControls(
@@ -2924,13 +3119,51 @@ export class CyberdeckWindow {
         for (const entry of installed) {
             if (loadedIds.has(entry.id)) continue;
             rows.push({
-                id: entry.id, state: null, manifest: null,
+                id: entry.id, state: null, manifest: entry.version ? { version: entry.version } : null,
                 isCore: false, ...describeInstalled(entry), installed: true,
                 orderIndex: orderIndex.get(entry.id),
                 disabledPersistent: disabledIds.has(entry.id)
             });
         }
         return rows;
+    }
+
+    async _reviewCatalogModule(entry, signal, update = null) {
+        if (this._moduleImportBusy || this._moduleReview) {
+            throw new Error('Finish or cancel the current module review first');
+        }
+        this._moduleImportBusy = true;
+        try {
+            if (update && this._moduleHub.updateFor(entry.id) !== update) {
+                throw new Error('Module update changed; check for updates again');
+            }
+            const resolved = update?.resolved || await fetchCatalogSource(entry, signal);
+            const id = resolved.id || inspectModuleMetadata(resolved.source).id || extractExternalManifestId(resolved.source);
+            const integrity = await computeCodeIntegrity(resolved.source);
+            if (resolved.integrity && resolved.integrity !== integrity) {
+                throw new Error('Module source does not match the catalog integrity pin');
+            }
+            const descriptor = createGridModuleDescriptor({
+                id, source: resolved.source, integrity,
+                name: resolved.name, sourceUrl: resolved.url
+            });
+            const text = JSON.stringify(descriptor);
+            const candidate = await candidateFromModuleDrop({ kind: 'files', files: [{
+                name: `${id}.grid-module.json`, size: sourceBytes(text), text: async () => text
+            }] });
+            candidate.origin = resolved.url;
+            candidate.updateSource = update?.updateSource || moduleUpdateSource(entry);
+            candidate.update = update ? {
+                version: update.version, currentVersion: update.currentVersion,
+                expectedInstall: update.expectedInstall
+            } : null;
+            candidate.note = [candidate.note, resolved.server
+                ? 'Only the client entry is installed. Server add-on files must already be available on this Grid host.'
+                : null].filter(Boolean).join(' ');
+            if (this._destroyed || signal?.aborted) return;
+            this._moduleReview = Object.freeze(candidate);
+            this._openModuleReviewPopup(candidate);
+        } finally { this._moduleImportBusy = false; }
     }
 
     async _stageNativeModuleImport(snapshot) {
@@ -3351,7 +3584,7 @@ export class CyberdeckWindow {
         const heading = document.createElement('div');
         heading.className = 'cyb-mod-review-heading';
         heading.textContent = installable
-            ? 'Review module before install'
+            ? candidate.update ? 'Review module update' : 'Review module before install'
             : 'Installed source scan';
 
         const metadata = document.createElement('dl');
@@ -3364,6 +3597,7 @@ export class CyberdeckWindow {
             metadata.append(term, detail);
         };
         addMetadata('External id', candidate.moduleId);
+        if (candidate.update) addMetadata('Version', `v${candidate.update.currentVersion} → v${candidate.update.version}`);
         addMetadata('Source', candidate.origin);
         addMetadata('SHA-256', candidate.integrity);
 
@@ -3379,7 +3613,7 @@ export class CyberdeckWindow {
         const warning = document.createElement('div');
         warning.className = 'cyb-mod-review-warning';
         warning.textContent = installable
-            ? 'Installing executes this JavaScript with Grid renderer/module authority. Review the exact bytes below. The file/folder drop itself has not run any code.'
+            ? 'Installing executes this JavaScript with Grid renderer/module authority. Review the exact bytes below. Preparing this review has not run any code.'
             : 'This is the exact JavaScript inspected by the rescan. Rescanning did not execute, reload, enable, or unload the module.';
         review.appendChild(warning);
 
@@ -3387,7 +3621,7 @@ export class CyberdeckWindow {
         review.appendChild(this._buildModuleScanSection(candidate.scan, {
             jumpToLine: sourcePreview.jumpToLine,
             reviewAction: installable
-                ? 'installing'
+                ? candidate.update ? 'updating' : 'installing'
                 : 'reloading or enabling the module'
         }));
         review.appendChild(sourcePreview.viewer);
@@ -3418,7 +3652,9 @@ export class CyberdeckWindow {
         const install = document.createElement('button');
         install.type = 'button';
         install.className = 'cyb-btn cyb-mod-review-install';
-        install.textContent = `Install ${candidate.moduleId}`;
+        install.textContent = candidate.update
+            ? `Update ${candidate.moduleId} to v${candidate.update.version}`
+            : `Install ${candidate.moduleId}`;
         install.title = 'Evaluate and persist the exact reviewed source';
         install.onclick = async () => {
             if (this._moduleImportBusy || this._moduleReview !== candidate) return;
@@ -3431,26 +3667,34 @@ export class CyberdeckWindow {
                     throw new Error('Reviewed module bytes changed before installation');
                 }
                 const artifact = await this._storeImportedModuleArtifact(candidate);
+                if (this._destroyed || this._moduleReview !== candidate) {
+                    throw new Error('Module review was closed before installation');
+                }
                 const module = await this.grid.modules.installFromCode(
                     candidate.source,
                     {
                         id: candidate.moduleId,
                         integrity: candidate.integrity,
-                        artifact
+                        artifact,
+                        ...(candidate.updateSource ? { updateSource: candidate.updateSource } : {}),
+                        ...(candidate.update ? { update: true, expectedInstall: candidate.update.expectedInstall } : {})
                     }
                 );
                 if (module === null) {
                     throw new Error('Module load was vetoed');
                 }
-                this._notify(`${candidate.moduleId} installed from reviewed source`, 3500);
+                this._notify(candidate.update
+                    ? `${candidate.moduleId} updated to v${candidate.update.version}`
+                    : `${candidate.moduleId} installed from reviewed source`, 3500);
                 close();
             } catch (error) {
-                this._notify(`Install failed: ${error.message}`, 5000);
+                this._notify(`${candidate.update ? 'Update' : 'Install'} failed: ${error.message}`, 5000);
             } finally {
                 this._moduleImportBusy = false;
                 install.disabled = false;
                 cancel.disabled = false;
                 this._refreshAll();
+                this._moduleHub?.notify();
             }
         };
         actions.append(cancel, install);
@@ -3473,7 +3717,7 @@ export class CyberdeckWindow {
         const viewportWidth = globalThis.window?.innerWidth || 1024;
         const viewportHeight = globalThis.window?.innerHeight || 768;
         win = this.windowManager.create({
-            title: `Review module — ${candidate.moduleId}`,
+            title: `Review module${candidate.update ? ' update' : ''} — ${candidate.moduleId}`,
             content: prompt.review,
             width: Math.min(700, Math.max(360, viewportWidth - 48)),
             height: Math.min(620, Math.max(420, viewportHeight - 96)),
@@ -3526,9 +3770,43 @@ export class CyberdeckWindow {
 
     _renderModulesPane(pane) {
         pane.classList.add('cyb-pane-modules');
+        const root = pane.closest?.('.cyb-root');
+        if (root?._cyb && this._moduleHub) {
+            ensureSettingsStyles();
+            const views = document.createElement('div');
+            views.className = 'cyb-subtabs';
+            views.setAttribute('role', 'tablist');
+            views.setAttribute('aria-label', 'Module views');
+            for (const [id, label] of [['installed', 'Installed / Runtime'], ['browse', 'Browse']]) {
+                const button = document.createElement('button');
+                button.type = 'button';
+                button.className = 'cyb-subtab' + (root._cyb.moduleView === id ? ' active' : '');
+                button.textContent = label;
+                button.setAttribute('role', 'tab');
+                button.setAttribute('aria-selected', String(root._cyb.moduleView === id));
+                button.tabIndex = root._cyb.moduleView === id ? 0 : -1;
+                button.addEventListener('click', () => { root._cyb.moduleView = id; this._render(root); });
+                button.addEventListener('keydown', (event) => {
+                    if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return;
+                    event.preventDefault();
+                    root._cyb.moduleView = event.key === 'Home' ? 'installed'
+                        : event.key === 'End' ? 'browse' : id === 'installed' ? 'browse' : 'installed';
+                    this._render(root);
+                    root.querySelector('.cyb-subtab.active')?.focus();
+                });
+                views.append(button);
+            }
+            enableTabStripWheelScroll(views);
+            pane.append(views);
+            if (root._cyb.moduleView === 'browse') {
+                this._moduleHub.render(pane);
+                return;
+            }
+        }
         this._renderModuleImportControls(pane);
 
         const rows = this._moduleRows();
+        if (root?._cyb && this._moduleHub && !this._moduleHub.updatesChecked) void this._moduleHub.checkUpdates();
         const helpPagesByOwner = this._helpPagesByOwner();
         const actionsByOwner = this._moduleActionsByOwner();
         const violations = this.grid.modules.checkInstalledOrder?.() || [];
@@ -3574,8 +3852,21 @@ export class CyberdeckWindow {
             }
         });
 
-        toolbar.append(filterInput, sortBtn, safeBtn);
+        const updateBtn = document.createElement('button');
+        updateBtn.type = 'button';
+        updateBtn.className = 'cyb-btn cyb-mod-check-updates';
+        appendIconLabel(updateBtn, 'refresh', this._moduleHub?.checkingUpdates ? 'Checking…' : 'Check for updates', { size: 16 });
+        updateBtn.disabled = !!this._moduleHub?.checkingUpdates;
+        updateBtn.onclick = () => void this._moduleHub?.checkUpdates({ refresh: true });
+        toolbar.append(filterInput, updateBtn, sortBtn, safeBtn);
         pane.appendChild(toolbar);
+        if (this._moduleHub?.updateMessage) {
+            const status = document.createElement('p');
+            status.className = 'cyb-mod-hint cyb-mod-update-status';
+            status.setAttribute('role', 'status');
+            status.textContent = this._moduleHub.updateMessage;
+            pane.appendChild(status);
+        }
 
         if (violations.length) {
             const warnbar = document.createElement('div');
@@ -3936,6 +4227,59 @@ export class CyberdeckWindow {
         });
     }
 
+    async _reviewSandboxPermissions(row) {
+        const before = this.grid.modules.getSandboxPermissions?.(row.id);
+        if (!before) return;
+        if (!before.granted) {
+            this._notify('No saved grant for this source. Reload the module to review permissions.', 4000);
+            return;
+        }
+        const granted = new Set(before.grantedPermissions || []);
+        const choices = before.permissions.map((permission) => ({
+            id: permission,
+            label: `${permission} — ${SANDBOX_PERMISSION_LABELS[permission] || permission}`,
+            checked: granted.has(permission)
+        }));
+        const warning = before.permissions.includes('files.read') && before.permissions.includes('network')
+            ? '\nIf both files.read and network are allowed, the module can send selected file text to an approved HTTPS destination.' : '';
+        const resourceBoundary = before.limits?.processIsolated === true
+            ? `Electron runs this module in a verified separate renderer process. It stops a runner after a sampled working set over ${Math.round(before.limits.sampledWorkingSetKiB / 1024)} MiB or sustained CPU over ${before.limits.sampledCpuCorePercent}% of one core. Sampling is not a hard resource cap.`
+            : 'This runtime has a Worker heartbeat but no per-module CPU or memory cap.';
+        const selected = await this.grid.modules.get('core.ui')?.api?.confirm?.({
+            title: `Sandbox permissions: ${row.id}`,
+            message: `Choose the permissions to allow for this exact module source.\nHTTPS destinations (when network is allowed): ${before.networkOrigins.join(', ') || 'none'}${warning}\nStatus: ${before.status || 'not running'}${before.reason ? '\n' + before.reason : ''}\n\nSaving a change stops the module. Reload it to use the new selection. ${resourceBoundary}`,
+            choices,
+            confirmLabel: 'Save permissions', cancelLabel: 'Cancel',
+            signal: this._confirmationLifetime.signal
+        });
+        if (!Array.isArray(selected)) return;
+        const current = this.grid.modules.getSandboxPermissions?.(row.id);
+        if (!current || current.fingerprint !== before.fingerprint ||
+            current.revision !== before.revision) {
+            this._notify('Sandbox grant changed. Reopen permissions.', 4000);
+            return;
+        }
+        await this._moduleOp(() => this.grid.modules.setSandboxPermissions(row.id, selected, {
+            expectedKey: before.fingerprint, expectedRevision: before.revision
+        }));
+    }
+
+    async _revokeSandboxPermissions(row) {
+        const before = this.grid.modules.getSandboxPermissions?.(row.id);
+        if (!before?.granted) return;
+        const approved = await this.grid.modules.get('core.ui')?.api?.confirm?.({
+            title: `Revoke sandbox access: ${row.id}`,
+            message: 'Revoke this exact-source grant and stop the module now? Reloading will require a new permission review.',
+            confirmLabel: 'Revoke access', cancelLabel: 'Keep access',
+            signal: this._confirmationLifetime.signal
+        });
+        if (!approved) return;
+        const current = this.grid.modules.getSandboxPermissions?.(row.id);
+        if (!current || current.fingerprint !== before.fingerprint ||
+            current.revision !== before.revision) return;
+        await this._moduleOp(() => this.grid.modules.revokeSandboxPermissions(row.id));
+    }
+
     _confirmSafeMode(btn) {
         const externals = this._moduleRows().filter((row) => !row.isCore);
         const rect = btn.getBoundingClientRect();
@@ -4056,6 +4400,12 @@ export class CyberdeckWindow {
         dot.className = 'cyb-mod-dot';
         dot.style.background = meta.color;
         dot.title = meta.label;
+        const spaceUsage = this.grid.modules.getSpaceModuleUsage?.(row.id);
+        if (spaceUsage) {
+            dot.classList.add('cyb-mod-dot-space-required');
+            dot.title = `${meta.label} — required by the current space`;
+            dot.setAttribute('aria-label', dot.title);
+        }
 
         const main = document.createElement('div');
         main.className = 'cyb-mod-main';
@@ -4064,6 +4414,13 @@ export class CyberdeckWindow {
         nameLine.className = 'cyb-mod-name';
         nameLine.textContent = row.id;
         nameLine.title = row.source ? `${row.id} — ${row.source}` : row.id;
+        if (spaceUsage) {
+            const badge = document.createElement('span');
+            badge.className = 'cyb-mod-badge cyb-mod-badge-warn cyb-mod-badge-space-required';
+            badge.textContent = 'space required';
+            badge.title = 'Required by the current space. Disabling this module may break space features.';
+            nameLine.appendChild(badge);
+        }
 
         if (row.isCore) {
             const badge = document.createElement('span');
@@ -4078,6 +4435,13 @@ export class CyberdeckWindow {
             badge.title = row.source || 'External module';
             nameLine.appendChild(badge);
         }
+        const modeBadge = document.createElement('span');
+        modeBadge.className = 'cyb-mod-badge';
+        const actualMode = this.grid.modules.getExecutionMode?.(row.id);
+        const runtimeStatus = this.grid.modules.getExecutionStatus?.(row.id);
+        modeBadge.textContent = actualMode ? actualMode + (runtimeStatus ? ` · ${runtimeStatus}` : '') : 'not running';
+        modeBadge.title = 'Execution runtime of the loaded instance; risk scan labels are advisory.';
+        nameLine.appendChild(modeBadge);
         if (row.manifest?.version) {
             const version = document.createElement('span');
             version.className = 'cyb-mod-version';
@@ -4168,188 +4532,134 @@ export class CyberdeckWindow {
 
         const actions = document.createElement('div');
         actions.className = 'cyb-mod-actions';
-
-        const actionBtn = (label, title, handler) => {
-            const btn = document.createElement('button');
-            btn.className = 'cyb-btn cyb-btn-icon';
-            renderIconValue(btn, label, { size: 17 });
-            btn.title = title;
-            btn.onclick = (e) => {
-                e.stopPropagation();
-                handler(btn);
-            };
-            return btn;
+        const update = row.installed && this._moduleHub?.updateFor(row.id);
+        const reviewUpdate = async () => {
+            try { await this._moduleHub.reviewUpdate(row.id); }
+            catch (error) { this._notify(`Update review failed: ${error.message}`, 5000); }
         };
-
-        // The module's own entry points, registered through
-        // core.ui.api.registerModuleAction. A paused or unloaded module keeps
-        // its registrations but must not run them, so only an ACTIVE row
-        // offers actions; the top one (primary first) doubles as a launch
-        // button on the row — same affordance rule as the 📖 manual button.
-        const rowActions = row.state === 'active' ? (options.moduleActions || []) : [];
-        if (rowActions.length) {
-            const top = rowActions[0];
-            actions.appendChild(actionBtn(top.icon,
-                top.description ? `${top.label} — ${top.description}` : top.label,
-                () => this._runModuleAction(top)));
+        if (update) {
+            const button = document.createElement('button');
+            button.type = 'button';
+            button.className = 'cyb-btn cyb-mod-update';
+            button.textContent = `Update to v${update.version}`;
+            button.title = `Review update from ${update.resolved.url}`;
+            button.onclick = () => void reviewUpdate();
+            actions.appendChild(button);
         }
 
-        // A module that documents itself in the manual is reachable from the
-        // row that manages it, not only from Help's own index and search.
+        // Both entry points use this one inventory of actions. Keep runtime
+        // and persistence operations here so the compact row loses nothing.
+        const items = [];
+        const add = (label, icon, action) => items.push({ label, icon, action });
+        if (update) add(`Review update to v${update.version}`, 'grid:refresh', () => void reviewUpdate());
+        const section = () => {
+            if (items.length && !items.at(-1).separator) items.push({ separator: true });
+        };
+        const sandboxPermissions = this.grid.modules.getSandboxPermissions?.(row.id);
+        if (actualMode === 'sandbox-v1' || sandboxPermissions) {
+            add('Sandbox permissions…', 'grid:settings', () => this._reviewSandboxPermissions(row));
+            if (sandboxPermissions?.granted) {
+                add('Revoke all sandbox access…', 'grid:warning', () => this._revokeSandboxPermissions(row));
+            }
+        }
+        const rowActions = row.state === 'active' ? (options.moduleActions || []) : [];
+        for (const action of rowActions) {
+            add(action.label, action.icon, () => this._runModuleAction(action));
+        }
         const helpPages = options.helpPages || [];
         if (helpPages.length) {
-            actions.appendChild(actionBtn('grid:book',
-                helpPages.length === 1
-                    ? `Open the manual page “${helpPages[0].title}”`
-                    : `Open one of this module's ${helpPages.length} manual pages`,
-                (btn) => this._openModuleManual(helpPages, btn)));
+            section();
+            for (const page of helpPages) {
+                add(`Help page: ${page.title}`, page.icon || 'grid:book',
+                    () => this._openModuleManual([page], el));
+            }
         }
-
+        section();
         const isEssential = ESSENTIAL_MODULES.includes(row.id);
-        // Right-click: everything the module hooks onto its row — launcher
-        // actions, then manual pages, then row maintenance. A row with
-        // nothing to offer keeps the browser's own menu.
-        el.addEventListener('contextmenu', (event) => {
-            const items = [];
-            // No render-side trim: the registry bounds registrations per
-            // owner, so every action that exists is reachable from here.
-            for (const action of rowActions) {
-                items.push({
-                    label: action.label,
-                    icon: action.icon,
-                    action: () => this._runModuleAction(action)
-                });
-            }
-            if (helpPages.length) {
-                if (items.length) items.push({ separator: true });
-                for (const page of helpPages.slice(0, 12)) {
-                    items.push({
-                        label: `Help page: ${page.title}`,
-                        icon: page.icon || 'grid:book',
-                        action: () => this._openModuleManual([page], el)
-                    });
-                }
-            }
-            if (!row.isCore) {
-                if (items.length) items.push({ separator: true });
-                if (row.installed) {
-                    items.push({
-                        label: 'Rescan source',
-                        icon: 'grid:search',
-                        action: () => void this._rescanModule(row)
-                    });
-                }
-                if (row.installed &&
-                    (row.state === 'active' || row.state === 'disabled')) {
-                    items.push({
-                        label: 'Stop now (keep installed)',
-                        icon: 'grid:stop',
-                        action: () => void this._moduleOp(() =>
-                            this.grid.modules.unloadModule(row.id))
-                    });
-                }
-                items.push({
-                    label: `Clear related data for ${row.id}…`,
-                    icon: 'grid:clean',
-                    action: () => void this._clearModuleData(row)
-                });
-            }
-            if (!items.length) return;
-            event.preventDefault();
-            event.stopPropagation();
-            this.grid.modules.get('core.ui')?.api?.showContextMenu?.(
-                event.clientX, event.clientY, [{ header: row.id }, ...items]);
-        });
         if (row.state === 'active' || row.state === 'disabled') {
             if (row.state === 'active') {
                 if (row.disabledPersistent) {
-                    // The 'off at launch' badge says "enable to clear the
-                    // flag" — give the row the affordance to do exactly that.
-                    actions.appendChild(actionBtn('grid:play', 'Keep at launch (clear the disable flag)',
-                        () => this._moduleOp(() =>
-                            this.grid.modules.setEnabled(row.id, true, { persist: true }))));
+                    add(spaceUsage ? 'Keep enabled outside this space' : 'Keep at launch (clear the disable flag)',
+                        'grid:play', () => this._moduleOp(() =>
+                            this.grid.modules.setEnabled(row.id, true, { persist: true })));
                 }
-                actions.appendChild(actionBtn('grid:pause',
-                    isEssential
-                        ? 'Pause until restart (essential — cannot be disabled persistently)'
-                        : row.isCore
-                            ? 'Disable (loads paused at the next launch)'
-                            : 'Disable (skipped at the next launch)',
-                    () => this._moduleOp(() => isEssential
-                        ? this.grid.modules.setEnabled(row.id, false)
-                        : this.grid.modules.setEnabled(row.id, false, { persist: true }))));
+                add(isEssential
+                    ? 'Pause until restart (essential — cannot be disabled persistently)'
+                    : row.isCore ? 'Disable (loads paused at the next launch)'
+                        : 'Disable (skipped at the next launch)',
+                'grid:pause', () => this._moduleOp(() => isEssential
+                    ? this.grid.modules.setEnabled(row.id, false)
+                    : this.grid.modules.setEnabled(row.id, false, { persist: true })));
             } else {
-                actions.appendChild(actionBtn('grid:play', 'Enable',
-                    () => this._moduleOp(() => this.grid.modules.enableInstalled(row.id))));
+                add('Enable', 'grid:play', () => this._moduleOp(() => this.grid.modules.enableInstalled(row.id)));
             }
-            actions.appendChild(actionBtn('grid:refresh', 'Reload (hot swap)', (btn) => {
-                btn.disabled = true;
-                this._moduleOp(async () => {
-                    if (row.installKind === 'code' && row.code) {
-                        await this.grid.modules.reloadFromCode(row.code, {
-                            id: row.id,
-                            integrity: row.integrity,
-                            externalOnly: true
-                        });
-                    } else {
-                        await this.grid.modules.reloadModule(row.id);
-                    }
-                    // A reload lands the module ACTIVE; clear a disable flag
-                    // so the row cannot claim one thing and boot another.
-                    if (row.disabledPersistent) {
-                        await this.grid.modules.setEnabled(row.id, true, { persist: true });
-                    }
-                });
+            add('Reload (hot swap)', 'grid:refresh', () => this._moduleOp(async () => {
+                if (row.installKind === 'code' && row.code) {
+                    await this.grid.modules.reloadFromCode(row.code, {
+                        id: row.id, integrity: row.integrity, externalOnly: true
+                    });
+                } else {
+                    await this.grid.modules.reloadModule(row.id);
+                }
+                // Reloading a temporary space module is not a personal keep
+                // choice. Preserve its disabled-at-launch flag.
+                if (row.disabledPersistent && !spaceUsage) {
+                    await this.grid.modules.setEnabled(row.id, true, { persist: true });
+                }
             }));
         } else if (!row.state && row.installed && (
-            (row.installKind === 'code' && row.code) ||
-            (row.installKind !== 'code' && row.source)
+            (row.installKind === 'code' && row.code) || (row.installKind !== 'code' && row.source)
         )) {
-            // Route through enableInstalled for every installed record: it
-            // clears a disable flag, keeps the stamp fresh, and — unlike a
-            // direct loadOrReloadFromCode — always verifies the sha256 pin
-            // via _loadInstalledEntry (a record missing its pin must fail
-            // closed, not get a fresh pin computed).
-            actions.appendChild(actionBtn('grid:play',
-                row.disabledPersistent ? 'Enable and load now' : 'Load now',
-                () => this._moduleOp(() => this.grid.modules.enableInstalled(row.id))));
+            add(row.disabledPersistent ? 'Enable and load now' : 'Load now', 'grid:play',
+                () => this._moduleOp(() => this.grid.modules.enableInstalled(row.id)));
         }
-
         if (!row.isCore) {
-            if (row.installed &&
-                (row.state === 'active' || row.state === 'disabled')) {
-                actions.appendChild(actionBtn(
-                    'grid:stop',
-                    'Stop now — fully unload this session, keep installed, and leave the next-launch setting unchanged',
-                    () => this._moduleOp(() => this.grid.modules.unloadModule(row.id))
-                ));
+            if (row.installed && (row.state === 'active' || row.state === 'disabled')) {
+                add('Stop now (keep installed)', 'grid:stop',
+                    () => this._moduleOp(() => this.grid.modules.unloadModule(row.id)));
             }
-            // Uninstall drops the persisted entry too; a loaded-but-not-
-            // installed external is just unloaded.
-            actions.appendChild(actionBtn('grid:delete', row.installed ? 'Uninstall' : 'Unload', (btn) => {
-                const rect = btn.getBoundingClientRect();
-                this.grid.modules.get('core.ui')?.api?.showContextMenu?.(rect.left, rect.bottom + 4, [
-                    {
-                        label: row.installed ? `Uninstall ${row.id}` : `Unload ${row.id}`,
-                        icon: 'grid:warning',
-                        action: () => this._moduleOp(() => row.installed
-                            ? this.grid.modules.uninstall(row.id)
-                            : this.grid.modules.unloadModule(row.id))
-                    }
-                ]);
-            }));
+            section();
+            if (row.installed) add('Rescan source', 'grid:search', () => void this._rescanModule(row));
             if (this._canExportModuleRow(row)) {
-                const exact = row.installKind === 'code' ||
-                    /^[a-f0-9]{64}$/.test(row.artifact?.hash || '');
-                actions.appendChild(actionBtn(
-                    'grid:download',
-                    exact
-                        ? 'Export exact pinned module source'
-                        : 'Fetch and export the module URL’s current source',
-                    (btn) => this._showModuleExportMenu(row, btn)
-                ));
+                const exact = row.installKind === 'code' || /^[a-f0-9]{64}$/.test(row.artifact?.hash || '');
+                add(exact ? 'Download exact pinned JavaScript' : 'Fetch and download current JavaScript',
+                    'grid:download', () => this._downloadModuleRow(row, { descriptor: false }));
+                add(exact ? 'Download portable pinned descriptor' : 'Fetch current source into a portable descriptor',
+                    'grid:download', () => this._downloadModuleRow(row, { descriptor: true }));
             }
+            section();
+            add(`Clear related data for ${row.id}…`, 'grid:clean', () => void this._clearModuleData(row));
+            add(row.installed ? `Uninstall ${row.id}…` : `Unload ${row.id}…`, 'grid:delete', () => {
+                // Retain the existing second-step confirmation for removal.
+                const rect = menuButton.getBoundingClientRect();
+                this.grid.modules.get('core.ui')?.api?.showContextMenu?.(rect.left, rect.bottom + 4, [{
+                    label: row.installed ? `Uninstall ${row.id}` : `Unload ${row.id}`,
+                    icon: 'grid:warning',
+                    action: () => this._moduleOp(() => row.installed
+                        ? this.grid.modules.uninstall(row.id) : this.grid.modules.unloadModule(row.id))
+                }]);
+            });
         }
+        const showMenu = (x, y) => this.grid.modules.get('core.ui')?.api?.showContextMenu?.(
+            x, y, [{ header: row.id }, ...items]);
+        const menuButton = document.createElement('button');
+        menuButton.type = 'button';
+        menuButton.className = 'cyb-btn cyb-btn-icon cyb-mod-menu';
+        setGridIcon(menuButton, 'more', { size: 17 });
+        menuButton.title = `Module actions for ${row.id}`;
+        menuButton.setAttribute('aria-label', menuButton.title);
+        menuButton.setAttribute('aria-haspopup', 'menu');
+        menuButton.onclick = (event) => {
+            event.stopPropagation();
+            const rect = menuButton.getBoundingClientRect();
+            showMenu(rect.left, rect.bottom + 4);
+        };
+        actions.appendChild(menuButton);
+        el.addEventListener('contextmenu', (event) => {
+            event.preventDefault();
+            event.stopPropagation();
+            showMenu(event.clientX, event.clientY);
+        });
 
         if (options.orderable) {
             // Focusable handle: the keyboard path for reordering (also the
@@ -4424,7 +4734,10 @@ export class CyberdeckWindow {
             `Clear all data ${row.id} registered for this profile?\n\n` +
             'This keeps the module installed, but resets its saved settings, ' +
             'threads, workspaces, and other custom data. This cannot be undone.';
-        if (typeof globalThis.confirm === 'function' && !globalThis.confirm(message)) return;
+        if (!await this.grid.modules.get('core.ui')?.api?.confirm?.({
+            title: 'Clear module data?', message, confirmLabel: 'Clear data',
+            signal: this._confirmationLifetime.signal
+        }) || this._destroyed) return;
         await this._moduleOp(async () => {
             const result = await this.grid.modules.clearRelatedData(row.id);
             const cleared = result.localDataCleared || result.custom;
@@ -4745,7 +5058,7 @@ export class CyberdeckWindow {
             version: payload.version || null,
             ...(payload.integrity ? { integrity: payload.integrity } : {}),
             ...(artifact ? { artifact } : {})
-        });
+        }, { userInitiated: true });
         if (entity) {
             spaces?.api?.commitEntityTransform?.(entity.id);
             // A placed chip is a world spawn like any other: undoable.
@@ -4876,7 +5189,7 @@ export class CyberdeckWindow {
                 overflow-x: auto;
                 scrollbar-width: thin;
                 border-bottom: 1px solid rgba(255,255,255,0.1);
-                padding-bottom: 6px;
+                padding: 10px 12px 6px;
             }
             .cyb-tabs::-webkit-scrollbar { height: 4px; }
             .cyb-tabs::-webkit-scrollbar-thumb { background: #555; border-radius: 2px; }
@@ -4906,7 +5219,7 @@ export class CyberdeckWindow {
                 overflow-y: auto;
                 scrollbar-width: thin;
                 scrollbar-color: #555 transparent;
-                padding-right: 4px;
+                padding: 0 12px 10px;
             }
             .cyb-pane::-webkit-scrollbar { width: 5px; }
             .cyb-pane::-webkit-scrollbar-thumb { background: #555; border-radius: 3px; }
@@ -4951,6 +5264,7 @@ export class CyberdeckWindow {
                 flex-shrink: 0;
             }
 
+            .cyb-avatar-tab-pane { padding-top: 12px; }
             .cyb-fields { display: flex; flex-direction: column; gap: 12px; }
             .cyb-field { display: flex; flex-direction: column; gap: 5px; }
             .cyb-label {
@@ -5050,6 +5364,27 @@ export class CyberdeckWindow {
                 border-top: 1px solid rgba(255,255,255,0.09);
             }
             .cyb-password-form[hidden] { display: none; }
+            .cyb-timed-unlock {
+                display: flex;
+                flex-direction: column;
+                gap: 7px;
+                margin-top: 4px;
+                padding-top: 11px;
+                border-top: 1px solid rgba(255,255,255,0.09);
+            }
+            .cyb-timed-unlock-warning {
+                padding: 7px 9px;
+                border: 1px solid rgba(251,191,36,0.25);
+                border-radius: 6px;
+                background: rgba(251,191,36,0.07);
+                color: rgba(254,243,199,0.75);
+            }
+            .cyb-timed-unlock-fields {
+                display: grid;
+                grid-template-columns: minmax(180px, 1.3fr) minmax(160px, 1fr) auto;
+                align-items: end;
+                gap: 7px;
+            }
             .cyb-password-field {
                 display: flex;
                 flex-direction: column;
@@ -5068,19 +5403,65 @@ export class CyberdeckWindow {
             .cyb-security-status[data-tone="success"] { color: #86efac; }
             @media (max-width: 560px) {
                 .cyb-password-form { grid-template-columns: 1fr; }
+                .cyb-timed-unlock-fields { grid-template-columns: 1fr; }
             }
 
+            .cyb-disc-overview {
+                display: grid;
+                grid-template-columns: minmax(110px, 0.8fr) minmax(0, 1.2fr);
+                gap: 12px;
+                align-items: center;
+                margin-bottom: 12px;
+            }
+            .cyb-avatar-drop.grid-entity-drop-hover {
+                background: rgba(99,102,241,.2);
+                border-color: #a5b4fc;
+            }
             .cyb-avatar-stage {
                 display: flex;
                 flex-direction: column;
                 align-items: center;
                 gap: 4px;
-                padding: 10px 0 14px 0;
-                margin-bottom: 12px;
+                min-width: 0;
+                padding: 6px 0 8px;
+                margin: 0;
                 background: rgba(255,255,255,0.03);
                 border: 1px solid rgba(255,255,255,0.08);
                 border-radius: 10px;
             }
+            .cyb-avatar-stage-viewport {
+                position: relative;
+                width: 100%;
+                height: 120px;
+                display: flex;
+                align-items: center;
+                justify-content: center;
+                overflow: hidden;
+            }
+            .cyb-avatar-stage-viewport > canvas {
+                position: absolute;
+                inset: 0;
+                display: block;
+                width: 100%;
+                height: 100%;
+                touch-action: none;
+            }
+            .cyb-disc-builder-card {
+                display: flex;
+                flex-direction: column;
+                gap: 10px;
+                align-items: stretch;
+                min-width: 0;
+                margin: 0;
+                padding: 10px 12px;
+                border: 1px solid rgba(99,102,241,0.34);
+                border-radius: 10px;
+                background: rgba(99,102,241,0.09);
+            }
+            .cyb-disc-open-builder { flex-shrink: 0; font-weight: 600; white-space: normal; }
+            .cyb-disc-classic-note { color: #fde68a; }
+            .cyb-disc-classic-note[hidden] { display: none; }
+            .cyb-disc-detail input[type="range"]:disabled { opacity: 0.35; }
             .cyb-avatar-stage-name {
                 font-size: 13px;
                 font-weight: 600;
@@ -5094,6 +5475,21 @@ export class CyberdeckWindow {
                 color: rgba(165,243,252,0.55);
             }
 
+            .cyb-disc-legacy > summary {
+                cursor: pointer;
+                padding: 8px 0;
+                font-size: 11px;
+                font-weight: 600;
+                color: rgba(255,255,255,0.65);
+            }
+            .cyb-disc-legacy > summary::marker { color: #a5b4fc; }
+            .cyb-settings-disclosure > summary:focus-visible,
+            .cyb-disc-legacy > summary:focus-visible {
+                outline: 2px solid #6366f1;
+                outline-offset: 2px;
+                border-radius: 4px;
+            }
+            .cyb-disc-legacy > .cyb-field { margin-top: 8px; }
             .cyb-disc-patterns {
                 display: grid;
                 grid-template-columns: repeat(4, minmax(0, 1fr));
@@ -5753,6 +6149,44 @@ export class CyberdeckWindow {
                 gap: 6px;
                 flex-shrink: 0;
             }
+            .cyb-hub { display: flex; flex-direction: column; gap: 16px; flex: 1; min-width: 0; min-height: 0; overflow-y: auto; scrollbar-width: thin; container-type: inline-size; }
+            .cyb-hub > * { flex-shrink: 0; }
+            .cyb-hub h3, .cyb-hub p { margin: 0; }
+            .cyb-hub-intro { display: flex; flex-direction: column; gap: 7px; padding-top: 6px; }
+            .cyb-hub-intro h3 { font-size: 24px; line-height: 1.2; font-weight: 700; letter-spacing: -0.02em; }
+            .cyb-hub-intro p { font-size: 13px; line-height: 1.5; color: var(--text-secondary, #94a3b8); }
+            .cyb-hub .cyb-input { flex: 1; min-width: 0; }
+            .cyb-hub-search { display: flex; align-items: center; gap: 10px; padding: 0 12px; min-height: 40px; border: 1px solid #3f3f46; border-radius: 7px; background: rgba(255,255,255,0.04); color: #94a3b8; }
+            .cyb-hub-search:focus-within { border-color: #6366f1; outline: 2px solid rgba(99,102,241,0.3); outline-offset: 1px; }
+            .cyb-hub-search .cyb-input { border: 0; background: transparent; padding: 10px 0; font-size: 13px; outline: none; }
+            .cyb-hub-search > .grid-icon { flex-shrink: 0; }
+            .cyb-hub-sources summary { cursor: pointer; padding: 2px 0; font-size: 13px; }
+            .cyb-hub-sources summary:focus-visible { outline: 2px solid #6366f1; outline-offset: 4px; border-radius: 3px; }
+            .cyb-hub-sources-label { display: inline-flex; align-items: center; gap: 9px; vertical-align: middle; margin-left: 5px; }
+            .cyb-hub-sources-label .grid-icon { color: #94a3b8; }
+            .cyb-hub-sources[open] > .cyb-mod-toolbar { margin-top: 12px; }
+            .cyb-hub-registry { padding: 10px 0; border-bottom: 1px solid #ffffff18; }
+            .cyb-hub-registry small, .cyb-hub-info small { overflow-wrap: anywhere; color: var(--text-secondary, #94a3b8); line-height: 1.5; }
+            .cyb-hub-status, .cyb-hub-error { color: #fbbf24; font-size: 12px; overflow-wrap: anywhere; }
+            .cyb-hub-status { display: flex; align-items: flex-start; gap: 8px; line-height: 1.5; }
+            .cyb-hub-status[hidden] { display: none; }
+            .cyb-hub-status .grid-icon { flex-shrink: 0; margin-top: 1px; }
+            .cyb-hub-list { border-top: 1px solid #ffffff18; }
+            .cyb-hub-row { display: grid; grid-template-columns: 44px minmax(0,1fr) auto; align-items: center; gap: 14px; padding: 18px 0; border-bottom: 1px solid #ffffff18; }
+            .cyb-hub-row:last-child { border-bottom: 0; }
+            .cyb-hub-icon { display: flex; align-items: center; justify-content: center; width: 44px; height: 44px; border: 1px solid #343849; border-radius: 10px; background: #202331; color: #a5b4fc; }
+            .cyb-hub-info { min-width: 0; }
+            .cyb-hub-info strong { font-size: 15px; line-height: 1.35; font-weight: 650; }
+            .cyb-hub-info p { margin: 5px 0; font-size: 13px; line-height: 1.5; overflow-wrap: anywhere; }
+            .cyb-hub-info small { font-size: 11px; }
+            .cyb-hub-row .cyb-btn { min-height: 34px; padding: 7px 12px; font-size: 12px; white-space: nowrap; }
+            .cyb-hub-row .cyb-btn:focus-visible { outline: 2px solid #6366f1; outline-offset: 3px; }
+            .cyb-hub-list > .cyb-mod-hint { padding: 20px 0; line-height: 1.5; }
+            @container (max-width: 440px) {
+                .cyb-hub-row { grid-template-columns: 36px minmax(0,1fr); gap: 10px 12px; padding: 16px 0; }
+                .cyb-hub-icon { width: 36px; height: 36px; align-self: start; }
+                .cyb-hub-row .cyb-btn { grid-column: 2; justify-self: start; }
+            }
             .cyb-mod-review-install {
                 border-color: rgba(245,158,11,0.65);
                 background: rgba(245,158,11,0.16);
@@ -5805,6 +6239,10 @@ export class CyberdeckWindow {
                 border-radius: 50%;
                 flex-shrink: 0;
                 box-shadow: 0 0 6px currentColor;
+            }
+            .cyb-mod-dot-space-required {
+                outline: 2px solid #fbbf24;
+                outline-offset: 2px;
             }
             .cyb-mod-main { flex: 1; min-width: 0; }
             .cyb-mod-name {
