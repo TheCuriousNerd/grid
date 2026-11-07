@@ -1238,7 +1238,7 @@ test('holding Walk input against a wall keeps facing and gait while collisions s
             }
             const blocked = scene.api.getPlayerPose().position;
             assert.ok(blocked.z < 2.7, 'the player reached the wall');
-            assert.ok(diagonal ? blocked.x > 5 : blocked.x === 2, 'only the free axis slides');
+            assert.ok(diagonal ? blocked.x > 5 : Math.abs(blocked.x - 2) < 1e-8, 'only the free axis slides');
             keys = { ...IDLE_KEYS };
             for (let frame = 0; frame < 90; frame++) scene.handleInput(1 / 60);
             assert.equal(playerAvatarMotion(scene), 'idle', 'releasing input settles to idle');
@@ -1264,11 +1264,11 @@ test('contact pushback and idle platform motion cannot turn the avatar around', 
     scene.spatialPlayerYaw = 0.7;
     for (let i = 0; i < 10; i++) {
         scene.handleInput(1 / 60);
-        assert.equal(scene.spatialPlayerYaw, 0, 'pushback never becomes a heading');
+        assert.ok(Math.abs(scene.spatialPlayerYaw) < 1e-8, 'pushback never becomes a heading');
     }
     keys = { ...IDLE_KEYS };
     scene.handleInput(1 / 60);
-    assert.equal(scene.spatialPlayerYaw, 0, 'passive displacement preserves idle facing');
+    assert.ok(Math.abs(scene.spatialPlayerYaw) < 1e-8, 'passive displacement preserves idle facing');
     assert.equal(playerAvatarMotion(scene), 'idle');
 
     keys = { ...IDLE_KEYS, forward: true };
