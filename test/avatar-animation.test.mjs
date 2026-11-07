@@ -8,7 +8,7 @@ import { parseModelAsset, getModelAssetHumanoidBones, getModelAssetExpressionMan
 import { makeMinimalVRMBlob } from './helpers/vrm-fixture.mjs';
 import { acquireAvatarModel } from '../src/modules/core/presence/AvatarModel.js';
 import { AssetManager } from '../src/modules/core/assets/AssetManager.js';
-import { playerAvatarMotion } from '../shared/avatar-model.js';
+import { playerAvatarMotion, playerAvatarVelocity } from '../shared/avatar-model.js';
 import { VMCReceiver } from '../electron/vmc.js';
 import { avatarTrackingPreset, avatarTrackingBoneGroup, normalizeAvatarTracking } from '../shared/avatar-tracking.js';
 import { createVRMTrackingPoseMapper } from '../src/modules/core/assets/VRMTrackingPose.js';
@@ -26,6 +26,28 @@ function controller(height = 1.7) {
         [key, mixer.clipAction(new THREE.AnimationClip(name, key === 'run' ? 0.65 : key === 'land' ? 0.22 : 1, []))]));
     return { controller: new AvatarAnimationController(mixer, actions, height), mixer, actions };
 }
+test('blocked Walk input keeps VRM strides playing and preserves jump and flight states', () => {
+    const scene = { walkMode: true, walkGrounded: true, moveSpeed: 6,
+        velocity: new THREE.Vector3(), walkInputVelocity: new THREE.Vector3(0, 0, -6) };
+    const { controller: c, actions } = controller();
+    for (let frame = 0; frame < 30; frame++) {
+        assert.equal(c.update(1 / 60, playerAvatarMotion(scene), playerAvatarVelocity(scene)), 'walk');
+    }
+    assert.ok(actions.get('walk').time > 0.4, 'a stationary body still walks into the wall');
+    assert.equal(actions.get('walk').getEffectiveTimeScale(), 1);
+    scene.walkInputVelocity.z = -15;
+    assert.equal(playerAvatarMotion(scene), 'run');
+    scene.crouching = true;
+    assert.equal(playerAvatarMotion(scene), 'crouchWalk');
+    scene.walkGrounded = false;
+    assert.equal(playerAvatarMotion(scene), 'jump');
+    scene.walkMode = false;
+    assert.equal(playerAvatarMotion(scene), 'fly');
+    assert.equal(playerAvatarVelocity(scene), scene.velocity, 'flight ignores Walk input');
+    scene.walkMode = true;
+    scene.viewMode = 'flatland';
+    assert.equal(playerAvatarMotion(scene), 'idle', 'Flatland ignores stale Walk input');
+});
 test('cadence follows measured speed, scales for height and clamps invalid or extreme samples', () => {
     const f = controller();
     for (let i = 0; i < 90; i++) f.controller.update(1 / 60, 'walk', { x: 3, z: 0 });
