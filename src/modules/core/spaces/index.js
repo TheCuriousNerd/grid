@@ -4,6 +4,11 @@ import { VoidSpace } from './default/void.js';
 import { PlazaSpace } from './default/plaza.js';
 import { PartyManager } from './PartyManager.js';
 import { collectUserRecords, resolveUserTarget } from '../console/CommandUtils.js';
+import { describeConflict } from './LayerHistoryMerge.js';
+
+// One usage string: the default-case error and the registered help must not
+// drift apart as subcommands are added.
+const LAYER_COMMAND_USAGE = 'layer list | switch <id> | create [name] | rename <id> <name> | history [id] | commit [id] [message] | diff [id] <commit> [base|--live] | branch [id] [name] [from|--delete] | checkout <id> <branch|commit> [--force] | fork [id] [commit] [--name <name>] | package [id] [base] | incoming | merge <id> <commit> [--ours|--theirs] | clear <id> --yes | delete <id> --yes | apply <id> <commit> <objectId...> --yes | revert <id> <commit> --yes [--force]';
 
 const CONSOLE_COLORS = {
     info: '#67d8ef',
@@ -33,6 +38,41 @@ function parseLayerId(value, { required = true } = {}) {
 function shortKey(value) {
     const text = String(value || '');
     return text.length > 12 ? `${text.slice(0, 8)}...` : text;
+}
+
+function formatCommitTime(value) {
+    return Number.isFinite(value) ? new Date(value).toLocaleString() : 'unknown time';
+}
+
+// Commits are addressed by hash prefix on the console, the way the history
+// listing prints them. An ambiguous prefix is an error rather than a guess.
+async function resolveCommit(api, layerId, value) {
+    const prefix = String(value || '').trim().toLowerCase();
+    if (!/^[0-9a-f]{4,64}$/.test(prefix)) {
+        throw new Error(`'${value}' is not a commit hash.`);
+    }
+    const commits = await api.listLayerCommits?.(layerId, { limit: 200 }) || [];
+    const matches = commits.filter((entry) => entry.hash.startsWith(prefix));
+    if (matches.length === 0) {
+        throw new Error(`No commit starting with '${prefix}' in layer ${layerId}.`);
+    }
+    if (matches.length > 1) {
+        throw new Error(`'${prefix}' matches ${matches.length} commits; use more characters.`);
+    }
+    return matches[0];
+}
+
+function describeChange(change) {
+    if (change.kind === 'transform') return change.label;
+    if (change.kind === 'component-changed') {
+        const properties = (change.properties || [])
+            .map((entry) => entry.path)
+            .slice(0, 3)
+            .join(', ');
+        return properties ? `${change.label} (${properties})` : change.label;
+    }
+    if (change.kind === 'property') return `${change.key} changed`;
+    return change.label || change.kind;
 }
 
 function userLabel(grid, publicKey) {
@@ -228,16 +268,298 @@ export function registerSpaceConsoleCommands(module, ctx = null) {
                     log(`Deleted ${layer.name || `Layer ${layerId}`} (${layerId}).`, 'success');
                     break;
                 }
+                case 'history': {
+                    const layerId = parseLayerId(args[1], { required: false });
+                    requireLayer(api, layerId);
+                    const commits = await api.listLayerCommits?.(layerId, { limit: 20 }) || [];
+                    if (!commits.length) {
+                        log(`Layer ${layerId} has no recorded history yet.`, 'muted');
+                        break;
+                    }
+                    const refs = api.getLayerHistory?.(layerId) || {};
+                    log(`History for layer ${layerId} (${refs.detached ? 'detached head' : refs.branch || 'main'}):`);
+                    for (const commit of commits) {
+                        const head = commit.hash === refs.head ? '*' : ' ';
+                        const mark = commit.checkpoint ? ' [checkpoint]' : '';
+                        log(
+                            `  ${head} ${commit.hash.slice(0, 8)}  ${formatCommitTime(commit.committedAt)}  `
+                            + `${userLabel(grid, commit.authorPublicKey)}${mark}  ${commit.message || '(no message)'}`,
+                            commit.hash === refs.head ? 'success' : 'muted'
+                        );
+                    }
+                    break;
+                }
+                case 'commit': {
+                    const layerId = parseLayerId(args[1], { required: false });
+                    requireLayer(api, layerId);
+                    const message = args.slice(2).join(' ').trim();
+                    const result = await api.commitLayer?.(layerId, { message });
+                    if (!result) throw new Error(`Could not record history for layer ${layerId}.`);
+                    if (!result.committed) {
+                        log(`Layer ${layerId} has no changes since ${result.head?.slice(0, 8) || 'its last commit'}.`, 'muted');
+                        break;
+                    }
+                    const changes = result.changes || {};
+                    const counts = [
+                        `${changes.added?.length || 0} added`,
+                        `${changes.removed?.length || 0} removed`,
+                        `${changes.changed?.length || 0} changed`
+                    ].join(', ');
+                    log(`Committed ${result.hash.slice(0, 8)} to layer ${layerId} (${counts}).`, 'success');
+                    break;
+                }
+                case 'diff': {
+                    const layerId = parseLayerId(args[1], { required: false });
+                    requireLayer(api, layerId);
+                    if (!args[2]) throw new Error('Usage: layer diff [id] <commit> [base|--live]');
+                    const commit = await resolveCommit(api, layerId, args[2]);
+                    const live = args[3] === '--live';
+                    const base = live || !args[3]
+                        ? undefined
+                        : (await resolveCommit(api, layerId, args[3])).hash;
+                    const diff = live
+                        ? await api.diffLayerAgainstCommit?.(layerId, commit.hash)
+                        : await api.diffLayerCommit?.(commit.hash, base);
+                    if (!diff) throw new Error(`Could not read commit ${commit.hash.slice(0, 8)}.`);
+
+                    log(live
+                        ? `Applying ${commit.hash.slice(0, 8)} to layer ${layerId} would:`
+                        : `Changes in ${commit.hash.slice(0, 8)} (${commit.message || 'no message'}):`);
+                    if (!diff.objects.length && !diff.spaceComponents.length && !diff.layerInfo.length) {
+                        log('  no changes', 'muted');
+                    }
+                    for (const object of diff.objects) {
+                        const marker = { added: '+', removed: '-', changed: '~' }[object.status] || '~';
+                        log(`  ${marker} ${object.name} (${object.type})`,
+                            object.status === 'removed' ? 'error' : 'success');
+                        for (const change of object.changes) {
+                            log(`      ${describeChange(change)}`, 'muted');
+                        }
+                    }
+                    for (const change of diff.spaceComponents) {
+                        log(`  ~ space: ${describeChange(change)}`, 'muted');
+                    }
+                    for (const change of diff.layerInfo) {
+                        log(`  ~ layer ${change.key}: ${change.before} -> ${change.after}`, 'muted');
+                    }
+                    break;
+                }
+                case 'apply': {
+                    const layerId = parseLayerId(args[1]);
+                    requireLayer(api, layerId);
+                    const commit = await resolveCommit(api, layerId, args[2]);
+                    const ids = args.slice(3).filter((value) => value !== '--yes');
+                    if (!ids.length) {
+                        throw new Error('Usage: layer apply <id> <commit> <objectId...> --yes');
+                    }
+                    if (args.at(-1) !== '--yes') {
+                        throw new Error(
+                            `Applying ${commit.hash.slice(0, 8)} changes ${ids.length} object(s). `
+                            + `Re-run with --yes`
+                        );
+                    }
+                    const result = await api.applyLayerCommitObjects?.(layerId, commit.hash, ids);
+                    if (!result) {
+                        throw new Error(`Could not apply to layer ${layerId}. Only its owner, standing in it, may.`);
+                    }
+                    log(
+                        `Applied ${result.applied.length}, removed ${result.removed.length}, `
+                        + `failed ${result.failed.length}.`,
+                        result.failed.length ? 'error' : 'success'
+                    );
+                    break;
+                }
+                case 'branch': {
+                    const layerId = parseLayerId(args[1], { required: false });
+                    requireLayer(api, layerId);
+                    const name = String(args[2] || '').trim();
+                    if (!name) {
+                        const branches = api.listLayerBranches?.(layerId) || [];
+                        if (!branches.length) {
+                            log(`Layer ${layerId} has no branches yet.`, 'muted');
+                            break;
+                        }
+                        log(`Branches in layer ${layerId}:`);
+                        for (const branch of branches) {
+                            log(`  ${branch.current ? '*' : ' '} ${branch.name}  ${branch.commit.slice(0, 8)}`,
+                                branch.current ? 'success' : 'muted');
+                        }
+                        break;
+                    }
+                    if (args[3] === '--delete') {
+                        const deleted = await api.deleteLayerBranch?.(layerId, name);
+                        if (!deleted) throw new Error(`Branch '${name}' does not exist.`);
+                        log(`Deleted branch '${name}'.`, 'success');
+                        break;
+                    }
+                    const from = args[3] ? (await resolveCommit(api, layerId, args[3])).hash : null;
+                    await api.createLayerBranch?.(layerId, name, from);
+                    log(`Created branch '${name}' in layer ${layerId}.`, 'success');
+                    break;
+                }
+                case 'checkout': {
+                    const layerId = parseLayerId(args[1]);
+                    requireLayer(api, layerId);
+                    const target = String(args[2] || '').trim();
+                    if (!target) throw new Error('Usage: layer checkout <id> <branch|commit> [--force]');
+                    const branches = api.listLayerBranches?.(layerId) || [];
+                    const resolved = branches.some((branch) => branch.name === target)
+                        ? target
+                        : (await resolveCommit(api, layerId, target)).hash;
+                    const force = args.includes('--force');
+                    const result = await api.checkoutLayerHistory?.(layerId, resolved, { force });
+                    if (!result?.ok) {
+                        if (result?.reason === 'uncommitted-changes') {
+                            throw new Error(
+                                'This layer has changes that are not committed. '
+                                + 'Commit them first, or re-run with --force to discard them.'
+                            );
+                        }
+                        throw new Error(`Could not check out '${target}' (${result?.reason || 'failed'}).`);
+                    }
+                    log(result.branch
+                        ? `Checked out branch '${result.branch}' (${result.commit.slice(0, 8)}).`
+                        : `Checked out ${result.commit.slice(0, 8)} — detached head.`, 'success');
+                    break;
+                }
+                case 'fork': {
+                    const layerId = parseLayerId(args[1], { required: false });
+                    const commit = args[2] && args[2] !== '--name'
+                        ? (await resolveCommit(api, layerId, args[2])).hash
+                        : null;
+                    const nameIndex = args.indexOf('--name');
+                    const name = nameIndex >= 0 ? args.slice(nameIndex + 1).join(' ').trim() : '';
+                    const forkId = await api.forkLayer?.(layerId, { commit, name });
+                    if (!Number.isSafeInteger(forkId) || forkId < 0) {
+                        throw new Error(`Could not fork layer ${layerId}.`);
+                    }
+                    const info = api.getLayerInfo?.(forkId);
+                    log(`Forked into ${info?.name || `Layer ${forkId}`} (${forkId}).`, 'success');
+                    break;
+                }
+                case 'package': {
+                    const layerId = parseLayerId(args[1], { required: false });
+                    requireLayer(api, layerId);
+                    const base = args[2] ? (await resolveCommit(api, layerId, args[2])).hash : null;
+                    const envelope = await api.exportLayerHistoryPackage?.(layerId, {
+                        baseCommit: base
+                    });
+                    const embedded = envelope.assets.filter((asset) => asset.bytes).length;
+                    log(
+                        `Packaged ${envelope.manifest.commits.length} commit(s), `
+                        + `${Object.keys(envelope.objects).length} object(s), `
+                        + `${embedded}/${envelope.assets.length} asset(s) embedded.`,
+                        'success'
+                    );
+                    log(`Head ${envelope.manifest.head.slice(0, 8)}. `
+                        + 'Use the History window to save it to a file.', 'muted');
+                    break;
+                }
+                case 'incoming': {
+                    const incoming = api.listIncomingHistory?.() || [];
+                    if (!incoming.length) {
+                        log('No imported history is waiting for review.', 'muted');
+                        break;
+                    }
+                    log(`Imported history (${incoming.length}):`);
+                    for (const entry of incoming) {
+                        log(`  ${entry.head.slice(0, 8)}  ${entry.label || '(no label)'}  `
+                            + `from ${userLabel(grid, entry.sourceOwnerPublicKey)}`, 'muted');
+                    }
+                    break;
+                }
+                case 'merge': {
+                    const layerId = parseLayerId(args[1]);
+                    requireLayer(api, layerId);
+                    const target = String(args[2] || '').trim().toLowerCase();
+                    if (!/^[0-9a-f]{4,64}$/.test(target)) {
+                        throw new Error('Usage: layer merge <id> <commit> [--ours|--theirs]');
+                    }
+                    // The interesting merge sources are imported proposals and
+                    // other branches, so both are searched, not just this
+                    // layer's own first-parent chain.
+                    const candidates = [
+                        ...(api.listIncomingHistory?.() || []).map((entry) => entry.head),
+                        ...Object.values(api.getLayerHistory?.(layerId)?.branches || {}),
+                        ...((await api.listLayerCommits?.(layerId, { limit: 200 })) || [])
+                            .map((entry) => entry.hash)
+                    ];
+                    const matches = [...new Set(candidates)]
+                        .filter((hash) => hash.startsWith(target));
+                    if (matches.length === 0) throw new Error(`No commit starting with '${target}'.`);
+                    if (matches.length > 1) {
+                        throw new Error(`'${target}' matches ${matches.length} commits.`);
+                    }
+
+                    const strategy = args.includes('--theirs')
+                        ? 'theirs'
+                        : args.includes('--ours') ? 'ours' : null;
+                    const preview = await api.prepareLayerMerge?.(layerId, matches[0]);
+                    if (!preview?.ok) {
+                        throw new Error(`Cannot merge: ${preview?.reason || 'unknown reason'}.`);
+                    }
+                    const resolutions = {};
+                    if (strategy) {
+                        for (const conflict of preview.conflicts) resolutions[conflict.id] = strategy;
+                    }
+
+                    const result = await api.mergeLayerCommit?.(layerId, matches[0], { resolutions });
+                    if (!result?.ok) {
+                        if (result?.reason === 'conflicts') {
+                            log(`Merge stopped on ${result.conflicts.length} conflict(s):`, 'error');
+                            for (const conflict of result.conflicts) {
+                                log(`  ${describeConflict(conflict, result.names)}`, 'muted');
+                            }
+                            log('Re-run with --ours or --theirs, or resolve them in the '
+                                + 'History window.', 'muted');
+                            break;
+                        }
+                        throw new Error(`Could not merge: ${result?.reason || 'failed'}.`);
+                    }
+                    log(`Merged ${matches[0].slice(0, 8)} as ${result.commit.slice(0, 8)}`
+                        + `${result.base ? ` (base ${result.base.slice(0, 8)})` : ''}.`, 'success');
+                    break;
+                }
+                case 'revert': {
+                    const layerId = parseLayerId(args[1]);
+                    const layer = requireLayer(api, layerId);
+                    const commit = await resolveCommit(api, layerId, args[2]);
+                    if (args[3] !== '--yes') {
+                        throw new Error(
+                            `Reverting '${layer.name}' replaces its objects with ${commit.hash.slice(0, 8)}. `
+                            + `Re-run: layer revert ${layerId} ${args[2]} --yes`
+                        );
+                    }
+                    const force = args.includes('--force');
+                    if (!force && await api.hasUncommittedLayerChanges?.(layerId)) {
+                        throw new Error(
+                            'This layer has changes that are not committed. Commit them first, '
+                            + 'or re-run with --force to discard them.'
+                        );
+                    }
+                    const reverted = await api.revertLayerToCommit?.(layerId, commit.hash, { force });
+                    if (reverted !== true) {
+                        throw new Error(`Could not revert layer ${layerId}. Only its owner, standing in it, may.`);
+                    }
+                    log(`Reverted layer ${layerId} to ${commit.hash.slice(0, 8)}; history moved forward.`, 'success');
+                    break;
+                }
                 default:
-                    throw new Error('Usage: layer list | switch <id> | create [name] | rename <id> <name> | clear <id> --yes | delete <id> --yes');
+                    throw new Error(`Usage: ${LAYER_COMMAND_USAGE}`);
             }
         } catch (error) {
             log(`layer: ${error.message}`, 'error');
         }
-    }, 'List and manage your personal layers.', {
+    }, 'List and manage your personal layers, including their commit history.', {
         owner,
-        usage: 'layer list | switch <id> | create [name] | rename <id> <name> | clear <id> --yes | delete <id> --yes',
-        examples: ['layer list', 'layer create "Workshop"', 'layer switch 2', 'layer clear 2 --yes'],
+        usage: LAYER_COMMAND_USAGE,
+        examples: [
+            'layer list',
+            'layer create "Workshop"',
+            'layer commit 2 "Lit the entrance"',
+            'layer history 2',
+            'layer revert 2 9f3c1a20 --yes'
+        ],
         category: 'Spaces',
         aliases: ['layers']
     });
@@ -269,6 +591,18 @@ export default {
 
         this.party = new PartyManager(grid);
         await this.party.init(ctx?.previousState?.partyState);
+
+        // Blob GC protection for layer history. The refs document carries the
+        // full reachable closure (commits, trees, entity blobs, and the assets
+        // those entities reference), so this contributes the same set from
+        // live state — which also covers the window between a commit's blob
+        // writes and its ref write. A refs read that failed vetoes the run:
+        // treating unread history as absent would delete it.
+        grid.hooks?.register?.('files:gc-keep', (keep) => {
+            const history = this.manager?.layerHistory;
+            if (!history || !history.loaded || history.unreadable) return null;
+            for (const hash of history.retainedHashes()) keep.add(hash);
+        });
 
         // Bind API
         this.api.load = this.api.load.bind(this);
@@ -322,6 +656,32 @@ export default {
         this.api.deleteWorldSave = this.api.deleteWorldSave.bind(this);
         this.api.canRestoreWorldSave = this.api.canRestoreWorldSave.bind(this);
         this.api.restoreWorldSave = this.api.restoreWorldSave.bind(this);
+        this.api.getLayerHistory = this.api.getLayerHistory.bind(this);
+        this.api.canCommitLayerHistory = this.api.canCommitLayerHistory.bind(this);
+        this.api.canRevertLayerToCommit = this.api.canRevertLayerToCommit.bind(this);
+        this.api.commitLayer = this.api.commitLayer.bind(this);
+        this.api.listLayerCommits = this.api.listLayerCommits.bind(this);
+        this.api.readLayerCommit = this.api.readLayerCommit.bind(this);
+        this.api.summarizeLayerCommit = this.api.summarizeLayerCommit.bind(this);
+        this.api.revertLayerToCommit = this.api.revertLayerToCommit.bind(this);
+        this.api.diffLayerCommit = this.api.diffLayerCommit.bind(this);
+        this.api.diffLayerAgainstCommit = this.api.diffLayerAgainstCommit.bind(this);
+        this.api.applyLayerCommitObjects = this.api.applyLayerCommitObjects.bind(this);
+        this.api.restoreLayerObjectComponent = this.api.restoreLayerObjectComponent.bind(this);
+        this.api.listLayerBranches = this.api.listLayerBranches.bind(this);
+        this.api.createLayerBranch = this.api.createLayerBranch.bind(this);
+        this.api.deleteLayerBranch = this.api.deleteLayerBranch.bind(this);
+        this.api.checkoutLayerHistory = this.api.checkoutLayerHistory.bind(this);
+        this.api.hasUncommittedLayerChanges = this.api.hasUncommittedLayerChanges.bind(this);
+        this.api.forkLayer = this.api.forkLayer.bind(this);
+        this.api.exportLayerHistoryPackage = this.api.exportLayerHistoryPackage.bind(this);
+        this.api.importLayerHistoryPackage = this.api.importLayerHistoryPackage.bind(this);
+        this.api.importLayerHistoryPackageFile =
+            this.api.importLayerHistoryPackageFile.bind(this);
+        this.api.prepareLayerMerge = this.api.prepareLayerMerge.bind(this);
+        this.api.mergeLayerCommit = this.api.mergeLayerCommit.bind(this);
+        this.api.listIncomingHistory = this.api.listIncomingHistory.bind(this);
+        this.api.discardIncomingHistory = this.api.discardIncomingHistory.bind(this);
         this.api.enterUserLayer = this.api.enterUserLayer.bind(this);
         this.api.kickVisitor = this.api.kickVisitor.bind(this);
         this.api.revalidateVisitors = this.api.revalidateVisitors.bind(this);
@@ -596,6 +956,120 @@ export default {
 
         async restoreWorldSave(saveId) {
             return await this.manager.restoreWorldSave(saveId);
+        },
+
+        // Durable layer history: a content-addressed commit DAG in the blob
+        // store. Owner-authoritative and identity scoped; visited and network
+        // layers are read-only sources rather than history targets.
+        getLayerHistory(layerId) {
+            return this.manager.getLayerHistory(layerId);
+        },
+
+        canCommitLayerHistory(layerId) {
+            return this.manager.canCommitLayerHistory(layerId);
+        },
+
+        canRevertLayerToCommit(layerId) {
+            return this.manager.canRevertLayerToCommit(layerId);
+        },
+
+        async commitLayer(layerId, options = {}) {
+            return await this.manager.commitLayer(layerId, options);
+        },
+
+        async listLayerCommits(layerId, options = {}) {
+            return await this.manager.listLayerCommits(layerId, options);
+        },
+
+        async readLayerCommit(commitHash) {
+            return await this.manager.readLayerCommit(commitHash);
+        },
+
+        async summarizeLayerCommit(commitHash) {
+            return await this.manager.summarizeLayerCommit(commitHash);
+        },
+
+        async revertLayerToCommit(layerId, commitHash, options = {}) {
+            return await this.manager.revertLayerToCommit(layerId, commitHash, options);
+        },
+
+        // Semantic per-object/per-component changes, for review rather than
+        // for replay. Pass a base to compare two arbitrary commits.
+        async diffLayerCommit(commitHash, baseHash) {
+            return await this.manager.diffLayerCommit(commitHash, baseHash);
+        },
+
+        async diffLayerAgainstCommit(layerId, commitHash) {
+            return await this.manager.diffLayerAgainstCommit(layerId, commitHash);
+        },
+
+        async applyLayerCommitObjects(layerId, commitHash, entityIds) {
+            return await this.manager.applyLayerCommitObjects(layerId, commitHash, entityIds);
+        },
+
+        async restoreLayerObjectComponent(layerId, commitHash, entityId, componentId) {
+            return await this.manager.restoreLayerObjectComponent(
+                layerId, commitHash, entityId, componentId
+            );
+        },
+
+        // Branches are named refs on the same DAG; checkout moves head rather
+        // than recording a commit, so committing after it extends the branch.
+        listLayerBranches(layerId) {
+            return this.manager.listLayerBranches(layerId);
+        },
+
+        async createLayerBranch(layerId, name, fromCommit) {
+            return await this.manager.createLayerBranch(layerId, name, fromCommit);
+        },
+
+        async deleteLayerBranch(layerId, name) {
+            return await this.manager.deleteLayerBranch(layerId, name);
+        },
+
+        async checkoutLayerHistory(layerId, target, options = {}) {
+            return await this.manager.checkoutLayerHistory(layerId, target, options);
+        },
+
+        async hasUncommittedLayerChanges(layerId) {
+            return await this.manager.hasUncommittedLayerChanges(layerId);
+        },
+
+        // Copy a layer, a commit of one, or a layer being visited into a new
+        // personal layer, keeping entity IDs wherever they do not collide.
+        async forkLayer(sourceLayerId, options = {}) {
+            return await this.manager.forkLayer(sourceLayerId, options);
+        },
+
+        async exportLayerHistoryPackage(layerId, options = {}) {
+            return await this.manager.exportLayerHistoryPackage(layerId, options);
+        },
+
+        async importLayerHistoryPackage(rawPackage) {
+            return await this.manager.importLayerHistoryPackage(rawPackage);
+        },
+
+        async importLayerHistoryPackageFile(file) {
+            return await this.manager.importLayerHistoryPackageFile(file);
+        },
+
+        // Three-way merge against the commit both sides descend from. Preview
+        // first: a conflicted merge is reported, never silently resolved.
+        async prepareLayerMerge(layerId, commitHash) {
+            return await this.manager.prepareLayerMerge(layerId, commitHash);
+        },
+
+        async mergeLayerCommit(layerId, commitHash, options = {}) {
+            return await this.manager.mergeLayerCommit(layerId, commitHash, options);
+        },
+
+        // Imported packages awaiting review.
+        listIncomingHistory() {
+            return this.manager.listIncomingHistory();
+        },
+
+        async discardIncomingHistory(head) {
+            return await this.manager.discardIncomingHistory(head);
         },
 
         // Enter another user's layer

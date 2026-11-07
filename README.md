@@ -408,6 +408,7 @@ specifications and intentionally describe more than the current runtime.
 | [Public Peer Connections](./docs/PUBLIC_PEERS.md) | Current runtime | Internet-facing peer connections: server identity, profile ownership claims, TLS-only transport, trust states, operator setup |
 | [Objects and Components](./docs/OBJECT_COMPONENTS.md) | Current runtime | Object/space components, editor, behaviors, Prefabs, persistence |
 | [Model Graph](./docs/MODEL_GRAPH.md) | Partly implemented | Component-native 3D model import: node addressing, unpack planning, export |
+| [Layer & Prefab Source Control](./docs/LAYER_SOURCE_CONTROL.md) | Current runtime | Layer and Prefab commit history: attribution, semantic diffs, selective apply, revert, branches, forks, signed packages, three-way merge/review, and Prefab publish/pull |
 | [WebXR](./docs/WEBXR.md) | Initial runtime slice | Vision Pro gaze-and-pinch, Quest hands/controllers, session lifecycle, object grabbing, current limits |
 | [Flatland Mode](./docs/FLATLAND.md) | Initial runtime slice | Viewer-local orthographic navigation, grounded presence, presentation policy, and staged implementation |
 | [Identity Discs](./docs/IDENTITY_DISCS.md) | Current runtime | Classic (legacy) and composed disc formats, the Identity Disk Builder, wire and compatibility rules |

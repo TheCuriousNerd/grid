@@ -304,7 +304,10 @@ export class StorageManager {
         return true;
     }
 
-    async _readFileResult(filename) {
+    // Public because a caller that rewrites the whole document it read has to
+    // tell "absent" from "storage did not answer"; `readFile` collapses both
+    // into null.
+    async readFileResult(filename) {
         const physical = this._physicalFilename(filename);
         const current = await this._readPhysicalFileResult(physical);
         // A failed read is not evidence that the profile-scoped file is
@@ -324,7 +327,7 @@ export class StorageManager {
     }
 
     async readFile(filename) {
-        return (await this._readFileResult(filename)).content;
+        return (await this.readFileResult(filename)).content;
     }
 
     async listFiles() {
@@ -1118,7 +1121,7 @@ export class StorageManager {
     }
 
     async _readMergedUserSettings() {
-        const { ok, content } = await this._readFileResult('user_settings.json');
+        const { ok, content } = await this.readFileResult('user_settings.json');
         const settings = content && typeof content === 'object' && !Array.isArray(content)
             ? content
             : {};

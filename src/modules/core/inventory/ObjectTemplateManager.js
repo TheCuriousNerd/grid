@@ -613,7 +613,7 @@ function legacyProjection(definition, resolveDefinition = null) {
     });
 }
 
-function normalizeAnyPrefab(raw) {
+export function normalizeAnyPrefab(raw) {
     return normalizePrefabDefinition(raw) || normalizeObjectTemplate(raw);
 }
 
@@ -724,9 +724,16 @@ export class ObjectTemplateManager {
         this.grid.modules.emit('templates:changed', {});
     }
 
-    async _changed(options = {}) {
+    async _changed(changed = null, message = '', options = {}) {
         this._notifyChanged();
+        // Snapshot before the save awaits: another edit must not become part
+        // of this revision while it is waiting in the persistence queue.
+        const recorded = changed?.id ? cloneJSON(changed) : null;
         await this._save(options);
+        // Keep durable commits alongside the rollback-compatible revision ring.
+        if (recorded && this.history) {
+            await this.history.record(recorded, message);
+        }
     }
 
     list() {
@@ -946,6 +953,9 @@ export class ObjectTemplateManager {
             removeCapture();
             throw error;
         }
+        // Capture only after the guarded library save succeeds. A cancelled
+        // capture must leave neither a definition nor a history commit behind.
+        if (current()) await this.history?.record?.(cloneJSON(template), 'Created');
         return cloneJSON(template);
     }
 
@@ -978,7 +988,7 @@ export class ObjectTemplateManager {
         if (!thumbnail && !template.thumbnail) return false;
         if (thumbnail) template.thumbnail = thumbnail;
         else delete template.thumbnail;
-        await this._changed(options);
+        await this._changed(null, '', options);
         return true;
     }
 
@@ -1085,7 +1095,7 @@ export class ObjectTemplateManager {
             thumbnail: base.thumbnail ? { ...base.thumbnail, inherited: true } : undefined
         });
         this.templates.unshift(variant);
-        await this._changed();
+        await this._changed(variant, 'Created as a variant');
         return cloneJSON(variant);
     }
 
@@ -1132,7 +1142,7 @@ export class ObjectTemplateManager {
             this.templates[definitionIndex] = normalizePrefabDefinition(before);
             throw error;
         }
-        await this._changed();
+        await this._changed(definition, 'Mounted a nested Prefab');
         await this.reconcileDefinitionInstances(definition.id);
         return cloneJSON(mount);
     }
@@ -1145,7 +1155,7 @@ export class ObjectTemplateManager {
         if (index < 0) return false;
         recordPrefabRevision(definition);
         definition.nestedPrefabs.splice(index, 1);
-        await this._changed();
+        await this._changed(definition, 'Removed a nested Prefab');
         await this.reconcileDefinitionInstances(definition.id);
         return true;
     }
@@ -1233,7 +1243,7 @@ export class ObjectTemplateManager {
         } else {
             applyPrefabNodePatches(definition.nodes, normalized);
         }
-        await this._changed();
+        await this._changed(definition, 'Revised');
         await this.reconcileDefinitionInstances(definition.id);
         return true;
     }
@@ -1425,7 +1435,7 @@ export class ObjectTemplateManager {
         if (!template || !clean || template.name === clean) return false;
         template.name = clean;
         template.updatedAt = Date.now();
-        await this._changed();
+        await this._changed(template, 'Renamed');
         return true;
     }
 
@@ -1474,7 +1484,7 @@ export class ObjectTemplateManager {
             this.templates[definitionIndex] = normalizePrefabDefinition(before);
             throw new Error(`Cannot rebase Prefab dependency: ${error?.message || error}`);
         }
-        await this._changed();
+        await this._changed(definition, 'Rebased a dependency');
         await this.reconcileDefinitionInstances(definition.id);
         return true;
     }
@@ -1497,6 +1507,15 @@ export class ObjectTemplateManager {
         }
         this.templates.splice(index, 1);
         await this._changed();
+        // Forgetting the refs is what lets a deleted Prefab's history objects
+        // become collectible; anything another definition shares stays. The
+        // Prefab is already gone by now, so a refs write that fails is a
+        // retention leak to log, not a deletion to report as failed.
+        try {
+            await this.history?.drop?.(id);
+        } catch (error) {
+            console.warn(`[Prefabs] Could not drop ${id} history:`, error);
+        }
         return true;
     }
 
@@ -2379,23 +2398,37 @@ export class ObjectTemplateManager {
         if (!beforeById.size) return false;
         const remaining = status.overrides.filter((override) => !selected.includes(override));
         await this._changed();
+        // Applying an instance's overrides can revise several definitions at
+        // once, so each gets its own commit rather than one standing in.
+        for (const definitionId of beforeById.keys()) {
+            const revised = this.get(definitionId);
+            if (revised) await this.history?.record?.(revised, 'Applied instance overrides');
+        }
         const overridesByInstance = new Map([[status.instanceId, remaining]]);
         for (const definitionId of beforeById.keys()) {
             await this.reconcileDefinitionInstances(definitionId, { overridesByInstance });
         }
         const afterById = new Map([...beforeById.keys()].map((id) => [id, cloneJSON(this.get(id))]));
-        const restoreDefinitions = async (snapshots) => {
+        const restoreDefinitions = async (snapshots, message) => {
             for (const [id, snapshot] of snapshots) {
                 const index = this.templates.findIndex((item) => item.id === id);
                 if (index >= 0) this.templates[index] = normalizePrefabDefinition(snapshot);
             }
             await this._changed();
+            // Undo moves a definition's revision counter backwards, so without
+            // its own commit the durable head would still describe the state
+            // that was just undone, and the next unrelated edit's diff would
+            // claim these changes as its own.
+            for (const id of snapshots.keys()) {
+                const restored = this.get(id);
+                if (restored) await this.history?.record?.(restored, message);
+            }
             for (const id of snapshots.keys()) await this.reconcileDefinitionInstances(id);
         };
         this.grid.modules.get('core.ui')?.api?.registerUndo?.({
             label: 'apply prefab override',
-            undo: () => restoreDefinitions(beforeById),
-            redo: () => restoreDefinitions(afterById)
+            undo: () => restoreDefinitions(beforeById, 'Undid instance overrides'),
+            redo: () => restoreDefinitions(afterById, 'Reapplied instance overrides')
         });
         return true;
     }

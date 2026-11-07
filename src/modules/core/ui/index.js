@@ -3,6 +3,7 @@ import { ConfirmationDialog } from './ConfirmationDialog.js';
 import { UIManager } from './UIManager.js';
 import { MainMenu } from './MainMenu.js';
 import { SpaceMap } from './SpaceMap.js';
+import { LayerHistoryWindow } from './LayerHistoryWindow.js';
 import { ContextMenu } from './ContextMenu.js';
 import { ChatPanel } from './ChatPanel.js';
 import { AvatarEmotesWindow } from './AvatarEmotesWindow.js';
@@ -185,6 +186,12 @@ const CoreUI = {
 
         this.spaceMap = new SpaceMap(grid, this.windowManager);
         this.spaceMap.init();
+
+        // Registered before the Space Map rows that open it are clicked; the
+        // window resolves its layer from serializable params, so a placed copy
+        // survives a reload.
+        this.layerHistoryWindow = new LayerHistoryWindow(grid, this.windowManager);
+        this.layerHistoryWindow.init();
 
         this.contextMenu = new ContextMenu(grid);
         this.contextMenu.init();
@@ -427,6 +434,7 @@ const CoreUI = {
             this.moduleActionsRegistry,
             this.settingsRegistry, this.helpRegistry, this.objectsMenu,
             this.worldInteractions, this.chatPanel, this.contextMenu,
+            this.layerHistoryWindow,
             this.spaceMap, this.windowLaunchers, this.mobileKeyboardWidget,
             this.flatlandWidget,
             this.pushToTalkWidget,
@@ -449,6 +457,7 @@ const CoreUI = {
         this.settingsRegistry = this.moduleActionsRegistry = null;
         this.worldInteractions = this.chatPanel = this.contextMenu = null;
         this.spaceMap = this.mobileKeyboardWidget = this.flatlandWidget = null;
+        this.layerHistoryWindow = null;
         this.windowLaunchers = null;
         this.pushToTalkWidget = null;
         this.fpsCounter = null;
@@ -735,6 +744,12 @@ const CoreUI = {
         // permanent toolbar button for this same entry point.
         openTutorial(options) {
             return this.welcomeTour?.open?.(options) || null;
+        },
+
+        // Open the commit history of one personal layer (defaults to the
+        // active one). Read-only for anyone but that layer's owner.
+        openLayerHistory(layerId) {
+            return this.layerHistoryWindow?.open?.(layerId) || null;
         },
 
         // Contribute a settings section to the Cyberdeck's

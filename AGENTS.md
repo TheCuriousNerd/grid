@@ -982,6 +982,81 @@ Creating/importing a save does not replace the world. Restore remains
 owner-authoritative: only the active personal-layer owner with
 `space:restore` may atomically replace the layer.
 
+### Layer history
+
+Personal layers keep a durable commit history: a content-addressed DAG of
+entity/tree/commit objects in the existing blob store, with per-identity refs in
+`layer_history_<key16>.json`. See
+[`docs/LAYER_SOURCE_CONTROL.md`](./docs/LAYER_SOURCE_CONTROL.md). Prefab
+definitions keep the same kind of history on the same store, keyed by definition
+id — `LayerHistoryStore`'s `keyKind` is the only difference — while the
+twenty-snapshot ring keeps being written as the rollback-compatible projection.
+Invariants that must not be relaxed:
+
+- `spaces/LayerHistory.js` decides which bytes are hashed. It canonicalizes the
+  **complete persisted authored payload**; `_entityPropertyPatch` is a
+  replication allow-list, not the persistence schema, and must never become the
+  filter. Only the explicit `VOLATILE_FIELDS` list is stripped. Object keys sort;
+  **array order is authored data** (component/action/waypoint order can change
+  behavior), so only the entity map — an object keyed by id — is sorted.
+- A commit reads its snapshot, world revision, and attribution set
+  synchronously, writes every object before moving any ref, and clears
+  attribution only after the refs document is durable.
+- `_applyAuthoritativeSnapshot` is the single whole-world replacement path
+  (rollback-safe replace, revision advance, signed `world-snapshot-replaced`,
+  deferred-delta flush, `world:replaced`). World-save restore and history revert
+  both use it; `_replaceLayerTransaction` alone leaves visitors on a stale world.
+- Reverting moves history forward with a new commit rather than rewriting it,
+  and refuses when a committed object is live in another layer instead of
+  remapping its ID — remapping would destroy the lineage that later fork/merge
+  work depends on.
+- Applying part of a commit is per-object: each object goes out as an ordinary
+  signed `layer-entity` delta, never as a whole-world replacement, and is
+  *replaced* (remove + spawn with the stored record) rather than
+  property-patched, so the complete authored payload comes back.
+- The refs document's `retain` list is the GC root, because blob GC harvests
+  `hash` fields from persisted documents and nothing else references a history
+  object. `core.spaces` also contributes a `files:gc-keep` handler that returns
+  `null` — vetoing the whole pass — when the refs document could not be read.
+- `core.storage.api.readFile` returns null for BOTH an absent document and a
+  read that failed. Any caller that rewrites the whole document it read must use
+  `readFileResult` and check `ok`; history does, because a failed read taken as
+  "no history yet" would put a new root over every layer's refs.
+- A bounded cache is never the only copy of an object. A live tree and an
+  ID-space translation both name objects no commit contains; whoever built them
+  passes them to the reader, because the object cache is a FIFO that evicts.
+- Checkout moves head; revert records a forward commit. Committing after
+  checking out a branch must extend that branch, and checkout refuses over
+  uncommitted work unless explicitly forced.
+- A fork keeps entity IDs and remaps only actual collisions (against loaded
+  *and* persisted layers), persisting the substitution table — IDs are the
+  lineage merge matches on.
+- A merge treats both sides deleting as agreement and delete-versus-modify as a
+  conflict; it merges space components and layer metadata too, not only entity
+  hashes; and unresolved conflicts stop it rather than defaulting to a side.
+  An imported package is recorded as an `incoming` ref, which is both the
+  review queue and the retention root that keeps GC off an unreviewed proposal.
+- A Prefab commit's snapshot excludes `revisionHistory` and the thumbnail: the
+  ring inside a commit would put every earlier revision in every commit. A
+  variant merges its *overrides*, not nodes it does not have, and an override
+  whose path the base itself changed is a conflict rather than a silent
+  overwrite. Publishing requires a version-2 definition, because the version-1
+  shape carries no author and the authority check would treat an import as the
+  receiver's own.
+- Packages carry two different signatures and they are not interchangeable:
+  per-commit signatures over each commit's own hash prove **authorship** and
+  are verified against the key the commit names; the envelope signature proves
+  only **who sent the file**. An unsigned commit cannot be exported. Import is
+  fail-closed and never touches a world. Only manifest commits are
+  signature-checked, so import also refuses any object outside the closure those
+  commits reach — an unlisted commit object would otherwise be stored unverified
+  and, because merge-base selection follows `parents`, could put a chosen tree
+  in front of a merge. Signatures are taken only for verified commits and never
+  overwrite one already held.
+- A package range follows every parent, not just the first, and names the
+  ancestors it stops at. The receiver records those as `shallow` so its
+  fail-closed retention walk can tell an incremental package from a corrupt one.
+
 ## Managed Windows and UI
 
 Use `core.ui.api.createWindow()` rather than inventing a new floating panel. A managed window has standard chrome, focus, drag, resize, scrolling, and a control that places it in 3D as a `core:window` entity.
@@ -2409,6 +2484,11 @@ Choose tests based on the changed surface, and report what was not exercised.
 | Procedural sky/materials | `npm run test:components`, `npm run test:replication`, `node --test test/scene-environment.test.mjs`, and `npm run build`; skybox precedence, GPU/XR state restoration, texture cleanup, clock join/reconnect, cloud optical-depth/evolution CPU/GPU parity, moon/eclipse/horizon continuity, uniform-only material edits and gradient/seam filtering; visually check day/night, clouds, shadows and material scale/orientation in the target build |
 | Runtime replication | `npm run test:replication`; two profiles, reconnect/late join, authority transfer, rejection and budget diagnostics |
 | Prefabs | `npm run test:prefabs`; detached/linked/nested/variant placement, explicit references, limits, atomic rollback/reconciliation, undo, legacy projection, and recursive asset retention |
+| Layer history/commits | `npm run test:spaces` and `npm run test:storage`; canonical round trip, unchanged-object dedupe, owner-only commit/revert, visitor attribution, signed replacement on revert, and blob GC retaining every reachable history object |
+| Layer history diff/apply | `npm run test:spaces`; component matching by stable id, live-direction diffs, selective apply as per-object signed deltas, complete authored payload on restore, and per-component revert leaving the rest of the object alone |
+| Layer branches/forks/packages | `npm run test:spaces`; checkout extending the branch it checked out, detached-head representation, refusal over uncommitted work, forks keeping IDs and persisting only real remaps, and package import refusing a bad object hash or a commit signature that does not match its named author |
+| Layer merge/review | `npm run test:spaces`; both-sides-deleted as agreement, delete-versus-modify as a conflict, component and metadata conflicts, deterministic merge base, two-parent merge commits through the signed replacement path, ID translation into a remapped fork, and incoming proposals surviving GC until discarded |
+| Prefab history | `npm run test:prefabs`; a commit per revision alongside the still-capped ring, a revision readable past it, forward-moving revert, variant merge-from-base with base-changed conflicts, publish/adopt keeping upstream lineage, and a deleted Prefab's history becoming collectible |
 | Portable world saves/layers | `npm run test:spaces`; `.grid-save` validation, independent import, owner-only atomic restore, active/visible/background runtimes, requester-filtered owner-signed catalogs, rejection of unsigned/mismatched responses, presence privacy and health-dip retention |
 | Cameras/Flatland/animation/timelines | `npm run test:camera`, `npm run test:input`, and `npm run test:cinematics`; MMO/directional default mapping and custom-binding precedence, right-drag facing ownership with same-frame travel and per-avatar opt-out, Flatland enter/exit/zoom/resize/grounded pose, viewer-only presentation/depth/picking/transform proxies and dependency reload, authored-camera/WebXR suspension, plus cinematic activate/consent, blend, scrub/restore, reverse/loop/seek, and missing-target fallback |
 | Physics solver, joints, contacts | `npm run test:physics` (includes every Physics Lab scenario), `npm run physics:lab`, `npm run test:components`, `npm run test:replication`, `npm run test:navigation`, AI Dev tests, and `npm run build`; then `physics lab spawn all` in a live client: every component `ready`, the physics task never budget-disabled, Reset/Go pads working, and a reload restoring jointed scenarios intact |
