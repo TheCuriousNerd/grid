@@ -4,6 +4,9 @@ import * as THREE from 'three';
 
 import { AVATAR_DISC_CENTER_HEIGHT } from '../src/core/avatarDisc.js';
 import { InputController } from '../src/modules/core/input/InputController.js';
+import { playerAvatarMotion } from '../shared/avatar-model.js';
+import { CapsuleCharacterController } from '../src/modules/core/physics/CharacterController.js';
+import { SpatialQueryService } from '../src/modules/core/physics/SpatialQueryService.js';
 import SceneModule, {
     CAMERA_MODE_TRANSITION_DURATION,
     avatarCameraHeightKey,
@@ -19,6 +22,7 @@ import SceneModule, {
     THIRD_PERSON_FIRST_PERSON_DISTANCE,
     THIRD_PERSON_WHEEL_OFFSET_SCALE,
     getFirstPersonCameraHeight,
+    normalizeWalkCollider,
     normalizeProfileThirdPersonPositionOffset,
     normalizeThirdPersonPositionOffset,
     normalizeThirdPersonRotationOffset
@@ -1187,6 +1191,99 @@ test('MMO keyboard turns the body and forward/back movement follows its heading;
         assert.ok(Math.abs(Math.abs(scene.spatialPlayerYaw - 0.3) - Math.PI) < 1e-8,
             'directional S faces the opposite camera direction');
     }
+});
+
+function addWalkWall(scene, backend) {
+    scene.walkColliders.set('wall', normalizeWalkCollider({
+        center: { x: 2, y: 2, z: 2 }, halfSize: { x: 20, y: 2, z: 0.2 }
+    }));
+    scene._moveWalkWithPhysics = SceneModule._moveWalkWithPhysics.bind(scene);
+    if (backend === 'legacy') {
+        scene._ensureWalkPhysicsController = () => null;
+        return;
+    }
+    const service = new SpatialQueryService();
+    service.registerProxy('test', { id: 'floor', shape: { type: 'box', halfExtents: { x: 30, y: 0.1, z: 30 } },
+        position: { x: 0, y: -0.1, z: 0 } });
+    service.registerProxy('test', { id: 'wall', shape: { type: 'box', halfExtents: { x: 20, y: 2, z: 0.2 } },
+        position: { x: 2, y: 2, z: 2 } });
+    const controller = new CapsuleCharacterController(service, {
+        position: SceneModule._walkPhysicsCenter.call(scene, scene._getMovementPosition()),
+        radius: 0.35, halfHeight: 0.5, skinWidth: 0.02, stepHeight: 0.3
+    });
+    scene._ensureWalkPhysicsController = () => ({
+        setControllerVelocity: (_owner, _id, velocity) => controller.setVelocity(velocity),
+        moveController: (_owner, _id, delta, options) => controller.move(delta, options)
+    });
+}
+
+test('holding Walk input against a wall keeps facing and gait while collisions stop or slide the body', () => {
+    for (const backend of ['physics', 'legacy']) for (const mode of ['first', 'third']) {
+        for (const diagonal of [false, true]) {
+            const input = createLookInput();
+            let keys = { ...IDLE_KEYS, forward: true, right: diagonal };
+            input.getKeys = () => keys;
+            const { scene } = createHarness({ walkMode: true, input });
+            scene.avatarCameraKey = 'vrm:' + 'a'.repeat(64);
+            scene.api.setCameraMode(mode);
+            addWalkWall(scene, backend);
+            const expectedYaw = diagonal ? -Math.PI / 4 : 0;
+            for (let frame = 0; frame < 120; frame++) {
+                scene.handleInput(1 / 60);
+                const pose = scene.api.getPlayerPose();
+                assert.ok(Math.abs(pose.rotation.y - expectedYaw) < 1e-8,
+                    `${backend} ${mode} diagonal=${diagonal} frame=${frame} faces the held input`);
+                assert.ok(pose.position.z > 2.2, 'the wall remains solid');
+                assert.equal(playerAvatarMotion(scene), 'walk', 'blocked input keeps the gait active');
+            }
+            const blocked = scene.api.getPlayerPose().position;
+            assert.ok(blocked.z < 2.7, 'the player reached the wall');
+            assert.ok(diagonal ? blocked.x > 5 : blocked.x === 2, 'only the free axis slides');
+            keys = { ...IDLE_KEYS };
+            for (let frame = 0; frame < 90; frame++) scene.handleInput(1 / 60);
+            assert.equal(playerAvatarMotion(scene), 'idle', 'releasing input settles to idle');
+            keys = { ...IDLE_KEYS, backward: true };
+            scene.handleInput(0.1);
+            assert.ok(Math.abs(Math.abs(scene.spatialPlayerYaw) - Math.PI) < 1e-8);
+            assert.ok(scene.api.getPlayerPose().position.z > blocked.z, 'backward input moves away');
+        }
+    }
+});
+
+test('contact pushback and idle platform motion cannot turn the avatar around', () => {
+    const input = createLookInput();
+    let keys = { ...IDLE_KEYS, forward: true };
+    input.getKeys = () => keys;
+    const { scene, modules } = createHarness({ walkMode: true, input });
+    scene.api.setCameraMode('third');
+    scene._moveWalkWithPhysics = () => {
+        scene.thirdPersonPlayerPosition.z += 0.001;
+        scene.velocity.set(0, 0, 0);
+        return true;
+    };
+    scene.spatialPlayerYaw = 0.7;
+    for (let i = 0; i < 10; i++) {
+        scene.handleInput(1 / 60);
+        assert.equal(scene.spatialPlayerYaw, 0, 'pushback never becomes a heading');
+    }
+    keys = { ...IDLE_KEYS };
+    scene.handleInput(1 / 60);
+    assert.equal(scene.spatialPlayerYaw, 0, 'passive displacement preserves idle facing');
+    assert.equal(playerAvatarMotion(scene), 'idle');
+
+    keys = { ...IDLE_KEYS, forward: true };
+    scene.handleInput(1 / 60);
+    scene.api.resetMovement();
+    assert.equal(playerAvatarMotion(scene), 'idle', 'teleport/reset clears held animation state');
+    scene.handleInput(1 / 60);
+    scene.cameraDirector = { isNavigationSuspended: () => true };
+    scene.handleInput(1 / 60);
+    assert.equal(playerAvatarMotion(scene), 'idle', 'authored cameras suspend the gait');
+    scene.cameraDirector = null;
+    scene.handleInput(1 / 60);
+    modules.delete('core.input');
+    scene.handleInput(1 / 60);
+    assert.equal(playerAvatarMotion(scene), 'idle', 'input unload clears held animation state');
 });
 
 test('right camera steering owns facing between mouse samples in both movement modes', () => {

@@ -2,7 +2,7 @@ import * as THREE from 'three';
 import { ACTIVE_AVATAR } from '../AvatarEditing.js';
 import { registerModelAttachmentSource } from '../../assets/ModelAttachmentTargets.js';
 import { tagComponentGizmo, disposeComponentGizmo } from '../../components/ComponentGizmos.js';
-import { AVATAR_DISC_CROUCH_DROP, AVATAR_DISC_CROUCH_SCALE, isAvatarCrouching, getAvatarModelHeight, normalizeAvatarModel, normalizeAvatarMotion } from '../../../../../shared/avatar-model.js';
+import { AVATAR_DISC_CROUCH_DROP, AVATAR_DISC_CROUCH_SCALE, isAvatarCrouching, getAvatarModelHeight, normalizeAvatarModel, normalizeAvatarMotion, playerAvatarVelocity } from '../../../../../shared/avatar-model.js';
 import { acquireAvatarModel, acquireAvatarModelWithFallback } from '../AvatarModel.js';
 import { spaceRequiresIdentityDiscs } from '../SpaceAvatarPolicy.js';
 import {
@@ -1720,7 +1720,7 @@ export class AvatarEntity extends Entity {
         if (this._avatarLease) {
             this._avatarLease.group.rotation.y = Math.PI;
             const velocity = this.data.localUser
-                ? this.grid.modules.get('core.scene')?.velocity : this.velocity;
+                ? playerAvatarVelocity(this.grid.modules.get('core.scene')) : this.velocity;
             const vertical = this.data.localUser ? this.grid.modules.get('core.scene')?.walkVerticalVelocity : velocity?.y;
             this._avatarLease.update(deltaTime, this._avatarMotion, {
                 x: velocity?.x ?? 0, y: vertical ?? 0, z: velocity?.z ?? 0
