@@ -36,9 +36,15 @@ export const isAvatarCrouching = motion => motion === 'crouch' || motion === 'cr
 export function normalizeAvatarMotion(value) {
     return ['idle', 'walk', 'run', 'jump', 'fly', 'crouch', 'crouchWalk'].includes(value) ? value : 'idle';
 }
+export function playerAvatarVelocity(scene) {
+    return scene?.walkMode && scene?.viewMode !== 'flatland'
+        ? scene.walkInputVelocity ?? scene.velocity
+        : scene?.velocity;
+}
 export function playerAvatarMotion(scene) {
     if (!scene) return 'idle';
-    const speed = Math.hypot(scene?.velocity?.x || 0, scene?.velocity?.z || 0);
+    const velocity = playerAvatarVelocity(scene);
+    const speed = Math.hypot(velocity?.x || 0, velocity?.z || 0);
     if (scene?.viewMode !== 'flatland' && !scene?.walkMode) return 'fly';
     if (scene?.viewMode !== 'flatland' && scene?.walkGrounded === false) return 'jump';
     if (scene.viewMode !== 'flatland' && scene.crouching) return speed < 0.08 ? 'crouch' : 'crouchWalk';

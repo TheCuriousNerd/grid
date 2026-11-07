@@ -1978,6 +1978,7 @@ export default {
         this.rotateSpeed = 1.5; // rad/s
         this.lookSpeed = 0.005; // rad/px — full turn in ~1250px of mouse travel
         this.velocity = new THREE.Vector3();
+        this.walkInputVelocity = null;
         this.camera.position.y = restoredWalk.cameraY + firstPersonExtraHeight;
         this.thirdPersonPlayerPosition = null;
         this.thirdPersonPlayerQuaternion = null;
@@ -2986,6 +2987,7 @@ export default {
             updatePreference = true
         } = {}) {
             const next = enabled === true;
+            this.walkInputVelocity = null;
             this._resetWalkTapGesture();
             if (updatePreference) {
                 if (!this._restoringWalkPreference) this._walkSettingTouched = true;
@@ -3058,6 +3060,7 @@ export default {
         },
 
         resetMovement() {
+            this.walkInputVelocity = null;
             if (this.viewMode === 'flatland' && this.flatlandPlayerPosition) {
                 // Legacy navigation/spawn APIs write scene.camera directly and
                 // then call resetMovement(). Adopt that X/Z destination into
@@ -3683,6 +3686,7 @@ export default {
         if (Number.isFinite(pose?.rotation?.y)) this.flatlandPlayerYaw = pose.rotation.y;
         this._groundFlatlandPlayer();
         this.viewMode = 'flatland';
+        this.walkInputVelocity = null;
         syncSceneBackgroundPresentation(this);
         this.velocity?.set?.(0, 0, 0);
         this.freeLookDelta.x = 0;
@@ -4630,6 +4634,7 @@ export default {
     },
 
     handleInput(deltaTime = 0.016) {
+        this.walkInputVelocity = null;
         // Get input module
         if (!this.camera) return;
         this._reconcileExternalThirdPersonCameraChange?.();
@@ -4739,6 +4744,9 @@ export default {
             ? this.crouching ? settings.crouchSpeed : sprint ? settings.sprintSpeed : settings.movementSpeed
             : sprint ? settings.flySprintSpeed : settings.flySpeed;
         wish.multiplyScalar(targetSpeed);
+        // Keep the held Walk input available for avatar animation even when
+        // collision response removes the corresponding physical velocity.
+        if (this.walkMode && wish.lengthSq() > 0) this.walkInputVelocity = wish;
 
         // Smooth the velocity toward the target (frame-rate independent);
         // gives gentle acceleration and a short glide on release.
@@ -4753,9 +4761,15 @@ export default {
 
         const movementPosition = this._getMovementPosition?.() || this.camera.position;
         if (!movementPosition) return;
-        const previousX = movementPosition.x, previousZ = movementPosition.z;
         this.spatialPlayerYaw ??= new THREE.Euler().setFromQuaternion(
             this.thirdPersonPlayerQuaternion || this.camera.quaternion, 'YXZ').y;
+        // Face the requested heading, not wall sliding or contact correction.
+        // With no held input, retain the normal facing during release glide.
+        const facingVelocity = this.walkInputVelocity || this.velocity;
+        if (!cameraSteering && this.directionalMovement !== false
+            && facingVelocity.x * facingVelocity.x + facingVelocity.z * facingVelocity.z > 1e-12) {
+            this.spatialPlayerYaw = flatlandYawFromMotion(facingVelocity.x, facingVelocity.z, this.spatialPlayerYaw);
+        }
         if (this.walkMode) {
             const usedPhysics = this._moveWalkWithPhysics(deltaTime, this.velocity);
             if (!usedPhysics) {
@@ -4777,12 +4791,6 @@ export default {
             }
         } else {
             movementPosition.addScaledVector(this.velocity, deltaTime);
-        }
-
-        const movedX = movementPosition.x - previousX;
-        const movedZ = movementPosition.z - previousZ;
-        if (!cameraSteering && this.directionalMovement !== false && movedX * movedX + movedZ * movedZ > 1e-12) {
-            this.spatialPlayerYaw = flatlandYawFromMotion(movedX, movedZ, this.spatialPlayerYaw);
         }
 
         if (rotateLeft && !cameraSteering) {
