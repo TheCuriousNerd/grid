@@ -6,6 +6,54 @@ import WebXRModule, {
 } from '../src/modules/core/webxr/index.js';
 import { XRInteractionManager } from '../src/modules/core/webxr/XRInteractionManager.js';
 
+test('panel-owned selects and squeezes never reach world edits, even when the panel hides', () => {
+    const source = { targetRayMode: 'tracked-pointer', handedness: 'left' };
+    let activated = 0;
+    const panel = {
+        handleSelectStart: () => true,
+        handleSelect: () => { activated++; return true; },
+        handleSelectEnd: () => true,
+        hitTest: () => ({})
+    };
+    const manager = new XRInteractionManager({ grid: {}, session: { visibilityState: 'visible' },
+        referenceSpace: {}, transformGestures: {}, panel });
+    manager._beginGrab = () => assert.fail('UI grip reached world edit');
+    manager._activateFromRay = () => assert.fail('UI select reached world activation');
+    const event = { inputSource: source, frame: {} };
+    assert.equal(manager.handleSelectStart(event), true);
+    assert.equal(manager.handleSelect(event), true);
+    manager.panel = null; // completed action hid or destroyed the panel
+    assert.equal(manager.handleSelectEnd(event), true);
+    assert.equal(activated, 1);
+    manager.panel = panel;
+    assert.equal(manager.handleSqueezeStart(event), true);
+    manager.panel = null;
+    assert.equal(manager.handleSqueeze(event), true);
+    assert.equal(manager.handleSqueezeEnd(event), true);
+    manager.destroy();
+});
+
+test('system UI cancels an object grab synchronously even if no more XR frames arrive', () => {
+    const listeners = new Map();
+    const session = { visibilityState: 'visible',
+        addEventListener: (type, fn) => listeners.set(type, fn),
+        removeEventListener: type => listeners.delete(type) };
+    const manager = new XRInteractionManager({ grid: {}, session,
+        referenceSpace: {}, transformGestures: {} }).start();
+    const source = {};
+    manager.activeGrabs.set(source, {});
+    manager._endGrab = (input, options) => {
+        assert.equal(input, source);
+        assert.equal(options.cancel, true);
+        manager.activeGrabs.delete(input);
+    };
+    session.visibilityState = 'visible-blurred';
+    listeners.get('visibilitychange')();
+    assert.equal(manager.activeGrabs.size, 0);
+    manager.destroy();
+    assert.equal(listeners.size, 0);
+});
+
 class FakeButton {
     constructor() {
         this.tagName = 'BUTTON';
