@@ -1,7 +1,7 @@
 {
     "name": "grid",
     "private": true,
-    "version": "0.0.25",
+    "version": "0.0.26",
     "desktopName": "com.grid.app.desktop",
     "type": "module",
     "main": "electron/main.js",
@@ -50,7 +50,7 @@
         "physics:benchmark": "node scripts/physics-benchmark.mjs",
         "test:navigation": "node --test test/navigation-mesh.test.mjs test/navigation-ai.test.mjs test/navigation-module.test.mjs",
         "test:input": "node --test test/input-controller.test.mjs test/input-device-manager.test.mjs test/touch-controls.test.mjs test/mobile-viewport.test.mjs",
-        "test:webxr": "node --test test/webxr-input-model.test.mjs test/webxr-session.test.mjs test/transform-gesture-manager.test.mjs",
+        "test:webxr": "node --test test/webxr-input-model.test.mjs test/webxr-session.test.mjs test/webxr-frame-runtime.test.mjs test/webxr-locomotion.test.mjs test/webxr-panel.test.mjs test/xr-avatar-tracking.test.mjs test/transform-gesture-manager.test.mjs",
         "test:desktop-windows": "node --test test/grid-window-controls.test.mjs",
         "test:build-mac": "node --test test/mac-build-paths.test.mjs test/system-permissions.test.mjs",
         "test:remote": "GRID_DISABLE_P2P=true node --test test/remote-access.test.mjs",

@@ -3584,6 +3584,10 @@ export default {
         // root; first person converts its camera height back to that root.
         getPlayerPose() {
             if (!this.camera) return null;
+            if (this.renderer?.xr?.isPresenting) {
+                const tracked = this.grid?.modules?.get?.('core.webxr')?.avatarTracking?.getPlayerPose?.();
+                if (tracked) return tracked;
+            }
             if (this.viewMode === 'flatland' && this.flatlandPlayerPosition) {
                 const position = this.flatlandPlayerPosition;
                 return {
@@ -4632,6 +4636,9 @@ export default {
     handleInput(deltaTime = 0.016) {
         // Get input module
         if (!this.camera) return;
+        // WebXR owns the head pose and navigation reference space. Device
+        // polling can refill desktop input after XR drained it this frame.
+        if (this.renderer?.xr?.isPresenting) return;
         this._reconcileExternalThirdPersonCameraChange?.();
         const input = this.grid.modules.has('core.input')
             ? this.grid.modules.get('core.input')
@@ -4920,6 +4927,7 @@ export default {
     },
 
     _onWalkUpAction(event) {
+        if (this.renderer?.xr?.isPresenting) return;
         if (this.viewMode === 'flatland') {
             this._resetWalkTapGesture();
             return 'ignored';

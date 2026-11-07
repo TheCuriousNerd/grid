@@ -5,10 +5,10 @@ complete engine update/render cadence to the WebXR compositor while a session is
 active, translates headset input into Grid object actions, and gives the normal
 desktop frame loop back when the session ends.
 
-This is intentionally an **initial interaction runtime**, not a complete XR
-shell. The current target is reliable object selection, interaction, and grabbing
-on Apple Vision Pro and Meta Quest without creating a second persistence or
-permissions system.
+The runtime includes controller locomotion, tracked avatar head/arms, local hand
+markers, and a compositor-visible controls/window-preview panel. It reuses Grid
+object permissions and avatar-sharing preferences. Full DOM windows and browser
+interaction inside immersion remain a separate slice.
 
 ## Entering and leaving XR
 
@@ -40,6 +40,9 @@ xr status
 xr refresh
 xr enter
 xr exit
+xr walk
+xr fly
+xr panel
 ```
 
 `xr enter` is primarily diagnostic; browsers may reject it when the console
@@ -72,13 +75,77 @@ the gaze-and-pinch action. Relevant platform references:
 - [WebXR Hand Input Module](https://immersive-web.github.io/webxr-hand-input/)
 - [WebXR Device API](https://immersive-web.github.io/webxr/)
 
+## Movement, controls, and window previews
+
+Use tracked controllers exposed by the headset browser as `xr-standard` input
+sources. Controls are selected by handedness, not controller array order:
+
+| Input | Action |
+|---|---|
+| Left thumbstick | Head-yaw-relative forward/back and strafe |
+| Right thumbstick left/right | 30° snap turn about the current head position; return to center for another turn |
+| Right primary face button (Quest A / standard-layout PS VR Cross) | Switch walking / flying |
+| Left primary face button (Quest X / standard-layout PS VR Square) | Toggle the controls/window panel in front of the head |
+| Right thumbstick up/down, flying | Ascend/descend; diagonal turning does not also change altitude |
+| Trigger / hand pinch | Activate panel controls or world objects |
+| Controller grip/squeeze | Grab world objects |
+
+The initial mode follows the desktop walking preference. Walking uses Grid's
+finite floor, registered walk colliders, step/ceiling checks, and space movement
+speed/gravity policy. Flying allows free vertical movement. Physical room-scale
+movement remains directly tracked; collision checks constrain artificial movement,
+not the user's physical head. Teleport, jump, smooth turn, and configurable XR
+comfort speeds are not included yet. Tracking loss, system overlays, and source
+reconnection require neutral sticks before movement resumes.
+
+Two actions are listed in the existing keybind editor: `xrToggleMovementMode`
+and `xrTogglePanel`. They ship without assigned keyboard keys to preserve saved
+layouts (M remains Space Map). Controller bindings currently use the fixed table
+above. Hands alone can select the panel, but do not yet have directional
+locomotion or a summon gesture after hiding it; use a controller, assigned key,
+or exit/re-enter to restore the panel.
+
+The panel opens on entry, stays in the world, and can be summoned again in front
+of the viewer. It offers walk/fly, exit, and the list of existing managed windows.
+Window selections show bounded read-only **text snapshots**. Inputs, editable
+content, iframe/webview content, and hidden text are omitted. A window can be
+focused while exiting XR to use its full desktop UI. This does not texture-capture
+DOM windows or provide live web pages, forms, or a virtual keyboard in the headset.
+Panel gestures consume the complete select sequence so they cannot also select
+or grab a world object behind the panel.
+
+### Avatar presence
+
+The headset drives the current player position/yaw and avatar head orientation.
+Controller grip poses, or tracked-hand wrists when no controller is present,
+drive the avatar's arm IK and hand orientation. Small local grip/wrist markers
+remain visible even when the first-person avatar is hidden or a disc is selected.
+Full finger articulation, controller models, pelvis/leg IK, and floor-anchored
+physical crouching are not part of this slice.
+
+VRM tracking respects the existing avatar tracking enable, strength, and body-group
+settings. Sharing uses the existing consent-controlled canonical bone stream;
+raw room poses and articulated joint snapshots are not broadcast. Losing a hand
+releases its target, and losing head tracking or leaving XR clears the override.
+
+### Headset compatibility
+
+Quest 3 controllers are the standard-layout test target. Vision Pro with
+PlayStation VR controllers is supported **when Safari exposes tracked poses and
+an `xr-standard` gamepad**. Pairing a controller at the OS level alone is not a
+WebXR capability guarantee. Unknown mappings and touchpad-only sources are not
+guessed. Check `xr status` for source profiles and locomotion availability; actual
+Vision Pro/Safari and Quest Browser testing is still required.
+
 ## Entry pose and reference space
 
 Grid refuses entry while an authored cinematic camera owns presentation and
 temporarily switches third-person navigation to first person without changing
 the saved preference. On the first immersive frame, it calibrates a custom offset
 reference space so the headset starts at the navigation camera's world position
-and yaw. Physical head pitch and roll remain floor-aligned rather than inheriting
+and yaw. When entering from Walk mode, physical floor height is aligned to the
+player's feet instead of reusing the avatar-dependent desktop eye height.
+Physical head pitch and roll remain floor-aligned rather than inheriting
 the desktop camera's tilt. The computed reference space is then shared with the
 input manager, so gaze rays, hand grips, and rendered world coordinates stay in
 the same frame. Leaving XR restores the pre-session camera transform, movement
@@ -139,6 +206,9 @@ xr.isPresenting();
 xr.getSession();        // live XRSession; core/trusted code only
 xr.getHands();          // JSON-cloneable local joint snapshots
 xr.getStatus();
+xr.setMovementMode('walk'); // or 'fly'; session-local
+xr.toggleMovementMode();
+xr.togglePanel();
 ```
 
 Status is also emitted as `webxr:status`. Session and interaction notifications include:
@@ -167,6 +237,10 @@ sources. While WebXR owns the lease:
 - Three.js `renderer.setAnimationLoop()` invokes Grid's complete module update
   and scene post-update/render path once per XR frame;
 - `core.webxr.onUpdate()` receives the current `XRFrame` only during that tick;
+- tracked camera and avatar targets are updated before module updates;
+- locomotion offsets are applied after rendering, for the next frame, because
+  Three.js samples stereo eye cameras before invoking the app callback;
+- the first calibration frame waits for aligned stereo cameras before rendering;
 - the ordinary loop resumes with a rebased timestamp after release.
 
 Grid's current post-processing manager already falls back to direct scene
@@ -201,11 +275,24 @@ The suite verifies:
 - many preview updates collapsing into one transform commit and undo record;
 - cancellation/restoration after permission loss;
 - refusal for movement-locked objects and competing desktop gestures;
-- unchanged gestures producing no false placement/undo record.
+- unchanged gestures producing no false placement/undo record;
+- controller handedness/mapping, neutral-stick rearming, snap pivot, walk/fly
+  transitions, finite floor, step and collision behavior;
+- avatar target precedence, loss/cleanup, tracking preferences, and arm IK;
+- spatial panel placement, cancellation, previews, and resource disposal;
+- frame pose/reference ordering and desktop navigation suppression.
 
 Hardware verification remains mandatory. Suggested matrix:
 
 ### Apple Vision Pro / Safari
+
+- With PlayStation VR controllers paired, confirm `xr status` reports left/right
+  tracked-pointer sources with `xr-standard` mappings. Verify sticks, Cross
+  walk/fly, Square panel, trigger selection and grip grabbing.
+- Confirm headset yaw/pitch and both hand targets drive a tracking-enabled VRM;
+  check the existing sharing toggle with a second peer.
+- Verify walking floor/steps, flight ascent/descent, snap-turn head pivot,
+  system-overlay pause, controller reconnect, and panel preview/exit.
 
 - Enter from the module action over Grid's trusted HTTPS origin.
 - Confirm a simple cube can be selected with a stationary pinch.
@@ -219,6 +306,10 @@ Hardware verification remains mandatory. Suggested matrix:
 
 ### Meta Quest Browser
 
+- On Quest 3, test the same movement/presence/panel matrix using A and X.
+- Physically crouch and walk while using sticks; inspect marker/ray alignment
+  and verify the world does not move twice or drift during snap turns.
+
 - Confirm hand primary select grabs and stationary release interacts.
 - Confirm controller squeeze/grip moves an object while trigger selects it.
 - Confirm movement-locked and read-only objects cannot be grabbed.
@@ -229,21 +320,17 @@ Hardware verification remains mandatory. Suggested matrix:
 
 Not implemented yet:
 
-- XR locomotion, teleport arcs, snap/smooth turning, recentering, seated mode, or
+- Teleport arcs, smooth turning, recentering, explicit seated calibration, or
   comfort settings;
-- visible hand meshes, controller models, rays, cursors, hover feedback, or
-  haptics (articulated joint poses are available through the runtime API);
+- Detailed hand/controller models, world-target rays/hover feedback, or haptics
+  (simple grip markers and panel cursor are available);
 - two-hand scaling/rotation or simultaneous object grabs;
-- spatial versions of Grid's DOM windows/Cyberdeck, virtual keyboard, or text
-  input inside immersion;
+- Full live spatial DOM windows/Cyberdeck, virtual keyboard, or text input
+  inside immersion (the XR panel offers read-only text previews);
 - `immersive-ar`, passthrough controls, plane/mesh detection, anchors, hit-test,
   depth sensing, or Apple-specific room features;
-- XR avatar pose replication, hand pose sharing, or remote manipulation previews;
+- Raw articulated hand-joint sharing, full-body XR IK, or remote manipulation
+  previews (avatar head/arm rotations use existing consented tracking sharing);
 - per-headset quality profiles, fixed-foveation controls, dynamic resolution,
   stereo post-processing, or measured performance budgets;
 - automated browser-level WebXR emulation and physical-device CI.
-
-The next practical slice should add visible targeting/selection feedback and XR
-locomotion before expanding into passthrough/AR. Those two features make the
-current object interaction testable as a real creation workflow rather than a
-single-room technical demo.

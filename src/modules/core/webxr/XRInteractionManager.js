@@ -117,7 +117,7 @@ export function transformFromMatrix(matrix, scaleOverride = null) {
  * core.ui owns the preview and commits once when the gesture finishes.
  */
 export class XRInteractionManager {
-    constructor({ grid, session, referenceSpace, transformGestures } = {}) {
+    constructor({ grid, session, referenceSpace, transformGestures, panel = null } = {}) {
         if (!grid || !session || !referenceSpace || !transformGestures) {
             throw new TypeError(
                 'XRInteractionManager requires grid, session, referenceSpace, and transformGestures'
@@ -127,6 +127,9 @@ export class XRInteractionManager {
         this.session = session;
         this.referenceSpace = referenceSpace;
         this.transformGestures = transformGestures;
+        this.panel = panel;
+        this.panelSelects = new Set();
+        this.panelSqueezes = new Set();
         this.raycaster = new THREE.Raycaster();
         this.raycaster.near = 0;
         this.raycaster.far = MAX_PICK_DISTANCE;
@@ -145,7 +148,12 @@ export class XRInteractionManager {
             squeezestart: (event) => this.handleSqueezeStart(event),
             squeeze: (event) => this.handleSqueeze(event),
             squeezeend: (event) => this.handleSqueezeEnd(event),
-            inputsourceschange: (event) => this.handleInputSourcesChange(event)
+            inputsourceschange: (event) => this.handleInputSourcesChange(event),
+            visibilitychange: () => {
+                if (this.session?.visibilityState === 'visible') return;
+                for (const source of [...this.activeGrabs.keys()]) this._endGrab(source, { cancel: true });
+                this.handStates.clear();
+            }
         };
     }
 
@@ -168,6 +176,9 @@ export class XRInteractionManager {
         this.activeGrabs.clear();
         this.suppressedSelects.clear();
         this.handStates.clear();
+        this.panelSelects.clear();
+        this.panelSqueezes.clear();
+        this.panel = null;
         this.session = null;
         this.referenceSpace = null;
         this.transformGestures = null;
@@ -189,6 +200,11 @@ export class XRInteractionManager {
 
     handleSelectStart(event) {
         const source = event?.inputSource;
+        if (this.session?.visibilityState && this.session.visibilityState !== 'visible') return false;
+        if (!this.activeGrabs.has(source) && this.panel?.handleSelectStart(event)) {
+            this.panelSelects.add(source);
+            return true;
+        }
         if (!shouldStartXRGrab('selectstart', source)) return false;
         const existing = this.activeGrabs.get(source);
         if (existing) {
@@ -208,6 +224,12 @@ export class XRInteractionManager {
     handleSelect(event) {
         const source = event?.inputSource;
         if (!source) return false;
+        if (this.panelSelects?.has(source)) {
+            this.panel?.handleSelect(event);
+            return true;
+        }
+        if (this.session?.visibilityState && this.session.visibilityState !== 'visible') return false;
+        if (!this.activeGrabs.has(source) && this.panel?.handleSelect(event)) return true;
         if (this.suppressedSelects.has(source)) return true;
         const state = this.activeGrabs.get(source);
         if (state?.trigger === 'select') {
@@ -228,6 +250,10 @@ export class XRInteractionManager {
 
     handleSelectEnd(event) {
         const source = event?.inputSource;
+        if (this.panelSelects?.delete(source)) {
+            this.panel?.handleSelectEnd(event);
+            return true;
+        }
         if (source && this.suppressedSelects.delete(source)) return true;
         const state = source ? this.activeGrabs.get(source) : null;
         if (!state || state.trigger !== 'select') return false;
@@ -238,12 +264,18 @@ export class XRInteractionManager {
 
     handleSqueezeStart(event) {
         const source = event?.inputSource;
+        if (this.session?.visibilityState && this.session.visibilityState !== 'visible') return false;
+        if (!this.activeGrabs.has(source) && this.panel?.hitTest(source, event?.frame)) {
+            this.panelSqueezes.add(source);
+            return true;
+        }
         if (!shouldStartXRGrab('squeezestart', source)) return false;
         return this._beginGrab(source, 'squeeze', event?.frame);
     }
 
     handleSqueeze(event) {
         const source = event?.inputSource;
+        if (this.panelSqueezes?.has(source)) return true;
         const state = source ? this.activeGrabs.get(source) : null;
         if (!state || state.trigger !== 'squeeze') return false;
         if (!this._updateGrab(source, state, event?.frame)) {
@@ -255,6 +287,7 @@ export class XRInteractionManager {
 
     handleSqueezeEnd(event) {
         const source = event?.inputSource;
+        if (this.panelSqueezes?.delete(source)) return true;
         const state = source ? this.activeGrabs.get(source) : null;
         if (!state || state.trigger !== 'squeeze') return false;
         return this._endGrab(source);
@@ -264,12 +297,20 @@ export class XRInteractionManager {
         for (const source of Array.from(event?.removed || [])) {
             if (this.activeGrabs.has(source)) this._endGrab(source, { cancel: true });
             this.suppressedSelects.delete(source);
+            this.panelSelects.delete(source);
+            this.panelSqueezes.delete(source);
+            this.panel?.handleSelectEnd({ inputSource: source });
         }
         this.grid.modules.emit?.('webxr:input-sources-changed', this.getInputSummary());
     }
 
     update(frame) {
         if (this.destroyed || !frame) return false;
+        if (this.session?.visibilityState && this.session.visibilityState !== 'visible') {
+            for (const source of [...this.activeGrabs.keys()]) this._endGrab(source, { cancel: true });
+            this.handStates.clear();
+            return false;
+        }
         this._updateHandStates(frame);
         for (const [source, state] of [...this.activeGrabs]) {
             if (!this._updateGrab(source, state, frame)) {
