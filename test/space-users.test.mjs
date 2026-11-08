@@ -474,3 +474,25 @@ test('Users movement settings extend version 8 safely and reject invalid authore
         flySpeed: 0, flySprintSpeed: 0, jumpSpeed: 0, gravity: 0, movementAcceleration: 0.1
     } }, 'space').errors, []);
 });
+
+test('XR owns enforced mode and fall relocation without modifying the desktop camera', () => {
+    const changes = [];
+    const runtime = new SpaceUsersComponentRuntime({
+        target: { kind: 'space', id: 0 },
+        getComponent: () => ({ properties: { enforceMode: 'walk', startingMode: 'fly', fallResetEnabled: true } }),
+        grid: { modules: { get(id) {
+            if (id === 'core.webxr') return { api: { isPresenting: () => true,
+                setMovementMode: mode => { changes.push(mode); return true; } } };
+            if (id === 'core.scene') return { api: {
+                setWalkMode() { assert.fail('XR policy changed desktop walk state'); }
+            } };
+            return null;
+        } } }
+    });
+    runtime.start();
+    runtime.updateFrame();
+    assert.equal(runtime._recoverFromFall(), false);
+    runtime._applyMode('fly');
+    assert.deepEqual(changes, ['fly']);
+    runtime.destroy();
+});

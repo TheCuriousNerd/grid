@@ -253,3 +253,77 @@ test('walk recovery refuses a low ceiling in the proposed upward head path', t =
     h.step();
     assert.ok(h.pose().position.y < 1.1, 'recovery is not retried each frame');
 });
+
+function spacePolicyScene(properties, extra = []) {
+    const component = { type: 'space-users', properties };
+    const state = { layer: 0, enabled: true };
+    const scene = { grid: { modules: {
+        getState: () => state.enabled ? 'active' : 'disabled',
+        get: id => id === 'core.spaces' ? { api: {
+            getActiveLayer: () => state.layer,
+            getSpaceComponents: layer => layer === 0 ? [component, ...extra] : []
+        } } : null
+    } } };
+    return { scene, state, component };
+}
+
+test('XR mode enforcement applies on entry, API/button changes, and live active-space policy changes', t => {
+    const policy = spacePolicyScene({ enforceMode: 'walk' });
+    const h = harness(t, { mode: 'fly', scene: policy.scene });
+    assert.equal(h.locomotion.mode, 'walk');
+    assert.equal(h.locomotion.setMode('fly'), false);
+    h.session.inputSources[1].gamepad.buttons[4].pressed = true;
+    h.step();
+    assert.equal(h.locomotion.mode, 'walk');
+    policy.component.properties.enforceMode = 'fly';
+    h.step();
+    assert.equal(h.locomotion.mode, 'fly');
+    assert.equal(h.locomotion.setMode('walk'), false);
+    policy.component.properties.enforceMode = 'walk';
+    h.step();
+    policy.state.layer = 1;
+    h.step();
+    assert.equal(h.locomotion.mode, 'fly', 'overlay rule must not enforce on another active space');
+    policy.state.layer = 0;
+    h.step();
+    policy.component.enabled = false;
+    h.step();
+    assert.equal(h.locomotion.mode, 'fly');
+    policy.component.enabled = true;
+    h.step();
+    policy.state.enabled = false;
+    h.step();
+    assert.equal(h.locomotion.mode, 'fly');
+});
+
+test('XR falling returns head and shared reference space to authored spawn despite teleport restrictions', t => {
+    const policy = spacePolicyScene({ fallResetEnabled: true, fallResetDistance: 2,
+        disableTeleport: true }, [{ type: 'space-spawn-point', properties: { x: 3, y: 5, z: 7, yaw: 90 } }]);
+    const h = harness(t, { scene: policy.scene, worldHeadY: -3 });
+    h.step();
+    near(h.pose().position.x, 3);
+    near(h.pose().position.y, 5);
+    near(h.pose().position.z, 7);
+    near(new THREE.Euler().setFromQuaternion(h.pose().orientation, 'YXZ').y, Math.PI / 2);
+    assert.equal(h.locomotion.verticalVelocity, 0);
+});
+
+test('XR fall reset ignores flight, disabled recovery, and inactive-layer rules', t => {
+    for (const scenario of ['flight', 'disabled', 'inactive']) {
+        const policy = spacePolicyScene({ fallResetEnabled: scenario !== 'disabled', fallResetDistance: 2 });
+        if (scenario === 'inactive') policy.state.layer = 1;
+        const h = harness(t, { mode: scenario === 'flight' ? 'fly' : 'walk', scene: policy.scene, worldHeadY: -3 });
+        h.step();
+        assert.ok(h.pose().position.y <= -3);
+    }
+});
+
+test('XR fall recovery uses the desktop default destination when no spawn is enabled', t => {
+    const policy = spacePolicyScene({ fallResetEnabled: true, fallResetDistance: 2 },
+        [{ type: 'space-spawn-point', enabled: false, properties: { x: 99, y: 99, z: 99 } }]);
+    const h = harness(t, { scene: policy.scene, worldHeadY: -3 });
+    h.step();
+    near(h.pose().position.x, 0);
+    near(h.pose().position.y, 5);
+    near(h.pose().position.z, 10);
+});

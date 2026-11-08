@@ -125,3 +125,13 @@ test('panel blocks background clicks on non-button areas and ignores blurred ses
     assert.equal(panel.handleSelectStart(event), false);
     panel.destroy();
 });
+
+test('a long initial URL renders on the first preview line without a blank page', () => {
+    const { panel, calls } = harness();
+    panel.selectedWindow = { title: 'Long URL' };
+    panel.previewText = 'https://example.test/' + 'a'.repeat(90);
+    panel._drawPreview();
+    assert.ok(calls.includes(panel.previewText));
+    assert.equal(calls.includes(''), false);
+    panel.destroy();
+});

@@ -92,7 +92,11 @@ sources. Controls are selected by handedness, not controller array order:
 
 The initial mode follows the desktop walking preference. Walking uses Grid's
 finite floor, registered walk colliders, step/ceiling checks, and space movement
-speed/gravity policy. Flying allows free vertical movement. Physical room-scale
+speed/gravity policy. Active-space enforced walk/fly modes apply to XR mode
+changes and reconcile live policy edits without changing desktop preferences.
+Configured fall recovery returns a falling XR walker to the same spawn position
+and yaw as desktop recovery, even when voluntary teleports are restricted.
+Flying allows free vertical movement. Physical room-scale
 movement remains directly tracked; collision checks constrain artificial movement,
 not the user's physical head. Teleport, jump, smooth turn, and configurable XR
 comfort speeds are not included yet. Tracking loss, system overlays, and source
