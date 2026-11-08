@@ -703,7 +703,10 @@ export class CodexAppServerAdapter extends EventEmitter {
             failures.push(`${candidate}: ${result.error?.message || result.stderr || `exit ${result.code}`}`);
         }
         throw new Error(
-            'Could not start Codex. Set GRID_CODEX_BIN to a working Codex CLI. ' +
+            'AI Dev could not find a working Codex CLI. ' +
+            'If it is not installed, run npm install -g @openai/codex in a terminal on the computer running Grid, ' +
+            'then restart Grid and reopen AI Dev. ' +
+            'If Codex is already installed, make sure codex --version works or set GRID_CODEX_BIN to its executable path. ' +
             failures.join('; ')
         );
     }

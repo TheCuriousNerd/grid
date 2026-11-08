@@ -326,9 +326,11 @@ test('ordinary clarification questions can also be answered through Codex elicit
     assert.doesNotMatch(JSON.stringify(result), /Mock answer:/, 'raw command output stays inside Grid');
 });
 
-test('copied MCP companion runs standalone and emits only MCP JSON on stdout', { timeout: 5000 }, async (t) => {
-    const { file, bridge } = await fixture(t);
-    const child = spawn(process.execPath, [bridge.mcpFile, '--connection-file', file], { stdio: ['pipe', 'pipe', 'pipe'] });
+test('MCP client configuration launches the standalone companion without Codex registration', { timeout: 5000 }, async (t) => {
+    const { file, status } = await fixture(t);
+    const config = JSON.parse(JSON.stringify(status.mcpConfig)).mcpServers['grid-dev'];
+    assert.equal(config.command, 'node');
+    const child = spawn(process.execPath, config.args, { stdio: ['pipe', 'pipe', 'pipe'] });
     t.after(() => child.kill());
     let stdout = '';
     let stderr = '';
@@ -407,8 +409,17 @@ test('setup commands quote paths for the explicitly advertised shell', async () 
     assert.equal(windows.setupShell, 'PowerShell');
     assert.ok(windows.setupCommand.includes("'C:\\Users\\O''Brien $name\\grid-dev.mjs'"));
     assert.ok(windows.setupCommand.includes("'C:\\Users\\O''Brien $name\\connection.json'"));
+    assert.equal(windows.setupCommand, `codex mcp add grid-dev -- ${windows.mcpCommand}`);
+    assert.deepEqual(windows.mcpConfig.mcpServers['grid-dev'], {
+        command: 'node', args: [bridge.mcpFile, '--connection-file', bridge.file]
+    });
     assert.equal(bridge.publicStatus('darwin').setupShell, 'a POSIX shell');
     assert.ok(bridge.publicStatus('darwin').setupCommand.includes("O'\\''Brien"));
+    assert.equal(bridge.publicStatus('darwin').setupCommand,
+        `codex mcp add grid-dev -- ${bridge.publicStatus('darwin').mcpCommand}`);
+    bridge.closed = true;
+    assert.equal(bridge.publicStatus().mcpConfig, null);
+    assert.equal(bridge.publicStatus().mcpCommand, null);
 });
 
 test('core image tools require owner opt-in, bound local files, and revoke pending work', async (t) => {

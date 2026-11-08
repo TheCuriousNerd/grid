@@ -127,6 +127,8 @@ export class DelegationBridge extends EventEmitter {
         const quote = (value) => `'${value.replaceAll("'", "'\\''")}'`;
         const shellQuote = platform === 'win32'
             ? (value) => `'${value.replaceAll("'", "''")}'` : quote;
+        const mcpCommand = this.closed ? null :
+            `node ${shellQuote(this.mcpFile)} --connection-file ${shellQuote(this.file)}`;
         return {
             setupShell: platform === 'win32' ? 'PowerShell' : 'a POSIX shell',
             enabled: !this.closed && !!this.controllerSocket,
@@ -140,8 +142,14 @@ export class DelegationBridge extends EventEmitter {
             remainingWorldActions: this.worldActionsEnabled ? worldActionLimit(this.worldActionMode) - this.worldActionCount : 0,
             connectionId: this.connectionId,
             connectionFile: this.closed ? null : this.file,
+            mcpCommand,
+            mcpConfig: this.closed ? null : {
+                mcpServers: {
+                    'grid-dev': { command: 'node', args: [this.mcpFile, '--connection-file', this.file] }
+                }
+            },
             setupCommand: this.closed ? null :
-                `codex mcp add grid-dev -- node ${shellQuote(this.mcpFile)} --connection-file ${shellQuote(this.file)}`
+                `codex mcp add grid-dev -- ${mcpCommand}`
         };
     }
 
