@@ -15,6 +15,7 @@ export default {
         this.physicsSettings = Object.fromEntries(Object.entries(grid.storage?.get?.('avatarPhysics') || {})
             .filter(([hash]) => /^[a-f0-9]{64}$/.test(hash)).slice(-128).map(([hash, value]) => [hash, normalizeAvatarPhysics(value)]));
         this.api.setTrackingFrame = this.api.setTrackingFrame.bind(this);
+        this.api.setXRTrackingTargets = this.api.setXRTrackingTargets.bind(this);
         console.log('core.presence loading...');
 
         // This module owns the avatar entity type; registering it here
@@ -164,6 +165,7 @@ export default {
     onDisable() {
         this.emotes?.stop(); this.emotes?.remote.clear();
         globalThis.window?.gridDesktop?.vmc?.stop?.().catch(() => {});
+        this.manager?.selfAvatar?._avatarLease?.setXRTrackingTargets?.(null);
         this.manager?.selfAvatar?._avatarLease?.setTrackingFrame?.({ bones: [], expressions: [] });
         this.manager._paused = true;
         this.trackingStream?.clear(); this.trackingStream?.update();
@@ -239,6 +241,10 @@ export default {
         setTrackingFrame(frame, { source = 'model' } = {}) {
             if (this.manager?._paused) return false;
             return this.manager?.selfAvatar?._avatarLease?.setTrackingFrame?.(frame, this.trackingSettings, source) ?? false;
+        },
+        setXRTrackingTargets(targets) {
+            if (this.manager?._paused) return false;
+            return this.manager?.selfAvatar?._avatarLease?.setXRTrackingTargets?.(targets) ?? false;
         },
         getTrackingSettings() { return normalizeAvatarTracking(this.trackingSettings); },
         getRemoteTrackingFrame(publicKey) { return this.trackingStream?.getFrame(publicKey) || null; },

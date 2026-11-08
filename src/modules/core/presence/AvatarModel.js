@@ -1,9 +1,10 @@
 import { normalizeAvatarLimits, readAvatarLimits } from '../../../../shared/avatar-limits.js';
 import * as THREE from 'three';
 import { getAvatarModelHeight, normalizeAvatarModel } from '../../../../shared/avatar-model.js';
-import { getModelAssetHumanoidBones, getModelAssetExpressionManager, getModelAssetVMCMapper, hasModelAssetRuntime, updateModelAssetRuntime } from '../assets/ModelAssetLoader.js';
+import { getModelAssetHumanoidBones, getModelAssetExpressionManager, getModelAssetVMCMapper, getModelAssetEyePosition, hasModelAssetRuntime, updateModelAssetRuntime } from '../assets/ModelAssetLoader.js';
 import { isModelPoseManaged } from '../assets/ModelAttachmentTargets.js';
 import { AvatarTracking } from './AvatarTracking.js';
+import { AvatarXRTracking } from './AvatarXRTracking.js';
 import { AvatarAnimationController } from './AvatarAnimationController.js';
 import { VRM_AVATAR_CLIPS } from '../assets/VRMAvatarAnimations.js';
 import { AvatarFootPlanting, createAvatarFootGroundSampler } from './AvatarFootPlanting.js';
@@ -159,19 +160,33 @@ export async function acquireAvatarModel(grid, value, blob = null, { own = false
         const animation = new AvatarAnimationController(mixer, actions, height);
         const bones = new Map(getModelAssetHumanoidBones(model).map(({ name, node }) => [name, node]));
         const tracking = new AvatarTracking(bones, getModelAssetExpressionManager(model), undefined, getModelAssetVMCMapper(model));
+        const xrTracking = own ? new AvatarXRTracking(group, bones) : null;
+        // Capture before this group is parented to the live avatar. XR uses
+        // the selected rig's eye height, independently of desktop orbit setup.
+        const xrRootOffset = own ? getModelAssetEyePosition(group)?.toArray() : null;
         if (!own) tracking.setOptions({ hips: true, legs: true, smoothing: 0.03, faceSmoothing: 0.03 });
         const planting = own ? new AvatarFootPlanting(group, bones, createAvatarFootGroundSampler(grid), height) : null;
         const emote = createModelAssetEmoteLayer(model);
         let released = false, remoteTrackingFrame = null;
         return {
             group, model,
+            getXRRootOffset() { return released || !xrRootOffset ? null : [...xrRootOffset]; },
             getBuiltinEmoteClip(id) { return released ? null : getModelAssetBuiltinEmoteClip(model, id); },
             getPhysicsStatus() { return getModelAssetPhysics(model); },
             resetPhysics() { resetModelAssetPhysics(model); },
             setTrackingFrame(frame, options, source = 'model') {
-                if (released || !own) return false;
+                if (released || !own || xrTracking?.active) return false;
                 if (options) tracking.setOptions(options);
                 return tracking.receive(frame, source);
+            },
+            setXRTrackingTargets(targets) {
+                if (released || !own) return false;
+                const accepted = xrTracking.receive(targets);
+                if (accepted && targets === null && xrTracking.owned) {
+                    xrTracking.owned = false;
+                    tracking.receive({ bones: [], expressions: [] });
+                }
+                return accepted;
             },
             setTrackingOptions(options) { if (!released && own) tracking.setOptions(options); },
             getSharedTrackingFrame() {
@@ -227,6 +242,8 @@ export async function acquireAvatarModel(grid, value, blob = null, { own = false
                 const key = selection.animate ? (actions.has(motion) ? motion : 'idle') : 'idle';
                 animation.update(delta, key, velocity, footEnabled && grounded && speed > 0.08 ? planting.cadence(speed, key) : null,
                     options.locomotionSmoothing);
+                const xrFrame = xrTracking?.sample(options);
+                if (xrFrame) tracking.receive(xrFrame);
                 tracking.apply(delta);
                 const frame = presence?.getEmoteFrame?.(own ? null : publicKey);
                 emote?.apply(frame, delta, !own);

@@ -621,6 +621,16 @@ callbacks before requesting session exit. Only one local transform gesture is
 active at once. Run `npm run test:webxr`, and still verify entry/exit, hands or
 controllers, grabbing, cancellation, and camera restoration on real hardware.
 
+XR locomotion applies reference-space offsets after the engine render tick:
+Three samples stereo eye cameras before the app callback, so changing space
+before that tick would separate the visible world from input rays and hands.
+Use handed `xr-standard` thumbstick slots, neutral rearming, and the shared
+finite-floor/walk-collider helpers. Desktop navigation remains suspended.
+Head/grip/wrist targets are local; avatar rotations reuse the existing tracking
+preferences and consented canonical bone stream. The canvas-textured XR panel
+provides controls and read-only managed-window text previews, not live DOM or
+guest capture. Consume panel select/grip sequences before world interaction.
+
 ## Entities, Editing, and Persistence
 
 `Entity` is the base world object and owns position, Euler rotation, scale, `data`, a Three.js object, optional name tag, update behavior, and cleanup. Registered types currently include:

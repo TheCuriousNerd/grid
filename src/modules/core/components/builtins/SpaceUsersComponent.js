@@ -25,6 +25,11 @@ export class SpaceUsersComponentRuntime {
         if (!scene?.api?.setWalkMode) {
             throw new Error('User movement controls are unavailable');
         }
+        const xr = this.context.grid.modules.get('core.webxr')?.api;
+        if (xr?.isPresenting?.()) {
+            // XR reconciles enforcement from the active space each frame.
+            return enforced ? true : xr.setMovementMode(mode);
+        }
         const walk = mode === 'walk';
         if (scene.api.getWalkMode?.() === walk) return true;
         scene.api.setWalkMode(walk, enforced
@@ -54,6 +59,7 @@ export class SpaceUsersComponentRuntime {
         const enforcedMode = this._getEnforcedMode();
         this.needsUpdate = enforcedMode !== 'none'
             || this.context.getComponent()?.properties?.fallResetEnabled === true;
+        if (this.context.grid.modules.get('core.webxr')?.api?.isPresenting?.()) return;
         if (enforcedMode === 'none') return this._restoreDisplacedMode();
 
         const scene = this.context.grid.modules.get('core.scene');
@@ -80,6 +86,7 @@ export class SpaceUsersComponentRuntime {
         const properties = this.context.getComponent()?.properties || {};
         if (properties.fallResetEnabled !== true) return false;
         const grid = this.context.grid;
+        if (grid.modules.get('core.webxr')?.api?.isPresenting?.()) return false;
         const spaces = grid.modules.get('core.spaces')?.api;
         const layer = spaces?.getActiveLayer?.();
         // An overlay's Users component must never relocate the active player.
