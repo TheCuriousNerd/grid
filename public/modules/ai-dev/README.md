@@ -310,6 +310,17 @@ reconnect the MCP server in Codex (or restart Codex). The command registers the
 `grid-dev` stdio MCP companion using a private connection file; enabling the
 feature does not change your Codex configuration automatically.
 
+You can also connect without running `codex mcp add`. With delegation enabled,
+choose **MCP client JSON** (the default) and copy the `mcpServers` entry into
+your client's MCP settings. Clients with a form can use `command` and `args`
+from that entry. Alternatively, choose **Direct Node command** for the stdio
+launch command. Your MCP client starts the Node companion and exchanges MCP
+messages over stdin/stdout; running it in an ordinary terminal alone does not
+connect a client. Both options require Node on the computer running Grid.
+The connection file stays private and access ends when delegation is disabled
+or its owning Grid window disconnects. Direct inspection tools do not require
+Codex CLI; delegated conversations inside AI Dev still do.
+
 Codex receives task tools: `grid_dev_status`, `grid_dev_delegate`,
 `grid_dev_read`, `grid_dev_follow_up`, and `grid_dev_interrupt`. For example,
 ask Codex to delegate arranging objects in your active Grid space to DEV.
@@ -762,7 +773,10 @@ launcher, and the older `Contents/Resources/codex` layout. It checks both
 `/Applications` and `~/Applications`, plus common Homebrew executable paths.
 Each candidate must successfully answer `--version`; a broken npm wrapper does
 not prevent trying the app bundle. Set `GRID_CODEX_BIN` to an absolute executable
-path to prefer a particular installation. Gatekeeper/signing constraints depend
+path to prefer a particular installation. If no working CLI is found, AI Dev
+shows installation instructions: run `npm install -g @openai/codex` in a terminal
+on the computer running Grid, then restart Grid and reopen AI Dev.
+Gatekeeper/signing constraints depend
 on the packaging mode and remain separate from AI Dev.
 
 AI Dev checks the selected Codex installation every 30 seconds and before new

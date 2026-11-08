@@ -121,6 +121,13 @@ export class DelegationBridge extends EventEmitter {
             coreImagesEnabled: !this.closed && !!this.controllerSocket && this.coreImagesEnabled,
             connectionId: this.connectionId,
             connectionFile: this.closed ? null : this.file,
+            mcpCommand: this.closed ? null :
+                `node ${shellQuote(this.mcpFile)} --connection-file ${shellQuote(this.file)}`,
+            mcpConfig: this.closed ? null : {
+                mcpServers: {
+                    'grid-dev': { command: 'node', args: [this.mcpFile, '--connection-file', this.file] }
+                }
+            },
             setupCommand: this.closed ? null :
                 `codex mcp add grid-dev -- node ${shellQuote(this.mcpFile)} --connection-file ${shellQuote(this.file)}`
         };

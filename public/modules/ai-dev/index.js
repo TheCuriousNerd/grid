@@ -13,7 +13,7 @@ export const manifest = {
     id: 'ext.ai-dev',
     name: 'AI Dev',
     icon: 'grid:sparkles',
-    version: '0.19.18',
+    version: '0.19.19',
     description: 'Private Codex presence, workspace review, and development inside Grid',
     dataLifecycle: true,
     dependencies: [
@@ -2143,10 +2143,15 @@ const aiDev = {
         const coreImagesHelp = makeElement('div', '', 'color:#9fa8bf;font-size:11px;line-height:1.4;');
         coreImagesHelp.textContent = 'Session only; retained across deliberate core reloads in this profile. Allows installing local .gridcore files, selecting the machine-wide core, and reloading this client. Save work first. Unsigned images also require Developer Mode in Core runtime settings.';
         const delegationCopy = button('Copy Codex setup', 'Copy the one-time command that connects the Codex app to this Grid profile');
+        const delegationFormat = makeElement('select');
+        delegationFormat.setAttribute('aria-label', 'MCP setup format');
+        for (const [label, value] of [['MCP client JSON', 'json'], ['Direct Node command', 'node'], ['Codex registration command', 'codex']]) {
+            delegationFormat.append(new Option(label, value));
+        }
         const delegationHelp = makeElement('div', '', 'color:#9fa8bf;font-size:11px;line-height:1.4;');
         const delegationSetup = makeElement('textarea', '', 'width:100%;box-sizing:border-box;min-height:64px;background:#0d1018;color:#dce5f5;border:1px solid #34394b;border-radius:5px;font:10px/1.4 monospace;');
         delegationSetup.readOnly = true;
-        delegationSetup.setAttribute('aria-label', 'Codex delegation setup command');
+        delegationSetup.setAttribute('aria-label', 'MCP connection setup');
         const presentation = this._buildPresentationControls();
         const avatarStatus = makeElement('div', '', 'font-size:11px;color:#aeb6cc;overflow-wrap:anywhere;');
         avatarStatus.setAttribute('role', 'status');
@@ -2206,7 +2211,7 @@ const aiDev = {
             optionRow('Files per turn', maxAttachments), optionRow('File size (MB)', maxAttachmentSize), limitsHelp, actions(saveLimits));
         section('Conversation access', 'Off by default. Lets agents in your personal AI Dev chats read/search this profile’s active and archived chats and archive or restore idle ones. Delegated Codex tasks cannot read personal chats. Does not allow deletion or changing this setting.', chatAccessLabel);
         section('Codex connection', 'Optional access from the Codex app to this Grid session.',
-            delegationToggle, delegationHelp, delegationSetup, delegationCopy, coreImagesToggle, coreImagesHelp);
+            delegationToggle, delegationHelp, delegationFormat, delegationSetup, delegationCopy, coreImagesToggle, coreImagesHelp);
         settingsPanel.append(heading, settingsHelp, sections);
         threadControls.append(model, effort, fast, settingsSummary);
         top.append(status, login, threadControls);
@@ -2545,7 +2550,7 @@ const aiDev = {
             approvalTimeout, turnTimeout, maxSpaceActions, maxAttachments, maxAttachmentSize,
             saveLimits, limitsRevision: -1,
             avatarStatus, avatarChoose, avatarReset, avatarWave, avatarAnimation, avatarPreview, avatarAutomatic, avatarPreviewStatus, avatarInput,
-            delegationToggle, delegationHelp, delegationSetup, delegationCopy, coreImagesToggle, coreImagesHelp,
+            delegationToggle, delegationHelp, delegationFormat, delegationSetup, delegationCopy, coreImagesToggle, coreImagesHelp,
             pairingInfo, pairingLabel, pairingInput, pair,
             chatTab, workspaceTab, subagentsTab, subagentBar, subagentTabs, subagentDetails, subagentStop,
             selectedSubagents: new Map(), subagentNodes: new Map(), composer, conversation, workspace, activeTab: 'chat',
@@ -2670,13 +2675,14 @@ const aiDev = {
             } catch (error) { if (current()) this._notify(error.message); }
             if (current()) this._renderAll();
         };
+        delegationFormat.onchange = () => this._renderView(view);
         delegationCopy.onclick = async () => {
             try {
-                await navigator.clipboard.writeText(this.delegation.setupCommand || '');
-                this._notify('Codex setup command copied');
+                await navigator.clipboard.writeText(delegationSetup.value);
+                this._notify('MCP setup copied');
             } catch {
                 delegationSetup.select();
-                this._notify('Select and copy the setup command');
+                this._notify('Select and copy the MCP setup');
             }
         };
         chatTab.onclick = () => { this._setViewTab(view, 'chat'); this._renderTranscript(view); };
@@ -7536,9 +7542,14 @@ const aiDev = {
             view.delegationToggle.textContent = enabled ? 'Disconnect Codex delegation' : 'Enable Codex delegation';
             setButtonEnabled(view.delegationToggle, connected && !this.delegationUpdating);
             view.delegationHelp.textContent = enabled
-                ? `Codex can send tasks to DEV. Run this setup command once in ${this.delegation.setupShell || 'a POSIX shell'}, then reconnect MCP in Codex. Answer approvals in Codex or Grid.`
+                ? `Add the JSON settings to your MCP client, or use the Node command as its stdio launch command (${this.delegation.setupShell || 'a POSIX shell'}). Node must be installed on the computer running Grid. The client launches the server; no Codex registration command is required. Delegated conversations still require Codex CLI. Keep this Grid window connected.`
                 : 'Connect Codex to inspect the 3D scene, capture scene images, read diagnostics, and delegate tasks into this Grid profile.';
-            view.delegationSetup.value = enabled ? this.delegation.setupCommand || '' : '';
+            const format = view.delegationFormat.value;
+            view.delegationSetup.value = !enabled ? '' : format === 'json'
+                ? this.delegation.mcpConfig ? JSON.stringify(this.delegation.mcpConfig, null, 2) : ''
+                : format === 'node' ? this.delegation.mcpCommand || '' : this.delegation.setupCommand || '';
+            view.delegationFormat.hidden = !enabled;
+            view.delegationCopy.textContent = format === 'json' ? 'Copy MCP JSON' : format === 'node' ? 'Copy Node command' : 'Copy Codex setup';
             view.delegationSetup.hidden = !enabled;
             view.delegationCopy.hidden = !enabled;
             setButtonEnabled(view.delegationCopy, !!enabled);
@@ -7746,6 +7757,9 @@ const aiDev = {
             link.style.color = '#8ec5ff';
             link.textContent = 'Open secure login';
             view.loginInfo.append(copy, link);
+        } else if (this.status.unavailable && this.status.message) {
+            view.loginInfo.style.display = 'block';
+            view.loginInfo.textContent = this.status.message;
         } else {
             view.loginInfo.style.display = 'none';
         }
