@@ -276,7 +276,7 @@ export class XRPanelManager {
         const lines = [];
         let line = '';
         for (const word of words) {
-            if (line.length + word.length > 61) { lines.push(line); line = ''; }
+            if (line && line.length + word.length + 1 > 61) { lines.push(line); line = ''; }
             line += `${line ? ' ' : ''}${word}`;
         }
         if (line) lines.push(line);

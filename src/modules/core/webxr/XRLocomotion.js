@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import { spawnPointDestination } from '../components/builtins/SpaceSpawnPointComponent.js';
 import {
     computeWalkCeilingY,
     computeWalkGroundY,
@@ -61,7 +62,8 @@ function viewer(frame, referenceSpace) {
 export class XRLocomotion {
     constructor({ scene, mode = 'walk', onTogglePanel, onModeChanged } = {}) {
         this.scene = scene;
-        this.mode = mode === 'fly' ? 'fly' : 'walk';
+        this.preferredMode = mode === 'fly' ? 'fly' : 'walk';
+        this.mode = this._enforcedMode() || this.preferredMode;
         this.onTogglePanel = onTogglePanel;
         this.onModeChanged = onModeChanged;
         this.sources = new Map();
@@ -72,7 +74,28 @@ export class XRLocomotion {
         this.pendingWalkRecovery = this.mode === 'walk';
     }
 
+    _components() {
+        const grid = this.scene?.grid;
+        if (['disabled', 'unloading', 'error'].includes(grid?.modules?.getState?.('core.components'))) return [];
+        const spaces = grid?.modules?.get?.('core.spaces')?.api;
+        const layer = spaces?.getActiveLayer?.();
+        return layer == null ? [] : (spaces.getSpaceComponents?.(layer) || []).filter(c => c.enabled !== false);
+    }
+
+    _enforcedMode() {
+        const mode = this._components().find(c => c.type === 'space-users')?.properties?.enforceMode;
+        return ['walk', 'fly'].includes(mode) ? mode : null;
+    }
+
     setMode(mode) {
+        if (this.destroyed || !['walk', 'fly'].includes(mode)) return false;
+        const enforced = this._enforcedMode();
+        if (enforced && mode !== enforced) { this._applyMode(enforced); return false; }
+        this.preferredMode = mode;
+        return this._applyMode(enforced || mode);
+    }
+
+    _applyMode(mode) {
         if (this.destroyed || !['walk', 'fly'].includes(mode)) return false;
         if (mode === this.mode) return true;
         this.mode = mode;
@@ -99,6 +122,7 @@ export class XRLocomotion {
 
     update(frame, referenceSpace, baseReferenceSpace, deltaSeconds, session) {
         if (this.destroyed) return referenceSpace;
+        this._applyMode(this._enforcedMode() || this.preferredMode);
         const head = viewer(frame, referenceSpace);
         const physicalHead = viewer(frame, baseReferenceSpace);
         // visible-blurred means a system overlay owns input. Drain latches on
@@ -220,6 +244,26 @@ export class XRLocomotion {
                     this.grounded = true;
                 }
             }
+        }
+        const rules = this._components();
+        const policy = rules.find(c => c.type === 'space-users')?.properties;
+        const depth = Number.isFinite(policy?.fallResetDistance)
+            ? Math.max(1, Math.min(1000000, policy.fallResetDistance)) : 100;
+        const playerY = this.scene?.api?.getPlayerPose?.()?.position?.y
+            ?? head.position.y - physicalHead.position.y;
+        if (policy?.fallResetEnabled === true && this.mode === 'walk'
+            && !this.grounded && this.verticalVelocity < 0 && playerY < -depth
+            && this.scene?.api?.getViewMode?.() !== 'flatland') {
+            // Use the same authored eye-position/yaw destination as desktop
+            // recovery, bypassing voluntary teleport restrictions. Apply it
+            // through the shared XR origin so head and hands relocate together.
+            const spawn = rules.find(c => c.type === 'space-spawn-point');
+            const destination = spawnPointDestination(spawn?.properties);
+            next.set(destination.position.x, destination.position.y, destination.position.z);
+            turn = THREE.MathUtils.degToRad(destination.yaw)
+                - new THREE.Euler().setFromQuaternion(head.rotation, 'YXZ').y;
+            this.verticalVelocity = 0;
+            this.pendingWalkRecovery = true;
         }
         const translation = next.clone().sub(head.position);
         if (translation.lengthSq() < 1e-16 && turn === 0) return referenceSpace;
