@@ -13,7 +13,7 @@ const drawing = () => ({
 });
 
 test('assignments are independent and recover corrupt preferences within bounds', () => {
-    assert.deepEqual(normalizePointerTools(), { left: 'default', right: 'default', drawingTool: 'brush', leftDragCamera: false, rightDragCamera: true, leftClickSelection: false, leftDragSelection: true, width: 0.04, thickness: 0.01, eraserMode: 'sections', eraserSize: 0.2, distance: 3, color: '#ffcc00' });
+    assert.deepEqual(normalizePointerTools(), { left: 'default', right: 'default', drawingTool: 'brush', leftDragCamera: false, rightDragCamera: true, leftClickSelection: false, leftDragSelection: true, width: 0.04, thickness: 0.01, eraserMode: 'sections', eraserSize: 0.2, distance: 3, flatDrawing: false, color: '#ffcc00' });
     const tools = new PointerTools({ modules: {} }, {}, {});
     tools.preferences = normalizePointerTools({ right: 'draw', width: -3, distance: Infinity, color: '<bad>' });
     assert.equal(tools.isAssigned(0), false);
@@ -187,6 +187,63 @@ test('Flatland drawing uses the world ground grid', (t) => {
     assert.deepEqual(h.tools.session.normal.toArray(), [0, 1, 0]);
     h.tools.release(h.event());
     assert.equal(h.placements.length, 1);
+});
+
+test('the floor toggle draws on the grid floor from the 3D view without changing the view', (t) => {
+    const h = harness(t);
+    h.scene.camera.position.set(0, 5, 5);
+    h.scene.camera.lookAt(0, 4, 0); // shallow: the horizon crosses the view at y≈196
+    h.scene.camera.updateMatrixWorld();
+    h.tools.setPreferences({ flatDrawing: true });
+    h.tools.begin(h.event());
+    h.tools.move(h.event({ clientX: 450, clientY: 350 }));
+    assert.ok(h.tools.session.points.length > 1);
+    for (const point of h.tools.session.points) assert.ok(Math.abs(point.y - 0.01) < 1e-8);
+    assert.deepEqual(h.tools.session.normal.toArray(), [0, 1, 0]);
+    // Above the horizon the ray never meets the floor; just below it the hit
+    // is too far away to be a deliberate mark.
+    const count = h.tools.session.points.length;
+    h.tools.move(h.event({ clientX: 400, clientY: 2 }));
+    h.tools.move(h.event({ clientX: 400, clientY: 197 }));
+    assert.equal(h.tools.session.points.length, count);
+    h.tools.release(h.event({ clientX: 450, clientY: 350 }));
+    assert.equal(h.placements.length, 1);
+    assert.deepEqual(h.placements[0][1].strokeNormal, [0, 1, 0]);
+    assert.equal(h.scene.api.getViewMode(), 'perspective');
+
+    // Looking at the sky leaves nothing to draw on: the press is consumed
+    // without starting a stroke.
+    h.scene.camera.lookAt(0, 50, -5);
+    h.scene.camera.updateMatrixWorld();
+    assert.equal(h.tools.begin(h.event()), true);
+    assert.equal(h.tools.session, null);
+});
+
+test('a finger draws through the touch entry points without a pointer stream', (t) => {
+    const h = harness(t);
+    assert.equal(h.tools.beginTouch(400, 300), true);
+    h.tools.moveTouch(450, 350);
+    assert.ok(h.tools.session.points.length > 1);
+    // A real pointer's events never steer or end the finger's stroke.
+    const count = h.tools.session.points.length;
+    h.tools.move(h.event({ clientX: 600, clientY: 100 }));
+    h.tools.release(h.event({ clientX: 600, clientY: 100 }));
+    assert.equal(h.tools.session.points.length, count);
+    h.tools.endTouch(450, 350);
+    assert.equal(h.tools.session, null);
+    assert.equal(h.placements.length, 1);
+
+    // A cancelled touch discards the stroke.
+    h.tools.beginTouch(400, 300);
+    h.tools.moveTouch(450, 350);
+    h.tools.endTouch(450, 350, { cancelled: true });
+    assert.equal(h.tools.session, null);
+    assert.equal(h.placements.length, 1);
+
+    // Without the Draw assignment the drag is not a stroke.
+    h.tools.setPreferences({ left: 'default' });
+    assert.equal(h.tools.beginTouch(400, 300), false);
+    assert.equal(h.tools.session, null);
 });
 
 test('UI crossing and release, permission refusal, Escape, blur, capture loss and mode changes cancel safely', (t) => {
@@ -410,19 +467,29 @@ test('Drawing Tools opens as a normal managed window, restores and activates wit
 
     assert.equal(drawing.querySelectorAll('[data-brush-preference]').length,5);
     assert.equal(windowKinds.get(kind)().icon,undefined,'no Drawing Tools title icon');
-    const flatland=drawing.querySelector('[data-flatland]');
-    flatland.checked=true;flatland.listeners.change();
-    assert.equal(viewMode,'flatland');
+    const floor=drawing.querySelector('[data-flat-drawing]');
+    assert.equal(floor.checked,false);
+    floor.checked=true;floor.listeners.change();
+    assert.equal(tools.preferences.flatDrawing,true);
+    assert.equal(viewMode,'spatial','the floor toggle never changes the view');
+    assert.equal(drawing.dataset.drawingSurface,'floor');
     const erase=drawing.querySelectorAll('[data-drawing-tool]').find(n=>n.dataset.drawingTool==='erase');
     erase.listeners.click();
     assert.equal(tools.preferences.drawingTool,'erase');
     assert.equal(erase.attributes['aria-pressed'],'true');
-    assert.equal(flatland.checked,true,'tool selection preserves Flatland');
+    assert.equal(floor.checked,true,'tool selection preserves the floor toggle');
     drawing.querySelectorAll('[data-drawing-tool]').find(n=>n.dataset.drawingTool==='brush').listeners.click();
     assert.equal(tools.preferences.drawingTool,'brush');
-    assert.equal(viewMode,'flatland');
-    flatland.checked=false;flatland.listeners.change();
-    assert.equal(viewMode,'spatial');
+    floor.checked=false;floor.listeners.change();
+    assert.equal(tools.preferences.flatDrawing,false);
+    assert.equal(drawing.dataset.drawingSurface,'camera');
+    viewMode='flatland';tools.setPreferences({});
+    assert.equal(floor.checked,true,'Flatland always draws on the floor');
+    assert.equal(floor.disabled,true);
+    assert.equal(tools.preferences.flatDrawing,false,'the saved 3D choice survives Flatland');
+    viewMode='spatial';tools.setPreferences({});
+    assert.equal(floor.checked,false);
+    assert.equal(floor.disabled,false);
     const rightDraw=assignments.querySelectorAll('[data-tool-button]').find(n=>n.dataset.toolButton==='right'&&n.dataset.tool==='draw');
     rightDraw.listeners.click();
     assert.equal(created,1);

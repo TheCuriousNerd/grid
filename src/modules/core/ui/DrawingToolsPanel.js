@@ -30,6 +30,7 @@ export function buildDrawingTools(tools) {
         .grid-drawing-tools .drawing-erase-controls { display:grid;gap:16px; }
         .grid-drawing-tools[data-drawing-mode="erase"] .drawing-brush-controls,
         .grid-drawing-tools[data-drawing-mode="brush"] .drawing-erase-controls { display:none; }
+        .grid-drawing-tools[data-drawing-surface="floor"] [data-drawing-distance] { display:none; }
         .grid-drawing-tools .drawing-erase-modes { display:flex;gap:8px; }
         .grid-drawing-tools input[type="color"] { cursor:pointer;padding:3px; }
         .grid-drawing-tools .drawing-reset { display:flex;align-items:center;justify-content:center;gap:7px;min-height:34px;border:1px solid #343849;border-radius:6px;background:transparent;color:#94a3b8;cursor:pointer; }
@@ -50,10 +51,11 @@ export function buildDrawingTools(tools) {
     const flatlandRow=element('label', '', 'drawing-flatland');
     const flatland=element('input');
     flatland.type='checkbox';
-    flatland.dataset.flatland='';
-    flatland.title='Switch to the ground-grid Flatland view for either Brush or Erase. Tool changes keep this view.';
-    flatland.addEventListener('change',()=>tools.setFlatland(flatland.checked));
-    flatlandRow.append(flatland, element('span','Flatland'));
+    flatland.dataset.flatDrawing='';
+    flatland.setAttribute('aria-label', 'Draw on the grid floor');
+    flatland.title='Draw new strokes flat on the grid floor instead of on a plane facing the camera. Your view does not change. Flatland always draws on the floor.';
+    flatland.addEventListener('change',()=>tools.setPreferences({flatDrawing:flatland.checked}));
+    flatlandRow.append(flatland, element('span','Draw on floor'));
     toolbar.append(flatlandRow);
     root.append(toolbar);
     const controls=element('div', '', 'drawing-brush-controls');
@@ -97,11 +99,12 @@ export function buildDrawingTools(tools) {
         });
         row.append(element('span', label), slider, number);
         container.append(row);
+        return row;
     };
     addField(controls, 'width', 'Width', 0.005, 2, 0.005);
     addField(controls, 'thickness', '3D thickness', 0, 2, 'any');
     controls.append(element('p', 'Thickness adds depth to new strokes. Set it to 0 for flat ink.'));
-    addField(controls, 'distance', 'Camera distance', 0.2, 100, 0.1);
+    addField(controls, 'distance', 'Camera distance', 0.2, 100, 0.1).dataset.drawingDistance = '';
     const colorRow = element('div', '', 'drawing-field');
     const color = element('input');
     color.type = 'color';
@@ -132,7 +135,7 @@ export function buildDrawingTools(tools) {
     hint.style.cssText = 'border-top:1px solid #343849;padding-top:12px;display:grid;gap:6px;';
     const status = element('p');
     status.dataset.drawingAssignmentStatus = '';
-    hint.append(status, element('p', '3D: draw on a camera-facing plane. Flatland: draw on the ground grid. Distances use world units.'),
+    hint.append(status, element('p', '3D: draw on a camera-facing plane, or on the grid floor with Draw on floor. Flatland always draws on the floor. Distances use world units.'),
         element('p', 'Brush saves on release. Erasing appears while you drag; release saves one undo action. Esc restores the preview.'));
     root.append(hint);
     const reset = element('button', '', 'drawing-reset');
@@ -149,7 +152,12 @@ export function refreshDrawingTools(root, preferences, flatland = false) {
     root.dataset.drawingMode=preferences.drawingTool;
     for(const button of root.querySelectorAll('[data-eraser-mode]')) button.setAttribute('aria-pressed', String(button.dataset.eraserMode === preferences.eraserMode));
     for(const button of root.querySelectorAll('[data-drawing-tool]')) button.setAttribute('aria-pressed',String(button.dataset.drawingTool===preferences.drawingTool));
-    root.querySelector('[data-flatland]').checked=flatland;
+    // Flatland has no camera-facing plane, so the toggle reads as on and
+    // locked there while the saved 3D choice is kept for the way back.
+    const floor=root.querySelector('[data-flat-drawing]');
+    floor.checked=flatland || preferences.flatDrawing === true;
+    floor.disabled=flatland;
+    root.dataset.drawingSurface=floor.checked ? 'floor' : 'camera';
     for (const input of root.querySelectorAll('[data-brush-preference]')) {
         if (input !== document.activeElement) input.value = typeof preferences[input.dataset.brushPreference] === 'number'
             ? Number(preferences[input.dataset.brushPreference].toPrecision(4)) : preferences[input.dataset.brushPreference];

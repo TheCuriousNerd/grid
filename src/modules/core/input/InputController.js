@@ -181,6 +181,9 @@ export class InputController {
 
         this.isRightMouseDown = false;
         this.mouseDelta = { x: 0, y: 0 };
+        // Touch navigation of a flat canvas view: screen pixels the canvas was
+        // dragged, and a pinch as a view-size factor around a screen point.
+        this.canvasGesture = { panX: 0, panY: 0, scale: 1, centerX: null, centerY: null };
 
         // A held action can have more than one non-keyboard source at once.
         // Touch is one source; every connected controller gets its own source,
@@ -704,6 +707,28 @@ export class InputController {
     addLookDelta(x = 0, y = 0) {
         if (Number.isFinite(x)) this.mouseDelta.x += x;
         if (Number.isFinite(y)) this.mouseDelta.y += y;
+    }
+
+    // Canvas navigation from a device with no wheel or middle button. Deltas
+    // accumulate between frames like mouseDelta; `scale` multiplies the view
+    // size (below 1 zooms in) around the latest `centerX`/`centerY`.
+    addCanvasGesture({ panX = 0, panY = 0, scale = 1, centerX = null, centerY = null } = {}) {
+        const gesture = this.canvasGesture;
+        if (Number.isFinite(panX)) gesture.panX += panX;
+        if (Number.isFinite(panY)) gesture.panY += panY;
+        if (Number.isFinite(scale) && scale > 0) gesture.scale *= scale;
+        if (Number.isFinite(centerX) && Number.isFinite(centerY)) {
+            gesture.centerX = centerX;
+            gesture.centerY = centerY;
+        }
+    }
+
+    // Null when nothing happened since the last read.
+    consumeCanvasGesture() {
+        const gesture = this.canvasGesture;
+        if (gesture.panX === 0 && gesture.panY === 0 && gesture.scale === 1) return null;
+        this.canvasGesture = { panX: 0, panY: 0, scale: 1, centerX: null, centerY: null };
+        return gesture;
     }
 
     // Drive an analog stick owned by one source. Also mirrors the vector onto

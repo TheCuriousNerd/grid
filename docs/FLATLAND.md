@@ -142,10 +142,24 @@ The initial control contract is:
 |---|---|
 | Move actions / WASD / arrow-equivalent bindings | Pan the player anchor in camera-screen X/Z |
 | Sprint | Increase pan speed through the existing sprint multiplier |
-| Wheel | Zoom around the player anchor |
+| Wheel | Zoom toward the cursor: the world point under it stays put |
+| Middle-drag on the canvas | Drag the canvas |
+| Right-drag / left-drag with that button's Camera drag on | Drag the canvas |
+| Touch: one-finger drag on the right half | Drag the canvas |
+| Touch: two fingers anywhere | Pinch-zoom around their midpoint and drag the canvas with it |
 | Pointer | Remain unlocked for selecting, dragging, and marquee selection |
 | Mouse look / rotate-left / rotate-right / look-up / look-down | Suppressed while north-up Flatland is active |
 | Jump/Fly Up and Fly Down | Suppressed; Flatland does not alter the saved Walk/Fly preference |
+
+Canvas dragging is the whiteboard grab: the content follows the cursor exactly
+at any zoom, the pointer is never locked, and a right-drag that travels does
+not open the context menu. It reuses the Pointer Tools camera-drag assignments,
+so a button assigned to Draw or to drag selection keeps that job; the middle
+button always pans unless an object carry is using it to rotate. Dragging and
+cursor zoom move the same player anchor that the move keys do — the camera has
+no separate offset — so the avatar, presence, and audio stay under the view
+center. Pan pixels are collected per event and spent once per frame, and are
+discarded when Flatland exits or an authored camera suspends navigation.
 
 Horizontal motion is intentionally collision-free in the initial mode. Walls
 must not turn the canvas into a maze. The avatar height is sampled from the
@@ -265,8 +279,8 @@ The first runtime slice is intentionally bounded:
 1. Add the separate spatial/Flatland view state and settings.
 2. Add and resize the orthographic navigation camera.
 3. Enter/exit Flatland while preserving the spatial camera mode and pose.
-4. Pan on X/Z, zoom with the wheel, and suppress incompatible look/vertical
-   movement.
+4. Pan on X/Z with the move keys or by dragging the canvas, zoom toward the
+   cursor with the wheel, and suppress incompatible look/vertical movement.
 5. Ground `getPlayerPose()` through the existing Walk Mode floor query without
    enabling Walk Mode physics.
 6. Show and update the local avatar in Flatland.

@@ -7,6 +7,14 @@ import { createStrokeGeometry, MAX_STROKE_POINTS } from '../entities/default/Str
 const PREFERENCES_KEY = 'pointerTools:v1';
 const TOOL_WINDOW_KIND = 'pointer-tools';
 const BUTTONS = [0, 2];
+// Just above the grid floor so flat ink does not depth-fight it.
+const FLOOR_DRAW_HEIGHT = 0.01;
+// A perspective ray near the horizon meets the floor arbitrarily far away.
+const FLOOR_DRAW_REACH = 250;
+// A finger has no pointer stream this tool may own (the touch layer claims the
+// touch and cancels its compatibility events), so it drives a stroke directly
+// under an id no real pointer event can carry.
+const TOUCH_POINTER_ID = 'touch';
 export const DRAWING_TOOLS_KIND = 'core.ui:drawing-tools';
 export const POINTER_TOOL_PANELS = Object.freeze([
     { key: 'left', label: 'Left mouse tools', kind: 'core.ui:pointer-tools:left', placement: 'top-left' },
@@ -29,6 +37,7 @@ export function normalizePointerTools(value = {}) {
         eraserMode: value.eraserMode === 'whole' ? 'whole' : 'sections',
         eraserSize: bounded(value.eraserSize, 0.2, 0.01, 2),
         distance: bounded(value.distance, 3, 0.2, 100),
+        flatDrawing: value.flatDrawing === true,
         color: /^#[0-9a-f]{6}$/i.test(value.color) ? value.color : '#ffcc00'
     };
 }
@@ -55,7 +64,7 @@ export class PointerTools {
         for (const panel of POINTER_TOOL_PANELS) {
             if (!widgets) break;
             this.disposers.push(widgets.registerKind(panel.kind, () => ({
-                ...this.buildWindow(panel.key), title: panel.label, width: 296
+                ...this.buildWindow(panel.key), title: panel.label
             }), {
                 owner: 'core.ui', label: panel.label,
                 description: 'Mouse tool assignment. Brush controls live in Drawing Tools. Hiding this panel keeps its assignment active.',
@@ -177,12 +186,6 @@ export class PointerTools {
         return this.grid.modules.get('core.scene')?.api?.getViewMode?.() === 'flatland';
     }
 
-    setFlatland(enabled) {
-        this.cancel();
-        this.grid.modules.get('core.scene')?.api?.setViewMode?.(enabled ? 'flatland' : 'spatial');
-        for (const root of document.querySelectorAll('[data-drawing-tools]')) refreshDrawingTools(root, this.preferences, this.isFlatland());
-    }
-
     openDrawingTools() {
         const existing = [...this.windowManager.windows.values()].find(win => win.kind === DRAWING_TOOLS_KIND);
         if (existing) {
@@ -199,101 +202,96 @@ export class PointerTools {
         root.className = 'grid-pointer-tools';
         if (buttonKey) root.dataset.pointerButton = buttonKey;
         const style = document.createElement('style');
+        // One block per mouse button: a heading line with the live status, then
+        // a single wrapping line holding the tool switch and its option chips.
         style.textContent = `
-            .grid-pointer-tools { container-type:inline-size;color:#e2e8f0;font:13px/1.5 system-ui; }
+            .grid-pointer-tools { display:grid;gap:8px;color:#e2e8f0;font:12px/1.35 system-ui; }
             .grid-pointer-tools button,.grid-pointer-tools input { font:inherit;box-sizing:border-box; }
             .grid-pointer-tools button { cursor:pointer; }
-            .grid-pointer-tools button:focus-visible,.grid-pointer-tools input:focus-visible { outline:2px solid #a5b4fc;outline-offset:3px; }
-            .grid-pointer-tools .pointer-row { display:grid;grid-template-columns:40px minmax(110px,1fr) minmax(200px,1.4fr);gap:14px;align-items:center;padding:16px 0;border-top:1px solid #343849; }
-            .grid-pointer-tools .pointer-badge { display:grid;place-items:center;width:40px;height:40px;border-radius:8px;background:rgba(99,102,241,.22);color:#c7d2fe;font-weight:700;font-size:18px;border:1px solid #4b527a; }
-            .grid-pointer-tools .pointer-tool { display:flex;align-items:center;justify-content:center;gap:8px;min-height:38px;border:1px solid #343849;border-radius:7px;background:#202331;color:#94a3b8; }
+            .grid-pointer-tools button:focus-visible,.grid-pointer-tools input:focus-visible { outline:2px solid #a5b4fc;outline-offset:2px; }
+            .grid-pointer-tools .pointer-row { display:grid;gap:6px; }
+            .grid-pointer-tools .pointer-row + .pointer-row { border-top:1px solid #343849;padding-top:8px; }
+            .grid-pointer-tools .pointer-head { display:flex;align-items:center;gap:6px;min-width:0; }
+            .grid-pointer-tools .pointer-badge { flex:none;display:grid;place-items:center;width:18px;height:18px;border-radius:5px;background:rgba(99,102,241,.22);color:#c7d2fe;font-weight:700;font-size:11px;border:1px solid #4b527a; }
+            .grid-pointer-tools .pointer-status { margin:0 0 0 auto;min-width:0;color:#94a3b8;font-size:11px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis; }
+            .grid-pointer-tools .pointer-controls { display:flex;flex-wrap:wrap;align-items:center;gap:5px; }
+            .grid-pointer-tools .pointer-choices { display:inline-flex;border:1px solid #343849;border-radius:6px;overflow:hidden; }
+            .grid-pointer-tools .pointer-tool { display:flex;align-items:center;gap:5px;height:26px;padding:0 9px;border:0;background:#202331;color:#94a3b8; }
+            .grid-pointer-tools .pointer-tool + .pointer-tool { border-left:1px solid #343849; }
             .grid-pointer-tools .pointer-tool:hover { background:#2b3044;color:#e2e8f0; }
-            .grid-pointer-tools .pointer-tool[aria-pressed="true"] { border-color:#818cf8;background:rgba(99,102,241,.22);color:#e0e7ff; }
-            .grid-pointer-tools .pointer-camera { grid-column:2 / -1;display:flex;align-items:center;gap:8px;color:#94a3b8;font-size:11px;cursor:pointer; }
-            .grid-pointer-tools input[type="checkbox"] { accent-color:#818cf8;width:15px;height:15px;margin:0; }
-            .grid-pointer-tools[data-pointer-button] .pointer-row { grid-template-columns:32px 1fr;gap:10px; }
-            .grid-pointer-tools[data-pointer-button] .pointer-badge { width:32px;height:32px;font-size:15px; }
-            .grid-pointer-tools[data-pointer-button] .pointer-choices { grid-column:1 / -1; }
-            .grid-pointer-tools[data-pointer-button] .pointer-camera { grid-column:1 / -1; }
-            @container(max-width:460px) { .grid-pointer-tools .pointer-row { grid-template-columns:32px 1fr;gap:10px; } .grid-pointer-tools .pointer-choices { grid-column:1 / -1; } }
+            .grid-pointer-tools .pointer-tool[aria-pressed="true"] { background:rgba(99,102,241,.3);color:#e0e7ff; }
+            .grid-pointer-tools .pointer-camera { display:inline-flex;align-items:center;gap:5px;height:26px;padding:0 8px;border:1px solid #343849;border-radius:6px;color:#94a3b8;font-size:11px;white-space:nowrap;cursor:pointer; }
+            .grid-pointer-tools .pointer-camera:hover { color:#e2e8f0; }
+            .grid-pointer-tools .pointer-camera:has(input:checked) { border-color:#4b527a;color:#e0e7ff; }
+            .grid-pointer-tools input[type="checkbox"] { accent-color:#818cf8;width:13px;height:13px;margin:0; }
+            .grid-pointer-tools .pointer-footer { display:flex;align-items:center;justify-content:space-between;gap:8px;border-top:1px solid #343849;padding-top:8px; }
+            .grid-pointer-tools .pointer-action { display:flex;align-items:center;gap:5px;height:24px;padding:0 8px;border:1px solid #343849;border-radius:6px;background:#202331;color:#c7d2fe;font-size:11px; }
+            .grid-pointer-tools .pointer-action.pointer-reset { border-color:transparent;background:transparent;color:#94a3b8; }
+            .grid-pointer-tools .pointer-action:hover { color:#e2e8f0; }
         `;
         root.append(style);
         root.addEventListener('keydown', (event) => event.stopPropagation());
         root.addEventListener('keyup', (event) => event.stopPropagation());
-        const make = (tag, text, css = '') => {
+        const make = (tag, text, className = '') => {
             const element = document.createElement(tag);
             if (text) element.textContent = text;
-            if (css) element.style.cssText = css;
+            if (className) element.className = className;
             return element;
         };
-        root.append(make('p', 'Choose how each mouse button interacts with the scene.', 'margin:0 0 12px;color:#94a3b8;font-size:12px;'));
+        const chip = (preference, text, label, help) => {
+            const row = make('label', '', 'pointer-camera');
+            const input = document.createElement('input');
+            input.type = 'checkbox';
+            input.dataset.preference = preference;
+            input.setAttribute('aria-label', label);
+            row.title = input.title = help;
+            input.addEventListener('change', () => this.setPreferences({ [preference]: input.checked }));
+            row.append(input, make('span', text));
+            return row;
+        };
         for (const [key, label, defaultLabel] of [['left', 'Left mouse', 'Select'], ['right', 'Right mouse', 'Menu']]) {
             if (buttonKey && key !== buttonKey) continue;
-            const section = make('section', '');
-            section.className = 'pointer-row';
-            const badge = make('span', key === 'left' ? 'L' : 'R');
-            badge.className = 'pointer-badge';
-            const identity = make('div', '');
-            const status = make('p', '', 'margin:3px 0 0;color:#94a3b8;font-size:11px;');
+            const section = make('section', '', 'pointer-row');
+            const head = make('div', '', 'pointer-head');
+            const status = make('p', '', 'pointer-status');
             status.dataset.pointerStatus = key;
-            identity.append(make('strong', label), status);
-            const choices = make('div', '', 'display:grid;grid-template-columns:1fr 1fr;gap:6px;');
-            choices.className = 'pointer-choices';
+            head.append(make('span', key === 'left' ? 'L' : 'R', 'pointer-badge'), make('strong', label), status);
+            const controls = make('div', '', 'pointer-controls');
+            const choices = make('div', '', 'pointer-choices');
             choices.setAttribute('role', 'group');
             choices.setAttribute('aria-label', `${label} tool`);
             for (const [tool, title, icon] of [['default', defaultLabel, key === 'left' ? 'pointer' : 'menu'], ['draw', 'Draw', 'edit']]) {
-                const button = make('button', '');
+                const button = make('button', '', 'pointer-tool');
                 button.type = 'button';
-                button.className = 'pointer-tool';
                 button.dataset.toolButton = key;
                 button.dataset.tool = tool;
                 button.setAttribute('aria-label', `${label}: ${key === 'right' && tool === 'default' ? 'Context menu' : title}`);
                 button.title = tool === 'draw' ? 'Draw in the scene and open Drawing Tools. Camera drag turns off.'
-                    : key === 'right' ? 'Open context menus. Selecting Menu turns camera drag on.' : 'Restore drag selection. Toggle click selection below.';
-                button.append(createGridIcon(icon, { size:18 }), make('span', title));
+                    : key === 'right' ? 'Open context menus. Selecting Menu turns camera drag on.' : 'Restore drag selection. Toggle click selection beside it.';
+                button.append(createGridIcon(icon, { size:14 }), make('span', title));
                 button.addEventListener('click', () => this.selectTool(key, tool));
                 choices.append(button);
             }
-            section.append(badge, identity, choices);
-            for (const [selectionKey, title, help] of key === 'left' ? [
-                ['leftClickSelection', 'Click selection', 'Click an object to select it; drag the object to move it. Shift-click adds or removes objects. Works with drag selection; turns off drawing.'],
-                ['leftDragSelection', 'Drag selection', 'Drag a box to select objects. Works with click selection; turns off camera drag and drawing.']
-            ] : []) {
-                const selectionRow = make('label', '');
-                selectionRow.className = 'pointer-camera';
-                const selection = document.createElement('input');
-                selection.type = 'checkbox';
-                selection.dataset.preference = selectionKey;
-                selection.setAttribute('aria-label', `${label} ${title.toLowerCase()}`);
-                selection.title = help;
-                selection.addEventListener('change', () => this.setPreferences({ [selectionKey]: selection.checked }));
-                selectionRow.append(selection, createGridIcon('pointer', { size:15 }), make('span', title));
-                section.append(selectionRow);
-            }
-            {
-                const cameraRow = make('label', '');
-                cameraRow.className = 'pointer-camera';
-                const camera = document.createElement('input');
-                camera.type = 'checkbox';
-                const cameraKey = `${key}DragCamera`;
-                camera.dataset.preference = cameraKey;
-                camera.title = key === 'left'
-                    ? 'When enabled, left-drag moves the camera instead of box selection or drawing. Clicks still select. Draw and Select turn this off; you can override it afterward.'
-                    : 'When enabled, right-drag moves the camera. Movement style is set in Cyberdeck Settings → General. Draw turns this off; Menu turns it on. You can override it afterward.';
-                camera.addEventListener('change', () => this.setPreferences({ [cameraKey]: camera.checked }));
-                cameraRow.append(camera, createGridIcon('camera', { size:15 }), make('span', `${key === 'left' ? 'Left' : 'Right'}-drag moves camera`));
-                section.append(cameraRow);
-            }
+            controls.append(choices);
+            if (key === 'left') controls.append(
+                chip('leftClickSelection', 'Click select', 'Left mouse click selection',
+                    'Click an object to select it; drag the object to move it. Shift-click adds or removes objects. Works with drag selection; turns off drawing.'),
+                chip('leftDragSelection', 'Drag select', 'Left mouse drag selection',
+                    'Drag a box to select objects. Works with click selection; turns off camera drag and drawing.'));
+            controls.append(chip(`${key}DragCamera`, 'Camera drag', `${key === 'left' ? 'Left' : 'Right'}-drag moves camera`, key === 'left'
+                ? 'When enabled, left-drag moves the camera instead of box selection or drawing; in Flatland it drags the canvas. Clicks still select. Draw and Select turn this off; you can override it afterward.'
+                : 'When enabled, right-drag moves the camera; in Flatland it drags the canvas. Movement style is set in Cyberdeck Settings → General. Draw turns this off; Menu turns it on. You can override it afterward.'));
+            section.append(head, controls);
             root.append(section);
         }
-        const footer = make('div', '', 'display:flex;align-items:center;justify-content:space-between;gap:10px;border-top:1px solid #343849;padding-top:12px;');
-        const draw = make('button', '', 'display:flex;align-items:center;gap:6px;padding:6px 9px;border:1px solid #343849;border-radius:6px;background:#202331;color:#c7d2fe;font-size:11px;');
+        const footer = make('div', '', 'pointer-footer');
+        const draw = make('button', '', 'pointer-action');
         draw.type = 'button';
-        draw.append(createGridIcon('edit', {size:15}), make('span', 'Drawing Tools'));
+        draw.append(createGridIcon('edit', {size:13}), make('span', 'Drawing Tools'));
         draw.addEventListener('click', () => this.openDrawingTools());
-        const reset = make('button', '', 'display:flex;align-items:center;gap:6px;padding:6px 9px;border:0;border-radius:6px;background:transparent;color:#94a3b8;font-size:11px;');
+        const reset = make('button', '', 'pointer-action pointer-reset');
         reset.type = 'button';
-        reset.append(createGridIcon('reset', {size:14}), make('span', 'Reset'));
+        reset.append(createGridIcon('reset', {size:13}), make('span', 'Reset'));
         reset.setAttribute('aria-label', buttonKey ? `Reset ${buttonKey} mouse action` : 'Reset mouse actions');
         reset.addEventListener('click', () => this.setPreferences(buttonKey
             ? { [buttonKey]: 'default', [`${buttonKey}DragCamera`]: buttonKey === 'right', ...(buttonKey === 'left' ? { leftDragSelection:true, leftClickSelection:false } : {}) }
@@ -301,7 +299,7 @@ export class PointerTools {
         footer.append(draw, reset);
         root.append(footer);
         this.refreshPanel(root);
-        return { title:'Pointer Tools', content:root, width:620, height:buttonKey ? 350 : 440, resizable:true };
+        return { title:'Pointer Tools', content:root, width:buttonKey ? 300 : 400, height:buttonKey ? 200 : 268, resizable:true };
     }
 
     refreshPanel(root) {
@@ -339,11 +337,16 @@ export class PointerTools {
         if (!camera || scene.freeLookActive || scene.cameraDirector?.activeId != null
             || this.grid.modules.get('core.webxr')?.api?.isPresenting?.()
             || (this.preferences.drawingTool !== 'erase' && !wi._canLocally('entity:spawn'))) return true;
-        const normal = scene.api.getViewMode?.() === 'flatland'
+        const flatland = scene.api.getViewMode?.() === 'flatland';
+        const floor = flatland || this.preferences.flatDrawing === true;
+        const normal = floor
             ? new THREE.Vector3(0, 1, 0) : camera.getWorldDirection(new THREE.Vector3()).negate();
-        const origin = scene.api.getViewMode?.() === 'flatland' ? new THREE.Vector3(0, 0.01, 0)
+        const origin = floor ? new THREE.Vector3(0, FLOOR_DRAW_HEIGHT, 0)
             : camera.getWorldPosition(new THREE.Vector3()).addScaledVector(normal, -this.preferences.distance);
         const session = {
+            // The overhead Flatland ray always meets the floor beneath the
+            // cursor; only the 3D view can aim past a usable distance.
+            reach: floor && !flatland ? FLOOR_DRAW_REACH : Infinity,
             button: event.button, pointerId: event.pointerId, canvas: scene.renderer.domElement,
             camera, plane: new THREE.Plane().setFromNormalAndCoplanarPoint(normal, origin),
             normal, points: [], eraseEdits:new Map(), preferences: { ...this.preferences }, preview: null, scene: scene.scene, dirty: true
@@ -355,6 +358,23 @@ export class PointerTools {
         try { session.canvas.setPointerCapture(event.pointerId); } catch { /* Window release remains a fallback. */ }
         this.update();
         return true;
+    }
+
+    /** Finger entry points for the touch layer's interact mode. The primary
+     * action stands in for the left button; anything else stays a cursor drag. */
+    beginTouch(clientX, clientY) {
+        return this.begin({ button: 0, pointerId: TOUCH_POINTER_ID, clientX, clientY,
+            preventDefault() {}, stopPropagation() {} }) === true;
+    }
+
+    moveTouch(clientX, clientY) {
+        this.move({ pointerId: TOUCH_POINTER_ID, buttons: 1, clientX, clientY });
+    }
+
+    endTouch(clientX, clientY, { cancelled = false } = {}) {
+        if (this.session?.pointerId !== TOUCH_POINTER_ID) return;
+        if (cancelled) this.cancel();
+        else this.release({ pointerId: TOUCH_POINTER_ID, button: 0, clientX, clientY });
     }
 
     sample(event) {
@@ -369,6 +389,7 @@ export class PointerTools {
         ), s.camera);
         const point = raycaster.ray.intersectPlane(s.plane, new THREE.Vector3());
         if (!point || !point.toArray().every(Number.isFinite)) return;
+        if (raycaster.ray.origin.distanceTo(point) > s.reach) return;
         if (s.points.length >= MAX_STROKE_POINTS) {
             if (!s.limitNotified) this.grid.modules.get('core.ui')?.api?.showNotification?.('Stroke limit reached. Release and start another stroke to keep drawing.', 3000);
             s.limitNotified = true;
