@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { EventEmitter } from 'node:events';
+import { validateWorldAction, worldActionLimit, WORLD_ACTION_GRANT_TTL } from '../index.js';
 
 const MAX_BYTES = 256 * 1024;
 const RELOAD_TTL = 120_000;
@@ -19,6 +20,15 @@ export class DelegationBridge extends EventEmitter {
         this.controllerSocket = controllerSocket;
         this.closed = false;
         this.coreImagesEnabled = false;
+        this.worldActionsEnabled = false;
+        this.worldActionGrantId = null;
+        this.worldActionRequests = new Set();
+        this.worldActionCount = 0;
+        this.worldActionMode = 'short';
+        this.worldActionExpiresAt = null;
+        this.worldActionEnableIntent = null;
+        this.worldActionEnableIntents = new Set();
+        this.worldActionBusy = false;
         this.token = crypto.randomBytes(32).toString('hex');
         this.connectionId = crypto.randomUUID();
         this.inspections = new Map();
@@ -42,6 +52,7 @@ export class DelegationBridge extends EventEmitter {
 
     prepareReload() {
         this.assertActive();
+        this.setWorldActions(false);
         clearTimeout(this.reloadTimer);
         this.reloadHandoff = { token: crypto.randomBytes(32).toString('hex'), expiresAt: Date.now() + RELOAD_TTL };
         this.reloadTimer = setTimeout(() => {
@@ -112,6 +123,7 @@ export class DelegationBridge extends EventEmitter {
     }
 
     publicStatus(platform = process.platform) {
+        this._expireWorldActions();
         const quote = (value) => `'${value.replaceAll("'", "'\\''")}'`;
         const shellQuote = platform === 'win32'
             ? (value) => `'${value.replaceAll("'", "''")}'` : quote;
@@ -119,6 +131,13 @@ export class DelegationBridge extends EventEmitter {
             setupShell: platform === 'win32' ? 'PowerShell' : 'a POSIX shell',
             enabled: !this.closed && !!this.controllerSocket,
             coreImagesEnabled: !this.closed && !!this.controllerSocket && this.coreImagesEnabled,
+            worldActionsEnabled: !this.closed && !!this.controllerSocket && this.worldActionsEnabled,
+            worldActionGrantId: this.worldActionGrantId,
+            worldActionMode: this.worldActionMode,
+            worldActionLimit: worldActionLimit(this.worldActionMode),
+            worldActionExpiresAt: this.worldActionExpiresAt,
+            worldActionEnableIntent: this.worldActionEnableIntent,
+            remainingWorldActions: this.worldActionsEnabled ? worldActionLimit(this.worldActionMode) - this.worldActionCount : 0,
             connectionId: this.connectionId,
             connectionFile: this.closed ? null : this.file,
             setupCommand: this.closed ? null :
@@ -212,7 +231,27 @@ export class DelegationBridge extends EventEmitter {
 
     async invoke(method, params, signal) {
         this.assertActive();
+        this._expireWorldActions();
         if (!params || typeof params !== 'object' || Array.isArray(params)) throw new Error('Invalid delegation arguments');
+        if (method === 'world_action') {
+            validateWorldAction(params);
+            if (!this.worldActionsEnabled) throw new Error('Enable direct world actions in this AI Dev window first');
+            if (this.worldActionBusy) throw new Error('A direct world action is already pending; no queue is available');
+            if (this.worldActionRequests.has(params.requestId)) throw new Error('Direct world action requestId replay rejected; inspect before new work');
+            if (this.worldActionRequests.size >= 100000) throw new Error('Reconnect before submitting more direct world actions');
+            if (this.worldActionCount >= worldActionLimit(this.worldActionMode)) throw new Error('Direct world action budget exhausted; disable and re-enable explicitly');
+            this.worldActionRequests.add(params.requestId);
+            this.worldActionCount++;
+            this.worldActionBusy = true;
+            const grantId = this.worldActionGrantId;
+            try {
+                const result = await this.inspect(method, { ...params, grantId }, signal);
+                this.assertActive();
+                this._expireWorldActions();
+                if (!this.worldActionsEnabled || this.worldActionGrantId !== grantId) throw new Error('Direct world action grant revoked');
+                return { ...result, remainingActions: worldActionLimit(this.worldActionMode) - this.worldActionCount };
+            } finally { this.worldActionBusy = false; }
+        }
         if (method === 'core_image') {
             if (!this.coreImagesEnabled) throw new Error('Enable core image testing in AI Dev Options first');
             const fields = { status: [], install: ['path'], activate: ['imageId'], bundled: [], reload: [] };
@@ -244,6 +283,11 @@ export class DelegationBridge extends EventEmitter {
         if (method === 'status') {
             return {
                 connected: true,
+                worldActionsEnabled: this.worldActionsEnabled,
+                worldActionMode: this.worldActionMode,
+                worldActionLimit: worldActionLimit(this.worldActionMode),
+                worldActionExpiresAt: this.worldActionExpiresAt,
+                remainingWorldActions: this.worldActionsEnabled ? worldActionLimit(this.worldActionMode) - this.worldActionCount : 0,
                 tasks: [...this.session.threads].map((id) => this.host.threads.get(id))
                     .filter((thread) => thread?.delegated && thread.mode === 'module')
                     .map((thread) => {
@@ -372,6 +416,44 @@ export class DelegationBridge extends EventEmitter {
         return { taskId: thread.id, turnId: started.turnId, status: this._snapshot(thread).status };
     }
 
+    _expireWorldActions() {
+        if (this.worldActionsEnabled && this.worldActionExpiresAt <= Date.now()) this.setWorldActions(false);
+    }
+
+    setWorldActions(enabled, mode = 'short', enableIntent) {
+        this.assertActive();
+        if (typeof enabled !== 'boolean') throw new Error('Choose whether to enable direct world actions');
+        if (enabled) {
+            worldActionLimit(mode);
+            if (this.worldActionsEnabled && mode !== this.worldActionMode) throw new Error('Revoke direct actions before changing mode');
+        }
+        if (enabled === this.worldActionsEnabled) return;
+        if (enabled) {
+            if (typeof enableIntent !== 'string' || !/^[a-zA-Z0-9_-]{1,100}$/.test(enableIntent) ||
+                this.worldActionEnableIntents.has(enableIntent)) throw new Error('Fresh explicit renderer enable intent required');
+            if (this.worldActionEnableIntents.size >= 1000) throw new Error('Reconnect before granting more direct actions');
+            this.worldActionEnableIntents.add(enableIntent);
+            this.worldActionMode = mode;
+        }
+        clearTimeout(this.worldActionTimer);
+        this.worldActionsEnabled = enabled;
+        this.worldActionGrantId = enabled ? crypto.randomUUID() : null;
+        this.worldActionEnableIntent = enabled ? enableIntent : null;
+        this.worldActionExpiresAt = enabled ? Date.now() + WORLD_ACTION_GRANT_TTL : null;
+        if (enabled) {
+            this.worldActionTimer = setTimeout(() => {
+                this.setWorldActions(false);
+                this.host._broadcastSession(this.session, { type: 'delegation/updated', payload: this.publicStatus() });
+            }, WORLD_ACTION_GRANT_TTL);
+            this.worldActionTimer.unref?.();
+        }
+        if (enabled) this.worldActionCount = 0;
+        // Replay IDs stay intact for the endpoint lifetime, including re-grants.
+        for (const pending of this.inspections.values()) {
+            if (pending.method === 'world_action') pending.finish(new Error('Direct world actions revoked'));
+        }
+    }
+
     inspect(method, args, signal) {
         this.assertActive();
         if (this.inspections.size >= 4) throw new Error('Too many pending Grid inspections');
@@ -379,6 +461,10 @@ export class DelegationBridge extends EventEmitter {
         return new Promise((resolve, reject) => {
             const requestId = crypto.randomUUID();
             const finish = (error, value) => {
+                if (!this.inspections.has(requestId)) return;
+                if (error && method === 'world_action') {
+                    try { this.controllerSocket?.send(JSON.stringify({ type: 'inspection/cancel', payload: { requestId } })); } catch { /* disconnected */ }
+                }
                 clearTimeout(timer);
                 signal?.removeEventListener('abort', abort);
                 this.inspections.delete(requestId);
@@ -390,7 +476,7 @@ export class DelegationBridge extends EventEmitter {
             signal?.addEventListener('abort', abort, { once: true });
             try {
                 this.controllerSocket.send(JSON.stringify({ type: 'inspection/request', payload: {
-                    requestId, connectionId: this.connectionId, method, arguments: args
+                    requestId, connectionId: this.connectionId, method, arguments: args, expiresAt: Date.now() + 10_000
                 } }));
             } catch (error) { finish(error); }
         });
@@ -438,6 +524,7 @@ export class DelegationBridge extends EventEmitter {
     close() {
         if (this.closed) return;
         this.closed = true; // Revoke synchronously before any asynchronous stop.
+        clearTimeout(this.worldActionTimer);
         clearTimeout(this.reloadTimer);
         this.reloadHandoff = null;
         this._cancelWork();
