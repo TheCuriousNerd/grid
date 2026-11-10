@@ -738,7 +738,9 @@ retained first/third-person pose and Walk/Fly preference on exit. Authored
 cameras and WebXR suspend its lens and presentation rather than mixing camera
 types. Presence, physics, audio, navigation, persistence, Prefabs, and
 replication continue to use canonical state and the public grounded player
-pose.
+pose. Whiteboard navigation — middle-drag, the Pointer Tools camera-drag
+gestures, and wheel zoom toward the cursor — moves that same anchor; do not add
+a separate camera offset, and do not lock the pointer for a canvas drag.
 
 `FlatlandPresentationManager` applies viewer-only matrices after ordinary
 module updates and shares them with WebGL rendering, raycasts, selection,
@@ -756,7 +758,9 @@ unload and rebind after scene/input/physics/presence/UI reloads. See
 ### Pointer drawing, erasing, and live previews
 
 Pointer Tools owns left/right drawing assignment without competing with the
-existing selection, menu, camera, or gizmo routes. A completed brush gesture
+existing selection, menu, camera, or gizmo routes. The Drawing Tools **Draw on
+floor** preference chooses the stroke surface (grid floor instead of the
+camera-facing plane) and must never switch the view mode. A completed brush gesture
 creates one bounded `core:stroke` object through the permission-aware active
 world API and therefore one persistence/replication/undo commit. Section and
 whole-stroke erasing preview locally while held, batch all affected strokes
@@ -2351,6 +2355,29 @@ Move mode (the base posture):
   both disc and VRM avatars, independently of desktop right-drag preferences.
 - Either screen edge: slide up or down for altitude (fly mode; `up`/`down` are
   already no-ops in walk mode).
+
+Flat canvas (Flatland), both modes: `resolveCanvasMode` tells the touch layer
+the world is a canvas, asked per touch and never cached. There the right half
+classifies as `pan` instead of `look` and drags the canvas pixel for pixel
+(raw pixels, not look sensitivity), and two available fingers become a `pinch`
+wherever they landed: their midpoint drags the canvas and their spacing zooms
+around it. Starting a pinch releases the joystick, a third finger is ignored,
+and the finger left behind keeps panning. A finger already carrying an object
+or holding a long-press menu is never promoted. Both gestures accumulate in
+`InputController.addCanvasGesture` and `core.scene` drains them with
+`consumeCanvasGesture()` (on the module object and the api) into the same
+anchor pan and cursor-anchored zoom the mouse uses. The left-half joystick
+still moves the anchor.
+
+Finger drawing (interact mode, any view): when a cursor drag starts, the touch
+layer asks `core.ui`'s `getTouchStrokeTool()` (via `resolveStrokeTool`) to
+begin a stroke at the original touch point. If the left action is Draw the
+finger drives `PointerTools.beginTouch/moveTouch/endTouch` under the reserved
+pointer id `'touch'` and no synthetic mouse drag is dispatched; otherwise
+`begin` answers false and the ordinary synthetic drag runs. Lifting commits,
+`touchcancel`, a mode swap, or disable discards. Draw still rejects synthetic
+mouse events and non-mouse pointer events; this entry point is the only touch
+route, so do not loosen those guards to make touch draw.
 
 Interact mode: every owned touch is a synthetic mouse cursor, one at a time.
 A drag past the tap slop dispatches `mousedown` (at the original touch point,

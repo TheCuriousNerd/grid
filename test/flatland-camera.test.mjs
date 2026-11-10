@@ -34,7 +34,14 @@ const FLATLAND_METHODS = [
     '_handleFlatlandInput',
     '_updateTargetingReticleVisibility',
     'handleInput',
-    'onCanvasWheel'
+    'onCanvasWheel',
+    'onWindowMouseMove',
+    'onWindowMouseUp',
+    '_flatlandUnitsPerPixel',
+    '_zoomFlatlandAt',
+    '_setFlatlandPanCursor',
+    '_queueFlatlandPan',
+    '_endFlatlandPan'
 ];
 
 function assertMatrixClose(actual, expected, message = 'matrices should match') {
@@ -818,4 +825,125 @@ test('depth presentation preserves skinned material arrays, alpha flags and intr
     }
     skin.skeleton.dispose();skin.geometry.dispose();alpha.geometry.dispose();
     opaque.dispose();cutout.dispose();blend.dispose();
+});
+
+test('Flatland drags the canvas with the cursor and zooms toward it', (t) => {
+    const previousWindow = globalThis.window;
+    // 600px tall at the default 20-unit view: thirty pixels per world unit.
+    globalThis.window = { innerWidth: 1200, innerHeight: 600 };
+    const previousDocument = globalThis.document;
+    globalThis.document = { pointerLockElement: null };
+    t.after(() => {
+        if (previousWindow === undefined) delete globalThis.window;
+        else globalThis.window = previousWindow;
+        if (previousDocument === undefined) delete globalThis.document;
+        else globalThis.document = previousDocument;
+    });
+    const { scene } = createHarness();
+    const canvas = { style: { cursor: 'crosshair' } };
+    scene.renderer = { domElement: canvas };
+    let rightCamera = true;
+    const ui = { api: { isRightDragCameraEnabled: () => rightCamera } };
+    const get = scene.grid.modules.get;
+    scene.grid.modules.get = (id) => id === 'core.ui' ? ui : get(id);
+    scene.api.setViewMode('flatland');
+    const start = scene.flatlandPlayerPosition.clone();
+    const close = (actual, expected, message) => assert.ok(Math.abs(actual - expected) < 1e-9, message);
+
+    // Right-drag arms after the click-jitter threshold, then pans 1:1.
+    scene.rightDown = { travel: 0, moved: false };
+    scene.onWindowMouseMove({ movementX: 6, movementY: 0, target: canvas });
+    assert.equal(scene.rightDown.moved, true);
+    scene.onWindowMouseMove({ movementX: 30, movementY: 60, target: canvas });
+    assert.equal(canvas.style.cursor, 'grabbing');
+    scene.handleInput(0);
+    close(scene.flatlandPlayerPosition.x, start.x - 1, 'dragging right moves the view left');
+    close(scene.flatlandPlayerPosition.z, start.z - 2, 'dragging down moves the view north');
+    close(scene.flatlandCamera.position.x, scene.flatlandPlayerPosition.x, 'the camera follows the anchor');
+    scene.onWindowMouseUp({ button: 2, target: {} });
+    assert.equal(canvas.style.cursor, 'crosshair', 'the previous cursor returns');
+
+    // With camera drag off the right button belongs to its tool.
+    rightCamera = false;
+    scene.rightDown = { travel: 0, moved: true };
+    scene.onWindowMouseMove({ movementX: 90, movementY: 90, target: canvas });
+    const parked = scene.flatlandPlayerPosition.clone();
+    scene.handleInput(0);
+    assert.deepEqual(scene.flatlandPlayerPosition.toArray(), parked.toArray());
+    scene.rightDown = null;
+
+    // Middle-drag pans until the button is released.
+    scene.middlePanDown = true;
+    scene.onWindowMouseMove({ movementX: -30, movementY: 0, buttons: 4, target: canvas });
+    scene.handleInput(0);
+    close(scene.flatlandPlayerPosition.x, parked.x + 1);
+    scene.onWindowMouseUp({ button: 1, target: canvas });
+    assert.equal(scene.middlePanDown, false);
+    scene.onWindowMouseMove({ movementX: -30, movementY: 0, buttons: 0, target: canvas });
+    scene.handleInput(0);
+    close(scene.flatlandPlayerPosition.x, parked.x + 1, 'a released button stops panning');
+
+    // Zoom keeps the world point under the cursor fixed on screen.
+    const worldAt = (clientX, clientY) => {
+        const scale = scene.flatlandViewHeight / 600;
+        return [scene.flatlandPlayerPosition.x + (clientX - 600) * scale,
+            scene.flatlandPlayerPosition.z + (clientY - 300) * scale];
+    };
+    const before = worldAt(900, 150);
+    scene.onCanvasWheel({ deltaY: -200, deltaMode: 0, clientX: 900, clientY: 150, preventDefault() {} });
+    assert.ok(scene.flatlandViewHeight < DEFAULT_FLATLAND_VIEW_HEIGHT);
+    const after = worldAt(900, 150);
+    close(after[0], before[0], 'cursor X stays put');
+    close(after[1], before[1], 'cursor Z stays put');
+
+    // At the zoom limit nothing changes, so the canvas must not slide.
+    scene.api.setFlatlandViewHeight(MIN_FLATLAND_VIEW_HEIGHT, { persist: false });
+    const limit = scene.flatlandPlayerPosition.clone();
+    scene.onCanvasWheel({ deltaY: -200, deltaMode: 0, clientX: 900, clientY: 150, preventDefault() {} });
+    assert.deepEqual(scene.flatlandPlayerPosition.toArray(), limit.toArray());
+});
+
+test('Flatland applies touch canvas drags and pinches from core.input', (t) => {
+    const previousWindow = globalThis.window;
+    globalThis.window = { innerWidth: 1200, innerHeight: 600 };
+    t.after(() => {
+        if (previousWindow === undefined) delete globalThis.window;
+        else globalThis.window = previousWindow;
+    });
+    const input = createInput();
+    let pending = null;
+    input.consumeCanvasGesture = () => {
+        const gesture = pending;
+        pending = null;
+        return gesture;
+    };
+    const { scene } = createHarness({ input });
+    scene.api.setViewMode('flatland');
+    const start = scene.flatlandPlayerPosition.clone();
+    const close = (actual, expected, message) => assert.ok(Math.abs(actual - expected) < 1e-9, message);
+
+    // Thirty pixels per world unit: the canvas follows the finger.
+    pending = { panX: 60, panY: -30, scale: 1, centerX: null, centerY: null };
+    scene.handleInput(0);
+    close(scene.flatlandPlayerPosition.x, start.x - 2);
+    close(scene.flatlandPlayerPosition.z, start.z + 1);
+
+    // A pinch keeps the world point under the fingers' midpoint in place.
+    const worldAt = (clientX, clientY) => {
+        const scale = scene.flatlandViewHeight / 600;
+        return [scene.flatlandPlayerPosition.x + (clientX - 600) * scale,
+            scene.flatlandPlayerPosition.z + (clientY - 300) * scale];
+    };
+    const before = worldAt(900, 450);
+    pending = { panX: 0, panY: 0, scale: 0.5, centerX: 900, centerY: 450 };
+    scene.handleInput(0);
+    close(scene.flatlandViewHeight, DEFAULT_FLATLAND_VIEW_HEIGHT / 2);
+    const after = worldAt(900, 450);
+    close(after[0], before[0]);
+    close(after[1], before[1]);
+
+    // Nothing queued leaves the view alone.
+    const parked = scene.flatlandPlayerPosition.clone();
+    scene.handleInput(0);
+    assert.deepEqual(scene.flatlandPlayerPosition.toArray(), parked.toArray());
 });
