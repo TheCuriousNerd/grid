@@ -2,6 +2,8 @@ import * as THREE from 'three';
 import { VRMRagdollWorld } from './VRMRagdollConstraints.js';
 import { normalizeRagdollStart, RAGDOLL_HIP_OFFSET_LIMIT } from '../../../../shared/avatar-emotes.js';
 
+const REMOTE_STEPS_PER_SAMPLE = 8;
+
 const REFERENCE_RIG = {
     hips: [null, [0, 0.9, 0]], spine: ['hips', [0, 0.24, 0]],
     chest: ['spine', [0, 0.18, 0]], neck: ['chest', [0, 0.14, 0]], head: ['neck', [0, 0.12, 0]],
@@ -97,6 +99,7 @@ export function createRagdollEmote(duration, vrm = null) {
     const names = [...nodes.keys()], snapshots = [];
     let world, environment = null, initialMatrix = new THREE.Matrix4(), initialRotation = new THREE.Quaternion(), worldScale = 1;
     let physicsStart = null, startKey = null, sessionKey = null, lastNow = null, lastTime = 0, identity = null, liveAccumulator = 0;
+    let remoteTargetTime = 0, remoteSteps = 0;
     const obstacles = new Map(), obstacleOwner = Symbol('ragdoll-obstacles');
     const canonicalMatrix = () => {
         const matrix = environment?.matrix?.()?.clone?.() || new THREE.Matrix4();
@@ -156,6 +159,7 @@ export function createRagdollEmote(duration, vrm = null) {
     const start = options => {
         world?.destroy();
         obstacles.clear(); snapshots.length = 0; lastTime = 0; liveAccumulator = 0;
+        remoteTargetTime = 0; remoteSteps = 0;
         initialMatrix = canonicalMatrix();
         const input = environment?.capture?.();
         for (const [name, node] of nodes) { node.position.copy(defaults.get(name).position); node.quaternion.copy(defaults.get(name).rotation); }
@@ -220,8 +224,9 @@ export function createRagdollEmote(duration, vrm = null) {
         sample(time, body = 'full', options = {}) {
         const simulationTime = THREE.MathUtils.clamp(time, 0, duration);
         const incoming = normalizeRagdollStart(options.ragdoll), key = incoming ? JSON.stringify(incoming) : null;
-        if (!world || key !== startKey || (options.session != null && options.session !== sessionKey)
-            || (environment && options.loop && simulationTime < lastTime)) start(options);
+        const restarting = !world || key !== startKey || (options.session != null && options.session !== sessionKey)
+            || (environment && options.loop && simulationTime < lastTime);
+        if (restarting) start(options);
         lastTime = simulationTime;
         const now = performance.now();
         const index = Math.floor(simulationTime * 60 + 1e-8);
@@ -234,10 +239,25 @@ export function createRagdollEmote(duration, vrm = null) {
                 dispose(); return { bones: [], expressions: [], hips: null };
             }
             const delta = THREE.MathUtils.clamp(Number.isFinite(options.delta) ? options.delta : (now - lastNow) / 1000 * (options.speed || 1), 0, 0.1);
-            // Step in bounded chunks, refreshing geometry and moving-surface
-            // velocities each time. Held poses remain live when support moves.
-            liveAccumulator += delta;
-            while (liveAccumulator + 1e-8 >= 1 / 60) { syncScene(1 / 60); world.step(1 / 60); liveAccumulator -= 1 / 60; }
+            if (incoming || options.session != null) {
+                // A late packet/new VRM lease must reconstruct at the sender's
+                // playback time, rather than exposing a new fall from rest.
+                // Amortize catch-up so repeated remote restarts/time jumps
+                // cannot run a whole clip's physics in one renderer frame.
+                remoteTargetTime = Math.max(simulationTime, remoteTargetTime + (restarting ? 0 : delta));
+                const targetSteps = Math.floor(remoteTargetTime * 60 + 1e-8);
+                for (let i = 0; i < REMOTE_STEPS_PER_SAMPLE && remoteSteps < targetSteps; i++, remoteSteps++) {
+                    syncScene(1 / 60); world.step(1 / 60);
+                }
+                if (remoteSteps < targetSteps) {
+                    lastNow = now;
+                    return { bones: [], expressions: [], hips: null };
+                }
+            } else {
+                // Held poses remain live when support moves or disappears.
+                liveAccumulator += delta;
+                while (liveAccumulator + 1e-8 >= 1 / 60) { syncScene(1 / 60); world.step(1 / 60); liveAccumulator -= 1 / 60; }
+            }
             packed = capture();
         } else {
             while (snapshots.length <= index) { world.step(1 / 60); snapshots.push(capture()); }
