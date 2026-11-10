@@ -300,15 +300,28 @@ Approval requests now open a blocking card over the DEV conversation and also
 remain in the transcript. **Review later** dismisses only the popup; the request
 stays visible until it is answered or expires.
 
-## Delegate from the Codex app
+## External MCP clients and Codex delegation
 
 AI Dev can act as a delegated agent for Codex on the same computer. In the DEV
-window, open **Options**, select **Enable Codex delegation**, and copy the setup
+window, open **Options**, select **Enable MCP connection**, and copy the setup
 command. Run that command in the indicated shell (PowerShell on Windows, a
 POSIX shell on macOS/Linux) with `codex` and `node` available, then
 reconnect the MCP server in Codex (or restart Codex). The command registers the
 `grid-dev` stdio MCP companion using a private connection file; enabling the
 feature does not change your Codex configuration automatically.
+
+You can connect any local MCP client without running `codex mcp add`. With
+**MCP connection** enabled, choose **MCP client JSON** (the default) and copy
+the `mcpServers` entry into your client's MCP settings. Clients with a form can
+use `command` and `args` from that entry. Alternatively, choose **Direct Node
+command** for the stdio launch command. Your MCP client starts the Node
+companion and exchanges MCP messages over stdin/stdout; running it in an
+ordinary terminal alone does not connect a client. Both options require Node
+on the computer running Grid. The connection file stays private and access
+ends when the MCP connection is disabled or its owning Grid window disconnects.
+Inspection and direct world actions do not start a provider or require Codex
+CLI. Direct edits require the separate grant described below; delegated
+conversations inside AI Dev still require Codex CLI.
 
 Codex receives task tools: `grid_dev_status`, `grid_dev_delegate`,
 `grid_dev_read`, `grid_dev_follow_up`, and `grid_dev_interrupt`. For example,
@@ -339,6 +352,106 @@ Grid window that enabled it. Reload, profile changes, or disconnect cancel
 pending inspections. Diagnostics are observations, not a guarantee that a module
 works; use the context and image to verify its effects.
 
+### Direct world actions (separate default-off grant)
+
+The connection/inspection grant does **not** grant direct edit authority. In the
+same owning DEV window, first choose the grant mode (default **Short**, 40
+attempts; explicit **Long session**, 10,000 attempts), then click **Enable direct
+world actions**. Both modes expire after eight hours. Switching mode while
+enabled revokes access immediately and requires another explicit enable click;
+it never upgrades or renews an existing grant. The selected mode is session-only;
+enabled authority is never persisted. These are provider-neutral MCP grants,
+not Codex turn limits or a host workshop's separate object-count guard.
+`grid_dev_world_action` then accepts one bounded action, without creating a
+conversation, starting an adapter, or invoking Codex:
+
+| `action` | `arguments` |
+|---|---|
+| `spawn` | `primitive`, explicit `position`; optional `name`, `color`, `rotation`, `scale`, `torusRadius`, `torusTube` |
+| `move` | `entityId`, `position` (moves an object, not the user or avatar controller) |
+| `transform` | `entityId`, at least one of `position`, `rotation`, `scale` |
+| `rename` | `entityId`, `name` |
+| `interact` / `remove` | `entityId` only |
+
+Primitives are cube, sphere, pyramid, cylinder, plane, capsule, and torus. Vectors are exact
+`{x,y,z}` finite numbers: position ±10000, rotation ±1000 radians, scale
+0.001–50. Names are nonblank, at most 120 characters; colors are `#rrggbb`.
+Unknown fields, actions, nested vector fields, and invalid arguments are rejected.
+The single tool advertises a top-level object with shared `properties`/`required`
+and action-discriminated `oneOf` branches; each branch has a strict argument
+schema. Clients must preserve `oneOf`, `const`, and nested `anyOf` constraints
+(JSON Schema Draft 2020-12). The top-level object is compatible with OpenAI-style
+tool envelopes, but this is not a claim of compatibility with every provider's
+restricted strict-output schema subset. Clients that cannot represent these
+constraints must adapt the schema (for example, expose per-action tools) rather
+than flattening the alternatives into independent action/argument choices.
+Runtime validation remains authoritative; the companion needs no schema library.
+
+MCP `notifications/cancelled` targets the incoming tool-call JSON-RPC ID, not the
+world action's replay `requestId` or an outgoing approval-form ID. Cancellation,
+stdin EOF, stream close, or input error aborts outstanding companion HTTP calls
+and pending direct preparation. Native commit boundaries still apply: cancellation
+does not undo an action that already committed. Keep companion stdin open until
+responses arrive; after cancellation or a lost response, inspect before acting
+again. Cancelling a read dismisses its native approval form without approving or
+declining the underlying Grid request; it remains available in Grid.
+
+1. Call `grid_dev_context` immediately before **each** action. Its
+   `worldActionContext` is null unless this window has the separate grant.
+2. Pass that response's `worldActionContext.contextToken`, a fresh `requestId`,
+   `action`, and `arguments` to `grid_dev_world_action`. For example:
+
+   ```json
+   {"action":"rename","arguments":{"entityId":"<inspected-id>","name":"Marker"},"contextToken":"<latest-context-token>","requestId":"rename-marker-1"}
+   ```
+
+3. Read the result/summary and `remainingActions`, then inspect the exact object
+   again (and optionally capture the scene) to verify the effect.
+
+Tokens are single-use, expire after 30 seconds, and bind to the current paired
+window, profile, grant, and active-layer context. New context inspections replace
+the prior token. Direct submissions have a 10-second execution deadline and no
+queue; concurrent actions and request-ID replays are rejected. Each dispatched
+attempt, including a native permission denial, consumes one of the selected
+mode's 40 or 10,000 attempts per explicit grant. Server and renderer independently
+enforce the fixed mode, budget, and expiry. Re-enabling an already-enabled grant
+does not replenish or extend it. There is no automatic renewal.
+Disable/re-enable manually to authorize another budget; repeated endpoint-lifetime
+replay IDs remain blocked and the endpoint has a 100,000 lifetime submission cap
+(separate from each grant's attempt budget). Native status reports
+`worldActionMode`, `worldActionLimit`, `worldActionExpiresAt`, and
+`remainingWorldActions`. Context reports `mode`, `limit`, `remaining`, and
+`grantExpiresAt`; its separate `expiresAt` still means the 30-second context TTL.
+New grants require a single-use enable intent from the owning renderer UI. The
+renderer binds adoption to that intent's exact mode, connection and layer, then
+pins the returned grant contract; status broadcasts cannot silently replace,
+upgrade, or extend it. MCP/agent tools cannot enable, change mode, or renew grants.
+
+**Disable direct world actions** revokes locally before awaiting the server.
+Disconnect, profile change, context/layer change, relevant core-module reload,
+or AI Dev unload/reload invalidates pending authority. Unlike the separate core
+image testing handoff, direct edit grants are **never** retained across reload.
+There is no tool for granting or approving this authority. All local MCP clients
+using this private connection share the grant and budget.
+
+Actions reuse native `core.ui` permission/authority, persistence/sync and undo
+paths and the existing exclusive world-mutation lease. Spawn uses guarded graph
+placement (one primitive, one undo) with cancellation/rollback. Other edits use
+the same active-entity executors as DEV. Native interactions wait for completion;
+their native side effects may not be undoable or cancellable once dispatched.
+Revocation cannot undo an already-committed action. A timeout or lost result is
+not evidence of no effect: inspect before further work, never blindly replay.
+No arbitrary JavaScript, component editing, files/bytes, private DOM, repository
+access, user-avatar control, background-layer targets, or permission escalation is added. Existing
+Codex task delegation, approvals and inspection behavior remain unchanged.
+
+Both the updated add-on server and renderer, and the newly copied standalone
+MCP companion, are required. Updating source or reloading only the renderer
+does not update a running packaged app/server. After an authorized deployment,
+restart/reload the add-on server and renderer, re-enable the MCP connection,
+reconnect the client so it discovers the new tool, then grant direct actions in
+the owning window. Never copy or disclose the private connection-file contents.
+
 Approvals appear in Grid and, when Codex reads the task, through the client's
 native MCP elicitation UI. **Answer in either client; the first answer wins.**
 Answering in Grid cancels the outstanding native prompt, and answering in Codex
@@ -351,7 +464,7 @@ tool: choices come from the client's user-facing form.
 Delegated tasks use the profile's private sandbox and the exact Grid window
 that enabled delegation. The connector cannot read personal AI Dev conversations
 or choose repository mode. Grid must remain open and connected. **Disconnect
-Codex delegation**, profile changes, module unload/reload, or losing that Grid
+MCP connection**, profile changes, module unload/reload, or losing that Grid
 connection revoke access and stop its active delegated turns. Saved conversations
 remain available. Enable delegation again to reconnect using the same profile's
 setup. AI Dev disables its own `grid-dev` connector to prevent recursive
@@ -762,7 +875,10 @@ launcher, and the older `Contents/Resources/codex` layout. It checks both
 `/Applications` and `~/Applications`, plus common Homebrew executable paths.
 Each candidate must successfully answer `--version`; a broken npm wrapper does
 not prevent trying the app bundle. Set `GRID_CODEX_BIN` to an absolute executable
-path to prefer a particular installation. Gatekeeper/signing constraints depend
+path to prefer a particular installation. If no working CLI is found, AI Dev
+shows installation instructions: run `npm install -g @openai/codex` in a terminal
+on the computer running Grid, then restart Grid and reopen AI Dev.
+Gatekeeper/signing constraints depend
 on the packaging mode and remain separate from AI Dev.
 
 AI Dev checks the selected Codex installation every 30 seconds and before new
