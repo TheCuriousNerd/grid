@@ -435,18 +435,6 @@ contextBridge.exposeInMainWorld('gridDesktop', Object.freeze({
         }
     }),
 
-    // Narrow installed-app adapter: no renderer-provided executable, remote
-    // identity, password, URL, or argument is accepted by main.
-    rustDesk: Object.freeze({
-        async status() {
-            return await ipcRenderer.invoke('grid:rustdesk-status', {});
-        },
-
-        async launch() {
-            return await ipcRenderer.invoke('grid:rustdesk-launch', {});
-        }
-    }),
-
     browserPanel: Object.freeze({
         available: true,
 

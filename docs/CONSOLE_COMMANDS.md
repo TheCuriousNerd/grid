@@ -164,13 +164,15 @@ respectively.
 | Command | Purpose |
 |---|---|
 | `browse [panel\|window\|shared] [url]` | Open a private browser panel, external browser window, or owner-authoritative shared browser. |
-| `share [window\|screen\|rustdesk]` | Explicitly choose an OS source for a placeable Screen Share. `rustdesk` opens the panel and launches an allowlisted installed RustDesk client; choose its window once visible. Remote viewers are view-only. |
+| `share [window\|screen]` | Explicitly choose an OS source for a placeable Screen Share. Remote viewers are view-only. |
 | `screen-share` / `window-share` | Open Screen Share directly in display-only or application-window-only mode. |
 | `windows [list\|summary\|info <id\|title>]` | Inspect managed windows without changing placement, focus, or privacy. |
 
 Screen Share is available only in the Electron app. Its public world anchor
-contains opaque share identity only; OS source IDs, titles, and RustDesk state
-stay local. See [Screen Sharing and RustDesk](./SCREEN_SHARING.md).
+contains opaque share identity only; OS source IDs and titles stay local.
+Future remote desktop support is planned around a generic core controller with
+external modules extending its provider support.
+See [Screen Sharing](./SCREEN_SHARING.md).
 
 ## Network
 

@@ -124,7 +124,7 @@ Total permissions: **100+** across these categories:
 | Clipboard | 2 | Read/write clipboard |
 | Assets | 6 | Loading models, textures, audio |
 | Audio | 8 | Playback, spatial audio, microphone |
-| Desktops | 10 | RustDesk integration |
+| Desktops | 10 | Planned remote desktop controller/provider capabilities |
 | Modules | 18 | Module management, inter-module communication |
 | Permissions | 6 | Meta-permissions for permission management |
 | System | 12 | System info, settings, updates |
@@ -281,7 +281,14 @@ Total permissions: **100+** across these categories:
 | `audio:capture` | Capture audio from desktops |
 | `audio:analyze` | Analyze audio (FFT, etc.) |
 
-### Desktops (RustDesk)
+### Remote desktop controller and providers (planned)
+
+These proposed capabilities describe a future generic core controller with
+external modules extending its provider support. They are not permissions
+implemented by `core.desktops`. Core currently provides view-only Screen Share
+with explicit OS source selection; the remote desktop controller, provider
+extension API, client-launch API, and input API are not implemented.
+See [Screen Sharing](./SCREEN_SHARING.md).
 
 | Permission | Description |
 |------------|-------------|
@@ -293,7 +300,7 @@ Total permissions: **100+** across these categories:
 | `desktops:clipboard` | Sync clipboard with desktop |
 | `desktops:file` | Transfer files to/from desktop |
 | `desktops:share` | Share desktop with space users |
-| `desktops:manage` | Manage RustDesk settings/servers |
+| `desktops:manage` | Manage remote desktop provider settings/servers |
 
 ---
 
@@ -577,7 +584,7 @@ not the current core-module inventory or an enforced grant list:
 | `core.network` | Networking/P2P | `network:*` |
 | `core.spaces` | Space management | `spaces:*` |
 | `core.users` | User/presence system | `users:*` |
-| `core.desktops` | RustDesk integration | `desktops:*` |
+| `core.desktops` | View-only Screen Share (current); generic remote desktop controller with external providers is planned | No implemented `desktops:*` capability grants |
 | `core.assets` | Asset loading | `assets:*` |
 | `core.audio` | Audio system | `audio:*` |
 

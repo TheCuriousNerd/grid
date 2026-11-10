@@ -308,7 +308,7 @@ test('desktop-sharing descriptors publish only opaque share identity', () => {
     const made = desktopSharingDescriptor({
         ...DESCRIPTOR,
         sourceId: 'window:secret',
-        application: 'RustDesk',
+        application: 'Example app',
         title: 'Private support session'
     });
     assert.deepEqual(made, DESCRIPTOR);
@@ -324,8 +324,8 @@ test('desktop source filtering honors modes, Grid exclusion, deduplication, and 
     const sources = [
         { id: 'screen:1:0', name: 'Primary display', display_id: 'display-1001' },
         { id: 'window:grid:0', name: 'Grid' },
-        { id: 'window:rustdesk:0', name: `  RustDesk\n${'x'.repeat(200)}  ` },
-        { id: 'window:rustdesk:0', name: 'Duplicate' },
+        { id: 'window:application:0', name: `  Example app\n${'x'.repeat(200)}  ` },
+        { id: 'window:application:0', name: 'Duplicate' },
         { id: 'unknown:1', name: 'Unknown source' }
     ];
     const entries = filterDesktopSharingSources(sources, {
@@ -335,9 +335,9 @@ test('desktop source filtering honors modes, Grid exclusion, deduplication, and 
     });
     assert.equal(entries.length, 2);
     assert.deepEqual(entries.map((entry) => entry.type), ['screen', 'window']);
-    assert.equal(entries[1].label.startsWith('RustDesk x'), true);
+    assert.equal(entries[1].label.startsWith('Example app x'), true);
     assert.equal(entries[1].label.length, 120);
-    assert.equal(entries[1].source.id, 'window:rustdesk:0',
+    assert.equal(entries[1].source.id, 'window:application:0',
         'source ids remain available only in the internal picker entry');
     assert.equal(entries[1].titleFingerprint, sources[2].name,
         'the exact bounded title stays in the main-process picker entry');
@@ -413,7 +413,7 @@ test('desktop selections are bounded and exact-owner/generation/descriptor capab
     });
     const owner = {};
     const otherOwner = {};
-    const firstSource = { id: 'window:rustdesk:0', name: 'RustDesk session' };
+    const firstSource = { id: 'window:application:0', name: 'Application window' };
     const replacementSource = {
         id: 'screen:1:0',
         name: 'Primary display',
@@ -430,8 +430,8 @@ test('desktop selections are bounded and exact-owner/generation/descriptor capab
     assert.ok(first);
     assert.deepEqual(Object.keys(first).sort(),
         ['descriptor', 'mode', 'selectionId', 'shareComputerAudio', 'source']);
-    assert.deepEqual(first.source, { type: 'window', label: 'RustDesk session' });
-    assert.equal(JSON.stringify(first).includes('window:rustdesk:0'), false,
+    assert.deepEqual(first.source, { type: 'window', label: 'Application window' });
+    assert.equal(JSON.stringify(first).includes('window:application:0'), false,
         'public summaries never carry Electron source ids');
     assert.equal(registry.current({
         owner,
@@ -534,7 +534,7 @@ test('window selections can be consumed exactly once without weakening capabilit
         createSelectionId: () => `selection_${String(++id).padStart(16, '0')}`
     });
     const owner = {};
-    const source = { id: 'window:rustdesk:0', name: 'RustDesk session' };
+    const source = { id: 'window:application:0', name: 'Application window' };
     const selected = registry.select({
         owner,
         ownerGeneration: 7,

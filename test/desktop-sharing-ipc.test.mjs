@@ -49,7 +49,7 @@ function source(id, name, details = {}) {
 }
 
 function registerHarness({
-    sources = [source('window:rustdesk:0', 'RustDesk')],
+    sources = [source('window:application:0', 'Example app')],
     chooseSource = async ({ sources: choices }) => choices[0] || null,
     excludeSource = null,
     pipeWirePortal = false,
@@ -277,7 +277,7 @@ test('window selections authorize one capture and then require a fresh choice', 
         mode: 'window'
     });
     const refreshedSource = {
-        ...source('window:rustdesk:0', 'RustDesk'),
+        ...source('window:application:0', 'Example app'),
         refreshed: true
     };
     harness.desktopCapturer.sources = [refreshedSource];
@@ -492,7 +492,7 @@ test('source liveness rejects closed, renamed, or newly excluded window handles'
     const renamedDuringPicker = registerHarness({
         getSources: async (_options, call) => [
             source(
-                'window:rustdesk:0',
+                'window:application:0',
                 `${sharedPrefix}${call === 1 ? ' first' : ' second'}`
             )
         ]
@@ -510,7 +510,7 @@ test('source liveness rejects closed, renamed, or newly excluded window handles'
     let excluded = false;
     const preparePrefix = 'P'.repeat(120);
     const harness = registerHarness({
-        sources: [source('window:rustdesk:0', `${preparePrefix} first`)],
+        sources: [source('window:application:0', `${preparePrefix} first`)],
         excludeSource: () => excluded
     });
     const choose = harness.ipcMain.handlers.get(DESKTOP_SHARING_IPC.choose);
@@ -522,7 +522,7 @@ test('source liveness rejects closed, renamed, or newly excluded window handles'
     assert.equal(selected.selected, true);
 
     harness.desktopCapturer.sources = [
-        source('window:rustdesk:0', `${preparePrefix} second`)
+        source('window:application:0', `${preparePrefix} second`)
     ];
     assert.deepEqual(await prepare(harness.event, {
         descriptor: DESCRIPTOR,
@@ -546,7 +546,7 @@ test('source liveness rejects closed, renamed, or newly excluded window handles'
 
 test('prepare fails closed when renderer generation changes during liveness enumeration', async () => {
     let finishLiveness;
-    const stable = [source('window:rustdesk:0', 'RustDesk')];
+    const stable = [source('window:application:0', 'Example app')];
     const harness = registerHarness({
         getSources: async (_options, call) => {
             if (call < 3) return stable;
@@ -608,6 +608,7 @@ test('desktop preload release requires and forwards an exact selection id', asyn
         clearTimeout
     };
     vm.runInNewContext(preload, context, { filename: 'electron/preload.cjs' });
+    assert.equal('rustDesk' in exposed, false, 'preload exposes no built-in RustDesk launcher');
 
     await assert.rejects(
         exposed.desktopShare.release(DESCRIPTOR),

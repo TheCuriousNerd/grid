@@ -70,13 +70,12 @@ test('desktop share panel makes native-owner control and explicit selection visi
     const chosen = [];
     const panel = buildDesktopSharePanel(doc, {
         mode: 'window',
-        rustDesk: true,
         onChooseSource: async (mode) => {
             chosen.push(mode);
             return {
                 selected: true,
                 selectionId: 'selection_1234567890',
-                name: 'RustDesk — remote session',
+                name: 'Example application',
                 type: 'window'
             };
         }
@@ -86,11 +85,12 @@ test('desktop share panel makes native-owner control and explicit selection visi
     assert.equal(result.selected, true);
     assert.deepEqual(chosen, ['window']);
     panel.setSource(result);
-    assert.equal(panel.element.children[0].children[1].textContent, 'RustDesk — remote session');
+    assert.equal(panel.element.children[0].children[1].textContent, 'Example application');
 
     const allText = textTree(panel.element);
     assert.match(allText, /Owner control: use the original OS window/);
-    assert.equal(panel.element.children[0].children[2].hidden, false);
+    assert.deepEqual(panel.element.children[0].children.filter(node => node.tag === 'button')
+        .map(node => node.textContent), ['Change source', 'Pause']);
 });
 
 test('desktop share notice dismisses after three seconds and cancels on teardown', (t) => {
@@ -142,8 +142,8 @@ test('desktop share panel serializes source selection and pause transitions', as
         }
     });
     const bar = panel.element.children[0];
-    const choose = bar.children[3];
-    const pause = bar.children[4];
+    const choose = bar.children[2];
+    const pause = bar.children[3];
 
     const pending = panel.chooseSource();
     while (!finishChoose) await Promise.resolve();
@@ -223,7 +223,7 @@ test('serialized browser and desktop work cannot cross-wire one real broker fram
     };
     const frame = { processId: 7, routingId: 9 };
     const browserSource = { id: 'browser-guest-frame' };
-    const desktopSource = { id: 'window:rustdesk:0' };
+    const desktopSource = { id: 'window:application:0' };
     const capture = () => new Promise((resolve) => {
         session.handler({ frame }, resolve);
     });
@@ -927,7 +927,7 @@ test('a delayed current lookup cannot replace a newly chosen source', async (t) 
     assert.deepEqual(surfaces, [newSelection.selectionId]);
     assert.deepEqual(released, [oldSelection.selectionId]);
 
-    const pause = local.panel.element.children[0].children[4];
+    const pause = local.panel.element.children[0].children[3];
     await pause.dispatch('click');
     assert.equal(local.selection, null);
     assert.deepEqual(surfaces, [newSelection.selectionId, null]);
@@ -1087,7 +1087,6 @@ test('module reload releases unplaced 2D selections and carries only live anchor
             registration: {},
             selection: { selectionId: 'selection_placed_1234' },
             mode: 'window',
-            rustDesk: true,
             panel: { destroy() { destroyedPanels.push(placed.shareId); } }
         }],
         [desktop.shareId, {
@@ -1095,7 +1094,6 @@ test('module reload releases unplaced 2D selections and carries only live anchor
             registration: {},
             selection: { selectionId: 'selection_desktop_123' },
             mode: 'screen',
-            rustDesk: false,
             panel: { destroy() { destroyedPanels.push(desktop.shareId); } }
         }]
     ]);
@@ -1106,8 +1104,7 @@ test('module reload releases unplaced 2D selections and carries only live anchor
     assert.deepEqual(state.hosts.map((record) => record.descriptor.shareId), [placed.shareId]);
     assert.deepEqual(state.localOptions, [{
         shareId: placed.shareId,
-        mode: 'window',
-        rustDesk: true
+        mode: 'window'
     }]);
     assert.deepEqual(released, [[desktop.shareId, 'selection_desktop_123']]);
     assert.deepEqual(new Set(cancelled), new Set([placed.shareId, desktop.shareId]));
@@ -1164,7 +1161,6 @@ test(`module reload revokes a placed ${portal ? 'portal screen' : 'window'} sour
                 portal
             },
             mode: 'window',
-            rustDesk: true,
             panel: { destroy() {} }
         }
     ]]);
@@ -1190,6 +1186,7 @@ test('core.desktops opens a public safe descriptor and registers mode-specific c
     const kinds = new Map();
     const commands = new Map();
     const buildCalls = [];
+    const logs = [];
     let chooseCalls = 0;
     const ui = {
         createWindow(options) { windows.push(options); },
@@ -1202,7 +1199,7 @@ test('core.desktops opens a public safe descriptor and registers mode-specific c
         registerCommand(name, callback, help, options) {
             commands.set(name, { callback, help, options });
         },
-        log() {}
+        log(message) { logs.push(message); }
     };
     const grid = {
         moduleId: 'core.desktops',
@@ -1251,10 +1248,6 @@ test('core.desktops opens a public safe descriptor and registers mode-specific c
             async current() {},
             async prepare() {},
             async release() {}
-        },
-        rustDesk: {
-            async status() { return { supported: true, available: true }; },
-            async launch() { return { launched: true }; }
         }
     };
     globalThis.RTCPeerConnection = class {};
@@ -1299,11 +1292,19 @@ test('core.desktops opens a public safe descriptor and registers mode-specific c
     assert.equal(buildCalls.at(-1).mode, 'window');
     assert.equal(chooseCalls, 3);
 
-    await commands.get('share').callback(['rustdesk']);
-    assert.equal(buildCalls.at(-1).mode, 'window');
-    assert.equal(buildCalls.at(-1).rustDesk, true);
-    assert.equal(chooseCalls, 3,
-        'RustDesk launch waits for the owner to explicitly choose its ready native window');
+    for (const [args, mode] of [[[], 'all'], [['window'], 'window'], [['screen'], 'screen']]) {
+        await commands.get('share').callback(args);
+        assert.deepEqual(buildCalls.at(-1), { mode });
+    }
+    assert.equal(chooseCalls, 6);
+    const windowCount = windows.length;
+    for (const unsupported of ['rustdesk', 'unknown']) {
+        await commands.get('share').callback([unsupported]);
+        assert.equal(windows.length, windowCount, 'unsupported modes must not open a share');
+        assert.equal(chooseCalls, 6, 'unsupported modes must not open the source picker');
+        assert.equal(logs.at(-1), 'Usage: share [window|screen]');
+    }
+    assert.doesNotMatch(commands.get('share').help, /rustdesk/i);
 
     const copied = kinds.get(DESKTOP_SHARE_WINDOW_KIND).options.duplicateParams(windows[0].params);
     assert.notEqual(copied.shareId, windows[0].params.shareId);
