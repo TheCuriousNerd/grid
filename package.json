@@ -1,7 +1,7 @@
 {
     "name": "grid",
     "private": true,
-    "version": "0.0.27",
+    "version": "0.0.28",
     "desktopName": "com.grid.app.desktop",
     "type": "module",
     "main": "electron/main.js",
@@ -71,7 +71,7 @@
         "test:avatars": "node --test test/avatar-sharing-integration.test.mjs test/avatar-tracking-sharing.test.mjs test/avatar-emotes.test.mjs test/avatar-animation-import.test.mjs test/avatar-animation.test.mjs test/avatar-foot-planting.test.mjs test/vmc.test.mjs test/presence-vmc.test.mjs test/avatar-editing.test.mjs test/avatar-model.test.mjs test/avatar-disc-design.test.mjs test/disc-builder.test.mjs",
         "test:inventory": "node --test test/file-type-support.test.mjs test/source-model-files.test.mjs test/cyberdeck-window.test.mjs test/inventory-window.test.mjs test/inventory-asset-import.test.mjs",
         "test:browser": "GRID_DISABLE_P2P=true node --test test/web-browser.test.mjs test/browser-panels.test.mjs test/browser-sharing.test.mjs test/browser-window-shell.test.mjs test/browsed-display-capture.test.mjs test/display-source-picker.test.mjs",
-        "test:desktops": "GRID_DISABLE_P2P=true node --test test/desktop-sharing-policy.test.mjs test/desktop-sharing-ipc.test.mjs test/desktop-sharing.test.mjs test/rustdesk-integration.test.mjs test/display-source-picker.test.mjs",
+        "test:desktops": "GRID_DISABLE_P2P=true node --test test/desktop-sharing-policy.test.mjs test/desktop-sharing-ipc.test.mjs test/desktop-sharing.test.mjs test/display-source-picker.test.mjs",
         "build": "npm run check:runtime-security && vite build",
         "build:web": "npm run check:runtime-security && node scripts/build-web.mjs",
         "build:core-image": "npm run check:runtime-security && node scripts/build-core-image.mjs",

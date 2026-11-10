@@ -58,7 +58,6 @@ import {
 } from './browser-windows.js';
 import { resolveGridUserDataPath } from './data-paths.js';
 import { launchQueryParams, parseLaunchFlags, spendLaunchFlags } from './launch-flags.js';
-import { setupRustDeskIntegration } from './rustdesk.js';
 import { TimedProfileUnlockStore } from './timed-profile-unlock.js';
 import { registerSandboxNetworkIpc } from './sandbox-network.js';
 import { registerSandboxProcessIpc } from './sandbox-process.js';
@@ -667,7 +666,6 @@ app.whenReady().then(async () => {
         pipeWirePortal,
         excludeSource: isGridOwnedWindowSource
     });
-    setupRustDeskIntegration({ ipcMain, authorizedGridWindow });
 
     Menu.setApplicationMenu(Menu.buildFromTemplate(gridApplicationMenuTemplate({
         createWindow: (options) => createWindow(options)

@@ -163,7 +163,7 @@ npm run test:player-stats # Player Stats authority, privacy, persistence, and pa
 npm run test:inventory  # Inventory, module chips, Cyberdeck surfaces
 npm run test:avatars    # VRM avatars, identity disc formats, Identity Disk Builder
 npm run test:browser    # Browsed-content policy: guest URLs, sessions, panels, menus
-npm run test:desktops   # OS screen/window sharing and RustDesk launch boundary
+npm run test:desktops   # OS screen/window sharing
 npm run test:code-ide   # Code IDE add-on
 npm run test:build-mac  # macOS packaging/signing path guards
 npm run build           # Browser bundle in dist/, including PDF runtime assets
@@ -313,7 +313,7 @@ src/
     ├── navigation/                 Nav data/queries, agents, perception, behavior trees
     ├── inventory/                  Per-user file/folder stash window, world drag in/out
     ├── browser/                    Placeable web panels, desktop browser windows
-    ├── desktops/                   OS Screen Share and RustDesk launch boundary
+    ├── desktops/                   OS Screen Share
     ├── voice/                      WebRTC voice, VAD, spatial audio
     ├── console/                    In-world console and module commands
     ├── legacy/                     Registry of deprecated formats and their migrations
@@ -1317,18 +1317,20 @@ recording, shared clipboard, file transfer, per-viewer control, or shared
 session recovery. See `docs/SHARED_BROWSER.md` for the detailed signing,
 generation, capture, input, and two-client verification matrix.
 
-### Screen Share and RustDesk boundary
+### Screen Share and remote desktop boundary
 
 `core.desktops:share` is a public, owner-authoritative managed-window kind for
-an explicitly chosen OS window or display. Use `share [window|screen|rustdesk]`;
-`screen-share` and `window-share` are dedicated mode-specific commands. The
-RustDesk path opens the panel and launches a detected allowlisted installation;
-the owner chooses its native window once it is visible. It does not read
-RustDesk credentials/configuration or embed its native protocol.
+an explicitly chosen OS window or display. Use `share [window|screen]`;
+`screen-share` and `window-share` are dedicated mode-specific commands.
+Future remote desktop support should use a generic core controller for shared
+connection/session management, configuration, and control lifecycle. External
+modules should extend it with provider adapters and unsupported capabilities;
+keep provider-specific logic out of Screen Share. The controller, provider
+extension API, and generic native launch/input bridge are not implemented today.
 
 The public anchor uses the same narrow descriptor shape shown above. Source id,
-source type, application/window title, thumbnail, RustDesk state, and capture
-stream object remain owner-local and never enter entity params or signaling;
+source type, application/window title, thumbnail, and capture stream object
+remain owner-local and never enter entity params or signaling;
 only encoded media tracks cross authorized peer connections. Electron main owns
 the real `DesktopCapturerSource`; renderer code receives only an opaque
 selection bound to the exact Grid window, renderer generation, share id, and
@@ -1372,9 +1374,9 @@ alone does not. Mock tests cannot establish native audio or portal behavior.
 The owner previews the stream in 2D or 3D and operates the original native
 window. Every remote viewer is view-only: the viewer does not emit input and the
 host transport independently refuses to enable it. `desktopCapturer` supplies
-pixels, not external-window input injection; direct owner-only input inside Grid
-requires a separately permissioned RustDesk web or platform accessibility
-backend. See `docs/SCREEN_SHARING.md`.
+pixels, not external-window input injection. Any future controller or provider
+input backend needs its own explicit consent and narrowly scoped host
+integration. See `docs/SCREEN_SHARING.md`.
 
 ## Files, Media, Models, and PDF
 
@@ -2409,7 +2411,7 @@ Choose tests based on the changed surface, and report what was not exercised.
 | Console diagnostics | `npm run test:console`, `npm run test:windows`, `npm run test:voice`, and `npm run test:storage`; read-only bounded output, unavailable metrics, live dependency lookup, owner unload and console reload |
 | Browsed web content | `npm run test:browser`; the panel reload matrix below; right-click, full screen, zoom, and Ctrl/Cmd+Shift shortcuts in both a desktop and a placed panel |
 | Shared browser | `npm run test:browser`, `npm run build`, and the two-client matrix below; verify the narrow anchor, temporary partition, live/pause/control/revoke/reconnect lifecycle, and full teardown |
-| Screen Share / RustDesk | `npm run test:desktops`, `npm run test:browser`, `npm run test:windows`, and `npm run build`; explicit default-Cancel source/audio consent, view-only second client picture/sound and mute/volume, source end/reload/denial cleanup, one-shot Wayland portal re-selection, redacted RustDesk launch, private source metadata; repeat native audio/portal checks on supported platforms |
+| Screen Share | `npm run test:desktops`, `npm run test:browser`, `npm run test:windows`, and `npm run build`; explicit default-Cancel source/audio consent, view-only second client picture/sound and mute/volume, source end/reload/denial cleanup, one-shot Wayland portal re-selection, private source metadata; repeat native audio/portal checks on supported platforms |
 | Managed widget | `npm run test:widgets`; stable-id restore, six-region/four-corner docking, circular groups/reorder, split layers with window-covered pixels inert and exposed portions interactive without stealing drags/overlays, fine-pointer auto-hide with edge/corner/original-footprint reveal and no persisted layout mutation, reduced motion/coarse-pointer behavior, free drag, movement lock, hide/re-enable, owner unload, persistence, and UI reload |
 | Help/manual page | `npm run test:help`; links/history/search, cross-module and outbound links, owner unload, UI reload, placed-window restore |
 | Semantic icons | `npm run generate:icons` then `npm run test:icons`; manifest groups, generated asset parity, accessible SVG, and unknown-token text fallback |

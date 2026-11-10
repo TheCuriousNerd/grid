@@ -196,9 +196,10 @@ Done when:
 - [ ] Permission-enforced external-module installation, consent, isolation, and distribution
 - [ ] Multi-provider file failover/resume/cross-network bridging
 - [ ] Plaza merge hardening (close the offline-node tombstone resurrection edge case)
-- [ ] Expand the initial WebXR and Screen Share/RustDesk slices with physical XR
-  validation, locomotion/spatial UI, direct owner-only remote input, and
-  production TURN/audio policy
+- [ ] Expand the initial WebXR and Screen Share slices with physical XR
+  validation, locomotion/spatial UI, and production TURN/audio policy
+- [ ] Develop a provider-neutral core remote desktop controller for connection,
+  configuration, and control lifecycle, extended by external provider modules
 - [ ] Remaining UI/runtime cleanup and boot log noise reduction
 - [ ] Advanced particle/VFX composition, collision/events, renderer types, and
   GPU/LOD budget work tracked in `COMPONENT_ROADMAP.md`
