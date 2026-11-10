@@ -253,6 +253,33 @@ test('cancelled native forms leave approval available in Grid and non-elicitatio
     assert.equal(unsupported.approvals, undefined);
 });
 
+test('incoming MCP cancellation names the read request, not the outgoing approval form', async (t) => {
+    const { host, file, bridge } = await fixture(t);
+    const task = await callGrid(file, 'delegate', { prompt: '[approve-command]', requestId: 'cancel-read' });
+    const client = mcpClient(t, file);
+    client.send({ id: 'read', method: 'tools/call', params: { name: 'grid_dev_read', arguments: { taskId: task.taskId } } });
+    const form = await client.next(message => message.method === 'elicitation/create');
+    client.send({ method: 'notifications/cancelled', params: { requestId: form.id } });
+    client.send({ id: 'barrier', method: 'ping' });
+    await client.next(message => message.id === 'barrier');
+    assert.ok(!client.messages.some(message => message.method === 'notifications/cancelled'));
+    client.send({ method: 'notifications/cancelled', params: { requestId: 'read' } });
+    const cancelled = await client.next(message => message.method === 'notifications/cancelled');
+    assert.equal(cancelled.params.requestId, form.id);
+    assert.equal((await client.next(message => message.id === 'read')).result.isError, true);
+    assert.equal(host.pendingApprovals.size, 1, 'cancelling a read never answers the Grid approval');
+    client.send({ id: form.id, result: { action: 'accept', content: { decision: 'accept' } } });
+    client.send({ id: 'after', method: 'ping' });
+    await client.next(message => message.id === 'after');
+    assert.equal(host.pendingApprovals.size, 1, 'late form answers cannot revive a cancelled read');
+    // The watcher HTTP socket also closes rather than retaining a long-poll waiter.
+    const deadline = Date.now() + 5000;
+    while (bridge.listenerCount('progress')) {
+        assert.ok(Date.now() < deadline);
+        await new Promise(resolve => setTimeout(resolve, 5));
+    }
+});
+
 test('revocation cancels native approval forms and blocks queued world actions', async (t) => {
     const { host, session, socket, file, bridge } = await fixture(t);
     const task = await callGrid(file, 'delegate', { prompt: '[approve-command]', requestId: 'revoke' });
@@ -299,16 +326,20 @@ test('ordinary clarification questions can also be answered through Codex elicit
     assert.doesNotMatch(JSON.stringify(result), /Mock answer:/, 'raw command output stays inside Grid');
 });
 
-test('copied MCP companion runs standalone and emits only MCP JSON on stdout', async (t) => {
+test('copied MCP companion runs standalone and emits only MCP JSON on stdout', { timeout: 5000 }, async (t) => {
     const { file, bridge } = await fixture(t);
     const child = spawn(process.execPath, [bridge.mcpFile, '--connection-file', file], { stdio: ['pipe', 'pipe', 'pipe'] });
     t.after(() => child.kill());
     let stdout = '';
     let stderr = '';
-    child.stdout.on('data', (chunk) => { stdout += chunk; });
+    child.stdout.on('data', (chunk) => {
+        stdout += chunk;
+        // EOF now cancels in-flight HTTP work; keep stdin open until the call replies.
+        if (stdout.split('\n').slice(0, -1).some(line => JSON.parse(line).id === 3)) child.stdin.end();
+    });
     child.stderr.on('data', (chunk) => { stderr += chunk; });
     const exit = new Promise((resolve) => child.on('exit', resolve));
-    child.stdin.end([
+    child.stdin.write([
         { jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-06-18', capabilities: {} } },
         { jsonrpc: '2.0', id: 2, method: 'tools/list' },
         { jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'grid_dev_status', arguments: {} } }

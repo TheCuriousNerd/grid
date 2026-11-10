@@ -1423,6 +1423,15 @@ export class AgentHost {
                 this._result(ws, message.requestId, true, bridge.respondInspection(ws, payload));
                 break;
             }
+            case 'delegation/world-actions': {
+                const bridge = this.delegations.get(session.id);
+                if (!bridge || bridge.controllerSocket !== ws) throw new Error('Enable the MCP connection in this window first');
+                bridge.setWorldActions(payload.enabled, payload.mode, payload.enableIntent);
+                const status = bridge.publicStatus();
+                this._broadcastSession(session, { type: 'delegation/updated', payload: status });
+                this._result(ws, message.requestId, true, status);
+                break;
+            }
             case 'delegation/core-images': {
                 const bridge = this.delegations.get(session.id);
                 if (!bridge || bridge.controllerSocket !== ws) throw new Error('Enable delegation in this window first');
