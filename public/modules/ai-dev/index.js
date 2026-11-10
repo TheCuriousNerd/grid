@@ -9,11 +9,62 @@
 // talks only to Grid's loopback-only /api/addons/ai-dev capability channel. The
 // generic add-on host activates its server half on the first trusted connection.
 
+// Keep the client entry self-contained: Grid evaluates reviewed source through
+// a Blob URL, where relative imports have no hierarchical base. The server
+// imports these pure exports too, so validation has one source of truth.
+export const WORLD_ACTION_TOOLS = Object.freeze({
+    spawn: 'grid_create_batch', move: 'grid_transform_entity', transform: 'grid_transform_entity',
+    rename: 'grid_rename_entity', interact: 'grid_interact_entity', remove: 'grid_remove_entity'
+});
+export const WORLD_ACTION_LIMIT = 40;
+export const WORLD_ACTION_GRANT_TTL = 8 * 60 * 60 * 1000;
+export const WORLD_ACTION_MODES = Object.freeze({ short: 40, 'long-session': 10000 });
+export function worldActionLimit(mode = 'short') {
+    if (!Object.hasOwn(WORLD_ACTION_MODES, mode)) throw new Error('Invalid direct world action mode');
+    return WORLD_ACTION_MODES[mode];
+}
+export function validateWorldAction(params) {
+    const fields = (value, keys) => {
+        if (!value || typeof value !== 'object' || Array.isArray(value) ||
+            Object.keys(value).some(key => !keys.includes(key))) throw new Error('Invalid direct world action fields');
+    };
+    fields(params, ['action', 'arguments', 'contextToken', 'requestId']);
+    if (!Object.hasOwn(WORLD_ACTION_TOOLS, params.action)) throw new Error('Unknown direct world action');
+    for (const key of ['requestId', 'contextToken']) {
+        if (typeof params[key] !== 'string' || !/^[a-zA-Z0-9_-]{1,100}$/.test(params[key])) throw new Error(`Invalid ${key}`);
+    }
+    const args = params.arguments;
+    const allowed = { spawn: ['primitive', 'position', 'rotation', 'scale', 'name', 'color', 'torusRadius', 'torusTube'],
+        move: ['entityId', 'position'], transform: ['entityId', 'position', 'rotation', 'scale'],
+        rename: ['entityId', 'name'], interact: ['entityId'], remove: ['entityId'] };
+    fields(args, allowed[params.action]);
+    if (params.action !== 'spawn' && (typeof args.entityId !== 'string' || !args.entityId.trim() ||
+        args.entityId !== args.entityId.trim() || args.entityId.length > 160 || /[\u0000-\u001f\u007f]/.test(args.entityId))) throw new Error('Invalid entityId');
+    for (const [key, min, max] of [['position', -10000, 10000], ['rotation', -1000, 1000], ['scale', 0.001, 50]]) {
+        if (args[key] === undefined) continue;
+        fields(args[key], ['x', 'y', 'z']);
+        if (!['x', 'y', 'z'].every(axis => typeof args[key][axis] === 'number' && Number.isFinite(args[key][axis]) && args[key][axis] >= min && args[key][axis] <= max)) throw new Error(`Invalid ${key}`);
+    }
+    if (['spawn', 'move'].includes(params.action) && args.position === undefined) throw new Error('Explicit position required');
+    if (params.action === 'transform' && !['position', 'rotation', 'scale'].some(key => args[key] !== undefined)) throw new Error('Transform required');
+    if (params.action === 'rename' || args.name !== undefined) {
+        if (typeof args.name !== 'string' || !args.name.trim() || args.name.length > 120 || /[\u0000-\u001f\u007f]/.test(args.name)) throw new Error('Invalid name');
+    }
+    if (params.action === 'spawn') {
+        if (!['cube', 'sphere', 'pyramid', 'cylinder', 'plane', 'capsule', 'torus'].includes(args.primitive)) throw new Error('Invalid primitive');
+        if (args.color !== undefined && (typeof args.color !== 'string' || !/^#[0-9a-f]{6}$/i.test(args.color))) throw new Error('Invalid color');
+        for (const [key, min, max] of [['torusRadius', 0.05, 10], ['torusTube', 0.01, 5]]) {
+            if (args[key] !== undefined && (args.primitive !== 'torus' || typeof args[key] !== 'number' || !Number.isFinite(args[key]) || args[key] < min || args[key] > max)) throw new Error('Invalid torus dimensions');
+        }
+    }
+    return WORLD_ACTION_TOOLS[params.action];
+}
+
 export const manifest = {
     id: 'ext.ai-dev',
     name: 'AI Dev',
     icon: 'grid:sparkles',
-    version: '0.19.18',
+    version: '0.19.19',
     description: 'Private Codex presence, workspace review, and development inside Grid',
     dataLifecycle: true,
     dependencies: [
@@ -1403,6 +1454,13 @@ const aiDev = {
         this._setDelegationState({ enabled: false });
         this.delegationUpdating = false;
         this.inspectionInFlight = new Set();
+        this.directWorldContext = null;
+        this.directWorldPending = null;
+        this.directWorldCount = 0;
+        this.directWorldEnableIdentity = null;
+        this.directWorldMode = 'short';
+        this.directWorldEnableIntent = null;
+        this.directWorldGrant = null;
         this.diagnosticErrors = [];
         this.diagnosticSequence = 0;
         this.diagnosticStartedAt = Date.now();
@@ -1554,6 +1612,7 @@ const aiDev = {
             }
         });
         grid.modules.on('module:before-unload', ({ id }) => {
+            if (['core.ui', 'core.spaces', 'core.users', 'core.entities', 'core.components', 'core.permissions', 'core.scene'].includes(id)) this._revokeDirectWorldActions();
             if (['core.physics', 'core.scene', 'core.entities', 'core.spaces', 'core.users', 'core.components'].includes(id)) {
                 this._stopAvatarMotion('Avatar dependency reloading');
             }
@@ -1571,6 +1630,9 @@ const aiDev = {
             void this.reviewSharedModule(entityId);
         });
         this._migrateLegacyData();
+        for (const event of ['context:changed', 'layer:changed', 'space:loaded']) {
+            grid.modules.on(event, () => this._revokeDirectWorldActions());
+        }
 
         if (typeof document !== 'undefined' && typeof ctx.addDOMListener === 'function') {
             ctx.addDOMListener(document, 'dragover', (event) => {
@@ -2138,15 +2200,32 @@ const aiDev = {
         const chatAccessCaption = makeElement('span');
         chatAccessCaption.textContent = 'Allow agents to search and archive other chats';
         chatAccessLabel.append(chatAccessToggle,chatAccessCaption);
-        const delegationToggle = button('Enable Codex delegation', 'Let Codex inspect this Grid scene and delegate tasks to DEV');
+        const delegationToggle = button('Enable MCP connection', 'Let external MCP clients inspect Grid and optionally delegate tasks to DEV');
         const coreImagesToggle = button('Enable core image testing', 'Allow Codex to install and select core images and reload this client');
+        const worldActionsToggle = button('Enable direct world actions', 'Allow external MCP clients to edit the current active Grid layer without starting Codex');
+        const worldActionsMode = makeElement('select', '', 'width:100%;background:#202436;color:#eef;border:1px solid #3b4054;border-radius:6px;padding:6px;');
+        worldActionsMode.setAttribute('aria-label', 'Direct world action grant mode');
+        for (const [value, caption] of [['short', 'Short — 40 attempts / 8 hours'], ['long-session', 'Long session — 10,000 attempts / 8 hours']]) {
+            const option = makeElement('option'); option.value = value; option.textContent = caption;
+            worldActionsMode.append(option);
+        }
+        worldActionsMode.value = this.directWorldMode || 'short';
+        const worldActionsStatus = makeElement('div', '', 'color:#aeb6cc;font-size:11px;overflow-wrap:anywhere;');
+        worldActionsStatus.setAttribute('role', 'status');
+        const worldActionsHelp = makeElement('div', '', 'color:#9fa8bf;font-size:11px;line-height:1.4;');
+        worldActionsHelp.textContent = 'Off by default. Choose Short (40 attempts) or Long session (10,000 attempts), then explicitly enable. Both expire after 8 hours with no automatic renewal. Changing mode revokes access and requires re-enabling. This window/profile/current layer only; reload or context change revokes access. Native permissions apply. Inspect before every action. Interactions can have native side effects and may not be undoable.';
         const coreImagesHelp = makeElement('div', '', 'color:#9fa8bf;font-size:11px;line-height:1.4;');
         coreImagesHelp.textContent = 'Session only; retained across deliberate core reloads in this profile. Allows installing local .gridcore files, selecting the machine-wide core, and reloading this client. Save work first. Unsigned images also require Developer Mode in Core runtime settings.';
-        const delegationCopy = button('Copy Codex setup', 'Copy the one-time command that connects the Codex app to this Grid profile');
+        const delegationCopy = button('Copy MCP JSON', 'Copy the selected MCP connection setup format');
+        const delegationFormat = makeElement('select');
+        delegationFormat.setAttribute('aria-label', 'MCP setup format');
+        for (const [label, value] of [['MCP client JSON', 'json'], ['Direct Node command', 'node'], ['Codex registration command', 'codex']]) {
+            delegationFormat.append(new Option(label, value));
+        }
         const delegationHelp = makeElement('div', '', 'color:#9fa8bf;font-size:11px;line-height:1.4;');
         const delegationSetup = makeElement('textarea', '', 'width:100%;box-sizing:border-box;min-height:64px;background:#0d1018;color:#dce5f5;border:1px solid #34394b;border-radius:5px;font:10px/1.4 monospace;');
         delegationSetup.readOnly = true;
-        delegationSetup.setAttribute('aria-label', 'Codex delegation setup command');
+        delegationSetup.setAttribute('aria-label', 'MCP connection setup');
         const presentation = this._buildPresentationControls();
         const avatarStatus = makeElement('div', '', 'font-size:11px;color:#aeb6cc;overflow-wrap:anywhere;');
         avatarStatus.setAttribute('role', 'status');
@@ -2205,8 +2284,8 @@ const aiDev = {
             optionRow('Turn time (minutes)', turnTimeout), optionRow('World actions per turn', maxSpaceActions),
             optionRow('Files per turn', maxAttachments), optionRow('File size (MB)', maxAttachmentSize), limitsHelp, actions(saveLimits));
         section('Conversation access', 'Off by default. Lets agents in your personal AI Dev chats read/search this profile’s active and archived chats and archive or restore idle ones. Delegated Codex tasks cannot read personal chats. Does not allow deletion or changing this setting.', chatAccessLabel);
-        section('Codex connection', 'Optional access from the Codex app to this Grid session.',
-            delegationToggle, delegationHelp, delegationSetup, delegationCopy, coreImagesToggle, coreImagesHelp);
+        section('External MCP connection', 'Optional access from local MCP clients to this Grid session. Direct actions require their own grant.',
+            delegationToggle, delegationHelp, delegationFormat, delegationSetup, delegationCopy, worldActionsMode, worldActionsToggle, worldActionsStatus, worldActionsHelp, coreImagesToggle, coreImagesHelp);
         settingsPanel.append(heading, settingsHelp, sections);
         threadControls.append(model, effort, fast, settingsSummary);
         top.append(status, login, threadControls);
@@ -2533,7 +2612,7 @@ const aiDev = {
         const upgradeTools = button('Upgrade tools','Continue this chat with current tools and keep its original in Archive');
         upgradeTools.style.display = 'none';
         threadBar.append(upgradeTools);
-        const loginInfo = makeElement('div', '', 'display:none;padding:7px;border:1px solid #384568;border-radius:6px;background:#172036;');
+        const loginInfo = makeElement('div', '', 'display:none;white-space:pre-wrap;overflow-wrap:anywhere;padding:7px;border:1px solid #384568;border-radius:6px;background:#172036;');
         root.append(top, tabList, pairingInfo, loginInfo, archivePanel, conversation, workspace, settingsPanel, approvalPopup);
 
         const view = {
@@ -2545,7 +2624,7 @@ const aiDev = {
             approvalTimeout, turnTimeout, maxSpaceActions, maxAttachments, maxAttachmentSize,
             saveLimits, limitsRevision: -1,
             avatarStatus, avatarChoose, avatarReset, avatarWave, avatarAnimation, avatarPreview, avatarAutomatic, avatarPreviewStatus, avatarInput,
-            delegationToggle, delegationHelp, delegationSetup, delegationCopy, coreImagesToggle, coreImagesHelp,
+            delegationToggle, delegationHelp, delegationFormat, delegationSetup, delegationCopy, worldActionsMode, worldActionsToggle, worldActionsStatus, worldActionsHelp, coreImagesToggle, coreImagesHelp,
             pairingInfo, pairingLabel, pairingInput, pair,
             chatTab, workspaceTab, subagentsTab, subagentBar, subagentTabs, subagentDetails, subagentStop,
             selectedSubagents: new Map(), subagentNodes: new Map(), composer, conversation, workspace, activeTab: 'chat',
@@ -2659,6 +2738,14 @@ const aiDev = {
         };
         saveLimits.onclick = () => void this._saveLimits(view);
         delegationToggle.onclick = () => void this._setDelegationEnabled(!this.delegation.enabled);
+        worldActionsMode.onchange = () => {
+            this._setDirectWorldMode(worldActionsMode.value);
+            this._renderAll();
+        };
+        worldActionsToggle.onclick = () => {
+            if (this.delegation.worldActionsEnabled || this.directWorldEnableIntent) this._revokeDirectWorldActions();
+            else void this._enableDirectWorldActions();
+        };
         coreImagesToggle.onclick = async () => {
             const ctx = this.ctx;
             const current = () => this.ctx === ctx && !this.disposed && !ctx?.signal?.aborted;
@@ -2670,13 +2757,14 @@ const aiDev = {
             } catch (error) { if (current()) this._notify(error.message); }
             if (current()) this._renderAll();
         };
+        delegationFormat.onchange = () => this._renderView(view);
         delegationCopy.onclick = async () => {
             try {
-                await navigator.clipboard.writeText(this.delegation.setupCommand || '');
-                this._notify('Codex setup command copied');
+                await navigator.clipboard.writeText(delegationSetup.value);
+                this._notify('MCP setup copied');
             } catch {
                 delegationSetup.select();
-                this._notify('Select and copy the setup command');
+                this._notify('Select and copy the MCP setup');
             }
         };
         chatTab.onclick = () => { this._setViewTab(view, 'chat'); this._renderTranscript(view); };
@@ -3121,6 +3209,10 @@ const aiDev = {
             await this._handleInspectionRequest(message.payload || {});
             return;
         }
+        if (message.type === 'inspection/cancel') {
+            if (this.directWorldPending?.requestId === message.payload?.requestId) this.directWorldPending.controller.abort();
+            return;
+        }
         if (message.type === 'space/tool/request') {
             await this._handleSpaceToolRequest(message.payload || {});
             return;
@@ -3134,16 +3226,19 @@ const aiDev = {
 
     async _handleInspectionRequest(payload) {
         const ctx = this.ctx;
+        const socket = this.socket;
         const requests = this.inspectionInFlight;
         if (!payload.requestId || requests.has(payload.requestId) || requests.size >= 4) return;
-        const current = () => this.ctx === ctx && !this.disposed && !ctx?.signal?.aborted &&
+        const current = () => this.ctx === ctx && (payload.method !== 'world_action' || this.socket === socket && this.socketReady) && !this.disposed && !ctx?.signal?.aborted &&
             this.delegation?.enabled && this.delegation.connectionId === payload.connectionId &&
             this.sessionOwnerKey === this.grid.modules.get('core.users')?.api?.getCurrentUser?.()?.publicKey;
         if (!current()) return;
         requests.add(payload.requestId);
         const reply = { requestId: payload.requestId, connectionId: payload.connectionId };
         try {
-            const result = payload.method === 'core_image'
+            const result = payload.method === 'world_action'
+                ? await this._handleDirectWorldAction(payload, current)
+                : payload.method === 'core_image'
                 ? await this._handleCoreImage(payload.arguments || {}, current)
                 : await this._inspectGrid(payload.method, payload.arguments || {});
             if (current()) await this._request('inspection/respond', { ...reply, success: true, result });
@@ -3156,6 +3251,7 @@ const aiDev = {
 
     async _prepareDelegationReload() {
         if (!this.socketReady || !this.delegation?.enabled || this.disposed) return;
+        this._revokeDirectWorldActions();
         const grant = this.delegation;
         try {
             const handoff = await this._request('delegation/reload-prepare');
@@ -3189,11 +3285,152 @@ const aiDev = {
     },
 
     _setDelegationState(next) {
+        if (!next.enabled || !next.worldActionsEnabled) this.directWorldEnableIdentity = null;
+        // A single-use local UI intent adopts a new immutable grant contract.
+        // Broadcasts cannot silently upgrade, replace, or extend that contract.
+        const intent = this.directWorldEnableIntent;
+        const grant = this.directWorldGrant;
+        const contract = JSON.stringify([next.connectionId, next.worldActionGrantId, next.worldActionMode,
+            next.worldActionLimit, next.worldActionExpiresAt, next.worldActionEnableIntent]);
+        let valid = false;
+        if (next.worldActionsEnabled) {
+            try {
+                valid = !!this.directWorldEnableIdentity && this.directWorldEnableIdentity === this._directWorldIdentity() &&
+                    Number.isFinite(next.worldActionExpiresAt) && next.worldActionExpiresAt > Date.now() &&
+                    next.worldActionLimit === worldActionLimit(next.worldActionMode) &&
+                    (grant ? grant.contract === contract : !!intent && intent.id === next.worldActionEnableIntent &&
+                        intent.mode === next.worldActionMode && intent.connectionId === next.connectionId &&
+                        intent.identity === this.directWorldEnableIdentity &&
+                        next.worldActionExpiresAt <= intent.requestedAt + WORLD_ACTION_GRANT_TTL + 10_000);
+            } catch { /* invalid mode/context fails closed */ }
+        }
+        if (next.worldActionsEnabled && !valid) {
+            next = { ...next, worldActionsEnabled: false, worldActionGrantId: null };
+        }
+        if (next.worldActionsEnabled && !grant) {
+            this.directWorldGrant = { contract };
+            this.directWorldEnableIntent = null;
+            clearTimeout(this.directWorldTimer);
+            this.directWorldTimer = setTimeout(() => this._revokeDirectWorldActions(), next.worldActionExpiresAt - Date.now());
+            this.directWorldTimer.unref?.();
+        }
+        if (!next.enabled || !next.worldActionsEnabled) {
+            this.directWorldRequestGeneration = {};
+            clearTimeout(this.directWorldTimer);
+            this.directWorldGrant = null;
+            this.directWorldEnableIntent = null;
+            this.directWorldEnableIdentity = null;
+        }
+        if (!next.enabled || !next.worldActionsEnabled || next.worldActionGrantId !== this.delegation?.worldActionGrantId) {
+            this.directWorldContext = null;
+            this.directWorldPending?.controller.abort();
+            this.directWorldCount = 0;
+        }
         if (!next.enabled || !next.coreImagesEnabled || next.connectionId !== this.delegation?.connectionId) {
             this.coreImageGrant?.abort(new Error('Core image testing revoked'));
             this.coreImageGrant = null;
         }
         this.delegation = next;
+    },
+
+    async _enableDirectWorldActions() {
+        const ctx = this.ctx, socket = this.socket, connectionId = this.delegation.connectionId;
+        const generation = this.directWorldRequestGeneration = {};
+        const current = () => this.directWorldRequestGeneration === generation && this.ctx === ctx &&
+            this.socket === socket && this.socketReady && this.delegation.connectionId === connectionId &&
+            !this.disposed && !ctx.signal.aborted;
+        try {
+            this.directWorldEnableIdentity = this._directWorldIdentity();
+            const intent = { id: crypto.randomUUID(), mode: this.directWorldMode || 'short',
+                connectionId, identity: this.directWorldEnableIdentity, requestedAt: Date.now() };
+            this.directWorldEnableIntent = intent;
+            const result = await this._request('delegation/world-actions', { enabled: true, mode: intent.mode, enableIntent: intent.id });
+            if (current()) this._setDelegationState(result);
+        } catch (error) {
+            // A failed older enable must not revoke a newer explicit grant.
+            if (current()) { this._revokeDirectWorldActions(); this._notify(error.message); }
+        }
+        if (current()) this._renderAll();
+    },
+
+    _setDirectWorldMode(mode) {
+        worldActionLimit(mode);
+        if (mode === (this.directWorldMode || 'short')) return;
+        this._revokeDirectWorldActions();
+        this.directWorldMode = mode;
+    },
+
+    _revokeDirectWorldActions() {
+        // The server can already have accepted an enable whose broadcast/reply
+        // has not arrived. Revoke that pending consent as well as adopted grants.
+        const needsServerRevoke = this.delegation?.worldActionsEnabled || !!this.directWorldEnableIntent;
+        this.directWorldRequestGeneration = {};
+        clearTimeout(this.directWorldTimer);
+        this.directWorldEnableIntent = null;
+        this.directWorldGrant = null;
+        this.directWorldEnableIdentity = null;
+        this.directWorldContext = null;
+        this.directWorldPending?.controller.abort();
+        if (!needsServerRevoke) return;
+        this._setDelegationState({ ...this.delegation, worldActionsEnabled: false, worldActionGrantId: null });
+        if (this.socketReady) void this._request('delegation/world-actions', { enabled: false }).catch(() => {});
+        this._renderAll();
+    },
+
+    _directWorldIdentity() {
+        const spaces = this.grid.modules.get('core.spaces')?.api;
+        if (!spaces?.getActiveLayer || !spaces?.getContext) throw new Error('Active world context unavailable');
+        const layer = spaces.getActiveLayer();
+        if (layer === null || layer === undefined) throw new Error('No active world layer');
+        return JSON.stringify([spaces.getContext(), layer]);
+    },
+
+    async _handleDirectWorldAction(payload, current) {
+        const { grantId, ...params } = payload.arguments || {};
+        const tool = validateWorldAction(params);
+        const context = this.directWorldContext;
+        const ui = this.grid.modules.get('core.ui')?.api;
+        const permissions = this.grid.modules.get('core.permissions')?.api;
+        const controller = new AbortController();
+        const check = () => {
+            if (!current() || controller.signal.aborted || !this.delegation.worldActionsEnabled ||
+                !this.directWorldGrant || this.delegation.worldActionExpiresAt <= Date.now() ||
+                !Number.isFinite(payload.expiresAt) || payload.expiresAt < Date.now() ||
+                this.delegation.worldActionGrantId !== grantId || !context || context.grantId !== grantId ||
+                context.token !== params.contextToken || context.expiresAt < Date.now() ||
+                typeof permissions?.can !== 'function' || this.grid.modules.get('core.permissions')?.api !== permissions ||
+                context.identity !== this._directWorldIdentity() || this.grid.modules.get('core.ui')?.api !== ui) {
+                throw new Error('Direct world action context is stale, revoked or disconnected; inspect again');
+            }
+        };
+        check();
+        if (this.directWorldPending) throw new Error('A direct world action is already pending');
+        if (this.directWorldCount >= worldActionLimit(this.delegation.worldActionMode)) throw new Error('Direct world action budget exhausted');
+        this.directWorldContext = null; // One use, including denied/failed actions.
+        this.directWorldCount++;
+        this.directWorldPending = { requestId: payload.requestId, controller };
+        try {
+            if (!ui?.runWorldMutation) throw new Error('Update core.ui for guarded world actions');
+            const action = await ui.runWorldMutation(async () => {
+                check();
+                if (params.action === 'spawn') {
+                    // Existing graph executor carries cancellation through preparation/commit/rollback.
+                    return this._executeSpaceToolNow(tool, { objects: [params.arguments] }, { isCurrent: () => { try { check(); return true; } catch { return false; } }, signal: controller.signal });
+                }
+                // Some native APIs have special user-avatar paths before their
+                // ordinary active-entity gate. This tool only targets world objects.
+                const target = ui.inspectActiveWorld?.({ entityId: params.arguments.entityId, limit: 1 })?.entities
+                    ?.find(entity => entity.id === params.arguments.entityId);
+                if (!target || target.type === 'core:avatar') throw new Error('Choose an active world object, not a user avatar');
+                return this._executeSpaceToolNow(tool, params.arguments);
+            });
+            check();
+            this._notify(`MCP: ${action.summary}`);
+            return action;
+        } catch (error) {
+            this._notify(`MCP action failed: ${error.message}`);
+            throw error;
+        } finally { this.directWorldPending = null; this._renderAll(); }
     },
 
     async _handleCoreImage(args, current) {
@@ -3272,7 +3509,18 @@ const aiDev = {
             const selected = candidates.slice(0, 25).filter((id) =>
                 typeof id === 'string' && id.length <= 160 &&
                 ui.inspectActiveWorld({ entityId: id, limit: 1 })?.entities?.some((entity) => entity.id === id));
-            return { capturedAt: Date.now(), world, modules,
+            let worldActionContext = null;
+            if (this.delegation?.worldActionsEnabled && this.delegation.worldActionExpiresAt <= Date.now()) this._revokeDirectWorldActions();
+            if (this.delegation?.worldActionsEnabled && this.directWorldGrant && !this.directWorldPending &&
+                this.directWorldCount < worldActionLimit(this.delegation.worldActionMode)) {
+                this.directWorldContext = { token: crypto.randomUUID(), grantId: this.delegation.worldActionGrantId,
+                    identity: this._directWorldIdentity(), expiresAt: Math.min(Date.now() + 30_000, this.delegation.worldActionExpiresAt) };
+                worldActionContext = { contextToken: this.directWorldContext.token, expiresAt: this.directWorldContext.expiresAt,
+                    mode: this.delegation.worldActionMode, limit: worldActionLimit(this.delegation.worldActionMode),
+                    grantExpiresAt: this.delegation.worldActionExpiresAt,
+                    remaining: worldActionLimit(this.delegation.worldActionMode) - this.directWorldCount };
+            }
+            return { capturedAt: Date.now(), world, modules, worldActionContext,
                 selection: { entityIds: selected, truncated: candidates.length > 25 },
                 camera: camera ? {
                     projection: camera.isOrthographicCamera ? 'orthographic' : camera.isPerspectiveCamera ? 'perspective' : 'unknown',
@@ -4082,7 +4330,7 @@ const aiDev = {
         return ui.runWorldMutation(() => this._executeSpaceToolNow(tool, args));
     },
 
-    async _executeSpaceToolNow(tool, args = {}) {
+    async _executeSpaceToolNow(tool, args = {}, directGuard = null) {
         const currentOwner = this._validateSpaceTool(tool, args);
         if (tool === 'grid_avatar_animations') return await this._avatarAnimationsTool(args);
         if (tool === 'grid_assets') return await this._nativeAssetsTool(args);
@@ -4496,8 +4744,8 @@ const aiDev = {
             const world = JSON.stringify([this.grid.modules.get('core.spaces')?.api?.getContext?.(), this.grid.modules.get('core.spaces')?.api?.getActiveLayer?.()]);
             if (!ui.spawnEntityGraphFromData) throw new Error('Update Grid to enable batch placement');
             const entities = await ui.spawnEntityGraphFromData(records, 'DEV create batch', {
-                signal: this.ctx?.signal,
-                isCurrent: () => !this.disposed && this.grid.modules.get('core.ui')?.api === ui &&
+                signal: directGuard ? AbortSignal.any([this.ctx.signal, directGuard.signal]) : this.ctx?.signal,
+                isCurrent: () => (!directGuard || directGuard.isCurrent()) && !this.disposed && this.grid.modules.get('core.ui')?.api === ui &&
                     this.grid.modules.get('core.users')?.api?.getCurrentUser?.()?.publicKey === currentOwner &&
                     JSON.stringify([this.grid.modules.get('core.spaces')?.api?.getContext?.(), this.grid.modules.get('core.spaces')?.api?.getActiveLayer?.()]) === world
             });
@@ -7527,18 +7775,43 @@ const aiDev = {
         }
         const connected = this.status.connected === true;
         const authenticated = this.status.authenticated === true;
+        if (view.worldActionsToggle) {
+            if (view.worldActionsMode) view.worldActionsMode.value = this.directWorldMode || 'short';
+            view.worldActionsToggle.textContent = this.delegation?.worldActionsEnabled ? 'Disable direct world actions' : 'Enable direct world actions';
+            if (view.worldActionsStatus) view.worldActionsStatus.textContent = this.delegation?.worldActionsEnabled
+                ? `${this.delegation.worldActionMode}: ${worldActionLimit(this.delegation.worldActionMode) - this.directWorldCount}/${this.delegation.worldActionLimit} attempts remaining; expires ${new Date(this.delegation.worldActionExpiresAt).toLocaleString()}. No automatic renewal.`
+                : 'Direct world actions disabled. Select a mode, then explicitly enable.';
+            setButtonEnabled(view.worldActionsToggle, connected && this.delegation?.enabled && !this.delegationUpdating);
+        }
         if (view.coreImagesToggle) {
             view.coreImagesToggle.textContent = this.delegation?.coreImagesEnabled ? 'Disable core image testing' : 'Enable core image testing';
             setButtonEnabled(view.coreImagesToggle, connected && this.delegation?.enabled && !this.delegationUpdating);
         }
         if (view.delegationToggle) {
             const enabled = connected && this.delegation?.enabled;
-            view.delegationToggle.textContent = enabled ? 'Disconnect Codex delegation' : 'Enable Codex delegation';
+            view.delegationToggle.textContent = enabled ? 'Disconnect MCP connection' : 'Enable MCP connection';
             setButtonEnabled(view.delegationToggle, connected && !this.delegationUpdating);
             view.delegationHelp.textContent = enabled
-                ? `Codex can send tasks to DEV. Run this setup command once in ${this.delegation.setupShell || 'a POSIX shell'}, then reconnect MCP in Codex. Answer approvals in Codex or Grid.`
-                : 'Connect Codex to inspect the 3D scene, capture scene images, read diagnostics, and delegate tasks into this Grid profile.';
-            view.delegationSetup.value = enabled ? this.delegation.setupCommand || '' : '';
+                ? `Add the JSON settings to your MCP client, or use the Node command as its stdio launch command (${this.delegation.setupShell || 'a POSIX shell'}). Node must be installed on the computer running Grid. The client launches the server; no Codex registration command is required. Inspection and direct edits do not require Codex CLI. Direct edits require the separate grant below; delegated conversations still require Codex CLI. Keep this Grid window connected.`
+                : 'Connect a local MCP client to inspect the 3D scene, capture scene images, read diagnostics, and optionally delegate tasks.';
+            const format = view.delegationFormat.value;
+            let setup = '';
+            let copyLabel = 'Copy MCP JSON';
+            switch (format) {
+                case 'node':
+                    setup = this.delegation.mcpCommand || '';
+                    copyLabel = 'Copy Node command';
+                    break;
+                case 'codex':
+                    setup = this.delegation.setupCommand || '';
+                    copyLabel = 'Copy Codex setup';
+                    break;
+                default:
+                    if (this.delegation.mcpConfig) setup = JSON.stringify(this.delegation.mcpConfig, null, 2);
+            }
+            view.delegationSetup.value = enabled ? setup : '';
+            view.delegationFormat.hidden = !enabled;
+            view.delegationCopy.textContent = copyLabel;
             view.delegationSetup.hidden = !enabled;
             view.delegationCopy.hidden = !enabled;
             setButtonEnabled(view.delegationCopy, !!enabled);
@@ -7746,6 +8019,9 @@ const aiDev = {
             link.style.color = '#8ec5ff';
             link.textContent = 'Open secure login';
             view.loginInfo.append(copy, link);
+        } else if (this.status.unavailable && this.status.message) {
+            view.loginInfo.style.display = 'block';
+            view.loginInfo.textContent = this.status.message;
         } else {
             view.loginInfo.style.display = 'none';
         }
