@@ -63,10 +63,11 @@ current source; planned work is kept separate under [What is next?](#what-is-nex
 
 WebXR has an initial immersive interaction slice targeting Apple Vision Pro and
 Meta Quest; see [WebXR](./docs/WEBXR.md) for the hardware test matrix.
-Electron app can explicitly share an OS window or display into a placeable,
-view-only-for-peers Screen Share surface; `share rustdesk` launches an installed
-RustDesk client and lets the owner select its native session window. Direct
-in-panel remote-desktop input is not implemented yet.
+The Electron app can explicitly share an OS window or display into a placeable,
+view-only-for-peers Screen Share surface with `share [window|screen]`.
+Future remote desktop support should use a provider-neutral core controller,
+with external modules adding providers and capabilities beyond its built-in
+support. That controller and its provider extension API are not implemented yet.
 
 ## Getting started
 
@@ -414,7 +415,7 @@ specifications and intentionally describe more than the current runtime.
 | [VFX and Shader Architecture](./docs/VFX_AND_SHADERS.md) | Current runtime | Particle, material-shader, and camera-effect contracts and safety boundaries |
 | [Widget System](./docs/WIDGET_SYSTEM.md) | Current runtime | Managed widgets, persistence, movement locking, hot reload |
 | [Shared Browser](./docs/SHARED_BROWSER.md) | Current runtime | Owner-authoritative shared web sessions, WebRTC, input and privacy boundaries |
-| [Screen Sharing and RustDesk](./docs/SCREEN_SHARING.md) | Current runtime | Placeable OS capture, view-only peer streaming, and installed RustDesk launch boundary |
+| [Screen Sharing](./docs/SCREEN_SHARING.md) | Current runtime | Placeable OS capture, view-only peer streaming, and future remote desktop controller and provider extensions |
 | [Icon System](./docs/ICONS.md) | Current runtime | Semantic icon names, `grid:` tokens, the in-app Icon Reference, regeneration |
 | [Module Hot Loading & Hooks](./docs/HOT_RELOAD.md) | Current runtime | Lifecycle, contexts, hooks, external modules, HMR |
 | [Console Commands](./docs/CONSOLE_COMMANDS.md) | Current runtime | Built-in commands and extension command registration |

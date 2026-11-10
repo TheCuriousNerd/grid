@@ -97,8 +97,7 @@ export default {
 
     _buildHost(descriptor, {
         entityId = null,
-        mode = 'all',
-        rustDesk = false
+        mode = 'all'
     } = {}) {
         const manager = this.manager;
         if (!hasDesktopShareBridge()) return null;
@@ -130,7 +129,6 @@ export default {
 
         const panel = buildDesktopSharePanel(globalThis.document, {
             mode: shareMode,
-            rustDesk,
             onChooseSource: async (requestedMode, shareComputerAudio) => {
                 if (this.disabled) {
                     return {
@@ -221,12 +219,6 @@ export default {
                     );
                 }
                 return changed;
-            },
-            onOpenRustDesk: async () => {
-                if (this.disabled) {
-                    return { launched: false, message: 'Screen sharing is disabled' };
-                }
-                return await globalThis.gridDesktop?.rustDesk?.launch?.();
             }
         });
 
@@ -272,7 +264,6 @@ export default {
             registration,
             panel,
             mode: shareMode,
-            rustDesk: rustDesk === true,
             selection: null
         };
         this.localShares.set(descriptor.shareId, local);
@@ -376,8 +367,7 @@ export default {
             : []) {
             if (typeof record?.shareId !== 'string' || !record.shareId) continue;
             this.reloadShareOptions.set(record.shareId, {
-                mode: normalizeShareMode(record.mode),
-                rustDesk: record.rustDesk === true
+                mode: normalizeShareMode(record.mode)
             });
         }
         this.manager = new SharedBrowserManager(grid, {
@@ -401,7 +391,7 @@ export default {
             if (me === ownerKey) {
                 const existing = this.localShares.get(descriptor.shareId);
                 const ownerOptions = existing
-                    ? { mode: existing.mode, rustDesk: existing.rustDesk }
+                    ? { mode: existing.mode }
                     : this.reloadShareOptions.get(descriptor.shareId) || {};
                 this.reloadShareOptions.delete(descriptor.shareId);
                 return this._buildHost(descriptor, { entityId, ...ownerOptions });
@@ -449,7 +439,7 @@ export default {
 
         const self = this;
         this.api = {
-            async openShare({ mode = 'all', rustDesk = false } = {}) {
+            async openShare({ mode = 'all' } = {}) {
                 if (self.disabled) {
                     throw new Error('Screen sharing is disabled');
                 }
@@ -465,8 +455,7 @@ export default {
                 }
                 const descriptor = createSharedBrowserDescriptor();
                 const options = self._buildHost(descriptor, {
-                    mode: normalizeShareMode(mode),
-                    rustDesk: rustDesk === true
+                    mode: normalizeShareMode(mode)
                 });
                 if (!options) throw new Error('Could not reserve a unique screen share');
                 uiApi.createWindow({
@@ -476,34 +465,7 @@ export default {
                 });
 
                 const local = self.localShares.get(descriptor.shareId);
-                let selected = null;
-                if (rustDesk) {
-                    const rustDeskBridge = globalThis.gridDesktop?.rustDesk;
-                    const status = await rustDeskBridge?.status?.();
-                    if (status?.supported === false) {
-                        local?.panel?.setStatus(
-                            'RustDesk launch is not supported on this platform',
-                            { error: true }
-                        );
-                    } else {
-                        const launched = await rustDeskBridge?.launch?.();
-                        if (launched?.launched === false) {
-                            local?.panel?.setStatus(
-                                launched.message || 'RustDesk is not installed',
-                                { error: true }
-                            );
-                        } else {
-                            // Process spawn is earlier than native window
-                            // readiness. Keep selection explicit and let the
-                            // owner choose once RustDesk is visibly ready.
-                            local?.panel?.setStatus(
-                                'RustDesk opened. Choose source when its window appears.'
-                            );
-                        }
-                    }
-                } else {
-                    selected = await local?.panel?.chooseSource?.();
-                }
+                const selected = await local?.panel?.chooseSource?.();
                 return {
                     desktop: true,
                     shared: true,
@@ -514,15 +476,13 @@ export default {
         };
 
         const consoleApi = grid.modules.get('core.console')?.api;
-        const runShareCommand = async ({ mode, rustDesk = false }) => {
+        const runShareCommand = async ({ mode }) => {
             try {
-                const opened = await this.api.openShare({ mode, rustDesk });
+                const opened = await this.api.openShare({ mode });
                 consoleApi.log(
                     opened.selected
                         ? 'Opened Screen Share — place it in the world for colocated viewers'
-                        : rustDesk
-                            ? 'Opened RustDesk Screen Share — choose its window when ready'
-                            : 'Opened Screen Share without a source; use Choose source when ready',
+                        : 'Opened Screen Share without a source; use Choose source when ready',
                     '#0f8'
                 );
             } catch (error) {
@@ -531,14 +491,13 @@ export default {
         };
         consoleApi?.registerCommand?.('share', async (args = []) => {
             const modeName = String(args[0] || '').toLowerCase();
-            if (modeName && !['window', 'screen', 'rustdesk'].includes(modeName)) {
-                consoleApi.log('Usage: share [window|screen|rustdesk]', '#f66');
+            if (modeName && !['window', 'screen'].includes(modeName)) {
+                consoleApi.log('Usage: share [window|screen]', '#f66');
                 return;
             }
-            const rustDesk = modeName === 'rustdesk';
             const mode = modeName === 'screen' ? 'screen' : modeName ? 'window' : 'all';
-            await runShareCommand({ mode, rustDesk });
-        }, 'share [window|screen|rustdesk] — share an OS source in a placeable Grid window', {
+            await runShareCommand({ mode });
+        }, 'share [window|screen] — share an OS source in a placeable Grid window', {
             owner: grid.moduleId,
             category: 'Windows'
         });
@@ -643,8 +602,7 @@ export default {
             .filter((local) => reloadableShareIds.has(local.descriptor.shareId))
             .map((local) => ({
                 shareId: local.descriptor.shareId,
-                mode: local.mode,
-                rustDesk: local.rustDesk
+                mode: local.mode
             }));
         const windowShareIds = new Set(
             [...this.localShares.values()]
