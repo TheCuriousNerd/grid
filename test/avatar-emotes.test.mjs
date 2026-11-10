@@ -10,9 +10,110 @@ import { loadEmoteClip, validateEmoteBlob, builtinEmoteClip } from '../src/modul
 import { AvatarEmotes } from '../src/modules/core/presence/AvatarEmotes.js';
 import { VRMAvatarPhysics } from '../src/modules/core/assets/VRMAvatarControls.js';
 import { parseModelAsset, createModelAssetEmoteLayer, getModelAssetBuiltinEmoteClip, getModelAssetHumanoidBones, getModelAssetExpressionManager, disposeModelAsset } from '../src/modules/core/assets/ModelAssetLoader.js';
-import { BUILTIN_EMOTES, EMOTE_LIBRARY_LIMIT, normalizeAvatarPhysics, normalizeEmoteFrame, normalizeEmoteOptions, normalizeEmoteParameters, parseEmoteCommand } from '../shared/avatar-emotes.js';
+import { BUILTIN_EMOTES, SIT_POSES, EMOTE_LIBRARY_LIMIT, normalizeAvatarPhysics, normalizeEmoteFrame, normalizeEmoteOptions, normalizeEmoteParameters, parseEmoteCommand } from '../shared/avatar-emotes.js';
 import { ChatPanel } from '../src/modules/core/ui/ChatPanel.js';
 globalThis.ProgressEvent ||= class {};
+
+test('posture emotes default to full body, Sit holds, and pose choices are bounded', async () => {
+    const h = harness();
+    try {
+        for (const id of ['sit', 'ragdoll']) {
+            assert.equal(h.emotes.getParameters(id).body, 'full');
+            assert.deepEqual(parseEmoteCommand('/' + id), { type: 'play', id });
+        }
+        assert.equal(h.emotes.getParameters('sit').holdLastFrame, true);
+        assert.equal(normalizeEmoteParameters('sit', { sitPose: 'unsafe' }).sitPose, 'cross-legged');
+        assert.equal(normalizeEmoteParameters('wave', { sitPose: 'kneel' }).sitPose, undefined);
+        await h.emotes.play('sit'); h.advance(3000);
+        await new Promise(resolve => setImmediate(resolve));
+        assert.equal(h.emotes.status().holding, true);
+        assert.ok(h.emotes.frame.hips[1] < -0.5);
+        h.emotes.setParameters('sit', { sitPose: 'kneel' }); h.advance(100);
+        assert.equal(h.emotes.frame.emote.parameters.sitPose, 'kneel');
+        assert.deepEqual(h.sent.at(-1)[2].frame, h.emotes.frame);
+        h.modules.get('core.scene').velocity.x = 6; h.advance();
+        assert.equal(h.emotes.getFrame(), null, 'movement stands back up');
+        h.modules.get('core.scene').velocity.x = 0;
+        await h.emotes.play('ragdoll'); h.advance(5700);
+        assert.equal(h.emotes.status().holding, true, 'ragdoll remains collapsed until stopped');
+        h.emotes.stop(); assert.equal(h.emotes.getFrame(), null);
+        h.emotes.destroy();
+        const next = new AvatarEmotes(h.grid, null, h.now);
+        assert.equal(next.getParameters('sit').sitPose, 'kneel');
+        assert.equal(next.getParameters('ragdoll').holdLastFrame, true);
+        next.destroy();
+    } finally { h.emotes.destroy(); }
+});
+
+test('legacy global upper-body preferences do not disable newly added floor emotes', () => {
+    const h = harness({ emoteOptions: { body: 'upper', holdLastFrame: false } });
+    try {
+        for (const id of ['sit', 'ragdoll']) {
+            assert.equal(h.emotes.getParameters(id).body, 'full');
+            assert.equal(h.emotes.getParameters(id).holdLastFrame, true);
+        }
+        assert.equal(h.emotes.getParameters('wave').body, 'upper');
+    } finally { h.emotes.destroy(); }
+});
+
+for (const legacy of [false, true]) test(`VRM ${legacy ? 0 : 1} floor postures fit the rig and release every owned bone`, async () => {
+    const model = await parseModelAsset(makeMinimalVRMBlob({ hierarchy: true, legacy }), { name: 'test.vrm' });
+    const layer = createModelAssetEmoteLayer(model), bones = new Map(getModelAssetHumanoidBones(model).map(({ name, node }) => [name, node]));
+    const point = name => bones.get(name).getWorldPosition(new THREE.Vector3());
+    const before = [...bones.values()].map(node => ({ q: node.quaternion.toArray(), p: node.position.toArray() }));
+    const upright = point('head').y;
+    try {
+        const knees = [];
+        for (const [id, options] of [...SIT_POSES.map(([sitPose]) => ['sit', { sitPose }]), ['ragdoll', {}]]) {
+            const clip = getModelAssetBuiltinEmoteClip(model, id);
+            const frame = { ...clip.sample(id === 'sit' ? clip.duration : 2.5, 'full', options), id, label: id, weight: 1, body: 'full' };
+            assert.deepEqual([...bones.values()].map(node => ({ q: node.quaternion.toArray(), p: node.position.toArray() })), before, 'fitting cannot change a live pose');
+            assert.ok(normalizeEmoteFrame(frame));
+            for (let i = 0; i < 90; i++) { layer.restore(); layer.apply(frame, 1 / 60); }
+            model.updateMatrixWorld(true);
+            assert.ok(point('head').y < upright - 0.25, `${id} ${options.sitPose} lowers the body`);
+            for (const name of ['head', 'hips', 'leftFoot', 'rightFoot', 'leftLowerLeg', 'rightLowerLeg', 'leftHand', 'rightHand']) {
+                assert.ok(point(name).y >= -0.01, `${options.sitPose || id} ${name} clears the floor`);
+            }
+            if (options.sitPose === 'cross-legged') {
+                const left = point('leftUpperLeg').sub(point('rightUpperLeg')).normalize();
+                assert.ok(point('hips').y < 0.12, 'the pelvis settles onto its seat instead of perching above the feet');
+                assert.ok(point('hips').y - Math.min(point('leftFoot').y, point('rightFoot').y) < 0.065,
+                    'crossed feet and pelvis share the seated support level');
+                for (const [side, sign] of [['left', 1], ['right', -1]]) {
+                    const outward = left.clone().multiplyScalar(sign), knee = point(`${side}LowerLeg`), hip = point(`${side}UpperLeg`);
+                    assert.ok(knee.clone().sub(hip).dot(outward) > 0.2, 'hips turn out and knees open to the sides');
+                    assert.ok(knee.y - hip.y > 0.02, 'thighs rest upwards from the seat rather than dangling down');
+                    assert.ok(point(`${side}Foot`).sub(knee).dot(outward) < -0.3, 'shins fold in across the body');
+                }
+            }
+            if (options.sitPose === 'legs-forward') {
+                for (const side of ['left', 'right']) {
+                    const toes = new THREE.Vector3(0, 0, legacy ? -1 : 1).applyQuaternion(bones.get(`${side}Foot`).getWorldQuaternion(new THREE.Quaternion()));
+                    assert.ok(toes.y > 0.95, 'relaxed toes point skyward with legs straight out');
+                }
+            }
+            if (id === 'sit') knees.push(point('leftLowerLeg').clone().sub(point('hips')).toArray());
+            else assert.ok(Math.abs(point('head').y - point('hips').y) < 0.35, 'ragdoll is lying down');
+            layer.restore();
+        }
+        assert.equal(new Set(knees.map(p => p.map(n => n.toFixed(2)).join(','))).size, 4, 'all sitting poses are distinct');
+        for (let i = 0; i < 90; i++) { layer.restore(); layer.apply(null, 1 / 60); }
+        layer.restore();
+        assert.equal(layer.fullBody, false);
+        assert.deepEqual([...bones.values()].map(node => ({ q: node.quaternion.toArray(), p: node.position.toArray() })), before);
+        const ragdoll = builtinEmoteClip('ragdoll');
+        const initial = ragdoll.sample(0), fallen = ragdoll.sample(ragdoll.duration);
+        assert.ok(fallen.hips[1] < -0.4, 'gravity lowers the pelvis');
+        const restarts = ragdoll.sample(0);
+        assert.deepEqual(restarts, initial, 'replaying resets the physical world');
+        assert.notDeepEqual(fallen.bones, initial.bones, 'joint motion is simulated');
+        assert.deepEqual(ragdoll.sample(ragdoll.duration), fallen, 'seeking forward returns the same physical timeline');
+        fallen.bones[0][1][0] = 100;
+        assert.ok(normalizeEmoteFrame({ ...ragdoll.sample(ragdoll.duration), id: 'ragdoll', label: 'Ragdoll', weight: 1 }), 'callers cannot mutate cached physics poses');
+        ragdoll.dispose();
+    } finally { layer.restore(); disposeModelAsset(model); }
+});
 
 test('new profiles and older storage records use default emote options', () => {
     for (const value of [null, undefined, false, '', 42]) assert.deepEqual(normalizeEmoteOptions(value),
@@ -601,6 +702,25 @@ test('receiver checks signer, colocation, room, freshness, ordering and frame bo
     h.advance(800); assert.equal(h.emotes.getFrame('peer-key'), null, 'stalled sender expires');
     h.modules.get('core.presence').api.isColocated = () => false;
     assert.equal(h.emotes.receive({ ...event, timestamp: 2000, receivedNetworkAt: 2000 }), false);
+});
+
+test('blocked custom motion reconstructs scene ragdolls from bounded startup state instead of supplied poses', () => {
+    const h = harness(), { properties, refresh } = spaceEmotePolicy(h);
+    const ragdoll = { origin: [3, 1, -2], yaw: 0.3, velocity: [6, -1, 0], angularVelocity: [0, 2, 0] };
+    let sampled;
+    const canonical = { bones: [['hips', [0, 0, 0, 1]]], expressions: [], hips: [0, -0.7, 0] };
+    h.modules.get('core.presence').manager.avatarEntities = new Map([['peer-key', { _avatarLease: {
+        getBuiltinEmoteClip: id => id === 'ragdoll' ? { sample(time, body, options) { sampled = { time, body, options }; return canonical; } } : null
+    } }]]);
+    properties.blockCustomAnimations = true; refresh();
+    const frame = { id: 'fall', label: 'Ragdoll', weight: 1, bones: [['head', [1, 0, 0, 0]]], expressions: [['angry', 1]], hips: [500, 500, 500],
+        emote: { type: 'builtin', id: 'ragdoll', time: 2, ragdoll, parameters: {} } };
+    assert.equal(h.emotes.receive({ verified: true, signature: 'test', fromPeerId: 'peer', signer: 'peer-key',
+        clockId: 'clock', receiverClockId: 'clock', timestamp: h.now(), receivedNetworkAt: h.now(), payload: { roomId: 'layer--1', frame } }), true);
+    const actual = h.emotes.getFrame('peer-key');
+    assert.deepEqual(actual.hips, canonical.hips); assert.deepEqual(actual.bones, canonical.bones); assert.deepEqual(actual.expressions, []);
+    assert.deepEqual(sampled.options.ragdoll, ragdoll); assert.equal(sampled.time, 2); assert.equal(sampled.body, 'full');
+    h.emotes.destroy();
 });
 
 test('viewers enforce both emote rules and rebuild permitted built-ins instead of trusting supplied joint poses', () => {

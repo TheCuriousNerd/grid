@@ -1,5 +1,7 @@
 import * as THREE from 'three';
 import { BUILTIN_EMOTES } from '../../../../shared/avatar-emotes.js';
+import { postureEmoteClip } from './VRMPostureEmotes.js';
+import { createRagdollEmote } from './VRMRagdollEmote.js';
 
 // Canonical poses shared by player emotes and baked Model Animation clips,
 // including AI Dev avatars. Thinking is fitted to the individual VRM rig.
@@ -8,6 +10,8 @@ export function builtinEmoteClip(id) {
     // Thinking uses the avatar's arm lengths and head position, through the
     // same solver as its existing Thinking animation.
     if (!entry || id === 'think') return null;
+    if (id === 'sit') return postureEmoteClip(id, entry.duration);
+    if (id === 'ragdoll') return createRagdollEmote(entry.duration);
     const q = (x = 0, y = 0, z = 0, order = 'XYZ') => new THREE.Quaternion().setFromEuler(new THREE.Euler(x, y, z, order)).toArray();
     return { duration: entry.duration, sample(time, body, options = {}) {
         const t = THREE.MathUtils.clamp(time / entry.duration, 0, 1), phase = t * Math.PI * 4;

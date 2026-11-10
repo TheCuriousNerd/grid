@@ -7,9 +7,16 @@ export const BUILTIN_EMOTES = Object.freeze([
     { id: 'shake', label: 'Shake head', action: 'shakes their head', duration: 2 },
     { id: 'bow', label: 'Bow', action: 'bows', duration: 3 },
     { id: 'cheer', label: 'Cheer', action: 'cheers', duration: 3 },
-    { id: 'think', label: 'Thinking', action: 'thinks', duration: 6 }
+    { id: 'think', label: 'Thinking', action: 'thinks', duration: 6 },
+    { id: 'ragdoll', label: 'Ragdoll', action: 'goes limp', duration: 5.6 },
+    { id: 'sit', label: 'Sit', action: 'sits down', duration: 1.6 }
+]);
+export const SIT_POSES = Object.freeze([
+    ['cross-legged', 'Cross-legged'], ['kneel', 'Kneeling'],
+    ['squat', 'Deep squat'], ['legs-forward', 'Legs straight out']
 ]);
 export const EMOTE_FRAME_TTL = 750;
+export const RAGDOLL_HIP_OFFSET_LIMIT = 4096;
 export const EMOTE_LIBRARY_LIMIT = 4096;
 export const EMOTE_FILE_LIMIT = 8 * 1024 * 1024;
 export const EMOTE_FBX_LIBRARY_LIMIT = 64 * 1024 * 1024;
@@ -40,14 +47,16 @@ export function normalizeEmoteOptions(value = {}) {
 
 export function normalizeEmoteParameters(id, value = {}) {
     value = value && typeof value === 'object' ? value : {};
+    const fullBody = value.body === 'full' || (value.body !== 'upper' && ['sit', 'ragdoll'].includes(id));
     const parts = Object.fromEntries(AVATAR_TRACKING_GROUPS.map(([key]) => [key,
-        typeof value.parts?.[key] === 'boolean' ? value.parts[key] : value.body === 'full' || !['hips', 'legs'].includes(key)]));
+        typeof value.parts?.[key] === 'boolean' ? value.parts[key] : fullBody || !['hips', 'legs'].includes(key)]));
     return {
         body: parts.hips || parts.legs ? 'full' : 'upper', parts,
         speed: Number.isFinite(value.speed) ? Math.min(2, Math.max(0.25, value.speed)) : 1,
         loop: value.loop === true,
-        holdLastFrame: value.holdLastFrame === true,
-        overrideLocomotion: value.overrideLocomotion === true,
+        holdLastFrame: typeof value.holdLastFrame === 'boolean' ? value.holdLastFrame : ['sit', 'ragdoll'].includes(id),
+        overrideLocomotion: typeof value.overrideLocomotion === 'boolean' ? value.overrideLocomotion : id === 'ragdoll',
+        ...(id === 'sit' ? { sitPose: SIT_POSES.some(([key]) => key === value.sitPose) ? value.sitPose : 'cross-legged' } : {}),
         ...(id === 'bow' ? { bowDepth: Number.isFinite(value.bowDepth) ? Math.min(90, Math.max(0, value.bowDepth)) : 25 } : {})
     };
 }
@@ -88,9 +97,6 @@ export function normalizeEmoteFrame(value) {
     const pose = normalizeVMCFrame(value);
     if (!pose || new Set(pose.bones.map(([name]) => name)).size !== pose.bones.length
         || new Set(pose.expressions.map(([name]) => name)).size !== pose.expressions.length) return null;
-    const hips = value.hips;
-    if (hips !== null && hips !== undefined && (!Array.isArray(hips) || hips.length !== 3
-        || hips.some(n => !Number.isFinite(n) || Math.abs(n) > 2))) return null;
     let emote;
     if (value.emote !== undefined) {
         if (value.emote?.type === 'custom') emote = { type: 'custom' };
@@ -99,11 +105,30 @@ export function normalizeEmoteFrame(value) {
             if (!entry || !Number.isFinite(value.emote.time) || value.emote.time < 0 || value.emote.time > entry.duration) return null;
             emote = { type: 'builtin', id: entry.id, time: value.emote.time,
                 parameters: normalizeEmoteParameters(entry.id, value.emote.parameters) };
+            if (value.emote.ragdoll !== undefined) {
+                const ragdoll = normalizeRagdollStart(value.emote.ragdoll);
+                if (entry.id !== 'ragdoll' || !ragdoll) return null;
+                emote.ragdoll = ragdoll;
+            }
         } else return null;
     }
+    // Scene ragdolls can travel under momentum or fall below their starting
+    // floor. This bounded presentation exception is exclusive to that builtin;
+    // imported/tracked poses retain the ordinary two-hip-height limit.
+    const hips = value.hips, limit = emote?.ragdoll ? RAGDOLL_HIP_OFFSET_LIMIT : 2;
+    if (hips !== null && hips !== undefined && (!Array.isArray(hips) || hips.length !== 3
+        || hips.some(n => !Number.isFinite(n) || Math.abs(n) > limit))) return null;
     return { ...pose, id: value.id, label: value.label, weight: value.weight, faceWeight: value.faceWeight ?? 1,
         body: value.body === 'full' ? 'full' : 'upper', hips: hips ? [...hips] : null,
         ...(emote ? { emote } : {}) };
+}
+
+export function normalizeRagdollStart(value) {
+    const validVector = (vector, limit) => Array.isArray(vector) && vector.length === 3
+        && vector.every(n => Number.isFinite(n) && Math.abs(n) <= limit);
+    if (!value || !validVector(value.origin, 1e7) || !validVector(value.velocity, 40)
+        || !validVector(value.angularVelocity, 20) || !Number.isFinite(value.yaw) || Math.abs(value.yaw) > Math.PI * 2) return null;
+    return { origin: [...value.origin], yaw: value.yaw, velocity: [...value.velocity], angularVelocity: [...value.angularVelocity] };
 }
 
 export function normalizeAvatarPhysics(value = {}) {
