@@ -713,10 +713,13 @@ test('blocked custom motion reconstructs scene ragdolls from bounded startup sta
         getBuiltinEmoteClip: id => id === 'ragdoll' ? { sample(time, body, options) { sampled = { time, body, options }; return canonical; } } : null
     } }]]);
     properties.blockCustomAnimations = true; refresh();
-    const frame = { id: 'fall', label: 'Ragdoll', weight: 1, bones: [['head', [1, 0, 0, 0]]], expressions: [['angry', 1]], hips: [500, 500, 500],
+    const frame = { id: 'fall', label: 'Ragdoll', weight: 1, bones: [['head', [1, 0, 0, 0]]], expressions: [['angry', 1]], hips: [400, 400, 400],
         emote: { type: 'builtin', id: 'ragdoll', time: 2, ragdoll, parameters: {} } };
-    assert.equal(h.emotes.receive({ verified: true, signature: 'test', fromPeerId: 'peer', signer: 'peer-key',
-        clockId: 'clock', receiverClockId: 'clock', timestamp: h.now(), receivedNetworkAt: h.now(), payload: { roomId: 'layer--1', frame } }), true);
+    const receive = frame => h.emotes.receive({ verified: true, signature: 'test', fromPeerId: 'peer', signer: 'peer-key',
+        clockId: 'clock', receiverClockId: 'clock', timestamp: h.now(), receivedNetworkAt: h.now(), payload: { roomId: 'layer--1', frame } });
+    assert.equal(receive({ ...frame, hips: [4096, 4096, 4096] }), false, 'a verified signature cannot bypass the tighter offset budget');
+    assert.equal(h.emotes.getFrame('peer-key'), null, 'the oversized signed pose is never retained');
+    assert.equal(receive(frame), true);
     const actual = h.emotes.getFrame('peer-key');
     assert.deepEqual(actual.hips, canonical.hips); assert.deepEqual(actual.bones, canonical.bones); assert.deepEqual(actual.expressions, []);
     assert.deepEqual(sampled.options.ragdoll, ragdoll); assert.equal(sampled.time, 2); assert.equal(sampled.body, 'full');

@@ -16,7 +16,12 @@ export const SIT_POSES = Object.freeze([
     ['squat', 'Deep squat'], ['legs-forward', 'Legs straight out']
 ]);
 export const EMOTE_FRAME_TTL = 750;
-export const RAGDOLL_HIP_OFFSET_LIMIT = 4096;
+const RAGDOLL_MAX_START_SPEED = 40;
+// Normalized pose budget, using a nominal one-metre hip height: two clip
+// lengths at maximum start speed leave room for gravity/contact motion.
+// The same hard presentation cap also applies to long-held ragdolls.
+export const RAGDOLL_HIP_OFFSET_LIMIT = Math.ceil(RAGDOLL_MAX_START_SPEED
+    * BUILTIN_EMOTES.find(({ id }) => id === 'ragdoll').duration * 2);
 export const EMOTE_LIBRARY_LIMIT = 4096;
 export const EMOTE_FILE_LIMIT = 8 * 1024 * 1024;
 export const EMOTE_FBX_LIBRARY_LIMIT = 64 * 1024 * 1024;
@@ -126,7 +131,7 @@ export function normalizeEmoteFrame(value) {
 export function normalizeRagdollStart(value) {
     const validVector = (vector, limit) => Array.isArray(vector) && vector.length === 3
         && vector.every(n => Number.isFinite(n) && Math.abs(n) <= limit);
-    if (!value || !validVector(value.origin, 1e7) || !validVector(value.velocity, 40)
+    if (!value || !validVector(value.origin, 1e7) || !validVector(value.velocity, RAGDOLL_MAX_START_SPEED)
         || !validVector(value.angularVelocity, 20) || !Number.isFinite(value.yaw) || Math.abs(value.yaw) > Math.PI * 2) return null;
     return { origin: [...value.origin], yaw: value.yaw, velocity: [...value.velocity], angularVelocity: [...value.angularVelocity] };
 }
