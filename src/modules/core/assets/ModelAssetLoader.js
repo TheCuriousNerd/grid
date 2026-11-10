@@ -14,6 +14,9 @@ import { vrmNormalizedRotation } from './VRMPose.js';
 import { createVRMTrackingPoseMapper } from './VRMTrackingPose.js';
 import { VRMEmoteLayer, VRMAvatarPhysics } from './VRMAvatarControls.js';
 import { createVRMAvatarAnimations, createVRMThinkingEmote } from './VRMAvatarAnimations.js';
+import { createVRMPostureEmote } from './VRMPostureEmotes.js';
+import { createRagdollEmote } from './VRMRagdollEmote.js';
+import { BUILTIN_EMOTES } from '../../../../shared/avatar-emotes.js';
 import { resolveModelNodePath } from './ModelGraph.js';
 import {
     disposeGaussianSplatModels,
@@ -388,10 +391,18 @@ export function prepareModelGLTF(gltf) {
         let authoredPose = null;
         const physics = new VRMAvatarPhysics(vrm);
         let thinkingEmote = null;
+        const postureEmotes = new Map();
         const runtime = {
             type: 'vrm',
             mapVMCBoneRotation,
-            getBuiltinEmoteClip(id) { return !disposed && id === 'think' ? thinkingEmote ||= createVRMThinkingEmote(vrm) : null; },
+            getBuiltinEmoteClip(id) {
+                if (disposed) return null;
+                if (id === 'think') return thinkingEmote ||= createVRMThinkingEmote(vrm);
+                if (!['sit', 'ragdoll'].includes(id)) return null;
+                if (!postureEmotes.has(id)) postureEmotes.set(id, id === 'ragdoll'
+                    ? createRagdollEmote(BUILTIN_EMOTES.find(entry => entry.id === id).duration, vrm) : createVRMPostureEmote(vrm, id));
+                return postureEmotes.get(id);
+            },
             createEmoteLayer() { return disposed ? null : new VRMEmoteLayer(vrm); },
             createImportedAnimation(motion, name) { return disposed ? null : createVRMImportedAnimation(vrm, motion, name); },
             setAvatarPhysics(value) { if (!disposed) physics.set(value); },
@@ -463,6 +474,7 @@ export function prepareModelGLTF(gltf) {
                 return true;
             },
             dispose() {
+                for (const clip of postureEmotes.values()) clip?.dispose?.();
                 physics.dispose();
                 thinkingEmote = null;
                 disposed = true;

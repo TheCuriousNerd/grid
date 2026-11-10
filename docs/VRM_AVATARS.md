@@ -125,7 +125,7 @@ the separate Flatland presentation system.
 
 Open **Avatar Emotes** from Cyberdeck → Avatar → VRM, the Chat **Emotes**
 button, or `/emotes`. Default built-in gestures are `/wave`, `/nod`, `/shake`, `/bow`,
-`/cheer` and `/think` (`/thinking` also works). Thinking reuses Grid's
+`/cheer`, `/think`, `/ragdoll` and `/sit` (`/thinking` also works). Thinking reuses Grid's
 hand-to-chin solver, fitted to the selected avatar's arm lengths and index
 finger reach so the fingertip rests in front of the chin instead of entering
 the mouth. Rigs without index bones retain the wrist-based fallback.
@@ -133,6 +133,47 @@ the mouth. Rigs without index bones retain the wrist-based fallback.
 Submitting these in the current space chat plays once and posts an italic
 action such as “Alex waves”. `/me action` is text-only and works in any chat.
 `/stopemote` or `/emote stop` stops playback. Opening history never replays it.
+
+**Ragdoll** runs a private gravity-driven simulation with 15 capsule bodies,
+14 limited ball/hinge joints and self-collision. Shoulders, hips, spine, neck,
+wrists and ankles have separate bend and twist bounds in the humanoid's neutral
+frame; elbows and knees bend along one hinge. These stops allow loose motion
+within their range, without a spring pulling limbs back to a standing pose.
+Impact stabilization prevents the stops from generating extra bounce.
+It collides with the active
+layer's visible, enabled Physics Colliders and the actual finite grid floor,
+including rotated/scaled furniture, convex shapes and triangle-mesh terrain.
+There is no extra floor when the scene floor is disabled or outside its bounds.
+World models need authored collision geometry, as they do for walking.
+
+The fall inherits the avatar's current walking/running/flying velocity, vertical
+jump/fall velocity, turning momentum and bounded limb motion. It starts from
+the visible body pose, including crouching or sitting. Collision friction, restitution and
+joint limits govern the resulting motion. Moving physics surfaces impart their
+linear and angular contact velocity. Scene objects remain unchanged: ragdoll
+physics is local presentation and does not push or edit shared furniture.
+**Override locomotion** defaults on for Ragdoll, so starting it in motion keeps
+that momentum. Held ragdolls keep simulating and fall again if support moves or
+is removed. Stop, avatar/layer changes, physics reload/disable and presence
+teardown release the private simulation. Player movement and camera controls
+keep their normal authority.
+
+Signed emote frames carry a bounded initial position/facing and momentum record.
+When custom animation is blocked, viewers reconstruct the permitted built-in
+against their own visible collision scene instead of accepting supplied joints.
+Only a valid scene Ragdoll frame can exceed the ordinary two-hip-height pose
+offset limit; imported animations and tracking retain their existing bounds.
+
+**Sit** defaults to a held, cross-legged
+pose. In **Edit → Sit pose**, choose **Cross-legged**, **Kneeling**, **Deep squat**
+or **Legs straight out**. The choice saves per profile and updates active playback.
+Cross-legged thighs turn out and rise slightly from a lowered, supported pelvis;
+the rig-fitted seat height keeps the lap near the crossed feet. Straight legs
+leave the toes resting upwards.
+Both emotes default to full body and use the avatar's limb proportions.
+Stop returns to normal locomotion; **Hold last frame** is on by default
+for both. Existing speed, body-part, preview,
+loop, hold and space-policy controls apply to both.
 
 A space's **Users** component can independently enable **Block custom
 animations** (imports) and **Block built-in emotes**. Both default off and apply
@@ -188,9 +229,9 @@ running, jumping or crouching, for gestures such as Roll. The emote controls
 its selected keyed joints and suspends foot planting while its full-body pose
 is active. Unchecked parts keep their tracking or base animation. Movement
 input, collisions and player position remain controlled by Grid; this option
-does not add animation root motion. The setting saves per emote, applies to
-buttons and slash commands, updates current playback, and resets to off with
-Reset parameters. Stop, clip completion, space/avatar changes and space policy
+does not add locomotion root motion. The setting saves per emote, applies to
+buttons and slash commands, and updates current playback. Reset parameters
+restores off for ordinary emotes and on for Ragdoll. Stop, clip completion, space/avatar changes and space policy
 still end playback; Loop and Hold last frame keep their existing behavior.
 
 With Loop off, **Hold last frame** plays once and keeps the final pose at full

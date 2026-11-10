@@ -1,4 +1,4 @@
-import { EMOTE_IMPORT_FORMATS, EMOTE_IMPORT_BATCH_LIMIT, EMOTE_LIBRARY_LIMIT, normalizeEmoteOptions } from '../../../../shared/avatar-emotes.js';
+import { EMOTE_IMPORT_FORMATS, EMOTE_IMPORT_BATCH_LIMIT, EMOTE_LIBRARY_LIMIT, SIT_POSES, normalizeEmoteOptions } from '../../../../shared/avatar-emotes.js';
 import { AVATAR_TRACKING_GROUPS } from '../../../../shared/avatar-tracking.js';
 
 export const AVATAR_EMOTES_WINDOW_KIND = 'avatar-emotes';
@@ -25,7 +25,7 @@ export class AvatarEmotesWindow {
         const root = document.createElement('div');
         root.className = 'avatar-emotes'; root.style.cssText = 'display:flex;flex-direction:column;gap:14px;padding:4px;color:var(--text-primary,#e2e8f0)';
         const hint = document.createElement('p'); hint.style.margin = '0';
-        hint.textContent = 'Play an emote here or in space chat with /emote name. Use Edit to customize its slash command and playback. Built-in commands start as /wave, /nod, /shake, /bow, /cheer and /think.';
+        hint.textContent = 'Play an emote here or in space chat with /emote name. Use Edit to customize its slash command and playback. Built-in commands start as /wave, /nod, /shake, /bow, /cheer, /think, /ragdoll and /sit.';
         const status = document.createElement('p'); status.setAttribute('role', 'status'); status.style.margin = '0';
         const policy = document.createElement('p'); policy.setAttribute('role', 'status');
         policy.setAttribute('aria-label', 'Space emote restrictions'); policy.style.cssText = 'margin:0;color:#fcd34d';
@@ -178,6 +178,14 @@ export class AvatarEmotesWindow {
             const explanation = document.createElement('p'); explanation.style.cssText = 'margin:0;color:#aaa;font-size:12px';
             explanation.textContent = 'Parameters save automatically for this emote and update its current playback.';
             editor.append(explanation);
+            if (id === 'sit') {
+                const pose = field(editor, 'Sit pose', document.createElement('select')); styleInput(pose);
+                for (const [value, label] of SIT_POSES) {
+                    const option = document.createElement('option'); option.value = value; option.textContent = label; pose.append(option);
+                }
+                editorFields.push({ key: 'sitPose', input: pose });
+                pose.addEventListener('change', () => { void act(() => this.api?.setEmoteParameters?.(id, { sitPose: pose.value })); });
+            }
             const speedGroup = document.createElement('fieldset'); speedGroup.style.cssText = 'border:0;margin:0;padding:0;min-width:0';
             const speedLegend = document.createElement('legend'); speedLegend.textContent = 'Playback speed'; speedLegend.style.marginBottom = '8px';
             const speedControls = document.createElement('div'); speedControls.style.cssText = 'display:flex;align-items:center;gap:8px;flex-wrap:wrap';

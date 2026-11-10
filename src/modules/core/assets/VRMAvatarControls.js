@@ -19,11 +19,15 @@ export class VRMEmoteLayer {
     }
     apply(frame, delta, remote = false) {
         const dt = THREE.MathUtils.clamp(Number.isFinite(delta) ? delta : 0, 0, 0.1);
-        this.weight = THREE.MathUtils.damp(this.weight, frame?.weight || 0, 20, dt);
-        this.bodyWeight = THREE.MathUtils.damp(this.bodyWeight, frame?.body === 'full' ? frame.weight : 0, 20, dt);
+        // A local scene ragdoll already owns a stable fixed-step pose. Blending
+        // it with the standing gait moves the mesh through its collision shapes.
+        const physical = !remote && frame?.emote?.id === 'ragdoll';
+        this.weight = physical ? frame.weight : THREE.MathUtils.damp(this.weight, frame?.weight || 0, 20, dt);
+        this.bodyWeight = physical ? (frame.body === 'full' ? frame.weight : 0)
+            : THREE.MathUtils.damp(this.bodyWeight, frame?.body === 'full' ? frame.weight : 0, 20, dt);
         if (!frame && this.weight < 0.001) { this.filtered.clear(); this.face.clear(); this.hipsWeight = 0; return; }
         const { humanoid, expressionManager, meta } = this.vrm;
-        const pose = {}, targets = new Set(), smoothing = 1 - Math.exp(-(remote ? 18 : 60) * dt);
+        const pose = {}, targets = new Set(), smoothing = physical ? 1 : 1 - Math.exp(-(remote ? 18 : 60) * dt);
         const incoming = new Map(frame?.bones || []);
         const faceWeight = frame?.weight ? frame.weight * (frame.faceWeight ?? 1) : 0;
         for (const [name, rotation] of incoming) {
@@ -34,15 +38,16 @@ export class VRMEmoteLayer {
         }
         for (const [name, target] of this.filtered) {
             const weight = avatarTrackingBoneGroup(name) === 'face' ? faceWeight : frame?.weight || 0;
-            target.weight = THREE.MathUtils.damp(target.weight, incoming.has(name) ? weight : 0, 20, dt);
+            target.weight = physical && incoming.has(name) ? weight : THREE.MathUtils.damp(target.weight, incoming.has(name) ? weight : 0, 20, dt);
             if (target.weight < 0.001) { this.filtered.delete(name); continue; }
             pose[name] = { rotation: target.q.toArray() }; targets.add(name);
         }
         if (frame?.hips) this.hips = frame.hips;
-        this.hipsWeight = THREE.MathUtils.damp(this.hipsWeight || 0, frame?.hips ? frame.weight : 0, 20, dt);
+        this.hipsWeight = physical && frame.hips ? frame.weight : THREE.MathUtils.damp(this.hipsWeight || 0, frame?.hips ? frame.weight : 0, 20, dt);
         if (this.hips && this.hipsWeight >= 0.001) {
             pose.hips ||= {};
             pose.hips.position = this.hips.map(n => n * humanoid.normalizedRestPose.hips.position[1]);
+            if (meta.metaVersion === '0') { pose.hips.position[0] *= -1; pose.hips.position[2] *= -1; }
             targets.add('hips');
         }
         const normalized = humanoid.getNormalizedPose(), autoUpdate = humanoid.autoUpdateHumanBones;
