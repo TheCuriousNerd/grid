@@ -6,7 +6,7 @@ import { createRagdollEmote } from '../src/modules/core/assets/VRMRagdollEmote.j
 import { clampRagdollJointRotation } from '../src/modules/core/assets/VRMRagdollConstraints.js';
 import { postureEmoteClip } from '../src/modules/core/assets/VRMPostureEmotes.js';
 import { createAvatarRagdollEnvironment } from '../src/modules/core/presence/AvatarRagdollEnvironment.js';
-import { normalizeEmoteFrame, normalizeRagdollStart } from '../shared/avatar-emotes.js';
+import { RAGDOLL_HIP_OFFSET_LIMIT, normalizeEmoteFrame, normalizeRagdollStart } from '../shared/avatar-emotes.js';
 import { acquireAvatarModel } from '../src/modules/core/presence/AvatarModel.js';
 import { AssetManager } from '../src/modules/core/assets/AssetManager.js';
 import { getModelAssetHumanoidBones } from '../src/modules/core/assets/ModelAssetLoader.js';
@@ -255,10 +255,34 @@ test('scene ragdoll startup and extended offsets are strictly bounded and specif
     const frame = { id: 'session', label: 'Ragdoll', weight: 1, bones: [], expressions: [], hips: [8, -12, 0],
         emote: { type: 'builtin', id: 'ragdoll', time: 1, ragdoll: start } };
     assert.ok(normalizeEmoteFrame(frame));
+    assert.ok(RAGDOLL_HIP_OFFSET_LIMIT < 512, 'the wire budget cannot regress to thousands of rig heights');
+    for (let axis = 0; axis < 3; axis++) for (const sign of [-1, 1]) {
+        const hips = [0, 0, 0]; hips[axis] = sign * RAGDOLL_HIP_OFFSET_LIMIT;
+        assert.deepEqual(normalizeEmoteFrame({ ...frame, hips }).hips, hips, 'the exact boundary is accepted');
+        hips[axis] += sign * 0.01;
+        assert.equal(normalizeEmoteFrame({ ...frame, hips }), null, 'offsets past either boundary are rejected');
+        hips[axis] = sign * 4096;
+        assert.equal(normalizeEmoteFrame({ ...frame, hips }), null, 'the former extreme allowance is rejected');
+    }
     for (const emote of [{ type: 'custom' }, { type: 'builtin', id: 'wave', time: 1, ragdoll: start },
         { type: 'builtin', id: 'ragdoll', time: 1 }, { ...frame.emote, ragdoll: { ...start, velocity: [41, 0, 0] } }]) {
         assert.equal(normalizeEmoteFrame({ ...frame, emote }), null);
     }
+});
+
+test('the tighter wire budget covers a full-duration fall with maximum running momentum', async () => {
+    const h = await scene({ floor: false, position: [0, 3, 0], scale: 0.3, velocity: [40, 0, 0] });
+    try {
+        const frame = { ...h.step(336), id: 'session', label: 'Ragdoll', weight: 1,
+            emote: { type: 'builtin', id: 'ragdoll', time: h.clip.duration, ragdoll: h.clip.getPhysicsStart() } };
+        assert.ok(frame.hips[0] > 100 && frame.hips[1] < -100, 'the test exercises a substantial moving fall');
+        assert.ok(frame.hips.every(value => Math.abs(value) < RAGDOLL_HIP_OFFSET_LIMIT), 'the legitimate fall stays below the clamp');
+        assert.ok(normalizeEmoteFrame(frame), 'the receiving validator accepts the physical fall');
+        h.group.position.x += 10_000;
+        const capped = { ...frame, ...h.clip.sample(h.clip.duration, 'full', { delta: 0 }) };
+        assert.equal(capped.hips[0], -RAGDOLL_HIP_OFFSET_LIMIT, 'the sampler uses the same cap for extreme relative root motion');
+        assert.ok(normalizeEmoteFrame(capped), 'the clamped sender frame is valid on the wire');
+    } finally { h.dispose(); }
 });
 
 for (const legacy of [false, true]) test(`VRM ${legacy ? 0 : 1} world ragdoll retargets offsets after same-frame root motion and releases its lease`, async () => {
