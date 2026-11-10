@@ -1,4 +1,4 @@
-# Screen Sharing and RustDesk
+# Screen Sharing
 
 ## Current scope
 
@@ -14,14 +14,11 @@ The console entry points are:
 share
 share window
 share screen
-share rustdesk
 ```
 
 `screen-share` and `window-share` are dedicated shortcuts for display-only and
-window-only selection. The RustDesk form opens the Screen Share panel and
-launches an installed, allowlisted RustDesk application; once its native window
-is visible, the owner clicks **Choose source**. Grid does not inspect RustDesk
-credentials, connection IDs, address books, configuration, or traffic.
+window-only selection. Any visible application window can be chosen through the
+same picker, including a remote desktop client the owner opened separately.
 
 Remote viewers are always view-only; Windows, macOS 13+, and Linux hosts can optionally share computer audio. The
 owner operates the original native application window. Electron desktop capture
@@ -40,8 +37,8 @@ The placed public anchor contains only:
 }
 ```
 
-The source ID, source type, application/window title, thumbnail, RustDesk
-process state, and raw `MediaStream` object remain owner-local. They are not
+The source ID, source type, application/window title, thumbnail, and raw
+`MediaStream` object remain owner-local. They are not
 persisted in a space, replicated in an entity, or serialized into signaling
 messages; only the encoded media tracks cross authorized peer connections. This
 metadata boundary does not redact the video: credentials, connection IDs,
@@ -136,30 +133,27 @@ If the platform call itself never settles, reload that Grid window before
 starting another capture. Grid deliberately keeps the shared capture queue
 closed in that case so the late request cannot consume another share's grant.
 
-## RustDesk boundary
+## Remote desktop controller and extensions
 
-The stock installed RustDesk client has no supported public API for embedding
-its decoded framebuffer and input channel inside Grid. The current adapter
-therefore does two narrow things:
+Core Screen Share captures an explicitly chosen OS source and presents it to
+view-only peers. It does not discover or launch remote desktop clients, manage
+connections or credentials, or inject input into external application windows.
+The former `share rustdesk` command and installed-client launcher have been
+removed; open the application separately and use `share window` to share its
+visible window.
 
-- detects a fixed allowlist of standard RustDesk installation locations; and
-- launches that detected executable with an empty argument list.
+The intended architecture for future remote desktop support is a generic core
+controller for shared connection/session management, configuration surfaces, and
+control lifecycle. External modules should extend that controller with provider
+adapters (for RustDesk or other tools) and capabilities beyond its initial
+support. Provider-specific launch and connection logic should live behind that
+extension boundary rather than in the Screen Share command or panel.
 
-Renderer code cannot provide a path, remote ID, password, URL, or command-line
-argument. Installation paths and launch errors are redacted at IPC.
-
-After launch, the owner waits for the native RustDesk window and explicitly
-chooses it like any other application window. RustDesk remains responsible for
-its own remote-session security; Grid creates a second, explicit presentation
-boundary for the selected pixels. The child process receives an allowlisted
-launch environment rather than Grid's complete environment, and no
-renderer-provided argument or working directory is accepted.
-
-Direct owner input inside the Grid preview is future work. Plausible supported
-paths are a separately configured RustDesk web client or a deliberately
-permissioned, platform-specific accessibility/input service. Either requires
-its own consent, focus, coordinate, keyboard, rate, lifecycle, and audit design;
-it must not be approximated by silently granting remote viewers control.
+The generic controller, provider extension API, and native launch/input bridge
+are not implemented today. Any future native launch or input support needs its
+own narrowly scoped host integration and explicit consent, focus, coordinate,
+keyboard, rate, lifecycle, and audit design. Screen capture supplies pixels, not
+input authority, and must not silently grant Screen Share viewers remote control.
 
 ## Computer audio
 

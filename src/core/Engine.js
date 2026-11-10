@@ -70,7 +70,7 @@ export class Engine {
         // owner gate depends on.
         await this.modules.loadModule('core.browser', core('core.browser'));
         // Screen sharing reuses the hardened shared-surface transport while
-        // keeping OS source selection and RustDesk launch authority in Electron.
+        // keeping OS source selection authority in Electron.
         await this.modules.loadModule('core.desktops', core('core.desktops'));
 
         // Phase 5: Voice

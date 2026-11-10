@@ -11,11 +11,9 @@ const buttonStyle = [
 
 export function buildDesktopSharePanel(doc = globalThis.document, {
     mode = 'all',
-    rustDesk = false,
     audioSupported = false,
     onChooseSource = null,
-    onToggleSharing = null,
-    onOpenRustDesk = null
+    onToggleSharing = null
 } = {}) {
     const container = doc.createElement('div');
     container.style.cssText = 'display:flex;flex-direction:column;width:100%;height:100%;' +
@@ -41,18 +39,12 @@ export function buildDesktopSharePanel(doc = globalThis.document, {
     choose.textContent = 'Choose source';
     choose.style.cssText = buttonStyle;
 
-    const rustDeskButton = doc.createElement('button');
-    rustDeskButton.type = 'button';
-    rustDeskButton.textContent = 'Open RustDesk';
-    rustDeskButton.style.cssText = buttonStyle;
-    rustDeskButton.hidden = rustDesk !== true;
-
     const pause = doc.createElement('button');
     pause.type = 'button';
     pause.textContent = 'Pause';
     pause.style.cssText = buttonStyle;
 
-    bar.append(live, source, rustDeskButton, choose, pause);
+    bar.append(live, source, choose, pause);
 
     const stage = doc.createElement('div');
     stage.style.cssText = 'position:relative;flex:1;min-height:0;background:#030507;';
@@ -74,9 +66,7 @@ export function buildDesktopSharePanel(doc = globalThis.document, {
     emptyTitle.style.cssText = 'color:#dbe5ef;font-size:14px;';
 
     const emptyDetail = doc.createElement('span');
-    emptyDetail.textContent = rustDesk
-        ? 'Open RustDesk, then explicitly choose its window. Grid never reads RustDesk credentials.'
-        : 'The source stays local. Its live video and any explicitly enabled computer audio are sent to authorized colocated viewers.';
+    emptyDetail.textContent = 'The source stays local. Its live video and any explicitly enabled computer audio are sent to authorized colocated viewers.';
     empty.append(emptyTitle, emptyDetail);
 
     const ownerNote = doc.createElement('div');
@@ -167,21 +157,6 @@ export function buildDesktopSharePanel(doc = globalThis.document, {
             toggling = false;
             pause.disabled = false;
             choose.disabled = false;
-        }
-    });
-
-    rustDeskButton.addEventListener('click', async () => {
-        if (destroyed || typeof onOpenRustDesk !== 'function') return;
-        rustDeskButton.disabled = true;
-        try {
-            const result = await onOpenRustDesk();
-            if (result?.launched === false) {
-                setStatus(result.message || 'RustDesk is not installed', { error: true });
-            }
-        } catch (error) {
-            setStatus(error?.message || 'Could not open RustDesk', { error: true });
-        } finally {
-            rustDeskButton.disabled = false;
         }
     });
 

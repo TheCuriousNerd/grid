@@ -1245,7 +1245,7 @@ Extensions must declare permissions in their manifest. Users are prompted to app
 | `clipboard:write` | Write to clipboard |
 | `files:read` | Read files from user's system |
 | `files:write` | Write files to user's system |
-| `desktops:access` | Access RustDesk connections |
+| `desktops:access` | Planned remote desktop controller/provider access; no implemented connection, launch, or provider extension API |
 
 ### Permission Checks at Runtime
 
