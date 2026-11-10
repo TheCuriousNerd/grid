@@ -154,6 +154,7 @@ export default {
     onUpdate(deltaTime) {
         this.manager?.update?.(deltaTime);
         this.emotes?.update();
+        this.manager?.selfAvatar?._avatarLease?.applyRagdollFrame?.(this.emotes?.getFrame(), deltaTime);
         this.trackingStream?.update();
         const settings = this.api.getAvatarPhysicsSettings();
         if (this.manager?.localPresence && JSON.stringify(this.manager.localPresence.avatarPhysics) !== JSON.stringify(settings)) {

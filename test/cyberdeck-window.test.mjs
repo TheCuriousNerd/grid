@@ -7583,6 +7583,19 @@ test('emote Edit keeps Bow parameters separate, preserves active inputs, and ren
     const button = label => root.querySelectorAll('button').find(node => node.textContent === label);
     assert.equal(root.querySelectorAll('input').find(input => input.getAttribute('aria-label') === 'Import VRMA, FBX, BVH or GLB animation').accept, '.vrma,.fbx,.bvh,.glb');
     assert.ok(button('Import animations…'));
+    assert.ok(button('Ragdoll')); assert.ok(button('Sit'));
+    root.querySelector('[aria-label="Edit Sit"]').click();
+    const sitPose = root.querySelector('[aria-label="Sit pose"]');
+    assert.equal(sitPose.children.length, 4);
+    assert.equal(sitPose.value, 'cross-legged');
+    for (const value of ['kneel', 'squat', 'legs-forward', 'cross-legged']) {
+        sitPose.value = value; sitPose.dispatch('change');
+        assert.equal(service.getParameters('sit').sitPose, value);
+        assert.equal(root.querySelector('[aria-label="Sit pose"]'), sitPose, 'pose edits preserve the control');
+    }
+    assert.equal(root.querySelector('[aria-label="Hold last frame"]').checked, true);
+    assert.equal(root.querySelector('[aria-label="Emote body"]').value, 'full');
+    button('Back to emotes').click();
     assert.equal(root.querySelector('[aria-label="Bow depth"]'), null, 'Bow depth is absent from global controls');
     root.querySelector('[aria-label="Edit Bow"]').click();
     assert.equal(root.querySelector('[aria-label="Emote name"]'), null, 'built-in names cannot be edited');
