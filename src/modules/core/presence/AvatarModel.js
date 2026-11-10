@@ -8,6 +8,7 @@ import { AvatarXRTracking } from './AvatarXRTracking.js';
 import { AvatarAnimationController } from './AvatarAnimationController.js';
 import { VRM_AVATAR_CLIPS } from '../assets/VRMAvatarAnimations.js';
 import { AvatarFootPlanting, createAvatarFootGroundSampler } from './AvatarFootPlanting.js';
+import { createAvatarRagdollEnvironment } from './AvatarRagdollEnvironment.js';
 import { createModelAssetEmoteLayer, getModelAssetBuiltinEmoteClip, setModelAssetPhysics, getModelAssetPhysics, resetModelAssetPhysics } from '../assets/ModelAssetLoader.js';
 
 // Player avatars are deliberately narrower than arbitrary world models. A
@@ -167,11 +168,28 @@ export async function acquireAvatarModel(grid, value, blob = null, { own = false
         if (!own) tracking.setOptions({ hips: true, legs: true, smoothing: 0.03, faceSmoothing: 0.03 });
         const planting = own ? new AvatarFootPlanting(group, bones, createAvatarFootGroundSampler(grid), height) : null;
         const emote = createModelAssetEmoteLayer(model);
-        let released = false, remoteTrackingFrame = null;
+        const ragdollEnvironment = createAvatarRagdollEnvironment(grid, model, group,
+            { bones, toCanonical: getModelAssetVMCMapper(model)?.toCanonical });
+        let released = false, remoteTrackingFrame = null, ragdollDeferred = false, remoteRagdoll = false, pendingRuntimeDelta = null;
         return {
             group, model,
+            applyRagdollFrame(frame, delta) {
+                if (released || !own) return;
+                const active = frame?.emote?.type === 'builtin' && frame.emote.id === 'ragdoll';
+                if (!active && !ragdollDeferred) return;
+                planting?.restore(); planting?.reset('ragdoll'); emote?.restore();
+                emote?.apply(frame, delta);
+                ragdollDeferred = active;
+                group.updateWorldMatrix(true, true);
+                if (pendingRuntimeDelta !== null && !isModelPoseManaged(model)) updateModelAssetRuntime(model, pendingRuntimeDelta);
+                pendingRuntimeDelta = null;
+            },
             getXRRootOffset() { return released || !xrRootOffset ? null : [...xrRootOffset]; },
-            getBuiltinEmoteClip(id) { return released ? null : getModelAssetBuiltinEmoteClip(model, id); },
+            getBuiltinEmoteClip(id) {
+                const clip = released ? null : getModelAssetBuiltinEmoteClip(model, id);
+                if (id === 'ragdoll') clip?.setEnvironment?.(ragdollEnvironment);
+                return clip;
+            },
             getPhysicsStatus() { return getModelAssetPhysics(model); },
             resetPhysics() { resetModelAssetPhysics(model); },
             setTrackingFrame(frame, options, source = 'model') {
@@ -220,6 +238,8 @@ export async function acquireAvatarModel(grid, value, blob = null, { own = false
             },
             update(delta, motion, velocity = null, locomotion = null) {
                 if (released) return;
+                pendingRuntimeDelta = null;
+                ragdollEnvironment.observe(delta);
                 planting?.restore();
                 emote?.restore();
                 tracking.restore();
@@ -246,17 +266,28 @@ export async function acquireAvatarModel(grid, value, blob = null, { own = false
                 if (xrFrame) tracking.receive(xrFrame);
                 tracking.apply(delta);
                 const frame = presence?.getEmoteFrame?.(own ? null : publicKey);
-                emote?.apply(frame, delta, !own);
+                if (!own) {
+                    const active = frame?.emote?.id === 'ragdoll';
+                    if (remoteRagdoll && !active) getModelAssetBuiltinEmoteClip(model, 'ragdoll')?.dispose?.();
+                    remoteRagdoll = active;
+                }
+                // The local presence pass moves its root after core.entities.
+                // Apply world-locked ragdoll poses there, once, after that move.
+                if (own && (ragdollDeferred || frame?.emote?.id === 'ragdoll')) ragdollDeferred = true;
+                else emote?.apply(frame, delta, !own);
                 setModelAssetPhysics(model, own ? presence?.getAvatarPhysicsSettings?.()
                     : presence?.getPresence?.(publicKey)?.avatarPhysics);
                 const duration = animation.active?.getClip().duration || 1;
-                planting?.update(delta, { enabled: footEnabled && !emote?.fullBody, grounded, motion: animation.mode, velocity,
+                planting?.update(delta, { enabled: footEnabled && !emote?.fullBody && !ragdollDeferred, grounded, motion: animation.mode, velocity,
                     phase: (animation.active?.time || 0) / duration,
                     frequency: (animation.active?.getEffectiveTimeScale() || 1) / duration });
                 // Spring bones consume world transforms, including the avatar's
                 // parent rig. Camera presentation never changes that rig.
                 group.updateWorldMatrix(true, true);
-                if (!isModelPoseManaged(model)) updateModelAssetRuntime(model, delta);
+                if (!isModelPoseManaged(model)) {
+                    if (ragdollDeferred) pendingRuntimeDelta = delta;
+                    else updateModelAssetRuntime(model, delta);
+                }
             },
             release() {
                 if (released) return;

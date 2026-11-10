@@ -21,7 +21,8 @@ export class AvatarEmotes {
         const legacy = saved?.version === 1 ? null : grid.storage?.get?.('emoteOptions');
         this.options = normalizeEmoteOptions(saved?.version === 1 ? saved.global : legacy);
         this.parameters = new Map([...BUILTIN_EMOTES, ...this.library].map(({ id }) => [id,
-            normalizeEmoteParameters(id, saved?.version === 1 && Object.hasOwn(saved.parameters || {}, id) ? saved.parameters[id] : legacy)]));
+            normalizeEmoteParameters(id, saved?.version === 1 && Object.hasOwn(saved.parameters || {}, id) ? saved.parameters[id]
+                : ['sit', 'ragdoll'].includes(id) ? undefined : legacy)]));
         this.commands = new Map();
         for (const { id } of [...BUILTIN_EMOTES, ...this.library]) {
             if (saved?.version !== 1 || !Object.hasOwn(saved.commands || {}, id)) continue;
@@ -40,13 +41,14 @@ export class AvatarEmotes {
         this.bindNetwork();
         grid.modules.on('module:before-unload', ({ id }) => {
             if (id === 'core.network') { this.unbindNetwork(); this.remote.clear(); }
-            if (['core.users', 'core.assets', 'core.entities', 'core.scene', 'core.spaces'].includes(id)) { this.stop(); this.remote.clear(); }
+            if (['core.users', 'core.assets', 'core.entities', 'core.scene', 'core.spaces', 'core.physics'].includes(id)) { this.stop(); this.remote.clear(); }
         });
         grid.modules.on('module:loaded', ({ id }) => { if (id === 'core.network') this.bindNetwork(); });
         for (const event of ['context:changed', 'layer:changed']) grid.modules.on(event, () => { this.stop(); this.remote.clear(); });
         grid.modules.on('space:components-changed', () => { this.enforcePolicy(); this.changed(); });
         for (const event of ['module:loaded', 'module:unloaded', 'module:enabled', 'module:disabled']) {
             grid.modules.on(event, ({ id }) => {
+                if (id === 'core.physics' && event === 'module:disabled') { this.stop(); this.remote.clear(); }
                 if (id === 'core.components' || id === 'core.spaces') { this.enforcePolicy(); this.changed(); }
             });
         }
@@ -306,9 +308,11 @@ export class AvatarEmotes {
             const reason = this.restrictions[current.builtin ? 'builtin' : 'custom'];
             if (reason) throw new Error(reason);
             if (entry.hash) this.cacheClip(entry.hash, clip);
+            this.active?.clip.dispose?.();
+            clip.begin?.();
             this.active = { ...current, clip, started: this.now(), selection, roomId,
                 options: { ...patchEmoteParameters(entry.id, this.getParameters(entry.id), options),
-                    preview: typeof options.preview === 'boolean' ? options.preview : this.options.preview }, session: crypto.randomUUID() };
+                    preview: typeof options.preview === 'boolean' ? options.preview : this.options.preview }, session: crypto.randomUUID(), sampledAt: this.now() };
             this.lastSent = -Infinity;
             this.changed(); return { ...current };
         } finally { if (token === this.token) { this.loading = false; this.loadingEntry = null; this.changed(); } }
@@ -321,6 +325,7 @@ export class AvatarEmotes {
     clearPlayback() {
         const active = this.active;
         this.active = null; this.frame = null;
+        active?.clip.dispose?.();
         if (active && !active.options.preview) this.sendFrame(null, active.roomId);
     }
     getFrame(publicKey = null) {
@@ -333,11 +338,11 @@ export class AvatarEmotes {
         if (!restrictions.custom) return entry.frame;
         // When custom motion is forbidden, a sender's builtin label is not
         // permission to supply arbitrary joint poses. Sample our own gesture.
-        const { id, time, parameters } = entry.frame.emote;
+        const { id, time, parameters, ragdoll } = entry.frame.emote;
         const avatar = this.presence?.manager?.avatarEntities?.get(publicKey);
-        const clip = avatar?._avatarLease?.getBuiltinEmoteClip?.(id) || builtinEmoteClip(id);
+        const clip = avatar?._avatarLease?.getBuiltinEmoteClip?.(id) || (entry.clip ||= builtinEmoteClip(id));
         if (!clip) return null;
-        return { ...entry.frame, ...maskEmotePose(clip.sample(time, parameters.body, parameters), parameters.parts), body: parameters.body };
+        return { ...entry.frame, ...maskEmotePose(clip.sample(time, parameters.body, { ...parameters, ragdoll, session: entry.frame.id }), parameters.parts), body: parameters.body };
     }
     frameAllowed(frame, restrictions = this.restrictions) {
         if (!frame || (!restrictions.custom && !restrictions.builtin)) return true;
@@ -375,7 +380,9 @@ export class AvatarEmotes {
         if (event.payload.frame !== null && !frame) return false;
         if (!this.frameAllowed(frame)) return false;
         if (!previous && this.remote.size >= 256) return false;
-        this.remote.set(event.signer, { frame, timestamp: event.timestamp, received: now }); return true;
+        const clip = previous?.frame?.emote?.id === frame?.emote?.id ? previous?.clip : null;
+        if (!clip) previous?.clip?.dispose?.();
+        this.remote.set(event.signer, { frame, clip, timestamp: event.timestamp, received: now }); return true;
     }
     sendFrame(frame, roomId = this.roomId) {
         // Never queue animation frames offline or let asynchronous signing
@@ -402,10 +409,16 @@ export class AvatarEmotes {
             || (active.options.body === 'full' && !active.options.overrideLocomotion
                 && ['walk', 'run', 'jump', 'crouch', 'crouchWalk'].includes(motion))) { this.stop(); return; }
         const time = active.options.loop ? elapsed % active.clip.duration : Math.min(elapsed, active.clip.duration);
-        const fade = Math.min(1, elapsed / 0.2, active.options.loop || active.options.holdLastFrame ? 1 : (active.clip.duration - elapsed) / 0.2);
-        this.frame = { ...maskEmotePose(active.clip.sample(time, active.options.body, active.options), active.options.parts), id: active.session, label: active.label,
+        const fade = Math.min(1, active.id === 'ragdoll' ? 1 : elapsed / 0.2,
+            active.options.loop || active.options.holdLastFrame ? 1 : (active.clip.duration - elapsed) / 0.2);
+        const delta = Math.max(0, (this.now() - active.sampledAt) / 1000 * active.options.speed);
+        active.sampledAt = this.now();
+        const pose = active.clip.sample(time, active.options.body, { ...active.options, delta });
+        const ragdoll = active.id === 'ragdoll' ? active.clip.getPhysicsStart?.() : null;
+        this.frame = { ...maskEmotePose(pose, active.options.parts), id: active.session, label: active.label,
             weight: Math.max(0, fade), faceWeight: this.options.faceBlend, body: active.options.body,
-            emote: active.builtin ? { type: 'builtin', id: active.id, time, parameters: normalizeEmoteParameters(active.id, active.options) } : { type: 'custom' } };
+            emote: active.builtin ? { type: 'builtin', id: active.id, time, parameters: normalizeEmoteParameters(active.id, active.options),
+                ...(ragdoll ? { ragdoll } : {}) } : { type: 'custom' } };
         const holding = !active.options.loop && active.options.holdLastFrame && elapsed >= active.clip.duration;
         if (!!active.holding !== holding) { active.holding = holding; this.changed(); }
         if (!active.options.preview && this.now() - this.lastSent >= 100) {
