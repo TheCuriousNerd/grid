@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import * as THREE from 'three';
 import { createCorePhysicsModule } from '../src/modules/core/physics/index.js';
 import { createRagdollEmote } from '../src/modules/core/assets/VRMRagdollEmote.js';
-import { clampRagdollJointRotation } from '../src/modules/core/assets/VRMRagdollConstraints.js';
+import { VRMRagdollWorld, clampRagdollJointRotation } from '../src/modules/core/assets/VRMRagdollConstraints.js';
 import { postureEmoteClip } from '../src/modules/core/assets/VRMPostureEmotes.js';
 import { createAvatarRagdollEnvironment } from '../src/modules/core/presence/AvatarRagdollEnvironment.js';
 import { RAGDOLL_HIP_OFFSET_LIMIT, normalizeEmoteFrame, normalizeRagdollStart } from '../shared/avatar-emotes.js';
@@ -283,6 +283,62 @@ test('the tighter wire budget covers a full-duration fall with maximum running m
         assert.equal(capped.hips[0], -RAGDOLL_HIP_OFFSET_LIMIT, 'the sampler uses the same cap for extreme relative root motion');
         assert.ok(normalizeEmoteFrame(capped), 'the clamped sender frame is valid on the wire');
     } finally { h.dispose(); }
+});
+
+test('late scene reconstruction catches up to received playback time before exposing a pose, then stays live', async () => {
+    for (const [time, startup] of [[1, true], [5.6, true], [5.6, false]]) {
+        const sender = await scene({ position: [0, 2.5, 0], yaw: 0.3, velocity: [1, -1, 0] });
+        const viewer = await scene({ position: [0, 2.5, 0], yaw: 0.3, velocity: startup ? [0, 0, 0] : [1, -1, 0] });
+        try {
+            for (const h of [sender, viewer]) h.collider('bench', { type: 'box', halfExtents: { x: 2, y: 0.1, z: 2 } }, [0, 0.9, 0]);
+            sender.clip.begin();
+            const options = { ...(startup ? { ragdoll: sender.clip.getPhysicsStart() } : {}), session: 'late-viewer', delta: 0 };
+            const expected = sender.step(Math.round(time * 60));
+            let actual = viewer.clip.sample(time, 'full', options), samples = 1;
+            assert.deepEqual(actual, { bones: [], expressions: [], hips: null }, 'a late/newly loaded VRM cannot show a restarted fall');
+            while (!actual.hips && samples++ < 100) actual = viewer.clip.sample(time, 'full', options);
+            const compare = (a, b) => {
+                assert.ok(a.hips && new THREE.Vector3(...a.hips).distanceTo(new THREE.Vector3(...b.hips)) < 1e-5,
+                    'the reconstructed pelvis matches continuous simulation');
+                const expectedBones = new Map(b.bones);
+                for (const [name, value] of a.bones) assert.ok(new THREE.Quaternion().fromArray(value)
+                    .angleTo(new THREE.Quaternion().fromArray(expectedBones.get(name))) < 1e-4, `${name} matches continuous simulation`);
+            };
+            compare(actual, expected);
+            assert.ok(samples > 1 && samples < 100, 'catch-up is amortized and finishes');
+            // Held/end-time packets continue advancing the live simulation.
+            compare(viewer.clip.sample(time, 'full', { ...options, delta: 1 / 60 }), sender.step());
+        } finally { sender.dispose(); viewer.dispose(); }
+    }
+});
+
+test('remote restarts, clock jumps and loop resets have bounded catch-up work', async () => {
+    const h = await scene({ floor: false, position: [0, 3, 0] });
+    const original = VRMRagdollWorld.prototype.step;
+    let steps = 0;
+    VRMRagdollWorld.prototype.step = function(delta) { steps++; return original.call(this, delta); };
+    try {
+        h.clip.begin();
+        const ragdoll = h.clip.getPhysicsStart();
+        const sample = (time, options) => {
+            steps = 0;
+            const frame = h.clip.sample(time, 'full', { ...options, ragdoll, delta: 0 });
+            assert.ok(steps <= 8, 'each sample stays within the fixed physics-work budget');
+            return frame;
+        };
+        for (let i = 0; i < 5; i++) assert.equal(sample(Number.MAX_SAFE_INTEGER, { session: `restart-${i}` }).hips, null,
+            'new sessions cannot expose an uninitialized pose or force whole-clip work');
+        let complete;
+        for (let i = 0; i < 100 && !complete?.hips; i++) complete = sample(5.6, { session: 'restart-4' });
+        assert.ok(complete.hips, 'the latest session eventually reaches the capped playback time');
+        assert.deepEqual(sample(5.6, { session: 'restart-4' }), complete, 'repeat packets reuse the reconstructed world');
+        const loop = sample(0.1, { session: 'restart-4', loop: true });
+        assert.ok(loop.hips && loop.hips[1] > complete.hips[1] + 1, 'a loop starts its own bounded reconstruction');
+        assert.equal(sample(5.6, { session: 'restart-4', loop: true }).hips, null, 'a forward clock jump also catches up before rendering');
+        let jumped;
+        for (let i = 0; i < 100 && !jumped?.hips; i++) jumped = sample(5.6, { session: 'restart-4', loop: true });
+        assert.deepEqual(jumped, complete, 'catch-up advances the existing world to the same endpoint');
+    } finally { VRMRagdollWorld.prototype.step = original; h.dispose(); }
 });
 
 for (const legacy of [false, true]) test(`VRM ${legacy ? 0 : 1} world ragdoll retargets offsets after same-frame root motion and releases its lease`, async () => {

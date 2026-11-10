@@ -161,6 +161,9 @@ keep their normal authority.
 Signed emote frames carry a bounded initial position/facing and momentum record.
 When custom animation is blocked, viewers reconstruct the permitted built-in
 against their own visible collision scene instead of accepting supplied joints.
+Late arrivals and newly loaded VRMs catch up to the received playback time in
+bounded batches before exposing the reconstructed pose, then continue live
+simulation, including held poses.
 Only a valid scene Ragdoll frame can exceed the ordinary two-hip-height pose
 offset limit; imported animations and tracking retain their existing bounds.
 
