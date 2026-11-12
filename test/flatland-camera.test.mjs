@@ -896,6 +896,16 @@ test('Flatland drags the canvas with the cursor and zooms toward it', (t) => {
     close(after[0], before[0], 'cursor X stays put');
     close(after[1], before[1], 'cursor Z stays put');
 
+    // A suspended navigation rig keeps its anchor; only the zoom changes.
+    let suspended = true;
+    scene.cameraDirector = { isNavigationSuspended: () => suspended };
+    const held = scene.flatlandPlayerPosition.clone();
+    const heldHeight = scene.flatlandViewHeight;
+    scene.onCanvasWheel({ deltaY: -200, deltaMode: 0, clientX: 900, clientY: 150, preventDefault() {} });
+    assert.ok(scene.flatlandViewHeight < heldHeight);
+    assert.deepEqual(scene.flatlandPlayerPosition.toArray(), held.toArray());
+    suspended = false;
+
     // At the zoom limit nothing changes, so the canvas must not slide.
     scene.api.setFlatlandViewHeight(MIN_FLATLAND_VIEW_HEIGHT, { persist: false });
     const limit = scene.flatlandPlayerPosition.clone();

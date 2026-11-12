@@ -3766,7 +3766,12 @@ export default {
         const before = normalizeFlatlandViewHeight(this.flatlandViewHeight);
         const after = normalizeFlatlandViewHeight(viewHeight, before);
         const position = this.flatlandPlayerPosition;
-        if (after !== before && position
+        // An authored camera or XR session owns the view while the navigation
+        // rig is parked; the wheel reaches here directly, not through
+        // handleInput's guard, so the anchor must not slide behind it.
+        const parked = this.cameraDirector?.isNavigationSuspended?.() === true
+            || this.renderer?.xr?.isPresenting === true;
+        if (after !== before && position && !parked
             && Number.isFinite(clientX) && Number.isFinite(clientY)) {
             const width = Number(globalThis.window?.innerWidth) || 1;
             const height = Number(globalThis.window?.innerHeight) || 1;
