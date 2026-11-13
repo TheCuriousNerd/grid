@@ -2117,11 +2117,16 @@ export default {
         this.rightDown = null; // { travel, moved }
         this.leftCameraDown = null;
         this.leftCameraDelta = { x: 0, y: 0 };
+        // Flatland canvas pan: screen pixels gathered from the camera-drag
+        // gestures and the middle button, spent once per frame.
+        this.flatlandPanDelta = { x: 0, y: 0 };
+        this.middlePanDown = false;
         this._leftCameraClick = false;
         this._suppressLeftCameraClick = false;
         ctx.addDOMListener(window, 'blur', () => {
             this._cancelLeftCameraDrag();
             this.rightDown = null;
+            this._endFlatlandPan?.();
         });
 
         // Free look: double-click on empty space locks the pointer and the
@@ -3709,6 +3714,8 @@ export default {
             return false;
         }
         this.flatlandPresentationManager?.restoreAll?.();
+        this._endFlatlandPan?.();
+        if (this.flatlandPanDelta) this.flatlandPanDelta.x = this.flatlandPanDelta.y = 0;
         const position = this.flatlandPlayerPosition;
         if (this.cameraMode === 'third' && this.thirdPersonPlayerPosition) {
             this.thirdPersonPlayerPosition.copy(position);
@@ -3744,6 +3751,70 @@ export default {
             : setTimeout(persist, 160);
     },
 
+    /** World units covered by one screen pixel at the current Flatland zoom. */
+    _flatlandUnitsPerPixel(viewHeight = this.flatlandViewHeight) {
+        const height = Number(globalThis.window?.innerHeight) || 1;
+        return normalizeFlatlandViewHeight(viewHeight) / height;
+    },
+
+    /**
+     * Whiteboard zoom: the world point under the cursor stays under it, so the
+     * anchor slides toward the cursor on zoom-in and away on zoom-out. Without
+     * a usable cursor position this is the plain zoom around the anchor.
+     */
+    _zoomFlatlandAt(viewHeight, clientX, clientY) {
+        const before = normalizeFlatlandViewHeight(this.flatlandViewHeight);
+        const after = normalizeFlatlandViewHeight(viewHeight, before);
+        const position = this.flatlandPlayerPosition;
+        // An authored camera or XR session owns the view while the navigation
+        // rig is parked; the wheel reaches here directly, not through
+        // handleInput's guard, so the anchor must not slide behind it.
+        const parked = this.cameraDirector?.isNavigationSuspended?.() === true
+            || this.renderer?.xr?.isPresenting === true;
+        if (after !== before && position && !parked
+            && Number.isFinite(clientX) && Number.isFinite(clientY)) {
+            const width = Number(globalThis.window?.innerWidth) || 1;
+            const height = Number(globalThis.window?.innerHeight) || 1;
+            const shift = this._flatlandUnitsPerPixel(before)
+                - this._flatlandUnitsPerPixel(after);
+            const right = this._flatlandRight || new THREE.Vector3(1, 0, 0);
+            const forward = this._flatlandForward || new THREE.Vector3(0, 0, -1);
+            position.addScaledVector(right, (clientX - width / 2) * shift);
+            position.addScaledVector(forward, -(clientY - height / 2) * shift);
+            this._groundFlatlandPlayer();
+        }
+        return this.api.setFlatlandViewHeight(after, { persist: false });
+    },
+
+    _setFlatlandPanCursor(active) {
+        const canvas = this.renderer?.domElement;
+        if (!canvas?.style) return;
+        if (active) {
+            if (this._flatlandPanCursor === undefined) {
+                this._flatlandPanCursor = canvas.style.cursor || '';
+            }
+            canvas.style.cursor = 'grabbing';
+        } else if (this._flatlandPanCursor !== undefined) {
+            if (canvas.style.cursor === 'grabbing') canvas.style.cursor = this._flatlandPanCursor;
+            this._flatlandPanCursor = undefined;
+        }
+    },
+
+    _queueFlatlandPan(dx, dy) {
+        if (this.viewMode !== 'flatland') return false;
+        this.flatlandPanDelta ||= { x: 0, y: 0 };
+        this.flatlandPanDelta.x += dx;
+        this.flatlandPanDelta.y += dy;
+        this._setFlatlandPanCursor?.(true);
+        return true;
+    },
+
+    _endFlatlandPan({ keepMiddle = false } = {}) {
+        if (!keepMiddle) this.middlePanDown = false;
+        if (this.middlePanDown) return;
+        this._setFlatlandPanCursor?.(false);
+    },
+
     _handleFlatlandInput(input, deltaTime) {
         if (!input || !this.flatlandPlayerPosition) return false;
         const keys = input.getKeys?.() || {};
@@ -3775,6 +3846,31 @@ export default {
             this.velocity.set(0, 0, 0);
         }
         this.flatlandPlayerPosition.addScaledVector(this.velocity, deltaTime);
+        // Dragging the canvas moves it with the cursor: the anchor travels the
+        // opposite way by exactly the dragged distance at the current zoom.
+        const pan = this.flatlandPanDelta || (this.flatlandPanDelta = { x: 0, y: 0 });
+        // Touch has no wheel or middle button: a finger drag and a two-finger
+        // pinch arrive here as the same pan pixels and a zoom factor.
+        const touchGesture = input.consumeCanvasGesture?.() || null;
+        if (touchGesture) {
+            pan.x += touchGesture.panX;
+            pan.y += touchGesture.panY;
+        }
+        if (pan.x !== 0 || pan.y !== 0) {
+            const scale = this._flatlandUnitsPerPixel();
+            this.flatlandPlayerPosition
+                .addScaledVector(right, -pan.x * scale)
+                .addScaledVector(forward, pan.y * scale);
+            pan.x = pan.y = 0;
+        }
+        if (touchGesture && touchGesture.scale !== 1) {
+            this._zoomFlatlandAt?.(
+                this.flatlandViewHeight * touchGesture.scale,
+                touchGesture.centerX,
+                touchGesture.centerY
+            );
+            this._scheduleFlatlandViewHeightPersist?.();
+        }
         this._groundFlatlandPlayer();
         input.getMouseDelta?.();
         this.freeLookDelta.x = 0;
@@ -4227,7 +4323,7 @@ export default {
                 this.flatlandViewHeight
             );
             event.preventDefault?.();
-            this.api.setFlatlandViewHeight(viewHeight, { persist: false });
+            this._zoomFlatlandAt(viewHeight, event.clientX, event.clientY);
             this._scheduleFlatlandViewHeightPersist();
             return true;
         }
@@ -4653,7 +4749,9 @@ export default {
             // navigation rig parked so releasing the camera restores the exact
             // user pose instead of revealing motion accumulated off-screen.
             input?.getMouseDelta?.();
+            input?.consumeCanvasGesture?.();
             if (this.leftCameraDelta) this.leftCameraDelta.x = this.leftCameraDelta.y = 0;
+            if (this.flatlandPanDelta) this.flatlandPanDelta.x = this.flatlandPanDelta.y = 0;
             this.velocity?.set?.(0, 0, 0);
             this.freeLookDelta.x = 0;
             this.freeLookDelta.y = 0;
@@ -5057,6 +5155,7 @@ export default {
         if (this.leftCameraDelta) this.leftCameraDelta.x = this.leftCameraDelta.y = 0;
         this._leftCameraClick = false;
         this._suppressLeftCameraClick = !!active?.moved;
+        if (active) this._endFlatlandPan?.({ keepMiddle: true });
         if (active && !this.freeLookActive && document.pointerLockElement === this.renderer.domElement) {
             document.exitPointerLock?.();
         }
@@ -5093,6 +5192,17 @@ export default {
             && !cameraLeft && !(event.button === 2 && this.grid.modules.get?.('core.ui')?.api?.isRightDragCameraEnabled?.() === true)) {
             event.preventDefault();
             event.stopPropagation();
+            return;
+        }
+
+        // Middle button on the Flatland canvas drags it like a whiteboard. An
+        // object carry keeps the middle button for its own rotate gesture.
+        if (event.button === 1 && this.viewMode === 'flatland'
+            && event.isTrusted !== false && ui?.canBeginPointerCamera?.() !== false) {
+            this.middlePanDown = true;
+            this._setFlatlandPanCursor?.(true);
+            document.activeElement?.blur?.();
+            event.preventDefault(); // no middle-click autoscroll
             return;
         }
 
@@ -5389,14 +5499,32 @@ export default {
                     try { this.renderer.domElement.requestPointerLock?.()?.catch?.(() => {}); } catch { /* unlocked look still works */ }
                 }
             }
-            if (ld.moved && !ld.selectionOnly && this.viewMode !== 'flatland' && !this.freeLookActive) {
-                this.leftCameraDelta ||= { x: 0, y: 0 };
-                this.leftCameraDelta.x += dx; this.leftCameraDelta.y += dy;
+            if (ld.moved && !ld.selectionOnly && !this.freeLookActive) {
+                // The camera-drag gesture turns the view in 3D and drags the
+                // canvas in Flatland.
+                if (this.viewMode === 'flatland') this._queueFlatlandPan?.(dx, dy);
+                else {
+                    this.leftCameraDelta ||= { x: 0, y: 0 };
+                    this.leftCameraDelta.x += dx; this.leftCameraDelta.y += dy;
+                }
             }
         }
 
+        if (this.middlePanDown) {
+            if (this.viewMode === 'flatland' && (event.buttons === undefined || event.buttons & 4)) {
+                this._queueFlatlandPan?.(event.movementX || 0, event.movementY || 0);
+            } else this._endFlatlandPan?.();
+        }
+
         const rd = this.rightDown;
-        if (!rd || rd.moved) return;
+        if (!rd) return;
+        if (rd.moved) {
+            if (this.viewMode === 'flatland'
+                && this.grid.modules.get?.('core.ui')?.api?.isRightDragCameraEnabled?.() !== false) {
+                this._queueFlatlandPan?.(event.movementX || 0, event.movementY || 0);
+            }
+            return;
+        }
 
         // Use movement deltas rather than client coords: they keep working
         // under pointer lock, where the cursor position freezes.
@@ -5414,9 +5542,14 @@ export default {
     },
 
     onWindowMouseUp(event) {
+        if (event.button === 1 && this.middlePanDown) {
+            this._endFlatlandPan?.();
+            return;
+        }
         if (event.button === 0 && this.leftCameraDown) {
             const { moved } = this.leftCameraDown;
             this.leftCameraDown = null;
+            this._endFlatlandPan?.({ keepMiddle: true });
             this._suppressLeftCameraClick = moved;
             this._leftCameraClick = !moved && event.target === this.renderer.domElement;
             if (!this.freeLookActive && document.pointerLockElement === this.renderer.domElement) document.exitPointerLock?.();
@@ -5427,6 +5560,7 @@ export default {
         const { moved } = this.rightDown;
         this.rightDown = null;
         this._browserCameraDragActive = false;
+        this._endFlatlandPan?.({ keepMiddle: true });
 
         // Don't tear down an active free-look session on right-release.
         if (!this.freeLookActive && document.pointerLockElement === this.renderer.domElement) {

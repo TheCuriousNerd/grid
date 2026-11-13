@@ -71,7 +71,13 @@ export default {
         this.touchMode = grid.modules.get('core.storage')?.api?.get?.('touchControls', 'auto') || 'auto';
         this.touch = new TouchControls(this.controller, {
             // core.scene is not loaded yet, so this is a lookup, not a value.
-            resolveCanvas: () => grid.modules.get('core.scene')?.renderer?.domElement || null
+            resolveCanvas: () => grid.modules.get('core.scene')?.renderer?.domElement || null,
+            // Flatland is a canvas: fingers drag and pinch it instead of
+            // steering a camera that cannot turn.
+            resolveCanvasMode: () => grid.modules.get('core.scene')?.viewMode === 'flatland',
+            // With the primary action set to Draw, an interact-mode finger
+            // drag is a stroke rather than a synthetic mouse drag.
+            resolveStrokeTool: () => grid.modules.get('core.ui')?.api?.getTouchStrokeTool?.() || null
         });
         // Interact mode is session state, but a hot reload is not a new
         // session: the user double-tapped into it and the swap must not
@@ -101,6 +107,7 @@ export default {
         this.api.getMoveAxis = this.api.getMoveAxis.bind(this);
         this.api.getKeyboardMoveAxis = this.api.getKeyboardMoveAxis.bind(this);
         this.api.isTouchLooking = this.api.isTouchLooking.bind(this);
+        this.api.consumeCanvasGesture = this.api.consumeCanvasGesture.bind(this);
         this.api.setTouchControls = this.api.setTouchControls.bind(this);
         this.api.getTouchControls = this.api.getTouchControls.bind(this);
         this.api.setTouchInteractMode = this.api.setTouchInteractMode.bind(this);
@@ -199,6 +206,10 @@ export default {
         return this.touch?.isLooking() === true;
     },
 
+    consumeCanvasGesture() {
+        return this.controller.consumeCanvasGesture();
+    },
+
     // API object for consistent access pattern
     api: {
         getKeys() {
@@ -212,6 +223,11 @@ export default {
 
         isTouchLooking() {
             return this.touch?.isLooking() === true;
+        },
+
+        // Touch drag/pinch of a flat canvas view since the last read, or null.
+        consumeCanvasGesture() {
+            return this.controller.consumeCanvasGesture();
         },
 
         // Analog movement, zero unless a stick-like device is driving.

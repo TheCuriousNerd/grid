@@ -605,6 +605,18 @@ const CoreUI = {
             return this.worldInteractions?.pointerTools?.begin(event) === true;
         },
 
+        // A finger drawing with the primary Draw assignment. `begin` answers
+        // false when the drag is not a stroke and should stay a cursor drag.
+        getTouchStrokeTool() {
+            const tools = this.worldInteractions?.pointerTools;
+            if (!tools) return null;
+            return {
+                begin: (x, y) => tools.beginTouch(x, y),
+                move: (x, y) => tools.moveTouch(x, y),
+                end: (x, y, options) => tools.endTouch(x, y, options)
+            };
+        },
+
         spawnEntityFromData(type, data, historyLabel = 'spawn', options = {}) {
             return this.worldInteractions.spawnEntityFromData(type, data, historyLabel, options);
         },

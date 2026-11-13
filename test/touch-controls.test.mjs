@@ -87,6 +87,8 @@ const canvas = { tagName: 'CANVAS' };
 
 function setup({
     canvasRef = canvas,
+    canvasMode = null,
+    strokeTool = null,
     now,
     createMouseEvent,
     timers = null
@@ -97,6 +99,8 @@ function setup({
         documentRef: document,
         view: { innerWidth: WIDTH, innerHeight: HEIGHT },
         resolveCanvas: () => canvasRef,
+        ...(canvasMode ? { resolveCanvasMode: canvasMode } : {}),
+        ...(strokeTool ? { resolveStrokeTool: strokeTool } : {}),
         ...(now ? { now } : {}),
         ...(createMouseEvent ? { createMouseEvent } : {}),
         // Manual timers so a long press can be fired — or shown not to fire —
@@ -843,6 +847,185 @@ test('a stale long-press timer fires into nothing after release', () => {
     // Even a firing that somehow raced the clear must find no gesture.
     for (const timer of timers) timer.fn();
     assert.deepEqual(dispatched.filter((e) => e.button === 2), []);
+});
+
+test('on a flat canvas the look zone drags the canvas instead of steering', () => {
+    const dispatched = [];
+    const worldCanvas = recordingCanvas(dispatched);
+    let flat = true;
+    const { controller, document, touch } = setup({
+        canvasRef: worldCanvas,
+        canvasMode: () => flat,
+        createMouseEvent: (type, init) => ({ type, ...init })
+    });
+
+    document.dispatch('touchstart', touchEvent(worldCanvas, point(1, 600, 300)));
+    // Inside the tap slop nothing moves; the first sample past it only arms.
+    document.dispatch('touchmove', touchEvent(worldCanvas, point(1, 605, 300)));
+    assert.equal(controller.consumeCanvasGesture(), null);
+    document.dispatch('touchmove', touchEvent(worldCanvas, point(1, 620, 300)));
+    document.dispatch('touchmove', touchEvent(worldCanvas, point(1, 650, 340)));
+    assert.deepEqual(
+        controller.consumeCanvasGesture(),
+        { panX: 30, panY: 40, scale: 1, centerX: null, centerY: null },
+        'the canvas follows the finger pixel for pixel'
+    );
+    assert.equal(touch.isLooking(), false, 'nothing steers the avatar');
+    assert.deepEqual(controller.getMouseDelta(), { x: 0, y: 0 });
+
+    // Leaving the flat view mid-drag stops feeding the canvas.
+    flat = false;
+    document.dispatch('touchmove', touchEvent(worldCanvas, point(1, 700, 340)));
+    assert.equal(controller.consumeCanvasGesture(), null);
+    document.dispatch('touchend', touchEvent(worldCanvas, point(1, 700, 340)));
+    assert.deepEqual(dispatched, [], 'a drag never clicks');
+
+    // A still tap in the same zone is still an ordinary world click.
+    flat = true;
+    document.dispatch('touchstart', touchEvent(worldCanvas, point(2, 600, 300)));
+    document.dispatch('touchend', touchEvent(worldCanvas, point(2, 600, 300)));
+    assert.deepEqual(dispatched.map((event) => event.type), ['mousedown', 'mouseup', 'click']);
+    assert.equal(controller.consumeCanvasGesture(), null);
+});
+
+test('two fingers on a flat canvas pinch-zoom around their midpoint', () => {
+    const dispatched = [];
+    const timers = [];
+    const worldCanvas = recordingCanvas(dispatched);
+    const { controller, document, touch } = setup({
+        canvasRef: worldCanvas,
+        canvasMode: () => true,
+        timers,
+        createMouseEvent: (type, init) => ({ type, ...init })
+    });
+
+    // The first finger lands on the joystick half and starts driving.
+    document.dispatch('touchstart', touchEvent(worldCanvas, point(1, 300, 300)));
+    document.dispatch('touchmove', touchEvent(worldCanvas, point(1, 300, 280)));
+    assert.ok(controller.getMoveAxis().y > 0);
+    // The second finger turns the pair into a pinch and lets the stick go.
+    document.dispatch('touchstart', {
+        target: worldCanvas,
+        changedTouches: [point(2, 500, 280)],
+        touches: [point(1, 300, 280), point(2, 500, 280)]
+    });
+    assert.deepEqual(controller.getMoveAxis(), { x: 0, y: 0 });
+
+    // Spread from 200px to 400px apart while the midpoint moves 20px right.
+    document.dispatch('touchmove', touchEvent(
+        worldCanvas, point(1, 220, 280), point(2, 620, 280)
+    ));
+    const gesture = controller.consumeCanvasGesture();
+    assert.equal(gesture.scale, 0.5, 'doubling the spread halves the view size');
+    assert.deepEqual(
+        [gesture.panX, gesture.panY, gesture.centerX, gesture.centerY],
+        [20, 0, 420, 280]
+    );
+
+    // A third finger is ignored, and one finger moving alone still pinches.
+    document.dispatch('touchstart', touchEvent(worldCanvas, point(3, 700, 100)));
+    document.dispatch('touchmove', touchEvent(worldCanvas, point(3, 700, 200)));
+    assert.equal(controller.consumeCanvasGesture(), null);
+    document.dispatch('touchmove', touchEvent(worldCanvas, point(2, 420, 280)));
+    assert.equal(controller.consumeCanvasGesture().scale, 2);
+
+    // Lifting one finger leaves the other dragging the canvas, with no jump.
+    document.dispatch('touchend', touchEvent(worldCanvas, point(2, 420, 280)));
+    document.dispatch('touchmove', touchEvent(worldCanvas, point(1, 230, 300)));
+    assert.deepEqual(
+        controller.consumeCanvasGesture(),
+        { panX: 10, panY: 20, scale: 1, centerX: null, centerY: null }
+    );
+    document.dispatch('touchend', touchEvent(worldCanvas, point(1, 230, 300)));
+    firePendingTimers(timers);
+    assert.deepEqual(dispatched, [], 'a pinch never clicks or opens a menu');
+    assert.equal(touch.pinch, null);
+    assert.equal(touch.gestures.size, 0);
+});
+
+test('an interact-mode drag draws when Draw is the primary action', () => {
+    const dispatched = [];
+    const calls = [];
+    let drawing = true;
+    const worldCanvas = recordingCanvas(dispatched);
+    const tool = {
+        begin: (x, y) => { calls.push(['begin', x, y]); return drawing; },
+        move: (x, y) => calls.push(['move', x, y]),
+        end: (x, y, options) => calls.push(['end', x, y, options.cancelled])
+    };
+    const { document, touch } = setup({
+        canvasRef: worldCanvas,
+        canvasMode: () => true,
+        strokeTool: () => tool,
+        createMouseEvent: (type, init) => ({ type, ...init })
+    });
+    touch.setInteractMode(true);
+
+    document.dispatch('touchstart', touchEvent(worldCanvas, point(1, 400, 300)));
+    document.dispatch('touchmove', touchEvent(worldCanvas, point(1, 440, 300)));
+    // A second finger must not turn a stroke in progress into a pinch.
+    document.dispatch('touchstart', touchEvent(worldCanvas, point(2, 600, 300)));
+    assert.equal(touch.pinch, null);
+    document.dispatch('touchmove', touchEvent(worldCanvas, point(1, 480, 320)));
+    document.dispatch('touchend', touchEvent(worldCanvas, point(1, 480, 320)));
+    document.dispatch('touchend', touchEvent(worldCanvas, point(2, 600, 300)));
+    assert.deepEqual(calls, [
+        // The stroke starts where the finger first touched.
+        ['begin', 400, 300], ['move', 440, 300], ['move', 480, 320], ['end', 480, 320, false]
+    ]);
+    assert.deepEqual(dispatched, [], 'no synthetic mouse drag runs alongside the stroke');
+
+    // Cancellation and a mode swap both abandon the stroke.
+    calls.length = 0;
+    document.dispatch('touchstart', touchEvent(worldCanvas, point(3, 400, 300)));
+    document.dispatch('touchmove', touchEvent(worldCanvas, point(3, 440, 300)));
+    document.dispatch('touchcancel', touchEvent(worldCanvas, point(3, 440, 300)));
+    assert.deepEqual(calls.at(-1), ['end', 440, 300, true]);
+    document.dispatch('touchstart', touchEvent(worldCanvas, point(4, 400, 300)));
+    document.dispatch('touchmove', touchEvent(worldCanvas, point(4, 440, 300)));
+    touch.setInteractMode(false);
+    assert.deepEqual(calls.at(-1), ['end', 440, 300, true]);
+    assert.deepEqual(dispatched, []);
+
+    // When Draw declines, the drag is the usual synthetic mouse drag.
+    drawing = false;
+    touch.setInteractMode(true);
+    document.dispatch('touchstart', touchEvent(worldCanvas, point(5, 400, 300)));
+    document.dispatch('touchmove', touchEvent(worldCanvas, point(5, 440, 300)));
+    document.dispatch('touchend', touchEvent(worldCanvas, point(5, 440, 300)));
+    assert.deepEqual(
+        dispatched.map((event) => event.type),
+        ['mousedown', 'mousemove', 'mouseup', 'click']
+    );
+});
+
+test('a pinch never takes over a finger that is carrying an object', () => {
+    const dispatched = [];
+    const worldCanvas = recordingCanvas(dispatched);
+    const { controller, document, touch } = setup({
+        canvasRef: worldCanvas,
+        canvasMode: () => true,
+        createMouseEvent: (type, init) => ({ type, ...init })
+    });
+    touch.setInteractMode(true);
+
+    document.dispatch('touchstart', touchEvent(worldCanvas, point(1, 400, 300)));
+    document.dispatch('touchmove', touchEvent(worldCanvas, point(1, 440, 300)));
+    document.dispatch('touchstart', touchEvent(worldCanvas, point(2, 600, 300)));
+    document.dispatch('touchmove', touchEvent(worldCanvas, point(2, 700, 300)));
+    assert.equal(touch.pinch, null);
+    assert.equal(controller.consumeCanvasGesture(), null);
+    document.dispatch('touchend', touchEvent(worldCanvas, point(1, 440, 300)));
+    assert.deepEqual(
+        dispatched.map((event) => event.type),
+        ['mousedown', 'mousemove', 'mouseup', 'click']
+    );
+
+    // Two fingers landing together in interact mode still pinch.
+    document.dispatch('touchend', touchEvent(worldCanvas, point(2, 700, 300)));
+    document.dispatch('touchstart', touchEvent(worldCanvas, point(3, 300, 300), point(4, 500, 300)));
+    document.dispatch('touchmove', touchEvent(worldCanvas, point(3, 350, 300), point(4, 450, 300)));
+    assert.equal(controller.consumeCanvasGesture().scale, 2);
 });
 
 test('interact mode turns a touch drag into the mouse drag contract', () => {
