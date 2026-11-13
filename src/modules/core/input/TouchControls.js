@@ -35,6 +35,8 @@ const DOUBLE_TAP_MAX_MS = 500;
 // world context menus. Long enough that a hesitant tap or a thumb settling
 // onto the joystick does not open a menu; short enough to not feel stuck.
 const LONG_PRESS_MS = 550;
+// Finger spacing below which a pinch ratio is too noisy to zoom by.
+const PINCH_MIN_PX = 12;
 
 // Which control a touch drives, decided from its starting point.
 export function classifyTouchZone(x, y, width, height, edgeStrip = EDGE_STRIP_PX) {
@@ -76,6 +78,8 @@ export class TouchControls {
         view = globalThis,
         lookSensitivity = 1,
         resolveCanvas = null,
+        resolveCanvasMode = null,
+        resolveStrokeTool = null,
         now = () => globalThis.performance?.now?.() ?? Date.now(),
         createMouseEvent = null,
         setTimeoutFn = (...args) => globalThis.setTimeout?.(...args),
@@ -96,6 +100,15 @@ export class TouchControls {
         // Resolved per touch rather than held: core.input loads before
         // core.scene, so there is no renderer to point at during construction.
         this.resolveCanvas = resolveCanvas;
+        // True while the world is a flat canvas (Flatland). There the look
+        // zone drags the canvas and two fingers pinch it, because there is no
+        // camera to turn. Asked per touch, never cached: the view can change
+        // between gestures.
+        this.resolveCanvasMode = resolveCanvasMode;
+        // The Draw tool, when the UI has one. Looked up when a drag starts.
+        this.resolveStrokeTool = resolveStrokeTool;
+        // Midpoint and spacing of the two pinching fingers at the last sample.
+        this.pinch = null;
         this.enabled = false;
 
         // Interact mode turns the whole screen into a synthetic mouse: one
@@ -199,17 +212,19 @@ export class TouchControls {
         }
         const width = this.view?.innerWidth || 0;
         const height = this.view?.innerHeight || 0;
+        const canvasMode = this._canvasMode();
         const candidates = [...event.changedTouches]
-            .map((touch) => ({
-                touch,
+            .map((touch) => {
                 // Interact mode has no zones: every owned touch is the cursor.
-                kind: this.interactMode ? 'cursor' : classifyTouchZone(
+                const zone = this.interactMode ? 'cursor' : classifyTouchZone(
                     touch.clientX,
                     touch.clientY,
                     width,
                     height
-                )
-            }))
+                );
+                // A flat canvas has nothing to look around; that drag moves it.
+                return { touch, kind: canvasMode && zone === 'look' ? 'pan' : zone };
+            })
             .filter(({ kind }) => !!kind);
         // A second owned finger is navigation/zoom intent even when it lands
         // in a zone already occupied by the first and is therefore ignored as
@@ -224,7 +239,11 @@ export class TouchControls {
             }
         }
 
-        for (const { touch, kind } of candidates) {
+        // Two fingers on a flat canvas are a pinch wherever they landed. A
+        // third finger while pinching is ignored rather than given a zone.
+        const pinching = !!this.pinch || (canvasMode && this._beginPinch(candidates));
+
+        for (const { touch, kind } of pinching ? [] : candidates) {
             // One gesture of each kind at a time. A second finger in the look
             // zone is a pinch we do not implement; ignoring it is better than
             // letting it fight the first for the camera. In interact mode the
@@ -282,6 +301,7 @@ export class TouchControls {
 
     _handleTouchMove(event) {
         let claimed = false;
+        let pinchMoved = false;
 
         for (const touch of event.changedTouches) {
             const gesture = this.gestures.get(touch.identifier);
@@ -306,12 +326,16 @@ export class TouchControls {
 
             if (gesture.kind === 'move') this._updateStick(gesture, touch);
             else if (gesture.kind === 'look') this._updateLook(gesture, touch);
+            else if (gesture.kind === 'pan') this._updatePan(gesture, touch);
+            else if (gesture.kind === 'pinch') pinchMoved = true;
             else if (gesture.kind === 'cursor') this._updateCursor(gesture, touch);
             else this._updateLift(gesture, touch);
 
             gesture.lastX = touch.clientX;
             gesture.lastY = touch.clientY;
         }
+        // Once per event, after both fingers have their new positions.
+        if (pinchMoved) this._updatePinch();
 
         // Only swallow scroll/zoom for touches we are actually driving, so a
         // drag inside a Grid window still scrolls it.
@@ -339,6 +363,16 @@ export class TouchControls {
                 this.controller?.setActionState('up', false);
                 this.controller?.setActionState('down', false);
                 this._hideLift();
+            } else if (gesture.kind === 'pinch') {
+                this._endPinch();
+            } else if (gesture.kind === 'cursor' && gesture.stroke) {
+                // Lifting the finger commits the stroke; a cancelled touch
+                // discards it, as a cancelled pointer does on desktop.
+                gesture.stroke.end?.(touch.clientX, touch.clientY, {
+                    cancelled: event.type === 'touchcancel'
+                });
+                this.lastTap = null;
+                continue;
             } else if (gesture.kind === 'cursor' && gesture.dragging) {
                 // The desktop drag contract ends in mouseup and then a click
                 // on the same element, which the drag state machines expect
@@ -514,10 +548,22 @@ export class TouchControls {
             if (!moved) return;
             gesture.dragging = true;
             this.lastTap = null;
-            this._dispatchCursorEvent('mousedown', gesture.startX, gesture.startY, {
-                button: 0,
-                buttons: 1
-            });
+            // Draw owns the drag when it is the primary action. It cannot take
+            // the synthetic mouse route: that route is the object-editing
+            // contract, and Draw deliberately ignores synthetic mouse events.
+            const stroke = this.resolveStrokeTool?.() || null;
+            if (stroke?.begin?.(gesture.startX, gesture.startY) === true) {
+                gesture.stroke = stroke;
+            } else {
+                this._dispatchCursorEvent('mousedown', gesture.startX, gesture.startY, {
+                    button: 0,
+                    buttons: 1
+                });
+            }
+        }
+        if (gesture.stroke) {
+            gesture.stroke.move?.(touch.clientX, touch.clientY);
+            return;
         }
         this._dispatchCursorEvent('mousemove', touch.clientX, touch.clientY, {
             button: 0,
@@ -565,6 +611,100 @@ export class TouchControls {
         this._drawStick(gesture, axis);
     }
 
+    _canvasMode() {
+        return this.resolveCanvasMode?.() === true;
+    }
+
+    // One finger dragging a flat canvas. Raw pixels, not look sensitivity: the
+    // canvas has to stay under the finger.
+    _updatePan(gesture, touch) {
+        if (!this._canvasMode()) return;
+        if (!gesture.panning && Math.hypot(
+            touch.clientX - gesture.startX, touch.clientY - gesture.startY
+        ) <= TAP_SLOP_PX) return;
+        // The first sample past the slop starts from here, so the canvas does
+        // not jump by the slop distance.
+        if (gesture.panning) {
+            this.controller?.addCanvasGesture?.({
+                panX: touch.clientX - gesture.lastX,
+                panY: touch.clientY - gesture.lastY
+            });
+        }
+        gesture.panning = true;
+    }
+
+    // Promote to a two-finger pinch when exactly two fingers are available:
+    // one already down plus a new one, or two landing together. A finger that
+    // is carrying an object or holding a context menu open keeps its job.
+    _beginPinch(candidates) {
+        const held = [...this.gestures.values()];
+        if (held.length > 1 || held.some((g) => g.dragging || g.longPressed)) return false;
+        if (held.length + candidates.length < 2) return false;
+        for (const gesture of held) {
+            this._releaseGestureControls(gesture);
+            this._suppressGesture(gesture);
+            gesture.kind = 'pinch';
+        }
+        for (const { touch } of candidates.slice(0, 2 - held.length)) {
+            this.gestures.set(touch.identifier, {
+                kind: 'pinch',
+                startX: touch.clientX,
+                startY: touch.clientY,
+                startedAt: this.now(),
+                tapEligible: false,
+                suppressed: true,
+                dragging: false,
+                longPressed: false,
+                longPressTimer: null,
+                originX: touch.clientX,
+                originY: touch.clientY,
+                lastX: touch.clientX,
+                lastY: touch.clientY
+            });
+        }
+        this.pinch = this._measurePinch();
+        this.lastTap = null;
+        return true;
+    }
+
+    _measurePinch() {
+        const [a, b] = [...this.gestures.values()].filter((g) => g.kind === 'pinch');
+        if (!a || !b) return null;
+        return {
+            midX: (a.lastX + b.lastX) / 2,
+            midY: (a.lastY + b.lastY) / 2,
+            distance: Math.hypot(a.lastX - b.lastX, a.lastY - b.lastY)
+        };
+    }
+
+    // The midpoint drags the canvas and the spacing zooms it around that
+    // midpoint, so the two world points under the fingers stay under them.
+    _updatePinch() {
+        const previous = this.pinch;
+        const next = this._measurePinch();
+        if (!previous || !next) return;
+        this.pinch = next;
+        if (!this._canvasMode()) return;
+        const usable = previous.distance >= PINCH_MIN_PX && next.distance >= PINCH_MIN_PX;
+        this.controller?.addCanvasGesture?.({
+            panX: next.midX - previous.midX,
+            panY: next.midY - previous.midY,
+            scale: usable ? previous.distance / next.distance : 1,
+            centerX: next.midX,
+            centerY: next.midY
+        });
+    }
+
+    // The finger left on the glass keeps dragging the canvas from where it is.
+    _endPinch() {
+        this.pinch = null;
+        for (const gesture of this.gestures.values()) {
+            if (gesture.kind !== 'pinch') continue;
+            gesture.kind = 'pan';
+            gesture.panning = true;
+        }
+    }
+
     _updateLook(gesture, touch) {
         if ((gesture.looking || Math.hypot(
             touch.clientX - gesture.startX, touch.clientY - gesture.startY
@@ -608,7 +748,10 @@ export class TouchControls {
             // Close out a live synthetic drag: the drag state machines listen
             // for a real mouseup and would otherwise keep carrying the object
             // after a disable or mode swap mid-drag.
-            if (gesture.kind === 'cursor' && gesture.dragging) {
+            if (gesture.stroke) {
+                // A mode swap or disable mid-stroke abandons the stroke.
+                gesture.stroke.end?.(gesture.lastX, gesture.lastY, { cancelled: true });
+            } else if (gesture.kind === 'cursor' && gesture.dragging) {
                 this._dispatchCursorEvent('mouseup', gesture.lastX, gesture.lastY, {
                     button: 0,
                     buttons: 0
@@ -620,6 +763,7 @@ export class TouchControls {
             }
         }
         this.gestures.clear();
+        this.pinch = null;
         this.lastTap = null;
         this.lookPending = false;
         this.controller?.setMoveAxis(0, 0);
