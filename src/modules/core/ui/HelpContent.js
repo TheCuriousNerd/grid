@@ -550,6 +550,13 @@ const BUILT_IN_HELP_PAGES = [
             </ul>
             <p>Only touches that begin on the 3D world are claimed, so windows keep their normal
                 controls and scrolling. A paired keyboard can be used at the same time as the joystick.</p>
+            <p><strong>Drag a window by its title bar</strong> to move it without selecting its
+                title. Text selection and scrolling inside the window still work. You can keep
+                one finger on the joystick while dragging with another.</p>
+            <p><strong>Drag a round button</strong> to reposition it, dock it at a corner, or
+                arrange a group. A tap keeps its normal action; finishing a drag does not open
+                the button's window. Buttons with movement locked stay in place. The
+                <strong>MOVE / INTERACT</strong> control stays clear of the circular buttons.</p>
             <p>While touch controls are active, the round <strong>keyboard button</strong> opens the
                 phone or tablet's software keyboard for normal Grid shortcuts. Tap anywhere else on
                 the page to dismiss the keyboard and restore the button. Hide, show, or reposition it

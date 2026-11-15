@@ -234,6 +234,12 @@ class FakeElement {
         this.listeners.get(type).push(listener);
     }
 
+    removeEventListener(type, listener) {
+        const handlers = this.listeners.get(type);
+        const index = handlers?.indexOf(listener) ?? -1;
+        if (index >= 0) handlers.splice(index, 1);
+    }
+
     dispatch(type, overrides = {}) {
         const event = {
             button: 0,
@@ -372,6 +378,152 @@ function createHarness(t, { userSettings = null } = {}) {
 
     return { document, grid, manager };
 }
+
+function createTitleDragHarness(t) {
+    const harness = createHarness(t);
+    const listeners = new Map();
+    window.addEventListener = (type, listener) => {
+        if (!listeners.has(type)) listeners.set(type, new Set());
+        listeners.get(type).add(listener);
+    };
+    window.removeEventListener = (type, listener) => listeners.get(type)?.delete(listener);
+    const dispatchWindow = (type, overrides = {}) => {
+        const event = { type, preventDefault() {}, ...overrides };
+        for (const listener of [...(listeners.get(type) || [])]) listener(event);
+    };
+    const createWindow = () => {
+        const win = harness.manager.create({ x: 100, y: 120, width: 300, height: 200 });
+        Object.defineProperty(win.el, 'offsetLeft', { get: () => Number.parseFloat(win.el.style.left) });
+        Object.defineProperty(win.el, 'offsetTop', { get: () => Number.parseFloat(win.el.style.top) });
+        const captures = new Set();
+        win.header.setPointerCapture = (id) => captures.add(id);
+        win.header.releasePointerCapture = (id) => captures.delete(id);
+        return { win, captures };
+    };
+    const touch = (overrides = {}) => ({
+        pointerId: 7, pointerType: 'touch', isPrimary: true, button: 0,
+        clientX: 140, clientY: 135, ...overrides
+    });
+    return { ...harness, listeners, dispatchWindow, createWindow, touch };
+}
+
+test('touch title-bar drags track one pointer without selecting text or claiming body gestures', (t) => {
+    const { manager, createWindow, dispatchWindow, touch } = createTitleDragHarness(t);
+    const { win, captures } = createWindow();
+    const other = createWindow().win;
+    let prevented = 0;
+    win.header.dispatch('pointerdown', touch({ target: win.titleEl, preventDefault: () => prevented++ }));
+    assert.equal(prevented, 1);
+    assert.equal(captures.has(7), true);
+    assert.match(win.header.style.cssText, /-webkit-user-select:none/);
+    assert.match(win.header.style.cssText, /-webkit-touch-callout:none/);
+    assert.match(win.header.style.cssText, /touch-action:none/);
+    assert.doesNotMatch(win.body.style.cssText, /user-select|touch-action/,
+        'scrolling and text selection remain available in window contents');
+    dispatchWindow('pointermove', touch({ pointerId: 8, clientX: 300, clientY: 300 }));
+    dispatchWindow('pointerup', touch({ pointerId: 8 }));
+    assert.equal(win.el.style.left, '100px');
+    assert.equal(manager.windowTouchDrag.win, win, 'another pointer cannot move or end this drag');
+    other.header.dispatch('pointerdown', touch({ pointerId: 8, isPrimary: false }));
+    assert.equal(manager.windowTouchDrag.win, win, 'a second finger cannot take over another title bar');
+    dispatchWindow('pointermove', touch({ clientX: 200, clientY: 205 }));
+    assert.equal(win.el.style.left, '160px');
+    assert.equal(win.el.style.top, '190px');
+    dispatchWindow('pointerup', touch());
+    assert.equal(manager.windowTouchDrag, null);
+    assert.equal(captures.size, 0);
+    win.body.dispatch('pointerdown', touch());
+    assert.equal(manager.windowTouchDrag, null, 'window bodies never become drag handles');
+});
+
+test('a second finger can drag a title bar while an unrelated primary touch stays in the world', (t) => {
+    const { manager, createWindow, dispatchWindow, touch } = createTitleDragHarness(t);
+    const { win, captures } = createWindow();
+    win.header.dispatch('pointerdown', touch({ pointerId: 8, isPrimary: false }));
+    assert.equal(manager.windowTouchDrag?.win, win,
+        'the finger on the header owns a drag even if another finger is already navigating');
+    assert.equal(captures.has(8), true);
+    dispatchWindow('pointermove', touch({ pointerId: 7, clientX: 1000, clientY: 600 }));
+    dispatchWindow('pointerup', touch({ pointerId: 7 }));
+    assert.equal(win.el.style.left, '100px', 'world-finger movement never moves the window');
+    assert.equal(manager.windowTouchDrag?.win, win, 'releasing the world finger never ends the window drag');
+    dispatchWindow('pointermove', touch({ pointerId: 8, isPrimary: false, clientX: 200, clientY: 205 }));
+    assert.equal(win.el.style.left, '160px');
+    assert.equal(win.el.style.top, '190px');
+    dispatchWindow('pointerup', touch({ pointerId: 8, isPrimary: false }));
+    assert.equal(manager.windowTouchDrag, null);
+    assert.equal(captures.size, 0);
+});
+
+test('title-bar pointer gestures leave chrome taps, placed-window movement and mouse dragging intact', (t) => {
+    const { manager, grid, createWindow, dispatchWindow, touch } = createTitleDragHarness(t);
+    const { win } = createWindow();
+    for (const button of [win.minimizeBtn, win.maximizeBtn, win.toggle3dBtn, win.privacyBtn, win.move3dBtn]) {
+        let prevented = false;
+        win.header.dispatch('pointerdown', touch({ target: button, preventDefault: () => { prevented = true; } }));
+        assert.equal(prevented, false, 'chrome buttons retain native tap/click behavior');
+        assert.equal(manager.windowTouchDrag, null);
+    }
+    win.preMaximize = {};
+    win.header.dispatch('pointerdown', touch());
+    assert.equal(manager.windowTouchDrag, null, 'maximized windows stay maximized');
+    win.preMaximize = null;
+    win.entityId = 'placed-window';
+    let placed = 0;
+    grid.modules.on('entity:mousedown', () => placed++);
+    win.header.dispatch('pointerdown', touch());
+    assert.equal(manager.windowTouchDrag, null);
+    win.header.dispatch('mousedown');
+    assert.equal(placed, 1, 'placed windows retain their permission-aware entity movement funnel');
+    win.entityId = null;
+    win.header.dispatch('pointerdown', touch({ pointerType: 'mouse' }));
+    assert.equal(manager.windowTouchDrag, null, 'desktop mouse input keeps its existing path');
+    win.header.dispatch('mousedown', { clientX: 140, clientY: 135 });
+    dispatchWindow('mousemove', { clientX: 180, clientY: 175 });
+    assert.equal(win.el.style.left, '140px');
+    assert.equal(win.el.style.top, '160px');
+    dispatchWindow('mouseup');
+});
+
+test('touch title-bar drags release capture and listeners on cancellation, hiding, close and reload', (t) => {
+    const { manager, listeners, createWindow, dispatchWindow, touch } = createTitleDragHarness(t);
+    const assertFinished = (captures) => {
+        assert.equal(manager.windowTouchDrag, null);
+        assert.equal(captures.size, 0);
+        for (const type of ['pointermove', 'pointerup', 'pointercancel', 'blur']) {
+            assert.equal(listeners.get(type)?.size || 0, 0, `${type} listener is removed`);
+        }
+    };
+    const first = createWindow();
+    first.win.header.dispatch('pointerdown', touch());
+    dispatchWindow('pointercancel', touch());
+    assertFinished(first.captures);
+    first.win.header.dispatch('pointerdown', touch({ pointerType: 'pen' }));
+    first.win.header.dispatch('lostpointercapture', touch());
+    assertFinished(first.captures);
+    first.win.header.dispatch('pointerdown', touch());
+    dispatchWindow('blur');
+    assertFinished(first.captures);
+    first.win.header.dispatch('pointerdown', touch());
+    document.hidden = true;
+    manager._onVisibilityChange();
+    assertFinished(first.captures);
+    document.hidden = false;
+    first.win.header.dispatch('pointerdown', touch());
+    first.win.minimize();
+    assertFinished(first.captures);
+    const second = createWindow();
+    second.win.header.dispatch('pointerdown', touch());
+    second.win.close();
+    assertFinished(second.captures);
+    const third = createWindow();
+    third.win.header.dispatch('pointerdown', touch());
+    manager.destroy();
+    assertFinished(third.captures);
+    const left = third.win.el.style.left;
+    dispatchWindow('pointermove', touch({ clientX: 999 }));
+    assert.equal(third.win.el.style.left, left, 'a dead manager cannot keep moving its old windows');
+});
 
 test('window kinds can replace or veto params when their anchors are duplicated', (t) => {
     const { manager } = createHarness(t);
