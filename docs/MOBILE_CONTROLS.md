@@ -35,6 +35,32 @@ Circular controls respect the display's safe-area edges. MOVE/INTERACT shifts
 above circles occupying its center lane, including expanded groups, and adapts
 when the viewport or button layout changes.
 
+## Pasting into the world
+
+Long-press empty ground and choose **Paste From Clipboard**. If the browser
+blocks clipboard access, has no clipboard-read API, or returns no readable
+content, Grid opens **Paste into Grid** with an editable box. Tap and hold in
+that box, then choose the system **Paste** action. This uses the content the
+browser provides for that paste; a blocked read does not mean the clipboard
+is empty.
+
+You can also type in the box and choose **Add text** to create a text file.
+Typing alone does not place anything. Pasted file data takes precedence over a
+filename or source URL included alongside it. If the browser does not provide
+the actual file, import or drag the original file into Grid instead. A filename
+alone cannot recover its contents.
+
+Content uses the original ground point selected for **Paste From Clipboard**,
+including when the system paste menu takes time to appear. Grid checks the
+current file service and placement permission again before adding content.
+**Cancel**, closing or minimizing the paste window, changing the world or
+layer, losing placement permission, or reloading the UI cancels that request;
+late clipboard results do not place files into the replacement world.
+
+Paste in ordinary text fields, editors and browser panels keeps its normal
+behavior. Outside an editable field, a keyboard paste places supported
+clipboard content in front of the camera.
+
 ## Verification
 
 ```sh
@@ -42,6 +68,9 @@ npm run test:input
 npm run test:widgets
 npm run test:windows
 npm run test:help
+npm run test:objects
+npm run test:files
+npm run test:spaces
 npm run build
 ```
 
@@ -51,11 +80,27 @@ microphone hold/release, keyboard focus, movement locks, rotation, saved layout
 after reload, and two successive reloads of the input and UI modules. Mouse
 dragging and text selection inside window bodies must remain available.
 
-The change passed 349 focused tests across these four suites and the production
-build. Chrome mobile emulation at 360 × 732 exercised trusted touch input for
+The original gesture checks passed 349 focused tests across the input, widget,
+window and Help suites and the production build. Chrome mobile emulation at 360 × 732 exercised trusted touch input for
 window/circle dragging, simultaneous joystick and second-finger window dragging,
 group expansion/member movement, keyboard tap focus after a drag, and MOVE hit
 testing. Microphone hold/release and drag arbitration used a temporary voice
 stub without requesting microphone access. Mouse dragging and body text
 selection also passed. Two successive reloads of each input and UI module
 retained the arranged layout with one touch overlay and no duplicate widgets.
+
+For clipboard recovery, check denied or unavailable clipboard reads, a system
+paste of both text and a real file, typed text followed by **Add text**, and
+cancellation before a pending read or file ingest finishes. Confirm the
+original placement point, permission changes, world/layer changes, repeated
+requests, UI reload, and ordinary paste inside an editable field. Automated
+coverage lives in the objects, files and paste-window tests; the gesture
+results above do not establish system-paste behavior on every mobile browser.
+
+The clipboard follow-up passed the objects, files and spaces suites, alongside
+the existing input, widget, window and Help checks and a fresh production build.
+An isolated browser at 390 × 844 verified an empty-read fallback, system keyboard
+paste of plain text, and paste of a real PNG with companion filename text. The
+Objects list showed one text file and one 70-byte PNG; the companion filename
+did not become a separate text file. This was a responsive viewport check,
+not a physical-device touch or software-keyboard test.

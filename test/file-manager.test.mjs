@@ -585,6 +585,41 @@ test('core.files spawn API normalizes invalid options before forwarding', async 
     assert.equal(calls[1][2], options, 'valid option objects retain their identity');
 });
 
+test('file placement carries caller validity into awaited entity creation and cleans rejected pending state', async (t) => {
+    const grid = makeGrid({
+        network: new NetworkHub().add('local-peer', 'local-key'),
+        storage: makeStorage(), userKey: 'local-key'
+    });
+    const manager = new FileManager(grid);
+    t.after(() => manager.destroy());
+    const entities = grid.modules.get('core.entities').api;
+    const file = new File(['clipboard bytes'], 'clipboard.txt', { type: 'text/plain' });
+    let current = false;
+    const canCommit = () => current;
+    let calls = 0;
+    let finish;
+    const deferred = new Promise(resolve => { finish = resolve; });
+    entities.spawn = async (_type, _data, options) => {
+        calls++;
+        assert.equal(options.placement, true);
+        assert.equal(options.canCommit, canCommit);
+        await deferred;
+        return options.canCommit() ? { id: 'unexpected-entity' } : null;
+    };
+    assert.equal(await manager.spawnFileEntity(file, { x: 0, y: 1, z: 0 }, { canCommit }), null);
+    assert.equal(calls, 0, 'a retired request never starts entity construction');
+    assert.equal(manager.files.size, 0);
+    current = true;
+    const spawning = manager.spawnFileEntity(file, { x: 0, y: 1, z: 0 }, { canCommit });
+    assert.equal(calls, 1);
+    assert.equal(manager.files.size, 1, 'pending file metadata belongs to the in-flight spawn');
+    current = false;
+    finish();
+    assert.equal(await spawning, null);
+    assert.equal(manager.files.size, 0, 'a rejected spawn releases private file metadata');
+    assert.equal(manager.localIngests.size, 0, 'rejected clipboard bytes never enter blob ingestion');
+});
+
 test('video autoplay reports one policy block and manual Play clears it', async () => {
     const notifications = [];
     const emitted = [];

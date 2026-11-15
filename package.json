@@ -34,7 +34,7 @@
         "test:public-peers": "GRID_P2P_NO_UDP=true node --test test/peer-endpoints.test.mjs test/server-identity.test.mjs test/public-mesh.test.mjs test/public-server-trust.test.mjs test/public-mesh-routes.test.mjs test/server-claim-refresh.test.mjs test/network-api-binding.test.mjs test/public-peer-hardening.test.mjs",
         "test:help": "node --test test/help-menu.test.mjs",
         "test:icons": "node --test test/grid-icon.test.mjs",
-        "test:objects": "node --test test/objects-menu.test.mjs test/geometry-stats.test.mjs test/pointer-tools.test.mjs test/stroke-erase.test.mjs test/rig-pin-controls.test.mjs",
+        "test:objects": "node --test test/objects-menu.test.mjs test/clipboard-paste-window.test.mjs test/geometry-stats.test.mjs test/pointer-tools.test.mjs test/stroke-erase.test.mjs test/rig-pin-controls.test.mjs",
         "test:files": "node --test test/file-manager.test.mjs test/missing-files-window.test.mjs",
         "test:storage": "GRID_DISABLE_P2P=true node --test test/storage-large-files.test.mjs test/storage-legacy-migration.test.mjs test/partial-download-checkpoint.test.mjs",
         "test:spaces": "node --test test/space-saves.test.mjs test/permissions.test.mjs test/space-user-policy.test.mjs test/unavailable-entities.test.mjs test/transform-preview.test.mjs",

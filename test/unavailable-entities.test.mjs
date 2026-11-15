@@ -125,6 +125,60 @@ test('a policy enabled during awaited construction disposes the rejected object 
     assert.equal(events.some(e => e.event === 'entity:spawned'), false);
 });
 
+test('an invalidated caller cannot publish after an asynchronous spawn hook', async () => {
+    const { runtime, grid, scene, events } = createHarness();
+    runtime.api.registerType('ext.provider:guarded', ProviderEntityA, { ownerId: 'ext.provider' });
+    let started, finish;
+    const entered = new Promise(resolve => { started = resolve; });
+    const deferred = new Promise(resolve => { finish = resolve; });
+    let current = true;
+    grid.hooks.filter = async (_name, data) => {
+        started();
+        await deferred;
+        return data;
+    };
+    const spawning = runtime.api.spawn('ext.provider:guarded', { id: 'retired-hook' }, {
+        placement: true, canCommit: () => current
+    });
+    await entered;
+    current = false;
+    finish();
+    assert.equal(await spawning, null);
+    assert.equal(runtime.entities.size, 0);
+    assert.equal(scene.children.length, 0);
+    assert.equal(events.some(({ event }) => event === 'entity:spawned'), false);
+});
+
+test('an invalidated caller disposes asynchronous construction before publishing the entity', async () => {
+    const { runtime, scene, events, attached } = createHarness();
+    let started, finish;
+    const entered = new Promise(resolve => { started = resolve; });
+    const deferred = new Promise(resolve => { finish = resolve; });
+    let current = true;
+    let destroyed = 0;
+    class DeferredPlacement extends ProviderEntityA {
+        async onCreate() {
+            await super.onCreate();
+            started();
+            await deferred;
+        }
+        onDestroy() { destroyed++; super.onDestroy(); }
+    }
+    runtime.api.registerType('ext.provider:guarded-construction', DeferredPlacement, { ownerId: 'ext.provider' });
+    const spawning = runtime.api.spawn('ext.provider:guarded-construction', { id: 'retired-construction' }, {
+        placement: true, canCommit: () => current
+    });
+    await entered;
+    current = false;
+    finish();
+    assert.equal(await spawning, null);
+    assert.equal(destroyed, 1);
+    assert.equal(runtime.entities.size, 0);
+    assert.equal(scene.children.length, 0);
+    assert.deepEqual(attached, []);
+    assert.equal(events.some(({ event }) => event === 'entity:spawned'), false);
+});
+
 test('an activation sweep stops constructing through a provider retired during an awaited replacement', async () => {
     const { runtime, states } = createHarness();
     const owner = 'ext.reload-provider', type = `${owner}:item`;

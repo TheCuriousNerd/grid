@@ -910,11 +910,14 @@ export class FileManager {
     async spawnFileEntity(file, position, {
         referenceEligible = false,
         referencePath = null,
-        referenceCaptureKey = null
+        referenceCaptureKey = null,
+        canCommit = null
     } = {}) {
         const entities = this.grid.modules.get('core.entities');
         const users = this.grid.modules.get('core.users');
-        if (this._destroyed || !entities || !allowSpaceUserAction(
+        if (this._destroyed || !entities
+            || (typeof canCommit === 'function' && canCommit() !== true)
+            || !allowSpaceUserAction(
             this.grid, 'entity:spawn', { entityType: 'core:file' })) {
             this.grid.modules.get('core.storage')?.api?.cancelLocalFileReference?.(
                 file, { referencePath, referenceCaptureKey });
@@ -971,7 +974,10 @@ export class FileManager {
                 preparing: true,
                 transient: true,
                 [PRESENTATION_EPOCH_FIELD]: presentationEpoch
-            }, { placement: true }));
+            }, {
+                placement: true,
+                ...(typeof canCommit === 'function' ? { canCommit } : {})
+            }));
             fileData.spawnPromise = spawnPromise;
             const entity = await spawnPromise;
 
