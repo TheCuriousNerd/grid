@@ -156,6 +156,14 @@ class FakeElement {
         return event;
     }
 
+    setPointerCapture(pointerId) {
+        this.capturedPointer = pointerId;
+    }
+
+    releasePointerCapture(pointerId) {
+        if (this.capturedPointer === pointerId) this.capturedPointer = null;
+    }
+
     getBoundingClientRect() {
         return this._rect || { left: 0, top: 0, width: 48, height: 48 };
     }
@@ -371,6 +379,13 @@ function harness(t, {
         handle: () => manager.get(PTT_WIDGET_ID),
         button: () => widget.button,
         press: (overrides = {}) => widget.button.dispatch('mousedown', overrides),
+        pointerDown: (pointerType = 'touch', pointerId = 1, overrides = {}) =>
+            widget.button.dispatch('pointerdown', { type: 'pointerdown', pointerType, pointerId, ...overrides }),
+        pointer: (type, pointerId = 1, overrides = {}) => {
+            for (const fn of [...(windowListeners.get(type) || [])]) {
+                fn({ type, pointerId, clientX: 0, clientY: 0, ...overrides });
+            }
+        },
         move: (x, y) => {
             for (const fn of windowListeners.get('mousemove') || []) fn({ clientX: x, clientY: y });
         },
@@ -892,4 +907,126 @@ test('the ring follows the live level only while something is being sent', async
 
     h.release();
     assert.equal(h.button().style.getPropertyValue('--ptt-level'), '0');
+});
+
+
+test('touch push-to-talk remains held until its owning finger releases', async (t) => {
+    const voice = fakeVoice({ enabled: true });
+    voice.state.mode = 'push-to-talk';
+    const h = harness(t, { voice, settings: { voiceTransmitMode: 'push-to-talk' } });
+    await flush();
+    assert.equal(h.handle()._options.pointerDrag, false, 'the press-owning widget opts out of generic pointer dragging');
+    h.pointerDown('touch', 11, { clientX: 500, clientY: 400 });
+    await flush();
+    assert.equal(voice.state.held, true);
+    assert.equal(h.button().capturedPointer, 11);
+    h.pointer('pointerup', 12);
+    h.pointer('pointercancel', 12);
+    assert.equal(voice.state.held, true, 'another finger cannot end the active hold');
+    h.pointer('pointerup', 11);
+    assert.equal(voice.state.held, false);
+    assert.equal(h.button().capturedPointer, null);
+    for (const type of ['pointermove', 'pointerup', 'pointercancel', 'lostpointercapture']) {
+        assert.equal(h.windowListeners.get(type)?.size || 0, 0, type);
+    }
+});
+
+test('pen movement uses the same drag threshold, ignores other pointers, and ends talking', async (t) => {
+    const voice = fakeVoice({ enabled: true });
+    voice.state.mode = 'push-to-talk';
+    const h = harness(t, { voice, settings: { voiceTransmitMode: 'push-to-talk' } });
+    await flush();
+    const handle = h.handle();
+    handle.el._rect = { left: handle.x, top: handle.y, width: 48, height: 48 };
+    const [startX, startY] = [handle.x, handle.y];
+    h.pointerDown('pen', 7, { clientX: startX, clientY: startY });
+    await flush();
+    assert.equal(voice.state.held, true);
+    h.pointer('pointermove', 8, { clientX: 300, clientY: 250 });
+    assert.deepEqual([handle.x, handle.y], [startX, startY]);
+    h.pointer('pointermove', 7, { clientX: startX - 2, clientY: startY - 2 });
+    assert.equal(voice.state.held, true, 'hand jitter still means a hold');
+    h.pointer('pointermove', 7, { clientX: 300, clientY: 250 });
+    assert.equal(voice.state.held, false, 'moving a microphone button stops transmission');
+    assert.deepEqual([handle.x, handle.y], [300, 250]);
+    h.pointer('pointerup', 8);
+    assert.equal(h.widget._pressing, true);
+    h.pointer('pointerup', 7);
+    assert.equal(h.widget._pressing, false);
+    assert.equal(h.store.get(WIDGET_LAYOUT_KEY)[PTT_WIDGET_ID].x, 300);
+    assert.equal(h.store.get(WIDGET_LAYOUT_KEY)[PTT_WIDGET_ID].y, 250);
+});
+
+test('touch and pen compatibility mouse events cannot toggle voice a second time', async (t) => {
+    const voice = fakeVoice({ enabled: true });
+    const h = harness(t, { voice });
+    await flush();
+    h.pointerDown('pen', 7);
+    assert.equal(voice.isMuted(), true);
+    h.press();
+    assert.equal(voice.isMuted(), true, 'immediate pen compatibility mousedown is ignored');
+    h.pointer('pointerup', 7);
+    h.press();
+    assert.equal(voice.isMuted(), true, 'delayed compatibility mousedown after release is ignored');
+    h.pointerDown('mouse', 1);
+    h.press();
+    assert.equal(voice.isMuted(), false, 'a real mouse pointer still owns an ordinary mouse press');
+    h.release();
+});
+
+test('pointer cancellation prevents late microphone permission from reopening a hold', async (t) => {
+    const voice = fakeVoice({ enabled: false });
+    voice.state.mode = 'push-to-talk';
+    let enable;
+    voice.enableMicrophone = () => new Promise(resolve => {
+        enable = () => { voice.state.enabled = true; resolve({}); };
+    });
+    const h = harness(t, { voice, settings: { voiceTransmitMode: 'push-to-talk' } });
+    await flush();
+    h.pointerDown('touch', 2);
+    h.pointer('pointercancel', 2);
+    assert.equal(h.widget._pressing, false);
+    enable();
+    await flush();
+    assert.equal(voice.state.held, false);
+    assert.equal(voice.calls.includes('ptt-down'), false);
+    assert.equal(h.widget._drag, null);
+});
+
+test('pointer abort, hidden page, and widget destruction release capture and listeners', async (t) => {
+    const voice = fakeVoice({ enabled: true });
+    voice.state.mode = 'push-to-talk';
+    const h = harness(t, { voice, settings: { voiceTransmitMode: 'push-to-talk' } });
+    await flush();
+    const baselineListeners = new Map([...h.windowListeners].map(([type, listeners]) => [type, listeners.size]));
+    h.pointerDown('touch', 3);
+    h.pointer('lostpointercapture', 3);
+    assert.equal(voice.state.held, false);
+    h.pointerDown('touch', 4);
+    h.hidePage();
+    assert.equal(voice.state.held, false);
+    h.document.visibilityState = 'visible';
+    h.pointerDown('touch', 5);
+    const oldButton = h.button();
+    h.widget.destroy();
+    assert.equal(voice.state.held, false);
+    assert.equal(oldButton.capturedPointer, null);
+    for (const type of ['pointermove', 'pointerup', 'pointercancel', 'lostpointercapture', 'blur']) {
+        assert.equal(h.windowListeners.get(type)?.size || 0, baselineListeners.get(type) || 0, type);
+    }
+});
+
+test('locked microphone circles still hold to talk while pointer movement leaves their position fixed', async (t) => {
+    const voice = fakeVoice({ enabled: true });
+    voice.state.mode = 'push-to-talk';
+    const h = harness(t, { voice, settings: { voiceTransmitMode: 'push-to-talk' } });
+    await flush();
+    h.manager.setMovementLocked(PTT_WIDGET_ID, true);
+    const before = [h.handle().x, h.handle().y];
+    h.pointerDown('touch', 6, { clientX: before[0], clientY: before[1] });
+    h.pointer('pointermove', 6, { clientX: 300, clientY: 250 });
+    assert.deepEqual([h.handle().x, h.handle().y], before);
+    assert.equal(voice.state.held, true);
+    h.pointer('pointerup', 6);
+    assert.equal(voice.state.held, false);
 });

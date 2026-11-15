@@ -8,6 +8,7 @@ import {
     TouchControls,
     classifyTouchZone,
     computeStickAxis,
+    computeTouchModeLift,
     shouldEnableTouchControls
 } from '../src/modules/core/input/TouchControls.js';
 
@@ -91,13 +92,14 @@ function setup({
     strokeTool = null,
     now,
     createMouseEvent,
-    timers = null
+    timers = null,
+    view = {}
 } = {}) {
     const controller = withFakeWindow(() => new InputController());
     const document = fakeDocument();
     const touch = new TouchControls(controller, {
         documentRef: document,
-        view: { innerWidth: WIDTH, innerHeight: HEIGHT },
+        view: { innerWidth: WIDTH, innerHeight: HEIGHT, ...view },
         resolveCanvas: () => canvasRef,
         ...(canvasMode ? { resolveCanvasMode: canvasMode } : {}),
         ...(strokeTool ? { resolveStrokeTool: strokeTool } : {}),
@@ -1229,4 +1231,117 @@ test('auto mode needs a coarse pointer and real touch points', () => {
 
     assert.equal(shouldEnableTouchControls('on', mouse), true);
     assert.equal(shouldEnableTouchControls('off', coarse), false);
+});
+
+
+test('the mobile mode pill clears a portrait dock while preserving the home-gesture inset', () => {
+    const dimensions = { width: 393, height: 852, buttonWidth: 116, buttonHeight: 44, baseBottom: 48 };
+    const dock = { left: 151, right: 199, top: 750, bottom: 798 };
+    const lift = computeTouchModeLift({ ...dimensions, obstacles: [dock] });
+    const pillBottom = dimensions.height - dimensions.baseBottom - lift;
+    assert.equal(pillBottom, dock.top - 10, 'the whole pill sits above the launcher with a gap');
+    assert.equal(computeTouchModeLift({ ...dimensions, obstacles: [] }), 0, 'safe area alone does not create extra clearance');
+    assert.equal(computeTouchModeLift({
+        ...dimensions, width: 852, height: 393,
+        obstacles: [{ left: 650, right: 698, top: 311, bottom: 359 }]
+    }), 0, 'landscape leaves the center free when launchers occupy only the edge');
+});
+
+test('the mode pill clears stacked or expanded launchers independent of rectangle order', () => {
+    const dimensions = { width: 393, height: 852, buttonWidth: 116, buttonHeight: 44, baseBottom: 48 };
+    const obstacles = [
+        { left: 151, right: 199, top: 750, bottom: 798 },
+        { left: 151, right: 199, top: 692, bottom: 740 },
+        { left: 151, right: 199, top: 634, bottom: 682 }
+    ];
+    for (const order of [obstacles, [...obstacles].reverse()]) {
+        const lift = computeTouchModeLift({ ...dimensions, obstacles: order });
+        assert.equal(dimensions.height - dimensions.baseBottom - lift, 624);
+    }
+    const lift = computeTouchModeLift({ ...dimensions, obstacles: [{ left: 140, right: 210, top: 0, bottom: 852 }] });
+    assert.equal(dimensions.height - dimensions.baseBottom - lift - dimensions.buttonHeight, 10, 'an overfull layout still keeps the control on screen');
+});
+
+test('mode placement follows live launcher bounds, skips hidden members, and lowers after rotation', () => {
+    const { touch, document } = setup();
+    const layer = fakeElement();
+    let widgets = [];
+    layer.querySelectorAll = () => widgets;
+    document.getElementById = () => layer;
+    const widget = fakeElement();
+    widget.getBoundingClientRect = () => ({ left: 151, right: 199, top: 750, bottom: 798, width: 48, height: 48 });
+    widgets = [widget];
+    touch.view.innerWidth = 393;
+    touch.view.innerHeight = 852;
+    touch.view.getComputedStyle = (el) => el === touch.modeButton
+        ? { bottom: `${48 + touch._modeLift}px` }
+        : { pointerEvents: el.hiddenMember ? 'none' : 'auto' };
+    touch._updateModePlacement();
+    assert.equal(touch._modeLift, 64);
+    assert.match(touch.modeButton.style.bottom, /safe-area-inset-bottom/);
+    touch.setInteractMode(true);
+    assert.equal(touch.modeButton.textContent, 'INTERACT');
+    widget.hiddenMember = true;
+    touch._updateModePlacement();
+    assert.equal(touch._modeLift, 0, 'collapsed group members do not reserve invisible space');
+    widget.hiddenMember = false;
+    touch._updateModePlacement();
+    assert.equal(touch._modeLift, 64);
+    touch.view.innerWidth = 852;
+    touch.view.innerHeight = 393;
+    widget.getBoundingClientRect = () => ({ left: 650, right: 698, top: 311, bottom: 359, width: 48, height: 48 });
+    touch._updateModePlacement();
+    assert.equal(touch._modeLift, 0, 'rotation removes old portrait clearance');
+    touch.dispose();
+    assert.equal(layer.listeners.get('transitionend')?.size, 0);
+});
+
+test('mode placement observers and pending frames are released across enable/disable', () => {
+    const observers = [];
+    const windowEvents = new Map();
+    const viewportEvents = new Map();
+    const frames = new Map();
+    let nextFrame = 0;
+    class Observer {
+        constructor(callback) { this.callback = callback; observers.push(this); }
+        observe(target, options) { this.target = target; this.options = options; this.disconnected = false; }
+        disconnect() { this.target = null; this.disconnected = true; }
+    }
+    const view = {
+        MutationObserver: Observer,
+        addEventListener: (name, fn) => windowEvents.set(name, fn),
+        removeEventListener: (name) => windowEvents.delete(name),
+        visualViewport: {
+            addEventListener: (name, fn) => viewportEvents.set(name, fn),
+            removeEventListener: (name) => viewportEvents.delete(name)
+        },
+        requestAnimationFrame: (fn) => { frames.set(++nextFrame, fn); return nextFrame; },
+        cancelAnimationFrame: (id) => frames.delete(id)
+    };
+    const { touch, document } = setup({ view });
+    const layer = fakeElement();
+    layer.querySelectorAll = () => [];
+    document.getElementById = () => layer;
+    const flush = () => {
+        for (const [id, fn] of [...frames]) { frames.delete(id); fn(); }
+    };
+    flush();
+    assert.equal(observers[0].target, document.body);
+    assert.deepEqual(observers[0].options, { childList: true }, 'world/window mutations are not watched');
+    assert.equal(observers[1].target, layer);
+    windowEvents.get('resize')();
+    viewportEvents.get('resize')();
+    assert.equal(frames.size, 1, 'simultaneous geometry changes share a layout frame');
+    touch.disable();
+    assert.equal(frames.size, 0);
+    assert.equal(windowEvents.size, 0);
+    assert.equal(viewportEvents.size, 0);
+    assert.ok(observers.every(observer => observer.disconnected));
+    assert.equal(layer.listeners.get('transitionend')?.size, 0);
+    touch.enable();
+    flush();
+    assert.equal(observers.length, 4, 'a fresh instance of each observer is attached on reenable');
+    assert.equal(observers[3].target, layer);
+    touch.dispose();
+    assert.ok(observers.every(observer => observer.disconnected));
 });

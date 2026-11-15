@@ -49,6 +49,10 @@ export class PushToTalkWidget {
         this._pressListeners = null;
         this._drag = null;
         this._pressing = false;
+        this._pressSequence = 0;
+        this._pressPointerId = null;
+        this._capturedPointer = null;
+        this._ignoreMouseUntil = 0;
         this._rafId = null;
         this._destroyed = false;
     }
@@ -109,8 +113,7 @@ export class PushToTalkWidget {
 
     destroy() {
         this._destroyed = true;
-        this._endPress();
-        this._stopDrag();
+        this._endPress({ persist: false });
         this._unbindVoice();
         this.grid.modules.off?.('settings:changed', this._onSettingChanged);
         this.grid.modules.off?.('widget:visibility-changed', this._onVisibilityChanged);
@@ -255,6 +258,7 @@ export class PushToTalkWidget {
 
     /** Press: hold to talk, or toggle mute when voice-activated. */
     async _beginPress(event) {
+        const pressSequence = ++this._pressSequence;
         const widget = this.widgetManager?.get?.(PTT_WIDGET_ID);
         if (!widget) return;
         this._drag = {
@@ -282,7 +286,8 @@ export class PushToTalkWidget {
             }
             this._render();
             // The press may already be over, or have become a drag.
-            if (!this._pressing || this._drag?.moved) return;
+            if (!this._pressing || this._pressSequence !== pressSequence
+                || this._drag?.moved || this._voice !== voice) return;
             // Turning it on was the whole action. Falling through would mute
             // the microphone the click just opened, in the one mode where
             // clicking means mute — a button that says "click to turn it on"
@@ -313,25 +318,32 @@ export class PushToTalkWidget {
      * cover it either, because mousedown suppresses the default that would
      * have focused it in the first place.
      */
-    _attachPressListeners() {
+    _attachPressListeners(pointerId = null) {
         if (this._pressListeners) return;
-        const end = () => {
-            this._detachPressListeners();
-            this._stopDrag();
-            this._endPress();
+        this._pressPointerId = pointerId;
+        const isOwner = (event) => pointerId === null || event?.pointerId === pointerId;
+        const end = (event) => {
+            if (event?.type !== 'blur' && !isOwner(event)) return;
+            const cancelled = event?.type === 'pointercancel' || event?.type === 'lostpointercapture';
+            this._endPress({ persist: !cancelled });
         };
-        const listeners = {
+        const listeners = pointerId === null ? {
             mousemove: (event) => this._onPointerMove(event),
             mouseup: end,
-            blur: end
+            blur: () => this._endPress()
+        } : {
+            pointermove: (event) => { if (isOwner(event)) this._onPointerMove(event); },
+            pointerup: end,
+            pointercancel: end,
+            lostpointercapture: end,
+            blur: () => this._endPress({ persist: false })
         };
         for (const [type, handler] of Object.entries(listeners)) {
             globalThis.window?.addEventListener?.(type, handler);
         }
-        // A hidden tab never delivers blur on some platforms, and a press that
-        // outlives the page being backgrounded is the same open microphone.
+        // A hidden page cannot deliver a reliable release on every platform.
         const onVisibility = () => {
-            if (globalThis.document?.visibilityState === 'hidden') end();
+            if (globalThis.document?.visibilityState === 'hidden') this._endPress({ persist: false });
         };
         globalThis.document?.addEventListener?.('visibilitychange', onVisibility);
         this._pressListeners = { ...listeners, visibilitychange: onVisibility };
@@ -354,9 +366,19 @@ export class PushToTalkWidget {
     // button being released, focus leaving the window, the widget being
     // hidden, core.ui reloading. An unreported release leaves the microphone
     // open.
-    _endPress() {
+    _endPress({ persist = true } = {}) {
         this._pressing = false;
+        this._pressSequence++;
+        const pointerId = this._pressPointerId;
+        const captured = this._capturedPointer;
+        this._pressPointerId = null;
+        this._capturedPointer = null;
+        if (pointerId !== null) this._ignoreMouseUntil = Date.now() + 800;
         this._detachPressListeners();
+        // Remove the listener before releasing capture: lostpointercapture may
+        // arrive synchronously, and cannot finish this press for a second time.
+        try { if (pointerId !== null) captured?.releasePointerCapture?.(pointerId); } catch {}
+        this._stopDrag({ persist });
         this._voice?.setPushToTalkActive?.(false);
         this._render();
     }
@@ -391,7 +413,7 @@ export class PushToTalkWidget {
         );
     }
 
-    _stopDrag() {
+    _stopDrag({ persist = true } = {}) {
         const drag = this._drag;
         this._drag = null;
         if (!drag) return;
@@ -400,9 +422,9 @@ export class PushToTalkWidget {
         if (drag.moved) {
             const snapped = this.widgetManager.snapToCorner(
                 PTT_WIDGET_ID,
-                { distance: CORNER_SNAP_DISTANCE, grouping: true }
+                { distance: CORNER_SNAP_DISTANCE, grouping: persist, persist, notify: persist }
             );
-            if (!snapped) {
+            if (!snapped && persist) {
                 this.widgetManager.setPosition(PTT_WIDGET_ID, drag.widget.x, drag.widget.y);
             }
         }
@@ -464,8 +486,28 @@ export class PushToTalkWidget {
         setGridIcon(glyph, 'microphone', { size: 22 });
         button.append(ring, glyph);
 
+        button.addEventListener('pointerdown', (event) => {
+            if (event.pointerType === 'mouse') {
+                this._ignoreMouseUntil = 0;
+                return;
+            }
+            if (!['touch', 'pen'].includes(event.pointerType) || event.button !== 0) return;
+            // This widget owns a hold action as well as movement. Keep one
+            // pointer owner, and suppress its compatibility mouse press so a
+            // pen or delayed touch mousedown cannot toggle the microphone twice.
+            event.preventDefault();
+            event.stopPropagation();
+            this._ignoreMouseUntil = Date.now() + 800;
+            if (this._pressing) return;
+            this._pressing = true;
+            this._attachPressListeners(event.pointerId);
+            this._capturedPointer = button;
+            try { button.setPointerCapture?.(event.pointerId); } catch {}
+            void this._beginPress(event);
+        });
         button.addEventListener('mousedown', (event) => {
-            if (event.button !== 0) return;
+            if (event.button !== 0 || this._pressing || Date.now() < this._ignoreMouseUntil
+                || event.sourceCapabilities?.firesTouchEvents) return;
             // Suppressing the default is what stops the browser focusing the
             // button, which is also why this button's own blur event cannot be
             // what ends a mouse press — see _attachPressListeners.
@@ -496,6 +538,8 @@ export class PushToTalkWidget {
 
         return {
             chrome: 'bare',
+            // Hold-to-talk arbitrates its own pointer press versus movement.
+            pointerDrag: false,
             content: button,
             width: BUTTON_SIZE,
             className: 'grid-ptt-widget',
@@ -518,11 +562,14 @@ export class PushToTalkWidget {
             onCreate: () => this._render(),
             onVisibilityChange: (visible) => {
                 // A button that is no longer on screen cannot be released.
-                if (!visible) this._endPress();
+                if (!visible) this._endPress({ persist: false });
                 this._ensureMeterLoop();
             },
             onDestroy: () => {
-                if (this.button === button) this.button = null;
+                if (this.button === button) {
+                    this._endPress({ persist: false });
+                    this.button = null;
+                }
             }
         };
     }
@@ -548,6 +595,7 @@ export class PushToTalkWidget {
                 border-radius: 50%;
                 box-shadow: 0 6px 24px rgba(0, 0, 0, 0.35);
                 cursor: pointer;
+                touch-action: none;
                 transition: border-color 120ms ease, transform 120ms ease;
             }
             .grid-ptt:hover:not([aria-disabled="true"]) { border-color: rgba(255, 255, 255, 0.34); transform: translateY(-1px); }

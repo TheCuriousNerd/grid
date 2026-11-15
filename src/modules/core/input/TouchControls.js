@@ -72,6 +72,30 @@ export function shouldEnableTouchControls(setting = 'auto', view = globalThis) {
     return view?.matchMedia?.('(pointer: coarse)')?.matches === true;
 }
 
+// The mode pill shares screen space with configurable circular launchers. Move
+// it above only the controls crossing its lane, including stacked/open groups.
+// Rectangle coordinates are relative to the touch overlay, not the page scroll.
+export function computeTouchModeLift({ width, height, buttonWidth, buttonHeight, baseBottom, obstacles = [] }) {
+    const gap = 10;
+    const left = (width - buttonWidth) / 2;
+    const right = left + buttonWidth;
+    const blockers = obstacles.filter((rect) => rect &&
+        [rect.left, rect.right, rect.top, rect.bottom].every(Number.isFinite) &&
+        rect.right > left - gap && rect.left < right + gap && rect.bottom > rect.top);
+    let lift = 0;
+    for (let pass = 0; pass <= blockers.length; pass++) {
+        const bottom = height - baseBottom - lift;
+        const top = bottom - buttonHeight;
+        const collisions = blockers.filter((rect) => rect.top < bottom + gap && rect.bottom > top - gap);
+        if (!collisions.length) break;
+        const next = Math.max(...collisions.map((rect) => height - rect.top + gap - baseBottom));
+        if (next <= lift) break;
+        lift = next;
+    }
+    // Keep the pill on-screen even if a user fills the center lane with controls.
+    return Math.min(lift, Math.max(0, height - baseBottom - buttonHeight - gap));
+}
+
 export class TouchControls {
     constructor(controller, {
         documentRef = globalThis.document,
@@ -132,6 +156,9 @@ export class TouchControls {
         this.liftBadge = null;
         this.modeButton = null;
         this.styleTag = null;
+        this._modeLift = 0;
+        this._modePlacementFrame = null;
+        this._circularLayer = null;
 
         this._onTouchStart = this._handleTouchStart.bind(this);
         this._onTouchMove = this._handleTouchMove.bind(this);
@@ -143,6 +170,7 @@ export class TouchControls {
         this.enabled = true;
         this._injectStyles();
         this._buildOverlay();
+        this._startModePlacement();
 
         // Listening on the document rather than the canvas: core.input loads
         // before core.scene, so there is no canvas yet, and the ownership test
@@ -163,6 +191,7 @@ export class TouchControls {
         this.document?.removeEventListener('touchend', this._onTouchEnd, options);
         this.document?.removeEventListener('touchcancel', this._onTouchEnd, options);
         this._releaseAll();
+        this._stopModePlacement();
         this.overlay?.remove();
         this.styleTag?.remove();
         this.overlay = null;
@@ -810,7 +839,7 @@ export class TouchControls {
                 bottom: calc(14px + env(safe-area-inset-bottom, 0px));
                 transform: translateX(-50%);
                 pointer-events: auto;
-                min-height: 36px; padding: 7px 16px; border-radius: 999px;
+                min-height: 44px; padding: 7px 16px; border-radius: 999px;
                 border: 2px solid rgba(255,255,255,0.30);
                 background: rgba(0,0,0,0.38); color: rgba(255,255,255,0.85);
                 font: 700 12px/1 system-ui, sans-serif; letter-spacing: 0.12em;
@@ -861,6 +890,88 @@ export class TouchControls {
         button.setAttribute('aria-label', this.interactMode
             ? 'Interact mode: touches grab and drag the world. Tap to drive instead.'
             : 'Move mode: joystick and look. Tap to interact with the world instead.');
+        this._scheduleModePlacement();
+    }
+
+    _startModePlacement() {
+        this._onModeLayout = () => this._scheduleModePlacement();
+        this.view?.addEventListener?.('resize', this._onModeLayout);
+        this.view?.visualViewport?.addEventListener?.('resize', this._onModeLayout);
+        const Observer = this.view?.MutationObserver || globalThis.MutationObserver;
+        if (Observer) {
+            // core.input precedes core.ui. Watch direct body children so the
+            // circular layer can be discovered/replaced on a UI reload, without
+            // observing the world's per-frame CSS transforms or window content.
+            this._modeBodyObserver = new Observer(this._onModeLayout);
+            if (this.document.body) this._modeBodyObserver.observe(this.document.body, { childList: true });
+            this._modeWidgetObserver = new Observer(this._onModeLayout);
+        }
+        this._scheduleModePlacement();
+    }
+
+    _stopModePlacement() {
+        this.view?.removeEventListener?.('resize', this._onModeLayout);
+        this.view?.visualViewport?.removeEventListener?.('resize', this._onModeLayout);
+        this._modeBodyObserver?.disconnect();
+        this._modeWidgetObserver?.disconnect();
+        if (this._modePlacementFrame !== null) this.view?.cancelAnimationFrame?.(this._modePlacementFrame);
+        this._modeBodyObserver = this._modeWidgetObserver = null;
+        this._modePlacementFrame = null;
+        this._circularLayer?.removeEventListener?.('transitionend', this._onModeLayout);
+        this._circularLayer = null;
+        this._modeLift = 0;
+        this._onModeLayout = null;
+    }
+
+    _scheduleModePlacement() {
+        if (!this.enabled || !this._onModeLayout || this._modePlacementFrame !== null) return;
+        if (this.view?.requestAnimationFrame) {
+            this._modePlacementFrame = this.view.requestAnimationFrame(() => {
+                this._modePlacementFrame = null;
+                this._updateModePlacement();
+            });
+        } else this._updateModePlacement();
+    }
+
+    _updateModePlacement() {
+        if (!this.enabled || !this.modeButton) return;
+        const layer = this.document.getElementById?.('grid-circular-widget-layer') || null;
+        if (layer !== this._circularLayer) {
+            this._modeWidgetObserver?.disconnect();
+            this._circularLayer?.removeEventListener?.('transitionend', this._onModeLayout);
+            this._circularLayer = layer;
+            layer?.addEventListener?.('transitionend', this._onModeLayout);
+            if (layer) this._modeWidgetObserver?.observe(layer, {
+                childList: true, subtree: true, attributes: true,
+                attributeFilter: ['class', 'style', 'hidden']
+            });
+        }
+        const overlay = this.overlay.getBoundingClientRect?.();
+        const width = overlay?.width || this.view?.innerWidth || 0;
+        const height = overlay?.height || this.view?.innerHeight || 0;
+        const button = this.modeButton.getBoundingClientRect?.();
+        const computed = this.view?.getComputedStyle?.(this.modeButton);
+        // The resolved bottom includes env(safe-area-inset-bottom). Subtract
+        // the previous lift so returning to a wider viewport lowers it again.
+        const resolvedBottom = parseFloat(computed?.bottom);
+        const baseBottom = Number.isFinite(resolvedBottom) ? resolvedBottom - this._modeLift : 14;
+        const obstacles = [];
+        for (const widget of layer?.querySelectorAll?.('.grid-widget--bare') || []) {
+            const style = this.view?.getComputedStyle?.(widget);
+            if (widget.hidden || style?.display === 'none' || style?.visibility === 'hidden'
+                || style?.pointerEvents === 'none' || style?.opacity === '0') continue;
+            const rect = widget.getBoundingClientRect?.();
+            if (!rect?.width || !rect?.height) continue;
+            obstacles.push({
+                left: rect.left - (overlay?.left || 0), right: rect.right - (overlay?.left || 0),
+                top: rect.top - (overlay?.top || 0), bottom: rect.bottom - (overlay?.top || 0)
+            });
+        }
+        this._modeLift = computeTouchModeLift({
+            width, height, buttonWidth: button?.width || 116,
+            buttonHeight: button?.height || 44, baseBottom, obstacles
+        });
+        this.modeButton.style.bottom = `calc(14px + env(safe-area-inset-bottom, 0px) + ${this._modeLift}px)`;
     }
 
     _showStick(x, y) {
