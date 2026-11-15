@@ -848,7 +848,7 @@ const BUILT_IN_HELP_PAGES = [
             'file filter', 'manual order', 'reorder', 'media', 'playing', 'playback', 'audio', 'video',
             'lock', 'movement lock', 'drag lock', 'hide', 'show', 'visibility', 'prefab', 'template', 'spinner', 'rotate',
             'rotate x', 'rotate y', 'rotate z', 'rotation speed',
-            'access', 'permission', 'owner', 'collaborator'],
+            'access', 'permission', 'owner', 'collaborator', 'clipboard', 'paste', 'system paste', 'add text'],
         html: `
             <p>Everything placed in a space — cubes, files, folders, avatars, placed windows — is an
             <strong>entity</strong> with a position, rotation, and scale.</p>
@@ -859,6 +859,18 @@ const BUILT_IN_HELP_PAGES = [
             field or browser panel, <kbd>Cmd</kbd>/<kbd>Ctrl</kbd>+<kbd>V</kbd> places copied images, GIFs,
             videos, audio, models, documents, and other files in front of you. A real file payload takes
             precedence over filename or source text supplied alongside it.</p>
+            <p>On a phone or tablet, long-press empty ground and choose <strong>Paste From Clipboard</strong>.
+            If the browser blocks the read, has no clipboard-read API, or returns no readable content,
+            Grid opens <strong>Paste into Grid</strong>. Tap and hold in its editable box, then choose
+            the system <strong>Paste</strong> action. You can also type in the box and choose
+            <strong>Add text</strong>; typing alone does not create an object.</p>
+            <p>Files supplied by the system paste take precedence over companion filenames. If the browser
+            cannot provide the actual file, import or drag the original file into Grid instead;
+            a filename alone cannot recover the file. Content is placed
+            at the original ground point, with placement permission checked again before it is added.</p>
+            <p><strong>Cancel</strong>, closing or minimizing the paste window, changing the world or layer,
+            losing placement permission, or reloading the UI cancels the request. Ordinary paste in text
+            fields, editors, and browser panels keeps its normal behavior.</p>
             <h3>Objects menu (<kbd>O</kbd>)</h3>
             <p>Opens a hierarchy of entities in the current space. Search by name, type, id, owner, tag, or
             file metadata; use <code>file:pdf</code>, <code>mime:image</code>, <code>ext:glb</code>,
@@ -1013,6 +1025,10 @@ const BUILT_IN_HELP_PAGES = [
             <p>Drag files or folders from your computer and drop them anywhere in the 3D space. They appear
             in front of you; each file becomes an object with visuals matching its type, and folders become
             expandable containers you can open to reveal their contents.</p>
+            <p>To paste from a touch device, long-press empty ground and choose
+            <strong>Paste From Clipboard</strong>. The <strong>Paste into Grid</strong> recovery box
+            lets you use the system Paste menu when a direct clipboard read is blocked or unavailable.
+            See <a href="#help/objects">Objects &amp; Editing</a> for file and text paste behavior.</p>
             <h3>Opening &amp; viewing</h3>
             <ul>
                 <li>Right-click supported text, JSON, PDF, image, or 3D model files and choose

@@ -788,8 +788,12 @@ export default {
 
         async spawn(type, data = {}, options = {}) {
             const userPlacement = options.placement === true || options.userInitiated === true;
-            const placementAllowed = () => !userPlacement || allowSpaceUserAction(
-                this.grid, 'entity:spawn', { entityType: type });
+            // Callers with a delayed user action may retire its world/window
+            // while hooks or construction await. Recheck before publication.
+            const placementAllowed = () =>
+                (typeof options.canCommit !== 'function' || options.canCommit() === true)
+                && (!userPlacement || allowSpaceUserAction(
+                    this.grid, 'entity:spawn', { entityType: type }));
             if (!placementAllowed()) return null;
             const allowUnavailableType = options.allowUnavailableType === true;
             const preserveSerializedData = options.preserveSerializedData === true;
