@@ -137,3 +137,12 @@ zoomed back in, and a carried cube moved from 10.56 to 16.60 units away without
 changing the camera distance. Releasing the second finger kept the cube held;
 releasing the original finger dropped it. This verifies the event routing in
 the running app; it does not replace a physical two-finger gesture check.
+
+Review regression checks also cover adding a new finger while a consumed
+Flatland carry-pinch finger remains down: that finger stays inactive until
+lifted. A clipboard provider advertising `Files` without readable bytes does
+not create a filename text object, even when its item list is empty or
+protected. This applies to both recovery-window and ordinary world paste.
+An isolated running browser verified both cases with simulated events before
+and after two successive reloads of the input and UI modules. The recovery
+window showed import guidance, and no filename objects were created.

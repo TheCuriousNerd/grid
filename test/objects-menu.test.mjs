@@ -82,6 +82,7 @@ import {
     shouldConfirmObjectDelete
 } from '../src/modules/core/ui/DeletionPreferences.js';
 import {
+    clipboardAdvertisesFiles,
     clipboardExtensionForMimeType,
     readClipboardPayload,
     snapshotClipboardData
@@ -102,6 +103,7 @@ test('paste-event files take precedence over filename and source text', () => {
     const gif = new File(['GIF89a'], 'dancing-cat.gif', { type: 'image/gif' });
     const payload = snapshotClipboardData({
         files: [gif],
+        types: ['Files', 'text/plain'],
         items: [{
             kind: 'file',
             getAsFile: () => gif
@@ -115,6 +117,30 @@ test('paste-event files take precedence over filename and source text', () => {
     assert.equal(payload.files[0], gif,
         'the genuine File identity remains available to the Electron reference bridge');
     assert.equal(payload.text, '');
+});
+
+test('paste snapshots reject companion text when a file is advertised without readable bytes', () => {
+    for (const shape of ['type only', 'protected items', 'protected types', 'DOMStringList']) {
+        let textReads = 0;
+        const clipboardData = {
+            files: [], items: [], types: ['Files', 'text/plain'],
+            getData() { textReads++; return 'copied-video.mp4'; }
+        };
+        if (shape === 'protected items') Object.defineProperty(clipboardData, 'items', {
+            get() { throw new Error('protected'); }
+        });
+        if (shape === 'protected types') {
+            clipboardData.items = [{ kind: 'file', getAsFile: () => null }];
+            Object.defineProperty(clipboardData, 'types', { get() { throw new Error('protected'); } });
+        }
+        if (shape === 'DOMStringList') clipboardData.types = { contains: type => type === 'Files' };
+        assert.equal(clipboardAdvertisesFiles(clipboardData), true, shape);
+        assert.deepEqual(snapshotClipboardData(clipboardData), { files: [], text: '' }, shape);
+        assert.equal(textReads, 0, shape);
+    }
+    const text = { files: [], items: [], types: ['text/plain', 'text/uri-list'], getData: () => 'https://example.test/file.mp4' };
+    assert.equal(clipboardAdvertisesFiles(text), false);
+    assert.deepEqual(snapshotClipboardData(text), { files: [], text: 'https://example.test/file.mp4' });
 });
 
 test('rich clipboard reads keep GIF and video bytes instead of companion text', async () => {
@@ -1510,6 +1536,22 @@ test('the paste hotkey places copied files in front of the camera and ignores co
         z: expected.z
     });
     assert.deepEqual(spawned[0].options, { referenceEligible: false });
+});
+
+test('the paste hotkey never creates filename text from unavailable file bytes', async (t) => {
+    const harness = createHarness(t);
+    let spawns = 0;
+    harness.modulesById.set('core.files', { api: { async spawnFileEntity() { spawns++; } } });
+    const interactions = new WorldInteractions(harness.grid, harness.windowManager);
+    let prevented = 0;
+    const result = await interactions._onClipboardPaste({
+        target: harness.document.body,
+        clipboardData: { files: [], items: [], types: ['Files', 'text/plain'], getData: () => 'movie.mov' },
+        preventDefault() { prevented++; }
+    });
+    assert.equal(result, false);
+    assert.equal(spawns, 0);
+    assert.equal(prevented, 0, 'unsupported payload remains available to its native recipient');
 });
 
 test('the paste hotkey leaves editable fields and browser surfaces in control', async (t) => {

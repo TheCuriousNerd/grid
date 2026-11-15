@@ -700,7 +700,7 @@ export class TouchControls {
     // is carrying an object or holding a context menu open keeps its job.
     _beginPinch(candidates) {
         const held = [...this.gestures.values()];
-        if (held.length > 1 || held.some((g) => g.dragging || g.longPressed)) return false;
+        if (held.length > 1 || held.some((g) => g.dragging || g.longPressed || g.kind === 'inert')) return false;
         if (held.length + candidates.length < 2) return false;
         for (const gesture of held) {
             this._releaseGestureControls(gesture);

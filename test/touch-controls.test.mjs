@@ -1571,6 +1571,49 @@ test('Flatland keeps anchored pinch but a live held object routes its pinch to w
     touch.dispose();
 });
 
+test('Flatland cannot promote an inert carry-pinch survivor into a new canvas pinch', () => {
+    for (const end of ['touchend', 'touchcancel']) {
+        const events = [];
+        let dragging = false;
+        const worldCanvas = recordingCanvas(events);
+        const { touch, document, controller } = setup({
+            canvasRef: worldCanvas, canvasMode: () => true, objectDrag: () => dragging,
+            createMouseEvent: (type, init) => ({ type, ...init }),
+            createWheelEvent: (type, init) => ({ type, ...init })
+        });
+        touch.setInteractMode(true);
+        document.dispatch('touchstart', touchEvent(worldCanvas, point(1, 300, 300)));
+        document.dispatch('touchmove', touchEvent(worldCanvas, point(1, 350, 300)));
+        dragging = true;
+        document.dispatch('touchstart', touchEvent(worldCanvas, point(2, 550, 300)));
+        document.dispatch(end, touchEvent(worldCanvas, point(1, 350, 300)));
+        dragging = false;
+        assert.equal(touch.gestures.get(2).kind, 'inert');
+        const before = events.length;
+
+        document.dispatch('touchstart', touchEvent(worldCanvas, point(3, 300, 300)));
+        document.dispatch('touchmove', touchEvent(worldCanvas, point(2, 650, 350), point(3, 250, 350)));
+        assert.equal(touch.pinch, null, end);
+        assert.equal(touch.wheelPinch, null, end);
+        assert.equal(touch.gestures.get(2).kind, 'inert', end);
+        assert.equal(controller.consumeCanvasGesture(), null, end);
+        document.dispatch('touchend', touchEvent(worldCanvas, point(2, 650, 350), point(3, 250, 350)));
+        assert.equal(events.length, before, 'consumed fingers cannot resume dragging or click');
+
+        // Once all fingers lift, an ordinary fresh pair still pinches and
+        // leaves its remaining finger panning the canvas as before.
+        document.dispatch('touchstart', touchEvent(worldCanvas, point(4, 300, 300), point(5, 500, 300)));
+        document.dispatch('touchmove', touchEvent(worldCanvas, point(4, 250, 300), point(5, 550, 300)));
+        assert.ok(controller.consumeCanvasGesture().scale < 1, end);
+        document.dispatch('touchend', touchEvent(worldCanvas, point(5, 550, 300)));
+        assert.equal(touch.gestures.get(4).kind, 'pan', end);
+        document.dispatch('touchmove', touchEvent(worldCanvas, point(4, 260, 320)));
+        const pan = controller.consumeCanvasGesture();
+        assert.deepEqual([pan.panX, pan.panY], [10, 20], end);
+        touch.dispose();
+    }
+});
+
 test('tiny, zero and invalid wheel-pinch samples cannot emit invalid values or explosive ratio changes', () => {
     const events = [];
     const worldCanvas = recordingCanvas(events);

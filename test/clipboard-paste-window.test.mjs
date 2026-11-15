@@ -204,6 +204,45 @@ test('unreadable advertised files never degrade into companion filename text', a
     assert.equal(h.win.closed, false);
 });
 
+test('a Files type without readable entries never degrades into companion text', async t => {
+    for (const shape of ['empty items', 'unavailable items', 'DOMStringList types']) {
+        await t.test(shape, async t => {
+            const h = harness(t);
+            const clipboardData = {
+                files: [], items: [],
+                types: ['Files', 'text/plain'],
+                getData: () => 'copied-video.mp4'
+            };
+            if (shape === 'unavailable items') Object.defineProperty(clipboardData, 'items', {
+                get() { throw new Error('protected items'); }
+            });
+            if (shape === 'DOMStringList types') clipboardData.types = {
+                contains: type => type === 'Files'
+            };
+            const paste = h.target.dispatch('paste', { clipboardData });
+            await paste.settled;
+            assert.equal(h.calls.length, 0);
+            assert.equal(paste.event.defaultPrevented, true);
+            assert.equal(paste.event.propagationStopped, true);
+            assert.equal(h.target.value, '');
+            assert.match(h.status.textContent, /readable file data/);
+            assert.equal(h.win.closed, false);
+        });
+    }
+});
+
+test('ordinary text and URI types remain eligible for text paste', async t => {
+    const h = harness(t);
+    const paste = h.target.dispatch('paste', { clipboardData: {
+        ...textClipboard('https://example.test/file.mp4'),
+        types: ['text/plain', 'text/uri-list']
+    } });
+    await paste.settled;
+    assert.equal(h.calls.length, 1);
+    assert.deepEqual(h.calls[0].payload, { files: [], text: 'https://example.test/file.mp4' });
+    assert.equal(h.win.closed, true);
+});
+
 test('empty Add text is truthful and a failed ingest remains retryable', async t => {
     let attempts = 0;
     const h = harness(t, { onPaste: () => ++attempts === 1 ? 0 : 1 });
