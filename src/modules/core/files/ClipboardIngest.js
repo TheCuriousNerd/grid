@@ -129,6 +129,23 @@ function snapshotFileList(list) {
     }
 }
 
+// File bytes can be withheld even when the provider advertises a copied file.
+// Inspect these representations independently: a protected item list must not
+// hide the standard Files type (or vice versa).
+export function clipboardAdvertisesFiles(clipboardData) {
+    try {
+        if (Array.from(clipboardData?.items || []).some(item => item?.kind === 'file')) return true;
+    } catch {}
+    try {
+        if (Array.from(clipboardData?.types || [])
+            .some(type => String(type).toLowerCase() === 'files')) return true;
+    } catch {}
+    try {
+        if (clipboardData?.types?.contains?.('Files') === true) return true;
+    } catch {}
+    return false;
+}
+
 /**
  * Snapshot a paste event synchronously. Clipboard/DataTransfer stores can
  * become protected as soon as event dispatch returns, just like OS drag data.
@@ -156,6 +173,7 @@ export function snapshotClipboardData(clipboardData) {
     // access covers screenshots and browsers that leave FileList empty.
     const files = directFiles.length >= itemFiles.length ? directFiles : itemFiles;
     if (files.length) return { files, text: '' };
+    if (clipboardAdvertisesFiles(clipboardData)) return { files: [], text: '' };
 
     let text = '';
     try {

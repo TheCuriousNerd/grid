@@ -1,4 +1,4 @@
-import { snapshotClipboardData } from '../files/ClipboardIngest.js';
+import { clipboardAdvertisesFiles, snapshotClipboardData } from '../files/ClipboardIngest.js';
 
 let pasteWindowSequence = 0;
 
@@ -110,11 +110,7 @@ export function createClipboardPasteWindow({ windowManager, onPaste, onCancel, o
         // Snapshot before the dispatch returns: DataTransfer can become
         // protected immediately afterward, even though ingest is asynchronous.
         const payload = snapshotClipboardData(event.clipboardData);
-        let advertisedFile = false;
-        try {
-            advertisedFile = Array.from(event.clipboardData?.items || [])
-                .some(item => item?.kind === 'file');
-        } catch {}
+        const advertisedFile = clipboardAdvertisesFiles(event.clipboardData);
         if (busy || (!payload.files.length && advertisedFile)) {
             event.preventDefault();
             event.stopPropagation();
