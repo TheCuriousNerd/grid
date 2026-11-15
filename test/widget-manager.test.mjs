@@ -1077,6 +1077,82 @@ test('ungrouping a free group near the right edge spaces members inward', (t) =>
     assert.ok(first.x < lead.x && second.x < first.x);
 });
 
+test('rotation follows settled layer geometry, late safe-area changes and cleans up on reload', (t) => {
+    const previousWindow = globalThis.window;
+    const frames = new Map();
+    let nextFrame = 0;
+    const observers = [];
+    const view = new EventTarget();
+    view.visualViewport = new EventTarget();
+    view.screen = { orientation: new EventTarget() };
+    view.requestAnimationFrame = callback => { frames.set(++nextFrame, callback); return nextFrame; };
+    view.cancelAnimationFrame = id => frames.delete(id);
+    view.ResizeObserver = class {
+        constructor(callback) { this.callback = callback; this.targets = []; observers.push(this); }
+        observe(target) { this.targets.push(target); }
+        disconnect() { this.disconnected = true; }
+    };
+    globalThis.window = view;
+    t.after(() => {
+        if (previousWindow === undefined) delete globalThis.window;
+        else globalThis.window = previousWindow;
+    });
+    const h = createHarness(t);
+    const manager = initManager(h);
+    let bounds = { left: 0, top: 0, width: 800, height: 320 };
+    manager.layer.getBoundingClientRect = () => bounds;
+    manager.registerKind('example:rotation', () => ({
+        chrome: 'bare', content: 'R', width: 48, ariaLabel: 'Rotation',
+        cornerSnapping: { size: 48, gap: 10, edge: 20 }
+    }), { owner: 'ext.rotation', singleton: false });
+    const circle = manager.create({ id: 'rotation-circle', kind: 'example:rotation' });
+    circle.el.getBoundingClientRect = () => ({ width: 48, height: 48 });
+    circle.setCornerSlot({ corner: 'bottom-right', axis: 'horizontal', index: 1 });
+    const logicalSlot = { ...circle.cornerSlot };
+    const initialWrites = h.storageWrites.length;
+    const tick = () => {
+        const callbacks = [...frames.values()]; frames.clear();
+        for (const callback of callbacks) callback();
+    };
+
+    view.dispatchEvent(new Event('resize'));
+    view.screen.orientation.dispatchEvent(new Event('change'));
+    assert.equal(frames.size, 1, 'orientation and resize coalesce');
+    tick();
+    assert.equal(circle.x, 674, 'first frame still has landscape geometry');
+    bounds = { ...bounds, width: 390, height: 760 };
+    tick();
+    assert.deepEqual([circle.x, circle.y], [264, 692]);
+    assert.deepEqual(circle.cornerSlot, logicalSlot);
+    assert.equal(h.storageWrites.length, initialWrites, 'corner reflow does not rewrite saved layout');
+    assert.deepEqual(observers[0].targets, [manager.layer, manager.circularLayer]);
+
+    // Safe-area changes can arrive after the window event has already settled.
+    bounds = { ...bounds, width: 370, height: 730 };
+    observers[0].callback(); tick(); tick();
+    assert.deepEqual([circle.x, circle.y], [244, 662]);
+    bounds = { ...bounds, width: 0, height: 0 };
+    observers[0].callback(); tick(); tick();
+    assert.deepEqual([circle.x, circle.y], [244, 662], 'hidden layers must not overwrite positions with zero bounds');
+    view.visualViewport.dispatchEvent(new Event('resize'));
+    tick(); // teardown between the first and second browser frame
+    manager.destroy();
+    assert.equal(frames.size, 0);
+    assert.equal(observers[0].disconnected, true);
+    view.dispatchEvent(new Event('resize'));
+    view.visualViewport.dispatchEvent(new Event('resize'));
+    view.screen.orientation.dispatchEvent(new Event('change'));
+    observers[0].callback();
+    assert.equal(frames.size, 0, 'late callbacks cannot revive a destroyed manager');
+
+    const replacement = initManager(h);
+    assert.equal(observers.length, 2);
+    view.dispatchEvent(new Event('resize'));
+    assert.equal(frames.size, 1, 'only replacement schedules layout');
+    replacement.destroy();
+    assert.equal(frames.size, 0);
+});
+
 test('a temporarily missing group lead does not prevent resize clamping', (t) => {
     const harness = createHarness(t, {
         orphan: {

@@ -53,6 +53,11 @@ Circular controls respect the display's safe-area edges. MOVE/INTERACT shifts
 above circles occupying its center lane, including expanded groups, and adapts
 when the viewport or button layout changes.
 
+After rotation or a viewport change, circular controls reflow using settled
+layer dimensions, including late safe-area changes. Corner docking and group
+membership remain intact. Hidden layers with zero dimensions do not overwrite
+button positions. Pending layout work and observers are removed on UI teardown.
+
 ## Pasting into the world
 
 Long-press empty ground and choose **Paste From Clipboard**. If the browser
@@ -146,3 +151,10 @@ protected. This applies to both recovery-window and ordinary world paste.
 An isolated running browser verified both cases with simulated events before
 and after two successive reloads of the input and UI modules. The recovery
 window showed import guidance, and no filename objects were created.
+
+Rotation recovery passed 92 widget tests and 106 input tests, plus the production
+build. An isolated browser changed between 390 × 844 portrait and 844 × 390
+landscape, then returned to portrait. Circular controls remained inside the
+viewport before and after two UI reloads, with one widget layer and one circular
+layer. This responsive browser check does not replace physical-device rotation
+testing.

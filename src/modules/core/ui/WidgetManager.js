@@ -123,6 +123,8 @@ export class WidgetManager {
         });
 
         this._onWindowResize = () => {
+            const { width, height } = this._layerSize();
+            if (width <= 0 || height <= 0) return;
             for (const widget of this.widgets.values()) {
                 const liveLead = widget.groupLeadId ? this.get(widget.groupLeadId) : null;
                 if (liveLead && this._isGroupable(widget) && this._isGroupable(liveLead)) continue;
@@ -139,8 +141,33 @@ export class WidgetManager {
             for (const widget of this.widgets.values()) {
                 if (this._groupMembers(widget).length) this._layoutGroup(widget);
             }
+            this.buttonAutoHide?.refresh();
         };
-        globalThis.window?.addEventListener?.('resize', this._onWindowResize);
+        // A browser may report rotation before fixed-layer geometry and
+        // safe-area insets settle. Read the final layer bounds after two
+        // frames, and also observe the layers themselves for late changes.
+        this._viewportView = globalThis.window;
+        this._viewportFrame = null;
+        this._scheduleViewportLayout = () => {
+            if (this._destroyed || this._viewportFrame !== null) return;
+            const view = this._viewportView;
+            if (!view?.requestAnimationFrame) { this._onWindowResize(); return; }
+            this._viewportFrame = view.requestAnimationFrame(() => {
+                this._viewportFrame = view.requestAnimationFrame(() => {
+                    this._viewportFrame = null;
+                    if (!this._destroyed) this._onWindowResize();
+                });
+            });
+        };
+        this._viewportView?.addEventListener?.('resize', this._scheduleViewportLayout);
+        this._viewportView?.visualViewport?.addEventListener?.('resize', this._scheduleViewportLayout);
+        this._viewportView?.screen?.orientation?.addEventListener?.('change', this._scheduleViewportLayout);
+        const ResizeObserverClass = this._viewportView?.ResizeObserver || globalThis.ResizeObserver;
+        if (ResizeObserverClass) {
+            this._viewportObserver = new ResizeObserverClass(this._scheduleViewportLayout);
+            this._viewportObserver.observe(this.layer);
+            this._viewportObserver.observe(this.circularLayer);
+        }
         this._onCirclePointerMove = (event) => this._revealCircleAtPointer(event);
         document.addEventListener?.('mousemove', this._onCirclePointerMove, true);
         this._onGroupPointerDown = (event) => {
@@ -224,6 +251,14 @@ export class WidgetManager {
 
     destroy() {
         this._destroyed = true;
+        this._viewportObserver?.disconnect();
+        this._viewportObserver = null;
+        if (this._viewportFrame !== null) this._viewportView?.cancelAnimationFrame?.(this._viewportFrame);
+        this._viewportFrame = null;
+        this._viewportView?.removeEventListener?.('resize', this._scheduleViewportLayout);
+        this._viewportView?.visualViewport?.removeEventListener?.('resize', this._scheduleViewportLayout);
+        this._viewportView?.screen?.orientation?.removeEventListener?.('change', this._scheduleViewportLayout);
+        this._viewportView = null;
         this.buttonAutoHide?.destroy();
         this.buttonAutoHide = null;
         document.removeEventListener?.('mousemove', this._onCirclePointerMove, true);
@@ -246,7 +281,6 @@ export class WidgetManager {
         this.circularLayer?.remove();
         this.layer = null;
         this.circularLayer = null;
-        globalThis.window?.removeEventListener?.('resize', this._onWindowResize);
         this._onWindowResize = null;
         document.getElementById('grid-widget-styles')?.remove();
         this.kinds.clear();
