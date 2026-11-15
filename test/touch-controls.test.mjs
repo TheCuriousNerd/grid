@@ -92,6 +92,8 @@ function setup({
     strokeTool = null,
     now,
     createMouseEvent,
+    createWheelEvent,
+    objectDrag = null,
     timers = null,
     view = {}
 } = {}) {
@@ -105,6 +107,8 @@ function setup({
         ...(strokeTool ? { resolveStrokeTool: strokeTool } : {}),
         ...(now ? { now } : {}),
         ...(createMouseEvent ? { createMouseEvent } : {}),
+        ...(createWheelEvent ? { createWheelEvent } : {}),
+        ...(objectDrag ? { resolveObjectDrag: objectDrag } : {}),
         // Manual timers so a long press can be fired — or shown not to fire —
         // without waiting on a real clock.
         ...(timers ? {
@@ -1344,4 +1348,279 @@ test('mode placement observers and pending frames are released across enable/dis
     assert.equal(observers[3].target, layer);
     touch.dispose();
     assert.ok(observers.every(observer => observer.disconnected));
+});
+
+
+test('spatial INTERACT pinch emits proportional cancelable wheel events through the world canvas', () => {
+    const events = [];
+    const timers = [];
+    class Wheel {
+        constructor(type, init) { Object.assign(this, { type }, init); }
+    }
+    const worldCanvas = recordingCanvas(events);
+    const { touch, document, controller } = setup({
+        canvasRef: worldCanvas, timers, view: { WheelEvent: Wheel },
+        createMouseEvent: (type, init) => ({ type, ...init })
+    });
+    touch.setInteractMode(true);
+    assert.equal(touch.supportsWheelPinch, true);
+    document.dispatch('touchstart', touchEvent(worldCanvas, point(1, 300, 300), point(2, 500, 300)));
+    document.dispatch('touchmove', touchEvent(worldCanvas, point(1, 200, 320), point(2, 600, 320)));
+    const spread = events[0];
+    assert.ok(spread instanceof Wheel, 'the default factory resolves the current view WheelEvent');
+    assert.equal(spread.type, 'wheel');
+    assert.ok(Math.abs(spread.deltaY + 1000 * Math.log(2)) < 1e-9);
+    assert.equal(spread.deltaMode, 0);
+    assert.equal(spread.bubbles, true);
+    assert.equal(spread.cancelable, true);
+    assert.equal(spread.ctrlKey, false, 'this is the ordinary wheel route, not browser page pinch zoom');
+    assert.deepEqual([spread.clientX, spread.clientY], [400, 320]);
+    document.dispatch('touchmove', touchEvent(worldCanvas, point(1, 300, 320), point(2, 500, 320)));
+    assert.ok(Math.abs(events[1].deltaY - 1000 * Math.log(2)) < 1e-9);
+    document.dispatch('touchmove', touchEvent(worldCanvas, point(1, 310, 340), point(2, 510, 340)));
+    assert.equal(events.length, 2, 'translation without spacing change produces no wheel');
+    assert.equal(controller.consumeCanvasGesture(), null);
+    document.dispatch('touchend', touchEvent(worldCanvas, point(1, 310, 340), point(2, 510, 340)));
+    firePendingTimers(timers);
+    assert.ok(events.every(event => event.type === 'wheel'), 'a fresh pair cannot grab, tap or open a menu');
+    touch.dispose();
+});
+
+test('MOVE two-finger joystick and look never become a spatial wheel pinch', () => {
+    const events = [];
+    const worldCanvas = recordingCanvas(events);
+    const { touch, document, controller } = setup({
+        canvasRef: worldCanvas, createWheelEvent: (type, init) => ({ type, ...init })
+    });
+    document.dispatch('touchstart', touchEvent(worldCanvas, point(1, 200, 300), point(2, 600, 300)));
+    document.dispatch('touchmove', touchEvent(worldCanvas, point(1, 200, 240), point(2, 660, 300)));
+    assert.ok(controller.getMoveAxis().y > 0);
+    assert.equal(controller.getMouseDelta().x, 60);
+    assert.equal(touch.wheelPinch, null);
+    assert.deepEqual(events, []);
+    touch.dispose();
+});
+
+test('a held cursor keeps its original mouse press while the second finger adjusts wheel depth', () => {
+    const events = [];
+    const worldCanvas = recordingCanvas(events);
+    const { touch, document } = setup({
+        canvasRef: worldCanvas, createMouseEvent: (type, init) => ({ type, ...init }),
+        createWheelEvent: (type, init) => ({ type, ...init })
+    });
+    touch.setInteractMode(true);
+    document.dispatch('touchstart', touchEvent(worldCanvas, point(10, 300, 300)));
+    document.dispatch('touchmove', touchEvent(worldCanvas, point(10, 360, 320)));
+    document.dispatch('touchstart', touchEvent(worldCanvas, point(20, 560, 320)));
+    assert.equal(events.filter(event => event.type === 'mousedown').length, 1);
+    assert.equal(events.filter(event => event.type === 'mouseup').length, 0);
+    assert.equal(touch.wheelPinch.primaryId, 10);
+    document.dispatch('touchmove', touchEvent(worldCanvas, point(20, 660, 320)));
+    assert.ok(events.at(-1).deltaY < 0);
+    document.dispatch('touchend', touchEvent(worldCanvas, point(20, 660, 320)));
+    assert.equal(touch.wheelPinch, null);
+    assert.equal(events.filter(event => event.type === 'mouseup').length, 0);
+    document.dispatch('touchmove', touchEvent(worldCanvas, point(10, 380, 330)));
+    assert.equal(events.at(-1).type, 'mousemove');
+    assert.deepEqual([events.at(-1).movementX, events.at(-1).movementY], [20, 10]);
+    document.dispatch('touchend', touchEvent(worldCanvas, point(10, 380, 330)));
+    assert.equal(events.filter(event => event.type === 'mousedown').length, 1);
+    assert.equal(events.filter(event => event.type === 'mouseup').length, 1);
+    assert.deepEqual(events.slice(-2).map(event => event.type), ['mouseup', 'click']);
+    touch.dispose();
+});
+
+test('the primary release drops once and leaves the secondary finger inert until it lifts', () => {
+    const events = [];
+    const timers = [];
+    const worldCanvas = recordingCanvas(events);
+    const { touch, document } = setup({
+        canvasRef: worldCanvas, timers, createMouseEvent: (type, init) => ({ type, ...init }),
+        createWheelEvent: (type, init) => ({ type, ...init })
+    });
+    touch.setInteractMode(true);
+    document.dispatch('touchstart', touchEvent(worldCanvas, point(1, 300, 300)));
+    document.dispatch('touchmove', touchEvent(worldCanvas, point(1, 350, 300)));
+    document.dispatch('touchstart', touchEvent(worldCanvas, point(2, 550, 300)));
+    document.dispatch('touchend', touchEvent(worldCanvas, point(1, 350, 300)));
+    assert.equal(events.filter(event => event.type === 'mouseup').length, 1);
+    assert.equal(touch.gestures.get(2).kind, 'inert');
+    const before = events.length;
+    document.dispatch('touchmove', touchEvent(worldCanvas, point(2, 650, 350)));
+    document.dispatch('touchstart', touchEvent(worldCanvas, point(3, 300, 350)));
+    document.dispatch('touchmove', touchEvent(worldCanvas, point(3, 350, 380)));
+    document.dispatch('touchend', touchEvent(worldCanvas, point(2, 650, 350), point(3, 350, 380)));
+    firePendingTimers(timers);
+    touch.dispose();
+    assert.equal(events.length, before, 'no inherited drag, phantom tap, wheel, or context menu');
+});
+
+test('pair cancellation, mode change and disable release an existing drag exactly once', () => {
+    for (const ending of ['primary-cancel', 'secondary-cancel', 'disable', 'mode']) {
+        const events = [];
+        const worldCanvas = recordingCanvas(events);
+        const { touch, document } = setup({
+            canvasRef: worldCanvas, createMouseEvent: (type, init) => ({ type, ...init }),
+            createWheelEvent: (type, init) => ({ type, ...init })
+        });
+        touch.setInteractMode(true);
+        document.dispatch('touchstart', touchEvent(worldCanvas, point(1, 300, 300)));
+        document.dispatch('touchmove', touchEvent(worldCanvas, point(1, 350, 300)));
+        document.dispatch('touchstart', touchEvent(worldCanvas, point(2, 550, 300)));
+        if (ending === 'primary-cancel') document.dispatch('touchcancel', touchEvent(worldCanvas, point(1, 350, 300)));
+        if (ending === 'secondary-cancel') document.dispatch('touchcancel', touchEvent(worldCanvas, point(2, 550, 300)));
+        if (ending === 'disable') touch.disable();
+        if (ending === 'mode') touch.setInteractMode(false);
+        assert.equal(events.filter(event => event.type === 'mouseup').length, 1, ending);
+        assert.equal(touch.wheelPinch, null, ending);
+        document.dispatch('touchmove', touchEvent(worldCanvas, point(1, 400, 300), point(2, 650, 300)));
+        document.dispatch('touchend', touchEvent(worldCanvas, point(1, 400, 300), point(2, 650, 300)));
+        touch.dispose();
+        assert.equal(events.filter(event => event.type === 'mouseup').length, 1, ending);
+        assert.equal(events.filter(event => event.type === 'click').length, 1, ending);
+    }
+});
+
+test('wheel pinch pair IDs stay stable and a third finger cannot change spacing or replace a lifted finger', () => {
+    const events = [];
+    const worldCanvas = recordingCanvas(events);
+    const { touch, document } = setup({
+        canvasRef: worldCanvas, createWheelEvent: (type, init) => ({ type, ...init })
+    });
+    touch.setInteractMode(true);
+    document.dispatch('touchstart', touchEvent(worldCanvas, point(7, 300, 300), point(4, 500, 300)));
+    document.dispatch('touchstart', touchEvent(worldCanvas, point(99, 700, 300)));
+    document.dispatch('touchmove', touchEvent(worldCanvas, point(99, 780, 350)));
+    assert.deepEqual(touch.wheelPinch.ids, [7, 4]);
+    assert.equal(touch.gestures.size, 2);
+    assert.deepEqual(events, []);
+    document.dispatch('touchmove', touchEvent(worldCanvas, point(4, 600, 300)));
+    assert.equal(events.length, 1);
+    document.dispatch('touchend', touchEvent(worldCanvas, point(4, 600, 300)));
+    document.dispatch('touchmove', touchEvent(worldCanvas, point(99, 720, 300), point(7, 200, 300)));
+    assert.equal(events.length, 1);
+    touch.dispose();
+});
+
+test('an extra UI finger stays unclaimed and cannot hijack an active cursor into pinch', () => {
+    const events = [];
+    const worldCanvas = recordingCanvas(events);
+    const { touch, document } = setup({
+        canvasRef: worldCanvas, createMouseEvent: (type, init) => ({ type, ...init }),
+        createWheelEvent: (type, init) => ({ type, ...init })
+    });
+    touch.setInteractMode(true);
+    document.dispatch('touchstart', touchEvent(worldCanvas, point(1, 300, 300)));
+    document.dispatch('touchmove', touchEvent(worldCanvas, point(1, 350, 300)));
+    const ui = { tagName: 'INPUT' };
+    assert.equal(document.dispatch('touchstart', touchEvent(ui, point(2, 500, 300))), false);
+    assert.equal(document.dispatch('touchmove', touchEvent(ui, point(2, 600, 300))), false);
+    assert.equal(touch.wheelPinch, null);
+    document.dispatch('touchmove', touchEvent(worldCanvas, point(1, 400, 300)));
+    assert.equal(events.at(-1).type, 'mousemove');
+    touch.dispose();
+    assert.ok(events.every(event => event.type !== 'wheel'));
+});
+
+test('an active Draw stroke cannot be promoted to spatial wheel pinch', () => {
+    const events = [];
+    const calls = [];
+    const worldCanvas = recordingCanvas(events);
+    const { touch, document } = setup({
+        canvasRef: worldCanvas, strokeTool: () => ({
+            begin: () => true, move: (x, y) => calls.push(['move', x, y]),
+            end: () => calls.push(['end'])
+        }), createMouseEvent: (type, init) => ({ type, ...init }),
+        createWheelEvent: (type, init) => ({ type, ...init })
+    });
+    touch.setInteractMode(true);
+    document.dispatch('touchstart', touchEvent(worldCanvas, point(1, 300, 300)));
+    document.dispatch('touchmove', touchEvent(worldCanvas, point(1, 350, 300)));
+    document.dispatch('touchstart', touchEvent(worldCanvas, point(2, 500, 300)));
+    document.dispatch('touchmove', touchEvent(worldCanvas, point(2, 650, 300), point(1, 380, 300)));
+    assert.equal(touch.wheelPinch, null);
+    document.dispatch('touchend', touchEvent(worldCanvas, point(1, 380, 300)));
+    assert.deepEqual(calls, [['move', 350, 300], ['move', 380, 300], ['end']]);
+    assert.deepEqual(events, []);
+    touch.dispose();
+});
+
+test('Flatland keeps anchored pinch but a live held object routes its pinch to wheel depth', () => {
+    const events = [];
+    let dragging = false;
+    const worldCanvas = recordingCanvas(events);
+    const { touch, document, controller } = setup({
+        canvasRef: worldCanvas, canvasMode: () => true, objectDrag: () => dragging,
+        createMouseEvent: (type, init) => ({ type, ...init }),
+        createWheelEvent: (type, init) => ({ type, ...init })
+    });
+    touch.setInteractMode(true);
+    document.dispatch('touchstart', touchEvent(worldCanvas, point(1, 300, 300), point(2, 500, 300)));
+    document.dispatch('touchmove', touchEvent(worldCanvas, point(1, 250, 300), point(2, 550, 300)));
+    assert.ok(controller.consumeCanvasGesture().scale < 1);
+    assert.deepEqual(events, []);
+    document.dispatch('touchend', touchEvent(worldCanvas, point(1, 250, 300), point(2, 550, 300)));
+    document.dispatch('touchstart', touchEvent(worldCanvas, point(3, 300, 300)));
+    document.dispatch('touchmove', touchEvent(worldCanvas, point(3, 350, 300)));
+    dragging = true;
+    document.dispatch('touchstart', touchEvent(worldCanvas, point(4, 550, 300)));
+    document.dispatch('touchmove', touchEvent(worldCanvas, point(4, 650, 300)));
+    assert.equal(events.at(-1).type, 'wheel');
+    assert.ok(events.at(-1).deltaY < 0);
+    assert.equal(controller.consumeCanvasGesture(), null, 'object depth must not pan or zoom the Flatland view');
+    touch.dispose();
+});
+
+test('tiny, zero and invalid wheel-pinch samples cannot emit invalid values or explosive ratio changes', () => {
+    const events = [];
+    const worldCanvas = recordingCanvas(events);
+    const { touch, document } = setup({
+        canvasRef: worldCanvas, createWheelEvent: (type, init) => ({ type, ...init })
+    });
+    touch.setInteractMode(true);
+    document.dispatch('touchstart', touchEvent(worldCanvas, point(1, 100, 300), point(2, 100, 300)));
+    document.dispatch('touchmove', touchEvent(worldCanvas, point(2, 105, 300)));
+    document.dispatch('touchmove', touchEvent(worldCanvas, point(2, 200, 300)));
+    assert.deepEqual(events, [], 'tiny spacing must establish a usable baseline first');
+    document.dispatch('touchmove', touchEvent(worldCanvas, point(2, 300, 300)));
+    assert.equal(events.length, 1);
+    document.dispatch('touchmove', touchEvent(worldCanvas, point(2, NaN, Infinity)));
+    document.dispatch('touchmove', touchEvent(worldCanvas, point(2, 400, 300)));
+    assert.equal(events.length, 1, 'an invalid sample cannot cause a jump when valid data resumes');
+    document.dispatch('touchmove', touchEvent(worldCanvas, point(2, 101, 300)));
+    document.dispatch('touchmove', touchEvent(worldCanvas, point(2, 200, 300)));
+    assert.equal(events.length, 1);
+    document.dispatch('touchmove', touchEvent(worldCanvas, point(2, 150, 300)));
+    assert.equal(events.length, 2);
+    assert.ok(events.every(event => [event.deltaY, event.clientX, event.clientY].every(Number.isFinite)));
+    touch.dispose();
+});
+
+
+test('an inert pinch survivor never acquires altitude actions after primary release or pair cancellation', () => {
+    for (const end of ['touchend', 'touchcancel']) {
+        const events = [];
+        const worldCanvas = recordingCanvas(events);
+        const { touch, document, controller } = setup({
+            canvasRef: worldCanvas, createMouseEvent: (type, init) => ({ type, ...init }),
+            createWheelEvent: (type, init) => ({ type, ...init })
+        });
+        touch.setInteractMode(true);
+        document.dispatch('touchstart', touchEvent(worldCanvas, point(1, 300, 300)));
+        document.dispatch('touchmove', touchEvent(worldCanvas, point(1, 350, 300)));
+        document.dispatch('touchstart', touchEvent(worldCanvas, point(2, 550, 300)));
+        document.dispatch(end, touchEvent(worldCanvas, point(1, 350, 300)));
+        assert.equal(touch.gestures.get(2).kind, 'inert');
+        for (const y of [0, 600, 10, 590]) {
+            document.dispatch('touchmove', touchEvent(worldCanvas, point(2, 550, y)));
+            assert.equal(controller.keys.up, false, `${end}: survivor cannot ascend at ${y}`);
+            assert.equal(controller.keys.down, false, `${end}: survivor cannot descend at ${y}`);
+            assert.deepEqual(controller.getMoveAxis(), { x: 0, y: 0 });
+            assert.deepEqual(controller.getMouseDelta(), { x: 0, y: 0 });
+            assert.equal(controller.consumeCanvasGesture(), null);
+        }
+        assert.equal(events.filter(event => event.type === 'mouseup').length, 1);
+        document.dispatch('touchend', touchEvent(worldCanvas, point(2, 550, 590)));
+        touch.dispose();
+    }
 });

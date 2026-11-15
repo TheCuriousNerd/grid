@@ -37,6 +37,8 @@ const DOUBLE_TAP_MAX_MS = 500;
 const LONG_PRESS_MS = 550;
 // Finger spacing below which a pinch ratio is too noisy to zoom by.
 const PINCH_MIN_PX = 12;
+// One natural-log spacing step maps to the existing mouse-wheel distance scale.
+const PINCH_WHEEL_SCALE = 1000;
 
 // Which control a touch drives, decided from its starting point.
 export function classifyTouchZone(x, y, width, height, edgeStrip = EDGE_STRIP_PX) {
@@ -104,8 +106,10 @@ export class TouchControls {
         resolveCanvas = null,
         resolveCanvasMode = null,
         resolveStrokeTool = null,
+        resolveObjectDrag = null,
         now = () => globalThis.performance?.now?.() ?? Date.now(),
         createMouseEvent = null,
+        createWheelEvent = null,
         setTimeoutFn = (...args) => globalThis.setTimeout?.(...args),
         clearTimeoutFn = (...args) => globalThis.clearTimeout?.(...args)
     } = {}) {
@@ -121,6 +125,10 @@ export class TouchControls {
             const MouseEventCtor = this.view?.MouseEvent || globalThis.MouseEvent;
             return MouseEventCtor ? new MouseEventCtor(type, init) : null;
         });
+        this.createWheelEvent = createWheelEvent || ((type, init) => {
+            const WheelEventCtor = this.view?.WheelEvent || globalThis.WheelEvent;
+            return WheelEventCtor ? new WheelEventCtor(type, init) : null;
+        });
         // Resolved per touch rather than held: core.input loads before
         // core.scene, so there is no renderer to point at during construction.
         this.resolveCanvas = resolveCanvas;
@@ -131,8 +139,10 @@ export class TouchControls {
         this.resolveCanvasMode = resolveCanvasMode;
         // The Draw tool, when the UI has one. Looked up when a drag starts.
         this.resolveStrokeTool = resolveStrokeTool;
+        this.resolveObjectDrag = resolveObjectDrag;
         // Midpoint and spacing of the two pinching fingers at the last sample.
         this.pinch = null;
+        this.wheelPinch = null;
         this.enabled = false;
 
         // Interact mode turns the whole screen into a synthetic mouse: one
@@ -164,6 +174,8 @@ export class TouchControls {
         this._onTouchMove = this._handleTouchMove.bind(this);
         this._onTouchEnd = this._handleTouchEnd.bind(this);
     }
+
+    get supportsWheelPinch() { return true; }
 
     enable() {
         if (this.enabled || !this.document) return;
@@ -270,13 +282,14 @@ export class TouchControls {
 
         // Two fingers on a flat canvas are a pinch wherever they landed. A
         // third finger while pinching is ignored rather than given a zone.
-        const pinching = !!this.pinch || (canvasMode && this._beginPinch(candidates));
+        const wheelPinching = !!this.wheelPinch || (this.interactMode
+            && (!canvasMode || !!this.resolveObjectDrag?.()) && this._beginWheelPinch(candidates));
+        const pinching = wheelPinching || !!this.pinch || (canvasMode && this._beginPinch(candidates));
 
         for (const { touch, kind } of pinching ? [] : candidates) {
-            // One gesture of each kind at a time. A second finger in the look
-            // zone is a pinch we do not implement; ignoring it is better than
-            // letting it fight the first for the camera. In interact mode the
-            // same rule leaves exactly one finger holding the cursor.
+            // MOVE keeps one gesture per navigation zone. INTERACT promotes
+            // an eligible world pair above; consumed/ignored fingers never
+            // become another cursor in the middle of a gesture.
             if ([...this.gestures.values()].some((g) => g.kind === kind)) continue;
 
             const gesture = {
@@ -331,11 +344,17 @@ export class TouchControls {
     _handleTouchMove(event) {
         let claimed = false;
         let pinchMoved = false;
+        let wheelPinchMoved = false;
 
         for (const touch of event.changedTouches) {
             const gesture = this.gestures.get(touch.identifier);
             if (!gesture) continue;
             claimed = true;
+            if (!Number.isFinite(touch.clientX) || !Number.isFinite(touch.clientY)) {
+                if (this.wheelPinch?.ids.includes(touch.identifier)) this.wheelPinch.sample = null;
+                continue;
+            }
+            if (this.wheelPinch?.ids.includes(touch.identifier)) wheelPinchMoved = true;
             if (Math.hypot(
                 touch.clientX - gesture.startX,
                 touch.clientY - gesture.startY
@@ -347,7 +366,7 @@ export class TouchControls {
 
             // A fired long press consumed this touch: the context menu is up
             // and the finger resting on the glass must not keep steering.
-            if (gesture.longPressed) {
+            if (gesture.longPressed || gesture.kind === 'inert') {
                 gesture.lastX = touch.clientX;
                 gesture.lastY = touch.clientY;
                 continue;
@@ -357,14 +376,16 @@ export class TouchControls {
             else if (gesture.kind === 'look') this._updateLook(gesture, touch);
             else if (gesture.kind === 'pan') this._updatePan(gesture, touch);
             else if (gesture.kind === 'pinch') pinchMoved = true;
+            else if (gesture.kind === 'wheel-pinch') { /* spacing is sampled after both fingers */ }
             else if (gesture.kind === 'cursor') this._updateCursor(gesture, touch);
-            else this._updateLift(gesture, touch);
+            else if (gesture.kind === 'lift') this._updateLift(gesture, touch);
 
             gesture.lastX = touch.clientX;
             gesture.lastY = touch.clientY;
         }
         // Once per event, after both fingers have their new positions.
         if (pinchMoved) this._updatePinch();
+        if (wheelPinchMoved) this._updateWheelPinch();
 
         // Only swallow scroll/zoom for touches we are actually driving, so a
         // drag inside a Grid window still scrolls it.
@@ -373,10 +394,22 @@ export class TouchControls {
 
     _handleTouchEnd(event) {
         let claimed = false;
+        if (event.type === 'touchcancel' && this.wheelPinch
+            && [...event.changedTouches].some(touch => this.wheelPinch.ids.includes(touch.identifier))) {
+            for (const touch of event.changedTouches) {
+                const gesture = this.gestures.get(touch.identifier);
+                if (gesture && Number.isFinite(touch.clientX) && Number.isFinite(touch.clientY)) {
+                    gesture.lastX = touch.clientX;
+                    gesture.lastY = touch.clientY;
+                }
+            }
+            this._endWheelPinch(null, { cancelled: true });
+        }
         for (const touch of event.changedTouches) {
             const gesture = this.gestures.get(touch.identifier);
             if (!gesture) continue;
             claimed = true;
+            if (this.wheelPinch?.ids.includes(touch.identifier)) this._endWheelPinch(touch.identifier);
             this.gestures.delete(touch.identifier);
             this._cancelLongPress(gesture);
             const endedAt = this.now();
@@ -696,6 +729,92 @@ export class TouchControls {
         return true;
     }
 
+    // A wheel pinch leaves an already pressed cursor alive. That one finger
+    // keeps the original mouse drag; the other only adjusts its wheel distance.
+    _beginWheelPinch(candidates) {
+        const held = [...this.gestures.entries()];
+        if (held.length > 1 || held.some(([, gesture]) => gesture.stroke || gesture.longPressed
+            || gesture.kind !== 'cursor')) return false;
+        const added = candidates.filter(({ touch }) => !this.gestures.has(touch.identifier));
+        if (held.length + added.length < 2) return false;
+        const ids = held.map(([identifier]) => identifier);
+        let primaryId = null;
+        for (const [identifier, gesture] of held) {
+            this._suppressGesture(gesture);
+            if (gesture.dragging) primaryId = identifier;
+            else gesture.kind = 'wheel-pinch';
+        }
+        for (const { touch } of added.slice(0, 2 - held.length)) {
+            ids.push(touch.identifier);
+            this.gestures.set(touch.identifier, {
+                kind: 'wheel-pinch', startX: touch.clientX, startY: touch.clientY,
+                startedAt: this.now(), tapEligible: false, suppressed: true,
+                dragging: false, longPressed: false, longPressTimer: null,
+                originX: touch.clientX, originY: touch.clientY,
+                lastX: touch.clientX, lastY: touch.clientY
+            });
+        }
+        this.wheelPinch = { ids, primaryId, sample: null };
+        this.wheelPinch.sample = this._measureWheelPinch();
+        this.lastTap = null;
+        return true;
+    }
+
+    _measureWheelPinch() {
+        const pair = this.wheelPinch?.ids.map(id => this.gestures.get(id));
+        if (!pair || pair.some(gesture => !gesture
+            || !Number.isFinite(gesture.lastX) || !Number.isFinite(gesture.lastY))) return null;
+        const [a, b] = pair;
+        const distance = Math.hypot(a.lastX - b.lastX, a.lastY - b.lastY);
+        const midX = (a.lastX + b.lastX) / 2;
+        const midY = (a.lastY + b.lastY) / 2;
+        return [distance, midX, midY].every(Number.isFinite) ? { distance, midX, midY } : null;
+    }
+
+    _updateWheelPinch() {
+        const previous = this.wheelPinch?.sample;
+        const next = this._measureWheelPinch();
+        if (!this.wheelPinch) return;
+        this.wheelPinch.sample = next;
+        if (!previous || !next || previous.distance < PINCH_MIN_PX || next.distance < PINCH_MIN_PX) return;
+        const deltaY = -PINCH_WHEEL_SCALE * Math.log(next.distance / previous.distance);
+        if (!Number.isFinite(deltaY) || Math.abs(deltaY) < 1e-6) return;
+        const canvas = this.resolveCanvas?.();
+        if (!canvas?.dispatchEvent) return;
+        const event = this.createWheelEvent?.('wheel', {
+            bubbles: true, cancelable: true, view: this.view, deltaMode: 0,
+            deltaX: 0, deltaY, deltaZ: 0, clientX: next.midX, clientY: next.midY,
+            ctrlKey: false, metaKey: false, shiftKey: false, altKey: false
+        });
+        // Canvas listeners get first refusal. A held object's window listener
+        // receives the same bubbling event through the ordinary mouse path.
+        if (event) canvas.dispatchEvent(event);
+    }
+
+    _endWheelPinch(endedId, { cancelled = false } = {}) {
+        const pair = this.wheelPinch;
+        if (!pair) return;
+        this.wheelPinch = null;
+        const primary = this.gestures.get(pair.primaryId);
+        if (cancelled && primary?.kind === 'cursor' && primary.dragging) {
+            this._dispatchCursorEvent('mouseup', primary.lastX, primary.lastY, { button: 0, buttons: 0 });
+            this._dispatchCursorEvent('click', primary.lastX, primary.lastY, { button: 0, buttons: 0 });
+            primary.dragging = false;
+        }
+        const resumePrimary = !cancelled && pair.primaryId !== null && endedId !== pair.primaryId;
+        for (const identifier of pair.ids) {
+            if (identifier === endedId || (resumePrimary && identifier === pair.primaryId)) continue;
+            const gesture = this.gestures.get(identifier);
+            if (gesture) {
+                gesture.kind = 'inert';
+                gesture.tapEligible = false;
+                gesture.suppressed = true;
+                this._cancelLongPress(gesture);
+            }
+        }
+        this.lastTap = null;
+    }
+
     _measurePinch() {
         const [a, b] = [...this.gestures.values()].filter((g) => g.kind === 'pinch');
         if (!a || !b) return null;
@@ -793,6 +912,7 @@ export class TouchControls {
         }
         this.gestures.clear();
         this.pinch = null;
+        this.wheelPinch = null;
         this.lastTap = null;
         this.lookPending = false;
         this.controller?.setMoveAxis(0, 0);

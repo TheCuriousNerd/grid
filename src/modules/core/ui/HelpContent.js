@@ -487,7 +487,7 @@ const BUILT_IN_HELP_PAGES = [
         keywords: ['move', 'walk', 'jump', 'gravity', 'fly', 'camera', 'look', 'sprint', 'rotate',
             'tilt', 'arrow keys', 'page up', 'page down',
             'pointer lock', 'navigation', 'touch', 'joystick', 'phone', 'tablet',
-            'interact mode', 'long press', 'drag', 'mobile'],
+            'interact mode', 'long press', 'drag', 'mobile', 'pinch', 'zoom', 'mouse wheel', 'object distance'],
         html: `
             <h3>Moving</h3>
             <p><strong>Fly Mode</strong> lets you move freely in every direction. Double-tap your
@@ -545,9 +545,18 @@ const BUILT_IN_HELP_PAGES = [
                 <li><strong>Drag an object</strong> — pick it up and carry it, exactly like a left-button
                     mouse drag.</li>
                 <li><strong>Drag empty space</strong> — box-select.</li>
+                <li><strong>Two-finger pinch in 3D</strong> — use the mouse-wheel control. Spread your
+                    fingers to move the camera closer to your avatar; bring them together to pull it back.</li>
+                <li><strong>Pinch while carrying an object</strong> — keep the first finger holding it
+                    and add a second finger. Spread to push the object away, or bring your fingers together
+                    to pull it closer. Lifting the second finger keeps the carry; lifting the original
+                    dragging finger drops the object.</li>
                 <li><strong>Tap / double-tap / long-press</strong> — click, double-click, and
                     right-click menus, same as Move mode.</li>
             </ul>
+            <p>In <strong>Flatland</strong>, a fresh two-finger gesture keeps its anchored canvas pan
+                and zoom. An active object carry uses the distance control above instead. Drawing stays
+                with its original finger, and <strong>Move</strong> keeps its joystick and look controls.</p>
             <p>Only touches that begin on the 3D world are claimed, so windows keep their normal
                 controls and scrolling. A paired keyboard can be used at the same time as the joystick.</p>
             <p><strong>Drag a window by its title bar</strong> to move it without selecting its

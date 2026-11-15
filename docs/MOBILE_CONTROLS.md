@@ -3,6 +3,24 @@
 Grid's mobile browser uses the same managed windows and circular controls as
 desktop, with touch and pen gestures on their chrome.
 
+## Pinching in Interact mode
+
+In a 3D view, switch to **INTERACT** and pinch with two fingers on the world to
+use the mouse-wheel control. Spread your fingers to move the camera closer to
+your avatar; bring them together to pull the camera back. **MOVE** keeps its
+joystick and look gestures.
+
+While carrying an object with the first finger, add a second finger and pinch
+to adjust its distance: spread to push the object away, or bring your fingers
+together to pull it closer. The first finger continues the carry. Lifting only
+the second finger keeps holding the object; lifting the original dragging
+finger drops it. A remaining pinch finger stays idle until lifted.
+
+In **Flatland**, a fresh two-finger gesture keeps the existing anchored pan and
+zoom: the midpoint moves the canvas and the spacing zooms around it. An active
+object carry uses the distance control above instead. A drawing stroke stays
+with its original finger and does not turn into a pinch.
+
 ## Windows
 
 - Drag an ordinary popup by its title bar to move it. The title does not select
@@ -80,6 +98,12 @@ microphone hold/release, keyboard focus, movement locks, rotation, saved layout
 after reload, and two successive reloads of the input and UI modules. Mouse
 dragging and text selection inside window bodies must remain available.
 
+For Interact pinching, check camera distance in both directions, object carry
+with a second-finger pinch, second-finger release without a drop, and original
+finger release with a drop. Confirm that Move joystick/look, Flatland anchored
+pan/zoom, drawing, touches over windows, cancellation, and reload still retain
+their existing behavior.
+
 The original gesture checks passed 349 focused tests across the input, widget,
 window and Help suites and the production build. Chrome mobile emulation at 360 × 732 exercised trusted touch input for
 window/circle dragging, simultaneous joystick and second-finger window dragging,
@@ -104,3 +128,12 @@ paste of plain text, and paste of a real PNG with companion filename text. The
 Objects list showed one text file and one 70-byte PNG; the companion filename
 did not become a separate text file. This was a responsive viewport check,
 not a physical-device touch or software-keyboard test.
+
+The pinch follow-up passed 105 input tests, 111 camera tests, 334 object tests,
+91 widget tests, 139 window tests and 28 Help tests, plus the production build.
+A live isolated browser check used simulated DOM TouchEvents: bringing fingers
+together pulled the camera from first person into third person, spreading them
+zoomed back in, and a carried cube moved from 10.56 to 16.60 units away without
+changing the camera distance. Releasing the second finger kept the cube held;
+releasing the original finger dropped it. This verifies the event routing in
+the running app; it does not replace a physical two-finger gesture check.
