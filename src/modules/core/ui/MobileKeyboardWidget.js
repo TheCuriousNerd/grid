@@ -40,8 +40,8 @@ function usableKeyboardCode(code) {
  * MobileKeyboardWidget - a managed launcher for the operating system keyboard.
  *
  * iOS does not expose an API that opens the software keyboard on demand. It
- * does open it when a real editable element is focused synchronously from a
- * user gesture, so the circular launcher focuses a tiny app-owned input. The
+ * does open it when the user taps a real editable element. The circular
+ * launcher therefore contains a full-size app-owned input over its icon. The
  * InputController recognizes that input as a keyboard proxy and lets its key
  * events drive normal Grid bindings.
  *
@@ -182,10 +182,18 @@ export class MobileKeyboardWidget {
             this._openKeyboard();
         });
         this.button = button;
+        const content = document.createElement('div');
+        content.className = 'grid-mobile-keyboard-launcher';
+        content.appendChild(button);
+        // A tap must land on an actual editable control, rather than focusing
+        // a clipped 2px field after the button click. Mobile WebKit can focus it
+        // without presenting its software keyboard. Keep this input mounted
+        // and rendered while focused; hiding its ancestor would dismiss it.
+        content.appendChild(this._ensureProxy());
 
         return {
             chrome: 'bare',
-            content: button,
+            content,
             width: BUTTON_SIZE,
             className: 'grid-mobile-keyboard-widget',
             ariaLabel: 'Mobile keyboard',
@@ -223,6 +231,7 @@ export class MobileKeyboardWidget {
         input.setAttribute('data-grid-mobile-keyboard-proxy', 'true');
         input.setAttribute('aria-label', 'Mobile keyboard input');
         input.setAttribute('autocomplete', 'off');
+        input.setAttribute('autocorrect', 'off');
         input.setAttribute('autocapitalize', 'none');
         input.setAttribute('enterkeyhint', 'done');
         input.setAttribute('inputmode', 'text');
@@ -323,9 +332,17 @@ export class MobileKeyboardWidget {
         style.id = 'grid-mobile-keyboard-widget-styles';
         style.textContent = `
             .grid-mobile-keyboard-widget { width: ${BUTTON_SIZE}px; }
-            .grid-mobile-keyboard-widget--open {
-                visibility: hidden;
+            .grid-mobile-keyboard-launcher {
+                position: relative;
+                width: ${BUTTON_SIZE}px;
+                height: ${BUTTON_SIZE}px;
+            }
+            .grid-mobile-keyboard-widget--open,
+            .grid-mobile-keyboard-widget--open .grid-mobile-keyboard-proxy {
                 pointer-events: none;
+            }
+            .grid-mobile-keyboard-widget--open .grid-mobile-keyboard-button {
+                visibility: hidden;
             }
             .grid-mobile-keyboard-button {
                 display: grid;
@@ -358,21 +375,26 @@ export class MobileKeyboardWidget {
                 pointer-events: none;
             }
             .grid-mobile-keyboard-proxy {
-                position: fixed;
-                left: 50%;
-                bottom: 0;
-                width: 2px;
-                height: 2px;
+                position: absolute;
+                inset: 0;
+                width: ${BUTTON_SIZE}px;
+                height: ${BUTTON_SIZE}px;
+                box-sizing: border-box;
+                margin: 0;
                 padding: 0;
                 border: 0;
-                opacity: 0.01;
+                border-radius: 50%;
+                appearance: none;
+                opacity: 1;
                 color: transparent;
                 background: transparent;
                 caret-color: transparent;
-                clip-path: inset(50%);
-                pointer-events: none;
+                pointer-events: auto;
                 font-size: 16px;
+                touch-action: manipulation;
+                cursor: pointer;
             }
+            .grid-mobile-keyboard-proxy:focus { outline: none; }
             @media (prefers-reduced-motion: reduce) {
                 .grid-mobile-keyboard-button { transition: none; }
             }

@@ -356,6 +356,8 @@ export class WindowManager {
         // gesture can own a box at a time, and closing that window (or tearing
         // the manager down) has to end the gesture with it.
         this.minimizedDrag = null;
+        // Only one touch/pen can own a desktop title-bar drag at a time.
+        this.windowTouchDrag = null;
         this.styleEl = null;
         this.maximizeWindowsEdgeToEdge = DEFAULT_MAXIMIZE_WINDOWS_EDGE_TO_EDGE;
         this.maximizeWindowSettingRevision = 0;
@@ -477,6 +479,7 @@ export class WindowManager {
         this._onWindowBlur = () => this._clearPlacedWindowInputRoutes();
         this._onVisibilityChange = () => {
             if (document.hidden === true || document.visibilityState === 'hidden') {
+                this.windowTouchDrag?.cancel();
                 this._clearPlacedWindowInputRoutes();
             }
         };
@@ -602,6 +605,7 @@ export class WindowManager {
         this._destroyed = true;
 
         this.minimizedDrag?.cancel();
+        this.windowTouchDrag?.cancel();
         this._bindPlacedWindowFallbackCanvas(null);
 
         for (const surface of [...this.worldSurfaces]) surface.destroy();
@@ -2280,7 +2284,8 @@ export class WindowManager {
         const header = document.createElement('div');
         header.style.cssText =
             'display:flex;flex:0 0 auto;justify-content:space-between;align-items:center;gap:6px;' +
-            'padding:8px 10px;border-bottom:1px solid #444;cursor:move;user-select:none;';
+            'padding:8px 10px;border-bottom:1px solid #444;cursor:move;' +
+            'user-select:none;-webkit-user-select:none;-webkit-touch-callout:none;touch-action:none;';
         const titleEl = document.createElement('span');
         titleEl.textContent = title;
         titleEl.style.cssText = 'font-weight:600;flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;';
@@ -2619,6 +2624,58 @@ export class WindowManager {
         header.addEventListener('mousedown', (e) => {
             if (e.button !== 0 || onChromeButton(e.target)) return;
             beginWindowDrag(e);
+        });
+
+        // WebKit emits compatibility mouse events only after a finger lifts.
+        // Own the live touch/pen stream on the title bar, while body scrolling,
+        // text selection and chrome-button taps retain their native behavior.
+        // A second finger may start this drag while the first holds the world
+        // joystick; ownership belongs to this pointer, not the global primary.
+        // Placed windows keep the existing permission-aware entity drag funnel.
+        header.addEventListener('pointerdown', (e) => {
+            if ((e.pointerType !== 'touch' && e.pointerType !== 'pen')
+                || e.button !== 0 || onChromeButton(e.target)
+                || !this.windows.has(win) || win.entityId || win.minimized
+                || win.preMaximize !== null || this.windowTouchDrag) return;
+            e.preventDefault();
+            e.stopPropagation();
+            el.style.zIndex = `${++this.zCounter}`;
+            const pointerId = e.pointerId;
+            const offsetX = e.clientX - el.offsetLeft;
+            const offsetY = e.clientY - el.offsetTop;
+            const move = (event) => {
+                if (event.pointerId !== pointerId) return;
+                if (!this.windows.has(win) || win.entityId || win.minimized || win.preMaximize !== null) {
+                    finish();
+                    return;
+                }
+                event.preventDefault();
+                el.style.left = `${event.clientX - offsetX}px`;
+                el.style.top = `${event.clientY - offsetY}px`;
+            };
+            const end = (event) => {
+                if (event.pointerId === pointerId) finish();
+            };
+            const finish = () => {
+                if (this.windowTouchDrag?.cancel !== finish) return;
+                this.windowTouchDrag = null;
+                window.removeEventListener('pointermove', move, true);
+                window.removeEventListener('pointerup', end, true);
+                window.removeEventListener('pointercancel', end, true);
+                window.removeEventListener('blur', finish);
+                header.removeEventListener('lostpointercapture', end);
+                try { header.releasePointerCapture?.(pointerId); } catch {}
+                if (this.windows.has(win) && !win.entityId && !win.minimized && win.preMaximize === null) {
+                    this._clampDesktopWindow(win);
+                }
+            };
+            this.windowTouchDrag = { win, cancel: finish };
+            window.addEventListener('pointermove', move, { passive: false, capture: true });
+            window.addEventListener('pointerup', end, true);
+            window.addEventListener('pointercancel', end, true);
+            window.addEventListener('blur', finish);
+            header.addEventListener('lostpointercapture', end);
+            try { header.setPointerCapture?.(pointerId); } catch {}
         });
 
         // Double-click on the title bar toggles maximize, the desktop-OS
@@ -3407,6 +3464,7 @@ export class WindowManager {
         // windows. Their minimize control is hidden while placed, and this
         // guard also protects callers using the handle programmatically.
         if (!this.windows.has(win) || win.minimized || win.entityId) return;
+        if (this.windowTouchDrag?.win === win) this.windowTouchDrag.cancel();
 
         const item = document.createElement('div');
         item.className = 'grid-window-minimized';
@@ -3760,6 +3818,7 @@ export class WindowManager {
         // cannot re-enter teardown. Every terminal path funnels through this
         // method; minimize and 2D/3D transitions deliberately do not.
         if (!this.windows.delete(win)) return;
+        if (this.windowTouchDrag?.win === win) this.windowTouchDrag.cancel();
         // Before the disposers: a pending size commit must never outlive the
         // window, and destroy() during a core.ui reload routes every window
         // through here.

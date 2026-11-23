@@ -37,6 +37,8 @@ const DOUBLE_TAP_MAX_MS = 500;
 const LONG_PRESS_MS = 550;
 // Finger spacing below which a pinch ratio is too noisy to zoom by.
 const PINCH_MIN_PX = 12;
+// One natural-log spacing step maps to the existing mouse-wheel distance scale.
+const PINCH_WHEEL_SCALE = 1000;
 
 // Which control a touch drives, decided from its starting point.
 export function classifyTouchZone(x, y, width, height, edgeStrip = EDGE_STRIP_PX) {
@@ -72,6 +74,30 @@ export function shouldEnableTouchControls(setting = 'auto', view = globalThis) {
     return view?.matchMedia?.('(pointer: coarse)')?.matches === true;
 }
 
+// The mode pill shares screen space with configurable circular launchers. Move
+// it above only the controls crossing its lane, including stacked/open groups.
+// Rectangle coordinates are relative to the touch overlay, not the page scroll.
+export function computeTouchModeLift({ width, height, buttonWidth, buttonHeight, baseBottom, obstacles = [] }) {
+    const gap = 10;
+    const left = (width - buttonWidth) / 2;
+    const right = left + buttonWidth;
+    const blockers = obstacles.filter((rect) => rect &&
+        [rect.left, rect.right, rect.top, rect.bottom].every(Number.isFinite) &&
+        rect.right > left - gap && rect.left < right + gap && rect.bottom > rect.top);
+    let lift = 0;
+    for (let pass = 0; pass <= blockers.length; pass++) {
+        const bottom = height - baseBottom - lift;
+        const top = bottom - buttonHeight;
+        const collisions = blockers.filter((rect) => rect.top < bottom + gap && rect.bottom > top - gap);
+        if (!collisions.length) break;
+        const next = Math.max(...collisions.map((rect) => height - rect.top + gap - baseBottom));
+        if (next <= lift) break;
+        lift = next;
+    }
+    // Keep the pill on-screen even if a user fills the center lane with controls.
+    return Math.min(lift, Math.max(0, height - baseBottom - buttonHeight - gap));
+}
+
 export class TouchControls {
     constructor(controller, {
         documentRef = globalThis.document,
@@ -80,8 +106,10 @@ export class TouchControls {
         resolveCanvas = null,
         resolveCanvasMode = null,
         resolveStrokeTool = null,
+        resolveObjectDrag = null,
         now = () => globalThis.performance?.now?.() ?? Date.now(),
         createMouseEvent = null,
+        createWheelEvent = null,
         setTimeoutFn = (...args) => globalThis.setTimeout?.(...args),
         clearTimeoutFn = (...args) => globalThis.clearTimeout?.(...args)
     } = {}) {
@@ -97,6 +125,10 @@ export class TouchControls {
             const MouseEventCtor = this.view?.MouseEvent || globalThis.MouseEvent;
             return MouseEventCtor ? new MouseEventCtor(type, init) : null;
         });
+        this.createWheelEvent = createWheelEvent || ((type, init) => {
+            const WheelEventCtor = this.view?.WheelEvent || globalThis.WheelEvent;
+            return WheelEventCtor ? new WheelEventCtor(type, init) : null;
+        });
         // Resolved per touch rather than held: core.input loads before
         // core.scene, so there is no renderer to point at during construction.
         this.resolveCanvas = resolveCanvas;
@@ -107,8 +139,10 @@ export class TouchControls {
         this.resolveCanvasMode = resolveCanvasMode;
         // The Draw tool, when the UI has one. Looked up when a drag starts.
         this.resolveStrokeTool = resolveStrokeTool;
+        this.resolveObjectDrag = resolveObjectDrag;
         // Midpoint and spacing of the two pinching fingers at the last sample.
         this.pinch = null;
+        this.wheelPinch = null;
         this.enabled = false;
 
         // Interact mode turns the whole screen into a synthetic mouse: one
@@ -132,17 +166,23 @@ export class TouchControls {
         this.liftBadge = null;
         this.modeButton = null;
         this.styleTag = null;
+        this._modeLift = 0;
+        this._modePlacementFrame = null;
+        this._circularLayer = null;
 
         this._onTouchStart = this._handleTouchStart.bind(this);
         this._onTouchMove = this._handleTouchMove.bind(this);
         this._onTouchEnd = this._handleTouchEnd.bind(this);
     }
 
+    get supportsWheelPinch() { return true; }
+
     enable() {
         if (this.enabled || !this.document) return;
         this.enabled = true;
         this._injectStyles();
         this._buildOverlay();
+        this._startModePlacement();
 
         // Listening on the document rather than the canvas: core.input loads
         // before core.scene, so there is no canvas yet, and the ownership test
@@ -163,6 +203,7 @@ export class TouchControls {
         this.document?.removeEventListener('touchend', this._onTouchEnd, options);
         this.document?.removeEventListener('touchcancel', this._onTouchEnd, options);
         this._releaseAll();
+        this._stopModePlacement();
         this.overlay?.remove();
         this.styleTag?.remove();
         this.overlay = null;
@@ -241,13 +282,14 @@ export class TouchControls {
 
         // Two fingers on a flat canvas are a pinch wherever they landed. A
         // third finger while pinching is ignored rather than given a zone.
-        const pinching = !!this.pinch || (canvasMode && this._beginPinch(candidates));
+        const wheelPinching = !!this.wheelPinch || (this.interactMode
+            && (!canvasMode || !!this.resolveObjectDrag?.()) && this._beginWheelPinch(candidates));
+        const pinching = wheelPinching || !!this.pinch || (canvasMode && this._beginPinch(candidates));
 
         for (const { touch, kind } of pinching ? [] : candidates) {
-            // One gesture of each kind at a time. A second finger in the look
-            // zone is a pinch we do not implement; ignoring it is better than
-            // letting it fight the first for the camera. In interact mode the
-            // same rule leaves exactly one finger holding the cursor.
+            // MOVE keeps one gesture per navigation zone. INTERACT promotes
+            // an eligible world pair above; consumed/ignored fingers never
+            // become another cursor in the middle of a gesture.
             if ([...this.gestures.values()].some((g) => g.kind === kind)) continue;
 
             const gesture = {
@@ -302,11 +344,17 @@ export class TouchControls {
     _handleTouchMove(event) {
         let claimed = false;
         let pinchMoved = false;
+        let wheelPinchMoved = false;
 
         for (const touch of event.changedTouches) {
             const gesture = this.gestures.get(touch.identifier);
             if (!gesture) continue;
             claimed = true;
+            if (!Number.isFinite(touch.clientX) || !Number.isFinite(touch.clientY)) {
+                if (this.wheelPinch?.ids.includes(touch.identifier)) this.wheelPinch.sample = null;
+                continue;
+            }
+            if (this.wheelPinch?.ids.includes(touch.identifier)) wheelPinchMoved = true;
             if (Math.hypot(
                 touch.clientX - gesture.startX,
                 touch.clientY - gesture.startY
@@ -318,7 +366,7 @@ export class TouchControls {
 
             // A fired long press consumed this touch: the context menu is up
             // and the finger resting on the glass must not keep steering.
-            if (gesture.longPressed) {
+            if (gesture.longPressed || gesture.kind === 'inert') {
                 gesture.lastX = touch.clientX;
                 gesture.lastY = touch.clientY;
                 continue;
@@ -328,14 +376,16 @@ export class TouchControls {
             else if (gesture.kind === 'look') this._updateLook(gesture, touch);
             else if (gesture.kind === 'pan') this._updatePan(gesture, touch);
             else if (gesture.kind === 'pinch') pinchMoved = true;
+            else if (gesture.kind === 'wheel-pinch') { /* spacing is sampled after both fingers */ }
             else if (gesture.kind === 'cursor') this._updateCursor(gesture, touch);
-            else this._updateLift(gesture, touch);
+            else if (gesture.kind === 'lift') this._updateLift(gesture, touch);
 
             gesture.lastX = touch.clientX;
             gesture.lastY = touch.clientY;
         }
         // Once per event, after both fingers have their new positions.
         if (pinchMoved) this._updatePinch();
+        if (wheelPinchMoved) this._updateWheelPinch();
 
         // Only swallow scroll/zoom for touches we are actually driving, so a
         // drag inside a Grid window still scrolls it.
@@ -344,10 +394,22 @@ export class TouchControls {
 
     _handleTouchEnd(event) {
         let claimed = false;
+        if (event.type === 'touchcancel' && this.wheelPinch
+            && [...event.changedTouches].some(touch => this.wheelPinch.ids.includes(touch.identifier))) {
+            for (const touch of event.changedTouches) {
+                const gesture = this.gestures.get(touch.identifier);
+                if (gesture && Number.isFinite(touch.clientX) && Number.isFinite(touch.clientY)) {
+                    gesture.lastX = touch.clientX;
+                    gesture.lastY = touch.clientY;
+                }
+            }
+            this._endWheelPinch(null, { cancelled: true });
+        }
         for (const touch of event.changedTouches) {
             const gesture = this.gestures.get(touch.identifier);
             if (!gesture) continue;
             claimed = true;
+            if (this.wheelPinch?.ids.includes(touch.identifier)) this._endWheelPinch(touch.identifier);
             this.gestures.delete(touch.identifier);
             this._cancelLongPress(gesture);
             const endedAt = this.now();
@@ -638,7 +700,7 @@ export class TouchControls {
     // is carrying an object or holding a context menu open keeps its job.
     _beginPinch(candidates) {
         const held = [...this.gestures.values()];
-        if (held.length > 1 || held.some((g) => g.dragging || g.longPressed)) return false;
+        if (held.length > 1 || held.some((g) => g.dragging || g.longPressed || g.kind === 'inert')) return false;
         if (held.length + candidates.length < 2) return false;
         for (const gesture of held) {
             this._releaseGestureControls(gesture);
@@ -665,6 +727,92 @@ export class TouchControls {
         this.pinch = this._measurePinch();
         this.lastTap = null;
         return true;
+    }
+
+    // A wheel pinch leaves an already pressed cursor alive. That one finger
+    // keeps the original mouse drag; the other only adjusts its wheel distance.
+    _beginWheelPinch(candidates) {
+        const held = [...this.gestures.entries()];
+        if (held.length > 1 || held.some(([, gesture]) => gesture.stroke || gesture.longPressed
+            || gesture.kind !== 'cursor')) return false;
+        const added = candidates.filter(({ touch }) => !this.gestures.has(touch.identifier));
+        if (held.length + added.length < 2) return false;
+        const ids = held.map(([identifier]) => identifier);
+        let primaryId = null;
+        for (const [identifier, gesture] of held) {
+            this._suppressGesture(gesture);
+            if (gesture.dragging) primaryId = identifier;
+            else gesture.kind = 'wheel-pinch';
+        }
+        for (const { touch } of added.slice(0, 2 - held.length)) {
+            ids.push(touch.identifier);
+            this.gestures.set(touch.identifier, {
+                kind: 'wheel-pinch', startX: touch.clientX, startY: touch.clientY,
+                startedAt: this.now(), tapEligible: false, suppressed: true,
+                dragging: false, longPressed: false, longPressTimer: null,
+                originX: touch.clientX, originY: touch.clientY,
+                lastX: touch.clientX, lastY: touch.clientY
+            });
+        }
+        this.wheelPinch = { ids, primaryId, sample: null };
+        this.wheelPinch.sample = this._measureWheelPinch();
+        this.lastTap = null;
+        return true;
+    }
+
+    _measureWheelPinch() {
+        const pair = this.wheelPinch?.ids.map(id => this.gestures.get(id));
+        if (!pair || pair.some(gesture => !gesture
+            || !Number.isFinite(gesture.lastX) || !Number.isFinite(gesture.lastY))) return null;
+        const [a, b] = pair;
+        const distance = Math.hypot(a.lastX - b.lastX, a.lastY - b.lastY);
+        const midX = (a.lastX + b.lastX) / 2;
+        const midY = (a.lastY + b.lastY) / 2;
+        return [distance, midX, midY].every(Number.isFinite) ? { distance, midX, midY } : null;
+    }
+
+    _updateWheelPinch() {
+        const previous = this.wheelPinch?.sample;
+        const next = this._measureWheelPinch();
+        if (!this.wheelPinch) return;
+        this.wheelPinch.sample = next;
+        if (!previous || !next || previous.distance < PINCH_MIN_PX || next.distance < PINCH_MIN_PX) return;
+        const deltaY = -PINCH_WHEEL_SCALE * Math.log(next.distance / previous.distance);
+        if (!Number.isFinite(deltaY) || Math.abs(deltaY) < 1e-6) return;
+        const canvas = this.resolveCanvas?.();
+        if (!canvas?.dispatchEvent) return;
+        const event = this.createWheelEvent?.('wheel', {
+            bubbles: true, cancelable: true, view: this.view, deltaMode: 0,
+            deltaX: 0, deltaY, deltaZ: 0, clientX: next.midX, clientY: next.midY,
+            ctrlKey: false, metaKey: false, shiftKey: false, altKey: false
+        });
+        // Canvas listeners get first refusal. A held object's window listener
+        // receives the same bubbling event through the ordinary mouse path.
+        if (event) canvas.dispatchEvent(event);
+    }
+
+    _endWheelPinch(endedId, { cancelled = false } = {}) {
+        const pair = this.wheelPinch;
+        if (!pair) return;
+        this.wheelPinch = null;
+        const primary = this.gestures.get(pair.primaryId);
+        if (cancelled && primary?.kind === 'cursor' && primary.dragging) {
+            this._dispatchCursorEvent('mouseup', primary.lastX, primary.lastY, { button: 0, buttons: 0 });
+            this._dispatchCursorEvent('click', primary.lastX, primary.lastY, { button: 0, buttons: 0 });
+            primary.dragging = false;
+        }
+        const resumePrimary = !cancelled && pair.primaryId !== null && endedId !== pair.primaryId;
+        for (const identifier of pair.ids) {
+            if (identifier === endedId || (resumePrimary && identifier === pair.primaryId)) continue;
+            const gesture = this.gestures.get(identifier);
+            if (gesture) {
+                gesture.kind = 'inert';
+                gesture.tapEligible = false;
+                gesture.suppressed = true;
+                this._cancelLongPress(gesture);
+            }
+        }
+        this.lastTap = null;
     }
 
     _measurePinch() {
@@ -764,6 +912,7 @@ export class TouchControls {
         }
         this.gestures.clear();
         this.pinch = null;
+        this.wheelPinch = null;
         this.lastTap = null;
         this.lookPending = false;
         this.controller?.setMoveAxis(0, 0);
@@ -810,7 +959,7 @@ export class TouchControls {
                 bottom: calc(14px + env(safe-area-inset-bottom, 0px));
                 transform: translateX(-50%);
                 pointer-events: auto;
-                min-height: 36px; padding: 7px 16px; border-radius: 999px;
+                min-height: 44px; padding: 7px 16px; border-radius: 999px;
                 border: 2px solid rgba(255,255,255,0.30);
                 background: rgba(0,0,0,0.38); color: rgba(255,255,255,0.85);
                 font: 700 12px/1 system-ui, sans-serif; letter-spacing: 0.12em;
@@ -861,6 +1010,88 @@ export class TouchControls {
         button.setAttribute('aria-label', this.interactMode
             ? 'Interact mode: touches grab and drag the world. Tap to drive instead.'
             : 'Move mode: joystick and look. Tap to interact with the world instead.');
+        this._scheduleModePlacement();
+    }
+
+    _startModePlacement() {
+        this._onModeLayout = () => this._scheduleModePlacement();
+        this.view?.addEventListener?.('resize', this._onModeLayout);
+        this.view?.visualViewport?.addEventListener?.('resize', this._onModeLayout);
+        const Observer = this.view?.MutationObserver || globalThis.MutationObserver;
+        if (Observer) {
+            // core.input precedes core.ui. Watch direct body children so the
+            // circular layer can be discovered/replaced on a UI reload, without
+            // observing the world's per-frame CSS transforms or window content.
+            this._modeBodyObserver = new Observer(this._onModeLayout);
+            if (this.document.body) this._modeBodyObserver.observe(this.document.body, { childList: true });
+            this._modeWidgetObserver = new Observer(this._onModeLayout);
+        }
+        this._scheduleModePlacement();
+    }
+
+    _stopModePlacement() {
+        this.view?.removeEventListener?.('resize', this._onModeLayout);
+        this.view?.visualViewport?.removeEventListener?.('resize', this._onModeLayout);
+        this._modeBodyObserver?.disconnect();
+        this._modeWidgetObserver?.disconnect();
+        if (this._modePlacementFrame !== null) this.view?.cancelAnimationFrame?.(this._modePlacementFrame);
+        this._modeBodyObserver = this._modeWidgetObserver = null;
+        this._modePlacementFrame = null;
+        this._circularLayer?.removeEventListener?.('transitionend', this._onModeLayout);
+        this._circularLayer = null;
+        this._modeLift = 0;
+        this._onModeLayout = null;
+    }
+
+    _scheduleModePlacement() {
+        if (!this.enabled || !this._onModeLayout || this._modePlacementFrame !== null) return;
+        if (this.view?.requestAnimationFrame) {
+            this._modePlacementFrame = this.view.requestAnimationFrame(() => {
+                this._modePlacementFrame = null;
+                this._updateModePlacement();
+            });
+        } else this._updateModePlacement();
+    }
+
+    _updateModePlacement() {
+        if (!this.enabled || !this.modeButton) return;
+        const layer = this.document.getElementById?.('grid-circular-widget-layer') || null;
+        if (layer !== this._circularLayer) {
+            this._modeWidgetObserver?.disconnect();
+            this._circularLayer?.removeEventListener?.('transitionend', this._onModeLayout);
+            this._circularLayer = layer;
+            layer?.addEventListener?.('transitionend', this._onModeLayout);
+            if (layer) this._modeWidgetObserver?.observe(layer, {
+                childList: true, subtree: true, attributes: true,
+                attributeFilter: ['class', 'style', 'hidden']
+            });
+        }
+        const overlay = this.overlay.getBoundingClientRect?.();
+        const width = overlay?.width || this.view?.innerWidth || 0;
+        const height = overlay?.height || this.view?.innerHeight || 0;
+        const button = this.modeButton.getBoundingClientRect?.();
+        const computed = this.view?.getComputedStyle?.(this.modeButton);
+        // The resolved bottom includes env(safe-area-inset-bottom). Subtract
+        // the previous lift so returning to a wider viewport lowers it again.
+        const resolvedBottom = parseFloat(computed?.bottom);
+        const baseBottom = Number.isFinite(resolvedBottom) ? resolvedBottom - this._modeLift : 14;
+        const obstacles = [];
+        for (const widget of layer?.querySelectorAll?.('.grid-widget--bare') || []) {
+            const style = this.view?.getComputedStyle?.(widget);
+            if (widget.hidden || style?.display === 'none' || style?.visibility === 'hidden'
+                || style?.pointerEvents === 'none' || style?.opacity === '0') continue;
+            const rect = widget.getBoundingClientRect?.();
+            if (!rect?.width || !rect?.height) continue;
+            obstacles.push({
+                left: rect.left - (overlay?.left || 0), right: rect.right - (overlay?.left || 0),
+                top: rect.top - (overlay?.top || 0), bottom: rect.bottom - (overlay?.top || 0)
+            });
+        }
+        this._modeLift = computeTouchModeLift({
+            width, height, buttonWidth: button?.width || 116,
+            buttonHeight: button?.height || 44, baseBottom, obstacles
+        });
+        this.modeButton.style.bottom = `calc(14px + env(safe-area-inset-bottom, 0px) + ${this._modeLift}px)`;
     }
 
     _showStick(x, y) {

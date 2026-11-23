@@ -123,6 +123,8 @@ export class WidgetManager {
         });
 
         this._onWindowResize = () => {
+            const { width, height } = this._layerSize();
+            if (width <= 0 || height <= 0) return;
             for (const widget of this.widgets.values()) {
                 const liveLead = widget.groupLeadId ? this.get(widget.groupLeadId) : null;
                 if (liveLead && this._isGroupable(widget) && this._isGroupable(liveLead)) continue;
@@ -139,8 +141,33 @@ export class WidgetManager {
             for (const widget of this.widgets.values()) {
                 if (this._groupMembers(widget).length) this._layoutGroup(widget);
             }
+            this.buttonAutoHide?.refresh();
         };
-        globalThis.window?.addEventListener?.('resize', this._onWindowResize);
+        // A browser may report rotation before fixed-layer geometry and
+        // safe-area insets settle. Read the final layer bounds after two
+        // frames, and also observe the layers themselves for late changes.
+        this._viewportView = globalThis.window;
+        this._viewportFrame = null;
+        this._scheduleViewportLayout = () => {
+            if (this._destroyed || this._viewportFrame !== null) return;
+            const view = this._viewportView;
+            if (!view?.requestAnimationFrame) { this._onWindowResize(); return; }
+            this._viewportFrame = view.requestAnimationFrame(() => {
+                this._viewportFrame = view.requestAnimationFrame(() => {
+                    this._viewportFrame = null;
+                    if (!this._destroyed) this._onWindowResize();
+                });
+            });
+        };
+        this._viewportView?.addEventListener?.('resize', this._scheduleViewportLayout);
+        this._viewportView?.visualViewport?.addEventListener?.('resize', this._scheduleViewportLayout);
+        this._viewportView?.screen?.orientation?.addEventListener?.('change', this._scheduleViewportLayout);
+        const ResizeObserverClass = this._viewportView?.ResizeObserver || globalThis.ResizeObserver;
+        if (ResizeObserverClass) {
+            this._viewportObserver = new ResizeObserverClass(this._scheduleViewportLayout);
+            this._viewportObserver.observe(this.layer);
+            this._viewportObserver.observe(this.circularLayer);
+        }
         this._onCirclePointerMove = (event) => this._revealCircleAtPointer(event);
         document.addEventListener?.('mousemove', this._onCirclePointerMove, true);
         this._onGroupPointerDown = (event) => {
@@ -224,6 +251,14 @@ export class WidgetManager {
 
     destroy() {
         this._destroyed = true;
+        this._viewportObserver?.disconnect();
+        this._viewportObserver = null;
+        if (this._viewportFrame !== null) this._viewportView?.cancelAnimationFrame?.(this._viewportFrame);
+        this._viewportFrame = null;
+        this._viewportView?.removeEventListener?.('resize', this._scheduleViewportLayout);
+        this._viewportView?.visualViewport?.removeEventListener?.('resize', this._scheduleViewportLayout);
+        this._viewportView?.screen?.orientation?.removeEventListener?.('change', this._scheduleViewportLayout);
+        this._viewportView = null;
         this.buttonAutoHide?.destroy();
         this.buttonAutoHide = null;
         document.removeEventListener?.('mousemove', this._onCirclePointerMove, true);
@@ -246,7 +281,6 @@ export class WidgetManager {
         this.circularLayer?.remove();
         this.layer = null;
         this.circularLayer = null;
-        globalThis.window?.removeEventListener?.('resize', this._onWindowResize);
         this._onWindowResize = null;
         document.getElementById('grid-widget-styles')?.remove();
         this.kinds.clear();
@@ -554,6 +588,31 @@ export class WidgetManager {
         };
 
         this.widgets.set(id, handle);
+        if (this._isCircularControl(handle)) {
+            el.classList.add('grid-widget--circular-control');
+            // Capture before an action's own mouse-only handlers. Keep native
+            // taps/focus intact; only crossing the drag threshold cancels click.
+            el.addEventListener('pointerdown', (event) => this._beginCircularPointerDrag(handle, event), true);
+            el.addEventListener('mousedown', (event) => {
+                if (!(handle._compatibilityMouseUntil > Date.now())) return;
+                const proxy = event.target.closest?.('[data-grid-mobile-keyboard-proxy]');
+                // A native editable input has no custom mouse drag to race.
+                // Its stationary compatibility mousedown performs browser focus;
+                // allow that default, while a real drag must not refocus it.
+                if (proxy?.getAttribute?.('data-grid-mobile-keyboard-proxy') === 'true'
+                    && !(handle._suppressPointerClickUntil > Date.now())) return;
+                event.preventDefault();
+                event.stopImmediatePropagation();
+            }, true);
+            el.addEventListener('click', (event) => {
+                if (!(handle._suppressPointerClickUntil > Date.now()) || event.detail === 0) return;
+                if (Number.isFinite(event.pointerId) && event.pointerId > 0
+                    && event.pointerId !== handle._suppressedPointerId) return;
+                handle._suppressPointerClickUntil = 0;
+                event.preventDefault();
+                event.stopImmediatePropagation();
+            }, true);
+        }
         this._renderActions(handle, merged.actions || []);
         collapseBtn.addEventListener('click', () => handle.setCollapsed(!handle.collapsed));
         dismissBtn.addEventListener('click', () => handle.hide());
@@ -693,6 +752,9 @@ export class WidgetManager {
         if (!widget) return false;
         const next = visible !== false;
         const groupRoot = this._groupRoot(widget);
+        if (!next && this._dragState && this._groupRoot(this._dragState.widget) === groupRoot) {
+            this._stopDrag({ grouping: false });
+        }
         const grouped = !!widget.groupLeadId || this._groupMembers(groupRoot).length > 0;
         if (grouped) this._closeGroup(groupRoot);
         widget.visible = next;
@@ -712,6 +774,9 @@ export class WidgetManager {
         const next = visible !== false;
         if (widget.temporarilyHidden === !next) return true;
         const groupRoot = this._groupRoot(widget);
+        if (!next && this._dragState && this._groupRoot(this._dragState.widget) === groupRoot) {
+            this._stopDrag({ grouping: false });
+        }
         const grouped = !!widget.groupLeadId || this._groupMembers(groupRoot).length > 0;
         if (grouped) this._closeGroup(groupRoot);
         widget.temporarilyHidden = !next;
@@ -2149,7 +2214,40 @@ export class WidgetManager {
         });
     }
 
-    _startDrag(widget, event, { threshold = 0 } = {}) {
+    _beginCircularPointerDrag(widget, event) {
+        if (event.pointerType === 'mouse') {
+            // A real mouse pointerdown precedes its own mouse events. The
+            // compatibility mouse sequence from a touch has no such down.
+            widget._compatibilityMouseUntil = 0;
+            widget._suppressPointerClickUntil = 0;
+            return;
+        }
+        if (!['touch', 'pen'].includes(event.pointerType) || event.button !== 0
+            || widget.movementLocked || widget._options.draggable === false
+            || widget._options.pointerDrag === false) return;
+        // Folder toggles already own their pointer gesture, including a second
+        // finger tapping the folder while the first drives the world.
+        if (event.target.closest?.('.grid-widget__group-toggle')) return;
+        if (event.target.closest?.('[data-no-widget-drag]')) return;
+        const editable = event.target.closest?.('input, textarea, select, [contenteditable]');
+        const keyboardProxy = editable?.getAttribute?.('data-grid-mobile-keyboard-proxy') === 'true';
+        if (editable && !keyboardProxy) return;
+        if (this._dragState?.pointerId !== undefined
+            && this._dragState.pointerId !== event.pointerId) return;
+        widget._suppressPointerClickUntil = 0;
+        this._startDrag(widget, event, {
+            threshold: 5,
+            onStart: () => {
+                // The real keyboard input must receive an ordinary native tap.
+                // Moving it instead ends that focus only once movement is clear.
+                if (keyboardProxy) editable.blur?.();
+            }
+        });
+    }
+
+    _startDrag(widget, event, { threshold = 0, onStart = null } = {}) {
+        if (this._dragState?.pointerId !== undefined && event.type === 'pointerdown'
+            && this._dragState.pointerId !== event.pointerId) return false;
         this._stopDrag({ persist: true, notify: false });
         this.grid.modules.get('core.ui')?.api?.hideContextMenu?.();
 
@@ -2158,7 +2256,10 @@ export class WidgetManager {
         const offsetX = event.clientX - widgetRect.left;
         const offsetY = event.clientY - widgetRect.top;
         const pointer = event.type === 'pointerdown';
+        const directPointer = pointer && ['touch', 'pen'].includes(event.pointerType);
+        if (directPointer) widget._compatibilityMouseUntil = Date.now() + 1000;
         const begin = () => {
+            onStart?.();
             widget.el.classList.add('grid-widget--dragging');
             this.setPosition(
                 widget.id,
@@ -2167,6 +2268,11 @@ export class WidgetManager {
                 { persist: false, notify: false }
             );
             widget.el.style.zIndex = String(++this.zCounter);
+            // Mounting a formerly docked widget can move its element. Capture
+            // after that move, so its owning pointer survives leaving the icon.
+            if (pointer) {
+                try { widget.el.setPointerCapture?.(event.pointerId); } catch {}
+            }
         };
         const move = (moveEvent) => {
             if (pointer && moveEvent.pointerId !== event.pointerId) return;
@@ -2176,6 +2282,7 @@ export class WidgetManager {
                 state.moved = true;
                 begin();
             }
+            if (directPointer) moveEvent.preventDefault?.();
             this.setPosition(
                 widget.id,
                 moveEvent.clientX - layerRect.left - offsetX,
@@ -2184,11 +2291,21 @@ export class WidgetManager {
             );
         };
         const up = (upEvent) => {
-            if (pointer && upEvent && upEvent.type !== 'blur' && upEvent.pointerId !== event.pointerId) return;
-            this._stopDrag();
+            const pageExit = ['blur', 'pagehide'].includes(upEvent?.type);
+            if (pointer && upEvent && !pageExit && upEvent.pointerId !== event.pointerId) return;
+            // Touch has implicit capture on the original child. Replacing that
+            // with the widget's explicit capture is not a lost owning gesture.
+            if (upEvent?.type === 'lostpointercapture' && upEvent.target
+                && upEvent.target !== widget.el) return;
+            this._stopDrag({ grouping: !pageExit && !['pointercancel', 'lostpointercapture'].includes(upEvent?.type) });
+        };
+        const visibility = () => {
+            if (document.visibilityState === 'hidden') this._stopDrag({ grouping: false });
         };
         const state = {
-            widget, move, up, moved: threshold === 0,
+            widget, move, up, visibility, moved: threshold === 0,
+            ...(pointer ? { pointerId: event.pointerId } : {}),
+            directPointer,
             suppressClick: threshold > 0,
             moveType: pointer ? 'pointermove' : 'mousemove',
             upType: pointer ? 'pointerup' : 'mouseup'
@@ -2197,26 +2314,49 @@ export class WidgetManager {
         if (state.moved) begin();
         globalThis.window.addEventListener(state.moveType, move);
         globalThis.window.addEventListener(state.upType, up);
-        if (pointer) globalThis.window.addEventListener('pointercancel', up);
+        if (pointer) {
+            globalThis.window.addEventListener('pointercancel', up);
+            globalThis.window.addEventListener('lostpointercapture', up);
+        }
         globalThis.window.addEventListener('blur', up);
+        globalThis.window.addEventListener('pagehide', up);
+        document.addEventListener?.('visibilitychange', visibility);
+        return true;
     }
 
-    _stopDrag({ persist = true, notify = true } = {}) {
+    _stopDrag({ persist = true, notify = true, grouping = true } = {}) {
         const state = this._dragState;
         if (!state) return;
         globalThis.window?.removeEventListener?.(state.moveType, state.move);
         globalThis.window?.removeEventListener?.(state.upType, state.up);
         globalThis.window?.removeEventListener?.('pointercancel', state.up);
+        globalThis.window?.removeEventListener?.('lostpointercapture', state.up);
         globalThis.window?.removeEventListener?.('blur', state.up);
+        globalThis.window?.removeEventListener?.('pagehide', state.up);
+        document.removeEventListener?.('visibilitychange', state.visibility);
         state.widget.el.classList.remove('grid-widget--dragging');
         this._dragState = null;
+        if (state.pointerId !== undefined) {
+            try {
+                if (state.widget.el.hasPointerCapture?.(state.pointerId)) {
+                    state.widget.el.releasePointerCapture?.(state.pointerId);
+                }
+            } catch {}
+        }
+        if (state.directPointer) {
+            state.widget._compatibilityMouseUntil = Date.now() + 1000;
+            if (state.moved) {
+                state.widget._suppressedPointerId = state.pointerId;
+                state.widget._suppressPointerClickUntil = Date.now() + 1000;
+            }
+        }
         if (state.moved === false) return;
         if (state.suppressClick) {
             state.widget._suppressGroupToggleClick = true;
             setTimeout(() => { state.widget._suppressGroupToggleClick = false; }, 0);
         }
         if (state.widget._options.cornerSnapping) {
-            this.snapToCorner(state.widget.id, { persist, notify, grouping: true });
+            this.snapToCorner(state.widget.id, { persist, notify, grouping });
         }
         if (persist) this._persist(state.widget);
         if (notify) {
@@ -2439,6 +2579,9 @@ export class WidgetManager {
                 --widget-edge: 20px;
                 position: fixed;
                 inset: 0;
+                bottom: env(safe-area-inset-bottom, 0px);
+                left: env(safe-area-inset-left, 0px);
+                right: env(safe-area-inset-right, 0px);
                 display: grid;
                 grid-template-columns: repeat(3, minmax(0, 1fr));
                 grid-template-rows: repeat(2, minmax(0, 1fr));
@@ -2498,6 +2641,9 @@ export class WidgetManager {
                 box-shadow: none;
                 backdrop-filter: none;
             }
+            /* Scope browser-pan suppression to movable circular controls.
+               Native editable-input taps still focus and open the keyboard. */
+            .grid-widget--circular-control { touch-action: none; }
             .grid-widget--bare .grid-widget__body {
                 max-height: none;
                 padding: 0;

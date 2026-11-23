@@ -487,7 +487,7 @@ const BUILT_IN_HELP_PAGES = [
         keywords: ['move', 'walk', 'jump', 'gravity', 'fly', 'camera', 'look', 'sprint', 'rotate',
             'tilt', 'arrow keys', 'page up', 'page down',
             'pointer lock', 'navigation', 'touch', 'joystick', 'phone', 'tablet',
-            'interact mode', 'long press', 'drag', 'mobile'],
+            'interact mode', 'long press', 'drag', 'mobile', 'pinch', 'zoom', 'mouse wheel', 'object distance'],
         html: `
             <h3>Moving</h3>
             <p><strong>Fly Mode</strong> lets you move freely in every direction. Double-tap your
@@ -545,11 +545,27 @@ const BUILT_IN_HELP_PAGES = [
                 <li><strong>Drag an object</strong> — pick it up and carry it, exactly like a left-button
                     mouse drag.</li>
                 <li><strong>Drag empty space</strong> — box-select.</li>
+                <li><strong>Two-finger pinch in 3D</strong> — use the mouse-wheel control. Spread your
+                    fingers to move the camera closer to your avatar; bring them together to pull it back.</li>
+                <li><strong>Pinch while carrying an object</strong> — keep the first finger holding it
+                    and add a second finger. Spread to push the object away, or bring your fingers together
+                    to pull it closer. Lifting the second finger keeps the carry; lifting the original
+                    dragging finger drops the object.</li>
                 <li><strong>Tap / double-tap / long-press</strong> — click, double-click, and
                     right-click menus, same as Move mode.</li>
             </ul>
+            <p>In <strong>Flatland</strong>, a fresh two-finger gesture keeps its anchored canvas pan
+                and zoom. An active object carry uses the distance control above instead. Drawing stays
+                with its original finger, and <strong>Move</strong> keeps its joystick and look controls.</p>
             <p>Only touches that begin on the 3D world are claimed, so windows keep their normal
                 controls and scrolling. A paired keyboard can be used at the same time as the joystick.</p>
+            <p><strong>Drag a window by its title bar</strong> to move it without selecting its
+                title. Text selection and scrolling inside the window still work. You can keep
+                one finger on the joystick while dragging with another.</p>
+            <p><strong>Drag a round button</strong> to reposition it, dock it at a corner, or
+                arrange a group. A tap keeps its normal action; finishing a drag does not open
+                the button's window. Buttons with movement locked stay in place. The
+                <strong>MOVE / INTERACT</strong> control stays clear of the circular buttons.</p>
             <p>While touch controls are active, the round <strong>keyboard button</strong> opens the
                 phone or tablet's software keyboard for normal Grid shortcuts. Tap anywhere else on
                 the page to dismiss the keyboard and restore the button. Hide, show, or reposition it
@@ -841,7 +857,7 @@ const BUILT_IN_HELP_PAGES = [
             'file filter', 'manual order', 'reorder', 'media', 'playing', 'playback', 'audio', 'video',
             'lock', 'movement lock', 'drag lock', 'hide', 'show', 'visibility', 'prefab', 'template', 'spinner', 'rotate',
             'rotate x', 'rotate y', 'rotate z', 'rotation speed',
-            'access', 'permission', 'owner', 'collaborator'],
+            'access', 'permission', 'owner', 'collaborator', 'clipboard', 'paste', 'system paste', 'add text'],
         html: `
             <p>Everything placed in a space — cubes, files, folders, avatars, placed windows — is an
             <strong>entity</strong> with a position, rotation, and scale.</p>
@@ -852,6 +868,18 @@ const BUILT_IN_HELP_PAGES = [
             field or browser panel, <kbd>Cmd</kbd>/<kbd>Ctrl</kbd>+<kbd>V</kbd> places copied images, GIFs,
             videos, audio, models, documents, and other files in front of you. A real file payload takes
             precedence over filename or source text supplied alongside it.</p>
+            <p>On a phone or tablet, long-press empty ground and choose <strong>Paste From Clipboard</strong>.
+            If the browser blocks the read, has no clipboard-read API, or returns no readable content,
+            Grid opens <strong>Paste into Grid</strong>. Tap and hold in its editable box, then choose
+            the system <strong>Paste</strong> action. You can also type in the box and choose
+            <strong>Add text</strong>; typing alone does not create an object.</p>
+            <p>Files supplied by the system paste take precedence over companion filenames. If the browser
+            cannot provide the actual file, import or drag the original file into Grid instead;
+            a filename alone cannot recover the file. Content is placed
+            at the original ground point, with placement permission checked again before it is added.</p>
+            <p><strong>Cancel</strong>, closing or minimizing the paste window, changing the world or layer,
+            losing placement permission, or reloading the UI cancels the request. Ordinary paste in text
+            fields, editors, and browser panels keeps its normal behavior.</p>
             <h3>Objects menu (<kbd>O</kbd>)</h3>
             <p>Opens a hierarchy of entities in the current space. Search by name, type, id, owner, tag, or
             file metadata; use <code>file:pdf</code>, <code>mime:image</code>, <code>ext:glb</code>,
@@ -1006,6 +1034,10 @@ const BUILT_IN_HELP_PAGES = [
             <p>Drag files or folders from your computer and drop them anywhere in the 3D space. They appear
             in front of you; each file becomes an object with visuals matching its type, and folders become
             expandable containers you can open to reveal their contents.</p>
+            <p>To paste from a touch device, long-press empty ground and choose
+            <strong>Paste From Clipboard</strong>. The <strong>Paste into Grid</strong> recovery box
+            lets you use the system Paste menu when a direct clipboard read is blocked or unavailable.
+            See <a href="#help/objects">Objects &amp; Editing</a> for file and text paste behavior.</p>
             <h3>Opening &amp; viewing</h3>
             <ul>
                 <li>Right-click supported text, JSON, PDF, image, or 3D model files and choose

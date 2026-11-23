@@ -1,0 +1,160 @@
+# Mobile window and circular-button gestures
+
+Grid's mobile browser uses the same managed windows and circular controls as
+desktop, with touch and pen gestures on their chrome.
+
+## Pinching in Interact mode
+
+In a 3D view, switch to **INTERACT** and pinch with two fingers on the world to
+use the mouse-wheel control. Spread your fingers to move the camera closer to
+your avatar; bring them together to pull the camera back. **MOVE** keeps its
+joystick and look gestures.
+
+While carrying an object with the first finger, add a second finger and pinch
+to adjust its distance: spread to push the object away, or bring your fingers
+together to pull it closer. The first finger continues the carry. Lifting only
+the second finger keeps holding the object; lifting the original dragging
+finger drops it. A remaining pinch finger stays idle until lifted.
+
+In **Flatland**, a fresh two-finger gesture keeps the existing anchored pan and
+zoom: the midpoint moves the canvas and the spacing zooms around it. An active
+object carry uses the distance control above instead. A drawing stroke stays
+with its original finger and does not turn into a pinch.
+
+## Windows
+
+- Drag an ordinary popup by its title bar to move it. The title does not select
+  text or open a text-selection callout during the gesture.
+- Window contents retain their text selection, scrolling, links and inputs.
+  Close, minimize, maximize and placement buttons keep their own actions.
+- A second finger can move a window while another finger holds the world
+  joystick. Only the pointer that started the window drag may move or end it.
+- Maximized windows must be restored before moving. Placed windows continue
+  through the existing world-object movement and permission rules.
+- Release keeps the window inside the managed desktop bounds. Cancellation,
+  lost capture, page hiding, closing, minimizing and UI teardown end the drag.
+
+## Circular controls
+
+- Tap a circle to perform its usual action; drag it to arrange the controls.
+  Movement must cross the drag threshold before it becomes a drag. Releasing a
+  drag does not also activate the button.
+- Existing corner snapping, saved positions, groups, pop-out ordering and
+  movement locks apply to touch and pen as well as mouse input.
+- Tapping the keyboard circle focuses a full-size editable target. Starting a
+  drag releases that focus rather than leaving the keyboard open over the world.
+- The microphone circle keeps its hold-to-talk behavior. Release, cancellation,
+  loss of focus or hiding the page ends a held transmission; moving it ends the
+  hold and arranges the button instead.
+- Unrelated fingers cannot move or release the active drag, including when
+  another finger is navigating the world.
+
+Circular controls respect the display's safe-area edges. MOVE/INTERACT shifts
+above circles occupying its center lane, including expanded groups, and adapts
+when the viewport or button layout changes.
+
+After rotation or a viewport change, circular controls reflow using settled
+layer dimensions, including late safe-area changes. Corner docking and group
+membership remain intact. Hidden layers with zero dimensions do not overwrite
+button positions. Pending layout work and observers are removed on UI teardown.
+
+## Pasting into the world
+
+Long-press empty ground and choose **Paste From Clipboard**. If the browser
+blocks clipboard access, has no clipboard-read API, or returns no readable
+content, Grid opens **Paste into Grid** with an editable box. Tap and hold in
+that box, then choose the system **Paste** action. This uses the content the
+browser provides for that paste; a blocked read does not mean the clipboard
+is empty.
+
+You can also type in the box and choose **Add text** to create a text file.
+Typing alone does not place anything. Pasted file data takes precedence over a
+filename or source URL included alongside it. If the browser does not provide
+the actual file, import or drag the original file into Grid instead. A filename
+alone cannot recover its contents.
+
+Content uses the original ground point selected for **Paste From Clipboard**,
+including when the system paste menu takes time to appear. Grid checks the
+current file service and placement permission again before adding content.
+**Cancel**, closing or minimizing the paste window, changing the world or
+layer, losing placement permission, or reloading the UI cancels that request;
+late clipboard results do not place files into the replacement world.
+
+Paste in ordinary text fields, editors and browser panels keeps its normal
+behavior. Outside an editable field, a keyboard paste places supported
+clipboard content in front of the camera.
+
+## Verification
+
+```sh
+npm run test:input
+npm run test:widgets
+npm run test:windows
+npm run test:help
+npm run test:objects
+npm run test:files
+npm run test:spaces
+npm run build
+```
+
+On a touch browser, check a title-bar drag, a circular-button drag and ordinary
+tap, folder expansion/member dragging, a joystick plus second-finger drag,
+microphone hold/release, keyboard focus, movement locks, rotation, saved layout
+after reload, and two successive reloads of the input and UI modules. Mouse
+dragging and text selection inside window bodies must remain available.
+
+For Interact pinching, check camera distance in both directions, object carry
+with a second-finger pinch, second-finger release without a drop, and original
+finger release with a drop. Confirm that Move joystick/look, Flatland anchored
+pan/zoom, drawing, touches over windows, cancellation, and reload still retain
+their existing behavior.
+
+The original gesture checks passed 349 focused tests across the input, widget,
+window and Help suites and the production build. Chrome mobile emulation at 360 × 732 exercised trusted touch input for
+window/circle dragging, simultaneous joystick and second-finger window dragging,
+group expansion/member movement, keyboard tap focus after a drag, and MOVE hit
+testing. Microphone hold/release and drag arbitration used a temporary voice
+stub without requesting microphone access. Mouse dragging and body text
+selection also passed. Two successive reloads of each input and UI module
+retained the arranged layout with one touch overlay and no duplicate widgets.
+
+For clipboard recovery, check denied or unavailable clipboard reads, a system
+paste of both text and a real file, typed text followed by **Add text**, and
+cancellation before a pending read or file ingest finishes. Confirm the
+original placement point, permission changes, world/layer changes, repeated
+requests, UI reload, and ordinary paste inside an editable field. Automated
+coverage lives in the objects, files and paste-window tests; the gesture
+results above do not establish system-paste behavior on every mobile browser.
+
+The clipboard follow-up passed the objects, files and spaces suites, alongside
+the existing input, widget, window and Help checks and a fresh production build.
+An isolated browser at 390 × 844 verified an empty-read fallback, system keyboard
+paste of plain text, and paste of a real PNG with companion filename text. The
+Objects list showed one text file and one 70-byte PNG; the companion filename
+did not become a separate text file. This was a responsive viewport check,
+not a physical-device touch or software-keyboard test.
+
+The pinch follow-up passed 105 input tests, 111 camera tests, 334 object tests,
+91 widget tests, 139 window tests and 28 Help tests, plus the production build.
+A live isolated browser check used simulated DOM TouchEvents: bringing fingers
+together pulled the camera from first person into third person, spreading them
+zoomed back in, and a carried cube moved from 10.56 to 16.60 units away without
+changing the camera distance. Releasing the second finger kept the cube held;
+releasing the original finger dropped it. This verifies the event routing in
+the running app; it does not replace a physical two-finger gesture check.
+
+Review regression checks also cover adding a new finger while a consumed
+Flatland carry-pinch finger remains down: that finger stays inactive until
+lifted. A clipboard provider advertising `Files` without readable bytes does
+not create a filename text object, even when its item list is empty or
+protected. This applies to both recovery-window and ordinary world paste.
+An isolated running browser verified both cases with simulated events before
+and after two successive reloads of the input and UI modules. The recovery
+window showed import guidance, and no filename objects were created.
+
+Rotation recovery passed 92 widget tests and 106 input tests, plus the production
+build. An isolated browser changed between 390 × 844 portrait and 844 × 390
+landscape, then returned to portrait. Circular controls remained inside the
+viewport before and after two UI reloads, with one widget layer and one circular
+layer. This responsive browser check does not replace physical-device rotation
+testing.

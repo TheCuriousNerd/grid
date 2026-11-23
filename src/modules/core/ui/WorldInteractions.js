@@ -88,6 +88,7 @@ import {
     readClipboardPayload,
     snapshotClipboardData
 } from '../files/ClipboardIngest.js';
+import { createClipboardPasteWindow } from './ClipboardPasteWindow.js';
 import { emptyObjectHelperData, EMPTY_OBJECT_LIBRARY_ITEM, SHAPE_OBJECT_LIBRARY_ITEMS } from './ObjectLibrary.js';
 
 const SNAP_POSITION = 0.5;
@@ -431,6 +432,8 @@ export class WorldInteractions {
         this._deleteConfirmationPending = false;
         this._confirmationLifetime = new AbortController();
         this.transformClipboard = null; // { position, rotation, scale } plain objects
+        this._clipboardPasteWindow = null;
+        this._clipboardPasteGeneration = 0;
         this.freeTransform = null; // { entity, controls, hud }
         this._propertyTransformSyncs = new Map(); // entityId -> Set<sync callback>
         this.entityPick = null; // { resolve, excludeIds }
@@ -595,6 +598,12 @@ export class WorldInteractions {
         // listener can interpret the physical Z as the "move down" binding.
         window.addEventListener('keydown', this._onGlobalKeyDown, true);
         window.addEventListener('paste', this._onClipboardPaste);
+        for (const event of ['context:changed', 'layer:changed']) {
+            this.grid.modules.on(event, () => this._cancelClipboardPaste());
+        }
+        this.grid.modules.on('permissions:changed', () => {
+            if (!this._canLocally('entity:spawn')) this._cancelClipboardPaste();
+        });
 
         // Window kind so placed/persisted properties windows can be rebuilt
         // live from their anchor entity (on reload, or by other users).
@@ -616,6 +625,7 @@ export class WorldInteractions {
         this.pointerTools?.destroy();
         this._destroyed = true;
         this._confirmationLifetime.abort();
+        this._cancelClipboardPaste();
 
         // End any active gesture so its capture-phase window listeners and
         // scene-graph helpers (gizmos, outlines) don't outlive the module.
@@ -648,6 +658,7 @@ export class WorldInteractions {
     }
 
     _prepareForWorldReplacement() {
+        this._cancelClipboardPaste();
         this._clearInteractionHoverHighlight();
         // A restore is a new world boundary: finish/cancel every gesture before
         // SpaceManager snapshots the rollback state, and prevent old history
@@ -2875,8 +2886,11 @@ export class WorldInteractions {
         return this._pasteClipboardPayload(payload, this._clipboardHotkeyPosition());
     }
 
-    async _pasteClipboardPayload(payload, point) {
-        if (this._destroyed) return 0;
+    async _pasteClipboardPayload(payload, point, { signal, canContinue = null } = {}) {
+        const active = () => !this._destroyed && !signal?.aborted
+            && (typeof canContinue !== 'function' || canContinue());
+        const guarded = !!signal || typeof canContinue === 'function';
+        if (!active()) return 0;
         const ui = this.grid.modules.get('core.ui');
         const basePosition = {
             x: Number(point?.x) || 0,
@@ -2888,7 +2902,7 @@ export class WorldInteractions {
 
         const spawnFile = async (file, index) => {
             const files = this.grid.modules.get('core.files');
-            if (!files?.api?.spawnFileEntity || this._destroyed ||
+            if (!files?.api?.spawnFileEntity || !active() ||
                 !this._canLocally('entity:spawn')) return null;
             let referenceEligible = false;
             try {
@@ -2901,14 +2915,17 @@ export class WorldInteractions {
                 ...basePosition,
                 x: basePosition.x + (index % 4) * 1.2,
                 z: basePosition.z + Math.floor(index / 4) * 1.2
-            }, { referenceEligible });
+            }, {
+                referenceEligible,
+                ...(guarded ? { canCommit: () => active() && this._canLocally('entity:spawn') } : {})
+            });
         };
 
         // A rich/file representation always wins. Clipboard providers commonly
         // include a filename or source URL as text beside the actual media.
         if (payload.files.length) {
             for (const [index, file] of payload.files.entries()) {
-                if (this._destroyed) break;
+                if (!active()) break;
                 try {
                     if (await spawnFile(file, index)) spawned++;
                     else failed++;
@@ -2933,7 +2950,7 @@ export class WorldInteractions {
             }
         }
 
-        if (this._destroyed) return spawned;
+        if (!active()) return spawned;
         if (!spawned && failed) {
             ui?.api?.showNotification?.('Could not paste clipboard content', 3000);
         } else if (!spawned) {
@@ -2951,26 +2968,70 @@ export class WorldInteractions {
                 'You do not have permission to paste files here', 2500);
             return 0;
         }
+        this._cancelClipboardPaste();
+        const request = {
+            generation: this._clipboardPasteGeneration,
+            context: this._clipboardPasteContext(),
+            point: { x: Number(point?.x) || 0, y: 1, z: Number(point?.z) || 0 }
+        };
         let payload;
         try {
             payload = await readClipboardPayload(clipboard);
         } catch (error) {
-            this.grid.modules.get('core.ui')?.api?.showNotification?.(
-                error?.message === 'Clipboard access is unavailable'
-                    ? 'Clipboard access is unavailable'
-                    : 'Clipboard access denied or unreadable',
-                2500
-            );
+            if (error?.name === 'AbortError') return 0;
+            // A denied WebKit read does not mean the clipboard is empty.
+            // The system Paste menu can still deliver a trusted paste event.
+        }
+        if (!this._clipboardPasteRequestActive(request)) return 0;
+        if (!payload?.files?.length && !payload?.text?.trim()) {
+            this._openClipboardPasteWindow(request);
             return 0;
         }
-        if (this._destroyed || !this._canLocally('entity:spawn')) return 0;
+        return await this._pasteClipboardPayload(payload, request.point, {
+            canContinue: () => this._clipboardPasteRequestActive(request)
+        });
+    }
 
-        const basePosition = {
-            x: Number(point?.x) || 0,
-            y: 1,
-            z: Number(point?.z) || 0
-        };
-        return await this._pasteClipboardPayload(payload, basePosition);
+    _clipboardPasteContext() {
+        const spaces = this.grid.modules.get('core.spaces')?.api;
+        return JSON.stringify([spaces?.getContext?.(), spaces?.getActiveLayer?.(),
+            this.grid.modules.get('core.users')?.api?.getCurrentUser?.()?.publicKey]);
+    }
+
+    _clipboardPasteRequestActive(request) {
+        return !this._destroyed && request.generation === this._clipboardPasteGeneration
+            && request.context === this._clipboardPasteContext()
+            && this._canLocally('entity:spawn');
+    }
+
+    _cancelClipboardPaste() {
+        this._clipboardPasteGeneration++;
+        const win = this._clipboardPasteWindow;
+        this._clipboardPasteWindow = null;
+        win?.close?.();
+    }
+
+    _openClipboardPasteWindow(request) {
+        if (!this._clipboardPasteRequestActive(request)) return;
+        let win;
+        win = createClipboardPasteWindow({
+            windowManager: this.windowManager,
+            onPaste: (payload, { signal } = {}) => {
+                if (!this._clipboardPasteRequestActive(request)) return 0;
+                return this._pasteClipboardPayload(payload, request.point, {
+                    signal, canContinue: () => this._clipboardPasteRequestActive(request)
+                });
+            },
+            onClose: () => {
+                if (this._clipboardPasteWindow === win) {
+                    this._clipboardPasteWindow = null;
+                    this._clipboardPasteGeneration++;
+                }
+            }
+        });
+        this._clipboardPasteWindow = win;
+        if (!win) this.grid.modules.get('core.ui')?.api?.showNotification?.(
+            'Use the system Paste menu, or import the file from Files.', 3500);
     }
 
     _onEntityRightClick({ entityId, screenX, screenY, source }) {

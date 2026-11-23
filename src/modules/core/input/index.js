@@ -77,7 +77,10 @@ export default {
             resolveCanvasMode: () => grid.modules.get('core.scene')?.viewMode === 'flatland',
             // With the primary action set to Draw, an interact-mode finger
             // drag is a stroke rather than a synthetic mouse drag.
-            resolveStrokeTool: () => grid.modules.get('core.ui')?.api?.getTouchStrokeTool?.() || null
+            resolveStrokeTool: () => grid.modules.get('core.ui')?.api?.getTouchStrokeTool?.() || null,
+            // A carried object owns wheel depth even in Flatland. Resolve live
+            // so a UI reload cannot leave touch bound to a stale drag state.
+            resolveObjectDrag: () => !!grid.modules.get('core.ui')?.worldInteractions?.dragState
         });
         // Interact mode is session state, but a hot reload is not a new
         // session: the user double-tapped into it and the swap must not
