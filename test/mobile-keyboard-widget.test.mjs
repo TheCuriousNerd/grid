@@ -186,6 +186,8 @@ class FakeWidgetManager {
         const el = this.document.createElement('section');
         el.dataset = {};
         el.classList = new FakeClassList();
+        el.appendChild(definition.content);
+        this.document.body.appendChild(el);
         const handle = {
             id,
             kind,
@@ -211,6 +213,7 @@ class FakeWidgetManager {
         if (!widget) return false;
         this.widgets.delete(id);
         widget.definition.onDestroy?.(widget);
+        widget.el.remove();
         return true;
     }
 }
@@ -325,6 +328,77 @@ test('opening focuses the keyboard proxy, hides the circle, and a page tap resto
     widget.hide();
     assert.equal(h.document.activeElement, h.document.body,
         'hiding the managed widget also dismisses the software keyboard');
+});
+
+
+test('the native touch target is the pre-mounted editable input and stays mounted during focus', (t) => {
+    const h = harness(t, { active: true });
+    const widget = h.manager.get(MOBILE_KEYBOARD_WIDGET_ID);
+    const content = widget.definition.content;
+    const proxy = h.component.proxy;
+    assert.ok(proxy, 'the input exists before any gesture rather than being created by a click');
+    assert.equal(proxy.type, 'text');
+    assert.equal(proxy.getAttribute('inputmode'), 'text');
+    assert.equal(proxy.getAttribute('autocorrect'), 'off');
+    assert.equal(proxy.parentNode, content);
+    assert.ok(content.contains(h.component.button));
+    assert.ok(h.document.body.contains(proxy));
+
+    // Native input activation focuses the touched field directly. No button
+    // click, delayed callback, or programmatic focus proxy is needed.
+    h.component._openKeyboard = () => assert.fail('native input focus must not depend on button click');
+    proxy.focus();
+    assert.equal(h.document.activeElement, proxy);
+    assert.equal(widget.el.dataset.keyboardOpen, 'true');
+    assert.equal(proxy.parentNode, content, 'focus must not reparent the live input');
+    assert.notEqual(proxy.hidden, true);
+    assert.notEqual(content.hidden, true);
+    assert.notEqual(widget.el.hidden, true);
+    h.document.dispatch('pointerdown', proxy);
+    h.document.dispatch('touchstart', proxy);
+    assert.equal(h.document.activeElement, proxy, 'touching the editable target cannot dismiss it');
+
+    h.document.dispatch('touchstart', h.document.body);
+    assert.equal(h.document.activeElement, h.document.body);
+    assert.equal(widget.el.dataset.keyboardOpen, 'false');
+    assert.equal(proxy.parentNode, content, 'the same input remains ready for the next native tap');
+});
+
+test('keyboard target has a real touch box and opening hides only the icon', (t) => {
+    const h = harness(t, { active: true });
+    const css = h.document.getElementById('grid-mobile-keyboard-widget-styles').textContent;
+    const target = css.match(/^\s*\.grid-mobile-keyboard-proxy\s*\{([^}]+)\}/m)?.[1];
+    assert.ok(target);
+    assert.match(target, /width:\s*48px/);
+    assert.match(target, /height:\s*48px/);
+    assert.match(target, /pointer-events:\s*auto/);
+    assert.match(target, /opacity:\s*1\s*;/);
+    assert.doesNotMatch(target, /clip-path|visibility:\s*hidden|display:\s*none/);
+    const openTarget = css.match(/\.grid-mobile-keyboard-widget--open \.grid-mobile-keyboard-proxy\s*\{([^}]+)\}/)?.[1];
+    assert.ok(openTarget);
+    assert.doesNotMatch(openTarget, /visibility|display|opacity|clip-path/,
+        'DOM focus must not hide the input or its ancestor before WebKit opens the keyboard');
+    assert.doesNotMatch(css, /\.grid-mobile-keyboard-widget--open\s*\{[^}]*visibility:\s*hidden/);
+    assert.match(css, /\.grid-mobile-keyboard-widget--open \.grid-mobile-keyboard-button\s*\{\s*visibility:\s*hidden/);
+});
+
+test('input dependency reload twice replaces the native touch target and releases old focus', (t) => {
+    const h = harness(t, { active: true });
+    for (let iteration = 0; iteration < 2; iteration++) {
+        const previous = h.component.proxy;
+        previous.focus();
+        assert.equal(h.document.activeElement, previous);
+        h.grid.modules.emit('module:unloaded', { id: 'core.input' });
+        assert.equal(h.document.activeElement, h.document.body);
+        assert.equal(h.document.body.contains(previous), false);
+        assert.equal(h.manager.get(MOBILE_KEYBOARD_WIDGET_ID), null);
+        h.grid.modules.emit('module:loaded', { id: 'core.input' });
+        const current = h.component.proxy;
+        assert.ok(current);
+        assert.notEqual(current, previous);
+        assert.ok(h.document.body.contains(current));
+        assert.equal(h.manager.get(MOBILE_KEYBOARD_WIDGET_ID).el.dataset.keyboardOpen, undefined);
+    }
 });
 
 test('text input falls back to binding-shaped key events without duplicating usable keydown', (t) => {

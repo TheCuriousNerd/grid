@@ -82,6 +82,7 @@ import {
     shouldConfirmObjectDelete
 } from '../src/modules/core/ui/DeletionPreferences.js';
 import {
+    clipboardAdvertisesFiles,
     clipboardExtensionForMimeType,
     readClipboardPayload,
     snapshotClipboardData
@@ -102,6 +103,7 @@ test('paste-event files take precedence over filename and source text', () => {
     const gif = new File(['GIF89a'], 'dancing-cat.gif', { type: 'image/gif' });
     const payload = snapshotClipboardData({
         files: [gif],
+        types: ['Files', 'text/plain'],
         items: [{
             kind: 'file',
             getAsFile: () => gif
@@ -115,6 +117,30 @@ test('paste-event files take precedence over filename and source text', () => {
     assert.equal(payload.files[0], gif,
         'the genuine File identity remains available to the Electron reference bridge');
     assert.equal(payload.text, '');
+});
+
+test('paste snapshots reject companion text when a file is advertised without readable bytes', () => {
+    for (const shape of ['type only', 'protected items', 'protected types', 'DOMStringList']) {
+        let textReads = 0;
+        const clipboardData = {
+            files: [], items: [], types: ['Files', 'text/plain'],
+            getData() { textReads++; return 'copied-video.mp4'; }
+        };
+        if (shape === 'protected items') Object.defineProperty(clipboardData, 'items', {
+            get() { throw new Error('protected'); }
+        });
+        if (shape === 'protected types') {
+            clipboardData.items = [{ kind: 'file', getAsFile: () => null }];
+            Object.defineProperty(clipboardData, 'types', { get() { throw new Error('protected'); } });
+        }
+        if (shape === 'DOMStringList') clipboardData.types = { contains: type => type === 'Files' };
+        assert.equal(clipboardAdvertisesFiles(clipboardData), true, shape);
+        assert.deepEqual(snapshotClipboardData(clipboardData), { files: [], text: '' }, shape);
+        assert.equal(textReads, 0, shape);
+    }
+    const text = { files: [], items: [], types: ['text/plain', 'text/uri-list'], getData: () => 'https://example.test/file.mp4' };
+    assert.equal(clipboardAdvertisesFiles(text), false);
+    assert.deepEqual(snapshotClipboardData(text), { files: [], text: 'https://example.test/file.mp4' });
 });
 
 test('rich clipboard reads keep GIF and video bytes instead of companion text', async () => {
@@ -786,6 +812,13 @@ class FakeElement {
     addEventListener(type, listener) {
         if (!this.listeners.has(type)) this.listeners.set(type, []);
         this.listeners.get(type).push(listener);
+    }
+
+    removeEventListener(type, listener) {
+        const handlers = this.listeners.get(type);
+        if (!handlers) return;
+        const index = handlers.indexOf(listener);
+        if (index >= 0) handlers.splice(index, 1);
     }
 
     dispatch(type, overrides = {}) {
@@ -1503,6 +1536,22 @@ test('the paste hotkey places copied files in front of the camera and ignores co
         z: expected.z
     });
     assert.deepEqual(spawned[0].options, { referenceEligible: false });
+});
+
+test('the paste hotkey never creates filename text from unavailable file bytes', async (t) => {
+    const harness = createHarness(t);
+    let spawns = 0;
+    harness.modulesById.set('core.files', { api: { async spawnFileEntity() { spawns++; } } });
+    const interactions = new WorldInteractions(harness.grid, harness.windowManager);
+    let prevented = 0;
+    const result = await interactions._onClipboardPaste({
+        target: harness.document.body,
+        clipboardData: { files: [], items: [], types: ['Files', 'text/plain'], getData: () => 'movie.mov' },
+        preventDefault() { prevented++; }
+    });
+    assert.equal(result, false);
+    assert.equal(spawns, 0);
+    assert.equal(prevented, 0, 'unsupported payload remains available to its native recipient');
 });
 
 test('the paste hotkey leaves editable fields and browser surfaces in control', async (t) => {
@@ -10698,4 +10747,247 @@ test('manual hierarchy uses source bone sibling order while preserving explicit 
     assert.deepEqual(ids({ boneOrder: true }), [user.id, spine.id, prop.id, arm.id, leg.id]);
     assert.deepEqual(ids({ boneOrder: false }), entities.map(entity => entity.id));
     assert.deepEqual(ids({ boneOrder: true, manualOrder: [arm.id] }), [user.id, arm.id, prop.id, spine.id, leg.id]);
+});
+
+
+function clipboardFallbackHarness(t) {
+    let interactions;
+    t.after(() => interactions?.destroy());
+    const harness = createHarness(t);
+    const current = { context: { type: 'home', owner: 'clipboard-user' }, layer: 0, user: 'clipboard-user', allowed: true };
+    const notifications = [];
+    const spawned = [];
+    Object.assign(harness.modulesById.get('core.spaces').api, {
+        getContext: () => current.context,
+        getActiveLayer: () => current.layer
+    });
+    harness.modulesById.set('core.users', { api: { getCurrentUser: () => ({ publicKey: current.user }) } });
+    harness.modulesById.set('core.permissions', { api: { can: action => action !== 'entity:spawn' || current.allowed } });
+    harness.modulesById.get('core.ui').api.showNotification = message => notifications.push(message);
+    harness.modulesById.set('core.files', { api: { async spawnFileEntity(file, position, options) {
+        spawned.push({ file, position, options });
+        return { id: `clipboard-spawn-${spawned.length}` };
+    } } });
+    interactions = new WorldInteractions(harness.grid, harness.windowManager);
+    interactions.init();
+    return { ...harness, interactions, current, notifications, spawned };
+}
+
+function clipboardNativePaste(win, { files = [], text = '' } = {}) {
+    const target = win.content.querySelector('.grid-clipboard-paste-target');
+    assert.ok(target, 'the recovery window provides a real editable paste target');
+    const handler = target.listeners.get('paste')?.[0];
+    assert.equal(typeof handler, 'function');
+    return {
+        target,
+        run: () => handler({
+            target,
+            clipboardData: {
+                files,
+                items: files.map(file => ({ kind: 'file', getAsFile: () => file })),
+                getData: () => text
+            },
+            preventDefault() {},
+            stopPropagation() {}
+        })
+    };
+}
+
+function deferredClipboardRead() {
+    let resolve;
+    const promise = new Promise(done => { resolve = done; });
+    return { promise, resolve };
+}
+
+test('unavailable, denied and empty clipboard reads open native paste recovery without false failure notifications', async t => {
+    for (const [label, clipboard] of [
+        ['unavailable', {}],
+        ['denied', { async read() { throw new DOMException('denied', 'NotAllowedError'); } }],
+        ['empty', { async read() { return []; }, async readText() { return ''; } }]
+    ]) {
+        await t.test(label, async t => {
+            const h = clipboardFallbackHarness(t);
+            assert.equal(await h.interactions._pasteFromClipboard({ x: 4, y: 0, z: 9 }, clipboard), 0);
+            assert.equal(h.windowManager.windows.size, 1);
+            assert.equal(h.windowManager.created.title, 'Paste into Grid');
+            assert.ok(h.windowManager.created.content.querySelector('.grid-clipboard-paste-target'));
+            assert.deepEqual(h.notifications, [], 'failed access does not claim that clipboard content is empty or unsupported');
+            assert.equal(h.spawned.length, 0);
+        });
+    }
+});
+
+test('native recovery pastes files and text through live core.files at the captured world point', async t => {
+    const h = clipboardFallbackHarness(t);
+    const point = { x: 12, y: 0, z: -7 };
+    const pending = deferredClipboardRead();
+    const opening = h.interactions._pasteFromClipboard(point, { read: () => pending.promise });
+    point.x = 90;
+    point.z = 91;
+    pending.resolve([]);
+    await opening;
+    let staleCalls = 0;
+    h.modulesById.set('core.files', { api: { spawnFileEntity() { staleCalls++; } } });
+    const win = h.windowManager.created;
+    const first = new File(['GIF89a'], 'mobile-animation.gif', { type: 'image/gif' });
+    const second = new File(['movie'], 'mobile-clip.mov', { type: 'video/quicktime' });
+    const calls = [];
+    const replacement = { api: { async spawnFileEntity(file, position, options) {
+        assert.equal(typeof options.canCommit, 'function');
+        assert.equal(options.canCommit(), true, 'the second live service receives current commit authority');
+        calls.push({ module: 'second-live', file, position, options });
+        return { id: 'second-result' };
+    } } };
+    h.modulesById.set('core.files', { api: { async spawnFileEntity(file, position, options) {
+        assert.equal(typeof options.canCommit, 'function');
+        assert.equal(options.canCommit(), true, 'ingest remains authorized before the recovery window closes');
+        calls.push({ module: 'first-live', file, position, options });
+        h.modulesById.set('core.files', replacement);
+        return { id: 'first-result' };
+    } } });
+    const native = clipboardNativePaste(win, { files: [first, second], text: 'mobile-animation.gif' });
+    assert.equal(await native.run(), true);
+    assert.equal(staleCalls, 0);
+    assert.deepEqual(calls.map(({ module, file, position, options }) => ({ module, file, position, options: { referenceEligible: options.referenceEligible } })), [
+        { module: 'first-live', file: first, position: { x: 12, y: 1, z: -7 }, options: { referenceEligible: false } },
+        { module: 'second-live', file: second, position: { x: 13.2, y: 1, z: -7 }, options: { referenceEligible: false } }
+    ]);
+    assert.equal(h.windowManager.windows.size, 0, 'successful ingest closes recovery');
+    assert.ok(calls.every(call => call.options.canCommit() === false), 'closed recovery retires commit guards after accepted ingest');
+    assert.deepEqual(h.notifications, []);
+    await h.interactions._pasteFromClipboard({ x: 2, z: 3 }, {});
+    const textPaste = clipboardNativePaste(h.windowManager.created, { text: 'Text from the system Paste menu' });
+    assert.equal(await textPaste.run(), true);
+    const textCall = calls.at(-1);
+    assert.equal(textCall.file.type, 'text/plain');
+    assert.equal(await textCall.file.text(), 'Text from the system Paste menu');
+    assert.deepEqual(textCall.position, { x: 2, y: 1, z: 3 });
+});
+
+test('clipboard recovery ignores late reads and native events across context, layer, profile, world and teardown boundaries', async t => {
+    for (const boundary of ['context', 'layer', 'profile', 'world', 'destroy']) {
+        await t.test(boundary, async t => {
+            const h = clipboardFallbackHarness(t);
+            await h.interactions._pasteFromClipboard({ x: 1, z: 2 }, {});
+            const win = h.windowManager.created;
+            const delayedNativePaste = clipboardNativePaste(win, { text: 'old world content' });
+            if (boundary === 'context') {
+                h.current.context = { type: 'visiting', owner: 'other-user' };
+                h.grid.modules.emit('context:changed', {});
+            } else if (boundary === 'layer') {
+                h.current.layer = 1;
+                h.grid.modules.emit('layer:changed', {});
+            } else if (boundary === 'profile') {
+                h.current.user = 'replacement-profile';
+            } else if (boundary === 'world') h.grid.modules.emit('world:before-replace', {});
+            else h.interactions.destroy();
+            assert.equal(await delayedNativePaste.run(), false);
+            assert.equal(h.spawned.length, 0);
+            assert.deepEqual(h.notifications, []);
+            if (boundary !== 'profile') assert.equal(h.windowManager.windows.size, 0, 'lifecycle cancellation closes its managed window');
+        });
+    }
+    await t.test('an in-flight programmatic read cannot open or place into a replacement context', async t => {
+        const h = clipboardFallbackHarness(t);
+        const pending = deferredClipboardRead();
+        const result = h.interactions._pasteFromClipboard({ x: 1, z: 2 }, { read: () => pending.promise });
+        h.current.context = { type: 'visiting', owner: 'new-world' };
+        pending.resolve([{ types: ['text/plain'], async getType() { return new Blob(['stale read'], { type: 'text/plain' }); } }]);
+        assert.equal(await result, 0);
+        assert.equal(h.windowManager.windows.size, 0);
+        assert.equal(h.spawned.length, 0);
+    });
+});
+
+test('a repeated clipboard request closes the older recovery and invalidates its pending read and callbacks', async t => {
+    const h = clipboardFallbackHarness(t);
+    const pending = deferredClipboardRead();
+    const olderRead = h.interactions._pasteFromClipboard({ x: 50, z: 50 }, { read: () => pending.promise });
+    await h.interactions._pasteFromClipboard({ x: 3, z: 4 }, {});
+    const first = h.windowManager.created;
+    const oldNativePaste = clipboardNativePaste(first, { text: 'obsolete content' });
+    await h.interactions._pasteFromClipboard({ x: 5, z: 6 }, {});
+    const newest = h.windowManager.created;
+    assert.notEqual(newest, first);
+    assert.equal(h.windowManager.windows.has(first), false);
+    assert.equal(h.windowManager.windows.size, 1);
+    pending.resolve([{ types: ['text/plain'], async getType() { return new Blob(['old API result'], { type: 'text/plain' }); } }]);
+    assert.equal(await olderRead, 0);
+    assert.equal(await oldNativePaste.run(), false);
+    assert.equal(h.spawned.length, 0);
+    assert.equal(await clipboardNativePaste(newest, { text: 'current content' }).run(), true);
+    assert.equal(await h.spawned[0].file.text(), 'current content');
+    assert.deepEqual(h.spawned[0].position, { x: 5, y: 1, z: 6 });
+    assert.deepEqual(h.notifications, []);
+});
+
+test('clipboard recovery rechecks permission and file-service availability before placement and between files', async t => {
+    const h = clipboardFallbackHarness(t);
+    await h.interactions._pasteFromClipboard({ x: 1, z: 2 }, {});
+    const file = new File(['GIF89a'], 'restricted.gif', { type: 'image/gif' });
+    const win = h.windowManager.created;
+    h.current.allowed = false;
+    assert.equal(await clipboardNativePaste(win, { files: [file] }).run(), false);
+    assert.equal(h.spawned.length, 0, 'permission changes are rechecked even before the change event arrives');
+    h.grid.modules.emit('permissions:changed', {});
+    assert.equal(h.windowManager.windows.size, 0);
+    h.current.allowed = true;
+    await h.interactions._pasteFromClipboard({ x: 1, z: 2 }, {});
+    h.modulesById.delete('core.files');
+    assert.equal(await clipboardNativePaste(h.windowManager.created, { files: [file] }).run(), false);
+    assert.equal(h.spawned.length, 0, 'unloaded file service is not retained by recovery');
+    await h.interactions._pasteFromClipboard({ x: 1, z: 2 }, {});
+    const firstSpawn = deferredClipboardRead();
+    let calls = 0;
+    h.modulesById.set('core.files', { api: { spawnFileEntity() { calls++; return firstSpawn.promise; } } });
+    const ingest = clipboardNativePaste(h.windowManager.created, { files: [file, file] }).run();
+    await Promise.resolve();
+    assert.equal(calls, 1);
+    h.current.allowed = false;
+    h.grid.modules.emit('permissions:changed', {});
+    firstSpawn.resolve({ id: 'already-authorized-first-file' });
+    await ingest;
+    assert.equal(calls, 1, 'revocation stops the batch before the next file is spawned');
+});
+
+
+test('closing clipboard recovery invalidates the commit guard of a deferred file ingest', async t => {
+    const h = clipboardFallbackHarness(t);
+    await h.interactions._pasteFromClipboard({ x: 9, z: 10 }, {});
+    const win = h.windowManager.created;
+    const deferred = deferredClipboardRead();
+    let canCommit;
+    let accepted = 0;
+    h.modulesById.set('core.files', { api: { async spawnFileEntity(file, position, options) {
+        canCommit = options.canCommit;
+        assert.equal(canCommit(), true);
+        await deferred.promise;
+        if (!canCommit()) return null;
+        accepted++;
+        return { id: 'late-file' };
+    } } });
+    const file = new File(['GIF89a'], 'deferred.gif', { type: 'image/gif' });
+    const ingest = clipboardNativePaste(win, { files: [file] }).run();
+    await Promise.resolve();
+    assert.equal(typeof canCommit, 'function');
+    win.close();
+    assert.equal(canCommit(), false, 'closing the visible paste request withdraws deferred commit authority');
+    deferred.resolve();
+    assert.equal(await ingest, false);
+    assert.equal(accepted, 0);
+    assert.deepEqual(h.notifications, []);
+});
+
+test('an explicitly cancelled clipboard read does not reopen recovery or report an empty clipboard', async t => {
+    const h = clipboardFallbackHarness(t);
+    let textReads = 0;
+    const result = await h.interactions._pasteFromClipboard({ x: 4, z: 5 }, {
+        async read() { throw new DOMException('Paste cancelled', 'AbortError'); },
+        async readText() { textReads++; return 'unintended fallback text'; }
+    });
+    assert.equal(result, 0);
+    assert.equal(textReads, 0);
+    assert.equal(h.windowManager.windows.size, 0, 'cancelling the compatibility paste dialog does not open another dialog');
+    assert.equal(h.spawned.length, 0);
+    assert.deepEqual(h.notifications, []);
 });

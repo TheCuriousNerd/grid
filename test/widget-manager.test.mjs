@@ -1077,6 +1077,82 @@ test('ungrouping a free group near the right edge spaces members inward', (t) =>
     assert.ok(first.x < lead.x && second.x < first.x);
 });
 
+test('rotation follows settled layer geometry, late safe-area changes and cleans up on reload', (t) => {
+    const previousWindow = globalThis.window;
+    const frames = new Map();
+    let nextFrame = 0;
+    const observers = [];
+    const view = new EventTarget();
+    view.visualViewport = new EventTarget();
+    view.screen = { orientation: new EventTarget() };
+    view.requestAnimationFrame = callback => { frames.set(++nextFrame, callback); return nextFrame; };
+    view.cancelAnimationFrame = id => frames.delete(id);
+    view.ResizeObserver = class {
+        constructor(callback) { this.callback = callback; this.targets = []; observers.push(this); }
+        observe(target) { this.targets.push(target); }
+        disconnect() { this.disconnected = true; }
+    };
+    globalThis.window = view;
+    t.after(() => {
+        if (previousWindow === undefined) delete globalThis.window;
+        else globalThis.window = previousWindow;
+    });
+    const h = createHarness(t);
+    const manager = initManager(h);
+    let bounds = { left: 0, top: 0, width: 800, height: 320 };
+    manager.layer.getBoundingClientRect = () => bounds;
+    manager.registerKind('example:rotation', () => ({
+        chrome: 'bare', content: 'R', width: 48, ariaLabel: 'Rotation',
+        cornerSnapping: { size: 48, gap: 10, edge: 20 }
+    }), { owner: 'ext.rotation', singleton: false });
+    const circle = manager.create({ id: 'rotation-circle', kind: 'example:rotation' });
+    circle.el.getBoundingClientRect = () => ({ width: 48, height: 48 });
+    circle.setCornerSlot({ corner: 'bottom-right', axis: 'horizontal', index: 1 });
+    const logicalSlot = { ...circle.cornerSlot };
+    const initialWrites = h.storageWrites.length;
+    const tick = () => {
+        const callbacks = [...frames.values()]; frames.clear();
+        for (const callback of callbacks) callback();
+    };
+
+    view.dispatchEvent(new Event('resize'));
+    view.screen.orientation.dispatchEvent(new Event('change'));
+    assert.equal(frames.size, 1, 'orientation and resize coalesce');
+    tick();
+    assert.equal(circle.x, 674, 'first frame still has landscape geometry');
+    bounds = { ...bounds, width: 390, height: 760 };
+    tick();
+    assert.deepEqual([circle.x, circle.y], [264, 692]);
+    assert.deepEqual(circle.cornerSlot, logicalSlot);
+    assert.equal(h.storageWrites.length, initialWrites, 'corner reflow does not rewrite saved layout');
+    assert.deepEqual(observers[0].targets, [manager.layer, manager.circularLayer]);
+
+    // Safe-area changes can arrive after the window event has already settled.
+    bounds = { ...bounds, width: 370, height: 730 };
+    observers[0].callback(); tick(); tick();
+    assert.deepEqual([circle.x, circle.y], [244, 662]);
+    bounds = { ...bounds, width: 0, height: 0 };
+    observers[0].callback(); tick(); tick();
+    assert.deepEqual([circle.x, circle.y], [244, 662], 'hidden layers must not overwrite positions with zero bounds');
+    view.visualViewport.dispatchEvent(new Event('resize'));
+    tick(); // teardown between the first and second browser frame
+    manager.destroy();
+    assert.equal(frames.size, 0);
+    assert.equal(observers[0].disconnected, true);
+    view.dispatchEvent(new Event('resize'));
+    view.visualViewport.dispatchEvent(new Event('resize'));
+    view.screen.orientation.dispatchEvent(new Event('change'));
+    observers[0].callback();
+    assert.equal(frames.size, 0, 'late callbacks cannot revive a destroyed manager');
+
+    const replacement = initManager(h);
+    assert.equal(observers.length, 2);
+    view.dispatchEvent(new Event('resize'));
+    assert.equal(frames.size, 1, 'only replacement schedules layout');
+    replacement.destroy();
+    assert.equal(frames.size, 0);
+});
+
 test('a temporarily missing group lead does not prevent resize clamping', (t) => {
     const harness = createHarness(t, {
         orphan: {
@@ -1819,4 +1895,238 @@ test('auto-hide respects live native hit-testing for partial/full overlap, layou
     harness.document.elementFromPoint = () => canvas;
     move(725, 274);
     assert.equal(tucked(), false, 'the scene canvas permits ordinary footprint hover');
+});
+
+function pointerWindow(t) {
+    const previous = globalThis.window;
+    const listeners = new Map();
+    const idle = new Set();
+    globalThis.window = {
+        addEventListener(type, listener) {
+            if (!listeners.has(type)) listeners.set(type, new Set());
+            listeners.get(type).add(listener);
+        },
+        removeEventListener(type, listener) { listeners.get(type)?.delete(listener); }
+    };
+    t.after(() => { globalThis.window = previous; });
+    return {
+        fire(type, event = {}) {
+            for (const handler of [...(listeners.get(type) || [])]) handler({ type, ...event });
+        },
+        markIdle() { for (const handlers of listeners.values()) for (const fn of handlers) idle.add(fn); },
+        active() { return [...listeners.values()].reduce((sum, handlers) => sum + [...handlers].filter(fn => !idle.has(fn)).length, 0); }
+    };
+}
+
+function circularPointerFixture(t, options = {}) {
+    const win = pointerWindow(t);
+    const harness = createHarness(t);
+    const manager = initManager(harness);
+    win.markIdle();
+    manager.layer.getBoundingClientRect = () => ({ left: 0, top: 0, width: 800, height: 600 });
+    const widget = manager.create({
+        id: 'finger-circle', owner: 'ext.touch-circles', chrome: 'bare',
+        width: 48, cornerSnapping: { size: 48, gap: 10, edge: 20, snapDistance: 80 }, ...options
+    });
+    widget.setPosition(300, 300);
+    widget.el.getBoundingClientRect = () => ({ left: widget.x, top: widget.y, width: 48, height: 48 });
+    let prevented = 0;
+    let stopped = 0;
+    const event = (type, values = {}) => ({
+        type, target: widget.el, button: 0, pointerType: 'touch', pointerId: 7,
+        clientX: 324, clientY: 324, detail: 1,
+        preventDefault() { prevented++; },
+        stopImmediatePropagation() { stopped++; }, ...values
+    });
+    return {
+        win, harness, manager, widget, event,
+        dispatch(type, values) {
+            const value = event(type, values);
+            for (const handler of widget.el.listeners.get(type) || []) handler(value);
+            return value;
+        },
+        counts: () => ({ prevented, stopped })
+    };
+}
+
+test('circular widgets accept finger and pen drags without activating their action or another pointer', (t) => {
+    const { win, harness, manager, widget, event, dispatch, counts } = circularPointerFixture(t);
+    const capture = new Set();
+    widget.el.setPointerCapture = id => capture.add(id);
+    widget.el.hasPointerCapture = id => capture.has(id);
+    widget.el.releasePointerCapture = id => capture.delete(id);
+    const writes = harness.storageWrites.length;
+    dispatch('pointerdown');
+    assert.deepEqual(counts(), { prevented: 0, stopped: 0 }, 'a native tap retains its focus/default behavior');
+    dispatch('mousedown');
+    assert.deepEqual(counts(), { prevented: 1, stopped: 1 }, 'compatibility mouse cannot start the action’s second drag');
+    win.fire('pointermove', event('pointermove', { pointerId: 1, clientX: 500 }));
+    win.fire('pointerup', { pointerId: 1 });
+    win.fire('pointercancel', { pointerId: 1 });
+    assert.deepEqual([widget.x, widget.y], [300, 300]);
+    assert.ok(manager._dragState);
+    dispatch('pointerdown', { pointerId: 8 });
+    assert.equal(manager._dragState.pointerId, 7, 'another finger does not replace the owning gesture');
+    win.fire('pointermove', event('pointermove', { clientX: 327 }));
+    assert.equal(harness.storageWrites.length, writes, 'jitter does not move or persist');
+    win.fire('pointermove', event('pointermove', { clientX: 424, clientY: 374 }));
+    assert.deepEqual([widget.x, widget.y], [400, 350]);
+    assert.equal(capture.has(7), true);
+    win.fire('lostpointercapture', { pointerId: 7, target: new FakeElement('button') });
+    assert.ok(manager._dragState, 'transferring implicit child capture to the widget keeps dragging');
+    assert.equal(harness.storageWrites.length, writes, 'movement is persisted only on release');
+    win.fire('pointerup', { pointerId: 7 });
+    assert.equal(manager._dragState, null);
+    assert.equal(capture.size, 0);
+    assert.equal(win.active(), 0, 'every gesture listener is removed');
+    assert.deepEqual([harness.storage.get(WIDGET_LAYOUT_KEY)[widget.id].x, harness.storage.get(WIDGET_LAYOUT_KEY)[widget.id].y], [400, 350]);
+    const afterMove = counts();
+    dispatch('click', { pointerId: 99 });
+    assert.deepEqual(counts(), afterMove, 'a different pointer’s click is not swallowed');
+    dispatch('click', { detail: 0 });
+    assert.deepEqual(counts(), afterMove, 'keyboard/programmatic activation remains available');
+    dispatch('click');
+    assert.equal(counts().stopped, afterMove.stopped + 1, 'the real drag cannot open the action');
+    dispatch('pointerdown', { pointerType: 'pen', pointerId: 8, clientX: 424, clientY: 374 });
+    win.fire('pointermove', event('pointermove', { pointerType: 'pen', pointerId: 8, clientX: 484, clientY: 414 }));
+    win.fire('pointerup', { pointerId: 8 });
+    assert.deepEqual([widget.x, widget.y], [460, 390], 'pen uses the same persistent placement path');
+});
+
+test('a stationary circular-control tap keeps its native click and the next tap works after a drag', (t) => {
+    const { win, widget, event, dispatch, counts } = circularPointerFixture(t);
+    dispatch('pointerdown');
+    win.fire('pointerup', { pointerId: 7 });
+    dispatch('click');
+    assert.deepEqual(counts(), { prevented: 0, stopped: 0 });
+    dispatch('pointerdown');
+    win.fire('pointermove', event('pointermove', { clientX: 400 }));
+    win.fire('pointerup', { pointerId: 7 });
+    const before = counts();
+    dispatch('pointerdown');
+    win.fire('pointerup', { pointerId: 7 });
+    dispatch('click');
+    assert.deepEqual(counts(), before, 'a new deliberate tap retires old drag-click suppression');
+    assert.equal(widget._suppressPointerClickUntil, 0);
+});
+
+test('circular native keyboard input keeps focus on taps and blurs only for a real drag', (t) => {
+    const { win, manager, event, dispatch, counts } = circularPointerFixture(t);
+    const proxy = new FakeElement('input');
+    proxy.setAttribute('data-grid-mobile-keyboard-proxy', 'true');
+    let blur = 0;
+    proxy.blur = () => blur++;
+    proxy.closest = selector => selector.startsWith('input,') || selector === '[data-grid-mobile-keyboard-proxy]' ? proxy : null;
+    dispatch('pointerdown', { target: proxy });
+    assert.deepEqual(counts(), { prevented: 0, stopped: 0 }, 'touch browsers retain the editable input’s default focus');
+    win.fire('pointermove', event('pointermove', { clientX: 326 }));
+    assert.equal(blur, 0);
+    win.fire('pointerup', { pointerId: 7 });
+    assert.equal(blur, 0);
+    dispatch('mousedown', { target: proxy });
+    assert.deepEqual(counts(), { prevented: 0, stopped: 0 }, 'the stationary compatibility mouse default can focus the real input');
+    dispatch('pointerdown', { target: proxy });
+    win.fire('pointermove', event('pointermove', { clientX: 380 }));
+    assert.equal(blur, 1);
+    win.fire('pointerup', { pointerId: 7 });
+    assert.equal(manager._dragState, null);
+    const beforeMouse = counts();
+    dispatch('mousedown', { target: proxy });
+    assert.deepEqual(counts(), { prevented: beforeMouse.prevented + 1, stopped: beforeMouse.stopped + 1 }, 'a real drag cannot refocus the keyboard through compatibility mouse');
+    dispatch('pointerdown', { target: proxy });
+    win.fire('pointerup', { pointerId: 7 });
+    const beforeTap = counts();
+    dispatch('mousedown', { target: proxy });
+    assert.deepEqual(counts(), beforeTap, 'the next deliberate tap focuses normally');
+    proxy.removeAttribute('data-grid-mobile-keyboard-proxy');
+    dispatch('pointerdown', { target: proxy });
+    assert.equal(manager._dragState, null, 'ordinary editable controls retain text-selection and editing gestures');
+});
+
+test('circle pointer cancellation, capture loss, lock, removal and unload all release gesture listeners', (t) => {
+    const { win, manager, widget, event, dispatch } = circularPointerFixture(t);
+    for (const type of ['pointercancel', 'lostpointercapture', 'blur', 'pagehide']) {
+        dispatch('pointerdown');
+        win.fire('pointermove', event('pointermove', { clientX: widget.x + 34, clientY: widget.y + 24 }));
+        win.fire(type, { pointerId: 7 });
+        assert.equal(manager._dragState, null, type);
+        assert.equal(win.active(), 0, type);
+    }
+    dispatch('pointerdown');
+    widget.setMovementLocked(true);
+    assert.equal(manager._dragState, null);
+    dispatch('pointerdown');
+    assert.equal(manager._dragState, null, 'movement lock is authoritative');
+    widget.setMovementLocked(false);
+    widget._options.pointerDrag = false;
+    dispatch('pointerdown');
+    assert.equal(manager._dragState, null, 'specialized hold controls can own their pointer contract');
+    widget._options.pointerDrag = true;
+    dispatch('pointerdown', { pointerType: 'mouse' });
+    assert.equal(manager._dragState, null, 'desktop mouse remains on the existing handler');
+    assert.equal(widget._compatibilityMouseUntil, 0, 'real mouse input retires stale compatibility suppression');
+    dispatch('pointerdown');
+    manager.remove(widget.id);
+    assert.equal(win.active(), 0);
+    assert.equal(manager._dragState, null);
+    manager.destroy();
+    assert.equal(win.active(), 0);
+});
+
+test('touch dragging a circle uses the existing corner snap and expanded group reorder paths', (t) => {
+    const { win, harness, manager, widget, event, dispatch } = circularPointerFixture(t);
+    dispatch('pointerdown');
+    win.fire('pointermove', event('pointermove', { clientX: 754, clientY: 554 }));
+    win.fire('pointerup', { pointerId: 7 });
+    assert.deepEqual(widget.cornerSlot, { corner: 'bottom-right', axis: 'vertical', index: 0 });
+    assert.deepEqual(harness.storage.get(WIDGET_LAYOUT_KEY)[widget.id].cornerSlot, widget.cornerSlot);
+    const make = (id) => manager.create({ id, owner: 'ext.touch-circles', chrome: 'bare', content: id, width: 48, cornerSnapping: true });
+    const first = make('finger-member-first');
+    const second = make('finger-member-second');
+    widget.setPosition(400, 300);
+    manager.groupWidgets(first.id, widget.id);
+    manager.groupWidgets(second.id, widget.id);
+    widget.setGroupPopoutDirection('left');
+    manager._openGroupFor(widget);
+    second.el.getBoundingClientRect = () => ({ left: 284, top: 300, width: 48, height: 48 });
+    for (const handler of second.el.listeners.get('pointerdown') || []) handler(event('pointerdown', { target: second.el, clientX: 284, clientY: 300 }));
+    win.fire('pointermove', event('pointermove', { clientX: 342, clientY: 300 }));
+    assert.equal(second.groupLeadId, widget.id);
+    assert.deepEqual(manager._groupMembers(widget).map(({ id }) => id), [second.id, first.id]);
+    win.fire('pointerup', { pointerId: 7 });
+    assert.deepEqual([harness.storage.get(WIDGET_LAYOUT_KEY)[second.id].order, harness.storage.get(WIDGET_LAYOUT_KEY)[first.id].order], [0, 1]);
+    assert.equal(manager._groupReorderState, null);
+});
+
+
+test('hiding circular widgets or backgrounding the page ends an active pointer gesture', (t) => {
+    const { win, harness, manager, widget, event, dispatch } = circularPointerFixture(t);
+    const docListeners = new Map();
+    harness.document.addEventListener = (type, fn) => {
+        if (!docListeners.has(type)) docListeners.set(type, new Set());
+        docListeners.get(type).add(fn);
+    };
+    harness.document.removeEventListener = (type, fn) => docListeners.get(type)?.delete(fn);
+    const begin = () => {
+        dispatch('pointerdown', { clientX: widget.x + 24, clientY: widget.y + 24 });
+        win.fire('pointermove', event('pointermove', { clientX: widget.x + 34, clientY: widget.y + 24 }));
+        assert.ok(manager._dragState);
+    };
+    begin();
+    widget.hide();
+    assert.equal(manager._dragState, null);
+    assert.equal(win.active(), 0);
+    assert.equal(docListeners.get('visibilitychange').size, 0);
+    widget.show();
+    begin();
+    widget.setTemporarilyVisible(false);
+    assert.equal(manager._dragState, null);
+    assert.equal(win.active(), 0);
+    widget.setTemporarilyVisible(true);
+    begin();
+    harness.document.visibilityState = 'hidden';
+    for (const fn of [...docListeners.get('visibilitychange')]) fn();
+    assert.equal(manager._dragState, null);
+    assert.equal(win.active(), 0);
+    assert.equal(docListeners.get('visibilitychange').size, 0);
 });
