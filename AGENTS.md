@@ -2415,7 +2415,7 @@ original-file import guidance, never a filename text object. Re-resolve the file
 service and placement permission before ingestion. Cancel, close, minimize,
 world/layer change, permission loss, and UI reload revoke pending placement;
 late results must not enter a replacement world. Editable fields retain normal
-paste behavior. See `ClipboardPasteWindow.js` and `docs/MOBILE_CONTROLS.md`.
+paste behavior. See `src/modules/core/ui/ClipboardPasteWindow.js` and `docs/MOBILE_CONTROLS.md`.
 
 Long press (both modes): a touch that stays inside the tap slop for
 `LONG_PRESS_MS` replays the desktop right-click contract on the canvas — an
