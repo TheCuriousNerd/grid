@@ -1115,7 +1115,7 @@ for the UI preferences and shipped widget layout/visibility. Saved `widgets` and
 
 Mobile window title bars and circular controls use pointer-owned drags: unrelated
 fingers must neither move nor release them. Preserve body scrolling/text selection
-and chrome button actions. A circle activates only on a tap; crossing the drag
+and title-bar button actions. A circle activates only on a tap; crossing the drag
 threshold suppresses activation. Microphone release, cancellation, focus loss,
 page hiding, or starting a drag ends hold-to-talk; keyboard dragging releases
 its editable focus. Cancellation, lost capture, hiding, disposal, closing, and
