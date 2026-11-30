@@ -1113,6 +1113,17 @@ keep saved corners, free positions, and groups when toggling them. Panel rows
 retain their screen-region selectors. Settings → UI → General contains Reset All
 for the UI preferences and shipped widget layout/visibility. Saved `widgets` and `ui:all` ids migrate to `ui:general`.
 
+Mobile window title bars and circular controls use pointer-owned drags: unrelated
+fingers must neither move nor release them. Preserve body scrolling/text selection
+and chrome button actions. A circle activates only on a tap; crossing the drag
+threshold suppresses activation. Microphone release, cancellation, focus loss,
+page hiding, or starting a drag ends hold-to-talk; keyboard dragging releases
+its editable focus. Cancellation, lost capture, hiding, disposal, closing, and
+minimizing must end the applicable drag. Reflow circular controls from settled
+layer dimensions and safe-area bounds after rotation, retaining corners/groups;
+zero-sized hidden layers must not overwrite saved positions. Dispose pending
+layout frames and observers on teardown.
+
 Circular launchers and panel widgets deliberately live in two sibling layers.
 Corner-snapping circles use `grid-circular-widget-layer` below desktop windows;
 panel widgets remain in `grid-widget-layer` above them. Route free-positioned
@@ -2379,15 +2390,32 @@ pointer id `'touch'` and no synthetic mouse drag is dispatched; otherwise
 mouse events and non-mouse pointer events; this entry point is the only touch
 route, so do not loosen those guards to make touch draw.
 
-Interact mode: every owned touch is a synthetic mouse cursor, one at a time.
+Interact mode: a single owned touch is a synthetic mouse cursor.
 A drag past the tap slop dispatches `mousedown` (at the original touch point,
 so it grabs what the finger first covered), a `mousemove` stream carrying both
 client coordinates and movement deltas, then `mouseup` and the click the drag
 state machines expect to swallow — so carry-drags, box select, and DOM drops
 run unchanged. Taps and double-taps keep the replay-at-release path. A second
-finger never becomes a second cursor and never drops an active drag; mode
-swaps and disable close a live drag with its `mouseup` rather than stranding
-`WorldInteractions` mid-carry.
+finger never becomes a second cursor. An eligible two-finger Interact pinch
+routes through wheel controls: in 3D it changes camera distance, or carried-object
+distance while the original finger keeps carrying. Releasing the second finger
+keeps the carry; releasing the original finger drops it. Consumed pinch fingers
+stay idle until lifted, even when another finger arrives. Fresh Flatland pairs
+retain anchored canvas pan/zoom; an active carry uses distance control and a
+drawing stroke retains its original finger. MOVE retains joystick/look gestures.
+Mode swaps, cancellation, and disable settle the owned gesture without stranding
+`WorldInteractions` mid-carry. See `docs/MOBILE_CONTROLS.md`.
+
+World clipboard placement must preserve its original requested ground point.
+Denied, unavailable, or empty programmatic reads open the editable **Paste into
+Grid** recovery window; a blocked read does not establish an empty clipboard.
+Typing requires explicit **Add text**. Actual pasted files take precedence over
+companion filename/URL text; advertised files without readable bytes require
+original-file import guidance, never a filename text object. Re-resolve the file
+service and placement permission before ingestion. Cancel, close, minimize,
+world/layer change, permission loss, and UI reload revoke pending placement;
+late results must not enter a replacement world. Editable fields retain normal
+paste behavior. See `ClipboardPasteWindow.js` and `docs/MOBILE_CONTROLS.md`.
 
 Long press (both modes): a touch that stays inside the tap slop for
 `LONG_PRESS_MS` replays the desktop right-click contract on the canvas — an
@@ -2423,7 +2451,7 @@ Choose tests based on the changed surface, and report what was not exercised.
 | Standalone/static-host storage | `npm run test:standalone`; document/blob/partial parity against the server shapes, profile vault round-trip on the local transport, standalone preference/probe decisions, and the server-only surfaces standing down |
 | Public peer connections | `npm run test:public-peers`, plus `npm run test:network` and `npm run test:remote` for the LAN/origin regressions; verify endpoint parsing and DNS rebinding rejection, the claim lifecycle (claim, refresh, transfer, revoke, rotate, destructive recovery), a forged `x-grid-p2p` header and a replayed transcript both failing admission, the public listener 404ing every renderer/storage/admin route, invite single-use and expiry, and an ownership change hard-stopping instead of connecting |
 | Remote access/origin guards | `npm run test:remote`; confirm a LAN client is still refused the bundle, storage API, CA download, and WebSocket upgrade — including one forging an allowlisted `Host` — with Mobile access off; with it on, verify a trusted direct TLS handshake, HTTPS storage, `wss://`, stable CA across restart, and that a remote client still cannot write `/api/app-settings` |
-| Touch/input | `npm run test:input`; keyboard, touch, gamepad mapping/disconnect/reload, bounded owner adapters, and preserved browser zoom with 16px iOS editable controls; on a coarse viewport drive joystick/look/altitude, long-press both context menus, enter interact mode, drag/box-select, and swap modes mid-drag |
+| Touch/input | `npm run test:input`; keyboard, touch, gamepad mapping/disconnect/reload, bounded owner adapters, and preserved browser zoom with 16px iOS editable controls; on a coarse viewport drive joystick/look/altitude, long-press both context menus, enter interact mode, drag/box-select, and swap modes mid-drag; Interact camera/carry pinch in both directions, original versus second-finger release, consumed-finger rearming, Flatland/drawing arbitration; pointer-owned window/circle dragging with simultaneous joystick, tap suppression, PTT cancellation, rotation/safe-area layout and two input/UI reloads; run adjacent clipboard-paste-window coverage with objects/files/spaces checks for denied reads, real file versus filename, original placement, permission/layer changes and cancellation. Responsive or simulated events do not replace physical-device pinch, software-keyboard paste, or rotation checks |
 | Module lifecycle/registry | `npm run test:modules` and `npm run test:live-movement`; preserve the replacement/rollback update slot before callbacks; reload self plus `core.network`, `core.ui`, `core.scene`, `core.entities`; unload and disable/enable; verify bounded anonymous commit-pinned Module Hub discovery, recorded-channel update checks, exact reviewed-source integrity, changed-install rejection, live rollback, paused/stopped/boot-disabled behavior, staged manifest constraints, and separation from server add-on/core/application updates; distinguish pending `module:source-scan` from the last executed scan |
 | Core images | `npm run test:core-images`, `npm run test:modules`, `npm run test:update`, `npm run build:core-image`, and `npm run build`; real served entry/chunks/workers, install versus activation, full-startup confirmation, import/init/process-exit rollback, host-only unsigned Developer Mode, token/redirect policy, deletion guards and older-backend capability detection |
 | Core renderer reload | Core-image checks plus `npm run test:windows`, `npm run test:browser`, and `npm run test:profiles`; retain desktop geometry/order/scroll and ordinary tabs, skip placed/incognito/sign-in records, reuse boot-opened windows once, consume presentation and full-profile credentials once at their separate boundaries, enforce exact window/address/profile/expiry/safe-boot gates, reject XR and cancelled reload, retain rollback; verify in Electron that its native window stays alive |
