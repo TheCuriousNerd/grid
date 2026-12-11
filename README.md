@@ -52,6 +52,8 @@ The `?profile=` parameter identifies a legacy profile migration source.
 | Default input | Action |
 | --- | --- |
 | W/A/S/D | Move |
+| Space or Page Up | Ascend in Fly Mode |
+| Z or Page Down | Descend in Fly Mode |
 | Right-drag | Look |
 | M / O / I / C | Space Map / Objects / Inventory / Cyberdeck |
 | H / backquote | Help / Console |
