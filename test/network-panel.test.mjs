@@ -279,6 +279,8 @@ test('network window uses one scrollable roster and a responsive managed-window 
     const directoryTab = root.querySelectorAll('.gn-tab')[2];
     assert.equal(directoryTab.disabled, true);
     assert.equal(directoryTab.getAttribute('aria-selected'), 'false');
+    assert.equal(directoryTab.getAttribute('aria-disabled'), 'true');
+    assert.equal(directoryTab.getAttribute('tabindex'), '-1');
     assert.equal(root.querySelector('.gn-status-panel').hidden, false);
     assert.equal(root.querySelector('.gn-connections-panel').hidden, true);
     assert.equal(root.querySelectorAll('.gn-roster-scroll').length, 1);

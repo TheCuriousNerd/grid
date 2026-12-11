@@ -150,6 +150,8 @@ export class NetworkPanel {
         directoryTab.disabled = true;
         directoryTab.setAttribute('role', 'tab');
         directoryTab.setAttribute('aria-selected', 'false');
+        directoryTab.setAttribute('aria-disabled', 'true');
+        directoryTab.setAttribute('tabindex', '-1');
         tabs.append(statusTab, connectionsTab, directoryTab);
         content.appendChild(tabs);
 
