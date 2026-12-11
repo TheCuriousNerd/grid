@@ -141,7 +141,16 @@ export class NetworkPanel {
         connectionsTab.setAttribute('role', 'tab');
         connectionsTab.setAttribute('aria-selected', 'false');
         connectionsTab.setAttribute('tabindex', '-1');
-        tabs.append(statusTab, connectionsTab);
+
+        const directoryTab = document.createElement('button');
+        directoryTab.type = 'button';
+        directoryTab.className = 'gn-tab';
+        directoryTab.textContent = 'Directory';
+        directoryTab.title = 'Directory is coming soon';
+        directoryTab.disabled = true;
+        directoryTab.setAttribute('role', 'tab');
+        directoryTab.setAttribute('aria-selected', 'false');
+        tabs.append(statusTab, connectionsTab, directoryTab);
         content.appendChild(tabs);
 
         const statusPanel = document.createElement('div');
@@ -1384,7 +1393,7 @@ export class NetworkPanel {
 
             .gn-tabs {
                 display: grid;
-                grid-template-columns: repeat(2, minmax(0, 1fr));
+                grid-template-columns: repeat(3, minmax(0, 1fr));
                 flex: 0 0 auto;
                 gap: 4px;
                 padding: 3px;
@@ -1406,9 +1415,14 @@ export class NetworkPanel {
                 transition: background 0.16s ease, border-color 0.16s ease, color 0.16s ease;
             }
 
-            .gn-tab:hover {
+            .gn-tab:hover:enabled {
                 color: rgba(255, 255, 255, 0.8);
                 background: rgba(255, 255, 255, 0.04);
+            }
+
+            .gn-tab:disabled {
+                color: rgba(255, 255, 255, 0.38);
+                cursor: default;
             }
 
             .gn-tab.active {
