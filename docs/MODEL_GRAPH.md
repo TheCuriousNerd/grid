@@ -3,35 +3,19 @@
 Status: **in progress**. This document describes giving an imported 3D model a
 first-class equivalent in Grid's object and component system.
 
-Implemented so far: node addressing, the graph description, per-node asset leases, the
-`model-node` component, the unpack planner, and the `core:group` object type. Not yet
-wired: the action that runs a plan against the world, the inspector tree, and export.
-The "Phases" section at the end says which is which.
+Grid supports node addressing, graph description, per-node asset leases, the
+`model-node` component, and a console workflow that previews or unpacks an
+eligible Model object into an editable graph. A context-menu action, visual
+hierarchy inspector, and GLB export are still planned.
 
-## The problem
+## Whole-model import and unpacking
 
-A model authored in Blender arrives in Grid as an opaque block. Importing a `.glb` or `.vrm`
-produces one object carrying one `model` component
-(`src/modules/core/components/builtins/ModelComponent.js`). That component parses the
-file, attaches the whole parsed root, and adds the entire Three.js subtree under the
-object's mesh.
-
-Everything the source file expressed as structure is therefore invisible to Grid:
-
-- Child objects are Three.js nodes, not Grid objects. They cannot be selected, moved,
-  renamed, given components, or referenced by another component.
-- Lights and cameras authored in the model render as Three.js lights and cameras with
-  no `render-light` or `camera` component behind them, so none of their properties are
-  editable.
-- Materials are reachable only through `mesh-renderer` / `material-surface` overrides,
-  and only by material-slot selector.
-- Animation clips exist only as runtime strings resolved off the sibling `model`
-  component's lease.
-- Nothing can be written back out. Grid has no model export path at all.
-
-The goal is that a model imported from Blender is something you can open up, edit
-inside Grid using ordinary objects and components, and — in principle — export back to
-glTF.
+A normal model import keeps the rendered subtree under one Model component.
+Its Three.js children are managed by that component. To turn eligible nodes
+into ordinary Grid objects and components, select the Model object and run
+`unpack --preview` in the console. Review the object count and warnings, then
+run `unpack`. The operation is a single undo entry. Rigs and other cohesive
+subtrees stay intact where required.
 
 ## Getting a model out of Blender
 
@@ -105,12 +89,10 @@ blend weight. Controls persist offsets and references. Posing placed models
 does not edit the player's presence avatar or create a ragdoll.
 See [Object Components](OBJECT_COMPONENTS.md#empty-helpers-and-bone-anchors).
 
-## The missing primitive
+## Sub-asset addressing
 
-Nothing in Grid could reference *part* of a model asset. The `model` component's `asset`
-property is a whole-file manifest, and `allowMultiple` is `false`. Mapping N glTF nodes
-onto N Grid objects with today's components would mean each object re-instantiating the
-entire file.
+The `model` component uses a whole-file manifest. Per-node leases let individual
+objects reference part of that same asset while sharing its parsed template.
 
 The **`model-node`** component is the sub-asset addressing primitive
 (`src/modules/core/components/builtins/ModelNodeComponent.js`):

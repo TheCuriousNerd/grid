@@ -22,6 +22,7 @@ Implemented today:
 - owner-scoped event listeners, hooks, DOM listeners, timers, RAF, and disposers
 - reload state carry-over, rollback, and per-frame fault isolation
 - external modules loaded from URL or source code
+- explicit opt-in to the bounded [module sandbox](./MODULE_SANDBOX.md)
 - an advisory pre-evaluation risk scan of every external source/URL load
   (warnings about eval/dynamic imports, capture APIs, network use, storage
   and facade bypasses, Grid-internal keys, and obfuscation), surfaced in the
@@ -46,13 +47,13 @@ Still specification/roadmap material:
 - automatic replacement/remapping of a core module
 - broader multiplayer module negotiation, compatibility mapping, and guided
   provider discovery/install UX around unavailable custom entity types
-- permission-enforced or sandboxed third-party modules
+- the full proposed permission catalog and enforcement model
 - the proposed `grid:testing` framework and debug facade
 
 For the concise implemented contract, use [HOT_RELOAD.md](./HOT_RELOAD.md) and
 the current section of [EXTENSION_API.md](./EXTENSION_API.md). External modules
-are trusted renderer JavaScript today; declaring planned permission strings does
-not isolate them.
+run as trusted renderer JavaScript by default. The optional sandbox uses a
+first-line runtime declaration and its own bounded permission API.
 
 ## Table of Contents
 

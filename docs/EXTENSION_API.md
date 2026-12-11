@@ -13,7 +13,8 @@ receive top-level `grid.entities`, `grid.ui`, the planned
 `grid.storage.local/sync/space` backends, or `grid.network` facades, and
 manifest permissions are not an enforced security sandbox. The current
 top-level `grid.storage` is the smaller profile-local module-data namespace
-documented below.
+documented below. See the [optional module sandbox](./MODULE_SANDBOX.md) for
+its separate runtime declaration and capability API.
 
 ## Current runtime API
 
@@ -225,8 +226,8 @@ Compatibility also includes runtime behavior:
   input capture, or transient scene node survives teardown.
 
 This guidance is about graceful compatibility, not a security boundary.
-External modules still execute as trusted renderer JavaScript, and a manifest's
-planned permission strings do not sandbox them.
+Unrestricted modules execute as trusted renderer JavaScript. Modules targeting
+isolation must use the [optional sandbox API](./MODULE_SANDBOX.md).
 
 ### Self-contained server add-ons
 
@@ -607,7 +608,7 @@ scoped `grid`; close over your own module-scoped `grid` when needed. Supply
 Abort work when `signal` fires, and use `dispose` for listeners or resources tied
 to that rendered view.
 
-Page HTML is trusted, unsanitized renderer markup. External modules already run
+Page HTML is trusted, unsanitized renderer markup. Unrestricted modules run
 as trusted renderer JavaScript, but page authors must still put user, file, or
 network text into DOM with `textContent` rather than interpolating it into
 `html`. Definitions are runtime-only; placed Help windows persist only bounded
