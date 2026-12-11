@@ -467,7 +467,9 @@ The current foundation has no:
 - joint breakage, twist limits, or position-target drives
 - native, WASM, worker, or alternate browser/Electron backend
 - cross-device bitwise determinism guarantee
-- network-authoritative physics, prediction, rollback, or state replication
+- client prediction, rollback, shared controller intent, or authoritative
+  contact-event replication. Dynamic Rigid Body already supports owner-authoritative
+  snapshots and interpolation.
 
 Those additions must preserve the existing owner cleanup, bounded query,
 configuration-only persistence, scheduler, and permission boundaries.

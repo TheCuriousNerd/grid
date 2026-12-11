@@ -8,7 +8,7 @@ This compatibility file exists for tools that automatically discover
 bindings, module lists, or verification rules; those details changed often and
 the old duplicate guide had drifted from the implementation.
 
-Use the documentation status map in [`README.md`](./README.md) before relying on
+Use the documentation status map in [`docs/README.md`](./docs/README.md) before relying on
 a long-form document. In particular:
 
 - [`docs/HOT_RELOAD.md`](./docs/HOT_RELOAD.md),
