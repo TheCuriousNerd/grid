@@ -3,43 +3,25 @@
 Status: **design proposal, written 19 October 2026 against `main` at
 `a32bd300`. Nothing in this document is implemented yet.** It audits the
 boundary external modules have today, proposes the versioned interface that
-should replace it, and says what the licence exception should point at. The
+should replace it. The
 per-method catalog in Appendix A was generated from the live `api` objects of
 every `core.*` module on that commit and is a first classification to prune,
 not a decision.
 
 Related documents: the current runtime contract in
 [EXTENSION_API.md](./EXTENSION_API.md) and [HOT_RELOAD.md](./HOT_RELOAD.md),
-the opt-in isolated runtime in [MODULE_SANDBOX.md](./MODULE_SANDBOX.md), and
-the licensing drafts in the private `grid-research` repository
-(`licensing/decision.md`, `licensing/drafts/module-exception.md`).
+and the opt-in isolated runtime in [MODULE_SANDBOX.md](./MODULE_SANDBOX.md).
 
 ## 1. Why this exists
 
-The licensing direction is AGPLv3 for the core with a written exception that
-lets a module carry any licence. The exception draft defines an "Independent
-Module" as one that "interacts with Grid Zero only through the Module
-Interface, as described in the Module Interface specification published with
-the version of Grid Zero in use". That specification does not exist. The
-draft's own review notes flag the two problems this design has to solve:
+Today the objects handed to `onLoad` expose more than the documented API,
+and `EXTENSION_API.md` combines the current API with historical designs. This
+proposal defines a named, versioned interface from a catalog that drives both
+runtime enforcement and the generated reference. Module authors can check
+their usage with the conformance tools.
 
-1. **Reachable or listed?** Today anything reachable from the objects handed
-   to `onLoad` counts as the interface, which makes the exception cover
-   effectively the whole renderer. The stricter alternative is a listed
-   surface, which "must be kept in step with the code".
-2. **Is there a named, versioned document?** `EXTENSION_API.md` mixes the
-   current API with a historical planned design.
-
-The answer proposed here: the interface is a **listed surface that the
-runtime enforces and that the specification is generated from**, so the
-document cannot drift from the code because they are the same declaration.
-A module author can then answer "do I only use the Module Interface?" with a
-tool, not a lawyer.
-
-Beyond the licence, the same boundary is what makes a module ecosystem
-possible at all: modules that only touch catalogued members survive core
-refactors, can be unit tested against a fake, and can be migrated into the
-isolated runtime when their needs fit it.
+Modules that use catalogued members can survive core refactors, be unit tested
+against a fake, and migrate into the isolated runtime when their needs fit it.
 
 ## 2. Today's boundary, audited
 
@@ -361,8 +343,7 @@ Serialized entity data, component records, Prefab definitions, world saves,
 identity discs and the space-required-module component are the **content
 interface**. They are already versioned per record and migrated by
 `core.legacy` and component `migrations`. They are not part of the Module
-Interface catalog and not part of the licence question about modules: a
-world file is user content whichever module authored it.
+Interface catalog. A world file is user content whichever module authored it.
 
 ## 5. The namespace catalog, by intent
 
@@ -551,14 +532,10 @@ renderer, and the design does not pretend otherwise. Instead:
   require `api` and a clean `interface` scan; the Hub shows the badge for
   direct GitHub installs.
 
-## 8. The interface as a separately licensed package
+## 8. The interface as an SDK package
 
-The licence research notes Grafana's approach: plugin-facing packages under
-Apache-2.0, core under AGPL, so plugins never touch AGPL code directly. It
-was set aside because "Grid has no separate SDK package today". This design
-creates one, without moving any runtime code out of the core:
-
-`@grid-zero/module-api` (name provisional), MIT or Apache-2.0, containing:
+The proposed development package is `@grid-zero/module-api` (name provisional).
+It contains:
 
 - `catalog.json` — generated from `src/core/interface/catalog.js` at release,
   the machine-readable spec for one interface major.
@@ -567,9 +544,7 @@ creates one, without moving any runtime code out of the core:
 - `manifest.schema.json` — the module manifest and `addon.json` schemas.
 - `testing/` — `createTestGrid()` and `assertInterfaceOnly()`.
 - `templates/` — `hello-grid.js`, the sandbox examples and the server add-on
-  skeleton, under CC0 or MIT so copying them is unambiguously allowed. This
-  is what the exception's "material the Module Interface specification
-  invites module authors to copy" points at.
+  skeleton.
 
 Nothing in the package executes inside Grid. External modules still cannot
 use bare imports at runtime (`src/core/ModuleLoader.js` has no import map),
@@ -643,45 +618,22 @@ a `profileDir(profileId)` resolver so an add-on never derives Grid's profile
 layout itself. Server add-ons are out of the renderer boundary entirely and
 the reference says so.
 
-## 12. What the licence text should point at
+## 12. Interface scope and conformance
 
-The exception draft's definitions can stay almost as written; what changes
-is what they point to:
+The versioned reference defines the catalogued members for the interface major
+the module declares. It also documents the module manifest and `addon.json`
+formats, supported class extension points (§4.5), and the separate server
+add-on interface (§11). Runtime reachability alone does not place a member in
+the catalog.
 
-> "Module Interface" means, for a version of Grid Zero, the members listed
-> in that version's Module Interface specification for the interface major
-> the module declares (`docs/MODULE_INTERFACE.md`, generated from
-> `src/core/interface/catalog.js`, and the identical catalog published as
-> `@grid-zero/module-api`), the module manifest and `addon.json` formats, the
-> documented extension points of the classes that specification names, and
-> the server add-on interface. Members of Grid Zero that are reachable but
-> not listed are not part of the Module Interface.
+A module can declare `api` or use the `sandbox-v1` runtime declaration.
+The facade, scanner, and `assertInterfaceOnly()` check use of the interface.
+Grid ships the versioned reference and catalog with each release and exposes
+the reference in Help. The SDK publishes the same catalog.
 
-And the mechanical test an author or a reviewer can run:
-
-1. The module declares `api` (or a `sandbox-v1` runtime declaration).
-2. `assertInterfaceOnly()` reports no `interface` findings.
-3. The module contains no Grid source other than files from the package's
-   `templates/` directory.
-
-Answers for the items the draft asked a reviewer to test:
-
-- **Reachable vs listed:** listed, enforced by the facade, checked by the
-  scanner and the conformance test.
-- **A named, versioned specification:** this document plus the catalog,
-  versioned by interface major and shipped inside each release and in Help.
-  `EXTENSION_API.md`'s historical half should move to a clearly labelled
-  `docs/history/` file so no current document mixes layers.
-- **Bundled modules:** `hello-grid.js`, `sandbox-hello.js`,
-  `sandbox-workbench.js`, `sandbox-content-demo.js` and the player-stats
-  `example.js` are templates and should be MIT or CC0. `ext.ai-dev`,
-  `ext.code-ide` and `ext.player-stats` stay AGPL in the repository and are
-  migrated to `api: '1'` first, which is the proof that the interface is
-  sufficient for serious modules.
-- **Assets and worlds:** §4.7; content formats and Creator scripts are user
-  content, not modules, and the specification says so in one sentence.
-- **Subclassing the entity base class:** §4.5 names the members; the
-  reference states that extending them is use of the interface.
+The migration uses the bundled examples and modules to exercise the interface
+(§13). Content formats and Creator scripts are covered by the separate
+content interface (§4.7).
 
 ## 13. Migration plan
 
@@ -689,8 +641,7 @@ Each phase is independently shippable and leaves every existing module
 working.
 
 **Phase 0 — documents (no code).** Split the historical half out of
-`EXTENSION_API.md`. Decide the bundled modules' licences. Prune Appendix A
-into the agreed v1 set. Decide the open questions in §14.
+`EXTENSION_API.md`. Prune Appendix A into the agreed v1 set. Decide the open questions in §14.
 
 **Phase 1 — the boundary exists.**
 `src/core/interface/catalog.js`; `createScopedGrid` builds the v1 facade from
@@ -704,8 +655,7 @@ the test suite exercises the real facade. Then `ext.player-stats`,
 **Phase 2 — the specification is published.** Generated reference section
 and Help page; `scripts/build-module-api.mjs`; the `@grid-zero/module-api`
 package with types, schemas, test grid, templates; `README.md` status map
-row. This is the phase that has to land before the licence goes public,
-because the exception text names the package and the document.
+row.
 
 **Phase 3 — policy.** Hub listing requires `api` and a clean interface scan;
 legacy facade behind a Developer Mode switch or a per-module acknowledgement
@@ -723,11 +673,9 @@ Existing tests to extend rather than replace: `test/module-manager.test.mjs`
 
 ## 14. Decisions this design needs from you
 
-1. **Package split.** Publish `@grid-zero/module-api` under MIT or
-   Apache-2.0, or keep the specification in-repo only? The package is the
-   cleaner legal story and the better developer experience; it also commits
-   you to a release step. Recommendation: yes, Apache-2.0 (patent grant,
-   same as Grafana's choice).
+1. **Package split.** Publish `@grid-zero/module-api` or keep the specification
+   in-repo only? Recommendation: publish the package so authors can use the
+   types, schemas, and test tools as a development dependency.
 2. **How hard to deprecate legacy.** Warning plus badge only, or a Developer
    Mode gate for modules without `api`? Recommendation: warning and badge
    through 1.x, gate at 2.0, Hub listing requires `api` from phase 3.
@@ -735,13 +683,11 @@ Existing tests to extend rather than replace: `test/module-manager.test.mjs`
    `api: '1'` module, or restrict it to modules the user marks as managers?
    Recommendation: keep available, documented as acting on the user's
    installation; revisit when trusted-tier prompts arrive.
-4. **Example licences.** CC0 or MIT for templates? Recommendation: MIT, so
-   attribution travels with copied code and the choice matches the package.
-5. **Experimental namespaces.** Ship party, transform preview, replication
+4. **Experimental namespaces.** Ship party, transform preview, replication
    authority, scheduler tasks and model unpacking in 1.0 as `experimental`,
    or hold them back until they settle? Recommendation: ship as
    experimental; the per-member stability tag exists for this.
-6. **Appendix A pruning.** The classification was made by one pass over the
+5. **Appendix A pruning.** The classification was made by one pass over the
    method names and their callers. Each `internal` row is a claim that no
    third-party module should need it; each `stable` row is a promise.
 
