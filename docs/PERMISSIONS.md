@@ -73,9 +73,10 @@ Current limitations:
 
 - object rules cover edit/delete mutation, not object visibility, metadata
   disclosure, file download/read policy, or a full object/file capability matrix
-- external modules run as trusted renderer JavaScript
-- module manifest permission strings are not prompted for or enforced by a
-  sandbox/API proxy
+- unrestricted external modules run as trusted renderer JavaScript
+- manifest permission strings from the proposed catalog do not grant or enforce
+  permissions. The [optional module sandbox](./MODULE_SANDBOX.md) has its own
+  declaration, grant review, and capability API.
 
 ## Planned module capability catalog
 

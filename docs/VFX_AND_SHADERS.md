@@ -1,11 +1,13 @@
 # VFX and Shader Architecture
 
-Grid currently exposes three related but deliberately separate systems:
+This guide covers the original Particle Effects, Material Surface, and Space
+Camera Effects components. The [rendering family guide](./AUDIO_RENDERING_WORLD_UI.md#shared-rendering-ownership)
+covers the additional VFX Graph, Shader Asset, and Post-process Stack components.
 
 | System | Serialized host | Runtime owner | Current scope |
 |---|---|---|---|
 | `particle-effects` v4 | Object component | Component runtime | One CPU emitter rendered as one point-sprite batch |
-| `material-surface` v2 | Object component | Component runtime wrapping authored materials | PBR-preserving fragment statements on the object's mesh materials |
+| `material-surface` v3 | Object component | Component runtime wrapping authored materials | PBR-preserving fragment statements on the object's mesh materials |
 | `space-camera-effects` v1 | Space component | `core.scene` `PostProcessManager` | One color-only full-screen pass for the active local camera |
 
 They share the ordinary component permission, persistence, migration, and
@@ -90,10 +92,10 @@ gradual. It does not provide mesh particles, ribbons,
 stretched billboards, soft-particle depth fades, collision, events,
 sub-emitters, GPU simulation, or engine-wide LOD/budget arbitration.
 
-## Material / Surface v2 shader contract
+## Material / Surface v3 shader contract
 
-Surface shader mode clones the object's authored materials just as Standard
-Surface mode does. It does not replace them with a raw `ShaderMaterial`.
+Surface shader mode clones the targeted authored material slots, just as
+Standard Surface mode does. It does not replace them with a raw `ShaderMaterial`.
 Instead, Grid:
 
 1. calls the authored material's `onBeforeCompile` hook;
@@ -227,10 +229,10 @@ large surface or full-resolution frame.
 
 Permissions decide who may edit the hosting object or space. Source caps,
 structural validation, lazy resource ownership, the Camera Effects local
-opt-out, and default-off custom-shader consent bound the MVP. Future shader
-assets, uniform schemas, multi-pass graphs, and GPU particle modules require
-explicit per-client budgets, compatibility metadata, diagnostics, and failure
-isolation rather than bypassing these component and scene ownership boundaries.
+opt-out, and default-off custom-shader consent bound the MVP. Shader Asset and Post-process Stack extend those boundaries with declared
+inputs, compatibility validation, renderer budgets, and diagnostics. GPU
+particle simulation remains open in the
+[component roadmap](./COMPONENT_ROADMAP.md#vfx-shader-and-post-processing-growth).
 
 ## Official parity references
 

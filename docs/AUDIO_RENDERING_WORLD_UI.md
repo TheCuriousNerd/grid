@@ -172,13 +172,11 @@ Two fields deliberately remain raw JSON because they are authored documents
 rather than settings records, and want purpose-built editors instead of generic
 schema forms: **VFX Graph**'s `asset` and **World UI**'s `document`.
 
-**Timeline** is a known gap of the same kind. `sourceAssets` and `timelineAsset`
-declare struct schemas but set `editor: 'json'`, and their descriptions call the
-JSON editor "the safe fallback when the visual sequencer is unavailable". That
-sequencer does not exist yet, so JSON is currently the only way to author a
-timeline. Dropping the hint would not help: `TIMELINE_ASSET_SCHEMA.tracks` is a
-list of untyped objects, so a generic form would produce a per-track JSON box
-with no way to see tracks against time. The fix is the sequencer, not the field.
+**Timeline / Sequencer** exposes named object and component pickers for clip
+bindings and cue targets, including in nested timelines. Authors still edit
+tracks, keys, and timing through **Timeline data (JSON)**. Visual track
+arrangement and scrubbing remain open.
+[Camera, Animation, and Timeline Runtime](./ANIMATION_TIMELINES.md)
 
 ### Post-processing and shader fallbacks
 
