@@ -5,19 +5,13 @@ includes the three client modules shipped with Grid, the default registry, and
 up to ten profile-local additional registries. Searches cover name, id,
 description, and source. Removing a registry does not uninstall modules.
 
-The default repository is verified as
-https://github.com/TheCuriousNerd/grid-module-registry. It is currently empty and
-private. Override the build default with VITE_GRID_MODULE_REGISTRY_URL (an HTTPS
-index.json address or GitHub repository/blob URL). No token, credential storage,
-server proxy, or new permission is introduced. Private repositories and rate
-limits return an actionable access error; bundled modules remain available.
-A public catalog must also point to publicly readable module sources. Public
-launch or an authenticated catalog transport is a separate decision.
+The build defaults to the [Grid module registry repository](https://github.com/TheCuriousNerd/grid-module-registry).
+Set `VITE_GRID_MODULE_REGISTRY_URL` to override it with an HTTPS `index.json`
+address or GitHub repository/blob URL. If a registry is inaccessible or rate
+limited, Browse reports the error and still shows the bundled modules.
 
-Publish this directory's index.json at the registry root when publication is
-authorized. This is a prepared local sample, not a remotely published catalog.
-Its Grid repository pointers are private today; the locally shipped entries
-work independently of those pointers.
+The `index.json` in this directory is a sample catalog. A public catalog must
+point to sources that Grid clients can read.
 
 ## Index format
 

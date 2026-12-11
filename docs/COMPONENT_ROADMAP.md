@@ -143,81 +143,83 @@ migrations.
       splicing, early exits/discard, direct framebuffer/depth writes, and
       unbalanced/escaping braces; fixed built-in presets remain consent-free
 
-## Unity Shuriken / Unreal Niagara parity gaps (future)
+## VFX, shader, and post-processing growth
 
-The legacy Particle Effect component is one CPU emitter and one point-sprite
-renderer; Material Surface remains one fragment hook, and its legacy Camera
-Effects surface remains a color-oriented pass. Tier 15's bounded VFX Graph,
-Shader Asset, and post-process foundations cover parts of the following work,
-but do not close these deliberately conjunctive engine-parity items.
-The official Unity and Epic comparison sources are linked in
-`docs/VFX_AND_SHADERS.md`.
+The original parity checklist grouped shipped foundations and larger engine
+features in single items. The status below applies to VFX Graph, Shader Asset,
+and Post-process Stack. The original Particle Effects, Material Surface, and
+Space Camera Effects components retain their own contracts.
+[Rendering family guide](./AUDIO_RENDERING_WORLD_UI.md#shared-rendering-ownership) · [Original component contracts](./VFX_AND_SHADERS.md)
 
-### Effect composition and modules
+### Effect composition and simulation
 
-- [ ] Reusable VFX assets containing multiple emitters with shared transforms,
-      parameters, start/stop state, and deterministic orchestration
-- [ ] An ordered, enableable particle module stack instead of one flat property
-      schema (spawn, initialize, forces, color, size, rotation, renderer)
-- [ ] Module presets, duplication, per-module reset, and versioned migration for
-      both built-in and trusted extension modules
-- [ ] Timeline/scrubbing preview, warmup controls, emitter solo/mute, bounds
-      inspection, and per-module runtime diagnostics
+- [x] Versioned multi-emitter VFX assets with independently enabled emitters
+      and modules, seeded CPU simulation, and graph start/stop/restart/burst.
+      Shared playback synchronizes sparse timing and action edges.
+- [x] Physics scene-query collision with bounce and kill. Spawn, death, and
+      collision events have bounded queues, and event-driven sub-emitters have
+      recursion depth, per-trigger spawn, and live-particle caps.
+- [x] Built-in gravity, drag, noise, attraction, vortex, color-over-life, and
+      size-over-life behavior.
+- [ ] General-purpose ordered spawn, initialize, update, and renderer module
+      stages, with reusable module presets, duplication, reset, and migration.
+      The evaluator currently runs a fixed sequence of built-in behaviors.
+- [ ] Visual graph/timeline authoring, scrubbing, warmup controls, emitter
+      solo/mute, bounds inspection, and per-module diagnostics. VFX Graph's
+      asset uses JSON authoring.
+- [ ] Dedicated plane and depth-buffer collision, friction response, and
+      author-facing collision quality controls beyond the current query budget.
+- [ ] Authored custom particle events, force volumes, vector fields,
+      velocity-over-life curves, and inherit-emitter-velocity controls.
 
-### Simulation, collision, and events
+### Particle rendering and scalability
 
-- [ ] World geometry, plane, and optional depth-buffer collision with bounce,
-      friction, kill, and collision-quality controls
-- [ ] Spawn, death, collision, and custom particle events with bounded event
-      queues and no per-frame persistence/network traffic
-- [ ] Sub-emitters triggered by those events, with recursion/depth, live-count,
-      and per-frame spawn budgets
-- [ ] Attractors, force volumes, vector fields, orbit/vortex modules, velocity
-      over life, and inherit-emitter-velocity controls
-
-### Particle renderers
-
-- [ ] Dedicated billboard/sprite renderer controls (camera-facing mode,
-      stretched billboards, sort mode, soft particles, lighting, and shadows)
-- [ ] Instanced mesh particles with material/LOD rules
-- [ ] Ribbon and trail renderers with width/color over life and bounded segment
-      storage
-- [ ] Optional light and decal outputs with strict per-effect and global budgets
-
-### GPU budget, LOD, and scalability
-
-- [ ] GPU simulation/compaction for high counts, with a documented CPU fallback
-      and deterministic expectations
-- [ ] Per-effect and global live-particle, spawn, draw-call, texture-memory, and
-      simulation-time budgets with profiler visibility
-- [ ] Distance/screen-size LOD, update-rate scaling, offscreen sleep/culling,
-      fixed bounds, and quality tiers for desktop, integrated GPUs, and XR
-- [ ] Stable transparent sorting policy across emitters and renderer types
+- [x] Point sprites, instanced built-in meshes, bounded line-segment ribbons,
+      and budgeted point-light and decal-plane outputs.
+- [x] Per-effect caps for live particles, scheduled spawn, events, collision
+      queries, and ribbons. The scene arbitrates particle, emitter, draw-call, light, decal,
+      and ribbon reservations. Allocation and VFX counters are inspectable.
+- [x] Distance-based emission scaling, offscreen spawn throttling and sleep,
+      and stable back-to-front sorting within an emitter when sorting is enabled.
+- [ ] Billboard facing and stretching controls, soft particles, lighting and
+      shadows, arbitrary authored mesh/material and per-particle mesh LOD,
+      width/color-over-life trails, and projected VFX decals.
+- [ ] GPU simulation and compaction. A GPU request currently uses deterministic
+      CPU fallback.
+- [ ] Screen-size LOD, adaptive simulation frequency, authored fixed bounds,
+      platform quality tiers, and sorting across emitters and output types.
+- [ ] VFX-specific texture-memory and measured simulation-time budgets alongside
+      the existing resource caps and scheduler budgets.
 
 ### Shader assets and authoring
 
-- [ ] Reusable content-addressed shader assets instead of only inline component
-      text, with dependency/include policy and explicit compatibility versions
-- [ ] Declared scalar/vector/color/texture uniforms exposed as safe component
-      fields and instance overrides
-- [ ] A shader/node editor, preview mesh, compile diagnostics, and generated
-      source inspection
-- [ ] Vertex-stage/deformation hooks, per-material-slot targeting, shared shader
-      variants, and an intentional shadow/depth-pass contract
-- [ ] Surface-shader failure fallback and diagnostics comparable to Camera
-      Effects, plus author and client GPU-cost tooling
+- [x] Reusable content-addressed shader assets with compatibility validation,
+      typed scalar/vector/color/texture uniforms, and per-instance overrides.
+      The inspector provides forms for declarations and values.
+- [x] Bounded vertex and fragment hooks, stable per-material-slot targeting,
+      compile diagnostics, and declared fallback on the Shader Asset component.
+- [ ] Dependency/include support, reusable variants, and explicit
+      shadow/depth-pass integration for custom vertex deformation.
+- [ ] Visual node editing, a dedicated preview mesh, generated-source
+      inspection, and author/client GPU-cost tooling.
+- [ ] Bring equivalent compile diagnostics and fallback to the original
+      Material Surface inline shader path.
 
-### Post-processing stack
+### Post-processing
 
-- [ ] Ordered multiple passes with per-pass enable, intensity, parameters, and
-      deterministic output/tone-mapping placement
-- [ ] Reusable post-process assets/presets and space-level stack editing
-- [ ] Depth, normal, and motion inputs for fog, outlines, SSAO, depth of field,
-      motion blur, and other scene-aware effects
-- [ ] HDR bloom and exposure-aware effects, render-target format selection,
-      resolution scaling, pass fusion, and VR/stereo support
-- [ ] Per-pass failure isolation and local accessibility/performance overrides
-      beyond the current all-camera-effects toggle
+- [x] Ordered enabled passes with intensity, parameters, and deterministic
+      pre/post-tone-map placement. Spaces can edit stacks, reuse content-addressed
+      pass assets, and override intensity or disable passes on an instance.
+- [x] Bounded depth, normal, and camera-motion inputs with built-in depth fog,
+      outlines, SSAO, depth of field, motion blur, and bloom.
+- [x] HDR composer targets, per-pass resolution scaling, compatible color-pass
+      fusion, and isolated pass failures. Viewers can disable camera effects or
+      withhold custom shader consent.
+- [ ] Authored target-format selection, broader exposure-aware effects and
+      object motion vectors, and a stereo-safe XR composer. XR uses the
+      direct-render path when a compatible composer is unavailable.
+- [ ] Viewer-local per-pass accessibility and performance overrides. The
+      space-level disabled-pass list is authored state.
 
 ## Tier 6 — Logic & editor power
 
@@ -684,8 +686,8 @@ GPU, DOM, focus, and event state remains transient and explicitly local-only.
 - [x] Land bounded ordered post-processing, content-addressed shader assets,
       per-material-slot ownership, and multi-emitter VFX foundations without
       letting individual components replace shared renderer state or bypass
-      GPU-cost policy; the explicit node-editor, compute-GPU, and full engine-
-      parity gaps above remain future work
+      GPU-cost policy. The [growth checklist](#vfx-shader-and-post-processing-growth)
+      tracks the remaining authoring, GPU simulation, and renderer work.
 
 ### World-UI family
 

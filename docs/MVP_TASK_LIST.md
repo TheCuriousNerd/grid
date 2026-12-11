@@ -1,10 +1,8 @@
 # Grid MVP Task List
 
-This checklist records the MVP completion state from 2026-07-08 and has been
-refreshed against the current source through 2026-07-17. All P0 and P1 items are
-complete; see "Post-MVP Work Landed" for the larger creator, profile, UI, and
-security systems added since. The P0/P1 done conditions are retained as project
-history rather than a complete description of today's product.
+The MVP sections record the original milestone. All P0 and P1 items were
+completed. The [growth status](#p2-post-mvp--growth) below reflects the current
+checkout. See the [documentation index](./README.md) for feature guides.
 
 ## MVP Target (recommended)
 
@@ -26,10 +24,8 @@ Ship a stable **desktop-first (Electron)**, local-first shared-space MVP where u
 - File entities should sync immediately as world objects using metadata (`id`, `hash`, `name`, `size`, `mimeType`, `owner`, and provider info or equivalent).
 - Binary file data should be fetched on demand from the authoritative peer or another current provider.
 - Downloaded file blobs may be cached locally by hash and become re-seedable.
-  Robust multi-provider failover/resume and cross-network bridging remain
-  post-MVP work.
 
-## Current State Snapshot
+## MVP Foundation
 
 Working foundation:
 - Core engine/module loading, scene render loop, input, basic UI overlays
@@ -55,17 +51,6 @@ Working foundation:
 - Automated smoke checks for core networking routes (`npm run smoke:test`) plus
   focused Node suites for console, UI, files/storage, spaces, components, input,
   profiles, and Prefabs
-
-Main remaining gaps:
-- Bundle size/chunking remains open; VFX also needs broader runtime budget and
-  scalability tooling
-- Permissions are layer-centric (owner-scoped levels, Private/Friends/Public
-  visibility, explicit Viewer/Editor/Admin/Blocked rules, revoke hard-lock, and
-  active-visitor revalidation) but not yet a full object/file policy model
-- External modules run as trusted renderer JavaScript. The planned module
-  capability catalog is not an enforced sandbox or consent flow yet
-- Cross-server discovery on one machine needs a manually shared presence file; real-LAN UDP discovery is unverified on separate hardware
-- Plaza merge edge case: a node offline during a remove that later serves the only sync response can resurrect the removed entity (tombstone eventually propagates via any merge contact)
 
 ## P0 (Must Have Before MVP)
 
@@ -189,27 +174,54 @@ Done when:
 
 ## P2 (Post-MVP / Growth)
 
-- [ ] Real-LAN UDP discovery validation on separate physical hardware
-- [ ] Performance pass on bundle size/chunking (~1MB single chunk today)
-- [ ] Deep permissions model completion (object confidentiality plus file
-  read/download rules beyond the landed object mutation policies)
-- [ ] Permission-enforced external-module installation, consent, isolation, and distribution
-- [ ] Multi-provider file failover/resume/cross-network bridging
-- [ ] Plaza merge hardening (close the offline-node tombstone resurrection edge case)
-- [ ] Expand the initial WebXR and Screen Share slices with physical XR
-  validation, locomotion/spatial UI, and production TURN/audio policy
-- [ ] Develop a provider-neutral core remote desktop controller for connection,
-  configuration, and control lifecycle, extended by external provider modules
-- [ ] Remaining UI/runtime cleanup and boot log noise reduction
-- [ ] Advanced particle/VFX composition, collision/events, renderer types, and
-  GPU/LOD budget work tracked in `COMPONENT_ROADMAP.md`
+### Landed
 
-## Recommended Execution Order
+- [x] **File transfer resilience.** The file manager resumes durable partial
+  downloads, retries or switches providers, and can pull separate chunks from
+  multiple seeders. Focused tests cover resume and provider loss.
+  [File manager tests](../test/file-manager.test.mjs)
+- [x] **Direct cross-network connections.** Grid servers can pair over
+  authenticated TLS when a public listener is reachable.
+  [Public peer connections](./PUBLIC_PEERS.md)
+- [x] **Opt-in module isolation and consent.** The sandbox reviews and enforces
+  its own scoped grants for modules that opt in. Module Hub supports registry
+  and GitHub installs. Unrestricted modules remain the default.
+  [Module sandbox](./MODULE_SANDBOX.md) · [Module registry](./module-registry/README.md)
+- [x] **File fetch authorization.** Peer transfers check the space binding and
+  the requester's access. Signed share capabilities authorize applicable
+  assets, including component and module assets re-seeded by a layer host.
+  A full per-object confidentiality and file policy is still open.
+  [File manager](../src/modules/core/files/FileManager.js)
+- [x] **XR locomotion and spatial UI.** Controller walk/fly and snap turn,
+  tracked avatar head and arms, local hand markers, and a spatial controls panel
+  with read-only window previews are implemented. [WebXR](./WEBXR.md)
+- [x] **Screen Share audio.** An explicit computer-audio option and viewer
+  controls are implemented. The guide records local macOS capture evidence and
+  the remaining platform checks. [Screen Sharing](./SCREEN_SHARING.md#computer-audio)
 
-All P0 and P1 items are complete, and the post-MVP creator/profile/security work
-above has landed. Next:
+### Still open or awaiting validation
 
-1. Real-LAN discovery validation on separate hardware
-2. Bundle/VFX performance and Plaza merge hardening
-3. Deep permissions plus an enforceable external-module trust model
-4. Multi-provider transfer resilience plus WebXR and Screen Share follow-up work
+- [ ] Record UDP discovery validation across separate physical LAN devices.
+  The runtime implements UDP discovery, and the Help guide covers permission
+  and firewall recovery.
+- [ ] Measure the current production build and improve bundle size and loading
+  where the results justify it.
+- [ ] Expand access controls to cover object confidentiality and a broader
+  per-file read/download policy. [Permissions](./PERMISSIONS.md)
+- [ ] Extend module trust and distribution beyond the opt-in capability set.
+  [Module System](./MODULE_SYSTEM.md)
+- [ ] Add a relay or NAT traversal path for Grid servers that cannot accept
+  direct public connections. [Public peer limits](./PUBLIC_PEERS.md#not-in-this-version)
+- [ ] Harden Plaza sync when a peer missed a deletion and the responding node
+  lacks its tombstone. The current merge honors known tombstones and ages them
+  out after 30 days. [Space manager](../src/modules/core/spaces/SpaceManager.js)
+- [ ] Record physical headset validation, expand comfort controls, and add
+  live spatial windows. [WebXR test matrix](./WEBXR.md#verification)
+- [ ] Verify Screen Share audio across supported platforms and validate
+  production TURN for shared media. [Screen Share platform checks](./SCREEN_SHARING.md#platform-verification)
+- [ ] Develop a provider-neutral remote desktop controller and external provider
+  integration. [Screen Sharing](./SCREEN_SHARING.md)
+- [ ] Continue UI/runtime cleanup and reduce boot log noise.
+- [ ] Extend the landed VFX Graph with visual authoring, GPU simulation, and
+  richer collision, renderer, and LOD controls.
+  [Component roadmap](./COMPONENT_ROADMAP.md#vfx-shader-and-post-processing-growth)

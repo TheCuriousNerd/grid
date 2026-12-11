@@ -15,12 +15,12 @@ GRID spaces are assembled from a small set of public concepts:
   child objects.
 - A **Behavior** is attachable logic that responds to events and coordinates
   components.
-- A **Script asset** is reusable code referenced by a behavior. Script assets
-  are data only in the current release and are not executed.
+- A **Script asset** is reusable code referenced by a behavior and executed by
+  the capability-scoped [Creator Runtime](./CREATOR_RUNTIME.md).
 - A **Trigger/action** connects an event to one or more operations without code.
 - A **Prefab** is reusable configured content stored in the personal Inventory.
-  It captures one object or an active Parent / Attachment subtree as a detached
-  copy; it does not yet create a source-linked instance.
+  It captures one object or an active Parent / Attachment subtree and can be
+  placed as a detached copy or a linked instance.
 
 This model is deliberately direct and event-driven. It extends GRID's existing
 object lifecycle, renderer, asset store, editor, persistence, and multiplayer
@@ -1792,9 +1792,9 @@ See [PHYSICS.md](./PHYSICS.md) for the complete contract and limitations.
 ## Behaviors and script assets
 
 The `behavior` component is the event-driven logic foundation. It stores a
-registered `behaviorType` or a future `scriptAsset`, configured `properties`,
-and optional `persistentState`. Trusted installed modules may register behavior
-implementations with:
+registered `behaviorType`, a content-addressed `scriptAsset`, or a
+`visualGraph`, with configured properties and optional persistent state.
+Trusted installed modules may register behavior implementations with:
 
 - `onCreate`
 - `onStart`
@@ -2167,21 +2167,20 @@ Trusted behavior types use `components.api.registerBehavior(definition,
 
 ## Current limitations and next steps
 
-- Space Lighting controls ambient world fill and one global directional sun.
-  Object Light exposes point, spot, and additional directional lights plus bounded
-  shadow-map size and bias controls, but area lights, cookies, temperature/IES,
-  volumetrics, light layers/probes, cascades, and renderer-wide budgets remain.
-- Space Skybox supports browser-decodable still/animated equirectangular images,
-  video, HDR/EXR, and still-image PMREM reflections/IBL. Six-face cubemaps,
-  rotation/intensity controls, animated/video environment lighting, procedural
-  atmosphere, and blending remain future work.
+- Space Lighting includes ambient fill, a directional sun, and an authored
+  procedural atmosphere. For budgeted area lights, render layers, and
+  reflection/light probes, use the [rendering components](./AUDIO_RENDERING_WORLD_UI.md#shared-rendering-ownership).
+  Light cookies, temperature/IES, volumetrics, and shadow cascades remain open.
+- Space Skybox supports still and animated equirectangular images, video,
+  HDR/EXR, and still-image PMREM lighting. Six-face cubemaps, skybox rotation
+  and intensity controls, animated/video environment lighting, and blending
+  remain open.
 - Grid & Floor repeats one image, animation, or video evenly on both axes.
   Independent U/V scale, UV offset, texture rotation, and an infinite
   camera-following grid can extend its schema later. Its shader is a surface
   stage on the floor image layer only: it does not displace or shade the grid
   lines or the solid underlay, and an unmuted floor video plays through the
   global mixer rather than from a position in the space.
-- Script assets remain inert until GRID has a capability-based sandbox.
 - Parent / Attachment is visual transform propagation, not an ownership or
   Prefab-instance graph: the Objects hierarchy manages its components but does
   not move persistence records across layers.
@@ -2189,8 +2188,8 @@ Trusted behavior types use `components.api.registerBehavior(definition,
   production physics engine. There is no BVH, continuous collision detection,
   full contact-manifold solver, soft-body system, or native/WASM backend.
   Triangle meshes are static-only; convex/mesh sweeps and contacts are bounded
-  approximations, and the basic joint constraints do not offer motors, limits,
-  break forces, or production-grade stability.
+  approximations. Joints support bounded limits and hinge/prismatic velocity
+  motors. Breakage and position-target drives remain open. [Physics](./PHYSICS.md)
 - Dynamic Rigid Body simulation is layer-owner authoritative by default:
   visitors interpolate bounded 10 Hz state and send force/impulse/wake commands
   through object-mutation permissions. `syncSimulation: false`, static and
@@ -2234,14 +2233,16 @@ Trusted behavior types use `components.api.registerBehavior(definition,
   still needs an explicit authored checkpoint rather than per-frame property
   writes.
 - Model Animation clips are picked from a live runtime-populated dropdown
-  (`runtime-enum`), falling back to free text while clips load. Particles
-  support seeded fixed-step simulation, distance trails, textures, flipbooks,
-  and emitter shapes, but still have no collision, event/sub-emitter modules,
-  mesh particles, or ribbons. Text / Sign uses available system fonts.
-- Material Surface custom source is an inline fragment body with fixed inputs;
-  reusable shader assets, declared custom uniforms/textures, vertex hooks,
-  per-slot targeting, and a node editor remain future work. Camera Effects is
-  one color-only pass; it has no ordered stack or depth/normal/motion inputs.
+  (`runtime-enum`), falling back to free text while clips load. Text / Sign
+  uses available system fonts.
+- Particle Effects is a single point-sprite emitter. **VFX Graph** provides
+  multi-emitter composition, bounded collision/events, sub-emitters, primitive
+  mesh particles, and ribbons.
+- Material Surface supports slot targeting and inline fragment source.
+  **Shader Asset** adds reusable assets, typed uniforms, and vertex hooks.
+  **Post-process Stack** adds ordered passes with depth, normal, and
+  camera-motion inputs alongside the original color-only Camera Effects.
+  [Rendering family guide](./AUDIO_RENDERING_WORLD_UI.md#shared-rendering-ownership)
 - Media Screen web surfaces follow the same CSS3D overlay constraints as
   placed windows: remote sites may block framing. A throttled grid of depth
   rays applies a coarse alpha mask when world geometry covers only part of a
@@ -2265,9 +2266,10 @@ Trusted behavior types use `components.api.registerBehavior(definition,
   the full source remains available under **Timeline data (JSON)**.
 - Navigation Mesh source lists add a selected object directly, without first
   trying to save an empty required reference.
-- Plugin registration is available to trusted installed modules. Distribution,
-  permission review, and any future safe script-asset host remain separate
-  concerns.
+- Trusted installed modules can register component and behavior types. Module
+  distribution and optional grant review are covered in the
+  [Extension API](./EXTENSION_API.md#current-runtime-api) and
+  [module sandbox guide](./MODULE_SANDBOX.md).
 
 ### Internal compatibility note
 
