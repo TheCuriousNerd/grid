@@ -163,6 +163,7 @@ export default {
         const userSettings = await grid.modules.get('core.storage')?.api?.getUserSettings?.() || {};
         this.spawnImagesAndPdfsFlat = userSettings.spawnImagesAndPdfsFlat === true;
         grid.modules.on('settings:changed', ({ key, value }) => {
+            if (key === 'bobImportedFiles' && this.manager) this.manager.bobImportedFiles = value !== false;
             if (key === 'spawnImagesAndPdfsFlat') {
                 this.spawnImagesAndPdfsFlat = value === true;
             }
@@ -178,6 +179,7 @@ export default {
             }));
 
         this.manager = new FileManager(grid);
+        this.manager.bobImportedFiles = userSettings.bobImportedFiles !== false;
         this.mediaPlaybackRegistrations = new Map();
         this.mediaPlaybackDefinition = createFileMediaPlaybackRuntimeDefinition();
         // Hot reload: memory-only bytes (session files, module-chip docs)
@@ -363,6 +365,7 @@ export default {
         });
 
         // Bind API methods
+        this.api.shouldBobImportedFiles = this.api.shouldBobImportedFiles.bind(this);
         this.api.spawnFileEntity = this.api.spawnFileEntity.bind(this);
         this.api.storeFile = this.api.storeFile.bind(this);
         this.api.listAssetReferences = this.api.listAssetReferences.bind(this);
@@ -570,6 +573,10 @@ export default {
         },
 
         // Spawn a file entity from a File object
+        shouldBobImportedFiles() {
+            return this.manager?.bobImportedFiles !== false;
+        },
+
         async spawnFileEntity(file, position, options = {}) {
             const safeOptions = options && typeof options === 'object' ? options : {};
             return await this.manager.spawnFileEntity(file, position, safeOptions);

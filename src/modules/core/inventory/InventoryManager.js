@@ -1,6 +1,7 @@
 import * as THREE from 'three';
 import { getSpaceUserRestriction, allowSpaceUserAction } from '../spaces/SpaceUserPolicy.js';
 import {
+    disableImportedChildBobbing,
     getDefaultModelUpAxis,
     getPortableModelUpAxis,
     isGifType,
@@ -550,6 +551,7 @@ export class InventoryManager {
         }
         if (data.visible === false) meta.visible = false;
         if (data.movementLocked === true) meta.movementLocked = true;
+        if (!isModule && typeof data.bob === 'boolean') meta.bob = data.bob;
         if (isModule) {
             meta.itemType = 'module';
             meta.moduleId = data.moduleId;
@@ -989,8 +991,12 @@ export class InventoryManager {
                 || JSON.parse(JSON.stringify(prepared.components)))
             : undefined;
 
+        const bobDefault = this.grid.modules.get('core.files')?.api?.shouldBobImportedFiles?.() !== false;
+        const bob = typeof prepared.bob === 'boolean' ? prepared.bob : bobDefault;
         let entity = null;
         if (prepared.isDirectory) {
+            const children = JSON.parse(JSON.stringify(prepared.children || []));
+            if (!bobDefault) disableImportedChildBobbing(children);
             const tint = normalizeFolderColor(prepared.color);
             entity = await entities.api.spawn('core:directory', {
                 position: spawnPosition,
@@ -998,7 +1004,8 @@ export class InventoryManager {
                 ...(spawnScale ? { scale: spawnScale } : {}),
                 name: prepared.name,
                 origin: prepared.origin || 'grid',
-                children: JSON.parse(JSON.stringify(prepared.children || [])),
+                children,
+                bob,
                 ...(tint ? { color: tint } : {}),
                 ...(prepared.displayLabel
                     ? { displayLabel: String(prepared.displayLabel).slice(0, 128) }
@@ -1022,6 +1029,7 @@ export class InventoryManager {
                 : false;
             entity = await entities.api.spawn('core:file', {
                 position: spawnPosition,
+                bob,
                 ...(spawnRotation ? { rotation: spawnRotation } : {}),
                 ...(spawnScale ? { scale: spawnScale } : {}),
                 name: prepared.name,

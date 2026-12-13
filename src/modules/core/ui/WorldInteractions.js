@@ -57,7 +57,7 @@ import {
     getParentAttachmentComponent,
     resolveAttachmentWorldMatrix
 } from '../components/builtins/ParentAttachmentComponent.js';
-import { constrainPlanarResizeScale } from '../components/builtins/ResizableComponent.js';
+import { constrainPlanarResizeScale, proportionalFactor } from '../components/builtins/ResizableComponent.js';
 import {
     DEFAULT_OBJECT_ROTATION_SPEED,
     OBJECT_ROTATION_AXIS_FLAGS,
@@ -466,9 +466,9 @@ export class WorldInteractions {
         this._onBoxKeyDown = this._onBoxKeyDown.bind(this);
     }
 
-    init() {
+    init(pointerRegistry) {
         this.pointerTools = new PointerTools(this.grid, this.windowManager, this);
-        this.pointerTools.init();
+        this.pointerTools.init(pointerRegistry);
         this.grid.modules.on('world:rightclicked', (data) => this._onWorldRightClick(data));
         this.grid.modules.on('entity:rightclicked', (data) => this._onEntityRightClick(data));
         this.grid.modules.on('entity:dblclicked', (data) => this._onEntityDoubleClick(data));
@@ -4487,11 +4487,12 @@ export class WorldInteractions {
         const configure = () => this._configureFreeTransformControls(controls, { flatland });
         configure();
         controls.attach(jointProxy);
+        const scaleLock = this._bindScaleLock(controls);
         const helper = controls.getHelper();
         helper.traverse(node => { node.renderOrder = 1_000_000; });
         scene.scene.add(helper);
         const session = this.freeTransform = {
-            entity, controls, transformObject: jointProxy, jointProxy, selectionDriven: true, flatland, releaseControlPicking,
+            entity, controls, scaleLock, transformObject: jointProxy, jointProxy, selectionDriven: true, flatland, releaseControlPicking,
             flatlandAdapter: null,
             hud: this._buildGizmoHud(controls, {
                 flatland, jointName: entity.data?.name || 'Joint', onModeChange: configure,
@@ -4632,6 +4633,7 @@ export class WorldInteractions {
         const configure = () => this._configureFreeTransformControls(controls, { flatland });
         configure();
         controls.attach(proxy);
+        const scaleLock = this._bindScaleLock(controls);
         const helper = controls.getHelper();
         helper.traverse(node => { node.renderOrder = 1_000_000; });
         scene.scene.add(helper);
@@ -4652,7 +4654,7 @@ export class WorldInteractions {
             }
             this._previewTransformEdit(this._gizmoUndoBefore);
         });
-        this.freeTransform = { entity: targets[0], targets, controls, transformObject: proxy,
+        this.freeTransform = { entity: targets[0], targets, controls, scaleLock, transformObject: proxy,
             groupProxy: proxy, flatlandAdapter: flatland ? adapter : null,
             hud: this._buildGizmoHud(controls, { flatland, onModeChange: configure }) };
         window.addEventListener('keydown', this._onFreeTransformKeyDown, true);
@@ -4703,6 +4705,7 @@ export class WorldInteractions {
             resizeOnly
         });
         controls.attach(transformObject);
+        const scaleLock = resizeOnly ? null : this._bindScaleLock(controls);
         const helper = controls.getHelper();
         helper.traverse(node => { node.renderOrder = 1_000_000; });
         scene.scene.add(helper);
@@ -4754,6 +4757,7 @@ export class WorldInteractions {
         this.freeTransform = {
             entity,
             controls,
+            scaleLock,
             transformObject,
             flatlandAdapter,
             resizeOnly,
@@ -4774,11 +4778,49 @@ export class WorldInteractions {
         return true;
     }
 
+    // Run before the adapter/write-back listener. Three computes every drag
+    // sample from its initial pose, so switching Shift never compounds scale.
+    _bindScaleLock(controls) {
+        const start = new THREE.Vector3();
+        const raw = new THREE.Vector3();
+        let held = false;
+        let scaling = false;
+        let sampled = false;
+        controls.addEventListener('dragging-changed', ({ value }) => {
+            scaling = value && controls.mode === 'scale';
+            sampled = false;
+            if (scaling) start.copy(controls.object.scale);
+        });
+        controls.addEventListener('objectChange', () => {
+            if (!scaling || controls.mode !== 'scale') return;
+            raw.copy(controls.object.scale);
+            sampled = true;
+            if (!held) return;
+            const factor = proportionalFactor(raw, start, controls.axis, ['x', 'y', 'z']);
+            controls.object.scale.copy(start).multiplyScalar(Math.max(1e-6, factor));
+        });
+        // Shift can already be down when the gizmo opens or a toolbar button
+        // can still own keyboard focus. Read the modifier on the actual press.
+        const press = event => { held = event.shiftKey === true; };
+        const canvas = controls.domElement;
+        canvas.addEventListener('pointerdown', press, true);
+        return {
+            set(on) {
+                if (held === on) return;
+                held = on;
+                if (!scaling || !sampled || controls.mode !== 'scale') return;
+                controls.object.scale.copy(raw);
+                controls.dispatchEvent({ type:'objectChange' });
+            },
+            dispose() { canvas.removeEventListener('pointerdown', press, true); }
+        };
+    }
+
     _onFreeTransformKeyDown(event) {
         if (!this.freeTransform) return;
-        if (keyboardEventTargetsInteractiveUI(event)) return;
+        if (keyboardEventTargetsInteractiveUI(event)
+            && !(event.key === 'Shift' && this.freeTransform.controls.dragging)) return;
 
-        // Shift held: snap position/rotation/scale to fixed steps.
         if (event.key === 'Shift') {
             this._setGizmoSnap(true);
             return;
@@ -4811,7 +4853,8 @@ export class WorldInteractions {
         if (!controls) return;
         controls.setTranslationSnap(on ? SNAP_POSITION : null);
         controls.setRotationSnap(on ? THREE.MathUtils.degToRad(SNAP_ROTATION) : null);
-        controls.setScaleSnap(on ? SNAP_SCALE : null);
+        if (this.freeTransform.resizeOnly) controls.setScaleSnap(on ? SNAP_SCALE : null);
+        else this.freeTransform.scaleLock?.set(on);
     }
 
     // Floating toolbar shown while the gizmo is active: mode buttons, a
@@ -4878,10 +4921,6 @@ export class WorldInteractions {
         }
 
         const hint = document.createElement('span');
-        hint.textContent = resizeOnly
-            ? `${resizePolicy?.resizeMode === 'free' ? 'Free X/Y' : 'Proportional'}${flatland ? ' · Flatland' : ''} · ⇧ snap`
-            : flatland ? 'Flatland axes · ⇧ snap' : '⇧ snap';
-        hint.title = 'Hold Shift while dragging to snap';
         hint.style.cssText = 'color:#777;padding:0 4px;';
         hud.appendChild(hint);
 
@@ -4906,6 +4945,11 @@ export class WorldInteractions {
         }
 
         const sync = () => {
+            const lock = controls.mode === 'scale' && !resizeOnly;
+            hint.textContent = resizeOnly
+                ? `${resizePolicy?.resizeMode === 'free' ? 'Free X/Y' : 'Proportional'}${flatland ? ' · Flatland' : ''} · ⇧ snap`
+                : `${flatland ? 'Flatland axes · ' : ''}⇧ ${lock ? 'keep ratio' : 'snap'}`;
+            hint.title = lock ? 'Hold Shift to scale proportionally' : 'Hold Shift while dragging to snap';
             for (const [mode, btn] of modeButtons) {
                 const active = controls.mode === mode;
                 btn.setAttribute('aria-pressed', String(active));
@@ -4933,7 +4977,8 @@ export class WorldInteractions {
             groupProxy,
             jointProxy,
             selectionDriven,
-            releaseControlPicking
+            releaseControlPicking,
+            scaleLock
         } = this.freeTransform;
         this.freeTransform = null;
 
@@ -4955,6 +5000,7 @@ export class WorldInteractions {
         hud?.destroy?.();
         hud?.el?.remove();
         releaseControlPicking?.();
+        scaleLock?.dispose();
         controls.detach();
         controls.getHelper().removeFromParent();
         controls.dispose();

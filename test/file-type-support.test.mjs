@@ -488,7 +488,9 @@ test('new direct model imports use Auto while world rotation remains zero', asyn
         lastModified: 123
     };
 
+    manager.bobImportedFiles = false;
     await manager.spawnFileEntity(file, { x: 1, y: 2, z: 3 });
+    assert.equal(spawnedData.bob, false);
     assert.equal(spawnedData.modelUpAxis, 'auto');
     assert.equal(Object.prototype.hasOwnProperty.call(spawnedData, 'rotation'), false);
 });
@@ -1836,4 +1838,22 @@ test('Flatland image placement grid-aligns independently of the spatial flat pre
         assert.equal(applyMediaSpawnOrientation(other, 'core:file', { viewMode: 'flatland' }), other);
     }
     assert.equal(applyMediaSpawnOrientation(image, 'core:cube', { viewMode: 'flatland' }), image);
+});
+
+
+test('inventory import defaults apply only to unconfigured files and cloned folder children', async () => {
+    const { inventory } = makePlacementHarness();
+    inventory.grid.modules.get('core.files').api.shouldBobImportedFiles = () => false;
+    const folder = { cid:'folder', name:'Folder', isDirectory:true, children:[
+        { cid:'sub', name:'Sub', isDirectory:true, children:[
+            { cid:'nested', name:'Nested.txt' }, { cid:'custom', name:'Custom.txt', bob:true }
+        ] }
+    ] };
+    await inventory.addItems([folder, { cid:'file', name:'A.txt', hash:'a'.repeat(64), mimeType:'text/plain' }], []);
+    const placed = await inventory.placeInWorld(['folder','file'], [], { x:0,y:1,z:0 }, { keep:true });
+    assert.deepEqual(placed.map(e => e.data.bob), [false,false]);
+    const sub = placed.find(e => e.type === 'core:directory').data.children[0];
+    assert.equal(sub.bob,false);
+    assert.deepEqual(sub.children.map(c => c.bob), [false,true]);
+    assert.equal(inventory.items.find(item => item.cid === 'folder').children[0].bob, undefined);
 });

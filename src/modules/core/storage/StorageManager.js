@@ -1084,6 +1084,7 @@ export class StorageManager {
             allowCustomShaders: false,
             inventoryCopyOnDragOut: true,
             spawnImagesAndPdfsFlat: false,
+            bobImportedFiles: true,
             maximizeWindowsEdgeToEdge: false,
             autoHideButtons: false,
             desktopFolderButtonGroups: false,

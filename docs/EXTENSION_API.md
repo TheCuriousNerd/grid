@@ -455,6 +455,46 @@ or overwritten as user saves, disappear when their owner unloads, and survive a
 external definitions with their module owner; only definitions registered by
 `core.spaces` itself are presented as built-in content.
 
+### Pointer tools
+
+A renderer module with access to `core.ui` can register a mouse tool in
+`onLoad(grid, ctx)`. Include `core.ui` in the module's dependencies.
+
+```js
+ctx.use(grid.modules.get('core.ui').api.registerPointerTool({
+    id: 'coordinates',
+    label: 'Coordinates',
+    icon: 'ruler',
+    shortcut: 'c',
+    onStart({ point }) {
+        if (!point) return;
+        const coordinates = point.toArray().map(n => n.toFixed(2)).join(', ');
+        grid.modules.get('core.ui')?.api?.showNotification(coordinates, 2000);
+    }
+}, { owner: grid.moduleId }));
+```
+
+The tool appears for both buttons and on the Flatland primary toolbar.
+Use `canvas: false` to omit the toolbar entry. Each id is local to its owner.
+Icons use the Grid manifest name. An optional unique lowercase letter or digit
+selects the tool while its button strip has focus. An optional
+`openSettings({ key })` callback opens the module's own settings for the
+selected `left` or `right` button.
+
+The required `onStart` and optional `onMove` and `onEnd` callbacks receive
+`{ button, clientX, clientY, point, flatland }`. The world point is a fresh
+Three.js vector on the drawing plane, or null for a missed or out-of-range
+intersection. Flatland always uses the floor. Release over UI, Escape, loss
+of focus, a tool or context change, and module teardown cancel the gesture.
+Implement `onCancel({ button })` to clear previews. Callbacks run without
+waiting for promises. Guard asynchronous work against cancellation and
+use the normal permission-checked APIs for edits.
+
+Module assignments temporarily override the saved mouse actions. A UI
+reload retains the registrations. Removing or disabling the provider
+restores the underlying mouse actions. The API is for direct renderer
+modules and does not grant additional sandbox capabilities.
+
 ### Module settings
 
 A module that has its own preferences contributes a section to the Cyberdeck's

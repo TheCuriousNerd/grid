@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import * as THREE from 'three';
+import { FlatlandDepthManager } from '../src/core/FlatlandDepth.js';
 
 import {
     DEFAULT_FILE_DATA_POLICY,
@@ -15,6 +16,7 @@ import {
 } from '../src/modules/core/files/FileManager.js';
 import { DirectoryEntity } from '../src/modules/core/files/entities/DirectoryEntity.js';
 import { FileEntity } from '../src/modules/core/files/entities/FileEntity.js';
+import { NameTag } from '../src/modules/core/entities/NameTag.js';
 import { Entity } from '../src/modules/core/entities/Entity.js';
 import CoreFiles, {
     refreshFileVisualBehavior,
@@ -4046,6 +4048,72 @@ test('an unavailable file restores its original material color when local bytes 
     geometry.dispose();
 });
 
+test('Flatland keeps late image textures, privacy changes and disposal across frames', () => {
+    const depth = new FlatlandDepthManager();
+    const entity = new FileEntity('flat-image', 'core:file', { mimeType:'image/jpeg' });
+    entity.mesh = new THREE.Group();
+    const source = new THREE.MeshBasicMaterial({ color:0x6366f1 });
+    entity.imagePlane = new THREE.Mesh(new THREE.PlaneGeometry(), source);
+    entity.mesh.add(entity.imagePlane);
+    entity._previewTexture = new THREE.Texture();
+    entity._lowResTexture = new THREE.Texture();
+    try {
+        depth.apply([entity]);
+        assert.notEqual(entity.imagePlane.material, source);
+        entity.applyImageHidden();
+        depth.apply([entity]);
+        assert.equal(entity.imagePlane.material.map, entity._previewTexture);
+        entity._setMeshGrayscale(false);
+        assert.equal(entity.imagePlane.material.color.getHex(), 0xffffff);
+        entity.data.imageHidden = true;
+        entity.applyImageHidden();
+        depth.restore();
+        assert.equal(source.map, entity._lowResTexture);
+        assert.equal(source.userData._fileOriginalColor, 0xffffff);
+        depth.apply([entity]);
+        entity._disposeImagePreview();
+        depth.restore();
+        assert.equal(source.map, null);
+    } finally {
+        depth.destroy();
+        entity.imagePlane.geometry.dispose();
+        source.dispose();
+    }
+});
+
+test('a failed drop preview retries the newly stored hash exactly once', async t => {
+    const calls = [];
+    let fail;
+    t.mock.method(THREE.TextureLoader.prototype, 'load', (url, success, progress, error) => {
+        calls.push(url);
+        if (calls.length === 1) fail = error;
+        else queueMicrotask(() => error(new Error('invalid image')));
+        return new THREE.Texture();
+    });
+    t.mock.method(console, 'warn', () => {});
+    const entity = new FileEntity('pending-image', 'core:file', {
+        mimeType:'image/jpeg', name:'drop.jpg', preparing:true, size:4
+    });
+    const api = {
+        getFileBlob: () => entity.data.hash ? null : new Blob(['test']),
+        hasBlobFor: async () => true,
+        getBlobUrl: () => '/stored-image'
+    };
+    entity.grid = { modules:{ get: () => ({ api }) } };
+    entity.imagePlane = { material:{} };
+    const loading = entity._loadImagePreview();
+    await new Promise(resolve => setImmediate(resolve));
+    entity.data.hash = 'a'.repeat(64);
+    entity.data.preparing = false;
+    await entity._loadImagePreview();
+    fail(new Error('original file no longer readable'));
+    await loading;
+    await new Promise(resolve => setImmediate(resolve));
+    assert.match(calls[0], /^blob:/);
+    assert.deepEqual(calls.slice(1), ['/stored-image']);
+    assert.equal(entity._previewLoading, false);
+});
+
 test('a dropped image keeps a neutral texture tint when ingest completes', () => {
     const entity = new FileEntity('image-file', 'core:file', {
         mimeType: 'image/png',
@@ -5253,7 +5321,10 @@ test('a dropped directory appears before its large child finishes streaming', as
         })
     };
 
+    manager.bobImportedFiles = false;
     const entity = await manager.spawnDirectoryEntity(entry, { x: 0, y: 1, z: 0 });
+    assert.equal(entity.data.bob, false);
+    manager.bobImportedFiles = true;
     assert.equal(entity.data.preparing, true);
     assert.equal(entity.data.transient, true);
     assert.deepEqual(entity.data.children, []);
@@ -5267,6 +5338,7 @@ test('a dropped directory appears before its large child finishes streaming', as
     assert.equal(result.fileCount, 1);
     assert.equal(entity.data.preparing, false);
     assert.equal(entity.data.transient, undefined);
+    assert.equal(entity.data.children[0].bob, false, 'keep the drop-time setting during streaming');
     assert.equal(entity.data.children[0].name, 'inside.bin');
     assert.equal(entity.data.children[0].hash, 'd'.repeat(64));
 });
@@ -8803,4 +8875,49 @@ test('component asset transfers use their granted space before entry and in back
     manager.unregisterAssetReference('review-source');
     assert.deepEqual(manager._transferSpaceBindingForFile('review-source'),
         { type: 'personal', ownerPublicKey: 'visitor', layerId: 0 });
+});
+
+test('image labels follow the displayed lower edge after fitting, resizing, rotating and showing a bezel', () => {
+    const mesh = new THREE.Group();
+    const imagePlane = new THREE.Mesh(new THREE.PlaneGeometry(.55,.4));
+    const bezelMesh = new THREE.Mesh(new THREE.BoxGeometry(.65,.5,.05));
+    imagePlane.position.z = .03;
+    bezelMesh.visible = false;
+    const sprite = new THREE.Object3D();
+    mesh.add(imagePlane, bezelMesh, sprite);
+    const tag = Object.assign(Object.create(NameTag.prototype), { sprite, baseHeight:.15, baseWidth:.6, radius:10 });
+    let flatland = false;
+    const api = {
+        isFlatlandPresentationActive: () => flatland,
+        getFlatlandPresentationMatrix: (_, matrix, target) => target.makeRotationX(-Math.PI/2).multiply(matrix)
+    };
+    const entity = { mesh, imagePlane, bezelMesh, data:{}, grid:{ modules:{ get:() => ({ api }) } } };
+    const gap = () => {
+        tag.update(entity);
+        mesh.updateMatrixWorld(true);
+        const surface = bezelMesh.visible ? bezelMesh : imagePlane;
+        const bounds = new THREE.Box3().setFromObject(surface);
+        const center = sprite.getWorldPosition(new THREE.Vector3());
+        assert.ok(Math.abs(bounds.min.y - center.y - tag.baseHeight / 2 - .12) < 1e-6);
+        assert.ok(Math.abs(sprite.getWorldScale(new THREE.Vector3()).y - .15) < 1e-6);
+    };
+    for (flatland of [false,true]) {
+        for (const [width,height] of [[800,100],[100,800],[400,400]]) {
+            FileEntity.prototype._fitImagePlane.call(entity, {width,height});
+            for (const angle of [0,Math.PI/4,Math.PI/2]) {
+                mesh.rotation.z = angle;
+                for (const x of [1,8]) {
+                    mesh.scale.set(x,2,1);
+                    bezelMesh.visible = false;
+                    gap();
+                    bezelMesh.visible = true;
+                    gap();
+                }
+            }
+        }
+    }
+    for (const surface of [imagePlane,bezelMesh]) {
+        surface.material.dispose();
+        surface.geometry.dispose();
+    }
 });

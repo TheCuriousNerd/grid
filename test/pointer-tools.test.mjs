@@ -13,7 +13,7 @@ const drawing = () => ({
 });
 
 test('assignments are independent and recover corrupt preferences within bounds', () => {
-    assert.deepEqual(normalizePointerTools(), { left: 'default', right: 'default', drawingTool: 'brush', leftDragCamera: false, rightDragCamera: true, leftClickSelection: false, leftDragSelection: true, width: 0.04, thickness: 0.01, eraserMode: 'sections', eraserSize: 0.2, distance: 3, flatDrawing: false, color: '#ffcc00' });
+    assert.deepEqual(normalizePointerTools(), { left: 'default', right: 'default', drawingTool: 'brush', opacity: 1, leftDragCamera: false, rightDragCamera: true, leftClickSelection: false, leftDragSelection: true, width: 0.04, thickness: 0.01, eraserMode: 'sections', eraserSize: 0.2, distance: 3, flatDrawing: false, color: '#ffcc00' });
     const tools = new PointerTools({ modules: {} }, {}, {});
     tools.preferences = normalizePointerTools({ right: 'draw', width: -3, distance: Infinity, color: '<bad>' });
     assert.equal(tools.isAssigned(0), false);
@@ -468,6 +468,9 @@ test('Drawing Tools opens as a normal managed window, restores and activates wit
     assert.equal(drawing.querySelectorAll('[data-brush-preference]').length,5);
     assert.equal(windowKinds.get(kind)().icon,undefined,'no Drawing Tools title icon');
     const floor=drawing.querySelector('[data-flat-drawing]');
+    const toolbarIndex = drawing.children.findIndex(child => child.className === 'drawing-toolbar');
+    assert.equal(drawing.children[toolbarIndex + 1].querySelector('[data-flat-drawing]'), floor,
+        'the floor toggle sits directly below the tools, outside the collapsed 3D settings');
     assert.equal(floor.checked,false);
     floor.checked=true;floor.listeners.change();
     assert.equal(tools.preferences.flatDrawing,true);
@@ -527,7 +530,7 @@ test('Drawing Tools opens as a normal managed window, restores and activates wit
     windows.clear();
     tools.openDrawingTools();
     assert.equal(created,2,'reopens after Close');
-    const reset=drawing.children.find(n=>n.attributes['aria-label']==='Reset brush settings');
+    const reset=drawing.querySelector('[data-reset-brush]');
     reset.listeners.click();
     assert.equal(tools.preferences.width,0.04);
     assert.equal(tools.preferences.color,'#ffcc00');
@@ -1091,4 +1094,94 @@ test('double-click over inert objects toggles mouse look while real object actio
     click();
     assert.equal(touchToggles, 1, 'touch uses the existing interact-mode toggle');
     assert.equal(locks, 2);
+});
+
+test('primary shape and secondary eraser survive restoration independently', t => {
+    const { tools, event, placements } = harness(t, 'flatland');
+    tools.choose('left', 'rectangle', true);
+    tools.choose('right', 'erase', true);
+    tools.setPreferences({ opacity:0.45 });
+    tools.preferences = normalizePointerTools(tools.preferences);
+    assert.equal(tools.mode('left'), 'rectangle');
+    assert.equal(tools.mode('right'), 'erase');
+    tools.begin(event());
+    tools.move(event({clientX:480,clientY:360}));
+    tools.update();
+    assert.equal(tools.session.preview.material.opacity, 0.45);
+    tools.release(event({clientX:500,clientY:400}));
+    const data = placements[0][1];
+    assert.equal(data.opacity, 0.45);
+    assert.equal(data.strokePoints.length, 5);
+    assert.deepEqual(data.strokePoints[0], data.strokePoints.at(-1));
+    assert.ok(data.strokePoints.every(point => Math.abs(point[1]) < 1e-8));
+    tools.begin(event({button:2,buttons:2}));
+    assert.equal(tools.session.preferences.drawingTool, 'erase');
+    tools.cancel();
+    tools.reset('right');
+    assert.equal(tools.mode('left'), 'rectangle');
+    assert.equal(tools.isRightDragCameraEnabled(), true);
+});
+
+test('shape gestures replace previews and text places a floor-facing sign', t => {
+    const { tools, event, placements } = harness(t, 'flatland');
+    for (const [mode,count] of [['line',2], ['ellipse',65]]) {
+        tools.choose('left',mode,true);
+        tools.begin(event());
+        for (let i=0;i<10;i++) tools.move(event({clientX:450+i,clientY:360}));
+        tools.release(event({clientX:500,clientY:400}));
+        const { strokePoints } = placements.at(-1)[1];
+        assert.equal(strokePoints.length,count);
+        assert.ok(strokePoints.flat().every(Number.isFinite));
+        if (mode === 'ellipse') assert.ok(new THREE.Vector3(...strokePoints.at(-1)).length() < 1e-8);
+    }
+    tools.text = 'Note';
+    tools.choose('left','text',true);
+    tools.begin(event());
+    tools.release(event());
+    const [type, data] = placements.at(-1);
+    assert.equal(type,'core:group');
+    assert.equal(data.components[0].properties.text,'Note');
+    assert.ok(Math.abs(data.rotation.x + Math.PI/2) < 1e-8);
+});
+
+test('module pointer gestures are exclusive, cancelled on removal and safe across UI replacement', t => {
+    const { tools, event, events } = harness(t, 'flatland');
+    const calls = [];
+    const def = {
+        id:'measure', label:'Measure', shortcut:'m',
+        onStart: e => calls.push(['start',e.button,e.point.y]),
+        onMove: () => calls.push(['move']),
+        onEnd: () => calls.push(['end']),
+        onCancel: () => calls.push(['cancel'])
+    };
+    const owner = 'ext.measure';
+    const remove = tools.registry.register(def,{owner});
+    assert.throws(() => tools.registry.register(def,{owner}), /Duplicate/);
+    assert.throws(() => tools.registry.register(def,{owner:'ext.other'}), /shortcut/);
+    tools.choose('right','ext.measure:measure');
+    assert.equal(tools.isRightDragCameraEnabled(), false);
+    const right = event({button:2,buttons:2});
+    tools.begin(right);
+    tools.move(right);
+    tools.release(right);
+    assert.deepEqual(calls.map(c=>c[0]), ['start','move','end']);
+    assert.equal(calls[0][1],2);
+    assert.ok(Math.abs(calls[0][2]-0.01)<1e-8);
+    tools.begin(right);
+    for (const handler of events.get('module:before-unload')) handler({id:owner});
+    assert.deepEqual(calls.at(-1), ['cancel']);
+    assert.equal(tools.isRightDragCameraEnabled(), true);
+    const dispose = tools.registry.register(def,{owner});
+    remove();
+    assert.equal(tools.registry.entries.size,1);
+    const replacement = new PointerTools(tools.grid,tools.windowManager,tools.interactions);
+    tools.destroy();
+    replacement.init(tools.registry);
+    t.after(() => replacement.destroy());
+    replacement.choose('left','ext.measure:measure');
+    replacement.begin(event());
+    dispose();
+    assert.equal(replacement.session,null);
+    assert.equal(replacement.registry.entries.size,0);
+    assert.equal(calls.filter(c=>c[0] === 'cancel').length,2);
 });
