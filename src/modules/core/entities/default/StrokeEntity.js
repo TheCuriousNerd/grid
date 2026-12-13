@@ -37,6 +37,21 @@ export function normalizeStrokeData(data = {}) {
 // single click a visible dot. No canvas texture, background, or panel frame.
 export function createStrokeGeometry(data) {
     const { points, normal, width, thickness, breaks } = normalizeStrokeData(data);
+    if (data.strokeRegion === true) {
+        const rotation = new THREE.Quaternion().setFromUnitVectors(normal, new THREE.Vector3(0,0,1));
+        const rings = [];
+        points.forEach((point, i) => {
+            if (!i || breaks.has(i)) rings.push([]);
+            const {x,y} = point.clone().applyQuaternion(rotation);
+            rings.at(-1).push(new THREE.Vector2(x,y));
+        });
+        if (rings.some(ring => ring.length < 3 || ring[0].equals(ring.at(-1)))) throw new Error('Invalid fill contour');
+        const geometry = new THREE.BufferGeometry().setFromPoints(points);
+        geometry.setIndex(THREE.ShapeUtils.triangulateShape(rings[0], rings.slice(1)).flat());
+        geometry.computeVertexNormals();
+        geometry.computeBoundingSphere();
+        return geometry;
+    }
     // Allocate the final GPU buffer once. Preview rebuilding used to create
     // arrays and cloned vectors for every triangle, leaving substantial GC
     // work after a dense erase gesture had already ended.
@@ -116,6 +131,7 @@ export class StrokeEntity extends Entity {
 
     _buildFill() {
         this._disposeFill();
+        if (this.data.strokeRegion) return;
         const { points, normal, width, breaks } = normalizeStrokeData(this.data);
         // A hand-drawn loop closes when the two round caps meet. Never
         // bridge the gap left by an eraser cut.

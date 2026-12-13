@@ -1,3 +1,4 @@
+import { inkButton, updateInkButton } from './InkPicker.js';
 import { createGridIcon } from './icons/GridIcon.js';
 import { action, drawingTools, foldButton } from './PointerPalette.js';
 const BRUSH_DEFAULTS = Object.freeze({ width:0.04, opacity:1, thickness:0.01, distance:3, color:'#ffcc00' });
@@ -41,7 +42,6 @@ export function buildDrawingTools(tools) {
         .grid-drawing-tools[data-flatland="true"] .drawing-flatland { display:none; }
         .grid-drawing-tools[data-drawing-surface="floor"] [data-drawing-distance] { display:none; }
         .grid-drawing-tools .drawing-erase-modes { display:flex;gap:8px; }
-        .grid-drawing-tools input[type="color"] { cursor:pointer;padding:3px; }
         .grid-drawing-tools .drawing-reset { display:flex;align-items:center;justify-content:center;gap:7px;min-height:28px;border:1px solid #343849;border-radius:6px;background:transparent;color:#94a3b8;cursor:pointer; }
         .grid-drawing-tools .palette-fold { margin-left:auto;cursor:pointer;display:flex;align-items:center;background:transparent;border:0;color:#c7d2fe;padding:5px }
         .grid-drawing-tools .palette-fold span { display:none }
@@ -52,13 +52,12 @@ export function buildDrawingTools(tools) {
         .grid-drawing-tools .swatches { display:flex;gap:5px;align-items:center;grid-column:2/-1;flex-wrap:wrap }
         .grid-drawing-tools .swatches button { padding:0;flex:none;width:21px;height:21px;border-radius:50%;cursor:pointer;border:1px solid #ffffff40 }
         .grid-drawing-tools .swatches button[aria-pressed=true] { outline:2px solid #b4bcff;outline-offset:1px }
-        .grid-drawing-tools .swatches input[type=color] { flex:1;min-width:30px;width:36px }
+        .grid-drawing-tools .swatches [data-ink-button] { flex:1;min-width:30px;height:27px;border-radius:6px;box-shadow:inset 0 0 0 3px #202331 }
         .grid-drawing-tools .drawing-hint { display:flex;align-items:center;gap:8px }
         .grid-drawing-tools .drawing-hint button { margin-left:auto }
         .grid-drawing-tools .drawing-toolbar .drawing-tool { display:grid;place-items:center;padding:0;flex:1 0 28px }
         .grid-drawing-tools .drawing-toolbar .drawing-tool span { display:none }
         .grid-drawing-tools .drawing-toolbar .palette-fold { margin-left:5px }
-        .grid-drawing-tools .drawing-field input[type=color] { padding:2px }
         .grid-drawing-tools :is(.drawing-tool,.drawing-reset)[hidden] { display:none }
         .grid-drawing-tools .drawing-hint { min-height:26px }
         .grid-drawing-tools .drawing-field input[type=range] { padding:0 }
@@ -140,11 +139,8 @@ export function buildDrawingTools(tools) {
     advanced.append(element('p', 'Thickness adds depth to new strokes. Set it to 0 for flat ink.'));
     addField(advanced, 'distance', 'Distance', 0.2, 100, 0.1).dataset.drawingDistance = '';
     const colorRow = element('div', '', 'drawing-field');
-    const color = element('input');
-    color.type = 'color';
+    const color = inkButton(tools);
     color.dataset.brushPreference = 'color';
-    color.setAttribute('aria-label', 'Ink color');
-    color.addEventListener('input', () => tools.setPreferences({ color:color.value }));
     colorRow.className += ' ink-color';
     const swatches = element('div','','swatches');
     for (const [name,hex] of Object.entries({White:'#ffffff',Black:'#131722',Red:'#ff5266',Yellow:'#ffcc00',Green:'#34d399',Blue:'#38bdf8',Purple:'#a78bfa'})) {
@@ -233,7 +229,8 @@ export function refreshDrawingTools(root, preferences, flatland = false, tools) 
     floor.disabled=flatland;
     root.dataset.drawingSurface=floor.checked ? 'floor' : 'camera';
     for (const input of root.querySelectorAll('[data-brush-preference]')) {
-        if (input !== document.activeElement) input.value = typeof preferences[input.dataset.brushPreference] === 'number'
+        if (input.dataset.brushPreference === 'color') updateInkButton(input,preferences.color);
+        else if (input !== document.activeElement) input.value = typeof preferences[input.dataset.brushPreference] === 'number'
             ? Number(preferences[input.dataset.brushPreference].toPrecision(4)) : preferences[input.dataset.brushPreference];
     }
     for (const slider of root.querySelectorAll('[data-brush-range]')) {

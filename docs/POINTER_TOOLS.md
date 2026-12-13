@@ -36,9 +36,13 @@ the drawing tools.
 
 - **Text** opens an inline editor at the click. Enter or clicking away saves
   a Text Sign. Shift+Enter adds a line and Escape cancels.
-- **Fill** paints the inside of a rectangle, ellipse or single freehand loop
-  whose ends touch. Click the outline, a line or an open stroke to recolor
-  the ink. Each change has its own undo entry.
+- **Ink color** in either the toolbar or Drawing Tools offers Spectrum, Wheel
+  and Swatches views. Grid remembers the last view for this profile. Enter a
+  six-digit hex color for precision. Escape restores the starting color.
+- **Fill** paints the enclosed area you click. Combine lines, freehand strokes
+  and shapes on the same drawing plane. Inner boundaries stay clear. A simple
+  shape keeps its own fill. A composite fill is a separate drawing you can
+  move, undo or erase as a whole. Click a line or outline to recolor the ink.
 - **Eyedropper** samples the saved ink or interior color of a drawing into
   the toolbar and Drawing Tools.
 
