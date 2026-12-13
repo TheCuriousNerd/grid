@@ -933,6 +933,10 @@ const BUILT_IN_HELP_PAGES = [
                     for move/rotate/scale, switch World/Local axes in the toolbar, and hold <kbd>SHIFT</kbd>
                     to keep proportions while scaling or snap while moving and rotating.</li>
                 <li><strong>Edit → Transform</strong> copies, pastes, or resets position, rotation, and scale.</li>
+                <li>Select several objects and right-click the intended parent. Choose
+                    <strong>Parent selection to this object</strong> to keep the objects in place and
+                    move them together with the parent. Right-click a child and choose
+                    <strong>Unparent</strong> to detach it at its current position.</li>
                 <li>Right-click a multi-selection to align objects on X/Y/Z, distribute three or more evenly,
                     or open <strong>Multi-Properties</strong> to change their shared toggles together. A mixed
                     checkbox means the selected objects currently use different values.</li>

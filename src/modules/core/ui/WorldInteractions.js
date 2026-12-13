@@ -3400,6 +3400,7 @@ export class WorldInteractions {
             submenu: editItems
         });
 
+        items.push(...(ui.objectsMenu?.hierarchyMenuItems?.(entity) || []));
         const moveToLayer = this._layerMoveMenuItem([entity]);
         if (moveToLayer) items.push(moveToLayer);
 
@@ -4162,6 +4163,7 @@ export class WorldInteractions {
                     'entity:modify', target.data?.owner, target.data?.mutationAccess)),
                 action: () => this._beginGroupTransform(targets, mode)
             })),
+            ...(ui.objectsMenu?.hierarchyMenuItems?.(entity, targets) || []),
             {
                 label: 'Clone All',
                 icon: 'grid:copy',
