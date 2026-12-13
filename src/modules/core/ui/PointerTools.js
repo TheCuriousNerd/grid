@@ -1,3 +1,4 @@
+import { updateInkButton } from './InkPicker.js';
 import { canvasTextData, openCanvasText } from './CanvasText.js';
 import * as THREE from 'three';
 import { buildPalette, CANVAS_TOOLS, choices, inkModes, transformModes, populate, PointerRegistry } from './PointerPalette.js';
@@ -353,7 +354,7 @@ export class PointerTools {
         }
         const canvas = root.dataset.canvasTools === 'true';
         const color = root.querySelector('[data-canvas-color]');
-        if (color && color.value !== p.color) color.value = p.color;
+        if (color) updateInkButton(color,p.color);
         const settings = root.querySelector('[data-tool-settings]');
 
         for (const strip of root.querySelectorAll('[data-tool-strip]')) {
@@ -627,10 +628,13 @@ export class PointerTools {
                 const point=raycaster.ray.intersectPlane(new THREE.Plane().setFromNormalAndCoplanarPoint(normal,origin),new THREE.Vector3());
                 if(!point || blocker && raycaster.ray.origin.distanceTo(point)>blocker.distance+s.preferences.eraserSize/2)continue;
                 if(!bounds.get(entity.id)?.containsPoint(point))continue;
-                const permission=s.preferences.eraserMode==='whole'?'entity:delete':'entity:modify';
+                const region = data.strokeRegion === true;
+                const permission=region || s.preferences.eraserMode==='whole'?'entity:delete':'entity:modify';
                 if(!allowed.has(entity.id))allowed.set(entity.id,this.interactions._canLocally(permission,entity.data.owner,entity.data.mutationAccess));
                 if(!allowed.get(entity.id))continue;
-                const cut=cutStroke(data,entity.mesh.matrixWorld,point,s.preferences.eraserSize/2,s.preferences.eraserMode==='whole');
+                // A region has no centerline to cut. Erase it as one face.
+                const cut = region ? (raycaster.intersectObject(entity.mesh,false).length ? null : undefined)
+                    : cutStroke(data,entity.mesh.matrixWorld,point,s.preferences.eraserSize/2,s.preferences.eraserMode==='whole');
                 if(cut===undefined)continue;
                 const after=s.preferences.eraserMode==='whole'?null:cut;
                 if(!after) {
@@ -770,6 +774,7 @@ export class PointerTools {
     }
 
     cancel(abortPending = true) {
+        if (abortPending) this.closeInk?.(false);
         this.finishText?.(!abortPending);
         const session = this.session;
         this.clearPreview();

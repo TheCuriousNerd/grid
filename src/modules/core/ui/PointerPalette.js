@@ -1,3 +1,4 @@
+import { inkButton } from './InkPicker.js';
 import { createGridIcon, hasGridIcon } from './icons/GridIcon.js';
 
 export const CANVAS_TOOLS = 'core.ui:canvas-tools';
@@ -147,9 +148,8 @@ const styles = `
 .grid-pointer-tools[data-canvas-tools=true] .palette-strip { flex:1;flex-wrap:nowrap;overflow-y:hidden;gap:2px }
 .grid-pointer-tools[data-canvas-tools=true] .palette-tool { flex:1 1 30px;min-width:26px }
 .grid-pointer-tools [data-row=drawing] { grid-column:1/-1;grid-row:2 }
-.grid-pointer-tools [data-canvas-color] { flex:0 0 28px;width:28px;height:28px;padding:3px;border-radius:7px;border:1px solid #525974;background:#202331;cursor:pointer }
-.grid-pointer-tools [data-canvas-color]::-webkit-color-swatch-wrapper { padding:0 }
-.grid-pointer-tools [data-canvas-color]::-webkit-color-swatch { border:0;border-radius:4px }
+.grid-pointer-tools button[data-canvas-color] { width:28px;height:28px;padding:0;border-radius:7px;border:1px solid #525974;box-shadow:inset 0 0 0 3px #202331 }
+.grid-pointer-tools button[data-canvas-color]:is(:hover,[aria-expanded=true]) {border-color:#a5b4fc}
 .grid-pointer-tools[data-canvas-tools=true] > button span { display:none }
 .grid-pointer-tools button svg { flex:none }
 .grid-pointer-tools .palette-grip { display:grid;place-items:center;color:#94a3b8;cursor:grab;touch-action:none;user-select:none;flex:0 0 24px;height:34px }
@@ -236,13 +236,8 @@ export function buildPalette(tools, buttonKey = null, canvas = false) {
     if (canvas) {
         const settings = action('Tool settings', 'settings', () => tools.openSettings('left'));
         settings.dataset.toolSettings = '';
-        const color = node('input');
-        color.type = 'color';
+        const color = inkButton(tools);
         color.dataset.canvasColor = '';
-        color.title = 'Ink color';
-        color.setAttribute('aria-label', color.title);
-        color.value = tools.preferences.color;
-        color.addEventListener('input', () => tools.setPreferences({color: color.value}));
         root.append(color, settings, action('Pointer Tools','more', () => tools.open()));
     } else {
         const footer = node('footer');

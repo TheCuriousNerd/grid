@@ -1,3 +1,4 @@
+import { drawingRegion } from './DrawingRegion.js';
 import { modelAttachmentSourceToken } from '../assets/ModelAttachmentTargets.js';
 import { planBoneHelperRemoval, planBoneHelperAdoption } from '../assets/ModelBoneRemoval.js';
 import { isActiveAvatar, isOwnAvatar } from '../presence/AvatarEditing.js';
@@ -1728,10 +1729,24 @@ export class WorldInteractions {
             }
         });
         const hits = ray.intersectObjects(targets, false);
-        const hit = (scene._sortFlatlandIntersections?.(hits) || hits)[0];
-        if (!hit) return;
-        const id = hit.object.userData.entityId;
+        const sorted = scene._sortFlatlandIntersections?.(hits) || hits;
+        const hit = sorted.find(item => item.object.visible) || sorted[0];
+        const id = hit?.object.userData.entityId;
         const entity = this._getActiveEntity(id);
+        if (mode === 'fill' && !this.history.busy && (!hit || !hit.object.visible) && this.pointerTools) {
+            const active = this._activeEntityIds();
+            const api = this.grid.modules.get('core.entities')?.api;
+            const strokes = targets.filter(mesh => !mesh.userData.strokeFill && mesh.layers.test(ray.layers))
+                .map(mesh => api?.get(mesh.userData.entityId))
+                .filter(item => item?.type === 'core:stroke' && active.has(item.id));
+            const tolerance = camera.isOrthographicCamera
+                ? Math.min(0.05, 2*(camera.top-camera.bottom)/(camera.zoom*rect.height)) : 0;
+            const region = drawingRegion(new Set(strokes), ray.ray, color, entity, tolerance);
+            if (region) {
+                this.pointerTools.commitDrawing('core:stroke', region, 'fill drawing');
+                return;
+            }
+        }
         if (entity?.type !== 'core:stroke') return;
         const field = hit.object.userData.strokeFill ? 'strokeFill' : 'color';
         const before = entity.data[field] ?? (field === 'color' ? '#ffcc00' : null);

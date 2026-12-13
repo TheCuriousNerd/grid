@@ -1,3 +1,5 @@
+import { drawingRegion } from "../src/modules/core/ui/DrawingRegion.js";
+import { hexToInk, inkToHex } from "../src/modules/core/ui/InkPicker.js";
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import * as THREE from 'three';
@@ -1299,4 +1301,36 @@ test('bucket and eyedropper distinguish interiors from outlines, respect ownersh
     assert.equal(stroke.data.color, '#ffcc00');
     restored.onDestroy();
     stroke.onDestroy();
+});
+
+test('picker layouts preserve exact RGB values including neutrals and hue boundaries', () => {
+    for (const value of ['#000000','#ffffff','#445566','#ffcc00','#ff0000','#00ff00','#0000ff','#12aa93']) {
+        assert.equal(inkToHex(hexToInk(value)),value);
+    }
+});
+
+test('region fill follows crossing and separate strokes, keeps holes, and rejects open areas', () => {
+    const line = (...points) => ({mesh:new THREE.Mesh(), data:{...drawing(),strokePoints:points.map(([x,y])=>[x,y,0])}});
+    const square = x => line([-x,-x],[x,-x],[x,x],[-x,x],[-x,-x]);
+    const ray = x => new THREE.Ray(new THREE.Vector3(x,0,5), new THREE.Vector3(0,0,-1));
+    const fill = (strokes,x=0) => drawingRegion(strokes,ray(x),'#123456');
+    const ring = fill([square(3),square(1)],2);
+    assert.equal(ring.strokeBreaks.length,1);
+    assert.deepEqual(ring.rotation,{x:0,y:0,z:0},'bypass camera-facing spawn rotation');
+    const mesh = new THREE.Mesh(createStrokeGeometry(JSON.parse(JSON.stringify(ring))),new THREE.MeshBasicMaterial({side:THREE.DoubleSide}));
+    mesh.position.copy(ring.position);
+    mesh.updateMatrixWorld();
+    const hits = x => new THREE.Raycaster(ray(x).origin,ray(x).direction).intersectObject(mesh,false);
+    assert.ok(hits(2).length);
+    assert.equal(hits(0).length,0);
+    assert.equal(hits(4).length,0);
+    const lines = [line([-1,-1],[1,-1]),line([1,-1],[0,1]),line([0,1],[-1,-1])];
+    assert.ok(fill(lines));
+    assert.equal(fill(lines.slice(1)),null);
+    assert.ok(fill([line([-1,-1],[1,-1],[1,1],[-1,1],[-1,-2])]));
+    const divided = fill([square(2),line([0,-3],[0,3])],1);
+    assert.ok(divided.strokePoints.every(([x])=>x>-1));
+    lines[0].mesh.position.z=1;
+    lines[0].mesh.updateMatrixWorld();
+    assert.equal(fill(lines),null);
 });

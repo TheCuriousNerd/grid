@@ -102,6 +102,7 @@
         "@pixiv/three-vrm-animation": "3.5.5",
         "@sparkjsdev/spark": "^2.1.0",
         "body-parser": "^2.4.0",
+        "clipper-lib": "6.4.2",
         "cors": "^2.8.5",
         "electron-updater": "^6.8.9",
         "express": "^5.3.0",
