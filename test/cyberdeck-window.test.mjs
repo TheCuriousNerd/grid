@@ -4946,6 +4946,7 @@ test('Cyberdeck Settings persists custom shader consent and flat image/PDF place
     assert.equal(toggleFor('allowCustomShaders').checked, false,
         'custom shaders require explicit consent');
     assert.equal(toggleFor('spawnImagesAndPdfsFlat').checked, false);
+    assert.equal(toggleFor('bobImportedFiles').checked, true);
     assert.equal(toggleFor('confirmSingleObjectDelete').checked, false,
         'single-object delete confirmation defaults off');
     assert.equal(toggleFor('confirmGroupObjectDelete').checked, true,
@@ -4960,9 +4961,13 @@ test('Cyberdeck Settings persists custom shader consent and flat image/PDF place
     toggleFor('spawnImagesAndPdfsFlat').checked = true;
     toggleFor('spawnImagesAndPdfsFlat').dispatch('change');
     await flush();
+    toggleFor('bobImportedFiles').checked = false;
+    toggleFor('bobImportedFiles').dispatch('change');
+    await flush();
     assert.deepEqual(harness.writes, [
         { key: 'allowAuthoredCameras', value: true },
-        { key: 'spawnImagesAndPdfsFlat', value: true }
+        { key: 'spawnImagesAndPdfsFlat', value: true },
+        { key: 'bobImportedFiles', value: false }
     ]);
     assert.deepEqual(harness.events, [
         {
@@ -4972,6 +4977,10 @@ test('Cyberdeck Settings persists custom shader consent and flat image/PDF place
         {
             event: 'settings:changed',
             payload: { key: 'spawnImagesAndPdfsFlat', value: true }
+        },
+        {
+            event: 'settings:changed',
+            payload: { key: 'bobImportedFiles', value: false }
         }
     ]);
 });

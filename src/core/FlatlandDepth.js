@@ -1,5 +1,13 @@
 import * as THREE from 'three';
 
+// A decoder or UI event may finish between render and restore. Let owners
+// update the persistent material without copying depth overrides back to it.
+const sources = new WeakMap();
+
+export function flatlandSourceMaterial(material) {
+    return sources.get(material) ?? material;
+}
+
 // North is -Z. Later IDs cover earlier IDs at exactly equal world Z.
 export function compareFlatlandAnchors(a, b) {
     return a.z - b.z || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
@@ -77,6 +85,7 @@ export class FlatlandDepthManager {
                         let cached = this.materials.get(key);
                         if (!cached) {
                             cached = { source, material: source.clone(), band: { value: new THREE.Vector4() } };
+                            sources.set(cached.material, source);
                             this.materials.set(key, cached);
                         }
                         const material = cached.material;

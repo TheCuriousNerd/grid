@@ -1,4 +1,4 @@
-import { getDefaultModelUpAxis, resolveMimeType } from './FileTypeSupport.js';
+import { getDefaultModelUpAxis, resolveMimeType, disableImportedChildBobbing } from './FileTypeSupport.js';
 import { safeFileOpenContentType } from './FileOpenContentType.js';
 import { PRESENTATION_EPOCH_FIELD } from '../entities/Entity.js';
 import { setGridIcon } from '../ui/icons/GridIcon.js';
@@ -241,6 +241,7 @@ export class FileManager {
         this._metricsPersistTimer = null;
         this._downloadReservations = new Map(); // hash -> bytes not yet represented in storage stats
         this._admissionTail = Promise.resolve();
+        this.bobImportedFiles = true;
         this._destroyed = false;
         this._reloading = false;
         this._lifecycleAbort = new AbortController();
@@ -963,6 +964,7 @@ export class FileManager {
             const spawnPromise = Promise.resolve(entities.api.spawn('core:file', {
                 id: fileId,
                 position,
+                bob: this.bobImportedFiles,
                 ...(modelUpAxis ? { modelUpAxis } : {}),
                 name: file.name,
                 size: file.size,
@@ -1269,6 +1271,7 @@ export class FileManager {
             pending.spawnPromise = Promise.resolve(entities.api.spawn('core:directory', {
                 id: dirId,
                 position,
+                bob: this.bobImportedFiles,
                 name: entry.name,
                 origin: 'imported',
                 children: [],
@@ -1444,6 +1447,9 @@ export class FileManager {
             if (controller.signal.aborted || this._destroyed) return;
             const entity = this.grid.modules.get('core.entities')?.api?.get?.(dirId);
             if (!entity) return;
+            // The folder records the preference at drop time, even if the
+            // user changes their default during a long directory ingest.
+            if (entity.data.bob === false) disableImportedChildBobbing(children);
             entity.setChildren?.(children);
             if (!entity.setChildren) entity.data.children = children;
             entity.data.preparing = false;

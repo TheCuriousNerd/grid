@@ -50,6 +50,10 @@ export const GRID_ICON_SOURCES = Object.freeze({
     download: 'download',
     edit: 'edit',
     eraser: 'eraser',
+    drawLine: 'line',
+    drawRectangle: 'rectangle',
+    drawEllipse: 'circle',
+    drawText: 'typography',
     exit: 'door-exit',
     expand: 'arrows-maximize',
     externalLink: 'external-link',
@@ -198,6 +202,7 @@ export const GRID_ICON_GROUPS = Object.freeze([
         names: [
             'plus', 'minus', 'check', 'checkCircle', 'close',
             'edit', 'rename', 'delete', 'eraser', 'clean',
+            'drawLine', 'drawRectangle', 'drawEllipse', 'drawText',
             'refresh', 'reset', 'share', 'send', 'play', 'pause', 'stop',
             'tune', 'settings', 'code', 'terminal', 'keyboard', 'gamepad'
         ]

@@ -1,3 +1,4 @@
+import { CANVAS_TOOLS } from './PointerPalette.js';
 import { createGraphicsResourcePane } from './FileDataView.js';
 import { createAvatarLimitSettings } from './AvatarLimitSettings.js';
 import { AUTO_HIDE_BUTTONS_SETTING } from './ButtonAutoHide.js';
@@ -625,6 +626,20 @@ async function fillGeneralPane(grid, pane, { notify, use, uiOnly, graphicsOnly }
             'Lay newly placed images and PDFs face-up instead of standing them upright toward you.'
         );
 
+        toggleRow(
+            placement,
+            'bobImportedFiles',
+            'Bob imported files and folders',
+            'Make newly imported files and folders float up and down. Change individual objects in Properties.'
+        );
+        const toolbar = grid.modules.get('core.ui')?.api?.getWidget?.(CANVAS_TOOLS);
+        if (toolbar) {
+            const row = settingRow('Show Flatland toolbar',
+                'Show drawing and selection tools in Flatland. Right-click the Flatland button to show or hide the toolbar.');
+            row.appendChild(widgetVisibilityToggle(grid, { id:CANVAS_TOOLS, label:'Flatland toolbar', visible:toolbar.visible }));
+            placement.appendChild(row);
+        }
+
         const inventory = makeSection('Inventory');
         toggleRow(
             inventory,
@@ -1069,6 +1084,22 @@ export function createUIPane(grid, { notify = null, initialTab = 'general', onTa
     return root;
 }
 
+function widgetVisibilityToggle(grid, widget) {
+    const box = document.createElement('input');
+    box.type = 'checkbox';
+    box.checked = widget.visible;
+    box.title = `Show ${widget.label}`;
+    box.setAttribute('aria-label', `Show ${widget.label}`);
+    // Kept in sync in place by the deck, so toggling a widget from the
+    // Space Map or a hotkey updates every open copy of this pane.
+    box.className = 'cyb-widget-visibility-toggle';
+    box.dataset.widgetId = widget.id;
+    box.addEventListener('change', () => {
+        grid.modules.get('core.ui')?.api?.setWidgetVisible?.(widget.id, box.checked);
+    });
+    return box;
+}
+
 export function createWidgetsPane(grid, { category = null } = {}) {
     const pane = document.createElement('div');
     pane.className = 'cyb-settings-pane';
@@ -1105,20 +1136,7 @@ export function createWidgetsPane(grid, { category = null } = {}) {
             row.appendChild(placement);
         }
 
-        const box = document.createElement('input');
-        box.type = 'checkbox';
-        box.checked = widget.visible;
-        box.title = `Show ${widget.label}`;
-        box.setAttribute('aria-label', `Show ${widget.label}`);
-        // Kept in sync in place by the deck, so toggling a widget from the
-        // Space Map or a hotkey updates every open copy of this pane.
-        box.className = 'cyb-widget-visibility-toggle';
-        box.dataset.widgetId = widget.id;
-        box.addEventListener('change', () => {
-            grid.modules.get('core.ui')?.api?.setWidgetVisible?.(widget.id, box.checked);
-        });
-
-        row.appendChild(box);
+        row.appendChild(widgetVisibilityToggle(grid, widget));
         section.appendChild(row);
     };
 

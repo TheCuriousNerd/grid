@@ -1030,3 +1030,27 @@ test('locked microphone circles still hold to talk while pointer movement leaves
     h.pointer('pointerup', 6);
     assert.equal(voice.state.held, false);
 });
+
+
+test('Flatland button toggles the saved toolbar preference even outside Flatland', t => {
+    const h = harness(t);
+    const flatland = new FlatlandWidget(h.grid, h.manager);
+    flatland.init();
+    t.after(() => flatland.destroy());
+    const toolbar = h.manager.create({
+        id:'core.ui:canvas-tools', owner:'core.ui', chrome:'bare', content:document.createElement('div')
+    });
+    h.manager.setTemporarilyVisible(toolbar.id, false);
+    const menu = () => {
+        h.manager.get(FLATLAND_WIDGET_ID).el.dispatch('contextmenu', { clientX:40, clientY:60 });
+        return h.contextMenus.at(-1).items[0];
+    };
+    assert.equal(menu().label, 'Hide Flatland toolbar');
+    menu().action();
+    assert.equal(toolbar.visible, false);
+    assert.equal(menu().label, 'Show Flatland toolbar');
+    menu().action();
+    assert.equal(toolbar.visible, true);
+    assert.equal(toolbar.temporarilyHidden, true);
+    assert.equal(h.sceneRef.api.getViewMode(), 'spatial');
+});

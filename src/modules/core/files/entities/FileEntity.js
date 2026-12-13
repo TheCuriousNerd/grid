@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import { flatlandSourceMaterial } from '../../../../core/FlatlandDepth.js';
 import { isModelPoseManaged, registerModelAttachmentSource } from '../../assets/ModelAttachmentTargets.js';
 import {
     applyModelAssetOpacity,
@@ -125,6 +126,22 @@ export function constrainImagePreviewDimensions(width, height, maxDimension = WO
         width: Math.max(1, Math.round(sourceWidth * scale)),
         height: Math.max(1, Math.round(sourceHeight * scale))
     };
+}
+
+function setImageMap(plane, texture) {
+    const current = plane?.material;
+    if (!current) return;
+    const source = flatlandSourceMaterial(current);
+    // Update both the visible frame and the source used for subsequent frames.
+    for (const material of current === source ? [source] : [source, current]) {
+        material.map = texture;
+        if (texture) {
+            material.color.setHex(0xffffff);
+            // Availability changes must not restore the blue placeholder tint.
+            material.userData._fileOriginalColor = 0xffffff;
+        }
+        material.needsUpdate = true;
+    }
 }
 
 function imageMayNeedFrameUpdates(mimeType, name) {
@@ -615,6 +632,7 @@ export class FileEntity extends Entity {
         const files = this.grid?.modules?.get('core.files');
         if (!files || this._destroyed || this._previewLoaded || this._previewLoading) return;
         const generation = this._imagePreviewGeneration || 0;
+        const awaitingIngest = this.data.preparing === true && !this.data.hash;
         this._previewLoading = true;
         let texture = null;
         let keepObjectUrl = false;
@@ -734,7 +752,11 @@ export class FileEntity extends Entity {
             }
             this._pendingPreviewTexture = null;
             this._previewLoading = false;
-            if (this._previewReloadPending && !this._destroyed) {
+            // Ingest may have announced availability while the original File
+            // was still decoding. Retry a failure once against the stored hash.
+            const retryStored = awaitingIngest && this.data.hash && !this._previewLoaded
+                && this._imagePreviewCurrent(generation);
+            if ((this._previewReloadPending || retryStored) && !this._destroyed) {
                 this._previewReloadPending = false;
                 queueMicrotask(() => this._reloadImagePreview());
             }
@@ -772,7 +794,6 @@ export class FileEntity extends Entity {
             this._pendingImagePreviewLimits = undefined;
             this._previewReloadPending = false;
             this._disposeImagePreview();
-            this.imagePlane.material.needsUpdate = true;
             return false;
         }
         // Resolution ceilings are baked into the decoded texture, so a loaded
@@ -1059,10 +1080,7 @@ export class FileEntity extends Entity {
         this._animatedImageFrameDuration = 0;
         this._animatedImageFrameDurations = null;
         this._animatedImageUniformFrameDuration = 0;
-        if (this.imagePlane?.material) {
-            this.imagePlane.material.map = null;
-            this.imagePlane.material.needsUpdate = true;
-        }
+        setImageMap(this.imagePlane, null);
         this._previewTexture?.dispose();
         this._lowResTexture?.dispose();
         if (this._pendingPreviewTexture && this._pendingPreviewTexture !== this._previewTexture) {
@@ -1084,14 +1102,7 @@ export class FileEntity extends Entity {
         const hidden = this.data.imageHidden === true;
         const texture = (hidden ? this._lowResTexture : this._previewTexture) || this._previewTexture;
         if (!texture) return; // preview not loaded yet — applied on load
-        this.imagePlane.material.map = texture;
-        this.imagePlane.material.color.setHex(0xffffff);
-        // Availability changes restore the material's recorded base color.
-        // A freshly dropped image records the blue placeholder before its
-        // async preview loads, so replace that stale baseline along with the
-        // visible tint or the ingest-complete transition turns the image blue.
-        this.imagePlane.material.userData._fileOriginalColor = 0xffffff;
-        this.imagePlane.material.needsUpdate = true;
+        setImageMap(this.imagePlane, texture);
     }
 
     toggleImageHidden() {

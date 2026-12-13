@@ -71,6 +71,7 @@ test('getUserSettings upgrades missing defaults without replacing saved or unkno
     assert.equal(settings.shadowQuality, 'auto');
     assert.equal(settings.inventoryCopyOnDragOut, true);
     assert.equal(settings.spawnImagesAndPdfsFlat, false);
+    assert.equal(settings.bobImportedFiles, true);
     assert.equal(settings.maximizeWindowsEdgeToEdge, false);
     assert.equal(settings.desktopFolderButtonGroups, false);
     assert.equal(settings.confirmSingleObjectDelete, false);

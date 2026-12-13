@@ -193,7 +193,7 @@ const CoreUI = {
         this.chatPanel.init(); // Don't await - let it initialize async
 
         this.worldInteractions = new WorldInteractions(grid, this.windowManager);
-        this.worldInteractions.init();
+        this.worldInteractions.init(ctx?.previousState?.pointerRegistry);
 
         this.objectsMenu = new ObjectsMenu(grid, this.windowManager);
         this.objectsMenu.init();
@@ -393,6 +393,7 @@ const CoreUI = {
     },
 
     onUnload(grid, { reloading } = {}) {
+        const pointerRegistry = reloading ? this.worldInteractions?.pointerTools?.registry : null;
         // Copy before WindowManager.destroy clears the registry.
         const windowKinds = reloading && this.windowManager
             ? new Map(this.windowManager.kinds)
@@ -458,6 +459,7 @@ const CoreUI = {
         if (windowKinds || widgetState || helpPages || settingsSections
             || moduleActions || welcomeTourState || broadcastPanelState) {
             return {
+                pointerRegistry,
                 windowKinds,
                 windowKindDuplicateParams,
                 widgetState,
@@ -568,9 +570,14 @@ const CoreUI = {
             return this.worldInteractions.spawnEntity(type, position);
         },
 
-        // Permission-aware, undoable spawn with authored serializable data.
-        // Used by local object templates so components and appearance travel
-        // through the same history path as ordinary world creation.
+        registerPointerTool(definition, options) {
+            return this.worldInteractions.pointerTools.registry.register(definition, options);
+        },
+
+        openDrawingTools() {
+            return this.worldInteractions?.pointerTools?.openDrawingTools();
+        },
+
         openPointerTools() {
             return this.worldInteractions?.pointerTools?.open();
         },
@@ -617,6 +624,9 @@ const CoreUI = {
             };
         },
 
+        // Permission-aware, undoable spawn with authored serializable data.
+        // Used by local object templates so components and appearance travel
+        // through the same history path as ordinary world creation.
         spawnEntityFromData(type, data, historyLabel = 'spawn', options = {}) {
             return this.worldInteractions.spawnEntityFromData(type, data, historyLabel, options);
         },

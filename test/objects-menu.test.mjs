@@ -10991,3 +10991,46 @@ test('an explicitly cancelled clipboard read does not reopen recovery or report 
     assert.equal(h.spawned.length, 0);
     assert.deepEqual(h.notifications, []);
 });
+
+test('Free Transform Shift constrains the current drag from its starting proportions in both views', t => {
+    createHarness(t);
+    for (const flatland of [false, true]) {
+        const canvas = {
+            style: {}, addEventListener() {}, removeEventListener() {},
+            ownerDocument: { addEventListener() {}, removeEventListener() {} }
+        };
+        const scene = {
+            camera:new THREE.PerspectiveCamera(), scene:new THREE.Scene(), renderer:{ domElement:canvas },
+            api:{ isFlatlandPresentationActive:() => flatland, getFlatlandPresentationMatrix:(_, matrix) => matrix }
+        };
+        const entity = { id:'wide', mesh:new THREE.Object3D(), data:{},
+            position:new THREE.Vector3(), rotation:new THREE.Euler(), scale:new THREE.Vector3(4,2,1) };
+        entity.mesh.scale.copy(entity.scale);
+        const wi = Object.create(WorldInteractions.prototype);
+        let commits = 0;
+        Object.assign(wi, {
+            grid:{ modules:{ get:id => id === 'core.scene' ? scene : null } },
+            _beginTransformEdit() {}, _releaseTransformEdit() {}, _syncPreviewMesh() {},
+            _buildGizmoHud() {}, _snapshotTransforms:() => [{}], _pushTransformUndo() { commits++; }
+        });
+        wi._beginFreeTransform(entity);
+        const { controls, transformObject } = wi.freeTransform;
+        controls.axis = 'X';
+        controls.dragging = true;
+        transformObject.scale.x = 6;
+        controls.dispatchEvent({ type:'objectChange' });
+        assert.deepEqual(entity.scale.toArray(), [6,2,1]);
+        wi._onFreeTransformKeyDown({ key:'Shift' });
+        assert.deepEqual(entity.scale.toArray(), [6,3,1.5]);
+        assert.equal(controls.scaleSnap, null);
+        assert.ok(controls.rotationSnap && controls.translationSnap);
+        wi._onFreeTransformKeyUp({ key:'Shift' });
+        assert.deepEqual(entity.scale.toArray(), [6,2,1]);
+        wi._onFreeTransformKeyDown({ key:'Shift' });
+        controls.dragging = false;
+        wi._onFreeTransformKeyUp({ key:'Shift' });
+        assert.deepEqual(entity.scale.toArray(), [6,3,1.5]);
+        assert.equal(commits,1);
+        wi._endFreeTransform();
+    }
+});

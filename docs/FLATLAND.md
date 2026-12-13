@@ -131,8 +131,22 @@ Flatland Rotate mode and middle-drag rotation turn around world Y using
 horizontal movement. Vertical movement and Alt do not introduce hidden pitch
 or roll; Shift in Rotate mode snaps the planar turn to 15-degree increments.
 Free Transform uses X/Z translation, Y rotation and local width/height scaling.
+Hold Shift while scaling to preserve the proportions at the start of the drag.
+Release Shift during the drag to return to the selected axes.
 The Y rotation ring uses planar angular motion, independent of camera altitude,
 and its helper renders above object content.
+
+## Toolbar and import defaults
+
+Drag the move handle at the left edge of the Flatland toolbar to reposition it.
+Right-click the toolbar to hide it. Right-click the Flatland button to show or
+hide the toolbar without changing views. **Cyberdeck → Settings → General →
+Placement** also has **Show Flatland toolbar**. The toolbar remembers its
+position and stays out of sight in 3D.
+
+Turn off **Bob imported files and folders** in the same section to keep new
+imports still in either view. Existing objects keep their own Bob setting,
+which you can change in Properties.
 
 ## Navigation and input
 

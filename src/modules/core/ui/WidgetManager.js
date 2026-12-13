@@ -616,6 +616,15 @@ export class WidgetManager {
         this._renderActions(handle, merged.actions || []);
         collapseBtn.addEventListener('click', () => handle.setCollapsed(!handle.collapsed));
         dismissBtn.addEventListener('click', () => handle.hide());
+        if (bare && !this._isCircularControl(handle)) {
+            dragSurface.addEventListener('pointerdown', (event) => {
+                if (!['touch', 'pen'].includes(event.pointerType) || event.button !== 0
+                    || handle.movementLocked || merged.draggable === false
+                    || !event.target.closest?.('[data-widget-drag-grip]')) return;
+                event.preventDefault();
+                this._startDrag(handle, event);
+            });
+        }
         dragSurface.addEventListener('mousedown', (event) => {
             if (event.button !== 0 || handle.movementLocked || merged.draggable === false) return;
             if (event.target.closest?.('button, input, select, a, [data-no-widget-drag]')) return;

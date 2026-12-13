@@ -16,6 +16,45 @@ const _box = new THREE.Box3();
 const _childBox = new THREE.Box3();
 const _mat = new THREE.Matrix4();
 const _inv = new THREE.Matrix4();
+const _imageBasis = new THREE.Matrix4();
+
+// Images fit inside a frame, often leaving unused height. Measure just the
+// visible plane (or bezel) along the viewer's vertical axis. The depth of
+// the surface center keeps the sprite on the same plane for upright photos.
+function imageTagOffset(entity, margin) {
+    const { mesh, imagePlane, bezelMesh, fileContentGroup } = entity;
+    if (!imagePlane?.visible || fileContentGroup?.visible === false) return false;
+    const surface = bezelMesh?.visible ? bezelMesh : imagePlane;
+    const geometry = surface.geometry;
+    if (!geometry?.boundingBox) geometry?.computeBoundingBox?.();
+    if (!geometry?.boundingBox || geometry.boundingBox.isEmpty()) return false;
+
+    const scene = entity.grid?.modules?.get?.('core.scene')?.api;
+    const flatland = scene?.isFlatlandPresentationActive?.() === true;
+    if (mesh.matrixAutoUpdate) mesh.updateMatrix();
+    _imageBasis.copy(mesh.matrix);
+    if (flatland) scene.getFlatlandPresentationMatrix?.(entity, mesh.matrix, _imageBasis);
+    // Include ancestor transforms, but remove translation before projecting
+    // offsets. Flatland's screen-down direction is world +Z.
+    if (mesh.parent) _imageBasis.premultiply(mesh.parent.matrixWorld);
+    const camera = scene?.getInteractionCamera?.();
+    if (flatland) _imageBasis.premultiply(_mat.makeRotationX(Math.PI / 2));
+    else if (camera?.matrixWorldInverse) _imageBasis.premultiply(camera.matrixWorldInverse);
+    _imageBasis.setPosition(0, 0, 0);
+    if (Math.abs(_imageBasis.determinant()) < 1e-12) return false;
+
+    _mat.copy(_imageBasis);
+    if (fileContentGroup && surface.parent === fileContentGroup) {
+        if (fileContentGroup.matrixAutoUpdate) fileContentGroup.updateMatrix();
+        _mat.multiply(fileContentGroup.matrix);
+    }
+    if (surface.matrixAutoUpdate) surface.updateMatrix();
+    _childBox.copy(geometry.boundingBox).applyMatrix4(_mat.multiply(surface.matrix));
+    _childBox.getCenter(_offset);
+    _offset.y = _childBox.min.y - margin;
+    _offset.applyMatrix4(_inv.copy(_imageBasis).invert());
+    return true;
+}
 
 /**
  * NameTag - floating name label for entities.
@@ -27,7 +66,8 @@ const _inv = new THREE.Matrix4();
  *   and scale, so it hangs at a fixed world offset straight below the
  *   entity's origin (spinner animation, manual rotation and scaling never
  *   move or resize it), at a drop distance derived from the mesh's
- *   rotation-invariant bounding radius so no orientation can hide it.
+ *   rotation-invariant bounding radius. Image files instead follow the
+ *   lower edge of their displayed surface.
  * - Hover expansion: names too long for the collapsed width are truncated
  *   with an ellipsis; while the entity (or the tag itself) is hovered the
  *   full name is revealed on a darkened pill background.
@@ -136,9 +176,12 @@ export class NameTag {
 
         // Desired world offset from the entity origin, mapped back into the
         // mesh's local space (world = T + R·S·local → local = S⁻¹·R⁻¹·world).
-        _offset.set(0, -(this.radius * maxScale + DROP_MARGIN + this.baseHeight / 2), 0);
-        _offset.applyQuaternion(_quat.copy(mesh.quaternion).invert());
-        _offset.divide(_scale.set(sx, sy, sz));
+        const margin = DROP_MARGIN + this.baseHeight / 2;
+        if (!entity.imagePlane || !imageTagOffset(entity, margin)) {
+            _offset.set(0, -(this.radius * maxScale + margin), 0);
+            _offset.applyQuaternion(_quat.copy(mesh.quaternion).invert());
+            _offset.divide(_scale.set(sx, sy, sz));
+        }
         this.sprite.position.copy(_offset);
 
         // Counter the inherited scale so the label size stays constant.

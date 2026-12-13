@@ -930,7 +930,8 @@ const BUILT_IN_HELP_PAGES = [
             <ul>
                 <li>Right-click and open <strong>Edit</strong> for <strong>Move</strong>, <strong>Rotate</strong>,
                     or <strong>Free Transform</strong>. In Free Transform, use <kbd>1</kbd>/<kbd>2</kbd>/<kbd>3</kbd>
-                    for move/rotate/scale, switch World/Local axes in the toolbar, and hold <kbd>SHIFT</kbd> to snap.</li>
+                    for move/rotate/scale, switch World/Local axes in the toolbar, and hold <kbd>SHIFT</kbd>
+                    to keep proportions while scaling or snap while moving and rotating.</li>
                 <li><strong>Edit → Transform</strong> copies, pastes, or resets position, rotation, and scale.</li>
                 <li>Right-click a multi-selection to align objects on X/Y/Z, distribute three or more evenly,
                     or open <strong>Multi-Properties</strong> to change their shared toggles together. A mixed
@@ -1062,6 +1063,9 @@ const BUILT_IN_HELP_PAGES = [
             <p>New images and PDFs stand upright and face you. To place them face-up instead, enable
             <strong>Spawn images and PDFs flat</strong> under
             <strong>Cyberdeck → Settings → General → Placement</strong>.</p>
+            <p>In the same Placement section, turn off <strong>Bob imported files and folders</strong>
+            to keep new imports still. Drag the Flatland toolbar by its move handle. Right-click the toolbar
+            to hide it or right-click the Flatland button to bring it back.</p>
             <p>Video autoplay makes one playback attempt when the object appears. Browser policy may block
             unmuted autoplay; if that happens, press Play. Models support GLB/GLTF, VRM, OBJ, STL, FBX,
             ordinary and Gaussian PLY, and Gaussian-splat SPZ, SPLAT, KSPLAT, SOG, and RAD files.

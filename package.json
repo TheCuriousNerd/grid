@@ -1,7 +1,7 @@
 {
     "name": "grid",
     "private": true,
-    "version": "0.0.31",
+    "version": "0.0.32",
     "desktopName": "com.grid.app.desktop",
     "type": "module",
     "main": "electron/main.js",
