@@ -1,11 +1,12 @@
 import { createGridIcon, hasGridIcon } from './icons/GridIcon.js';
 
 export const CANVAS_TOOLS = 'core.ui:canvas-tools';
-export const inkModes = ['brush', 'erase', 'line', 'rectangle', 'ellipse', 'text'];
+export const inkModes = ['brush', 'erase', 'line', 'rectangle', 'ellipse', 'text', 'fill', 'eyedropper'];
 export const drawingTools = [
     ['draw', 'Draw', 'edit'],
     ['erase', 'Erase', 'eraser'], ['line', 'Line', 'drawLine'], ['rectangle', 'Rectangle', 'drawRectangle'],
-    ['ellipse', 'Ellipse', 'drawEllipse'], ['text', 'Text', 'drawText']
+    ['ellipse', 'Ellipse', 'drawEllipse'], ['text', 'Text', 'drawText'],
+    ['fill', 'Fill', 'drawFill'], ['eyedropper', 'Eyedropper', 'eyedropper']
 ];
 
 export const transformModes = ['scale', 'rotate'];
@@ -77,7 +78,8 @@ export function populate(root, tools) {
     for (const strip of root.querySelectorAll('[data-tool-strip]')) {
         const key = strip.dataset.toolStrip;
         const canvas = root.dataset.canvasTools === 'true';
-        const options = choices(tools, key, canvas);
+        const options = choices(tools, key, canvas).filter(({id}) =>
+            !canvas || drawingTools.some(([tool]) => tool === id) === (strip.dataset.row === 'drawing'));
         const buttons = options.map(({ id, label, icon, shortcut }) => {
             const button = action(label, icon, () => tools.choose(key, id, canvas), 'palette-tool');
             button.dataset.toolButton = key;
@@ -141,9 +143,13 @@ const styles = `
 .grid-pointer-tools[data-compact=true] .palette-tool { flex-basis:26px }
 .grid-pointer-tools[data-compact=true] :is(.palette-head span,small,.palette-head button,.palette-options,footer button:not(.palette-fold)) { display:none }
 .grid-pointer-tools[data-compact=true] footer { grid-column:2;grid-row:1/3;border:0;padding:0 }
-.grid-pointer-tools[data-canvas-tools=true] { display:flex;gap:5px;padding:5px;background:#14141ef5;border:1px solid #41465b;border-radius:12px;box-shadow:0 4px 14px #0005;align-items:center }
+.grid-pointer-tools[data-canvas-tools=true] { display:grid;grid-template-columns:26px minmax(0,1fr) 30px 32px 32px;gap:4px;padding:5px;background:#14141ef5;border:1px solid #41465b;border-radius:12px;box-shadow:0 4px 14px #0005;align-items:center }
 .grid-pointer-tools[data-canvas-tools=true] .palette-strip { flex:1;flex-wrap:nowrap;overflow-y:hidden;gap:2px }
 .grid-pointer-tools[data-canvas-tools=true] .palette-tool { flex:1 1 30px;min-width:26px }
+.grid-pointer-tools [data-row=drawing] { grid-column:1/-1;grid-row:2 }
+.grid-pointer-tools [data-canvas-color] { flex:0 0 28px;width:28px;height:28px;padding:3px;border-radius:7px;border:1px solid #525974;background:#202331;cursor:pointer }
+.grid-pointer-tools [data-canvas-color]::-webkit-color-swatch-wrapper { padding:0 }
+.grid-pointer-tools [data-canvas-color]::-webkit-color-swatch { border:0;border-radius:4px }
 .grid-pointer-tools[data-canvas-tools=true] > button span { display:none }
 .grid-pointer-tools button svg { flex:none }
 .grid-pointer-tools .palette-grip { display:grid;place-items:center;color:#94a3b8;cursor:grab;touch-action:none;user-select:none;flex:0 0 24px;height:34px }
@@ -184,7 +190,15 @@ export function buildPalette(tools, buttonKey = null, canvas = false) {
         strip.dataset.toolStrip = key;
         strip.setAttribute('role', 'group');
         strip.setAttribute('aria-label', canvas ? 'Canvas tools' : key + ' mouse tools');
-        if (canvas) { root.append(strip); break; }
+        if (canvas) {
+            const drawing = node('div', '', 'palette-strip');
+            drawing.dataset.toolStrip = key;
+            drawing.dataset.row = 'drawing';
+            drawing.setAttribute('role', 'group');
+            drawing.setAttribute('aria-label', 'Drawing tools');
+            root.append(strip, drawing);
+            break;
+        }
         const section = node('section');
         const head = node('div', '', 'palette-head');
         const status = node('small');
@@ -222,7 +236,14 @@ export function buildPalette(tools, buttonKey = null, canvas = false) {
     if (canvas) {
         const settings = action('Tool settings', 'settings', () => tools.openSettings('left'));
         settings.dataset.toolSettings = '';
-        root.append(settings, action('Pointer Tools','more', () => tools.open()));
+        const color = node('input');
+        color.type = 'color';
+        color.dataset.canvasColor = '';
+        color.title = 'Ink color';
+        color.setAttribute('aria-label', color.title);
+        color.value = tools.preferences.color;
+        color.addEventListener('input', () => tools.setPreferences({color: color.value}));
+        root.append(color, settings, action('Pointer Tools','more', () => tools.open()));
     } else {
         const footer = node('footer');
         const reset = action('Reset', 'reset', () => tools.reset(buttonKey));

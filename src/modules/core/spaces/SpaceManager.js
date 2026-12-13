@@ -3665,6 +3665,17 @@ export class SpaceManager {
             return applied;
         }
 
+        if (entity.type === 'core:stroke') {
+            for (const field of ['color', 'strokeFill']) {
+                const value = properties[field];
+                if (!(field === 'strokeFill' && value === null)
+                    && !(typeof value === 'string' && /^#[0-9a-f]{6}$/i.test(value))) continue;
+                if (entity.setInkColor) entity.setInkColor(field, value);
+                else entity.data[field] = value;
+                applied = true;
+            }
+        }
+
         if (entity.type === 'core:stroke' && Object.prototype.hasOwnProperty.call(properties, 'strokePoints')) {
             // Peer cuts use the existing permission-checked property delta.
             // Validate geometry budgets before updating a live mesh or snapshot.

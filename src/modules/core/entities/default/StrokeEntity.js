@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import { flatlandSourceMaterial } from '../../../../core/FlatlandDepth.js';
 import { Entity } from '../Entity.js';
 
 export const MAX_STROKE_POINTS = 1024;
@@ -100,7 +101,75 @@ export function createStrokeGeometry(data) {
 }
 
 export class StrokeEntity extends Entity {
+    _disposeFill() {
+        if (!this.fillMesh) return;
+        this.fillMesh.removeFromParent();
+        this.fillMesh.geometry.dispose();
+        flatlandSourceMaterial(this.fillMesh.material).dispose();
+        this.fillMesh = null;
+    }
+
+    onDestroy() {
+        this._disposeFill();
+        super.onDestroy();
+    }
+
+    _buildFill() {
+        this._disposeFill();
+        const { points, normal, width, breaks } = normalizeStrokeData(this.data);
+        // A hand-drawn loop closes when the two round caps meet. Never
+        // bridge the gap left by an eraser cut.
+        if (breaks.size || points.length < 3 || points[0].distanceTo(points.at(-1)) > width) return;
+        if (points[0].distanceToSquared(points.at(-1)) < 1e-12) points.pop();
+        const rotation = new THREE.Quaternion().setFromUnitVectors(normal, new THREE.Vector3(0,0,1));
+        const contour = points.map(point => {
+            const {x,y} = point.clone().applyQuaternion(rotation);
+            return new THREE.Vector2(x,y);
+        });
+        const faces = THREE.ShapeUtils.triangulateShape(contour, []);
+        if (!faces.length) return;
+        const geometry = new THREE.BufferGeometry().setFromPoints(points);
+        geometry.setIndex(faces.flat());
+        const material = flatlandSourceMaterial(this.mesh.material).clone();
+        material.polygonOffset = false;
+        const fill = this.fillMesh = new THREE.Mesh(geometry, material);
+        fill.layers.mask = this.mesh.layers.mask;
+        fill.userData.entityId = this.id;
+        fill.userData.strokeFill = true;
+        fill.userData.materialSurfaceIgnore = true;
+        fill.renderOrder = -1;
+        this.mesh.add(fill);
+        this._refreshFill();
+    }
+
+    _refreshFill() {
+        const fill = this.fillMesh;
+        if (!fill) return;
+        fill.visible = /^#[0-9a-f]{6}$/i.test(this.data.strokeFill);
+        if (fill.visible) {
+            fill.material.color.set(this.data.strokeFill);
+            flatlandSourceMaterial(fill.material).color.copy(fill.material.color);
+        }
+    }
+
+    applyStoredAppearance(options) {
+        const changed = super.applyStoredAppearance(options);
+        this._refreshFill();
+        return changed;
+    }
+
+    setInkColor(field, color) {
+        if (field !== 'color' && field !== 'strokeFill') return;
+        this.data[field] = color;
+        if (field === 'strokeFill') this._refreshFill();
+        else {
+            this.mesh.material.color.set(color);
+            flatlandSourceMaterial(this.mesh.material).color.copy(this.mesh.material.color);
+        }
+    }
+
     _cacheStrokeShape() {
+        this._buildFill();
         this._strokeShape=[this.data.strokePoints,this.data.strokeBreaks,this.data.strokeWidth,this.data.strokeThickness];
     }
 

@@ -4911,3 +4911,14 @@ test('owner advertises only bounded editor/admin presentation roles when disc ex
     properties.exemptIdentityDiscAdmins = false;
     assert.equal(h.manager._avatarRolesForLayer(PERSONAL_LAYER), null);
 });
+
+test('stroke paint deltas restore and clear fills while rejecting malformed colors', () => {
+    const snapshot = {type:'core:stroke', data:{color:'#123456'}};
+    const patch = properties => SpaceManager.prototype._applyEntityPropertyPatch(snapshot, properties);
+    assert.equal(patch({strokeFill:'#aaaaaa', color:'#ffffff'}), true);
+    assert.deepEqual(snapshot.data, {strokeFill:'#aaaaaa', color:'#ffffff'});
+    assert.equal(patch({strokeFill:['#abcdef'], color:'invalid'}), false);
+    assert.equal(snapshot.data.strokeFill, '#aaaaaa');
+    assert.equal(patch({strokeFill:null}), true);
+    assert.equal(snapshot.data.strokeFill, null);
+});

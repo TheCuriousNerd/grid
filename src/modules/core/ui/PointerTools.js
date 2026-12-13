@@ -1,3 +1,4 @@
+import { canvasTextData, openCanvasText } from './CanvasText.js';
 import * as THREE from 'three';
 import { buildPalette, CANVAS_TOOLS, choices, inkModes, transformModes, populate, PointerRegistry } from './PointerPalette.js';
 import { cutStroke } from './StrokeErase.js';
@@ -61,7 +62,6 @@ export class PointerTools {
         this.disposers = [];
         this.destroyed = false;
         this.registry = new PointerRegistry();
-        this.text = '';
     }
 
     init(previousRegistry) {
@@ -86,8 +86,8 @@ export class PointerTools {
         this.disposers.push(this.windowManager.registerKind(DRAWING_TOOLS_KIND, () => buildDrawingTools(this)));
         if (widgets) {
             this.disposers.push(widgets.registerKind(CANVAS_TOOLS, () => ({
-                content:buildPalette(this, 'left', true).content, chrome:'bare', width:460,
-                // The dock is a three-column grid. Limit this single-row bar
+                content:buildPalette(this, 'left', true).content, chrome:'bare', width:304,
+                // The dock is a three-column grid. Limit the two-row palette
                 // to the available viewport, not one third of its width.
                 maxWidth:'calc(100vw - 2 * var(--widget-edge) - env(safe-area-inset-left, 0px) - env(safe-area-inset-right, 0px))',
                 ariaLabel:'Flatland toolbar',
@@ -165,7 +165,7 @@ export class PointerTools {
     }
 
     setPreferences(patch) {
-        this.cancel();
+        this.cancel(false);
         this.interactions._endBoxSelect?.();
         this.grid.modules.get('core.scene')?._cancelLeftCameraDrag?.();
         patch = { ...patch };
@@ -327,12 +327,12 @@ export class PointerTools {
             const other = key === 'left' ? 'right' : 'left';
             const otherMode = this.preferences[other] === 'draw' ? this.mode(other) : undefined;
             this.setPreferences({ [key]:'draw', [key+'DragCamera']:false, drawingTool:mode, editing:key, otherMode });
-            if (!canvas || mode === 'text') this.openDrawingTools();
+            if (!canvas) this.openDrawingTools();
             return;
         }
         const entry = this.registry.entries.get(id);
         if (!this.available(entry)) return;
-        this.cancel();
+        this.cancel(false);
         this.interactions._endBoxSelect?.();
         this.grid.modules.get('core.scene')?._cancelLeftCameraDrag?.();
         this.registry.assigned[key] = id;
@@ -352,6 +352,8 @@ export class PointerTools {
             input.checked = !this.external(input.dataset.preference.startsWith('left') ? 'left' : 'right') && p[input.dataset.preference];
         }
         const canvas = root.dataset.canvasTools === 'true';
+        const color = root.querySelector('[data-canvas-color]');
+        if (color && color.value !== p.color) color.value = p.color;
         const settings = root.querySelector('[data-tool-settings]');
 
         for (const strip of root.querySelectorAll('[data-tool-strip]')) {
@@ -415,19 +417,16 @@ export class PointerTools {
         const camera = scene?._getInteractionCamera?.() || scene?.camera;
         if (!camera || scene.freeLookActive || scene.cameraDirector?.activeId != null
             || this.grid.modules.get('core.webxr')?.api?.isPresenting?.()) return true;
-        if (!entry && transformModes.includes(this.preferences[key])) {
+        this.finishText?.(true);
+        const clickTool = this.preferences[key] === 'draw' ? drawingTool : this.preferences[key];
+        if (!entry && (transformModes.includes(clickTool) || clickTool === 'fill' || clickTool === 'eyedropper')) {
             const canvas = scene.renderer.domElement;
             this.session = { canvas, pointerId:event.pointerId, button:event.button,
-                transform:this.preferences[key], x:event.clientX, y:event.clientY };
+                clickTool, x:event.clientX, y:event.clientY };
             try { canvas.setPointerCapture(event.pointerId); } catch { /* window fallback */ }
             return true;
         }
         if (!entry && drawingTool !== 'erase' && !wi._canLocally('entity:spawn')) return true;
-        if (!entry && drawingTool === 'text' && !this.text.trim()) {
-            this.choose(key, 'text');
-            document.querySelector?.('.grid-window [data-ink-text]')?.focus();
-            return true;
-        }
         const flatland = scene.api.getViewMode?.() === 'flatland';
         const floor = flatland || this.preferences.flatDrawing === true;
         const normal = floor
@@ -440,7 +439,7 @@ export class PointerTools {
             reach: floor && !flatland ? FLOOR_DRAW_REACH : Infinity,
             button: event.button, pointerId: event.pointerId, canvas: scene.renderer.domElement,
             camera, plane: new THREE.Plane().setFromNormalAndCoplanarPoint(normal, origin),
-            entry, flatland, text:this.text.trim(),
+            entry, flatland, x:event.clientX, y:event.clientY,
             orientation:floor ? new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(1,0,0), -Math.PI/2)
                 : camera.getWorldQuaternion(new THREE.Quaternion()),
             normal, points: [], eraseEdits:new Map(), preferences: { ...this.preferences, drawingTool }, preview: null, scene: scene.scene, dirty: true
@@ -531,7 +530,7 @@ export class PointerTools {
             if (event.buttons !== 0) this.cancel();
             return;
         }
-        if (s.transform) {
+        if (s.clickTool) {
             if (Math.hypot(event.clientX - s.x, event.clientY - s.y) > 6) this.cancel();
             return;
         }
@@ -665,7 +664,7 @@ export class PointerTools {
 
     update() {
         const s = this.session;
-        if (s?.transform || s?.entry || s?.preferences.drawingTool === 'text') return;
+        if (s?.clickTool || s?.entry || s?.preferences.drawingTool === 'text') return;
         if (s?.preferences.drawingTool === 'erase') {
             this.flushEraseSamples();
             // A stroke may be cut many times in one sweep. Upload one final
@@ -699,10 +698,14 @@ export class PointerTools {
         const s = this.session;
         if (!s || event.pointerId !== s.pointerId || event.button !== s.button) return;
         if (document.elementFromPoint(event.clientX, event.clientY) !== s.canvas) { this.cancel(); return; }
-        if (s.transform) {
+        if (s.clickTool) {
             this.clearPreview();
             if (Math.hypot(event.clientX - s.x, event.clientY - s.y) <= 6) {
-                this.interactions._pickTransformTarget(s.transform, s.x, s.y);
+                if (transformModes.includes(s.clickTool)) this.interactions._pickTransformTarget(s.clickTool, s.x, s.y);
+                else {
+                    const color = this.interactions.paintDrawing(s.clickTool, s.x, s.y, this.preferences.color);
+                    if (color) this.setPreferences({ color });
+                }
             }
             return;
         }
@@ -719,20 +722,24 @@ export class PointerTools {
             this.interactions.applyDrawingEraseEdits(edits);
             return;
         }
-        const text = s.preferences.drawingTool === 'text';
-        const { x,y,z } = text ? new THREE.Euler().setFromQuaternion(s.orientation) : {};
-        const data = text ? {
-            name:s.text.slice(0,48), position:{ ...s.points[0] }, rotation:{ x,y,z },
-            components:[{ id:crypto.randomUUID(), type:'text-sign', version:1, enabled:true,
-                properties:{ text:s.text, color:s.preferences.color, offsetY:0, backgroundOpacity:0, width:3, height:1, fontSize:80 } }]
-        } : this.strokeData(s);
         this.clearPreview();
+        if (s.preferences.drawingTool === 'text') {
+            this.finishText = openCanvasText(s, text => {
+                this.finishText = null;
+                if (text && !this.destroyed && this.interactions._canLocally('entity:spawn')) {
+                    this.commitDrawing('core:group', canvasTextData(s, text), 'text');
+                }
+            });
+        } else this.commitDrawing('core:stroke', this.strokeData(s), 'draw');
+    }
+
+    commitDrawing(type, data, label) {
         const controller = new AbortController();
         this.pending.add(controller);
         // Cancellation/lifecycle is rechecked after async onCreate before the
         // spawn gets an undo entry, matching graph placement's commit boundary.
         Promise.resolve(this.grid.modules.get('core.ui')?.api?.spawnEntityFromData?.(
-            text ? 'core:group' : 'core:stroke', data, text ? 'text' : 'draw', { signal: controller.signal, placement: false }
+            type, data, label, { signal: controller.signal, placement: false }
         )).catch((error) => {
             if (!controller.signal.aborted) this.grid.modules.get('core.ui')?.api?.showNotification?.(error.message || 'Drawing could not be saved', 2500);
         }).finally(() => this.pending.delete(controller));
@@ -762,11 +769,12 @@ export class PointerTools {
         try { if (s.canvas.hasPointerCapture(s.pointerId)) s.canvas.releasePointerCapture(s.pointerId); } catch { /* already released */ }
     }
 
-    cancel() {
+    cancel(abortPending = true) {
+        this.finishText?.(!abortPending);
         const session = this.session;
         this.clearPreview();
         if (session?.entry) this.invoke(session.entry, 'onCancel', { button:session.button });
-        for (const controller of this.pending) controller.abort();
+        if (abortPending) for (const controller of this.pending) controller.abort();
     }
 
     destroy() {

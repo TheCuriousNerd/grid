@@ -34,8 +34,8 @@ export function buildDrawingTools(tools) {
         .grid-drawing-tools .drawing-erase-controls { display:grid;gap:10px; }
         .grid-drawing-tools[data-drawing-mode="erase"] .drawing-brush-controls,
         .grid-drawing-tools:not([data-drawing-mode="erase"]) .drawing-erase-controls,
-        .grid-drawing-tools:not([data-drawing-mode="text"]) [data-ink-text],
-        .grid-drawing-tools[data-drawing-mode="text"] :is(.drawing-preview,.drawing-field:not(.ink-color),.opacity-row),
+        .grid-drawing-tools:is([data-drawing-mode="fill"],[data-drawing-mode="eyedropper"]) :is(.drawing-flatland,details,.drawing-reset),
+        .grid-drawing-tools:is([data-drawing-mode="text"],[data-drawing-mode="fill"],[data-drawing-mode="eyedropper"]) :is(.drawing-preview,.drawing-field:not(.ink-color),.opacity-row),
         .grid-drawing-tools[data-drawing-mode="erase"] :is(.drawing-flatland,.drawing-reset),
         .grid-drawing-tools[data-compact="true"] :is(details,.drawing-preview,.drawing-reset,.drawing-hint,.opacity-row,.drawing-erase-controls p),
         .grid-drawing-tools[data-flatland="true"] .drawing-flatland { display:none; }
@@ -105,20 +105,9 @@ export function buildDrawingTools(tools) {
     path.setAttribute('stroke-linecap', 'round');
     svg.append(path);
     controls.append(svg);
-    const text = element('input');
-    text.type = 'text';
-    text.dataset.inkText = '';
-    text.placeholder = 'Enter text, then click the canvas';
-    text.setAttribute('aria-label','Text to place');
-    text.maxLength = 240;
-    text.value = tools.text;
-    text.addEventListener('input', () => {
-        tools.text = text.value;
-        for (const other of document.querySelectorAll('[data-ink-text]')) {
-            if (other !== text) other.value = text.value;
-        }
-    });
-    controls.append(text);
+    const guide = element('p');
+    guide.dataset.inkGuide = '';
+    controls.append(guide);
 
     const addField = (container, key, label, min, max, step) => {
         const row = element('div', '', 'drawing-field');
@@ -222,8 +211,13 @@ export function refreshDrawingTools(root, preferences, flatland = false, tools) 
     const key = tools.editingKey();
     const mode = key ? tools.mode(key) : preferences.drawingTool;
     root.dataset.drawingMode = mode;
-    const text = root.querySelector('[data-ink-text]');
-    if (text !== document.activeElement) text.value = tools.text;
+    const guide = root.querySelector('[data-ink-guide]');
+    guide.textContent = ({
+        text: 'Click to type. Enter saves, Shift+Enter adds a line, Esc cancels.',
+        fill: 'Click inside a closed drawing to fill it, or click a stroke to recolor it.',
+        eyedropper: 'Click a stroke or fill to pick its color.'
+    })[mode] || '';
+    guide.hidden = !guide.textContent;
     root.dataset.flatland = String(flatland);
     root.querySelector('[data-opacity]').value = Math.round(preferences.opacity * 100);
     root.querySelector('[data-percent]').textContent = Math.round(preferences.opacity * 100) + '%';
