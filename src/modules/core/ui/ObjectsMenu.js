@@ -3579,6 +3579,64 @@ export class ObjectsMenu {
         });
     }
 
+    // The world and Objects list share this menu. Keep the clicked object
+    // out of the moving roots and use the same transaction as a row drop.
+    hierarchyMenuItems(anchor, selection = []) {
+        const items = [];
+        const children = selection.filter(entity => entity.id !== anchor.id);
+        const attachment = findParentAttachment(anchor, { activeOnly:true });
+        const parentId = getEntityHierarchyParentId(anchor);
+        if (!children.length && !parentId) return items;
+
+        const run = async (targets, parent) => {
+            const interactions = this._worldInteractions();
+            const current = new Set(this._getCurrentEntities());
+            // A menu can outlive a selection, permission or layer change.
+            // Avoid letting the drag path filter this into a partial edit.
+            if (!current.has(anchor)
+                || targets.some(entity => !current.has(entity) || !this._isParentableEntity(entity))
+                || (parent && (selection.length !== this._selectionMap().size
+                    || selection.some(entity => this._selectionMap().get(entity.id)?.entity !== entity)))
+                || (!parent && (findParentAttachment(anchor, { activeOnly:true })?.id !== attachment?.id
+                    || getEntityHierarchyParentId(anchor) !== parentId))) {
+                this._notify('The objects or their permissions changed. Open the menu again.');
+                return false;
+            }
+            try {
+                return await interactions.history.runMutation(() => {
+                    const session = interactions.freeTransform;
+                    if (session && (session.targets || [session.entity]).some(entity => targets.includes(entity))) {
+                        interactions._endFreeTransform({ cancelActive: true });
+                    }
+                    return this._handleHierarchyDrop(targets.map(entity => entity.id), parent?.id ?? null);
+                });
+            } catch (error) {
+                this._notify(error?.message || 'Unable to change object parenting');
+                return false;
+            }
+        };
+
+        if (children.length) {
+            const roots = this._selectedHierarchyRoots(children.map(entity => entity.id));
+            items.push({
+                label: 'Parent selection to this object',
+                icon: 'grid:link',
+                disabled: !this._canHostHierarchyChildren(anchor)
+                    || children.some(entity => !this._isParentableEntity(entity))
+                    || roots.some(id => this._wouldCreateParentCycle(id, anchor.id))
+                    || roots.every(id => getEntityHierarchyParentId(this._getEntity(id)) === anchor.id),
+                action: () => run(children, anchor)
+            });
+        }
+        if (parentId) items.push({
+            label: children.length ? 'Unparent this object' : 'Unparent',
+            icon: 'grid:disconnect',
+            disabled: !this._isParentableEntity(anchor),
+            action: () => run([anchor], null)
+        });
+        return items;
+    }
+
     _queueHierarchyDrop(entityIds, parentId, insertion = null) {
         void this._handleHierarchyDrop(entityIds, parentId, insertion).catch((error) => {
             console.warn('[ObjectsMenu] Hierarchy drop failed:', error);
