@@ -382,6 +382,7 @@ export class DirectoryEntity extends Entity {
                 childId: child.cid,
                 ...(child.color !== undefined ? { color: child.color } : {}),
                 ...(child.opacity !== undefined ? { opacity: child.opacity } : {}),
+                ...(child.flatlandOrder === 1 || child.flatlandOrder === -1 ? { flatlandOrder:child.flatlandOrder } : {}),
                 ...this._childBooleanProperties(child, [
                     'visible',
                     'movementLocked',

@@ -12,6 +12,7 @@ import { allowSpaceTeleport } from '../spaces/SpaceTeleportPolicy.js';
 import { getSpaceUserRestriction, isSpaceInteractionHighlightDisabled } from '../spaces/SpaceUserPolicy.js';
 import { PointerTools } from './PointerTools.js';
 import { serializeColor, splitSerializedColor } from '../../../core/color.js';
+import { flatlandOrder } from '../../../core/FlatlandDepth.js';
 import { FlatlandTransformAdapter } from '../../../core/FlatlandPresentation.js';
 import { TransformControls } from 'three/examples/jsm/controls/TransformControls.js';
 import { UndoHistory } from './UndoHistory.js';
@@ -113,6 +114,7 @@ const AUTHORED_PROPERTY_DEFAULTS = Object.freeze({
     dblClickAction: 'none',
     loopAnimation: false,
     movementLocked: false,
+    flatlandOrder: 0,
     opacity: 1,
     playbackRate: 1,
     rotate: false,
@@ -1033,6 +1035,41 @@ export class WorldInteractions {
             2400
         );
         return true;
+    }
+
+    _flatlandOrderMenuItems(targets) {
+        const inFlatland = () => this.grid.modules.get('core.scene')?.api?.isFlatlandPresentationActive?.();
+        if (!inFlatland() || !targets.length) return [];
+        const api = this.grid.modules.get('core.entities')?.api;
+        if (targets.some(entity => api?.getFlatlandPresentationPolicy?.(entity) === 'ground')) return [];
+        const editable = () => {
+            const active = this._activeEntityIds();
+            const entities = this.grid.modules.get('core.entities')?.api;
+            return targets.every(entity => {
+                const root = this._captureFolderChildReference(entity)?.rootId ?? entity.id;
+                return active.has(root) && entities?.get?.(entity.id) === entity &&
+                    this._canLocally('entity:modify', entity.data.owner, entity.data.mutationAccess);
+            });
+        };
+        const setOrder = order => {
+            if (!inFlatland() || this.history.busy || this.history.mutating || !editable()) return;
+            const changed = targets.filter(entity => flatlandOrder(entity.data.flatlandOrder) !== order);
+            if (!changed.length) return;
+            const before = this._captureAuthoredProperties(changed, ['flatlandOrder']);
+            for (const entity of changed) {
+                this._writeAuthoredProperties(entity, [{key:'flatlandOrder', hasValue:order !== 0, value:order}]);
+            }
+            this._pushAuthoredPropertyUndo('change Flatland order', before);
+        };
+        const disabled = !editable();
+        return [{
+            label:'Flatland order', icon:'grid:layers',
+            submenu: [[1,'Keep on Top','arrowUp'], [0,'Automatic','sort'], [-1,'Keep Below','arrowDown']].map(([order,label,icon]) => {
+                const checked = targets.every(entity => flatlandOrder(entity.data.flatlandOrder) === order);
+                return {label, role:'menuitemradio', checked, icon:checked ? 'grid:check' : 'grid:'+icon,
+                    disabled, action:()=>setOrder(order)};
+            })
+        }];
     }
 
     _layerMoveMenuItem(entities) {
@@ -3503,6 +3540,7 @@ export class WorldInteractions {
             submenu: editItems
         });
 
+        items.push(...this._flatlandOrderMenuItems([entity]));
         items.push(...(ui.objectsMenu?.hierarchyMenuItems?.(entity) || []));
         const moveToLayer = this._layerMoveMenuItem([entity]);
         if (moveToLayer) items.push(moveToLayer);
@@ -4266,6 +4304,7 @@ export class WorldInteractions {
                     'entity:modify', target.data?.owner, target.data?.mutationAccess)),
                 action: () => this._beginGroupTransform(targets, mode)
             })),
+            ...this._flatlandOrderMenuItems(targets),
             ...(ui.objectsMenu?.hierarchyMenuItems?.(entity, targets) || []),
             {
                 label: 'Clone All',
@@ -9276,6 +9315,7 @@ export class WorldInteractions {
         };
         if (data.visible === false) meta.visible = false;
         if (data.movementLocked === true) meta.movementLocked = true;
+        if (flatlandOrder(data.flatlandOrder)) meta.flatlandOrder = data.flatlandOrder;
         // Ambient motion is an authored object property, so dropping a spinning
         // object into a folder must not quietly stop it.
         for (const flag of ['animate', 'rotate', 'rotateX', 'rotateZ']) {

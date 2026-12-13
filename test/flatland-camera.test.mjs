@@ -957,3 +957,33 @@ test('Flatland applies touch canvas drags and pinches from core.input', (t) => {
     scene.handleInput(0);
     assert.deepEqual(scene.flatlandPlayerPosition.toArray(), parked.toArray());
 });
+
+test('Flatland order overrides Z for both rendering and picking without changing opacity or height', () => {
+    const object = (id,z,order) => {
+        const mesh = new THREE.Mesh(new THREE.BoxGeometry(),new THREE.MeshBasicMaterial({transparent:true,opacity:0.6}));
+        mesh.position.set(0,z*2,z);
+        mesh.userData.entityId = id;
+        return {id,mesh,data:{flatlandOrder:order}};
+    };
+    const items = [object('bottom',20,-1),object('auto',10,undefined),object('invalid',12,99),
+        object('top north',-20,1),object('top south',-10,1)];
+    const manager = new FlatlandPresentationManager({
+        getEntities:()=>[...items].reverse(),getPolicy:()=> 'canonical',isActive:()=>true
+    });
+    const sources = items.map(item=>item.mesh.material);
+    const check = expected => {
+        manager.applyAll();
+        const hits = items.map(({mesh},distance)=>({object:mesh,distance}));
+        assert.deepEqual(manager.depth.sortIntersections(hits).map(hit=>hit.object.userData.entityId),expected);
+        assert.deepEqual([...items].sort((a,b)=>b.mesh.renderOrder-a.mesh.renderOrder).map(e=>e.id),expected);
+        for (const {mesh} of items) {
+            assert.equal(mesh.position.y,mesh.position.z*2);
+            assert.equal(mesh.material.opacity,0.6);
+        }
+    };
+    check(['top south','top north','invalid','auto','bottom']);
+    for (const item of items) delete item.data.flatlandOrder;
+    check(['bottom','invalid','auto','top south','top north']);
+    manager.destroy();
+    items.forEach(({mesh},i)=>assert.equal(mesh.material,sources[i]));
+});

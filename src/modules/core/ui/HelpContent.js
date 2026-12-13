@@ -933,6 +933,10 @@ const BUILT_IN_HELP_PAGES = [
                     for move/rotate/scale, switch World/Local axes in the toolbar, and hold <kbd>SHIFT</kbd>
                     to keep proportions while scaling or snap while moving and rotating.</li>
                 <li><strong>Edit → Transform</strong> copies, pastes, or resets position, rotation, and scale.</li>
+                <li>In Flatland, right-click an object or selection and choose <strong>Flatland order</strong>.
+                    <strong>Keep on Top</strong> draws it above automatic objects and <strong>Keep Below</strong>
+                    draws it underneath them. Choose <strong>Automatic</strong> to reset. Use the Objects list
+                    to reach covered objects. These choices preserve opacity and 3D position.</li>
                 <li>Select several objects and right-click the intended parent. Choose
                     <strong>Parent selection to this object</strong> to keep the objects in place and
                     move them together with the parent. Right-click a child and choose
