@@ -1,4 +1,4 @@
-import { drawingRegion } from './DrawingRegion.js';
+import { drawingRegion, matchingInk } from './DrawingRegion.js';
 import { modelAttachmentSourceToken } from '../assets/ModelAttachmentTargets.js';
 import { planBoneHelperRemoval, planBoneHelperAdoption } from '../assets/ModelBoneRemoval.js';
 import { isActiveAvatar, isOwnAvatar } from '../presence/AvatarEditing.js';
@@ -1718,7 +1718,7 @@ export class WorldInteractions {
         ), camera);
         const targets = [];
         scene.scene.traverseVisible(object => {
-            if (!object.isMesh || !object.userData.entityId) return;
+            if (!object.isMesh || !object.userData.entityId || object.material?.visible === false) return;
             targets.push(object);
             // Unpainted interiors are pickable only by the bucket.
             if (mode !== 'fill' || object.userData.strokeFill) return;
@@ -1733,15 +1733,33 @@ export class WorldInteractions {
         const hit = sorted.find(item => item.object.visible) || sorted[0];
         const id = hit?.object.userData.entityId;
         const entity = this._getActiveEntity(id);
-        if (mode === 'fill' && !this.history.busy && (!hit || !hit.object.visible) && this.pointerTools) {
-            const active = this._activeEntityIds();
-            const api = this.grid.modules.get('core.entities')?.api;
-            const strokes = targets.filter(mesh => !mesh.userData.strokeFill && mesh.layers.test(ray.layers))
-                .map(mesh => api?.get(mesh.userData.entityId))
-                .filter(item => item?.type === 'core:stroke' && active.has(item.id));
+        const componentId = hit?.object.userData.componentId;
+        const text = componentId && entity?.data.components?.find(c=>c.id===componentId && c.type==='text-sign');
+        if (text) {
+            const before = text.properties?.color ?? '#ffffff';
+            const {rgb,alpha} = splitSerializedColor(before);
+            if (mode === 'eyedropper') return rgb;
+            if (mode === 'fill' && rgb !== color && !this.history.busy && !this.history.mutating) {
+                this._paintText(id,componentId,before,serializeColor(color,alpha));
+            }
+            return;
+        }
+        if (mode === 'eyedropper') {
+            if (entity?.type === 'core:stroke') return hit.object.userData.strokeFill
+                ? entity.data.strokeFill : entity.data.color ?? '#ffcc00';
+            return;
+        }
+        if (mode !== 'fill' || this.history.busy || this.history.mutating) return;
+        if (hit && entity?.type !== 'core:stroke') return;
+        const active = this._activeEntityIds();
+        const api = this.grid.modules.get('core.entities')?.api;
+        const strokes = new Set(targets.filter(mesh => !mesh.userData.strokeFill && mesh.layers.test(ray.layers))
+            .map(mesh => api?.get(mesh.userData.entityId))
+            .filter(item => item?.type === 'core:stroke' && !item.data.parentDir && active.has(item.id)));
+        if ((!hit || !hit.object.visible) && this.pointerTools) {
             const tolerance = camera.isOrthographicCamera
                 ? Math.min(0.05, 2*(camera.top-camera.bottom)/(camera.zoom*rect.height)) : 0;
-            const region = drawingRegion(new Set(strokes), ray.ray, color, entity, tolerance);
+            const region = drawingRegion(strokes, ray.ray, color, entity, tolerance);
             if (region) {
                 this.pointerTools.commitDrawing('core:stroke', region, 'fill drawing');
                 return;
@@ -1749,18 +1767,46 @@ export class WorldInteractions {
         }
         if (entity?.type !== 'core:stroke') return;
         const field = hit.object.userData.strokeFill ? 'strokeFill' : 'color';
-        const before = entity.data[field] ?? (field === 'color' ? '#ffcc00' : null);
-        if (mode === 'eyedropper') return before;
-        if (mode !== 'fill' || before === color || this.history.busy) return;
-        const apply = value => {
-            const live = this._getActiveEntity(id);
-            if (live?.type !== 'core:stroke' || live.data.parentDir ||
-                !this._canLocally('entity:modify', live.data.owner, live.data.mutationAccess)) return false;
-            live.setInkColor(field, value);
-            this.grid.modules.get('core.spaces')?.api?.commitEntityTransform?.(id, {propertyOverrides:{[field]:value}});
-            return true;
+        const canPaint = item => item?.type === 'core:stroke' && !item.data.parentDir &&
+            this._canLocally('entity:modify', item.data.owner, item.data.mutationAccess);
+        if (!canPaint(entity) || String(entity.data[field]).toLowerCase() === color.toLowerCase()) return;
+        const edits = matchingInk([...strokes].filter(canPaint),entity,field,hit.point);
+        const apply = undo => {
+            const patches = new Map();
+            for (const edit of edits) {
+                if (!patches.has(edit.id)) patches.set(edit.id,{});
+                patches.get(edit.id)[edit.field] = undo ? edit.before : color;
+            }
+            const objects = [...patches].map(([key,patch])=>[this._getActiveEntity(key),patch]);
+            if (!objects.every(([item])=>canPaint(item))) throw new Error('A drawing is no longer editable');
+            for (const [live,patch] of objects) {
+                for (const [key,value] of Object.entries(patch)) live.setInkColor(key,value);
+                this.grid.modules.get('core.spaces')?.api?.commitEntityTransform?.(live.id, {propertyOverrides:patch});
+            }
         };
-        if (apply(color)) this.history.push({label:'recolor drawing', undo:()=>apply(before), redo:()=>apply(color)});
+        apply(false);
+        this.history.push({label:'recolor drawing', undo:()=>apply(true), redo:()=>apply(false)});
+    }
+
+    _paintText(id, componentId, before, after) {
+        const target = {kind:'object', id};
+        const components = () => this.grid.modules.get('core.components')?.api;
+        let expectedRevision = components()?.getComponentRevision(target);
+        if (!expectedRevision) return;
+        const apply = async value => {
+            const live = this._getActiveEntity(id);
+            if (!live || !this._canLocally('entity:modify',live.data.owner,live.data.mutationAccess) ||
+                !await components()?.setComponentProperty(target,componentId,'color',value,{expectedRevision})) {
+                throw new Error('Text is no longer editable');
+            }
+            expectedRevision = components()?.getComponentRevision(target);
+        };
+        this.history.runMutation(async () => {
+            await apply(after);
+            if (!this._destroyed && this._getActiveEntity(id)) this.history.push({
+                label:'recolor text', undo:()=>apply(before), redo:()=>apply(after)
+            });
+        }).catch(error=>this.grid.modules.get('core.ui')?.api?.showNotification?.(error.message,2500));
     }
 
     _applyStrokeShape(id, shape) {

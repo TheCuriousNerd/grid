@@ -210,8 +210,8 @@ export function refreshDrawingTools(root, preferences, flatland = false, tools) 
     const guide = root.querySelector('[data-ink-guide]');
     guide.textContent = ({
         text: 'Click to type. Enter saves, Shift+Enter adds a line, Esc cancels.',
-        fill: 'Click inside a closed drawing to fill it, or click a stroke to recolor it.',
-        eyedropper: 'Click a stroke or fill to pick its color.'
+        fill: 'Click inside a shape to fill it. Click matching connected ink or text to recolor it.',
+        eyedropper: 'Click ink, a fill or text to pick its color.'
     })[mode] || '';
     guide.hidden = !guide.textContent;
     root.dataset.flatland = String(flatland);

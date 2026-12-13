@@ -42,8 +42,11 @@ the drawing tools.
 - **Fill** paints the enclosed area you click. Combine lines, freehand strokes
   and shapes on the same drawing plane. Inner boundaries stay clear. A simple
   shape keeps its own fill. A composite fill is a separate drawing you can
-  move, undo or erase as a whole. Click a line or outline to recolor the ink.
-- **Eyedropper** samples the saved ink or interior color of a drawing into
+  move, undo or erase as a whole. Click an existing fill, line or outline
+  to replace its color. Touching, editable strokes and fills of the same
+  color on that plane change together in a single undo step. Grid colors
+  entire strokes. Clicking typed lettering recolors the whole text object.
+- **Eyedropper** samples the saved ink, fill or text color into
   the toolbar and Drawing Tools.
 
 Draw properties apply to new strokes: brush width and ink color, plus distance
