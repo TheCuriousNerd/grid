@@ -1,4 +1,4 @@
-import { CANVAS_TOOLS } from './PointerPalette.js';
+import { flatlandToolbarMenu } from './PointerPalette.js';
 import { setGridIcon } from './icons/GridIcon.js';
 
 export const FLATLAND_WIDGET_KIND = 'core.ui:flatland-toggle';
@@ -152,21 +152,10 @@ export class FlatlandWidget {
                 axis: 'vertical',
                 index: 3
             },
-            contextMenuItems: (widget) => {
-                const toolbar = this.widgetManager.get(CANVAS_TOOLS);
-                const items = [];
-                if (toolbar) items.push({
-                    label: toolbar.visible ? 'Hide Flatland toolbar' : 'Show Flatland toolbar',
-                    icon: toolbar.visible ? 'grid:visibilityOff' : 'grid:visibility',
-                    action: () => this.widgetManager.toggle(CANVAS_TOOLS)
-                });
-                items.push({
-                    label: 'Hide Flatland button',
-                    icon: 'grid:close',
-                    action: () => widget.hide()
-                });
-                return items;
-            },
+            contextMenuItems: (widget) => [
+                ...flatlandToolbarMenu(this.widgetManager),
+                { label:'Hide Flatland button', icon:'grid:close', action:() => widget.hide() }
+            ],
             onCreate: () => this._render(),
             onDestroy: () => {
                 this._detachDragListeners();

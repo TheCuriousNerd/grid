@@ -1,3 +1,4 @@
+import { flatlandToolbarMenu } from './PointerPalette.js';
 import { formatKeyName } from './HelpContent.js';
 import { setGridIcon } from './icons/GridIcon.js';
 
@@ -292,11 +293,10 @@ export class WindowLauncherWidgets {
             ...(launcher.groupUnder
                 ? { groupLeadId: launcherWidgetId(launcher.groupUnder) }
                 : { cornerSlot: { ...launcher.slot } }),
-            contextMenuItems: (widget) => [{
-                label: `Hide ${launcher.label} button`,
-                icon: 'grid:close',
-                action: () => widget.hide()
-            }],
+            contextMenuItems: (widget) => [
+                ...(launcher.key === 'pointer-tools' ? flatlandToolbarMenu(this.widgetManager) : []),
+                { label: `Hide ${launcher.label} button`, icon: 'grid:close', action: () => widget.hide() }
+            ],
             onCreate: () => this._render(),
             onDestroy: () => {
                 if (this._drag?.id === id) {

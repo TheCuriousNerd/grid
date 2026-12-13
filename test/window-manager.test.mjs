@@ -1560,7 +1560,7 @@ test('placing a tall window keeps its title bar framed in the camera view', asyn
     );
 });
 
-test('Flatland window placement follows the player anchor instead of the stale camera', async (t) => {
+test('Flatland places windows face-up on the grid at the player-relative X/Z anchor', async (t) => {
     const { grid, manager } = createHarness(t);
     const win = manager.create({ title: 'Inventory' });
     win.el.getBoundingClientRect = () => ({ width: 340, height: 400 });
@@ -1605,6 +1605,7 @@ test('Flatland window placement follows the player anchor instead of the stale c
             spawn: async (_type, data) => {
                 spawnedData = data;
                 anchor.position.set(data.position.x, data.position.y, data.position.z);
+                anchor.rotation.set(data.rotation.x, data.rotation.y, data.rotation.z);
                 return anchor;
             }
         } };
@@ -1618,9 +1619,13 @@ test('Flatland window placement follows the player anchor instead of the stale c
     await win.toggle3D();
 
     assert.ok(placementOptions.distance > 0);
-    assert.equal(placementOptions.minY, 0.5);
-    assert.deepEqual(spawnedData.position, { x: 11, y: 1, z: -2 });
-    assert.deepEqual(spawnedData.rotation, { x: 0, y: -Math.PI / 2, z: 0 });
+    assert.equal(placementOptions.minY, 0.005);
+    assert.deepEqual(spawnedData.position, { x: 11, y: 0.005, z: -2 });
+    assert.deepEqual(spawnedData.rotation, { x: -Math.PI / 2, y: 0, z: 0 });
+    const normal = new THREE.Vector3(0, 0, 1).applyQuaternion(win.cssObj.quaternion);
+    assert.ok(normal.distanceTo(new THREE.Vector3(0, 1, 0)) < 1e-8);
+    const top = new THREE.Vector3(0, 1, 0).applyQuaternion(win.cssObj.quaternion);
+    assert.ok(top.distanceTo(new THREE.Vector3(0, 0, -1)) < 1e-8);
 });
 
 test('managed world surfaces follow Three.js anchors and clean up idempotently', (t) => {

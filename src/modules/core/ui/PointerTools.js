@@ -1,5 +1,5 @@
 import * as THREE from 'three';
-import { buildPalette, CANVAS_TOOLS, choices, inkModes, populate, PointerRegistry } from './PointerPalette.js';
+import { buildPalette, CANVAS_TOOLS, choices, inkModes, transformModes, populate, PointerRegistry } from './PointerPalette.js';
 import { cutStroke } from './StrokeErase.js';
 import { buildDrawingTools, refreshDrawingTools } from './DrawingToolsPanel.js';
 import { createStrokeGeometry, MAX_STROKE_POINTS } from '../entities/default/StrokeEntity.js';
@@ -24,17 +24,19 @@ export const POINTER_TOOL_PANELS = Object.freeze([
 export function normalizePointerTools(value = {}) {
     const bounded = (n, fallback, min, max) => typeof n === 'number' && Number.isFinite(n)
         ? Math.min(max, Math.max(min, n)) : fallback;
+    const assignment = key => key === 'draw' || transformModes.includes(key) ? key : 'default';
+    const left = assignment(value.left);
+    const right = assignment(value.right);
     return {
-        left: value.left === 'draw' ? 'draw' : 'default',
-        right: value.right === 'draw' ? 'draw' : 'default',
+        left, right,
         drawingTool: inkModes.includes(value.drawingTool) ? value.drawingTool : 'brush',
         opacity: bounded(value.opacity, 1, 0.05, 1),
         ...(value.left === 'draw' && value.right === 'draw' && inkModes.includes(value.otherMode)
             ? { otherMode:value.otherMode, editing:value.editing === 'right' ? 'right' : 'left' } : {}),
         leftDragCamera: value.leftDragCamera === true,
-        rightDragCamera: typeof value.rightDragCamera === 'boolean' ? value.rightDragCamera : value.right !== 'draw',
-        leftClickSelection: value.left !== 'draw' && value.leftClickSelection === true,
-        leftDragSelection: typeof value.leftDragSelection === 'boolean' ? value.leftDragSelection : value.left !== 'draw' && value.leftDragCamera !== true,
+        rightDragCamera: typeof value.rightDragCamera === 'boolean' ? value.rightDragCamera : right === 'default',
+        leftClickSelection: left === 'default' && value.leftClickSelection === true,
+        leftDragSelection: typeof value.leftDragSelection === 'boolean' ? value.leftDragSelection : left === 'default' && value.leftDragCamera !== true,
         width: bounded(value.width, 0.04, 0.005, 2),
         thickness: bounded(value.thickness, 0.01, 0, 2),
         eraserMode: value.eraserMode === 'whole' ? 'whole' : 'sections',
@@ -84,7 +86,7 @@ export class PointerTools {
         this.disposers.push(this.windowManager.registerKind(DRAWING_TOOLS_KIND, () => buildDrawingTools(this)));
         if (widgets) {
             this.disposers.push(widgets.registerKind(CANVAS_TOOLS, () => ({
-                content:buildPalette(this, 'left', true).content, chrome:'bare', width:424,
+                content:buildPalette(this, 'left', true).content, chrome:'bare', width:460,
                 // The dock is a three-column grid. Limit this single-row bar
                 // to the available viewport, not one third of its width.
                 maxWidth:'calc(100vw - 2 * var(--widget-edge) - env(safe-area-inset-left, 0px) - env(safe-area-inset-right, 0px))',
@@ -159,7 +161,7 @@ export class PointerTools {
         if (typeof this.grid.modules?.getState === 'function' && this.grid.modules.getState('core.ui') !== 'active') return false;
         if (this.destroyed || !BUTTONS.includes(button)) return false;
         const key = button === 0 ? 'left' : 'right';
-        return !!this.external(key) || (!this.isDragSelectionEnabled(button) && this.preferences[key] === 'draw');
+        return !!this.external(key) || (!this.isDragSelectionEnabled(button) && this.preferences[key] !== 'default');
     }
 
     setPreferences(patch) {
@@ -182,7 +184,7 @@ export class PointerTools {
         } else if (patch.leftDragCamera === true || patch.left === 'draw') {
             patch.leftDragSelection = false;
         }
-        if (this.preferences.otherMode && patch[this.preferences.editing] === 'default') {
+        if (this.preferences.otherMode && patch[this.preferences.editing] && patch[this.preferences.editing] !== 'draw') {
             patch.drawingTool = this.preferences.otherMode;
         }
         this.preferences = normalizePointerTools({ ...this.preferences, ...patch });
@@ -289,6 +291,7 @@ export class PointerTools {
     }
 
     reset(key) {
+        if (this.interactions.freeTransform?.pointerTool) this.interactions._endFreeTransform();
         const defaults = normalizePointerTools();
         const keys = ['left','right','leftClickSelection','leftDragSelection','leftDragCamera','rightDragCamera'];
         this.setPreferences(Object.fromEntries(keys.filter(k => !key || k.startsWith(key)).map(k => [k, defaults[k]])));
@@ -307,7 +310,13 @@ export class PointerTools {
     }
 
     choose(key, id, canvas = false) {
+        if (this.interactions.freeTransform?.pointerTool) this.interactions._endFreeTransform();
         if (id === 'default') return this.selectTool(key, id);
+        if (transformModes.includes(id)) {
+            this.setPreferences({ [key]:id, [key+'DragCamera']:false,
+                ...(key === 'left' ? { leftClickSelection:false, leftDragSelection:false } : {}) });
+            return;
+        }
         if (id === 'pan') {
             this.setPreferences({ [key]:'default', [key+'DragCamera']:true,
                 ...(key === 'left' ? { leftClickSelection:false, leftDragSelection:false } : {}) });
@@ -351,7 +360,7 @@ export class PointerTools {
             const camera = p[key+'DragCamera'];
             const mode = this.mode(key);
             const id = entry?.id ?? (camera && key === 'left' ? 'pan' : p[key] === 'draw'
-                ? mode === 'brush' ? 'draw' : mode : 'default');
+                ? mode === 'brush' ? 'draw' : mode : p[key]);
             const current = choices(this, key, canvas).find(option => option.id === id);
             for (const button of strip.querySelectorAll('[data-tool-button]')) {
                 button.setAttribute('aria-pressed', String(button.dataset.tool === id));
@@ -367,7 +376,7 @@ export class PointerTools {
                 if (status.dataset.pointerStatus !== key) continue;
                 status.textContent = current.label;
                 if (entry) continue;
-                if (camera && key === 'right') status.textContent = p.right === 'draw' ? 'Camera · drawing paused' : 'Menu + camera drag';
+                if (camera && key === 'right') status.textContent = p.right !== 'default' ? 'Camera · ' + current.label + ' paused' : 'Menu + camera drag';
                 else if (key === 'left' && id === 'default') status.textContent =
                     [p.leftClickSelection && 'Click', p.leftDragSelection && 'Drag'].filter(Boolean).join(' + ') || 'Selection off';
             }
@@ -405,8 +414,15 @@ export class PointerTools {
         const scene = this.grid.modules.get('core.scene');
         const camera = scene?._getInteractionCamera?.() || scene?.camera;
         if (!camera || scene.freeLookActive || scene.cameraDirector?.activeId != null
-            || this.grid.modules.get('core.webxr')?.api?.isPresenting?.()
-            || (!entry && drawingTool !== 'erase' && !wi._canLocally('entity:spawn'))) return true;
+            || this.grid.modules.get('core.webxr')?.api?.isPresenting?.()) return true;
+        if (!entry && transformModes.includes(this.preferences[key])) {
+            const canvas = scene.renderer.domElement;
+            this.session = { canvas, pointerId:event.pointerId, button:event.button,
+                transform:this.preferences[key], x:event.clientX, y:event.clientY };
+            try { canvas.setPointerCapture(event.pointerId); } catch { /* window fallback */ }
+            return true;
+        }
+        if (!entry && drawingTool !== 'erase' && !wi._canLocally('entity:spawn')) return true;
         if (!entry && drawingTool === 'text' && !this.text.trim()) {
             this.choose(key, 'text');
             document.querySelector?.('.grid-window [data-ink-text]')?.focus();
@@ -513,6 +529,10 @@ export class PointerTools {
             // A final no-button move/capture transition may precede release.
             // Never sample it as held input, but do not discard a valid press.
             if (event.buttons !== 0) this.cancel();
+            return;
+        }
+        if (s.transform) {
+            if (Math.hypot(event.clientX - s.x, event.clientY - s.y) > 6) this.cancel();
             return;
         }
         if (s.entry) {
@@ -645,7 +665,7 @@ export class PointerTools {
 
     update() {
         const s = this.session;
-        if (s?.entry || s?.preferences.drawingTool === 'text') return;
+        if (s?.transform || s?.entry || s?.preferences.drawingTool === 'text') return;
         if (s?.preferences.drawingTool === 'erase') {
             this.flushEraseSamples();
             // A stroke may be cut many times in one sweep. Upload one final
@@ -679,6 +699,13 @@ export class PointerTools {
         const s = this.session;
         if (!s || event.pointerId !== s.pointerId || event.button !== s.button) return;
         if (document.elementFromPoint(event.clientX, event.clientY) !== s.canvas) { this.cancel(); return; }
+        if (s.transform) {
+            this.clearPreview();
+            if (Math.hypot(event.clientX - s.x, event.clientY - s.y) <= 6) {
+                this.interactions._pickTransformTarget(s.transform, s.x, s.y);
+            }
+            return;
+        }
         if (s.entry) {
             const payload = this.toolPoint(s,event);
             this.clearPreview();
@@ -715,7 +742,7 @@ export class PointerTools {
         const s = this.session;
         this.session = null;
         if (!s) return;
-        for(const edit of s.eraseEdits.values()) {
+        for(const edit of s.eraseEdits?.values() || []) {
             const entity=this.grid.modules.get('core.entities')?.api?.get?.(edit.id);
             if(entity === edit.entity) {
                 const live={strokePoints:entity.data.strokePoints,strokeBreaks:entity.data.strokeBreaks || []};

@@ -4662,6 +4662,44 @@ export class WorldInteractions {
         return true;
     }
 
+    _pickTransformTarget(mode, x, y) {
+        const scene = this.grid.modules.get('core.scene');
+        const camera = interactionCamera(scene);
+        if (!camera || this._gizmoBusy() || this.moveState || this.rotateState || this.dragState
+            || this.boxState || this.entityPick || scene.freeLookActive || scene.cameraDirector?.activeId != null
+            || this.grid.modules.get('core.webxr')?.api?.isPresenting?.()) return;
+        const rect = scene.renderer.domElement.getBoundingClientRect();
+        const ray = new THREE.Raycaster();
+        setLayerAwareRaycasterFromCamera(ray, new THREE.Vector2(
+            (x - rect.left) / rect.width * 2 - 1,
+            1 - (y - rect.top) / rect.height * 2
+        ), camera);
+        const hit = intersectEntityPickupTarget(ray, scene.scene,
+            hits => scene._sortFlatlandIntersections?.(hits) || hits, { selection:false });
+        const entity = this._getActiveEntity(hit?.object.userData.entityId);
+        if (!entity || entity.type === 'core:avatar') {
+            if (this.freeTransform?.pointerTool) this._endFreeTransform();
+            return;
+        }
+        if (!this._canLocally('entity:modify', entity.data?.owner, entity.data?.mutationAccess)) {
+            this.grid.modules.get('core.ui')?.api?.showNotification?.('You cannot edit this object', 2500);
+            return;
+        }
+        try {
+            const joint = this._isJointTransformTarget(entity);
+            if (!(joint ? this._beginJointTransform(entity) : this._beginFreeTransform(entity))) return;
+            const session = this.freeTransform;
+            session.pointerTool = mode;
+            session.controls.setMode(mode);
+            this._configureFreeTransformControls(session.controls, {
+                flatland: session.flatland === true || !!session.flatlandAdapter
+            });
+            session.hud?.sync();
+        } catch (error) {
+            this.grid.modules.get('core.ui')?.api?.showNotification?.(error.message, 2500);
+        }
+    }
+
     _beginFreeTransform(entity, { resizeOnly = false, resizePolicy = null } = {}) {
         this._endFreeTransform();
 
