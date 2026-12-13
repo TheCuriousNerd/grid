@@ -113,8 +113,13 @@ grid, without face-user yaw. Images placed in the normal 3D view keep their
 auto-facing rotation when entering Flatland. Explicit rotations from saves,
 copies, and later edits are preserved in both views.
 
-Objects overlap as seen from a point infinitely south looking north: greater
-world-anchor Z renders on top of smaller Z, regardless of avatar position,
+Right-click an object or selection in Flatland and open **Flatland order**.
+**Keep on Top** draws it above **Automatic** objects. **Keep Below** draws
+it underneath them. Use the Objects list to reach a covered object. Choosing
+**Automatic** removes the override. This choice travels with the object in
+saves and shared spaces. It leaves the 3D transform and material opacity intact.
+
+Within each level, greater world-anchor Z renders on top of smaller Z, regardless of avatar position,
 object height, rotation, or media/model type. Exact-Z ties use ascending entity
 ID, with the later ID on top. Hierarchy roots use their actual world anchors.
 Ground-policy surfaces retain ordinary floor depth behind presented objects.
@@ -122,10 +127,10 @@ Ground-policy surfaces retain ordinary floor depth behind presented objects.
 Viewer-local material copies map each object's projected geometry into a
 separate bounded clip-depth band. Internal model depth remains ordered within
 its band, and geometry, lighting and shadow transforms remain unchanged.
-Transparent content also draws north to south for correct blending. Picking
+Transparent content follows the same order for correct blending. Picking
 uses the same entity ordering. Leaving Flatland restores the original materials,
 render order and matrices; scene unload also disposes cached temporary materials.
-No presentation depth is saved or replicated.
+Only the order override is stored. The renderer computes depth bands locally.
 
 Flatland Rotate mode and middle-drag rotation turn around world Y using
 horizontal movement. Vertical movement and Alt do not introduce hidden pitch

@@ -551,6 +551,7 @@ export class InventoryManager {
         }
         if (data.visible === false) meta.visible = false;
         if (data.movementLocked === true) meta.movementLocked = true;
+        if (data.flatlandOrder === 1 || data.flatlandOrder === -1) meta.flatlandOrder = data.flatlandOrder;
         if (!isModule && typeof data.bob === 'boolean') meta.bob = data.bob;
         if (isModule) {
             meta.itemType = 'module';
@@ -958,6 +959,7 @@ export class InventoryManager {
                     ? { mutationAccess: JSON.parse(JSON.stringify(meta.mutationAccess)) }
                     : {}),
                 ...(meta.visible === false ? { visible: false } : {}),
+                ...(meta.flatlandOrder === 1 || meta.flatlandOrder === -1 ? { flatlandOrder: meta.flatlandOrder } : {}),
                 ...(meta.movementLocked === true ? { movementLocked: true } : {})
             };
             const entity = await entities.api.spawn('core:module', data, { placement: true });
@@ -1012,6 +1014,7 @@ export class InventoryManager {
                     : {}),
                 ...(components ? { components } : {}),
                 ...(prepared.visible === false ? { visible: false } : {}),
+                ...(prepared.flatlandOrder === 1 || prepared.flatlandOrder === -1 ? { flatlandOrder: prepared.flatlandOrder } : {}),
                 ...(prepared.movementLocked === true ? { movementLocked: true } : {}),
                 ...(prepared.mutationAccess != null
                     ? { mutationAccess: JSON.parse(JSON.stringify(prepared.mutationAccess)) }
@@ -1046,6 +1049,7 @@ export class InventoryManager {
                     : {}),
                 ...(prepared.showBezel === true ? { showBezel: true } : {}),
                 ...(prepared.visible === false ? { visible: false } : {}),
+                ...(prepared.flatlandOrder === 1 || prepared.flatlandOrder === -1 ? { flatlandOrder: prepared.flatlandOrder } : {}),
                 ...(prepared.movementLocked === true ? { movementLocked: true } : {}),
                 ...(prepared.displayLabel
                     ? { displayLabel: String(prepared.displayLabel).slice(0, 128) }

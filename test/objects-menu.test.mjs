@@ -11108,3 +11108,34 @@ test('right-click parenting uses the clicked anchor, preserves branches, and det
     await wi.history.undo();
     assert.equal(parentOf(first),anchor.id);
 });
+
+test('Flatland order menu supports mixed selections, reset, undo and stale targets', async t => {
+    const a = makeEntity('above','core:cube');
+    a.data.flatlandOrder = 1;
+    const b = makeEntity('normal','core:cube',{});
+    const harness = createHarness(t,{entities:[a,b],activeIds:[a.id,b.id]});
+    const objects = new Map([[a.id,a],[b.id,b]]);
+    harness.modulesById.get('core.entities').api.get = id=>objects.get(id);
+    let active = false;
+    harness.modulesById.set('core.scene',{api:{isFlatlandPresentationActive:()=>active}});
+    const commits = [];
+    harness.modulesById.get('core.spaces').api.commitEntityTransform = (id,opts)=>commits.push([id,opts]);
+    const wi = new WorldInteractions(harness.grid,harness.windowManager);
+    assert.deepEqual(wi._flatlandOrderMenuItems([a]),[]);
+    active = true;
+    const choices = targets => wi._flatlandOrderMenuItems(targets)[0].submenu;
+    assert.deepEqual(choices([a,b]).map(c=>c.checked),[false,false,false]);
+    choices([a,b]).find(c=>c.label==='Keep Below').action();
+    assert.deepEqual([a.data.flatlandOrder,b.data.flatlandOrder],[-1,-1]);
+    await wi.history.undo();
+    assert.deepEqual([a.data.flatlandOrder,b.data.flatlandOrder],[1,undefined]);
+    assert.equal(commits.at(-1)[1].propertyOverrides.flatlandOrder,0);
+    await wi.history.redo();
+    assert.deepEqual([a.data.flatlandOrder,b.data.flatlandOrder],[-1,-1]);
+    choices([a,b]).find(c=>c.label==='Automatic').action();
+    assert.deepEqual([a.data.flatlandOrder,b.data.flatlandOrder],[undefined,undefined]);
+    const stale = choices([a,b]).find(c=>c.label==='Keep on Top');
+    objects.delete(b.id);
+    stale.action();
+    assert.equal(a.data.flatlandOrder,undefined);
+});
