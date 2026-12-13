@@ -7,7 +7,7 @@ import { MAX_STROKE_POINTS, normalizeStrokeData } from '../entities/default/Stro
 const UNIT = 10000;
 const origin = {X:0,Y:0};
 
-function enclosedFace(paths) {
+function faceAtOrigin(paths) {
     const union = new Clipper.Clipper();
     union.AddPaths(paths, Clipper.PolyType.ptSubject, true);
     const tree = new Clipper.PolyTree();
@@ -19,11 +19,16 @@ function enclosedFace(paths) {
         if (!next) break;
         face = next;
     }
-    if (face === tree || !face.IsHole()) return null;
+    return face === tree ? null : face;
+}
+
+function enclosedFace(paths) {
+    const face = faceAtOrigin(paths);
+    if (!face?.IsHole()) return null;
     return [face.Contour(), ...face.Childs().map(node => node.Contour())];
 }
 
-function projectStroke(entity, plane, tolerance) {
+function projectStroke(entity, plane, tolerance, field = null) {
     const {points, breaks, width} = normalizeStrokeData(entity.data);
     const mesh = entity.mesh;
     const scale = new THREE.Vector3().setFromMatrixScale(mesh.matrixWorld);
@@ -37,6 +42,13 @@ function projectStroke(entity, plane, tolerance) {
         bounds.expandByPoint(point);
         paths.at(-1).push({X:Math.round(point.x*UNIT), Y:Math.round(point.y*UNIT)});
     }
+    if (field === 'strokeFill' || entity.data.strokeRegion) {
+        // Nonzero winding keeps the holes in a composite fill empty.
+        paths.forEach((path,i) => {
+            if (Clipper.Clipper.Orientation(path) !== (i === 0)) path.reverse();
+        });
+        return {ribbons:paths};
+    }
     // Let a pen lift land a couple of screen pixels short of the start
     // or a crossing. Only extend the caps, never the entire boundary.
     const caps = [];
@@ -48,7 +60,8 @@ function projectStroke(entity, plane, tolerance) {
     const offset = new Clipper.ClipperOffset(2, Math.max(1, radius*UNIT*0.035));
     offset.AddPaths(paths, Clipper.JoinType.jtRound, Clipper.EndType.etOpenRound);
     const ribbons = [];
-    offset.Execute(ribbons, Math.max(1,Math.round(radius*UNIT)));
+    // Allow two integer units of rounding at a shared ink/fill edge.
+    offset.Execute(ribbons, Math.max(1,Math.round(radius*UNIT)) + (field ? 2 : 0));
     return {ribbons:ribbons.concat(caps), bounds:bounds.expandByScalar(radius), entity};
 }
 
@@ -97,4 +110,44 @@ export function drawingRegion(strokes, ray, color, single, tolerance = 0) {
             scale:{x:1,y:1,z:1}, strokeWidth:0.005};
     }
     return null;
+}
+
+// A fill and an outline on the same object are separate paint targets.
+// Union only ink of the clicked color, then keep the connected polygon
+// containing the click. Independent islands inside a hole stay separate.
+export function matchingInk(strokes, seed, field, point) {
+    const original = seed.data[field] ?? (field === 'color' ? '#ffcc00' : null);
+    const first = {id:seed.id, field, before:original};
+    if (!original) return [first];
+    const normal = new THREE.Vector3(...seed.data.strokeNormal)
+        .applyNormalMatrix(new THREE.Matrix3().getNormalMatrix(seed.mesh.matrixWorld));
+    const anchor = new THREE.Vector3(...seed.data.strokePoints[0]).applyMatrix4(seed.mesh.matrixWorld);
+    const center = new THREE.Plane().setFromNormalAndCoplanarPoint(normal,anchor).projectPoint(point,new THREE.Vector3());
+    const plane = {center,rotation:new THREE.Quaternion().setFromUnitVectors(normal,new THREE.Vector3(0,0,1))};
+    const parts = [];
+    let budget = 16384;
+    for (const entity of strokes) {
+        const fields = entity.fillMesh?.visible ? ['color','strokeFill'] : ['color'];
+        for (const key of fields) {
+            const before = entity.data[key] ?? '#ffcc00';
+            if (String(before).toLowerCase() !== String(original).toLowerCase()) continue;
+            budget -= entity.data.strokePoints.length;
+            if (budget < 0) return [first];
+            const projection = projectStroke(entity,plane,0,key);
+            if (projection?.ribbons.length) parts.push({id:entity.id,field:key,before,paths:projection.ribbons});
+        }
+    }
+    if (parts.length < 2) return [first];
+    const node = faceAtOrigin(parts.flatMap(part=>part.paths));
+    if (!node || node.IsHole()) return [first];
+    const contains = p => Clipper.Clipper.PointInPolygon(p,node.Contour()) !== 0 &&
+        !node.Childs().some(hole => Clipper.Clipper.PointInPolygon(p,hole.Contour()) === 1);
+    const edits = [first];
+    for (const part of parts) {
+        if (part.id === seed.id && part.field === field) continue;
+        if (part.paths.some(path=>contains(path[0]))) {
+            edits.push({id:part.id,field:part.field,before:part.before});
+        }
+    }
+    return edits;
 }

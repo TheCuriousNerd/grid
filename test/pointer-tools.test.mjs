@@ -1,4 +1,4 @@
-import { drawingRegion } from "../src/modules/core/ui/DrawingRegion.js";
+import { drawingRegion, matchingInk } from "../src/modules/core/ui/DrawingRegion.js";
 import { hexToInk, inkToHex } from "../src/modules/core/ui/InkPicker.js";
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -1333,4 +1333,29 @@ test('region fill follows crossing and separate strokes, keeps holes, and reject
     lines[0].mesh.position.z=1;
     lines[0].mesh.updateMatrixWorld();
     assert.equal(fill(lines),null);
+});
+
+test('matching ink follows connected colors and respects gaps, holes and drawing planes', () => {
+    const make = (id, points, color='#ffcc00') => ({id,mesh:new THREE.Mesh(),data:{
+        ...drawing(),color,strokePoints:points.map(([x,y])=>[x,y,0])
+    }});
+    const square = make('square',[[0,0],[2,0],[2,2],[0,2],[0,0]]);
+    square.data.strokeFill = '#FFCC00';
+    square.fillMesh = {visible:true};
+    const join = make('join',[[2,1],[3,1]]);
+    const other = make('other',[[3,1],[4,1]],'#0000ff');
+    const far = make('far',[[4,1],[5,1]]);
+    const cross = make('cross',[[2.5,0],[2.5,2]]);
+    const behind = make('behind',[[2,1],[3,1]]);
+    behind.mesh.position.z = 2;
+    behind.mesh.updateMatrixWorld();
+    const strokes = [square,join,other,far,cross,behind];
+    const matching = () => matchingInk(strokes,join,'color',new THREE.Vector3(2.3,1,0)).map(e=>e.id+'.'+e.field);
+    assert.deepEqual(matching(),['join.color','square.color','square.strokeFill','cross.color']);
+    square.data.strokeFill = '#ff0000';
+    assert.deepEqual(matching(),['join.color','square.color','cross.color']);
+    const island = make('island',[[1,1],[1.5,1]]);
+    const ring = make('ring',[[0,0],[2,0],[2,2],[0,2],[.5,.5],[.5,1.5],[1.8,1.5],[1.8,.5]]);
+    Object.assign(ring.data,{strokeRegion:true,strokeBreaks:[4]});
+    assert.deepEqual(matchingInk([ring,island],ring,'color',new THREE.Vector3(.25,.25,0)).map(e=>e.id),['ring']);
 });
