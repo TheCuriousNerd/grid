@@ -1,5 +1,5 @@
 import { createGridIcon } from './icons/GridIcon.js';
-import { action, builtins, foldButton } from './PointerPalette.js';
+import { action, drawingTools, foldButton } from './PointerPalette.js';
 const BRUSH_DEFAULTS = Object.freeze({ width:0.04, opacity:1, thickness:0.01, distance:3, color:'#ffcc00' });
 const SVG_NS = 'http://www.w3.org/2000/svg';
 
@@ -68,7 +68,7 @@ export function buildDrawingTools(tools) {
     const toolbar=element('div', '', 'drawing-toolbar');
     toolbar.setAttribute('role', 'group');
     toolbar.setAttribute('aria-label', 'Drawing tools');
-    for (const [id,label,icon] of builtins.slice(2)) {
+    for (const [id,label,icon] of drawingTools) {
         const tool = id === 'draw' ? 'brush' : id;
         const button = action(tool === 'brush' ? 'Brush' : label, icon, () => {
             const key = tools.editingKey();

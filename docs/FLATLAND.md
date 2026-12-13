@@ -139,10 +139,16 @@ and its helper renders above object content.
 ## Toolbar and import defaults
 
 Drag the move handle at the left edge of the Flatland toolbar to reposition it.
-Right-click the toolbar to hide it. Right-click the Flatland button to show or
-hide the toolbar without changing views. **Cyberdeck → Settings → General →
+Right-click the toolbar to hide it. Right-click the Flatland button, the
+Pointer Tools button or the body of the Pointer Tools window to show or hide
+the toolbar without changing views. **Cyberdeck → Settings → General →
 Placement** also has **Show Flatland toolbar**. The toolbar remembers its
 position and stays out of sight in 3D.
+
+Choose **Scale** or **Rotate** in the toolbar or Pointer Tools, then click
+an editable object to show its transform handles. Drag a handle to edit the
+object. Click an empty part of the canvas or choose **Done** to dismiss the
+handles. The tool stays assigned for the next object.
 
 Turn off **Bob imported files and folders** in the same section to keep new
 imports still in either view. Existing objects keep their own Bob setting,
@@ -251,6 +257,11 @@ object remains billboarded for the entire gesture while proxy changes are
 converted back to its canonical transform. Move exposes world X/Z, rotate
 exposes world Y, and resize/scale exposes the presented local width and height;
 the camera-facing correction itself is never absorbed into a saved rotation.
+
+Using **Place in world** from Flatland lays a desktop window face-up just
+above the grid, with the title bar toward the top of the canvas. The window
+stays flat when you switch to 3D. Switching views leaves existing anchors
+unchanged. Windows placed from 3D still start upright and face you.
 
 New placements use the current orthographic view height to target roughly ten
 percent of the canvas height. The multiplier starts at 1x when closely zoomed,

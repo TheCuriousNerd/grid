@@ -1185,3 +1185,62 @@ test('module pointer gestures are exclusive, cancelled on removal and safe acros
     assert.equal(replacement.registry.entries.size,0);
     assert.equal(calls.filter(c=>c[0] === 'cancel').length,2);
 });
+
+test('Scale and Rotate assign independently and consume clicks without intercepting gizmo drags', t => {
+    const { tools, event, placements, setAllowed } = harness(t, 'flatland');
+    setAllowed(false); // Picking an existing object does not require spawn authority.
+    const picks = [];
+    tools.interactions._pickTransformTarget = (...args) => picks.push(args);
+    tools.choose('left', 'scale', true);
+    tools.choose('right', 'rotate');
+    tools.preferences = normalizePointerTools(tools.preferences);
+    assert.equal(tools.isRightDragCameraEnabled(), false);
+    assert.equal(tools.isDragSelectionEnabled(0), false);
+    for (const button of [0,2]) {
+        assert.equal(tools.begin(event({button})), true);
+        tools.update();
+        tools.release(event({button}));
+    }
+    assert.deepEqual(picks, [['scale',400,300],['rotate',400,300]]);
+    tools.begin(event());
+    tools.move(event({clientX:450}));
+    tools.release(event());
+    assert.equal(picks.length,2);
+    tools.interactions._gizmoBusy = () => true;
+    assert.equal(tools.begin(event()),false);
+    assert.equal(placements.length,0);
+});
+
+test('transform tools pick visible active objects and require modify permission', t => {
+    const { scene,tools } = harness(t);
+    const mesh = new THREE.Mesh(new THREE.BoxGeometry(), new THREE.MeshBasicMaterial());
+    mesh.userData.entityId = 'target';
+    mesh.position.z = -3;
+    scene.scene.add(mesh);
+    mesh.updateMatrixWorld(true);
+    const target = { id:'target', mesh, type:'core:cube', data:{ owner:'owner' } };
+    let allowed = false;
+    const modes = [];
+    const wi = Object.assign(Object.create(WorldInteractions.prototype), {
+        grid:tools.grid,
+        _getActiveEntity:id => id === target.id ? target : null,
+        _canLocally:(action,owner) => allowed && action === 'entity:modify' && owner === 'owner',
+        _beginFreeTransform(entity) {
+            assert.equal(entity,target);
+            this.freeTransform = { controls:{ setMode: mode => modes.push(mode) } };
+            return true;
+        },
+        _endFreeTransform() { this.freeTransform = null; }
+    });
+    wi._pickTransformTarget('scale',400,300);
+    assert.deepEqual(modes,[]);
+    allowed = true;
+    wi._pickTransformTarget('rotate',400,300);
+    assert.deepEqual(modes,['rotate']);
+    mesh.visible = false;
+    wi._pickTransformTarget('scale',400,300);
+    assert.equal(wi.freeTransform,null);
+    assert.deepEqual(modes,['rotate']);
+    mesh.geometry.dispose();
+    mesh.material.dispose();
+});

@@ -2,11 +2,28 @@ import { createGridIcon, hasGridIcon } from './icons/GridIcon.js';
 
 export const CANVAS_TOOLS = 'core.ui:canvas-tools';
 export const inkModes = ['brush', 'erase', 'line', 'rectangle', 'ellipse', 'text'];
-export const builtins = [
-    ['default', 'Select', 'pointer'], ['pan', 'Pan', 'move'], ['draw', 'Draw', 'edit'],
+export const drawingTools = [
+    ['draw', 'Draw', 'edit'],
     ['erase', 'Erase', 'eraser'], ['line', 'Line', 'drawLine'], ['rectangle', 'Rectangle', 'drawRectangle'],
     ['ellipse', 'Ellipse', 'drawEllipse'], ['text', 'Text', 'drawText']
 ];
+
+export const transformModes = ['scale', 'rotate'];
+const builtins = [
+    ['default', 'Select', 'pointer'], ['pan', 'Pan', 'move'],
+    ['scale', 'Scale', 'scale'], ['rotate', 'Rotate', 'rotate'], ...drawingTools
+];
+
+export function flatlandToolbarMenu(manager) {
+    const toolbar = manager?.get(CANVAS_TOOLS);
+    if (!toolbar) return [];
+    const show = !toolbar.visible;
+    return [{
+        label: show ? 'Show Flatland toolbar' : 'Hide Flatland toolbar',
+        icon: show ? 'grid:visibility' : 'grid:visibilityOff',
+        action: () => manager.setVisible(CANVAS_TOOLS, show)
+    }];
+}
 
 export function node(tag, text = '', className = '') {
     const el = document.createElement(tag);
@@ -106,9 +123,9 @@ const styles = `
 .grid-pointer-tools .palette-head button { margin-left:auto;height:24px; }
 .grid-pointer-tools .palette-head button:not([hidden]) + button { margin-left:0 }
 .grid-pointer-tools .palette-strip { overflow-x:auto;scrollbar-width:thin;padding:3px;background:#202331;border-radius:8px }
-.grid-pointer-tools .palette-tool { flex:1 0 30px;padding:0 }
+.grid-pointer-tools .palette-tool { flex:1 0 28px;padding:0 }
 .grid-pointer-tools:not([data-compact=true],[data-canvas-tools]) .palette-strip { flex-wrap:wrap }
-.grid-pointer-tools .palette-strip:has(> :nth-child(9)) .palette-tool { flex-grow:0 }
+.grid-pointer-tools .palette-strip:has(> :nth-child(11)) .palette-tool { flex-grow:0 }
 .grid-pointer-tools .palette-tool span,.grid-pointer-tools .palette-fold span { display:none }
 .grid-pointer-tools .palette-fold[aria-expanded=false] svg { transform:rotate(180deg) }
 .grid-pointer-tools footer { border-top:1px solid #343849;padding-top:7px }
@@ -120,18 +137,19 @@ const styles = `
 .grid-pointer-tools[data-compact=true] { gap:4px;grid-template-columns:minmax(0,1fr) auto }
 .grid-pointer-tools[data-compact=true] section { display:flex;align-items:center;gap:6px }
 .grid-pointer-tools[data-compact=true] .palette-head { margin:0 }
-.grid-pointer-tools[data-compact=true] .palette-strip { flex:1 }
+.grid-pointer-tools[data-compact=true] .palette-strip { flex:1;gap:2px }
+.grid-pointer-tools[data-compact=true] .palette-tool { flex-basis:26px }
 .grid-pointer-tools[data-compact=true] :is(.palette-head span,small,.palette-head button,.palette-options,footer button:not(.palette-fold)) { display:none }
 .grid-pointer-tools[data-compact=true] footer { grid-column:2;grid-row:1/3;border:0;padding:0 }
 .grid-pointer-tools[data-canvas-tools=true] { display:flex;gap:5px;padding:5px;background:#14141ef5;border:1px solid #41465b;border-radius:12px;box-shadow:0 4px 14px #0005;align-items:center }
 .grid-pointer-tools[data-canvas-tools=true] .palette-strip { flex:1;flex-wrap:nowrap;overflow-y:hidden;gap:2px }
-.grid-pointer-tools[data-canvas-tools=true] .palette-tool { flex-shrink:1;min-width:26px }
+.grid-pointer-tools[data-canvas-tools=true] .palette-tool { flex:1 1 30px;min-width:26px }
 .grid-pointer-tools[data-canvas-tools=true] > button span { display:none }
 .grid-pointer-tools button svg { flex:none }
 .grid-pointer-tools .palette-grip { display:grid;place-items:center;color:#94a3b8;cursor:grab;touch-action:none;user-select:none;flex:0 0 24px;height:34px }
 .grid-pointer-tools .palette-grip:hover { color:#fff }
 .grid-widget--dragging .palette-grip { cursor:grabbing }
-@media (max-width:380px) {
+@media (max-width:420px) {
     .grid-pointer-tools[data-canvas-tools=true] { gap:2px;padding:3px }
     .grid-pointer-tools[data-canvas-tools=true] > button { padding:0 3px }
     .grid-pointer-tools[data-canvas-tools=true] .palette-grip { flex-basis:20px }
@@ -144,6 +162,14 @@ export function buildPalette(tools, buttonKey = null, canvas = false) {
     root.dataset.pointerTools = '';
     if (canvas) root.dataset.canvasTools = 'true';
     if (buttonKey) root.dataset.pointerButton = buttonKey;
+    if (!canvas && !buttonKey) root.addEventListener('contextmenu', event => {
+        const ui = tools.grid.modules.get('core.ui');
+        const items = flatlandToolbarMenu(ui?.widgetManager);
+        if (!items.length) return;
+        event.preventDefault();
+        event.stopPropagation();
+        ui.api.showContextMenu(event.clientX, event.clientY, items);
+    });
     root.append(node('style', styles));
     if (canvas) {
         const grip = node('span', '', 'palette-grip');
