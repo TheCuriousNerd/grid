@@ -1706,6 +1706,48 @@ export class WorldInteractions {
         return true;
     }
 
+    paintDrawing(mode, x, y, color) {
+        const scene = this.grid.modules.get('core.scene');
+        const camera = interactionCamera(scene);
+        if (!camera || this._destroyed) return;
+        const rect = scene.renderer.domElement.getBoundingClientRect();
+        const ray = new THREE.Raycaster();
+        setLayerAwareRaycasterFromCamera(ray, new THREE.Vector2(
+            (x - rect.left) / rect.width * 2 - 1, 1 - (y - rect.top) / rect.height * 2
+        ), camera);
+        const targets = [];
+        scene.scene.traverseVisible(object => {
+            if (!object.isMesh || !object.userData.entityId) return;
+            targets.push(object);
+            // Unpainted interiors are pickable only by the bucket.
+            if (mode !== 'fill' || object.userData.strokeFill) return;
+            const fill = object.children.find(child => child.userData.strokeFill);
+            if (fill && !fill.visible) {
+                fill.updateWorldMatrix(true, false);
+                targets.push(fill);
+            }
+        });
+        const hits = ray.intersectObjects(targets, false);
+        const hit = (scene._sortFlatlandIntersections?.(hits) || hits)[0];
+        if (!hit) return;
+        const id = hit.object.userData.entityId;
+        const entity = this._getActiveEntity(id);
+        if (entity?.type !== 'core:stroke') return;
+        const field = hit.object.userData.strokeFill ? 'strokeFill' : 'color';
+        const before = entity.data[field] ?? (field === 'color' ? '#ffcc00' : null);
+        if (mode === 'eyedropper') return before;
+        if (mode !== 'fill' || before === color || this.history.busy) return;
+        const apply = value => {
+            const live = this._getActiveEntity(id);
+            if (live?.type !== 'core:stroke' || live.data.parentDir ||
+                !this._canLocally('entity:modify', live.data.owner, live.data.mutationAccess)) return false;
+            live.setInkColor(field, value);
+            this.grid.modules.get('core.spaces')?.api?.commitEntityTransform?.(id, {propertyOverrides:{[field]:value}});
+            return true;
+        };
+        if (apply(color)) this.history.push({label:'recolor drawing', undo:()=>apply(before), redo:()=>apply(color)});
+    }
+
     _applyStrokeShape(id, shape) {
         const entity=this.grid.modules.get('core.entities')?.api?.get?.(id);
         if(entity?.type !== 'core:stroke' || typeof entity.setStrokeData !== 'function') return false;

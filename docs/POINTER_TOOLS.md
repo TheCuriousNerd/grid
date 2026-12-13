@@ -30,6 +30,18 @@ persists independently and applies when that avatar type is selected. Left
 camera drag always leaves body facing unchanged; these controls do not move
 the player's position.
 
+The draggable Flatland toolbar has two rows. The top row includes selection,
+pan, scale, rotation, the ink color picker and settings. The bottom row holds
+the drawing tools.
+
+- **Text** opens an inline editor at the click. Enter or clicking away saves
+  a Text Sign. Shift+Enter adds a line and Escape cancels.
+- **Fill** paints the inside of a rectangle, ellipse or single freehand loop
+  whose ends touch. Click the outline, a line or an open stroke to recolor
+  the ink. Each change has its own undo entry.
+- **Eyedropper** samples the saved ink or interior color of a drawing into
+  the toolbar and Drawing Tools.
+
 Draw properties apply to new strokes: brush width and ink color, plus distance
 in front of the navigation camera. Regular view draws on a camera-facing plane
 fixed at press time. The default distance is **3 world units**, an implementation
@@ -40,8 +52,7 @@ explicitly skipped.
 
 **Draw on floor** in Drawing Tools (`flatDrawing`, off by default) puts new
 strokes on that same ground grid from the regular 3D view. It is a drawing
-surface, not a camera choice: it never enters or leaves Flatland. Flatland has
-no camera-facing plane, so the toggle shows as on and locked there and the
+surface, not a camera choice: it never enters or leaves Flatland. Flatland always draws on the grid, so the toggle is hidden there. The
 saved 3D choice returns with the 3D view. Camera distance is hidden while the
 floor is the surface. From a perspective camera a ray can miss the floor (the
 sky) or meet it near the horizon; samples beyond 250 world units are skipped,

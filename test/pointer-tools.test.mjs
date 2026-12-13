@@ -1134,10 +1134,28 @@ test('shape gestures replace previews and text places a floor-facing sign', t =>
         assert.ok(strokePoints.flat().every(Number.isFinite));
         if (mode === 'ellipse') assert.ok(new THREE.Vector3(...strokePoints.at(-1)).length() < 1e-8);
     }
-    tools.text = 'Note';
+    const handlers = {};
+    const editor = {
+        style:{}, setAttribute(){}, focus(){}, remove(){}, getBoundingClientRect:()=>({width:112,height:34}),
+        addEventListener(key,fn){ handlers[key] = fn; }
+    };
+    document.body = {append(element){ assert.equal(element, editor); }};
+    document.createElement = tag => tag === 'textarea' ? editor : {
+        getContext: () => ({measureText: text => ({width:text.length * 60})})
+    };
     tools.choose('left','text',true);
     tools.begin(event());
     tools.release(event());
+    assert.equal(placements.length, 2);
+    editor.value = 'Note';
+    const key = key => handlers.keydown({key, preventDefault(){}, stopPropagation(){}});
+    key('Enter');
+    handlers.blur();
+    assert.equal(placements.length, 3);
+    tools.begin(event());
+    tools.release(event());
+    key('Escape');
+    assert.equal(placements.length, 3);
     const [type, data] = placements.at(-1);
     assert.equal(type,'core:group');
     assert.equal(data.components[0].properties.text,'Note');
@@ -1243,4 +1261,42 @@ test('transform tools pick visible active objects and require modify permission'
     assert.deepEqual(modes,['rotate']);
     mesh.geometry.dispose();
     mesh.material.dispose();
+});
+
+test('bucket and eyedropper distinguish interiors from outlines, respect ownership and support undo', async t => {
+    const {tools, scene} = harness(t, 'flatland');
+    const data = {...drawing(), position:{x:0,y:0,z:0}, strokeNormal:[0,1,0],
+        strokePoints:[[-1,0,-1],[1,0,-1],[1,0,1],[-1,0,1],[-1,0,-1]]};
+    const stroke = new StrokeEntity('ink', 'core:stroke', data, tools.grid);
+    await stroke.onCreate();
+    stroke.mesh.userData.entityId = 'ink';
+    scene.scene.add(stroke.mesh);
+    scene.scene.updateMatrixWorld();
+    const history = [];
+    const wi = Object.assign(Object.create(WorldInteractions.prototype), {
+        grid:tools.grid, _getActiveEntity:()=>stroke, history, _canLocally:()=>false
+    });
+    const paint = (x, mode='fill') => wi.paintDrawing(mode, x, 300, '#123456');
+    paint(400);
+    assert.equal(history.length, 0);
+    wi._canLocally = () => true;
+    paint(400);
+    assert.equal(paint(400,'eyedropper'), '#123456');
+    assert.equal(paint(300,'eyedropper'), '#ffcc00');
+    history[0].undo();
+    assert.equal(stroke.fillMesh.visible, false);
+    history[0].redo();
+    stroke.applyStoredAppearance();
+    assert.equal(stroke.fillMesh.material.color.getHexString(), '123456');
+    const restored = new StrokeEntity('ink', 'core:stroke', JSON.parse(JSON.stringify(stroke.data)), tools.grid);
+    await restored.onCreate();
+    assert.equal(restored.fillMesh.material.color.getHexString(), '123456');
+    stroke.setStrokeData({strokeBreaks:[2]});
+    assert.equal(stroke.fillMesh, null);
+    paint(300);
+    assert.equal(stroke.data.color, '#123456');
+    history.at(-1).undo();
+    assert.equal(stroke.data.color, '#ffcc00');
+    restored.onDestroy();
+    stroke.onDestroy();
 });
