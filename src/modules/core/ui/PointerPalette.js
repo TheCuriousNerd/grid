@@ -1,3 +1,4 @@
+import { DEFAULT_FLATLAND_MODEL_VIEW } from '../../../core/FlatlandPresentation.js';
 import { inkButton } from './InkPicker.js';
 import { createGridIcon, hasGridIcon } from './icons/GridIcon.js';
 
@@ -125,7 +126,7 @@ function groupedButton(tools, name, options, current, choose, cycle = false) {
 
 function modelViewButton(tools) {
     const scene = () => tools.grid.modules.get('core.scene')?.api;
-    const current = () => scene()?.getFlatlandModelView?.() || 'front';
+    const current = () => scene()?.getFlatlandModelView?.() || DEFAULT_FLATLAND_MODEL_VIEW;
     const choose = id => scene()?.setFlatlandModelView?.(id);
     return groupedButton(tools,'Model view',modelViews,current,choose,true);
 }

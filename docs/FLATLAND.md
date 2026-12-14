@@ -104,7 +104,7 @@ session has returned control to desktop navigation.
 
 The **Model view** button beside Rotate cycles between **Front**, **Top Down**
 and **Isometric**. Right-click it or press Down Arrow while it has focus to
-choose a view. Grid remembers this choice for the local profile.
+choose a view. **Isometric** is the default. Grid remembers your choice for the local profile.
 
 - **Front** uses the original Flatland presentation described below.
 - **Top Down** shows the model from directly overhead in its spatial orientation.
