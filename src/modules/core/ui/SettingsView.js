@@ -1,4 +1,4 @@
-import { CANVAS_TOOLS } from './PointerPalette.js';
+import { CANVAS_TOOLS, SPATIAL_TOOLS } from './PointerPalette.js';
 import { createGraphicsResourcePane } from './FileDataView.js';
 import { createAvatarLimitSettings } from './AvatarLimitSettings.js';
 import { AUTO_HIDE_BUTTONS_SETTING } from './ButtonAutoHide.js';
@@ -632,11 +632,14 @@ async function fillGeneralPane(grid, pane, { notify, use, uiOnly, graphicsOnly }
             'Bob imported files and folders',
             'Make newly imported files and folders float up and down. Change individual objects in Properties.'
         );
-        const toolbar = grid.modules.get('core.ui')?.api?.getWidget?.(CANVAS_TOOLS);
-        if (toolbar) {
-            const row = settingRow('Show Flatland toolbar',
-                'Show drawing and selection tools in Flatland. Right-click the Flatland button to show or hide the toolbar.');
-            row.appendChild(widgetVisibilityToggle(grid, { id:CANVAS_TOOLS, label:'Flatland toolbar', visible:toolbar.visible }));
+        for (const [id, label, description] of [
+            [SPATIAL_TOOLS, 'pointer toolbar', 'Show tools in regular camera mode. Right-click Pointer Tools to toggle the toolbar.'],
+            [CANVAS_TOOLS, 'Flatland toolbar', 'Show tools in Flatland. Right-click Pointer Tools or the Flatland button to toggle the toolbar.']
+        ]) {
+            const toolbar = grid.modules.get('core.ui')?.api?.getWidget?.(id);
+            if (!toolbar) continue;
+            const row = settingRow('Show ' + label, description);
+            row.appendChild(widgetVisibilityToggle(grid, { id, label, visible:toolbar.visible }));
             placement.appendChild(row);
         }
 

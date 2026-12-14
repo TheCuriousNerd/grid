@@ -1075,8 +1075,8 @@ const BUILT_IN_HELP_PAGES = [
             <strong>Spawn images and PDFs flat</strong> under
             <strong>Cyberdeck → Settings → General → Placement</strong>.</p>
             <p>In the same Placement section, turn off <strong>Bob imported files and folders</strong>
-            to keep new imports still. Drag the Flatland toolbar by its move handle. Right-click the toolbar
-            to hide it or right-click the Flatland button to bring it back.</p>
+            to keep new imports still. Right-click Pointer Tools to show or hide the toolbar in the current view.
+            Drag it by its move handle. Regular and Flatland views remember their own mouse tools and toolbar positions.</p>
             <p>Video autoplay makes one playback attempt when the object appears. Browser policy may block
             unmuted autoplay; if that happens, press Play. Models support GLB/GLTF, VRM, OBJ, STL, FBX,
             ordinary and Gaussian PLY, and Gaussian-splat SPZ, SPLAT, KSPLAT, SOG, and RAD files.

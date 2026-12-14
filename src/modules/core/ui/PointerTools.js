@@ -1,7 +1,7 @@
 import { updateInkButton } from './InkPicker.js';
 import { canvasTextData, openCanvasText } from './CanvasText.js';
 import * as THREE from 'three';
-import { buildPalette, CANVAS_TOOLS, choices, inkModes, transformModes, populate, PointerRegistry } from './PointerPalette.js';
+import { buildPalette, CANVAS_TOOLS, SPATIAL_TOOLS, choices, inkModes, transformModes, populate, PointerRegistry } from './PointerPalette.js';
 import { cutStroke } from './StrokeErase.js';
 import { buildDrawingTools, refreshDrawingTools } from './DrawingToolsPanel.js';
 import { createStrokeGeometry, MAX_STROKE_POINTS } from '../entities/default/StrokeEntity.js';
@@ -52,6 +52,11 @@ export function normalizePointerTools(value = {}) {
     };
 }
 
+// Only the button mappings and tool choices travel with the camera view.
+function splitPreferences({ color, opacity, width, thickness, eraserSize, eraserMode, distance, flatDrawing, ...buttons }) {
+    return { buttons, ink: { color, opacity, width, thickness, eraserSize, eraserMode, distance, flatDrawing } };
+}
+
 /** Owned by WorldInteractions: assignments intercept its existing scene route,
  * never compete with selection/menu gestures. Only the live preview is local;
  * release creates one normal undoable object through the active-world API. */
@@ -61,6 +66,8 @@ export class PointerTools {
         this.windowManager = windowManager;
         this.interactions = interactions;
         this.preferences = normalizePointerTools();
+        this.view = 'spatial';
+        this.buttons = { spatial: {}, flatland: {} };
         this.session = null;
         this.pending = new Set();
         this.disposers = [];
@@ -71,7 +78,13 @@ export class PointerTools {
     init(previousRegistry) {
         if (previousRegistry) this.registry = previousRegistry;
         this.registry.changed = () => this.refreshRegistry();
-        this.preferences = normalizePointerTools(this.grid.storage?.get?.(PREFERENCES_KEY, {}));
+        this.registry.flatlandAssigned ??= {};
+        const saved = this.grid.storage?.get?.(PREFERENCES_KEY, {}) || {};
+        const { buttons, ink } = splitPreferences(normalizePointerTools(saved));
+        // Legacy profiles used one set of buttons in both views.
+        this.buttons = { spatial:buttons, flatland:splitPreferences(normalizePointerTools(saved.flatland ?? saved)).buttons };
+        this.view = this.isFlatland() ? 'flatland' : 'spatial';
+        this.preferences = { ...ink, ...this.buttons[this.view] };
         this.disposers.push(this.windowManager.registerKind(TOOL_WINDOW_KIND, () => this.buildWindow()));
         const widgets = this.grid.modules.get('core.ui')?.widgetManager;
         for (const panel of POINTER_TOOL_PANELS) {
@@ -88,21 +101,25 @@ export class PointerTools {
             widgets.create({ id: panel.kind, kind: panel.kind, params: {} });
         }
         this.disposers.push(this.windowManager.registerKind(DRAWING_TOOLS_KIND, () => buildDrawingTools(this)));
-        if (widgets) {
-            this.disposers.push(widgets.registerKind(CANVAS_TOOLS, () => ({
+        for (const kind of [CANVAS_TOOLS, SPATIAL_TOOLS]) {
+            if (!widgets) break;
+            const flatland = kind === CANVAS_TOOLS;
+            const label = flatland ? 'Flatland toolbar' : 'Pointer toolbar';
+            this.disposers.push(widgets.registerKind(kind, () => ({
                 content:buildPalette(this, 'left', true).content, chrome:'bare', width:304,
                 // The dock is a three-column grid. Limit the two-row palette
                 // to the available viewport, not one third of its width.
                 maxWidth:'calc(100vw - 2 * var(--widget-edge) - env(safe-area-inset-left, 0px) - env(safe-area-inset-right, 0px))',
-                ariaLabel:'Flatland toolbar',
+                ariaLabel:label,
                 contextMenuItems: widget => [{
-                    label:'Hide Flatland toolbar', icon:'grid:visibilityOff', action:() => widget.hide()
+                    label:flatland ? 'Hide Flatland toolbar' : 'Hide pointer toolbar', icon:'grid:visibilityOff', action:() => widget.hide()
                 }]
-            }), { owner:'core.ui', label:'Flatland toolbar', defaultPlacement:'top-center',
-                defaultVisible:true, configurable:true, description:'Quick access to the primary mouse tool in Flatland.' }));
-            widgets.remove(CANVAS_TOOLS);
-            widgets.create({ id:CANVAS_TOOLS, kind:CANVAS_TOOLS, params:{} });
-            widgets.setTemporarilyVisible?.(CANVAS_TOOLS, this.isFlatland());
+            }), { owner:'core.ui', label, defaultPlacement:'top-center',
+                defaultVisible:flatland, configurable:true, description:flatland
+                    ? 'Quick access to tools in Flatland.' : 'Quick access to tools in regular camera mode.' }));
+            widgets.remove(kind);
+            widgets.create({ id:kind, kind, params:{} });
+            widgets.setTemporarilyVisible?.(kind, flatland === this.isFlatland());
         }
         const listen = (target, event, handler, capture = false) => {
             target.addEventListener(event, handler, capture);
@@ -180,7 +197,7 @@ export class PointerTools {
         this.grid.modules.get('core.scene')?._cancelLeftCameraDrag?.();
         patch = { ...patch };
         for (const key of ['left','right']) {
-            if (Object.keys(patch).some(name => name.startsWith(key))) delete this.registry.assigned[key];
+            if (Object.keys(patch).some(name => name.startsWith(key))) delete this.assigned[key];
         }
         if ('drawingTool' in patch && !('otherMode' in patch)) patch.otherMode = undefined;
         if (patch.leftClickSelection === true) {
@@ -198,7 +215,9 @@ export class PointerTools {
             patch.drawingTool = this.preferences.otherMode;
         }
         this.preferences = normalizePointerTools({ ...this.preferences, ...patch });
-        this.grid.storage?.set?.(PREFERENCES_KEY, this.preferences);
+        const { buttons, ink } = splitPreferences(this.preferences);
+        this.buttons[this.view] = buttons;
+        this.grid.storage?.set?.(PREFERENCES_KEY, { ...ink, ...this.buttons.spatial, flatland:this.buttons.flatland });
         for (const root of document.querySelectorAll('[data-pointer-tools]')) this.refreshPanel(root);
         this.refreshDrawing();
     }
@@ -275,8 +294,12 @@ export class PointerTools {
         return !!entry && (!this.grid.modules.getState || this.grid.modules.getState(entry.owner) === 'active');
     }
 
+    get assigned() {
+        return this.view === 'flatland' ? this.registry.flatlandAssigned : this.registry.assigned;
+    }
+
     external(key) {
-        const entry = this.registry.entries.get(this.registry.assigned[key]);
+        const entry = this.registry.entries.get(this.assigned[key]);
         return this.available(entry) ? entry : null;
     }
 
@@ -287,12 +310,21 @@ export class PointerTools {
     }
 
     refreshRegistry() {
-        for (const key of ['left','right']) {
-            if (!this.external(key)) delete this.registry.assigned[key];
+        const view = this.isFlatland() ? 'flatland' : 'spatial';
+        if (view !== this.view) {
+            this.view = view;
+            this.preferences = { ...splitPreferences(this.preferences).ink, ...this.buttons[view] };
+        }
+        for (const assigned of [this.registry.assigned, this.registry.flatlandAssigned]) {
+            for (const key of ['left','right']) {
+                if (!this.available(this.registry.entries.get(assigned[key]))) delete assigned[key];
+            }
         }
         const entry = this.session?.entry;
         if (entry && (this.registry.entries.get(entry.id) !== entry || !this.available(entry))) this.cancel();
-        this.grid.modules.get('core.ui')?.widgetManager?.setTemporarilyVisible?.(CANVAS_TOOLS, this.isFlatland());
+        const widgets = this.grid.modules.get('core.ui')?.widgetManager;
+        widgets?.setTemporarilyVisible?.(CANVAS_TOOLS, view === 'flatland');
+        widgets?.setTemporarilyVisible?.(SPATIAL_TOOLS, view === 'spatial');
         for (const root of document.querySelectorAll('[data-pointer-tools]')) {
             populate(root, this);
             this.refreshPanel(root);
@@ -345,7 +377,7 @@ export class PointerTools {
         this.cancel(false);
         this.interactions._endBoxSelect?.();
         this.grid.modules.get('core.scene')?._cancelLeftCameraDrag?.();
-        this.registry.assigned[key] = id;
+        this.assigned[key] = id;
         for (const root of document.querySelectorAll('[data-pointer-tools]')) this.refreshPanel(root);
         this.refreshDrawing();
     }
