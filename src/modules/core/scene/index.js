@@ -2260,6 +2260,7 @@ export default {
     },
 
     onUnload(grid, { reloading } = {}) {
+        this._pendingColorSample = null;
         this._disposeBrowserCameraDrag?.();
         const retainedBroadcast = reloading
             ? this.broadcastRenderer?.getRetainedState?.() || null : null;
@@ -3196,6 +3197,11 @@ export default {
                     try {
                         if (this.postProcessManager) this.postProcessManager.render(renderDelta);
                         else this.renderer.render(this.scene, camera);
+                        if (this._pendingColorSample) {
+                            const sample = this._pendingColorSample;
+                            this._pendingColorSample = null;
+                            sample();
+                        }
                     } finally {
                         if (clear.mode === 'color' || clear.mode === 'transparent') {
                             this.scene.background = previousBackground;
@@ -4401,6 +4407,26 @@ export default {
         );
         this.renderQualityManager?.setDevicePixelRatio?.(window.devicePixelRatio);
         this._applyRenderQuality('resize', { resize: true });
+    },
+
+    // The default WebGL buffer is discarded after presentation. Read just
+    // one pixel after the next main render, including textures and effects.
+    _sampleSceneColor(x, y, receive) {
+        const sample = () => {
+            const rect = this.renderer.domElement.getBoundingClientRect();
+            const gl = this.renderer.getContext();
+            if (!rect.width || !rect.height || gl.isContextLost()) return;
+            const px = Math.floor((x - rect.left) * gl.drawingBufferWidth / rect.width);
+            const py = Math.floor((y - rect.top) * gl.drawingBufferHeight / rect.height);
+            if (px < 0 || py < 0 || px >= gl.drawingBufferWidth || py >= gl.drawingBufferHeight) return;
+            const pixel = new Uint8Array(4);
+            gl.readPixels(px, gl.drawingBufferHeight - 1 - py, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, pixel);
+            if (pixel[3]) receive('#' + Array.from(pixel.subarray(0,3), c => c.toString(16).padStart(2,'0')).join(''));
+        };
+        this._pendingColorSample = sample;
+        return () => {
+            if (this._pendingColorSample === sample) this._pendingColorSample = null;
+        };
     },
 
     onUpdate(deltaTime) {

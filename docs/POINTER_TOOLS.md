@@ -55,8 +55,11 @@ Down Arrow while focused to choose an option. Line stays separate.
   to replace its color. Touching, editable strokes and fills of the same
   color on that plane change together in a single undo step. Grid colors
   entire strokes. Clicking typed lettering recolors the whole text object.
-- **Eyedropper** samples the saved ink, fill or text color into
-  the toolbar and Drawing Tools.
+- Right-click **Draw** or press Down Arrow while it has focus to adjust brush
+  size and opacity without switching tools. Click outside or press Escape to close.
+- **Eyedropper** picks the displayed color at the clicked point on images,
+  models and other scene surfaces. Drawings, fills and text keep their exact
+  saved colors. The toolbar and Drawing Tools share the result.
 
 Draw properties apply to new strokes: brush width and ink color, plus distance
 in front of the navigation camera. Regular view draws on a camera-facing plane
