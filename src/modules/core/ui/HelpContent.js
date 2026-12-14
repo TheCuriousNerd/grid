@@ -933,6 +933,9 @@ const BUILT_IN_HELP_PAGES = [
                     for move/rotate/scale, switch World/Local axes in the toolbar, and hold <kbd>SHIFT</kbd>
                     to keep proportions while scaling or snap while moving and rotating.</li>
                 <li><strong>Edit → Transform</strong> copies, pastes, or resets position, rotation, and scale.</li>
+                <li>In Flatland, click <strong>Model view</strong> beside Rotate to cycle through Front,
+                    Top Down and Isometric. Images and the grid stay in place. Right-click that button to
+                    choose a view, or right-click <strong>Shape</strong> to switch between Rectangle and Ellipse.</li>
                 <li>In Flatland, right-click an object or selection and choose <strong>Flatland order</strong>.
                     <strong>Keep on Top</strong> draws it above automatic objects and <strong>Keep Below</strong>
                     draws it underneath them. Choose <strong>Automatic</strong> to reset. Use the Objects list

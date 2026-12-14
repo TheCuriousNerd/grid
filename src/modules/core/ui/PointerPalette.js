@@ -75,13 +75,78 @@ export function choices(tools, key, canvas) {
     return options;
 }
 
+const modelViews = [
+    ['front','Front','camera'], ['top','Top Down','viewTop'], ['isometric','Isometric','cube']
+];
+const shapes = drawingTools.filter(([id])=>id === 'rectangle' || id === 'ellipse');
+
+// Both controls keep their normal primary action. Right-click, the corner
+// indicator and ArrowDown open the alternatives without hiding the toolbar.
+function groupedButton(tools, name, options, current, choose, cycle = false) {
+    const button = node('button','','palette-tool palette-group');
+    button.type = 'button';
+    button.dataset.group = name;
+    button.setAttribute('aria-haspopup','menu');
+    const corner = node('i');
+    const update = () => {
+        const [id,label,icon] = options.find(([id])=>id === current()) || options[0];
+        if (button.dataset.choice === id) return;
+        button.dataset.choice = id;
+        if (!cycle) {
+            button.dataset.toolButton = 'left';
+            button.dataset.tool = id;
+        }
+        button.replaceChildren(createGridIcon(icon,{size:16}),corner);
+        button.setAttribute('aria-label',name+' · '+label);
+        button.title = name+' · '+label+(cycle ? ' · Click to cycle' : '')+' · Right-click for choices';
+    };
+    const open = event => {
+        event.preventDefault();
+        event.stopPropagation();
+        const rect = button.getBoundingClientRect();
+        tools.grid.modules.get('core.ui')?.api?.showContextMenu?.(rect.left,rect.bottom+3,
+            options.map(([id,label,icon])=>({
+                label, icon: id === current() ? 'grid:check' : 'grid:'+icon,
+                role:'menuitemradio', checked:id === current(), action:()=>choose(id)
+            })));
+    };
+    button.addEventListener('contextmenu',open);
+    button.addEventListener('keydown',event=>{ if (event.key === 'ArrowDown') open(event); });
+    button.addEventListener('click', event => {
+        if (event.target === corner) return open(event);
+        if (!cycle) return choose(current());
+        const index = options.findIndex(([id])=>id === current());
+        choose(options[(index+1)%options.length][0]);
+    });
+    button.refreshChoice = update;
+    update();
+    return button;
+}
+
+function modelViewButton(tools) {
+    const scene = () => tools.grid.modules.get('core.scene')?.api;
+    const current = () => scene()?.getFlatlandModelView?.() || 'front';
+    const choose = id => scene()?.setFlatlandModelView?.(id);
+    return groupedButton(tools,'Model view',modelViews,current,choose,true);
+}
+
+function shapeButton(tools) {
+    const current = () => tools.preferences.lastShape || 'rectangle';
+    const choose = id => tools.choose('left',id,true);
+    return groupedButton(tools,'Shape',shapes,current,choose);
+}
+
 export function populate(root, tools) {
     for (const strip of root.querySelectorAll('[data-tool-strip]')) {
         const key = strip.dataset.toolStrip;
         const canvas = root.dataset.canvasTools === 'true';
+        const drawing = strip.dataset.row === 'drawing';
         const options = choices(tools, key, canvas).filter(({id}) =>
-            !canvas || drawingTools.some(([tool]) => tool === id) === (strip.dataset.row === 'drawing'));
-        const buttons = options.map(({ id, label, icon, shortcut }) => {
+            !canvas || (id !== 'ellipse' && drawingTools.some(([tool]) => tool === id) === drawing));
+        if (canvas && !drawing) options.splice(4,0,{modelView:true});
+        const buttons = options.map(({ id, label, icon, shortcut, modelView }) => {
+            if (modelView) return modelViewButton(tools);
+            if (canvas && id === 'rectangle') return shapeButton(tools);
             const button = action(label, icon, () => tools.choose(key, id, canvas), 'palette-tool');
             button.dataset.toolButton = key;
             button.dataset.tool = id;
@@ -98,7 +163,9 @@ export function populate(root, tools) {
         if (strip.replaceChildren) strip.replaceChildren(...buttons);
         else strip.append(...buttons);
         strip.scrollLeft = previous;
-        if (hadFocus && focus?.dataset?.toolButton === key) {
+        if (hadFocus && focus?.dataset?.group) {
+            buttons.find(button => button.dataset.group === focus.dataset.group)?.focus();
+        } else if (hadFocus && focus?.dataset?.toolButton === key) {
             buttons.find(button => button.dataset.tool === focus.dataset.tool)?.focus();
         }
         strip.onkeydown = event => {
@@ -147,6 +214,10 @@ const styles = `
 .grid-pointer-tools[data-canvas-tools=true] { display:grid;grid-template-columns:26px minmax(0,1fr) 30px 32px 32px;gap:4px;padding:5px;background:#14141ef5;border:1px solid #41465b;border-radius:12px;box-shadow:0 4px 14px #0005;align-items:center }
 .grid-pointer-tools[data-canvas-tools=true] .palette-strip { flex:1;flex-wrap:nowrap;overflow-y:hidden;gap:2px }
 .grid-pointer-tools[data-canvas-tools=true] .palette-tool { flex:1 1 30px;min-width:26px }
+.grid-pointer-tools .palette-group { position:relative }
+.grid-pointer-tools .palette-group i { position:absolute;right:0;bottom:0;width:11px;height:11px }
+.grid-pointer-tools .palette-group i::after { content:'';position:absolute;right:3px;bottom:3px;border:2.5px solid transparent;border-right-color:currentColor;border-bottom-color:currentColor }
+.grid-pointer-tools .palette-group i:hover { color:white }
 .grid-pointer-tools [data-row=drawing] { grid-column:1/-1;grid-row:2 }
 .grid-pointer-tools button[data-canvas-color] { width:28px;height:28px;padding:0;border-radius:7px;border:1px solid #525974;box-shadow:inset 0 0 0 3px #202331 }
 .grid-pointer-tools button[data-canvas-color]:is(:hover,[aria-expanded=true]) {border-color:#a5b4fc}

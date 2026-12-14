@@ -22,6 +22,7 @@ export const GRID_ICON_SOURCES = Object.freeze({
     browser: 'browser',
     bug: 'bug',
     camera: 'camera',
+    viewTop: 'box-align-top',
     capsule: 'pill',
     check: 'check',
     checkCircle: 'circle-check',
@@ -193,7 +194,7 @@ export const GRID_ICON_GROUPS = Object.freeze([
         names: [
             'file', 'fileCode', 'fileModel', 'filePdf', 'fileZip', 'document',
             'folder', 'folderAdd', 'folderOpen', 'archive', 'database', 'package', 'backpack',
-            'image', 'video', 'music', 'camera', 'book',
+            'image', 'video', 'music', 'camera', 'viewTop', 'book',
             'clipboard', 'clipboardCopy', 'copy', 'paste', 'download', 'upload', 'save'
         ]
     },

@@ -31,8 +31,11 @@ camera drag always leaves body facing unchanged; these controls do not move
 the player's position.
 
 The draggable Flatland toolbar has two rows. The top row includes selection,
-pan, scale, rotation, the ink color picker and settings. The bottom row holds
-the drawing tools.
+pan, scale, rotation, model view, the ink color picker and settings. Click
+Model view to cycle through Front, Top Down and Isometric. The drawing row
+shares one Shape button between Rectangle and Ellipse. Click to use the
+last shape. Right-click either grouped button, click its corner or press
+Down Arrow while focused to choose an option. Line stays separate.
 
 - **Text** opens an inline editor at the click. Enter or clicking away saves
   a Text Sign. Shift+Enter adds a line and Escape cancels.
