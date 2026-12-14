@@ -10,6 +10,7 @@ export const FLATLAND_PRESENTATION_POLICIES = Object.freeze([
 
 export const DEFAULT_FLATLAND_PRESENTATION_POLICY = 'upright';
 
+export const DEFAULT_FLATLAND_MODEL_VIEW = 'isometric';
 export const FLATLAND_MODEL_VIEWS = Object.freeze(['front', 'top', 'isometric']);
 const MODEL_PRIMITIVES = new Set(['core:cube','core:sphere','core:pyramid','core:cylinder','core:capsule','core:torus']);
 // View from equal distances along +X, +Y and +Z. The canvas camera still
@@ -61,7 +62,7 @@ function shouldPresent(policy) {
  * next simulation tick. Entity position/rotation/scale are never changed.
  */
 export class FlatlandPresentationManager {
-    constructor({ getEntities, getPolicy, isActive, getCamera, getModelView = () => 'front' } = {}) {
+    constructor({ getEntities, getPolicy, isActive, getCamera, getModelView = () => DEFAULT_FLATLAND_MODEL_VIEW } = {}) {
         this.getModelView = getModelView;
         this.getEntities = typeof getEntities === 'function' ? getEntities : () => [];
         this.getPolicy = typeof getPolicy === 'function'

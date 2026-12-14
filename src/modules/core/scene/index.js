@@ -17,7 +17,7 @@ import { composeMovementInput } from '../../../core/movementInput.js';
 import { getSpaceUserMovementSettings } from '../spaces/SpaceUserPolicy.js';
 import { AVATAR_DISC_CENTER_HEIGHT } from '../../../core/avatarDisc.js';
 import { splitSerializedColor } from '../../../core/color.js';
-import { FLATLAND_MODEL_VIEWS, FlatlandPresentationManager } from '../../../core/FlatlandPresentation.js';
+import { DEFAULT_FLATLAND_MODEL_VIEW, FLATLAND_MODEL_VIEWS, FlatlandPresentationManager } from '../../../core/FlatlandPresentation.js';
 import { keyboardEventTargetsInteractiveUI } from '../input/InputController.js';
 import { createGaussianSplatRenderer } from '../assets/GaussianSplatSupport.js';
 import { PLACED_WINDOW_PUNCH_LAYER } from '../ui/WindowManager.js';
@@ -2058,7 +2058,7 @@ export default {
         this._flatlandForward = new THREE.Vector3(0, 0, -1);
         this._flatlandRight = new THREE.Vector3(1, 0, 0);
         const modelView = previousState?.flatlandModelView ?? grid.storage?.get?.('flatlandModelView');
-        this.flatlandModelView = FLATLAND_MODEL_VIEWS.includes(modelView) ? modelView : 'front';
+        this.flatlandModelView = FLATLAND_MODEL_VIEWS.includes(modelView) ? modelView : DEFAULT_FLATLAND_MODEL_VIEW;
         this.flatlandPresentationManager = new FlatlandPresentationManager({
             getModelView: () => this.flatlandModelView,
             getEntities: () => this.grid.modules.get('core.entities')?.api?.getAll?.() || [],

@@ -1032,6 +1032,16 @@ test('Flatland model views preserve image matrices, anchors, depth order and the
     for (const e of objects) assertMatrixClose(e.mesh.matrix,original[e.id]);
 });
 
+test('Flatland defaults to isometric for models and honors a saved Front view', () => {
+    const cube = {type:'core:cube'};
+    const base = new THREE.Matrix4();
+    const automatic = new FlatlandPresentationManager({isActive:()=>true});
+    const front = new FlatlandPresentationManager({isActive:()=>true,getModelView:()=> 'front'});
+    const axis = new THREE.Vector3().setFromMatrixColumn(automatic.compose(cube,base), 0);
+    assert.ok(Math.abs(axis.y - 1/Math.sqrt(3)) < 1e-8);
+    assertMatrixClose(front.compose(cube,base), FLATLAND_CAMERA_FACING_BASIS);
+});
+
 test('model view selection persists locally and emits only on a valid change', () => {
     const writes = [], events = [];
     const scene = {flatlandModelView:'front',grid:{
