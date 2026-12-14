@@ -473,6 +473,17 @@ test('Drawing Tools opens as a normal managed window, restores and activates wit
     const floor=drawing.querySelector('[data-flat-drawing]');
     const toolbar=kinds.get('core.ui:spatial-tools').builder().content;
     body.append(toolbar);
+    const drawButton = toolbar.querySelectorAll('[data-tool-button]').find(button => button.dataset.tool === 'draw');
+    const popup = t.mock.method(tools, 'openBrushSettings', () => {});
+    let suppressed = false, stopped = false;
+    drawButton.listeners.contextmenu({
+        preventDefault() { suppressed = true; },
+        stopPropagation() { stopped = true; }
+    });
+    assert.ok(suppressed && stopped);
+    assert.equal(popup.mock.calls[0].arguments[0], drawButton);
+    assert.equal(tools.preferences.left, 'default');
+    assert.equal(created, 0);
     const toggle=toolbar.querySelector('[data-floor-toggle]');
     assert.equal(toggle.attributes['aria-pressed'],'false');
     toggle.listeners.click();
@@ -1414,4 +1425,37 @@ test('camera views restore both buttons independently and share ink across resta
     assert.equal(restored.preferences.leftDragCamera, true);
     assert.equal(restored.preferences.right, 'default');
     assert.equal(restored.preferences.color, '#123456');
+});
+
+test('eyedropper reads a single rendered pixel at canvas resolution and cancels stale picks', t => {
+    const { scene, tools, event } = harness(t);
+    const reads = [];
+    let rendered = false;
+    scene.grid = tools.grid;
+    scene._sampleSceneColor = SceneModule._sampleSceneColor;
+    scene.renderer.render = () => { rendered = true; };
+    scene.renderer.getContext = () => ({
+        drawingBufferWidth:1600, drawingBufferHeight:1200, isContextLost:()=>false,
+        readPixels(x,y,w,h,format,type,pixel) {
+            assert.ok(rendered);
+            reads.push([x,y,w,h]);
+            pixel.set([8,160,255,255]);
+        }
+    });
+    tools.interactions.paintDrawing = () => undefined;
+    tools.choose('left','eyedropper',true);
+    const pick = () => {
+        tools.begin(event());
+        tools.release(event());
+    };
+    pick();
+    assert.equal(reads.length,0);
+    SceneModule.api.renderFrame.call(scene);
+    assert.deepEqual(reads,[[800,599,1,1]]);
+    assert.equal(tools.preferences.color,'#08a0ff');
+    pick();
+    tools.setPreferences({color:'#ffffff'});
+    SceneModule.api.renderFrame.call(scene);
+    assert.equal(reads.length,1);
+    assert.equal(tools.preferences.color,'#ffffff');
 });

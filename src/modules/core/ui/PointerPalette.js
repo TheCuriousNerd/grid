@@ -165,6 +165,18 @@ export function populate(root, tools) {
             button.dataset.toolButton = key;
             button.dataset.tool = id;
             button.setAttribute('aria-label', (canvas ? '' : key === 'left' ? 'Left mouse: ' : 'Right mouse: ') + label);
+            if (canvas && id === 'draw') {
+                button.title += ' · Right-click for brush size and opacity';
+                button.setAttribute('aria-haspopup', 'dialog');
+                button.setAttribute('aria-expanded', 'false');
+                const open = event => {
+                    event.stopPropagation();
+                    event.preventDefault();
+                    tools.openBrushSettings(button);
+                };
+                button.addEventListener('contextmenu', open);
+                button.addEventListener('keydown', event => { if (event.key === 'ArrowDown') open(event); });
+            }
             if (shortcut) {
                 button.title += ' (' + shortcut + ')';
                 button.setAttribute('aria-keyshortcuts', shortcut);

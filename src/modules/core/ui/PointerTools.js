@@ -3,7 +3,7 @@ import { canvasTextData, openCanvasText } from './CanvasText.js';
 import * as THREE from 'three';
 import { buildPalette, CANVAS_TOOLS, SPATIAL_TOOLS, choices, inkModes, transformModes, populate, PointerRegistry } from './PointerPalette.js';
 import { cutStroke } from './StrokeErase.js';
-import { buildDrawingTools, refreshDrawingTools } from './DrawingToolsPanel.js';
+import { buildDrawingTools, openBrushSettings, refreshDrawingTools } from './DrawingToolsPanel.js';
 import { createStrokeGeometry, MAX_STROKE_POINTS } from '../entities/default/StrokeEntity.js';
 
 const PREFERENCES_KEY = 'pointerTools:v1';
@@ -303,13 +303,19 @@ export class PointerTools {
         return this.available(entry) ? entry : null;
     }
 
+    openBrushSettings(anchor) {
+        openBrushSettings(this, anchor);
+    }
+
     refreshDrawing() {
+        this.brushPopup?.refresh();
         for (const root of document.querySelectorAll('[data-drawing-tools]')) {
             refreshDrawingTools(root, this.preferences, this.isFlatland(), this);
         }
     }
 
     refreshRegistry() {
+        this.brushPopup?.close();
         const view = this.isFlatland() ? 'flatland' : 'spatial';
         if (view !== this.view) {
             this.view = view;
@@ -752,6 +758,13 @@ export class PointerTools {
                 else {
                     const color = this.interactions.paintDrawing(s.clickTool, s.x, s.y, this.preferences.color);
                     if (color) this.setPreferences({ color });
+                    else if (s.clickTool === 'eyedropper') {
+                        this.cancelSample?.();
+                        this.cancelSample = this.grid.modules.get('core.scene')?._sampleSceneColor?.(s.x, s.y, sampled => {
+                            this.cancelSample = null;
+                            if (!this.destroyed) this.setPreferences({ color:sampled });
+                        });
+                    }
                 }
             }
             return;
@@ -817,7 +830,12 @@ export class PointerTools {
     }
 
     cancel(abortPending = true) {
-        if (abortPending) this.closeInk?.(false);
+        this.cancelSample?.();
+        this.cancelSample = null;
+        if (abortPending) {
+            this.brushPopup?.close();
+            this.closeInk?.(false);
+        }
         this.finishText?.(!abortPending);
         const session = this.session;
         this.clearPreview();

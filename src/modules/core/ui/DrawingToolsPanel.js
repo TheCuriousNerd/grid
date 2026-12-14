@@ -108,36 +108,12 @@ export function buildDrawingTools(tools) {
     guide.dataset.inkGuide = '';
     controls.append(guide);
 
-    const addField = (container, key, label, min, max, step) => {
-        const row = element('div', '', 'drawing-field');
-        const slider = element('input');
-        slider.type = 'range';
-        slider.min = 0; slider.max = 1000; slider.step = 1;
-        slider.dataset.brushRange = key;
-        slider.setAttribute('aria-label', `${label} slider (world units)`);
-        const number = element('input');
-        number.type = 'number';
-        number.min = min; number.max = max; number.step = step;
-        number.dataset.brushPreference = key;
-        number.setAttribute('aria-label', `${label} (world units)`);
-        // Logarithmic travel gives useful precision for small brush sizes and
-        // nearby planes while retaining the complete numeric range. Thickness
-        // uses quadratic travel to include zero with useful precision near it.
-        slider.addEventListener('input', () => tools.setPreferences({ [key]: min === 0 ? max * (Number(slider.value) / 1000) ** 2 : min * (max / min) ** (Number(slider.value) / 1000) }));
-        number.addEventListener('change', () => {
-            if (!number.checkValidity()) { number.value = tools.preferences[key]; refreshDrawingTools(root, tools.preferences, tools.isFlatland(), tools); return; }
-            tools.setPreferences({ [key]: number.valueAsNumber });
-        });
-        row.append(element('span', label), slider, number);
-        container.append(row);
-        return row;
-    };
-    addField(controls, 'width', 'Width', 0.005, 2, 0.005);
+    addField(tools, controls, 'width', 'Width', 0.005, 2, 0.005);
     const advanced = element('details');
     advanced.append(element('summary','3D settings'));
-    addField(advanced, 'thickness', '3D thickness', 0, 2, 'any');
+    addField(tools, advanced, 'thickness', '3D thickness', 0, 2, 'any');
     advanced.append(element('p', 'Thickness adds depth to new strokes. Set it to 0 for flat ink.'));
-    addField(advanced, 'distance', 'Distance', 0.2, 100, 0.1).dataset.drawingDistance = '';
+    addField(tools, advanced, 'distance', 'Distance', 0.2, 100, 0.1).dataset.drawingDistance = '';
     const colorRow = element('div', '', 'drawing-field');
     const color = inkButton(tools);
     color.dataset.brushPreference = 'color';
@@ -155,17 +131,7 @@ export function buildDrawingTools(tools) {
     }
     swatches.append(color);
     colorRow.append(element('span','Ink'), swatches);
-    const opacityRow = element('label','','drawing-field opacity-row');
-    const opacity = element('input');
-    opacity.type = 'range';
-    opacity.min = 5; opacity.max = 100;
-    opacity.dataset.opacity = '';
-    opacity.setAttribute('aria-label','Opacity');
-    opacity.addEventListener('input', () => tools.setPreferences({ opacity:Number(opacity.value)/100 }));
-    const percent = element('output');
-    percent.dataset.percent = '';
-    opacityRow.append(element('span','Opacity'), opacity, percent);
-    controls.append(colorRow,opacityRow,advanced);
+    controls.append(colorRow,opacityField(tools),advanced);
     const eraseControls = element('div', '', 'drawing-erase-controls');
     eraseControls.append(element('strong', 'Erase Settings'));
     const modes = element('div', '', 'drawing-erase-modes');
@@ -180,7 +146,7 @@ export function buildDrawingTools(tools) {
         modes.append(button);
     }
     eraseControls.append(modes);
-    addField(eraseControls, 'eraserSize', 'Eraser size', 0.01, 2, 0.01);
+    addField(tools, eraseControls, 'eraserSize', 'Eraser size', 0.01, 2, 0.01);
     eraseControls.append(element('p', 'Hold and drag over ink to erase. Size is the eraser diameter in world units.'));
     root.append(eraseControls);
     const hint = element('div','','drawing-hint');
@@ -211,12 +177,10 @@ export function refreshDrawingTools(root, preferences, flatland = false, tools) 
     guide.textContent = ({
         text: 'Click to type. Enter saves, Shift+Enter adds a line, Esc cancels.',
         fill: 'Click inside a shape to fill it. Click matching connected ink or text to recolor it.',
-        eyedropper: 'Click ink, a fill or text to pick its color.'
+        eyedropper: 'Click anywhere in the scene to pick a color.'
     })[mode] || '';
     guide.hidden = !guide.textContent;
     root.dataset.flatland = String(flatland);
-    root.querySelector('[data-opacity]').value = Math.round(preferences.opacity * 100);
-    root.querySelector('[data-percent]').textContent = Math.round(preferences.opacity * 100) + '%';
     for (const button of root.querySelectorAll('[data-swatch]')) {
         button.setAttribute('aria-pressed', String(button.dataset.swatch === preferences.color));
     }
@@ -228,6 +192,60 @@ export function refreshDrawingTools(root, preferences, flatland = false, tools) 
     floor.checked=flatland || preferences.flatDrawing === true;
     floor.disabled=flatland;
     root.dataset.drawingSurface=floor.checked ? 'floor' : 'camera';
+    refreshBrushFields(root, preferences);
+    const preview = root.querySelector('[data-brush-preview]');
+    preview.setAttribute('opacity', preferences.opacity);
+    preview.setAttribute('stroke', preferences.color);
+    preview.setAttribute('stroke-width', Math.min(26, Math.max(2, 6 * Math.sqrt(preferences.width / 0.04))));
+    root.querySelector('[data-assign-ink]').hidden = !!key;
+    root.querySelector('[data-reset-brush]').hidden = !key;
+    root.querySelector('[data-drawing-assignment-status]').textContent = key
+        ? (key === 'left' ? 'Left' : 'Right') + ' mouse · ' + mode
+        : 'No drawing button active';
+}
+
+function addField(tools, container, key, label, min, max, step) {
+    const row = element('div', '', 'drawing-field');
+    const slider = element('input');
+    slider.type = 'range';
+    slider.min = 0; slider.max = 1000; slider.step = 1;
+    slider.dataset.brushRange = key;
+    slider.setAttribute('aria-label', `${label} slider (world units)`);
+    const number = element('input');
+    number.type = 'number';
+    number.min = min; number.max = max; number.step = step;
+    number.dataset.brushPreference = key;
+    number.setAttribute('aria-label', `${label} (world units)`);
+    // Logarithmic travel gives useful precision for small brush sizes and
+    // nearby planes while retaining the complete numeric range. Thickness
+    // uses quadratic travel to include zero with useful precision near it.
+    slider.addEventListener('input', () => tools.setPreferences({ [key]: min === 0 ? max * (Number(slider.value) / 1000) ** 2 : min * (max / min) ** (Number(slider.value) / 1000) }));
+    number.addEventListener('change', () => {
+        if (!number.checkValidity()) { number.value = tools.preferences[key]; return; }
+        tools.setPreferences({ [key]: number.valueAsNumber });
+    });
+    row.append(element('span', label), slider, number);
+    container.append(row);
+    return row;
+}
+
+function opacityField(tools) {
+    const opacityRow = element('label','','drawing-field opacity-row');
+    const opacity = element('input');
+    opacity.type = 'range';
+    opacity.min = 5; opacity.max = 100;
+    opacity.dataset.opacity = '';
+    opacity.setAttribute('aria-label','Opacity');
+    opacity.addEventListener('input', () => tools.setPreferences({ opacity:Number(opacity.value)/100 }));
+    const percent = element('output');
+    percent.dataset.percent = '';
+    opacityRow.append(element('span','Opacity'), opacity, percent);
+    return opacityRow;
+}
+
+function refreshBrushFields(root, preferences) {
+    root.querySelector('[data-opacity]').value = Math.round(preferences.opacity * 100);
+    root.querySelector('[data-percent]').textContent = Math.round(preferences.opacity * 100) + '%';
     for (const input of root.querySelectorAll('[data-brush-preference]')) {
         if (input.dataset.brushPreference === 'color') updateInkButton(input,preferences.color);
         else if (input !== document.activeElement) input.value = typeof preferences[input.dataset.brushPreference] === 'number'
@@ -239,13 +257,63 @@ export function refreshDrawingTools(root, preferences, flatland = false, tools) 
         if (slider !== document.activeElement) slider.value = Math.round((min === 0 ? Math.sqrt(preferences[key] / max) : Math.log(preferences[key] / min) / Math.log(max / min)) * 1000);
         slider.setAttribute('aria-valuetext', `${Number(preferences[key].toPrecision(4))} world units`);
     }
-    const preview = root.querySelector('[data-brush-preview]');
-    preview.setAttribute('opacity', preferences.opacity);
-    preview.setAttribute('stroke', preferences.color);
-    preview.setAttribute('stroke-width', Math.min(26, Math.max(2, 6 * Math.sqrt(preferences.width / 0.04))));
-    root.querySelector('[data-assign-ink]').hidden = !!key;
-    root.querySelector('[data-reset-brush]').hidden = !key;
-    root.querySelector('[data-drawing-assignment-status]').textContent = key
-        ? (key === 'left' ? 'Left' : 'Right') + ' mouse · ' + mode
-        : 'No drawing button active';
+}
+
+export function openBrushSettings(tools, anchor) {
+    tools.closeInk?.(false);
+    tools.brushPopup?.close();
+    const pane = element('div', '', 'grid-brush-popup');
+    // macOS sends contextmenu before pointerup. Automatic light dismissal
+    // would close the new popover on that same pointer release.
+    pane.popover = 'manual';
+    pane.setAttribute('role', 'dialog');
+    pane.setAttribute('aria-label', 'Brush settings');
+    const style = element('style');
+    style.textContent = `
+        .grid-brush-popup { position:fixed;inset:auto;margin:0;box-sizing:border-box;width:min(290px,100vw - 16px);
+            background:#171923;color:#e2e8f0;border:1px solid #414761;border-radius:12px;padding:14px;
+            box-shadow:0 8px 30px #0006;font:12px/1.4 system-ui; }
+        .grid-brush-popup .drawing-field { display:grid;grid-template-columns:64px minmax(0,1fr) 60px;
+            align-items:center;gap:10px;margin-top:10px; }
+        .grid-brush-popup input { min-width:0;margin:0;accent-color:#9299ff;cursor:pointer; }
+        .grid-brush-popup input[type=number],.grid-brush-popup output { font:inherit;font-variant-numeric:tabular-nums;
+            text-align:center;background:#222638;color:inherit;padding:5px 2px;border:1px solid #393e55;border-radius:6px; }
+        .grid-brush-popup input[type=number] { cursor:text;appearance:textfield; }
+        .grid-brush-popup input::-webkit-inner-spin-button { appearance:none; }
+    `;
+    pane.append(style, element('strong','Brush settings'));
+    addField(tools, pane, 'width', 'Brush size', 0.005, 2, 0.005);
+    pane.append(opacityField(tools));
+    const refresh = () => refreshBrushFields(pane, tools.preferences);
+    const close = () => {
+        if (tools.brushPopup?.pane !== pane) return;
+        tools.brushPopup = null;
+        anchor.setAttribute('aria-expanded', 'false');
+        window.removeEventListener('resize', close);
+        document.removeEventListener('pointerdown', outside, true);
+        pane.remove();
+    };
+    const outside = event => { if (!pane.contains(event.target)) close(); };
+    document.addEventListener('pointerdown', outside, true);
+    tools.brushPopup = { pane, refresh, close };
+    pane.addEventListener('keydown', event => {
+        event.stopPropagation();
+        if (event.key === 'Escape' || event.key === 'Enter') {
+            event.preventDefault();
+            if (event.key === 'Enter') event.target.blur();
+            close();
+            anchor.focus();
+        }
+    });
+    pane.addEventListener('keyup', event => event.stopPropagation());
+    window.addEventListener('resize', close);
+    document.body.append(pane);
+    refresh();
+    pane.showPopover();
+    anchor.setAttribute('aria-expanded', 'true');
+    const rect = anchor.closest('[data-canvas-tools]').getBoundingClientRect();
+    const { offsetWidth:w, offsetHeight:h } = pane;
+    pane.style.left = Math.max(8, Math.min(rect.left + (rect.width-w)/2, window.innerWidth-w-8)) + 'px';
+    pane.style.top = Math.max(8, rect.bottom+h+16 <= window.innerHeight ? rect.bottom+8 : rect.top-h-8) + 'px';
+    pane.querySelector('[data-brush-range]').focus({preventScroll:true});
 }
