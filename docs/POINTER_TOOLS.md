@@ -30,7 +30,13 @@ persists independently and applies when that avatar type is selected. Left
 camera drag always leaves body facing unchanged; these controls do not move
 the player's position.
 
-The draggable Flatland toolbar has two rows. The top row includes selection,
+Right-click **Pointer Tools** to toggle the draggable toolbar in the current
+view. It starts hidden in regular camera mode and visible in Flatland.
+Each view remembers its toolbar position, visibility and both mouse buttons.
+Existing profiles start with their previous assignments in both views.
+Ink color and brush settings are shared. Model view is only available in Flatland.
+
+The Flatland toolbar has two rows. The top row includes selection,
 pan, scale, rotation, model view, the ink color picker and settings. Click
 Model view to cycle through Front, Top Down and Isometric. The drawing row
 shares one Shape button between Rectangle and Ellipse. Click to use the

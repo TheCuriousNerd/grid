@@ -2,6 +2,7 @@ import { DEFAULT_FLATLAND_MODEL_VIEW } from '../../../core/FlatlandPresentation.
 import { inkButton } from './InkPicker.js';
 import { createGridIcon, hasGridIcon } from './icons/GridIcon.js';
 
+export const SPATIAL_TOOLS = 'core.ui:spatial-tools';
 export const CANVAS_TOOLS = 'core.ui:canvas-tools';
 export const inkModes = ['brush', 'erase', 'line', 'rectangle', 'ellipse', 'text', 'fill', 'eyedropper'];
 export const drawingTools = [
@@ -17,14 +18,16 @@ const builtins = [
     ['scale', 'Scale', 'scale'], ['rotate', 'Rotate', 'rotate'], ...drawingTools
 ];
 
-export function flatlandToolbarMenu(manager) {
-    const toolbar = manager?.get(CANVAS_TOOLS);
+export function pointerToolbarMenu(manager, flatland) {
+    const kind = flatland ? CANVAS_TOOLS : SPATIAL_TOOLS;
+    const label = flatland ? 'Flatland toolbar' : 'pointer toolbar';
+    const toolbar = manager?.get(kind);
     if (!toolbar) return [];
     const show = !toolbar.visible;
     return [{
-        label: show ? 'Show Flatland toolbar' : 'Hide Flatland toolbar',
+        label: (show ? 'Show ' : 'Hide ') + label,
         icon: show ? 'grid:visibility' : 'grid:visibilityOff',
-        action: () => manager.setVisible(CANVAS_TOOLS, show)
+        action: () => manager.setVisible(kind, show)
     }];
 }
 
@@ -144,7 +147,7 @@ export function populate(root, tools) {
         const drawing = strip.dataset.row === 'drawing';
         const options = choices(tools, key, canvas).filter(({id}) =>
             !canvas || (id !== 'ellipse' && drawingTools.some(([tool]) => tool === id) === drawing));
-        if (canvas && !drawing) options.splice(4,0,{modelView:true});
+        if (canvas && !drawing && tools.isFlatland()) options.splice(4,0,{modelView:true});
         const buttons = options.map(({ id, label, icon, shortcut, modelView }) => {
             if (modelView) return modelViewButton(tools);
             if (canvas && id === 'rectangle') return shapeButton(tools);
@@ -242,7 +245,7 @@ export function buildPalette(tools, buttonKey = null, canvas = false) {
     if (buttonKey) root.dataset.pointerButton = buttonKey;
     if (!canvas && !buttonKey) root.addEventListener('contextmenu', event => {
         const ui = tools.grid.modules.get('core.ui');
-        const items = flatlandToolbarMenu(ui?.widgetManager);
+        const items = pointerToolbarMenu(ui?.widgetManager, tools.isFlatland());
         if (!items.length) return;
         event.preventDefault();
         event.stopPropagation();
@@ -251,7 +254,7 @@ export function buildPalette(tools, buttonKey = null, canvas = false) {
     root.append(node('style', styles));
     if (canvas) {
         const grip = node('span', '', 'palette-grip');
-        grip.title = 'Drag Flatland toolbar';
+        grip.title = 'Drag toolbar';
         grip.dataset.widgetDragGrip = '';
         grip.append(createGridIcon('move', { size:16 }));
         root.append(grip);
@@ -329,6 +332,7 @@ export function buildPalette(tools, buttonKey = null, canvas = false) {
 export class PointerRegistry {
     entries = new Map();
     assigned = {};
+    flatlandAssigned = {};
 
     register(definition, { owner } = {}) {
         const { id, label, icon, shortcut, onStart } = definition;

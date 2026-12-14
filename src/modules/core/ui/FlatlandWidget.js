@@ -1,4 +1,4 @@
-import { flatlandToolbarMenu } from './PointerPalette.js';
+import { pointerToolbarMenu } from './PointerPalette.js';
 import { setGridIcon } from './icons/GridIcon.js';
 
 export const FLATLAND_WIDGET_KIND = 'core.ui:flatland-toggle';
@@ -153,7 +153,7 @@ export class FlatlandWidget {
                 index: 3
             },
             contextMenuItems: (widget) => [
-                ...flatlandToolbarMenu(this.widgetManager),
+                ...pointerToolbarMenu(this.widgetManager, true),
                 { label:'Hide Flatland button', icon:'grid:close', action:() => widget.hide() }
             ],
             onCreate: () => this._render(),

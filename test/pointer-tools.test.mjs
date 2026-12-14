@@ -1371,3 +1371,35 @@ test('the Flatland shape button remembers its left shape across tools and reload
     tools.choose('left','line',true);
     assert.equal(tools.preferences.lastShape ?? 'rectangle','rectangle');
 });
+
+test('camera views restore both buttons independently and share ink across restarts', t => {
+    const { tools, scene, events } = harness(t);
+    let saved;
+    tools.grid.storage = { get: () => saved, set: (_, value) => { saved = structuredClone(value); } };
+    const switchView = mode => {
+        scene.api.getViewMode = () => mode;
+        for (const handler of events.get('camera:view-mode-changed')) handler({ mode });
+    };
+    tools.reset();
+    const spatial = tools.preferences;
+    switchView('flatland');
+    tools.choose('left', 'ellipse', true);
+    tools.choose('right', 'line', true);
+    tools.setPreferences({color:'#123456'});
+    switchView('spatial');
+    assert.deepEqual(tools.preferences, {...spatial, color:'#123456'});
+    tools.choose('left','pan');
+    switchView('flatland');
+    assert.equal(tools.mode('left'), 'ellipse');
+    assert.equal(tools.mode('right'), 'line');
+    tools.destroy();
+    const restored = new PointerTools(tools.grid, tools.windowManager, tools.interactions);
+    restored.init();
+    t.after(() => restored.destroy());
+    assert.equal(restored.mode('left'), 'ellipse');
+    assert.equal(restored.mode('right'), 'line');
+    switchView('spatial');
+    assert.equal(restored.preferences.leftDragCamera, true);
+    assert.equal(restored.preferences.right, 'default');
+    assert.equal(restored.preferences.color, '#123456');
+});
