@@ -134,6 +134,14 @@ function modelViewButton(tools) {
     return groupedButton(tools,'Model view',modelViews,current,choose,true);
 }
 
+function floorButton(tools) {
+    const button = action('Draw on floor', 'grid', () => {
+        tools.setPreferences({ flatDrawing: !tools.preferences.flatDrawing });
+    }, 'palette-tool');
+    button.dataset.floorToggle = '';
+    return button;
+}
+
 function shapeButton(tools) {
     const current = () => tools.preferences.lastShape || 'rectangle';
     const choose = id => tools.choose('left',id,true);
@@ -147,9 +155,11 @@ export function populate(root, tools) {
         const drawing = strip.dataset.row === 'drawing';
         const options = choices(tools, key, canvas).filter(({id}) =>
             !canvas || (id !== 'ellipse' && drawingTools.some(([tool]) => tool === id) === drawing));
-        if (canvas && !drawing && tools.isFlatland()) options.splice(4,0,{modelView:true});
-        const buttons = options.map(({ id, label, icon, shortcut, modelView }) => {
-            if (modelView) return modelViewButton(tools);
+        const viewControl = tools.isFlatland() ? modelViewButton : floorButton;
+        if (canvas && !drawing) options.splice(4, 0, viewControl);
+        const buttons = options.map(option => {
+            if (option === viewControl) return viewControl(tools);
+            const { id, label, icon, shortcut } = option;
             if (canvas && id === 'rectangle') return shapeButton(tools);
             const button = action(label, icon, () => tools.choose(key, id, canvas), 'palette-tool');
             button.dataset.toolButton = key;

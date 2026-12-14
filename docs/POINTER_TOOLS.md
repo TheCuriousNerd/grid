@@ -66,9 +66,10 @@ at y=0.01, just above the grid to avoid depth fighting. Points are sampled in
 world coordinates, so Flatland's ordinary new-object placement scaling is
 explicitly skipped.
 
-**Draw on floor** in Drawing Tools (`flatDrawing`, off by default) puts new
-strokes on that same ground grid from the regular 3D view. It is a drawing
-surface, not a camera choice: it never enters or leaves Flatland. Flatland always draws on the grid, so the toggle is hidden there. The
+**Draw on floor** (`flatDrawing`, off by default) puts new strokes on the
+ground grid without changing the camera. Toggle it with the grid icon beside
+Rotate on the regular toolbar or in Drawing Tools. Both controls stay in sync.
+Flatland always draws on the grid, so the toggle is hidden there. The
 saved 3D choice returns with the 3D view. Camera distance is hidden while the
 floor is the surface. From a perspective camera a ray can miss the floor (the
 sky) or meet it near the horizon; samples beyond 250 world units are skipped,

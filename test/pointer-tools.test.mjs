@@ -410,6 +410,7 @@ test('Drawing Tools opens as a normal managed window, restores and activates wit
     const oldDocument = globalThis.document, oldWindow = globalThis.window;
     class Node {
         constructor(tag) { this.tagName=tag; this.children=[];this.dataset={};this.style={};this.attributes={};this.listeners={};this.classList={add:()=>{}}; }
+        replaceChildren(...nodes) { this.children=nodes; }
         append(...nodes) { this.children.push(...nodes); }
         appendChild(node) { this.append(node); }
         setAttribute(key,value) { this.attributes[key]=String(value); }
@@ -470,11 +471,21 @@ test('Drawing Tools opens as a normal managed window, restores and activates wit
     assert.equal(drawing.querySelectorAll('[data-brush-preference]').length,5);
     assert.equal(windowKinds.get(kind)().icon,undefined,'no Drawing Tools title icon');
     const floor=drawing.querySelector('[data-flat-drawing]');
+    const toolbar=kinds.get('core.ui:spatial-tools').builder().content;
+    body.append(toolbar);
+    const toggle=toolbar.querySelector('[data-floor-toggle]');
+    assert.equal(toggle.attributes['aria-pressed'],'false');
+    toggle.listeners.click();
+    assert.equal(floor.checked,true);
+    assert.equal(tools.preferences.left,'default');
+    toggle.listeners.click();
+    assert.equal(floor.checked,false);
     const toolbarIndex = drawing.children.findIndex(child => child.className === 'drawing-toolbar');
     assert.equal(drawing.children[toolbarIndex + 1].querySelector('[data-flat-drawing]'), floor,
         'the floor toggle sits directly below the tools, outside the collapsed 3D settings');
     assert.equal(floor.checked,false);
     floor.checked=true;floor.listeners.change();
+    assert.equal(toggle.attributes['aria-pressed'],'true');
     assert.equal(tools.preferences.flatDrawing,true);
     assert.equal(viewMode,'spatial','the floor toggle never changes the view');
     assert.equal(drawing.dataset.drawingSurface,'floor');
@@ -489,6 +500,7 @@ test('Drawing Tools opens as a normal managed window, restores and activates wit
     assert.equal(tools.preferences.flatDrawing,false);
     assert.equal(drawing.dataset.drawingSurface,'camera');
     viewMode='flatland';tools.setPreferences({});
+    assert.equal(kinds.get('core.ui:canvas-tools').builder().content.querySelector('[data-floor-toggle]'),null);
     assert.equal(floor.checked,true,'Flatland always draws on the floor');
     assert.equal(floor.disabled,true);
     assert.equal(tools.preferences.flatDrawing,false,'the saved 3D choice survives Flatland');

@@ -395,6 +395,7 @@ export class PointerTools {
         }
         const canvas = root.dataset.canvasTools === 'true';
         for (const button of root.querySelectorAll('[data-group]')) button.refreshChoice?.();
+        root.querySelector('[data-floor-toggle]')?.setAttribute('aria-pressed', String(p.flatDrawing));
         const color = root.querySelector('[data-canvas-color]');
         if (color) updateInkButton(color,p.color);
         const settings = root.querySelector('[data-tool-settings]');
