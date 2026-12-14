@@ -102,7 +102,21 @@ session has returned control to desktop navigation.
 
 ## Object presentation and overlap
 
-Upright objects use their projected front to determine the canvas angle;
+The **Model view** button beside Rotate cycles between **Front**, **Top Down**
+and **Isometric**. Right-click it or press Down Arrow while it has focus to
+choose a view. Grid remembers this choice for the local profile.
+
+- **Front** uses the original Flatland presentation described below.
+- **Top Down** shows the model from directly overhead in its spatial orientation.
+- **Isometric** shows the model from above and to the side, with equal
+  foreshortening on all three axes.
+
+The angle applies to visible imported models, solid primitives and groups
+with enabled Model or Mesh Renderer components. The camera, grid, image
+cards, drawings, windows and stacking order stay in place. Each model turns
+around its own anchor for display, without modifying the saved transform.
+
+In Front view, upright objects use their projected front to determine the canvas angle;
 objects already authored flat use their projected up axis. The stronger of
 these projections determines the angle, so small upright pitch does not turn
 an almost-zero projected up vector into an arbitrary canvas roll. Intentional

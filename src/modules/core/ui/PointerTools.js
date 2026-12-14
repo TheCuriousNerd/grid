@@ -29,9 +29,12 @@ export function normalizePointerTools(value = {}) {
     const assignment = key => key === 'draw' || transformModes.includes(key) ? key : 'default';
     const left = assignment(value.left);
     const right = assignment(value.right);
+    const leftMode = value.otherMode && value.editing === 'right' ? value.otherMode : value.drawingTool;
+    const lastShape = ['rectangle','ellipse'].includes(leftMode) ? leftMode : value.lastShape;
     return {
         left, right,
         drawingTool: inkModes.includes(value.drawingTool) ? value.drawingTool : 'brush',
+        ...(lastShape === 'ellipse' ? {lastShape:'ellipse'} : {}),
         opacity: bounded(value.opacity, 1, 0.05, 1),
         ...(value.left === 'draw' && value.right === 'draw' && inkModes.includes(value.otherMode)
             ? { otherMode:value.otherMode, editing:value.editing === 'right' ? 'right' : 'left' } : {}),
@@ -128,6 +131,12 @@ export class PointerTools {
             event.preventDefault();
             event.stopImmediatePropagation();
         }, true);
+        const refreshView = () => {
+            if (this.interactions.freeTransform) this.interactions._endFreeTransform({cancelActive:true});
+            for (const root of document.querySelectorAll('[data-canvas-tools]')) this.refreshPanel(root);
+        };
+        this.grid.modules.on('camera:flatland-model-view-changed',refreshView);
+        this.disposers.push(()=>this.grid.modules.off?.('camera:flatland-model-view-changed',refreshView));
         for (const event of ['camera:view-mode-changed', 'camera:mode-changed', 'space:loaded',
             'space:leave', 'layer:changed', 'context:changed', 'camera:active-changed', 'webxr:session-started']) {
             const handler = () => {
@@ -353,6 +362,7 @@ export class PointerTools {
             input.checked = !this.external(input.dataset.preference.startsWith('left') ? 'left' : 'right') && p[input.dataset.preference];
         }
         const canvas = root.dataset.canvasTools === 'true';
+        for (const button of root.querySelectorAll('[data-group]')) button.refreshChoice?.();
         const color = root.querySelector('[data-canvas-color]');
         if (color) updateInkButton(color,p.color);
         const settings = root.querySelector('[data-tool-settings]');

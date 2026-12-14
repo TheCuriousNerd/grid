@@ -1359,3 +1359,15 @@ test('matching ink follows connected colors and respects gaps, holes and drawing
     Object.assign(ring.data,{strokeRegion:true,strokeBreaks:[4]});
     assert.deepEqual(matchingInk([ring,island],ring,'color',new THREE.Vector3(.25,.25,0)).map(e=>e.id),['ring']);
 });
+
+test('the Flatland shape button remembers its left shape across tools and reloads', t => {
+    const {tools} = harness(t,'flatland');
+    tools.choose('left','ellipse',true);
+    tools.choose('right','rectangle',true);
+    assert.equal(tools.preferences.lastShape,'ellipse');
+    tools.choose('left','draw',true);
+    assert.equal(normalizePointerTools(tools.preferences).lastShape,'ellipse');
+    tools.choose('left','rectangle',true);
+    tools.choose('left','line',true);
+    assert.equal(tools.preferences.lastShape ?? 'rectangle','rectangle');
+});

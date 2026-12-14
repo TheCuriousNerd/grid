@@ -987,3 +987,61 @@ test('Flatland order overrides Z for both rendering and picking without changing
     manager.destroy();
     items.forEach(({mesh},i)=>assert.equal(mesh.material,sources[i]));
 });
+
+test('Flatland model views preserve image matrices, anchors, depth order and the original 3D pose', () => {
+    let view = 'front';
+    const objects = ['core:file','core:file','core:cube','core:window','core:stroke','core:group'].map((type,i)=>{
+        const mesh = new THREE.Group();
+        mesh.position.set(i,2,-i);
+        mesh.scale.set(1,2,3);
+        mesh.updateMatrix();
+        return {type,id:String(i),data:{},mesh};
+    });
+    const [model,image,cube,panel,ink,group] = objects;
+    model.modelGroup = new THREE.Group();
+    model._modelLoaded = true;
+    group.data.components = [{type:'model',enabled:true}];
+    const manager = new FlatlandPresentationManager({
+        getEntities:()=>objects, getModelView:()=>view, isActive:()=>true,
+        getPolicy:e=>e===group || e===ink ? 'canonical' : e===cube ? 'upright' : 'camera-facing'
+    });
+    const original = objects.map(e=>e.mesh.matrix.clone());
+    manager.applyAll();
+    const front = objects.map(e=>e.mesh.matrix.clone());
+    const ranks = [...manager.depth.ranks];
+    for (view of ['top','isometric']) {
+        manager.applyAll();
+        assert.deepEqual([...manager.depth.ranks],ranks);
+        for (const e of [image,panel,ink]) assertMatrixClose(e.mesh.matrix,front[e.id]);
+        for (const e of [model,cube,group]) {
+            const matrix = e.mesh.matrix;
+            assert.deepEqual(new THREE.Vector3().setFromMatrixPosition(matrix),e.mesh.position);
+            if (view === 'top') assertMatrixClose(matrix,original[e.id]);
+            else {
+                for (const axis of [0,1,2]) {
+                    const direction = new THREE.Vector3().setFromMatrixColumn(matrix,axis).normalize();
+                    assert.ok(Math.abs(direction.y-1/Math.sqrt(3)) < 1e-8);
+                }
+            }
+        }
+    }
+    model.modelGroup.visible = false;
+    manager.applyAll();
+    assertMatrixClose(model.mesh.matrix,front[0]);
+    manager.destroy();
+    for (const e of objects) assertMatrixClose(e.mesh.matrix,original[e.id]);
+});
+
+test('model view selection persists locally and emits only on a valid change', () => {
+    const writes = [], events = [];
+    const scene = {flatlandModelView:'front',grid:{
+        storage:{set:(...args)=>writes.push(args)},modules:{emit:(...args)=>events.push(args)}
+    }};
+    const set = view => SceneModule.api.setFlatlandModelView.call(scene,view);
+    assert.equal(set('top'),true);
+    assert.equal(set('top'),false);
+    assert.equal(set('unknown'),false);
+    assert.equal(SceneModule.api.getFlatlandModelView.call(scene),'top');
+    assert.deepEqual(writes,[['flatlandModelView','top']]);
+    assert.deepEqual(events,[['camera:flatland-model-view-changed',{view:'top'}]]);
+});
