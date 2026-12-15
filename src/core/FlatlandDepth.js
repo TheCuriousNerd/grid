@@ -1,8 +1,22 @@
 import * as THREE from 'three';
 
+// A decoder or UI event may finish between render and restore. Let owners
+// update the persistent material without copying depth overrides back to it.
+const sources = new WeakMap();
+
+export function flatlandSourceMaterial(material) {
+    return sources.get(material) ?? material;
+}
+
+// Only these two authored overrides have meaning. Legacy objects and
+// unknown values keep automatic north-to-south ordering.
+export function flatlandOrder(value) {
+    return value === 1 || value === -1 ? value : 0;
+}
+
 // North is -Z. Later IDs cover earlier IDs at exactly equal world Z.
 export function compareFlatlandAnchors(a, b) {
-    return a.z - b.z || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
+    return flatlandOrder(a.order) - flatlandOrder(b.order) || a.z - b.z || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
 }
 
 /**
@@ -28,7 +42,7 @@ export class FlatlandDepthManager {
         const ordered = entities.filter(entity => entity?.mesh).map(entity => {
             entity.mesh.updateWorldMatrix(true, false);
             this._anchor.setFromMatrixPosition(entity.mesh.matrixWorld);
-            return { entity, id: String(entity.id || entity.mesh.uuid), z: this._anchor.z };
+            return { entity, id: String(entity.id || entity.mesh.uuid), z: this._anchor.z, order: entity.data?.flatlandOrder };
         }).sort(compareFlatlandAnchors);
         const liveMaterials = new Set();
         this.ranks.clear();
@@ -77,6 +91,7 @@ export class FlatlandDepthManager {
                         let cached = this.materials.get(key);
                         if (!cached) {
                             cached = { source, material: source.clone(), band: { value: new THREE.Vector4() } };
+                            sources.set(cached.material, source);
                             this.materials.set(key, cached);
                         }
                         const material = cached.material;

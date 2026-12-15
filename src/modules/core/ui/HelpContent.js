@@ -930,8 +930,20 @@ const BUILT_IN_HELP_PAGES = [
             <ul>
                 <li>Right-click and open <strong>Edit</strong> for <strong>Move</strong>, <strong>Rotate</strong>,
                     or <strong>Free Transform</strong>. In Free Transform, use <kbd>1</kbd>/<kbd>2</kbd>/<kbd>3</kbd>
-                    for move/rotate/scale, switch World/Local axes in the toolbar, and hold <kbd>SHIFT</kbd> to snap.</li>
+                    for move/rotate/scale, switch World/Local axes in the toolbar, and hold <kbd>SHIFT</kbd>
+                    to keep proportions while scaling or snap while moving and rotating.</li>
                 <li><strong>Edit → Transform</strong> copies, pastes, or resets position, rotation, and scale.</li>
+                <li>In Flatland, click <strong>Model view</strong> beside Rotate to cycle through Front,
+                    Top Down and Isometric. Images and the grid stay in place. Right-click that button to
+                    choose a view, or right-click <strong>Shape</strong> to switch between Rectangle and Ellipse.</li>
+                <li>In Flatland, right-click an object or selection and choose <strong>Flatland order</strong>.
+                    <strong>Keep on Top</strong> draws it above automatic objects and <strong>Keep Below</strong>
+                    draws it underneath them. Choose <strong>Automatic</strong> to reset. Use the Objects list
+                    to reach covered objects. These choices preserve opacity and 3D position.</li>
+                <li>Select several objects and right-click the intended parent. Choose
+                    <strong>Parent selection to this object</strong> to keep the objects in place and
+                    move them together with the parent. Right-click a child and choose
+                    <strong>Unparent</strong> to detach it at its current position.</li>
                 <li>Right-click a multi-selection to align objects on X/Y/Z, distribute three or more evenly,
                     or open <strong>Multi-Properties</strong> to change their shared toggles together. A mixed
                     checkbox means the selected objects currently use different values.</li>
@@ -1062,6 +1074,9 @@ const BUILT_IN_HELP_PAGES = [
             <p>New images and PDFs stand upright and face you. To place them face-up instead, enable
             <strong>Spawn images and PDFs flat</strong> under
             <strong>Cyberdeck → Settings → General → Placement</strong>.</p>
+            <p>In the same Placement section, turn off <strong>Bob imported files and folders</strong>
+            to keep new imports still. Right-click Pointer Tools to show or hide the toolbar in the current view.
+            Drag it by its move handle. Regular and Flatland views remember their own mouse tools and toolbar positions.</p>
             <p>Video autoplay makes one playback attempt when the object appears. Browser policy may block
             unmuted autoplay; if that happens, press Play. Models support GLB/GLTF, VRM, OBJ, STL, FBX,
             ordinary and Gaussian PLY, and Gaussian-splat SPZ, SPLAT, KSPLAT, SOG, and RAD files.

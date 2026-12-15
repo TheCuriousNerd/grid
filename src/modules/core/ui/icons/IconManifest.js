@@ -22,6 +22,7 @@ export const GRID_ICON_SOURCES = Object.freeze({
     browser: 'browser',
     bug: 'bug',
     camera: 'camera',
+    viewTop: 'box-align-top',
     capsule: 'pill',
     check: 'check',
     checkCircle: 'circle-check',
@@ -50,6 +51,12 @@ export const GRID_ICON_SOURCES = Object.freeze({
     download: 'download',
     edit: 'edit',
     eraser: 'eraser',
+    drawLine: 'line',
+    drawRectangle: 'rectangle',
+    drawEllipse: 'circle',
+    drawText: 'typography',
+    drawFill: 'bucket-droplet',
+    eyedropper: 'color-picker',
     exit: 'door-exit',
     expand: 'arrows-maximize',
     externalLink: 'external-link',
@@ -187,7 +194,7 @@ export const GRID_ICON_GROUPS = Object.freeze([
         names: [
             'file', 'fileCode', 'fileModel', 'filePdf', 'fileZip', 'document',
             'folder', 'folderAdd', 'folderOpen', 'archive', 'database', 'package', 'backpack',
-            'image', 'video', 'music', 'camera', 'book',
+            'image', 'video', 'music', 'camera', 'viewTop', 'book',
             'clipboard', 'clipboardCopy', 'copy', 'paste', 'download', 'upload', 'save'
         ]
     },
@@ -198,6 +205,7 @@ export const GRID_ICON_GROUPS = Object.freeze([
         names: [
             'plus', 'minus', 'check', 'checkCircle', 'close',
             'edit', 'rename', 'delete', 'eraser', 'clean',
+            'drawLine', 'drawRectangle', 'drawEllipse', 'drawText', 'drawFill', 'eyedropper',
             'refresh', 'reset', 'share', 'send', 'play', 'pause', 'stop',
             'tune', 'settings', 'code', 'terminal', 'keyboard', 'gamepad'
         ]

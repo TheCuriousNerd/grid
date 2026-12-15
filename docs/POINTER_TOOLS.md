@@ -30,6 +30,37 @@ persists independently and applies when that avatar type is selected. Left
 camera drag always leaves body facing unchanged; these controls do not move
 the player's position.
 
+Right-click **Pointer Tools** to toggle the draggable toolbar in the current
+view. It starts hidden in regular camera mode and visible in Flatland.
+Each view remembers its toolbar position, visibility and both mouse buttons.
+Existing profiles start with their previous assignments in both views.
+Ink color and brush settings are shared. Model view is only available in Flatland.
+
+The Flatland toolbar has two rows. The top row includes selection,
+pan, scale, rotation, model view, the ink color picker and settings. Click
+Model view to cycle through Front, Top Down and Isometric. The drawing row
+shares one Shape button between Rectangle and Ellipse. Click to use the
+last shape. Right-click either grouped button, click its corner or press
+Down Arrow while focused to choose an option. Line stays separate.
+
+- **Text** opens an inline editor at the click. Enter or clicking away saves
+  a Text Sign. Shift+Enter adds a line and Escape cancels.
+- **Ink color** in either the toolbar or Drawing Tools offers Spectrum, Wheel
+  and Swatches views. Grid remembers the last view for this profile. Enter a
+  six-digit hex color for precision. Escape restores the starting color.
+- **Fill** paints the enclosed area you click. Combine lines, freehand strokes
+  and shapes on the same drawing plane. Inner boundaries stay clear. A simple
+  shape keeps its own fill. A composite fill is a separate drawing you can
+  move, undo or erase as a whole. Click an existing fill, line or outline
+  to replace its color. Touching, editable strokes and fills of the same
+  color on that plane change together in a single undo step. Grid colors
+  entire strokes. Clicking typed lettering recolors the whole text object.
+- Right-click **Draw** or press Down Arrow while it has focus to adjust brush
+  size and opacity without switching tools. Click outside or press Escape to close.
+- **Eyedropper** picks the displayed color at the clicked point on images,
+  models and other scene surfaces. Drawings, fills and text keep their exact
+  saved colors. The toolbar and Drawing Tools share the result.
+
 Draw properties apply to new strokes: brush width and ink color, plus distance
 in front of the navigation camera. Regular view draws on a camera-facing plane
 fixed at press time. The default distance is **3 world units**, an implementation
@@ -38,10 +69,10 @@ at y=0.01, just above the grid to avoid depth fighting. Points are sampled in
 world coordinates, so Flatland's ordinary new-object placement scaling is
 explicitly skipped.
 
-**Draw on floor** in Drawing Tools (`flatDrawing`, off by default) puts new
-strokes on that same ground grid from the regular 3D view. It is a drawing
-surface, not a camera choice: it never enters or leaves Flatland. Flatland has
-no camera-facing plane, so the toggle shows as on and locked there and the
+**Draw on floor** (`flatDrawing`, off by default) puts new strokes on the
+ground grid without changing the camera. Toggle it with the grid icon beside
+Rotate on the regular toolbar or in Drawing Tools. Both controls stay in sync.
+Flatland always draws on the grid, so the toggle is hidden there. The
 saved 3D choice returns with the 3D view. Camera distance is hidden while the
 floor is the surface. From a perspective camera a ray can miss the floor (the
 sky) or meet it near the horizon; samples beyond 250 world units are skipped,

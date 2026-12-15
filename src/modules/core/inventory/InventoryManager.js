@@ -1,6 +1,7 @@
 import * as THREE from 'three';
 import { getSpaceUserRestriction, allowSpaceUserAction } from '../spaces/SpaceUserPolicy.js';
 import {
+    disableImportedChildBobbing,
     getDefaultModelUpAxis,
     getPortableModelUpAxis,
     isGifType,
@@ -550,6 +551,8 @@ export class InventoryManager {
         }
         if (data.visible === false) meta.visible = false;
         if (data.movementLocked === true) meta.movementLocked = true;
+        if (data.flatlandOrder === 1 || data.flatlandOrder === -1) meta.flatlandOrder = data.flatlandOrder;
+        if (!isModule && typeof data.bob === 'boolean') meta.bob = data.bob;
         if (isModule) {
             meta.itemType = 'module';
             meta.moduleId = data.moduleId;
@@ -956,6 +959,7 @@ export class InventoryManager {
                     ? { mutationAccess: JSON.parse(JSON.stringify(meta.mutationAccess)) }
                     : {}),
                 ...(meta.visible === false ? { visible: false } : {}),
+                ...(meta.flatlandOrder === 1 || meta.flatlandOrder === -1 ? { flatlandOrder: meta.flatlandOrder } : {}),
                 ...(meta.movementLocked === true ? { movementLocked: true } : {})
             };
             const entity = await entities.api.spawn('core:module', data, { placement: true });
@@ -989,8 +993,12 @@ export class InventoryManager {
                 || JSON.parse(JSON.stringify(prepared.components)))
             : undefined;
 
+        const bobDefault = this.grid.modules.get('core.files')?.api?.shouldBobImportedFiles?.() !== false;
+        const bob = typeof prepared.bob === 'boolean' ? prepared.bob : bobDefault;
         let entity = null;
         if (prepared.isDirectory) {
+            const children = JSON.parse(JSON.stringify(prepared.children || []));
+            if (!bobDefault) disableImportedChildBobbing(children);
             const tint = normalizeFolderColor(prepared.color);
             entity = await entities.api.spawn('core:directory', {
                 position: spawnPosition,
@@ -998,13 +1006,15 @@ export class InventoryManager {
                 ...(spawnScale ? { scale: spawnScale } : {}),
                 name: prepared.name,
                 origin: prepared.origin || 'grid',
-                children: JSON.parse(JSON.stringify(prepared.children || [])),
+                children,
+                bob,
                 ...(tint ? { color: tint } : {}),
                 ...(prepared.displayLabel
                     ? { displayLabel: String(prepared.displayLabel).slice(0, 128) }
                     : {}),
                 ...(components ? { components } : {}),
                 ...(prepared.visible === false ? { visible: false } : {}),
+                ...(prepared.flatlandOrder === 1 || prepared.flatlandOrder === -1 ? { flatlandOrder: prepared.flatlandOrder } : {}),
                 ...(prepared.movementLocked === true ? { movementLocked: true } : {}),
                 ...(prepared.mutationAccess != null
                     ? { mutationAccess: JSON.parse(JSON.stringify(prepared.mutationAccess)) }
@@ -1022,6 +1032,7 @@ export class InventoryManager {
                 : false;
             entity = await entities.api.spawn('core:file', {
                 position: spawnPosition,
+                bob,
                 ...(spawnRotation ? { rotation: spawnRotation } : {}),
                 ...(spawnScale ? { scale: spawnScale } : {}),
                 name: prepared.name,
@@ -1038,6 +1049,7 @@ export class InventoryManager {
                     : {}),
                 ...(prepared.showBezel === true ? { showBezel: true } : {}),
                 ...(prepared.visible === false ? { visible: false } : {}),
+                ...(prepared.flatlandOrder === 1 || prepared.flatlandOrder === -1 ? { flatlandOrder: prepared.flatlandOrder } : {}),
                 ...(prepared.movementLocked === true ? { movementLocked: true } : {}),
                 ...(prepared.displayLabel
                     ? { displayLabel: String(prepared.displayLabel).slice(0, 128) }

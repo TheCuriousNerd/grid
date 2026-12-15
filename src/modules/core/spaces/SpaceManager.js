@@ -3424,6 +3424,9 @@ export class SpaceManager {
             const epoch = normalizePresentationEpoch(entity.data[PRESENTATION_EPOCH_FIELD]);
             if (epoch !== null) patch[PRESENTATION_EPOCH_FIELD] = epoch;
         }
+        if (entity?.data?.flatlandOrder === 1 || entity?.data?.flatlandOrder === -1) {
+            patch.flatlandOrder = entity.data.flatlandOrder;
+        }
         if (Object.prototype.hasOwnProperty.call(entity?.data || {}, 'movementLocked')) {
             patch.movementLocked = entity.data.movementLocked === true;
         }
@@ -3589,6 +3592,12 @@ export class SpaceManager {
                 applied = true;
             }
         }
+        if (Object.prototype.hasOwnProperty.call(properties, 'flatlandOrder')
+            && [1, 0, -1].includes(properties.flatlandOrder)) {
+            if (properties.flatlandOrder === 0) delete entity.data.flatlandOrder;
+            else entity.data.flatlandOrder = properties.flatlandOrder;
+            applied = true;
+        }
         if (Object.prototype.hasOwnProperty.call(properties, 'movementLocked')
             && typeof properties.movementLocked === 'boolean') {
             entity.data.movementLocked = properties.movementLocked;
@@ -3663,6 +3672,17 @@ export class SpaceManager {
                 applied = true;
             }
             return applied;
+        }
+
+        if (entity.type === 'core:stroke') {
+            for (const field of ['color', 'strokeFill']) {
+                const value = properties[field];
+                if (!(field === 'strokeFill' && value === null)
+                    && !(typeof value === 'string' && /^#[0-9a-f]{6}$/i.test(value))) continue;
+                if (entity.setInkColor) entity.setInkColor(field, value);
+                else entity.data[field] = value;
+                applied = true;
+            }
         }
 
         if (entity.type === 'core:stroke' && Object.prototype.hasOwnProperty.call(properties, 'strokePoints')) {

@@ -1,3 +1,4 @@
+import { drawingRegion, matchingInk } from './DrawingRegion.js';
 import { modelAttachmentSourceToken } from '../assets/ModelAttachmentTargets.js';
 import { planBoneHelperRemoval, planBoneHelperAdoption } from '../assets/ModelBoneRemoval.js';
 import { isActiveAvatar, isOwnAvatar } from '../presence/AvatarEditing.js';
@@ -11,6 +12,7 @@ import { allowSpaceTeleport } from '../spaces/SpaceTeleportPolicy.js';
 import { getSpaceUserRestriction, isSpaceInteractionHighlightDisabled } from '../spaces/SpaceUserPolicy.js';
 import { PointerTools } from './PointerTools.js';
 import { serializeColor, splitSerializedColor } from '../../../core/color.js';
+import { flatlandOrder } from '../../../core/FlatlandDepth.js';
 import { FlatlandTransformAdapter } from '../../../core/FlatlandPresentation.js';
 import { TransformControls } from 'three/examples/jsm/controls/TransformControls.js';
 import { UndoHistory } from './UndoHistory.js';
@@ -57,7 +59,7 @@ import {
     getParentAttachmentComponent,
     resolveAttachmentWorldMatrix
 } from '../components/builtins/ParentAttachmentComponent.js';
-import { constrainPlanarResizeScale } from '../components/builtins/ResizableComponent.js';
+import { constrainPlanarResizeScale, proportionalFactor } from '../components/builtins/ResizableComponent.js';
 import {
     DEFAULT_OBJECT_ROTATION_SPEED,
     OBJECT_ROTATION_AXIS_FLAGS,
@@ -112,6 +114,7 @@ const AUTHORED_PROPERTY_DEFAULTS = Object.freeze({
     dblClickAction: 'none',
     loopAnimation: false,
     movementLocked: false,
+    flatlandOrder: 0,
     opacity: 1,
     playbackRate: 1,
     rotate: false,
@@ -466,9 +469,9 @@ export class WorldInteractions {
         this._onBoxKeyDown = this._onBoxKeyDown.bind(this);
     }
 
-    init() {
+    init(pointerRegistry) {
         this.pointerTools = new PointerTools(this.grid, this.windowManager, this);
-        this.pointerTools.init();
+        this.pointerTools.init(pointerRegistry);
         this.grid.modules.on('world:rightclicked', (data) => this._onWorldRightClick(data));
         this.grid.modules.on('entity:rightclicked', (data) => this._onEntityRightClick(data));
         this.grid.modules.on('entity:dblclicked', (data) => this._onEntityDoubleClick(data));
@@ -1032,6 +1035,41 @@ export class WorldInteractions {
             2400
         );
         return true;
+    }
+
+    _flatlandOrderMenuItems(targets) {
+        const inFlatland = () => this.grid.modules.get('core.scene')?.api?.isFlatlandPresentationActive?.();
+        if (!inFlatland() || !targets.length) return [];
+        const api = this.grid.modules.get('core.entities')?.api;
+        if (targets.some(entity => api?.getFlatlandPresentationPolicy?.(entity) === 'ground')) return [];
+        const editable = () => {
+            const active = this._activeEntityIds();
+            const entities = this.grid.modules.get('core.entities')?.api;
+            return targets.every(entity => {
+                const root = this._captureFolderChildReference(entity)?.rootId ?? entity.id;
+                return active.has(root) && entities?.get?.(entity.id) === entity &&
+                    this._canLocally('entity:modify', entity.data.owner, entity.data.mutationAccess);
+            });
+        };
+        const setOrder = order => {
+            if (!inFlatland() || this.history.busy || this.history.mutating || !editable()) return;
+            const changed = targets.filter(entity => flatlandOrder(entity.data.flatlandOrder) !== order);
+            if (!changed.length) return;
+            const before = this._captureAuthoredProperties(changed, ['flatlandOrder']);
+            for (const entity of changed) {
+                this._writeAuthoredProperties(entity, [{key:'flatlandOrder', hasValue:order !== 0, value:order}]);
+            }
+            this._pushAuthoredPropertyUndo('change Flatland order', before);
+        };
+        const disabled = !editable();
+        return [{
+            label:'Flatland order', icon:'grid:layers',
+            submenu: [[1,'Keep on Top','arrowUp'], [0,'Automatic','sort'], [-1,'Keep Below','arrowDown']].map(([order,label,icon]) => {
+                const checked = targets.every(entity => flatlandOrder(entity.data.flatlandOrder) === order);
+                return {label, role:'menuitemradio', checked, icon:checked ? 'grid:check' : 'grid:'+icon,
+                    disabled, action:()=>setOrder(order)};
+            })
+        }];
     }
 
     _layerMoveMenuItem(entities) {
@@ -1704,6 +1742,109 @@ export class WorldInteractions {
             redo: remove
         });
         return true;
+    }
+
+    paintDrawing(mode, x, y, color) {
+        const scene = this.grid.modules.get('core.scene');
+        const camera = interactionCamera(scene);
+        if (!camera || this._destroyed) return;
+        const rect = scene.renderer.domElement.getBoundingClientRect();
+        const ray = new THREE.Raycaster();
+        setLayerAwareRaycasterFromCamera(ray, new THREE.Vector2(
+            (x - rect.left) / rect.width * 2 - 1, 1 - (y - rect.top) / rect.height * 2
+        ), camera);
+        const targets = [];
+        scene.scene.traverseVisible(object => {
+            if (!object.isMesh || !object.userData.entityId || object.material?.visible === false) return;
+            targets.push(object);
+            // Unpainted interiors are pickable only by the bucket.
+            if (mode !== 'fill' || object.userData.strokeFill) return;
+            const fill = object.children.find(child => child.userData.strokeFill);
+            if (fill && !fill.visible) {
+                fill.updateWorldMatrix(true, false);
+                targets.push(fill);
+            }
+        });
+        const hits = ray.intersectObjects(targets, false);
+        const sorted = scene._sortFlatlandIntersections?.(hits) || hits;
+        // Bucket-only interiors participate in the same order as visible surfaces.
+        const hit = sorted[0];
+        const id = hit?.object.userData.entityId;
+        const entity = this._getActiveEntity(id);
+        const componentId = hit?.object.userData.componentId;
+        const text = componentId && entity?.data.components?.find(c=>c.id===componentId && c.type==='text-sign');
+        if (text) {
+            const before = text.properties?.color ?? '#ffffff';
+            const {rgb,alpha} = splitSerializedColor(before);
+            if (mode === 'eyedropper') return rgb;
+            if (mode === 'fill' && rgb !== color && !this.history.busy && !this.history.mutating) {
+                this._paintText(id,componentId,before,serializeColor(color,alpha));
+            }
+            return;
+        }
+        if (mode === 'eyedropper') {
+            if (entity?.type === 'core:stroke') return hit.object.userData.strokeFill
+                ? entity.data.strokeFill : entity.data.color ?? '#ffcc00';
+            return;
+        }
+        if (mode !== 'fill' || this.history.busy || this.history.mutating) return;
+        if (hit && entity?.type !== 'core:stroke') return;
+        const active = this._activeEntityIds();
+        const api = this.grid.modules.get('core.entities')?.api;
+        const strokes = new Set(targets.filter(mesh => !mesh.userData.strokeFill && mesh.layers.test(ray.layers))
+            .map(mesh => api?.get(mesh.userData.entityId))
+            .filter(item => item?.type === 'core:stroke' && !item.data.parentDir && active.has(item.id)));
+        if ((!hit || !hit.object.visible) && this.pointerTools) {
+            const tolerance = camera.isOrthographicCamera
+                ? Math.min(0.05, 2*(camera.top-camera.bottom)/(camera.zoom*rect.height)) : 0;
+            const region = drawingRegion(strokes, ray.ray, color, entity, tolerance);
+            if (region) {
+                this.pointerTools.commitDrawing('core:stroke', region, 'fill drawing');
+                return;
+            }
+        }
+        if (entity?.type !== 'core:stroke') return;
+        const field = hit.object.userData.strokeFill ? 'strokeFill' : 'color';
+        const canPaint = item => item?.type === 'core:stroke' && !item.data.parentDir &&
+            this._canLocally('entity:modify', item.data.owner, item.data.mutationAccess);
+        if (!canPaint(entity) || String(entity.data[field]).toLowerCase() === color.toLowerCase()) return;
+        const edits = matchingInk([...strokes].filter(canPaint),entity,field,hit.point);
+        const apply = undo => {
+            const patches = new Map();
+            for (const edit of edits) {
+                if (!patches.has(edit.id)) patches.set(edit.id,{});
+                patches.get(edit.id)[edit.field] = undo ? edit.before : color;
+            }
+            const objects = [...patches].map(([key,patch])=>[this._getActiveEntity(key),patch]);
+            if (!objects.every(([item])=>canPaint(item))) throw new Error('A drawing is no longer editable');
+            for (const [live,patch] of objects) {
+                for (const [key,value] of Object.entries(patch)) live.setInkColor(key,value);
+                this.grid.modules.get('core.spaces')?.api?.commitEntityTransform?.(live.id, {propertyOverrides:patch});
+            }
+        };
+        apply(false);
+        this.history.push({label:'recolor drawing', undo:()=>apply(true), redo:()=>apply(false)});
+    }
+
+    _paintText(id, componentId, before, after) {
+        const target = {kind:'object', id};
+        const components = () => this.grid.modules.get('core.components')?.api;
+        let expectedRevision = components()?.getComponentRevision(target);
+        if (!expectedRevision) return;
+        const apply = async value => {
+            const live = this._getActiveEntity(id);
+            if (!live || !this._canLocally('entity:modify',live.data.owner,live.data.mutationAccess) ||
+                !await components()?.setComponentProperty(target,componentId,'color',value,{expectedRevision})) {
+                throw new Error('Text is no longer editable');
+            }
+            expectedRevision = components()?.getComponentRevision(target);
+        };
+        this.history.runMutation(async () => {
+            await apply(after);
+            if (!this._destroyed && this._getActiveEntity(id)) this.history.push({
+                label:'recolor text', undo:()=>apply(before), redo:()=>apply(after)
+            });
+        }).catch(error=>this.grid.modules.get('core.ui')?.api?.showNotification?.(error.message,2500));
     }
 
     _applyStrokeShape(id, shape) {
@@ -3400,6 +3541,8 @@ export class WorldInteractions {
             submenu: editItems
         });
 
+        items.push(...this._flatlandOrderMenuItems([entity]));
+        items.push(...(ui.objectsMenu?.hierarchyMenuItems?.(entity) || []));
         const moveToLayer = this._layerMoveMenuItem([entity]);
         if (moveToLayer) items.push(moveToLayer);
 
@@ -4162,6 +4305,8 @@ export class WorldInteractions {
                     'entity:modify', target.data?.owner, target.data?.mutationAccess)),
                 action: () => this._beginGroupTransform(targets, mode)
             })),
+            ...this._flatlandOrderMenuItems(targets),
+            ...(ui.objectsMenu?.hierarchyMenuItems?.(entity, targets) || []),
             {
                 label: 'Clone All',
                 icon: 'grid:copy',
@@ -4487,11 +4632,12 @@ export class WorldInteractions {
         const configure = () => this._configureFreeTransformControls(controls, { flatland });
         configure();
         controls.attach(jointProxy);
+        const scaleLock = this._bindScaleLock(controls);
         const helper = controls.getHelper();
         helper.traverse(node => { node.renderOrder = 1_000_000; });
         scene.scene.add(helper);
         const session = this.freeTransform = {
-            entity, controls, transformObject: jointProxy, jointProxy, selectionDriven: true, flatland, releaseControlPicking,
+            entity, controls, scaleLock, transformObject: jointProxy, jointProxy, selectionDriven: true, flatland, releaseControlPicking,
             flatlandAdapter: null,
             hud: this._buildGizmoHud(controls, {
                 flatland, jointName: entity.data?.name || 'Joint', onModeChange: configure,
@@ -4632,6 +4778,7 @@ export class WorldInteractions {
         const configure = () => this._configureFreeTransformControls(controls, { flatland });
         configure();
         controls.attach(proxy);
+        const scaleLock = this._bindScaleLock(controls);
         const helper = controls.getHelper();
         helper.traverse(node => { node.renderOrder = 1_000_000; });
         scene.scene.add(helper);
@@ -4652,12 +4799,50 @@ export class WorldInteractions {
             }
             this._previewTransformEdit(this._gizmoUndoBefore);
         });
-        this.freeTransform = { entity: targets[0], targets, controls, transformObject: proxy,
+        this.freeTransform = { entity: targets[0], targets, controls, scaleLock, transformObject: proxy,
             groupProxy: proxy, flatlandAdapter: flatland ? adapter : null,
             hud: this._buildGizmoHud(controls, { flatland, onModeChange: configure }) };
         window.addEventListener('keydown', this._onFreeTransformKeyDown, true);
         window.addEventListener('keyup', this._onFreeTransformKeyUp, true);
         return true;
+    }
+
+    _pickTransformTarget(mode, x, y) {
+        const scene = this.grid.modules.get('core.scene');
+        const camera = interactionCamera(scene);
+        if (!camera || this._gizmoBusy() || this.moveState || this.rotateState || this.dragState
+            || this.boxState || this.entityPick || scene.freeLookActive || scene.cameraDirector?.activeId != null
+            || this.grid.modules.get('core.webxr')?.api?.isPresenting?.()) return;
+        const rect = scene.renderer.domElement.getBoundingClientRect();
+        const ray = new THREE.Raycaster();
+        setLayerAwareRaycasterFromCamera(ray, new THREE.Vector2(
+            (x - rect.left) / rect.width * 2 - 1,
+            1 - (y - rect.top) / rect.height * 2
+        ), camera);
+        const hit = intersectEntityPickupTarget(ray, scene.scene,
+            hits => scene._sortFlatlandIntersections?.(hits) || hits, { selection:false });
+        const entity = this._getActiveEntity(hit?.object.userData.entityId);
+        if (!entity || entity.type === 'core:avatar') {
+            if (this.freeTransform?.pointerTool) this._endFreeTransform();
+            return;
+        }
+        if (!this._canLocally('entity:modify', entity.data?.owner, entity.data?.mutationAccess)) {
+            this.grid.modules.get('core.ui')?.api?.showNotification?.('You cannot edit this object', 2500);
+            return;
+        }
+        try {
+            const joint = this._isJointTransformTarget(entity);
+            if (!(joint ? this._beginJointTransform(entity) : this._beginFreeTransform(entity))) return;
+            const session = this.freeTransform;
+            session.pointerTool = mode;
+            session.controls.setMode(mode);
+            this._configureFreeTransformControls(session.controls, {
+                flatland: session.flatland === true || !!session.flatlandAdapter
+            });
+            session.hud?.sync();
+        } catch (error) {
+            this.grid.modules.get('core.ui')?.api?.showNotification?.(error.message, 2500);
+        }
     }
 
     _beginFreeTransform(entity, { resizeOnly = false, resizePolicy = null } = {}) {
@@ -4703,6 +4888,7 @@ export class WorldInteractions {
             resizeOnly
         });
         controls.attach(transformObject);
+        const scaleLock = resizeOnly ? null : this._bindScaleLock(controls);
         const helper = controls.getHelper();
         helper.traverse(node => { node.renderOrder = 1_000_000; });
         scene.scene.add(helper);
@@ -4754,6 +4940,7 @@ export class WorldInteractions {
         this.freeTransform = {
             entity,
             controls,
+            scaleLock,
             transformObject,
             flatlandAdapter,
             resizeOnly,
@@ -4774,11 +4961,49 @@ export class WorldInteractions {
         return true;
     }
 
+    // Run before the adapter/write-back listener. Three computes every drag
+    // sample from its initial pose, so switching Shift never compounds scale.
+    _bindScaleLock(controls) {
+        const start = new THREE.Vector3();
+        const raw = new THREE.Vector3();
+        let held = false;
+        let scaling = false;
+        let sampled = false;
+        controls.addEventListener('dragging-changed', ({ value }) => {
+            scaling = value && controls.mode === 'scale';
+            sampled = false;
+            if (scaling) start.copy(controls.object.scale);
+        });
+        controls.addEventListener('objectChange', () => {
+            if (!scaling || controls.mode !== 'scale') return;
+            raw.copy(controls.object.scale);
+            sampled = true;
+            if (!held) return;
+            const factor = proportionalFactor(raw, start, controls.axis, ['x', 'y', 'z']);
+            controls.object.scale.copy(start).multiplyScalar(Math.max(1e-6, factor));
+        });
+        // Shift can already be down when the gizmo opens or a toolbar button
+        // can still own keyboard focus. Read the modifier on the actual press.
+        const press = event => { held = event.shiftKey === true; };
+        const canvas = controls.domElement;
+        canvas.addEventListener('pointerdown', press, true);
+        return {
+            set(on) {
+                if (held === on) return;
+                held = on;
+                if (!scaling || !sampled || controls.mode !== 'scale') return;
+                controls.object.scale.copy(raw);
+                controls.dispatchEvent({ type:'objectChange' });
+            },
+            dispose() { canvas.removeEventListener('pointerdown', press, true); }
+        };
+    }
+
     _onFreeTransformKeyDown(event) {
         if (!this.freeTransform) return;
-        if (keyboardEventTargetsInteractiveUI(event)) return;
+        if (keyboardEventTargetsInteractiveUI(event)
+            && !(event.key === 'Shift' && this.freeTransform.controls.dragging)) return;
 
-        // Shift held: snap position/rotation/scale to fixed steps.
         if (event.key === 'Shift') {
             this._setGizmoSnap(true);
             return;
@@ -4811,7 +5036,8 @@ export class WorldInteractions {
         if (!controls) return;
         controls.setTranslationSnap(on ? SNAP_POSITION : null);
         controls.setRotationSnap(on ? THREE.MathUtils.degToRad(SNAP_ROTATION) : null);
-        controls.setScaleSnap(on ? SNAP_SCALE : null);
+        if (this.freeTransform.resizeOnly) controls.setScaleSnap(on ? SNAP_SCALE : null);
+        else this.freeTransform.scaleLock?.set(on);
     }
 
     // Floating toolbar shown while the gizmo is active: mode buttons, a
@@ -4878,10 +5104,6 @@ export class WorldInteractions {
         }
 
         const hint = document.createElement('span');
-        hint.textContent = resizeOnly
-            ? `${resizePolicy?.resizeMode === 'free' ? 'Free X/Y' : 'Proportional'}${flatland ? ' · Flatland' : ''} · ⇧ snap`
-            : flatland ? 'Flatland axes · ⇧ snap' : '⇧ snap';
-        hint.title = 'Hold Shift while dragging to snap';
         hint.style.cssText = 'color:#777;padding:0 4px;';
         hud.appendChild(hint);
 
@@ -4906,6 +5128,11 @@ export class WorldInteractions {
         }
 
         const sync = () => {
+            const lock = controls.mode === 'scale' && !resizeOnly;
+            hint.textContent = resizeOnly
+                ? `${resizePolicy?.resizeMode === 'free' ? 'Free X/Y' : 'Proportional'}${flatland ? ' · Flatland' : ''} · ⇧ snap`
+                : `${flatland ? 'Flatland axes · ' : ''}⇧ ${lock ? 'keep ratio' : 'snap'}`;
+            hint.title = lock ? 'Hold Shift to scale proportionally' : 'Hold Shift while dragging to snap';
             for (const [mode, btn] of modeButtons) {
                 const active = controls.mode === mode;
                 btn.setAttribute('aria-pressed', String(active));
@@ -4933,7 +5160,8 @@ export class WorldInteractions {
             groupProxy,
             jointProxy,
             selectionDriven,
-            releaseControlPicking
+            releaseControlPicking,
+            scaleLock
         } = this.freeTransform;
         this.freeTransform = null;
 
@@ -4955,6 +5183,7 @@ export class WorldInteractions {
         hud?.destroy?.();
         hud?.el?.remove();
         releaseControlPicking?.();
+        scaleLock?.dispose();
         controls.detach();
         controls.getHelper().removeFromParent();
         controls.dispose();
@@ -9087,6 +9316,7 @@ export class WorldInteractions {
         };
         if (data.visible === false) meta.visible = false;
         if (data.movementLocked === true) meta.movementLocked = true;
+        if (flatlandOrder(data.flatlandOrder)) meta.flatlandOrder = data.flatlandOrder;
         // Ambient motion is an authored object property, so dropping a spinning
         // object into a folder must not quietly stop it.
         for (const flag of ['animate', 'rotate', 'rotateX', 'rotateZ']) {

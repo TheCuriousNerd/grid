@@ -1,3 +1,13 @@
+// Only call on newly imported or cloned folder metadata. Expanded children
+// use their own saved flags and must never depend on the viewer's settings.
+export function disableImportedChildBobbing(children) {
+    for (const child of children) {
+        if (!child || typeof child !== 'object') continue;
+        if (child.bob === undefined) child.bob = false;
+        if (Array.isArray(child.children)) disableImportedChildBobbing(child.children);
+    }
+}
+
 const GENERIC_MIME_TYPES = new Set([
     '',
     'application/binary',

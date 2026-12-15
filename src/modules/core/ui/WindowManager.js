@@ -181,6 +181,9 @@ export function clampDesktopWindowPosition({
     };
 }
 
+// Above the grid surface, below floor ink (0.01 world units).
+const FLATLAND_WINDOW_HEIGHT = 0.005;
+
 function placedWindowDistance(rect, camera) {
     const width = Math.max(1, Number(rect?.width) || 260) * WINDOW_WORLD_SCALE;
     const height = Math.max(1, Number(rect?.height) || 180) * WINDOW_WORLD_SCALE;
@@ -4037,7 +4040,7 @@ export class WindowManager {
 
         const rect = win.el.getBoundingClientRect();
 
-        // Spawn the anchor entity facing the user. Tall windows (notably the
+        // In spatial view the anchor faces the user. Tall windows (notably the
         // Objects hierarchy) need more than the old fixed 3.5 m distance or
         // their title bar starts outside the viewport and the window appears
         // stuck immediately after placement.
@@ -4045,11 +4048,15 @@ export class WindowManager {
             || scene.renderCamera
             || scene.navigationCamera
             || scene.camera;
-        const sizingCamera = scene.api?.getViewMode?.() === 'flatland'
+        const flatland = scene.api?.getViewMode?.() === 'flatland';
+        const sizingCamera = flatland
             ? scene.camera || interactionCamera
             : interactionCamera || scene.camera;
         const distance = placedWindowDistance(rect, sizingCamera);
-        const placement = scene.api?.getPlacementPose?.({ distance, minY: 0.5 });
+        const placement = scene.api?.getPlacementPose?.({
+            distance, minY: flatland ? FLATLAND_WINDOW_HEIGHT : 0.5
+        });
+        const onGrid = flatland || placement?.source === 'flatland-player';
         let pos;
         let rotationY;
         if (placement?.position) {
@@ -4059,7 +4066,7 @@ export class WindowManager {
                 placement.position.z
             );
             rotationY = Number(placement.rotation?.y) || 0;
-            if (placement.source !== 'flatland-player' && interactionCamera) {
+            if (!onGrid && interactionCamera) {
                 this._cascadePlacedWindowPosition(pos, rect, interactionCamera);
             }
         } else {
@@ -4071,15 +4078,17 @@ export class WindowManager {
                 camera.position.x - pos.x,
                 camera.position.z - pos.z
             );
-            this._cascadePlacedWindowPosition(pos, rect, camera);
+            if (!onGrid) this._cascadePlacedWindowPosition(pos, rect, camera);
         }
 
         this._placing = true;
         let entity;
         try {
             entity = await entities.api.spawn('core:window', {
-                position: { x: pos.x, y: Math.max(pos.y, 0.5), z: pos.z },
-                rotation: { x: 0, y: rotationY, z: 0 },
+                // Author the pose only on placement. Reopening or changing
+                // views must keep the saved transform, including later edits.
+                position: { x: pos.x, y: onGrid ? FLATLAND_WINDOW_HEIGHT : Math.max(pos.y, 0.5), z: pos.z },
+                rotation: onGrid ? { x: -Math.PI / 2, y: 0, z: 0 } : { x: 0, y: rotationY, z: 0 },
                 // A private anchor is still a shared spatial object, so use a
                 // generic title in its serialized data. The owner keeps the
                 // real title solely in the live DOM view.

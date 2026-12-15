@@ -17,7 +17,7 @@ import { composeMovementInput } from '../../../core/movementInput.js';
 import { getSpaceUserMovementSettings } from '../spaces/SpaceUserPolicy.js';
 import { AVATAR_DISC_CENTER_HEIGHT } from '../../../core/avatarDisc.js';
 import { splitSerializedColor } from '../../../core/color.js';
-import { FlatlandPresentationManager } from '../../../core/FlatlandPresentation.js';
+import { DEFAULT_FLATLAND_MODEL_VIEW, FLATLAND_MODEL_VIEWS, FlatlandPresentationManager } from '../../../core/FlatlandPresentation.js';
 import { keyboardEventTargetsInteractiveUI } from '../input/InputController.js';
 import { createGaussianSplatRenderer } from '../assets/GaussianSplatSupport.js';
 import { PLACED_WINDOW_PUNCH_LAYER } from '../ui/WindowManager.js';
@@ -2057,7 +2057,10 @@ export default {
         this._flatlandViewPersistTimer = null;
         this._flatlandForward = new THREE.Vector3(0, 0, -1);
         this._flatlandRight = new THREE.Vector3(1, 0, 0);
+        const modelView = previousState?.flatlandModelView ?? grid.storage?.get?.('flatlandModelView');
+        this.flatlandModelView = FLATLAND_MODEL_VIEWS.includes(modelView) ? modelView : DEFAULT_FLATLAND_MODEL_VIEW;
         this.flatlandPresentationManager = new FlatlandPresentationManager({
+            getModelView: () => this.flatlandModelView,
             getEntities: () => this.grid.modules.get('core.entities')?.api?.getAll?.() || [],
             getPolicy: (entity) => this.grid.modules.get('core.entities')?.api
                 ?.getFlatlandPresentationPolicy?.(entity),
@@ -2257,6 +2260,7 @@ export default {
     },
 
     onUnload(grid, { reloading } = {}) {
+        this._pendingColorSample = null;
         this._disposeBrowserCameraDrag?.();
         const retainedBroadcast = reloading
             ? this.broadcastRenderer?.getRetainedState?.() || null : null;
@@ -2401,6 +2405,7 @@ export default {
                 cameraMode: this.cameraMode,
                 viewMode: this.viewMode,
                 flatlandViewHeight: this.flatlandViewHeight,
+                flatlandModelView: this.flatlandModelView,
                 flatlandPlayerPosition: this.flatlandPlayerPosition?.clone?.() || null,
                 flatlandPlayerYaw: this.flatlandPlayerYaw,
                 spatialPlayerYaw: this.spatialPlayerYaw,
@@ -2600,6 +2605,18 @@ export default {
 
         getInteractionCamera() {
             return this.renderCamera || this.navigationCamera || this.camera || null;
+        },
+
+        getFlatlandModelView() {
+            return this.flatlandModelView;
+        },
+
+        setFlatlandModelView(view) {
+            if (!FLATLAND_MODEL_VIEWS.includes(view) || view === this.flatlandModelView) return false;
+            this.flatlandModelView = view;
+            this.grid.storage?.set?.('flatlandModelView',view);
+            this.grid.modules.emit('camera:flatland-model-view-changed',{view});
+            return true;
         },
 
         isFlatlandPresentationActive() {
@@ -3180,6 +3197,11 @@ export default {
                     try {
                         if (this.postProcessManager) this.postProcessManager.render(renderDelta);
                         else this.renderer.render(this.scene, camera);
+                        if (this._pendingColorSample) {
+                            const sample = this._pendingColorSample;
+                            this._pendingColorSample = null;
+                            sample();
+                        }
                     } finally {
                         if (clear.mode === 'color' || clear.mode === 'transparent') {
                             this.scene.background = previousBackground;
@@ -4385,6 +4407,26 @@ export default {
         );
         this.renderQualityManager?.setDevicePixelRatio?.(window.devicePixelRatio);
         this._applyRenderQuality('resize', { resize: true });
+    },
+
+    // The default WebGL buffer is discarded after presentation. Read just
+    // one pixel after the next main render, including textures and effects.
+    _sampleSceneColor(x, y, receive) {
+        const sample = () => {
+            const rect = this.renderer.domElement.getBoundingClientRect();
+            const gl = this.renderer.getContext();
+            if (!rect.width || !rect.height || gl.isContextLost()) return;
+            const px = Math.floor((x - rect.left) * gl.drawingBufferWidth / rect.width);
+            const py = Math.floor((y - rect.top) * gl.drawingBufferHeight / rect.height);
+            if (px < 0 || py < 0 || px >= gl.drawingBufferWidth || py >= gl.drawingBufferHeight) return;
+            const pixel = new Uint8Array(4);
+            gl.readPixels(px, gl.drawingBufferHeight - 1 - py, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, pixel);
+            if (pixel[3]) receive('#' + Array.from(pixel.subarray(0,3), c => c.toString(16).padStart(2,'0')).join(''));
+        };
+        this._pendingColorSample = sample;
+        return () => {
+            if (this._pendingColorSample === sample) this._pendingColorSample = null;
+        };
     },
 
     onUpdate(deltaTime) {

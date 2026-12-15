@@ -4911,3 +4911,29 @@ test('owner advertises only bounded editor/admin presentation roles when disc ex
     properties.exemptIdentityDiscAdmins = false;
     assert.equal(h.manager._avatarRolesForLayer(PERSONAL_LAYER), null);
 });
+
+test('stroke paint deltas restore and clear fills while rejecting malformed colors', () => {
+    const snapshot = {type:'core:stroke', data:{color:'#123456'}};
+    const patch = properties => SpaceManager.prototype._applyEntityPropertyPatch(snapshot, properties);
+    assert.equal(patch({strokeFill:'#aaaaaa', color:'#ffffff'}), true);
+    assert.deepEqual(snapshot.data, {strokeFill:'#aaaaaa', color:'#ffffff'});
+    assert.equal(patch({strokeFill:['#abcdef'], color:'invalid'}), false);
+    assert.equal(snapshot.data.strokeFill, '#aaaaaa');
+    assert.equal(patch({strokeFill:null}), true);
+    assert.equal(snapshot.data.strokeFill, null);
+});
+
+test('Flatland order patches replicate overrides and explicit reset, ignoring invalid values', () => {
+    const manager = Object.create(SpaceManager.prototype);
+    const entity = {data:{flatlandOrder:-1}};
+    const target = {data:{}};
+    const patch = manager._entityPropertyPatch(entity);
+    assert.equal(manager._applyEntityPropertyPatch(target,patch),true);
+    assert.equal(target.data.flatlandOrder,-1);
+    for (const flatlandOrder of ['1',true,5,null]) {
+        assert.equal(manager._applyEntityPropertyPatch(target,{flatlandOrder}),false);
+        assert.equal(target.data.flatlandOrder,-1);
+    }
+    assert.equal(manager._applyEntityPropertyPatch(target,{flatlandOrder:0}),true);
+    assert.equal(Object.hasOwn(target.data,'flatlandOrder'),false);
+});

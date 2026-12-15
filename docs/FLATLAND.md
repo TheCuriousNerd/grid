@@ -102,7 +102,21 @@ session has returned control to desktop navigation.
 
 ## Object presentation and overlap
 
-Upright objects use their projected front to determine the canvas angle;
+The **Model view** button beside Rotate cycles between **Front**, **Top Down**
+and **Isometric**. Right-click it or press Down Arrow while it has focus to
+choose a view. **Isometric** is the default. Grid remembers your choice for the local profile.
+
+- **Front** uses the original Flatland presentation described below.
+- **Top Down** shows the model from directly overhead in its spatial orientation.
+- **Isometric** shows the model from above and to the side, with equal
+  foreshortening on all three axes.
+
+The angle applies to visible imported models, solid primitives and groups
+with enabled Model or Mesh Renderer components. The camera, grid, image
+cards, drawings, windows and stacking order stay in place. Each model turns
+around its own anchor for display, without modifying the saved transform.
+
+In Front view, upright objects use their projected front to determine the canvas angle;
 objects already authored flat use their projected up axis. The stronger of
 these projections determines the angle, so small upright pitch does not turn
 an almost-zero projected up vector into an arbitrary canvas roll. Intentional
@@ -113,8 +127,13 @@ grid, without face-user yaw. Images placed in the normal 3D view keep their
 auto-facing rotation when entering Flatland. Explicit rotations from saves,
 copies, and later edits are preserved in both views.
 
-Objects overlap as seen from a point infinitely south looking north: greater
-world-anchor Z renders on top of smaller Z, regardless of avatar position,
+Right-click an object or selection in Flatland and open **Flatland order**.
+**Keep on Top** draws it above **Automatic** objects. **Keep Below** draws
+it underneath them. Use the Objects list to reach a covered object. Choosing
+**Automatic** removes the override. This choice travels with the object in
+saves and shared spaces. It leaves the 3D transform and material opacity intact.
+
+Within each level, greater world-anchor Z renders on top of smaller Z, regardless of avatar position,
 object height, rotation, or media/model type. Exact-Z ties use ascending entity
 ID, with the later ID on top. Hierarchy roots use their actual world anchors.
 Ground-policy surfaces retain ordinary floor depth behind presented objects.
@@ -122,17 +141,37 @@ Ground-policy surfaces retain ordinary floor depth behind presented objects.
 Viewer-local material copies map each object's projected geometry into a
 separate bounded clip-depth band. Internal model depth remains ordered within
 its band, and geometry, lighting and shadow transforms remain unchanged.
-Transparent content also draws north to south for correct blending. Picking
+Transparent content follows the same order for correct blending. Picking
 uses the same entity ordering. Leaving Flatland restores the original materials,
 render order and matrices; scene unload also disposes cached temporary materials.
-No presentation depth is saved or replicated.
+Only the order override is stored. The renderer computes depth bands locally.
 
 Flatland Rotate mode and middle-drag rotation turn around world Y using
 horizontal movement. Vertical movement and Alt do not introduce hidden pitch
 or roll; Shift in Rotate mode snaps the planar turn to 15-degree increments.
 Free Transform uses X/Z translation, Y rotation and local width/height scaling.
+Hold Shift while scaling to preserve the proportions at the start of the drag.
+Release Shift during the drag to return to the selected axes.
 The Y rotation ring uses planar angular motion, independent of camera altitude,
 and its helper renders above object content.
+
+## Toolbar and import defaults
+
+Drag the move handle at the left edge of the Flatland toolbar to reposition it.
+Right-click the toolbar to hide it. Right-click the Flatland button, the
+Pointer Tools button or the body of the Pointer Tools window to show or hide
+the toolbar without changing views. **Cyberdeck → Settings → General →
+Placement** also has **Show Flatland toolbar**. The toolbar remembers its
+position and stays out of sight in 3D.
+
+Choose **Scale** or **Rotate** in the toolbar or Pointer Tools, then click
+an editable object to show its transform handles. Drag a handle to edit the
+object. Click an empty part of the canvas or choose **Done** to dismiss the
+handles. The tool stays assigned for the next object.
+
+Turn off **Bob imported files and folders** in the same section to keep new
+imports still in either view. Existing objects keep their own Bob setting,
+which you can change in Properties.
 
 ## Navigation and input
 
@@ -237,6 +276,11 @@ object remains billboarded for the entire gesture while proxy changes are
 converted back to its canonical transform. Move exposes world X/Z, rotate
 exposes world Y, and resize/scale exposes the presented local width and height;
 the camera-facing correction itself is never absorbed into a saved rotation.
+
+Using **Place in world** from Flatland lays a desktop window face-up just
+above the grid, with the title bar toward the top of the canvas. The window
+stays flat when you switch to 3D. Switching views leaves existing anchors
+unchanged. Windows placed from 3D still start upright and face you.
 
 New placements use the current orthographic view height to target roughly ten
 percent of the canvas height. The multiplier starts at 1x when closely zoomed,

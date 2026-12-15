@@ -17,9 +17,9 @@ function signedMagnitude(value, signSource, min, max) {
     return sign * clamp(Math.abs(finiteScale(value, sign * min)), min, max);
 }
 
-function proportionalFactor(current, start, axis) {
+export function proportionalFactor(current, start, axis, axes = ['x', 'y']) {
     const candidates = [];
-    for (const key of ['x', 'y']) {
+    for (const key of axes) {
         if (axis && !axis.includes(key.toUpperCase())) continue;
         const initial = finiteScale(start?.[key], 1);
         const next = finiteScale(current?.[key], initial);

@@ -10,6 +10,21 @@ export const FLATLAND_PRESENTATION_POLICIES = Object.freeze([
 
 export const DEFAULT_FLATLAND_PRESENTATION_POLICY = 'upright';
 
+export const DEFAULT_FLATLAND_MODEL_VIEW = 'isometric';
+export const FLATLAND_MODEL_VIEWS = Object.freeze(['front', 'top', 'isometric']);
+const MODEL_PRIMITIVES = new Set(['core:cube','core:sphere','core:pyramid','core:cylinder','core:capsule','core:torus']);
+// View from equal distances along +X, +Y and +Z. The canvas camera still
+// looks down -Y, so this is a temporary basis change around each model.
+const ISOMETRIC_BASIS = new THREE.Matrix4().makeRotationX(-Math.atan(Math.SQRT2))
+    .multiply(new THREE.Matrix4().makeRotationY(-Math.PI/4));
+
+function isModel(entity) {
+    if (entity.type === 'core:file') return entity.modelGroup?.visible === true && entity._modelLoaded === true;
+    if (MODEL_PRIMITIVES.has(entity.type)) return true;
+    return entity.type === 'core:group' && entity.data?.components?.some(component =>
+        component.enabled !== false && (component.type === 'model' || component.type === 'mesh-renderer'));
+}
+
 const PRESENTED_POLICIES = new Set(['upright', 'camera-facing']);
 const FLATLAND_CAMERA_DIRECTION = new THREE.Vector3(0, 1, 0);
 const FLATLAND_CANVAS_UP = new THREE.Vector3(0, 0, -1);
@@ -47,7 +62,8 @@ function shouldPresent(policy) {
  * next simulation tick. Entity position/rotation/scale are never changed.
  */
 export class FlatlandPresentationManager {
-    constructor({ getEntities, getPolicy, isActive, getCamera } = {}) {
+    constructor({ getEntities, getPolicy, isActive, getCamera, getModelView = () => DEFAULT_FLATLAND_MODEL_VIEW } = {}) {
+        this.getModelView = getModelView;
         this.getEntities = typeof getEntities === 'function' ? getEntities : () => [];
         this.getPolicy = typeof getPolicy === 'function'
             ? getPolicy
@@ -76,13 +92,22 @@ export class FlatlandPresentationManager {
     }
 
     presents(entity) {
-        return !!entity && !this.suspended.has(entity)
-            && this.isActive() === true
-            && shouldPresent(this.policyFor(entity));
+        if (!entity || this.suspended.has(entity) || this.isActive() !== true) return false;
+        const policy = this.policyFor(entity);
+        return shouldPresent(policy) || (this.getModelView() === 'isometric' &&
+            policy === 'canonical' && isModel(entity));
     }
 
     compose(entity, baseMatrix, target = new THREE.Matrix4()) {
         if (!baseMatrix?.isMatrix4 || !this.presents(entity)) return null;
+        const view = this.getModelView();
+        if (view !== 'front' && isModel(entity)) {
+            if (view === 'top') return target.copy(baseMatrix);
+            if (view === 'isometric') {
+                this._position.setFromMatrixPosition(baseMatrix);
+                return target.copy(baseMatrix).premultiply(ISOMETRIC_BASIS).setPosition(this._position);
+            }
+        }
         baseMatrix.decompose(this._position, this._quaternion, this._scale);
 
         // Use projected up for flat-authored content and projected opposite

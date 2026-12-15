@@ -623,3 +623,35 @@ test('a core.ui reload rebuilds the buttons and keeps what the user chose', (t) 
     assert.equal(after.x, 120);
     assert.equal(after.y, 64);
 });
+
+test('Pointer Tools menu controls the Flatland toolbar independently of the launcher', t => {
+    const h = harness(t);
+    let view = 'flatland';
+    const get = h.grid.modules.get.bind(h.grid.modules);
+    h.grid.modules.get = id => id === 'core.scene' ? {api:{getViewMode:()=>view}} : get(id);
+    const spatial = h.manager.create({
+        id:'core.ui:spatial-tools', owner:'core.ui', chrome:'bare', content:document.createElement('div')
+    });
+    const toolbar = h.manager.create({
+        id:'core.ui:canvas-tools', owner:'core.ui', chrome:'bare', content:document.createElement('div')
+    });
+    const launcher = h.handle('pointer-tools');
+    const menu = () => {
+        launcher.el.dispatch('contextmenu', { clientX:40, clientY:60 });
+        return h.contextMenus.at(-1).items;
+    };
+    assert.equal(menu()[0].label, 'Hide Flatland toolbar');
+    menu()[0].action();
+    assert.equal(toolbar.visible, false);
+    assert.equal(launcher.visible, true);
+    assert.equal(menu()[0].label, 'Show Flatland toolbar');
+    menu()[0].action();
+    assert.equal(toolbar.visible, true);
+    assert.equal(menu()[1].label, 'Hide Pointer Tools button');
+    view = 'spatial';
+    assert.equal(menu()[0].label, 'Hide pointer toolbar');
+    menu()[0].action();
+    assert.equal(spatial.visible, false);
+    assert.equal(toolbar.visible, true);
+    assert.equal(menu()[0].label, 'Show pointer toolbar');
+});

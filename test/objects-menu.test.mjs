@@ -10991,3 +10991,151 @@ test('an explicitly cancelled clipboard read does not reopen recovery or report 
     assert.equal(h.spawned.length, 0);
     assert.deepEqual(h.notifications, []);
 });
+
+test('Free Transform Shift constrains the current drag from its starting proportions in both views', t => {
+    createHarness(t);
+    for (const flatland of [false, true]) {
+        const canvas = {
+            style: {}, addEventListener() {}, removeEventListener() {},
+            ownerDocument: { addEventListener() {}, removeEventListener() {} }
+        };
+        const scene = {
+            camera:new THREE.PerspectiveCamera(), scene:new THREE.Scene(), renderer:{ domElement:canvas },
+            api:{ isFlatlandPresentationActive:() => flatland, getFlatlandPresentationMatrix:(_, matrix) => matrix }
+        };
+        const entity = { id:'wide', mesh:new THREE.Object3D(), data:{},
+            position:new THREE.Vector3(), rotation:new THREE.Euler(), scale:new THREE.Vector3(4,2,1) };
+        entity.mesh.scale.copy(entity.scale);
+        const wi = Object.create(WorldInteractions.prototype);
+        let commits = 0;
+        Object.assign(wi, {
+            grid:{ modules:{ get:id => id === 'core.scene' ? scene : null } },
+            _beginTransformEdit() {}, _releaseTransformEdit() {}, _syncPreviewMesh() {},
+            _buildGizmoHud() {}, _snapshotTransforms:() => [{}], _pushTransformUndo() { commits++; }
+        });
+        wi._beginFreeTransform(entity);
+        const { controls, transformObject } = wi.freeTransform;
+        controls.axis = 'X';
+        controls.dragging = true;
+        transformObject.scale.x = 6;
+        controls.dispatchEvent({ type:'objectChange' });
+        assert.deepEqual(entity.scale.toArray(), [6,2,1]);
+        wi._onFreeTransformKeyDown({ key:'Shift' });
+        assert.deepEqual(entity.scale.toArray(), [6,3,1.5]);
+        assert.equal(controls.scaleSnap, null);
+        assert.ok(controls.rotationSnap && controls.translationSnap);
+        wi._onFreeTransformKeyUp({ key:'Shift' });
+        assert.deepEqual(entity.scale.toArray(), [6,2,1]);
+        wi._onFreeTransformKeyDown({ key:'Shift' });
+        controls.dragging = false;
+        wi._onFreeTransformKeyUp({ key:'Shift' });
+        assert.deepEqual(entity.scale.toArray(), [6,3,1.5]);
+        assert.equal(commits,1);
+        wi._endFreeTransform();
+    }
+});
+
+test('right-click parenting uses the clicked anchor, preserves branches, and detaches one child with undo', async t => {
+    const objects = ['first','anchor','second','leaf'].map((id,i) => {
+        const object = makeEntity(id, 'core:cube', { name:id });
+        object.data.components = [];
+        object.position = new THREE.Vector3(i * 3, 1, 0);
+        object.rotation = new THREE.Euler();
+        object.scale = new THREE.Vector3(1,1,1);
+        object.mesh = new THREE.Group();
+        object.mesh.position.copy(object.position);
+        return object;
+    });
+    const [first,anchor,second,leaf] = objects;
+    const h = createHarness(t,{ entities:objects, activeIds:objects.map(e => e.id) });
+    const get = id => objects.find(e => e.id === id);
+    h.modulesById.get('core.entities').api.get = get;
+    const components = {
+        addComponent({ id },type,properties) {
+            const component = { id:'component-'+id, type, version:1, enabled:true, properties };
+            get(id).data.components.push(component);
+            return component;
+        },
+        removeComponent({ id },componentId) {
+            const object = get(id);
+            object.data.components = object.data.components.filter(c => c.id !== componentId);
+            return true;
+        }
+    };
+    h.modulesById.set('core.components', { api:components });
+    components.addComponent(leaf,'parent-attachment',{parentObjectId:first.id,localX:9});
+    const ui = h.modulesById.get('core.ui');
+    const wi = new WorldInteractions(h.grid,h.windowManager);
+    ui.worldInteractions = wi;
+    ui.objectsMenu = h.menu;
+    let denied = false;
+    wi._canLocally = () => !denied;
+    const select = objects => { wi.selection = new Map(objects.map(entity => [entity.id,{entity}])); };
+    const menu = (entity,source='world') => {
+        wi._onEntityRightClick({ entityId:entity.id, screenX:20,screenY:30,source });
+        return h.contextMenus.at(-1).items;
+    };
+    const parentItem = entity => menu(entity).find(item => item.label === 'Parent selection to this object');
+    select(objects);
+    assert.equal(parentItem(leaf).disabled,true, 'cannot move a branch under its own descendant');
+    const stale = parentItem(anchor);
+    select([first,anchor]);
+    assert.equal(await stale.action(),false);
+    select(objects);
+    const item = parentItem(anchor);
+    denied = true;
+    assert.equal(await item.action(),false);
+    assert.equal(first.data.components.length,0);
+    denied = false;
+    assert.equal(await parentItem(anchor).action(),true);
+    const parentOf = entity => entity.data.components[0]?.properties.parentObjectId;
+    assert.deepEqual(objects.map(parentOf),['anchor',undefined,'anchor','first']);
+    assert.equal(first.data.components[0].properties.localX,-3);
+    assert.equal(second.data.components[0].properties.localX,3);
+    assert.equal(wi.history.undoStack.length,1);
+    await wi.history.undo();
+    assert.deepEqual(objects.map(parentOf),[undefined,undefined,undefined,'first']);
+    await wi.history.redo();
+    assert.equal(parentOf(first),anchor.id);
+    assert.equal(menu(first).some(i => i.label === 'Unparent this object'),true);
+    select([first]);
+    anchor.position.x += 10;
+    const detach = menu(first,'objects-menu').find(i => i.label === 'Unparent');
+    assert.equal(await detach.action(),true);
+    assert.equal(first.position.x,10);
+    assert.deepEqual(objects.map(parentOf),[undefined,undefined,'anchor','first']);
+    assert.equal(menu(first).some(i => i.label === 'Unparent'),false);
+    await wi.history.undo();
+    assert.equal(parentOf(first),anchor.id);
+});
+
+test('Flatland order menu supports mixed selections, reset, undo and stale targets', async t => {
+    const a = makeEntity('above','core:cube');
+    a.data.flatlandOrder = 1;
+    const b = makeEntity('normal','core:cube',{});
+    const harness = createHarness(t,{entities:[a,b],activeIds:[a.id,b.id]});
+    const objects = new Map([[a.id,a],[b.id,b]]);
+    harness.modulesById.get('core.entities').api.get = id=>objects.get(id);
+    let active = false;
+    harness.modulesById.set('core.scene',{api:{isFlatlandPresentationActive:()=>active}});
+    const commits = [];
+    harness.modulesById.get('core.spaces').api.commitEntityTransform = (id,opts)=>commits.push([id,opts]);
+    const wi = new WorldInteractions(harness.grid,harness.windowManager);
+    assert.deepEqual(wi._flatlandOrderMenuItems([a]),[]);
+    active = true;
+    const choices = targets => wi._flatlandOrderMenuItems(targets)[0].submenu;
+    assert.deepEqual(choices([a,b]).map(c=>c.checked),[false,false,false]);
+    choices([a,b]).find(c=>c.label==='Keep Below').action();
+    assert.deepEqual([a.data.flatlandOrder,b.data.flatlandOrder],[-1,-1]);
+    await wi.history.undo();
+    assert.deepEqual([a.data.flatlandOrder,b.data.flatlandOrder],[1,undefined]);
+    assert.equal(commits.at(-1)[1].propertyOverrides.flatlandOrder,0);
+    await wi.history.redo();
+    assert.deepEqual([a.data.flatlandOrder,b.data.flatlandOrder],[-1,-1]);
+    choices([a,b]).find(c=>c.label==='Automatic').action();
+    assert.deepEqual([a.data.flatlandOrder,b.data.flatlandOrder],[undefined,undefined]);
+    const stale = choices([a,b]).find(c=>c.label==='Keep on Top');
+    objects.delete(b.id);
+    stale.action();
+    assert.equal(a.data.flatlandOrder,undefined);
+});
