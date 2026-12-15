@@ -4,6 +4,10 @@ import { splitSerializedColor } from '../../../../core/color.js';
 const CANVAS_WIDTH = 1024;
 const CANVAS_HEIGHT = 512;
 const CANVAS_MAX_DIMENSION = Math.max(CANVAS_WIDTH, CANVAS_HEIGHT);
+const MIN_FONT_SIZE = 8;
+const MAX_FONT_SIZE = 256;
+const MIN_PADDING = 20;
+const LINE_HEIGHT = 1.18;
 const WORLD_UP = new THREE.Vector3(0, 1, 0);
 
 function finiteNumber(value, fallback, min = -Infinity, max = Infinity) {
@@ -85,6 +89,28 @@ export function wrapTextLines(context, text, maxWidth, fontSize) {
         lines.push(current);
     }
     return lines.length ? lines : [''];
+}
+
+function textLayout(context, text, width, fontSize) {
+    const padding = Math.max(MIN_PADDING, Math.round(fontSize * 0.55));
+    const lineHeight = fontSize * LINE_HEIGHT;
+    context.font = `600 ${fontSize}px Inter, system-ui, sans-serif`;
+    const lines = wrapTextLines(context, text, width - padding * 2, fontSize);
+    return { padding, lineHeight, lines };
+}
+
+// Size new canvas signs for the same raster and line breaks used by _redraw.
+export function fitCanvasTextSign(context, text, em) {
+    context.font = '600 100px Inter, system-ui, sans-serif';
+    const lines = text.split('\n');
+    const w = Math.max(4, ...lines.map(line => measuredWidth(context, line, 100) / 100 + 1.4));
+    const h = lines.length * LINE_HEIGHT + 1.4;
+    const fontSize = THREE.MathUtils.clamp(Math.floor(CANVAS_MAX_DIMENSION / Math.max(w, h)), MIN_FONT_SIZE, MAX_FONT_SIZE);
+    const extra = Math.max(0, 2 * MIN_PADDING / fontSize - 1.1);
+    const width = Math.min(w + extra, CANVAS_MAX_DIMENSION / fontSize);
+    const { padding, lineHeight, lines: wrapped } = textLayout(context, text, Math.floor(width * fontSize), fontSize);
+    const height = Math.max(h + extra, Math.ceil(2 * padding + wrapped.length * lineHeight) / fontSize);
+    return { width: width * em, height: height * em, fontSize };
 }
 
 export class TextSignComponentRuntime {
@@ -180,9 +206,7 @@ export class TextSignComponentRuntime {
         const context = this.canvasContext;
         const width = this.canvas.width;
         const height = this.canvas.height;
-        const fontSize = finiteNumber(properties.fontSize, 96, 8, 256);
-        const padding = Math.max(20, Math.round(fontSize * 0.55));
-        const lineHeight = fontSize * 1.18;
+        const fontSize = finiteNumber(properties.fontSize, 96, MIN_FONT_SIZE, MAX_FONT_SIZE);
         const alignment = ['left', 'right', 'center'].includes(properties.alignment)
             ? properties.alignment
             : 'center';
@@ -200,12 +224,11 @@ export class TextSignComponentRuntime {
         context.fillRect(0, 0, width, height);
         context.restore();
 
-        context.font = `600 ${fontSize}px Inter, system-ui, sans-serif`;
+        const { padding, lineHeight, lines } = textLayout(context, properties.text || 'Text', width, fontSize);
         context.textAlign = alignment;
         context.textBaseline = 'middle';
         context.fillStyle = textColor.rgb;
         context.globalAlpha = textColor.alpha;
-        const lines = wrapTextLines(context, properties.text || 'Text', width - padding * 2, fontSize);
         const maxLines = Math.max(1, Math.floor((height - padding * 2) / lineHeight));
         const visible = lines.slice(0, maxLines);
         if (lines.length > maxLines) {
@@ -298,7 +321,7 @@ export function createTextSignComponentDefinition() {
                 type: 'string', label: 'Text', multiline: true, rows: 4,
                 placeholder: 'Welcome\nAdd another line'
             },
-            fontSize: { type: 'number', label: 'Font size', min: 8, max: 256, step: 1 },
+            fontSize: { type: 'number', label: 'Font size', min: MIN_FONT_SIZE, max: MAX_FONT_SIZE, step: 1 },
             color: { type: 'color', label: 'Text color' },
             backgroundColor: { type: 'color', label: 'Background color' },
             backgroundOpacity: { type: 'number', label: 'Background opacity', min: 0, max: 1, step: 0.05 },

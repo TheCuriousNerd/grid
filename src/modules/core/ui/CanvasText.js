@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import { fitCanvasTextSign } from '../components/builtins/TextSignComponent.js';
 
 // Match the centered Text Sign raster and keep the apparent type size
 // independent of the zoom at which the user placed it.
@@ -10,17 +11,11 @@ export function canvasTextData(session, text) {
     projected.y += 40 / canvas.getBoundingClientRect().height;
     const em = projected.unproject(camera).distanceTo(position);
     const context = document.createElement('canvas').getContext('2d');
-    context.font = '600 100px Inter, system-ui, sans-serif';
-    const lines = text.split('\n');
-    const w = Math.max(4, ...lines.map(line => context.measureText(line).width / 100 + 1.4));
-    const h = lines.length * 1.18 + 1.4;
-    const fontSize = Math.floor(1024 / Math.max(w,h));
-    const padding = Math.max(0, 40 / fontSize - 1.1);
     return {
         name:text.slice(0,48), position:{...position}, rotation:{x,y,z},
         components:[{id:crypto.randomUUID(), type:'text-sign', version:1, enabled:true,
             properties:{text, color:preferences.color, offsetY:0, backgroundOpacity:0,
-                width:(w+padding)*em, height:(h+padding)*em, fontSize}}]
+                ...fitCanvasTextSign(context, text, em)}}]
     };
 }
 

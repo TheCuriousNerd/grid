@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import * as THREE from 'three';
+import { canvasTextData } from '../src/modules/core/ui/CanvasText.js';
 import {
     TextSignComponentRuntime,
     createTextSignComponentDefinition,
@@ -70,7 +71,7 @@ function makeContext(component, object, { camera = null, host = null } = {}) {
     };
 }
 
-function fakeCanvasDocument(draws) {
+function fakeCanvasDocument(draws, measureText = value => ({ width: String(value).length * 45 })) {
     return {
         createElement(tag) {
             assert.equal(tag, 'canvas');
@@ -84,7 +85,7 @@ function fakeCanvasDocument(draws) {
                 fillRect() {},
                 save() {},
                 restore() {},
-                measureText(value) { return { width: String(value).length * 45 }; },
+                measureText,
                 fillText(value, x, y) {
                     draws.push({ value, x, y, alpha: this.globalAlpha, fillStyle: this.fillStyle });
                 }
@@ -213,6 +214,30 @@ test('text sign renders, wraps, billboards, updates, raycast-tags, and disposes 
         if (previousOffscreenCanvas === undefined) delete globalThis.OffscreenCanvas;
         else globalThis.OffscreenCanvas = previousOffscreenCanvas;
     }
+});
+
+test('canvas text sizes the sign for all wrapped lines at the minimum font size', t => {
+    const { document, OffscreenCanvas } = globalThis;
+    t.after(() => Object.assign(globalThis, { document, OffscreenCanvas }));
+    const draws = [];
+    globalThis.OffscreenCanvas = undefined;
+    globalThis.document = fakeCanvasDocument(draws, function (value) {
+        return { width: value.length * Number(this.font.match(/(\d+)px/)[1]) };
+    });
+    const session = {
+        camera:new THREE.OrthographicCamera(-4,4,3,-3,0.1,100),
+        canvas:{getBoundingClientRect:()=>({height:600})},
+        points:[new THREE.Vector3(0,0,-1)], orientation:new THREE.Quaternion(), preferences:{color:'#ffffff'}
+    };
+    const text = 'W'.repeat(237) + 'END';
+    const [component] = canvasTextData(session, text).components;
+    const { context } = makeContext(component, { id:'canvas-sign', mesh:new THREE.Group() });
+    const sign = new TextSignComponentRuntime(context);
+    sign.start();
+    t.after(() => sign.destroy());
+    assert.equal(draws.map(line => line.value).join(''), text);
+    assert.equal(component.properties.fontSize, 8);
+    assert.ok(draws.length > 1);
 });
 
 test('text sign line wrapping preserves authored line breaks', () => {
