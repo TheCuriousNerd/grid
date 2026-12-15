@@ -4,6 +4,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import * as THREE from 'three';
 import SceneModule from '../src/modules/core/scene/index.js';
+import { FlatlandDepthManager } from '../src/core/FlatlandDepth.js';
 import { PointerTools, normalizePointerTools } from '../src/modules/core/ui/PointerTools.js';
 import { StrokeEntity, createStrokeGeometry, MAX_STROKE_POINTS } from '../src/modules/core/entities/default/StrokeEntity.js';
 import { WorldInteractions } from '../src/modules/core/ui/WorldInteractions.js';
@@ -1324,6 +1325,50 @@ test('bucket and eyedropper distinguish interiors from outlines, respect ownersh
     assert.equal(stroke.data.color, '#ffcc00');
     restored.onDestroy();
     stroke.onDestroy();
+});
+
+test('bucket respects occlusion and Flatland order for unpainted interiors', async t => {
+    const {tools, scene} = harness(t, 'flatland');
+    const entities = new Map();
+    for (const [id, y, strokeFill] of [['outline', 1, null], ['painted', 0, '#112233']]) {
+        const stroke = new StrokeEntity(id, 'core:stroke', {
+            ...drawing(), position:{x:0,y,z:0}, strokeNormal:[0,1,0], strokeFill,
+            strokePoints:[[-1,0,-1],[1,0,-1],[1,0,1],[-1,0,1],[-1,0,-1]]
+        }, tools.grid);
+        await stroke.onCreate();
+        stroke.mesh.userData.entityId = id;
+        stroke.mesh.position.y = y;
+        scene.scene.add(stroke.mesh);
+        entities.set(id, stroke);
+        t.after(() => stroke.onDestroy());
+    }
+    const history = [];
+    const wi = Object.assign(Object.create(WorldInteractions.prototype), {
+        grid:tools.grid, history, _getActiveEntity:id => entities.get(id), _canLocally:()=>true
+    });
+    const fill = () => wi.paintDrawing('fill', 400, 300, '#abcdef');
+    scene.scene.updateMatrixWorld();
+    assert.equal(wi.paintDrawing('eyedropper', 400, 300), '#112233');
+    fill();
+    assert.equal(entities.get('painted').data.strokeFill, '#112233');
+    assert.equal(entities.get('outline').data.strokeFill, '#abcdef');
+    history.pop().undo();
+
+    const image = new THREE.Mesh(new THREE.PlaneGeometry(4,4), new THREE.MeshBasicMaterial());
+    image.userData.entityId = 'image';
+    image.rotation.x = -Math.PI/2;
+    image.position.y = 2;
+    scene.scene.add(image);
+    scene.scene.updateMatrixWorld();
+    t.after(() => { image.geometry.dispose(); image.material.dispose(); });
+    fill();
+    assert.equal(history.length, 0, 'a closer image blocks the bucket');
+    const depth = new FlatlandDepthManager();
+    depth.ranks.set('outline', 2);
+    depth.ranks.set('image', 1);
+    scene._sortFlatlandIntersections = hits => depth.sortIntersections(hits);
+    fill();
+    assert.equal(entities.get('outline').data.strokeFill, '#abcdef', 'Flatland can place the outline above the image');
 });
 
 test('picker layouts preserve exact RGB values including neutrals and hue boundaries', () => {
