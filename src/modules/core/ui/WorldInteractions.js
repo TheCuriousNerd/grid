@@ -1767,7 +1767,8 @@ export class WorldInteractions {
         });
         const hits = ray.intersectObjects(targets, false);
         const sorted = scene._sortFlatlandIntersections?.(hits) || hits;
-        const hit = sorted.find(item => item.object.visible) || sorted[0];
+        // Bucket-only interiors participate in the same order as visible surfaces.
+        const hit = sorted[0];
         const id = hit?.object.userData.entityId;
         const entity = this._getActiveEntity(id);
         const componentId = hit?.object.userData.componentId;
