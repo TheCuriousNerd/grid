@@ -352,7 +352,7 @@ async function fillGeneralPane(grid, pane, { notify, use, uiOnly, graphicsOnly }
             controls,
             'cameraDirectedFlight',
             'Camera-directed Fly Mode',
-            'In first-person Fly Mode, look up and move forward to climb, or look down to dive. Moving backward reverses direction. Strafing stays level and the up and down controls still work. Off by default.',
+            'In first-person Fly Mode, look up and move forward to climb, or look down to dive. Moving backward reverses direction. Strafing stays level and the up and down controls still work. Hold Q/E to roll, release to keep the angle, or press both to level out. Arrow keys turn. Off by default.',
             { defaultValue: false }
         );
         toggleRow(

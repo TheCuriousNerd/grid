@@ -1874,6 +1874,9 @@ export default {
         // Camera default — unless this is a hot reload, in which case the
         // player picks back up exactly where they were.
         const previousState = ctx?.previousState || null;
+        this._flightRoll = previousState?.flightRoll || 0;
+        this._rollReset = previousState?.rollReset || null;
+        this._rollChord = false;
         const prevCamera = previousState?.camera;
         if (prevCamera) {
             this.camera.position.copy(prevCamera.position);
@@ -2404,6 +2407,8 @@ export default {
                     quaternion: this.camera.quaternion.clone(),
                     fov: this.camera.fov,
                 },
+                flightRoll: this._flightRoll,
+                rollReset: this._rollReset,
                 cameraMode: this.cameraMode,
                 viewMode: this.viewMode,
                 flatlandViewHeight: this.flatlandViewHeight,
@@ -3713,6 +3718,7 @@ export default {
 
     _enterFlatland() {
         if (this.viewMode === 'flatland' || !this.flatlandCamera || !this.camera) return false;
+        this._clearFlightRoll?.();
         this._reconcileExternalThirdPersonCameraChange?.();
         const pose = this.api.getPlayerPose?.();
         if (pose?.position) this.flatlandPlayerPosition.copy(pose.position);
@@ -3946,6 +3952,7 @@ export default {
         preserveRotation = false
     } = {}) {
         if (!this.camera) return false;
+        this._clearFlightRoll?.();
         const handoffRotation = preserveRotation
             ? this.camera.quaternion.clone()
             : null;
@@ -4190,6 +4197,38 @@ export default {
         return true;
     },
 
+    _clearFlightRoll() {
+        if (this._flightRoll) this.camera.rotateZ(-this._flightRoll);
+        this._flightRoll = 0;
+        this._rollReset = null;
+        this._rollChord = false;
+    },
+
+    _updateFlightRoll(controls, dt) {
+        const left = controls?.rollLeft;
+        const right = controls?.rollRight;
+        // Releasing a chord one key at a time must not restart the roll.
+        if (!left && !right) this._rollChord = false;
+        if (left && right) this._rollChord = true;
+        const previous = this._flightRoll || 0;
+        if ((left || right) && !this._rollChord) {
+            this._rollReset = null;
+            const angle = (left ? 1 : -1) * Math.PI * dt;
+            this.camera.rotateZ(angle);
+            this._flightRoll = Math.atan2(Math.sin(previous + angle), Math.cos(previous + angle));
+        } else if (previous && (!controls || this._rollChord || this._rollReset)) {
+            // Ease along the shortest arc. Apply only the change in bank so
+            // mouse look remains live and an authored tilt is left intact.
+            this._rollReset ??= { start: previous, elapsed: 0 };
+            const reset = this._rollReset;
+            reset.elapsed += dt;
+            const t = Math.min(1, reset.elapsed / 0.45);
+            this._flightRoll = reset.start * (1 - t * t * (3 - 2 * t));
+            this.camera.rotateZ(this._flightRoll - previous);
+            if (t === 1) this._rollReset = null;
+        }
+    },
+
     _levelFlippedFirstPersonPose() {
         if (!this.camera) return false;
         // A rotation offset beyond 90° hands first person a camera that is
@@ -4208,7 +4247,7 @@ export default {
 
     _rotateFirstPersonPitch(angle) {
         if (!this.camera) return false;
-        this._levelFlippedFirstPersonPose();
+        if (!this._flightRoll) this._levelFlippedFirstPersonPose();
         // Same pole lock the third-person orbit applies, from the mode that
         // pitches in place: read yaw/pitch/roll in look order, clamp only the
         // pitch, and rebuild. Rotating on the camera's local X instead would
@@ -4802,6 +4841,11 @@ export default {
             return;
         }
         this._updateCrouch?.(deltaTime, input?.getKeys?.()?.down === true);
+        const cameraDirected = this.cameraDirectedFlight === true
+            && !this.walkMode && this.cameraMode === 'first';
+        const flight = cameraDirected && this.viewMode !== 'flatland'
+            ? input?.getFlightControls?.() : null;
+        this._updateFlightRoll?.(flight, deltaTime);
         if (!input) {
             if (this.viewMode === 'flatland') {
                 this.velocity?.set?.(0, 0, 0);
@@ -4820,7 +4864,8 @@ export default {
         }
 
         const keys = input.getKeys();
-        const { sprint, rotateLeft, rotateRight, lookUp, lookDown } = keys;
+        const { sprint, lookUp, lookDown } = keys;
+        const { rotateLeft, rotateRight } = flight || keys;
 
         // Resolve camera steering before movement so this frame uses its
         // current heading. A steering gesture owns facing between samples too.
@@ -4857,8 +4902,6 @@ export default {
         // XR, authored cameras and Flatland have already taken their own paths.
         // In MMO free look, camera yaw can differ from the avatar's heading.
         // Camera-directed flight must take yaw and pitch from the same view.
-        const cameraDirected = this.cameraDirectedFlight === true
-            && !this.walkMode && this.cameraMode === 'first';
         const direction = this.camera.getWorldDirection(new THREE.Vector3());
         const viewPitch = cameraDirected
             ? THREE.MathUtils.clamp(Math.atan2(direction.y, Math.hypot(direction.x, direction.z)),
@@ -4878,6 +4921,7 @@ export default {
         // can combine without re-quantizing the analog direction.
         const moveAxis = input.getMoveAxis?.() || null;
         const keyboardAxis = input.getKeyboardMoveAxis?.() || null;
+        if (flight && keyboardAxis) keyboardAxis.x = flight.strafe;
         const now = globalThis.performance?.now?.() ?? Date.now();
         const verticalWheelOwnsControl = this.cameraMode === 'third'
             && now < this._thirdPersonVerticalWheelUntil;

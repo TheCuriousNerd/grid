@@ -1211,3 +1211,28 @@ test('undo/redo and modified Z chords do not hold the crouch/down action', t => 
     input.onKeyDown({ code: 'KeyZ' }); assert.equal(input.keys.down, true);
     input.onKeyUp({ code: 'KeyZ' }); assert.equal(input.keys.down, false);
 });
+
+test('flight separates keyboard rolls from arrow yaw and strafing in both default layouts', (t) => {
+    const prev = globalThis.window;
+    globalThis.window = new FakeWindow();
+    const controller = new InputController();
+    t.after(() => {
+        controller.dispose();
+        if (prev === undefined) delete globalThis.window;
+        else globalThis.window = prev;
+    });
+    for (const directional of [true, false]) {
+        controller.setDirectionalMovement(directional);
+        for (const code of ['KeyQ', 'KeyD']) controller.onKeyDown({ code });
+        assert.deepEqual(controller.getFlightControls(), {
+            rotateLeft: false, rotateRight: false, rollLeft: true, rollRight: false, strafe: 1
+        });
+        controller.onKeyDown({ code: 'ArrowLeft' });
+        assert.equal(controller.getFlightControls().rotateLeft, true);
+    }
+    controller.setDirectionalMovement(true);
+    controller.applySavedBindings({ KeyQ: 'left', KeyJ: 'rotateLeft' });
+    controller.onKeyDown({ code: 'KeyQ' });
+    assert.equal(controller.getFlightControls().rollLeft, false);
+    assert.equal(controller.getFlightControls().strafe, -1);
+});

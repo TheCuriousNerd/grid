@@ -40,7 +40,7 @@ const MODULE_METHODS = [
     '_captureThirdPersonViewRotation',
     '_rotateThirdPersonOrbitOnWorldY',
     '_rotateThirdPersonOrbitOnLocalX',
-    '_rotateFirstPersonPitch',
+    '_rotateFirstPersonPitch', '_updateFlightRoll', '_clearFlightRoll',
     '_levelFlippedFirstPersonPose',
     '_reconcileExternalThirdPersonCameraChange',
     '_getMovementPosition',
@@ -1838,4 +1838,43 @@ test('camera-directed flight respects immersive XR, authored cameras and Flatlan
         assert.equal(flightStep(scene).length(), 0, mode);
         assert.equal(flatlandSteps, mode === 'flatland' ? 1 : 0);
     }
+});
+
+test('flight holds a roll past inverted during look and eases back while walking', () => {
+    const input = createLookInput();
+    const controls = { rollLeft: true };
+    input.getFlightControls = () => controls;
+    const { scene } = createHarness({ input });
+    scene.cameraDirectedFlight = true;
+    scene.handleInput(0.75);
+    controls.rollLeft = false;
+    input.look(25, -10);
+    scene.handleInput(0.1);
+    const held = cameraOrientation(scene.camera);
+    scene._moveWalkWithPhysics = () => true;
+    assert.ok(Math.abs(held.z - 0.75 * Math.PI) < 1e-6);
+    scene.api.setWalkMode(true);
+    assert.ok(Math.abs(cameraOrientation(scene.camera).z - held.z) < 1e-6);
+    scene.handleInput(0.225);
+    assert.ok(Math.abs(cameraOrientation(scene.camera).z - held.z / 2) < 1e-6);
+    scene.handleInput(0.225);
+    const end = cameraOrientation(scene.camera);
+    assert.ok(Math.abs(end.z) < 1e-6);
+    assert.ok(Math.abs(end.x - held.x) < 1e-6 && Math.abs(end.y - held.y) < 1e-6);
+});
+
+test('flight levels via both keys without rolling again during staggered release', () => {
+    const input = createLookInput();
+    const controls = { rollRight: true };
+    input.getFlightControls = () => controls;
+    const { scene } = createHarness({ input });
+    scene.cameraDirectedFlight = true;
+    scene.handleInput(0.25);
+    assert.ok(cameraOrientation(scene.camera).z < 0);
+    controls.rollLeft = true;
+    scene.handleInput(0.1);
+    controls.rollRight = false;
+    scene.handleInput(0.4);
+    scene.handleInput(0.1);
+    assert.ok(Math.abs(cameraOrientation(scene.camera).z) < 1e-6);
 });
