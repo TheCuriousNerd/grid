@@ -1704,3 +1704,138 @@ test('floor-authored third-person Walk spawns recover scaled VRM origins without
     assert.ok(Math.abs(scene.camera.position.y - 3.4) < 1e-9);
     assert.equal(scene.walkGrounded, true);
 });
+
+function pitchedFlightHarness({ pitch, cameraDirectedFlight, walkMode = false, keys, moveAxis = null }) {
+    const input = createLookInput();
+    input.getKeys = () => ({ ...IDLE_KEYS, ...keys });
+    if (moveAxis) input.getMoveAxis = () => moveAxis;
+    const { scene } = createHarness({ input, walkMode });
+    scene.cameraDirectedFlight = cameraDirectedFlight;
+    scene._rotateFirstPersonPitch(pitch);
+    scene.camera.updateMatrixWorld(true);
+    return scene;
+}
+
+function flightStep(scene) {
+    // A long step reaches the target velocity so the direction is unambiguous.
+    scene.velocity.set(0, 0, 0);
+    const before = scene.camera.position.clone();
+    scene.handleInput(1);
+    return scene.camera.position.clone().sub(before);
+}
+
+test('Fly Mode stays level by default and follows the view pitch only when camera-directed', () => {
+    const pitch = THREE.MathUtils.degToRad(30);
+    const level = flightStep(pitchedFlightHarness({ pitch, cameraDirectedFlight: false, keys: { forward: true } }));
+    assert.ok(Math.abs(level.y) < 1e-9, 'default forward stays level while looking up');
+    assert.ok(level.z < 0);
+
+    const climb = flightStep(pitchedFlightHarness({ pitch, cameraDirectedFlight: true, keys: { forward: true } }));
+    assert.ok(climb.y > 0, 'looking up and pressing forward climbs');
+    assert.ok(Math.abs(Math.atan2(climb.y, -climb.z) - pitch) < 1e-6, 'travel follows the view pitch');
+    assert.ok(Math.abs(climb.length() - level.length()) < 1e-6, 'speed matches level flight');
+
+    const back = flightStep(pitchedFlightHarness({ pitch, cameraDirectedFlight: true, keys: { backward: true } }));
+    assert.ok(back.y < 0 && back.z > 0, 'backward reverses the camera direction');
+
+    const dive = flightStep(pitchedFlightHarness({ pitch: -pitch, cameraDirectedFlight: true, keys: { forward: true } }));
+    assert.ok(dive.y < 0, 'looking down and pressing forward descends');
+
+    const strafe = flightStep(pitchedFlightHarness({ pitch, cameraDirectedFlight: true, keys: { right: true } }));
+    assert.ok(Math.abs(strafe.y) < 1e-9 && strafe.x > 0, 'strafing stays lateral');
+
+    const ascend = flightStep(pitchedFlightHarness({ pitch, cameraDirectedFlight: true, keys: { up: true } }));
+    assert.ok(ascend.y > 0 && Math.abs(ascend.x) < 1e-9 && Math.abs(ascend.z) < 1e-9,
+        'the explicit ascend binding remains available');
+
+    const combined = flightStep(pitchedFlightHarness({
+        pitch, cameraDirectedFlight: true, keys: { forward: true, up: true }
+    }));
+    assert.ok(combined.length() <= level.length() + 1e-6, 'forward plus ascend does not outrun level flight');
+});
+
+test('camera-directed flight applies to analog sticks and stays out of Walk Mode and third person', () => {
+    const pitch = THREE.MathUtils.degToRad(45);
+    const stick = flightStep(pitchedFlightHarness({
+        pitch, cameraDirectedFlight: true, keys: {}, moveAxis: { x: 0, y: 0.5 }
+    }));
+    assert.ok(stick.y > 0, 'a forward stick climbs toward the view');
+    const fullStick = flightStep(pitchedFlightHarness({
+        pitch, cameraDirectedFlight: true, keys: {}, moveAxis: { x: 0, y: 1 }
+    }));
+    assert.ok(Math.abs(stick.length() / fullStick.length() - 0.5) < 1e-6, 'partial stick keeps its throttle');
+
+    const walkScene = pitchedFlightHarness({
+        pitch, cameraDirectedFlight: true, walkMode: true, keys: { forward: true }
+    });
+    walkScene._moveWalkWithPhysics = () => true;
+    walkScene.handleInput(1);
+    assert.equal(walkScene.walkInputVelocity.y, 0, 'Walk Mode requests level travel');
+    assert.ok(walkScene.walkInputVelocity.z < 0);
+
+    const input = createLookInput();
+    input.getKeys = () => ({ ...IDLE_KEYS, forward: true });
+    const { scene } = createHarness({ input });
+    scene.cameraDirectedFlight = true;
+    scene.api.setCameraMode('third');
+    scene._rotateThirdPersonOrbitOnLocalX(pitch);
+    scene.velocity.set(0, 0, 0);
+    const before = { ...scene.api.getPlayerPose().position };
+    scene.handleInput(1);
+    const after = scene.api.getPlayerPose().position;
+    assert.ok(Math.abs(after.y - before.y) < 1e-9, 'third person keeps level travel');
+    assert.notDeepEqual(after, before);
+});
+
+test('camera-directed flight stays bounded at the pitch clamp', () => {
+    for (const sign of [1, -1]) {
+        const scene = pitchedFlightHarness({
+            pitch: sign * Math.PI, cameraDirectedFlight: true, keys: { forward: true }
+        });
+        const level = flightStep(pitchedFlightHarness({
+            pitch: 0, cameraDirectedFlight: true, keys: { forward: true }
+        }));
+        const step = flightStep(scene);
+        assert.ok(Math.sign(step.y) === sign, 'flies toward the clamped view');
+        assert.ok(Math.abs(step.length() - level.length()) < 1e-6, 'speed unchanged at the clamp');
+        assert.ok(Math.abs(step.y) / step.length() <= Math.sin(MAX_LOOK_PITCH) + 1e-9);
+        const strafe = flightStep(pitchedFlightHarness({
+            pitch: sign * Math.PI, cameraDirectedFlight: true, keys: { left: true }
+        }));
+        assert.ok(Math.abs(strafe.y) < 1e-9 && Math.abs(strafe.length() - level.length()) < 1e-6,
+            'strafe stays level and full speed at the clamp');
+    }
+});
+
+test('opt-in flight follows camera yaw even when MMO free look separates body and view', () => {
+    for (const enabled of [false, true]) {
+        const scene = pitchedFlightHarness({
+            pitch: Math.PI / 6, cameraDirectedFlight: enabled, keys: { forward: true }
+        });
+        scene.directionalMovement = false;
+        scene.spatialPlayerYaw = 0;
+        scene.camera.rotateOnWorldAxis(new THREE.Vector3(0, 1, 0), Math.PI / 2);
+        const view = scene.camera.getWorldDirection(new THREE.Vector3());
+        const direction = flightStep(scene).normalize();
+        const expected = enabled ? view : new THREE.Vector3(0, 0, -1);
+        assert.ok(direction.distanceTo(expected) < 1e-6, 'flight must use both axes from the same heading');
+        assert.equal(scene.spatialPlayerYaw, 0, 'looking around does not turn the avatar');
+    }
+});
+
+test('camera-directed flight respects immersive XR, authored cameras and Flatland navigation', () => {
+    for (const mode of ['xr', 'authored', 'flatland']) {
+        const scene = pitchedFlightHarness({
+            pitch: Math.PI / 4, cameraDirectedFlight: true, keys: { forward: true }
+        });
+        let flatlandSteps = 0;
+        if (mode === 'xr') scene.renderer = { xr: { isPresenting: true } };
+        if (mode === 'authored') scene.cameraDirector = { isNavigationSuspended: () => true };
+        if (mode === 'flatland') {
+            scene.viewMode = 'flatland';
+            scene._handleFlatlandInput = () => { flatlandSteps++; };
+        }
+        assert.equal(flightStep(scene).length(), 0, mode);
+        assert.equal(flatlandSteps, mode === 'flatland' ? 1 : 0);
+    }
+});

@@ -502,6 +502,11 @@ const BUILT_IN_HELP_PAGES = [
                 <li>Double-tap the same Jump/Fly Up key — switch between Walk and Fly modes</li>
                 <li><kbd>L-SHIFT</kbd> (hold) — sprint</li>
             </ul>
+            <p>Forward and backward stay level in Fly Mode by default. Turn on
+            <strong>Camera-directed Fly Mode</strong> in Cyberdeck → Settings → General → Controls
+            to fly toward where you look in first person: looking up and moving forward climbs,
+            looking down descends, and backward reverses it. Strafing stays level and the fly
+            up/down keys still work.</p>
             <h3>Looking around</h3>
             <ul>
                 <li><kbd>Q</kbd> / <kbd>E</kbd> or <kbd>←</kbd> / <kbd>→</kbd> — rotate the camera

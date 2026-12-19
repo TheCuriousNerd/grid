@@ -2272,6 +2272,13 @@ Bindings are user-rebindable; register actions through `core.input` rather than 
   or Page Down crouches while grounded and descends in flight, and Left Shift sprints.
   Crouch defaults to hold; Settings → General → Toggle crouch enables press-to-toggle.
   Crouching reduces movement speed and capsule height; low ceilings block standing.
+- Fly Mode forward/backward travel is level by default. The profile-local
+  `cameraDirectedFlight` setting (Settings → General → Camera-directed Fly
+  Mode, off by default) tilts only that component by the first-person view
+  pitch; strafing stays level, explicit ascend/descend still adds world-up, and
+  `projectMovementInput` caps the result at the composed input's magnitude so
+  no combination outruns level flight. Walk Mode, third person, Flatland,
+  WebXR and authored cameras retain their existing controls.
 - Left/Right arrows rotate and Up/Down arrows tilt in both movement modes;
   right-drag looks. When avatar turning is enabled for the selected avatar type,
   the whole right-drag gesture owns facing and movement uses its new heading in

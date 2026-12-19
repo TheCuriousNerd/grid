@@ -13,7 +13,7 @@ export {
     MIN_SCENE_GRID_SIZE, MAX_SCENE_GRID_SIZE,
     MIN_SCENE_GRID_TILES, MAX_SCENE_GRID_TILES
 } from './GridFloor.js';
-import { composeMovementInput } from '../../../core/movementInput.js';
+import { composeMovementInput, projectMovementInput } from '../../../core/movementInput.js';
 import { getSpaceUserMovementSettings } from '../spaces/SpaceUserPolicy.js';
 import { AVATAR_DISC_CENTER_HEIGHT } from '../../../core/avatarDisc.js';
 import { splitSerializedColor } from '../../../core/color.js';
@@ -2141,6 +2141,7 @@ export default {
         this.freeLookDelta = { x: 0, y: 0 };
         this.doubleClickMouseLook = initialUserSettings?.doubleClickMouseLook !== false;
         this.directionalMovement = initialUserSettings?.directionalMovement !== false;
+        this.cameraDirectedFlight = initialUserSettings?.cameraDirectedFlight === true;
         this.disableRightDragVrmTurning = initialUserSettings?.disableRightDragVrmTurning !== false;
         this.disableRightDragDiscTurning = initialUserSettings?.disableRightDragDiscTurning === true;
         this.showTargetingReticle = initialUserSettings?.showTargetingReticle !== false;
@@ -2150,6 +2151,7 @@ export default {
             if (key === 'doubleClickMouseLook') this.doubleClickMouseLook = value !== false;
             if (key === 'crouchToggle') { this.crouchToggle = value === true; this._crouchLatched = false; }
             if (key === 'directionalMovement') this.directionalMovement = value !== false;
+            if (key === 'cameraDirectedFlight') this.cameraDirectedFlight = value === true;
             if (key === 'disableRightDragVrmTurning') this.disableRightDragVrmTurning = value !== false;
             if (key === 'disableRightDragDiscTurning') this.disableRightDragDiscTurning = value === true;
             if (key === 'showTargetingReticle') {
@@ -4852,18 +4854,24 @@ export default {
             this.spatialPlayerYaw = new THREE.Euler().setFromQuaternion(facing, 'YXZ').y;
         }
 
-        // Get camera directions
-        const direction = new THREE.Vector3();
-        this.camera.getWorldDirection(direction);
-        if (this.directionalMovement === false || cameraSteering) {
+        // XR, authored cameras and Flatland have already taken their own paths.
+        // In MMO free look, camera yaw can differ from the avatar's heading.
+        // Camera-directed flight must take yaw and pitch from the same view.
+        const cameraDirected = this.cameraDirectedFlight === true
+            && !this.walkMode && this.cameraMode === 'first';
+        const direction = this.camera.getWorldDirection(new THREE.Vector3());
+        const viewPitch = cameraDirected
+            ? THREE.MathUtils.clamp(Math.atan2(direction.y, Math.hypot(direction.x, direction.z)),
+                -MAX_LOOK_PITCH, MAX_LOOK_PITCH)
+            : 0;
+        if (!cameraDirected && (this.directionalMovement === false || cameraSteering)) {
             const yaw = this.spatialPlayerYaw ?? 0;
             direction.set(-Math.sin(yaw), 0, -Math.cos(yaw));
+        } else if (Math.hypot(direction.x, direction.z) < 1e-6) {
+            // At the pole, recover yaw from the orientation for level strafing.
+            const yaw = new THREE.Euler().setFromQuaternion(this.camera.quaternion, 'YXZ').y;
+            direction.set(-Math.sin(yaw), 0, -Math.cos(yaw));
         }
-        direction.y = 0;
-        direction.normalize();
-
-        const rightVec = new THREE.Vector3();
-        rightVec.crossVectors(direction, this.camera.up).normalize();
 
         // A stick reports a full 360° vector and throttle. Keyboard-only state
         // is separate from the booleans mirrored by that stick, so paired input
@@ -4881,10 +4889,13 @@ export default {
             allowDown: !verticalWheelOwnsControl
         });
 
-        const wish = new THREE.Vector3()
-            .addScaledVector(direction, movement.y)
-            .addScaledVector(rightVec, movement.x);
-        wish.y += movement.vertical;
+        const projected = projectMovementInput({
+            movement,
+            forward: direction,
+            pitch: viewPitch,
+            cameraDirected
+        });
+        const wish = new THREE.Vector3(projected.x, projected.y, projected.z);
 
         const settings = getSceneMovementSettings(this);
         const targetSpeed = this.walkMode

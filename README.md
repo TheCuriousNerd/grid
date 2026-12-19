@@ -59,7 +59,10 @@ The `?profile=` parameter identifies a legacy profile migration source.
 | H / backquote | Help / Console |
 | Ctrl/Cmd+Z / Ctrl/Cmd+Shift+Z | Undo / redo |
 
-Change bindings in **Cyberdeck → Settings → General → Keybinds**.
+Change bindings in **Cyberdeck → Settings → Keybinds**.
+Fly Mode keeps forward and backward movement level by default. Enable
+**Cyberdeck → Settings → General → Controls → Camera-directed Fly Mode**
+to fly where you look in first person.
 See [Mobile Controls](./docs/MOBILE_CONTROLS.md),
 [Input Devices](./docs/INPUT_DEVICES.md), and [WebXR](./docs/WEBXR.md) for
 device-specific interaction.
