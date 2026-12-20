@@ -16,6 +16,7 @@ import { NetworkManager } from '../src/modules/core/network/NetworkManager.js';
 import { RenderFeatureManager } from '../src/modules/core/scene/RenderFeatureManager.js';
 import spacesModuleDefinition from '../src/modules/core/spaces/index.js';
 import { SpaceManager } from '../src/modules/core/spaces/SpaceManager.js';
+import { HomeSpace } from '../src/modules/core/spaces/default/home.js';
 import { PermissionManager } from '../src/modules/core/permissions/PermissionManager.js';
 import { reviewRequiredSpaceModules } from '../src/modules/core/components/builtins/SpaceRequiredModuleComponent.js';
 import { createWorldSavePreview } from '../src/modules/core/ui/WorldSavePreview.js';
@@ -360,6 +361,36 @@ function createHarness({
         addEntity
     };
 }
+
+test('new Home starts with the three cubes whether persistence or loading wins', async () => {
+    for (const persistFirst of [true, false]) {
+        const { grid, entities } = createHarness();
+        const manager = new SpaceManager(grid);
+        manager.register('home', HomeSpace, { builtIn: true, notify: false });
+        manager._schedulePersist = () => {};
+        manager._ensureDefaultLayers();
+        if (persistFirst) await manager._persistState();
+        await manager.loadPersonalLayer(0);
+        assert.equal(entities.size, 3);
+        assert.deepEqual([...entities.values()].map(e => [e.type, e.data.color]),
+            HomeSpace.entities.map(e => [e.type, e.data.color]));
+        await manager._persistState();
+        assert.equal(manager.persistedState.layers[0].entities.length, 3);
+        assert.equal(manager.persistedState.layers[1].entities.length, 0);
+        assert.equal(manager.persistedState.layers[2].entities.length, 0);
+    }
+});
+
+test('returning to a saved empty Home never recreates the starter cubes', async () => {
+    const { grid, entities } = createHarness();
+    const manager = new SpaceManager(grid);
+    manager.register('home', HomeSpace, { builtIn: true, notify: false });
+    manager._schedulePersist = () => {};
+    manager.persistedState = { layers: { 0: { spaceId: 'home', entities: [], components: [] } } };
+    manager._ensureDefaultLayers();
+    await manager.loadPersonalLayer(0);
+    assert.equal(entities.size, 0);
+});
 
 function storedSave(manager, id) {
     return manager.worldSaves.find((save) => save.id === id) || null;

@@ -477,8 +477,8 @@ export class SpaceManager {
         }
     }
 
-    // Fresh profiles start with a few empty layers so the layer system is
-    // discoverable; after that the set is user-managed via the Space Map.
+    // Only seed Home when creating the initial personal layers. An existing
+    // empty layer is a saved choice and must stay empty.
     _ensureDefaultLayers() {
         const hasPersonalLayers = [...this.layerInfo.keys()].some(id => id >= 0)
             || Object.keys(this.persistedState?.layers || {}).some(k => Number(k) >= 0);
@@ -495,6 +495,19 @@ export class SpaceManager {
                 spaceId: null,
                 created: Date.now()
             });
+        }
+        // The first save can finish before the engine enters Home. Give it
+        // the same template snapshot that startup will load in either order.
+        const home = this._spaceTemplateSave(SPACE_TEMPLATE_SAVE_PREFIX + 'home');
+        if (home) {
+            const info = this.layerInfo.get(0);
+            info.spaceId = 'home';
+            this.persistedState ??= { version: 1, activeLayer: 0, savedAt: Date.now(), layers: {} };
+            this.persistedState.layers[0] = {
+                ...home.snapshot,
+                spaceId: 'home',
+                layerInfo: { ...info }
+            };
         }
         this._reconcileLayerOrder();
         this._schedulePersist();

@@ -154,7 +154,7 @@ export class HelpMenu {
             (win) => win.kind === 'help' && !win.entityId
         );
         if (desktopWin) {
-            if (desktopWin.minimized) desktopWin.activate();
+            desktopWin.activate();
             const root = desktopWin.body?.querySelector?.('.help-body');
             if (root?._help) {
                 return newTab

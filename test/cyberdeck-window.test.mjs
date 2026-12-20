@@ -6362,8 +6362,29 @@ test('System sections render in the System pane and stay out of Module Settings'
         ['About']
     );
     assert.equal(aboutOnly.querySelector('.cyb-about-version').textContent, `Version ${GRID_VERSION}`);
-    assert.equal(aboutOnly.querySelector('.cyb-about-maker').textContent, `Made by ${GRID_AUTHOR}`);
+    assert.equal(aboutOnly.querySelector('.cyb-about-maker').textContent, 'Made by The Curious Nerd');
     assert.equal(aboutOnly.querySelector('.cyb-about-brand').textContent, GRID_PRODUCT_NAME);
+});
+
+test('Cyberdeck About opens the live Help page and releases its button on disposal', (t) => {
+    const { grid } = settingsHarness(t);
+    const messages = [];
+    const pane = createSystemPane(grid, { notify: message => messages.push(message) });
+    const button = pane.querySelector('.cyb-about-help');
+    assert.equal(button.type, 'button');
+    assert.equal(button.textContent, 'Open About in Help');
+    const opened = [];
+    const api = grid.modules.get('core.ui').api;
+    api.openHelpPage = page => { opened.push(page); return true; };
+    button.click();
+    assert.deepEqual(opened, ['about']);
+    assert.deepEqual(messages, []);
+    delete api.openHelpPage;
+    button.click();
+    assert.equal(messages.length, 1);
+    pane._dispose();
+    button.click();
+    assert.equal(messages.length, 1);
 });
 
 test('System maintenance sections are keyboard-ready sub-tabs with one active task', (t) => {

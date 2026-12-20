@@ -261,6 +261,7 @@ test('the profile picker footer identifies the version and maker', async () => {
     const about = findNode(document, (node) => node.className === 'profile-about');
     assert.ok(about);
     assert.equal(GRID_PRODUCT_NAME, 'Grid Zero');
+    assert.equal(GRID_AUTHOR, 'The Curious Nerd');
     assert.equal(about.textContent,
         `${GRID_PRODUCT_NAME} ${GRID_VERSION} · Made by ${GRID_AUTHOR}`);
     assert.equal(findNode(document, (node) => node.className === 'profile-brand').textContent,

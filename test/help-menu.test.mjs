@@ -63,6 +63,24 @@ function createHarness() {
     };
 }
 
+test('opening About brings the existing desktop Help window to the front', () => {
+    const harness = createHarness();
+    const tab = { history: ['home'], pos: 0 };
+    const root = { _help: { tabs: [tab], active: 0 } };
+    let activations = 0;
+    const desktop = {
+        kind: 'help', minimized: false,
+        activate() { activations++; },
+        body: { querySelector: () => root }
+    };
+    const menu = new HelpMenu(harness.grid, { windows: new Set([desktop]) }, harness.init());
+    menu._clearQuery = () => {};
+    menu._sync = () => {};
+    assert.equal(menu.openPage('about'), true);
+    assert.equal(activations, 1);
+    assert.equal(tab.history[tab.pos], 'about');
+});
+
 function page(id, title = 'Example') {
     return {
         id,

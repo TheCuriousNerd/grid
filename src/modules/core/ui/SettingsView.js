@@ -1342,7 +1342,7 @@ export function createSystemPane(grid, {
         const tab = tabs.find((candidate) => candidate.id === current);
         pane = tab.section
             ? createSystemSectionPane(grid, tab.section, { notify })
-            : createSystemAboutPane();
+            : createSystemAboutPane(grid, notify);
         body.appendChild(pane);
         onTabChange?.(current);
     };
@@ -1377,7 +1377,7 @@ export function createSystemPane(grid, {
     return root;
 }
 
-function createSystemAboutPane() {
+function createSystemAboutPane(grid, notify) {
     const pane = document.createElement('div');
     pane.className = 'cyb-settings-pane cyb-system-section cyb-about';
 
@@ -1409,10 +1409,19 @@ function createSystemAboutPane() {
     const maker = document.createElement('div');
     maker.className = 'cyb-about-maker';
     maker.textContent = `Made by ${GRID_AUTHOR}`;
-    card.append(brand, version, maker);
+    const help = document.createElement('button');
+    help.type = 'button';
+    help.className = 'cyb-btn cyb-about-help';
+    help.textContent = 'Open About in Help';
+    help.onclick = () => {
+        if (!grid.modules.get('core.ui')?.api?.openHelpPage?.('about')) {
+            notify?.('The About page is unavailable.');
+        }
+    };
+    card.append(brand, version, maker, help);
 
     pane.append(intro, card);
-    pane._dispose = () => {};
+    pane._dispose = () => { help.onclick = null; };
     return pane;
 }
 
