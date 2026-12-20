@@ -1878,3 +1878,22 @@ test('flight levels via both keys without rolling again during staggered release
     scene.handleInput(0.1);
     assert.ok(Math.abs(cameraOrientation(scene.camera).z) < 1e-6);
 });
+
+test('wheel round trip removes only the flight bank before capturing the handoff', () => {
+    const { scene } = createHarness();
+    scene.cameraDirectedFlight = true;
+    scene.camera.rotation.set(-0.3, 0.7, 0.1, 'YXZ');
+    const initial = scene.camera.quaternion.clone();
+    scene._updateFlightRoll({ rollLeft: true }, 0.25);
+    const wheel = deltaY => scene.onCanvasWheel({ deltaY, deltaMode: 0, preventDefault() {} });
+    assert.equal(wheel(100), true);
+    assert.equal(scene._flightRoll, 0);
+    assert.ok(scene._cameraModeTransition.quaternion.angleTo(initial) < 1e-6);
+    assert.ok(scene._thirdPersonHandoffQuaternion.angleTo(initial) < 1e-6);
+    scene._updateCameraModeTransition(CAMERA_MODE_TRANSITION_DURATION);
+    assert.equal(scene.cameraMode, 'third');
+    assert.equal(wheel(-100), true);
+    scene._updateCameraModeTransition(CAMERA_MODE_TRANSITION_DURATION);
+    assert.equal(scene.cameraMode, 'first');
+    assert.ok(scene.camera.quaternion.angleTo(initial) < 1e-6);
+});

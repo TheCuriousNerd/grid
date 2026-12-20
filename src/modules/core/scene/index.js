@@ -4095,7 +4095,6 @@ export default {
         if (mode !== 'first' && mode !== 'third') return false;
         const fromBlend = this._getCameraModeTransitionBlend();
         const toBlend = mode === 'third' ? 1 : 0;
-        const quaternion = this.camera?.quaternion?.clone?.() || null;
 
         if (mode === 'third' && this.cameraMode !== 'third') {
             this.api.setCameraMode('third');
@@ -4103,6 +4102,9 @@ export default {
             return false;
         }
 
+        // Entering third person removes the flight bank. Capture the preserved
+        // view after that handoff so neither direction restores the old bank.
+        const quaternion = this.camera?.quaternion?.clone?.() || null;
         if (quaternion) this._thirdPersonHandoffQuaternion = quaternion.clone();
 
         this._cameraModeTransition = {

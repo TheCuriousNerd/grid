@@ -1236,3 +1236,26 @@ test('flight separates keyboard rolls from arrow yaw and strafing in both defaul
     assert.equal(controller.getFlightControls().rollLeft, false);
     assert.equal(controller.getFlightControls().strafe, -1);
 });
+
+test('saved Q/E turn assignments remain yaw controls during directed flight', (t) => {
+    const previous = globalThis.window;
+    globalThis.window = new FakeWindow();
+    const controller = new InputController();
+    t.after(() => {
+        controller.dispose();
+        if (previous === undefined) delete globalThis.window;
+        else globalThis.window = previous;
+    });
+    controller.applySavedBindings({ KeyQ: 'rotateLeft', KeyE: 'rotateRight' });
+    for (const directional of [true, false]) {
+        controller.setDirectionalMovement(directional);
+        for (const code of ['KeyQ', 'KeyE']) {
+            controller.onKeyDown({ code });
+            assert.deepEqual(controller.getFlightControls(), {
+                rotateLeft: code === 'KeyQ', rotateRight: code === 'KeyE',
+                rollLeft: false, rollRight: false, strafe: 0
+            });
+            controller.onKeyUp({ code });
+        }
+    }
+});

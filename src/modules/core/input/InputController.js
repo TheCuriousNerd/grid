@@ -820,10 +820,17 @@ export class InputController {
     // Read only accepted key presses. Never change bindings or swallow yaw
     // from a second source (arrows, remapped keys or a controller).
     getFlightControls() {
+        // A saved layout owns even assignments that match the defaults.
+        if (this.customized) {
+            return {
+                rotateLeft: this.keys.rotateLeft, rotateRight: this.keys.rotateRight,
+                rollLeft: false, rollRight: false, strafe: this.getKeyboardMoveAxis().x
+            };
+        }
         const side = (turn, strafe, rollCode, strafeCode) => {
             const turning = this.heldKeys.get(turn);
             const sideways = this.heldKeys.get(strafe);
-            const mmo = !this.customized && this.bindings.get(rollCode) === strafe;
+            const mmo = this.bindings.get(rollCode) === strafe;
             let yaw = false;
             if (turning) for (const code of turning) {
                 if (code !== rollCode && !(mmo && code === strafeCode)) yaw = true;

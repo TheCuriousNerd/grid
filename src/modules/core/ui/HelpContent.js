@@ -506,9 +506,9 @@ const BUILT_IN_HELP_PAGES = [
             <strong>Camera-directed Fly Mode</strong> in Cyberdeck → Settings → General → Controls
             to fly toward where you look in first person: looking up and moving forward climbs,
             looking down descends, and backward reverses it. Strafing stays level and the fly
-            up/down keys still work. Hold Q/E to roll left/right and release to keep the angle.
+            up/down keys still work. With default bindings, hold Q/E to roll left/right and release to keep the angle.
             Press both together or switch to walking to ease back to level. A/D strafe and
-            left/right arrows turn with default bindings.</p>
+            left/right arrows turn.</p>
             <h3>Looking around</h3>
             <ul>
                 <li><kbd>Q</kbd> / <kbd>E</kbd> or <kbd>←</kbd> / <kbd>→</kbd> — rotate the camera

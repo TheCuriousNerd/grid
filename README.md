@@ -62,9 +62,9 @@ The `?profile=` parameter identifies a legacy profile migration source.
 Change bindings in **Cyberdeck → Settings → Keybinds**.
 Fly Mode keeps forward and backward movement level by default. Enable
 **Cyberdeck → Settings → General → Controls → Camera-directed Fly Mode**
-to fly where you look in first person. Hold **Q/E** to roll and release to
+to fly where you look in first person. With default bindings, hold **Q/E** to roll and release to
 keep the angle. Press **Q + E** together or switch to walking to ease back
-to level. With default bindings, **A/D** strafe and **←/→** turn.
+to level. **A/D** strafe and **←/→** turn.
 See [Mobile Controls](./docs/MOBILE_CONTROLS.md),
 [Input Devices](./docs/INPUT_DEVICES.md), and [WebXR](./docs/WEBXR.md) for
 device-specific interaction.
