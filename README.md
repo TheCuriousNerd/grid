@@ -1,6 +1,6 @@
 # Grid Zero
 
-Grid Zero is a local-first cyberspace shell for the browser and desktop.
+Grid Zero is a opensource local-first cyberspace shell for the browser and desktop.
 Arrange files, 3D models and tools in a space of your own. Write code in
 Grid Editor, build interactive objects and invite others to work alongside you.
 You can work offline without a hosted account.
