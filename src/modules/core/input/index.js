@@ -196,6 +196,10 @@ export default {
         return this.controller.getMoveAxis();
     },
 
+    getFlightControls() {
+        return this.controller.getFlightControls();
+    },
+
     getKeyboardMoveAxis() {
         return this.controller.getKeyboardMoveAxis();
     },

@@ -4,6 +4,7 @@ import * as THREE from 'three';
 
 import { AVATAR_DISC_CENTER_HEIGHT } from '../src/core/avatarDisc.js';
 import { InputController } from '../src/modules/core/input/InputController.js';
+import { WorldInteractions } from '../src/modules/core/ui/WorldInteractions.js';
 import { playerAvatarMotion } from '../shared/avatar-model.js';
 import { CapsuleCharacterController } from '../src/modules/core/physics/CharacterController.js';
 import { SpatialQueryService } from '../src/modules/core/physics/SpatialQueryService.js';
@@ -40,7 +41,7 @@ const MODULE_METHODS = [
     '_captureThirdPersonViewRotation',
     '_rotateThirdPersonOrbitOnWorldY',
     '_rotateThirdPersonOrbitOnLocalX',
-    '_rotateFirstPersonPitch',
+    '_rotateFirstPersonPitch', '_updateFlightRoll', '_clearFlightRoll',
     '_levelFlippedFirstPersonPose',
     '_reconcileExternalThirdPersonCameraChange',
     '_getMovementPosition',
@@ -1703,4 +1704,235 @@ test('floor-authored third-person Walk spawns recover scaled VRM origins without
     assert.ok(Math.abs(scene.api.getPlayerPose().position.y) < 1e-9);
     assert.ok(Math.abs(scene.camera.position.y - 3.4) < 1e-9);
     assert.equal(scene.walkGrounded, true);
+});
+
+function pitchedFlightHarness({ pitch, cameraDirectedFlight, walkMode = false, keys, moveAxis = null }) {
+    const input = createLookInput();
+    input.getKeys = () => ({ ...IDLE_KEYS, ...keys });
+    if (moveAxis) input.getMoveAxis = () => moveAxis;
+    const { scene } = createHarness({ input, walkMode });
+    scene.cameraDirectedFlight = cameraDirectedFlight;
+    scene._rotateFirstPersonPitch(pitch);
+    scene.camera.updateMatrixWorld(true);
+    return scene;
+}
+
+function flightStep(scene) {
+    // A long step reaches the target velocity so the direction is unambiguous.
+    scene.velocity.set(0, 0, 0);
+    const before = scene.camera.position.clone();
+    scene.handleInput(1);
+    return scene.camera.position.clone().sub(before);
+}
+
+test('Fly Mode stays level by default and follows the view pitch only when camera-directed', () => {
+    const pitch = THREE.MathUtils.degToRad(30);
+    const level = flightStep(pitchedFlightHarness({ pitch, cameraDirectedFlight: false, keys: { forward: true } }));
+    assert.ok(Math.abs(level.y) < 1e-9, 'default forward stays level while looking up');
+    assert.ok(level.z < 0);
+
+    const climb = flightStep(pitchedFlightHarness({ pitch, cameraDirectedFlight: true, keys: { forward: true } }));
+    assert.ok(climb.y > 0, 'looking up and pressing forward climbs');
+    assert.ok(Math.abs(Math.atan2(climb.y, -climb.z) - pitch) < 1e-6, 'travel follows the view pitch');
+    assert.ok(Math.abs(climb.length() - level.length()) < 1e-6, 'speed matches level flight');
+
+    const back = flightStep(pitchedFlightHarness({ pitch, cameraDirectedFlight: true, keys: { backward: true } }));
+    assert.ok(back.y < 0 && back.z > 0, 'backward reverses the camera direction');
+
+    const dive = flightStep(pitchedFlightHarness({ pitch: -pitch, cameraDirectedFlight: true, keys: { forward: true } }));
+    assert.ok(dive.y < 0, 'looking down and pressing forward descends');
+
+    const strafe = flightStep(pitchedFlightHarness({ pitch, cameraDirectedFlight: true, keys: { right: true } }));
+    assert.ok(Math.abs(strafe.y) < 1e-9 && strafe.x > 0, 'strafing stays lateral');
+
+    const ascend = flightStep(pitchedFlightHarness({ pitch, cameraDirectedFlight: true, keys: { up: true } }));
+    assert.ok(ascend.y > 0 && Math.abs(ascend.x) < 1e-9 && Math.abs(ascend.z) < 1e-9,
+        'the explicit ascend binding remains available');
+
+    const combined = flightStep(pitchedFlightHarness({
+        pitch, cameraDirectedFlight: true, keys: { forward: true, up: true }
+    }));
+    assert.ok(combined.length() <= level.length() + 1e-6, 'forward plus ascend does not outrun level flight');
+});
+
+test('camera-directed flight applies to analog sticks and stays out of Walk Mode and third person', () => {
+    const pitch = THREE.MathUtils.degToRad(45);
+    const stick = flightStep(pitchedFlightHarness({
+        pitch, cameraDirectedFlight: true, keys: {}, moveAxis: { x: 0, y: 0.5 }
+    }));
+    assert.ok(stick.y > 0, 'a forward stick climbs toward the view');
+    const fullStick = flightStep(pitchedFlightHarness({
+        pitch, cameraDirectedFlight: true, keys: {}, moveAxis: { x: 0, y: 1 }
+    }));
+    assert.ok(Math.abs(stick.length() / fullStick.length() - 0.5) < 1e-6, 'partial stick keeps its throttle');
+
+    const walkScene = pitchedFlightHarness({
+        pitch, cameraDirectedFlight: true, walkMode: true, keys: { forward: true }
+    });
+    walkScene._moveWalkWithPhysics = () => true;
+    walkScene.handleInput(1);
+    assert.equal(walkScene.walkInputVelocity.y, 0, 'Walk Mode requests level travel');
+    assert.ok(walkScene.walkInputVelocity.z < 0);
+
+    const input = createLookInput();
+    input.getKeys = () => ({ ...IDLE_KEYS, forward: true });
+    const { scene } = createHarness({ input });
+    scene.cameraDirectedFlight = true;
+    scene.api.setCameraMode('third');
+    scene._rotateThirdPersonOrbitOnLocalX(pitch);
+    scene.velocity.set(0, 0, 0);
+    const before = { ...scene.api.getPlayerPose().position };
+    scene.handleInput(1);
+    const after = scene.api.getPlayerPose().position;
+    assert.ok(Math.abs(after.y - before.y) < 1e-9, 'third person keeps level travel');
+    assert.notDeepEqual(after, before);
+});
+
+test('camera-directed flight stays bounded at the pitch clamp', () => {
+    for (const sign of [1, -1]) {
+        const scene = pitchedFlightHarness({
+            pitch: sign * Math.PI, cameraDirectedFlight: true, keys: { forward: true }
+        });
+        const level = flightStep(pitchedFlightHarness({
+            pitch: 0, cameraDirectedFlight: true, keys: { forward: true }
+        }));
+        const step = flightStep(scene);
+        assert.ok(Math.sign(step.y) === sign, 'flies toward the clamped view');
+        assert.ok(Math.abs(step.length() - level.length()) < 1e-6, 'speed unchanged at the clamp');
+        assert.ok(Math.abs(step.y) / step.length() <= Math.sin(MAX_LOOK_PITCH) + 1e-9);
+        const strafe = flightStep(pitchedFlightHarness({
+            pitch: sign * Math.PI, cameraDirectedFlight: true, keys: { left: true }
+        }));
+        assert.ok(Math.abs(strafe.y) < 1e-9 && Math.abs(strafe.length() - level.length()) < 1e-6,
+            'strafe stays level and full speed at the clamp');
+    }
+});
+
+test('opt-in flight follows camera yaw even when MMO free look separates body and view', () => {
+    for (const enabled of [false, true]) {
+        const scene = pitchedFlightHarness({
+            pitch: Math.PI / 6, cameraDirectedFlight: enabled, keys: { forward: true }
+        });
+        scene.directionalMovement = false;
+        scene.spatialPlayerYaw = 0;
+        scene.camera.rotateOnWorldAxis(new THREE.Vector3(0, 1, 0), Math.PI / 2);
+        const view = scene.camera.getWorldDirection(new THREE.Vector3());
+        const direction = flightStep(scene).normalize();
+        const expected = enabled ? view : new THREE.Vector3(0, 0, -1);
+        assert.ok(direction.distanceTo(expected) < 1e-6, 'flight must use both axes from the same heading');
+        assert.equal(scene.spatialPlayerYaw, 0, 'looking around does not turn the avatar');
+    }
+});
+
+test('camera-directed flight respects immersive XR, authored cameras and Flatland navigation', () => {
+    for (const mode of ['xr', 'authored', 'flatland']) {
+        const scene = pitchedFlightHarness({
+            pitch: Math.PI / 4, cameraDirectedFlight: true, keys: { forward: true }
+        });
+        let flatlandSteps = 0;
+        if (mode === 'xr') scene.renderer = { xr: { isPresenting: true } };
+        if (mode === 'authored') scene.cameraDirector = { isNavigationSuspended: () => true };
+        if (mode === 'flatland') {
+            scene.viewMode = 'flatland';
+            scene._handleFlatlandInput = () => { flatlandSteps++; };
+        }
+        assert.equal(flightStep(scene).length(), 0, mode);
+        assert.equal(flatlandSteps, mode === 'flatland' ? 1 : 0);
+    }
+});
+
+test('flight holds a roll past inverted during look and eases back while walking', () => {
+    const input = createLookInput();
+    const controls = { rollLeft: true };
+    input.getFlightControls = () => controls;
+    const { scene } = createHarness({ input });
+    scene.cameraDirectedFlight = true;
+    scene.handleInput(0.75);
+    controls.rollLeft = false;
+    input.look(25, -10);
+    scene.handleInput(0.1);
+    const held = cameraOrientation(scene.camera);
+    scene._moveWalkWithPhysics = () => true;
+    assert.ok(Math.abs(held.z - 0.75 * Math.PI) < 1e-6);
+    scene.api.setWalkMode(true);
+    assert.ok(Math.abs(cameraOrientation(scene.camera).z - held.z) < 1e-6);
+    scene.handleInput(0.225);
+    assert.ok(Math.abs(cameraOrientation(scene.camera).z - held.z / 2) < 1e-6);
+    scene.handleInput(0.225);
+    const end = cameraOrientation(scene.camera);
+    assert.ok(Math.abs(end.z) < 1e-6);
+    assert.ok(Math.abs(end.x - held.x) < 1e-6 && Math.abs(end.y - held.y) < 1e-6);
+});
+
+test('flight levels via both keys without rolling again during staggered release', () => {
+    const input = createLookInput();
+    const controls = { rollRight: true };
+    input.getFlightControls = () => controls;
+    const { scene } = createHarness({ input });
+    scene.cameraDirectedFlight = true;
+    scene.handleInput(0.25);
+    assert.ok(cameraOrientation(scene.camera).z < 0);
+    controls.rollLeft = true;
+    scene.handleInput(0.1);
+    controls.rollRight = false;
+    scene.handleInput(0.4);
+    scene.handleInput(0.1);
+    assert.ok(Math.abs(cameraOrientation(scene.camera).z) < 1e-6);
+});
+
+test('wheel round trip removes only the flight bank before capturing the handoff', () => {
+    const { scene } = createHarness();
+    scene.cameraDirectedFlight = true;
+    scene.camera.rotation.set(-0.3, 0.7, 0.1, 'YXZ');
+    const initial = scene.camera.quaternion.clone();
+    scene._updateFlightRoll({ rollLeft: true }, 0.25);
+    const wheel = deltaY => scene.onCanvasWheel({ deltaY, deltaMode: 0, preventDefault() {} });
+    assert.equal(wheel(100), true);
+    assert.equal(scene._flightRoll, 0);
+    assert.ok(scene._cameraModeTransition.quaternion.angleTo(initial) < 1e-6);
+    assert.ok(scene._thirdPersonHandoffQuaternion.angleTo(initial) < 1e-6);
+    scene._updateCameraModeTransition(CAMERA_MODE_TRANSITION_DURATION);
+    assert.equal(scene.cameraMode, 'third');
+    assert.equal(wheel(-100), true);
+    scene._updateCameraModeTransition(CAMERA_MODE_TRANSITION_DURATION);
+    assert.equal(scene.cameraMode, 'first');
+    assert.ok(scene.camera.quaternion.angleTo(initial) < 1e-6);
+});
+
+test('Go To replaces a flight bank without applying it again on leveling or walking', () => {
+    for (const walk of [false, true]) {
+        const { scene, modules } = createHarness();
+        const entity = { position: new THREE.Vector3(7, 2, -3), mesh: new THREE.Mesh(new THREE.BoxGeometry()) };
+        entity.mesh.position.copy(entity.position);
+        modules.set('core.entities', { api: { get: () => entity } });
+        modules.set('core.scene', scene);
+        const interactions = new WorldInteractions(scene.grid);
+        scene.cameraDirectedFlight = true;
+        scene._updateFlightRoll({ rollLeft: true }, 0.25);
+        if (walk) scene._updateFlightRoll({ rollLeft: true, rollRight: true }, 0.1);
+        assert.equal(interactions.goToEntity('target'), true);
+        const targetView = scene.camera.quaternion.clone();
+        assert.ok(Math.abs(cameraOrientation(scene.camera).z) < 1e-6);
+        if (walk) scene.api.setWalkMode(true);
+        scene._updateFlightRoll(walk ? null : { rollLeft: true, rollRight: true }, 0.5);
+        assert.ok(scene.camera.quaternion.angleTo(targetView) < 1e-6);
+        assert.equal(scene._flightRoll, 0);
+        assert.equal(scene._rollReset, null);
+    }
+});
+
+test('coordinate teleports retain a live flight bank until explicitly leveled', () => {
+    const { scene, modules } = createHarness();
+    modules.set('core.scene', scene);
+    const interactions = new WorldInteractions(scene.grid);
+    const position = { x: 3, y: 4, z: 5 };
+    scene._updateFlightRoll({ rollRight: true }, 0.25);
+    const banked = scene.camera.quaternion.clone();
+    for (const lookAt of [null, position, { x: NaN, y: 0, z: 1 }]) {
+        assert.equal(interactions.teleportTo(position, { lookAt }), true);
+        assert.ok(scene.camera.quaternion.angleTo(banked) < 1e-6);
+        assert.ok(Math.abs(scene._flightRoll + Math.PI / 4) < 1e-6);
+    }
+    scene._updateFlightRoll({ rollLeft: true, rollRight: true }, 0.5);
+    assert.ok(Math.abs(cameraOrientation(scene.camera).z) < 1e-6);
 });

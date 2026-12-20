@@ -13,7 +13,7 @@ export {
     MIN_SCENE_GRID_SIZE, MAX_SCENE_GRID_SIZE,
     MIN_SCENE_GRID_TILES, MAX_SCENE_GRID_TILES
 } from './GridFloor.js';
-import { composeMovementInput } from '../../../core/movementInput.js';
+import { composeMovementInput, projectMovementInput } from '../../../core/movementInput.js';
 import { getSpaceUserMovementSettings } from '../spaces/SpaceUserPolicy.js';
 import { AVATAR_DISC_CENTER_HEIGHT } from '../../../core/avatarDisc.js';
 import { splitSerializedColor } from '../../../core/color.js';
@@ -1874,6 +1874,9 @@ export default {
         // Camera default — unless this is a hot reload, in which case the
         // player picks back up exactly where they were.
         const previousState = ctx?.previousState || null;
+        this._flightRoll = previousState?.flightRoll || 0;
+        this._rollReset = previousState?.rollReset || null;
+        this._rollChord = false;
         const prevCamera = previousState?.camera;
         if (prevCamera) {
             this.camera.position.copy(prevCamera.position);
@@ -2141,6 +2144,7 @@ export default {
         this.freeLookDelta = { x: 0, y: 0 };
         this.doubleClickMouseLook = initialUserSettings?.doubleClickMouseLook !== false;
         this.directionalMovement = initialUserSettings?.directionalMovement !== false;
+        this.cameraDirectedFlight = initialUserSettings?.cameraDirectedFlight === true;
         this.disableRightDragVrmTurning = initialUserSettings?.disableRightDragVrmTurning !== false;
         this.disableRightDragDiscTurning = initialUserSettings?.disableRightDragDiscTurning === true;
         this.showTargetingReticle = initialUserSettings?.showTargetingReticle !== false;
@@ -2150,6 +2154,7 @@ export default {
             if (key === 'doubleClickMouseLook') this.doubleClickMouseLook = value !== false;
             if (key === 'crouchToggle') { this.crouchToggle = value === true; this._crouchLatched = false; }
             if (key === 'directionalMovement') this.directionalMovement = value !== false;
+            if (key === 'cameraDirectedFlight') this.cameraDirectedFlight = value === true;
             if (key === 'disableRightDragVrmTurning') this.disableRightDragVrmTurning = value !== false;
             if (key === 'disableRightDragDiscTurning') this.disableRightDragDiscTurning = value === true;
             if (key === 'showTargetingReticle') {
@@ -2402,6 +2407,8 @@ export default {
                     quaternion: this.camera.quaternion.clone(),
                     fov: this.camera.fov,
                 },
+                flightRoll: this._flightRoll,
+                rollReset: this._rollReset,
                 cameraMode: this.cameraMode,
                 viewMode: this.viewMode,
                 flatlandViewHeight: this.flatlandViewHeight,
@@ -3081,7 +3088,10 @@ export default {
             return true;
         },
 
-        resetMovement() {
+        resetMovement(options) {
+            // Go To already replaced the camera orientation. Forget the old
+            // bank without rotating the new view. Position-only moves keep it.
+            if (options?.viewReplaced === true) this._clearFlightRoll({ viewReplaced: true });
             this.walkInputVelocity = null;
             if (this.viewMode === 'flatland' && this.flatlandPlayerPosition) {
                 // Legacy navigation/spawn APIs write scene.camera directly and
@@ -3711,6 +3721,7 @@ export default {
 
     _enterFlatland() {
         if (this.viewMode === 'flatland' || !this.flatlandCamera || !this.camera) return false;
+        this._clearFlightRoll?.();
         this._reconcileExternalThirdPersonCameraChange?.();
         const pose = this.api.getPlayerPose?.();
         if (pose?.position) this.flatlandPlayerPosition.copy(pose.position);
@@ -3944,6 +3955,7 @@ export default {
         preserveRotation = false
     } = {}) {
         if (!this.camera) return false;
+        this._clearFlightRoll?.();
         const handoffRotation = preserveRotation
             ? this.camera.quaternion.clone()
             : null;
@@ -4086,7 +4098,6 @@ export default {
         if (mode !== 'first' && mode !== 'third') return false;
         const fromBlend = this._getCameraModeTransitionBlend();
         const toBlend = mode === 'third' ? 1 : 0;
-        const quaternion = this.camera?.quaternion?.clone?.() || null;
 
         if (mode === 'third' && this.cameraMode !== 'third') {
             this.api.setCameraMode('third');
@@ -4094,6 +4105,9 @@ export default {
             return false;
         }
 
+        // Entering third person removes the flight bank. Capture the preserved
+        // view after that handoff so neither direction restores the old bank.
+        const quaternion = this.camera?.quaternion?.clone?.() || null;
         if (quaternion) this._thirdPersonHandoffQuaternion = quaternion.clone();
 
         this._cameraModeTransition = {
@@ -4188,6 +4202,38 @@ export default {
         return true;
     },
 
+    _clearFlightRoll({ viewReplaced = false } = {}) {
+        if (!viewReplaced && this._flightRoll) this.camera.rotateZ(-this._flightRoll);
+        this._flightRoll = 0;
+        this._rollReset = null;
+        this._rollChord = false;
+    },
+
+    _updateFlightRoll(controls, dt) {
+        const left = controls?.rollLeft;
+        const right = controls?.rollRight;
+        // Releasing a chord one key at a time must not restart the roll.
+        if (!left && !right) this._rollChord = false;
+        if (left && right) this._rollChord = true;
+        const previous = this._flightRoll || 0;
+        if ((left || right) && !this._rollChord) {
+            this._rollReset = null;
+            const angle = (left ? 1 : -1) * Math.PI * dt;
+            this.camera.rotateZ(angle);
+            this._flightRoll = Math.atan2(Math.sin(previous + angle), Math.cos(previous + angle));
+        } else if (previous && (!controls || this._rollChord || this._rollReset)) {
+            // Ease along the shortest arc. Apply only the change in bank so
+            // mouse look remains live and an authored tilt is left intact.
+            this._rollReset ??= { start: previous, elapsed: 0 };
+            const reset = this._rollReset;
+            reset.elapsed += dt;
+            const t = Math.min(1, reset.elapsed / 0.45);
+            this._flightRoll = reset.start * (1 - t * t * (3 - 2 * t));
+            this.camera.rotateZ(this._flightRoll - previous);
+            if (t === 1) this._rollReset = null;
+        }
+    },
+
     _levelFlippedFirstPersonPose() {
         if (!this.camera) return false;
         // A rotation offset beyond 90° hands first person a camera that is
@@ -4206,7 +4252,7 @@ export default {
 
     _rotateFirstPersonPitch(angle) {
         if (!this.camera) return false;
-        this._levelFlippedFirstPersonPose();
+        if (!this._flightRoll) this._levelFlippedFirstPersonPose();
         // Same pole lock the third-person orbit applies, from the mode that
         // pitches in place: read yaw/pitch/roll in look order, clamp only the
         // pitch, and rebuild. Rotating on the camera's local X instead would
@@ -4800,6 +4846,11 @@ export default {
             return;
         }
         this._updateCrouch?.(deltaTime, input?.getKeys?.()?.down === true);
+        const cameraDirected = this.cameraDirectedFlight === true
+            && !this.walkMode && this.cameraMode === 'first';
+        const flight = cameraDirected && this.viewMode !== 'flatland'
+            ? input?.getFlightControls?.() : null;
+        this._updateFlightRoll?.(flight, deltaTime);
         if (!input) {
             if (this.viewMode === 'flatland') {
                 this.velocity?.set?.(0, 0, 0);
@@ -4818,7 +4869,8 @@ export default {
         }
 
         const keys = input.getKeys();
-        const { sprint, rotateLeft, rotateRight, lookUp, lookDown } = keys;
+        const { sprint, lookUp, lookDown } = keys;
+        const { rotateLeft, rotateRight } = flight || keys;
 
         // Resolve camera steering before movement so this frame uses its
         // current heading. A steering gesture owns facing between samples too.
@@ -4852,24 +4904,29 @@ export default {
             this.spatialPlayerYaw = new THREE.Euler().setFromQuaternion(facing, 'YXZ').y;
         }
 
-        // Get camera directions
-        const direction = new THREE.Vector3();
-        this.camera.getWorldDirection(direction);
-        if (this.directionalMovement === false || cameraSteering) {
+        // XR, authored cameras and Flatland have already taken their own paths.
+        // In MMO free look, camera yaw can differ from the avatar's heading.
+        // Camera-directed flight must take yaw and pitch from the same view.
+        const direction = this.camera.getWorldDirection(new THREE.Vector3());
+        const viewPitch = cameraDirected
+            ? THREE.MathUtils.clamp(Math.atan2(direction.y, Math.hypot(direction.x, direction.z)),
+                -MAX_LOOK_PITCH, MAX_LOOK_PITCH)
+            : 0;
+        if (!cameraDirected && (this.directionalMovement === false || cameraSteering)) {
             const yaw = this.spatialPlayerYaw ?? 0;
             direction.set(-Math.sin(yaw), 0, -Math.cos(yaw));
+        } else if (Math.hypot(direction.x, direction.z) < 1e-6) {
+            // At the pole, recover yaw from the orientation for level strafing.
+            const yaw = new THREE.Euler().setFromQuaternion(this.camera.quaternion, 'YXZ').y;
+            direction.set(-Math.sin(yaw), 0, -Math.cos(yaw));
         }
-        direction.y = 0;
-        direction.normalize();
-
-        const rightVec = new THREE.Vector3();
-        rightVec.crossVectors(direction, this.camera.up).normalize();
 
         // A stick reports a full 360° vector and throttle. Keyboard-only state
         // is separate from the booleans mirrored by that stick, so paired input
         // can combine without re-quantizing the analog direction.
         const moveAxis = input.getMoveAxis?.() || null;
         const keyboardAxis = input.getKeyboardMoveAxis?.() || null;
+        if (flight && keyboardAxis) keyboardAxis.x = flight.strafe;
         const now = globalThis.performance?.now?.() ?? Date.now();
         const verticalWheelOwnsControl = this.cameraMode === 'third'
             && now < this._thirdPersonVerticalWheelUntil;
@@ -4881,10 +4938,13 @@ export default {
             allowDown: !verticalWheelOwnsControl
         });
 
-        const wish = new THREE.Vector3()
-            .addScaledVector(direction, movement.y)
-            .addScaledVector(rightVec, movement.x);
-        wish.y += movement.vertical;
+        const projected = projectMovementInput({
+            movement,
+            forward: direction,
+            pitch: viewPitch,
+            cameraDirected
+        });
+        const wish = new THREE.Vector3(projected.x, projected.y, projected.z);
 
         const settings = getSceneMovementSettings(this);
         const targetSpeed = this.walkMode

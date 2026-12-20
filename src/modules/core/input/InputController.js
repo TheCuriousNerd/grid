@@ -817,6 +817,40 @@ export class InputController {
         return { ...this.moveAxis };
     }
 
+    // Read only accepted key presses. Never change bindings or swallow yaw
+    // from a second source (arrows, remapped keys or a controller).
+    getFlightControls() {
+        // A saved layout owns even assignments that match the defaults.
+        if (this.customized) {
+            return {
+                rotateLeft: this.keys.rotateLeft, rotateRight: this.keys.rotateRight,
+                rollLeft: false, rollRight: false, strafe: this.getKeyboardMoveAxis().x
+            };
+        }
+        const side = (turn, strafe, rollCode, strafeCode) => {
+            const turning = this.heldKeys.get(turn);
+            const sideways = this.heldKeys.get(strafe);
+            const mmo = this.bindings.get(rollCode) === strafe;
+            let yaw = false;
+            if (turning) for (const code of turning) {
+                if (code !== rollCode && !(mmo && code === strafeCode)) yaw = true;
+            }
+            for (const actions of this._heldBySource.values()) {
+                if (actions.has(turn)) yaw = true;
+            }
+            const roll = turning?.has(rollCode) || (mmo && sideways?.has(rollCode));
+            const slide = mmo ? turning?.has(strafeCode) : sideways?.size;
+            return { yaw, roll: !!roll, slide: !!slide };
+        };
+        const left = side('rotateLeft', 'left', 'KeyQ', 'KeyA');
+        const right = side('rotateRight', 'right', 'KeyE', 'KeyD');
+        return {
+            rotateLeft: left.yaw, rotateRight: right.yaw,
+            rollLeft: left.roll, rollRight: right.roll,
+            strafe: Number(right.slide) - Number(left.slide)
+        };
+    }
+
     // Keyboard-only horizontal input lets the scene combine a paired keyboard
     // with the analog stick without re-adding the booleans the stick mirrors.
     getKeyboardMoveAxis() {

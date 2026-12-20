@@ -3740,6 +3740,7 @@ export class WorldInteractions {
 
         camera.position.set(x, y, z);
 
+        let viewReplaced = false;
         const target = lookAt && {
             x: Number(lookAt.x),
             y: Number(lookAt.y),
@@ -3749,13 +3750,16 @@ export class WorldInteractions {
             const distanceSquared = (target.x - x) ** 2
                 + (target.y - y) ** 2
                 + (target.z - z) ** 2;
-            if (distanceSquared > 1e-10) camera.lookAt(target.x, target.y, target.z);
+            if (distanceSquared > 1e-10) {
+                camera.lookAt(target.x, target.y, target.z);
+                viewReplaced = true;
+            }
         }
         camera.updateMatrixWorld?.(true);
 
         // Movement is smoothed, so discard pre-teleport momentum rather than
         // letting it immediately slide the player away from the destination.
-        if (scene.api?.resetMovement) scene.api.resetMovement();
+        if (scene.api?.resetMovement) scene.api.resetMovement({ viewReplaced });
         else scene.velocity?.set?.(0, 0, 0);
         if (scene.freeLookDelta) {
             scene.freeLookDelta.x = 0;

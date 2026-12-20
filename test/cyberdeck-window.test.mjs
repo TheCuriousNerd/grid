@@ -7261,6 +7261,23 @@ test('General settings default to directional movement and persist opting out', 
     pane._dispose(); reopened._dispose();
 });
 
+test('General settings keep camera-directed Fly Mode off by default and persist opting in', async (t) => {
+    const harness = settingsHarness(t);
+    const pane = createGeneralPane(harness.grid);
+    await pane._ready;
+    const toggle = pane.querySelector('[data-setting-key="cameraDirectedFlight"]');
+    assert.ok(toggle, 'the Controls section offers the setting');
+    assert.equal(toggle.checked, false, 'level Fly Mode movement is the default');
+    toggle.checked = true;
+    toggle.dispatch('change');
+    await flush();
+    assert.deepEqual(harness.writes, [{ key: 'cameraDirectedFlight', value: true }]);
+    const reopened = createGeneralPane(harness.grid);
+    await reopened._ready;
+    assert.equal(reopened.querySelector('[data-setting-key="cameraDirectedFlight"]').checked, true);
+    pane._dispose(); reopened._dispose();
+});
+
 test('General settings keep independent right-drag turning preferences with avatar-specific defaults', async (t) => {
     const harness = settingsHarness(t);
     const pane = createGeneralPane(harness.grid);
